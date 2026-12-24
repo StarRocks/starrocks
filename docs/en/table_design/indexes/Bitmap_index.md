@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 sidebar_position: 20
 description: "How to create and manage bitmap indexes in StarRocks to accelerate equality and range queries on low-cardinality columns using bitmap data structures."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Bitmap indexes
@@ -59,7 +60,7 @@ The value range for `bitmap_max_filter_ratio` is 1-1000. If `bitmap_max_filter_r
 
 ### Queries that can be optimized
 
-Bitmap indexes are suitable for optimizing equality `=` queries, `[NOT] IN` range queries, `>`, `>=`, `<`, `<=` queries, and `IS NULL` queries. They are not suitable for optimizing `!=` and `[NOT] LIKE` queries.
+Bitmap indexes are suitable for optimizing equality `=` queries, `IN` range queries, `>`, `>=`, `<`, `<=` queries, and `IS NULL` queries. They are not suitable for optimizing `!=`, `NOT IN`, and `[NOT] LIKE` queries.
 
 ### Supported columns and data types
 
@@ -267,7 +268,7 @@ IOTaskExecTime: 914ms // Total time for scanning data.
 
 :::info
 
-To use the bitmap index compulsorily, according to Starrocks' configuration,  `bitmap_max_filter_ratio=1000` needs to be set in the **be.conf** file of each BE node, and then the BE nodes need to be restarted.
+To use the bitmap index compulsorily, according to StarRocks' configuration, `bitmap_max_filter_ratio=1000` needs to be set in the **be.conf** file of each BE node, and then the BE nodes need to be restarted.
 
 :::
 
@@ -291,7 +292,7 @@ IOTaskExecTime: 2s77ms // Total time for scanning data, longer than without bitm
     DictDecode: 329.696ms // Time for decoding dictionary for low cardinality optimization is similar since the output row count is the same.
     BitmapIndexFilter: 419.308ms // Time for filtering data with the bitmap index.
     BitmapIndexFilterRows: 123.433M (123432975) // Number of rows filtered by the bitmap index.
-    ZoneMapIndexFiter: 171.580ms // Time for filtering data with ZoneMap Index.
+    ZoneMapIndexFilter: 171.580ms // Time for filtering data with ZoneMap Index.
 ```
 
 ##### Determine whether to use bitmap index based on StarRocks default configuration
@@ -351,7 +352,7 @@ IOTaskExecTime: 1s761ms // Total time for scanning data.
 
 :::info
 
-To use bitmap index compulsorily, according to Starrocks' configuration, the `bitmap_max_filter_ratio=1000` must be set in the **be.conf** file of each BE node, then the BE nodes must be restarted.
+To use bitmap index compulsorily, according to StarRocks' configuration, the `bitmap_max_filter_ratio=1000` must be set in the **be.conf** file of each BE node, then the BE nodes must be restarted.
 
 :::
 

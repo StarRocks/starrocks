@@ -16,7 +16,7 @@ package com.starrocks.connector.delta;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
-import com.starrocks.connector.PredicateSearchKey;
+import com.starrocks.connector.statistics.ConnectorNdvEstimator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
@@ -26,60 +26,40 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
+/**
+ * Builds the statistics of a Delta Lake scan from its planned add-files. It keeps nothing between calls: the caller
+ * folds the files into one {@link DeltaLakeFileStats} with {@link #accumulate} while it reads them, so neither the
+ * files nor their statistics stay in memory once the scan's statistics are built.
+ */
 public class DeltaStatisticProvider {
-    private final Map<PredicateSearchKey, DeltaLakeFileStats> deltaLakeFileStatsMap = new HashMap<>();
-
     public DeltaStatisticProvider() {}
 
-    public Statistics getCardinalityStats(StructType schema,
-                                          PredicateSearchKey key,
-                                          Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
-        Statistics.Builder builder = Statistics.builder();
-
-        DeltaLakeFileStats deltaLakeFileStats;
-        if (deltaLakeFileStatsMap.containsKey(key)) {
-            deltaLakeFileStats = deltaLakeFileStatsMap.get(key);
-        } else {
-            deltaLakeFileStats = new DeltaLakeFileStats(0);
+    /**
+     * Adds one planned file to {@code stats}; starts the aggregate when {@code stats} is null.
+     *
+     * @return the aggregate including the file
+     */
+    public DeltaLakeFileStats accumulate(DeltaLakeFileStats stats, DeltaLakeTable table, FileScanTask file,
+                                         DeltaLakeAddFileStatsSerDe fileStatsSerDe,
+                                         Set<String> nonPartitionPrimitiveColumns,
+                                         Set<String> partitionPrimitiveColumns) {
+        if (stats == null) {
+            return new DeltaLakeFileStats(table.getDeltaMetadata().getSchema(), nonPartitionPrimitiveColumns,
+                    partitionPrimitiveColumns, fileStatsSerDe, file.getPartitionValues(), file.getRecords(),
+                    file.getFileSize());
         }
-
-        builder.setOutputRowCount(deltaLakeFileStats.getRecordCount());
-        builder.addColumnStatistics(buildColumnStatistics(schema, columnRefOperatorColumnMap, deltaLakeFileStats));
-
-        return builder.build();
+        stats.update(fileStatsSerDe, file.getPartitionValues(), file.getRecords(), file.getFileSize());
+        return stats;
     }
 
-    public void updateFileStats(DeltaLakeTable table, PredicateSearchKey key, FileScanTask file,
-                                DeltaLakeAddFileStatsSerDe fileStatsSerDe, Set<String> nonPartitionPrimitiveColumn,
-                                Set<String> partitionPrimitiveColumns) {
-        StructType schema = table.getDeltaMetadata().getSchema();
-
-        DeltaLakeFileStats fileStats;
-        if (deltaLakeFileStatsMap.containsKey(key)) {
-            fileStats = deltaLakeFileStatsMap.get(key);
-            fileStats.update(fileStatsSerDe, file.getPartitionValues(), file.getRecords(), file.getFileSize());
-        } else {
-            fileStats = new DeltaLakeFileStats(schema, nonPartitionPrimitiveColumn, partitionPrimitiveColumns,
-                    fileStatsSerDe, file.getPartitionValues(), file.getRecords(), file.getFileSize());
-            deltaLakeFileStatsMap.put(key, fileStats);
-        }
-    }
-
-    public Statistics getTableStatistics(StructType schema,
-                                         PredicateSearchKey key,
+    /** The statistics of the scan whose planned files were aggregated into {@code stats} (null: no file matched). */
+    public Statistics getTableStatistics(StructType schema, DeltaLakeFileStats stats,
                                          Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
+        DeltaLakeFileStats deltaLakeFileStats = stats == null ? new DeltaLakeFileStats(0) : stats;
         Statistics.Builder builder = Statistics.builder();
-
-        DeltaLakeFileStats deltaLakeFileStats;
-        if (deltaLakeFileStatsMap.containsKey(key)) {
-            deltaLakeFileStats = deltaLakeFileStatsMap.get(key);
-        } else {
-            deltaLakeFileStats = new DeltaLakeFileStats(0);
-        }
-
         builder.setOutputRowCount(deltaLakeFileStats.getRecordCount());
         builder.addColumnStatistics(buildColumnStatistics(schema, columnRefOperatorColumnMap, deltaLakeFileStats));
-
+        builder.setStatsSource(Statistics.StatsSource.TABLE_METADATA);
         return builder.build();
     }
 
@@ -88,18 +68,66 @@ public class DeltaStatisticProvider {
             DeltaLakeFileStats fileStats) {
         Map<ColumnRefOperator, ColumnStatistic> columnStatistics = new HashMap<>();
 
-        for (Map.Entry<ColumnRefOperator, Column> entry : columnRefOperatorColumns.entrySet())  {
+        for (Map.Entry<ColumnRefOperator, Column> entry : columnRefOperatorColumns.entrySet()) {
             if (columnStatistics.containsKey(entry.getKey())) {
                 continue;
             }
 
-            if (schema.get(entry.getValue().getName()) == null) {
+            String colName = entry.getValue().getName();
+            if (schema.indexOf(colName) < 0) {
                 columnStatistics.put(entry.getKey(), ColumnStatistic.unknown());
+                continue;
             }
 
-            columnStatistics.put(entry.getKey(), fileStats.fillColumnStats(entry.getValue()));
+            ColumnStatistic base = fileStats.fillColumnStats(entry.getValue());
+            double ndv = estimateDeltaNdv(colName, schema, fileStats);
+            ColumnStatistic stat = ColumnStatistic.buildFrom(base)
+                    .setDistinctValuesCount(ndv)
+                    .setType(ColumnStatistic.StatisticType.ESTIMATE)
+                    .build();
+            columnStatistics.put(entry.getKey(), stat);
         }
 
         return columnStatistics;
+    }
+
+    private static double estimateDeltaNdv(String colName, StructType schema, DeltaLakeFileStats stats) {
+        ConnectorNdvEstimator.TypeCategory cat = toDeltaTypeCategory(schema, colName);
+        double min = stats.getMinDouble(colName);
+        double max = stats.getMaxDouble(colName);
+        long rowCount = stats.getRecordCount();
+        // Delta does not expose per-column compressed sizes; skip Tier 2
+        double ndv = ConnectorNdvEstimator.estimate(cat, min, max, -1L, 0L, rowCount);
+        return Math.max(1.0, Math.min(ndv, rowCount));
+    }
+
+    private static ConnectorNdvEstimator.TypeCategory toDeltaTypeCategory(StructType schema, String colName) {
+        io.delta.kernel.types.DataType dt = schema.get(colName).getDataType();
+        DeltaDataType ddt = DeltaDataType.instanceFrom(dt.getClass());
+        switch (ddt) {
+            case BOOLEAN:
+                return ConnectorNdvEstimator.TypeCategory.BOOLEAN;
+            case BYTE:
+            case SMALLINT:
+            case INTEGER:
+            case LONG:
+                return ConnectorNdvEstimator.TypeCategory.INTEGER_LIKE;
+            case FLOAT:
+            case DOUBLE:
+            case DECIMAL:
+                return ConnectorNdvEstimator.TypeCategory.FLOAT_LIKE;
+            case DATE:
+                // DeltaLakeFileStats.parseDate() converts to epoch-seconds via toEpochSecond()
+                return ConnectorNdvEstimator.TypeCategory.DATE_IN_EPOCH_SECONDS;
+            case TIMESTAMP:
+            case TIMESTAMP_NTZ:
+                // DeltaLakeFileStats converts timestamps to epoch-seconds
+                return ConnectorNdvEstimator.TypeCategory.TIMESTAMP_IN_EPOCH_SECONDS;
+            case STRING:
+            case BINARY:
+                return ConnectorNdvEstimator.TypeCategory.STRING_LIKE;
+            default:
+                return ConnectorNdvEstimator.TypeCategory.OTHER;
+        }
     }
 }

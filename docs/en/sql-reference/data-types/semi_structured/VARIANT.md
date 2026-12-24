@@ -1,15 +1,16 @@
 ---
 displayed_sidebar: docs
-description: "The VARIANT type is supported only for tables in Iceberg Catalog."
+description: "The VARIANT type is supported only for tables in Iceberg Catalog and Paimon Catalog."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # VARIANT
 
 :::important
-The VARIANT type is supported only for tables in Iceberg Catalog. It is not supported by StarRocks native tables.
+The VARIANT type is supported only for tables in Iceberg Catalog and Paimon Catalog. It is not supported by StarRocks native tables.
 :::
 
-From v4.1 onwards, StarRocks supports the VARIANT data type for querying semi-structured data from Iceberg tables in Parquet format. This article introduces the basic concepts of VARIANT, and how StarRocks queries VARIANT-type data and processes it through VARIANT functions.
+From v4.1 onwards, StarRocks supports the VARIANT data type for querying semi-structured data from Iceberg tables in Parquet format. From v4.2 onwards, StarRocks also supports the VARIANT data type for querying semi-structured data from Paimon tables. This article introduces the basic concepts of VARIANT, and how StarRocks queries VARIANT-type data and processes it through VARIANT functions.
 
 ## What is VARIANT
 
@@ -133,7 +134,7 @@ You can cast SQL values to VARIANT. Supported input types include BOOLEAN, integ
 SELECT
     CAST(123 AS VARIANT) AS v_int,
     CAST(3.14 AS VARIANT) AS v_double,
-    CAST(DECIMAL(10, 2) '12.34' AS VARIANT) AS v_decimal,
+    CAST(CAST('12.34' AS DECIMAL(10, 2)) AS VARIANT) AS v_decimal,
     CAST('hello' AS VARIANT) AS v_string,
     CAST(PARSE_JSON('{"k":1}') AS VARIANT) AS v_json;
 ```
@@ -168,6 +169,23 @@ $.users[0].name        -- Nested array access
 $.config["key"]        -- Map-style access
 ```
 
+## Shredded VARIANT
+
+From v4.2 onwards, StarRocks can read shredded VARIANT columns from Iceberg tables in Parquet format. In a shredded column, some fields of the value are stored as separate typed Parquet columns (`typed_value`) next to the binary `value` column. For more information, see the [Parquet Variant Shredding specification](https://github.com/apache/parquet-format/blob/master/VariantShredding.md).
+
+- **Subfield pruning**: When a query reads a VARIANT column only through VARIANT functions with constant paths, such as `get_variant_int(v, '$.a.b')`, StarRocks reads only the Parquet columns that hold these paths. This is controlled by the session variable `cbo_prune_subfield` (Default: `true`).
+- **Predicate pushdown**: When the session variable [`cbo_variant_path_rewrite`](../../System_variable.md#cbo_variant_path_rewrite) is set to `true` (Default: `false`), the optimizer rewrites the typed getter functions (`get_variant_bool`, `get_variant_int`, `get_variant_double`, `get_variant_string`, `get_variant_date`, `get_variant_datetime`, and `get_variant_time`) with constant paths that are made up of object field names into direct reads of the subfields. Predicates on these subfields can then use the statistics of the shredded Parquet columns to skip row groups and pages.
+
+Example:
+
+```SQL
+SET cbo_variant_path_rewrite = true;
+
+SELECT id
+FROM iceberg_catalog.db.table_with_variants
+WHERE get_variant_int(variant_col, '$.user.age') >= 18;
+```
+
 ## Data Type Conversion
 
 When data is read from Parquet files with variant encoding, the following type conversions are supported:
@@ -187,8 +205,10 @@ When data is read from Parquet files with variant encoding, the following type c
 
 ## Limitations and Considerations
 
-- VARIANT is supported for reading data from Iceberg tables in Parquet format with variant encoding, and for writing Parquet files using StarRocks file writers (unshredded variant encoding).
+- VARIANT is supported for reading data from Iceberg tables in Parquet format with variant encoding, and for writing Parquet files using StarRocks file writers.
+- VARIANT is also supported for reading data from Paimon tables (Paimon requires Parquet for variant columns), but only for splits read by the native reader (append-only tables and compacted primary-key data). Reading VARIANT from uncompacted primary-key data requires the JNI reader and is not yet supported; such queries are rejected with a plan-time error.
 - The size of a VARIANT value is limited to 16 MB.
-- Currently only unshredded variant values are supported for both read and write.
+- StarRocks reads both shredded and unshredded VARIANT values, but always writes VARIANT values unshredded (only the `metadata` and `value` fields).
+- Reading a shredded field whose `typed_value` is an unsigned integer, or a FIXED_LEN_BYTE_ARRAY that is neither DECIMAL nor UUID, is not supported and returns an error.
 - VARIANT can be created by casting from JSON values or supported SQL types (including ARRAY, MAP, and STRUCT).
 - The maximum depth of nested structures depends on the underlying Parquet file structure.

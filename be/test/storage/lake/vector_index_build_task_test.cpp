@@ -16,7 +16,10 @@
 
 #include <gtest/gtest.h>
 
+#include "base/failpoint/fail_point.h"
 #include "base/testutil/assert.h"
+#include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "column/array_column.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
@@ -26,6 +29,8 @@
 #include "gutil/casts.h"
 #include "gutil/walltime.h"
 #include "storage/chunk_helper.h"
+#include "storage/index/index_descriptor.h"
+#include "storage/index/vector/vector_index_file_footer.h"
 #include "storage/lake/filenames.h"
 #include "storage/lake/join_path.h"
 #include "storage/lake/test_util.h"
@@ -113,7 +118,7 @@ protected:
         opts.defer_vector_index_build = true;
 
         // Fill vector_index_file_paths so metadata is populated
-        std::string vi_name = gen_vector_index_filename(seg_name, kIndexId);
+        std::string vi_name = gen_vector_index_filename(seg_name, kTabletId, kIndexId);
         std::string vi_path = _tablet_mgr->segment_location(kTabletId, vi_name);
         opts.vector_index_file_paths[kIndexId] = vi_path;
 
@@ -155,15 +160,16 @@ protected:
         for (const auto& [rv, seg_name] : rowset_infos) {
             auto* rowset = metadata->add_rowsets();
             rowset->set_id(_next_rowset_id++);
-            rowset->add_segments(seg_name);
             rowset->set_num_rows(10);
             rowset->set_data_size(1024);
             rowset->set_overlapped(false);
             rowset->set_version(rv);
 
-            // Populate vector_index_ids in segment_metas
-            auto* seg_meta = rowset->add_segment_metas();
-            seg_meta->add_vector_index_ids(kIndexId);
+            // Populate filename and vector_index_ids in segment_metas
+            auto* segment_meta = rowset->add_segment_metas();
+            segment_meta->set_filename(seg_name);
+            segment_meta->add_vector_index_ids(kIndexId);
+            segment_meta->set_segment_vector_index_uid(kTabletId);
         }
 
         if (built_version > 0) {
@@ -185,7 +191,7 @@ TEST_F(VectorIndexBuildTaskTest, test_basic_build) {
     create_metadata(schema_pb, 2, {{2, seg_name}});
 
     // Verify .vi does NOT exist before build
-    std::string vi_name = gen_vector_index_filename(seg_name, kIndexId);
+    std::string vi_name = gen_vector_index_filename(seg_name, kTabletId, kIndexId);
     std::string vi_path = _tablet_mgr->segment_location(kTabletId, vi_name);
     ASSERT_FALSE(fs::path_exist(vi_path));
 
@@ -224,8 +230,8 @@ TEST_F(VectorIndexBuildTaskTest, test_skip_built_rowsets) {
     ASSERT_EQ(response.new_built_version(), 3);
 
     // Only seg2's .vi should be built, seg1 was skipped
-    std::string vi1 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg1, kIndexId));
-    std::string vi2 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg2, kIndexId));
+    std::string vi1 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg1, kTabletId, kIndexId));
+    std::string vi2 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg2, kTabletId, kIndexId));
     ASSERT_FALSE(fs::path_exist(vi1));
     ASSERT_TRUE(fs::path_exist(vi2));
 }
@@ -253,15 +259,92 @@ TEST_F(VectorIndexBuildTaskTest, test_batch_limit) {
     // Should have processed rowsets at version 2 and 3 (sorted by version, first 2)
     ASSERT_EQ(response.new_built_version(), 3);
 
-    std::string vi1 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg1, kIndexId));
-    std::string vi2 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg2, kIndexId));
-    std::string vi3 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg3, kIndexId));
+    std::string vi1 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg1, kTabletId, kIndexId));
+    std::string vi2 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg2, kTabletId, kIndexId));
+    std::string vi3 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg3, kTabletId, kIndexId));
     ASSERT_TRUE(fs::path_exist(vi1));
     ASSERT_TRUE(fs::path_exist(vi2));
     ASSERT_FALSE(fs::path_exist(vi3)); // Not processed yet
 }
 
+// Merge can place several rowsets at the SAME version on one tablet (distinct
+// sibling-exclusive rowsets copied verbatim keep their source version). The build
+// task must (a) build every one of them across cycles even when a version has more
+// rowsets than the batch limit, and (b) never advance the watermark past a version
+// whose rowsets are not all built (which would permanently exclude the unbuilt ones).
+// 3 rowsets at version 2 + 1 at version 3, batch_limit=2 forces multiple cycles: the
+// old code advanced the watermark to 2 after cycle 1 and left the 3rd v2 .vi forever
+// unbuilt while still reaching the target version.
+TEST_F(VectorIndexBuildTaskTest, test_duplicate_versions_build_all_and_advance_watermark) {
+    auto schema_pb = create_schema_pb();
+    auto tablet_schema = TabletSchema::create(schema_pb);
+
+    ASSIGN_OR_ABORT(auto segA, write_segment(tablet_schema, 1001, 10));
+    ASSIGN_OR_ABORT(auto segB, write_segment(tablet_schema, 1002, 10));
+    ASSIGN_OR_ABORT(auto segC, write_segment(tablet_schema, 1003, 10));
+    ASSIGN_OR_ABORT(auto segD, write_segment(tablet_schema, 1004, 10));
+
+    create_metadata(schema_pb, 4, {{2, segA}, {2, segB}, {2, segC}, {3, segD}}, /*built_version=*/0);
+
+    int64_t bv = 0;
+    for (int cycle = 0; cycle < 6; ++cycle) { // must converge in a few cycles, not loop forever
+        BuildVectorIndexRequest request;
+        request.set_tablet_id(kTabletId);
+        request.set_version(4);
+        request.set_built_version(bv);
+        request.set_max_rowsets_per_batch(2);
+        BuildVectorIndexResponse response;
+
+        VectorIndexBuildTask task(_tablet_mgr.get());
+        ASSERT_OK(task.execute(request, &response));
+        int64_t next = response.new_built_version();
+        ASSERT_GE(next, bv); // never regress
+        bv = next;
+    }
+
+    ASSERT_EQ(bv, 4); // reached _target_version once every version group is fully built
+    for (const auto& seg : {segA, segB, segC, segD}) {
+        std::string vi = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg, kTabletId, kIndexId));
+        EXPECT_TRUE(fs::path_exist(vi)) << seg;
+    }
+}
+
 // Test that FE-provided built_version in request skips already-built rowsets
+// A single version group with MORE rowsets than the batch limit must be built entirely in ONE
+// cycle. The built-version watermark can advance only once the whole group is done, so splitting
+// the group across cycles would make no progress and re-probe its already-built members with an
+// fs::path_exist (object-store HEAD) every cycle -- an O(k^2/batch) amplification. Group-atomic
+// budgeting builds the whole group and advances past it at once. 4 rowsets at version 2 with
+// batch_limit=2: one execute() must build all 4 and reach built_version 2.
+TEST_F(VectorIndexBuildTaskTest, test_oversized_version_group_builds_in_one_cycle) {
+    auto schema_pb = create_schema_pb();
+    auto tablet_schema = TabletSchema::create(schema_pb);
+
+    ASSIGN_OR_ABORT(auto segA, write_segment(tablet_schema, 1001, 10));
+    ASSIGN_OR_ABORT(auto segB, write_segment(tablet_schema, 1002, 10));
+    ASSIGN_OR_ABORT(auto segC, write_segment(tablet_schema, 1003, 10));
+    ASSIGN_OR_ABORT(auto segD, write_segment(tablet_schema, 1004, 10));
+
+    create_metadata(schema_pb, 2, {{2, segA}, {2, segB}, {2, segC}, {2, segD}}, /*built_version=*/0);
+
+    BuildVectorIndexRequest request;
+    request.set_tablet_id(kTabletId);
+    request.set_version(2);
+    request.set_built_version(0);
+    request.set_max_rowsets_per_batch(2); // group (4) is twice the batch limit
+    BuildVectorIndexResponse response;
+
+    VectorIndexBuildTask task(_tablet_mgr.get());
+    ASSERT_OK(task.execute(request, &response));
+
+    // One cycle builds the entire oversized group and advances the watermark past it.
+    ASSERT_EQ(response.new_built_version(), 2);
+    for (const auto& seg : {segA, segB, segC, segD}) {
+        std::string vi = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg, kTabletId, kIndexId));
+        EXPECT_TRUE(fs::path_exist(vi)) << seg;
+    }
+}
+
 TEST_F(VectorIndexBuildTaskTest, test_request_built_version) {
     auto schema_pb = create_schema_pb();
     auto tablet_schema = TabletSchema::create(schema_pb);
@@ -283,8 +366,8 @@ TEST_F(VectorIndexBuildTaskTest, test_request_built_version) {
     ASSERT_EQ(response.new_built_version(), 3);
 
     // Only seg2 should be built; seg1 skipped via request built_version
-    std::string vi1 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg1, kIndexId));
-    std::string vi2 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg2, kIndexId));
+    std::string vi1 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg1, kTabletId, kIndexId));
+    std::string vi2 = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg2, kTabletId, kIndexId));
     ASSERT_FALSE(fs::path_exist(vi1));
     ASSERT_TRUE(fs::path_exist(vi2));
 }
@@ -298,11 +381,13 @@ TEST_F(VectorIndexBuildTaskTest, test_skip_existing_vi_files) {
 
     create_metadata(schema_pb, 2, {{2, seg_name}});
 
-    // Pre-create .vi file to simulate a previous partial build success
-    std::string vi_name = gen_vector_index_filename(seg_name, kIndexId);
+    // Pre-create a complete .vi -- content and a footer that matches it -- to simulate a previous partial build
+    // success
+    std::string vi_name = gen_vector_index_filename(seg_name, kTabletId, kIndexId);
     std::string vi_path = _tablet_mgr->segment_location(kTabletId, vi_name);
+    const std::string committed = "dummy" + VectorIndexFileFooter{.content_length = 5}.encode();
     ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(vi_path));
-    ASSERT_OK(wf->append("dummy"));
+    ASSERT_OK(wf->append(committed));
     ASSERT_OK(wf->close());
 
     BuildVectorIndexRequest request;
@@ -314,10 +399,10 @@ TEST_F(VectorIndexBuildTaskTest, test_skip_existing_vi_files) {
     ASSERT_OK(task.execute(request, &response));
     ASSERT_EQ(response.new_built_version(), 2);
 
-    // File should still contain "dummy" (skipped, not overwritten)
+    // The file is unchanged (skipped, not overwritten)
     ASSIGN_OR_ABORT(auto rf, fs::new_random_access_file(vi_path));
     ASSIGN_OR_ABORT(auto content, rf->read_all());
-    ASSERT_EQ(content, "dummy");
+    ASSERT_EQ(content, committed);
 }
 
 // Test with no rowsets needing build (all below watermark)
@@ -355,7 +440,7 @@ TEST_F(VectorIndexBuildTaskTest, test_skip_rowsets_without_vector_indexes) {
 
     auto* rowset = metadata->add_rowsets();
     rowset->set_id(_next_rowset_id++);
-    rowset->add_segments(seg_name);
+    rowset->add_segment_metas()->set_filename(seg_name);
     rowset->set_num_rows(10);
     rowset->set_data_size(1024);
     rowset->set_version(2);
@@ -433,20 +518,24 @@ TEST_F(VectorIndexBuildTaskTest, test_partial_failure_watermark_stops_at_failed_
     {
         auto* rs = metadata->add_rowsets();
         rs->set_id(_next_rowset_id++);
-        rs->add_segments(seg_ok);
         rs->set_num_rows(10);
         rs->set_data_size(1024);
         rs->set_version(2);
-        rs->add_segment_metas()->add_vector_index_ids(kIndexId);
+        auto* segment_meta = rs->add_segment_metas();
+        segment_meta->set_filename(seg_ok);
+        segment_meta->add_vector_index_ids(kIndexId);
+        segment_meta->set_segment_vector_index_uid(kTabletId);
     }
     {
         auto* rs = metadata->add_rowsets();
         rs->set_id(_next_rowset_id++);
-        rs->add_segments(seg_bad);
         rs->set_num_rows(10);
         rs->set_data_size(1024);
         rs->set_version(3);
-        rs->add_segment_metas()->add_vector_index_ids(kIndexId);
+        auto* segment_meta = rs->add_segment_metas();
+        segment_meta->set_filename(seg_bad);
+        segment_meta->add_vector_index_ids(kIndexId);
+        segment_meta->set_segment_vector_index_uid(kTabletId);
     }
     CHECK_OK(_tablet_mgr->put_tablet_metadata(metadata));
 
@@ -462,9 +551,10 @@ TEST_F(VectorIndexBuildTaskTest, test_partial_failure_watermark_stops_at_failed_
     EXPECT_EQ(2, response.new_built_version()) << "watermark should advance through v=2 and pause at v=3";
 
     // v=2's .vi was actually built; v=3's was not.
-    EXPECT_TRUE(fs::path_exist(_tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg_ok, kIndexId))));
-    EXPECT_FALSE(
-            fs::path_exist(_tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg_bad, kIndexId))));
+    EXPECT_TRUE(fs::path_exist(
+            _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg_ok, kTabletId, kIndexId))));
+    EXPECT_FALSE(fs::path_exist(
+            _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg_bad, kTabletId, kIndexId))));
 }
 
 // Persist segment_size and segment_encryption_metas on the rowset and verify they
@@ -482,13 +572,14 @@ TEST_F(VectorIndexBuildTaskTest, test_prepare_carries_segment_size_and_encryptio
     *metadata->mutable_schema() = schema_pb;
     auto* rowset = metadata->add_rowsets();
     rowset->set_id(_next_rowset_id++);
-    rowset->add_segments(seg_name);
-    rowset->add_segment_size(2048);           // exercises has_segment_size branch
-    rowset->add_segment_encryption_metas(""); // exercises has_encryption_meta branch (empty meta is fine)
     rowset->set_num_rows(10);
     rowset->set_version(2);
-    auto* seg_meta = rowset->add_segment_metas();
-    seg_meta->add_vector_index_ids(kIndexId);
+    auto* segment_meta = rowset->add_segment_metas();
+    segment_meta->set_filename(seg_name);
+    segment_meta->set_size(2048);          // exercises has_size branch
+    segment_meta->set_encryption_meta(""); // exercises has_encryption_meta branch (empty meta is fine)
+    segment_meta->add_vector_index_ids(kIndexId);
+    segment_meta->set_segment_vector_index_uid(kTabletId);
     CHECK_OK(_tablet_mgr->put_tablet_metadata(metadata));
 
     BuildVectorIndexRequest request;
@@ -499,8 +590,236 @@ TEST_F(VectorIndexBuildTaskTest, test_prepare_carries_segment_size_and_encryptio
     ASSERT_OK(task.execute(request, &response));
     ASSERT_EQ(response.new_built_version(), 2);
 
-    std::string vi_path = _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg_name, kIndexId));
+    std::string vi_path =
+            _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg_name, kTabletId, kIndexId));
     EXPECT_TRUE(fs::path_exist(vi_path));
 }
+
+#ifdef WITH_TENANN
+// These rely on the TenANN builder: the failpoint is registered there, and it opens the .vi with truncate.
+
+// Arms a failpoint (by default `vector_index_build_failed`) for its lifetime.
+class ArmBuildFailure {
+public:
+    explicit ArmBuildFailure(const std::string& name = "vector_index_build_failed")
+            : _fp(failpoint::FailPointRegistry::GetInstance()->get(name)) {
+        CHECK(_fp != nullptr);
+        set(FailPointTriggerModeType::ENABLE);
+    }
+    ~ArmBuildFailure() { set(FailPointTriggerModeType::DISABLE); }
+
+private:
+    void set(FailPointTriggerModeType type) {
+        PFailPointTriggerMode mode;
+        mode.set_mode(type);
+        _fp->setMode(mode);
+    }
+    failpoint::FailPoint* _fp;
+};
+
+static VectorIndexFileState vi_file_state(const std::string& vi_path) {
+    auto file = fs::new_random_access_file(vi_path);
+    CHECK(file.ok()) << file.status();
+    auto size = (*file)->get_size();
+    CHECK(size.ok()) << size.status();
+    auto state = check_vector_index_file(file->get(), *size);
+    CHECK(state.ok()) << state.status();
+    return *state;
+}
+
+// StarRocksTest#12734: a build that fails after its .vi writer is opened must not leave the .vi behind, or readers
+// and the next cycle would take it for a built index. The next cycle then builds it.
+TEST_F(VectorIndexBuildTaskTest, test_failed_build_leaves_no_vi_and_next_cycle_builds_it) {
+    auto schema_pb = create_schema_pb();
+    auto tablet_schema = TabletSchema::create(schema_pb);
+    ASSIGN_OR_ABORT(auto seg_name, write_segment(tablet_schema, 1001, 10));
+    create_metadata(schema_pb, 2, {{2, seg_name}});
+    std::string vi_path =
+            _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg_name, kTabletId, kIndexId));
+
+    BuildVectorIndexRequest request;
+    request.set_tablet_id(kTabletId);
+    request.set_version(2);
+    {
+        ArmBuildFailure arm;
+        BuildVectorIndexResponse response;
+        VectorIndexBuildTask task(_tablet_mgr.get());
+        ASSERT_OK(task.execute(request, &response));
+        EXPECT_EQ(0, response.new_built_version());
+        EXPECT_FALSE(fs::path_exist(vi_path)) << "a failed build left its .vi behind";
+    }
+
+    BuildVectorIndexResponse response;
+    VectorIndexBuildTask task(_tablet_mgr.get());
+    ASSERT_OK(task.execute(request, &response));
+    EXPECT_EQ(2, response.new_built_version());
+    EXPECT_EQ(VectorIndexFileState::kComplete, vi_file_state(vi_path));
+}
+
+// An empty .vi -- what an interrupted build leaves when its cleanup also fails -- is built again, not skipped.
+TEST_F(VectorIndexBuildTaskTest, test_empty_vi_is_rebuilt) {
+    auto schema_pb = create_schema_pb();
+    auto tablet_schema = TabletSchema::create(schema_pb);
+    ASSIGN_OR_ABORT(auto seg_name, write_segment(tablet_schema, 1001, 10));
+    create_metadata(schema_pb, 2, {{2, seg_name}});
+    std::string vi_path =
+            _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg_name, kTabletId, kIndexId));
+    ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(vi_path));
+    ASSERT_OK(wf->close());
+
+    BuildVectorIndexRequest request;
+    request.set_tablet_id(kTabletId);
+    request.set_version(2);
+    BuildVectorIndexResponse response;
+    VectorIndexBuildTask task(_tablet_mgr.get());
+    ASSERT_OK(task.execute(request, &response));
+    EXPECT_EQ(2, response.new_built_version());
+    ASSIGN_OR_ABORT(auto size, FileSystem::Default()->get_file_size(vi_path));
+    EXPECT_GT(size, 0);
+}
+
+// A split sibling sharing the segment's .vi can commit a complete index before this failed build cleans up; the cleanup
+// must leave that one in place.
+TEST_F(VectorIndexBuildTaskTest, test_failed_build_keeps_a_sibling_committed_vi) {
+    auto schema_pb = create_schema_pb();
+    auto tablet_schema = TabletSchema::create(schema_pb);
+    ASSIGN_OR_ABORT(auto seg_name, write_segment(tablet_schema, 1001, 10));
+    create_metadata(schema_pb, 2, {{2, seg_name}});
+    std::string vi_path =
+            _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg_name, kTabletId, kIndexId));
+
+    SyncPoint::GetInstance()->SetCallBack("VectorIndexBuildTask::remove_unfinished_vector_index", [&](void*) {
+        ASSIGN_OR_ABORT(auto wf, fs::new_writable_file({.mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE}, vi_path));
+        ASSERT_OK(wf->append("sibling"));
+        ASSERT_OK(wf->close());
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_sync_point([] {
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("VectorIndexBuildTask::remove_unfinished_vector_index");
+    });
+
+    ArmBuildFailure arm;
+    BuildVectorIndexRequest request;
+    request.set_tablet_id(kTabletId);
+    request.set_version(2);
+    BuildVectorIndexResponse response;
+    VectorIndexBuildTask task(_tablet_mgr.get());
+    ASSERT_OK(task.execute(request, &response));
+    EXPECT_EQ(0, response.new_built_version());
+    auto rf = fs::new_random_access_file(vi_path);
+    ASSERT_TRUE(rf.ok()) << "the sibling's .vi was removed: " << rf.status();
+    ASSIGN_OR_ABORT(auto content, (*rf)->read_all());
+    EXPECT_EQ("sibling", content);
+}
+
+// A build that fails only at close has written the whole index; what it committed is a complete .vi -- possibly a
+// split sibling's of the same size -- and must stay.
+TEST_F(VectorIndexBuildTaskTest, test_close_failure_keeps_a_complete_vi) {
+    auto schema_pb = create_schema_pb();
+    auto tablet_schema = TabletSchema::create(schema_pb);
+    ASSIGN_OR_ABORT(auto seg_name, write_segment(tablet_schema, 1001, 10));
+    create_metadata(schema_pb, 2, {{2, seg_name}});
+    std::string vi_path =
+            _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg_name, kTabletId, kIndexId));
+
+    BuildVectorIndexRequest request;
+    request.set_tablet_id(kTabletId);
+    request.set_version(2);
+    {
+        ArmBuildFailure arm("vector_index_file_close_failed");
+        BuildVectorIndexResponse response;
+        VectorIndexBuildTask task(_tablet_mgr.get());
+        ASSERT_OK(task.execute(request, &response));
+        EXPECT_EQ(0, response.new_built_version());
+    }
+    auto size = FileSystem::Default()->get_file_size(vi_path);
+    ASSERT_TRUE(size.ok()) << "the complete .vi was removed: " << size.status();
+    EXPECT_GT(*size, 0);
+
+    BuildVectorIndexResponse response;
+    VectorIndexBuildTask task(_tablet_mgr.get());
+    ASSERT_OK(task.execute(request, &response));
+    EXPECT_EQ(2, response.new_built_version());
+}
+// A .vi whose footer does not match its size is incomplete and is built again.
+TEST_F(VectorIndexBuildTaskTest, test_vi_with_mismatched_footer_is_rebuilt) {
+    auto schema_pb = create_schema_pb();
+    auto tablet_schema = TabletSchema::create(schema_pb);
+    ASSIGN_OR_ABORT(auto seg_name, write_segment(tablet_schema, 1001, 10));
+    create_metadata(schema_pb, 2, {{2, seg_name}});
+    std::string vi_path =
+            _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg_name, kTabletId, kIndexId));
+    ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(vi_path));
+    ASSERT_OK(wf->append("abc"));
+    ASSERT_OK(wf->append(VectorIndexFileFooter{.content_length = 100}.encode()));
+    ASSERT_OK(wf->close());
+    ASSERT_EQ(VectorIndexFileState::kIncomplete, vi_file_state(vi_path));
+
+    BuildVectorIndexRequest request;
+    request.set_tablet_id(kTabletId);
+    request.set_version(2);
+    BuildVectorIndexResponse response;
+    VectorIndexBuildTask task(_tablet_mgr.get());
+    ASSERT_OK(task.execute(request, &response));
+    EXPECT_EQ(2, response.new_built_version());
+    EXPECT_EQ(VectorIndexFileState::kComplete, vi_file_state(vi_path));
+}
+
+// A .vi without a footer above the watermark -- cut short by a process that died while writing it, or written by an
+// earlier version -- is built again, as is one too short for an index; the mark of an empty index is not.
+TEST_F(VectorIndexBuildTaskTest, test_vi_without_footer_is_rebuilt_unless_empty_mark) {
+    auto schema_pb = create_schema_pb();
+    auto tablet_schema = TabletSchema::create(schema_pb);
+    ASSIGN_OR_ABORT(auto seg_name, write_segment(tablet_schema, 1001, 10));
+    create_metadata(schema_pb, 2, {{2, seg_name}});
+    std::string vi_path =
+            _tablet_mgr->segment_location(kTabletId, gen_vector_index_filename(seg_name, kTabletId, kIndexId));
+    BuildVectorIndexRequest request;
+    request.set_tablet_id(kTabletId);
+    request.set_version(2);
+    auto write_vi = [&](const std::string& bytes) {
+        ASSIGN_OR_ABORT(auto wf, fs::new_writable_file({.mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE}, vi_path));
+        ASSERT_OK(wf->append(bytes));
+        ASSERT_OK(wf->close());
+    };
+    auto read_vi = [&] {
+        auto rf = fs::new_random_access_file(vi_path);
+        CHECK(rf.ok()) << rf.status();
+        auto content = (*rf)->read_all();
+        CHECK(content.ok()) << content.status();
+        return *content;
+    };
+
+    write_vi(std::string(VectorIndexFileFooter::kSize * 2, 'x'));
+    {
+        BuildVectorIndexResponse response;
+        VectorIndexBuildTask task(_tablet_mgr.get());
+        ASSERT_OK(task.execute(request, &response));
+        EXPECT_EQ(2, response.new_built_version());
+    }
+    EXPECT_EQ(VectorIndexFileState::kComplete, vi_file_state(vi_path));
+
+    write_vi(IndexDescriptor::mark_word.substr(0, 6));
+    ASSERT_EQ(VectorIndexFileState::kIncomplete, vi_file_state(vi_path));
+    {
+        BuildVectorIndexResponse response;
+        VectorIndexBuildTask task(_tablet_mgr.get());
+        ASSERT_OK(task.execute(request, &response));
+        EXPECT_EQ(2, response.new_built_version());
+    }
+    EXPECT_EQ(VectorIndexFileState::kComplete, vi_file_state(vi_path));
+
+    write_vi(IndexDescriptor::mark_word);
+    ASSERT_EQ(VectorIndexFileState::kEmptyMark, vi_file_state(vi_path));
+    {
+        BuildVectorIndexResponse response;
+        VectorIndexBuildTask task(_tablet_mgr.get());
+        ASSERT_OK(task.execute(request, &response));
+        EXPECT_EQ(2, response.new_built_version());
+    }
+    EXPECT_EQ(IndexDescriptor::mark_word, read_vi());
+}
+#endif // WITH_TENANN
 
 } // namespace starrocks::lake

@@ -62,6 +62,11 @@ Usage: $0 [options...] [packages...]
     --clean                Clean extracted source before building
     --continue <package>   Continue building from specified package
     -h, --help             Show this help message
+
+  Notes:
+    When packages are given (also with --continue), only the archives those
+    packages are built from are downloaded, unpacked and patched. A full build
+    still processes every archive.
 EOF
 }
 
@@ -178,6 +183,33 @@ check_if_source_exist() {
     fi
 }
 
+find_libevent_pkg_config_dir() {
+    local prefix="$1"
+    local dir
+
+    for dir in "${prefix}/lib/pkgconfig" "${prefix}/lib64/pkgconfig"; do
+        if [[ -f "${dir}/libevent.pc" ]]; then
+            echo "${dir}"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+libevent_version() {
+    local prefix="$1"
+    local header
+
+    for header in "${prefix}/include/event2/event-config.h" "${prefix}/include/event.h"; do
+        [[ -f "${header}" ]] || continue
+        sed -n -E 's/^#define[[:space:]]+_EVENT_VERSION[[:space:]]+"([^"]+)".*/\1/p' "${header}" | head -n 1
+        return 0
+    done
+
+    return 1
+}
+
 clean_sources() {
     local archive
     local source_var
@@ -250,9 +282,24 @@ link_matching_if_missing() {
 
 link_formula_metadata() {
     local prefix="$1"
+    local path
+    local name
+
     link_children_if_missing "${prefix}/lib/pkgconfig" "${TP_INSTALL_DIR}/lib/pkgconfig"
     link_children_if_missing "${prefix}/lib/cmake" "${TP_INSTALL_DIR}/lib/cmake"
-    link_children_if_missing "${prefix}/share" "${TP_INSTALL_DIR}/share"
+
+    [[ -d "${prefix}/share" ]] || return 0
+    mkdir -p "${TP_INSTALL_DIR}/share"
+    for path in "${prefix}/share"/*; do
+        [[ -e "${path}" || -L "${path}" ]] || continue
+        name="$(basename "${path}")"
+        case "${name}" in
+            doc|info|man)
+                continue
+                ;;
+        esac
+        link_if_missing "${path}" "${TP_INSTALL_DIR}/share/${name}"
+    done
 }
 
 sync_lib64_links() {
@@ -301,10 +348,28 @@ setup_build_environment() {
         export BUILD_SYSTEM="${BUILD_SYSTEM:-make}"
     fi
 
+    if [[ "${MACHINE_TYPE}" == "aarch64" && -z "${THIRD_PARTY_BUILD_WITH_ARM_CRC}" ]]; then
+        THIRD_PARTY_BUILD_WITH_ARM_CRC=ON
+        if [[ "$(sysctl -n hw.optional.armv8_crc32 2>/dev/null)" == "0" ]]; then
+            THIRD_PARTY_BUILD_WITH_ARM_CRC=OFF
+        fi
+    fi
+
+    export TP_TARGET_ARCH_FLAGS=""
+    if [[ "${MACHINE_TYPE}" == "aarch64" && "${THIRD_PARTY_BUILD_WITH_ARM_CRC}" == "ON" ]]; then
+        export TP_TARGET_ARCH_FLAGS="-march=armv8-a+crc"
+    fi
+
     export FILE_PREFIX_MAP_OPTION="-ffile-prefix-map=${TP_SOURCE_DIR}=. -ffile-prefix-map=${TP_INSTALL_DIR}=."
     export GLOBAL_CPPFLAGS="-I${TP_INCLUDE_DIR}"
     export GLOBAL_CFLAGS="-O3 -fno-omit-frame-pointer -std=gnu17 -fPIC -g ${FILE_PREFIX_MAP_OPTION}"
     export GLOBAL_CXXFLAGS="-O3 -fno-omit-frame-pointer -fPIC -g -stdlib=libc++ ${FILE_PREFIX_MAP_OPTION}"
+
+    if [[ -n "${TP_TARGET_ARCH_FLAGS}" ]]; then
+        export GLOBAL_CFLAGS="$(append_flags "${GLOBAL_CFLAGS}" "${TP_TARGET_ARCH_FLAGS}")"
+        export GLOBAL_CXXFLAGS="$(append_flags "${GLOBAL_CXXFLAGS}" "${TP_TARGET_ARCH_FLAGS}")"
+    fi
+
     export CPPFLAGS="${GLOBAL_CPPFLAGS}"
     export CFLAGS="${GLOBAL_CFLAGS}"
     export CXXFLAGS="${GLOBAL_CXXFLAGS}"
@@ -380,11 +445,16 @@ detect_java_jni_platform_include() {
 ensure_hadoop_libhdfs_makefile_uses_platform_include() {
     local makefile="$1"
 
-    if ! grep -Fq 'JNI_PLATFORM_INCLUDE ?= linux' "${makefile}"; then
-        perl -0pi -e 's@CC\s+:=\s+gcc@JNI_PLATFORM_INCLUDE ?= linux\n\nCC      := gcc@' "${makefile}"
-    fi
-
-    perl -0pi -e 's@-I\$\(JAVA_HOME\)/include/linux@-I\$(JAVA_HOME)/include/\$(JNI_PLATFORM_INCLUDE)@g' "${makefile}"
+    perl -0pi -e '
+        my $jni_platform = "JNI_PLATFORM_INCLUDE ?= linux";
+        if (index($_, $jni_platform) < 0) {
+            s@CC\s+:=\s+gcc@$jni_platform\n\nCC ?= cc@
+                or s@CC\s+\?=\s+cc@$jni_platform\n\nCC ?= cc@;
+        }
+        s@CC\s+:=\s+gcc@CC ?= cc@g;
+        s@(^\s*)ar rcs @${1}\$(AR) rcs @mg;
+        s@-I\$\(\QJAVA_HOME\E\)/include/linux@-I\$(JAVA_HOME)/include/\$(JNI_PLATFORM_INCLUDE)@g;
+    ' "${makefile}"
 
     if ! grep -Fq -- '-I$(JAVA_HOME)/include/$(JNI_PLATFORM_INCLUDE)' "${makefile}"; then
         echo "Failed to update ${makefile} to use JNI_PLATFORM_INCLUDE" >&2
@@ -488,7 +558,7 @@ build_boost() {
         runtime-link=static \
         threading=multi \
         variant=release \
-        cxxflags="-std=c++11 -fPIC -O3 -I${TP_INCLUDE_DIR} -stdlib=libc++ -D_LIBCPP_HAS_NO_HASH_MEMORY=1" \
+        cxxflags="$(append_flags "-std=c++11 -fPIC -O3 -I${TP_INCLUDE_DIR} -stdlib=libc++ -D_LIBCPP_HAS_NO_HASH_MEMORY=1" "${TP_TARGET_ARCH_FLAGS}")" \
         linkflags="-L${TP_INSTALL_DIR}/lib -stdlib=libc++" \
         --prefix="${TP_INSTALL_DIR}" \
         --layout=system \
@@ -523,7 +593,7 @@ build_protobuf() {
     "${CXX}" ${CXXFLAGS} -c "${shim_src}" -o "${shim_obj}"
 
     local protobuf_ldflags
-    protobuf_ldflags="$(append_flags "${LDFLAGS:-}" "${shim_obj}")"
+    protobuf_ldflags="$(append_flags "${LDFLAGS:-}" "-L${TP_INSTALL_DIR}/lib -L${TP_INSTALL_DIR}/lib64 ${shim_obj}")"
 
     ./configure \
         --prefix="${TP_INSTALL_DIR}" \
@@ -553,8 +623,6 @@ build_thrift() {
         return 0
     fi
 
-    ensure_formula libevent
-
     check_if_source_exist "${THRIFT_SOURCE}"
     cd "${TP_SOURCE_DIR}/${THRIFT_SOURCE}"
     if [[ ! -f configure ]]; then
@@ -568,12 +636,57 @@ build_thrift() {
     local shim_src="${TP_DIR}/build/thrift/hash_memory_impl.cc"
     local shim_obj="${TP_DIR}/build/thrift/hash_memory_shim.o"
     local libevent_prefix
-    libevent_prefix="$(formula_prefix libevent)"
+    local libevent_libdir
+    local old_pkg_config_path="${PKG_CONFIG_PATH:-}"
+    local old_pkg_config_libdir="${PKG_CONFIG_LIBDIR:-}"
+    local thrift_pkg_config_dir="${TP_DIR}/build/thrift/pkgconfig"
+    local libevent_pkg_config_dir=""
+    local libevent_pkg_config_prefix=""
+    if [[ -f "${TP_INSTALL_DIR}/lib/libevent.a" || -f "${TP_INSTALL_DIR}/lib/libevent.dylib" || -f "${TP_INSTALL_DIR}/lib64/libevent.a" ]]; then
+        libevent_prefix="${TP_INSTALL_DIR}"
+    else
+        ensure_formula libevent
+        libevent_prefix="$(formula_prefix libevent)"
+    fi
+    if compgen -G "${libevent_prefix}/lib/libevent*.a" >/dev/null || compgen -G "${libevent_prefix}/lib/libevent*.dylib" >/dev/null; then
+        libevent_libdir="${libevent_prefix}/lib"
+    elif compgen -G "${libevent_prefix}/lib64/libevent*.a" >/dev/null || compgen -G "${libevent_prefix}/lib64/libevent*.dylib" >/dev/null; then
+        libevent_libdir="${libevent_prefix}/lib64"
+    else
+        echo "Failed to locate libevent library directory under ${libevent_prefix}"
+        exit 1
+    fi
+
     write_hash_memory_shim "${shim_src}"
     "${CXX}" ${CXXFLAGS} -c "${shim_src}" -o "${shim_obj}"
+    if ! libevent_pkg_config_dir="$(find_libevent_pkg_config_dir "${libevent_prefix}")"; then
+        local detected_libevent_version
+        detected_libevent_version="$(libevent_version "${libevent_prefix}" || true)"
+        mkdir -p "${thrift_pkg_config_dir}"
+        cat > "${thrift_pkg_config_dir}/libevent.pc" <<EOF
+prefix=${libevent_prefix}
+exec_prefix=\${prefix}
+libdir=${libevent_libdir}
+includedir=\${prefix}/include
+
+Name: libevent
+Description: asynchronous event notification library
+EOF
+        if [[ -n "${detected_libevent_version}" ]]; then
+            printf 'Version: %s\n' "${detected_libevent_version}" >> "${thrift_pkg_config_dir}/libevent.pc"
+        fi
+        cat >> "${thrift_pkg_config_dir}/libevent.pc" <<EOF
+Libs: -L\${libdir} -levent
+Cflags: -I\${includedir}
+EOF
+        libevent_pkg_config_dir="${thrift_pkg_config_dir}"
+    fi
+    libevent_pkg_config_prefix="${libevent_pkg_config_dir}:"
+    export PKG_CONFIG_PATH="${libevent_pkg_config_prefix}${libevent_prefix}/lib/pkgconfig:${libevent_prefix}/lib64/pkgconfig:${TP_INSTALL_DIR}/lib/pkgconfig:${TP_INSTALL_DIR}/lib64/pkgconfig${old_pkg_config_path:+:${old_pkg_config_path}}"
+    export PKG_CONFIG_LIBDIR="${libevent_pkg_config_prefix}${libevent_prefix}/lib/pkgconfig:${libevent_prefix}/lib64/pkgconfig:${TP_INSTALL_DIR}/lib/pkgconfig:${TP_INSTALL_DIR}/lib64/pkgconfig${old_pkg_config_libdir:+:${old_pkg_config_libdir}}"
 
     ./configure \
-        LDFLAGS="-L${TP_INSTALL_DIR}/lib -L${TP_INSTALL_DIR}/lib64 -L${libevent_prefix}/lib" \
+        LDFLAGS="-L${TP_INSTALL_DIR}/lib -L${TP_INSTALL_DIR}/lib64 -L${libevent_libdir}" \
         LIBS="-lssl -lcrypto ${shim_obj}" \
         CPPFLAGS="-DTHRIFT_STATIC_DEFINE -I${TP_INCLUDE_DIR} -I${libevent_prefix}/include" \
         --prefix="${TP_INSTALL_DIR}" \
@@ -629,6 +742,34 @@ build_thrift() {
         echo "Failed to build thrift"
         exit 1
     fi
+    restore_env_var PKG_CONFIG_PATH "${old_pkg_config_path}"
+    restore_env_var PKG_CONFIG_LIBDIR "${old_pkg_config_libdir}"
+    sync_lib64_links
+}
+
+build_libevent() {
+    if [[ -f "${TP_INSTALL_DIR}/lib/libevent.a" && -d "${TP_INCLUDE_DIR}/event2" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${LIBEVENT_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${LIBEVENT_SOURCE}"
+    if [[ ! -f configure ]]; then
+        ./autogen.sh
+    fi
+    if [[ -f Makefile ]]; then
+        make distclean >/dev/null 2>&1 || true
+    fi
+
+    ./configure \
+        --prefix="${TP_INSTALL_DIR}" \
+        --enable-shared=no \
+        --disable-samples \
+        --disable-libevent-regress \
+        CC="${CC}" \
+        CFLAGS="${CFLAGS}"
+    make -j"${PARALLEL}"
+    make install
     sync_lib64_links
 }
 
@@ -660,9 +801,6 @@ build_brpc() {
 
     check_if_source_exist "${BRPC_SOURCE}"
     cd "${TP_SOURCE_DIR}/${BRPC_SOURCE}"
-    if ! grep -q "Force C++17 for glog 0.7.1 compatibility on macOS" CMakeLists.txt; then
-        perl -0pi -e 's/set\(CMAKE_CXX_STANDARD_REQUIRED ON\)/set(CMAKE_CXX_STANDARD_REQUIRED ON)\n\n# Force C++17 for glog 0.7.1 compatibility on macOS\nset(CMAKE_CXX_STANDARD 17)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)/' CMakeLists.txt
-    fi
 
     local old_path="${PATH}"
     local old_pkg_config_path="${PKG_CONFIG_PATH:-}"
@@ -679,19 +817,25 @@ build_brpc() {
     mkdir -p cmake_build
     cd cmake_build
 
-    local brpc_cxx_flags="-isystem ${TP_INCLUDE_DIR}"
-    local brpc_c_flags="-isystem ${TP_INCLUDE_DIR}"
+    local brpc_cxx_flags="-I${TP_INCLUDE_DIR}"
+    local brpc_c_flags="-I${TP_INCLUDE_DIR}"
+    local brpc_linker_flags="-L${TP_INSTALL_DIR}/lib -L${TP_INSTALL_DIR}/lib64"
     brpc_cxx_flags="$(append_flags "${brpc_cxx_flags}" "${CXXFLAGS}")"
     brpc_c_flags="$(append_flags "${brpc_c_flags}" "${CFLAGS}")"
+    brpc_linker_flags="$(append_flags "${brpc_linker_flags}" "${LDFLAGS:-}")"
 
+    # With protobuf 3.x brpc defaults to C++14. Build it as C++17 like the Linux build, for
+    # glog 0.7.1 and because butil::optional is std::optional only under C++17.
     "${CMAKE_CMD}" .. \
         -G "${CMAKE_GENERATOR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
         -DCMAKE_INSTALL_LIBDIR=lib \
         -DCMAKE_PREFIX_PATH="${TP_INSTALL_DIR}" \
+        -DCMAKE_CXX_STANDARD=17 \
         -DCMAKE_CXX_FLAGS="${brpc_cxx_flags}" \
         -DCMAKE_C_FLAGS="${brpc_c_flags}" \
+        -DCMAKE_EXE_LINKER_FLAGS="${brpc_linker_flags}" \
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         -DBUILD_SHARED_LIBS=OFF \
         -DWITH_GLOG=ON \
@@ -699,6 +843,15 @@ build_brpc() {
         -DWITH_THRIFT=OFF \
         -Dgflags_DIR="${TP_INSTALL_DIR}/lib/cmake/gflags" \
         -DProtobuf_DIR="${TP_INSTALL_DIR}/lib/cmake/protobuf" \
+        -DProtobuf_INCLUDE_DIR="${TP_INSTALL_DIR}/include" \
+        -DProtobuf_LIBRARY="${TP_INSTALL_DIR}/lib/libprotobuf.a" \
+        -DProtobuf_PROTOC_EXECUTABLE="${TP_INSTALL_DIR}/bin/protoc" \
+        -DPROTOBUF_PROTOC_EXECUTABLE="${TP_INSTALL_DIR}/bin/protoc" \
+        -DOPENSSL_ROOT_DIR="${TP_INSTALL_DIR}" \
+        -DOPENSSL_USE_STATIC_LIBS=TRUE \
+        -DOPENSSL_INCLUDE_DIR="${TP_INCLUDE_DIR}" \
+        -DOPENSSL_SSL_LIBRARY="${TP_INSTALL_DIR}/lib/libssl.a" \
+        -DOPENSSL_CRYPTO_LIBRARY="${TP_INSTALL_DIR}/lib/libcrypto.a" \
         -Dglog_DIR="${TP_INSTALL_DIR}/lib/cmake/glog" \
         -DGLOG_INCLUDE_PATH="${TP_INCLUDE_DIR}" \
         -DGLOG_LIB="${TP_INSTALL_DIR}/lib/libglog.a" \
@@ -719,7 +872,14 @@ build_rocksdb() {
         return 0
     fi
 
-    ensure_formula zstd
+    local zstd_prefix
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_zstd
+        zstd_prefix="${TP_INSTALL_DIR}"
+    else
+        ensure_formula zstd
+        zstd_prefix="$(formula_prefix zstd)"
+    fi
 
     check_if_source_exist "${ROCKSDB_SOURCE}"
     cd "${TP_SOURCE_DIR}/${ROCKSDB_SOURCE}"
@@ -744,6 +904,18 @@ build_rocksdb() {
         -DBUILD_TESTING=OFF \
         -DWITH_SNAPPY=ON \
         -DWITH_ZSTD=ON \
+        -DSnappy_ROOT="${TP_INSTALL_DIR}" \
+        -DSnappy_INCLUDE_DIR="${TP_INCLUDE_DIR}" \
+        -DSnappy_INCLUDE_DIRS="${TP_INCLUDE_DIR}" \
+        -DSnappy_LIBRARY="${TP_INSTALL_DIR}/lib/libsnappy.a" \
+        -DSnappy_LIBRARIES="${TP_INSTALL_DIR}/lib/libsnappy.a" \
+        -DSNAPPY_INCLUDE_DIR="${TP_INCLUDE_DIR}" \
+        -DSNAPPY_LIBRARIES="${TP_INSTALL_DIR}/lib/libsnappy.a" \
+        -DZSTD_ROOT="${zstd_prefix}" \
+        -DZSTD_ROOT_DIR="${zstd_prefix}" \
+        -Dzstd_DIR="${zstd_prefix}/lib/cmake/zstd" \
+        -DZSTD_INCLUDE_DIR="${zstd_prefix}/include" \
+        -DZSTD_LIBRARY="${zstd_prefix}/lib/libzstd.a" \
         -DWITH_TESTS=OFF \
         -DWITH_BENCHMARKS=OFF \
         -DWITH_TOOLS=OFF \
@@ -769,6 +941,8 @@ build_vpack() {
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
         -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_CXX_STANDARD=17 \
+        -DCMAKE_CXX_STANDARD_REQUIRED=ON \
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         -DBUILD_SHARED_LIBS=OFF \
         -DCMAKE_CXX_FLAGS="$(append_flags "${CXXFLAGS}" "-D_LIBCPP_HAS_NO_HASH_MEMORY=1")" \
@@ -891,8 +1065,8 @@ build_icu() {
         unset CPPFLAGS
         unset CXXFLAGS
         unset CFLAGS
-        export CFLAGS="-O3 -fno-omit-frame-pointer -fPIC"
-        export CXXFLAGS="-O3 -fno-omit-frame-pointer -fPIC"
+        export CFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC" "${TP_TARGET_ARCH_FLAGS}")"
+        export CXXFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC" "${TP_TARGET_ARCH_FLAGS}")"
         ./runConfigureICU macOS --prefix="${TP_INSTALL_DIR}" --enable-static --disable-shared
         make -j"${PARALLEL}"
         make install
@@ -971,7 +1145,11 @@ build_curl() {
         make distclean >/dev/null 2>&1 || true
     fi
 
-    LDFLAGS="-L${TP_INSTALL_DIR}/lib -L${TP_INSTALL_DIR}/lib64" LIBS="-lssl -lcrypto" \
+    PKG_CONFIG_PATH="" \
+        PKG_CONFIG_LIBDIR="${TP_INSTALL_DIR}/lib/pkgconfig:${TP_INSTALL_DIR}/lib64/pkgconfig" \
+        CPPFLAGS="-I${TP_INCLUDE_DIR}" \
+        LDFLAGS="-L${TP_INSTALL_DIR}/lib -L${TP_INSTALL_DIR}/lib64" \
+        LIBS="-lssl -lcrypto" \
         ./configure \
         --prefix="${TP_INSTALL_DIR}" \
         --disable-shared \
@@ -1100,26 +1278,39 @@ build_cctz() {
     sync_lib64_links
 }
 
+croaringbitmap_version() {
+    local prefix="$1"
+    local header="${prefix}/include/roaring/roaring_version.h"
+
+    [[ -f "${header}" ]] || return 1
+    local ver
+    ver="$(sed -n -E 's/^#define[[:space:]]+ROARING_VERSION[[:space:]]+"([^"]+)".*/\1/p' "${header}" | head -n 1)"
+    if [[ -n "${ver}" ]]; then
+        echo "${ver}"
+        return 0
+    fi
+
+    return 1
+}
+
 build_croaringbitmap() {
-    if [[ -f "${TP_INSTALL_DIR}/lib/libroaring.a" && -f "${TP_INCLUDE_DIR}/roaring/roaring.h" ]]; then
+    local expected_version="${CROARINGBITMAP_SOURCE#CRoaring-}"
+    local installed_version
+    installed_version="$(croaringbitmap_version "${TP_INSTALL_DIR}" || true)"
+
+    if [[ -f "${TP_INSTALL_DIR}/lib/libroaring.a" && -f "${TP_INCLUDE_DIR}/roaring/roaring.h" && "${installed_version}" == "${expected_version}" ]]; then
         return 0
     fi
 
     check_if_source_exist "${CROARINGBITMAP_SOURCE}"
     cd "${TP_SOURCE_DIR}/${CROARINGBITMAP_SOURCE}"
-    mkdir -p cmake
-    if [[ ! -f cmake/CPM.cmake ]]; then
-        curl -fL -o cmake/CPM.cmake "https://github.com/cpm-cmake/CPM.cmake/releases/download/v0.38.6/CPM.cmake" >/dev/null 2>&1 || true
-    fi
 
     rm -rf cmake_build
     mkdir -p cmake_build
     cd cmake_build
 
-    local force_avx=FALSE
-    if [[ "$(uname -m)" != "arm64" ]]; then
-        force_avx=ON
-    fi
+    local croaring_c_flags="$(append_flags "${CFLAGS}" "-Wno-error")"
+    local croaring_cxx_flags="$(append_flags "${CXXFLAGS}" "-D_LIBCPP_HAS_NO_HASH_MEMORY=1 -Wno-error")"
 
     if ! "${CMAKE_CMD}" .. \
         -G "${CMAKE_GENERATOR}" \
@@ -1129,21 +1320,26 @@ build_croaringbitmap() {
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         -DROARING_BUILD_STATIC=ON \
         -DENABLE_ROARING_TESTS=OFF \
+        -DENABLE_ROARING_BENCHMARKS=OFF \
         -DROARING_DISABLE_NATIVE=ON \
-        -DFORCE_AVX="${force_avx}" \
-        -DROARING_DISABLE_AVX512=ON \
-        -DCMAKE_C_FLAGS="$(append_flags "${CFLAGS}" "-Wno-error")" \
-        -DCMAKE_CXX_FLAGS="$(append_flags "${CXXFLAGS}" "-D_LIBCPP_HAS_NO_HASH_MEMORY=1 -Wno-error")" \
+        -DFORCE_AVX=${FORCE_AVX:-OFF} \
+        -DROARING_DISABLE_AVX512=${ROARING_DISABLE_AVX512:-ON} \
+        -DROARING_USE_CPM=OFF \
+        -DCMAKE_C_FLAGS="${croaring_c_flags}" \
+        -DCMAKE_CXX_FLAGS="${croaring_cxx_flags}" \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5; then
         cd ..
+        rm -rf "${TP_DIR}/build/croaringbitmap" "${TP_INSTALL_DIR}/lib/libroaring.a" "${TP_INCLUDE_DIR}/roaring"
         mkdir -p "${TP_DIR}/build/croaringbitmap"
         local object_files=()
         local include_flags="-I./include -I./src"
         local src_file
         for src_file in src/*.c src/*/*.c; do
             [[ -f "${src_file}" ]] || continue
-            local obj_file="${TP_DIR}/build/croaringbitmap/$(basename "${src_file}" .c).o"
-            "${CC}" ${CFLAGS} ${include_flags} -c "${src_file}" -o "${obj_file}"
+            local obj_name="${src_file#src/}"
+            obj_name="${obj_name//\//_}"
+            local obj_file="${TP_DIR}/build/croaringbitmap/${obj_name%.c}.o"
+            "${CC}" ${croaring_c_flags} ${include_flags} -c "${src_file}" -o "${obj_file}"
             object_files+=("${obj_file}")
         done
         if [[ "${#object_files[@]}" -eq 0 ]]; then
@@ -1153,17 +1349,13 @@ build_croaringbitmap() {
 
         mkdir -p "${TP_INSTALL_DIR}/lib" "${TP_INCLUDE_DIR}/roaring"
         cp -R include/roaring/* "${TP_INCLUDE_DIR}/roaring/"
-        if [[ -f cpp/roaring.hh ]]; then
-            cp cpp/roaring.hh "${TP_INCLUDE_DIR}/roaring/"
-        fi
+        cp cpp/roaring/*.hh "${TP_INCLUDE_DIR}/roaring/"
         "${AR}" rcs "${TP_INSTALL_DIR}/lib/libroaring.a" "${object_files[@]}"
         "${RANLIB}" "${TP_INSTALL_DIR}/lib/libroaring.a" >/dev/null 2>&1 || true
     else
         "${CMAKE_CMD}" --build . -j "${PARALLEL}"
         "${CMAKE_CMD}" --install .
-        if [[ -f ../cpp/roaring.hh ]]; then
-            cp ../cpp/roaring.hh "${TP_INCLUDE_DIR}/roaring/"
-        fi
+        cd ..
     fi
 
     local shim_src="${TP_DIR}/build/croaringbitmap/hash_memory_impl.cc"
@@ -1251,7 +1443,42 @@ build_formula_libevent() {
     sync_lib64_links
 }
 
+build_zlib() {
+    if [[ -f "${TP_INSTALL_DIR}/lib/libz.a" && -f "${TP_INCLUDE_DIR}/zlib.h" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${ZLIB_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${ZLIB_SOURCE}"
+
+    mkdir -p "${BUILD_DIR}"
+    cd "${BUILD_DIR}"
+    rm -rf CMakeCache.txt CMakeFiles/
+    "${CMAKE_CMD}" .. \
+        -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DZLIB_COMPAT=ON \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBUILD_TESTING=OFF \
+        -DWITH_GTEST=OFF \
+        -DWITH_FUZZERS=OFF \
+        -DWITH_BENCHMARKS=OFF \
+        -DWITH_BENCHMARK_APPS=OFF \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    "${BUILD_SYSTEM}" -j"${PARALLEL}"
+    "${BUILD_SYSTEM}" install
+    sync_lib64_links
+}
+
 build_formula_zlib() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_zlib
+        return 0
+    fi
+
     ensure_formula zlib
     local prefix
     prefix="$(formula_prefix zlib)"
@@ -1262,6 +1489,11 @@ build_formula_zlib() {
 }
 
 build_formula_lz4() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_lz4
+        return 0
+    fi
+
     ensure_formula lz4
     local prefix
     prefix="$(formula_prefix lz4)"
@@ -1271,7 +1503,56 @@ build_formula_lz4() {
     sync_lib64_links
 }
 
+build_lz4() {
+    if [[ -f "${TP_INSTALL_DIR}/lib/liblz4.a" && -f "${TP_INCLUDE_DIR}/lz4/lz4.h" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${LZ4_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${LZ4_SOURCE}"
+
+    make -C lib -j"${PARALLEL}" install \
+        PREFIX="${TP_INSTALL_DIR}" \
+        INCLUDEDIR="${TP_INCLUDE_DIR}/lz4" \
+        BUILD_SHARED=no
+    sync_lib64_links
+}
+
+build_zstd() {
+    if [[ -f "${TP_INSTALL_DIR}/lib/libzstd.a" && -f "${TP_INCLUDE_DIR}/zstd.h" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${ZSTD_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${ZSTD_SOURCE}/build/cmake"
+
+    mkdir -p "${BUILD_DIR}"
+    cd "${BUILD_DIR}"
+    rm -rf CMakeCache.txt CMakeFiles/
+    "${CMAKE_CMD}" .. \
+        -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DZSTD_BUILD_SHARED=OFF \
+        -DZSTD_BUILD_STATIC=ON \
+        -DZSTD_BUILD_PROGRAMS=OFF \
+        -DZSTD_BUILD_TESTS=OFF \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    "${BUILD_SYSTEM}" -j"${PARALLEL}"
+    "${BUILD_SYSTEM}" install
+
+    mkdir -p "${TP_INCLUDE_DIR}/zstd"
+    cp "${TP_INCLUDE_DIR}"/zstd*.h "${TP_INCLUDE_DIR}/zstd/"
+    sync_lib64_links
+}
+
 build_formula_zstd() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_zstd
+        return 0
+    fi
+
     ensure_formula zstd
     local prefix
     prefix="$(formula_prefix zstd)"
@@ -1291,7 +1572,25 @@ build_formula_lzo2() {
     sync_lib64_links
 }
 
+build_bzip() {
+    if [[ -f "${TP_INSTALL_DIR}/lib/libbz2.a" && -f "${TP_INCLUDE_DIR}/bzlib.h" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${BZIP_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${BZIP_SOURCE}"
+    make clean >/dev/null 2>&1 || true
+    make -j"${PARALLEL}" CC="${CC}" AR="${AR}" RANLIB="${RANLIB}" CFLAGS="${CFLAGS}"
+    make install PREFIX="${TP_INSTALL_DIR}"
+    sync_lib64_links
+}
+
 build_formula_bzip() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_bzip
+        return 0
+    fi
+
     ensure_formula bzip2
     local prefix
     prefix="$(formula_prefix bzip2)"
@@ -1300,7 +1599,43 @@ build_formula_bzip() {
     sync_lib64_links
 }
 
+build_openssl() {
+    if [[ -f "${TP_INSTALL_DIR}/lib/libcrypto.a" && -f "${TP_INCLUDE_DIR}/openssl/ssl.h" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${OPENSSL_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${OPENSSL_SOURCE}"
+    if [[ -f Makefile ]]; then
+        make clean >/dev/null 2>&1 || true
+    fi
+
+    unset CXXFLAGS
+    unset CPPFLAGS
+    export CFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC ${FILE_PREFIX_MAP_OPTION}" "${TP_TARGET_ARCH_FLAGS}")"
+
+    LDFLAGS="-L${TP_INSTALL_DIR}/lib" \
+        LIBDIR="lib" \
+        ./Configure \
+            --prefix="${TP_INSTALL_DIR}" \
+            --openssldir="${TP_INSTALL_DIR}/ssl" \
+            --libdir=lib \
+            no-shared \
+            no-tests \
+            darwin64-arm64-cc
+    make -j"${PARALLEL}"
+    make install_sw
+
+    restore_compile_flags
+    sync_lib64_links
+}
+
 build_formula_openssl() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_openssl
+        return 0
+    fi
+
     ensure_formula openssl@3
     local prefix
     prefix="$(formula_prefix openssl@3)"
@@ -1311,6 +1646,11 @@ build_formula_openssl() {
 }
 
 build_formula_simdjson() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_simdjson
+        return
+    fi
+
     ensure_formula simdjson
     local prefix
     prefix="$(formula_prefix simdjson)"
@@ -1321,7 +1661,94 @@ build_formula_simdjson() {
     sync_lib64_links
 }
 
+build_simdjson() {
+    if [[ -f "${TP_INSTALL_DIR}/lib/libsimdjson.a" && -f "${TP_INCLUDE_DIR}/simdjson.h" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${SIMDJSON_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${SIMDJSON_SOURCE}"
+    rm -rf "${BUILD_DIR}"
+    mkdir -p "${BUILD_DIR}"
+    cd "${BUILD_DIR}"
+    "${CMAKE_CMD}" .. \
+        -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_FLAGS="$(append_flags "${CXXFLAGS}" "-O3 -fPIC")" \
+        -DCMAKE_C_FLAGS="$(append_flags "${CFLAGS}" "-O3 -fPIC")" \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DSIMDJSON_AVX512_ALLOWED=OFF \
+        -DSIMDJSON_SKIPUTF8VALIDATION=ON \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    "${CMAKE_CMD}" --build . -j"${PARALLEL}"
+    mkdir -p "${TP_INSTALL_DIR}/lib"
+    cp libsimdjson.a "${TP_INSTALL_DIR}/lib/libsimdjson.a"
+    cp -r ../include/* "${TP_INCLUDE_DIR}/"
+    sync_lib64_links
+}
+
+snappy_version() {
+    local prefix="$1"
+    local header
+
+    for header in "${prefix}/include/snappy/snappy-stubs-public.h" "${prefix}/include/snappy-stubs-public.h"; do
+        [[ -f "${header}" ]] || continue
+        local major minor patch
+        major="$(sed -n -E 's/^#define[[:space:]]+SNAPPY_MAJOR[[:space:]]+([0-9]+).*/\1/p' "${header}" | head -n 1)"
+        minor="$(sed -n -E 's/^#define[[:space:]]+SNAPPY_MINOR[[:space:]]+([0-9]+).*/\1/p' "${header}" | head -n 1)"
+        patch="$(sed -n -E 's/^#define[[:space:]]+SNAPPY_PATCHLEVEL[[:space:]]+([0-9]+).*/\1/p' "${header}" | head -n 1)"
+        if [[ -n "${major}" && -n "${minor}" && -n "${patch}" ]]; then
+            echo "${major}.${minor}.${patch}"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+build_snappy() {
+    local expected_version="${SNAPPY_SOURCE#snappy-}"
+    local installed_version
+    installed_version="$(snappy_version "${TP_INSTALL_DIR}" || true)"
+
+    if [[ -f "${TP_INSTALL_DIR}/lib/libsnappy.a" && -f "${TP_INCLUDE_DIR}/snappy.h" && "${installed_version}" == "${expected_version}" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${SNAPPY_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${SNAPPY_SOURCE}"
+
+    mkdir -p "${BUILD_DIR}"
+    cd "${BUILD_DIR}"
+    rm -rf CMakeCache.txt CMakeFiles/
+    "${CMAKE_CMD}" .. \
+        -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_INSTALL_INCLUDEDIR=include/snappy \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_CXX_FLAGS="${CXXFLAGS}" \
+        -DSNAPPY_BUILD_TESTS=OFF \
+        -DSNAPPY_BUILD_BENCHMARKS=OFF \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    "${BUILD_SYSTEM}" -j"${PARALLEL}"
+    "${BUILD_SYSTEM}" install
+
+    cp "${TP_INCLUDE_DIR}/snappy/snappy-c.h" "${TP_INCLUDE_DIR}/snappy-c.h"
+    cp "${TP_INCLUDE_DIR}/snappy/snappy-sinksource.h" "${TP_INCLUDE_DIR}/snappy-sinksource.h"
+    cp "${TP_INCLUDE_DIR}/snappy/snappy-stubs-public.h" "${TP_INCLUDE_DIR}/snappy-stubs-public.h"
+    cp "${TP_INCLUDE_DIR}/snappy/snappy.h" "${TP_INCLUDE_DIR}/snappy.h"
+    cp "${TP_INSTALL_DIR}/lib/libsnappy.a" "${TP_INSTALL_DIR}/libsnappy.a"
+    sync_lib64_links
+}
+
 build_formula_snappy() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_snappy
+        return 0
+    fi
+
     ensure_formula snappy
     local prefix
     prefix="$(formula_prefix snappy)"
@@ -1457,6 +1884,9 @@ build_grpc() {
         -DgRPC_BACKWARDS_COMPATIBILITY_MODE=OFF \
         -DgRPC_SSL_PROVIDER=package \
         -DOPENSSL_ROOT_DIR="${TP_INSTALL_DIR}" \
+        -DOPENSSL_INCLUDE_DIR="${TP_INCLUDE_DIR}" \
+        -DOPENSSL_SSL_LIBRARY="${TP_INSTALL_DIR}/lib/libssl.a" \
+        -DOPENSSL_CRYPTO_LIBRARY="${TP_INSTALL_DIR}/lib/libcrypto.a" \
         -DOPENSSL_USE_STATIC_LIBS=TRUE \
         -DgRPC_ZLIB_PROVIDER=package \
         -DZLIB_LIBRARY_RELEASE="${TP_INSTALL_DIR}/lib/libz.a" \
@@ -1485,13 +1915,46 @@ build_formula_flatbuffers() {
     sync_lib64_links
 }
 
-build_formula_brotli() {
-    ensure_formula brotli
-    local prefix
-    prefix="$(formula_prefix brotli)"
-    link_children_if_missing "${prefix}/include/brotli" "${TP_INCLUDE_DIR}/brotli"
-    link_matching_if_missing "${TP_INSTALL_DIR}/lib" "${prefix}/lib/libbrotli"*.a "${prefix}/lib/libbrotli"*.dylib
+build_brotli() {
+    local brotli_version="${BROTLI_SOURCE#brotli-}"
+    if [[ -f "${TP_INSTALL_DIR}/lib/libbrotlicommon.a" &&
+          ! -L "${TP_INSTALL_DIR}/lib/libbrotlicommon.a" &&
+          -f "${TP_INCLUDE_DIR}/brotli/decode.h" &&
+          ! -L "${TP_INCLUDE_DIR}/brotli/decode.h" &&
+          -f "${TP_INSTALL_DIR}/lib/pkgconfig/libbrotlidec.pc" ]] &&
+       grep -qx "Version: ${brotli_version}" "${TP_INSTALL_DIR}/lib/pkgconfig/libbrotlidec.pc"; then
+        return 0
+    fi
+
+    check_if_source_exist "${BROTLI_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${BROTLI_SOURCE}"
+    rm -rf "${BUILD_DIR}"
+    mkdir -p "${BUILD_DIR}"
+    cd "${BUILD_DIR}"
+    "${CMAKE_CMD}" .. \
+        -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBROTLI_DISABLE_TESTS=ON \
+        -DBROTLI_BUNDLED_MODE=OFF
+    "${BUILD_SYSTEM}" -j "${PARALLEL}"
+    rm -rf "${TP_INCLUDE_DIR}/brotli"
+    rm -f "${TP_INSTALL_DIR}/lib64/libbrotli"*.a "${TP_INSTALL_DIR}/lib64/libbrotli"*.dylib \
+          "${TP_INSTALL_DIR}/lib/libbrotli"*.a "${TP_INSTALL_DIR}/lib/libbrotli"*.dylib
+    "${BUILD_SYSTEM}" install
+    safe_remove_glob "${TP_INSTALL_DIR}/lib64/libbrotli"*.dylib
+    safe_remove_glob "${TP_INSTALL_DIR}/lib/libbrotli"*.dylib
     sync_lib64_links
+}
+
+build_formula_brotli() {
+    # Always build pinned brotli from source on macOS so CVE-2026-111497 is
+    # remediated regardless of the host's Homebrew brotli version.
+    build_brotli
 }
 
 build_arrow() {
@@ -1499,7 +1962,8 @@ build_arrow() {
     # so its presence implies libarrow_flight.a + libarrow.a; a pre-Flight
     # install or a run interrupted mid-way falls through to a full rebuild.
     if [[ -f "${TP_INSTALL_DIR}/lib/libarrow.a" && -f "${TP_INSTALL_DIR}/lib/libparquet.a" \
-          && -f "${TP_INSTALL_DIR}/lib/libarrow_flight_sql.a" && -f "${TP_INCLUDE_DIR}/arrow/api.h" ]]; then
+          && -f "${TP_INSTALL_DIR}/lib/libarrow_flight_sql.a" && -f "${TP_INCLUDE_DIR}/arrow/api.h" \
+          && -f "${TP_INCLUDE_DIR}/parquet/encryption/internal_file_decryptor.h" ]]; then
         return 0
     fi
 
@@ -1549,31 +2013,64 @@ build_arrow() {
     # Adding _Protobuf (capital) would break Flight configure.
 
     local formula
-    for formula in rapidjson zlib lz4 snappy zstd brotli flatbuffers; do
+    for formula in rapidjson zlib lz4 snappy flatbuffers; do
         ensure_formula "${formula}"
     done
 
     local rapidjson_prefix
     local zlib_prefix
     local lz4_prefix
+    local lz4_include_dir
     local snappy_prefix
+    local zstd_prefix
     local brotli_prefix
     local flatbuffers_prefix
+    local arrow_zstd_source="BUNDLED"
     rapidjson_prefix="$(formula_prefix rapidjson)"
-    zlib_prefix="$(formula_prefix zlib)"
-    lz4_prefix="$(formula_prefix lz4)"
-    snappy_prefix="$(formula_prefix snappy)"
-    brotli_prefix="$(formula_prefix brotli)"
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        zlib_prefix="${TP_INSTALL_DIR}"
+    else
+        zlib_prefix="$(formula_prefix zlib)"
+    fi
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_lz4
+        lz4_prefix="${TP_INSTALL_DIR}"
+        lz4_include_dir="${TP_INCLUDE_DIR}/lz4"
+    else
+        lz4_prefix="$(formula_prefix lz4)"
+        lz4_include_dir="${lz4_prefix}/include"
+    fi
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        snappy_prefix="${TP_INSTALL_DIR}"
+    else
+        snappy_prefix="$(formula_prefix snappy)"
+    fi
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_zstd
+        zstd_prefix="${TP_INSTALL_DIR}"
+        arrow_zstd_source="SYSTEM"
+    else
+        ensure_formula zstd
+        zstd_prefix="$(formula_prefix zstd)"
+    fi
+    build_brotli
+    brotli_prefix="${TP_INSTALL_DIR}"
     flatbuffers_prefix="$(formula_prefix flatbuffers)"
 
     local arrow_simd_level="DEFAULT"
     local arrow_runtime_simd_level="SSE4_2"
-    if [[ "${THIRD_PARTY_BUILD_WITH_AVX2}" != "OFF" ]]; then
+    if [[ "${MACHINE_TYPE}" == "aarch64" ]]; then
+        # ARROW_RUNTIME_SIMD_LEVEL only accepts MAX|NONE|SSE4_2|AVX2|AVX512, and arrow
+        # consumes it exclusively in its x86 branch, so NEON is rejected by the option
+        # validator. Disable runtime dispatch here; NEON is selected at compile time.
+        arrow_simd_level="NEON"
+        arrow_runtime_simd_level="NONE"
+    elif [[ "${THIRD_PARTY_BUILD_WITH_AVX2}" != "OFF" ]]; then
         arrow_simd_level="AVX2"
         arrow_runtime_simd_level="AVX2"
     fi
 
-    local arrow_prefix_path="${TP_INSTALL_DIR};${flatbuffers_prefix};${snappy_prefix};${lz4_prefix};${brotli_prefix};${zlib_prefix};${rapidjson_prefix}"
+    local arrow_prefix_path="${TP_INSTALL_DIR};${flatbuffers_prefix};${snappy_prefix};${lz4_prefix};${brotli_prefix};${zlib_prefix};${zstd_prefix};${rapidjson_prefix}"
     local libtool_wrapper
     libtool_wrapper="$(ensure_macos_libtool_wrapper)"
 
@@ -1588,12 +2085,17 @@ build_arrow() {
         -DARROW_BUILD_STATIC=ON \
         -DARROW_BUILD_SHARED=OFF \
         -DARROW_BUILD_TESTS=OFF \
+        -DARROW_TESTING=ON \
+        -DGTest_SOURCE=SYSTEM \
+        -DGTest_ROOT="${TP_INSTALL_DIR}" \
+        -DCMAKE_CXX_FLAGS="${CXXFLAGS} -fno-sized-deallocation" \
         -DARROW_BUILD_EXAMPLES=OFF \
         -DARROW_BUILD_INTEGRATION=OFF \
         -DARROW_BUILD_UTILITIES=OFF \
         -DARROW_BUILD_BENCHMARKS=OFF \
         -DARROW_GANDIVA=OFF \
         -DARROW_PARQUET=ON \
+        -DPARQUET_REQUIRE_ENCRYPTION=ON \
         -DARROW_JSON=ON \
         -DARROW_IPC=ON \
         -DARROW_USE_GLOG=OFF \
@@ -1610,18 +2112,30 @@ build_arrow() {
         -DARROW_RUNTIME_SIMD_LEVEL="${arrow_runtime_simd_level}" \
         -DARROW_GFLAGS_USE_SHARED=OFF \
         -DJEMALLOC_HOME="${TP_INSTALL_DIR}/jemalloc" \
-        -Dzstd_SOURCE=BUNDLED \
+        -Dzstd_SOURCE="${arrow_zstd_source}" \
+        -DARROW_ZSTD_USE_SHARED=OFF \
+        -DZSTD_ROOT="${zstd_prefix}" \
+        -DZSTD_INCLUDE_DIR="${zstd_prefix}/include" \
+        -DZSTD_LIB="${zstd_prefix}/lib/libzstd.a" \
         -DRapidJSON_ROOT="${rapidjson_prefix}" \
         -DARROW_SNAPPY_USE_SHARED=OFF \
         -DZLIB_ROOT="${zlib_prefix}" \
-        -DLZ4_INCLUDE_DIR="${lz4_prefix}/include" \
+        -DZLIB_INCLUDE_DIR="${zlib_prefix}/include" \
+        -DZLIB_LIBRARY="${zlib_prefix}/lib/libz.a" \
+        -DLZ4_INCLUDE_DIR="${lz4_include_dir}" \
         -DARROW_LZ4_USE_SHARED=OFF \
         -DBROTLI_ROOT="${brotli_prefix}" \
+        -DBrotli_SOURCE=SYSTEM \
+        -Dlz4_SOURCE=SYSTEM \
         -DARROW_BROTLI_USE_SHARED=OFF \
         -Dgflags_ROOT="${TP_INSTALL_DIR}" \
         -DSnappy_ROOT="${snappy_prefix}" \
         -DGLOG_ROOT="${TP_INSTALL_DIR}" \
         -DLZ4_ROOT="${lz4_prefix}" \
+        -DSnappy_INCLUDE_DIR="${snappy_prefix}/include" \
+        -DSnappy_INCLUDE_DIRS="${snappy_prefix}/include" \
+        -DSnappy_LIBRARY="${snappy_prefix}/lib/libsnappy.a" \
+        -DSnappy_LIBRARIES="${snappy_prefix}/lib/libsnappy.a" \
         -DBoost_DIR="${TP_INSTALL_DIR}" \
         -DBoost_ROOT="${TP_INSTALL_DIR}" \
         -DARROW_BOOST_USE_SHARED=OFF \
@@ -1639,20 +2153,44 @@ build_arrow() {
         -Dflatbuffers_ROOT="${flatbuffers_prefix}" \
         -DCMAKE_PREFIX_PATH="${arrow_prefix_path}" \
         -DThrift_ROOT="${TP_INSTALL_DIR}" \
-        -Dthrift_SOURCE=SYSTEM \
+        -DARROW_THRIFT_USE_SHARED=OFF \
+        -DThrift_SOURCE=SYSTEM \
+        -Dxsimd_SOURCE=SYSTEM \
+        -Dxsimd_DIR="${TP_INSTALL_DIR}/share/cmake/xsimd" \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5
     "${CMAKE_CMD}" --build . -j "${PARALLEL}"
     "${CMAKE_CMD}" --install .
 
-    # Hoist Arrow's bundled zstd — zstd is not in Darwin's package-manifest.sh,
-    # so this is TP's only source (matches Linux build-thirdparty.sh).
-    if [ -f ./zstd_ep-install/lib64/libzstd.a ]; then
-        cp -rf ./zstd_ep-install/lib64/libzstd.a "${TP_INSTALL_DIR}/lib/libzstd.a"
-    else
-        cp -rf ./zstd_ep-install/lib/libzstd.a "${TP_INSTALL_DIR}/lib/libzstd.a"
+    if [[ "${arrow_zstd_source}" == "BUNDLED" ]]; then
+        # Hoist Arrow's bundled zstd for the Homebrew-oriented path.
+        if [ -f ./zstd_ep-install/lib64/libzstd.a ]; then
+            cp -rf ./zstd_ep-install/lib64/libzstd.a "${TP_INSTALL_DIR}/lib/libzstd.a"
+        else
+            cp -rf ./zstd_ep-install/lib/libzstd.a "${TP_INSTALL_DIR}/lib/libzstd.a"
+        fi
+        mkdir -p "${TP_INSTALL_DIR}/include/zstd"
+        cp ./zstd_ep-install/include/* "${TP_INSTALL_DIR}/include/zstd"
     fi
-    mkdir -p "${TP_INSTALL_DIR}/include/zstd"
-    cp ./zstd_ep-install/include/* "${TP_INSTALL_DIR}/include/zstd"
+
+    # Expose two of parquet-cpp's internal encryption headers. They are private to Arrow:
+    # ARROW_INSTALL_ALL_HEADERS skips any header whose name matches "internal", and only the
+    # high-level FileEncryption/DecryptionProperties are public. BE needs the module-level
+    # InternalFileDecryptor, Decryptor, AesDecryptor and CreateModuleAad to decrypt Parquet Modular
+    # Encryption footers, page headers, pages, page index and bloom filters inside StarRocks' own
+    # reader, which keeps its pruning optimizations. Arrow's public reader would mean giving that
+    # reader up. The write path uses only the public API and needs neither header.
+    #
+    # Being internal, these can change in any Arrow release: GetFooterDecryptorForColumn{Meta,Data}
+    # exist in 19.0.1 and are gone by 24.0.0. Arrow is pinned by version and checksum in vars.sh, the
+    # BE use is confined to formats/parquet/{metadata,page_reader}.cpp, and an API change is a compile
+    # error at the Arrow bump rather than a silent behaviour change. The symbols are already in
+    # libparquet.a; only the headers are missing.
+    mkdir -p "${TP_INCLUDE_DIR}/parquet/encryption"
+    local h
+    for h in internal_file_decryptor.h encryption_internal.h; do
+        cp -f "${TP_SOURCE_DIR}/${ARROW_SOURCE}/cpp/src/parquet/encryption/${h}" \
+            "${TP_INCLUDE_DIR}/parquet/encryption/"
+    done
 
     restore_env_var PKG_CONFIG_PATH "${old_pkg_config_path}"
 
@@ -1660,6 +2198,11 @@ build_arrow() {
 }
 
 build_formula_librdkafka() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_librdkafka
+        return
+    fi
+
     ensure_formula librdkafka
     local prefix
     prefix="$(formula_prefix librdkafka)"
@@ -1669,7 +2212,98 @@ build_formula_librdkafka() {
     sync_lib64_links
 }
 
+build_librdkafka() {
+    if [[ -f "${TP_INSTALL_DIR}/lib/librdkafka.a" && -f "${TP_INSTALL_DIR}/lib/librdkafka++.a" \
+          && -d "${TP_INCLUDE_DIR}/librdkafka" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${LIBRDKAFKA_SOURCE}"
+
+    local zstd_prefix
+    if [[ ! -f "${TP_INSTALL_DIR}/lib/libzstd.a" && ! -f "${TP_INSTALL_DIR}/lib64/libzstd.a" ]]; then
+        build_zstd
+    fi
+    zstd_prefix="${TP_INSTALL_DIR}"
+
+    cd "${TP_SOURCE_DIR}/${LIBRDKAFKA_SOURCE}"
+    rm -rf starrocks_build
+    mkdir -p starrocks_build
+    cd starrocks_build
+
+    "${CMAKE_CMD}" .. \
+        -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_LIBRARY_PATH="${TP_INSTALL_DIR}/lib;${TP_INSTALL_DIR}/lib64" \
+        -DCMAKE_INCLUDE_PATH="${TP_INCLUDE_DIR};${TP_INCLUDE_DIR}/zstd;${TP_INCLUDE_DIR}/lz4" \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DRDKAFKA_BUILD_STATIC=ON \
+        -DRDKAFKA_BUILD_EXAMPLES=OFF \
+        -DRDKAFKA_BUILD_TESTS=OFF \
+        -DWITH_SSL=ON \
+        -DWITH_ZSTD=ON \
+        -DWITH_SASL=ON \
+        -DWITH_SASL_SCRAM=ON \
+        -DOPENSSL_ROOT_DIR="${TP_INSTALL_DIR}" \
+        -DZSTD_ROOT="${zstd_prefix}" \
+        -DZSTD_INCLUDE_DIR="${zstd_prefix}/include" \
+        -DZSTD_LIBRARY="${zstd_prefix}/lib/libzstd.a" \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+
+    "${CMAKE_CMD}" --build . -j "${PARALLEL}"
+    "${CMAKE_CMD}" --install .
+    sync_lib64_links
+}
+
 build_formula_pulsar() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        if [[ -f "${TP_INSTALL_DIR}/lib/libpulsar.a" && -d "${TP_INCLUDE_DIR}/pulsar" ]]; then
+            return 0
+        fi
+
+        check_if_source_exist "${PULSAR_SOURCE}"
+        cd "${TP_SOURCE_DIR}/${PULSAR_SOURCE}"
+        if ! grep -q "Use module-mode protobuf for StarRocks Nix builds" CMakeLists.txt; then
+            perl -0pi -e 's/if \(APPLE\)\n    # See https:\/\/github\.com\/apache\/arrow\/issues\/35987\n    add_definitions\(-DPROTOBUF_USE_DLLS\)\n    # Use Config mode to avoid FindProtobuf\.cmake does not find the Abseil library\n    find_package\(Protobuf REQUIRED CONFIG\)\nelse \(\)\n    find_package\(Protobuf REQUIRED\)\nendif \(\)/# Use module-mode protobuf for StarRocks Nix builds. The bundled\n# protobuf is installed by autotools and does not ship ProtobufConfig.cmake.\nfind_package(Protobuf REQUIRED)/' CMakeLists.txt
+        fi
+        if ! grep -q "Only enable x86 SIMD flags on x86 targets" CMakeLists.txt; then
+            perl -0pi -e 's/if \(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" OR APPLE\)\n        add_compile_options\(-msse4\.2 -mpclmul\)\n    endif\(\)/# Only enable x86 SIMD flags on x86 targets.\n    if (CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" OR CMAKE_SYSTEM_PROCESSOR STREQUAL "amd64")\n        add_compile_options(-msse4.2 -mpclmul)\n    endif()/' CMakeLists.txt
+        fi
+        rm -rf cmake_build
+        mkdir -p cmake_build
+        cd cmake_build
+
+        "${CMAKE_CMD}" .. \
+            -G "${CMAKE_GENERATOR}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_LIBRARY_PATH="${TP_INSTALL_DIR}/lib;${TP_INSTALL_DIR}/lib64" \
+            -DCMAKE_INCLUDE_PATH="${TP_INSTALL_DIR}/include" \
+            -DPROTOC_PATH="${TP_INSTALL_DIR}/bin/protoc" \
+            -DProtobuf_INCLUDE_DIR="${TP_INSTALL_DIR}/include" \
+            -DProtobuf_LIBRARY="${TP_INSTALL_DIR}/lib/libprotobuf.a" \
+            -DProtobuf_PROTOC_EXECUTABLE="${TP_INSTALL_DIR}/bin/protoc" \
+            -DProtobuf_PROTOC_LIBRARY="${TP_INSTALL_DIR}/lib/libprotoc.a" \
+            -DOPENSSL_ROOT_DIR="${TP_INSTALL_DIR}" \
+            -DBUILD_TESTS=OFF \
+            -DBUILD_PYTHON_WRAPPER=OFF \
+            -DBUILD_DYNAMIC_LIB=OFF \
+            -DBUILD_STATIC_LIB=ON \
+            -DUSE_ASIO=ON \
+            -DUSE_LOG4CXX=OFF \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+        "${CMAKE_CMD}" --build . -j "${PARALLEL}"
+
+        cp lib/libpulsar.a "${TP_INSTALL_DIR}/lib/"
+        cp -R ../include/pulsar "${TP_INCLUDE_DIR}/"
+        sync_lib64_links
+        return 0
+    fi
+
     ensure_formula libpulsar
     local prefix
     prefix="$(formula_prefix libpulsar)"
@@ -1689,7 +2323,46 @@ build_formula_fmt_shared() {
     sync_lib64_links
 }
 
+build_aws_cpp_sdk() {
+    if [[ -f "${TP_INSTALL_DIR}/lib/libaws-cpp-sdk-core.a" && -f "${TP_INSTALL_DIR}/lib/cmake/AWSSDK/AWSSDKConfig.cmake" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${AWS_SDK_CPP_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${AWS_SDK_CPP_SOURCE}"
+    rm -rf build
+
+    "${CMAKE_CMD}" -S . -B build \
+        -G "${CMAKE_GENERATOR}" \
+        -DBUILD_ONLY="core;s3;s3-crt;transfer;identity-management;sts;kms" \
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DENABLE_TESTING=OFF \
+        -DENABLE_CURL_LOGGING=OFF \
+        -DAWS_SDK_WARNINGS_ARE_ERRORS=OFF \
+        -DCURL_LIBRARY_RELEASE="${TP_INSTALL_DIR}/lib/libcurl.a" \
+        -DCURL_INCLUDE_DIR="${TP_INCLUDE_DIR}" \
+        -DZLIB_LIBRARY_RELEASE="${TP_INSTALL_DIR}/lib/libz.a" \
+        -DZLIB_INCLUDE_DIR="${TP_INCLUDE_DIR}" \
+        -DOPENSSL_ROOT_DIR="${TP_INSTALL_DIR}" \
+        -DOPENSSL_USE_STATIC_LIBS=TRUE \
+        -Dcrypto_LIBRARY="${TP_INSTALL_DIR}/lib/libcrypto.a" \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+
+    "${CMAKE_CMD}" --build build -j "${PARALLEL}"
+    "${CMAKE_CMD}" --install build
+
+    restore_compile_flags
+    sync_lib64_links
+}
+
 build_formula_aws_cpp_sdk() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_aws_cpp_sdk
+        return 0
+    fi
+
     ensure_formula aws-sdk-cpp
     ensure_formula aws-crt-cpp
     local prefix
@@ -1734,6 +2407,11 @@ build_formula_fast_float() {
 }
 
 build_formula_streamvbyte() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_streamvbyte
+        return
+    fi
+
     ensure_formula streamvbyte
     local prefix
     prefix="$(formula_prefix streamvbyte)"
@@ -1743,7 +2421,60 @@ build_formula_streamvbyte() {
     sync_lib64_links
 }
 
+build_streamvbyte() {
+    if [[ -f "${TP_INSTALL_DIR}/lib/libstreamvbyte_static.a" && -f "${TP_INCLUDE_DIR}/streamvbyte.h" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${STREAMVBYTE_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${STREAMVBYTE_SOURCE}"
+    rm -rf build
+    mkdir -p build
+    cd build
+    "${CMAKE_CMD}" .. \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DSTREAMVBYTE_ENABLE_TESTS=OFF \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    ${BUILD_SYSTEM} -j"${PARALLEL}"
+    ${BUILD_SYSTEM} install
+    sync_lib64_links
+}
+
+build_jansson() {
+    if [[ -f "${TP_INSTALL_DIR}/lib/libjansson.a" && -f "${TP_INCLUDE_DIR}/jansson.h" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${JANSSON_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${JANSSON_SOURCE}"
+    rm -rf build
+    mkdir -p build
+    cd build
+    "${CMAKE_CMD}" .. \
+        -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DJANSSON_INSTALL_LIB_DIR=lib \
+        -DJANSSON_BUILD_SHARED_LIBS=OFF \
+        -DJANSSON_EXAMPLES=OFF \
+        -DJANSSON_BUILD_DOCS=OFF \
+        -DJANSSON_WITHOUT_TESTS=ON \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    "${BUILD_SYSTEM}" -j"${PARALLEL}"
+    "${BUILD_SYSTEM}" install
+    sync_lib64_links
+}
+
 build_formula_jansson() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_jansson
+        return 0
+    fi
+
     ensure_formula jansson
     local prefix
     prefix="$(formula_prefix jansson)"
@@ -1785,6 +2516,22 @@ build_poco() {
     clean_poco_install_artifacts
     cd "${BUILD_DIR}"
 
+    local pcre2_root
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        pcre2_root="${PCRE2_ROOT_DIR:-}"
+        if [[ -z "${pcre2_root}" || ! -d "${pcre2_root}" ]]; then
+            echo "PCRE2_ROOT_DIR must point to a valid Nix pcre2 root when STARROCKS_USE_NIX_DEPS=1"
+            exit 1
+        fi
+    else
+        pcre2_root="${HOMEBREW_PREFIX}/opt/pcre2"
+    fi
+
+    local poco_dependency_flags=(
+        -DPOCO_UNBUNDLED=ON
+        -DPCRE2_ROOT_DIR="${pcre2_root}"
+    )
+
     "${CMAKE_CMD}" .. \
         -G "${CMAKE_GENERATOR}" \
         -DCMAKE_BUILD_TYPE=Release \
@@ -1792,10 +2539,9 @@ build_poco() {
         -DCMAKE_INSTALL_LIBDIR=lib \
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         -DBUILD_SHARED_LIBS=OFF \
-        -DPOCO_UNBUNDLED=ON \
+        "${poco_dependency_flags[@]}" \
         -DOPENSSL_ROOT_DIR="${TP_INSTALL_DIR}" \
         -DZLIB_ROOT="${TP_INSTALL_DIR}" \
-        -DPCRE2_ROOT_DIR="${HOMEBREW_PREFIX}/opt/pcre2" \
         -DENABLE_XML=OFF \
         -DENABLE_JSON=OFF \
         -DENABLE_NET=ON \
@@ -1824,7 +2570,31 @@ build_poco() {
     sync_lib64_links
 }
 
+build_xsimd() {
+    if [[ -d "${TP_INCLUDE_DIR}/xsimd" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${XSIMD_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${XSIMD_SOURCE}"
+    rm -rf "${BUILD_DIR}"
+    mkdir -p "${BUILD_DIR}"
+    cd "${BUILD_DIR}"
+    "${CMAKE_CMD}" .. \
+        -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    "${BUILD_SYSTEM}" install
+    sync_lib64_links
+}
+
 build_formula_xsimd() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_xsimd
+        return 0
+    fi
+
     ensure_formula xsimd
     local prefix
     prefix="$(formula_prefix xsimd)"
@@ -1832,7 +2602,41 @@ build_formula_xsimd() {
     link_formula_metadata "${prefix}"
 }
 
+build_libxml2() {
+    if [[ -f "${TP_INSTALL_DIR}/lib/libxml2.a" &&
+          -f "${TP_INCLUDE_DIR}/libxml2/libxml/parser.h" ]]; then
+        return 0
+    fi
+
+    check_if_source_exist "${LIBXML2_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${LIBXML2_SOURCE}"
+    rm -rf "${BUILD_DIR}"
+    mkdir -p "${BUILD_DIR}"
+    cd "${BUILD_DIR}"
+
+    "${CMAKE_CMD}" .. \
+        -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DLIBXML2_WITH_ICONV=OFF \
+        -DLIBXML2_WITH_LZMA=OFF \
+        -DLIBXML2_WITH_PYTHON=OFF \
+        -DLIBXML2_WITH_ZLIB=OFF \
+        -DLIBXML2_WITH_TESTS=OFF \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    "${BUILD_SYSTEM}" -j "${PARALLEL}"
+    "${BUILD_SYSTEM}" install
+    sync_lib64_links
+}
+
 build_formula_libxml2() {
+    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
+        build_libxml2
+        return 0
+    fi
+
     ensure_formula libxml2
     local prefix
     prefix="$(formula_prefix libxml2)"
@@ -1902,7 +2706,7 @@ build_xxhash() {
         "${TP_INSTALL_DIR}/lib/pkgconfig/libxxhash.pc"
 
     "${CMAKE_CMD}" -G "${CMAKE_GENERATOR}" \
-        -S cmake_unofficial -B "${BUILD_DIR}" \
+        -S build/cmake -B "${BUILD_DIR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
         -DCMAKE_INSTALL_LIBDIR=lib \
@@ -1959,6 +2763,27 @@ build_re2() {
     sync_lib64_links
 }
 
+build_h3() {
+    check_if_source_exist "${H3_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${H3_SOURCE}"
+    mkdir -p "${BUILD_DIR}"
+    cd "${BUILD_DIR}"
+    rm -rf CMakeCache.txt CMakeFiles/
+    "${CMAKE_CMD}" -S .. -B . -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBUILD_TESTING=OFF \
+        -DBUILD_BENCHMARKS=OFF \
+        -DBUILD_FUZZERS=OFF \
+        -DBUILD_FILTERS=OFF \
+        -DBUILD_GENERATORS=OFF \
+        -DENABLE_DOCS=OFF \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_INSTALL_LIBDIR=lib
+    "${BUILD_SYSTEM}" -j"${PARALLEL}" install
+    sync_lib64_links
+}
+
 build_s2() {
     check_if_source_exist "${S2_SOURCE}"
     cd "${TP_SOURCE_DIR}/${S2_SOURCE}"
@@ -1994,7 +2819,7 @@ build_hadoop_src() {
 
     cd "${libhdfs_dir}"
     make clean >/dev/null 2>&1 || true
-    make JNI_PLATFORM_INCLUDE="${jni_platform_include}"
+    make CC="${CC}" AR="${AR}" JNI_PLATFORM_INCLUDE="${jni_platform_include}"
     mkdir -p "${TP_INSTALL_DIR}/include/hdfs"
     cp "${TP_SOURCE_DIR}/${HADOOPSRC_SOURCE}/hadoop-hdfs-project/hadoop-hdfs-native-client/src/main/native/libhdfs/include/hdfs/hdfs.h" "${TP_INSTALL_DIR}/include/hdfs/"
     cp "${TP_SOURCE_DIR}/${HADOOPSRC_SOURCE}/hadoop-hdfs-project/hadoop-hdfs-native-client/src/main/native/libhdfs/libhdfs.a" "${TP_INSTALL_DIR}/lib/"
@@ -2068,7 +2893,8 @@ build_jemalloc() {
     check_if_source_exist "${JEMALLOC_SOURCE}"
     cd "${TP_SOURCE_DIR}/${JEMALLOC_SOURCE}"
     local addition_opts=" --with-lg-page=16"
-    CFLAGS="-O3 -fno-omit-frame-pointer -fPIC -g" \
+    local jemalloc_cflags="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC -g" "${TP_TARGET_ARCH_FLAGS}")"
+    CFLAGS="${jemalloc_cflags}" \
         ./configure --prefix="${TP_INSTALL_DIR}/jemalloc" --with-jemalloc-prefix=je --enable-prof --disable-cxx --disable-libdl ${addition_opts}
     make -j"${PARALLEL}"
     make install
@@ -2080,7 +2906,7 @@ build_jemalloc() {
         ln -sfn libjemalloc.2.dylib "${TP_INSTALL_DIR}/jemalloc/lib/libjemalloc.dylib"
     fi
 
-    CFLAGS="-O3 -fno-omit-frame-pointer -fPIC -g" \
+    CFLAGS="${jemalloc_cflags}" \
         ./configure --prefix="${TP_INSTALL_DIR}/jemalloc-debug" --with-jemalloc-prefix=je --enable-prof --disable-static --enable-debug --enable-fill --disable-cxx --disable-libdl ${addition_opts}
     make -j"${PARALLEL}"
     make install
@@ -2128,8 +2954,8 @@ build_serdes() {
     ./configure \
         --prefix="${TP_INSTALL_DIR}" \
         --libdir="${TP_INSTALL_DIR}/lib" \
-        --CFLAGS="-I ${TP_INSTALL_DIR}/include" \
-        --CXXFLAGS="-I ${TP_INSTALL_DIR}/include" \
+        --CFLAGS="$(append_flags "-I ${TP_INSTALL_DIR}/include" "${TP_TARGET_ARCH_FLAGS}")" \
+        --CXXFLAGS="$(append_flags "-I ${TP_INSTALL_DIR}/include" "${TP_TARGET_ARCH_FLAGS}")" \
         --LDFLAGS="-L ${TP_INSTALL_DIR}/lib -L ${TP_INSTALL_DIR}/lib64" \
         --enable-static \
         --disable-shared
@@ -2172,7 +2998,7 @@ build_clucene() {
         -DENABLE_COMPILE_TESTS=OFF \
         -DBOOST_ROOT="${TP_INSTALL_DIR}" \
         -DZLIB_ROOT="${TP_INSTALL_DIR}" \
-        -DCMAKE_CXX_FLAGS="-g -fno-omit-frame-pointer -Wno-narrowing ${FILE_PREFIX_MAP_OPTION}" \
+        -DCMAKE_CXX_FLAGS="$(append_flags "-g -fno-omit-frame-pointer -Wno-narrowing ${FILE_PREFIX_MAP_OPTION}" "${TP_TARGET_ARCH_FLAGS}")" \
         -DUSE_STAT64=0 \
         -DCMAKE_BUILD_TYPE=Release \
         -DUSE_AVX2=OFF \
@@ -2194,10 +3020,14 @@ build_flamegraph() {
 build_benchgen() {
     check_if_source_exist "${BENCHGEN_SOURCE}"
     cd "${TP_SOURCE_DIR}/${BENCHGEN_SOURCE}"
+    perl -0pi -e 's/brotlicommon snappy zstd\)/brotlicommon lz4 snappy zstd)/' \
+        cmake_modules/BenchmarkArrow.cmake
+    perl -0pi -e 's/set\(CMAKE_CXX_STANDARD 17\)/set(CMAKE_CXX_STANDARD 20)/' CMakeLists.txt
     "${CMAKE_CMD}" -G "${CMAKE_GENERATOR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_LIBDIR=lib \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_CXX_FLAGS="${CXXFLAGS} -fno-sized-deallocation" \
         -DBENCHGEN_ARROW_PREFIX="${TP_INSTALL_DIR}" \
         -S . -B build
     "${CMAKE_CMD}" --build build -j "${PARALLEL}"
@@ -2283,6 +3113,14 @@ if [[ "${CONTINUE}" -eq 1 ]] && ([[ -z "${start_package}" ]] || [[ "${#packages[
 fi
 if [[ "${CONTINUE}" -eq 1 ]]; then
     validate_requested_package "${start_package}"
+fi
+
+# A partial build only needs its own archives, so limit the download/unpack/patch
+# pass accordingly. Must happen before packages defaults to the full list below.
+if [[ "${#packages[@]}" -ne 0 ]]; then
+    starrocks_restrict_archives "${packages[@]}"
+elif [[ "${CONTINUE}" -eq 1 ]]; then
+    starrocks_restrict_archives_from "${start_package}"
 fi
 
 if [[ "${#packages[@]}" -eq 0 ]]; then
@@ -2375,7 +3213,7 @@ for package in "${packages[@]}"; do
             build_hyperscan
             ;;
         libevent)
-            build_formula_libevent
+            build_libevent
             ;;
         zlib)
             build_formula_zlib
@@ -2442,6 +3280,9 @@ for package in "${packages[@]}"; do
             ;;
         pulsar)
             build_formula_pulsar
+            ;;
+        h3)
+            build_h3
             ;;
         s2)
             build_s2

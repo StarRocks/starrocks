@@ -19,7 +19,7 @@
 #include "base/simd/simd.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_exec_flow_fwd.h"
-#include "exec/pipeline/pipeline_fwd.h"
+#include "exec_primitive/pipeline/pipeline_fwd.h"
 #include "runtime/current_thread.h"
 namespace starrocks::pipeline {
 
@@ -40,8 +40,7 @@ Status AggregateStreamingSinkOperator::prepare_local_state(RuntimeState* state) 
 }
 
 void AggregateStreamingSinkOperator::close(RuntimeState* state) {
-    auto* counter = ADD_COUNTER(_unique_metrics, "HashTableMemoryUsage", TUnit::BYTES);
-    COUNTER_SET(counter, _aggregator->hash_map_memory_usage());
+    _publish_hash_table_memory_usage();
     _aggregator->unref(state);
     Operator::close(state);
 }
@@ -54,7 +53,8 @@ Status AggregateStreamingSinkOperator::set_finishing(RuntimeState* state) {
         return Status::OK();
     }
 
-    if (_aggregator->hash_map_variant().size() == 0) {
+    // While the source owns the hash table it sets ht_eos itself once the table is drained.
+    if (!_aggregator->is_streaming_all_states() && _aggregator->hash_map_variant().size() == 0) {
         _aggregator->set_ht_eos();
     }
 
@@ -70,17 +70,25 @@ void AggregateStreamingSinkOperator::set_execute_mode(int performance_level) {
     if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::AUTO) {
         _aggregator->streaming_preaggregation_mode() = TStreamingPreaggregationMode::LIMITED_MEM;
     }
-    if (_aggregator->hash_map_memory_usage() > config::streaming_agg_limited_memory_size) {
-        _limited_mem_state.limited_memory_size = config::streaming_agg_limited_memory_size;
-    } else {
-        _limited_mem_state.limited_memory_size = _aggregator->hash_map_memory_usage();
+    // The driver may call this on the way to set_finishing, after the hash table was handed to the source.
+    const int64_t hash_map_usage = _aggregator->is_streaming_all_states() ? config::streaming_agg_limited_memory_size
+                                                                          : _aggregator->hash_map_memory_usage();
+    _limited_mem_state.limited_memory_size =
+            LimitedMemAggState::clamp_budget(hash_map_usage, config::streaming_agg_limited_memory_size);
+}
+
+void AggregateStreamingSinkOperator::_update_revocable_mem_bytes() {
+    // Once streaming_all_states is set, the source drains the hash table and may rebuild it in reset_state(), so
+    // the sink must not read it. Only the sink sets the flag and the source clears it after the rebuild, so a
+    // cleared flag means the table is the sink's again.
+    if (_aggregator->is_streaming_all_states()) {
+        return;
     }
+    set_revocable_mem_bytes(_aggregator->hash_map_variant().allocated_memory_usage(_aggregator->mem_pool()));
 }
 
 Status AggregateStreamingSinkOperator::push_chunk(RuntimeState* state, const ChunkPtr& chunk) {
-    DeferOp update_revocable_bytes{[this]() {
-        set_revocable_mem_bytes(_aggregator->hash_map_variant().allocated_memory_usage(_aggregator->mem_pool()));
-    }};
+    DeferOp update_revocable_bytes{[this]() { _update_revocable_mem_bytes(); }};
     size_t chunk_size = chunk->num_rows();
     _aggregator->update_num_input_rows(chunk_size);
     COUNTER_SET(_aggregator->input_row_count(), _aggregator->num_input_rows());
@@ -170,24 +178,28 @@ Status AggregateStreamingSinkOperator::_push_chunk_by_force_preaggregation(Runti
     return Status::OK();
 }
 
-Status AggregateStreamingSinkOperator::_push_chunk_by_selective_preaggregation(const ChunkPtr& chunk,
-                                                                               const size_t chunk_size,
-                                                                               bool need_build) {
+Status AggregateStreamingSinkOperator::_push_chunk_by_selective_preaggregation(
+        const ChunkPtr& chunk, const size_t chunk_size, bool need_build, std::optional<size_t> precomputed_zero_count) {
     TRY_CATCH_ALLOC_SCOPE_START();
     if (need_build) {
         SCOPED_TIMER(_aggregator->agg_compute_timer());
         _aggregator->build_hash_map_with_selection(chunk_size);
     }
 
-    size_t zero_count = SIMD::count_zero(_aggregator->streaming_selection());
-    // very poor aggregation
+    DCHECK(!need_build || !precomputed_zero_count.has_value());
+    DCHECK(!precomputed_zero_count.has_value() ||
+           *precomputed_zero_count == SIMD::count_zero(_aggregator->streaming_selection()));
+    const size_t zero_count = precomputed_zero_count.has_value() ? *precomputed_zero_count
+                                                                 : SIMD::count_zero(_aggregator->streaming_selection());
+
+    // very poor aggregation: when all selection bytes are non-zero (contains no zeros)
     if (zero_count == 0) {
         SCOPED_TIMER(_aggregator->streaming_timer());
         ChunkPtr res = std::make_shared<Chunk>();
         RETURN_IF_ERROR(_aggregator->output_chunk_by_streaming(chunk.get(), &res));
         _aggregator->offer_chunk_to_buffer(res);
     }
-    // very high aggregation
+    // very high aggregation: when all selection bytes are zero
     else if (zero_count == _aggregator->streaming_selection().size()) {
         SCOPED_TIMER(_aggregator->agg_compute_timer());
         RETURN_IF_ERROR(_aggregator->compute_batch_agg_states(chunk.get(), chunk_size));
@@ -295,7 +307,7 @@ Status AggregateStreamingSinkOperator::_push_chunk_by_auto(RuntimeState* state, 
                          << _auto_context.get_auto_state_string(_auto_state);
             }
         } else {
-            RETURN_IF_ERROR(_push_chunk_by_selective_preaggregation(chunk, chunk_size, false));
+            RETURN_IF_ERROR(_push_chunk_by_selective_preaggregation(chunk, chunk_size, false, hit_count));
             _auto_context.selective_preagg_count++;
             _auto_context.pass_through_count = 0;
             _auto_context.preagg_count = 0;
@@ -363,6 +375,8 @@ Status AggregateStreamingSinkOperator::_push_chunk_by_limited_memory(RuntimeStat
                                                                      const size_t chunk_size) {
     if (_limited_mem_state.has_limited(*_aggregator)) {
         RETURN_IF_ERROR(_push_chunk_by_force_streaming(chunk));
+        // Measure the table while the sink still owns it; close() reports this if the source has not rebuilt it.
+        _handed_off_hash_table_memory_usage = _aggregator->hash_map_memory_usage();
         auto notify = _aggregator->defer_notify_source();
         _aggregator->set_streaming_all_states(true);
     } else {
@@ -382,6 +396,13 @@ std::string AggregateStreamingSinkOperator::get_name() const {
     auto full = _aggregator->is_chunk_buffer_full();
     return fmt::format("{}_{}_{}({}) {{ full:{} has_output:{}}}", _name, _plan_node_id, (void*)this, finished, full,
                        has_output());
+}
+
+void AggregateStreamingSinkOperator::_publish_hash_table_memory_usage() {
+    auto* counter = ADD_COUNTER(_unique_metrics, "HashTableMemoryUsage", TUnit::BYTES);
+    // While the source owns the hash table, report its size as measured just before the hand-off.
+    COUNTER_SET(counter, _aggregator->is_streaming_all_states() ? _handed_off_hash_table_memory_usage
+                                                                : _aggregator->hash_map_memory_usage());
 }
 
 } // namespace starrocks::pipeline

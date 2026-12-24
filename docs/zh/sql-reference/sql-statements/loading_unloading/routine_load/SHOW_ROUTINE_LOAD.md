@@ -1,5 +1,7 @@
 ---
 displayed_sidebar: docs
+description: "查看 Routine Load 导入作业的执行情况和运行状态。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # SHOW ROUTINE LOAD
@@ -11,6 +13,8 @@ import RoutineLoadPrivNote from '../../../../_assets/commonMarkdown/RoutineLoadP
 查看 Routine Load 导入作业的执行情况。
 
 <RoutineLoadPrivNote />
+
+自 v4.2.1 起，对 Routine Load 作业的目标表拥有至少一项权限，或者拥有 OPERATE 权限时，SHOW ROUTINE LOAD 会显示该作业。如果没有目标表的 SELECT 权限，`JobProperties`、`DataSourceProperties`、`CustomProperties`、`ErrorLogUrls`、`TrackingSQL` 和 `OtherMsg` 为 NULL，`ReasonOfStateChanged` 只保留错误码。`root` 用户可以看到所有 Routine Load 作业的完整信息。目标表已被删除的 Routine Load 作业，只有 `root` 用户能看到完整信息，拥有 OPERATE 权限的用户看到的是隐藏上述字段后的信息。
 
 ## 语法
 
@@ -50,13 +54,13 @@ SHOW [ALL] ROUTINE LOAD [ FOR [<db_name>.]<job_name> | FROM <db_name> ]
 | EndTime              | 处于 `STOPPED` 状态的导入作业的停止时间。                    |
 | DbName               | 导入作业目标表所属数据库。                                   |
 | TableName            | 导入作业目标表。                                             |
-| State                | 导入作业状态。包括：<ul><li>`NEED_SCHEDULE`：待调度状态。CREATE ROUTINE LOAD 或者 RESUME ROUTINE LOAD 后，导入作业会先进入待调度状态。</li><li>`RUNNING`：运行状态。消费进度可以通过`Statistic`、`Progress` 中查看。</li><li>`PAUSED`：暂停状态。您可以参考 `ReasonOfStateChanged`、`ErrorLogUrls` 进行修复。修复后您可以使用 [RESUME ROUTINE LOAD](https://docs.starrocks.io/zh/docs/3.2/sql-reference/sql-statements/data-manipulation/RESUME_ROUTINE_LOAD/)。</li><li>`CANCELLED`：取消状态。您可以参考 `ReasonOfStateChanged`、`ErrorLogUrls` 进行修复。但是修复后，您无法恢复该状态的导入作业。</li><li>`STOPPED`：停止状态。您无法恢复该状态的导入作业。</li><li>`UNSTABLE`：不稳定状态。Routine Load 导入作业的任一导入任务消费延迟，即正在消费的消息时间戳与当前时间的差值超过 FE 参数 [`routine_load_unstable_threshold_second`](../../../../administration/management/FE_configuration.md)  的值，且数据源中存在未被消费的消息，则导入作业置为 `UNSTABLE` 状态。 </li></ul>|
+| State                | 导入作业状态。包括：<ul><li>`NEED_SCHEDULE`：待调度状态。CREATE ROUTINE LOAD 或者 RESUME ROUTINE LOAD 后，导入作业会先进入待调度状态。</li><li>`RUNNING`：运行状态。消费进度可以通过`Statistic`、`Progress` 中查看。</li><li>`PAUSED`：暂停状态。您可以参考 `ReasonOfStateChanged`、`ErrorLogUrls` 进行修复。修复后您可以使用 [RESUME ROUTINE LOAD](../../../sql-statements/loading_unloading/routine_load/RESUME_ROUTINE_LOAD.md)。</li><li>`CANCELLED`：取消状态。您可以参考 `ReasonOfStateChanged`、`ErrorLogUrls` 进行修复。但是修复后，您无法恢复该状态的导入作业。</li><li>`STOPPED`：停止状态。您无法恢复该状态的导入作业。</li><li>`UNSTABLE`：不稳定状态。Routine Load 导入作业的任一导入任务消费延迟，即正在消费的消息时间戳与当前时间的差值超过 FE 参数 [`routine_load_unstable_threshold_second`](../../../../administration/configuration/FE_parameters/FE_parameters.md)  的值，且数据源中存在未被消费的消息，则导入作业置为 `UNSTABLE` 状态。 </li></ul>|
 | DataSourceType       | 数据源类型。固定为 `KAFKA`。                                 |
 | CurrentTaskNum       | 导入作业当前的任务数量。                                     |
 | JobProperties        | 导入作业属性。比如消费分区、列映射关系。                     |
 | DataSourceProperties | 数据源属性。比如 Topic、Kafka 集群中 Broker 的地址和端口列表。 |
 | CustomProperties     | 导入作业中自定义的更多数据源相关属性。                       |
-| Statistic            | 导入数据的指标，比如成功导入数据行、总数据行、已接受的数据量。 |
+| Statistic            | 导入数据的指标，比如成功导入数据行、总数据行、已接受的数据量。Kafka 作业还会显示 `executionMode`（作业的执行方式）、`executionPath`（最近一轮实际使用的执行方式）和 `currentParallelism`（最近一轮的实例数）；`coordinated` 执行方式下还会显示 `effectiveLoadIntervalMs`（当前有效间隔，含失败后的重试等待）和 `consecutiveFailures`（连续失败次数）。 |
 | Progress             | 导入作业消费 Topic 中各个分区消息的进度（以位点进行衡量）。           |
 | TimestampProgress    | 导入作业消费 Topic 中各个分区消息的进度（以时间戳进行衡量）。         |
 | ReasonOfStateChanged | 导致导入作业处于 `CANCELLED` 或者 `PAUSED` 状态的原因。      |

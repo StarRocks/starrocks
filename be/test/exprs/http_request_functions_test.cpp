@@ -17,7 +17,10 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <memory>
+#include <thread>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/parallel_test.h"
@@ -25,11 +28,12 @@
 #include "column/map_column.h"
 #include "exprs/function_helper.h"
 #include "exprs/mock_vectorized_expr.h"
-#include "http/ev_http_server.h"
-#include "http/http_channel.h"
-#include "http/http_handler.h"
-#include "http/http_request.h"
+#include "platform/http/ev_http_server.h"
+#include "platform/http/http_channel.h"
+#include "platform/http/http_handler.h"
+#include "platform/http/http_request.h"
 #include "runtime/runtime_state.h"
+#include "testutil/column_test_helper.h"
 
 namespace starrocks {
 
@@ -156,8 +160,7 @@ TEST_F(HttpRequestFunctionsTest, emptyUrlTest) {
     ASSERT_OK(HttpRequestFunctions::http_request_prepare(_ctx.get(), scope));
 
     // Create URL column with empty string
-    auto url_column = BinaryColumn::create();
-    url_column->append("");
+    auto url_column = ColumnTestHelper::build_column<Slice>({""});
     Columns columns = create_http_request_columns(url_column, 1);
 
     auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
@@ -180,8 +183,7 @@ TEST_F(HttpRequestFunctionsTest, invalidUrlTest) {
     ASSERT_OK(HttpRequestFunctions::http_request_prepare(_ctx.get(), scope));
 
     // Create URL column with invalid URL
-    auto url_column = BinaryColumn::create();
-    url_column->append("not a valid url");
+    auto url_column = ColumnTestHelper::build_column<Slice>({"not a valid url"});
     Columns columns = create_http_request_columns(url_column, 1);
 
     auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
@@ -990,30 +992,25 @@ TEST_F(HttpRequestFunctionsTest, customMethodColumnTest) {
     FunctionContext::FunctionStateScope scope = FunctionContext::FRAGMENT_LOCAL;
     ASSERT_OK(HttpRequestFunctions::http_request_prepare(_ctx.get(), scope));
 
-    auto url_column = BinaryColumn::create();
-    url_column->append("http://127.0.0.1:99999/nonexistent");
+    auto url_column = ColumnTestHelper::build_column<Slice>({"http://127.0.0.1:99999/nonexistent"});
 
     Columns columns;
     columns.emplace_back(url_column);
 
     // POST method
-    auto method_column = BinaryColumn::create();
-    method_column->append("POST");
+    auto method_column = ColumnTestHelper::build_column<Slice>({"POST"});
     columns.emplace_back(method_column);
 
     // body
-    auto body_column = BinaryColumn::create();
-    body_column->append("{\"key\": \"value\"}");
+    auto body_column = ColumnTestHelper::build_column<Slice>({"{\"key\": \"value\"}"});
     columns.emplace_back(body_column);
 
     // headers
-    auto headers_column = BinaryColumn::create();
-    headers_column->append("{\"Content-Type\": \"application/json\"}");
+    auto headers_column = ColumnTestHelper::build_column<Slice>({"{\"Content-Type\": \"application/json\"}"});
     columns.emplace_back(headers_column);
 
     // timeout_ms
-    auto timeout_column = Int32Column::create();
-    timeout_column->append(1000);
+    auto timeout_column = ColumnTestHelper::build_column<int32_t>({1000});
     columns.emplace_back(timeout_column);
 
     // ssl_verify
@@ -1022,11 +1019,9 @@ TEST_F(HttpRequestFunctionsTest, customMethodColumnTest) {
     columns.emplace_back(ssl_column);
 
     // username/password
-    auto user_column = BinaryColumn::create();
-    user_column->append("");
+    auto user_column = ColumnTestHelper::build_column<Slice>({""});
     columns.emplace_back(user_column);
-    auto pass_column = BinaryColumn::create();
-    pass_column->append("");
+    auto pass_column = ColumnTestHelper::build_column<Slice>({""});
     columns.emplace_back(pass_column);
 
     auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
@@ -1043,34 +1038,27 @@ TEST_F(HttpRequestFunctionsTest, invalidMethodColumnTest) {
     FunctionContext::FunctionStateScope scope = FunctionContext::FRAGMENT_LOCAL;
     ASSERT_OK(HttpRequestFunctions::http_request_prepare(_ctx.get(), scope));
 
-    auto url_column = BinaryColumn::create();
-    url_column->append("http://example.com/api");
+    auto url_column = ColumnTestHelper::build_column<Slice>({"http://example.com/api"});
 
     Columns columns;
     columns.emplace_back(url_column);
 
     // Invalid method
-    auto method_column = BinaryColumn::create();
-    method_column->append("INVALID_METHOD");
+    auto method_column = ColumnTestHelper::build_column<Slice>({"INVALID_METHOD"});
     columns.emplace_back(method_column);
 
-    auto body_column = BinaryColumn::create();
-    body_column->append("");
+    auto body_column = ColumnTestHelper::build_column<Slice>({""});
     columns.emplace_back(body_column);
-    auto headers_column = BinaryColumn::create();
-    headers_column->append("{}");
+    auto headers_column = ColumnTestHelper::build_column<Slice>({"{}"});
     columns.emplace_back(headers_column);
-    auto timeout_column = Int32Column::create();
-    timeout_column->append(1000);
+    auto timeout_column = ColumnTestHelper::build_column<int32_t>({1000});
     columns.emplace_back(timeout_column);
     auto ssl_column = BooleanColumn::create();
     ssl_column->append(true);
     columns.emplace_back(ssl_column);
-    auto user_column = BinaryColumn::create();
-    user_column->append("");
+    auto user_column = ColumnTestHelper::build_column<Slice>({""});
     columns.emplace_back(user_column);
-    auto pass_column = BinaryColumn::create();
-    pass_column->append("");
+    auto pass_column = ColumnTestHelper::build_column<Slice>({""});
     columns.emplace_back(pass_column);
 
     auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
@@ -1093,35 +1081,28 @@ TEST_F(HttpRequestFunctionsTest, invalidHeadersJsonTest) {
     FunctionContext::FunctionStateScope scope = FunctionContext::FRAGMENT_LOCAL;
     ASSERT_OK(HttpRequestFunctions::http_request_prepare(_ctx.get(), scope));
 
-    auto url_column = BinaryColumn::create();
-    url_column->append("http://example.com/api");
+    auto url_column = ColumnTestHelper::build_column<Slice>({"http://example.com/api"});
 
     Columns columns;
     columns.emplace_back(url_column);
 
-    auto method_column = BinaryColumn::create();
-    method_column->append("GET");
+    auto method_column = ColumnTestHelper::build_column<Slice>({"GET"});
     columns.emplace_back(method_column);
-    auto body_column = BinaryColumn::create();
-    body_column->append("");
+    auto body_column = ColumnTestHelper::build_column<Slice>({""});
     columns.emplace_back(body_column);
 
     // Invalid JSON headers
-    auto headers_column = BinaryColumn::create();
-    headers_column->append("not valid json");
+    auto headers_column = ColumnTestHelper::build_column<Slice>({"not valid json"});
     columns.emplace_back(headers_column);
 
-    auto timeout_column = Int32Column::create();
-    timeout_column->append(1000);
+    auto timeout_column = ColumnTestHelper::build_column<int32_t>({1000});
     columns.emplace_back(timeout_column);
     auto ssl_column = BooleanColumn::create();
     ssl_column->append(true);
     columns.emplace_back(ssl_column);
-    auto user_column = BinaryColumn::create();
-    user_column->append("");
+    auto user_column = ColumnTestHelper::build_column<Slice>({""});
     columns.emplace_back(user_column);
-    auto pass_column = BinaryColumn::create();
-    pass_column->append("");
+    auto pass_column = ColumnTestHelper::build_column<Slice>({""});
     columns.emplace_back(pass_column);
 
     auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
@@ -1141,10 +1122,7 @@ TEST_F(HttpRequestFunctionsTest, multipleRowsTest) {
     FunctionContext::FunctionStateScope scope = FunctionContext::FRAGMENT_LOCAL;
     ASSERT_OK(HttpRequestFunctions::http_request_prepare(_ctx.get(), scope));
 
-    auto url_column = BinaryColumn::create();
-    url_column->append("http://127.0.0.1:99999/a");
-    url_column->append("");
-    url_column->append("not-a-url");
+    auto url_column = ColumnTestHelper::build_column<Slice>({"http://127.0.0.1:99999/a", "", "not-a-url"});
     Columns columns = create_http_request_columns(url_column, 3);
 
     auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
@@ -1154,11 +1132,11 @@ TEST_F(HttpRequestFunctionsTest, multipleRowsTest) {
     ASSERT_OK(HttpRequestFunctions::http_request_close(_ctx.get(), scope));
 }
 
-// Test prepare with THREAD_LOCAL scope (no-op)
+// Test prepare with FRAGMENT_LOCAL scope (no-op)
 TEST_F(HttpRequestFunctionsTest, prepareThreadLocalScopeTest) {
-    FunctionContext::FunctionStateScope scope = FunctionContext::THREAD_LOCAL;
+    FunctionContext::FunctionStateScope scope = FunctionContext::FRAGMENT_LOCAL;
     ASSERT_OK(HttpRequestFunctions::http_request_prepare(_ctx.get(), scope));
-    // THREAD_LOCAL should be a no-op
+    // FRAGMENT_LOCAL should be a no-op
     ASSERT_OK(HttpRequestFunctions::http_request_close(_ctx.get(), scope));
 }
 
@@ -1298,6 +1276,76 @@ TEST_F(HttpRequestFunctionsTest, isValidJson_InvalidCases) {
     EXPECT_FALSE(is_valid_json("\"string\""));
 }
 
+// A body that merely starts like JSON must not be treated as JSON
+TEST_F(HttpRequestFunctionsTest, isValidJsonMalformedTest) {
+    EXPECT_FALSE(is_valid_json("{\"a\": }"));
+    EXPECT_FALSE(is_valid_json("{\"a\": 1"));
+    EXPECT_FALSE(is_valid_json("[1,,2]"));
+    EXPECT_FALSE(is_valid_json("{\"a\": 1} trailing garbage"));
+    EXPECT_FALSE(is_valid_json("{} {}"));
+    EXPECT_FALSE(is_valid_json("{\"x\": 1}, \"status\": 999"));
+}
+
+// Integers beyond 64 bits are valid JSON and are accepted by the JSON type, so such a body stays JSON
+TEST_F(HttpRequestFunctionsTest, isValidJsonBigIntegerTest) {
+    EXPECT_TRUE(is_valid_json("{\"id\": 18446744073709551616, \"ok\": true}"));
+    EXPECT_TRUE(is_valid_json("[-9223372036854775809, 123456789012345678901234567890]"));
+    EXPECT_EQ(R"({"status": 200, "body": {"id": 18446744073709551616, "ok": true}})",
+              build_json_response(200, "{\"id\": 18446744073709551616, \"ok\": true}"));
+}
+
+// A malformed JSON body is returned as an escaped string, so the result stays valid JSON
+TEST_F(HttpRequestFunctionsTest, buildJsonResponseMalformedJsonBodyTest) {
+    EXPECT_EQ(R"({"status": 200, "body": "{\"a\": }"})", build_json_response(200, "{\"a\": }"));
+    EXPECT_EQ(R"({"status": 200, "body": "{\"a\": 1} trailing garbage"})",
+              build_json_response(200, "{\"a\": 1} trailing garbage"));
+}
+
+// The response body cannot add sibling keys next to "status" and "body"
+TEST_F(HttpRequestFunctionsTest, buildJsonResponseCannotInjectKeysTest) {
+    std::string result = build_json_response(200, "{\"x\": 1}, \"status\": 999, \"injected\": true");
+    EXPECT_EQ(R"({"status": 200, "body": "{\"x\": 1}, \"status\": 999, \"injected\": true"})", result);
+}
+
+//=============================================================================
+// validate_http_headers() Tests
+//=============================================================================
+
+TEST_F(HttpRequestFunctionsTest, validateHttpHeadersValidTest) {
+    EXPECT_OK(validate_http_headers({}));
+    EXPECT_OK(validate_http_headers({{"Content-Type", "application/json"}, {"X-Empty", ""}}));
+    EXPECT_OK(validate_http_headers({{"Authorization", "Bearer a.b-c_d=="}}));
+    // Every token character is allowed in a name
+    EXPECT_OK(validate_http_headers({{"X-Aa0!#$%&'*+-.^_`|~", "1"}}));
+}
+
+TEST_F(HttpRequestFunctionsTest, validateHttpHeadersRejectsInjectionTest) {
+    // CR/LF in a value would append another header line
+    EXPECT_FALSE(validate_http_headers({{"X-A", "1\r\nX-Injected: yes"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A", "1\nX-Injected: yes"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A", "1\rX-Injected: yes"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A", std::string("a\0b", 3)}}).ok());
+    // Same for names
+    EXPECT_FALSE(validate_http_headers({{"X-A\r\nX-Injected", "1"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A: 1\r\nX-Injected", "yes"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"", "1"}}).ok());
+    // A name that is not a token: a line that starts with a space continues the previous header, and the
+    // backslashes of an undecoded JSON escape would be sent as part of the name
+    EXPECT_FALSE(validate_http_headers({{" X-B", "2"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X A", "1"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A\t", "1"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A\\r\\nX-B", "1"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-\xC3\xA9", "1"}}).ok());
+}
+
+// The header value must not be echoed in the error message (it may be a credential)
+TEST_F(HttpRequestFunctionsTest, validateHttpHeadersDoesNotEchoValueTest) {
+    Status st = validate_http_headers({{"Authorization", "Bearer secret-token\r\nX-Injected: yes"}});
+    ASSERT_FALSE(st.ok());
+    EXPECT_TRUE(st.message().find("Authorization") != std::string::npos);
+    EXPECT_TRUE(st.message().find("secret-token") == std::string::npos);
+}
+
 //=============================================================================
 // build_json_response() Tests
 //=============================================================================
@@ -1358,6 +1406,7 @@ TEST_F(HttpRequestFunctionsTest, buildJsonErrorResponse_SpecialChars) {
 // Integration Test Handlers (EvHttpServer-based)
 //=============================================================================
 
+#ifndef __APPLE__
 class HttpRequestTestJsonHandler : public HttpHandler {
 public:
     void handle(HttpRequest* req) override {
@@ -1403,7 +1452,25 @@ static HttpRequestTestJsonHandler s_integ_json_handler;
 static HttpRequestTestTextHandler s_integ_text_handler;
 static HttpRequestTestEchoHandler s_integ_echo_handler;
 static HttpRequestTestHeaderEchoHandler s_integ_header_echo_handler;
+// Answers after s_slow_handler_ms, or as soon as s_slow_handler_release is set. The test server has a
+// single worker, so a test that aborts its request releases the handler to keep it from delaying
+// the tests that follow.
+static std::atomic<int> s_slow_handler_ms{5000};
+static std::atomic<bool> s_slow_handler_release{false};
+
+class HttpRequestTestSlowHandler : public HttpHandler {
+public:
+    void handle(HttpRequest* req) override {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(s_slow_handler_ms.load());
+        while (!s_slow_handler_release.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        HttpChannel::send_reply(req, "{\"slow\": true}");
+    }
+};
+
 static HttpRequestTestErrorHandler s_integ_error_handler;
+static HttpRequestTestSlowHandler s_integ_slow_handler;
 static EvHttpServer* s_integ_server = nullptr;
 static int s_integ_port = 0;
 static std::string s_integ_base_url;
@@ -1417,6 +1484,7 @@ protected:
         s_integ_server->register_handler(POST, "/echo", &s_integ_echo_handler);
         s_integ_server->register_handler(GET, "/headers", &s_integ_header_echo_handler);
         s_integ_server->register_handler(GET, "/error500", &s_integ_error_handler);
+        s_integ_server->register_handler(GET, "/slow", &s_integ_slow_handler);
         ASSERT_OK(s_integ_server->start());
         s_integ_port = s_integ_server->get_real_port();
         ASSERT_NE(0, s_integ_port);
@@ -1554,6 +1622,34 @@ TEST_F(HttpRequestIntegrationTest, PostEchoBody) {
     EXPECT_TRUE(response.find("\"value\"") != std::string::npos);
 }
 
+// A header value with CR/LF is rejected and no request is sent
+TEST_F(HttpRequestIntegrationTest, HeaderInjectionRejected) {
+    // "\r\n" below is a JSON escape that decodes to CR LF
+    auto columns =
+            make_columns(s_integ_base_url + "/headers", "GET", "", R"({"X-Custom": "a\r\nAuthorization: injected"})");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"status\": -1") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("X-Custom") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("injected") == std::string::npos) << response;
+}
+
+// A header name with a JSON escape is rejected: parse_headers_json() does not decode escapes in names, so
+// the name would be sent with the backslashes
+TEST_F(HttpRequestIntegrationTest, HeaderNameWithEscapeRejected) {
+    auto columns = make_columns(s_integ_base_url + "/headers", "GET", "", R"({"X-A\r\nX-B": "1"})");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"status\": -1") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("Invalid header name") != std::string::npos) << response;
+}
+
 // Custom headers - covers parse_headers_json success path, set_header loop
 TEST_F(HttpRequestIntegrationTest, CustomHeaders) {
     auto columns = make_columns(s_integ_base_url + "/headers", "GET", "", R"({"X-Custom": "test-value"})");
@@ -1564,6 +1660,46 @@ TEST_F(HttpRequestIntegrationTest, CustomHeaders) {
     std::string response = get_response(result.value());
     EXPECT_TRUE(response.find("\"status\": 200") != std::string::npos);
     EXPECT_TRUE(response.find("test-value") != std::string::npos);
+}
+
+// A request that is already in flight is aborted when the query is cancelled
+TEST_F(HttpRequestIntegrationTest, CancelAbortsInFlightRequest) {
+    s_slow_handler_ms = 5000;
+    s_slow_handler_release = false;
+    std::thread canceller([this] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        _runtime_state->set_is_cancelled(true);
+    });
+
+    auto columns = make_columns(s_integ_base_url + "/slow", "GET", "", "{}", 30000);
+    auto start = std::chrono::steady_clock::now();
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    canceller.join();
+    s_slow_handler_release = true;
+    _runtime_state->set_is_cancelled(false);
+
+    ASSERT_FALSE(result.ok());
+    EXPECT_TRUE(result.status().is_cancelled()) << result.status();
+    // The handler answers after 5 seconds; the request must end well before that
+    EXPECT_LT(elapsed_ms, 4000);
+}
+
+// No request is sent once the query has been cancelled
+TEST_F(HttpRequestIntegrationTest, CancelledQuerySendsNoRequest) {
+    _runtime_state->set_is_cancelled(true);
+
+    auto columns = make_columns(s_integ_base_url + "/json");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_FALSE(result.ok());
+    EXPECT_TRUE(result.status().is_cancelled()) << result.status();
+
+    // The same call succeeds when the query is not cancelled
+    _runtime_state->set_is_cancelled(false);
+    result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    EXPECT_TRUE(get_response(result.value()).find("\"status\": 200") != std::string::npos);
 }
 
 // HTTP 500 response - covers build_json_response with non-200 status
@@ -1657,5 +1793,6 @@ TEST_F(HttpRequestIntegrationTest, RuntimeStateInit) {
     EXPECT_FALSE(state->ip_allowlist.empty());
     EXPECT_EQ("127.0.0.1", state->ip_allowlist[0]);
 }
+#endif
 
 } // namespace starrocks

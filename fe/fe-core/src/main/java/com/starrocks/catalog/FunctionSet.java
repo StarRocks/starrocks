@@ -51,8 +51,10 @@ import com.starrocks.catalog.combinator.StateMergeCombinator;
 import com.starrocks.catalog.combinator.StateUnionCombinator;
 import com.starrocks.sql.analyzer.PolymorphicFunctionAnalyzer;
 import com.starrocks.sql.ast.expression.ArithmeticExpr;
+import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.type.AnyArrayType;
 import com.starrocks.type.AnyElementType;
+import com.starrocks.type.AnyGeometryType;
 import com.starrocks.type.AnyMapType;
 import com.starrocks.type.AnyStructType;
 import com.starrocks.type.ArrayType;
@@ -81,6 +83,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -186,25 +189,41 @@ public class FunctionSet {
     public static final String MD5_SUM_NUMERIC = "md5sum_numeric";
     public static final String SHA2 = "sha2";
     public static final String SM3 = "sm3";
+    public static final String BLAKE3 = "blake3";
     public static final String FROM_BINARY = "from_binary";
+    public static final String FROM_UTF8 = "from_utf8";
     public static final String TO_BINARY = "to_binary";
     // NOTE: those functions are used to encode the fingerprint of the data, it is used to identify the data in the database.
     // Don't change the implementation of these functions, otherwise it may cause compatibility issues for incrmental mvs.
-    public static final String ENCODE_ROW_ID = "encode_row_id";
     public static final String ENCODE_FINGERPRINT_SHA256 = "encode_fingerprint_sha256";
+    public static final String ENCODE_FINGERPRINT_SHA256_V2 = "encode_fingerprint_sha256_v2";
 
     // Vector Index functions:
     public static final String APPROX_COSINE_SIMILARITY = "approx_cosine_similarity";
+    public static final String APPROX_INNER_PRODUCT = "approx_inner_product";
     public static final String APPROX_L2_DISTANCE = "approx_l2_distance";
 
     // Geo functions:
     public static final String ST_ASTEXT = "st_astext";
     public static final String ST_ASWKT = "st_aswkt";
     public static final String ST_CIRCLE = "st_circle";
+    public static final String ST_CENTROID = "st_centroid";
+    public static final String ST_BUFFER = "st_buffer";
+    public static final String ST_SIMPLIFY_PRESERVE_TOPOLOGY = "st_simplifypreservetopology";
+    public static final String ST_COVERAGE_SIMPLIFY = "st_coveragesimplify";
+    public static final String ST_INTERSECTION = "st_intersection";
+    public static final String ST_UNION = "st_union";
+    public static final String ST_DIFFERENCE = "st_difference";
+    public static final String ST_SYMDIFFERENCE = "st_symdifference";
+    public static final String H3_TOBOUNDARY = "h3_toboundary";
+    public static final String ST_SRID = "st_srid";
+    public static final String ST_SETSRID = "st_setsrid";
+    public static final String ST_TRANSFORM = "st_transform";
     public static final String ST_CONTAINS = "st_contains";
     public static final String ST_DISTANCE_SPHERE = "st_distance_sphere";
     public static final String ST_GEOMETRYFROMTEXT = "st_geometryfromtext";
     public static final String ST_GEOMFROMTEXT = "st_geomfromtext";
+    public static final String ST_GEOMFROMWKB = "st_geomfromwkb";
     public static final String ST_LINEFROMTEXT = "st_linefromtext";
     public static final String ST_LINESTRINGFROMTEXT = "st_linestringfromtext";
     public static final String ST_POINT = "st_point";
@@ -223,6 +242,8 @@ public class FunctionSet {
     public static final String ENDS_WITH = "ends_with";
     public static final String FIND_IN_SET = "find_in_set";
     public static final String GROUP_CONCAT = "group_concat";
+    // internal: group_concat's result over a single row, see EliminateAggRule
+    public static final String GROUP_CONCAT_TRUNCATE = "__group_concat_truncate";
     public static final String STRING_AGG = "string_agg";
     public static final String FORMAT_BYTES = "format_bytes";
     public static final String INSTR = "instr";
@@ -239,6 +260,7 @@ public class FunctionSet {
     public static final String REGEXP_EXTRACT = "regexp_extract";
     public static final String REGEXP_REPLACE = "regexp_replace";
     public static final String REGEXP_POSITION = "regexp_position";
+    public static final String REGEXP_INSTR = "regexp_instr";
     public static final String REPEAT = "repeat";
     public static final String REPLACE = "replace";
     public static final String REVERSE = "reverse";
@@ -269,6 +291,7 @@ public class FunctionSet {
     // Json functions:
     public static final String JSON_ARRAY = "json_array";
     public static final String JSON_OBJECT = "json_object";
+    public static final String TO_JSON = "to_json";
     public static final String PARSE_JSON = "parse_json";
     public static final String JSON_QUERY = "json_query";
     public static final String JSON_EXISTS = "json_exists";
@@ -279,6 +302,7 @@ public class FunctionSet {
     public static final String GET_JSON_INT = "get_json_int";
     public static final String GET_JSON_STRING = "get_json_string";
     public static final String GET_JSON_OBJECT = "get_json_object";
+    public static final String GET_JSON_SCALAR = "get_json_scalar";
     public static final String JSON_LENGTH = "json_length";
     public static final String JSON_REMOVE = "json_remove";
     public static final String JSON_SET = "json_set";
@@ -288,6 +312,7 @@ public class FunctionSet {
     // Variant functions:
     public static final String VARIANT_QUERY = "variant_query";
     public static final String VARIANT_TYPEOF = "variant_typeof";
+    public static final String IS_VARIANT_NULL = "is_variant_null";
     public static final String GET_VARIANT_BOOL = "get_variant_bool";
     public static final String GET_VARIANT_INT = "get_variant_int";
     public static final String GET_VARIANT_DOUBLE = "get_variant_double";
@@ -328,6 +353,13 @@ public class FunctionSet {
     public static final String DS_HLL_ACCUMULATE = "ds_hll_accumulate";
     public static final String DS_HLL_COMBINE = "ds_hll_combine";
     public static final String DS_HLL_ESTIMATE = "ds_hll_estimate";
+    public static final String DS_THETA_ACCUMULATE = "ds_theta_accumulate";
+    public static final String DS_THETA_COMBINE = "ds_theta_combine";
+    public static final String DS_THETA_ESTIMATE = "ds_theta_estimate";
+    public static final String DS_THETA_UNION = "ds_theta_union";
+    public static final String DS_THETA_INTERSECT = "ds_theta_intersect";
+    public static final String DS_THETA_A_NOT_B = "ds_theta_a_not_b";
+    public static final String DS_THETA_INTERSECT_COND_AGG = "ds_theta_intersect_cond_agg";
     public static final String APPROX_TOP_K = "approx_top_k";
     public static final String AVG = "avg";
     public static final String COUNT = "count";
@@ -372,6 +404,10 @@ public class FunctionSet {
     public static final String FUSED_MULTI_DISTINCT_COUNT_SUM = "fused_multi_distinct_count_sum";
     public static final String FUSED_MULTI_DISTINCT_COUNT_AVG = "fused_multi_distinct_count_avg";
     public static final String FUSED_MULTI_DISTINCT_COUNT_SUM_AVG = "fused_multi_distinct_count_sum_avg";
+    // Planner internals for DISTINCT aggregates over windows, built by the optimizer only. The BE implements them
+    // only as window functions, and their registered struct return type is not the one the BE returns.
+    public static final Set<String> FUSED_MULTI_DISTINCT_FUNCTIONS = ImmutableSet.of(FUSED_MULTI_DISTINCT_COUNT,
+            FUSED_MULTI_DISTINCT_COUNT_SUM, FUSED_MULTI_DISTINCT_COUNT_AVG, FUSED_MULTI_DISTINCT_COUNT_SUM_AVG);
     public static final String DICT_MERGE = "dict_merge";
     public static final String WINDOW_FUNNEL = "window_funnel";
     public static final String DISTINCT_PC = "distinct_pc";
@@ -407,6 +443,10 @@ public class FunctionSet {
     public static final String BITMAP_UNION_COUNT = "bitmap_union_count";
     public static final String BITMAP_UNION_INT = "bitmap_union_int";
     public static final String INTERSECT_COUNT = "intersect_count";
+    public static final String ORTHOGONAL_BITMAP_INTERSECT = "orthogonal_bitmap_intersect";
+    public static final String ORTHOGONAL_BITMAP_DIFFERENCE = "orthogonal_bitmap_difference";
+    public static final String BITMAP_INTERSECT_COUNT_EACH_COLUMN = "bitmap_intersect_count_each_column";
+    public static final String BITMAP_DIFFERENCE_COUNT_EACH_COLUMN = "bitmap_difference_count_each_column";
     public static final String BITMAP_DICT = "bitmap_dict";
     public static final String BITMAP_FROM_BINARY = "bitmap_from_binary";
     public static final String EXCHANGE_BYTES = "exchange_bytes";
@@ -439,10 +479,13 @@ public class FunctionSet {
     public static final String ARRAY_REMOVE = "array_remove";
     public static final String ARRAY_FILTER = "array_filter";
     public static final String ARRAY_SORTBY = "array_sortby";
+    public static final String ARRAY_TOP_N = "array_top_n";
     public static final String ANY_MATCH = "any_match";
     public static final String ALL_MATCH = "all_match";
+    public static final String NONE_MATCH = "none_match";
 
     public static final String ARRAY_GENERATE = "array_generate";
+    public static final String ARRAY_REPEAT = "array_repeat";
 
     public static final String ARRAY_TO_BITMAP = "array_to_bitmap";
     public static final String ARRAY_FLATTEN = "array_flatten";
@@ -459,6 +502,8 @@ public class FunctionSet {
     // Hash functions:
     public static final String MURMUR_HASH3_32 = "murmur_hash3_32";
     public static final String CRC32_HASH = "crc32_hash";
+    public static final String XX_HASH32 = "xx_hash32";
+    public static final String XX_HASH64 = "xx_hash64";
     public static final String XX_HASH3_64 = "xx_hash3_64";
     public static final String XX_HASH3_128 = "xx_hash3_128";
 
@@ -565,6 +610,7 @@ public class FunctionSet {
     public static final String MAP_CONCAT = "map_concat";
 
     public static final String MAP_FROM_ARRAYS = "map_from_arrays";
+    public static final String MAP_FROM_ENTRIES = "map_from_entries";
     public static final String MAP_KEYS = "map_keys";
     public static final String MAP_ENTRIES = "map_entries";
     public static final String ARRAYS_ZIP = "arrays_zip";
@@ -588,6 +634,11 @@ public class FunctionSet {
     public static final String NGRAM_SEARCH = "ngram_search";
     public static final String NGRAM_SEARCH_CASE_INSENSITIVE = "ngram_search_case_insensitive";
 
+    public static final String TOKENIZE = "tokenize";
+    // Tokenizers GinFunctions::tokenize() implements on the BE. Matching is case-sensitive there.
+    public static final Set<String> SUPPORTED_TOKENIZERS =
+            ImmutableSet.of("english", "standard", "chinese");
+
     // JSON functions
     public static final Function JSON_QUERY_FUNC = new Function(
             new FunctionName(JSON_QUERY), new Type[] {JsonType.JSON, VarcharType.VARCHAR}, JsonType.JSON, false);
@@ -601,6 +652,9 @@ public class FunctionSet {
 
     //user and role function
     public static final String IS_ROLE_IN_SESSION = "is_role_in_session";
+
+    // query profile function
+    public static final String GET_QUERY_PROFILE = "get_query_profile";
 
     public static final String QUARTERS_ADD = "quarters_add";
     public static final String QUARTERS_SUB = "quarters_sub";
@@ -650,6 +704,12 @@ public class FunctionSet {
 
     public static final String BOOL_OR = "bool_or";
     public static final String BOOLOR_AGG = "boolor_agg";
+
+    // file function
+    public static final String TO_FILE = "to_file";
+    public static final String TRY_TO_FILE = "try_to_file";
+    public static final String GET_PRESIGNED_URL = "get_presigned_url";
+    public static final String GET_PRESIGNED_FILE = "get_presigned_file";
 
     public static final ImmutableList<ScalarType> NUMERIC_TYPES = ImmutableList.<ScalarType>builder()
             .addAll(IntegerType.INTEGER_TYPES)
@@ -738,9 +798,13 @@ public class FunctionSet {
     // This contains the nullable functions, which cannot return NULL result directly for the NULL parameter.
     // This does not contain any user defined functions. All UDFs handle null values by themselves.
     private final ImmutableSet<String> notAlwaysNullResultWithNullParamFunctions =
-            ImmutableSet.of(IF, CONCAT_WS, IFNULL, NULLIF, NULL_OR_EMPTY, COALESCE, BITMAP_HASH, BITMAP_HASH64,
-                    PERCENTILE_HASH, HLL_HASH, JSON_ARRAY, JSON_OBJECT, ROW, STRUCT, NAMED_STRUCT, AES_ENCRYPT, AES_DECRYPT,
-                    ENCODE_FINGERPRINT_SHA256, ENCODE_SORT_KEY);
+            ImmutableSet.<String>builder()
+                    .add(IF, CONCAT_WS, IFNULL, NULLIF, NULL_OR_EMPTY, COALESCE, BITMAP_HASH, BITMAP_HASH64,
+                            PERCENTILE_HASH, HLL_HASH, JSON_ARRAY, JSON_OBJECT, ROW, STRUCT, NAMED_STRUCT, AES_ENCRYPT,
+                            AES_DECRYPT, ENCODE_FINGERPRINT_SHA256, ENCODE_FINGERPRINT_SHA256_V2, ENCODE_SORT_KEY)
+                    .add(GET_PRESIGNED_URL, GET_PRESIGNED_FILE)
+                    .addAll(VectorizedBuiltinFunctions.AI_FUNCTION_NAMES)
+                    .build();
 
     // If low cardinality string column with global dict, for some string functions,
     // we could evaluate the function only with the dict content, not all string column data.
@@ -779,6 +843,7 @@ public class FunctionSet {
                     .add(FunctionSet.EXCHANGE_SPEED)
                     .add(FunctionSet.FIELD)
                     .add(FunctionSet.SPLIT_PART)
+                    .add(FunctionSet.IS_VARIANT_NULL)
                     .build();
 
     public static final Set<String> DECIMAL_ROUND_FUNCTIONS =
@@ -799,11 +864,16 @@ public class FunctionSet {
                     .add(QUERY_ID)
                     .add(SLEEP)
                     .add(HTTP_REQUEST)
+                    // A presigned URL embeds the signing time, so it must never be folded, reused or cached.
+                    .add(GET_PRESIGNED_URL)
+                    .add(GET_PRESIGNED_FILE)
+                    .addAll(VectorizedBuiltinFunctions.AI_FUNCTION_NAMES)
                     .build();
 
     public static final Set<String> VECTOR_COMPUTE_FUNCTIONS =
             ImmutableSet.<String>builder()
                     .add(APPROX_COSINE_SIMILARITY)
+                    .add(APPROX_INNER_PRODUCT)
                     .add(APPROX_L2_DISTANCE)
                     .build();
 
@@ -845,6 +915,7 @@ public class FunctionSet {
             .add(FunctionSet.LAST_VALUE)
             .add(FunctionSet.FIRST_VALUE_REWRITE)
             .add(FunctionSet.SESSION_NUMBER)
+            .add(FunctionSet.ST_COVERAGE_SIMPLIFY)
             .build();
 
     public static final Set<String> VARIANCE_FUNCTIONS = ImmutableSet.<String>builder()
@@ -939,6 +1010,7 @@ public class FunctionSet {
                     .add(EXCHANGE_BYTES)
                     .add(EXCHANGE_SPEED)
                     .add(FIRST_VALUE_REWRITE)
+                    .addAll(FUSED_MULTI_DISTINCT_FUNCTIONS)
                     .add(HISTOGRAM)
                     .add(HISTOGRAM_HLL_NDV)
                     .add(DICT_MERGE)
@@ -946,10 +1018,17 @@ public class FunctionSet {
                     .add(DS_HLL_ACCUMULATE)
                     .add(DS_HLL_COMBINE)
                     .add(DS_HLL_ESTIMATE)
+                    .add(DS_THETA_ACCUMULATE)
+                    .add(DS_THETA_COMBINE)
+                    .add(DS_THETA_INTERSECT_COND_AGG)
                     // Functions with constant contexts in be are not supported.
                     .add(WINDOW_FUNNEL)
                     .add(APPROX_TOP_K)
                     .add(INTERSECT_COUNT)
+                    .add(ORTHOGONAL_BITMAP_INTERSECT)
+                    .add(ORTHOGONAL_BITMAP_DIFFERENCE)
+                    .add(BITMAP_INTERSECT_COUNT_EACH_COLUMN)
+                    .add(BITMAP_DIFFERENCE_COUNT_EACH_COLUMN)
                     .add(LC_PERCENTILE_DISC)
                     .add(MAP_AGG)
                     .add(SUM_MAP)
@@ -1068,7 +1147,8 @@ public class FunctionSet {
             functionSet.addBuiltin(ScalarFunction.createBuiltinOperator(
                     ArithmeticExpr.Operator.INT_DIVIDE.getName(), Lists.newArrayList(t, t), t));
         }
-        for (Type t : Arrays.asList(DecimalType.DECIMAL32, DecimalType.DECIMAL64, DecimalType.DECIMAL128)) {
+        for (Type t : Arrays.asList(DecimalType.DECIMAL32, DecimalType.DECIMAL64, DecimalType.DECIMAL128,
+                DecimalType.DECIMAL256)) {
             functionSet.addBuiltin(ScalarFunction.createBuiltinOperator(
                     ArithmeticExpr.Operator.INT_DIVIDE.getName(), Lists.newArrayList(t, t), IntegerType.BIGINT));
         }
@@ -1169,6 +1249,22 @@ public class FunctionSet {
         return null;
     }
 
+    /** Returns the public AI family name shared by its overloads, or null for a non-grantable name. */
+    public String getGrantableAIFunctionFamily(String name) {
+        if (name == null || name.contains(".")) {
+            return null;
+        }
+        String canonicalName = name.toLowerCase(Locale.ROOT);
+        List<Function> family = vectorizedFunctions.get(canonicalName);
+        if (family == null || family.isEmpty()) {
+            return null;
+        }
+        if (family.stream().anyMatch(fn -> !fn.isAI() || !fn.isUserVisible())) {
+            return null;
+        }
+        return canonicalName;
+    }
+
     public Function getFunction(Function desc, Function.CompareMode mode) {
         List<Function> fns = vectorizedFunctions.get(desc.functionName());
         if (desc.hasNamedArg() && fns != null && !fns.isEmpty()) {
@@ -1201,7 +1297,6 @@ public class FunctionSet {
     }
 
     private void addBuiltInFunction(Function fn) {
-        Preconditions.checkArgument(!fn.getReturnType().isPseudoType() || fn.isPolymorphic(), fn.toString());
         if (!fn.isPolymorphic() && getFunction(fn, Function.CompareMode.IS_INDISTINGUISHABLE) != null) {
             return;
         }
@@ -1221,6 +1316,13 @@ public class FunctionSet {
 
         List<Type> argsType = Arrays.stream(args).collect(Collectors.toList());
         addVectorizedBuiltin(ScalarFunction.createVectorizedBuiltin(fid, fnName, argsType, varArgs, retType));
+    }
+
+    public void addVectorizedAIBuiltin(Function fn) {
+        Preconditions.checkState(nonDeterministicFunctions.contains(fn.functionName()),
+                "AI function %s must be non-deterministic", fn.functionName());
+        fn.setBinaryType(TFunctionBinaryType.AI);
+        addVectorizedBuiltin(fn);
     }
 
     private void addVectorizedBuiltin(Function fn) {
@@ -1314,7 +1416,14 @@ public class FunctionSet {
                 false, false, false));
 
         for (Type t : SUPPORTED_TYPES) {
-            if (t.isFunctionType() || t.isVariantType()) {
+            if (t.isFunctionType()) {
+                continue;
+            }
+            if (t.isVariantType()) {
+                // Only count: without it count(v) casts v to VARCHAR, which turns a variant null into a SQL NULL
+                // and drops it from the count, although `v IS NULL` is false.
+                addBuiltin(AggregateFunction.createBuiltin(FunctionSet.COUNT,
+                        Lists.newArrayList(t), IntegerType.BIGINT, IntegerType.BIGINT, false, true, true));
                 continue;
             }
             if (t.isNull()) {
@@ -1412,6 +1521,11 @@ public class FunctionSet {
                     Lists.newArrayList(t), IntegerType.BIGINT, VarbinaryType.VARBINARY,
                     true, false, true));
 
+            // ds_theta_accumulate(col) — emits serialized compact theta sketch
+            addBuiltin(AggregateFunction.createBuiltin(DS_THETA_ACCUMULATE,
+                    Lists.newArrayList(t), VarbinaryType.VARBINARY, VarbinaryType.VARBINARY,
+                    true, false, true));
+
             // HLL_RAW
             addBuiltin(AggregateFunction.createBuiltin(HLL_RAW,
                     Lists.newArrayList(t), HLLType.HLL, VarbinaryType.VARBINARY,
@@ -1425,6 +1539,18 @@ public class FunctionSet {
             // INTERSECT_COUNT
             addBuiltin(AggregateFunction.createBuiltin(INTERSECT_COUNT,
                     Lists.newArrayList(BitmapType.BITMAP, t, t), IntegerType.BIGINT, VarcharType.VARCHAR, true,
+                    true, false, true));
+            addBuiltin(AggregateFunction.createBuiltin(ORTHOGONAL_BITMAP_INTERSECT,
+                    Lists.newArrayList(BitmapType.BITMAP, t, t), BitmapType.BITMAP, VarcharType.VARCHAR, true,
+                    true, false, true));
+            addBuiltin(AggregateFunction.createBuiltin(ORTHOGONAL_BITMAP_DIFFERENCE,
+                    Lists.newArrayList(BitmapType.BITMAP, t, t), BitmapType.BITMAP, VarcharType.VARCHAR, true,
+                    true, false, true));
+            addBuiltin(AggregateFunction.createBuiltin(BITMAP_INTERSECT_COUNT_EACH_COLUMN,
+                    Lists.newArrayList(BitmapType.BITMAP, t, t), ArrayType.ARRAY_BIGINT, VarcharType.VARCHAR, true,
+                    true, false, true));
+            addBuiltin(AggregateFunction.createBuiltin(BITMAP_DIFFERENCE_COUNT_EACH_COLUMN,
+                    Lists.newArrayList(BitmapType.BITMAP, t, t), ArrayType.ARRAY_BIGINT, VarcharType.VARCHAR, true,
                     true, false, true));
         }
 
@@ -1459,6 +1585,16 @@ public class FunctionSet {
         addBuiltin(AggregateFunction.createBuiltin(DS_HLL_ESTIMATE,
                 Lists.newArrayList(VarbinaryType.VARBINARY), IntegerType.BIGINT, VarbinaryType.VARBINARY,
                 true, false, true));
+
+        addBuiltin(AggregateFunction.createBuiltin(DS_THETA_COMBINE,
+                Lists.newArrayList(VarbinaryType.VARBINARY), VarbinaryType.VARBINARY, VarbinaryType.VARBINARY,
+                true, false, true));
+
+        addBuiltin(AggregateFunction.createBuiltin(DS_THETA_INTERSECT_COND_AGG,
+                Lists.newArrayList(VarbinaryType.VARBINARY, IntegerType.INT), FloatType.DOUBLE, VarbinaryType.VARBINARY,
+                true, false, true));
+        // DS_THETA_ESTIMATE is registered as a scalar function via gensrc/script/functions.py.
+        // It deserializes a compact theta sketch row-by-row and returns the estimate as DOUBLE.
 
         // Sum
         registerBuiltinSumAggFunction(SUM);
@@ -1548,6 +1684,14 @@ public class FunctionSet {
                 IntegerType.INT, ArrayType.ARRAY_BIGINT, false, false, false));
 
         // analytic functions
+        Type coverageGeometry = AnyGeometryType.GEOMETRY;
+        AggregateFunction coverageTwo = AggregateFunction.createAnalyticBuiltin(ST_COVERAGE_SIMPLIFY,
+                Lists.newArrayList(coverageGeometry, FloatType.DOUBLE), coverageGeometry, VarbinaryType.VARBINARY);
+        addBuiltin(coverageTwo);
+        AggregateFunction coverageThree = AggregateFunction.createAnalyticBuiltin(ST_COVERAGE_SIMPLIFY,
+                Lists.newArrayList(coverageGeometry, FloatType.DOUBLE, BooleanType.BOOLEAN),
+                coverageGeometry, VarbinaryType.VARBINARY);
+        addBuiltin(coverageThree);
         // Rank
         addBuiltin(AggregateFunction.createAnalyticBuiltin(RANK,
                 Collections.emptyList(), IntegerType.BIGINT, VarbinaryType.VARBINARY));
@@ -1968,7 +2112,11 @@ public class FunctionSet {
                     Lists.newArrayList(type, FloatType.DOUBLE), type, VarbinaryType.VARBINARY,
                     false, false, false));
         }
+        // The BE has no string implementation of percentile_disc_lc.
         for (Type type : SORTABLE_TYPES) {
+            if (type.isStringType()) {
+                continue;
+            }
             addBuiltin(AggregateFunction.createBuiltin(FunctionSet.LC_PERCENTILE_DISC,
                     Lists.newArrayList(type, FloatType.DOUBLE), type, VarbinaryType.VARBINARY,
                     false, false, false));

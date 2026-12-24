@@ -19,19 +19,20 @@
 #include <vector>
 
 #include "column/column_access_path.h"
-#include "runtime/global_dict/types.h"
+#include "column/global_dict/types.h"
+#include "compute_env/runtime_range_pruner.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
-#include "storage/predicate_tree/predicate_tree.hpp"
-#include "storage/runtime_filter_predicate.h"
-#include "storage/runtime_range_pruner.h"
 #include "storage/seek_range.h"
 #include "storage/tablet_schema.h"
+#include "storage_primitive/predicate_tree/predicate_tree.hpp"
+#include "storage_primitive/runtime_filter_predicate.h"
 
 namespace starrocks {
 class Conditions;
 class KVStore;
 struct OlapReaderStatistics;
+struct RangeGroupTask;
 class RuntimeProfile;
 class RowCursor;
 class RuntimeState;
@@ -51,6 +52,9 @@ class RowsetReadOptions {
     using PredicateList = std::vector<const ColumnPredicate*>;
 
 public:
+    // Immutable query ownership clip, independent of the query range union.
+    std::shared_ptr<const RangeGroupTask> grouped_range_task;
+
     ReaderType reader_type = READER_QUERY;
     int chunk_size = DEFAULT_CHUNK_SIZE;
 
@@ -91,6 +95,10 @@ public:
 
     bool asc_hint = true;
 
+    // Whether a lake rowset whose segments do not overlap returns their iterators as one union iterator, or one
+    // iterator per segment for a caller that reads them through its own union (see lake::TabletReader).
+    bool union_segments = true;
+
     bool prune_column_after_index_filter = false;
     bool enable_gin_filter = false;
     bool has_preaggregation = true;
@@ -102,6 +110,7 @@ public:
     TTableSampleOptions sample_options;
     bool enable_join_runtime_filter_pushdown = false;
     bool enable_predicate_col_late_materialize = false;
+    bool has_predicate_above_iterator = false;
 };
 
 } // namespace starrocks

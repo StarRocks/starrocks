@@ -41,7 +41,11 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
+import com.starrocks.alter.AlterJobMgr;
 import com.starrocks.alter.AlterJobV2;
+import com.starrocks.authentication.AuthChannel;
+import com.starrocks.authentication.AuthCredentialKind;
+import com.starrocks.authentication.AuthCredentials;
 import com.starrocks.authentication.AuthenticationException;
 import com.starrocks.authentication.AuthenticationHandler;
 import com.starrocks.authentication.AuthenticationMgr;
@@ -63,6 +67,7 @@ import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
+import com.starrocks.catalog.PartitionAccessTimeMgr;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.PhysicalPartition;
@@ -79,6 +84,7 @@ import com.starrocks.catalog.system.information.AnalyzeStatusSystemTable;
 import com.starrocks.catalog.system.information.ColumnStatsUsageSystemTable;
 import com.starrocks.catalog.system.information.FeThreadsSystemTable;
 import com.starrocks.catalog.system.information.LoadsSystemTable;
+import com.starrocks.catalog.system.information.MaterializedViewRefreshJobsSystemTable;
 import com.starrocks.catalog.system.information.MaterializedViewsSystemTable;
 import com.starrocks.catalog.system.information.TablesSystemTable;
 import com.starrocks.catalog.system.information.TaskRunsSystemTable;
@@ -89,7 +95,6 @@ import com.starrocks.catalog.system.sys.RoleEdges;
 import com.starrocks.catalog.system.sys.SysFeLocks;
 import com.starrocks.catalog.system.sys.SysFeMemoryUsage;
 import com.starrocks.catalog.system.sys.SysObjectDependencies;
-import com.starrocks.cluster.ClusterNamespace;
 import com.starrocks.common.AlreadyExistsException;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.CaseSensibility;
@@ -115,9 +120,11 @@ import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.connector.statistics.ConnectorTableTriggerAnalyzeMgr;
 import com.starrocks.failpoint.FailPoint;
 import com.starrocks.failpoint.TriggerPolicy;
 import com.starrocks.http.BaseAction;
+import com.starrocks.http.rest.MetricsAction;
 import com.starrocks.http.rest.TransactionResult;
 import com.starrocks.http.rest.WarehouseInfosBuilder;
 import com.starrocks.journal.CheckpointException;
@@ -127,6 +134,9 @@ import com.starrocks.lake.compaction.CompactionMgr;
 import com.starrocks.leader.CheckpointController;
 import com.starrocks.leader.LeaderImpl;
 import com.starrocks.load.EtlJobType;
+import com.starrocks.load.LoadJobRedaction;
+import com.starrocks.load.LoadJobVisibility;
+import com.starrocks.load.LoadJobVisibility.VisibleTask;
 import com.starrocks.load.batchwrite.RequestLoadResult;
 import com.starrocks.load.batchwrite.TableId;
 import com.starrocks.load.loadv2.LoadJob;
@@ -144,6 +154,7 @@ import com.starrocks.load.streamload.StreamLoadInfo;
 import com.starrocks.load.streamload.StreamLoadKvParams;
 import com.starrocks.load.streamload.StreamLoadMgr;
 import com.starrocks.load.streamload.StreamLoadTask;
+import com.starrocks.metric.JsonMetricVisitor;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.planner.OlapTableSink;
 import com.starrocks.planner.SlotDescriptor;
@@ -159,6 +170,7 @@ import com.starrocks.qe.GlobalVariable;
 import com.starrocks.qe.ProxyContextManager;
 import com.starrocks.qe.QeProcessorImpl;
 import com.starrocks.qe.QueryStatisticsInfo;
+import com.starrocks.qe.ScanCredentialsRefresher;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.qe.scheduler.slot.LogicalSlot;
 import com.starrocks.qe.scheduler.warehouse.WarehouseQueryQueueMetrics;
@@ -174,6 +186,7 @@ import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlConnectContext;
 import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlConnectProcessor;
 import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlProxyQueryManager;
 import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlResultDescriptor;
+import com.starrocks.sql.LoadPlanner;
 import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.Authorizer;
@@ -188,6 +201,7 @@ import com.starrocks.sql.ast.ShowAlterStmt;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.ast.pipe.PipeName;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.staros.StarMgrServer;
@@ -236,6 +250,7 @@ import com.starrocks.thrift.TFeLocksReq;
 import com.starrocks.thrift.TFeLocksRes;
 import com.starrocks.thrift.TFeMemoryReq;
 import com.starrocks.thrift.TFeMemoryRes;
+import com.starrocks.thrift.TFeMetricsResult;
 import com.starrocks.thrift.TFeResult;
 import com.starrocks.thrift.TFetchResourceResult;
 import com.starrocks.thrift.TFinishCheckpointRequest;
@@ -263,6 +278,8 @@ import com.starrocks.thrift.TGetLoadTxnStatusRequest;
 import com.starrocks.thrift.TGetLoadTxnStatusResult;
 import com.starrocks.thrift.TGetLoadsParams;
 import com.starrocks.thrift.TGetLoadsResult;
+import com.starrocks.thrift.TGetPartitionAccessTimesRequest;
+import com.starrocks.thrift.TGetPartitionAccessTimesResponse;
 import com.starrocks.thrift.TGetPartitionsMetaRequest;
 import com.starrocks.thrift.TGetPartitionsMetaResponse;
 import com.starrocks.thrift.TGetProfileRequest;
@@ -308,6 +325,7 @@ import com.starrocks.thrift.TImmutablePartitionResult;
 import com.starrocks.thrift.TIsMethodSupportedRequest;
 import com.starrocks.thrift.TListConnectionRequest;
 import com.starrocks.thrift.TListConnectionResponse;
+import com.starrocks.thrift.TListMaterializedViewRefreshJobsResult;
 import com.starrocks.thrift.TListMaterializedViewStatusResult;
 import com.starrocks.thrift.TListPipeFilesInfo;
 import com.starrocks.thrift.TListPipeFilesParams;
@@ -347,12 +365,16 @@ import com.starrocks.thrift.TOlapTableIndexTablets;
 import com.starrocks.thrift.TOlapTablePartition;
 import com.starrocks.thrift.TOlapTablePartitionParam;
 import com.starrocks.thrift.TOlapTableTablet;
+import com.starrocks.thrift.TPartitionAccessTimeTableRef;
 import com.starrocks.thrift.TPartitionMeta;
 import com.starrocks.thrift.TPartitionMetaRequest;
 import com.starrocks.thrift.TPartitionMetaResponse;
+import com.starrocks.thrift.TPrivilegeRequirement;
 import com.starrocks.thrift.TQueryStatisticsInfo;
 import com.starrocks.thrift.TRefreshConnectionsRequest;
 import com.starrocks.thrift.TRefreshConnectionsResponse;
+import com.starrocks.thrift.TRefreshScanCredentialsRequest;
+import com.starrocks.thrift.TRefreshScanCredentialsResponse;
 import com.starrocks.thrift.TRefreshTableRequest;
 import com.starrocks.thrift.TRefreshTableResponse;
 import com.starrocks.thrift.TReleaseSlotRequest;
@@ -392,6 +414,9 @@ import com.starrocks.thrift.TTabletReshardJobsResponse;
 import com.starrocks.thrift.TTaskInfo;
 import com.starrocks.thrift.TTrackingLoadInfo;
 import com.starrocks.thrift.TTransactionStatus;
+import com.starrocks.thrift.TTriggerExternalAnalyzeRequest;
+import com.starrocks.thrift.TTriggerExternalAnalyzeResponse;
+import com.starrocks.thrift.TTriggerExternalAnalyzeTable;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.thrift.TUpdateExportTaskStatusRequest;
 import com.starrocks.thrift.TUpdateFailPointRequest;
@@ -411,18 +436,18 @@ import com.starrocks.transaction.TxnCommitAttachment;
 import com.starrocks.type.TypeSerializer;
 import com.starrocks.warehouse.Warehouse;
 import com.starrocks.warehouse.WarehouseInfo;
-import com.starrocks.warehouse.cngroup.CRAcquireContext;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.thrift.TBase;
 import org.apache.thrift.TException;
+import org.apache.thrift.TFieldIdEnum;
 import org.jetbrains.annotations.NotNull;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -454,6 +479,27 @@ import static com.starrocks.thrift.TStatusCode.SERVICE_UNAVAILABLE;
 // thrift protocol
 public class FrontendServiceImpl implements FrontendService.Iface {
     private static final Logger LOG = LogManager.getLogger(FrontendServiceImpl.class);
+    // Stands in for the passwd field when a load request is logged: with auth_type=bearer that field
+    // carries the caller's token, which must never reach a log file.
+    private static final String REDACTED_CREDENTIAL = "***";
+
+    /**
+     * A copy of a load request with its {@code passwd} field replaced, for a debug log line. The
+     * generated toString prints every field, and the credential field carries the caller's password
+     * or, with auth_type=bearer, its token. The field is found by name, so the helper works for every
+     * request struct that carries one, whatever its field id.
+     */
+    private static <T extends TBase<T, F>, F extends TFieldIdEnum> T withCredentialRedacted(T request) {
+        T copy = request.deepCopy();
+        for (short id = 1; id < 64; id++) {
+            F field = copy.fieldForId(id);
+            if (field != null && "passwd".equals(field.getFieldName())) {
+                copy.setFieldValue(field, REDACTED_CREDENTIAL);
+                break;
+            }
+        }
+        return copy;
+    }
 
     // Pending partition creation requests.
     // Key = "tableId_txnId_sortedNormalizedPartitionValues" -> CompletableFuture.
@@ -507,19 +553,18 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         LOG.debug("get db names: {}", dbNames);
 
         List<String> dbs = new ArrayList<>();
-        for (String fullName : dbNames) {
-            final String db = ClusterNamespace.getNameFromFullName(fullName);
+        for (String db : dbNames) {
             if (!PatternMatcher.matchPattern(params.getPattern(), db, matcher, caseSensitive)) {
                 continue;
             }
 
             try {
-                Authorizer.checkAnyActionOnOrInDb(context, catalogName, fullName);
+                Authorizer.checkAnyActionOnOrInDb(context, catalogName, db);
             } catch (AccessDeniedException e) {
                 continue;
             }
 
-            dbs.add(fullName);
+            dbs.add(db);
         }
         result.setDbs(dbs);
         return result;
@@ -600,7 +645,27 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     public TListMaterializedViewStatusResult listMaterializedViewStatus(TGetTablesParams params) throws TException {
         LOG.debug("get list table request: {}", params);
         ConnectContext context = new ConnectContext();
+        // When this is served for a BE schema scan (the non-FE-evaluated information_schema.materialized_views
+        // path, e.g. a LIKE predicate), the BE forwards the outer query's query_timeout. Install the context
+        // as thread-local and stamp its start time so SimpleExecutor.outerRemainingQueryTimeoutS() bounds the
+        // internal task_run_history read by query_timeout instead of statistic_collect_query_timeout.
+        if (params.isSetQuery_timeout() && params.getQuery_timeout() > 0) {
+            context.getSessionVariable().setQueryTimeoutS((int) params.getQuery_timeout());
+            context.setStartTime();
+            context.setThreadLocalInfo();
+            try {
+                return MaterializedViewsSystemTable.query(params, context);
+            } finally {
+                ConnectContext.remove();
+            }
+        }
         return MaterializedViewsSystemTable.query(params, context);
+    }
+
+    @Override
+    public TListMaterializedViewRefreshJobsResult listMaterializedViewRefreshJobs(TGetTasksParams params) throws TException {
+        ConnectContext context = new ConnectContext();
+        return MaterializedViewRefreshJobsSystemTable.query(params, context);
     }
 
     @Override
@@ -608,9 +673,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (!params.isSetUser_ident()) {
             throw new TException("missed user_identity");
         }
-        // TODO: check privilege
-        UserIdentity userIdentity = UserIdentityUtils.fromThrift(params.getUser_ident());
-
+        ConnectContext context = new ConnectContext();
+        UserIdentityUtils.setAuthInfoFromThrift(context, params.getUser_ident());
         PipeManager pm = GlobalStateMgr.getCurrentState().getPipeManager();
         Map<PipeId, Pipe> pipes = pm.getPipesUnlock();
         TListPipesResult result = new TListPipesResult();
@@ -618,6 +682,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             String databaseName = GlobalStateMgr.getCurrentState().getLocalMetastore().mayGetDb(pipe.getPipeId().getDbId())
                     .map(Database::getOriginName)
                     .orElse(null);
+            if (databaseName == null || !hasAnyActionOnPipe(context, databaseName, pipe.getName())) {
+                continue;
+            }
 
             TListPipesInfo row = new TListPipesInfo();
             row.setPipe_id(pipe.getPipeId().getId());
@@ -626,7 +693,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             row.setDatabase_name(databaseName);
             row.setState(pipe.getState().toString());
             row.setTable_name(Optional.ofNullable(pipe.getTargetTable()).map(TableName::toString).orElse(""));
-            row.setLast_error(pipe.getLastErrorInfo().toJson());
+            row.setLast_error(pipe.getLastErrorJson());
             row.setCreated_time(pipe.getCreatedTime());
 
             row.setLoad_status(pipe.getLoadStatus().toJson());
@@ -646,27 +713,33 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             throw new TException("missed user_identity");
         }
         LOG.info("listPipeFiles params={}", params);
-        // TODO: check privilege
-        UserIdentity userIdentity = UserIdentityUtils.fromThrift(params.getUser_ident());
+        ConnectContext context = new ConnectContext();
+        UserIdentityUtils.setAuthInfoFromThrift(context, params.getUser_ident());
         TListPipeFilesResult result = new TListPipeFilesResult();
         PipeManager pm = GlobalStateMgr.getCurrentState().getPipeManager();
-        Map<PipeId, Pipe> pipes = pm.getPipesUnlock();
         RepoAccessor repo = RepoAccessor.getInstance();
         List<PipeFileRecord> files = repo.listAllFiles();
+        // pipe id -> database name, empty if the caller holds no privilege on the pipe
+        Map<Long, Optional<String>> visiblePipes = new HashMap<>();
         for (PipeFileRecord record : files) {
-            TListPipeFilesInfo file = new TListPipeFilesInfo();
             Optional<Pipe> mayPipe = pm.mayGetPipe(record.pipeId);
             if (!mayPipe.isPresent()) {
                 LOG.warn("Pipe not found with id {}", record.pipeId);
+                continue;
+            }
+            Pipe pipe = mayPipe.get();
+            Optional<String> databaseName = visiblePipes.computeIfAbsent(record.pipeId, id ->
+                    GlobalStateMgr.getCurrentState().getLocalMetastore().mayGetDb(pipe.getDbAndName().first)
+                            .map(Database::getOriginName)
+                            .filter(db -> hasAnyActionOnPipe(context, db, pipe.getName())));
+            if (databaseName.isEmpty()) {
+                continue;
             }
 
+            TListPipeFilesInfo file = new TListPipeFilesInfo();
             file.setPipe_id(record.pipeId);
-            file.setDatabase_name(
-                    mayPipe.flatMap(p ->
-                                    GlobalStateMgr.getCurrentState().getLocalMetastore().mayGetDb(p.getDbAndName().first)
-                                            .map(Database::getOriginName))
-                            .orElse(""));
-            file.setPipe_name(mayPipe.map(Pipe::getName).orElse(""));
+            file.setDatabase_name(databaseName.get());
+            file.setPipe_name(pipe.getName());
 
             file.setFile_name(record.fileName);
             file.setFile_version(record.fileVersion);
@@ -689,6 +762,15 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         return result;
     }
 
+    private static boolean hasAnyActionOnPipe(ConnectContext context, String dbName, String pipeName) {
+        try {
+            Authorizer.checkAnyActionOnPipe(context, new PipeName(dbName, pipeName));
+            return true;
+        } catch (AccessDeniedException e) {
+            return false;
+        }
+    }
+
     @Override
     public TObjectDependencyRes listObjectDependencies(TObjectDependencyReq params) throws TException {
         return SysObjectDependencies.listObjectDependencies(params);
@@ -702,6 +784,30 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     @Override
     public TFeMemoryRes listFeMemoryUsage(TFeMemoryReq request) throws TException {
         return SysFeMemoryUsage.listFeMemoryUsage(request);
+    }
+
+    // information_schema.fe_metrics: return this FE's metrics as the JSON payload that the
+    // HTTP `/metrics?type=json` endpoint produces. Serving it over this Thrift RPC (instead of
+    // the BE scanner scraping the HTTP endpoint) keeps fe_metrics working regardless of
+    // `enable_http_auth` — the internal RPC needs no HTTP Basic credentials. FE process metrics
+    // have no per-object RBAC, so the RPC takes no arguments and there is nothing to authorize
+    // here.
+    @Override
+    public TFeMetricsResult getFeMetrics() throws TException {
+        TFeMetricsResult result = new TFeMetricsResult();
+        try {
+            JsonMetricVisitor visitor = new JsonMetricVisitor("starrocks_fe");
+            String json = MetricRepo.getMetric(visitor,
+                    new MetricsAction.RequestParams(false, false, false, false, false));
+            result.setJson_metrics(json);
+            result.setStatus(new TStatus(TStatusCode.OK));
+        } catch (Exception e) {
+            LOG.warn("get fe metrics failed", e);
+            TStatus status = new TStatus(TStatusCode.INTERNAL_ERROR);
+            status.setError_msgs(Lists.newArrayList(e.getMessage()));
+            result.setStatus(status);
+        }
+        return result;
     }
 
     @Override
@@ -913,12 +1019,21 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             // Only the target table's schema is read, so an intensive
             // IS-on-db + READ-on-table lock is sufficient; it lets concurrent
             // DDL/ALTER on other tables in the same db proceed.
+            // Skipped entirely for an external catalog: both ids come from MetadataMgr and are minted by the
+            // connector, so the lock guards no FE-owned state and, on a collision with the internal id space,
+            // would stall DDL on an unrelated internal table. Fail-closed via Table#isMetaLockTarget, which
+            // keeps the lock for a resource-mapping table rewritten in place under it.
+            boolean needLock = table.isMetaLockTarget();
             Locker locker = new Locker();
-            locker.lockTableWithIntensiveDbLock(db.getId(), table.getId(), LockType.READ);
+            if (needLock) {
+                locker.lockTableWithIntensiveDbLock(db.getId(), table.getId(), LockType.READ);
+            }
             try {
                 setColumnDesc(columns, table, limit, false, params.db, params.table_name);
             } finally {
-                locker.unLockTableWithIntensiveDbLock(db.getId(), table.getId(), LockType.READ);
+                if (needLock) {
+                    locker.unLockTableWithIntensiveDbLock(db.getId(), table.getId(), LockType.READ);
+                }
             }
         }
         return result;
@@ -1108,6 +1223,86 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     @Override
+    public TFeResult checkAuth(TAuthenticateParams request) throws TException {
+        TStatus status = new TStatus(TStatusCode.OK);
+        TFeResult result = new TFeResult(FrontendServiceVersion.V1, status);
+        if (request == null || !request.isSetPasswd()) {
+            status.setStatus_code(TStatusCode.NOT_AUTHORIZED);
+            status.addToError_msgs("missing authentication parameters");
+            return result;
+        }
+        // Bearer carries no declared user (the principal lives in the token), so only require
+        // `user` for basic. Only the Resource Server form of OAuth2 arrives here, i.e. a client
+        // that already holds an IdP token and presents it. The MySQL browser flow never reaches
+        // this RPC at all: its token arrives asynchronously through the OAuth2Action callback, not
+        // in TAuthenticateParams.
+        boolean isBearer = AuthCredentialKind.isBearer(request.getAuth_type());
+        if (!isBearer && !request.isSetUser()) {
+            status.setStatus_code(TStatusCode.NOT_AUTHORIZED);
+            status.addToError_msgs("missing authentication parameters");
+            return result;
+        }
+
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("checkAuth request user={} host={} requiredPriv={}",
+                    request.getUser(),
+                    request.isSetHost() ? request.getHost() : null,
+                    request.isSetRequired_privilege() ? request.getRequired_privilege() : null);
+        }
+
+        String host = request.isSetHost() ? request.getHost() : "";
+        try {
+            ConnectContext ctx = new ConnectContext();
+            // authenticate() populates ctx.currentUserIdentity + currentRoleIds (with group-derived roles),
+            // so we MUST NOT overwrite them afterward; doing so would drop LDAP/security-integration groups
+            // and the OPERATE/NODE checks below would falsely reject privileged callers.
+            AuthCredentials cred = isBearer
+                    ? AuthCredentials.ofBearer(request.getPasswd(), AuthChannel.THRIFT_GATEWAY, host)
+                    : AuthCredentials.ofPassword(request.getUser(), request.getPasswd(),
+                            AuthChannel.THRIFT_GATEWAY, host);
+            AuthenticationHandler.authenticate(ctx, cred);
+
+            // getRequired_privilege() can return null when a newer BE sends an enum value
+            // this FE doesn't know (TPrivilegeRequirement.findByValue returns null); guard
+            // before the switch so we reject cleanly instead of throwing NPE.
+            TPrivilegeRequirement requiredPriv = request.isSetRequired_privilege()
+                    ? request.getRequired_privilege() : TPrivilegeRequirement.NONE;
+            if (requiredPriv == null) {
+                LOG.warn("checkAuth received unknown required_privilege (enum int) from BE for user={}",
+                        request.getUser());
+                status.setStatus_code(TStatusCode.INTERNAL_ERROR);
+                status.addToError_msgs("auth verification failed");
+                return result;
+            }
+            switch (requiredPriv) {
+                case NONE:
+                    break;
+                case OPERATE:
+                    Authorizer.checkSystemAction(ctx, PrivilegeType.OPERATE);
+                    break;
+                case NODE:
+                    Authorizer.checkSystemAction(ctx, PrivilegeType.NODE);
+                    break;
+                default:
+                    LOG.warn("checkAuth hit default switch arm for required_privilege={} (FE enum out of sync)",
+                            requiredPriv);
+                    status.setStatus_code(TStatusCode.INTERNAL_ERROR);
+                    status.addToError_msgs("auth verification failed");
+                    return result;
+            }
+        } catch (AuthenticationException e) {
+            LOG.warn("checkAuth authentication failed for user={}: {}", request.getUser(), e.getMessage());
+            status.setStatus_code(TStatusCode.NOT_AUTHORIZED);
+            status.addToError_msgs("Access denied for " + request.getUser() + "@" + host);
+        } catch (AccessDeniedException e) {
+            LOG.warn("checkAuth privilege check failed for user={}: {}", request.getUser(), e.getMessage());
+            status.setStatus_code(TStatusCode.NOT_AUTHORIZED);
+            status.addToError_msgs("Access denied for " + request.getUser() + "@" + host);
+        }
+        return result;
+    }
+
+    @Override
     public TMasterOpResult forward(TMasterOpRequest params) throws TException {
         TNetworkAddress clientAddr = getClientAddr();
         Frontend fe = null;
@@ -1165,19 +1360,23 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         return new TNotifyForwardDeploymentFinishedRespone().setStatus(status);
     }
 
-    private UserIdentity checkPasswordAndLoadPriv(String user, String passwd, String db, String tbl,
+    private UserIdentity checkAuthAndLoadPriv(String user, String passwd, String authType, String db, String tbl,
                                           String clientIp) throws AuthenticationException {
         if (checkIsInternalLoad(user, passwd, db, tbl, clientIp)) {
             return UserIdentity.ROOT;
         }
-        UserIdentity currentUser = AuthenticationHandler.authenticate(new ConnectContext(), user, clientIp,
-                passwd.getBytes(StandardCharsets.UTF_8));
-        // check INSERT action on table
+        // A bearer kind means `passwd` holds an IdP token and no user was declared; otherwise it
+        // is an ordinary plaintext password.
+        AuthCredentials cred = AuthCredentialKind.isBearer(authType)
+                ? AuthCredentials.ofBearer(passwd, AuthChannel.THRIFT_LOAD, clientIp)
+                : AuthCredentials.ofPassword(user, passwd, AuthChannel.THRIFT_LOAD, clientIp);
+        ConnectContext authCtx = new ConnectContext();
+        UserIdentity currentUser = AuthenticationHandler.authenticate(authCtx, cred);
+        // check INSERT action on table, reusing the authenticated context so group-derived roles
+        // (e.g. INSERT granted via an LDAP/SI group mapping) are honored rather than user-only
+        // roles.
         try {
-            ConnectContext context = new ConnectContext();
-            context.setCurrentUserIdentity(currentUser);
-            context.setCurrentRoleIds(currentUser);
-            Authorizer.checkTableAction(context, db, tbl, PrivilegeType.INSERT);
+            Authorizer.checkTableAction(authCtx, db, tbl, PrivilegeType.INSERT);
         } catch (AccessDeniedException e) {
             throw new AuthenticationException(
                     "Access denied; you need (at least one of) the INSERT privilege(s) for this operation");
@@ -1228,14 +1427,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         String clientAddr = getClientAddrAsString();
         LOG.info("receive txn begin request, db: {}, tbl: {}, label: {}, backend: {}",
                 request.getDb(), request.getTbl(), request.getLabel(), clientAddr);
-        LOG.debug("txn begin request: {}", request);
+        LOG.debug("txn begin request: {}", () -> withCredentialRedacted(request));
 
         TLoadTxnBeginResult result = new TLoadTxnBeginResult();
-        // if current node is not master, reject the request
-        if (!GlobalStateMgr.getCurrentState().isLeader()) {
-            TStatus status = new TStatus(TStatusCode.INTERNAL_ERROR);
-            status.setError_msgs(Lists.newArrayList("current fe is not master"));
-            result.setStatus(status);
+        TStatus rejectStatus = rejectIfLeaderLoadTxnAdmissionClosed();
+        if (rejectStatus != null) {
+            result.setStatus(rejectStatus);
             return result;
         }
 
@@ -1273,8 +1470,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private long loadTxnBeginImpl(TLoadTxnBeginRequest request, String clientIp) throws Exception {
-        checkPasswordAndLoadPriv(request.getUser(), request.getPasswd(), request.getDb(),
-                request.getTbl(), request.getUser_ip());
+        UserIdentity authenticatedUser = checkAuthAndLoadPriv(request.getUser(),
+                request.getPasswd(), request.getAuth_type(), request.getDb(), request.getTbl(),
+                request.getUser_ip());
+        // A Bearer request declares no user (the BE sends an empty one; the principal lives in the
+        // token), so record the load under the user the token authenticated as.
+        String loadUser = AuthCredentialKind.isBearer(request.getAuth_type())
+                ? authenticatedUser.getUser() : request.getUser();
 
         // check txn
         long limit = Config.stream_load_max_txn_num_per_be;
@@ -1322,7 +1524,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         TransactionResult resp = new TransactionResult();
         StreamLoadMgr streamLoadManager = GlobalStateMgr.getCurrentState().getStreamLoadMgr();
         streamLoadManager.beginLoadTaskFromBackend(dbName, table.getName(), request.getLabel(), request.getRequest_id(),
-                request.getUser(), clientIp, timeoutSecond * 1000, resp, false, computeResource, backendId);
+                loadUser, clientIp, timeoutSecond * 1000, resp, false, computeResource, backendId,
+                request.isSetProcess_uid() ? request.getProcess_uid() : null);
         if (!resp.stateOK()) {
             LOG.warn(resp.msg);
             throw resp.getException();
@@ -1341,14 +1544,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         String clientAddr = getClientAddrAsString();
         LOG.debug("receive txn commit request. db: {}, tbl: {}, txn_id: {}, backend: {}",
                 request.getDb(), request.getTbl(), request.getTxnId(), clientAddr);
-        LOG.debug("txn commit request: {}", request);
+        LOG.debug("txn commit request: {}", () -> withCredentialRedacted(request));
 
         TLoadTxnCommitResult result = new TLoadTxnCommitResult();
-        // if current node is not master, reject the request
-        if (!GlobalStateMgr.getCurrentState().isLeader()) {
-            TStatus status = new TStatus(TStatusCode.INTERNAL_ERROR);
-            status.setError_msgs(Lists.newArrayList("current fe is not master"));
-            result.setStatus(status);
+        TStatus rejectStatus = rejectIfLeaderLoadTxnAdmissionClosed();
+        if (rejectStatus != null) {
+            result.setStatus(rejectStatus);
             return result;
         }
 
@@ -1384,7 +1585,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (request.isSetAuth_code()) {
             // TODO: find a way to check
         } else {
-            checkPasswordAndLoadPriv(request.getUser(), request.getPasswd(), request.getDb(),
+            checkAuthAndLoadPriv(request.getUser(), request.getPasswd(), request.getAuth_type(), request.getDb(),
                     request.getTbl(), request.getUser_ip());
         }
 
@@ -1407,6 +1608,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 TabletCommitInfo.fromThrift(request.getCommitInfos()),
                 TabletFailInfo.fromThrift(request.getFailInfos()),
                 timeoutMs, attachment);
+        // The transaction is committed even when it does not become visible in time, so the counters the backend
+        // reported are final. Record them before returning a publish timeout: the task still turns FINISHED when
+        // the transaction becomes visible, and information_schema.loads would otherwise show -1 for its rows.
+        GlobalStateMgr.getCurrentState().getStreamLoadMgr().setSyncStreamLoadState(request.getTxnId(), attachment, "");
         if (!ret) {
             // committed success but not visible
             status.setStatus_code(TStatusCode.PUBLISH_TIMEOUT);
@@ -1421,15 +1626,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         // if commit and publish is success, load can be regarded as success
         MetricRepo.COUNTER_LOAD_FINISHED.increase(1L);
-        if (null == attachment) {
-            return;
-        }
-        // collect table-level metrics
-        Table tbl = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), request.getTbl());
-        if (null == tbl) {
-            return;
-        }
-        GlobalStateMgr.getCurrentState().getStreamLoadMgr().setSyncStreamLoadState(request.getTxnId(), attachment, "");
     }
 
     @Override
@@ -1437,7 +1633,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         String clientAddr = getClientAddrAsString();
         LOG.debug("receive get txn status request. db: {}, tbl: {}, txn_id: {}, backend: {}",
                 request.getDb(), request.getTbl(), request.getTxnId(), clientAddr);
-        LOG.debug("get txn status request: {}", request);
+        LOG.debug("get txn status request: {}", () -> withCredentialRedacted(request));
 
         TGetLoadTxnStatusResult result = new TGetLoadTxnStatusResult();
         // if current node is not master, reject the request
@@ -1475,14 +1671,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         String clientAddr = getClientAddrAsString();
         LOG.debug("receive txn prepare request. db: {}, tbl: {}, txn_id: {}, backend: {}",
                 request.getDb(), request.getTbl(), request.getTxnId(), clientAddr);
-        LOG.debug("txn prepare request: {}", request);
+        LOG.debug("txn prepare request: {}", () -> withCredentialRedacted(request));
 
         TLoadTxnCommitResult result = new TLoadTxnCommitResult();
-        // if current node is not master, reject the request
-        if (!GlobalStateMgr.getCurrentState().isLeader()) {
-            TStatus status = new TStatus(TStatusCode.INTERNAL_ERROR);
-            status.setError_msgs(Lists.newArrayList("current fe is not master"));
-            result.setStatus(status);
+        TStatus rejectStatus = rejectIfLeaderLoadTxnAdmissionClosed();
+        if (rejectStatus != null) {
+            result.setStatus(rejectStatus);
             return result;
         }
 
@@ -1507,7 +1701,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (request.isSetAuth_code()) {
             // TODO: find a way to check
         } else {
-            checkPasswordAndLoadPriv(request.getUser(), request.getPasswd(), request.getDb(),
+            checkAuthAndLoadPriv(request.getUser(), request.getPasswd(), request.getAuth_type(), request.getDb(),
                     request.getTbl(), request.getUser_ip());
         }
 
@@ -1537,14 +1731,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         String clientAddr = getClientAddrAsString();
         LOG.debug("receive txn rollback request. db: {}, tbl: {}, txn_id: {}, reason: {}, backend: {}",
                 request.getDb(), request.getTbl(), request.getTxnId(), request.getReason(), clientAddr);
-        LOG.debug("txn rollback request: {}", request);
+        LOG.debug("txn rollback request: {}", () -> withCredentialRedacted(request));
 
         TLoadTxnRollbackResult result = new TLoadTxnRollbackResult();
-        // if current node is not master, reject the request
-        if (!GlobalStateMgr.getCurrentState().isLeader()) {
-            TStatus status = new TStatus(TStatusCode.INTERNAL_ERROR);
-            status.setError_msgs(Lists.newArrayList("current fe is not master"));
-            result.setStatus(status);
+        TStatus rejectStatus = rejectIfLeaderLoadTxnAdmissionClosed();
+        if (rejectStatus != null) {
+            result.setStatus(rejectStatus);
             return result;
         }
 
@@ -1570,11 +1762,31 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         return result;
     }
 
+    private TStatus rejectIfLeaderLoadTxnAdmissionClosed() {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        if (!globalStateMgr.isLeader()) {
+            return buildLoadTxnRejectStatus("current fe is not master");
+        }
+        if (globalStateMgr.isLeaderDemoting()) {
+            return buildLoadTxnRejectStatus("leader is demoting, submit log is not allowed");
+        }
+        if (!globalStateMgr.isLeaderWorkAdmissionOpen()) {
+            return buildLoadTxnRejectStatus("leader work admission is closed");
+        }
+        return null;
+    }
+
+    private TStatus buildLoadTxnRejectStatus(String message) {
+        TStatus status = new TStatus(TStatusCode.INTERNAL_ERROR);
+        status.setError_msgs(Lists.newArrayList(message));
+        return status;
+    }
+
     private void loadTxnRollbackImpl(TLoadTxnRollbackRequest request) throws StarRocksException {
         if (request.isSetAuth_code()) {
             // TODO: find a way to check
         } else {
-            checkPasswordAndLoadPriv(request.getUser(), request.getPasswd(), request.getDb(),
+            checkAuthAndLoadPriv(request.getUser(), request.getPasswd(), request.getAuth_type(), request.getDb(),
                     request.getTbl(), request.getUser_ip());
         }
         String dbName = request.getDb();
@@ -1598,7 +1810,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         LOG.debug("receive stream load put request. db:{}, tbl: {}, txn_id: {}, load id: {}, backend: {}",
                 request.getDb(), request.getTbl(), request.getTxnId(), DebugUtil.printId(request.getLoadId()),
                 clientAddr);
-        LOG.debug("stream load put request: {}", request);
+        LOG.debug("stream load put request: {}", () -> withCredentialRedacted(request));
 
         ConnectContext context = new ConnectContext();
         context.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
@@ -1610,10 +1822,31 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             context.setCurrentUserIdentity(res.getKey());
             context.setCurrentRoleIds(res.getKey());
         } else {
-            TAuthInfo auth = new TAuthInfo();
-            auth.setUser(request.getUser());
-            auth.setUser_ip(request.getUser_ip());
-            UserIdentityUtils.setAuthInfoFromThrift(context, auth);
+            // SI / ephemeral / Bearer users are not in the native user table, so
+            // getBestMatchedUserIdentity cannot resolve them. Authenticate the credential to
+            // recover the real identity (and group-derived roles) instead of guessing from the user
+            // name -- otherwise an SI/Bearer stream load that passed loadTxnBegin would still fail
+            // at the put/plan stage.
+            boolean resolved = false;
+            if (request.isSetPasswd()) {
+                try {
+                    AuthCredentials cred = AuthCredentialKind.isBearer(request.getAuth_type())
+                            ? AuthCredentials.ofBearer(request.getPasswd(), AuthChannel.THRIFT_LOAD, request.getUser_ip())
+                            : AuthCredentials.ofPassword(request.getUser(), request.getPasswd(),
+                                    AuthChannel.THRIFT_LOAD, request.getUser_ip());
+                    AuthenticationHandler.authenticate(context, cred);
+                    resolved = true;
+                } catch (AuthenticationException e) {
+                    LOG.warn("stream load put failed to resolve identity for user={}: {}",
+                            request.getUser(), e.getMessage());
+                }
+            }
+            if (!resolved) {
+                TAuthInfo auth = new TAuthInfo();
+                auth.setUser(request.getUser());
+                auth.setUser_ip(request.getUser_ip());
+                UserIdentityUtils.setAuthInfoFromThrift(context, auth);
+            }
         }
 
         TStreamLoadPutResult result = new TStreamLoadPutResult();
@@ -1683,19 +1916,85 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         try {
             StreamLoadInfo streamLoadInfo = StreamLoadInfo.fromTStreamLoadPutRequest(request, db);
-            StreamLoadPlanner planner = new StreamLoadPlanner(context, db, (OlapTable) table, streamLoadInfo);
-            TExecPlanFragmentParams plan = planner.plan(streamLoadInfo.getId());
 
-            StreamLoadTask streamLoadTask = GlobalStateMgr.getCurrentState().getStreamLoadMgr().
-                    getSyncSteamLoadTaskByTxnId(request.getTxnId());
-            if (streamLoadTask == null) {
-                throw new StarRocksException("can not find stream load task by txnId " + request.getTxnId());
+            TExecPlanFragmentParams plan;
+            Coordinator coord;
+            StreamLoadTask streamLoadTask;
+            // Only take the pipeline path when the requesting BE id is known, so the scan can be
+            // pinned to the BE that owns the StreamLoadPipe. Otherwise fall back to the legacy path.
+            if (Config.enable_pipeline_stream_load && request.isSetBackend_id()) {
+                // The pipeline LoadPlanner needs the task's id + label, so look it up before planning.
+                streamLoadTask = GlobalStateMgr.getCurrentState().getStreamLoadMgr()
+                        .getSyncSteamLoadTaskByTxnId(request.getTxnId());
+                if (streamLoadTask == null) {
+                    throw new StarRocksException("can not find stream load task by txnId " + request.getTxnId());
+                }
+                // Resource-group resolution on the pipeline path reads ctx.getQualifiedUser();
+                // set it here (pipeline path only, so the legacy path is unchanged). A Bearer
+                // request declares no user, and authenticating its token already set the real one.
+                if (!AuthCredentialKind.isBearer(request.getAuth_type())) {
+                    context.setQualifiedUser(request.getUser());
+                }
+                // The LoadPlanner/JobSpec path derives query_globals.time_zone from the context
+                // session variable, not from streamLoadInfo; set it so the load honors its timezone.
+                context.getSessionVariable().setTimeZone(streamLoadInfo.getTimezone());
+                // Run the classic synchronous stream load on the pipeline engine. Reuse LoadPlanner
+                // (the pipeline-correct planner used by the transaction stream load) so the FILE_STREAM
+                // scan range is assigned as a pipeline morsel, then materialize a single BE-local
+                // TExecPlanFragmentParams WITHOUT an RPC deploy; the receiving BE runs it in-process
+                // (params.is_pipeline routes it to the pipeline engine in StreamLoadOrchestrator).
+                LoadPlanner loadPlanner = new LoadPlanner(streamLoadTask.getId(), streamLoadInfo.getId(),
+                        request.getTxnId(), db.getId(), dbName, (OlapTable) table, streamLoadInfo.isStrictMode(),
+                        streamLoadInfo.getTimezone(), streamLoadInfo.isPartialUpdate(), context, null,
+                        streamLoadInfo.getLoadMemLimit(), streamLoadInfo.getExecMemLimit(), streamLoadInfo.getNegative(),
+                        1, streamLoadInfo.getColumnExprDescs(), streamLoadInfo, streamLoadTask.getLabel(),
+                        streamLoadInfo.getTimeout());
+                loadPlanner.setSyncStreamLoad(true);
+                loadPlanner.setPartialUpdateMode(streamLoadInfo.getPartialUpdateMode());
+                // Pin the scan to the BE that received the HTTP body and owns the pipe
+                // (backend_id is guaranteed set by the branch condition above).
+                loadPlanner.setSyncStreamLoadBackendId(request.getBackend_id());
+                loadPlanner.plan();
+                DefaultCoordinator streamLoadCoord =
+                        (DefaultCoordinator) getCoordinatorFactory().createStreamLoadScheduler(loadPlanner);
+                plan = streamLoadCoord.buildLocalStreamLoadParams();
+                // Carry over load-specific query options the LoadPlanner/JobSpec path does not set
+                // (it reads them from a session-variable map we do not pass), matching legacy StreamLoadPlanner.
+                plan.query_options.setLoad_transmission_compression_type(
+                        streamLoadInfo.getTransmisionCompressionType());
+                plan.query_options.setLog_rejected_record_num(streamLoadInfo.getLogRejectedRecordNum());
+                // Honor table-level / session load-profile collection (matching legacy StreamLoadPlanner),
+                // with the same collect-interval throttle. The pipeline engine reports the profile to the
+                // coordinator, which StreamLoadTask surfaces to ProfileManager on commit.
+                boolean enableLoadProfile = ((OlapTable) table).enableLoadProfile()
+                        || context.getSessionVariable().isEnableLoadProfile();
+                if (Config.load_profile_collect_interval_second > 0
+                        && System.currentTimeMillis() - ((OlapTable) table).getLastCollectProfileTime()
+                                < Config.load_profile_collect_interval_second * 1000) {
+                    enableLoadProfile = false;
+                }
+                if (enableLoadProfile) {
+                    plan.query_options.setEnable_profile(true);
+                    plan.query_options.setLoad_profile_collect_second(
+                            Config.stream_load_profile_collect_threshold_second);
+                    ((OlapTable) table).updateLastCollectProfileTime();
+                }
+                coord = streamLoadCoord;
+            } else {
+                // Legacy path: plan first so a column-map / analysis error surfaces before the task
+                // lookup (relied on by FrontendServiceImplTest.testStreamLoadPutColumnMapException).
+                StreamLoadPlanner planner = new StreamLoadPlanner(context, db, (OlapTable) table, streamLoadInfo);
+                plan = planner.plan(streamLoadInfo.getId());
+                coord = getCoordinatorFactory().createSyncStreamLoadScheduler(planner, getClientAddr());
+                streamLoadTask = GlobalStateMgr.getCurrentState().getStreamLoadMgr()
+                        .getSyncSteamLoadTaskByTxnId(request.getTxnId());
+                if (streamLoadTask == null) {
+                    throw new StarRocksException("can not find stream load task by txnId " + request.getTxnId());
+                }
             }
-
             streamLoadTask.setTUniqueId(request.getLoadId());
-
-            Coordinator coord = getCoordinatorFactory().createSyncStreamLoadScheduler(planner, getClientAddr());
             streamLoadTask.setCoordinator(coord);
+            streamLoadTask.markLoadingStarted();
             try {
                 QeProcessorImpl.INSTANCE.registerQuery(streamLoadInfo.getId(), coord);
             } catch (AlreadyExistsException e) {
@@ -1737,8 +2036,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             if (isAuthorizedByInternalToken(request.getInternal_token(), request.getDb(), request.getTbl())) {
                 userIdentity = UserIdentity.ROOT;
             } else {
-                userIdentity = checkPasswordAndLoadPriv(request.getUser(), request.getPasswd(), request.getDb(),
-                        request.getTbl(), request.getUser_ip());
+                userIdentity = checkAuthAndLoadPriv(request.getUser(), request.getPasswd(),
+                        request.getAuth_type(), request.getDb(), request.getTbl(), request.getUser_ip());
             }
             TableId tableId = new TableId(request.getDb(), request.getTbl());
             StreamLoadKvParams params = new StreamLoadKvParams(request.getParams());
@@ -1781,6 +2080,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             String catalog = request.getCatalog_name();
             String db = request.getDb_name();
             String table = request.getTable_name();
+            if (request.isInvalidate_only()) {
+                // The sender committed to the table and waits for this; drop the cached copy, load nothing
+                GlobalStateMgr.getCurrentState().getMetadataMgr().invalidateCachedTable(catalog, db, table);
+                LOG.info("Invalidated cached external table {}.{}.{}", catalog, db, table);
+                return new TRefreshTableResponse(new TStatus(TStatusCode.OK));
+            }
             List<String> partitions = request.getPartitions() == null ? new ArrayList<>() : request.getPartitions();
             LOG.info("Start to refresh external table {}.{}.{}.{}", catalog, db, table, partitions);
             GlobalStateMgr.getCurrentState().refreshExternalTable(new ConnectContext(),
@@ -1792,6 +2097,35 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             status.setError_msgs(Lists.newArrayList(e.getMessage()));
             return new TRefreshTableResponse(status);
         }
+    }
+
+    @Override
+    public TRefreshScanCredentialsResponse refreshScanCredentials(TRefreshScanCredentialsRequest request)
+            throws TException {
+        return ScanCredentialsRefresher.refresh(request);
+    }
+
+    // A follower's query found external table statistics missing or expired; the leader runs the analyze. Only
+    // buffered here, the trigger analyze scheduler resolves and queues the tables.
+    @Override
+    public TTriggerExternalAnalyzeResponse triggerExternalAnalyze(TTriggerExternalAnalyzeRequest request)
+            throws TException {
+        TTriggerExternalAnalyzeResponse response = new TTriggerExternalAnalyzeResponse();
+        if (!GlobalStateMgr.getCurrentState().isLeader()) {
+            TStatus status = new TStatus(TStatusCode.CANCELLED);
+            status.addToError_msgs("current node is not leader");
+            response.setStatus(status);
+            return response;
+        }
+        if (request != null && request.isSetTables()) {
+            ConnectorTableTriggerAnalyzeMgr mgr = GlobalStateMgr.getCurrentState().getConnectorTableTriggerAnalyzeMgr();
+            for (TTriggerExternalAnalyzeTable table : request.getTables()) {
+                mgr.addTriggeredColumns(table.getTable_uuid(), table.getColumns());
+                mgr.addTriggeredHistogramColumns(table.getTable_uuid(), table.getHistogram_columns());
+            }
+        }
+        response.setStatus(new TStatus(OK));
+        return response;
     }
 
     @Override
@@ -1839,7 +2173,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     // PrivPredicate.LOAD on the given tables. The implementation is similar with that
     // of stream load, and you can refer to RestBaseAction#execute and LoadAction#executeWithoutPassword
     // to know more about the related part.
-    static TStatus checkPasswordAndLoadPrivilege(TAuthenticateParams authParams) {
+    static TStatus checkAuthAndExternalTablePriv(TAuthenticateParams authParams) {
         if (authParams == null) {
             LOG.debug("received null TAuthenticateParams");
             return new TStatus(TStatusCode.OK);
@@ -1856,11 +2190,21 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 " target cluster if you don't want to check the authorization and privilege.";
 
         // 1. check user and password
-        UserIdentity userIdentity;
+        ConnectContext context = new ConnectContext();
         try {
-            BaseAction.ActionAuthorizationInfo authInfo = BaseAction.parseAuthInfo(
-                    authParams.getUser(), authParams.getPasswd(), authParams.getHost());
-            userIdentity = BaseAction.checkPassword(authInfo);
+            // The external-table check comes in over the BE->FE gateway RPC and always carries a
+            // plaintext password. Strip a "user@host" form the same way the HTTP Basic parser does.
+            String user = authParams.getUser();
+            String[] elements = user == null ? new String[0] : user.split("@");
+            if (elements.length == 2) {
+                user = elements[0];
+            }
+            // Form B on purpose: authenticate onto the very context the privilege check below uses,
+            // so roles derived from LDAP / security-integration groups survive. Handing back only a
+            // UserIdentity and rebuilding a context would drop them and reject users whose INSERT
+            // comes from a group mapping.
+            BaseAction.checkCredential(context, AuthCredentials.ofPassword(
+                    user, authParams.getPasswd(), AuthChannel.THRIFT_GATEWAY, authParams.getHost()));
         } catch (Exception e) {
             LOG.warn("Failed to check TAuthenticateParams [user: {}, host: {}, db: {}, tables: {}]",
                     authParams.user, authParams.getHost(), authParams.getDb_name(), authParams.getTable_names(), e);
@@ -1874,9 +2218,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         try {
             String dbName = authParams.getDb_name();
             for (String tableName : authParams.getTable_names()) {
-                ConnectContext context = new ConnectContext();
-                context.setCurrentUserIdentity(userIdentity);
-                context.setCurrentRoleIds(userIdentity);
                 Authorizer.checkTableAction(context, dbName, tableName, PrivilegeType.INSERT);
             }
             return new TStatus(TStatusCode.OK);
@@ -1891,7 +2232,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TBeginRemoteTxnResponse beginRemoteTxn(TBeginRemoteTxnRequest request) throws TException {
-        TStatus status = checkPasswordAndLoadPrivilege(request.getAuth_info());
+        TStatus status = checkAuthAndExternalTablePriv(request.getAuth_info());
         if (status.getStatus_code() != TStatusCode.OK) {
             TBeginRemoteTxnResponse response = new TBeginRemoteTxnResponse();
             response.setStatus(status);
@@ -1974,6 +2315,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     public TImmutablePartitionResult updateImmutablePartition(TImmutablePartitionRequest request) throws TException {
         LOG.debug("Receive update immutable partition: {}", request);
 
+        TStatus notLeader = rejectIfNotActiveLeader("updateImmutablePartition", request.getTxn_id());
+        if (notLeader != null) {
+            TImmutablePartitionResult refused = new TImmutablePartitionResult();
+            refused.setStatus(notLeader);
+            return refused;
+        }
+
         TImmutablePartitionResult result;
         try {
             result = updateImmutablePartitionInternal(request);
@@ -2040,38 +2388,44 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<TTabletLocation> tablets = Lists.newArrayList();
         Set<Long> updatePartitionIds = Sets.newHashSet();
 
-        SystemInfoService systemInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
-        long warehouseId = WarehouseManager.DEFAULT_WAREHOUSE_ID;
-        if (request.isSetBackend_id()) {
-            warehouseId = Utils.getWarehouseIdByNodeId(systemInfo, request.getBackend_id())
-                    .orElse(WarehouseManager.DEFAULT_WAREHOUSE_ID);
-        }
-        // TODO(ComputeResource): support more better compute resource acquiring.
+        // The whole load transaction runs on a single compute resource (worker group). The new
+        // sub-partition shards, the tablet locations, and the nodes_info built below must all be
+        // derived from this same resource; otherwise a tablet location may reference a compute node
+        // that is absent from nodes_info and the BE reports "Unknown node_id". This mirrors the
+        // self-consistent handling on the create-partition path (buildCreatePartitionResponse).
+        final ComputeResource computeResource = txnState.getComputeResource();
         final WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
-        final CRAcquireContext acquireContext = CRAcquireContext.of(warehouseId);
-        final ComputeResource computeResource = warehouseManager.acquireComputeResource(acquireContext);
+        // Validate the resource before mutating any metadata below, so an unavailable worker group
+        // fails fast instead of leaving partitions marked immutable with no replacement created.
+        if (!warehouseManager.isResourceAvailable(computeResource)) {
+            errorStatus.setError_msgs(Lists.newArrayList(
+                    "No available worker group for warehouse " + computeResource));
+            result.setStatus(errorStatus);
+            return result;
+        }
 
         // immute partitions and create new sub partitions
         for (Long id : request.partition_ids) {
-            PhysicalPartition p = table.getPhysicalPartition(id);
-            if (p == null) {
-                LOG.warn("physical partition id {} does not exist", id);
-                continue;
-            }
-            Partition partition = olapTable.getPartition(p.getParentId());
-            if (partition == null) {
-                LOG.warn("partition id {} does not exist", p.getParentId());
-                continue;
-            }
-            updatePartitionIds.add(p.getParentId());
-            p.setImmutable(true);
-
+            Partition partition;
             List<PhysicalPartition> mutablePartitions;
-            // Reads sub-partitions of one known table; intensive table READ
+            // Reads the partition maps and sub-partitions of one known table; intensive table READ
             // (IS-on-db + READ-on-table) is enough. Acquire before try so a
             // failed acquire does not trigger an unlock of an unheld lock.
             locker.lockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
             try {
+                PhysicalPartition p = table.getPhysicalPartition(id);
+                if (p == null) {
+                    LOG.warn("physical partition id {} does not exist", id);
+                    continue;
+                }
+                partition = olapTable.getPartition(p.getParentId());
+                if (partition == null) {
+                    LOG.warn("partition id {} does not exist", p.getParentId());
+                    continue;
+                }
+                updatePartitionIds.add(p.getParentId());
+                p.setImmutable(true);
+
                 mutablePartitions = partition.getSubPartitions().stream()
                         .filter(physicalPartition -> !physicalPartition.isImmutable())
                         .collect(Collectors.toList());
@@ -2084,17 +2438,23 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
         }
 
+        // Multi-node write, resolved the same way as on the create-partition path
+        // (buildCreatePartitionResponse): the width this table's plan recorded, and the nodes alive now.
+        final int writerWidth = txnState.getMultiNodeWriteWidth(olapTable.getId());
+        final List<Long> writerCandidates = writerWidth > 1
+                ? OlapTableSink.resolveWriterCandidates(warehouseManager, computeResource)
+                : Collections.emptyList();
+
         // return all mutable partitions
         for (Long id : updatePartitionIds) {
-            Partition partition = olapTable.getPartition(id);
-            if (partition == null) {
-                LOG.warn("partition id {} does not exist", id);
-                continue;
-            }
-
             long mutablePartitionNum = 0;
             locker.lockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
             try {
+                Partition partition = olapTable.getPartition(id);
+                if (partition == null) {
+                    LOG.warn("partition id {} does not exist", id);
+                    continue;
+                }
                 for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
                     if (physicalPartition.isImmutable()) {
                         continue;
@@ -2107,7 +2467,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     TOlapTablePartition tPartition = new TOlapTablePartition();
                     tPartition.setId(physicalPartition.getId());
                     buildPartitions(olapTable, physicalPartition, partitions, tPartition, txnState);
-                    buildTablets(physicalPartition, tablets, olapTable, computeResource, txnState);
+                    buildTablets(physicalPartition, tablets, olapTable, computeResource, txnState,
+                            writerWidth, writerCandidates);
                 }
             } finally {
                 locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
@@ -2116,9 +2477,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         result.setPartitions(partitions);
         result.setTablets(tablets);
 
-        // build nodes
-        // TODO(ComputeResource): support more better compute resource acquiring.
-        TNodesInfo nodesInfo = GlobalStateMgr.getCurrentState().createNodesInfo(WarehouseManager.DEFAULT_RESOURCE,
+        // build nodes from the same compute resource used for the tablet locations above, so every
+        // location node id is guaranteed to be present in nodes_info.
+        TNodesInfo nodesInfo = GlobalStateMgr.getCurrentState().createNodesInfo(computeResource,
                 GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo());
         result.setNodes(nodesInfo.nodes);
         result.setStatus(new TStatus(OK));
@@ -2201,18 +2562,36 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private static void buildTablets(PhysicalPartition physicalPartition, List<TTabletLocation> tablets,
-                                     OlapTable olapTable, ComputeResource computeResource, TransactionState txnState)
+                                     OlapTable olapTable, ComputeResource computeResource, TransactionState txnState,
+                                     int writerWidth, List<Long> writerCandidates)
             throws StarRocksException {
         final WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
         int quorum = olapTable.getPartitionInfo().getQuorumNum(physicalPartition.getParentId(), olapTable.writeQuorum());
         for (MaterializedIndex index : txnState.getPartitionLoadedIndexes(olapTable.getId(), physicalPartition)) {
             if (olapTable.isCloudNativeTable()) {
+                int tabletCount = index.getTablets().size();
                 for (Tablet tablet : index.getTablets()) {
+                    // Every sink instance of the load sends this RPC on its own, and each response
+                    // lists every mutable sub-partition, including ones an earlier call created. Key-hash
+                    // routing needs all instances to see the SAME node list for a tablet, so the first
+                    // answer for a tablet is kept for the rest of the transaction, as the create-partition
+                    // path does. BE keeps the first location it gets for a tablet, so answering a tablet the
+                    // sink already knows from its plan changes nothing there.
+                    TTabletLocation cached = txnState.getTabletIdToTTabletLocation().get(tablet.getId());
+                    if (cached != null) {
+                        tablets.add(cached);
+                        continue;
+                    }
                     try {
                         // use default warehouse nodes
                         ComputeNode computeNode = warehouseManager.getComputeNodeAssignedToTablet(computeResource,
                                 tablet.getId());
-                        tablets.add(new TTabletLocation(tablet.getId(), Collections.singletonList(computeNode.getId())));
+                        TTabletLocation tabletLocation = new TTabletLocation(tablet.getId(),
+                                OlapTableSink.buildRuntimePartitionNodeIds(computeNode.getId(), writerCandidates,
+                                        writerWidth, tabletCount, tablet.getId()));
+                        TTabletLocation previous =
+                                txnState.getTabletIdToTTabletLocation().putIfAbsent(tablet.getId(), tabletLocation);
+                        tablets.add(previous != null ? previous : tabletLocation);
                     } catch (Exception exception) {
                         throw new StarRocksException("Check if any backend is down or not. tablet_id: " + tablet.getId());
                     }
@@ -2247,6 +2626,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         LOG.info("Receive create partition: {}", request);
 
+        TStatus notLeader = rejectIfNotActiveLeader("createPartition", request.getTxn_id());
+        if (notLeader != null) {
+            TCreatePartitionResult refused = new TCreatePartitionResult();
+            refused.setStatus(notLeader);
+            return refused;
+        }
+
         TCreatePartitionResult result;
         try {
             if (partitionRequestNum.incrementAndGet() >= Config.thrift_server_max_worker_threads / 4) {
@@ -2272,6 +2658,25 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
 
         return result;
+    }
+
+    /**
+     * A partition request changes the catalog and the load's transaction state, which only the leader may do. Returns
+     * {@code LEADER_TRANSFERRED} unless this FE holds the active leader lease, so that a follower, or a newly elected
+     * leader that has not opened leader work yet, refuses the request and the BE sends it again to the leader address
+     * it reads then. Returns {@code null} when the request may go on. The check covers admission only: a request
+     * admitted here runs on if this FE loses leadership while it waits.
+     */
+    private static TStatus rejectIfNotActiveLeader(String rpc, long txnId) {
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        if (state.isLeaderLeaseValid(state.captureLeaderLease())) {
+            return null;
+        }
+        LOG.info("Refuse {} for txn_id={}: this FE is not the leader", rpc, txnId);
+        TStatus status = new TStatus(TStatusCode.LEADER_TRANSFERRED);
+        status.setError_msgs(Lists.newArrayList(
+                String.format("txn_id=%d: this FE is not the leader, please retry against the leader", txnId)));
+        return status;
     }
 
     @NotNull
@@ -2438,7 +2843,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         // Step 2: Validate transaction state
         TransactionState txnState = state.getGlobalTransactionMgr().getTransactionState(db.getId(), txnId);
-        TCreatePartitionResult errorResult = validateTransactionState(txnState, txnId, tableId, olapTable.getName());
+        TCreatePartitionResult errorResult =
+                validateTransactionState(txnState, txnId, tableId, olapTable.getName(), creatingPartitionNames);
         metrics.recordValidateTxnState();
         if (errorResult != null) {
             return errorResult;
@@ -2544,13 +2950,23 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         return new ValidatedTableInfo(db, olapTable);
     }
 
+    /**
+     * Validate the transaction and the per-load partition budget.
+     *
+     * <p>The budget is counted over the partitions this transaction would have touched once the request is
+     * served, i.e. the union of the partitions already cached on the transaction and {@code creatingPartitionNames}.
+     */
     private static TCreatePartitionResult validateTransactionState(TransactionState txnState, long txnId,
-                                                                   long tableId, String tableName) {
+                                                                   long tableId, String tableName,
+                                                                   Set<String> creatingPartitionNames) {
         if (txnState == null) {
             return buildErrorResult(String.format("automatic create partition failed. error: txn %d not exist", txnId));
         }
 
-        if (txnState.getPartitionNameToTPartition(tableId).size() > Config.max_partitions_in_one_batch) {
+        ConcurrentMap<String, TOlapTablePartition> cachedPartitions = txnState.getPartitionNameToTPartition(tableId);
+        long partitionNumAfterRequest = cachedPartitions.size()
+                + creatingPartitionNames.stream().filter(name -> !cachedPartitions.containsKey(name)).count();
+        if (partitionNumAfterRequest > Config.max_partitions_in_one_batch) {
             return buildErrorResult(String.format(
                     "Table %s automatic create partition failed. error: partitions in one batch exceed limit %d," +
                             "You can modify this restriction on by setting max_partitions_in_one_batch larger.",
@@ -2623,9 +3039,17 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     " already create partition failed");
         }
 
+        boolean newInnerCtx = ConnectContext.get() == null;
         ConnectContext ctx = Util.getOrCreateInnerContext();
         if (txnState.getWarehouseId() != WarehouseManager.DEFAULT_WAREHOUSE_ID) {
             ctx.setCurrentWarehouseId(txnState.getWarehouseId());
+            if (newInnerCtx) {
+                // setCurrentWarehouseId replaces sessionVariable with a clone of the global
+                // default, discarding ConnectContext.buildInner's MV-rewrite override. Only
+                // re-apply when the context is freshly created so we don't mutate a reused
+                // user session.
+                ctx.getSessionVariable().setEnableMaterializedViewRewrite(false);
+            }
         }
 
         // Run analyzer first so that system partitions enclosed by existing partitions
@@ -2681,8 +3105,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
 
             if (olapTable.getState() == OlapTable.OlapTableState.SCHEMA_CHANGE) {
-                LOG.info("cancel schema change for automatic create partition txn_id={}", txnId);
-                cancelAlterJob(state, db, olapTable, ShowAlterStmt.AlterType.COLUMN, errMsg);
+                if (Config.enable_concurrent_add_partition_during_alter
+                        && AlterJobMgr.unfinishedAlterJobsAllowConcurrentPartitionCreation(olapTable.getId())) {
+                    LOG.info("skip cancelling alter job for automatic partition creation, jobs tolerate "
+                            + "concurrent partition creation. txn_id={} table={}", txnId, olapTable.getName());
+                } else {
+                    LOG.info("cancel schema change for automatic create partition txn_id={}", txnId);
+                    cancelAlterJob(state, db, olapTable, ShowAlterStmt.AlterType.COLUMN, errMsg);
+                }
             }
         } catch (Exception e) {
             LOG.warn("cancel schema change or rollup failed. error: {}", e.getMessage());
@@ -2805,6 +3235,17 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             result.setStatus(errorStatus);
             return result;
         }
+        // Multi-node write: the width OlapTableSink.createLocation resolved for THIS table when this
+        // load was planned, and the nodes alive now to spend it on. A load long enough to create a
+        // partition can outlive the node list it was planned against, so the candidates are resolved
+        // here rather than carried. Both are left at their no-spread values unless that table's plan
+        // recorded a width, which it does only for a table whose own sink also carries
+        // enable_multi_node_write -- see TransactionState. Asking per table matters because one
+        // transaction can carry several and only some of them may be eligible.
+        final int writerWidth = txnState.getMultiNodeWriteWidth(olapTable.getId());
+        final List<Long> writerCandidates = writerWidth > 1
+                ? OlapTableSink.resolveWriterCandidates(warehouseManager, computeResource)
+                : Collections.emptyList();
         for (String partitionName : partitionNames) {
             // get partition info from snapshot
             TOlapTablePartition tPartition = txnState.getPartitionNameToTPartition(olapTable.getId()).get(partitionName);
@@ -2837,6 +3278,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             for (MaterializedIndex index :
                     txnState.getPartitionLoadedIndexesWithoutLock(olapTable.getId(), physicalPartition)) {
                 if (olapTable.isCloudNativeTable()) {
+                    int tabletCount = index.getTablets().size();
                     for (Tablet tablet : index.getTablets()) {
                         try {
                             // use default warehouse nodes
@@ -2848,8 +3290,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                                 result.setStatus(errorStatus);
                                 return result;
                             }
+                            // One node unless this load spreads a tablet's write, which is the whole reason
+                            // a brand-new partition -- typically one tablet, since its data boundaries have
+                            // not been seen yet -- would otherwise funnel through a single node for the rest
+                            // of the load.
                             TTabletLocation tabletLocation = new TTabletLocation(tablet.getId(),
-                                    Collections.singletonList(computeNodeId));
+                                    OlapTableSink.buildRuntimePartitionNodeIds(computeNodeId, writerCandidates,
+                                            writerWidth, tabletCount, tablet.getId()));
                             tablets.add(tabletLocation);
                             txnState.getTabletIdToTTabletLocation().put(tablet.getId(), tabletLocation);
                         } catch (Exception exception) {
@@ -2989,6 +3436,23 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     @Override
     public TGetPartitionsMetaResponse getPartitionsMeta(TGetPartitionsMetaRequest request) throws TException {
         return InformationSchemaDataSource.generatePartitionsMetaResponse(request);
+    }
+
+    @Override
+    public TGetPartitionAccessTimesResponse getPartitionAccessTimes(TGetPartitionAccessTimesRequest request)
+            throws TException {
+        TGetPartitionAccessTimesResponse response = new TGetPartitionAccessTimesResponse();
+        PartitionAccessTimeMgr accessTimeMgr = GlobalStateMgr.getCurrentState().getPartitionAccessTimeMgr();
+        Map<Long, Long> result = new HashMap<>();
+        List<TPartitionAccessTimeTableRef> tables = request.getTables();
+        // When access-time collection is disabled this FE contributes nothing; return an empty (OK) response
+        // so a peer's aggregation still sees a successful reply.
+        if (tables != null && Config.enable_collect_partition_access_time) {
+            result.putAll(accessTimeMgr.getLocalAccessTimes(tables));
+        }
+        response.setPartition_id_to_access_time_ms(result);
+        response.setStatus(new TStatus(TStatusCode.OK));
+        return response;
     }
 
     @Override
@@ -3154,12 +3618,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         LOG.debug("Receive getRoutineLoadJobs: {}", request);
         TGetRoutineLoadJobsResult result = new TGetRoutineLoadJobsResult();
         RoutineLoadMgr routineLoadManager = GlobalStateMgr.getCurrentState().getRoutineLoadMgr();
+        ConnectContext caller = LoadJobVisibility.callerOf(request);
         List<TRoutineLoadJobInfo> loads = Lists.newArrayList();
         try {
             if (request.isSetJob_id()) {
                 RoutineLoadJob job = routineLoadManager.getJob(request.getJob_id());
                 if (job != null) {
-                    loads.add(job.toThrift());
+                    addRoutineLoadJobInfo(loads, caller, job);
                 }
             } else {
                 List<RoutineLoadJob> loadJobList;
@@ -3176,7 +3641,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                         loadJobList = routineLoadManager.getJob(null, null, true);
                     }
                 }
-                loads.addAll(loadJobList.stream().map(RoutineLoadJob::toThrift).collect(Collectors.toList()));
+                for (RoutineLoadJob job : loadJobList) {
+                    addRoutineLoadJobInfo(loads, caller, job);
+                }
             }
             result.setLoads(loads);
         } catch (MetaNotFoundException e) {
@@ -3191,18 +3658,32 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         LOG.debug("Receive getStreamLoads: {}", request);
         TGetStreamLoadsResult result = new TGetStreamLoadsResult();
         StreamLoadMgr loadManager = GlobalStateMgr.getCurrentState().getStreamLoadMgr();
+        ConnectContext caller = LoadJobVisibility.callerOf(request);
         List<TStreamLoadInfo> loads = Lists.newArrayList();
         try {
             if (request.isSetJob_id()) {
-                AbstractStreamLoadTask task = loadManager.getTaskById(request.getJob_id());
-                if (task != null) {
-                    loads.addAll(task.toStreamLoadThrift());
+                long jobId = request.getJob_id();
+                if (LoadJobVisibility.isEnabled()) {
+                    // A statement of a multi-statement transaction is authorized with the transaction.
+                    AbstractStreamLoadTask task = loadManager.getRegisteredTaskById(jobId);
+                    if (task != null) {
+                        for (VisibleTask visibleTask : LoadJobVisibility.visibleTasks(caller, task)) {
+                            if (task.getId() == jobId || visibleTask.task().getId() == jobId) {
+                                addStreamLoadInfos(loads, visibleTask);
+                            }
+                        }
+                    }
+                } else {
+                    AbstractStreamLoadTask task = loadManager.getTaskById(jobId);
+                    if (task != null) {
+                        addStreamLoadInfos(loads, caller, task);
+                    }
                 }
             } else {
                 List<AbstractStreamLoadTask> streamLoadTaskList = loadManager.getTaskByName(request.getLabel());
                 if (streamLoadTaskList != null) {
                     for (AbstractStreamLoadTask task : streamLoadTaskList) {
-                        loads.addAll(task.toStreamLoadThrift());
+                        addStreamLoadInfos(loads, caller, task);
                     }
                 }
             }
@@ -3211,6 +3692,33 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             LOG.warn("Failed to getStreamLoads", e);
         }
         return result;
+    }
+
+    private static void addRoutineLoadJobInfo(List<TRoutineLoadJobInfo> loads, ConnectContext caller,
+                                              RoutineLoadJob job) {
+        // With the rule off the views check nothing, as before it.
+        LoadJobVisibility.Access access = LoadJobVisibility.isEnabled() ? LoadJobVisibility.accessOf(caller, job)
+                : LoadJobVisibility.Access.FULL;
+        if (access != LoadJobVisibility.Access.NONE) {
+            TRoutineLoadJobInfo info = job.toThrift();
+            loads.add(access == LoadJobVisibility.Access.FULL ? info : LoadJobRedaction.redact(info));
+        }
+    }
+
+    private static void addStreamLoadInfos(List<TStreamLoadInfo> loads, ConnectContext caller,
+                                           AbstractStreamLoadTask task) {
+        List<VisibleTask> visibleTasks = LoadJobVisibility.isEnabled() ? LoadJobVisibility.visibleTasks(caller, task)
+                : LoadJobVisibility.allTasksInFull(task);
+        for (VisibleTask visibleTask : visibleTasks) {
+            addStreamLoadInfos(loads, visibleTask);
+        }
+    }
+
+    private static void addStreamLoadInfos(List<TStreamLoadInfo> loads, VisibleTask visibleTask) {
+        for (TStreamLoadInfo info : visibleTask.task().toStreamLoadThrift()) {
+            boolean full = visibleTask.access() == LoadJobVisibility.Access.FULL;
+            loads.add(full ? info : LoadJobRedaction.redact(info));
+        }
     }
 
     @Override
@@ -3292,12 +3800,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
 
         TGetDictQueryParamResponse response = new TGetDictQueryParamResponse();
-        response.setSchema(OlapTableSink.createSchema(db.getId(), dictTable, tupleDescriptor));
+        response.setSchema(OlapTableSink.createSchema(db.getId(), dictTable, tupleDescriptor, null));
         try {
             List<Long> allPartitions = dictTable.getAllPartitionIds();
             TOlapTablePartitionParam partitionParam = OlapTableSink.createPartition(
                     db.getId(), dictTable, tupleDescriptor, dictTable.supportedAutomaticPartition(),
-                    dictTable.getAutomaticBucketSize(), allPartitions, null);
+                    dictTable.getAutomaticBucketSize(), allPartitions, null, null);
             response.setPartition(partitionParam);
             response.setLocation(OlapTableSink.createLocation(
                     dictTable, partitionParam, dictTable.enableReplicatedStorage(), null));
@@ -3623,7 +4131,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     public TUpdateFailPointResponse updateFailPointStatus(TUpdateFailPointRequest request) {
         TStatus status = new TStatus();
         if (FailPoint.isEnabled()) {
-            if (request.isIs_enable()) {
+            // Not `request.isIs_enable()`: a pause request deliberately carries is_enable = false so
+            // that an FE predating the pause field removes the policy instead of arming an ENABLE it
+            // cannot honour. isArming() is what keeps a pause from being read as a removal here.
+            if (TriggerPolicy.isArming(request)) {
                 FailPoint.setTriggerPolicy(request.getName(), TriggerPolicy.fromThrift(request));
             } else {
                 FailPoint.removeTriggerPolicy(request.getName());

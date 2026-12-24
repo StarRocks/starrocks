@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Create a new table in StarRocks."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # CREATE TABLE
@@ -160,11 +161,11 @@ When creating a temporary table, you must set `ENGINE` to `olap`.
 col_name col_type [agg_type] [NULL | NOT NULL] [DEFAULT "default_value"] [AUTO_INCREMENT] [AS generation_expr]
 ```
 
-### col_name
+### `col_name`
 
-Note that normally you cannot create a column whose name is initiated with `__op` or `__row` because these name formats are reserved for special purposes in StarRocks and creating such columns may result in undefined behavior. If you do need to create such column, set the FE dynamic parameter [`allow_system_reserved_names`](../../../administration/management/FE_configuration.md#allow_system_reserved_names) to `TRUE`.
+Note that normally you cannot create a column whose name is initiated with `__op` or `__row` because these name formats are reserved for special purposes in StarRocks and creating such columns may result in undefined behavior. For native tables, the names of virtual columns (`_tablet_id_`, `_segment_id_`, `_rss_id_`, `_source_id_`, `_row_id_`, `_rowset_id_`, and `_dynamic_rssid_`) are reserved as well, because a table column of the same name shadows the virtual column and makes both of them impossible to reference in a query. External tables do not expose virtual columns, so they may keep such a column name. If you do need to create such column, set the FE dynamic parameter [`allow_system_reserved_names`](../../../administration/configuration/FE_parameters/FE_parameters.md#allow_system_reserved_names) to `TRUE`.
 
-### col_type
+### `col_type`
 
 Specific column information, such as types and ranges:
 
@@ -191,7 +192,27 @@ Specific column information, such as types and ranges:
 - HLL (1~16385 bytes): For HLL type, there's no need to specify length or default value. The length will be controlled within the system according to data aggregation. HLL column can only be queried or used by [hll_union_agg](../../sql-functions/aggregate-functions/hll_union_agg.md), [Hll_cardinality](../../sql-functions/scalar-functions/hll_cardinality.md), and [hll_hash](../../sql-functions/scalar-functions/hll_hash.md).
 - BITMAP: Bitmap type does not require specified length or default value. It represents a set of unsigned bigint numbers. The largest element could be up to 2^64 - 1.
 
-### agg_type
+#### Experimental native GEO columns
+
+On an isolated shared-nothing or shared-data OLAP test cluster, set [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) to `true` in `fe.conf` before starting the FE. Use compatible FE and BE or CN builds. For examples of writing native GEO values with `INSERT VALUES` and `INSERT SELECT`, see [INSERT](../loading_unloading/INSERT.md). Storage lifecycle and mixed-version compatibility remain outside the scope of this experimental feature.
+
+Only nullable scalar value columns in DUPLICATE KEY tables are supported. Use `DEFAULT NULL` or omit the default. `GEOGRAPHY` uses spherical edges and `OGC:CRS84`. `GEOMETRY('<CRS>')` uses planar edges and stores the explicit CRS identifier in ASCII uppercase. GEO columns cannot be keys, sort, partition or distribution columns, indexed columns (including bloom filters), or generated columns. CTAS, CREATE TABLE LIKE, ALTER ADD/MODIFY COLUMN, and nested GEO columns are outside this scope.
+
+```SQL
+CREATE TABLE locations (
+    id BIGINT NOT NULL,
+    location GEOGRAPHY NULL,
+    shape GEOMETRY('EpSg:03857') NULL,
+    custom_shape GEOMETRY('Local:City') NULL DEFAULT NULL
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+```
+
+For example, `EpSg:03857` is stored as `EPSG:03857` with SRID 3857, and `Local:City` as `LOCAL:CITY` without an SRID. `EPSG:03857` and `EPSG:3857` are distinct identifiers, as are `EPSG:4326` and `OGC:CRS84`.
+
+### `agg_type`
 
 Aggregation type. If not specified, this column is a key column.
 If specified, it is a value column. The aggregation types supported are as follows:
@@ -208,12 +229,16 @@ If specified, it is a value column. The aggregation types supported are as follo
 
 This aggregation type applies ONLY to the Aggregate table whose key_desc type is AGGREGATE KEY. Since v3.1.9, `REPLACE_IF_NOT_NULL` newly supports the columns of the BITMAP type.
 
-**NULL | NOT NULL**: Whether the column is allowed to be `NULL`. By default, `NULL` is specified for all columns in a table that uses the Duplicate Key, Aggregate, or Unique Key table. In a table that uses the Primary Key table, by default, value columns are specified with `NULL`, whereas key columns are specified with `NOT NULL`. If `NULL` values are included in the raw data, present them with `\N`. StarRocks treats `\N` as `NULL` during data loading.
+### `NULL` | `NOT NULL`
 
-**DEFAULT "default_value"**: the default value of a column. When you load data into StarRocks, if the source field mapped onto the column is empty, StarRocks automatically fills the default value in the column. You can specify a default value in one of the following ways:
+Whether the column is allowed to be `NULL`. By default, `NULL` is specified for all columns in a table that uses the Duplicate Key, Aggregate, or Unique Key table. In a table that uses the Primary Key table, by default, value columns are specified with `NULL`, whereas key columns are specified with `NOT NULL`. If `NULL` values are included in the raw data, present them with `\N`. StarRocks treats `\N` as `NULL` during data loading.
+
+### `DEFAULT`
+
+The default value of a column. When you load data into StarRocks, if the source field mapped onto the column is empty, StarRocks automatically fills the default value in the column. You can specify a default value in one of the following ways:
 
 - **DEFAULT current_timestamp**: Use the current time as the default value. For more information, see [current_timestamp()](../../sql-functions/date-time-functions/current_timestamp.md).
-- **DEFAULT (\<expr\>)**: Use the result returned by a given expression or function as the default value. The following expressions are supported:
+- **DEFAULT (`<expr>`)**: Use the result returned by a given expression or function as the default value. The following expressions are supported:
   - [uuid()](../../sql-functions/utility-functions/uuid.md) and [uuid_numeric()](../../sql-functions/utility-functions/uuid_numeric.md): Generate unique identifiers.
   - ARRAY literal expressions (e.g., `[1, 2, 3]`): For ARRAY type columns.
   - MAP expressions (e.g., `map{key: value}`): For MAP type columns.
@@ -290,9 +315,13 @@ This aggregation type applies ONLY to the Aggregate table whose key_desc type is
   - TIME and VARIANT types do not support default values yet.
   - Default values for complex types (ARRAY/MAP/STRUCT) are only supported for OLAP tables and require the `fast_schema_evolution` property to be enabled.
 
-**AUTO_INCREMENT**: specifies an `AUTO_INCREMENT` column. The data types of `AUTO_INCREMENT` columns must be BIGINT. Auto-incremented IDs start from 1 and increase at a step of 1. For more information about `AUTO_INCREMENT` columns, see [AUTO_INCREMENT](auto_increment.md). Since v3.0, StarRocks supports `AUTO_INCREMENT` columns.
+### `AUTO_INCREMENT`
 
-**AS generation_expr**: specifies the generated column and its expression. [The generated column](../generated_columns.md) can be used to precompute and store the results of expressions, which significantly accelerates queries with the same complex expressions. Since v3.1, StarRocks supports generated columns.
+Specifies an `AUTO_INCREMENT` column. The data types of `AUTO_INCREMENT` columns must be BIGINT. Auto-incremented IDs start from 1 and increase at a step of 1. For more information about `AUTO_INCREMENT` columns, see [AUTO_INCREMENT](auto_increment.md). Since v3.0, StarRocks supports `AUTO_INCREMENT` columns.
+
+### `AS`
+
+Specifies the generated column and its expression. [The generated column](../generated_columns.md) can be used to precompute and store the results of expressions, which significantly accelerates queries with the same complex expressions. Since v3.1, StarRocks supports generated columns.
 
 ## Index definition
 
@@ -332,7 +361,7 @@ Value columns do not need to specify aggregation types when other key type is us
 
 ### Range-based Distribution
 
-From v4.1 onwards, StarRocks supports the **Range-based Distribution semantic** (disabled by default), controlled by the FE configuration `enable_range_distribution`. The data will be sequenced according to the data range of the key columns, and each tablet contains the data from a certain range.
+From v4.1 onwards, StarRocks supports the **Range-based Distribution semantic**, controlled by the FE configuration `enable_range_distribution`. In shared-data mode it is enabled by default; set the configuration to `false` to disable it. It has no effect in shared-nothing mode. The data will be sequenced according to the data range of the key columns, and each tablet contains the data from a certain range.
 
 The range-based distribution semantic is different from the default semantic in the following aspects:
 - If the key type (AGGREGATE KEY/UNIQUE KEY/PRIMARY KEY/DUPLICATE KEY) is explicitly specified, and a DISTRIBUTED BY clause is not specified, the data will be distributed by range by default.
@@ -340,7 +369,7 @@ The range-based distribution semantic is different from the default semantic in 
 - If the key type and a DISTRIBUTED BY clause are not specified, but an ORDER BY clause is specified, a Duplicate Key table with the range-based distribution strategy will be created. In this case, DUPLICATE KEY is equivalent to an ORDER BY clause, and vice versa.
 - If both DUPLICATE KEY and an ORDER BY clause are specified, only the ORDER BY clause will take effect, and DUPLICATE KEY will be ignored.
 
-## COMMENT
+## `COMMENT`
 
 You can add a table comment when you create a table, optional. Note that COMMENT must be placed after `key_desc`. Otherwise, the table cannot be created.
 
@@ -453,7 +482,7 @@ For more information, see [Data distribution](../../../table_design/data_distrib
 
 ## Distribution
 
-StarRocks supports hash bucketing and random bucketing. If you do not configure bucketing, StarRocks uses random bucketing and automatically sets the number of buckets by default.
+StarRocks supports hash bucketing and random bucketing. If you do not configure bucketing, StarRocks uses random bucketing and automatically sets the number of buckets by default. In shared-data mode, a table that specifies a key type or an `ORDER BY` clause but no `DISTRIBUTED BY` clause uses range-based distribution by default instead; see [Range-based Distribution](#range-based-distribution).
 
 - Random bucketing (since v3.1)
 
@@ -501,7 +530,7 @@ StarRocks supports hash bucketing and random bucketing. If you do not configure 
 
 - Range-based distribution
 
-  From v4.1 onwards, StarRocks supports the **Range-based Distribution semantic** (disabled by default), controlled by the FE configuration `enable_range_distribution`. For detailed information, see [Range-based distribution](#range-based-distribution).
+  From v4.1 onwards, StarRocks supports the **Range-based Distribution semantic**, controlled by the FE configuration `enable_range_distribution`. In shared-data mode it is enabled by default. For detailed information, see [Range-based distribution](#range-based-distribution).
 
 ## Rollup index
 
@@ -515,14 +544,14 @@ ROLLUP (rollup_name (column_name1, column_name2, ...)
 [PROPERTIES ("key"="value", ...)],...)
 ```
 
-## ORDER BY
+## `ORDER BY`
 
 Since v3.0, Primary Key tables support defining sort keys using `ORDER BY`. Since v3.3, Duplicate Key tables, Aggregate tables, and Unique Key tables support defining sort keys using `ORDER BY`.
 
 For more descriptions of sort keys, see [Sort keys and prefix indexes](../../../table_design/indexes/Prefix_index_sort_key.md).
 
 
-## PROPERTIES
+## `PROPERTIES`
 
 ### Storage and replicas
 
@@ -614,6 +643,83 @@ PROPERTIES (
     "bloom_filter_columns"="k1,k2,k3"
 )
 ```
+
+### Per-column ZSTD compression
+
+For a table whose Engine type is `olap`, you can compress selected large text or
+JSON columns with ZSTD while the rest of the table keeps its own codec. This is
+aimed at columns whose rows repeat each other heavily -- conversation history,
+templated payloads -- where ZSTD pays off far more than on the table as a whole.
+
+The following limits apply:
+
+- Only CHAR, VARCHAR, STRING and JSON columns can be nominated.
+- Only value columns can be nominated; key columns are rejected.
+- A column may appear only once in the list.
+- The nominated columns are compressed with ZSTD, overriding the table-level `compression` for those columns. Every other column is untouched.
+
+```SQL
+PROPERTIES (
+    "zstd_compression_columns"="v1,v2"
+)
+```
+
+A column may also carry its own data page size, written after the column name:
+
+```SQL
+PROPERTIES (
+    "zstd_compression_columns"="v1:1m, v2:256k, v3"
+)
+```
+
+The page is the unit of decompression, so what a larger page buys depends on how
+big the column's rows are relative to it. A column whose rows are larger than a
+page loses all cross-row redundancy at the default 64 KB and can compress several
+times better with a large page. A column holding hundreds of rows per page already
+has that redundancy inside the page and gains almost nothing, while every point
+lookup would decompress the whole larger page. That is why the size is set per
+column. Columns written without a size keep the BE default (`data_page_size`).
+Accepted sizes range from 4 KB to 1 MB. The ceiling is where a point lookup still
+costs a bounded amount: a 1 MB page reads a single row in roughly a tenth of a
+millisecond, and past that the bill grows faster than the ratio does.
+
+Whether the internal dictionary is actually built for a column is decided by the
+data, not by the property:
+
+- The column has to end up plain-encoded. StarRocks picks the encoding from the
+  data, and a column with few distinct values is dictionary-encoded instead, which
+  already compresses it far better than anything here would. Setting the property
+  on such a column has no effect.
+- A CHAR/VARCHAR/STRING column holding 256 rows or fewer is dictionary-encoded
+  outright, so very small tables never get an internal dictionary either. JSON
+  columns have no such row floor -- they are plain-encoded to begin with.
+- The column has to fill more than nine data pages in one segment. The first page
+  is what the dictionary is sampled from and the next eight measure whether it
+  pays; all nine are written without it, and the dictionary is used from the tenth
+  page on. A column that ends before that never uses one, which is the right answer
+  for it: the dictionary costs a page of its own and cannot pay for itself over a
+  handful of pages.
+- Those eight pages have to come out clearly smaller with the dictionary than
+  without it -- by default at least a tenth smaller, see
+  `zstd_compression_dict_min_gain`. Otherwise the dictionary is dropped and the
+  rest of the column is written without it.
+
+None of this is an error and none of it changes what the column is compressed
+with: the nominated columns are still ZSTD. `zstd_compression_dict_pages_written`
+counts the column writers that ended up with a dictionary (a flat JSON column has one writer per flattened sub-column).
+`zstd_compression_dict_build_fallback` counts only the writers that ATTEMPTED one and were turned
+down -- the build failed, or the completed trial found it did not pay. The cases above where a
+dictionary is never attempted at all, because the column is dictionary-encoded or ends before the
+trial finishes, increment neither counter, so the two do not add up to the number of nominated
+columns.
+
+The property can also be changed later with
+`ALTER TABLE ... SET ("zstd_compression_columns" = "...")`. This is a schema
+change: it rewrites every tablet, so the existing data is re-encoded to the new
+setting as well, and it costs what any other schema change on a table that size
+costs. Follow it with `SHOW ALTER TABLE COLUMN`. The table stays readable
+throughout, and so do segments written either way, because each segment records
+how it was written.
 
 ### Colocate Join
 
@@ -767,7 +873,7 @@ PROPERTIES (
 )
 ```
 
-- `storage_volume`: The name of the storage volume used to store the cloud-native table you want to create. If this property is not specified, the default storage volume is used. This property is supported from v3.1 onwards.
+- `storage_volume`: The name of the storage volume used to store the cloud-native table you want to create. If this property is not specified, the storage volume of the database is used; if the database has no storage volume, the default storage volume is used. This property is supported from v3.1 onwards.
 
 - `datacache.enable`: Whether to enable the local disk cache. Default: `true`.
 
@@ -778,7 +884,7 @@ PROPERTIES (
   To enable the local disk cache, you must specify the directory of the disk in the BE configuration item `storage_root_path`.
   :::
 
-- `datacache.partition_duration`: The validity duration of the hot data. When the local disk cache is enabled, all data is loaded into the cache. When the cache is full, StarRocks deletes the less recently used data from the cache. When a query needs to scan the deleted data, StarRocks checks if the data is within the duration of validity. If the data is within the duration, StarRocks loads the data into the cache again. If the data is not within the duration, StarRocks does not load it into the cache. This property is a string value that can be specified with the following units: `YEAR`, `MONTH`, `DAY`, and `HOUR`, for example, `7 DAY` and `12 HOUR`. If it is not specified, all data is cached as the hot data.
+- `datacache.partition_duration`: The time range of the hot partitions, counted back from the current time. For a table partitioned by a DATE or DATETIME column, when a query scans a partition, StarRocks populates the cache with the scanned data only if the partition's range overlaps this time range (or, for list partitioning, if a partition value falls within it). Queries on other partitions still read data that is already cached, but they do not populate the cache and do not use the in-memory page cache. This property is checked against partition bounds at query time, not against the time when data was loaded, and it does not evict data that is already cached. It has no effect on tables that are neither range-partitioned by a single DATE or DATETIME column nor list-partitioned by a DATE or DATETIME column. This property is a string value in the format `<number> <unit>`, where the unit can be `YEAR`, `MONTH`, `WEEK`, `DAY`, `HOUR`, `MINUTE`, or `SECOND` (case-insensitive, singular or plural), for example, `7 DAY` and `12 HOUR`. You can combine several pairs, such as `1 DAY 12 HOUR`, but `YEAR`, `MONTH`, and `WEEK` cannot be combined with `HOUR`, `MINUTE`, or `SECOND`. If it is not specified, queries on all partitions populate the cache.
 
   :::note
   This property is available only when `datacache.enable` is set to `true`.
@@ -838,10 +944,14 @@ For cloud-native tables with Fast Schema Evolution v2 enabled, schema change job
 
 ### Forbid Base Compaction
 
-`base_compaction_forbidden_time_ranges`: The time range within which Base Compaction is forbidden for the table. When this property is set, the system performs Base Compaction on eligible tablets only outside the specified time range. This property is supported from v3.2.13.
+`base_compaction_forbidden_time_ranges`: The time range used to restrict Base Compaction for the table. Its effect depends on the table architecture and compaction policy, as described below. This property is supported from v3.2.13.
+
+**Version scope:** v3.2.13 is when this property became available for shared-nothing non-Primary Key tables, not for shared-data tables. The 4.1 series does not support setting it on shared-data tables; FE rejects the setting. The shared-data behavior below is supported from v4.2. The property defines when automatic Base Compaction is forbidden; manual `ALTER TABLE ... COMPACT` requests bypass the restriction in versions that support it. See [Version support for shared-data Base Compaction](../../../administration/management/compaction.md#primary-key-base-compaction-versions).
+
+For shared-data Primary Key tables and non-Primary Key tables using the Base and Cumulative policy, the range restricts automatic Base Compaction when compaction is dispatched; Cumulative Compaction can still run. For non-Primary Key tables using the Size Tiered policy, the range only disables the delete-version threshold that forces Base Compaction. Normal Size Tiered level selection can still choose the oldest level during the forbidden period. The BE/CN parameter `base_compaction_interval_seconds_since_last_operation` applies the same restrictions until the minimum interval has elapsed. Manual `ALTER TABLE ... COMPACT` requests override these restrictions.
 
 :::note
-Make sure that the number of data loading to the table does not exceed 500 during the period when Base Compaction is forbidden.
+For shared-nothing tables, make sure that the number of data loading to the table does not exceed 500 during the period when Base Compaction is forbidden.
 :::
 
 The value of `base_compaction_forbidden_time_ranges` follows the [Quartz cron syntax](https://productresources.collibra.com/docs/collibra/latest/Content/Cron/co_quartz-cron-syntax.htm), and only supports these fields: `<minute> <hour> <day-of-the-month> <month> <day-of-the-week>`, where `<minute>` must be `*`.
@@ -918,6 +1028,40 @@ PROPERTIES (
 - `flat_json.null.factor` (Optional): The proportion threshold of NULL values in the column. A column will not be extracted by Flat JSON if its proportion of NULL values is higher than this threshold. This parameter takes effect only when `flat_json.enable` is set to `true`. Default value: `0.3`.
 - `flat_json.sparsity.factor` (Optional): The proportion threshold of columns with the same name. A column will not be extracted by Flat JSON if the proportion of columns with the same name is lower than this value. This parameter takes effect only when `flat_json.enable` is set to `true`. Default value: `0.3`.
 - `flat_json.column.max` (Optional): The maximum number of sub-fields that can be extracted by Flat JSON. This parameter takes effect only when `flat_json.enable` is set to `true`. Default value: `100`.
+
+### Target tablet size of a range-distributed table
+
+This property is supported from v4.2.1 onwards.
+
+*Available only on range-distributed tables*
+
+You can set the property `tablet_reshard_target_size` to give a range-distributed table its own target tablet size. Automatic tablet split and merge of the table use this value in place of the FE configuration `tablet_reshard_target_size` while that configuration is positive. Unit: bytes. The value must be a positive integer.
+
+```SQL
+PROPERTIES (
+    "tablet_reshard_target_size" = "4294967296"
+)
+```
+
+The property has no default value. A table without it follows the FE configuration `tablet_reshard_target_size`. On a table that is not range-distributed, the statement fails with `tablet_reshard_target_size is only supported for range-distributed tables`. You can change or remove this property with [ALTER TABLE](ALTER_TABLE.md). For details, see [Data distribution - Target tablet size](../../../table_design/data_distribution/Data_distribution.md#target-tablet-size).
+
+### Skip a table in automatic statistics collection
+
+You can set `enable_statistic_auto_collect` to `false` to stop automatic statistics collection from collecting statistics on a table. Default: `true`.
+
+```SQL
+PROPERTIES (
+    "enable_statistic_auto_collect" = "false"
+)
+```
+
+When this property is `false`:
+
+- The automatic collection task provided by StarRocks, and the automatic collection tasks created by `CREATE ANALYZE ALL` or `CREATE ANALYZE DATABASE`, skip this table.
+- Collection tasks that name this table, created by `CREATE ANALYZE TABLE` or run with `ANALYZE TABLE`, still collect its statistics.
+- Statistics collection triggered by data loading is not affected. It is controlled separately by `enable_statistic_collect_on_first_load`.
+
+You can change this property with [ALTER TABLE](ALTER_TABLE.md). This property is not supported for materialized views.
 
 ## Examples
 

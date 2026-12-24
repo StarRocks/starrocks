@@ -116,8 +116,8 @@ Status ORCFileWriter::write(Chunk* chunk) {
     return Status::OK();
 }
 
-FileWriter::CommitResult ORCFileWriter::close() {
-    CommitResult result{
+FileCommitResult ORCFileWriter::close() {
+    FileCommitResult result{
             .io_status = Status::OK(), .format = ORC, .location = _location, .rollback_action = _rollback_action};
     try {
         if (_writer != nullptr) {
@@ -138,8 +138,8 @@ FileWriter::CommitResult ORCFileWriter::close() {
         result.file_statistics.file_size = _output_stream->getLength();
     }
 
-    auto promise = std::make_shared<std::promise<CommitResult>>();
-    std::future<CommitResult> future = promise->get_future();
+    auto promise = std::make_shared<std::promise<FileCommitResult>>();
+    std::future<FileCommitResult> future = promise->get_future();
 
     _writer = nullptr;
     return result;
@@ -498,9 +498,11 @@ Status ORCFileWriterFactory::init() {
 }
 
 StatusOr<WriterAndStream> ORCFileWriterFactory::create(const string& path) const {
-    ASSIGN_OR_RETURN(auto file,
-                     _fs->new_writable_file(
-                             WritableFileOptions{.direct_write = true, .content_type = http::ContentType::ORC}, path));
+    auto mode = overwrite_existing() ? FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE : FileSystem::MUST_CREATE;
+    ASSIGN_OR_RETURN(auto file, _fs->new_writable_file(WritableFileOptions{.direct_write = true,
+                                                                           .mode = mode,
+                                                                           .content_type = http::ContentType::ORC},
+                                                       path));
     auto rollback_action = [fs = _fs, path = path]() {
         WARN_IF_ERROR(ignore_not_found(fs->delete_file(path)), "fail to delete file");
     };

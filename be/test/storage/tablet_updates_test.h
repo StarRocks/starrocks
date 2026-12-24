@@ -33,9 +33,6 @@
 #include "gutil/walltime.h"
 #include "storage/chunk_helper.h"
 #include "storage/kv_store.h"
-#include "storage/primary_key_encoder.h"
-#include "storage/primitive/empty_iterator.h"
-#include "storage/primitive/union_iterator.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_options.h"
 #include "storage/rowset/rowset_writer.h"
@@ -50,6 +47,10 @@
 #include "storage/tablet_reader.h"
 #include "storage/tablet_updates.h"
 #include "storage/update_manager.h"
+#include "storage_primitive/empty_iterator.h"
+#include "storage_primitive/primary_key_encoder.h"
+#include "storage_primitive/union_iterator.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -381,7 +382,10 @@ public:
 
     TabletSharedPtr create_tablet(int64_t tablet_id, int32_t schema_hash, bool multi_column_pk = false,
                                   int64_t schema_id = 0, int32_t schema_version = 0, bool add_v3 = false) {
-        srand(GetCurrentTimeMicros());
+        // Deliberately no srand() here. This helper never calls rand(), and re-seeding mid-test
+        // restarts the caller's sequence: `create_tablet(rand(), rand())` followed by another
+        // `create_tablet(rand(), rand())` replays the same two values whenever both seeds land in
+        // the same microsecond, so both calls end up on ONE tablet id (target == base).
         TCreateTabletReq request;
         request.tablet_id = tablet_id;
         request.__set_version(1);
@@ -397,37 +401,37 @@ public:
             TColumn pk1;
             pk1.column_name = "pk1_bigint";
             pk1.__set_is_key(true);
-            pk1.column_type.type = TPrimitiveType::BIGINT;
+            pk1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.emplace_back(pk1);
             TColumn pk2;
             pk2.column_name = "pk2_varchar";
             pk2.__set_is_key(true);
-            pk2.column_type.type = TPrimitiveType::VARCHAR;
-            pk2.column_type.len = 128;
+            pk2.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 128));
+            pk2.__set_index_len(0);
             request.tablet_schema.columns.emplace_back(pk2);
             TColumn pk3;
             pk3.column_name = "pk3_int";
             pk3.__set_is_key(true);
-            pk3.column_type.type = TPrimitiveType::INT;
+            pk3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
             request.tablet_schema.columns.emplace_back(pk3);
         } else {
             TColumn k1;
             k1.column_name = "pk";
             k1.__set_is_key(true);
-            k1.column_type.type = TPrimitiveType::BIGINT;
+            k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.emplace_back(k1);
         }
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k3);
 
         if (add_v3) {
@@ -435,7 +439,7 @@ public:
             k4.column_name = "v3";
             k4.__set_default_value("1");
             k4.__set_is_key(false);
-            k4.column_type.type = TPrimitiveType::INT;
+            k4.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
             request.tablet_schema.columns.emplace_back(k4);
         }
         auto st = StorageEngine::instance()->create_tablet(request);
@@ -457,19 +461,19 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
@@ -490,21 +494,21 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
         k2.__set_is_allow_null(true);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
         k3.__set_is_allow_null(true);
-        k3.column_type.type = TPrimitiveType::INT;
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
@@ -526,46 +530,44 @@ public:
             TColumn pk1;
             pk1.column_name = "pk1_bigint";
             pk1.__set_is_key(true);
-            pk1.column_type.type = TPrimitiveType::BIGINT;
+            pk1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.emplace_back(pk1);
             TColumn pk2;
             pk2.column_name = "pk2_varchar";
             pk2.__set_is_key(true);
-            pk2.column_type.type = TPrimitiveType::VARCHAR;
-            pk2.column_type.len = 128;
+            pk2.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 128));
+            pk2.__set_index_len(0);
             request.tablet_schema.columns.emplace_back(pk2);
             TColumn pk3;
             pk3.column_name = "pk3_int";
             pk3.__set_is_key(true);
-            pk3.column_type.type = TPrimitiveType::INT;
+            pk3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
             request.tablet_schema.columns.emplace_back(pk3);
         } else {
             TColumn k1;
             k1.column_name = "pk";
             k1.__set_is_key(true);
-            k1.column_type.type = TPrimitiveType::BIGINT;
+            k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.emplace_back(k1);
         }
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::VARCHAR;
-        k3.column_type.len = TypeDescriptor::MAX_VARCHAR_LENGTH;
+        k3.__set_type_desc(ExprsTestHelper::VarcharTTypeDesc);
+        k3.__set_index_len(0);
         request.tablet_schema.columns.emplace_back(k3);
 
         TColumn row;
         row.column_name = Schema::FULL_ROW_COLUMN;
-        TColumnType ctype;
-        ctype.__set_type(TPrimitiveType::VARCHAR);
-        ctype.__set_len(TypeDescriptor::MAX_VARCHAR_LENGTH);
-        row.__set_column_type(ctype);
+        row.__set_type_desc(ExprsTestHelper::VarcharTTypeDesc);
+        row.__set_index_len(0);
         row.__set_aggregation_type(TAggregationType::REPLACE);
         row.__set_is_allow_null(false);
         row.__set_default_value("");
@@ -589,25 +591,25 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k3);
 
         TColumn k4;
         k4.column_name = "v3";
         k4.__set_is_key(false);
-        k4.column_type.type = TPrimitiveType::INT;
+        k4.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         k4.__set_default_value("1");
         request.tablet_schema.columns.emplace_back(k4);
         auto st = StorageEngine::instance()->create_tablet(request);
@@ -628,20 +630,20 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::VARCHAR;
-        k3.column_type.len = 128;
+        k3.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 128));
+        k3.__set_index_len(0);
         request.tablet_schema.columns.emplace_back(k3);
 
         auto st = StorageEngine::instance()->create_tablet(request);
@@ -662,31 +664,36 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k3);
 
         TColumn k4;
         k4.column_name = "newcol";
         k4.__set_is_key(false);
         k4.__set_is_allow_null(true);
-        k4.column_type.type = TPrimitiveType::BIGINT;
+        k4.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k4);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
         return StorageEngine::instance()->tablet_manager()->get_tablet(tablet_id, false);
     }
+
+    // Drains one queued manual compaction task through StorageEngine::do_manual_compaction. The work
+    // happens in StorageEngine's private _check_and_run_manual_compaction_task, which this fixture is
+    // befriended to call; TEST_F bodies cannot reach it directly because friendship is not inherited.
+    bool run_pending_manual_compaction() { return StorageEngine::instance()->_check_and_run_manual_compaction_task(); }
 
     void SetUp() override {
         _compaction_mem_tracker = std::make_unique<MemTracker>(-1);
@@ -857,6 +864,7 @@ public:
     void test_schema_change_optimiazation_adding_generated_column(bool enable_persistent_index);
     void test_pk_dump(size_t rowset_cnt);
     void update_and_recover(bool enable_persistent_index);
+    void test_skip_apply(bool enable_persistent_index);
     void test_recover_rowset_sorter();
     void test_get_column_values_with_invalid_rssid(bool enable_persistent_index);
 

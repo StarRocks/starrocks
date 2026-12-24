@@ -34,7 +34,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <mutex>
+#include <string>
 
 #include "agent/agent_metrics.h"
 #include "base/testutil/assert.h"
@@ -42,15 +44,17 @@
 #include "cache/mem_cache/page_cache.h"
 #include "common/config_metrics_fwd.h"
 #include "common/metrics/process_metrics_registry.h"
+#include "common/version.h"
+#include "compute_env/load/stream_load_metrics.h"
+#include "compute_env/query/query_scan_metrics.h"
 #include "exec/catalog_scan_metrics.h"
-#include "exec/pipeline/pipeline_metrics.h"
-#include "exec/query_scan_metrics.h"
-#include "http/http_metrics.h"
-#include "runtime/exec_env.h"
+#include "exec/exec_env.h"
+#include "exec_primitive/pipeline/primitives/pipeline_metrics.h"
+#include "platform/http/http_metrics.h"
 #include "runtime/runtime_metrics.h"
-#include "runtime/stream_load/stream_load_metrics.h"
 #include "service/backend_metrics_initializer.h"
 #include "service/service_metrics.h"
+#include "storage/index/vector/vector_index_cache_metrics.h"
 #include "storage/storage_metrics.h"
 
 namespace starrocks {
@@ -78,7 +82,6 @@ void init_backend_metrics_for_test() {
         options.storage_paths.emplace_back(kTestDiskPath);
         options.collect_hook_enabled = true;
         options.init_system_metrics = false;
-        options.init_jvm_metrics = false;
         BackendMetricsInitializer::initialize(backend_process_metrics_registry_for_test(), options);
     });
 }
@@ -152,6 +155,9 @@ private:
     std::stringstream _ss;
 };
 
+// The counters checked below live in process-wide singletons, so any other suite that ran
+// earlier in this binary may already have bumped them. Assert on the delta each increment
+// produces instead of on an absolute value.
 TEST_F(BackendMetricsTest, Normal) {
     TestMetricsVisitor visitor;
     auto agent_metrics = AgentMetrics::instance();
@@ -160,182 +166,256 @@ TEST_F(BackendMetricsTest, Normal) {
     auto runtime_metrics = RuntimeMetrics::instance();
     auto service_metrics = ServiceMetrics::instance();
     auto storage_metrics = StorageMetrics::instance();
+    auto vector_index_cache_metrics = VectorIndexCacheMetrics::instance();
     auto metrics = backend_metrics_registry_for_test();
     metrics->collect(&visitor);
     // check metric
     {
-        runtime_metrics->fragment_requests_total.increment(12);
+        auto metric = metrics->get_metric(
+                "build_info",
+                MetricLabels().add("version", STARROCKS_VERSION).add("commit_hash", STARROCKS_COMMIT_HASH));
+        ASSERT_TRUE(metric != nullptr);
+        ASSERT_EQ(MetricType::GAUGE, metric->type());
+        ASSERT_STREQ("1", metric->to_string().c_str());
+    }
+    {
         auto metric = metrics->get_metric("fragment_requests_total");
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("12", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        runtime_metrics->fragment_requests_total.increment(12);
+        ASSERT_EQ(before + 12, std::stoll(metric->to_string()));
     }
     {
-        runtime_metrics->fragment_request_duration_us.increment(101);
         auto metric = metrics->get_metric("fragment_request_duration_us");
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("101", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        runtime_metrics->fragment_request_duration_us.increment(101);
+        ASSERT_EQ(before + 101, std::stoll(metric->to_string()));
     }
     {
-        runtime_metrics->lake_txn_log_collect_legacy_total.increment(1);
         auto metric = metrics->get_metric("lake_txn_log_collect_legacy_total");
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("1", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        runtime_metrics->lake_txn_log_collect_legacy_total.increment(1);
+        ASSERT_EQ(before + 1, std::stoll(metric->to_string()));
     }
     {
-        http_metrics->http_requests_total.increment(102);
         auto metric = metrics->get_metric("http_requests_total");
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("102", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        http_metrics->http_requests_total.increment(102);
+        ASSERT_EQ(before + 102, std::stoll(metric->to_string()));
     }
     {
-        http_metrics->http_request_send_bytes.increment(104);
         auto metric = metrics->get_metric("http_request_send_bytes");
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("104", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        http_metrics->http_request_send_bytes.increment(104);
+        ASSERT_EQ(before + 104, std::stoll(metric->to_string()));
     }
     {
-        service_metrics->short_circuit_request_total.increment(1);
         auto metric = metrics->get_metric("short_circuit_request_total");
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("1", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        service_metrics->short_circuit_request_total.increment(1);
+        ASSERT_EQ(before + 1, std::stoll(metric->to_string()));
     }
     {
-        query_scan_metrics->query_scan_bytes.increment(104);
         auto metric = metrics->get_metric("query_scan_bytes");
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("104", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        query_scan_metrics->query_scan_bytes.increment(104);
+        ASSERT_EQ(before + 104, std::stoll(metric->to_string()));
     }
     {
-        query_scan_metrics->query_scan_rows.increment(105);
         auto metric = metrics->get_metric("query_scan_rows");
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("105", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        query_scan_metrics->query_scan_rows.increment(105);
+        ASSERT_EQ(before + 105, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->push_requests_success_total.increment(106);
         auto metric = metrics->get_metric("push_requests_total", MetricLabels().add("status", "SUCCESS"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("106", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->push_requests_success_total.increment(106);
+        ASSERT_EQ(before + 106, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->push_requests_fail_total.increment(107);
+        vector_index_cache_metrics->update(/*capacity=*/1024, /*usage=*/256, /*lookup_count=*/2, /*hit_count=*/1);
+        metrics->trigger_hook();
+        auto metric = metrics->get_metric("vector_index_cache_capacity");
+        ASSERT_TRUE(metric != nullptr);
+        ASSERT_STREQ("1024", metric->to_string().c_str());
+    }
+    {
         auto metric = metrics->get_metric("push_requests_total", MetricLabels().add("status", "FAIL"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("107", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->push_requests_fail_total.increment(107);
+        ASSERT_EQ(before + 107, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->push_request_duration_us.increment(108);
         auto metric = metrics->get_metric("push_request_duration_us");
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("108", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->push_request_duration_us.increment(108);
+        ASSERT_EQ(before + 108, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->push_request_write_bytes.increment(109);
         auto metric = metrics->get_metric("push_request_write_bytes");
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("109", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->push_request_write_bytes.increment(109);
+        ASSERT_EQ(before + 109, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->push_request_write_rows.increment(110);
         auto metric = metrics->get_metric("push_request_write_rows");
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("110", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->push_request_write_rows.increment(110);
+        ASSERT_EQ(before + 110, std::stoll(metric->to_string()));
     }
     // engine request
     {
-        storage_metrics->create_tablet_requests_total.increment(15);
         auto metric = metrics->get_metric("engine_requests_total",
                                           MetricLabels().add("type", "create_tablet").add("status", "total"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("15", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->create_tablet_requests_total.increment(15);
+        ASSERT_EQ(before + 15, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->drop_tablet_requests_total.increment(16);
         auto metric = metrics->get_metric("engine_requests_total",
                                           MetricLabels().add("type", "drop_tablet").add("status", "total"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("16", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->drop_tablet_requests_total.increment(16);
+        ASSERT_EQ(before + 16, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->report_all_tablets_requests_total.increment(17);
         auto metric = metrics->get_metric("engine_requests_total",
                                           MetricLabels().add("type", "report_all_tablets").add("status", "total"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("17", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->report_all_tablets_requests_total.increment(17);
+        ASSERT_EQ(before + 17, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->report_tablet_requests_total.increment(18);
         auto metric = metrics->get_metric("engine_requests_total",
                                           MetricLabels().add("type", "report_tablet").add("status", "total"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("18", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->report_tablet_requests_total.increment(18);
+        ASSERT_EQ(before + 18, std::stoll(metric->to_string()));
     }
     {
-        agent_metrics->schema_change_requests_total.increment(19);
         auto metric = metrics->get_metric("engine_requests_total",
                                           MetricLabels().add("type", "schema_change").add("status", "total"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("19", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        agent_metrics->schema_change_requests_total.increment(19);
+        ASSERT_EQ(before + 19, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->create_rollup_requests_total.increment(20);
         auto metric = metrics->get_metric("engine_requests_total",
                                           MetricLabels().add("type", "create_rollup").add("status", "total"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("20", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->create_rollup_requests_total.increment(20);
+        ASSERT_EQ(before + 20, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->storage_migrate_requests_total.increment(21);
         auto metric = metrics->get_metric("engine_requests_total",
                                           MetricLabels().add("type", "storage_migrate").add("status", "total"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("21", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->storage_migrate_requests_total.increment(21);
+        ASSERT_EQ(before + 21, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->delete_requests_total.increment(22);
         auto metric = metrics->get_metric("engine_requests_total",
                                           MetricLabels().add("type", "delete").add("status", "total"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("22", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->delete_requests_total.increment(22);
+        ASSERT_EQ(before + 22, std::stoll(metric->to_string()));
     }
     {
-        agent_metrics->clone_requests_total.increment(23);
+        auto metric = metrics->get_metric("engine_requests_total",
+                                          MetricLabels().add("type", "lake_add_index").add("status", "total"));
+        ASSERT_TRUE(metric != nullptr);
+        auto before = std::stoll(metric->to_string());
+        storage_metrics->lake_add_index_requests_total.increment(24);
+        ASSERT_EQ(std::to_string(before + 24), metric->to_string());
+    }
+    {
+        auto metric = metrics->get_metric("engine_requests_total",
+                                          MetricLabels().add("type", "lake_add_index").add("status", "failed"));
+        ASSERT_TRUE(metric != nullptr);
+        auto before = std::stoll(metric->to_string());
+        storage_metrics->lake_add_index_requests_failed.increment(25);
+        ASSERT_EQ(std::to_string(before + 25), metric->to_string());
+    }
+    {
+        auto metric = metrics->get_metric("engine_requests_total",
+                                          MetricLabels().add("type", "lake_drop_index").add("status", "total"));
+        ASSERT_TRUE(metric != nullptr);
+        auto before = std::stoll(metric->to_string());
+        storage_metrics->lake_drop_index_requests_total.increment(26);
+        ASSERT_EQ(std::to_string(before + 26), metric->to_string());
+    }
+    {
+        auto metric = metrics->get_metric("lake_idg_files_written_total");
+        ASSERT_TRUE(metric != nullptr);
+        auto before = std::stoll(metric->to_string());
+        storage_metrics->lake_idg_files_written_total.increment(27);
+        ASSERT_EQ(std::to_string(before + 27), metric->to_string());
+    }
+    {
         auto metric = metrics->get_metric("engine_requests_total",
                                           MetricLabels().add("type", "clone").add("status", "total"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("23", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        agent_metrics->clone_requests_total.increment(23);
+        ASSERT_EQ(before + 23, std::stoll(metric->to_string()));
     }
     //  comapction
     {
-        storage_metrics->base_compaction_deltas_total.increment(30);
         auto metric = metrics->get_metric("compaction_deltas_total", MetricLabels().add("type", "base"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("30", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->base_compaction_deltas_total.increment(30);
+        ASSERT_EQ(before + 30, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->cumulative_compaction_deltas_total.increment(31);
         auto metric = metrics->get_metric("compaction_deltas_total", MetricLabels().add("type", "cumulative"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("31", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->cumulative_compaction_deltas_total.increment(31);
+        ASSERT_EQ(before + 31, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->base_compaction_bytes_total.increment(32);
         auto metric = metrics->get_metric("compaction_bytes_total", MetricLabels().add("type", "base"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("32", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->base_compaction_bytes_total.increment(32);
+        ASSERT_EQ(before + 32, std::stoll(metric->to_string()));
     }
     {
-        storage_metrics->cumulative_compaction_bytes_total.increment(33);
         auto metric = metrics->get_metric("compaction_bytes_total", MetricLabels().add("type", "cumulative"));
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("33", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        storage_metrics->cumulative_compaction_bytes_total.increment(33);
+        ASSERT_EQ(before + 33, std::stoll(metric->to_string()));
     }
     // Gauge
     {
-        runtime_metrics->memory_pool_bytes_total.increment(40);
         auto metric = metrics->get_metric("memory_pool_bytes_total");
         ASSERT_TRUE(metric != nullptr);
-        ASSERT_STREQ("40", metric->to_string().c_str());
+        const int64_t before = std::stoll(metric->to_string());
+        runtime_metrics->memory_pool_bytes_total.increment(40);
+        ASSERT_EQ(before + 40, std::stoll(metric->to_string()));
     }
 }
 
@@ -430,6 +510,9 @@ TEST_F(BackendMetricsTest, test_metrics_register) {
     ASSERT_NE(nullptr, instance->get_metric("disks_total_capacity", MetricLabels().add("path", kTestDiskPath)));
     ASSERT_NE(nullptr, instance->get_metric("http_requests_total"));
     ASSERT_NE(nullptr, instance->get_metric("http_request_send_bytes"));
+    ASSERT_NE(nullptr, instance->get_metric("ai_http_requests_total"));
+    ASSERT_NE(nullptr, instance->get_metric("ai_http_retries_total"));
+    ASSERT_NE(nullptr, instance->get_metric("ai_http_timeouts_total"));
     ASSERT_NE(nullptr, instance->get_metric("txn_request", MetricLabels().add("type", "begin")));
     ASSERT_NE(nullptr, instance->get_metric("txn_request", MetricLabels().add("type", "commit")));
     ASSERT_NE(nullptr, instance->get_metric("txn_request", MetricLabels().add("type", "rollback")));
@@ -478,6 +561,10 @@ TEST_F(BackendMetricsTest, test_metrics_register) {
     ASSERT_NE(nullptr, instance->get_metric("lake_txn_log_collect_orphan_partition_total"));
     ASSERT_NE(nullptr, instance->get_metric("short_circuit_request_total"));
     ASSERT_NE(nullptr, instance->get_metric("short_circuit_request_duration_us"));
+    ASSERT_NE(nullptr, instance->get_metric("internal_service_rpc_request_bytes",
+                                            MetricLabels().add("method", "transmit_chunk")));
+    ASSERT_NE(nullptr, instance->get_metric("internal_service_rpc_response_bytes",
+                                            MetricLabels().add("method", "transmit_chunk")));
     ASSERT_NE(nullptr, instance->get_metric("staros_shard_info_fallback_total"));
     ASSERT_NE(nullptr, instance->get_metric("staros_shard_info_fallback_failed_total"));
     ASSERT_NE(nullptr, instance->get_metric("meta_request_total", MetricLabels().add("type", "write")));

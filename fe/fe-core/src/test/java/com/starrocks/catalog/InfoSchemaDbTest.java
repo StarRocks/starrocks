@@ -52,6 +52,7 @@ import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
 import org.apache.hadoop.hive.metastore.HiveMetaStoreClient;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -59,7 +60,6 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 public class InfoSchemaDbTest {
     ConnectContext ctx;
@@ -68,6 +68,10 @@ public class InfoSchemaDbTest {
 
     @BeforeEach
     public void beforeClass() throws Exception {
+        // Disable connector metadata background refresh to avoid background threads
+        // touching JMockit's shared (non-thread-safe) state while the test thread is
+        // recording Expectations, which leads to flaky ConcurrentModificationException.
+        Config.enable_background_refresh_connector_metadata = false;
         UtFrameUtils.createMinStarRocksCluster();
 
         ctx = UtFrameUtils.initCtxForNewPrivilege(UserIdentity.ROOT);
@@ -80,8 +84,13 @@ public class InfoSchemaDbTest {
                 + "AGGREGATE KEY(k1, k2,k3,k4) distributed by hash(k1) buckets 3 properties('replication_num' = '1');";
         starRocksAssert.withTable("create table db.tbl " + createTblStmtStr);
         starRocksAssert.withView("create view db.v as select * from db.tbl");
+        // The cases only need the MV to exist. An auto-refreshing MV starts a refresh task run whose
+        // thread calls MetadataMgr#getTable; if it lands while a case records Expectations on
+        // MetadataMgr, JMockit records it as an expected call and the case fails with a missing
+        // invocation. A manual MV never refreshes on its own.
         starRocksAssert.withMaterializedView(
-                "create materialized view db.mv distributed by hash(k4) buckets 10 REFRESH ASYNC as select * from db.tbl");
+                "create materialized view db.mv distributed by hash(k4) buckets 10 REFRESH DEFERRED MANUAL " +
+                        "as select * from db.tbl");
 
         GlobalStateMgr.getCurrentState().setAuthenticationMgr(new AuthenticationMgr());
         GlobalStateMgr.getCurrentState().setAuthorizationMgr(new AuthorizationMgr(new DefaultAuthorizationProvider()));
@@ -97,6 +106,11 @@ public class InfoSchemaDbTest {
         globalStateMgr.getAuthorizationMgr().createRole(createRoleStmt);
 
         authorizationManager = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
+    }
+
+    @AfterEach
+    public void tearDown() {
+        Config.enable_background_refresh_connector_metadata = true;
     }
 
     @Test
@@ -454,7 +468,7 @@ public class InfoSchemaDbTest {
         AuthorizationMgr authorizationMgr = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
         Map<ObjectType, List<PrivilegeEntry>> privileges =
                 authorizationManager.getTypeToPrivilegeEntryListByRole("root");
-        Set<TGetGrantsToRolesOrUserItem> s = Deencapsulation.invoke(GrantsTo.class, "getGrantItems",
+        Deencapsulation.invoke(GrantsTo.class, "getGrantItems",
                 authorizationMgr, "root", privileges);
     }
 

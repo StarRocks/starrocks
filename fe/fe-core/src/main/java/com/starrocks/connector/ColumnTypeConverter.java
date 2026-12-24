@@ -19,7 +19,11 @@ import com.google.common.collect.ImmutableList;
 import com.starrocks.catalog.Column;
 import com.starrocks.connector.delta.DeltaDataType;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.kudu.KuduColumnTypeConverter;
 import com.starrocks.type.ArrayType;
+import com.starrocks.type.FileType;
+import com.starrocks.type.GeoType;
+import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.type.MapType;
 import com.starrocks.type.NullType;
 import com.starrocks.type.PrimitiveType;
@@ -42,7 +46,6 @@ import org.apache.hadoop.hive.serde2.typeinfo.DecimalTypeInfo;
 import org.apache.hadoop.hive.serde2.typeinfo.TypeInfo;
 import org.apache.iceberg.types.Types;
 import org.apache.kudu.ColumnSchema;
-import org.apache.kudu.ColumnTypeAttributes;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BinaryType;
 import org.apache.paimon.types.BooleanType;
@@ -564,11 +567,22 @@ public class ColumnTypeConverter {
         }
 
         public Type visit(TimestampType timestampType) {
-            return DATETIME;
+            // Paimon TIMESTAMP is timezone-naive (NTZ): carry the flag so the BE reader keeps the
+            // wall clock unshifted. The flag rides along on the type (survives clone, ignored by
+            // equals) and is read at slot toThrift. TIMESTAMP_LTZ (below) is a UTC instant -> default.
+            return ScalarType.createDatetimeNtzType();
         }
 
         public Type visit(LocalZonedTimestampType timestampType) {
             return DATETIME;
+        }
+
+        public Type visit(org.apache.paimon.types.VariantType variantType) {
+            return VariantType.VARIANT;
+        }
+
+        public Type visit(org.apache.paimon.types.BlobType blobType) {
+            return FileType.FILE;
         }
 
         public Type visit(org.apache.paimon.types.ArrayType arrayType) {
@@ -647,6 +661,8 @@ public class ColumnTypeConverter {
                     return DataTypes.CHAR(CharType.MAX_LENGTH);
                 case VARBINARY:
                     return DataTypes.VARBINARY(VarBinaryType.MAX_LENGTH);
+                case VARIANT:
+                    return DataTypes.VARIANT();
                 case DECIMAL32:
                 case DECIMAL64:
                 case DECIMAL128:
@@ -680,57 +696,124 @@ public class ColumnTypeConverter {
         throw new StarRocksConnectorException("Unsupported complex column type %s", type);
     }
 
+    public static Type fromFlussType(org.apache.fluss.types.DataType type) {
+        return type.accept(FlussTypeToSRTypeVisitor.INSTANCE);
+    }
+
+    private static class FlussTypeToSRTypeVisitor extends org.apache.fluss.types.DataTypeDefaultVisitor<Type> {
+        private static final FlussTypeToSRTypeVisitor INSTANCE = new FlussTypeToSRTypeVisitor();
+
+        @Override
+        public Type visit(org.apache.fluss.types.CharType charType) {
+            return TypeFactory.createCharType(charType.getLength());
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.StringType stringType) {
+            return TypeFactory.createDefaultCatalogString();
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.BooleanType booleanType) {
+            return TypeFactory.createType(PrimitiveType.BOOLEAN);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.BinaryType binaryType) {
+            return TypeFactory.createType(PrimitiveType.VARBINARY);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.BytesType bytesType) {
+            return TypeFactory.createType(PrimitiveType.VARBINARY);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.DecimalType decimalType) {
+            return TypeFactory.createUnifiedDecimalType(decimalType.getPrecision(), decimalType.getScale());
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.TinyIntType tinyIntType) {
+            return TypeFactory.createType(PrimitiveType.TINYINT);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.SmallIntType smallIntType) {
+            return TypeFactory.createType(PrimitiveType.SMALLINT);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.IntType intType) {
+            return TypeFactory.createType(PrimitiveType.INT);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.BigIntType bigIntType) {
+            return TypeFactory.createType(PrimitiveType.BIGINT);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.FloatType floatType) {
+            return TypeFactory.createType(PrimitiveType.FLOAT);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.DoubleType doubleType) {
+            return TypeFactory.createType(PrimitiveType.DOUBLE);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.DateType dateType) {
+            return TypeFactory.createType(PrimitiveType.DATE);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.TimeType timeType) {
+            // StarRocks TIME does not preserve the fractional-second precision of Fluss TIME(p).
+            return TypeFactory.createType(PrimitiveType.TIME);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.TimestampType timestampType) {
+            return TypeFactory.createType(PrimitiveType.DATETIME);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.LocalZonedTimestampType localZonedTimestampType) {
+            return TypeFactory.createType(PrimitiveType.DATETIME);
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.ArrayType arrayType) {
+            return new ArrayType(fromFlussType(arrayType.getElementType()));
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.MapType mapType) {
+            return new MapType(fromFlussType(mapType.getKeyType()), fromFlussType(mapType.getValueType()));
+        }
+
+        @Override
+        public Type visit(org.apache.fluss.types.RowType rowType) {
+            List<org.apache.fluss.types.DataField> fields = rowType.getFields();
+            ArrayList<StructField> structFields = new ArrayList<>(fields.size());
+            for (org.apache.fluss.types.DataField field : fields) {
+                String fieldName = field.getName();
+                Type fieldType = fromFlussType(field.getType());
+                structFields.add(new StructField(fieldName, fieldType));
+            }
+            return new StructType(structFields);
+        }
+
+        @Override
+        protected Type defaultMethod(org.apache.fluss.types.DataType dataType) {
+            return UNKNOWN_TYPE;
+        }
+    }
+
     public static Type fromKuduType(ColumnSchema columnSchema) {
-        org.apache.kudu.Type kuduType = columnSchema.getType();
-        if (kuduType == null) {
-            return NullType.NULL;
-        }
-
-        PrimitiveType primitiveType;
-
-        switch (kuduType) {
-            case BOOL:
-                primitiveType = PrimitiveType.BOOLEAN;
-                break;
-            case INT8:
-                primitiveType = PrimitiveType.TINYINT;
-                break;
-            case INT16:
-                primitiveType = PrimitiveType.SMALLINT;
-                break;
-            case INT32:
-                primitiveType = PrimitiveType.INT;
-                break;
-            case INT64:
-                primitiveType = PrimitiveType.BIGINT;
-                break;
-            case FLOAT:
-                primitiveType = PrimitiveType.FLOAT;
-                break;
-            case DOUBLE:
-                primitiveType = PrimitiveType.DOUBLE;
-                break;
-            case DATE:
-                primitiveType = PrimitiveType.DATE;
-                break;
-            case UNIXTIME_MICROS:
-                primitiveType = PrimitiveType.DATETIME;
-                break;
-            case STRING:
-                return TypeFactory.createDefaultCatalogString();
-            case VARCHAR:
-                return TypeFactory.createVarcharType(columnSchema.getTypeAttributes().getLength());
-            case DECIMAL:
-                ColumnTypeAttributes typeAttributes = columnSchema.getTypeAttributes();
-                int precision = typeAttributes.getPrecision();
-                int scale = typeAttributes.getScale();
-                return TypeFactory.createUnifiedDecimalType(precision, scale);
-            case BINARY:
-                return VarbinaryType.VARBINARY;
-            default:
-                primitiveType = PrimitiveType.UNKNOWN_TYPE;
-        }
-        return TypeFactory.createType(primitiveType);
+        return KuduColumnTypeConverter.fromKuduType(columnSchema);
     }
 
     public static Type fromIcebergType(org.apache.iceberg.types.Type icebergType) {
@@ -809,21 +892,42 @@ public class ColumnTypeConverter {
                 return com.starrocks.type.DateType.TIME;
             case VARIANT:
                 return VariantType.VARIANT;
+            case UNKNOWN:
+                // Iceberg v3 `unknown`: always null and never stored in data files, so it reads as NULL.
+                // A concrete type keeps an enclosing struct/list/map readable.
+                return NullType.NULL;
+            case GEOGRAPHY:
+                Types.GeographyType geography = (Types.GeographyType) icebergType;
+                GeoTypeDescriptor geographyDescriptor = GeoTypeDescriptor.geography(
+                        geography.crs() == null ? "OGC:CRS84" : geography.crs());
+                if (geographyDescriptor.crs().equals("OGC:CRS84")
+                        && (geography.algorithm() == null || geography.algorithm().name().equals("SPHERICAL"))) {
+                    return GeoType.createGeographyType(geographyDescriptor);
+                }
+                return UnknownType.UNKNOWN_TYPE;
+            case GEOMETRY:
+                String crs = ((Types.GeometryType) icebergType).crs();
+                GeoTypeDescriptor descriptor = GeoTypeDescriptor.geometry(crs == null ? Types.GeometryType.DEFAULT_CRS : crs);
+                Integer srid = descriptor.srid();
+                return srid != null && srid > 0 ? GeoType.createGeometryType(descriptor)
+                        : UnknownType.UNKNOWN_TYPE;
             case FIXED:
+                return UnknownType.UNKNOWN_TYPE;
             default:
                 primitiveType = PrimitiveType.UNKNOWN_TYPE;
         }
         return TypeFactory.createType(primitiveType);
     }
 
-    private static ArrayType convertToArrayTypeForIceberg(org.apache.iceberg.types.Type icebergType) {
-        return new ArrayType(fromIcebergType(icebergType.asNestedType().asListType().elementType()));
+    private static Type convertToArrayTypeForIceberg(org.apache.iceberg.types.Type icebergType) {
+        Type elementType = fromIcebergType(icebergType.asListType().elementType());
+        return elementType.isUnknown() ? UnknownType.UNKNOWN_TYPE : new ArrayType(elementType);
     }
 
     private static Type convertToMapTypeForIceberg(org.apache.iceberg.types.Type icebergType) {
         Type keyType = fromIcebergType(icebergType.asMapType().keyType());
-        // iceberg support complex type as key type, but sr is not supported now
-        if (keyType.isComplexType() || keyType.isUnknown()) {
+        // Iceberg also allows complex and GEO keys, which StarRocks cannot use as MAP keys.
+        if (keyType.isComplexType() || keyType.isUnknown() || keyType.isGeoType()) {
             return UnknownType.UNKNOWN_TYPE;
         }
         Type valueType = fromIcebergType(icebergType.asMapType().valueType());
@@ -870,12 +974,12 @@ public class ColumnTypeConverter {
             }
             int fieldId = -1;
             String fieldPhysicalName = "";
-            if (columnMappingMode.equalsIgnoreCase(ColumnMapping.COLUMN_MAPPING_MODE_ID) &&
+            if (columnMappingMode.equalsIgnoreCase(ColumnMapping.ColumnMappingMode.ID.value) &&
                     field.getMetadata().contains(ColumnMapping.COLUMN_MAPPING_ID_KEY)) {
                 fieldId = ((Long) field.getMetadata().get(ColumnMapping.COLUMN_MAPPING_ID_KEY)).intValue();
             }
 
-            if (columnMappingMode.equalsIgnoreCase(ColumnMapping.COLUMN_MAPPING_MODE_NAME) &&
+            if (columnMappingMode.equalsIgnoreCase(ColumnMapping.ColumnMappingMode.NAME.value) &&
                     field.getMetadata().contains(ColumnMapping.COLUMN_MAPPING_PHYSICAL_NAME_KEY)) {
                 fieldPhysicalName = (String) field.getMetadata().get(ColumnMapping.COLUMN_MAPPING_PHYSICAL_NAME_KEY);
             }
@@ -1100,4 +1204,3 @@ public class ColumnTypeConverter {
         return true;
     }
 }
-

@@ -1,0 +1,54 @@
+-- name: test_max_min_by_variant
+CREATE DATABASE test_max_min_by_variant_${uuid0};
+-- result:
+-- !result
+USE test_max_min_by_variant_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t1 (k INT NOT NULL, g INT, v INT, j JSON) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 VALUES (1, 1, 10, '{"a": 1, "b": [1, 2]}'), (2, 1, 20, '"text"'), (3, 2, 30, '[1, null, {"c": true}]'), (4, 2, NULL, NULL), (5, 2, 50, '3.5');
+-- result:
+-- !result
+SELECT max_by(CAST(v AS VARIANT), k), min_by(CAST(v AS VARIANT), k) FROM t1;
+-- result:
+50	10
+-- !result
+SELECT g, max_by(CAST(j AS VARIANT), k), min_by(CAST(j AS VARIANT), k) FROM t1 GROUP BY g ORDER BY g;
+-- result:
+1	"text"	{"a":1,"b":[1,2]}
+2	"3.5"	[1,null,{"c":true}]
+-- !result
+SELECT g, max_by(CAST(j AS VARIANT), v), min_by(CAST(j AS VARIANT), v) FROM t1 GROUP BY g ORDER BY g;
+-- result:
+1	"text"	{"a":1,"b":[1,2]}
+2	"3.5"	[1,null,{"c":true}]
+-- !result
+SELECT k, max_by(CAST(v AS VARIANT), k) OVER (ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM t1 ORDER BY k;
+-- result:
+1	20
+2	30
+3	None
+4	50
+5	50
+-- !result
+SELECT k, min_by(CAST(j AS VARIANT), k) OVER (PARTITION BY g ORDER BY k) FROM t1 ORDER BY k;
+-- result:
+1	{"a":1,"b":[1,2]}
+2	{"a":1,"b":[1,2]}
+3	[1,null,{"c":true}]
+4	[1,null,{"c":true}]
+5	[1,null,{"c":true}]
+-- !result
+SELECT k, max_by(CAST(j AS VARIANT), CAST(k AS VARCHAR)) OVER (PARTITION BY g) FROM t1 ORDER BY k;
+-- result:
+1	"text"
+2	"text"
+3	"3.5"
+4	"3.5"
+5	"3.5"
+-- !result
+DROP DATABASE test_max_min_by_variant_${uuid0} FORCE;
+-- result:
+-- !result

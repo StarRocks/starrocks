@@ -16,31 +16,52 @@ package com.starrocks.catalog;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Strings;
+import com.google.common.collect.Sets;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.paimon.PaimonMetadata;
+import com.starrocks.connector.paimon.PaimonPartitionPredicates;
 import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.PaimonScanNode;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPreimages;
 import com.starrocks.thrift.TPaimonTable;
 import com.starrocks.thrift.TTableDescriptor;
 import com.starrocks.thrift.TTableType;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.apache.paimon.table.DataTable;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.utils.JsonSerdeUtil;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static com.starrocks.connector.ConnectorTableId.CONNECTOR_ID_GENERATOR;
 
 public class PaimonTable extends Table {
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.PIPELINE_SINK, TableWriteTrait.TABLE_SINK_FRAGMENT, TableWriteTrait.EXTERNAL_WRITE_TARGET,
+            TableWriteTrait.CONNECTOR_SINK_OVERWRITE, TableWriteTrait.NO_LOAD_TRANSACTION));
+
+    private static final Logger LOG = LogManager.getLogger(PaimonTable.class);
+
     private String catalogName;
     private String databaseName;
     private String tableName;
     private org.apache.paimon.table.Table paimonNativeTable;
     private String uuid;
+    private String nativeIdentity;
     private List<String> partColumnNames;
     private List<String> paimonFieldNames;
     private Map<String, String> properties;
@@ -51,7 +72,12 @@ public class PaimonTable extends Table {
 
     public PaimonTable(String catalogName, String dbName, String tblName, List<Column> schema,
                        org.apache.paimon.table.Table paimonNativeTable) {
-        super(CONNECTOR_ID_GENERATOR.getNextId().asLong(), tblName, TableType.PAIMON, schema);
+        this(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalogName, dbName, tblName, schema, paimonNativeTable);
+    }
+
+    private PaimonTable(long id, String catalogName, String dbName, String tblName, List<Column> schema,
+                        org.apache.paimon.table.Table paimonNativeTable) {
+        super(id, tblName, TableType.PAIMON, schema);
         this.catalogName = catalogName;
         this.databaseName = dbName;
         this.tableName = tblName;
@@ -82,14 +108,66 @@ public class PaimonTable extends Table {
     }
 
     // For refresh table only
-    public void setPaimonNativeTable(org.apache.paimon.table.Table paimonNativeTable) {
+    public synchronized void setPaimonNativeTable(org.apache.paimon.table.Table paimonNativeTable) {
         this.paimonNativeTable = paimonNativeTable;
+        this.nativeIdentity = null;
+        this.uuid = null;
+    }
+
+    /** Capture a write target before taking the FE metadata lock. The SDK UUID lookup may do I/O. */
+    public synchronized PaimonTable copyForWrite() {
+        PaimonTable target =
+                new PaimonTable(getId(), catalogName, databaseName, tableName, getFullSchema(), paimonNativeTable);
+        target.setComment(getComment());
+        target.nativeIdentity = resolveNativeIdentity();
+        return target;
+    }
+
+    private String resolveNativeIdentity() {
+        if (nativeIdentity == null) {
+            String identity = paimonNativeTable.uuid();
+            if (Strings.isNullOrEmpty(identity)) {
+                throw new StarRocksConnectorException("Paimon table metadata has no native identity");
+            }
+            nativeIdentity = identity;
+        }
+        return nativeIdentity;
+    }
+
+    public boolean hasNativeWriteIdentity() {
+        return nativeIdentity != null;
+    }
+
+    public String getNativeWriteIdentity() {
+        String identity = nativeIdentity;
+        if (identity == null) {
+            throw new StarRocksConnectorException("Paimon table metadata has no native identity");
+        }
+        return identity;
     }
 
     @Override
-    public String getUUID() {
+    public boolean supportInsert() {
+        // A cheap type gate only. Every write still passes PaimonWriteCapabilities in analysis and sink construction.
+        return paimonNativeTable instanceof FileStoreTable;
+    }
+
+    @Override
+    public boolean supportsUpdate() {
+        return paimonNativeTable instanceof FileStoreTable && !paimonNativeTable.primaryKeys().isEmpty();
+    }
+
+    @Override
+    public Set<TableOperation> getSupportedOperations() {
+        return Sets.newHashSet(TableOperation.READ, TableOperation.CREATE, TableOperation.INSERT,
+                TableOperation.UPDATE, TableOperation.DELETE, TableOperation.DROP, TableOperation.ALTER);
+    }
+
+    @Override
+    public synchronized String getUUID() {
         if (Strings.isNullOrEmpty(this.uuid)) {
-            this.uuid = String.join(".", catalogName, databaseName, tableName, paimonNativeTable.uuid().replace(".", "_"));
+            String identity = resolveNativeIdentity();
+            this.uuid = String.join(".", catalogName, databaseName, tableName, identity.replace(".", "_"));
         }
         return this.uuid;
     }
@@ -121,6 +199,16 @@ public class PaimonTable extends Table {
         return partColumnNames;
     }
 
+    // Paimon partitions are identity partitions: a partition holds one value of every partition column.
+    @Override
+    public Map<String, Double> getPartitionColumnGranules() {
+        Map<String, Double> granules = new HashMap<>();
+        for (String name : getPartitionColumnNames()) {
+            granules.put(name.toLowerCase(Locale.ROOT), 0.0);
+        }
+        return granules;
+    }
+
     @Override
     public List<Column> getPartitionColumns() {
         List<Column> partitionColumns = new ArrayList<>();
@@ -145,6 +233,28 @@ public class PaimonTable extends Table {
         return true;
     }
 
+    // its statistics source reports the conjuncts it counted with
+    @Override
+    public boolean reportsCountedConjuncts() {
+        return true;
+    }
+
+    @Override
+    public Collection<String> partitionNullValues() {
+        return PaimonMetadata.PARTITION_NULL_VALUES;
+    }
+
+    // the preimages Paimon partition pruning prunes with
+    @Override
+    public ScanStatisticsPreimages statisticsPreimages() {
+        org.apache.paimon.table.Table nativeTable = getNativeTable();
+        if (nativeTable == null) {
+            return null;
+        }
+        return ScanStatisticsPreimages.of(conjuncts -> PaimonPartitionPredicates.preimages(nativeTable, conjuncts),
+                conjuncts -> PaimonPartitionPredicates.jointPreimages(nativeTable, conjuncts));
+    }
+
     @Override
     public TTableDescriptor toThrift(List<DescriptorTable.ReferencedPartitionInfo> partitions) {
         TPaimonTable tPaimonTable = new TPaimonTable();
@@ -153,6 +263,15 @@ public class PaimonTable extends Table {
         tPaimonTable.setTime_zone(TimeUtils.getSessionTimeZone());
 
         tPaimonTable.setPaimon_schema(PaimonUtils.getTPaimonSchema(this.paimonNativeTable.rowType()));
+
+        if (paimonNativeTable instanceof FileStoreTable fileStoreTable) {
+            tPaimonTable.setPaimon_table_path(fileStoreTable.location().toString());
+            try {
+                tPaimonTable.setPaimon_table_schema_json(JsonSerdeUtil.toJson(fileStoreTable.schema()));
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to serialize Paimon table schema for {}", tableName, e);
+            }
+        }
 
         TTableDescriptor tTableDescriptor = new TTableDescriptor(id, TTableType.PAIMON_TABLE,
                 fullSchema.size(), 0, tableName, databaseName);
@@ -189,5 +308,10 @@ public class PaimonTable extends Table {
     @Override
     public int hashCode() {
         return Objects.hash(catalogName, databaseName, tableName, getTableIdentifier());
+    }
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 }

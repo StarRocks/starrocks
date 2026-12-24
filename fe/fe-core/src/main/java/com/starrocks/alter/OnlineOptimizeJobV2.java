@@ -30,6 +30,7 @@ import com.starrocks.catalog.OlapTable.OlapTableState;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PartitionType;
+import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
@@ -57,6 +58,8 @@ import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.OptimizeClause;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.transaction.TransactionState;
+import com.starrocks.transaction.TransactionStatus;
 import io.opentelemetry.api.trace.StatusCode;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -68,6 +71,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -81,11 +85,19 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
     @SerializedName(value = "watershedTxnId")
     protected long watershedTxnId = -1;
 
+    // The source partition version the rewrite of the running task copies, fixed once the loads below the task's
+    // watershed are finished, see fixRewriteVersion; -1 before. Like watershedTxnId, it belongs to the running task.
+    private long rewriteVersion = -1;
+
+    // The transaction of the rewrite INSERT of the running task, -1 until it begins.
+    private volatile long rewriteTxnId = -1;
+
     private String postfix;
 
     private static final ExecutorService EXECUTOR = Executors.newCachedThreadPool();
 
-    private Future<Constants.TaskRunState> future = null;
+    // Package-private so same-package tests can verify the leader-handoff reset without reflection.
+    Future<Constants.TaskRunState> future = null;
 
     @SerializedName(value = "tmpPartitionIds")
     private List<Long> tmpPartitionIds = Lists.newArrayList();
@@ -96,7 +108,8 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
     private Map<String, String> properties = Maps.newHashMap();
 
     @SerializedName(value = "rewriteTasks")
-    private List<OptimizeTask> rewriteTasks = Lists.newArrayList();
+    // Package-private so same-package tests can verify the leader-handoff reset without reflection.
+    List<OptimizeTask> rewriteTasks = Lists.newArrayList();
     private int progress = 0;
 
     @SerializedName(value = "sourcePartitionNames")
@@ -144,6 +157,54 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
         this.optimizeOperation = job.optimizeOperation;
     }
 
+    @Override
+    protected void resetTransientState() {
+        if (jobState == JobState.RUNNING) {
+            jobState = JobState.WAITING_TXN;
+        }
+        // The single in-flight INSERT future is attributed to "the task currently being
+        // processed" by position, not identity: a stale result from the previous leader
+        // session would be consumed by a NEW task whose INSERT never ran, and its EMPTY temp
+        // partition would be durably swapped in. Cancel hard and drop it.
+        if (future != null) {
+            future.cancel(true);
+            future = null;
+        }
+        // runWaitingTxnJob APPENDS to rewriteTasks; watershedTxnId is reallocated per task
+        // during RUNNING and its durable WAITING_TXN value is -1.
+        rewriteTasks.clear();
+        watershedTxnId = -1;
+        rewriteVersion = -1;
+        rewriteTxnId = -1;
+        progress = 0;
+        if (jobState == JobState.PENDING) {
+            tmpPartitionIds.clear();
+            allPartitionOptimized = false;
+        }
+        // Drop the never-journaled double-write routing so the demoted node behaves like a
+        // freshly loaded FE (best-effort: db/table may already be gone).
+        try {
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
+            if (db != null) {
+                OlapTable tbl = (OlapTable) GlobalStateMgr.getCurrentState()
+                        .getLocalMetastore().getTable(db.getId(), tableId);
+                if (tbl != null) {
+                    disableDoubleWritePartition(db, tbl);
+                }
+            }
+        } catch (Throwable t) {
+            LOG.warn("clear double-write partitions failed on leader handoff, job: {}", jobId, t);
+        }
+        // optimizeClause must be DROPPED, unlike OptimizeJobV2: that class may keep it because a re-run
+        // self-cancels on the TaskManager task-name collision, but OnlineOptimizeJobV2 never registers
+        // TaskManager tasks (it executeSql()s the rewrite INSERT directly), so a kept clause would re-run
+        // the same INSERT into a temp partition that already holds the previous run's committed rows and
+        // then swap DOUBLED data into the user partition. Nulling it makes the re-elected leader behave
+        // exactly like a restarted FE (the field is not @SerializedName): runWaitingTxnJob sees the null
+        // clause and self-cancels, cleaning up the temp partitions.
+        optimizeClause = null;
+    }
+
     public List<Long> getTmpPartitionIds() {
         return tmpPartitionIds;
     }
@@ -171,6 +232,14 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
         }
         Preconditions.checkState(table instanceof OlapTable);
         return (OlapTable) table;
+    }
+
+    // Until the table is stable (OlapTableState.WAITING_STABLE) the job has created nothing on it, and it rewrites only
+    // the partitions it was created for: loads may create partitions meanwhile, as they may once it runs
+    // (OlapTableState.OPTIMIZE). The wait lasts as long as a replica repair, and would fail every such load.
+    @Override
+    public boolean allowConcurrentPartitionCreation() {
+        return jobState == JobState.PENDING;
     }
 
     /**
@@ -284,7 +353,8 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
             String partitionName = partitionNames.get(i);
             String rewriteSql = "insert into " + ParseUtil.backquote(dbName) + "."
                         + ParseUtil.backquote(tableName) + " TEMPORARY PARTITION ("
-                        + ParseUtil.backquote(tmpPartitionName) + ") select " + Joiner.on(", ").join(tableColumnNames)
+                        + ParseUtil.backquote(tmpPartitionName) + ") (" + Joiner.on(", ").join(tableColumnNames)
+                        + ") select " + Joiner.on(", ").join(tableColumnNames)
                         + " from " + ParseUtil.backquote(dbName) + "." + ParseUtil.backquote(tableName)
                         + " partition (" + ParseUtil.backquote(partitionName) + ")";
             String taskName = getName() + "_" + tmpPartitionName;
@@ -301,11 +371,20 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
         LOG.info("transfer optimize job {} state to {}", jobId, this.jobState);
     }
 
-    private void enableDoubleWritePartition(Database db, OlapTable tbl, String sourcePartitionName, String tempPartitionName) {
+    private void enableDoubleWritePartition(Database db, OlapTable tbl, String sourcePartitionName, String tempPartitionName)
+            throws AlterCancelException {
         Locker locker = new Locker();
         locker.lockDatabase(db.getId(), LockType.WRITE);
         try {
-            Preconditions.checkState(tbl.getState() == OlapTableState.OPTIMIZE);
+            if (tbl.getState() != OlapTableState.OPTIMIZE) {
+                // Reachable after an in-place leader handoff: onFinished() flips the table to NORMAL in
+                // memory BEFORE journaling the finish, so a demotion in that window leaves a re-elected
+                // leader with a WAITING_TXN/RUNNING job against a NORMAL table. Cancel the job cleanly
+                // (run() only catches AlterCancelException) instead of throwing IllegalStateException,
+                // which would leave it stuck until the global timeout.
+                throw new AlterCancelException("table " + tbl.getName() + " state is " + tbl.getState()
+                        + " (expected OPTIMIZE), the optimize job cannot resume after leader handoff");
+            }
             Partition temp = tbl.getPartition(tempPartitionName, true);
             if (temp != null) {
                 Preconditions.checkState(temp.getSubPartitions().size() == 1);
@@ -314,8 +393,26 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
                     Preconditions.checkState(p.getSubPartitions().size() == 1);
                     tbl.addDoubleWritePartition(p.getId(), temp.getId());
 
-                    LOG.info("job {} add double write partition: {}:{} -> {}:{}", jobId, sourcePartitionName,
-                                p.getId(), tempPartitionName, temp.getId());
+                    // Assign the watershed transaction id atomically with enabling the double-write mapping,
+                    // while still holding this database WRITE lock. This closes a race window: a load reads the
+                    // double-write mapping (OlapTableSink) after allocating its txn id at beginTransaction, and
+                    // reads it under a database INTENTION_SHARED + table READ lock that conflicts with this
+                    // database WRITE lock. So any load that observed an *empty* mapping (and therefore only
+                    // writes the source partition) must have read it before this critical section ran, hence
+                    // allocated its txn id before watershedTxnId (a single monotonic generator) -> txn id
+                    // < watershedTxnId; isPreviousLoadFinished() below drains exactly those. Every load with a
+                    // txn id >= watershedTxnId necessarily begins after the mapping is visible and will
+                    // double-write into the temp partition. Previously the watershed was assigned after this
+                    // lock was released, leaving a gap where a source-only load could obtain a txn id
+                    // >= watershed, escape double-write, and then be dropped by the partition replacement
+                    // (silent data loss) or fail at publish against a force-deleted source tablet.
+                    this.watershedTxnId = GlobalStateMgr.getCurrentState()
+                                .getGlobalTransactionMgr().getTransactionIDGenerator().getNextTransactionId();
+                    this.rewriteVersion = -1;
+                    this.rewriteTxnId = -1;
+
+                    LOG.info("job {} add double write partition: {}:{} -> {}:{}, watershedTxnId {}", jobId,
+                                sourcePartitionName, p.getId(), tempPartitionName, temp.getId(), watershedTxnId);
                 } else {
                     LOG.warn("job {} add double partition {} does not exist", jobId, sourcePartitionName);
                 }
@@ -332,6 +429,48 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
                     new AutoCloseableLock(new Locker(), db.getId(), Lists.newArrayList(tbl.getId()), LockType.WRITE)) {
             tbl.clearDoubleWritePartition();
             LOG.info("job {} clear double write partitions", jobId);
+        }
+    }
+
+    /**
+     * Fixes the source partition version the rewrite of the task copies: the last version a load has committed to it.
+     * Every commit assigns versions under the table WRITE lock taken here, so from now on a load commits a version
+     * above it and keeps the double write to the temp partition, while one that committed before has a version at or
+     * below it, which the rewrite copies, and has left the temp partition out (see the version assignment in
+     * DatabaseTransactionMgr). The temp partition thus holds no double-written version at or below its version
+     * overwrite: on a tablet that is not primary key a compaction can merge such a version with a later one before
+     * the overwrite arrives, and the overwrite then drops the later one with it; a primary key tablet would apply it
+     * before the overwrite and keep rows that a later load into the source partition has deleted.
+     */
+    private long fixRewriteVersion(Database db, OlapTable tbl, OptimizeTask rewriteTask) throws AlterCancelException {
+        try (AutoCloseableLock ignored =
+                    new AutoCloseableLock(new Locker(), db.getId(), Lists.newArrayList(tbl.getId()), LockType.WRITE)) {
+            Partition source = tbl.getPartition(rewriteTask.getPartitionName());
+            Partition temp = tbl.getPartition(rewriteTask.getTempPartitionName(), true);
+            if (source == null || temp == null) {
+                throw new AlterCancelException("partition " + rewriteTask.getPartitionName() + " or its temp partition "
+                        + rewriteTask.getTempPartitionName() + " does not exist");
+            }
+            long version = source.getDefaultPhysicalPartition().getNextVersion() - 1;
+            tbl.setDoubleWriteRewriteVersion(temp.getId(), version);
+            LOG.info("optimize job {} rewrites partition {} at version {}, {} takes the double writes above it",
+                    jobId, rewriteTask.getPartitionName(), version, rewriteTask.getTempPartitionName());
+            return version;
+        }
+    }
+
+    // The physical partition the rewrite of the task reads, once every load up to the rewrite version is visible in
+    // it; null before.
+    private PhysicalPartition getSourceVisibleAtRewriteVersion(Database db, OlapTable tbl, OptimizeTask rewriteTask)
+            throws AlterCancelException {
+        try (AutoCloseableLock ignored =
+                    new AutoCloseableLock(new Locker(), db.getId(), Lists.newArrayList(tbl.getId()), LockType.READ)) {
+            Partition source = tbl.getPartition(rewriteTask.getPartitionName());
+            if (source == null) {
+                throw new AlterCancelException("partition " + rewriteTask.getPartitionName() + " does not exist");
+            }
+            PhysicalPartition physicalPartition = source.getDefaultPhysicalPartition();
+            return physicalPartition.getVisibleVersion() >= rewriteVersion ? physicalPartition : null;
         }
     }
 
@@ -368,9 +507,9 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
             }
 
             if (rewriteTask.getOptimizeTaskState() == Constants.TaskRunState.PENDING) {
+                // enableDoubleWritePartition assigns watershedTxnId atomically under the database WRITE lock
+                // (the lock that conflicts with the load's mapping read in OlapTableSink.complete()).
                 enableDoubleWritePartition(db, tbl, rewriteTask.getPartitionName(), rewriteTask.getTempPartitionName());
-                this.watershedTxnId = GlobalStateMgr.getCurrentState()
-                            .getGlobalTransactionMgr().getTransactionIDGenerator().getNextTransactionId();
                 rewriteTask.setOptimizeTaskState(Constants.TaskRunState.RUNNING);
             }
 
@@ -384,39 +523,75 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
                     throw new AlterCancelException(e.getMessage());
                 }
 
-                if (this.future != null) {
-                    if (this.future.isDone()) {
-                        try {
-                            rewriteTask.setOptimizeTaskState(future.get());
-                        } catch (InterruptedException | ExecutionException e) {
-                            LOG.warn("get rewrite task result failed", e);
-                            rewriteTask.setOptimizeTaskState(Constants.TaskRunState.FAILED);
-                        }
-
-                        if (rewriteTask.getOptimizeTaskState() == Constants.TaskRunState.FAILED) {
-                            this.allPartitionOptimized = false;
-                        }
-                        this.future = null;
-                    } else {
-                        LOG.info("wait rewrite task {} to be finished, optimize job: {}", rewriteTask.getName(), jobId);
+                if (this.future == null) {
+                    if (rewriteVersion < 0) {
+                        rewriteVersion = fixRewriteVersion(db, tbl, rewriteTask);
+                    }
+                    // The rewrite reads the source partition at exactly the rewrite version, which every load
+                    // committed up to it has to have published first.
+                    PhysicalPartition source = getSourceVisibleAtRewriteVersion(db, tbl, rewriteTask);
+                    if (source == null) {
+                        LOG.info("optimize job {} task {} waiting for the loads up to version {} of partition {} "
+                                + "to be visible", jobId, rewriteTask.getName(), rewriteVersion,
+                                rewriteTask.getPartitionName());
                         return;
                     }
-                } else {
-                    LOG.info("previous transactions are all finished, begin to optimize task {}. job: {}",
-                                rewriteTask.toString(), jobId);
-                    Callable<Constants.TaskRunState> task = () -> {
-                        try {
-                            executeSql(rewriteTask.getDefinition());
-                            LOG.info("finish rewrite task: {}", rewriteTask.getName());
-                            return Constants.TaskRunState.SUCCESS;
-                        } catch (Exception e) {
-                            LOG.warn("create rewrite task failed", e);
-                            return Constants.TaskRunState.FAILED;
-                        }
-                    };
-                    this.future = EXECUTOR.submit(task);
+                    if (rewriteVersion <= Partition.PARTITION_INIT_VERSION) {
+                        // No load has ever committed to the source partition: the double writes are all its data.
+                        LOG.info("optimize job {} task {} has no data to rewrite in partition {}", jobId,
+                                rewriteTask.getName(), rewriteTask.getPartitionName());
+                        this.future = CompletableFuture.completedFuture(Constants.TaskRunState.SUCCESS);
+                    } else {
+                        LOG.info("previous transactions are all finished, begin to optimize task {} at version {}. "
+                                + "job: {}", rewriteTask.toString(), rewriteVersion, jobId);
+                        Map<Long, Long> scanVersion = Map.of(source.getId(), rewriteVersion);
+                        Callable<Constants.TaskRunState> task = () -> {
+                            try {
+                                executeSql(rewriteTask.getDefinition(), scanVersion);
+                                LOG.info("finish rewrite task: {}", rewriteTask.getName());
+                                return Constants.TaskRunState.SUCCESS;
+                            } catch (Exception e) {
+                                LOG.warn("create rewrite task failed", e);
+                                return Constants.TaskRunState.FAILED;
+                            }
+                        };
+                        this.future = EXECUTOR.submit(task);
+                        return;
+                    }
+                }
+
+                if (!this.future.isDone()) {
+                    LOG.info("wait rewrite task {} to be finished, optimize job: {}", rewriteTask.getName(), jobId);
                     return;
                 }
+                Constants.TaskRunState taskState;
+                try {
+                    taskState = future.get();
+                } catch (InterruptedException | ExecutionException e) {
+                    LOG.warn("get rewrite task result failed", e);
+                    taskState = Constants.TaskRunState.FAILED;
+                }
+
+                // A rewrite whose publish timed out has not put its version overwrite into the temp partition yet,
+                // which reads of the partition need once it replaces the source one: wait one scheduler round for it
+                // to become visible. future stays set and done, so the rewrite SQL is not re-run on retry.
+                // Loads need no such wait, though one committed but not yet visible keeps referencing the source
+                // partition: its double write already holds its data, at a version above the rewrite's, and once
+                // the temp partition replaces the source one these double writes become visible in version order
+                // like any load (see DatabaseTransactionMgr.isDoubleWriteToTempPartition). Waiting for a moment
+                // without such a load would hold the replacement for as long as loads keep coming.
+                if (taskState == Constants.TaskRunState.SUCCESS && !isRewriteVisible(db)) {
+                    LOG.info("optimize job {} task {} waiting for its rewrite transaction {} to be visible before "
+                            + "replacing partition {}", jobId, rewriteTask.getName(), rewriteTxnId,
+                            rewriteTask.getPartitionName());
+                    return;
+                }
+
+                rewriteTask.setOptimizeTaskState(taskState);
+                if (rewriteTask.getOptimizeTaskState() == Constants.TaskRunState.FAILED) {
+                    this.allPartitionOptimized = false;
+                }
+                this.future = null;
             }
 
             try (AutoCloseableLock ignore =
@@ -583,6 +758,10 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
             Set<Tablet> tmpTablets = Sets.newHashSet();
             if (getTmpPartitionIds() != null) {
                 for (long pid : getTmpPartitionIds()) {
+                    // A temp partition that was already swapped in keeps its id and is live now, so leave it alone.
+                    if (!targetTable.isTempPartition(pid)) {
+                        continue;
+                    }
                     LOG.info("optimize job {} drop temp partition:{}", jobId, pid);
 
                     Partition partition = targetTable.getPartition(pid);
@@ -613,6 +792,17 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
     protected boolean isPreviousLoadFinished() throws AnalysisException {
         return GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
                     .isPreviousTransactionsFinished(watershedTxnId, dbId, Lists.newArrayList(tableId));
+    }
+
+    // Whether the rewrite INSERT of the running task, if it has run, is visible, i.e. its version overwrite is in the
+    // temp partition. A transaction gone from the transaction manager finished long ago.
+    protected boolean isRewriteVisible(Database db) {
+        if (rewriteTxnId < 0) {
+            return true;
+        }
+        TransactionState rewriteTxn =
+                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getTransactionState(db.getId(), rewriteTxnId);
+        return rewriteTxn == null || rewriteTxn.getTransactionStatus() == TransactionStatus.VISIBLE;
     }
 
     /**
@@ -690,6 +880,10 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
         targetTable.setState(OlapTableState.UPDATING_META);
         Set<Tablet> sourceTablets = Sets.newHashSet();
         for (long id : replayedJob.getTmpPartitionIds()) {
+            // The swaps were replayed before this entry and kept the temp partition ids, which are live now.
+            if (!targetTable.isTempPartition(id)) {
+                continue;
+            }
             Partition partition = targetTable.getPartition(id);
             if (partition != null) {
                 for (MaterializedIndex index : partition.getDefaultPhysicalPartition()
@@ -770,6 +964,21 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
         }
     }
 
+    /**
+     * Drops the per-partition data of a done job, which stays in memory only for SHOW ALTER: the rewrite tasks, the
+     * temp and source partition lists and the optimize clause. getInfo reads none of them, and a done job never runs
+     * again, so nothing reads the clause either. The rewrite still running after a cancel holds its own task. The lists
+     * are replaced, not cleared: replay shares them with the journal entry it came from.
+     */
+    @Override
+    public void pruneMeta() {
+        rewriteTasks = Lists.newArrayList();
+        tmpPartitionIds = Lists.newArrayList();
+        sourcePartitionNames = Lists.newArrayList();
+        tmpPartitionNames = Lists.newArrayList();
+        optimizeClause = null;
+    }
+
     @Override
     protected void getInfo(List<List<Comparable>> infos) {
         List<Comparable> info = Lists.newArrayList();
@@ -808,16 +1017,22 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
         return context;
     }
 
-    protected void executeSql(String sql) throws Exception {
-        LOG.info("execute sql : {}", sql);
+    // scanVersion pins the version the rewrite reads its source physical partition at, see fixRewriteVersion.
+    protected void executeSql(String sql, Map<Long, Long> scanVersion) throws Exception {
+        LOG.info("execute sql at versions {}: {}", scanVersion, sql);
         ConnectContext context = ConnectContext.get();
         if (context == null) {
             context = buildConnectContext();
         }
+        boolean originalOptimizeRewrite = context.isOptimizeRewrite();
+        Map<Long, Long> originalScanVersion = context.getScanVersionOverride();
+        context.setOptimizeRewrite(true);
+        context.setScanVersionOverride(scanVersion);
         try (var scope = context.bindScope()) {
             StatementBase parsedStmt = SqlParser.parseOneWithStarRocksDialect(sql, context.getSessionVariable());
             if (parsedStmt instanceof InsertStmt) {
-                ((InsertStmt) parsedStmt).setIsVersionOverwrite(true);
+                InsertStmt insertStmt = (InsertStmt) parsedStmt;
+                insertStmt.setIsVersionOverwrite(true);
             }
             StmtExecutor executor = StmtExecutor.newInternalExecutor(context, parsedStmt);
 
@@ -831,12 +1046,18 @@ public class OnlineOptimizeJobV2 extends AlterJobV2 implements GsonPostProcessab
             context.setQueryId(UUIDUtil.genUUID());
             context.setStartTime();
             executor.execute();
+            if (parsedStmt instanceof InsertStmt) {
+                rewriteTxnId = ((InsertStmt) parsedStmt).getTxnId();
+            }
 
             if (context.getState().getStateType() == QueryState.MysqlStateType.ERR) {
                 LOG.warn("Execute sql fail | Error Message [{}] | {} | SQL [{}]",
                         context.getState().getErrorMessage(), DebugUtil.printId(context.getQueryId()), sql);
                 throw new AlterCancelException(context.getState().getErrorMessage());
             }
+        } finally {
+            context.setOptimizeRewrite(originalOptimizeRewrite);
+            context.setScanVersionOverride(originalScanVersion);
         }
     }
 

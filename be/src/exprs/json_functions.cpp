@@ -14,10 +14,7 @@
 
 #include "exprs/json_functions.h"
 
-#include <re2/re2.h>
-
 #include <algorithm>
-#include <boost/tokenizer.hpp>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -26,6 +23,7 @@
 #include "column/column_builder.h"
 #include "column/column_helper.h"
 #include "column/column_viewer.h"
+#include "column/flat_json/flat_json_internal.h"
 #include "column/json_column.h"
 #include "column/json_converter.h"
 #include "column/nullable_column.h"
@@ -40,15 +38,14 @@
 #include "exprs/column_ref.h"
 #include "exprs/function_context.h"
 #include "exprs/function_helper.h"
+#include "exprs/hyper_json_transformer.h"
 #include "exprs/jsonpath.h"
 #include "glog/logging.h"
 #include "gutil/casts.h"
 #include "gutil/strings/substitute.h"
-#include "storage/chunk_helper.h"
 #include "types/json_value.h"
 #include "types/logical_type.h"
 #include "types/type_descriptor.h"
-#include "util/json_flattener.h"
 #include "velocypack/Builder.h"
 #include "velocypack/Iterator.h"
 
@@ -57,181 +54,6 @@ namespace starrocks {
 // Forward declaration for helper function
 static bool json_slice_contains(const arangodb::velocypack::Slice& target,
                                 const arangodb::velocypack::Slice& candidate);
-
-// static const re2::RE2 JSON_PATTERN("^([a-zA-Z0-9_\\-\\:\\s#\\|\\.]*)(?:\\[([0-9]+)\\])?");
-// json path cannot contains: ", [, ]
-const re2::RE2 SIMPLE_JSONPATH_PATTERN(R"(^([^\"\[\]]*)(?:\[([0-9]+|\*)\])?)", re2::RE2::Quiet);
-
-Status JsonFunctions::_get_parsed_paths(const std::vector<std::string>& path_exprs,
-                                        std::vector<SimpleJsonPath>* parsed_paths) {
-    // Allow two kind of syntax:
-    // strict jsonpath: $.a.b[x]
-    // simple syntax: a.b
-
-    for (int i = 0; i < path_exprs.size(); i++) {
-        std::string col;
-        std::string index;
-        auto& current = path_exprs[i];
-
-        if (i == 0) {
-            if (current.size() == 0 || current[0] != '$') {
-                parsed_paths->emplace_back("", -1, true);
-                continue;
-            }
-        }
-
-        if (UNLIKELY(!RE2::FullMatch(path_exprs[i], SIMPLE_JSONPATH_PATTERN, &col, &index))) {
-            parsed_paths->emplace_back("", -1, false);
-            return Status::InvalidArgument(strings::Substitute("Invalid json path: $0", path_exprs[i]));
-        } else {
-            int idx = -1;
-            if (!index.empty()) {
-                if (index == "*") {
-                    idx = -2;
-                } else {
-                    idx = atoi(index.c_str());
-                }
-            }
-            parsed_paths->emplace_back(col, idx, true);
-        }
-    }
-    return Status::OK();
-}
-
-Status JsonFunctions::extract_from_object(simdjson::ondemand::object& obj, const std::vector<SimpleJsonPath>& jsonpath,
-                                          simdjson::ondemand::value* value) noexcept {
-#define HANDLE_SIMDJSON_ERROR(err, msg)                                                          \
-    do {                                                                                         \
-        const simdjson::error_code& _err = err;                                                  \
-        const std::string& _msg = msg;                                                           \
-        if (UNLIKELY(_err)) {                                                                    \
-            auto err_msg = fmt::format("err: {}, msg: {}", simdjson::error_message(_err), _msg); \
-            VLOG(2) << err_msg;                                                                  \
-            if (_err == simdjson::NO_SUCH_FIELD || _err == simdjson::INDEX_OUT_OF_BOUNDS)        \
-                return Status::NotFound(err_msg);                                                \
-            return Status::DataQualityError(err_msg);                                            \
-        }                                                                                        \
-    } while (false);
-
-    if (jsonpath.size() <= 1) {
-        // The first elem of json path should be '$'.
-        // A valid json path's size is >= 2.
-        return Status::InvalidArgument("empty json path");
-    }
-
-    simdjson::ondemand::value tvalue;
-
-    // Skip the first $.
-    for (int i = 1; i < jsonpath.size(); i++) {
-        if (UNLIKELY(!jsonpath[i].is_valid)) {
-            auto msg = fmt::format("invalid json path: {}", jsonpaths_to_string(jsonpath));
-            VLOG(2) << msg;
-            return Status::InvalidArgument(msg);
-        }
-
-        const std::string& col = jsonpath[i].key;
-        int index = jsonpath[i].idx;
-
-        // Since the simdjson::ondemand::object cannot be converted to simdjson::ondemand::value,
-        // we have to do some special treatment for the second elem of json path.
-        // If the key is not found in json object, simdjson::NO_SUCH_FIELD would be returned.
-        if (i == 1) {
-            if (obj.is_empty()) {
-                auto msg = fmt::format("unable to find key: {}", jsonpaths_to_string(jsonpath, i));
-                VLOG(2) << msg;
-                return Status::NotFound(msg);
-            }
-
-            if (col == "*") {
-                // There should be no jsonpath for this pattern, $.*
-                return Status::InvalidArgument(
-                        fmt::format("extracting * from root-object is not supported, the json path: {}",
-                                    jsonpaths_to_string(jsonpath)));
-            } else {
-                HANDLE_SIMDJSON_ERROR(obj.find_field_unordered(col).get(tvalue),
-                                      fmt::format("unable to find key: {}", jsonpaths_to_string(jsonpath, i)));
-            }
-        } else {
-            // There are always two patterns.
-            // 1. {"field_name": null}
-            // 2. {"field_name": {"field_type": data}}
-            // For pattern1, we just return null value.
-            // For pattern2, we get the first field of object as next value.
-
-            if (tvalue.is_null()) {
-                auto msg = fmt::format("unable to find key: {}", jsonpaths_to_string(jsonpath, i));
-                VLOG(2) << msg;
-                return Status::NotFound(msg);
-            }
-
-            if (tvalue.type() != simdjson::ondemand::json_type::object) {
-                auto msg = fmt::format("unable to find key: {}", jsonpaths_to_string(jsonpath, i));
-                VLOG(2) << msg;
-                return Status::NotFound(msg);
-            }
-
-            if (col == "*") {
-                for (auto field : tvalue.get_object()) {
-                    tvalue = field.value();
-                    break;
-                }
-            } else {
-                HANDLE_SIMDJSON_ERROR(tvalue.find_field_unordered(col).get(tvalue),
-                                      fmt::format("unable to find key: {}", jsonpaths_to_string(jsonpath, i)));
-            }
-        }
-
-        if (index != -1) {
-            if (tvalue.is_null()) {
-                auto msg = fmt::format("unable to find key: {}", jsonpaths_to_string(jsonpath, i));
-                VLOG(2) << msg;
-                return Status::NotFound(msg);
-            }
-
-            // try to access tvalue as array.
-            // If the index is beyond the length of array, simdjson::INDEX_OUT_OF_BOUNDS would be returned.
-            simdjson::ondemand::array arr;
-            HANDLE_SIMDJSON_ERROR(tvalue.get_array().get(arr),
-                                  fmt::format("failed to access field as array, field: {}, jsonpath: {}", col,
-                                              jsonpaths_to_string(jsonpath)));
-
-            HANDLE_SIMDJSON_ERROR(arr.at(index).get(tvalue),
-                                  fmt::format("failed to access array field: {}, index: {}, jsonpath: {}", col, index,
-                                              jsonpaths_to_string(jsonpath)));
-        }
-    }
-
-    if (tvalue.is_null()) {
-        auto msg = fmt::format("unable to find key: {}", jsonpaths_to_string(jsonpath));
-        VLOG(2) << msg;
-        return Status::NotFound(msg);
-    }
-
-    std::swap(*value, tvalue);
-
-    return Status::OK();
-}
-
-Status JsonFunctions::parse_json_paths(const std::string& path_string, std::vector<SimpleJsonPath>* parsed_paths) {
-    // split path by ".", and escape quota by "\"
-    // eg:
-    //    '$.text#abc.xyz'  ->  [$, text#abc, xyz]
-    //    '$."text.abc".xyz'  ->  [$, text.abc, xyz]
-    //    '$."text.abc"[1].xyz'  ->  [$, text.abc[1], xyz]
-    boost::tokenizer<boost::escaped_list_separator<char>> tok(path_string,
-                                                              boost::escaped_list_separator<char>("\\", ".", "\""));
-    std::vector<std::string> paths(tok.begin(), tok.end());
-    return _get_parsed_paths(paths, parsed_paths);
-}
-
-std::string JsonFunctions::jsonpaths_to_string(const std::vector<SimpleJsonPath>& paths, size_t sub_index) {
-    std::string output{"$"};
-    size_t sz = (sub_index == -1 || sub_index >= paths.size()) ? paths.size() - 1 : sub_index;
-    for (size_t i = 1; i <= sz; ++i) {
-        output.append(".").append(paths[i].to_string());
-    }
-    return output;
-}
 
 StatusOr<ColumnPtr> JsonFunctions::get_json_int(FunctionContext* context, const Columns& columns) {
     return _get_json_value<TYPE_INT>(context, columns);
@@ -291,6 +113,9 @@ StatusOr<ColumnPtr> JsonFunctions::parse_json(FunctionContext* context, const Co
 
         auto json = JsonValue::parse(slice);
         if (!json.ok()) {
+            if (context != nullptr && context->allow_throw_exception()) {
+                return json.status();
+            }
             result.append_null();
         } else {
             result.append(std::move(json.value()));
@@ -538,17 +363,19 @@ static StatusOr<ColumnPtr> _extract_with_hyper(NativeJsonState* state, const std
                     state->real_path.paths.emplace_back(p);
                     continue;
                 }
-                if (p.key.find('.') != std::string::npos) {
-                    in_flat = false;
-                }
-                if (in_flat) {
-                    flat_path += "." + p.key;
+                // A key containing the '.' separator is still a valid flat level once wrapped in
+                // quotes (the inverse of JsonFlatPath::split_path, matching SubfieldAccessPathNormalizer
+                // on the FE); only a key whose name itself contains a '"' is unrepresentable and falls
+                // back to extraction from the reconstructed JSON via real_path.
+                if (in_flat && p.key.find('"') == std::string::npos) {
+                    flat_path += (p.key.find('.') == std::string::npos) ? "." + p.key : ".\"" + p.key + "\"";
                     if (p.array_selector->type != NONE) {
                         state->real_path.paths.emplace_back("", p.array_selector);
                         in_flat = false;
                     }
                     continue;
                 }
+                in_flat = false;
                 state->real_path.paths.emplace_back(p);
             }
 
@@ -643,7 +470,21 @@ static StatusOr<ColumnPtr> _extract_from_flat_json(FunctionContext* context, con
     }
 
     if (config::enable_lazy_dynamic_flat_json) {
-        return _extract_with_hyper<TargetType>(state, path, json_column);
+        ASSIGN_OR_RETURN(auto result, _extract_with_hyper<TargetType>(state, path, json_column));
+        // Only a JSON root is rebuilt by merging; a scalar root is never built and stays NULL.
+        constexpr bool rebuilds_json_root = TargetType == TYPE_JSON || TargetType == TYPE_UNKNOWN;
+        if (rebuilds_json_root && state->flat_path.empty() && result->is_nullable()) {
+            // The root is the document itself, NULL exactly where the input row is. The merger marks an object
+            // with no flat values NULL, but here it is a document that none of the read paths occur in.
+            const auto& data = down_cast<const NullableColumn*>(result.get())->data_column();
+            if (columns[0]->is_nullable()) {
+                // a copy: the input column belongs to the chunk, and the result may be mutated in place
+                return NullableColumn::create(
+                        data, down_cast<const NullableColumn*>(columns[0].get())->null_column()->clone());
+            }
+            return NullableColumn::create(data, NullColumn::create(data->size(), 0));
+        }
+        return result;
     } else {
         return _extract_with_cast<TargetType>(context, state, path, json_column);
     }
@@ -691,7 +532,12 @@ StatusOr<ColumnPtr> JsonFunctions::_flat_json_query_impl(FunctionContext* contex
             result.append_nulls(num_rows);
             return result.build(ColumnHelper::is_all_const(columns));
         }
-        if (ResultType != state->flat_column_type) {
+        if (ResultType == TYPE_JSON && ResultType != state->flat_column_type &&
+            flat_json::JSON_MERGE_FUNC.contains(state->flat_column_type)) {
+            // The flat sub-column holds JSON values of its type (a VARCHAR one holds JSON strings). Rebuild
+            // them as JSON instead of casting: a cast parses a string that reads like JSON text.
+            ret = flat_json::flat_column_to_json(flat_column, state->flat_column_type);
+        } else if (ResultType != state->flat_column_type) {
             DCHECK(state->cast_expr != nullptr);
             Chunk chunk;
             chunk.append_column(flat_column, 0);
@@ -819,7 +665,7 @@ StatusOr<ColumnPtr> JsonFunctions::_full_json_exists(FunctionContext* context, c
             VLOG(2) << "parse json path failed: " << path_str;
             continue;
         }
-        VLOG(2) << "json_exists for  " << path_str << " of " << json_value->to_string().value();
+        VLOG(2) << "json_exists for  " << path_str << " of " << json_value->to_string_uncheck();
         vpack::Builder builder;
         vpack::Slice slice = JsonPath::extract(json_value, *jsonpath.value(), &builder);
         result.append(!slice.isNone());
@@ -930,12 +776,12 @@ StatusOr<ColumnPtr> JsonFunctions::json_object(FunctionContext* context, const C
                 DCHECK(field_name != nullptr);
 
                 if (!field_name_slice.isString()) {
-                    VLOG(2) << "nonstring json field name" << field_name->to_string().value();
+                    VLOG(2) << "nonstring json field name" << field_name->to_string_uncheck();
                     ok = false;
                     break;
                 }
                 if (field_name_slice.stringRef().length() == 0) {
-                    VLOG(2) << "json field name could not be empty string" << field_name->to_string().value();
+                    VLOG(2) << "json field name could not be empty string" << field_name->to_string_uncheck();
                     ok = false;
                     break;
                 }
@@ -944,7 +790,7 @@ StatusOr<ColumnPtr> JsonFunctions::json_object(FunctionContext* context, const C
                     DCHECK(field_value != nullptr);
                     builder.add(field_name->to_vslice().stringRef(), field_value->to_vslice());
                 } else {
-                    VLOG(2) << "field value not exists, patch a null value" << field_name->to_string().value();
+                    VLOG(2) << "field value not exists, patch a null value" << field_name->to_string_uncheck();
                     builder.add(field_name->to_vslice().stringRef(), vpack::Value(vpack::ValueType::Null));
                 }
                 ok = true;
@@ -982,8 +828,13 @@ StatusOr<ColumnPtr> JsonFunctions::_flat_json_length(FunctionContext* context, c
 
         JsonPath stored_path;
         for (size_t row = 0; row < rows; row++) {
-            if (json_viewer.is_null(row)) {
+            if (columns[0]->is_null(row)) {
                 result.append_null();
+                continue;
+            }
+            if (json_viewer.is_null(row)) {
+                // A missing prefix is an absent path, not a SQL NULL input document.
+                result.append(0);
                 continue;
             }
 
@@ -1075,6 +926,9 @@ StatusOr<ColumnPtr> JsonFunctions::_full_json_length(FunctionContext* context, c
 }
 
 StatusOr<ColumnPtr> JsonFunctions::json_keys(FunctionContext* context, const Columns& columns) {
+    // An all-NULL argument is a const column whose data column is no JsonColumn, so it must not reach the
+    // is_flat_json() probe below
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     if (columns.size() < 2) {
         return _json_keys_without_path(context, columns);
     }
@@ -1240,6 +1094,8 @@ static StatusOr<JsonValue> _remove_json_paths_core(JsonValue* json_value,
                                                    vpack::Builder* builder);
 
 StatusOr<ColumnPtr> JsonFunctions::json_remove(FunctionContext* context, const Columns& columns) {
+    // Like MySQL, a NULL document or path makes the result NULL. A constant NULL argument returns here; a NULL in a
+    // nullable path column is handled per row below.
     RETURN_IF_COLUMNS_ONLY_NULL(columns);
     RETURN_IF(columns.size() < 2,
               Status::InvalidArgument("json_remove requires at least 2 arguments: json_doc and path"));
@@ -1299,20 +1155,26 @@ StatusOr<ColumnPtr> JsonFunctions::json_remove(FunctionContext* context, const C
         } else {
             // Some paths are non-constant, parse them for each row
             std::vector<JsonPath> row_paths = valid_paths; // Start with pre-parsed constant paths
+            bool has_null_path = false;
 
             for (size_t path_idx = 0; path_idx < path_viewers.size(); path_idx++) {
-                bool is_constant = columns[path_idx + 1]->is_constant();
-
-                if (!is_constant) {
-                    // Parse non-constant paths for each row
-                    if (!path_viewers[path_idx].is_null(row)) {
-                        Slice path_str = path_viewers[path_idx].value(row);
-                        auto jsonpath = JsonPath::parse(path_str);
-                        if (jsonpath.ok()) {
-                            row_paths.emplace_back(jsonpath.value());
-                        }
-                    }
+                if (columns[path_idx + 1]->is_constant()) {
+                    continue;
                 }
+                // Parse non-constant paths for each row; a NULL path makes the row NULL
+                if (path_viewers[path_idx].is_null(row)) {
+                    has_null_path = true;
+                    break;
+                }
+                Slice path_str = path_viewers[path_idx].value(row);
+                auto jsonpath = JsonPath::parse(path_str);
+                if (jsonpath.ok()) {
+                    row_paths.emplace_back(jsonpath.value());
+                }
+            }
+            if (has_null_path) {
+                result.append_null();
+                continue;
             }
 
             // Build lookup structures for this row (including non-constant paths)
@@ -1336,22 +1198,29 @@ StatusOr<ColumnPtr> JsonFunctions::json_remove(FunctionContext* context, const C
 }
 
 // Helper function to build lookup structures for path removal
+// Length-prefix object keys so that a literal key such as "a.b" or "a[0]"
+// cannot collide with multiple path pieces or an array selector. These are
+// internal lookup keys, not JSONPath strings; both writers below use the same
+// encoding. In particular, JsonPath::to_string() loses key boundaries.
+static void append_json_remove_key(std::string& path, const std::string& key) {
+    path.push_back('/');
+    path.append(std::to_string(key.size()));
+    path.push_back(':');
+    path.append(key);
+}
+
 static void build_path_lookup_structures(const std::vector<JsonPath>& valid_paths,
                                          std::unordered_set<std::string>& exact_paths_to_remove,
                                          std::unordered_set<std::string>& prefix_paths_to_remove) {
     for (const auto& remove_path : valid_paths) {
-        std::string path_str = remove_path.to_string();
-        exact_paths_to_remove.insert(path_str);
-
-        // Build prefix paths for quick recursion decision by iterating JsonPath::paths
-        // instead of string operations to handle escaped dots correctly
+        // Build exact and prefix lookups from the same encoded path pieces.
         std::string current_prefix = "$";
         for (size_t i = 0; i < remove_path.paths.size(); i++) {
             const auto& piece = remove_path.paths[i];
 
             // Add the key part (skip the root "$" piece)
             if (!piece.key.empty() && piece.key != "$") {
-                current_prefix += "." + piece.key;
+                append_json_remove_key(current_prefix, piece.key);
             }
 
             // Add the path before array selector
@@ -1363,6 +1232,7 @@ static void build_path_lookup_structures(const std::vector<JsonPath>& valid_path
                 prefix_paths_to_remove.insert(current_prefix);
             }
         }
+        exact_paths_to_remove.insert(std::move(current_prefix));
     }
 }
 
@@ -1382,7 +1252,8 @@ static StatusOr<JsonValue> _remove_json_paths_core(JsonValue* json_value,
     append_object_fields = [&](vpack::Builder* out, vpack::Slice obj_slice, const std::string& current_path) {
         for (auto it : vpack::ObjectIterator(obj_slice)) {
             std::string key = it.key.copyString();
-            std::string child_path = current_path.empty() ? ("$." + key) : (current_path + "." + key);
+            std::string child_path = current_path;
+            append_json_remove_key(child_path, key);
 
             // Exact match: drop the key
             if (exact_paths_to_remove.find(child_path) != exact_paths_to_remove.end()) {
@@ -1693,6 +1564,14 @@ static bool _json_set_recursive(arangodb::velocypack::Builder& builder, arangodb
         return true;
 
     } else if (slice.isArray()) {
+        // A field selector cannot be applied to an array. In particular, do not
+        // treat $.arr[0] as $[0] when the current value has no object field arr.
+        // The parser keeps "$" on the first root-array selector ($[0]); later
+        // selectors in a multidimensional array path have an empty key.
+        if (!piece.key.empty() && !(depth == 1 && piece.key == "$")) {
+            builder.add(slice);
+            return true;
+        }
         vpack::ArrayBuilder ab(&builder);
         int target_idx = -1;
 

@@ -41,6 +41,16 @@ public class ScanOperatorPredicates {
     private List<ScalarOperator> partitionConjuncts = Lists.newArrayList();
     // After partition pruner prune, conjuncts that are not evaled will be sent to backend.
     private List<ScalarOperator> noEvalPartitionConjuncts = Lists.newArrayList();
+    // Conjuncts of noEvalPartitionConjuncts that the pruner nonetheless applied exactly: the selected partitions hold
+    // exactly the rows that satisfy them (see ListPartitionPruner#getFullyAppliedExpressionConjuncts). They are still
+    // evaluated by the backend; statistics over the selected partitions need not apply their selectivity again.
+    private List<ScalarOperator> fullyAppliedPartitionConjuncts = Lists.newArrayList();
+    // Partition conjuncts that narrowed the selected partitions without applying exactly, so those partitions hold a
+    // superset of their rows (see ListPartitionPruner#getInexactPruningConjuncts).
+    private List<ScalarOperator> inexactPruningPartitionConjuncts = Lists.newArrayList();
+    // Whether the partition conjuncts the pruner applied exactly (not derived only to prune) alone keep the selected
+    // partitions (see ListPartitionPruner#isKeptByExactConjuncts).
+    private boolean partitionsKeptByExactConjuncts = false;
     // nonPartitionConjuncts contains non-partition filters, and will be sent to backend.
     private List<ScalarOperator> nonPartitionConjuncts = Lists.newArrayList();
     // List of conjuncts for min/max values that are used to skip data when scanning Parquet/Orc files.
@@ -49,6 +59,9 @@ public class ScanOperatorPredicates {
     private Map<ColumnRefOperator, Column> minMaxColumnRefMap = Maps.newHashMap();
     // flag to indicate whether if has pruned partition
     private boolean hasPrunedPartition = false;
+    // Whether idToPartitionKey was pre-filtered by the metastore (e.g. listPartitionNamesByValue or
+    // listPartitionNamesByFilter) rather than populated with every partition of the table.
+    private boolean partitionNamesPreFiltered = false;
 
     public Map<Long, PartitionKey> getIdToPartitionKey() {
         return idToPartitionKey;
@@ -79,6 +92,22 @@ public class ScanOperatorPredicates {
         return noEvalPartitionConjuncts;
     }
 
+    public List<ScalarOperator> getFullyAppliedPartitionConjuncts() {
+        return fullyAppliedPartitionConjuncts;
+    }
+
+    public List<ScalarOperator> getInexactPruningPartitionConjuncts() {
+        return inexactPruningPartitionConjuncts;
+    }
+
+    public boolean isPartitionsKeptByExactConjuncts() {
+        return partitionsKeptByExactConjuncts;
+    }
+
+    public void setPartitionsKeptByExactConjuncts(boolean partitionsKeptByExactConjuncts) {
+        this.partitionsKeptByExactConjuncts = partitionsKeptByExactConjuncts;
+    }
+
     /**
      * TODO: it's better to record pruned partition predicates directly.
      * @return: Return pruned partition conjuncts after OptPartitionPruner.
@@ -104,11 +133,23 @@ public class ScanOperatorPredicates {
         return hasPrunedPartition;
     }
 
+    public boolean isPartitionNamesPreFiltered() {
+        return partitionNamesPreFiltered;
+    }
+
+    public void setPartitionNamesPreFiltered(boolean partitionNamesPreFiltered) {
+        this.partitionNamesPreFiltered = partitionNamesPreFiltered;
+    }
+
     public void clear() {
         idToPartitionKey.clear();
         selectedPartitionIds.clear();
         partitionConjuncts.clear();
         noEvalPartitionConjuncts.clear();
+        fullyAppliedPartitionConjuncts.clear();
+        inexactPruningPartitionConjuncts.clear();
+        partitionsKeptByExactConjuncts = false;
+        partitionNamesPreFiltered = false;
         nonPartitionConjuncts.clear();
         minMaxConjuncts.clear();
         minMaxColumnRefMap.clear();
@@ -131,10 +172,14 @@ public class ScanOperatorPredicates {
         other.selectedPartitionIds.addAll(this.selectedPartitionIds);
         other.partitionConjuncts.addAll(this.partitionConjuncts);
         other.noEvalPartitionConjuncts.addAll(this.noEvalPartitionConjuncts);
+        other.fullyAppliedPartitionConjuncts.addAll(this.fullyAppliedPartitionConjuncts);
+        other.inexactPruningPartitionConjuncts.addAll(this.inexactPruningPartitionConjuncts);
         other.nonPartitionConjuncts.addAll(this.nonPartitionConjuncts);
         other.minMaxConjuncts.addAll(this.minMaxConjuncts);
         other.minMaxColumnRefMap.putAll(this.minMaxColumnRefMap);
         other.hasPrunedPartition = this.hasPrunedPartition;
+        other.partitionsKeptByExactConjuncts = this.partitionsKeptByExactConjuncts;
+        other.partitionNamesPreFiltered = this.partitionNamesPreFiltered;
 
         return other;
     }
@@ -152,6 +197,10 @@ public class ScanOperatorPredicates {
                 Objects.equals(selectedPartitionIds, that.selectedPartitionIds) &&
                 Objects.equals(partitionConjuncts, that.partitionConjuncts) &&
                 Objects.equals(noEvalPartitionConjuncts, that.noEvalPartitionConjuncts) &&
+                Objects.equals(fullyAppliedPartitionConjuncts, that.fullyAppliedPartitionConjuncts) &&
+                Objects.equals(inexactPruningPartitionConjuncts, that.inexactPruningPartitionConjuncts) &&
+                partitionsKeptByExactConjuncts == that.partitionsKeptByExactConjuncts &&
+                partitionNamesPreFiltered == that.partitionNamesPreFiltered &&
                 Objects.equals(nonPartitionConjuncts, that.nonPartitionConjuncts) &&
                 Objects.equals(minMaxConjuncts, that.minMaxConjuncts) &&
                 Objects.equals(minMaxColumnRefMap, that.minMaxColumnRefMap);
@@ -160,7 +209,8 @@ public class ScanOperatorPredicates {
     @Override
     public int hashCode() {
         return Objects.hash(idToPartitionKey, selectedPartitionIds, partitionConjuncts, noEvalPartitionConjuncts,
-                nonPartitionConjuncts, minMaxConjuncts, minMaxColumnRefMap);
+                fullyAppliedPartitionConjuncts, inexactPruningPartitionConjuncts, partitionsKeptByExactConjuncts,
+                partitionNamesPreFiltered, nonPartitionConjuncts, minMaxConjuncts, minMaxColumnRefMap);
     }
 
     @Override
@@ -190,6 +240,10 @@ public class ScanOperatorPredicates {
     public void duplicate(ReplaceColumnRefRewriter rewriter) {
         this.partitionConjuncts = this.partitionConjuncts.stream().map(x -> rewriter.rewrite(x)).collect(Collectors.toList());
         this.noEvalPartitionConjuncts = this.noEvalPartitionConjuncts.stream()
+                .map(x -> rewriter.rewrite(x)).collect(Collectors.toList());
+        this.fullyAppliedPartitionConjuncts = this.fullyAppliedPartitionConjuncts.stream()
+                .map(x -> rewriter.rewrite(x)).collect(Collectors.toList());
+        this.inexactPruningPartitionConjuncts = this.inexactPruningPartitionConjuncts.stream()
                 .map(x -> rewriter.rewrite(x)).collect(Collectors.toList());
         this.nonPartitionConjuncts = nonPartitionConjuncts.stream().map(x -> rewriter.rewrite(x)).collect(Collectors.toList());
         this.minMaxConjuncts = minMaxConjuncts.stream().map(x -> rewriter.rewrite(x)).collect(Collectors.toList());

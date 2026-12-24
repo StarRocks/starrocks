@@ -1,6 +1,8 @@
 ---
 displayed_sidebar: docs
+description: "How to configure StarRocks CBO (Cost-based Optimizer) with statistics collection and histograms to optimize query execution plans."
 sidebar_position: 10
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # CBO 统计信息
@@ -62,7 +64,7 @@ partition_name: p06
 
 StarRocks 采用等深直方图 (Equi-height Histogram)，即选定若干个 bucket，每个 bucket 中的数据量几乎相等。对于出现频次较高、对选择率（selectivity）影响较大的数值，StarRocks 会分配单独的桶进行存储。桶数量越多时，直方图的估算精度就越高，但是也会增加统计信息的内存使用。您可以根据业务情况调整直方图的桶个数和单个采集任务的 MCV（most common value）个数。
 
-**直方图适用于有明显数据倾斜，并且有频繁查询请求的列。如果您的表数据分布比较均匀，可以不使用直方图。直方图支持的列类型为数值类型、DATE、DATETIME 或字符串类型。**
+**直方图适用于有明显数据倾斜，并且有频繁查询请求的列。如果您的表数据分布比较均匀，可以不使用直方图。直方图支持的列类型为数值类型、DATE、DATETIME 或字符串类型。对于字符串类型，StarRocks 仅收集 MCV（most common value），不收集直方图桶。**
 
 直方图统计信息存储在 StarRocks 集群 `_statistics_` 数据库的 `histogram_statistics` 表中。查询时会返回类似如下信息：
 
@@ -145,7 +147,7 @@ StarRocks 提供灵活的信息采集方式，您可以根据业务场景选择�
 
 对于基础统计信息，StarRocks 默认自动进行全表全量统计信息采集，无需人工操作。对于从未采集过统计信息的表，会在一个调度周期内自动进行统计信息采集。对于已经采集过统计信息的表，StarRocks 会自动更新表的总行数以及修改的行数，将这些信息定期持久化下来，作为是否触发自动采集的判断条件。当前自动采集任务不会对直方图和多列联合统计信息进行采集。
 
-从 2.4.5 版本开始，支持用户配置自动全量采集的时间段，防止因集中采集而导致的集群性能抖动。采集时间段可通过 `statistic_auto_analyze_start_time` 和 `statistic_auto_analyze_end_time` 这两个 FE 配置项来配置。
+从 2.4.5 版本开始，支持用户配置自动全量采集的时间段，防止因集中采集而导致的集群性能抖动。采集时间段可通过 `statistic_auto_analyze_start_time` 和 `statistic_auto_analyze_end_time` 这两个 FE 配置项来配置。开始时间和结束时间都按秒计算并包含在采集时间段内。例如，结束时间为 `17:00:00` 时，`17:00:00` 这一秒结束前都允许采集。如果开始时间晚于结束时间，则采集时间段跨越午夜。
 
 在调度周期内，触发新的自动采集任务的条件：
 
@@ -192,8 +194,8 @@ StarRocks 提供灵活的信息采集方式，您可以根据业务场景选择�
 | **FE配置项**                                   | **类型**  | **默认值**      | **说明**                                              |
 |---------------------------------------------|---------|--------------|-----------------------------------------------------|
 | enable_statistic_collect                    | BOOLEAN | TRUE         | 是否开启默认的自动采集任务和用户自定义自动采任务。该参数默认打开。                                   |
-| enable_auto_collect_statistics              | BOOLEAN | TRUE         | 是否开启默认的自动采集任务。该参数默认打开。                                   |
-| enable_collect_full_statistic               | BOOLEAN | TRUE         | 是否开启自动全量统计信息采集。该参数默认打开。                             |
+| enable_auto_collect_statistics              | BOOLEAN | TRUE         | 是否开启默认的自动采集任务。该参数默认打开。自 v3.5.0 起支持。                                   |
+| enable_collect_full_statistic               | BOOLEAN | TRUE         | 默认的自动采集任务是否使用全量采集。设置为 `false` 时使用抽样采集。该参数默认打开。在 v3.3.11 和 v3.4.1 之前的版本中，设置为 `false` 会关闭默认的自动采集任务。 |
 | statistic_collect_interval_sec              | LONG    | 600          | 自动定期任务中，检测数据更新的间隔，默认 10 分钟。单位：秒。                     |
 | statistic_auto_analyze_start_time           | STRING  | 00:00:00     | 用于配置自动全量采集的起始时间。取值范围：`00:00:00` ~ `23:59:59`。       |
 | statistic_auto_analyze_end_time             | STRING  | 23:59:59     | 用于配置自动全量采集的结束时间。取值范围：`00:00:00` ~ `23:59:59`。       |
@@ -243,7 +245,7 @@ ANALYZE [FULL|SAMPLE] TABLE tbl_name
 - 采集列类型：
   - `col_name`: 要采集统计信息的列，多列使用逗号分隔。如果不指定，表示采集整张表的信息。
   - `ALL COLUMNS`：对所有列进行采集。自 v3.5.0 起支持。
-  - `PREDICATE COLUMNS`：仅对 Predicate Column 进行采集。自 v3.5.0 起支持。
+  - `PREDICATE COLUMNS`：仅对 Predicate Column 进行采集。原生表自 v3.5.0 起支持，可分析的外部表（包括 Hive、Iceberg、Hudi、ODPS、Delta Lake 和 Paimon）自 v4.1.4 起支持。
   - `MULTIPLE COLUMNS`：对指定的多个列进行联合统计信息进行采集。当前多列联合统计信息仅支持手动同步采集。当前手动采集多列联合统计信息的列数不能超过 `statistics_max_multi_column_combined_num`, 默认值为 `10`。自 v3.5.0 起支持。
 
 - `PROPERTIES`: 采集任务的自定义参数。如果不配置，则采用 `fe.conf` 中的默认配置。
@@ -382,7 +384,7 @@ CREATE ANALYZE TABLE tbl_name UPDATE HISTOGRAM ON col_name [, col_name]
 - 采集类型
   - FULL：全量采集。
   - SAMPLE：抽样采集。
-  - 如果不指定采集类型，默认为抽样采集。
+  - 如果不指定采集类型，`CREATE ANALYZE TABLE` 默认为全量采集，`CREATE ANALYZE ALL` 和 `CREATE ANALYZE DATABASE` 默认为抽样采集。
 
 - `col_name`: 要采集统计信息的列，多列使用逗号 (,)分隔。如果不指定，表示采集整张表的信息。
 
@@ -401,10 +403,7 @@ CREATE ANALYZE TABLE tbl_name UPDATE HISTOGRAM ON col_name [, col_name]
 
 ```SQL
 -- 定期全量采集所有数据库的统计信息。
-CREATE ANALYZE ALL;
-
--- 定期全量采集指定数据库下所有表的统计信息。
-CREATE ANALYZE DATABASE db_name;
+CREATE ANALYZE FULL ALL;
 
 -- 定期全量采集指定数据库下所有表的统计信息。
 CREATE ANALYZE FULL DATABASE db_name;
@@ -444,9 +443,15 @@ CREATE ANALYZE TABLE tbl_name UPDATE HISTOGRAM ON c1,c2;
 ```sql
 ADMIN SET FRONTEND CONFIG("enable_auto_collect_statistics"="false");
 DROP ALL ANALYZE JOB;
-CREATE ANALYZE FULL ALL db_name PROPERTIES (
+CREATE ANALYZE FULL ALL PROPERTIES (
    "statistic_exclude_pattern" = "db_name.tbl_name"
 );
+```
+
+**保留 StarRocks 提供的自动采集任务，但不采集 `db_name.tbl_name` 表**
+
+```sql
+ALTER TABLE db_name.tbl_name SET ("enable_statistic_auto_collect" = "false");
 ```
 
 ### 导入数据时采集统计信息
@@ -634,7 +639,7 @@ KILL ANALYZE <ID>
 
 ## 采集外表的统计信息
 
-从 3.2 版本起，支持采集 Hive、Iceberg、Hudi 表的统计信息。**采集的语法和内表相同，支持手动全量采集、手动直方图采集（自 v3.2.7 起）、自动全量采集**。自 v3.3.0 起，支持采集 Delta Lake 表的统计信息，并支持采集 STRUCT 子列的统计信息。自 v3.4.0 起，支持通过查询触发 ANALYZE 任务自动收集统计信息。自 v3.4.0 起，还支持手动抽样采集（`ANALYZE TABLE ... SAMPLE`）。目前 Histogram 仅支持 Hive 外表。
+从 3.2 版本起，支持采集 Hive、Iceberg、Hudi 表的统计信息。**采集的语法和内表相同，支持手动全量采集、手动直方图采集（自 v3.2.7 起）、自动全量采集**。自 v3.3.0 起，支持采集 Delta Lake 表的统计信息，并支持采集 STRUCT 子列的统计信息。自 v3.4.0 起，支持通过查询触发 ANALYZE 任务自动收集统计信息。自 v3.4.0 起，还支持手动抽样采集（`ANALYZE TABLE ... SAMPLE`）。目前 Histogram 支持 Hive 和 Iceberg 外表。Iceberg 表只能通过手动 `ANALYZE TABLE ... UPDATE HISTOGRAM` 采集直方图，不支持定时直方图任务。
 
 收集的统计信息会写入到 `_statistics_` 数据库的 `external_column_statistics` 表中，不会写入到 Hive Metastore 中，因此无法和其他查询引擎共用。您可以通过查询 `default_catalog._statistics_.external_column_statistics` 表中是否写入了表的统计信息。
 
@@ -663,7 +668,7 @@ partition_name:
 对外表采集统计信息时，有如下限制：
 
 - 目前只支持采集 Hive、Iceberg、Hudi、Delta Lake（自 v3.3.0 起） 表的统计信息。
-- 目前支持手动全量采集、手动直方图采集（自 v3.2.7 起）、自动全量采集、查询触发采集（自 v3.4.0 起）、手动抽样采集（自 v3.4.0 起）。Histogram 仅支持 Hive 外表。
+- 目前支持手动全量采集、手动直方图采集（自 v3.2.7 起）、自动全量采集、查询触发采集（自 v3.4.0 起）、手动抽样采集（自 v3.4.0 起）。Histogram 仅支持 Hive 和 Iceberg 外表（Iceberg 仅支持手动采集）。
 - 全量自动采集，需要创建一个采集任务，系统不会默认自动采集外部数据源的统计信息。
 - 对于自动采集任务：
   - 只支持采集指定表的统计信息，不支持采集所有数据库、数据库下所有表的统计信息。
@@ -672,7 +677,7 @@ partition_name:
   - 目前只有 Leader FE 节点可以触发收集任务。
   - 仅支持检查 Hive、Iceberg 外表的分区变动，只收集数据发生变动分区的统计信息。对于 Delta Lake/Hudi 外表，系统会收集整表的统计信息。
   - 如果 Iceberg 表启用 Partition Transform，仅支持对于 `identity`、`year`、`month`、`day`、`hour` 类型 Transform 收集统计信息。
-  - 不支持针对 Iceberg 表的 Partition Evolution 收集统计信息。
+  - Iceberg 表 Partition Evolution 统计信息的收集功能在 4.0 及更高版本中已启用。
 
 以下示例默认在 External Catalog 指定数据库下采集表的统计信息。如果是在 `default_catalog` 下采集 External Catalog 下表的统计信息，引用表名时可以使用 `[catalog_name.][database_name.]<table_name>` 格式。
 
@@ -737,13 +742,13 @@ partition_name:
 - 描述：FE 中处于 Pending 状态的查询触发 ANALYZE 任务的最大数量。
 - 引入版本：v3.4.0
 
-##### connector_table_query_trigger_analyze_schedule_interval
+##### connector_table_query_trigger_task_schedule_interval
 
 - 默认值：30
 - 类型：Int
 - 单位：秒
 - 是否动态：是
-- 描述：Schedule 线程调度查询触发 ANALYZE 任务的周期。
+- 描述：Schedule 线程调度查询触发 ANALYZE 任务的周期。在 v3.4.0 和 v3.4.1 中，该参数名为 `connector_table_query_trigger_analyze_schedule_interval`。
 - 引入版本：v3.4.0
 
 ##### connector_table_query_trigger_analyze_max_running_task_num
@@ -841,13 +846,13 @@ KILL ANALYZE <ID>
 
 ### 自动采集
 
-对于外部数据源中的表，需要创建一个自动采集任务，StarRocks 会根据采集任务中指定的属性，周期性检查采集任务是否需要执行，默认检查时间为 5 min。Hive 和 Iceberg 仅在发现有数据更新时，才会自动执行一次采集任务。
+对于外部数据源中的表，需要创建一个自动采集任务，StarRocks 会根据采集任务中指定的属性，周期性检查采集任务是否需要执行，默认检查时间为 10 min（v3.5.0 之前的版本为 5 min）。Hive 和 Iceberg 仅在发现有数据更新时，才会自动执行一次采集任务。
 
 StarRocks 目前不支持感知 Hudi 数据更新，所以只能周期性采集统计数据。您可以指定以下 FE 配置项来控制收集行为：
 
 - statistic_collect_interval_sec
 
-  自动定期任务中，检查是否需要采集统计信息的间隔周期，默认 5 分钟。
+  自动定期任务中，检查是否需要采集统计信息的间隔周期，默认 10 分钟（v3.5.0 之前的版本为 5 分钟）。
 
 - statistic_auto_collect_small_table_rows
 

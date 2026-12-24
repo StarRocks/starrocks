@@ -28,18 +28,19 @@
 #include "column/array_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/stack_util.h"
+#include "compute_env/load_path/load_path_state_helper.h"
+#include "compute_env/load_path/rejected_record_writer.h"
 #include "exprs/cast_expr.h"
 #include "exprs/literal.h"
 #include "formats/orc/orc_mapping.h"
 #include "formats/orc/orc_memory_pool.h"
 #include "formats/orc/utils.h"
+#include "formats/scan_context.h"
 #include "gutil/casts.h"
 #include "gutil/strings/substitute.h"
 #include "orc_schema_builder.h"
-#include "runtime/rejected_record_writer.h"
 #include "runtime/runtime_filter.h"
 #include "runtime/runtime_state.h"
-#include "runtime/runtime_state_helper.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
@@ -302,6 +303,11 @@ static Status _create_type_descriptor_by_orc(const TypeDescriptor& origin_type, 
         for (size_t index = 0; index < field_size; index++) {
             result->field_names.emplace_back(origin_type.field_names[index]);
             TypeDescriptor& sub_field_type = result->children.emplace_back();
+            if (mapping->get_orc_type_child_mapping(index).orc_type == nullptr) {
+                // missing from the file, read as its default with the table type
+                sub_field_type = origin_type.children.at(index);
+                continue;
+            }
             RETURN_IF_ERROR(_create_type_descriptor_by_orc(
                     origin_type.children.at(index), mapping->get_orc_type_child_mapping(index).orc_type,
                     mapping->get_orc_type_child_mapping(index).orc_mapping, &sub_field_type));
@@ -567,7 +573,7 @@ void OrcChunkReader::capture_rejected_rows_before_filter(Chunk* chunk) {
     if (!_state->enable_log_rejected_record()) {
         return;
     }
-    auto* writer = RuntimeStateHelper::rejected_record_writer(_state);
+    auto* writer = LoadPathStateHelper::rejected_record_writer(_state);
     if (writer == nullptr) {
         return;
     }
@@ -984,7 +990,7 @@ Status OrcChunkReader::_add_conjunct(const Expr* conjunct,
         orc::TruthValue val = orc::TruthValue::NO;
         if (node_type == TExprNodeType::BOOL_LITERAL) {
             Expr* literal = const_cast<Expr*>(conjunct);
-            auto ptr = literal->evaluate_checked(nullptr, nullptr).value();
+            ASSIGN_OR_RETURN(auto ptr, literal->evaluate_checked(nullptr, nullptr));
             const Datum& datum = ptr->get(0);
             if (datum.get_int8()) {
                 val = orc::TruthValue::YES;
@@ -1352,7 +1358,7 @@ void OrcChunkReader::report_error_message(const std::string& error_msg) {
     if (_state == nullptr) return;
     if (_error_message_counter > MAX_ERROR_MESSAGE_COUNTER) return;
     _error_message_counter += 1;
-    RuntimeStateHelper::append_error_msg_to_file(_state, "", error_msg);
+    LoadPathStateHelper::append_error_msg_to_file(_state, "", error_msg);
 }
 
 const orc::Type* OrcChunkReader::get_orc_type_by_slot_id(const SlotId& slot_id) const {

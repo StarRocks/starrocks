@@ -91,6 +91,26 @@ public class StructField {
         return fieldPhysicalName;
     }
 
+    void setName(String name) {
+        this.name = name;
+    }
+
+    void setType(Type type) {
+        this.type = type;
+    }
+
+    void setComment(String comment) {
+        this.comment = comment;
+    }
+
+    void setFieldId(int fieldId) {
+        this.fieldId = fieldId;
+    }
+
+    void setFieldPhysicalName(String fieldPhysicalName) {
+        this.fieldPhysicalName = fieldPhysicalName;
+    }
+
     public void setPosition(int position) {
         this.position = position;
     }

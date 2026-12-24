@@ -79,6 +79,7 @@ import com.starrocks.thrift.TBrokerFileStatus;
 import com.starrocks.thrift.TBrokerRangeDesc;
 import com.starrocks.thrift.TBrokerScanRange;
 import com.starrocks.thrift.TBrokerScanRangeParams;
+import com.starrocks.thrift.TCompressionType;
 import com.starrocks.thrift.TEnvelopeType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TFileFormatType;
@@ -95,6 +96,7 @@ import com.starrocks.thrift.TScanRangeLocations;
 import com.starrocks.type.HLLType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.warehouse.cngroup.ComputeResource;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.parquet.Strings;
@@ -591,8 +593,8 @@ public class FileScanNode extends LoadScanNode {
             long rangeBytes = 0;
             // The rest of the file belongs to one range
             boolean isEndOfFile = false;
-            if (smallestLocations.second + leftBytes > bytesPerInstance && isFileFormatSupportSplit(formatType)
-                            && fileStatus.isSplitable) {
+            if (smallestLocations.second + leftBytes > bytesPerInstance
+                    && isFileFormatSupportSplit(formatType, context.fileGroup) && fileStatus.isSplitable) {
                 rangeBytes = bytesPerInstance - smallestLocations.second;
             } else {
                 rangeBytes = leftBytes;
@@ -632,9 +634,16 @@ public class FileScanNode extends LoadScanNode {
         }
     }
     
-    private boolean isFileFormatSupportSplit(TFileFormatType format) {
+    private boolean isFileFormatSupportSplit(TFileFormatType format, BrokerFileGroup fileGroup) {
         switch (format) {
             case FORMAT_CSV_PLAIN:
+                // A plain CSV file can only be split at arbitrary byte offsets when every row delimiter
+                // ends a row. Once enclose or escape is set, a row delimiter may be part of a field
+                // (enclosed, or preceded by the escape character), and a scanner that starts in the
+                // middle of the file cannot tell whether the first row delimiter it sees is a real row
+                // end. Reading such a file as a single range is the only way to keep its rows intact;
+                // different files are still assigned to different instances.
+                return fileGroup.getEnclose() == 0 && fileGroup.getEscape() == 0;
             case FORMAT_PARQUET:
             case FORMAT_ORC:
                 return true;
@@ -656,7 +665,32 @@ public class FileScanNode extends LoadScanNode {
         rangeDesc.setFile_size(fileStatus.size);
         rangeDesc.setNum_of_columns_from_file(numberOfColumnsFromFile);
         rangeDesc.setColumns_from_path(columnsFromPath);
+        // Infer compression for JSON by suffix so BE can decompress
+        if (formatType == TFileFormatType.FORMAT_JSON) {
+            rangeDesc.setCompression_type(inferCompressionByName(fileStatus.getPath()));
+        }
         return rangeDesc;
+    }
+
+    public static TCompressionType inferCompressionByName(String fileName) {
+        if (StringUtils.isEmpty(fileName)) {
+            return null;
+        }
+        String lower = fileName.toLowerCase();
+        if (lower.endsWith(".gz") || lower.endsWith(".gzip")) {
+            return TCompressionType.GZIP;
+        } else if (lower.endsWith(".bz2")) {
+            return TCompressionType.BZIP2;
+        } else if (lower.endsWith(".zst") || lower.endsWith(".zstd")) {
+            return TCompressionType.ZSTD;
+        } else if (lower.endsWith(".lz4")) {
+            return TCompressionType.LZ4_FRAME;
+        } else if (lower.endsWith(".deflate")) {
+            return TCompressionType.DEFLATE;
+        } else if (lower.endsWith(".snappy")) {
+            return TCompressionType.SNAPPY;
+        }
+        return null;
     }
 
     private void createScanRangeLocations(ParamCreateContext context, List<TBrokerFileStatus> fileStatuses)

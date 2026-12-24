@@ -1,0 +1,62 @@
+-- name: test_iceberg_variant_path_analyzed_stats
+-- The VARIANT path rewrite gives a scan a column for the path (data.id) that is not a table column. Asking the
+-- statistics cache for it together with the real columns used to fail the whole load, so a query reading a VARIANT
+-- path never saw the ANALYZE statistics of the other columns it scans.
+
+function: create_catalog("ice_vps_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_path_analyzed_stats/${uuid0}/warehouse/"})
+
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_path_analyzed_stats/${uuid0}/warehouse/db_${uuid0} > /dev/null
+
+set catalog ice_vps_${uuid0};
+use db_${uuid0};
+
+CREATE TABLE src_${uuid0} (
+    data VARIANT
+) properties(
+  'format-version' = '3',
+  'iceberg.enableVariantShredding' = 'true'
+);
+
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_shredding.parquet ${storage_root}/test_iceberg_variant_path_analyzed_stats/${uuid0}/data/shredding.parquet > /dev/null
+
+alter table src_${uuid0} execute add_files(location='${storage_root}/test_iceberg_variant_path_analyzed_stats/${uuid0}/data/shredding.parquet', file_format='parquet');
+
+CREATE TABLE t_${uuid0} (
+    k INT,
+    data VARIANT
+) properties(
+  'format-version' = '3'
+);
+
+insert into t_${uuid0} select get_variant_int(data, '$.id'), data from src_${uuid0};
+
+set enable_query_trigger_analyze = false;
+analyze full table t_${uuid0};
+
+-- The first query after ANALYZE reads a VARIANT path: k must still get its ANALYZE statistics.
+set cbo_variant_path_rewrite = true;
+function: assert_explain_verbose_contains("select k, get_variant_int(data, '$.id') from t_${uuid0} where k > 0", "ExtendedColumnAccessPath")
+function: wait_plan_contains("costs select k, get_variant_int(data, '$.id') from t_${uuid0} where k > 0", "k-->[1000.0, 1004.0")
+
+select k, get_variant_int(data, '$.id') from t_${uuid0} where k > 1002 order by k;
+
+-- VARIANT path statistics are off by default: an explicit ANALYZE of a path is refused
+function: assert_query_error_contains("analyze full table t_${uuid0} (data.id)", "Statistics of the VARIANT path 'data.id' are disabled")
+select count(*) from default_catalog._statistics_.external_column_statistics where catalog_name = 'ice_vps_${uuid0}' and db_name = 'db_${uuid0}' and table_name = 't_${uuid0}' and column_name = 'data.id';
+
+-- with enable_external_variant_path_statistics on, an explicit ANALYZE of a VARIANT path collects it as a string
+-- (get_variant_string); a scan reading the path as an integer through the rewrite keeps its NDV and nulls, not the
+-- string min/max
+admin set frontend config ("enable_external_variant_path_statistics" = "true");
+analyze full table t_${uuid0} (data.id);
+select column_name, row_count, null_count from default_catalog._statistics_.external_column_statistics where catalog_name = 'ice_vps_${uuid0}' and db_name = 'db_${uuid0}' and table_name = 't_${uuid0}' and column_name = 'data.id';
+function: wait_plan_contains("costs select get_variant_int(data, '$.id') from t_${uuid0}", "data.id-->[-Infinity, Infinity, 0.0, 4.0, 5.0] ESTIMATE")
+
+CLEANUP {
+admin set frontend config ("enable_external_variant_path_statistics" = "false");
+drop table if exists ice_vps_${uuid0}.db_${uuid0}.t_${uuid0} force;
+drop table if exists ice_vps_${uuid0}.db_${uuid0}.src_${uuid0} force;
+set catalog default_catalog;
+drop catalog if exists ice_vps_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_path_analyzed_stats/${uuid0}/ > /dev/null
+} END CLEANUP

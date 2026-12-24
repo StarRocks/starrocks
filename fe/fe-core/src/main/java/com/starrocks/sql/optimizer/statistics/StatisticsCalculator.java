@@ -24,7 +24,8 @@ import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.BenchmarkTable;
 import com.starrocks.catalog.Column;
-import com.starrocks.catalog.KuduTable;
+import com.starrocks.catalog.FileTable;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
@@ -33,21 +34,26 @@ import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.RangePartitionInfo;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.PartitionUtil;
+import com.starrocks.connector.RemoteFileDesc;
 import com.starrocks.connector.benchmark.BenchmarkRowCountCalculator;
 import com.starrocks.connector.benchmark.RowCountEstimate;
+import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.connector.iceberg.IcebergMORParams;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
+import com.starrocks.connector.statistics.RowCountEstimator;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.JoinOperator;
+import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.MaxLiteral;
@@ -67,6 +73,7 @@ import com.starrocks.sql.optimizer.operator.OperatorVisitor;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.UKFKConstraints;
+import com.starrocks.sql.optimizer.operator.logical.LogicalAIProjectOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAssertOneRowOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalBenchmarkScanOperator;
@@ -79,17 +86,19 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalEsScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalExceptOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFileScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalFlussScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalHiveScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalHudiScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergEqualityDeleteScanOperator;
-import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergMetadataScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalIntersectOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalJDBCScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalKuduScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalLanceScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalLimitOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalMetaScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalMetadataScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalMysqlScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOdpsScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
@@ -107,6 +116,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalUnionOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalValuesOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalViewScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalWindowOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalAIProjectOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalAssertOneRowOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalBenchmarkScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEAnchorOperator;
@@ -117,19 +127,21 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalEsScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalExceptOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalFileScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalFilterOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalFlussScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashJoinOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHiveScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHudiScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalIcebergEqualityDeleteScanOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalIcebergMetadataScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalIcebergScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalIntersectOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalJDBCScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalKuduScanOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalLanceScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalLimitOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalMergeJoinOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalMetaScanOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalMetadataScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalMysqlScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalNestLoopJoinOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalNoCTEOperator;
@@ -149,19 +161,21 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalValuesOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
-import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.PredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
-import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
+import com.starrocks.sql.optimizer.rewrite.BaseScalarOperatorShuttle;
+import com.starrocks.sql.optimizer.statistics.scan.ScanAppliedConjuncts;
+import com.starrocks.sql.optimizer.statistics.scan.ScanPredicateStatistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPredicates;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsCombiner;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.columns.PredicateColumnsMgr;
+import com.starrocks.thrift.TBrokerFileStatus;
 import com.starrocks.type.DateType;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
-import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -174,6 +188,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -247,6 +262,13 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     @Override
     public Void visitOperator(Operator node, ExpressionContext context) {
+        return visitOperator(node, context, false);
+    }
+
+    // predicateEstimated: the scan's row count already applied its whole predicate (the per-partition estimate of a
+    // list partitioned table), so a predicate that is TRUE once the partition conjuncts are removed is not estimated
+    // again. It is passed per call instead of marked on the shared ConstantOperator.TRUE.
+    private Void visitOperator(Operator node, ExpressionContext context, boolean predicateEstimated) {
         ScalarOperator predicate = null;
         long limit = Operator.DEFAULT_LIMIT;
 
@@ -263,13 +285,36 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         PredicateColumnsMgr.getInstance().recordPredicateColumns(predicate, optimizerContext.getColumnRefFactory(),
                 context.getOptExpression());
 
-        predicate = removePartitionPredicate(predicate, node, optimizerContext);
-        Statistics statistics = context.getStatistics();
-        if (null != predicate && !predicate.isNotEvalEstimate()) {
-            statistics = estimateStatistics(ImmutableList.of(predicate), statistics);
+        // the statistics of an external scan estimate a function predicate by its preimage (ScanStatisticsPredicates)
+        Table scanTable = node instanceof LogicalScanOperator logicalScan ? logicalScan.getTable()
+                : node instanceof PhysicalScanOperator physicalScan ? physicalScan.getTable() : null;
+        if (scanTable != null) {
+            predicate = ScanStatisticsPredicates.estimated(scanTable, predicate);
+        }
+        Statistics inputStatistics = context.getStatistics();
+        double inputRowCount = inputStatistics == null ? Double.NaN : inputStatistics.getOutputRowCount();
+        ScalarOperator predicateForEstimate = predicate;
+        List<ColumnRefOperator> subfieldRefs = List.of();
+        if (scanTable != null && inputStatistics != null) {
+            SubfieldPredicate subfieldPredicate =
+                    withPredicateSubfieldStatistics(node, scanTable, predicate, inputStatistics);
+            predicateForEstimate = subfieldPredicate.predicate();
+            inputStatistics = subfieldPredicate.statistics();
+            subfieldRefs = subfieldPredicate.refs();
+        }
+        // a scan's statistics may already include some conjuncts of its predicate (ScanPredicateStatistics)
+        Statistics statistics = scanPredicateStatistics().estimate(predicateForEstimate, node, inputStatistics,
+                predicateEstimated);
+        if (!subfieldRefs.isEmpty()) {
+            Statistics.Builder stripped = Statistics.buildFrom(statistics);
+            subfieldRefs.forEach(stripped::removeColumnStatistic);
+            statistics = stripped.build();
         }
 
         Statistics.Builder statisticsBuilder = Statistics.buildFrom(statistics);
+        if (scanTable != null) {
+            statisticsBuilder.setOutputRowCountBeforePredicate(inputRowCount);
+        }
         if (limit != Operator.DEFAULT_LIMIT && limit < statistics.getOutputRowCount()) {
             statisticsBuilder.setOutputRowCount(limit);
         }
@@ -284,9 +329,11 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             Map<ColumnRefOperator, SubfieldOperator> subfieldColumns = Maps.newHashMap();
             Preconditions.checkState(projection.getCommonSubOperatorMap().isEmpty());
             for (Map.Entry<ColumnRefOperator, ScalarOperator> entry : projection.getColumnRefMap().entrySet()) {
-                if (entry.getValue() instanceof SubfieldOperator && (node instanceof LogicalScanOperator ||
-                        node instanceof PhysicalScanOperator)) {
-                    subfieldColumns.put(entry.getKey(), (SubfieldOperator) entry.getValue());
+                if (entry.getValue() instanceof SubfieldOperator subfieldOperator &&
+                        (node instanceof LogicalScanOperator ||
+                        node instanceof PhysicalScanOperator) &&
+                        canUseSubfieldStatistics(subfieldOperator)) {
+                    subfieldColumns.put(entry.getKey(), subfieldOperator);
                 } else {
                     statisticsBuilder.addColumnStatistic(entry.getKey(),
                             ExpressionStatisticCalculator.calculate(entry.getValue(), statisticsBuilder.build()));
@@ -294,15 +341,166 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             }
             // for subfield operator, we get the statistics from statistics storage
             if (!subfieldColumns.isEmpty()) {
-                addSubFiledStatistics(node, subfieldColumns, statisticsBuilder);
+                addSubFiledStatistics(node, subfieldColumns,
+                        inputStatistics == null ? Double.NaN : inputStatistics.getOutputRowCount(), statisticsBuilder);
+                if (inputStatistics != null) {
+                    narrowProjectedSubfieldStatistics(predicate, subfieldColumns, inputStatistics.getOutputRowCount(),
+                            statisticsBuilder);
+                }
             }
         }
         context.setStatistics(statisticsBuilder.build());
         return null;
     }
 
+    private static boolean canUseSubfieldStatistics(SubfieldOperator subfieldOperator) {
+        // Persistent subfield statistics paths must be rooted directly at a table column. Expression roots such as
+        // array_col[1] cannot be represented by a persistent STRUCT path.
+        return subfieldOperator.getChild(0) instanceof ColumnRefOperator;
+    }
+
+    // The statistics path (column.a.b) of a subfield a scan reads, or null when it has none: the root must be a column
+    // of the scan, not a lambda argument or another expression.
+    private static String subfieldStatisticsPath(Operator scan, SubfieldOperator subfield) {
+        if (!(subfield.getChild(0) instanceof ColumnRefOperator ref)) {
+            return null;
+        }
+        Map<ColumnRefOperator, Column> columns = scan instanceof LogicalScanOperator logical
+                ? logical.getColRefToColumnMetaMap()
+                : scan instanceof PhysicalScanOperator physical ? physical.getColRefToColumnMetaMap() : Map.of();
+        Column column = columns.get(ref);
+        return column == null ? null : column.getName() + "." + String.join(".", subfield.getFieldNames());
+    }
+
+    // Whether the ANALYZE statistics of an external table, those of its latest data, describe what the scan reads:
+    // a read of another version may hold other values. A metadata table (t$partitions) has no ANALYZE statistics, and
+    // a unified catalog has no connector to ask about it.
+    private static boolean analyzedStatisticsDescribeScan(Operator scan, Table table) {
+        if (table.isNativeTableOrMaterializedView()) {
+            return true;
+        }
+        if (table.isMetadataTable()) {
+            return false;
+        }
+        TvrVersionRange version = scan instanceof LogicalScanOperator logical ? logical.getTvrVersionRange()
+                : scan instanceof PhysicalScanOperator physical ? physical.getTvrVersionRange() : null;
+        return GlobalStateMgr.getCurrentState().getMetadataMgr().getOptionalMetadata(table.getCatalogName())
+                .map(metadata -> metadata.analyzedStatisticsDescribe(table, version)).orElse(true);
+    }
+
+    // A scan predicate on a subfield path of an external table (s.a = 1) is estimated with the statistics collected
+    // for the path, read the same way as for a path the scan projects (addSubFiledStatistics). Each path with
+    // statistics is bound to a temporary column ref for the estimate, so conjuncts on the path refine its statistic
+    // one after another as they do for a table column, and IS NULL / IN lists use it too. Paths without statistics
+    // stay unknown. The temporary refs are removed from the estimated statistics afterwards.
+    private SubfieldPredicate withPredicateSubfieldStatistics(Operator scan, Table table, ScalarOperator predicate,
+                                                               Statistics statistics) {
+        if (predicate == null || table.isNativeTableOrMaterializedView()) {
+            return new SubfieldPredicate(predicate, statistics, List.of());
+        }
+        Map<SubfieldOperator, String> paths = Maps.newLinkedHashMap();
+        for (SubfieldOperator subfield : Utils.collect(predicate, SubfieldOperator.class)) {
+            String path = subfieldStatisticsPath(scan, subfield);
+            if (path != null) {
+                paths.putIfAbsent(subfield, path);
+            }
+        }
+        // ask the connector only about a scan that filters on a path: most scans do not
+        if (paths.isEmpty() || !analyzedStatisticsDescribeScan(scan, table)) {
+            return new SubfieldPredicate(predicate, statistics, List.of());
+        }
+        List<SubfieldOperator> subfields = new ArrayList<>(paths.keySet());
+        // without auto collection, a path's statistics are read only if an explicit ANALYZE collected them
+        List<ColumnStatistic> pathStatistics = loadSubfieldStatistics(table, new ArrayList<>(paths.values()),
+                Config.enable_external_subfield_statistics_auto_collection, statistics.getOutputRowCount());
+        Map<SubfieldOperator, ColumnStatistic> known = Maps.newHashMap();
+        Map<SubfieldOperator, ColumnRefOperator> refs = Maps.newHashMap();
+        Statistics.Builder withPaths = Statistics.buildFrom(statistics);
+        for (int i = 0; i < subfields.size(); i++) {
+            ColumnStatistic pathStatistic = pathStatistics.get(i);
+            if (pathStatistic.isUnknown()) {
+                continue;
+            }
+            SubfieldOperator subfield = subfields.get(i);
+            ColumnRefOperator ref = new ColumnRefOperator(SUBFIELD_STATISTICS_REF_ID_BASE + refs.size(),
+                    subfield.getType(), paths.get(subfield), subfield.isNullable());
+            known.put(subfield, pathStatistic);
+            refs.put(subfield, ref);
+            withPaths.addColumnStatistic(ref, pathStatistic);
+        }
+        if (refs.isEmpty()) {
+            return new SubfieldPredicate(predicate, statistics, List.of());
+        }
+        ScalarOperator rewritten = predicate.accept(new BaseScalarOperatorShuttle() {
+            @Override
+            public ScalarOperator visitSubfield(SubfieldOperator operator, Void context) {
+                ColumnRefOperator ref = refs.get(operator);
+                return ref != null ? ref : super.visitSubfield(operator, context);
+            }
+        }, null);
+        return new SubfieldPredicate(rewritten, withPaths.setSubfieldStatistics(known).build(),
+                new ArrayList<>(refs.values()));
+    }
+
+    // Column ref ids of the temporary refs a subfield path's statistic is bound to during a scan predicate estimate;
+    // well above any id a query's column refs take.
+    private static final int SUBFIELD_STATISTICS_REF_ID_BASE = 1 << 30;
+
+    private record SubfieldPredicate(ScalarOperator predicate, Statistics statistics,
+                                     List<ColumnRefOperator> refs) {
+    }
+
+    // A path the scan both filters on and projects (select s.a ... where s.a > 10) leaves the scan with the path's
+    // table statistics; narrow them by the conjuncts on that path alone, as a filtered column is narrowed. The row
+    // count is already estimated from the whole predicate and is not touched.
+    private static void narrowProjectedSubfieldStatistics(ScalarOperator predicate,
+                                                          Map<ColumnRefOperator, SubfieldOperator> subfieldColumns,
+                                                          double inputRowCount, Statistics.Builder statisticsBuilder) {
+        if (predicate == null) {
+            return;
+        }
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
+        Statistics projected = statisticsBuilder.build();
+        for (Map.Entry<ColumnRefOperator, SubfieldOperator> entry : subfieldColumns.entrySet()) {
+            ColumnRefOperator ref = entry.getKey();
+            ColumnStatistic pathStatistic = projected.getColumnStatistic(ref);
+            if (pathStatistic == null || pathStatistic.isUnknown()) {
+                continue;
+            }
+            SubfieldOperator subfield = entry.getValue();
+            BaseScalarOperatorShuttle toRef = new BaseScalarOperatorShuttle() {
+                @Override
+                public ScalarOperator visitSubfield(SubfieldOperator operator, Void context) {
+                    return operator.equals(subfield) ? ref : super.visitSubfield(operator, context);
+                }
+            };
+            ColumnRefSet onlyRef = new ColumnRefSet(ref.getId());
+            List<ScalarOperator> onPath = conjuncts.stream()
+                    .map(conjunct -> conjunct.accept(toRef, null))
+                    .filter(conjunct -> conjunct.getUsedColumns().equals(onlyRef))
+                    .collect(Collectors.toList());
+            if (onPath.isEmpty()) {
+                continue;
+            }
+            Statistics alone = Statistics.builder().setOutputRowCount(inputRowCount)
+                    .addColumnStatistic(ref, pathStatistic).build();
+            ColumnStatistic narrowed = PredicateStatisticsCalculator
+                    .statisticsCalculate(Utils.compoundAnd(onPath), alone).getColumnStatistic(ref);
+            if (narrowed != null) {
+                double finalRows = statisticsBuilder.getOutputRowCount();
+                if (!Double.isNaN(finalRows) && !Double.isNaN(narrowed.getDistinctValuesCount())) {
+                    // other conjuncts or a LIMIT may leave fewer rows than the path's own predicate would keep
+                    narrowed = ColumnStatistic.buildFrom(narrowed)
+                            .setDistinctValuesCount(Math.min(narrowed.getDistinctValuesCount(),
+                                    Math.max(1, finalRows))).build();
+                }
+                statisticsBuilder.addColumnStatistic(ref, narrowed);
+            }
+        }
+    }
+
     private void addSubFiledStatistics(Operator node, Map<ColumnRefOperator, SubfieldOperator> subfieldColumns,
-                                       Statistics.Builder statisticsBuilder) {
+                                       double scanRows, Statistics.Builder statisticsBuilder) {
         if (!(node instanceof LogicalScanOperator) && !(node instanceof PhysicalScanOperator)) {
             return;
         }
@@ -310,10 +508,33 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         Table table = node.isLogical() ? ((LogicalScanOperator) node).getTable() :
                 ((PhysicalScanOperator) node).getTable();
 
-        List<Pair<String, ColumnRefOperator>> columnRefPairs = subfieldColumns.entrySet().stream()
-                .map(entry -> Pair.create(entry.getValue().getPath(), entry.getKey())).collect(Collectors.toList());
+        boolean describes = analyzedStatisticsDescribeScan(node, table);
+        List<Pair<String, ColumnRefOperator>> columnRefPairs = new ArrayList<>();
+        for (Map.Entry<ColumnRefOperator, SubfieldOperator> entry : subfieldColumns.entrySet()) {
+            String path = describes ? subfieldStatisticsPath(node, entry.getValue()) : null;
+            if (path == null) {
+                statisticsBuilder.addColumnStatistic(entry.getKey(), ColumnStatistic.unknown());
+            } else {
+                columnRefPairs.add(Pair.create(path, entry.getKey()));
+            }
+        }
+        if (columnRefPairs.isEmpty()) {
+            return;
+        }
         List<String> columnNames = columnRefPairs.stream().map(p -> p.first).collect(Collectors.toList());
+        // an external path is collected by the query trigger only with the automatic collection of subfield paths
+        List<ColumnStatistic> columnStatisticList = loadSubfieldStatistics(table, columnNames,
+                Config.enable_external_subfield_statistics_auto_collection, scanRows);
+        for (int i = 0; i < columnNames.size(); ++i) {
+            statisticsBuilder.addColumnStatistic(columnRefPairs.get(i).second, columnStatisticList.get(i));
+        }
+    }
 
+    // The statistics of subfield paths (s.a) of a table, with their histograms, in the order of the paths.
+    // mayTriggerAnalyze: whether a path without statistics may be collected by the query trigger. scanRows: the rows of
+    // the scan, to which an external histogram collected under a scan cap is scaled, as for a column (NaN: unscaled).
+    private List<ColumnStatistic> loadSubfieldStatistics(Table table, List<String> columnNames,
+                                                         boolean mayTriggerAnalyze, double scanRows) {
         List<ColumnStatistic> columnStatisticList;
         Map<String, Histogram> histogramStatistics;
         if (table.isNativeTableOrMaterializedView()) {
@@ -323,22 +544,23 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                     columnNames);
         } else {
             columnStatisticList = GlobalStateMgr.getCurrentState().getStatisticStorage().getConnectorTableStatistics(table,
-                    columnNames).stream().map(ConnectorTableColumnStats::getColumnStatistic).collect(Collectors.toList());
+                    columnNames, mayTriggerAnalyze
+                            && optimizerContext.getOptimizerOptions().isQueryTriggerAnalyzeEnabled()).stream()
+                    .map(ConnectorTableColumnStats::getColumnStatistic).collect(Collectors.toList());
             histogramStatistics = GlobalStateMgr.getCurrentState().getStatisticStorage().
                     getConnectorHistogramStatistics(table, columnNames);
         }
+        List<ColumnStatistic> result = new ArrayList<>(columnNames.size());
         for (int i = 0; i < columnNames.size(); ++i) {
-            String columnName = columnNames.get(i);
-            ColumnRefOperator columnRef = columnRefPairs.get(i).second;
-            if (histogramStatistics.containsKey(columnName)) {
-                Histogram histogram = histogramStatistics.get(columnName);
-                statisticsBuilder.addColumnStatistic(columnRef, ColumnStatistic.buildFrom(
-                                columnStatisticList.get(i)).
-                        setHistogram(histogram).build());
-            } else {
-                statisticsBuilder.addColumnStatistic(columnRef, columnStatisticList.get(i));
+            Histogram histogram = histogramStatistics.get(columnNames.get(i));
+            ColumnStatistic statistic = columnStatisticList.get(i);
+            if (histogram != null && !table.isNativeTableOrMaterializedView()) {
+                histogram = ScanStatsCombiner.histogramForRows(histogram, scanRows,
+                        statistic.isUnknown() ? 0 : statistic.getNullsFraction());
             }
+            result.add(histogram == null ? statistic : ColumnStatistic.buildFrom(statistic).setHistogram(histogram).build());
         }
+        return result;
     }
 
     @Override
@@ -369,7 +591,8 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     @Override
     public Void visitLogicalTableFunctionTableScan(LogicalTableFunctionTableScanOperator node, ExpressionContext context) {
-        return computeFileScanNode(node, context, node.getColRefToColumnMetaMap());
+        return computeTableFunctionScanNode(node, context, node.getColRefToColumnMetaMap(),
+                (TableFunctionTable) node.getTable());
     }
 
     private Void computeOlapScanNode(Operator node, ExpressionContext context, Table table,
@@ -386,6 +609,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         long tableRowCount = StatisticsCalcUtils.getTableRowCount(table, node, optimizerContext);
         // 2. get required columns statistics
         Statistics.Builder builder = StatisticsCalcUtils.estimateScanColumns(table, colRefToColumnMetaMap, optimizerContext);
+        builder.setStatsSource(Statistics.StatsSource.ANALYZE);
         if (tableRowCount <= 1) {
             builder.setTableRowCountMayInaccurate(true);
         }
@@ -398,7 +622,8 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         builder.setOutputRowCount(tableRowCount);
 
         // 5. deal with predicate cardinality for list partition table
-        adjustPredicateCardinality(olapTable, selectedPartitionIds, node, colRefToColumnMetaMap, builder);
+        boolean predicateEstimated =
+                adjustPredicateCardinality(olapTable, selectedPartitionIds, node, colRefToColumnMetaMap, builder);
 
         // 6. deal with OlapScan which is generated by MV
         if (isRewrittenMvGE(node, table, context)) {
@@ -409,7 +634,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         }
         context.setStatistics(builder.build());
 
-        return visitOperator(node, context);
+        return visitOperator(node, context, predicateEstimated);
     }
 
     /**
@@ -417,53 +642,58 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
      * ScanOperator, since the predicate selectivity is calculated with the table-level NDV, which may not be able
      * to represent partition-level NDV.
      * So here we use SUM(partition_rows * partition predicate_selectivity)  to estimate output rows of ScanOperator
+     *
+     * @return whether the output rows now reflect the scan's whole predicate
      */
-    private void adjustPredicateCardinality(OlapTable table,
-                                            Collection<Long> partitions,
-                                            Operator node,
-                                            Map<ColumnRefOperator, Column> columnMap,
-                                            Statistics.Builder statistics) {
+    private boolean adjustPredicateCardinality(OlapTable table,
+                                               Collection<Long> partitions,
+                                               Operator node,
+                                               Map<ColumnRefOperator, Column> columnMap,
+                                               Statistics.Builder statistics) {
         if (optimizerContext != null &&
                 !optimizerContext.getSessionVariable().isEnablePartitionLevelCardinalityEstimation()) {
-            return;
+            return false;
         }
         if (node.getPredicate() == null) {
-            return;
+            return false;
         }
         PartitionInfo partitionInfo = table.getPartitionInfo();
         if (!partitionInfo.isListPartition() || CollectionUtils.isEmpty(partitions)) {
-            return;
+            return false;
         }
         ListPartitionInfo listPartitionInfo = (ListPartitionInfo) partitionInfo;
         long totalPartitions = listPartitionInfo.getPartitionIds(false).size();
         double selectedRatio = 1.0 * partitions.size() / totalPartitions;
         if (selectedRatio > 0.3 || partitions.size() > 128) {
             // if select most partitions, usually the table-level statistics is good enough
-            return;
+            return false;
         }
 
         ScalarOperator predicate = node.getPredicate();
         Map<Long, Statistics> partitionStatistics =
                 StatisticsCalcUtils.getPartitionStatistics(node, table, columnMap, statistics);
         if (MapUtils.isEmpty(partitionStatistics)) {
-            return;
+            return false;
         }
         long tableRows = 0;
 
         // This block is reentrant. This is the first cardinality estimation of the scan node.
         // we need to ensure that the state of each predicate is reset before each entry.
         Utils.extractConjuncts(predicate).forEach(op -> op.setNotEvalEstimate(false));
-        predicate = removePartitionPredicate(predicate, node, optimizerContext);
+        predicate = removePartitionPredicate(predicate, node, null);
         for (var entry : partitionStatistics.entrySet()) {
             Statistics partitionStat = estimateStatistics(ImmutableList.of(predicate), entry.getValue());
             long partitionSelectedRows = (long) partitionStat.getOutputRowCount();
             if (partitionStat.isTableRowCountMayInaccurate()) {
-                return;
+                return false;
             }
             tableRows += partitionSelectedRows;
         }
-        // For scan node, there is no need to evaluate the predicate later.
-        Utils.extractConjuncts(predicate).forEach(op -> op.setNotEvalEstimate(true));
+        // For scan node, there is no need to evaluate the predicate later. A predicate left as the shared
+        // ConstantOperator.TRUE is not marked: the mark would stay on the singleton for every later query.
+        if (!predicate.isConstantTrue()) {
+            Utils.extractConjuncts(predicate).forEach(op -> op.setNotEvalEstimate(true));
+        }
         // adjust output rows
         statistics.setOutputRowCount(tableRows);
 
@@ -476,7 +706,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                     .map(x -> x.getColumnStatistic(column))
                     .collect(Collectors.toList());
             if (CollectionUtils.isEmpty(partitionStats) || partitionStats.stream().anyMatch(Objects::isNull)) {
-                return;
+                return true;
             }
             double avgDistinctCount = partitionStats.stream()
                     .mapToDouble(ColumnStatistic::getDistinctValuesCount)
@@ -495,6 +725,8 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             columnMap.keySet().forEach(column ->
                     statistics.addColumnStatistic(column, partitionStats.getColumnStatistic(column)));
         }
+
+        return true;
     }
 
     private boolean withinDelta(double a, double b, double ratio) {
@@ -574,7 +806,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             if (icebergMORParams == IcebergMORParams.EMPTY || icebergMORParams == IcebergMORParams.DATA_FILE_WITHOUT_EQ_DELETE) {
                 statistics = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
                         optimizerContext, catalogName, table, colRefToColumnMetaMap, null,
-                        node.getPredicate(), node.getLimit(), version);
+                        ScanStatisticsPredicates.estimated(table, node.getPredicate()), node.getLimit(), version);
             } else {
                 statistics = StatisticsUtils.buildDefaultStatistics(colRefToColumnMetaMap.keySet());
             }
@@ -606,7 +838,8 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             String catalogName = table.getCatalogName();
             Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
                     optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
-                    node.getPredicate(), node.getLimit(), TvrTableSnapshot.empty());
+                    ScanStatisticsPredicates.estimated(table, node.getPredicate()), node.getLimit(),
+                    TvrTableSnapshot.empty());
             context.setStatistics(stats);
 
             if (node.isLogical()) {
@@ -620,12 +853,12 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     }
 
     @Override
-    public Void visitLogicalIcebergMetadataScan(LogicalIcebergMetadataScanOperator node, ExpressionContext context) {
+    public Void visitLogicalMetadataScan(LogicalMetadataScanOperator node, ExpressionContext context) {
         return computeMetadataScanNode(node, context, node.getColRefToColumnMetaMap());
     }
 
     @Override
-    public Void visitPhysicalIcebergMetadataScan(PhysicalIcebergMetadataScanOperator node, ExpressionContext context) {
+    public Void visitPhysicalMetadataScan(PhysicalMetadataScanOperator node, ExpressionContext context) {
         return computeMetadataScanNode(node, context, node.getColRefToColumnMetaMap());
     }
 
@@ -644,26 +877,79 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     @Override
     public Void visitLogicalFileScan(LogicalFileScanOperator node, ExpressionContext context) {
-        return computeFileScanNode(node, context, node.getColRefToColumnMetaMap());
+        return computeFileScanNode(node, context, node.getColRefToColumnMetaMap(), (FileTable) node.getTable());
     }
 
     @Override
     public Void visitPhysicalFileScan(PhysicalFileScanOperator node, ExpressionContext context) {
-        return computeFileScanNode(node, context, node.getColRefToColumnMetaMap());
+        return computeFileScanNode(node, context, node.getColRefToColumnMetaMap(), (FileTable) node.getTable());
     }
 
     private Void computeFileScanNode(Operator node, ExpressionContext context,
-                                     Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
-        // Use default statistics for now.
+                                     Map<ColumnRefOperator, Column> columnRefOperatorColumnMap,
+                                     FileTable fileTable) {
         Statistics.Builder builder = Statistics.builder();
         for (ColumnRefOperator columnRefOperator : columnRefOperatorColumnMap.keySet()) {
             builder.addColumnStatistic(columnRefOperator, ColumnStatistic.unknown());
         }
-        // cause we don't know the real schema in file，just use the default Row Count now
-        builder.setOutputRowCount(1);
+        builder.setOutputRowCount(estimateFileScanRowCount(fileTable));
         context.setStatistics(builder.build());
 
         return visitOperator(node, context);
+    }
+
+    private long estimateFileScanRowCount(FileTable fileTable) {
+        try {
+            // Use getFileDescsFromHdfs() — we only need file sizes, not text-format metadata.
+            List<RemoteFileDesc> fileDescs = fileTable.getFileDescsFromHdfs();
+            long totalBytes = fileDescs.stream().mapToLong(RemoteFileDesc::getLength).sum();
+            return RowCountEstimator.estimate(totalBytes, fileTable.getBaseSchema(), fileTable.getFileFormat());
+        } catch (Exception e) {
+            LOG.warn("Failed to estimate row count for FileTable [{}], fallback to default", fileTable.getName(), e);
+            return Config.default_statistics_output_row_count;
+        }
+    }
+
+    private Void computeTableFunctionScanNode(Operator node, ExpressionContext context,
+                                              Map<ColumnRefOperator, Column> columnRefOperatorColumnMap,
+                                              TableFunctionTable table) {
+        Statistics.Builder builder = Statistics.builder();
+        for (ColumnRefOperator columnRefOperator : columnRefOperatorColumnMap.keySet()) {
+            builder.addColumnStatistic(columnRefOperator, ColumnStatistic.unknown());
+        }
+        builder.setOutputRowCount(estimateTableFunctionScanRowCount(table));
+        context.setStatistics(builder.build());
+        return visitOperator(node, context);
+    }
+
+    private long estimateTableFunctionScanRowCount(TableFunctionTable table) {
+        try {
+            List<TBrokerFileStatus> fileStatuses = table.loadFileList();
+            if (fileStatuses == null || fileStatuses.isEmpty()) {
+                return Config.default_statistics_output_row_count;
+            }
+            long totalBytes = fileStatuses.stream().mapToLong(f -> f.size).sum();
+
+            // When the user explicitly provides a "schema" property, the declared columns are
+            // a user-chosen subset and may not reflect the full file layout — so the schema-based
+            // row-size estimate would be too small and would wildly overestimate the row count.
+            // Pass an empty column list so RowCountEstimator falls back to the config default bytes/row.
+            if (table.getProperties().containsKey(TableFunctionTable.PROPERTY_SCHEMA)) {
+                return RowCountEstimator.estimate(totalBytes, Collections.emptyList(), (HiveStorageFormat) null);
+            }
+
+            // CSV is stored as TEXTFILE in HiveStorageFormat; map it explicitly so the
+            // row-format compression factor (1.5) is applied rather than falling back to
+            // connector_row_size_estimate_bytes.
+            String fmt = table.getFormat();
+            HiveStorageFormat format = "csv".equalsIgnoreCase(fmt)
+                    ? HiveStorageFormat.TEXTFILE : HiveStorageFormat.get(fmt);
+            return RowCountEstimator.estimate(totalBytes, table.getBaseSchema(), format);
+        } catch (Exception e) {
+            LOG.warn("Failed to estimate row count for TableFunctionTable [{}], fallback to default",
+                    table.getName(), e);
+            return Config.default_statistics_output_row_count;
+        }
     }
 
     @Override
@@ -683,9 +969,11 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                                        TvrVersionRange tvrVersionRange) {
         if (context.getStatistics() == null) {
             String catalogName = table.getCatalogName();
+            // the statistics predicate (function predicates replaced by their preimages), the one the estimate of
+            // the remaining conjuncts uses too
             Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
                     optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
-                    node.getPredicate(), node.getLimit(), tvrVersionRange);
+                    ScanStatisticsPredicates.estimated(table, node.getPredicate()), node.getLimit(), tvrVersionRange);
             context.setStatistics(stats);
             if (node.isLogical()) {
                 boolean hasUnknownColumns = stats.getColumnStatistics().values().stream()
@@ -729,13 +1017,68 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     }
 
     private Void computeKuduScanNode(Operator node, ExpressionContext context, Table table,
-                                     Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
+                                      Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
+        long rowCount = Config.default_statistics_output_row_count;
+        Statistics.StatsSource source = Statistics.StatsSource.NONE;
+        try {
+            Statistics connectorStats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
+                    optimizerContext, table.getCatalogName(), table, columnRefOperatorColumnMap,
+                    Collections.emptyList(), null);
+            if (connectorStats != null) {
+                rowCount = (long) connectorStats.getOutputRowCount();
+                source = connectorStats.getStatsSource();
+            }
+        } catch (Exception e) {
+            LOG.warn("Failed to get Kudu table statistics for {}: {}", table.getName(), e.getMessage());
+        }
+        return computeNormalExternalTableScanNode(node, context, table, columnRefOperatorColumnMap, rowCount, source);
+    }
+
+    @Override
+    public Void visitLogicalLanceScan(LogicalLanceScanOperator node, ExpressionContext context) {
+        return computeLanceScanNode(node, context, node.getTable(), node.getColRefToColumnMetaMap());
+    }
+
+    @Override
+    public Void visitPhysicalLanceScan(PhysicalLanceScanOperator node, ExpressionContext context) {
+        return computeLanceScanNode(node, context, node.getTable(), node.getColRefToColumnMetaMap());
+    }
+
+    private Void computeLanceScanNode(Operator node, ExpressionContext context, Table table,
+                                      Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
         if (context.getStatistics() == null) {
-            String catalogName = ((KuduTable) table).getCatalogName();
             Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                    optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
+                    optimizerContext, table.getCatalogName(), table, columnRefOperatorColumnMap, null,
                     node.getPredicate(), -1, TvrTableSnapshot.empty());
             context.setStatistics(stats);
+        }
+
+        return visitOperator(node, context);
+    }
+
+    @Override
+    public Void visitLogicalFlussScan(LogicalFlussScanOperator node, ExpressionContext context) {
+        return computeFlussScanNode(node, context, node.getTable(), node.getColRefToColumnMetaMap());
+    }
+
+    @Override
+    public Void visitPhysicalFlussScan(PhysicalFlussScanOperator node, ExpressionContext context) {
+        return computeFlussScanNode(node, context, node.getTable(), node.getColRefToColumnMetaMap());
+    }
+
+    private Void computeFlussScanNode(Operator node, ExpressionContext context, Table table,
+                                      Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
+        if (context.getStatistics() == null) {
+            String catalogName = table.getCatalogName();
+            Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
+                    optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
+                    node.getPredicate(), node.getLimit(), TvrTableSnapshot.empty());
+            context.setStatistics(stats);
+            if (node.isLogical()) {
+                boolean hasUnknownColumns = stats.getColumnStatistics().values().stream()
+                        .anyMatch(ColumnStatistic::isUnknown);
+                ((LogicalFlussScanOperator) node).setHasUnknownColumn(hasUnknownColumns);
+            }
         }
 
         return visitOperator(node, context);
@@ -771,14 +1114,36 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             } else {
                 predicates = ((PhysicalScanOperator) node).getScanOperatorPredicates();
             }
-            // If partition pruned, we should use the selected partition keys to estimate the statistics,
-            // otherwise, we should use all partition keys to estimate the statistics.
-            List<PartitionKey> partitionKeys = predicates.hasPrunedPartition() ? predicates.getSelectedPartitionKeys() :
-                    PartitionUtil.getPartitionKeys(table);
+            // The metadata statistics count the rows of the partitions whose keys they are given. A logical scan gives
+            // them the partitions it keeps only when those are exactly the ones of the conjuncts it reports as applied
+            // (ScanAppliedConjuncts#prunedPartitions). Otherwise it gives them no keys and they decline: counting every
+            // partition instead could list and read the whole table while planning. The default statistics then apply
+            // nothing, and the optimizer estimates the predicate. A physical scan keeps its legacy estimate over the
+            // partitions it keeps.
+            List<ScalarOperator> keptByApplied = node.isLogical() && predicates.hasPrunedPartition()
+                    ? ScanAppliedConjuncts.prunedPartitions((LogicalScanOperator) node, node.getPredicate()) : List.of();
+            boolean countKept = predicates.hasPrunedPartition() && keptByApplied != null;
+            List<PartitionKey> partitionKeys = countKept ? predicates.getSelectedPartitionKeys()
+                    : keptByApplied == null ? null : PartitionUtil.getPartitionKeys(table);
+            // A logical scan requests its statistics with the predicate the optimizer estimates (with the ranges
+            // derived only to prune left out), so a source does not count with a conjunct the optimizer estimates
+            // again (ScanStatisticsPredicates#estimated).
+            ScalarOperator statisticsPredicate = node.isLogical()
+                    ? ScanStatisticsPredicates.estimated(table, node.getPredicate()) : node.getPredicate();
 
             String catalogName = (table).getCatalogName();
+            // The predicate is applied by visitOperator below. The metadata statistics count the selected partitions
+            // and ignore it; ANALYZE statistics apply its partition conjuncts from the per-partition rows when they
+            // can, and leave them out of that selectivity (ScanAppliedConjuncts).
             Statistics statistics = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                    optimizerContext, catalogName, table, colRefToColumnMetaMap, partitionKeys, null);
+                    optimizerContext, catalogName, table, colRefToColumnMetaMap, partitionKeys, statisticsPredicate);
+            // The metadata statistics count the rows of the partitions whose keys they were given: report the
+            // conjuncts the pruner kept those partitions by, which their row count therefore includes.
+            if (node.isLogical() && statistics.getStatsSource().isTableMetadataRowCount()
+                    && !statistics.hasReportedAppliedConjuncts()) {
+                statistics = Statistics.buildFrom(statistics)
+                        .setAppliedConjuncts(countKept ? keptByApplied : List.of()).build();
+            }
             context.setStatistics(statistics);
 
             if (node.isLogical()) {
@@ -801,8 +1166,16 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     private Void computeNormalExternalTableScanNode(Operator node, ExpressionContext context, Table table,
                                                     Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
                                                     long outputRowCount) {
+        return computeNormalExternalTableScanNode(node, context, table, colRefToColumnMetaMap, outputRowCount,
+                Statistics.StatsSource.NONE);
+    }
+
+    private Void computeNormalExternalTableScanNode(Operator node, ExpressionContext context, Table table,
+                                                    Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
+                                                    long outputRowCount, Statistics.StatsSource statsSource) {
         Statistics.Builder builder = StatisticsCalcUtils.estimateScanColumns(table, colRefToColumnMetaMap, optimizerContext);
         builder.setOutputRowCount(outputRowCount);
+        builder.setStatsSource(statsSource);
 
         context.setStatistics(builder.build());
         return visitOperator(node, context);
@@ -846,14 +1219,33 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     @Override
     public Void visitLogicalEsScan(LogicalEsScanOperator node, ExpressionContext context) {
-        return computeNormalExternalTableScanNode(node, context, node.getTable(), node.getColRefToColumnMetaMap(),
-                Config.default_statistics_output_row_count);
+        return computeEsScanNode(node, context, node.getTable(), node.getColRefToColumnMetaMap());
     }
 
     @Override
     public Void visitPhysicalEsScan(PhysicalEsScanOperator node, ExpressionContext context) {
-        return computeNormalExternalTableScanNode(node, context, node.getTable(), node.getColRefToColumnMetaMap(),
-                Config.default_statistics_output_row_count);
+        return computeEsScanNode(node, context, node.getTable(), node.getColRefToColumnMetaMap());
+    }
+
+    private Void computeEsScanNode(Operator node, ExpressionContext context, Table table,
+                                    Map<ColumnRefOperator, Column> colRefToColumnMetaMap) {
+        long rowCount = Config.default_statistics_output_row_count;
+        Statistics.StatsSource source = Statistics.StatsSource.NONE;
+        try {
+            Statistics connectorStats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
+                    optimizerContext, table.getCatalogName(), table, colRefToColumnMetaMap,
+                    Collections.emptyList(), null);
+            if (connectorStats != null) {
+                double cnt = connectorStats.getOutputRowCount();
+                source = connectorStats.getStatsSource();
+                if (!Double.isNaN(cnt) && cnt > 0) {
+                    rowCount = (long) cnt;
+                }
+            }
+        } catch (Exception e) {
+            LOG.warn("Failed to get ES table statistics for {}: {}", table.getName(), e.getMessage());
+        }
+        return computeNormalExternalTableScanNode(node, context, table, colRefToColumnMetaMap, rowCount, source);
     }
 
     @Override
@@ -911,14 +1303,30 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     @Override
     public Void visitLogicalJDBCScan(LogicalJDBCScanOperator node, ExpressionContext context) {
-        return computeNormalExternalTableScanNode(node, context, node.getTable(), node.getColRefToColumnMetaMap(),
-                Config.default_statistics_output_row_count);
+        return computeJDBCScanNode(node, context, node.getTable(), node.getColRefToColumnMetaMap());
     }
 
     @Override
     public Void visitPhysicalJDBCScan(PhysicalJDBCScanOperator node, ExpressionContext context) {
-        return computeNormalExternalTableScanNode(node, context, node.getTable(), node.getColRefToColumnMetaMap(),
-                Config.default_statistics_output_row_count);
+        return computeJDBCScanNode(node, context, node.getTable(), node.getColRefToColumnMetaMap());
+    }
+
+    private Void computeJDBCScanNode(Operator node, ExpressionContext context, Table table,
+                                      Map<ColumnRefOperator, Column> colRefToColumnMetaMap) {
+        long rowCount = Config.default_statistics_output_row_count;
+        Statistics.StatsSource source = Statistics.StatsSource.NONE;
+        try {
+            String catalogName = table.getCatalogName();
+            Statistics connectorStats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
+                    optimizerContext, catalogName, table, colRefToColumnMetaMap, null, null);
+            if (connectorStats != null) {
+                rowCount = (long) connectorStats.getOutputRowCount();
+                source = connectorStats.getStatsSource();
+            }
+        } catch (Exception e) {
+            LOG.warn("Failed to get JDBC table statistics for {}: {}", table.getName(), e.getMessage());
+        }
+        return computeNormalExternalTableScanNode(node, context, table, colRefToColumnMetaMap, rowCount, source);
     }
 
     /**
@@ -1010,15 +1418,27 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     @Override
     public Void visitLogicalProject(LogicalProjectOperator node, ExpressionContext context) {
-        return computeProjectNode(context, node.getColumnRefMap());
+        return computeProjectNode(context, Collections.emptyMap(), node.getColumnRefMap());
+    }
+
+    @Override
+    public Void visitLogicalAIProject(LogicalAIProjectOperator node, ExpressionContext context) {
+        return computeProjectNode(context, node.getCommonSubOperatorMap(), node.getColumnRefMap());
     }
 
     @Override
     public Void visitPhysicalProject(PhysicalProjectOperator node, ExpressionContext context) {
-        return computeProjectNode(context, node.getColumnRefMap());
+        return computeProjectNode(context, Collections.emptyMap(), node.getColumnRefMap());
     }
 
-    private Void computeProjectNode(ExpressionContext context, Map<ColumnRefOperator, ScalarOperator> columnRefMap) {
+    @Override
+    public Void visitPhysicalAIProject(PhysicalAIProjectOperator node, ExpressionContext context) {
+        return computeProjectNode(context, node.getCommonSubOperatorMap(), node.getColumnRefMap());
+    }
+
+    private Void computeProjectNode(ExpressionContext context,
+                                    Map<ColumnRefOperator, ScalarOperator> commonSubOperatorMap,
+                                    Map<ColumnRefOperator, ScalarOperator> columnRefMap) {
         Preconditions.checkState(context.arity() == 1);
 
         Statistics.Builder builder = Statistics.builder();
@@ -1029,13 +1449,36 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         allBuilder.setOutputRowCount(inputStatistics.getOutputRowCount());
         allBuilder.addColumnStatistics(inputStatistics.getColumnStatistics());
 
+        for (Map.Entry<ColumnRefOperator, ScalarOperator> entry : commonSubOperatorMap.entrySet()) {
+            ColumnStatistic commonStatistic =
+                    ExpressionStatisticCalculator.calculate(entry.getValue(), allBuilder.build());
+            allBuilder.addColumnStatistic(entry.getKey(), commonStatistic);
+        }
+
         for (ColumnRefOperator requiredColumnRefOperator : columnRefMap.keySet()) {
             ScalarOperator mapOperator = columnRefMap.get(requiredColumnRefOperator);
-            if (mapOperator instanceof SubfieldOperator && context.getOptExpression() != null) {
+            if (mapOperator instanceof SubfieldOperator subfieldOperator &&
+                    canUseSubfieldStatistics(subfieldOperator) &&
+                    context.getOptExpression() != null) {
                 Operator child = context.getOptExpression().inputAt(0).getOp();
                 if (child instanceof LogicalScanOperator || child instanceof PhysicalScanOperator) {
-                    addSubFiledStatistics(child, ImmutableMap.of(requiredColumnRefOperator,
-                            (SubfieldOperator) mapOperator), builder);
+                    // the child's statistics already went through its predicate: narrow the path's by it, then scale
+                    // the narrowed histogram to the child's rows
+                    Map<ColumnRefOperator, SubfieldOperator> path = ImmutableMap.of(requiredColumnRefOperator,
+                            subfieldOperator);
+                    double rows = inputStatistics.getOutputRowCount();
+                    double beforePredicateRows = inputStatistics.getOutputRowCountBeforePredicate();
+                    addSubFiledStatistics(child, path, Double.NaN, builder);
+                    narrowProjectedSubfieldStatistics(child.getPredicate(), path,
+                            Double.isNaN(beforePredicateRows) ? rows : beforePredicateRows, builder);
+                    ColumnStatistic projected = builder.build().getColumnStatistic(requiredColumnRefOperator);
+                    if (projected != null && projected.getHistogram() != null
+                            && !(child instanceof LogicalScanOperator logicalScan ? logicalScan.getTable()
+                            : ((PhysicalScanOperator) child).getTable()).isNativeTableOrMaterializedView()) {
+                        builder.addColumnStatistic(requiredColumnRefOperator, ColumnStatistic.buildFrom(projected)
+                                .setHistogram(ScanStatsCombiner.histogramForRows(projected.getHistogram(), rows,
+                                        projected.isUnknown() ? 0 : projected.getNullsFraction())).build());
+                    }
                     continue;
                 }
             }
@@ -1229,31 +1672,40 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                     context.getOptExpression());
         }
 
-        Statistics crossJoinStats = crossBuilder.build();
+        Statistics rawCrossJoinStats = crossBuilder.build();
+        // Selectivity stays uncertain when any key had unknown statistics, even if the known side lent its own.
+        boolean hasUncertainSelectivity = hasUnknownColumnStatistics(rawCrossJoinStats, eqOnPredicates);
+        Statistics crossJoinStats = joinType.isAntiJoin() ? rawCrossJoinStats :
+                borrowKnownSideStatistics(rawCrossJoinStats, eqOnPredicates,
+                        optimizerContext == null ? Map.of() : optimizerContext.getJoinKeyNdvBounds());
         double innerRowCount = -1;
         // For unknown column Statistics
-        boolean hasUnknownColumnStatistics =
-                eqOnPredicates.stream().map(PredicateOperator::getChildren).flatMap(Collection::stream)
-                        .filter(ScalarOperator::isColumnRef)
-                        .map(column -> crossJoinStats.getColumnStatistic((ColumnRefOperator) column))
-                        .anyMatch(ColumnStatistic::isUnknown);
-        if (hasUnknownColumnStatistics) {
+        boolean hasUnknownColumnStatistics = hasUnknownColumnStatistics(crossJoinStats, eqOnPredicates);
+        // The row count used when a key has unknown statistics. When the known side lent its statistics, it is
+        // kept as a floor: the unknown side's own row count may already be a guess (e.g. a default selectivity on
+        // another unknown column), so borrowing may only raise this join's estimate, never lower it. The borrowed
+        // statistics flow on to the joins above, which then see the column as known and get no floor of their own.
+        double unknownStatsRowCount = -1;
+        if (hasUncertainSelectivity) {
             // To avoid anti-join estimation of 0 rows, the rows of inner join
             // need to take a table with a small number of rows
             if (joinType.isAntiJoin()) {
-                innerRowCount = Math.max(0, Math.min(leftRowCount, rightRowCount));
+                unknownStatsRowCount = Math.max(0, Math.min(leftRowCount, rightRowCount));
             } else {
                 // if the large table is ten million times larger than the small table, we'd better multiply
                 // a filter coefficient.
                 double scaleFactor = Math.max(leftRowCount, rightRowCount) / Math.min(leftRowCount, rightRowCount);
                 if (scaleFactor >= Math.pow(10, 7)) {
-                    innerRowCount = Math.max(1, Math.max(leftRowCount, rightRowCount)
+                    unknownStatsRowCount = Math.max(1, Math.max(leftRowCount, rightRowCount)
                             * pow(PREDICATE_UNKNOWN_FILTER_COEFFICIENT, eqOnPredicates.size()));
                 } else {
-                    innerRowCount = Math.max(1, Math.max(leftRowCount, rightRowCount));
+                    unknownStatsRowCount = Math.max(1, Math.max(leftRowCount, rightRowCount));
                 }
 
             }
+        }
+        if (hasUnknownColumnStatistics) {
+            innerRowCount = unknownStatsRowCount;
         }
 
         Statistics innerJoinStats;
@@ -1266,11 +1718,15 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             if (optExpression != null && sessionVariable.isEnableUKFKOpt()) {
                 UKFKConstraintsCollector.collectColumnConstraints(optExpression);
                 UKFKConstraints constraints = optExpression.getConstraints();
+                // Built from crossJoinStats, so the key statistics borrowed above also reach the joins above.
                 Statistics ukfkJoinStat = buildStatisticsForUKFKJoin(joinType, constraints,
-                        leftRowCount, rightRowCount, crossBuilder);
+                        leftRowCount, rightRowCount, Statistics.buildFrom(crossJoinStats));
                 if (ukfkJoinStat.getOutputRowCount() < innerJoinStats.getOutputRowCount()) {
                     innerJoinStats = ukfkJoinStat;
                 }
+            }
+            if (innerJoinStats.getOutputRowCount() < unknownStatsRowCount) {
+                innerJoinStats = innerJoinStats.withOutputRowCount(unknownStatsRowCount);
             }
             innerRowCount = innerJoinStats.getOutputRowCount();
         } else {
@@ -1278,6 +1734,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         }
 
         Statistics.Builder joinStatsBuilder;
+        double outputRowCount;
         switch (joinType) {
             case CROSS_JOIN:
                 joinStatsBuilder = Statistics.buildFrom(crossJoinStats);
@@ -1292,23 +1749,25 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                 break;
             case LEFT_OUTER_JOIN:
                 joinStatsBuilder = Statistics.buildFrom(innerJoinStats);
-                joinStatsBuilder.setOutputRowCount(max(innerRowCount, leftRowCount));
-                computeNullFractionForOuterJoin(leftRowCount, innerRowCount, leftStatistics, rightStatistics,
-                        eqOnPredicates, joinStatsBuilder);
+                outputRowCount = max(innerRowCount, leftRowCount);
+                joinStatsBuilder.setOutputRowCount(outputRowCount);
+                computeNullFractionForOuterJoin(leftRowCount, innerRowCount, outputRowCount,
+                        leftStatistics, rightStatistics, eqOnPredicates, hasUncertainSelectivity, joinStatsBuilder);
                 break;
             case ASOF_LEFT_OUTER_JOIN:
                 joinStatsBuilder = Statistics.buildFrom(innerJoinStats);
                 joinStatsBuilder.setOutputRowCount(leftRowCount);
-                computeNullFractionForOuterJoin(leftRowCount, innerRowCount, leftStatistics, rightStatistics,
-                        eqOnPredicates, joinStatsBuilder);
+                computeNullFractionForOuterJoin(leftRowCount, innerRowCount, leftRowCount, leftStatistics, rightStatistics,
+                        eqOnPredicates, hasUncertainSelectivity, joinStatsBuilder);
                 break;
             case LEFT_SEMI_JOIN:
-                joinStatsBuilder = Statistics.buildFrom(StatisticsEstimateUtils.adjustStatisticsByRowCount(
-                        innerJoinStats, Math.min(leftRowCount, innerRowCount)));
-                break;
             case RIGHT_SEMI_JOIN:
-                joinStatsBuilder = Statistics.buildFrom(StatisticsEstimateUtils.adjustStatisticsByRowCount(
-                        innerJoinStats, Math.min(rightRowCount, innerRowCount)));
+                // A semi join emits the matched rows of its preserved side, never more than that side. Set the row
+                // count here: adjustStatisticsByRowCount leaves the statistics as they are when one is unknown.
+                outputRowCount = Math.min(joinType.isLeftSemiJoin() ? leftRowCount : rightRowCount, innerRowCount);
+                joinStatsBuilder = Statistics.buildFrom(
+                        StatisticsEstimateUtils.adjustStatisticsByRowCount(innerJoinStats, outputRowCount))
+                        .setOutputRowCount(outputRowCount);
                 break;
             case LEFT_ANTI_JOIN:
             case NULL_AWARE_LEFT_ANTI_JOIN:
@@ -1319,9 +1778,10 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                 break;
             case RIGHT_OUTER_JOIN:
                 joinStatsBuilder = Statistics.buildFrom(innerJoinStats);
-                joinStatsBuilder.setOutputRowCount(max(innerRowCount, rightRowCount));
-                computeNullFractionForOuterJoin(rightRowCount, innerRowCount, rightStatistics, leftStatistics,
-                        eqOnPredicates, joinStatsBuilder);
+                outputRowCount = max(innerRowCount, rightRowCount);
+                joinStatsBuilder.setOutputRowCount(outputRowCount);
+                computeNullFractionForOuterJoin(rightRowCount, innerRowCount, outputRowCount,
+                        rightStatistics, leftStatistics, eqOnPredicates, hasUncertainSelectivity, joinStatsBuilder);
                 break;
             case RIGHT_ANTI_JOIN:
                 joinStatsBuilder = Statistics.buildFrom(innerJoinStats);
@@ -1331,17 +1791,31 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                 break;
             case FULL_OUTER_JOIN:
                 joinStatsBuilder = Statistics.buildFrom(innerJoinStats);
-                joinStatsBuilder.setOutputRowCount(max(1, leftRowCount + rightRowCount - innerRowCount));
-                computeNullFractionForOuterJoin(leftRowCount + rightRowCount, innerRowCount, leftStatistics,
-                        leftStatistics, eqOnPredicates, joinStatsBuilder);
-                computeNullFractionForOuterJoin(leftRowCount + rightRowCount, innerRowCount, rightStatistics,
-                        rightStatistics, eqOnPredicates, joinStatsBuilder);
+                // A full outer join preserves all rows from both sides and includes all inner-join matches,
+                // so its output must be at least as large as either input and the inner-join row count.
+                outputRowCount =
+                        max(leftRowCount, max(rightRowCount, max(innerRowCount, leftRowCount + rightRowCount - innerRowCount)));
+                joinStatsBuilder.setOutputRowCount(outputRowCount);
+                computeNullFractionForOuterJoin(leftRowCount, innerRowCount, outputRowCount,
+                        leftStatistics, rightStatistics, eqOnPredicates, hasUncertainSelectivity, joinStatsBuilder);
+                computeNullFractionForOuterJoin(rightRowCount, innerRowCount, outputRowCount,
+                        rightStatistics, leftStatistics, eqOnPredicates, hasUncertainSelectivity, joinStatsBuilder);
                 break;
             default:
                 throw new StarRocksPlannerException("Not support join type : " + joinType,
                         ErrorType.INTERNAL_ERROR);
         }
         Statistics joinStats = joinStatsBuilder.build();
+        ColumnRefSet preservedColumns = new ColumnRefSet();
+        if (joinType.isOuterJoin()) {
+            if (!joinType.isRightOuterJoin()) {
+                preservedColumns.union(leftStatistics.getUsedColumns());
+            }
+            if (joinType.isRightOuterJoin() || joinType.isFullOuterJoin()) {
+                preservedColumns.union(rightStatistics.getUsedColumns());
+            }
+            joinStats = restorePreservedKeys(joinStats, rawCrossJoinStats, eqOnPredicates, preservedColumns);
+        }
 
         allJoinPredicate.removeAll(eqOnPredicates);
         Statistics estimateStatistics = estimateStatistics(allJoinPredicate, joinStats);
@@ -1359,10 +1833,37 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                     Math.max(Math.min(estimateStatistics.getOutputRowCount(), leftRowCount), 1));
         } else if (joinType.isAsofLeftOuterJoin()) {
             estimateStatistics = estimateStatistics.withOutputRowCount(Math.max(1, leftRowCount));
+        } else if (joinType.isLeftSemiJoin() || joinType.isRightSemiJoin()) {
+            estimateStatistics = keepPreservedSide(estimateStatistics,
+                    context.getChildOutputColumns(joinType.isLeftSemiJoin() ? 0 : 1));
+        }
+        // Restore stats for outer joins after the residual ON predicates are evaluated
+        if (joinType.isOuterJoin()) {
+            estimateStatistics = restorePreservedColumnsStats(estimateStatistics, rawCrossJoinStats,
+                    preservedColumns);
         }
 
         context.setStatistics(estimateStatistics);
         return visitOperator(context.getOp(), context);
+    }
+
+    // A semi join outputs the columns of its preserved side only. Drop the other side's columns: they are no output,
+    // and an unknown statistic among them would keep adjustStatisticsByRowCount from fitting the NDVs to the row
+    // count, here and in every operator above.
+    private static Statistics keepPreservedSide(Statistics statistics, ColumnRefSet preservedColumns) {
+        Statistics.Builder builder = Statistics.builder()
+                .setOutputRowCount(statistics.getOutputRowCount())
+                .setTableRowCountMayInaccurate(statistics.isTableRowCountMayInaccurate())
+                .setShadowColumns(statistics.getShadowColumns())
+                .setStatsSource(statistics.getStatsSource())
+                .addColumnStatisticsFromOtherStatistic(statistics, preservedColumns, true);
+        statistics.getMultiColumnCombinedStats().forEach((columns, stats) -> {
+            if (columns.stream().allMatch(preservedColumns::contains)) {
+                builder.addMultiColumnStatistics(columns, stats);
+            }
+        });
+        Statistics preserved = builder.build();
+        return StatisticsEstimateUtils.adjustStatisticsByRowCount(preserved, preserved.getOutputRowCount());
     }
 
     private void addColumnStatisticsFromOtherStatisticByRefs(Statistics.Builder builder, Statistics statistics,
@@ -1420,16 +1921,25 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return builder.build();
     }
 
+    private Set<ColumnRefOperator> getEqForNullJoinKeyColumns(List<BinaryPredicateOperator> eqOnPredicates) {
+        return eqOnPredicates.stream() //
+                .filter(pred -> pred.getBinaryType() == BinaryType.EQ_FOR_NULL) //
+                .flatMap(pred -> pred.getChildren().stream()) //
+                .filter(ScalarOperator::isColumnRef) //
+                .map(col -> (ColumnRefOperator) col) //
+                .collect(Collectors.toSet());
+    }
+
     // In an outer join, all rows from the outer (preserved) side are kept, including those with NULLs
     // in the join key. The inner join estimation sets the null fraction to 0 for eq-join columns,
     // which is correct for inner joins but not for the outer side of outer joins.
     // This method first restores the original null fractions for the outer side's eq-join columns
     // (the only columns whose null fractions are zeroed by the inner join estimation), then computes
     // the new null fractions for the inner (nullable) side's columns to account for additional null rows.
-    private void computeNullFractionForOuterJoin(double outerTableRowCount, double innerJoinRowCount,
-                                                 Statistics outerSideStatistics, Statistics innerSideStatistics,
-                                                 List<BinaryPredicateOperator> eqOnPredicates,
-                                                 Statistics.Builder builder) {
+    private void computeNullFractionForOuterJoin(double outerSideRowCount, double innerRowCount,
+                                                 double outputRowCount, Statistics outerSideStatistics,
+                                                 Statistics innerSideStatistics, List<BinaryPredicateOperator> eqOnPredicates,
+                                                 boolean hasUncertainSelectivity, Statistics.Builder builder) {
         // Collect the eq-join column refs that belong to the outer (preserved) side.
         // Only these columns had their null fractions zeroed during inner join estimation.
         final var outerColumns = outerSideStatistics.getUsedColumns();
@@ -1443,30 +1953,57 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         }
 
         // Restore the original null fractions for the outer side's eq-join columns only.
-        // When outerTableRowCount < innerJoinRowCount (e.g. one-to-many matches), the output
+        // When outerSideRowCount < outputRowCount (e.g. one-to-many matches), the output
         // has more rows than the original outer table, so scale proportionally.
         for (final var outerEqJoinColumn : outerEqJoinColumns) {
             final var originalStat = outerSideStatistics.getColumnStatistic(outerEqJoinColumn);
             final var currentStat = builder.getColumnStatistics(outerEqJoinColumn);
             if (currentStat != null) {
-                double adjustedNullFraction = (outerTableRowCount < innerJoinRowCount)
-                        ? originalStat.getNullsFraction() * outerTableRowCount / Math.max(1, innerJoinRowCount)
+                double adjustedNullFraction = (outerSideRowCount < outputRowCount)
+                        ? originalStat.getNullsFraction() * outerSideRowCount / Math.max(1, outputRowCount)
                         : originalStat.getNullsFraction();
+                // In the case of a full outer join, we might already have set the value in the builder to a higher null
+                // fraction. So we'll max the adjusted and the already set value.
+                double maxNullFraction = Math.max(adjustedNullFraction, currentStat.getNullsFraction());
                 builder.addColumnStatistic(outerEqJoinColumn, buildFrom(currentStat) //
-                        .setNullsFraction(adjustedNullFraction) //
+                        .setNullsFraction(maxNullFraction) //
                         .build());
             }
         }
 
-        // Compute new null fractions for the inner (nullable) side's columns
-        if (outerTableRowCount > innerJoinRowCount) {
-            double nullRowCount = outerTableRowCount - innerJoinRowCount;
-            for (Map.Entry<ColumnRefOperator, ColumnStatistic> entry : innerSideStatistics.getColumnStatistics().entrySet()) {
-                ColumnStatistic columnStatistic = entry.getValue();
-                double columnNullCount = columnStatistic.getNullsFraction() * innerJoinRowCount;
-                double newNullFraction = (columnNullCount + nullRowCount) / outerTableRowCount;
+        // Compute new null fractions for the inner (nullable) side's columns.
+        // Two sources of NULLs for inner-side columns after an outer join:
+        // 1. Unmatched rows: outerSideRowCount - innerRowCount (row-count based, from selectivity)
+        // 2. Null-key rows: outer-side rows whose join key is NULL can never match under normal =,
+        //    so inner-side columns are NULL for those rows regardless of row-count estimates.
+        //
+        // Source (2) is only used as a fallback when the computed selectivity is uncertain, making the
+        // selectivity-based estimate (1) unreliable.
+        final double nullRowsFromSelectivity = Math.max(0, outerSideRowCount - innerRowCount);
+        double effectiveNullRowCount = nullRowsFromSelectivity;
+        if (hasUncertainSelectivity) {
+            // For EQ_FOR_NULL (<=>) predicates, NULL keys can match, so we exclude those columns.
+            final var eqForNullJoinKeyColumns = getEqForNullJoinKeyColumns(eqOnPredicates);
+            final double maxOuterKeyNullFraction = outerEqJoinColumns.stream() //
+                    .filter(col -> !eqForNullJoinKeyColumns.contains(col)) //
+                    .map(outerSideStatistics::getColumnStatistic) //
+                    .filter(Objects::nonNull) //
+                    .filter(stat -> !stat.isUnknown()) //
+                    .map(ColumnStatistic::getNullsFraction) //
+                    .max(Double::compareTo) //
+                    .orElse(0.0);
+            final double nullRowsFromNullKey = maxOuterKeyNullFraction * outerSideRowCount;
+            effectiveNullRowCount = Math.max(nullRowsFromSelectivity, nullRowsFromNullKey);
+        }
+
+        if (effectiveNullRowCount > 0 && outputRowCount > 0) {
+            for (final var entry : innerSideStatistics.getColumnStatistics().entrySet()) {
+                final var innerStat = entry.getValue();
+                final double matchedRows = outputRowCount - effectiveNullRowCount;
+                final double matchNullCount = innerStat.getNullsFraction() * Math.max(0, matchedRows);
+                final double newNullFraction = Math.min(1.0, (matchNullCount + effectiveNullRowCount) / outputRowCount);
                 builder.addColumnStatistic(entry.getKey(),
-                        buildFrom(columnStatistic).setNullsFraction(newNullFraction).build());
+                        buildFrom(innerStat).setNullsFraction(newNullFraction).build());
             }
         }
     }
@@ -1723,6 +2260,152 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return visitOperator(context.getOp(), context);
     }
 
+    private static boolean hasUnknownColumnStatistics(Statistics statistics,
+                                                      List<BinaryPredicateOperator> eqOnPredicates) {
+        return eqOnPredicates.stream().map(PredicateOperator::getChildren).flatMap(Collection::stream)
+                .filter(ScalarOperator::isColumnRef)
+                .map(column -> statistics.getColumnStatistic((ColumnRefOperator) column))
+                .anyMatch(ColumnStatistic::isUnknown);
+    }
+
+    // Unmatched preserved rows retain their original key domain. Restore it after both null-padding passes of a
+    // full outer join, which can otherwise put an input histogram back into the output. The inner-join histogram
+    // does not describe the unmatched rows, and the input histogram does not describe repeated matches, so discard
+    // it for known preserved keys. Statistics borrowed for an unknown key only price this join and remain unknown.
+    private static Statistics restorePreservedKeys(Statistics joinStats, Statistics rawCrossJoinStats,
+                                                   List<BinaryPredicateOperator> eqOnPredicates,
+                                                   ColumnRefSet preservedColumns) {
+        Statistics.Builder builder = null;
+        for (BinaryPredicateOperator predicate : eqOnPredicates) {
+            for (ScalarOperator child : predicate.getChildren()) {
+                if (!(child instanceof ColumnRefOperator column) || !preservedColumns.contains(column)) {
+                    continue;
+                }
+                ColumnStatistic raw = rawCrossJoinStats.getColumnStatistic(column);
+                ColumnStatistic current = joinStats.getColumnStatistic(column);
+                ColumnStatistic restored;
+                if (raw.isUnknown()) {
+                    if (current.isUnknown()) {
+                        continue;
+                    }
+                    restored = raw;
+                } else {
+                    restored = buildFrom(current)
+                            .setMinValue(raw.getMinValue())
+                            .setMaxValue(raw.getMaxValue())
+                            .setMinString(raw.getMinString())
+                            .setMaxString(raw.getMaxString())
+                            .setDistinctValuesCount(raw.getDistinctValuesCount())
+                            .setHistogram(null)
+                            .build();
+                }
+                if (builder == null) {
+                    builder = Statistics.buildFrom(joinStats);
+                }
+                builder.addColumnStatistic(column, restored);
+            }
+        }
+        return builder == null ? joinStats : builder.build();
+    }
+
+    // Restore the original NDV and range of the preserved columns for preserved sides of the outer join.
+    // A histogram rebuilt by the join is kept if the restored NDV does not exceed the NDV it was built for.
+    // Otherwise it is dropped since its frequencies describe only the matched rows, so they would be inconsistent with the
+    // restored NDV.
+    private static Statistics restorePreservedColumnsStats(Statistics joinStats, Statistics rawCrossJoinStats,
+                                                           ColumnRefSet preservedColumns) {
+        double outputRowCount = Math.max(1, joinStats.getOutputRowCount());
+        Map<ColumnRefOperator, ColumnStatistic> restored = new HashMap<>();
+        joinStats.getColumnStatistics().forEach((column, current) -> {
+            if (!preservedColumns.contains(column) || current.isUnknown()) {
+                return;
+            }
+            ColumnStatistic raw = rawCrossJoinStats.getColumnStatistics().get(column);
+            if (raw == null || raw.isUnknown()) {
+                return;
+            }
+
+            double joinedNdv = current.getDistinctValuesCount();
+            double ndv = Math.max(joinedNdv, Math.min(raw.getDistinctValuesCount(), outputRowCount));
+            // Keep a joined histogram only if the restored NDV and range are not larger than the ones it was built for
+            Histogram histogram = null;
+            if (current.getHistogram() == raw.getHistogram() || (ndv <= joinedNdv
+                    && raw.getMinValue() >= current.getMinValue() && raw.getMaxValue() <= current.getMaxValue())) {
+                histogram = current.getHistogram();
+            }
+            restored.put(column, ColumnStatistic.buildFrom(current)
+                    .setMinValue(raw.getMinValue())
+                    .setMaxValue(raw.getMaxValue())
+                    .setDistinctValuesCount(ndv)
+                    .setHistogram(histogram)
+                    .build());
+        });
+        if (restored.isEmpty()) {
+            return joinStats;
+        }
+        return Statistics.buildFrom(joinStats).addColumnStatistics(restored).build();
+    }
+
+    // For an equi-join key whose statistics are unknown on one side only, assume its values are contained in the
+    // known side's domain and borrow the known side's statistics. The estimate L * R / ndv(known) is then never
+    // below the one full statistics would give (L * R / max(ndvL, ndvR)), so a missing statistic cannot make a
+    // many-to-many join look cheap. Keys unknown on both sides are left as they are. When one unknown column is
+    // equated to several known columns, it borrows from the one with the fewest distinct values (the largest
+    // estimate), the lowest column id among equals, so the result does not depend on the predicate order.
+    // A key unknown on both sides gets the containment bound of its equated columns (JoinKeyContainmentBound) as its
+    // number of distinct values, when there is one.
+    private static Statistics borrowKnownSideStatistics(Statistics statistics,
+                                                        List<BinaryPredicateOperator> eqOnPredicates,
+                                                        Map<Integer, Double> ndvBounds) {
+        Map<ColumnRefOperator, ColumnRefOperator> lenders = new HashMap<>();
+        Map<ColumnRefOperator, Double> bounded = new HashMap<>();
+        for (BinaryPredicateOperator predicate : eqOnPredicates) {
+            if (!predicate.getChild(0).isColumnRef() || !predicate.getChild(1).isColumnRef()) {
+                continue;
+            }
+            ColumnRefOperator left = (ColumnRefOperator) predicate.getChild(0);
+            ColumnRefOperator right = (ColumnRefOperator) predicate.getChild(1);
+            ColumnStatistic leftStat = statistics.getColumnStatistic(left);
+            ColumnStatistic rightStat = statistics.getColumnStatistic(right);
+            if (leftStat.isUnknown() && rightStat.isUnknown()) {
+                Double leftBound = ndvBounds.get(left.getId());
+                Double rightBound = ndvBounds.get(right.getId());
+                if (leftBound != null && rightBound != null) {
+                    double bound = Math.min(leftBound, rightBound);
+                    bounded.merge(left, bound, Math::min);
+                    bounded.merge(right, bound, Math::min);
+                }
+                continue;
+            }
+            if (!leftStat.isUnknown() && !rightStat.isUnknown()) {
+                continue;
+            }
+            ColumnRefOperator unknownRef = leftStat.isUnknown() ? left : right;
+            ColumnRefOperator knownRef = leftStat.isUnknown() ? right : left;
+            lenders.merge(unknownRef, knownRef, (a, b) -> {
+                int byNdv = Double.compare(statistics.getColumnStatistic(a).getDistinctValuesCount(),
+                        statistics.getColumnStatistic(b).getDistinctValuesCount());
+                return byNdv < 0 || (byNdv == 0 && a.getId() < b.getId()) ? a : b;
+            });
+        }
+        if (lenders.isEmpty() && bounded.isEmpty()) {
+            return statistics;
+        }
+        Statistics.Builder builder = Statistics.buildFrom(statistics);
+        bounded.forEach((column, bound) -> builder.addColumnStatistic(column,
+                ColumnStatistic.buildFrom(statistics.getColumnStatistic(column))
+                        .setDistinctValuesCount(bound)
+                        .setType(ColumnStatistic.StatisticType.ESTIMATE)
+                        .build()));
+        lenders.forEach((unknownRef, knownRef) -> builder.addColumnStatistic(unknownRef,
+                ColumnStatistic.buildFrom(statistics.getColumnStatistic(knownRef))
+                        .setNullsFraction(0)
+                        .setHistogram(null)
+                        .setType(ColumnStatistic.StatisticType.ESTIMATE)
+                        .build()));
+        return builder.build();
+    }
+
     public Statistics estimateInnerJoinStatistics(Statistics statistics, List<BinaryPredicateOperator> eqOnPredicates) {
         if (eqOnPredicates.isEmpty()) {
             return statistics;
@@ -1799,7 +2482,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
         for (Map.Entry<Pair<Integer, Integer>, List<Pair<BinaryPredicateOperator, Double>>> entry :
                 tablePairToPredicateWithSelectivity.entrySet()) {
-            entry.getValue().sort((o1, o2) -> ((int) (o2.second - o1.second)));
+            entry.getValue().sort((o1, o2) -> Double.compare(o2.second, o1.second));
             for (int index = 0; index < entry.getValue().size(); ++index) {
                 double selectivity = entry.getValue().get(index).second;
                 double sqrtNum = pow(2, index);
@@ -1962,25 +2645,26 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     public Void visitLogicalAnalytic(LogicalWindowOperator node, ExpressionContext context) {
         PredicateColumnsMgr.getInstance().recordWindowPartitionBy(node.getPartitionExpressions(),
                 optimizerContext.getColumnRefFactory(), context.getOptExpression());
-        return computeAnalyticNode(context, node.getWindowCall());
+        return computeAnalyticNode(context, node.getPartitionExpressions(), node.getWindowCall());
     }
 
     @Override
     public Void visitPhysicalAnalytic(PhysicalWindowOperator node, ExpressionContext context) {
         PredicateColumnsMgr.getInstance().recordWindowPartitionBy(node.getPartitionExpressions(),
                 optimizerContext.getColumnRefFactory(), context.getOptExpression());
-        return computeAnalyticNode(context, node.getAnalyticCall());
+        return computeAnalyticNode(context, node.getPartitionExpressions(), node.getAnalyticCall());
     }
 
-    private Void computeAnalyticNode(ExpressionContext context, Map<ColumnRefOperator, CallOperator> analyticCall) {
+    private Void computeAnalyticNode(ExpressionContext context, List<ScalarOperator> partitionExpressions,
+                                     Map<ColumnRefOperator, CallOperator> analyticCall) {
         Preconditions.checkState(context.arity() == 1);
 
         Statistics.Builder builder = Statistics.builder();
         Statistics inputStatistics = context.getChildStatistics(0);
         builder.addColumnStatistics(inputStatistics.getColumnStatistics());
 
-        analyticCall.forEach((key, value) -> builder
-                .addColumnStatistic(key, ExpressionStatisticCalculator.calculate(value, inputStatistics)));
+        analyticCall.forEach((key, value) -> builder.addColumnStatistic(
+                key, estimateWindowCall(value, inputStatistics, partitionExpressions)));
 
         builder.setOutputRowCount(inputStatistics.getOutputRowCount());
 
@@ -1988,14 +2672,70 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return visitOperator(context.getOp(), context);
     }
 
+    private static ColumnStatistic estimateWindowCall(CallOperator call, Statistics inputStatistics,
+                                                      List<ScalarOperator> partitionExpressions) {
+        if (!FunctionSet.ROW_NUMBER.equals(call.getFnName())) {
+            return ExpressionStatisticCalculator.calculate(call, inputStatistics);
+        }
+        double rowCount = inputStatistics.getOutputRowCount();
+        OptionalDouble rowsPerPartition = estimateRowsPerPartition(partitionExpressions, inputStatistics, rowCount);
+        if (rowsPerPartition.isEmpty()) {
+            return ColumnStatistic.unknown();
+        }
+        return ColumnStatistic.builder()
+                .setMinValue(1)
+                .setMaxValue(rowsPerPartition.getAsDouble())
+                .setDistinctValuesCount(rowsPerPartition.getAsDouble())
+                .setNullsFraction(0)
+                .setAverageRowSize(call.getType().getTypeSize())
+                .build();
+    }
+
+    // The window partitions are the groups a GROUP BY on the partition columns would produce, so the average
+    // partition size follows from that group count. Assumes partitions are evenly sized.
+    private static OptionalDouble estimateRowsPerPartition(List<ScalarOperator> partitionExpressions,
+                                                           Statistics inputStatistics, double rowCount) {
+        if (partitionExpressions.isEmpty()) {
+            return OptionalDouble.of(rowCount);
+        }
+        if (!partitionExpressions.stream().allMatch(ScalarOperator::isColumnRef)) {
+            // TODO: Estimate NDV for non-column partition expressions when expression statistics support it.
+            return OptionalDouble.empty();
+        }
+
+        // Duplicate partition keys (e.g. PARTITION BY pk, pk) do not create extra partitions, so deduplicate
+        // before estimating the group count to avoid multiplying the cardinality for the same column.
+        List<ColumnRefOperator> partitionColumns = partitionExpressions.stream()
+                .map(ScalarOperator::<ColumnRefOperator>cast)
+                .distinct()
+                .collect(Collectors.toList());
+
+        // Without statistics on an uncovered partition column, computeGroupByStatistics falls back to default
+        // group-by coefficients that would fabricate a confident, tight per-partition size (and range) from no
+        // information. Combined NDV statistics can still cover unknown individual columns, so preserve them.
+        Pair<Set<ColumnRefOperator>, MultiColumnCombinedStats> mcStats =
+                inputStatistics.getLargestSubsetMCStats(new HashSet<>(partitionColumns));
+        Set<ColumnRefOperator> columnsWithMultiColumnStats =
+                mcStats == null ? Collections.emptySet() : mcStats.first;
+        if (partitionColumns.stream().anyMatch(column ->
+                !columnsWithMultiColumnStats.contains(column) &&
+                        inputStatistics.getColumnStatistic(column).isUnknown())) {
+            return OptionalDouble.empty();
+        }
+
+        double partitionCount = computeGroupByStatistics(partitionColumns, inputStatistics, new HashMap<>());
+        return OptionalDouble.of(rowCount / Math.max(1, partitionCount));
+    }
+
     public Statistics estimateStatistics(List<ScalarOperator> predicateList, Statistics statistics) {
         if (predicateList.isEmpty()) {
             return statistics;
         }
 
+        // Chain the estimation so every predicate's selectivity is applied, not only the last one.
         Statistics result = statistics;
         for (ScalarOperator predicate : predicateList) {
-            result = PredicateStatisticsCalculator.statisticsCalculate(predicate, statistics);
+            result = PredicateStatisticsCalculator.statisticsCalculate(predicate, result);
         }
 
         // avoid sample statistics filter all data, save one rows least
@@ -2109,53 +2849,17 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return visitOperator(node, context);
     }
 
-    // avoid use partition cols filter rows twice
+    // The scan predicate without the conjuncts whose selectivity the scan's row count already includes
+    // (ScanPredicateStatistics).
     @VisibleForTesting
     public ScalarOperator removePartitionPredicate(ScalarOperator predicate, Operator operator,
-                                                   OptimizerContext optimizerContext) {
-        boolean isTableTypeSupported = operator instanceof LogicalIcebergScanOperator ||
-                isOlapScanListPartitionTable(operator);
-        if (isTableTypeSupported && !optimizerContext.isObtainedFromInternalStatistics()) {
-            LogicalScanOperator scanOperator = operator.cast();
-            List<String> partitionColNames = scanOperator.getTable().getPartitionColumnNames();
-            partitionColNames.addAll(ListPartitionPruner.deduceGenerateColumns(scanOperator));
-
-            List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
-            List<ScalarOperator> newPredicates = Lists.newArrayList();
-            for (ScalarOperator scalarOperator : conjuncts) {
-                if (ListPartitionPruner.canPruneWithConjunct(scalarOperator) &&
-                        isPartitionCol(scalarOperator.getChild(0), partitionColNames)) {
-                    // drop this predicate
-                } else {
-                    newPredicates.add(scalarOperator);
-                }
-            }
-            return newPredicates.isEmpty() ? ConstantOperator.TRUE : Utils.compoundAnd(newPredicates);
-        }
-        return predicate;
+                                                   Statistics scanStatistics) {
+        return scanPredicateStatistics().selectivityPredicate(predicate, operator, scanStatistics);
     }
 
-    // NOTE: Why list partition ?
-    // The list partition only have one unique value for each partition, but range partition doesn't.
-    // So only the partition-predicate of list partition can be removed without affect the cardinality estimation
-    private boolean isOlapScanListPartitionTable(Operator operator) {
-        if (!(operator instanceof LogicalOlapScanOperator)) {
-            return false;
-        }
-        LogicalOlapScanOperator scan = operator.cast();
-        OlapTable table = (OlapTable) scan.getTable();
-        return table.getPartitionInfo().isListPartition();
-    }
-
-    private boolean isPartitionCol(ScalarOperator scalarOperator, Collection<String> partitionColumns) {
-        if (scalarOperator.isColumnRef()) {
-            String colName = ((ColumnRefOperator) scalarOperator).getName();
-            return partitionColumns.contains(StringUtils.lowerCase(colName));
-        } else if (scalarOperator instanceof CastOperator && scalarOperator.getChild(0).isColumnRef()) {
-            String colName = ((ColumnRefOperator) scalarOperator.getChild(0)).getName();
-            return partitionColumns.contains(StringUtils.lowerCase(colName));
-        }
-        return false;
+    private ScanPredicateStatistics scanPredicateStatistics() {
+        return new ScanPredicateStatistics(this::estimateStatistics,
+                optimizerContext == null ? null : optimizerContext.getSessionVariable());
     }
 
     private long extractDistinctPartitionValues(ListPartitionInfo listPartitionInfo, Collection<Long> selectedPartitionId,

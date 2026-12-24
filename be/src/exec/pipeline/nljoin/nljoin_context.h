@@ -22,15 +22,15 @@
 #include "column/chunk.h"
 #include "column/vectorized_fwd.h"
 #include "common/statusor.h"
+#include "compute_env/spill/serde.h"
+#include "compute_env/spill/spill_components.h"
+#include "compute_env/spill/spiller.h"
 #include "exec/pipeline/context_with_dependency.h"
 #include "exec/pipeline/spill_process_channel.h"
-#include "exec/spill/executor.h"
-#include "exec/spill/serde.h"
-#include "exec/spill/spill_components.h"
-#include "exec/spill/spiller.h"
+#include "exec_primitive/pipeline/primitives/pipeline_observer.h"
 #include "exprs/expr_context.h"
+#include "runtime/chunk_accumulator.h"
 #include "runtime/runtime_state_fwd.h"
-#include "storage/chunk_helper.h"
 
 namespace starrocks {
 class RuntimeFilterBuildDescriptor;
@@ -109,9 +109,12 @@ public:
     StatusOr<ChunkPtr> get_next(RuntimeState* state);
 
     // reset stream
-    Status reset(RuntimeState* state, spill::Spiller* dummy_spiller);
+    Status reset(RuntimeState* state, const std::shared_ptr<spill::Spiller>& dummy_spiller);
 
 private:
+    // The reader completes its restore IO through a raw Spiller*, so every restore task pins this spiller
+    // along with the reader; the probe operator that owns it may be torn down while a prefetch is in flight.
+    std::shared_ptr<spill::Spiller> _dummy_spiller;
     std::shared_ptr<spill::SpillerReader> _reader;
 
     std::vector<ChunkPtr> _build_chunks;

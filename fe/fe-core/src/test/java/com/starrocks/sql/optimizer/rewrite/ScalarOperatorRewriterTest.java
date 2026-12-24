@@ -46,6 +46,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
 import java.util.Arrays;
+import java.util.List;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -203,6 +204,54 @@ public class ScalarOperatorRewriterTest {
         String expect = "date_trunc(YEAR, 1: dt) = 2024-01-01 AND 2: mode = Buzz";
         String actual = result.toString();
         Assertions.assertEquals(expect, actual, actual);
+    }
+
+    // v > v AND v > 1 AND v IS NULL: the self comparison must not let the derived `v > 1` stand in for all three
+    // conjuncts, which dropped `v > v` and `v IS NULL` and kept rows the filter rejects.
+    @Test
+    public void testRangeExtractSelfComparison() {
+        for (BinaryType selfOp : new BinaryType[] {BinaryType.GT, BinaryType.GE, BinaryType.LT}) {
+            ColumnRefOperator v = new ColumnRefOperator(1, IntegerType.INT, "v", false);
+            ScalarOperator self = new BinaryPredicateOperator(selfOp, v, v);
+            ScalarOperator range = new BinaryPredicateOperator(BinaryType.GT, v, ConstantOperator.createInt(1));
+            ScalarOperator isNull = new IsNullPredicateOperator(false, v);
+            ScalarOperator predicate = Utils.compoundAnd(self, range, isNull);
+
+            ScalarOperator result = new ScalarRangePredicateExtractor().rewriteAll(predicate);
+            List<ScalarOperator> conjuncts = Utils.extractConjuncts(result);
+            Assertions.assertTrue(conjuncts.contains(self), result.toString());
+            Assertions.assertTrue(conjuncts.contains(isNull), result.toString());
+            Assertions.assertTrue(conjuncts.contains(range), result.toString());
+        }
+    }
+
+    @Test
+    public void testRangeExtractSingleValueRange() {
+        ColumnRefOperator v = new ColumnRefOperator(1, IntegerType.INT, "v", false);
+        ColumnRefOperator w = new ColumnRefOperator(2, IntegerType.INT, "w", false);
+        ScalarRangePredicateExtractor rangeExtractor = new ScalarRangePredicateExtractor();
+
+        // [2, 2] holds one value
+        ScalarOperator point = Utils.compoundAnd(
+                new BinaryPredicateOperator(BinaryType.GE, v, ConstantOperator.createInt(2)),
+                new BinaryPredicateOperator(BinaryType.LE, v, ConstantOperator.createInt(2)));
+        Assertions.assertEquals("1: v = 2", rangeExtractor.rewriteOnlyColumn(point).toString());
+
+        // with a conjunct on another column the equality is added next to the range
+        ScalarOperator pointAndOther = Utils.compoundAnd(point,
+                new BinaryPredicateOperator(BinaryType.GT, w, ConstantOperator.createInt(0)));
+        Assertions.assertTrue(Utils.extractConjuncts(rangeExtractor.rewriteOnlyColumn(pointAndOther))
+                .contains(new BinaryPredicateOperator(BinaryType.EQ, v, ConstantOperator.createInt(2))));
+
+        // [2, 3] and (2, 3] stay ranges
+        ScalarOperator range = Utils.compoundAnd(
+                new BinaryPredicateOperator(BinaryType.GE, v, ConstantOperator.createInt(2)),
+                new BinaryPredicateOperator(BinaryType.LE, v, ConstantOperator.createInt(3)));
+        Assertions.assertEquals("1: v >= 2 AND 1: v <= 3", rangeExtractor.rewriteOnlyColumn(range).toString());
+        ScalarOperator open = Utils.compoundAnd(
+                new BinaryPredicateOperator(BinaryType.GT, v, ConstantOperator.createInt(2)),
+                new BinaryPredicateOperator(BinaryType.LE, v, ConstantOperator.createInt(3)));
+        Assertions.assertEquals("1: v > 2 AND 1: v <= 3", rangeExtractor.rewriteOnlyColumn(open).toString());
     }
 
     @Test

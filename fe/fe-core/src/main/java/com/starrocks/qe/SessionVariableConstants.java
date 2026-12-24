@@ -107,16 +107,23 @@ public class SessionVariableConstants {
     public enum BlacklistBackupRoutingPolicy {
         /**
          * Walk the sorted warehouse node id ring starting from the primary worker and return the first eligible
-         * buddy (default, deterministic behavior).
+         * buddy (deterministic behavior).
          */
         CIRCULAR,
         /**
          * Choose uniformly at random from eligible nodes.
          */
-        RANDOM;
+        RANDOM,
+        /**
+         * Rendezvous (highest random weight) hashing on the tablet: among eligible nodes, pick the one with the
+         * highest hash of (tablet, node). The tablets of an unavailable node spread evenly over the others, and the
+         * same tablet keeps going to the same backup across queries and FEs (as long as they see the same eligible
+         * nodes), so its cache only warms on one node (default).
+         */
+        TABLET_HASH;
 
         public static BlacklistBackupRoutingPolicy getDefault() {
-            return CIRCULAR;
+            return TABLET_HASH;
         }
     }
 
@@ -136,6 +143,22 @@ public class SessionVariableConstants {
         public static String MODE_DEFAULT = DEFAULT.toString();
         public static CountDistinctImplMode parse(String str) {
             return EnumUtils.getEnumIgnoreCase(CountDistinctImplMode.class, str);
+        }
+    }
+
+    /**
+     * The default SQL SECURITY characteristic applied when CREATE VIEW omits the SECURITY clause.
+     */
+    public enum DefaultViewSqlSecurity {
+        // Querying the view only checks that the invoker has privileges on the view itself; the tables the view
+        // references are not checked against the invoker (maps to SECURITY NONE).
+        NONE,
+        // Additionally checks that the invoker has privileges on the tables the view references
+        // (maps to SECURITY INVOKER).
+        INVOKER;
+
+        public static DefaultViewSqlSecurity getDefault() {
+            return NONE;
         }
     }
 }

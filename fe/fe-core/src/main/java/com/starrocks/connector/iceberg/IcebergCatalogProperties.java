@@ -18,12 +18,16 @@ import com.google.common.base.Strings;
 import com.starrocks.common.Config;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import org.apache.iceberg.util.PropertyUtil;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.util.Map;
 
 import static org.apache.iceberg.TableProperties.MANIFEST_TARGET_SIZE_BYTES_DEFAULT;
 
 public class IcebergCatalogProperties {
+    private static final Logger LOG = LogManager.getLogger(IcebergCatalogProperties.class);
+
     public static final String ICEBERG_CATALOG_TYPE = "iceberg.catalog.type";
     @Deprecated
     public static final String ICEBERG_CATALOG_LEGACY = "starrocks.catalog-type";
@@ -32,6 +36,8 @@ public class IcebergCatalogProperties {
     public static final String HIVE_METASTORE_URIS = "hive.metastore.uris";
     public static final String HIVE_METASTORE_TIMEOUT = "hive.metastore.timeout";
     public static final String ICEBERG_CUSTOM_PROPERTIES_PREFIX = "iceberg.catalog.";
+    public static final String ICEBERG_JDBC_PASSWORD = "jdbc.password";
+    public static final String ICEBERG_JDBC_CATALOG_NAME = "jdbc.catalog-name";
     public static final String ENABLE_ICEBERG_METADATA_CACHE = "enable_iceberg_metadata_cache";
     public static final String ENABLE_ICEBERG_TABLE_CACHE = "enable_iceberg_table_cache";
     public static final String ICEBERG_META_CACHE_TTL = "iceberg_meta_cache_ttl_sec"; // implicit for user
@@ -39,10 +45,12 @@ public class IcebergCatalogProperties {
     public static final String ICEBERG_JOB_PLANNING_THREAD_NUM = "iceberg_job_planning_thread_num";
     public static final String BACKGROUND_ICEBERG_JOB_PLANNING_THREAD_NUM = "background_iceberg_job_planning_thread_num";
     public static final String ICEBERG_MANIFEST_CACHE_WITH_COLUMN_STATISTICS = "iceberg_manifest_cache_with_column_statistics";
+    public static final String ICEBERG_MANIFEST_CACHE_STATISTICS_MAX_COLUMNS = "iceberg_manifest_cache_statistics_max_columns";
     public static final String ICEBERG_MANIFEST_CACHE_MAX_NUM = "iceberg_manifest_cache_max_num";
     public static final String ICEBERG_DATA_FILE_CACHE_MEMORY_SIZE_RATIO = "iceberg_data_file_cache_memory_usage_ratio";
     public static final String ICEBERG_DELETE_FILE_CACHE_MEMORY_SIZE_RATIO = "iceberg_delete_file_cache_memory_usage_ratio";
     public static final String ICEBERG_TABLE_CACHE_MEMORY_SIZE_RATIO = "iceberg_table_cache_memory_usage_ratio";
+    public static final String ICEBERG_PARTITION_CACHE_MEMORY_SIZE_RATIO = "iceberg_partition_cache_memory_usage_ratio";
 
     // internal config
     public static final String REFRESH_ICEBERG_MANIFEST_MIN_LENGTH = "refresh_iceberg_manifest_min_length";
@@ -59,6 +67,7 @@ public class IcebergCatalogProperties {
     private int icebergJobPlanningThreadNum;
     private int backgroundIcebergJobPlanningThreadNum;
     private boolean icebergManifestCacheWithColumnStatistics;
+    private int icebergManifestCacheStatisticsMaxColumns;
     private long refreshIcebergManifestMinLength;
     private long localPlanningMaxSlotBytes;
     private boolean enableDistributedPlanLoadColumnStatsWithEqDelete;
@@ -66,6 +75,7 @@ public class IcebergCatalogProperties {
     private double icebergDataFileCacheMemoryUsageRatio;
     private double icebergDeleteFileCacheMemoryUsageRatio;
     private double icebergTableCacheMemoryUsageRatio;
+    private double icebergPartitionCacheMemoryUsageRatio;
     private long icebergTableCacheRefreshIntervalSec;
 
     public IcebergCatalogProperties(Map<String, String> catalogProperties) {
@@ -106,8 +116,20 @@ public class IcebergCatalogProperties {
                     properties, ICEBERG_DELETE_FILE_CACHE_MEMORY_SIZE_RATIO, 0.1);
         this.icebergTableCacheMemoryUsageRatio = PropertyUtil.propertyAsDouble(
                     properties, ICEBERG_TABLE_CACHE_MEMORY_SIZE_RATIO, 0.1);
+        this.icebergPartitionCacheMemoryUsageRatio = PropertyUtil.propertyAsDouble(
+                    properties, ICEBERG_PARTITION_CACHE_MEMORY_SIZE_RATIO, 0.1);
         this.icebergManifestCacheWithColumnStatistics = PropertyUtil.propertyAsBoolean(
                 properties, ICEBERG_MANIFEST_CACHE_WITH_COLUMN_STATISTICS, true);
+        int statisticsMaxColumns = PropertyUtil.propertyAsInt(
+                properties, ICEBERG_MANIFEST_CACHE_STATISTICS_MAX_COLUMNS, 100);
+        if (statisticsMaxColumns < 0) {
+            // negative values selected a per-file statistics layout that no longer exists; a catalog created with
+            // one must still load, so it is treated as 0 (the keep-set only)
+            LOG.warn("{}={} is negative, treated as 0", ICEBERG_MANIFEST_CACHE_STATISTICS_MAX_COLUMNS,
+                    statisticsMaxColumns);
+            statisticsMaxColumns = 0;
+        }
+        this.icebergManifestCacheStatisticsMaxColumns = statisticsMaxColumns;
         this.refreshIcebergManifestMinLength = PropertyUtil.propertyAsLong(properties, REFRESH_ICEBERG_MANIFEST_MIN_LENGTH,
                 2 * 1024 * 1024);
         this.enableCacheDataFileIdentifierColumnStatistics = PropertyUtil.propertyAsBoolean(properties,
@@ -161,6 +183,10 @@ public class IcebergCatalogProperties {
         return icebergManifestCacheWithColumnStatistics;
     }
 
+    public int getIcebergManifestCacheStatisticsMaxColumns() {
+        return icebergManifestCacheStatisticsMaxColumns;
+    }
+
     public boolean isEnableIcebergMetadataCache() {
         return enableIcebergMetadataCache;
     }
@@ -179,6 +205,10 @@ public class IcebergCatalogProperties {
 
     public double getIcebergTableCacheMemoryUsageRatio() {
         return icebergTableCacheMemoryUsageRatio;
+    }
+
+    public double getIcebergPartitionCacheMemoryUsageRatio() {
+        return icebergPartitionCacheMemoryUsageRatio;
     }
 
     public long getRefreshIcebergManifestMinLength() {

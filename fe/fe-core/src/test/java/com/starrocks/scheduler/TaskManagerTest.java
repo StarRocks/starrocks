@@ -26,6 +26,7 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.ThreadUtil;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.persist.AlterTaskInfo;
 import com.starrocks.persist.ImageWriter;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.qe.ConnectContext;
@@ -49,15 +50,22 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.MethodOrderer.MethodName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.mockito.Mockito;
 
 import java.lang.reflect.Field;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -169,6 +177,77 @@ public class TaskManagerTest {
             LOG.info("SubmitTaskRegularTest is waiting for TaskRunState retryCount:" + retryCount);
         }
         assertEquals(Constants.TaskRunState.SUCCESS, state);
+    }
+
+    private static Task makeTask(TaskManager taskManager, String name, long id) {
+        Task task = new Task(name);
+        task.setId(id);
+        taskManager.replayCreateTask(task);
+        return task;
+    }
+
+    private static TaskRun makeRun(TaskManager taskManager, Task task, String queryId) {
+        TaskRun taskRun = TaskRunBuilder.newBuilder(task).build();
+        taskRun.initStatus(queryId, System.currentTimeMillis());
+        return taskRun;
+    }
+
+    private static void addToHistory(TaskManager taskManager, Task task, String queryId) {
+        TaskRunStatus finished = new TaskRunStatus();
+        finished.setTaskId(task.getId());
+        finished.setTaskName(task.getName());
+        finished.setQueryId(queryId);
+        finished.setState(Constants.TaskRunState.SUCCESS);
+        taskManager.getTaskRunHistory().addHistory(finished);
+    }
+
+    @Test
+    public void getMatchedTaskRunStatusDedupsARunFoundInTwoSources() {
+        // A run migrating from the running map into the history while getMatchedTaskRunStatus walks the
+        // sources is found in both: the running map still holds the RUNNING record, the history already
+        // holds the finished one.
+        TaskManager taskManager = new TaskManager();
+        Task task = makeTask(taskManager, "task_dedup", 1000L);
+
+        TaskRun runningTaskRun = makeRun(taskManager, task, "query_dedup");
+        runningTaskRun.getStatus().setState(Constants.TaskRunState.RUNNING);
+        taskManager.getTaskRunScheduler().addRunningTaskRun(runningTaskRun);
+        addToHistory(taskManager, task, "query_dedup");
+
+        List<TaskRunStatus> taskRuns = taskManager.getMatchedTaskRunStatus(new TGetTasksParams());
+        assertEquals(1, taskRuns.size());
+        // The history is the source it migrated into, so it carries the final state.
+        assertEquals(Constants.TaskRunState.SUCCESS, taskRuns.get(0).getState());
+    }
+
+    @Test
+    public void getMatchedTaskRunStatusKeepsDistinctRunsOfTheSameTask() {
+        // One task id owns many runs, so only an equal query id may collapse two records.
+        TaskManager taskManager = new TaskManager();
+        Task task = makeTask(taskManager, "task_distinct", 1001L);
+
+        taskManager.getTaskRunScheduler().addPendingTaskRun(makeRun(taskManager, task, "query_pending"));
+        taskManager.getTaskRunScheduler().addRunningTaskRun(makeRun(taskManager, task, "query_running"));
+        addToHistory(taskManager, task, "query_history_1");
+        addToHistory(taskManager, task, "query_history_2");
+
+        assertEquals(4, taskManager.getMatchedTaskRunStatus(new TGetTasksParams()).size());
+    }
+
+    @Test
+    public void getMatchedTaskRunStatusCollapsesRunsWithoutQueryId() {
+        // Only a record restored from persisted state can lack a query id, and nothing then tells two
+        // of them apart -- as the in-memory history, itself keyed by query id, already treats them. The
+        // two records below carry the two shapes of "no query id", which must not count as two runs.
+        TaskManager taskManager = new TaskManager();
+        Task task = makeTask(taskManager, "task_without_query_id", 1002L);
+        taskManager.getTaskRunScheduler().addPendingTaskRun(makeRun(taskManager, task, null));
+
+        // A second task, because the running map holds at most one run per task id.
+        Task otherTask = makeTask(taskManager, "other_task_without_query_id", 1003L);
+        taskManager.getTaskRunScheduler().addRunningTaskRun(makeRun(taskManager, otherTask, ""));
+
+        assertEquals(1, taskManager.getMatchedTaskRunStatus(new TGetTasksParams()).size());
     }
 
     @Test
@@ -359,6 +438,60 @@ public class TaskManagerTest {
     }
 
     @Test
+    public void testTaskRunMergePreservesOldSubmitUser() {
+        TaskRunManager taskRunManager = new TaskRunManager(taskRunScheduler);
+        Task task = new Task("test");
+        task.setDefinition("select 1");
+
+        long taskId = 1;
+        long now = System.currentTimeMillis();
+
+        TaskRun oldTaskRun = makeTaskRun(taskId, task, DEFAULT_MERGE_OPTION);
+        oldTaskRun.initStatus("1", now);
+        oldTaskRun.getStatus().setSubmitUser("alice");
+
+        TaskRun newTaskRun = makeTaskRun(taskId, task, DEFAULT_MERGE_OPTION);
+        newTaskRun.initStatus("2", now + 10);
+
+        taskRunManager.arrangeTaskRun(oldTaskRun);
+        taskRunManager.arrangeTaskRun(newTaskRun);
+
+        TaskRunScheduler taskRunScheduler = taskRunManager.getTaskRunScheduler();
+        List<TaskRun> taskRuns = Lists.newArrayList(taskRunScheduler.getPendingTaskRunsByTaskId(taskId));
+        Assertions.assertTrue(taskRuns != null);
+        assertEquals(1, taskRuns.size());
+        assertEquals(now, taskRuns.get(0).getStatus().getCreateTime());
+        assertEquals("alice", taskRuns.get(0).getStatus().getSubmitUser());
+    }
+
+    @Test
+    public void testTaskRunMergeKeepsFallbackWhenOldSubmitUserAbsent() {
+        TaskRunManager taskRunManager = new TaskRunManager(taskRunScheduler);
+        Task task = new Task("test");
+        task.setDefinition("select 1");
+
+        long taskId = 1;
+        long now = System.currentTimeMillis();
+
+        TaskRun oldTaskRun = makeTaskRun(taskId, task, DEFAULT_MERGE_OPTION);
+        oldTaskRun.initStatus("1", now);
+        oldTaskRun.getStatus().setSubmitUser(null);
+
+        TaskRun newTaskRun = makeTaskRun(taskId, task, DEFAULT_MERGE_OPTION);
+        newTaskRun.initStatus("2", now + 10);
+
+        taskRunManager.arrangeTaskRun(oldTaskRun);
+        taskRunManager.arrangeTaskRun(newTaskRun);
+
+        TaskRunScheduler taskRunScheduler = taskRunManager.getTaskRunScheduler();
+        List<TaskRun> taskRuns = Lists.newArrayList(taskRunScheduler.getPendingTaskRunsByTaskId(taskId));
+        Assertions.assertTrue(taskRuns != null);
+        assertEquals(1, taskRuns.size());
+        assertEquals(now, taskRuns.get(0).getStatus().getCreateTime());
+        assertEquals(TaskRun.SUBMIT_USER_SYSTEM, taskRuns.get(0).getStatus().getSubmitUser());
+    }
+
+    @Test
     public void testTaskRunNotMerge() {
 
         TaskRunManager taskRunManager = new TaskRunManager(taskRunScheduler);
@@ -427,6 +560,45 @@ public class TaskManagerTest {
 
         TaskRunScheduler taskRunScheduler = taskManager.getTaskRunScheduler();
         assertEquals(1, taskRunScheduler.getRunningTaskCount());
+    }
+
+    @Test
+    public void testReplayCreateTaskRunKeepsSystemFallbackWhenSubmitUserAbsent() {
+        TaskManager taskManager = new TaskManager();
+        Task task = new Task("submit_user_replay_absent");
+        task.setDefinition("select 1");
+        taskManager.replayCreateTask(task);
+
+        TaskRun taskRun = TaskRunBuilder.newBuilder(task).build();
+        taskRun.initStatus("q-old", System.currentTimeMillis());
+        // Simulate a run persisted before submitUser existed.
+        taskRun.getStatus().setSubmitUser(null);
+
+        taskManager.replayCreateTaskRun(taskRun.getStatus());
+
+        List<TaskRun> recovered = Lists.newArrayList(
+                taskManager.getTaskRunScheduler().getPendingTaskRunsByTaskId(task.getId()));
+        assertEquals(1, recovered.size());
+        assertEquals(TaskRun.SUBMIT_USER_SYSTEM, recovered.get(0).getStatus().getSubmitUser());
+    }
+
+    @Test
+    public void testReplayCreateTaskRunPreservesPersistedSubmitUser() {
+        TaskManager taskManager = new TaskManager();
+        Task task = new Task("submit_user_replay_present");
+        task.setDefinition("select 1");
+        taskManager.replayCreateTask(task);
+
+        TaskRun taskRun = TaskRunBuilder.newBuilder(task).build();
+        taskRun.initStatus("q-new", System.currentTimeMillis());
+        taskRun.getStatus().setSubmitUser("alice");
+
+        taskManager.replayCreateTaskRun(taskRun.getStatus());
+
+        List<TaskRun> recovered = Lists.newArrayList(
+                taskManager.getTaskRunScheduler().getPendingTaskRunsByTaskId(task.getId()));
+        assertEquals(1, recovered.size());
+        assertEquals("alice", recovered.get(0).getStatus().getSubmitUser());
     }
 
     @Test
@@ -962,7 +1134,6 @@ public class TaskManagerTest {
 
     @Test
     public void removeExpiredTaskRunsShouldCancelLongRunningTasks() {
-        TaskRunManager taskRunManager = new TaskRunManager(taskRunScheduler);
         TaskRun taskRun = new TaskRun();
         TaskRunStatus status = new TaskRunStatus();
         status.setCreateTime(System.currentTimeMillis() - 5000);
@@ -983,20 +1154,23 @@ public class TaskManagerTest {
                 return ImmutableSet.of(taskRun);
             }
         };
+        final String[] capturedReason = {null};
         new MockUp<TaskRunManager>() {
             @Mock
-            void killRunningTaskRun(TaskRun taskRun, boolean force) {
+            boolean killRunningTaskRun(TaskRun taskRun, boolean force, String errorMessage) {
                 assertEquals(status, taskRun.getStatus());
+                capturedReason[0] = errorMessage;
+                return true;
             }
         };
 
         TaskManager taskManager = new TaskManager();
         taskManager.removeExpiredTaskRuns(false);
+        assertEquals("killed by TaskCleaner due to timeout", capturedReason[0]);
     }
 
     @Test
     public void removeExpiredTaskRunsShouldNotCancelTasksWithoutTimeout() {
-        TaskRunManager taskRunManager = new TaskRunManager(taskRunScheduler);
         TaskRun taskRun = new TaskRun();
         TaskRunStatus status = new TaskRunStatus();
         status.setCreateTime(System.currentTimeMillis() - 5000);
@@ -1020,8 +1194,9 @@ public class TaskManagerTest {
         };
         new MockUp<TaskRunManager>() {
             @Mock
-            void killRunningTaskRun(TaskRun taskRun, boolean force) {
+            boolean killRunningTaskRun(TaskRun taskRun, boolean force, String errorMessage) {
                 Assertions.fail("Task without timeout should not be canceled");
+                return true;
             }
         };
 
@@ -1031,7 +1206,6 @@ public class TaskManagerTest {
 
     @Test
     public void removeExpiredTaskRunsShouldNotCancelNonExpiredTasks() {
-        TaskRunManager taskRunManager = new TaskRunManager(taskRunScheduler);
         TaskRun taskRun = new TaskRun();
         TaskRunStatus status = new TaskRunStatus();
         status.setCreateTime(System.currentTimeMillis() - 1000);
@@ -1054,8 +1228,9 @@ public class TaskManagerTest {
         };
         new MockUp<TaskRunManager>() {
             @Mock
-            void killRunningTaskRun(TaskRun taskRun, boolean force) {
+            boolean killRunningTaskRun(TaskRun taskRun, boolean force, String errorMessage) {
                 Assertions.fail("Non-expired task should not be canceled");
+                return true;
             }
         };
 
@@ -1144,6 +1319,131 @@ public class TaskManagerTest {
     }
 
     @Test
+    public void testResumingAScheduledTaskCancelsTheSubmitterItReplaces() {
+        TaskManager taskManager = new TaskManager();
+        Task task = new Task("test");
+        TaskSchedule schedule = new TaskSchedule();
+        schedule.setStartTime(System.currentTimeMillis() / 1000 * 1000);
+        schedule.setPeriod(60);
+        schedule.setTimeUnit(TimeUnit.SECONDS);
+        task.setSchedule(schedule);
+        task.setType(Constants.TaskType.PERIODICAL);
+        task.setState(Constants.TaskState.ACTIVE);
+        task.setLastScheduleTime(-1);
+        taskManager.registerScheduler(task);
+        ScheduledFuture<?> first = taskManager.getPeriodFutureMap().get(task.getId());
+
+        // a task resumed while its schedule is still registered
+        taskManager.resumeTask(task, false);
+
+        Assertions.assertTrue(first.isCancelled(), "the replaced submitter would keep submitting");
+        Assertions.assertFalse(taskManager.getPeriodFutureMap().get(task.getId()).isCancelled());
+    }
+
+    @Test
+    public void testReplaySwitchToManualCancelsPeriodicScheduler() {
+        mockLeader(false);
+        TaskManager taskManager = new TaskManager();
+        Task task = newPeriodicTask("mv_replay_manual", Constants.TaskSource.MV, -1);
+        task.setState(Constants.TaskState.PAUSE);
+        task.getSchedule().setStartTime(TimeUtils.getEpochSeconds() + 3600);
+        try {
+            taskManager.replayCreateTask(task);
+            task.setState(Constants.TaskState.ACTIVE);
+            taskManager.registerScheduler(task);
+            ScheduledFuture<?> future = taskManager.getPeriodFutureMap().get(task.getId());
+            Assertions.assertFalse(future.isCancelled());
+
+            taskManager.replayAlterTask(new AlterTaskInfo(task.getName(), Constants.TaskType.MANUAL, null));
+
+            assertEquals(Constants.TaskType.MANUAL, task.getType());
+            Assertions.assertNull(taskManager.getPeriodFutureMap().get(task.getId()));
+            Assertions.assertTrue(future.isCancelled());
+        } finally {
+            taskManager.periodScheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testReplayedSwitchToManualLeavesNothingScheduled() {
+        assertReplayedChangeLeavesNothingScheduled("mv_replay_manual_inv", (taskManager, task) ->
+                taskManager.replayAlterTask(new AlterTaskInfo(task.getName(), Constants.TaskType.MANUAL, null)));
+    }
+
+    @Test
+    public void testReplayedSuspendLeavesNothingScheduled() {
+        assertReplayedChangeLeavesNothingScheduled("mv_replay_pause", (taskManager, task) ->
+                taskManager.replayAlterTask(new AlterTaskInfo(task.getName(), Constants.TaskState.PAUSE)));
+    }
+
+    @Test
+    public void testReplayedDropLeavesNothingScheduled() {
+        assertReplayedChangeLeavesNothingScheduled("mv_replay_drop", (taskManager, task) ->
+                taskManager.replayDropTasks(List.of(task.getId())));
+    }
+
+    @Test
+    public void testReplayedResumeIsScheduledOnceThisFeLeads() {
+        mockLeader(false);
+        TaskManager taskManager = new TaskManager();
+        Task task = newPeriodicTask("mv_replay_resume", Constants.TaskSource.MV, -1);
+        task.setState(Constants.TaskState.PAUSE);
+        task.getSchedule().setStartTime(TimeUtils.getEpochSeconds() + 3600);
+        try {
+            taskManager.replayCreateTask(task);
+            taskManager.resumeTask(task, true);
+            assertEquals(Constants.TaskState.ACTIVE, task.getState());
+            Assertions.assertNull(taskManager.getPeriodFutureMap().get(task.getId()));
+
+            taskManager.start();
+
+            Assertions.assertFalse(taskManager.getPeriodFutureMap().get(task.getId()).isCancelled());
+        } finally {
+            taskManager.stop();
+        }
+    }
+
+    @Test
+    public void testReplayedResumeOnADemotedLeaderDoesNotThrow() {
+        mockLeader(false);
+        TaskManager taskManager = new TaskManager();
+        taskManager.start();
+        taskManager.stop();
+        Task task = newPeriodicTask("mv_replay_after_demotion", Constants.TaskSource.MV, -1);
+        task.setState(Constants.TaskState.PAUSE);
+        task.getSchedule().setStartTime(TimeUtils.getEpochSeconds() + 3600);
+        taskManager.replayCreateTask(task);
+
+        Assertions.assertDoesNotThrow(() -> taskManager.resumeTask(task, true));
+        assertEquals(Constants.TaskState.ACTIVE, task.getState());
+    }
+
+    private static void assertReplayedChangeLeavesNothingScheduled(String name,
+                                                                   BiConsumer<TaskManager, Task> replayedChange) {
+        mockLeader(false);
+        TaskManager taskManager = new TaskManager();
+        Task task = newPeriodicTask(name, Constants.TaskSource.MV, -1);
+        task.setState(Constants.TaskState.PAUSE);
+        task.getSchedule().setStartTime(TimeUtils.getEpochSeconds() + 3600);
+        try {
+            taskManager.replayCreateTask(task);
+            taskManager.resumeTask(task, true);
+            ScheduledFuture<?> afterResume = taskManager.getPeriodFutureMap().get(task.getId());
+
+            replayedChange.accept(taskManager, task);
+
+            Assertions.assertFalse(isLive(afterResume), "a schedule the follower registered keeps running");
+            Assertions.assertFalse(isLive(taskManager.getPeriodFutureMap().get(task.getId())));
+        } finally {
+            taskManager.periodScheduler.shutdownNow();
+        }
+    }
+
+    private static boolean isLive(ScheduledFuture<?> future) {
+        return future != null && !future.isCancelled();
+    }
+
+    @Test
     public void testRegisterSchedulerNonPeriodicalTask() {
         TaskManager taskManager = new TaskManager();
         Task task = new Task("test");
@@ -1169,246 +1469,214 @@ public class TaskManagerTest {
         Assertions.assertNull(taskManager.getPeriodFutureMap().get(task.getId()));
     }
 
+    // Exercise the real submission and builder; mocking executeTask(String) hides a manual catch-up.
     @Test
-    public void testRegisterSchedulerMVTaskTriggerImmediately() {
-        TaskManager taskManager = new TaskManager();
-        Task task = new Task("test_mv");
-        task.setSource(Constants.TaskSource.MV);
-        TaskSchedule schedule = new TaskSchedule();
-        
-        long now = TimeUtils.getEpochSeconds();
-        long startTime = now - 3600; // 1 hour ago
-        long lastScheduleTime = now - 180; // 3 minutes ago
-        
-        schedule.setStartTime(startTime);
-        schedule.setPeriod(60); // 1 minute period
-        schedule.setTimeUnit(TimeUnit.SECONDS);
-        task.setSchedule(schedule);
-        task.setType(Constants.TaskType.PERIODICAL);
-        task.setState(Constants.TaskState.ACTIVE);
-        task.setId(1L);
-        task.setLastScheduleTime(lastScheduleTime);
-        
-        // Mock executeTask to verify it's called
-        final boolean[] executeTaskCalled = {false};
-        TaskManager spyTaskManager = new TaskManager() {
-            @Override
-            public SubmitResult executeTask(String taskName) {
-                executeTaskCalled[0] = true;
-                assertEquals("test_mv", taskName);
-                return new SubmitResult("xxxx", SubmitResult.SubmitStatus.SUBMITTED);
-            }
-        };
-        
-        spyTaskManager.replayCreateTask(task);
-        spyTaskManager.registerScheduler(task);
-        
-        // Should trigger immediately because lastScheduleTime + period < currentTime
-        Assertions.assertTrue(executeTaskCalled[0], "Task should be executed immediately");
-        Assertions.assertTrue(task.getLastScheduleTime() >= now, "LastScheduleTime should be updated");
-        Assertions.assertNotNull(spyTaskManager.getPeriodFutureMap().get(task.getId()));
+    public void testRegisterSchedulerMVTaskTriggerImmediately() throws Exception {
+        Task task = newPeriodicTask("test_mv_catch_up", Constants.TaskSource.MV, -180);
+        long beforeRegistration = TimeUtils.getEpochSeconds();
+        try (PeriodicTaskFixture fixture = new PeriodicTaskFixture(task)) {
+            fixture.manager.registerScheduler(task);
+            TaskRun run = fixture.onlyPendingRun();
+            assertPeriodicRun(task, run);
+            assertEquals(Constants.TaskType.PERIODICAL, task.getType());
+            Assertions.assertTrue(task.getLastScheduleTime() >= beforeRegistration);
+            Assertions.assertSame(fixture.future, fixture.manager.getPeriodFutureMap().get(task.getId()));
+        }
     }
 
     @Test
-    public void testRegisterSchedulerMVTaskNoImmediateTriggerWhenLastScheduleBeforeStart() {
-        TaskManager taskManager = new TaskManager();
-        Task task = new Task("test_mv");
-        task.setSource(Constants.TaskSource.MV);
-        TaskSchedule schedule = new TaskSchedule();
-
-        long now = TimeUtils.getEpochSeconds();
-        long startTime = now - 3600; // 1 hour ago
-        long lastScheduleTime = now - 7200; // 2 hours ago (before start time)
-
-        schedule.setStartTime(startTime);
-        schedule.setPeriod(60);
-        schedule.setTimeUnit(TimeUnit.SECONDS);
-        task.setSchedule(schedule);
-        task.setType(Constants.TaskType.PERIODICAL);
-        task.setState(Constants.TaskState.ACTIVE);
-        task.setLastScheduleTime(lastScheduleTime);
-        task.setId(2L);
-
-        // Mock executeTask to verify it's NOT called
-        final boolean[] executeTaskCalled = {false};
-        TaskManager spyTaskManager = new TaskManager() {
-            @Override
-            public SubmitResult executeTask(String taskName) {
-                executeTaskCalled[0] = true;
-                return new SubmitResult("xxxx", SubmitResult.SubmitStatus.SUBMITTED);
-            }
-        };
-
-        spyTaskManager.replayCreateTask(task);
-        spyTaskManager.registerScheduler(task);
-
-        // Should not trigger immediately because lastScheduleTime is before taskStartTime
-        Assertions.assertFalse(executeTaskCalled[0], "Task should not be executed immediately");
-        Assertions.assertNotNull(spyTaskManager.getPeriodFutureMap().get(task.getId()));
+    public void testRegisterSchedulerMVTaskNoImmediateTriggerWhenLastScheduleBeforeStart() throws Exception {
+        assertNoImmediateRun(newPeriodicTask("test_mv_before_start", Constants.TaskSource.MV, -7200));
     }
 
     @Test
-    public void testRegisterSchedulerMVTaskNoImmediateTriggerWhenNotExpired() {
-        TaskManager taskManager = new TaskManager();
-        Task task = new Task("test_mv");
-        task.setSource(Constants.TaskSource.MV);
-        TaskSchedule schedule = new TaskSchedule();
-
-        long now = TimeUtils.getEpochSeconds();
-        long startTime = now - 3600; // 1 hour ago
-        long lastScheduleTime = now - 30; // 30 seconds ago
-
-        schedule.setStartTime(startTime);
-        schedule.setPeriod(60); // 1 minute period
-        schedule.setTimeUnit(TimeUnit.SECONDS);
-        task.setSchedule(schedule);
-        task.setType(Constants.TaskType.PERIODICAL);
-        task.setState(Constants.TaskState.ACTIVE);
-        task.setLastScheduleTime(lastScheduleTime);
-        task.setId(3L);
-
-        // Mock executeTask to verify it's NOT called
-        final boolean[] executeTaskCalled = {false};
-        TaskManager spyTaskManager = new TaskManager() {
-            @Override
-            public SubmitResult executeTask(String taskName) {
-                executeTaskCalled[0] = true;
-                return new SubmitResult("xxxx", SubmitResult.SubmitStatus.SUBMITTED);
-            }
-        };
-
-        spyTaskManager.replayCreateTask(task);
-        spyTaskManager.registerScheduler(task);
-
-        // Should not trigger immediately because lastScheduleTime + period is in the future
-        Assertions.assertFalse(executeTaskCalled[0], "Task should not be executed immediately");
-        Assertions.assertNotNull(spyTaskManager.getPeriodFutureMap().get(task.getId()));
+    public void testRegisterSchedulerMVTaskNoImmediateTriggerWhenNotExpired() throws Exception {
+        assertNoImmediateRun(newPeriodicTask("test_mv_not_expired", Constants.TaskSource.MV, -10));
     }
 
     @Test
-    public void testRegisterSchedulerNonMVTaskNoImmediateTrigger() {
-        TaskManager taskManager = new TaskManager();
-        Task task = new Task("test_ctas");
-        task.setSource(Constants.TaskSource.CTAS);
-        TaskSchedule schedule = new TaskSchedule();
+    public void testRegisterSchedulerMVTaskNoImmediateTriggerWithoutLastScheduleTime() throws Exception {
+        Task task = newPeriodicTask("test_mv_no_last_schedule", Constants.TaskSource.MV, -180);
+        task.setLastScheduleTime(-1);
+        assertNoImmediateRun(task);
+    }
 
-        long now = TimeUtils.getEpochSeconds();
-        long startTime = now - 3600; // 1 hour ago
-        long lastScheduleTime = now - 180; // 3 minutes ago
+    @Test
+    public void testRegisterSchedulerNonMVTaskNoImmediateTrigger() throws Exception {
+        assertNoImmediateRun(newPeriodicTask("test_ctas_catch_up", Constants.TaskSource.CTAS, -180));
+    }
 
-        schedule.setStartTime(startTime);
-        schedule.setPeriod(60); // 1 minute period
-        schedule.setTimeUnit(TimeUnit.SECONDS);
-        task.setSchedule(schedule);
-        task.setType(Constants.TaskType.PERIODICAL);
-        task.setState(Constants.TaskState.ACTIVE);
-        task.setLastScheduleTime(lastScheduleTime);
-        task.setId(4L);
-
-        // Mock executeTask to verify it's NOT called
-        final boolean[] executeTaskCalled = {false};
-        TaskManager spyTaskManager = new TaskManager() {
-            @Override
-            public SubmitResult executeTask(String taskName) {
-                executeTaskCalled[0] = true;
-                return new SubmitResult("xxxx", SubmitResult.SubmitStatus.SUBMITTED);
-            }
-        };
-
-        spyTaskManager.replayCreateTask(task);
-        spyTaskManager.registerScheduler(task);
-
-        // Should not trigger immediately because source is not MV
-        Assertions.assertFalse(executeTaskCalled[0], "Non-MV task should not be executed immediately");
-        Assertions.assertNotNull(spyTaskManager.getPeriodFutureMap().get(task.getId()));
+    @Test
+    public void testManualExecutionRetainsManualType() throws Exception {
+        Task task = newPeriodicTask("test_mv_manual", Constants.TaskSource.MV, -180);
+        try (PeriodicTaskFixture fixture = new PeriodicTaskFixture(task)) {
+            assertEquals(SubmitResult.SubmitStatus.SUBMITTED, fixture.manager.executeTask(task.getName()).getStatus());
+            TaskRun run = fixture.onlyPendingRun();
+            assertEquals(Constants.TaskType.MANUAL, run.getType());
+            Assertions.assertTrue(run.getExecuteOption().isManual());
+            assertEquals(Constants.TaskType.PERIODICAL, task.getType());
+        }
     }
 
     @Test
     public void testPeriodSchedulerSkipsWhenNotLeader() throws Exception {
-        // Mock isLeader() to return false
-        new MockUp<GlobalStateMgr>() {
-            @Mock
-            public boolean isLeader() {
-                return false;
-            }
-        };
-
-        final boolean[] executeTaskCalled = {false};
-        TaskManager spyTaskManager = new TaskManager() {
-            @Override
-            public SubmitResult executeTask(String taskName, ExecuteOption option) {
-                executeTaskCalled[0] = true;
-                return new SubmitResult("xxxx", SubmitResult.SubmitStatus.SUBMITTED);
-            }
-        };
-
-        Task task = new Task("test_period_leader_check");
-        task.setDefinition("select 1");
-        task.setSource(Constants.TaskSource.MV);
-        task.setType(Constants.TaskType.PERIODICAL);
-        task.setState(Constants.TaskState.ACTIVE);
-        task.setId(10L);
-
-        TaskSchedule schedule = new TaskSchedule();
-        long now = TimeUtils.getEpochSeconds();
-        schedule.setStartTime(now - 3600);
-        schedule.setPeriod(1);
-        schedule.setTimeUnit(TimeUnit.SECONDS);
-        task.setSchedule(schedule);
-
-        spyTaskManager.replayCreateTask(task);
-        spyTaskManager.registerScheduler(task);
-
-        // Wait enough time for the scheduler to fire
-        ThreadUtil.sleepAtLeastIgnoreInterrupts(3000L);
-
-        // executeTask should NOT be called since isLeader() returns false
-        Assertions.assertFalse(executeTaskCalled[0],
-                "Periodical task should not execute on non-leader node");
+        mockLeader(false);
+        Task task = newPeriodicTask("test_period_not_leader", Constants.TaskSource.MV, -10);
+        try (PeriodicTaskFixture fixture = new PeriodicTaskFixture(task)) {
+            fixture.manager.registerScheduler(task);
+            fixture.tick.run();
+            Assertions.assertTrue(fixture.manager.getTaskRunScheduler().getCopiedPendingTaskRuns().isEmpty());
+        }
     }
 
     @Test
     public void testPeriodSchedulerExecutesWhenLeader() throws Exception {
-        // Mock isLeader() to return true
+        mockLeader(true);
+        Task task = newPeriodicTask("test_period_leader", Constants.TaskSource.MV, -10);
+        try (PeriodicTaskFixture fixture = new PeriodicTaskFixture(task)) {
+            fixture.manager.registerScheduler(task);
+            fixture.tick.run();
+            assertPeriodicRun(task, fixture.onlyPendingRun());
+        }
+    }
+
+    @Test
+    public void testCatchUpSubmissionFailureKeepsPeriodicSchedule() throws Exception {
+        mockLeader(true);
+        for (boolean throwException : new boolean[] {false, true}) {
+            Task task = newPeriodicTask("test_mv_rejected_" + throwException, Constants.TaskSource.MV, -180);
+            try (PeriodicTaskFixture fixture = new PeriodicTaskFixture(task)) {
+                TaskRunManager submissions = Mockito.spy(fixture.manager.getTaskRunManager());
+                AtomicInteger attempts = new AtomicInteger();
+                Mockito.doAnswer(invocation -> {
+                    if (attempts.getAndIncrement() == 0) {
+                        if (throwException) {
+                            throw new IllegalStateException("test submission failure");
+                        }
+                        return new SubmitResult(null, SubmitResult.SubmitStatus.REJECTED);
+                    }
+                    return invocation.callRealMethod();
+                }).when(submissions).submitTaskRun(Mockito.any(TaskRun.class), Mockito.any(ExecuteOption.class));
+                Field field = TaskManager.class.getDeclaredField("taskRunManager");
+                field.setAccessible(true);
+                field.set(fixture.manager, submissions);
+
+                fixture.manager.registerScheduler(task);
+                assertEquals(1, attempts.get());
+                Assertions.assertTrue(fixture.manager.getTaskRunScheduler().getCopiedPendingTaskRuns().isEmpty());
+                Assertions.assertSame(fixture.future, fixture.manager.getPeriodFutureMap().get(task.getId()));
+                fixture.tick.run();
+                assertEquals(2, attempts.get());
+                assertPeriodicRun(task, fixture.onlyPendingRun());
+            }
+        }
+    }
+
+    private static void mockLeader(boolean leader) {
         new MockUp<GlobalStateMgr>() {
             @Mock
             public boolean isLeader() {
-                return true;
+                return leader;
             }
         };
+    }
 
-        final boolean[] executeTaskCalled = {false};
-        TaskManager spyTaskManager = new TaskManager() {
-            @Override
-            public SubmitResult executeTask(String taskName, ExecuteOption option) {
-                executeTaskCalled[0] = true;
-                return new SubmitResult("xxxx", SubmitResult.SubmitStatus.SUBMITTED);
-            }
-        };
-
-        Task task = new Task("test_period_leader_execute");
+    static Task newPeriodicTask(String name, Constants.TaskSource source, long lastScheduleOffset) {
+        long now = TimeUtils.getEpochSeconds();
+        Task task = new Task(name);
+        task.setId(902029L);
         task.setDefinition("select 1");
-        task.setSource(Constants.TaskSource.MV);
+        task.setSource(source);
         task.setType(Constants.TaskType.PERIODICAL);
         task.setState(Constants.TaskState.ACTIVE);
-        task.setId(11L);
+        task.setProperties(ImmutableMap.of(TaskRun.MV_ID, "2029", "warehouse", "default_warehouse"));
+        task.setSchedule(new TaskSchedule(now - 3600, 60, TimeUnit.SECONDS));
+        task.setLastScheduleTime(now + lastScheduleOffset);
+        return task;
+    }
 
-        TaskSchedule schedule = new TaskSchedule();
-        long now = TimeUtils.getEpochSeconds();
-        schedule.setStartTime(now - 3600);
-        schedule.setPeriod(1);
-        schedule.setTimeUnit(TimeUnit.SECONDS);
-        task.setSchedule(schedule);
+    private static void assertPeriodicRun(Task task, TaskRun run) {
+        assertEquals(Constants.TaskType.PERIODICAL, run.getType());
+        ExecuteOption option = run.getExecuteOption();
+        Assertions.assertFalse(option.isManual());
+        Assertions.assertFalse(option.getIsSync());
+        Assertions.assertFalse(option.isReplay());
+        assertEquals(Constants.TaskRunPriority.LOWEST.value(), option.getPriority());
+        Assertions.assertTrue(option.isMergeRedundant());
+        assertEquals(task.getProperties(), run.getProperties());
+        Assertions.assertFalse(run.getProperties().containsKey(TaskRun.PARTITION_START));
+        Assertions.assertFalse(run.getProperties().containsKey(TaskRun.PARTITION_END));
+    }
 
-        spyTaskManager.replayCreateTask(task);
-        spyTaskManager.registerScheduler(task);
+    private static void assertNoImmediateRun(Task task) throws Exception {
+        try (PeriodicTaskFixture fixture = new PeriodicTaskFixture(task)) {
+            fixture.manager.registerScheduler(task);
+            Assertions.assertTrue(fixture.manager.getTaskRunScheduler().getCopiedPendingTaskRuns().isEmpty());
+            Assertions.assertSame(fixture.future, fixture.manager.getPeriodFutureMap().get(task.getId()));
+        }
+    }
 
-        // Wait enough time for the scheduler to fire
-        ThreadUtil.sleepAtLeastIgnoreInterrupts(3000L);
+    // Keep real TaskManager/Builder/queue semantics while replacing only the timer's external scheduling.
+    // Shared with the PCT integration test so it executes the run the catch-up actually submitted.
+    static class PeriodicTaskFixture implements AutoCloseable {
+        final TaskManager manager = new TaskManager();
+        final ScheduledFuture<?> future = Mockito.mock(ScheduledFuture.class);
+        private final List<ExecutorService> executors = new ArrayList<>();
+        Runnable tick;
 
-        // executeTask SHOULD be called since isLeader() returns true
-        Assertions.assertTrue(executeTaskCalled[0],
-                "Periodical task should execute on leader node");
+        PeriodicTaskFixture(Task task) throws Exception {
+            ScheduledExecutorService timer = Mockito.mock(ScheduledExecutorService.class);
+            Mockito.doAnswer(invocation -> {
+                tick = invocation.getArgument(0);
+                return future;
+            }).when(timer).scheduleAtFixedRate(Mockito.any(Runnable.class), Mockito.anyLong(), Mockito.anyLong(),
+                    Mockito.eq(TimeUnit.SECONDS));
+            for (String name : new String[] {"periodScheduler", "dispatchScheduler"}) {
+                Field field = TaskManager.class.getDeclaredField(name);
+                field.setAccessible(true);
+                executors.add((ExecutorService) field.get(manager));
+                if (name.equals("periodScheduler")) {
+                    field.set(manager, timer);
+                }
+            }
+            Field pool = TaskRunExecutor.class.getDeclaredField("taskRunPool");
+            pool.setAccessible(true);
+            executors.add((ExecutorService) pool.get(manager.getTaskRunManager().getTaskRunExecutor()));
+            manager.replayCreateTask(task);
+        }
+
+        TaskRun onlyPendingRun() {
+            List<TaskRun> runs = manager.getTaskRunScheduler().getCopiedPendingTaskRuns();
+            assertEquals(1, runs.size());
+            return runs.get(0);
+        }
+
+        TaskRun takeRun() {
+            TaskRun pending = onlyPendingRun();
+            manager.getTaskRunScheduler().scheduledPendingTaskRun(run -> Assertions.assertSame(pending, run));
+            Assertions.assertTrue(manager.getTaskRunScheduler().getCopiedPendingTaskRuns().isEmpty());
+            return pending;
+        }
+
+        @Override
+        public void close() throws Exception {
+            for (ScheduledFuture<?> scheduled : manager.getPeriodFutureMap().values()) {
+                scheduled.cancel(true);
+            }
+            for (TaskRun run : manager.getTaskRunScheduler().getCopiedPendingTaskRuns()) {
+                manager.getTaskRunScheduler().removePendingTaskRun(run, Constants.TaskRunState.FAILED);
+            }
+            for (Long id : manager.getTaskRunScheduler().getCopiedRunningTaskIds()) {
+                TaskRun run = manager.getTaskRunScheduler().removeRunningTask(id);
+                if (run != null && !run.getFuture().isDone()) {
+                    run.getFuture().cancel(true);
+                }
+            }
+            for (ExecutorService executor : executors) {
+                executor.shutdownNow();
+                Assertions.assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS), "test executor did not terminate");
+            }
+        }
     }
 
     @Test
@@ -1424,8 +1692,6 @@ public class TaskManagerTest {
             }
         };
 
-        TaskManager tm = new TaskManager();
-        TaskRunManager taskRunManager = tm.getTaskRunManager();
 
         // Simulate the dispatch scheduler callback logic from TaskManager.start()
         // This is the same guard that was added in the fix
@@ -1453,5 +1719,229 @@ public class TaskManagerTest {
         }
         Assertions.assertTrue(dispatched[0],
                 "Dispatch scheduler should proceed when leader");
+    }
+
+    @Test
+    public void testStopShutsDownSchedulersAndStartRebuilds() throws Exception {
+        // TaskManager owns two ScheduledExecutorService instances; stop() must shut both down
+        // so worker threads exit on demotion and start() must rebuild them for re-election.
+        // periodFutureMap holds futures scheduled on the old pool - it must be empty after
+        // stop() so a re-registered periodic task on the new leader does not collide with
+        // stale futures.
+        TaskManager mgr = new TaskManager();
+        mgr.start();
+
+        java.util.concurrent.ScheduledExecutorService periodBefore = mgr.periodScheduler;
+        java.util.concurrent.ScheduledExecutorService dispatchBefore = mgr.dispatchScheduler;
+
+        mgr.stop(5000L);
+        Assertions.assertTrue(periodBefore.isShutdown(), "periodScheduler must be shut down by stop()");
+        Assertions.assertTrue(dispatchBefore.isShutdown(), "dispatchScheduler must be shut down by stop()");
+        Assertions.assertTrue(periodBefore.isTerminated(),
+                "periodScheduler must be terminated after stop(timeoutMs)");
+        Assertions.assertTrue(dispatchBefore.isTerminated(),
+                "dispatchScheduler must be terminated after stop(timeoutMs)");
+        Assertions.assertTrue(mgr.periodFutureMap.isEmpty(), "periodFutureMap must be cleared by stop()");
+
+        // Second start() rebuilds both pools.
+        mgr.start();
+        Assertions.assertNotSame(periodBefore, mgr.periodScheduler,
+                "periodScheduler must be rebuilt on re-election");
+        Assertions.assertNotSame(dispatchBefore, mgr.dispatchScheduler,
+                "dispatchScheduler must be rebuilt on re-election");
+        Assertions.assertFalse(mgr.periodScheduler.isShutdown());
+        Assertions.assertFalse(mgr.dispatchScheduler.isShutdown());
+
+        mgr.stop();
+    }
+
+    @Test
+    public void testStartAfterStopPicksUpCurrentDispatchInterval() {
+        int original = Config.task_runs_dispatch_interval_ms;
+        TaskManager mgr = new TaskManager();
+        try {
+            Config.task_runs_dispatch_interval_ms = 1000;
+            mgr.start();
+            mgr.stop(5000L);
+            Config.task_runs_dispatch_interval_ms = 2500;
+            // Scheduler is shut down while this FE is not leader, so this is a no-op.
+            mgr.rescheduleDispatchIfIntervalChanged();
+            mgr.start();
+            Assertions.assertEquals(2500, mgr.scheduledDispatchIntervalMs);
+            java.util.concurrent.ScheduledFuture<?> started = mgr.dispatchFuture;
+            Assertions.assertNotNull(started);
+            Assertions.assertFalse(started.isCancelled());
+            mgr.rescheduleDispatchIfIntervalChanged();
+            Assertions.assertSame(started, mgr.dispatchFuture);
+        } finally {
+            Config.task_runs_dispatch_interval_ms = original;
+            mgr.stop();
+        }
+    }
+
+    @Test
+    public void testStopIsNoOpWhenNotStarted() {
+        // stop() guards with isStart.compareAndSet(true, false); a TaskManager that never
+        // started must not throw when stop is called.
+        TaskManager mgr = new TaskManager();
+        Assertions.assertDoesNotThrow(() -> mgr.stop());
+    }
+
+    @Test
+    public void testStopWithTimeoutLogsWhenSchedulerRefusesToTerminate() throws Exception {
+        // stop(timeoutMs) must call awaitTermination on both pools; when the await returns
+        // false (a worker ignored shutdownNow's interrupt) it logs a warning and proceeds
+        // rather than blocking forever. This test covers the LOG.warn branches by injecting
+        // a scheduler whose worker ignores interrupts long enough to outlast the budget.
+        TaskManager mgr = new TaskManager();
+        mgr.start();
+        // Replace periodScheduler with a pool whose single worker spins ignoring interrupt.
+        java.util.concurrent.ScheduledThreadPoolExecutor stuckSched =
+                new java.util.concurrent.ScheduledThreadPoolExecutor(1);
+        stuckSched.execute(() -> {
+            long deadline = System.currentTimeMillis() + 2000L;
+            while (System.currentTimeMillis() < deadline) {
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException ignored) {
+                    // simulate uninterruptible work
+                }
+            }
+        });
+        mgr.periodScheduler = stuckSched;
+
+        mgr.stop(50L);
+
+        Assertions.assertTrue(stuckSched.isShutdown(), "scheduler must be shutdown by stop");
+        // worker is still running but stop() returned within budget; cleanup
+        stuckSched.shutdownNow();
+    }
+
+    @Test
+    public void testDispatchIntervalConfigDefaultAndMutable() throws Exception {
+        java.lang.reflect.Field field = Config.class.getField("task_runs_dispatch_interval_ms");
+        com.starrocks.common.ConfigBase.ConfField confField =
+                field.getAnnotation(com.starrocks.common.ConfigBase.ConfField.class);
+        Assertions.assertNotNull(confField);
+        Assertions.assertTrue(confField.mutable(),
+                "task_runs_dispatch_interval_ms must be mutable for ADMIN SET FRONTEND CONFIG");
+        Assertions.assertEquals(1000, Config.task_runs_dispatch_interval_ms);
+    }
+
+    @Test
+    public void testDispatchIntervalReadsLiveConfigAndClampsNonPositive() {
+        int original = Config.task_runs_dispatch_interval_ms;
+        try {
+            Config.task_runs_dispatch_interval_ms = 750;
+            Assertions.assertEquals(750, TaskManager.getTaskRunsDispatchIntervalMs());
+            Config.task_runs_dispatch_interval_ms = 0;
+            Assertions.assertEquals(1, TaskManager.getTaskRunsDispatchIntervalMs());
+            Config.task_runs_dispatch_interval_ms = -3;
+            Assertions.assertEquals(1000, TaskManager.getTaskRunsDispatchIntervalMs());
+        } finally {
+            Config.task_runs_dispatch_interval_ms = original;
+        }
+    }
+
+    @Test
+    public void testRescheduleDispatchCancelsOldFutureAndStartsNewFixedRate() {
+        int original = Config.task_runs_dispatch_interval_ms;
+        TaskManager mgr = new TaskManager();
+        mgr.dispatchScheduler.shutdownNow();
+        java.util.concurrent.atomic.AtomicInteger scheduleCount = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicLong lastPeriodMs = new java.util.concurrent.atomic.AtomicLong(-1);
+        java.util.concurrent.atomic.AtomicLong lastInitialDelayMs = new java.util.concurrent.atomic.AtomicLong(-1);
+        mgr.dispatchScheduler = new java.util.concurrent.ScheduledThreadPoolExecutor(1) {
+            @Override
+            public java.util.concurrent.ScheduledFuture<?> scheduleAtFixedRate(Runnable command, long initialDelay,
+                                                                              long period, TimeUnit unit) {
+                scheduleCount.incrementAndGet();
+                lastInitialDelayMs.set(unit.toMillis(initialDelay));
+                lastPeriodMs.set(unit.toMillis(period));
+                return super.scheduleAtFixedRate(() -> {
+                }, 1, 1, TimeUnit.HOURS);
+            }
+        };
+        java.util.concurrent.ScheduledThreadPoolExecutor dummy =
+                new java.util.concurrent.ScheduledThreadPoolExecutor(1);
+        java.util.concurrent.ScheduledFuture<?> oldFuture =
+                dummy.scheduleAtFixedRate(() -> {
+                }, 1, 1, TimeUnit.HOURS);
+        mgr.dispatchFuture = oldFuture;
+        mgr.scheduledDispatchIntervalMs = 1000;
+        try {
+            Config.task_runs_dispatch_interval_ms = 1000;
+            mgr.rescheduleDispatchIfIntervalChanged();
+            Assertions.assertEquals(0, scheduleCount.get(), "unchanged interval must keep the existing future");
+            Assertions.assertFalse(oldFuture.isCancelled());
+
+            Config.task_runs_dispatch_interval_ms = 2500;
+            mgr.rescheduleDispatchIfIntervalChanged();
+            Assertions.assertTrue(oldFuture.isCancelled(), "old scheduleAtFixedRate must be cancelled");
+            Assertions.assertEquals(1, scheduleCount.get());
+            Assertions.assertEquals(2500L, lastPeriodMs.get());
+            Assertions.assertEquals(2500L, lastInitialDelayMs.get());
+            Assertions.assertEquals(2500, mgr.scheduledDispatchIntervalMs);
+            Assertions.assertNotSame(oldFuture, mgr.dispatchFuture);
+
+            java.util.concurrent.ScheduledFuture<?> longerFuture = mgr.dispatchFuture;
+            Config.task_runs_dispatch_interval_ms = 500;
+            mgr.rescheduleDispatchIfIntervalChanged();
+            Assertions.assertTrue(longerFuture.isCancelled(),
+                    "decreasing the interval must cancel the longer-period future");
+            Assertions.assertEquals(2, scheduleCount.get());
+            Assertions.assertEquals(500L, lastPeriodMs.get());
+            Assertions.assertEquals(500L, lastInitialDelayMs.get(),
+                    "the next run waits the new interval; a decrease does not wake the current period");
+            Assertions.assertEquals(500, mgr.scheduledDispatchIntervalMs);
+        } finally {
+            Config.task_runs_dispatch_interval_ms = original;
+            mgr.dispatchScheduler.shutdownNow();
+            dummy.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testRescheduleDispatchDoesNotStartSecondFutureBeforeHandleIsPublished() {
+        int original = Config.task_runs_dispatch_interval_ms;
+        TaskManager mgr = new TaskManager();
+        mgr.dispatchScheduler.shutdownNow();
+        java.util.concurrent.atomic.AtomicInteger scheduleCount = new java.util.concurrent.atomic.AtomicInteger();
+        mgr.dispatchScheduler = new java.util.concurrent.ScheduledThreadPoolExecutor(1) {
+            @Override
+            public java.util.concurrent.ScheduledFuture<?> scheduleAtFixedRate(Runnable command, long initialDelay,
+                                                                              long period, TimeUnit unit) {
+                scheduleCount.incrementAndGet();
+                return super.scheduleAtFixedRate(() -> {
+                }, 1, 1, TimeUnit.HOURS);
+            }
+        };
+        mgr.dispatchFuture = null;
+        mgr.scheduledDispatchIntervalMs = 1000;
+        try {
+            Config.task_runs_dispatch_interval_ms = 2500;
+            mgr.rescheduleDispatchIfIntervalChanged();
+            Assertions.assertEquals(0, scheduleCount.get(),
+                    "must not start a second scheduleAtFixedRate before the first future is published");
+            Assertions.assertNull(mgr.dispatchFuture);
+            Assertions.assertEquals(1000, mgr.scheduledDispatchIntervalMs);
+        } finally {
+            Config.task_runs_dispatch_interval_ms = original;
+            mgr.dispatchScheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testRescheduleDispatchIsNoOpAfterShutdown() {
+        int original = Config.task_runs_dispatch_interval_ms;
+        TaskManager mgr = new TaskManager();
+        mgr.scheduledDispatchIntervalMs = 1000;
+        try {
+            Config.task_runs_dispatch_interval_ms = 2000;
+            mgr.dispatchScheduler.shutdownNow();
+            Assertions.assertDoesNotThrow(mgr::rescheduleDispatchIfIntervalChanged);
+        } finally {
+            Config.task_runs_dispatch_interval_ms = original;
+        }
     }
 }

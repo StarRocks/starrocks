@@ -1,6 +1,9 @@
 ---
+sidebar_position: 30
 displayed_sidebar: docs
+description: "从本地文件系统使用 Stream Load 同步导入或 Broker Load 异步导入数据到 StarRocks，支持多种文件格式。"
 keywords: ['Stream Load']
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 从本地文件系统导入数据
@@ -14,7 +17,7 @@ StarRocks 提供了两种从本地文件系统导入数据的方法：
 
 每种选项都有其自身的优势：
 
-- Stream Load 支持 CSV 和 JSON 文件格式。如果您想从少量文件中导入数据，并且每个文件的大小不超过 10 GB，建议使用此方法。
+- Stream Load 支持 CSV、JSON 和 Arrow（IPC stream 格式）文件格式。如果您想从少量文件中导入数据，并且每个文件的大小不超过 10 GB，建议使用此方法。
 - Broker Load 支持 Parquet、ORC、CSV 和 JSON 文件格式（从 v3.2.3 开始支持 JSON 文件格式）。如果您想从大量文件中导入数据，并且每个文件的大小超过 10 GB，或者文件存储在网络附加存储（NAS）设备中，建议使用此方法。**从 v2.5 开始支持使用 Broker Load 从本地文件系统导入数据。**
 
 对于 CSV 数据，请注意以下几点：
@@ -22,9 +25,14 @@ StarRocks 提供了两种从本地文件系统导入数据的方法：
 - 您可以使用 UTF-8 字符串作为文本分隔符，例如逗号（,）、制表符或管道符（|），其长度不超过 50 字节。
 - 空值用 `\N` 表示。例如，一个数据文件由三列组成，其中一条记录在第一列和第三列有数据，但第二列没有数据。在这种情况下，您需要在第二列使用 `\N` 表示空值。这意味着记录必须编写为 `a,\N,b` 而不是 `a,,b`。`a,,b` 表示记录的第二列包含一个空字符串。
 
-Stream Load 和 Broker Load 都支持在数据导入时进行数据转换，并支持在数据导入时通过 UPSERT 和 DELETE 操作进行数据更改。有关更多信息，请参见 [在导入时转换数据](../loading/Etl_in_loading.md) 和 [通过导入更改数据](../loading/Load_to_Primary_Key_tables.md)。
+Stream Load 和 Broker Load 都支持在数据导入时进行数据转换，并支持在数据导入时通过 UPSERT 和 DELETE 操作进行数据更改。有关更多信息，请参见 [在导入时转换数据](./Etl_in_loading.md) 和 [通过导入更改数据](./Load_to_Primary_Key_tables.md)。
 
 ## 开始之前
+
+:::tip
+如果配置了 JWT 或 OAuth 2.0 [安全集成](../administration/user_privs/authentication/security_integration.md)，Stream Load 除用户名密码外也接受 Bearer token：把 `-u <username>:<password>` 换成 `-H "Authorization: Bearer <token>"`。导入 commit 时 token 必须仍然有效，因此长时间导入请使用有效期足够长的 token。参见[各认证方式在哪些入口可用](../administration/user_privs/authentication/authentication.mdx#各认证方式在哪些入口可用)。
+:::
+
 
 ### 检查权限
 
@@ -32,7 +40,7 @@ Stream Load 和 Broker Load 都支持在数据导入时进行数据转换，并�
 
 #### 检查网络配置
 
-确保您要导入数据的机器可以通过 [`http_port`](../administration/management/FE_configuration.md#http_port)（默认：`8030`）和 [`be_http_port`](../administration/management/BE_configuration.md#be_http_port)（默认：`8040`）访问 StarRocks 集群的 FE 和 BE 节点。
+确保您要导入数据的机器可以通过 [`http_port`](../administration/configuration/FE_parameters/FE_parameters.md#http_port)（默认：`8030`）和 [`be_http_port`](../administration/configuration/BE_parameters/BE_parameters.md#be_http_port)（默认：`8040`）访问 StarRocks 集群的 FE 和 BE 节点。
 
 ## 通过 Stream Load 从本地文件系统导入
 
@@ -312,6 +320,7 @@ Merge Commit 支持同步和异步两种模式。每种模式都有其优缺点�
 
 - Merge Commit 仅支持将**同质**加载请求合并到单个数据库和表中。“同质”表示 Stream Load 参数相同，包括：通用参数、JSON 格式参数、CSV 格式参数、`opt_properties` 和 Merge Commit 参数。
 - 对于加载 CSV 格式的数据，您必须确保每行以行分隔符结束。不支持 `skip_header`。
+- 不支持 Arrow 格式。自 v4.2.1 起，开启 Merge Commit 的 Arrow 格式请求会被拒绝。
 - 服务器会自动生成事务的标签。如果指定，它们将被忽略。
 - Merge Commit 将多个加载请求合并为一个事务。如果一个请求包含数据质量问题，事务中的所有请求都将失败。
 
@@ -327,11 +336,31 @@ Stream Load 不允许您使用 SHOW LOAD 语句查询加载作业的结果。
 
 Stream Load 不允许您取消加载作业。如果加载作业超时或遇到错误，StarRocks 会自动取消作业。
 
+### 导入原生 GEO 值（实验性）
+
+在隔离的测试集群中，启动每个 FE 前在其 `fe.conf` 中设置 `enable_experimental_geo_table=true`。在名为 `geo_demo` 的测试数据库中创建包含可空 GEO 标量值列的明细表。 通过 `columns` 请求头将 `raw_g` 和 `raw_p` 读取为文本并显式构造两种 GEO 值。CSV 示例使用 WKT，JSON 示例使用十六进制编码的 WKB。
+
+```sql
+CREATE TABLE geo_demo.places (id INT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('EPSG:3857') NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+```
+
+```bash
+curl --location-trusted -u root: -X PUT -H 'Expect: 100-continue' -H 'format: csv' -H 'column_separator: |' \
+  -H "columns: id,raw_g,raw_p,g=ST_GeogFromText(raw_g),p=ST_GeomFromText(raw_p,'EPSG:3857')" \
+  --data-binary '1|POINT (1 2)|POINT (1 2)' http://127.0.0.1:8030/api/geo_demo/places/_stream_load
+curl --location-trusted -u root: -X PUT -H 'Expect: 100-continue' -H 'format: json' \
+  -H "columns: id,raw_g,raw_p,g=ST_GeogFromWKB(to_binary(raw_g,'hex'),4326),p=ST_GeomFromWKB(to_binary(raw_p,'hex'),'EPSG:3857')" \
+  --data-binary '{"id":2,"raw_g":"0101000000000000000000f03f0000000000000040","raw_p":"0101000000000000000000f03f0000000000000040"}' http://127.0.0.1:8030/api/geo_demo/places/_stream_load
+```
+
+CSV 中的 `\N` 或 JSON 中的 `null` 会产生 SQL `NULL`。`POINT EMPTY` 是非 NULL 的空间值。WKT 或解码后的 WKB 格式无效时，这些构造函数也返回 SQL `NULL`。即使设置了 `strict_mode: true`，映射表达式返回的 `NULL` 也可以写入可空 GEO 列。`max_filter_ratio` 统计导入时被过滤的行，因此设置 `max_filter_ratio: 0` 仍允许写入此结果。
+
 ### 参数配置
 
 本节描述了一些系统参数，您需要配置这些参数以选择 Stream Load 作为加载方法。这些参数配置对所有 Stream Load 作业生效。
 
-- `streaming_load_max_mb`：您要加载的每个数据文件的最大大小。默认最大大小为 10 GB。有关更多信息，请参见 [配置 BE 或 CN 动态参数](../administration/management/BE_configuration.md)。
+- `streaming_load_max_mb`：您要加载的每个数据文件的最大大小。默认最大大小为 10 GB。有关更多信息，请参见 [配置 BE 或 CN 动态参数](../administration/configuration/BE_parameters/BE_parameters.md)。
   
   我们建议您一次不要加载超过 10 GB 的数据。如果数据文件的大小超过 10 GB，我们建议您将数据文件拆分为小于 10 GB 的小文件，然后逐个加载这些文件。如果您无法拆分大于 10 GB 的数据文件，可以根据文件大小增加此参数的值。
 
@@ -347,7 +376,7 @@ Stream Load 不允许您取消加载作业。如果加载作业超时或遇到�
 
   :::
 
-- `stream_load_default_timeout_second`：每个加载作业的超时时间。默认超时时间为 600 秒。有关更多信息，请参见 [配置 FE 动态参数](../administration/management/FE_configuration.md#configure-fe-dynamic-parameters)。
+- `stream_load_default_timeout_second`：每个加载作业的超时时间。默认超时时间为 600 秒。有关更多信息，请参见 [配置 FE 动态参数](../administration/configuration/FE_parameters/FE_parameters.md#configure-fe-dynamic-parameters)。
   
   如果您创建的许多加载作业超时，您可以根据以下公式计算结果增加此参数的值：
 

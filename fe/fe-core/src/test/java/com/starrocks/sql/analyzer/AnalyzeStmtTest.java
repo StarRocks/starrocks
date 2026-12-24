@@ -24,6 +24,7 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.AlreadyExistsException;
+import com.starrocks.common.FeConstants;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DDLStmtExecutor;
@@ -33,6 +34,7 @@ import com.starrocks.qe.StmtExecutor;
 import com.starrocks.scheduler.history.TableKeeper;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.MetadataMgr;
 import com.starrocks.sql.ast.AnalyzeHistogramDesc;
 import com.starrocks.sql.ast.AnalyzeMultiColumnDesc;
 import com.starrocks.sql.ast.AnalyzeStmt;
@@ -57,6 +59,7 @@ import com.starrocks.statistic.AnalyzeStatus;
 import com.starrocks.statistic.BasicStatsMeta;
 import com.starrocks.statistic.ExternalAnalyzeJob;
 import com.starrocks.statistic.ExternalAnalyzeStatus;
+import com.starrocks.statistic.ExternalBasicStatsMeta;
 import com.starrocks.statistic.FullStatisticsCollectJob;
 import com.starrocks.statistic.HistogramStatsMeta;
 import com.starrocks.statistic.MultiColumnStatsMeta;
@@ -66,14 +69,20 @@ import com.starrocks.statistic.StatisticSQLBuilder;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.StatisticsMetaManager;
 import com.starrocks.statistic.StatsConstants;
+import com.starrocks.statistic.columns.ColumnUsage;
+import com.starrocks.statistic.columns.ExternalColumnUsage;
+import com.starrocks.statistic.columns.PredicateColumnsMgr;
 import com.starrocks.statistic.columns.PredicateColumnsStorage;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -111,6 +120,24 @@ public class AnalyzeStmtTest {
 
         createTblStmtStr = "create table db.tb2(kk1 int, kk2 json) "
                 + "DUPLICATE KEY(kk1) distributed by hash(kk1) buckets 3 properties('replication_num' = '1');";
+        starRocksAssert.withTable(createTblStmtStr);
+
+        createTblStmtStr = "create table db.tb_unsupported_histogram("
+                + "k1 int, "
+                + "c_array array<int>, "
+                + "c_struct struct<a int>, "
+                + "c_map map<int, int>, "
+                + "c_json json, "
+                + "c_varbinary varbinary) "
+                + "DUPLICATE KEY(k1) distributed by hash(k1) buckets 3 properties('replication_num' = '1');";
+        starRocksAssert.withTable(createTblStmtStr);
+
+        createTblStmtStr = "create table db.tb_metric_histogram("
+                + "k1 int, "
+                + "c_hll hll hll_union, "
+                + "c_bitmap bitmap bitmap_union, "
+                + "c_percentile percentile percentile_union) "
+                + "AGGREGATE KEY(k1) distributed by hash(k1) buckets 3 properties('replication_num' = '1');";
         starRocksAssert.withTable(createTblStmtStr);
 
         String createStructTableSql = "CREATE TABLE struct_a(\n" +
@@ -203,6 +230,137 @@ public class AnalyzeStmtTest {
     }
 
     @Test
+    public void testAnalyzeExternalPredicateColumns() {
+        new MockUp<PredicateColumnsMgr>() {
+            @Mock
+            public List<ExternalColumnUsage> queryExternalPredicateColumns(Table table) {
+                return List.of(new ExternalColumnUsage("table-hash", table.getCatalogName(),
+                        table.getCatalogDBName(), table.getCatalogTableName(), "c_name",
+                        ColumnUsage.UseCase.PREDICATE));
+            }
+        };
+
+        AnalyzeStmt analyzeStmt = (AnalyzeStmt) analyzeSuccess(
+                "analyze sample table hive0.tpch.customer predicate columns");
+        Assertions.assertTrue(analyzeStmt.isExternal());
+        Assertions.assertTrue(analyzeStmt.isSample());
+        Assertions.assertEquals(List.of("c_name"), analyzeStmt.getColumnNames());
+    }
+
+    @Test
+    public void testAnalyzeExternalPredicateColumnsWithoutUsage() {
+        new MockUp<PredicateColumnsMgr>() {
+            @Mock
+            public List<ExternalColumnUsage> queryExternalPredicateColumns(Table table) {
+                return List.of();
+            }
+        };
+
+        analyzeFail("analyze sample table hive0.tpch.customer predicate columns",
+                "No predicate columns found for external table 'customer'");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, true", "false, false", "true, true", "true, false"})
+    public void testAnalyzePredicateColumnsExcludeUncollectibleColumns(boolean histogram, boolean includeVisible)
+            throws Exception {
+        String tableName = "tb_predicate_generated";
+        starRocksAssert.withTable("CREATE TABLE db." + tableName +
+                " (c1 DATETIME NOT NULL, c2 BIGINT, hidden BIGINT, ordinary BIGINT AS c2 + 1) " +
+                "DUPLICATE KEY(c1) PARTITION BY c2, date_trunc('month', c1) " +
+                "DISTRIBUTED BY HASH(c2) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("db");
+        OlapTable table = (OlapTable) starRocksAssert.getTable("db", tableName);
+        table.maySetDatabaseId(db.getId());
+        Column generatedPartition = table.getBaseSchema().stream()
+                .filter(c -> c.getName().startsWith(FeConstants.GENERATED_PARTITION_COLUMN_PREFIX))
+                .findFirst().orElseThrow();
+        Column hidden = table.getColumn("hidden");
+        hidden.setIsHidden(true);
+        PredicateColumnsMgr mgr = PredicateColumnsMgr.getInstance();
+        mgr.reset();
+        try {
+            mgr.recordColumnUsageForTest(table, generatedPartition, ColumnUsage.UseCase.PREDICATE);
+            mgr.recordColumnUsageForTest(table, hidden, ColumnUsage.UseCase.PREDICATE);
+            if (includeVisible) {
+                mgr.recordColumnUsageForTest(table, table.getColumn("ordinary"), ColumnUsage.UseCase.PREDICATE);
+            }
+            Assertions.assertEquals(includeVisible ? 3 : 2,
+                    mgr.queryPredicateColumns(new TableName("db", tableName)).size());
+            String clause = histogram ? " update histogram on predicate columns" : " predicate columns";
+            AnalyzeStmt stmt = (AnalyzeStmt) analyzeSuccess("analyze table db." + tableName + clause);
+            Assertions.assertEquals(includeVisible ? List.of("ordinary") : List.of(), stmt.getColumnNames());
+        } finally {
+            mgr.reset();
+            starRocksAssert.dropTable("db." + tableName);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"AGGREGATE, SUM, false", "PRIMARY, , true"})
+    public void testAnalyzePredicateColumnsRespectKeyModel(String keyModel, String aggregation, boolean includeValue)
+            throws Exception {
+        String tableName = "tb_predicate_value";
+        starRocksAssert.withTable("CREATE TABLE db." + tableName + " (k BIGINT NOT NULL, v BIGINT " +
+                (aggregation == null ? "" : aggregation) + ") " + keyModel + " KEY(k) " +
+                "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("db");
+        OlapTable table = (OlapTable) starRocksAssert.getTable("db", tableName);
+        table.maySetDatabaseId(db.getId());
+        PredicateColumnsMgr mgr = PredicateColumnsMgr.getInstance();
+        mgr.reset();
+        try {
+            mgr.recordColumnUsageForTest(table, table.getColumn("v"), ColumnUsage.UseCase.PREDICATE);
+            for (String clause : List.of(" predicate columns", " update histogram on predicate columns")) {
+                AnalyzeStmt stmt = (AnalyzeStmt) analyzeSuccess("analyze table db." + tableName + clause);
+                Assertions.assertEquals(includeValue ? List.of("v") : List.of(), stmt.getColumnNames());
+            }
+            AnalyzeStmt explicit = (AnalyzeStmt) analyzeSuccess("analyze table db." + tableName + " (v)");
+            Assertions.assertEquals(List.of("v"), explicit.getColumnNames());
+            AnalyzeStmt explicitHistogram = (AnalyzeStmt) analyzeSuccess(
+                    "analyze table db." + tableName + " update histogram on v");
+            Assertions.assertEquals(List.of("v"), explicitHistogram.getColumnNames());
+        } finally {
+            mgr.reset();
+            starRocksAssert.dropTable("db." + tableName);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, true", "false, false", "true, true", "true, false"})
+    public void testAnalyzeExternalPredicateColumnsExcludeHiddenColumns(boolean histogram, boolean includeVisible) {
+        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr()
+                .getTable(getConnectContext(), "hive0", "tpch", "customer");
+        Column hidden = table.getColumn("c_name");
+        boolean wasHidden = hidden.isHidden();
+        hidden.setIsHidden(true);
+        new MockUp<PredicateColumnsMgr>() {
+            @Mock
+            public List<ExternalColumnUsage> queryExternalPredicateColumns(Table analyzedTable) {
+                List<ExternalColumnUsage> usages = new ArrayList<>();
+                for (String column : includeVisible ? List.of("c_name", "c_phone") : List.of("c_name")) {
+                    usages.add(new ExternalColumnUsage("table-hash", analyzedTable.getCatalogName(),
+                            analyzedTable.getCatalogDBName(), analyzedTable.getCatalogTableName(), column,
+                            ColumnUsage.UseCase.PREDICATE));
+                }
+                return usages;
+            }
+        };
+        try {
+            String clause = histogram ? " update histogram on predicate columns" : " predicate columns";
+            String sql = "analyze table hive0.tpch.customer" + clause;
+            if (includeVisible) {
+                AnalyzeStmt stmt = (AnalyzeStmt) analyzeSuccess(sql);
+                Assertions.assertEquals(List.of("c_phone"), stmt.getColumnNames());
+            } else {
+                analyzeFail(sql, "No predicate columns found for external table 'customer'");
+            }
+        } finally {
+            hidden.setIsHidden(wasHidden);
+        }
+    }
+
+    @Test
     public void testAnalyzeHiveResource() {
         new MockUp<MetaUtils>() {
             @Mock
@@ -238,6 +396,43 @@ public class AnalyzeStmtTest {
         sql = "analyze full table db.tbl partition(`tbl`) with async mode";
         analyzeStmt = (AnalyzeStmt) analyzeSuccess(sql);
         Assertions.assertTrue(analyzeStmt.isAsync());
+    }
+
+    @Test
+    public void testHistogramWeightedSampleProperty() {
+        analyzeSuccess("analyze table hive0.tpch.customer update histogram on c_name " +
+                "properties('histogram_weighted_sample' = 'false')");
+        analyzeFail("analyze table db.tbl update histogram on kk1 properties('histogram_weighted_sample' = 'false')",
+                "Property 'histogram_weighted_sample' is only supported for external tables");
+    }
+
+    @Test
+    public void testExternalScanCapProperties() {
+        // Accepted on external tables.
+        analyzeSuccess("analyze table hive0.tpch.customer properties('scan_bytes_cap' = '1073741824')");
+        analyzeSuccess("analyze table hive0.tpch.customer properties('scan_bytes_cap' = '2147483648', " +
+                "'scan_files_cap' = '500', 'scan_rows_cap' = '10000000')");
+        // -1 (unlimited) is a legal value.
+        analyzeSuccess("analyze table hive0.tpch.customer properties('scan_rows_cap' = '-1')");
+
+        // Rejected on internal (OLAP) tables instead of being silently ignored.
+        analyzeFail("analyze full table db.tbl properties('scan_bytes_cap' = '1073741824')",
+                "Property 'scan_bytes_cap' is only supported for external tables");
+        analyzeFail("analyze full table db.tbl properties('scan_files_cap' = '500')",
+                "Property 'scan_files_cap' is only supported for external tables");
+        analyzeFail("analyze full table db.tbl properties('scan_rows_cap' = '10000')",
+                "Property 'scan_rows_cap' is only supported for external tables");
+
+        // Non-long values are rejected up front (same parser the collector uses), so they can't silently fall
+        // back to the config default at collection time.
+        analyzeFail("analyze table hive0.tpch.customer properties('scan_bytes_cap' = 'abc')",
+                "Property 'scan_bytes_cap' value must be an integer");
+        analyzeFail("analyze table hive0.tpch.customer properties('scan_bytes_cap' = '1e9')",
+                "Property 'scan_bytes_cap' value must be an integer");
+        analyzeFail("analyze table hive0.tpch.customer properties('scan_files_cap' = '1.0')",
+                "Property 'scan_files_cap' value must be an integer");
+        analyzeFail("analyze table hive0.tpch.customer properties('scan_rows_cap' = '99999999999999999999')",
+                "Property 'scan_rows_cap' value must be an integer");
     }
 
     @Test
@@ -513,6 +708,140 @@ public class AnalyzeStmtTest {
     }
 
     @Test
+    public void testShowStatsMetaSkipsCostlyColumnsForFilteredRows() {
+        Database db = getConnectContext().getGlobalStateMgr().getLocalMetastore().getDb("db");
+        Table tbl = db.getTable("tbl");
+        Table tb2 = db.getTable("tb2");
+        AnalyzeMgr analyzeMgr = getConnectContext().getGlobalStateMgr().getAnalyzeMgr();
+        analyzeMgr.dropBasicStatsMetaAndData(getConnectContext(), List.of(tbl.getId(), tb2.getId()));
+        analyzeMgr.addBasicStatsMeta(new BasicStatsMeta(db.getId(), tbl.getId(), null,
+                StatsConstants.AnalyzeType.FULL, LocalDateTime.of(2022, 1, 1, 10, 0), Maps.newHashMap(), 1000));
+        analyzeMgr.addBasicStatsMeta(new BasicStatsMeta(db.getId(), tb2.getId(), null,
+                StatsConstants.AnalyzeType.SAMPLE, LocalDateTime.of(2022, 3, 15, 14, 30), Maps.newHashMap(), 5000));
+        // the catalog does not exist, so building its row fails
+        analyzeMgr.replayAddExternalBasicStatsMeta(new ExternalBasicStatsMeta("no_such_catalog", "db1", "t1", null,
+                StatsConstants.AnalyzeType.FULL, LocalDateTime.of(2022, 1, 1, 10, 0), Maps.newHashMap()));
+
+        List<String> healthTables = new ArrayList<>();
+        List<String> remoteDbs = new ArrayList<>();
+        new MockUp<BasicStatsMeta>() {
+            @Mock
+            public BasicStatsMeta.TableHealthyMetrics getTableHealthyMetrics(Invocation inv, Table table) {
+                healthTables.add(table.getName());
+                return inv.proceed();
+            }
+        };
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Database getDb(Invocation inv, ConnectContext context, String catalogName, String dbName) {
+                remoteDbs.add(catalogName);
+                return inv.proceed();
+            }
+        };
+        try {
+            // WHERE on a cheap column: health and remote tables are only loaded for the matching row
+            List<List<String>> res = ShowExecutor.execute(
+                    (ShowBasicStatsMetaStmt) analyzeSuccess("show stats meta where `Table` = 'tb2'"),
+                    getConnectContext()).getResultRows();
+            Assertions.assertEquals(1, res.size());
+            Assertions.assertEquals("tb2", res.get(0).get(1));
+            Assertions.assertFalse(res.get(0).get(6).isEmpty());
+            Assertions.assertFalse(res.get(0).get(9).isEmpty());
+            Assertions.assertFalse(res.get(0).get(10).isEmpty());
+            Assertions.assertEquals(List.of("tb2"), healthTables);
+            Assertions.assertTrue(remoteDbs.isEmpty(), remoteDbs.toString());
+
+            // WHERE on a costly column: every row is built, and filtered afterwards
+            healthTables.clear();
+            res = ShowExecutor.execute(
+                    (ShowBasicStatsMetaStmt) analyzeSuccess(
+                            "show stats meta where `Healthy` like '%' and `Database` = 'db'"),
+                    getConnectContext()).getResultRows();
+            Assertions.assertTrue(res.stream().anyMatch(r -> r.get(1).equals("tbl")), res.toString());
+            Assertions.assertTrue(res.stream().anyMatch(r -> r.get(1).equals("tb2")), res.toString());
+            Assertions.assertTrue(healthTables.containsAll(List.of("tbl", "tb2")), healthTables.toString());
+            Assertions.assertTrue(remoteDbs.contains("no_such_catalog"), remoteDbs.toString());
+
+            // LIMIT without WHERE / ORDER BY stops once enough rows are built
+            healthTables.clear();
+            res = ShowExecutor.execute((ShowBasicStatsMetaStmt) analyzeSuccess("show stats meta limit 1"),
+                    getConnectContext()).getResultRows();
+            Assertions.assertEquals(1, res.size());
+            Assertions.assertEquals(1, healthTables.size(), healthTables.toString());
+
+            // the row of an unreachable catalog is skipped without failing the statement
+            res = ShowExecutor.execute((ShowBasicStatsMetaStmt) analyzeSuccess("show stats meta"),
+                    getConnectContext()).getResultRows();
+            Assertions.assertTrue(res.stream().noneMatch(r -> r.get(0).startsWith("no_such_catalog")), res.toString());
+        } finally {
+            analyzeMgr.getExternalBasicStatsMetaMap().values().removeIf(m -> m.getCatalogName().equals("no_such_catalog"));
+            analyzeMgr.dropBasicStatsMetaAndData(getConnectContext(), List.of(tbl.getId(), tb2.getId()));
+        }
+    }
+
+    @Test
+    public void testShowAnalyzeStatusLoadsTablesOnlyForFilteredRows() {
+        Database db = getConnectContext().getGlobalStateMgr().getLocalMetastore().getDb("db");
+        Table tbl = db.getTable("tbl");
+        AnalyzeMgr analyzeMgr = getConnectContext().getGlobalStateMgr().getAnalyzeMgr();
+        // the smallest ids, so these two come first in the id order of SHOW ANALYZE STATUS
+        long nativeId = Long.MIN_VALUE + 1;
+        long externalId = Long.MIN_VALUE + 2;
+        AnalyzeStatus nativeStatus = new NativeAnalyzeStatus(nativeId, db.getId(), tbl.getId(),
+                Lists.newArrayList(), StatsConstants.AnalyzeType.FULL, StatsConstants.ScheduleType.ONCE,
+                Maps.newHashMap(), LocalDateTime.of(2022, 1, 1, 10, 0));
+        nativeStatus.setStatus(StatsConstants.ScheduleStatus.FINISH);
+        analyzeMgr.replayAddAnalyzeStatus(nativeStatus);
+        // the catalog does not exist, so loading its table fails
+        AnalyzeStatus externalStatus = new ExternalAnalyzeStatus(externalId, "no_such_catalog", "db1", "t1",
+                "t1:uuid", Lists.newArrayList(), StatsConstants.AnalyzeType.FULL, StatsConstants.ScheduleType.ONCE,
+                Maps.newHashMap(), LocalDateTime.of(2022, 1, 1, 10, 0));
+        externalStatus.setStatus(StatsConstants.ScheduleStatus.FINISH);
+        analyzeMgr.replayAddAnalyzeStatus(externalStatus);
+
+        List<String> loadedCatalogs = new ArrayList<>();
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Table getTable(Invocation inv, ConnectContext context, String catalogName, String dbName,
+                                  String tblName) {
+                loadedCatalogs.add(catalogName);
+                return inv.proceed();
+            }
+        };
+        try {
+            // WHERE on a column known before the table is loaded: other rows never load their table
+            List<List<String>> res = ShowExecutor.execute(
+                    (ShowAnalyzeStatusStmt) analyzeSuccess("show analyze status where `Id` = '" + nativeId + "'"),
+                    getConnectContext()).getResultRows();
+            Assertions.assertEquals(1, res.size(), res.toString());
+            Assertions.assertEquals("tbl", res.get(0).get(2));
+            Assertions.assertTrue(loadedCatalogs.contains("default_catalog"), loadedCatalogs.toString());
+            Assertions.assertFalse(loadedCatalogs.contains("no_such_catalog"), loadedCatalogs.toString());
+
+            // WHERE on Columns, which needs the table: every row loads it, and is filtered afterwards
+            loadedCatalogs.clear();
+            res = ShowExecutor.execute(
+                    (ShowAnalyzeStatusStmt) analyzeSuccess(
+                            "show analyze status where `Columns` like '%' and `Table` = 'tbl'"),
+                    getConnectContext()).getResultRows();
+            Assertions.assertTrue(res.stream().anyMatch(r -> r.get(0).equals(String.valueOf(nativeId))),
+                    res.toString());
+            Assertions.assertTrue(loadedCatalogs.contains("no_such_catalog"), loadedCatalogs.toString());
+
+            // LIMIT without WHERE / ORDER BY stops once enough rows are built
+            loadedCatalogs.clear();
+            res = ShowExecutor.execute((ShowAnalyzeStatusStmt) analyzeSuccess("show analyze status limit 1"),
+                    getConnectContext()).getResultRows();
+            Assertions.assertEquals(1, res.size());
+            Assertions.assertEquals(String.valueOf(nativeId), res.get(0).get(0));
+            Assertions.assertEquals(List.of("default_catalog"), loadedCatalogs);
+        } finally {
+            analyzeMgr.getAnalyzeStatusMap().remove(nativeId);
+            analyzeMgr.getAnalyzeStatusMap().remove(externalId);
+        }
+    }
+
+    @Test
     public void testStatisticsSqlBuilder() {
         Database database = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
         OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(database.getFullName(), "t0");
@@ -526,8 +855,9 @@ public class AnalyzeStmtTest {
                         "db_id, table_id, column_name," +
                         " sum(row_count), " +
                         "cast(sum(data_size) as bigint), hll_union_agg(ndv), sum(null_count),  " +
-                        "cast(max(cast(max as bigint)) as string), " +
-                        "cast(min(cast(min as bigint)) as string), cast(avg(collection_size) as bigint) FROM column_statistics " +
+                        "cast(max(cast(nullif(max, '') as bigint)) as string), " +
+                        "cast(min(cast(nullif(min, '') as bigint)) as string), " +
+                        "cast(avg(collection_size) as bigint) FROM column_statistics " +
                         "WHERE table_id = %d and column_name in (\"v1\", \"v2\") " +
                         "GROUP BY db_id, table_id, column_name", table.getId()),
                 StatisticSQLBuilder.buildQueryFullStatisticsSQL(table.getId(),
@@ -541,7 +871,7 @@ public class AnalyzeStmtTest {
                 StatisticSQLBuilder.buildQuerySampleStatisticsSQL(database.getId(),
                         table.getId(), Lists.newArrayList("v1", "v2")));
 
-        FullStatisticsCollectJob collectJob = new FullStatisticsCollectJob(database, table,
+        new FullStatisticsCollectJob(database, table,
                 Lists.newArrayList(partition.getId()),
                 Lists.newArrayList("v1", "v2"), StatsConstants.AnalyzeType.FULL,
                 StatsConstants.ScheduleType.SCHEDULE,
@@ -560,6 +890,54 @@ public class AnalyzeStmtTest {
         Assertions.assertEquals("test", dropHistogramStmt.getDbName());
         Assertions.assertEquals("t0", dropHistogramStmt.getTableName());
         Assertions.assertEquals(dropHistogramStmt.getColumnNames().toString(), "[v1]");
+    }
+
+    @Test
+    public void testIcebergHistogram() throws Exception {
+        // mocking a catalog replaces the metadata manager the other tests' hive0 lives in: restore it afterwards
+        MetadataMgr metadataMgr = GlobalStateMgr.getCurrentState().getMetadataMgr();
+        ConnectorPlanTestBase.mockCatalog(getConnectContext(), "iceberg0");
+        try {
+            AnalyzeStmt analyzeStmt = (AnalyzeStmt) analyzeSuccess(
+                    "analyze table iceberg0.unpartitioned_db.t0 update histogram on id with 64 buckets " +
+                            "properties('scan_rows_cap' = '1000')");
+            Assertions.assertTrue(analyzeStmt.getAnalyzeTypeDesc() instanceof AnalyzeHistogramDesc);
+            Assertions.assertEquals(64, ((AnalyzeHistogramDesc) analyzeStmt.getAnalyzeTypeDesc()).getBuckets());
+            Assertions.assertEquals("1000",
+                    analyzeStmt.getProperties().get(StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP));
+            // a partitioned table: the sample ratio comes from the snapshot's record count, no partition listing
+            analyzeSuccess("analyze table iceberg0.partitioned_db.t1 update histogram on id with 64 buckets");
+            // a scheduled job would run as a SAMPLE column statistics job
+            analyzeFail("create analyze table iceberg0.unpartitioned_db.t0 update histogram on id with 64 buckets",
+                    "Can't create a scheduled histogram job on table type is ICEBERG");
+        } finally {
+            ConnectorPlanTestBase.dropCatalog("iceberg0");
+            GlobalStateMgr.getCurrentState().setMetadataMgr(metadataMgr);
+        }
+    }
+
+    @Test
+    public void testHistogramUnsupportedColumnType() {
+        String msg = "Can't create histogram statistics on column type is";
+        // complex types
+        analyzeFail("analyze table db.tb_unsupported_histogram update histogram on c_array with 256 buckets", msg);
+        analyzeFail("analyze table db.tb_unsupported_histogram update histogram on c_struct with 256 buckets", msg);
+        analyzeFail("analyze table db.tb_unsupported_histogram update histogram on c_map with 256 buckets", msg);
+        // json type
+        analyzeFail("analyze table db.tb_unsupported_histogram update histogram on c_json with 256 buckets", msg);
+        // binary type
+        analyzeFail("analyze table db.tb_unsupported_histogram update histogram on c_varbinary with 256 buckets", msg);
+        // only-metric types
+        analyzeFail("analyze table db.tb_metric_histogram update histogram on c_hll with 256 buckets", msg);
+        analyzeFail("analyze table db.tb_metric_histogram update histogram on c_bitmap with 256 buckets", msg);
+        analyzeFail("analyze table db.tb_metric_histogram update histogram on c_percentile with 256 buckets", msg);
+    }
+
+    @Test
+    public void testHistogramAllColumnsSkipsUnsupportedColumnType() {
+        AnalyzeStmt analyzeStmt = (AnalyzeStmt) analyzeSuccess(
+                "analyze table db.tb_unsupported_histogram update histogram on all columns");
+        Assertions.assertEquals(List.of("k1"), analyzeStmt.getColumnNames());
     }
 
     @Test
@@ -618,7 +996,7 @@ public class AnalyzeStmtTest {
     @Test
     public void testKillAnalyze() {
         String sql = "kill analyze 1";
-        KillAnalyzeStmt killAnalyzeStmt = (KillAnalyzeStmt) analyzeSuccess(sql);
+        analyzeSuccess(sql);
 
         GlobalStateMgr.getCurrentState().getAnalyzeMgr().registerConnection(1, getConnectContext());
         Assertions.assertThrows(SemanticException.class,
@@ -734,13 +1112,13 @@ public class AnalyzeStmtTest {
 
         String pattern = String.format("SELECT cast(10 as INT), now(), db_id, table_id, column_name, sum(row_count), " +
                 "cast(sum(data_size) as bigint), hll_union_agg(ndv), sum(null_count),  " +
-                "cast(max(cast(max as string)) as string), cast(min(cast(min as string)) as string), " +
+                "cast(max(cast(nullif(max, '') as string)) as string), cast(min(cast(nullif(min, '') as string)) as string), " +
                 "cast(avg(collection_size) as bigint) " +
                 "FROM column_statistics WHERE table_id = %d and column_name in (\"kk2\") " +
                 "GROUP BY db_id, table_id, column_name " +
                 "UNION ALL SELECT cast(10 as INT), now(), db_id, table_id, column_name, " +
                 "sum(row_count), cast(sum(data_size) as bigint), hll_union_agg(ndv), sum(null_count),  " +
-                "cast(max(cast(max as bigint)) as string), cast(min(cast(min as bigint)) as string), " +
+                "cast(max(cast(nullif(max, '') as bigint)) as string), cast(min(cast(nullif(min, '') as bigint)) as string), " +
                 "cast(avg(collection_size) as bigint) " +
                 "FROM column_statistics WHERE table_id = %d and column_name in (\"kk1\") " +
                 "GROUP BY db_id, table_id, column_name", table.getId(), table.getId());
@@ -860,7 +1238,8 @@ public class AnalyzeStmtTest {
         new MockUp<StmtExecutor>() {
             @Mock
             private void executeAnalyze(AnalyzeStmt analyzeStmt, AnalyzeStatus analyzeStatus,
-                                        Database db, Table table) throws InterruptedException {
+                                        Database db, Table table, long warehouseId, String warehouseName,
+                                        int statisticCollectParallelism) throws InterruptedException {
                 Thread.sleep(100000);
             }
         };

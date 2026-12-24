@@ -48,10 +48,21 @@ import com.starrocks.catalog.system.SystemTable;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.MaterializedViewExceptions;
 import com.starrocks.common.io.Writable;
+import com.starrocks.connector.hive.HiveMetaClient;
+import com.starrocks.lake.LakeMaterializedView;
+import com.starrocks.lake.LakeTable;
 import com.starrocks.memory.estimate.IgnoreMemoryTrack;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoKinds;
+import com.starrocks.persist.proto.ColumnPB;
+import com.starrocks.persist.proto.MvIdPB;
+import com.starrocks.persist.proto.TableCorePB;
+import com.starrocks.persist.proto.TablePB;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPreimages;
 import com.starrocks.thrift.TTableDescriptor;
 import org.apache.commons.lang.NotImplementedException;
 import org.apache.logging.log4j.LogManager;
@@ -62,9 +73,12 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
@@ -135,7 +149,11 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         @SerializedName("ICEBERG_VIEW")
         ICEBERG_VIEW,
         @SerializedName("PAIMON_VIEW")
-        PAIMON_VIEW;
+        PAIMON_VIEW,
+        @SerializedName("LANCE")
+        LANCE,
+        @SerializedName("FLUSS")
+        FLUSS;
 
         public static String serialize(TableType type) {
             if (type == CLOUD_NATIVE) {
@@ -245,6 +263,188 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         this.relatedMaterializedViews = Sets.newConcurrentHashSet();
     }
 
+    /**
+     * Image v3 form: the Table fields go into the core message and the concrete class fills its variant. The kind
+     * mirrors the TableType, which only restates the concrete class, so {@code type} is not written separately;
+     * only the classes GSON can persist are accepted.
+     */
+    public TablePB toProto() throws IOException {
+        TablePB.Builder builder = TablePB.newBuilder()
+                .setKind(ProtoEnums.toProto(type, TablePB.Kind.class))
+                .setCore(toTableCoreProto());
+        fillProtoVariant(builder);
+        return builder.build();
+    }
+
+    /** Sets the variant message of the concrete class. Only the persistable subclasses override it. */
+    protected void fillProtoVariant(TablePB.Builder builder) throws IOException {
+        throw new IllegalStateException("table class " + getClass().getName() + " cannot be persisted");
+    }
+
+    /**
+     * Whether the full schema is written. The OlapTable family rebuilds it from the index metas on load, exactly
+     * as the GSON load does, so it does not persist the copy.
+     */
+    protected boolean persistsFullSchema() {
+        return true;
+    }
+
+    public static Table fromProto(TablePB pb) throws IOException {
+        ProtoKinds.checkKnown(pb.getKind(), pb.getKindValue());
+        Table table;
+        switch (pb.getKind()) {
+            case OLAP: {
+                OlapTable olapTable = new OlapTable();
+                olapTable.fillFromVariantProto(pb.getOlap());
+                table = olapTable;
+                break;
+            }
+            case CLOUD_NATIVE: {
+                LakeTable lakeTable = new LakeTable();
+                lakeTable.fillFromVariantProto(pb.getLake());
+                table = lakeTable;
+                break;
+            }
+            case MATERIALIZED_VIEW: {
+                MaterializedView materializedView = new MaterializedView();
+                materializedView.fillFromVariantProto(pb.getMaterializedView());
+                table = materializedView;
+                break;
+            }
+            case CLOUD_NATIVE_MATERIALIZED_VIEW: {
+                LakeMaterializedView materializedView = new LakeMaterializedView();
+                materializedView.fillFromVariantProto(pb.getLakeMaterializedView());
+                table = materializedView;
+                break;
+            }
+            case OLAP_EXTERNAL: {
+                ExternalOlapTable externalOlapTable = new ExternalOlapTable();
+                externalOlapTable.fillFromVariantProto(pb.getExternalOlap());
+                table = externalOlapTable;
+                break;
+            }
+            case VIEW: {
+                View view = new View();
+                view.fillFromVariantProto(pb.getView());
+                table = view;
+                break;
+            }
+            case ELASTICSEARCH: {
+                EsTable esTable = new EsTable();
+                esTable.fillFromVariantProto(pb.getEs());
+                table = esTable;
+                break;
+            }
+            case MYSQL: {
+                MysqlTable mysqlTable = new MysqlTable();
+                mysqlTable.fillFromVariantProto(pb.getMysql());
+                table = mysqlTable;
+                break;
+            }
+            case HIVE: {
+                HiveTable hiveTable = new HiveTable();
+                hiveTable.fillFromVariantProto(pb.getHive());
+                table = hiveTable;
+                break;
+            }
+            case HUDI: {
+                HudiTable hudiTable = new HudiTable();
+                hudiTable.fillFromVariantProto(pb.getHudi());
+                table = hudiTable;
+                break;
+            }
+            case ICEBERG: {
+                IcebergTable icebergTable = new IcebergTable();
+                icebergTable.fillFromVariantProto(pb.getIceberg());
+                table = icebergTable;
+                break;
+            }
+            case JDBC: {
+                JDBCTable jdbcTable = new JDBCTable();
+                jdbcTable.fillFromVariantProto(pb.getJdbc());
+                table = jdbcTable;
+                break;
+            }
+            case FILE: {
+                FileTable fileTable = new FileTable();
+                fileTable.fillFromVariantProto(pb.getFile());
+                table = fileTable;
+                break;
+            }
+            default:
+                throw ProtoKinds.unknown(pb.getKind(), pb.getKindValue());
+        }
+        table.type = TableType.valueOf(pb.getKind().name());
+        table.fillFromTableCoreProto(pb.getCore());
+        table.rebuildTransientState();
+        return table;
+    }
+
+    /** The fields declared by this class, shared by every table kind. */
+    protected TableCorePB toTableCoreProto() {
+        TableCorePB.Builder builder = TableCorePB.newBuilder()
+                .setMeta(toMetaObjectProto())
+                .setId(id)
+                .setCreateTime(createTime);
+        if (name != null) {
+            builder.setName(name);
+        }
+        if (persistsFullSchema() && fullSchema != null) {
+            for (Column column : fullSchema) {
+                builder.addFullSchema(column.toProto());
+            }
+        }
+        if (comment != null) {
+            builder.setComment(comment);
+        }
+        if (relatedMaterializedViews != null) {
+            for (MvId mvId : relatedMaterializedViews) {
+                if (mvId != null) {
+                    builder.addRelatedMaterializedViews(mvId.toProto());
+                }
+            }
+        }
+        return builder.build();
+    }
+
+    protected void fillFromTableCoreProto(TableCorePB pb) {
+        if (pb.hasMeta()) {
+            fillFromMetaObjectProto(pb.getMeta());
+        }
+        id = pb.getId();
+        if (pb.hasName()) {
+            name = pb.getName();
+        }
+        if (pb.hasCreateTime()) {
+            createTime = pb.getCreateTime();
+        }
+        fullSchema = Lists.newArrayList();
+        for (ColumnPB column : pb.getFullSchemaList()) {
+            fullSchema.add(Column.fromProto(column));
+        }
+        if (pb.hasComment()) {
+            comment = pb.getComment();
+        }
+        // An insertion-ordered set, as GSON delivers it.
+        relatedMaterializedViews = Sets.newLinkedHashSet();
+        for (MvIdPB mvId : pb.getRelatedMaterializedViewsList()) {
+            relatedMaterializedViews.add(MvId.fromProto(mvId));
+        }
+    }
+
+    /**
+     * Rebuilds the in-memory state that is not persisted, the way the GSON post-process hooks do. Subclasses
+     * extend or, like OlapTable, replace it; the image v3 load calls it once the whole table is filled.
+     */
+    protected void rebuildTransientState() {
+        rebuildTableTransientState();
+    }
+
+    private void rebuildTableTransientState() {
+        updateSchemaIndex();
+        relatedMaterializedViews = Sets.newConcurrentHashSet();
+    }
+
     public long getId() {
         return id;
     }
@@ -268,6 +468,52 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
 
     public String getCatalogName() {
         return InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME;
+    }
+
+    /**
+     * Whether the FE metadata lock can protect this table, i.e. whether it may be a target of
+     * {@link com.starrocks.sql.analyzer.PlannerMetaLocker} / Locker. A table for which this is false is never
+     * in the lock set, so it must not influence lock scope either -- see
+     * AnalyzerUtils.CopyUnsafeTablesCollector.
+     * <p>
+     * The question is about ownership, not engine type: is this object's in-memory metadata something the FE
+     * itself owns and rewrites in place? Answering it by listing table types is what makes it fragile, because
+     * the list keeps missing cases:
+     * <ul>
+     *   <li>an internal view is neither native nor an FE transaction participant, yet AlterJobMgr.alterView
+     *       rewrites its definition, schema and security in place under this very lock;</li>
+     *   <li>a resource-mapping table (ENGINE=HIVE/ICEBERG/HUDI created from a resource) reports a
+     *       resource-mapping catalog name, yet lives in an internal database and used to have its schema
+     *       rewritten in place by a refresh.</li>
+     * </ul>
+     * So the default predicate is "does it live in an internal database", expressed as
+     * {@code !isExternalCatalog}. That is deliberately not {@code isInternalCatalog}: the two differ exactly on
+     * resource-mapping catalogs, which {@link CatalogMgr#isExternalCatalog} already classifies as not-external.
+     * It is also fail-closed -- a table kind nobody has classified yet keeps its lock, which costs a little
+     * contention rather than silently losing mutual exclusion.
+     * <p>
+     * A subclass may answer false for its internal-database instances once it guarantees that a published
+     * object is never written in place -- every definition change swaps in new state -- so that the reference a
+     * query resolved is itself a consistent snapshot. HiveTable, HudiTable, IcebergTable, FileTable, MysqlTable,
+     * JDBCTable, EsTable and ExternalOlapTable do. So do the tables built per statement and never published in a
+     * database (TableFunctionTable for FILES(), BlackHoleTable), which would otherwise count as internal.
+     */
+    public boolean isMetaLockTarget() {
+        // Spelled out, CatalogMgr.isExternalCatalog negated is: the internal catalog, or a resource-mapping
+        // pseudo-catalog (ENGINE=HIVE/ICEBERG/HUDI created from a RESOURCE -- those live in an internal
+        // database too), or no catalog name at all (ENGINE=JDBC from a RESOURCE leaves it null, as do a few
+        // other connector tables). Using it rather than open-coding those three keeps the null case handled:
+        // both isInternalCatalog and isResourceMappingCatalog throw on a null name.
+        return !CatalogMgr.isExternalCatalog(getCatalogName());
+    }
+
+    /**
+     * The object a query plans on. Planning writes to the table it works on, so a table that is planned without
+     * the meta lock while one object is shared by every query (see {@link #isMetaLockTarget}) hands out a private
+     * copy; everything else plans on itself.
+     */
+    public Table forQueryPlanning() {
+        return this;
     }
 
     public String getResourceName() {
@@ -295,6 +541,16 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
     // So we use table identifier to diff them.
     public String getTableIdentifier() {
         return name;
+    }
+
+    // Display-friendly qualified name: catalog.db.table for external tables,
+    // short name for internal tables.
+    public String getQualifiedTableName() {
+        try {
+            return getCatalogName() + "." + getCatalogDBName() + "." + getCatalogTableName();
+        } catch (NotImplementedException e) {
+            return getName();
+        }
     }
 
     // Table name is the name written in native table.
@@ -349,6 +605,87 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return IS_ANALYZABLE_EXTERNAL_TABLE.contains(type);
     }
 
+    /**
+     * Whether the statistics scans of this table honor the {@code connector_table_analyze_scan_*} caps, so a query may
+     * trigger a histogram of its columns in the background (ConnectorHistogramTask) without an uncapped scan.
+     */
+    public boolean capsStatisticsScans() {
+        return false;
+    }
+
+    /**
+     * Whether the statistics source of a scan of this table reports the conjuncts it counted with (the accept
+     * protocol), so a range the optimizer derived only to prune is left out of the statistics predicate
+     * (ScanStatisticsPredicates#estimated).
+     */
+    public boolean reportsCountedConjuncts() {
+        return false;
+    }
+
+    /**
+     * The preimages the connector of this table prunes with, as the statistics of its scans take them
+     * (ScanStatisticsPredicates); null when the statistics take the scan predicate as it is. May throw when the
+     * table's schema cannot be read.
+     */
+    public ScanStatisticsPreimages statisticsPreimages() {
+        return null;
+    }
+
+    /**
+     * Whether the statistics of this table keep its partition names as the connector lists them (a value with an
+     * apostrophe is a valid name), instead of the normalized name in which null values are spelled out.
+     */
+    public boolean keepsListedPartitionNames() {
+        return false;
+    }
+
+    /** The spellings of a null value in the partition names of this table. */
+    public Collection<String> partitionNullValues() {
+        return Collections.singleton(HiveMetaClient.PARTITION_NULL_VALUE);
+    }
+
+    /**
+     * Whether every partition of this table shares one value of {@code columnName} that its partition name carries
+     * as it is, so the statistics of the column can be taken from the partition names instead of a scan.
+     */
+    public boolean isIdentityPartitionColumn(String columnName) {
+        return false;
+    }
+
+    /**
+     * Whether independently resolved references to this table in one statistics query read the same snapshot, so
+     * an ANALYZE query may split its columns over several scan branches.
+     */
+    public boolean pinsSnapshotAcrossScans() {
+        return false;
+    }
+
+    /**
+     * Whether a capped statistics scan of this table can pick a size-aware weighted sample of its files, whose rows
+     * the queries weight (ExternalHistogramStatisticsCollectJob#isWeightedSample).
+     */
+    public boolean supportsWeightedStatisticsSample() {
+        return false;
+    }
+
+    /** Whether ANALYZE ... UPDATE HISTOGRAM can collect a histogram on this external table. */
+    public boolean supportsHistogramStatistics() {
+        return false;
+    }
+
+    /** Whether a scheduled analyze job may collect a histogram of this table, not only a manual ANALYZE. */
+    public boolean supportsScheduledHistogramJob() {
+        return true;
+    }
+
+    /**
+     * The row count to size a statistics sample on, as the table's metadata gives it without listing partitions:
+     * empty to estimate it from the partitions, 0 when the table cannot tell (the configured ratio is kept).
+     */
+    public OptionalDouble metadataRowCountForSampling() {
+        return OptionalDouble.empty();
+    }
+
     public boolean isView() {
         return isOlapView() || isConnectorView();
     }
@@ -386,7 +723,8 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
     }
 
     public boolean isExternalTableWithFileSystem() {
-        return isHiveTable() || isIcebergTable() || isHudiTable() || isDeltalakeTable() || isPaimonTable() || isKuduTable();
+        return isHiveTable() || isIcebergTable() || isHudiTable() || isDeltalakeTable()
+                || isPaimonTable() || isKuduTable() || isFlussTable();
     }
 
     public boolean isHiveTable() {
@@ -401,12 +739,23 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return type == TableType.ICEBERG;
     }
 
+    // Returns structured metadata about this table for stats-collection observability
+    // (e.g. snapshot_id/total_files/total_rows). Subclasses can override to include
+    // connector-specific metadata. Empty by default.
+    public Map<String, String> getStatsCollectMetadata() {
+        return Collections.emptyMap();
+    }
+
     public boolean isDeltalakeTable() {
         return type == TableType.DELTALAKE;
     }
 
     public boolean isPaimonTable() {
         return type == TableType.PAIMON;
+    }
+
+    public boolean isFlussTable() {
+        return type == TableType.FLUSS;
     }
 
     public boolean isOdpsTable() {
@@ -431,6 +780,10 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
 
     public boolean isBenchmarkTable() {
         return type == TableType.BENCHMARK;
+    }
+
+    public boolean isLanceTable() {
+        return type == TableType.LANCE;
     }
 
     public boolean isHMSTable() {
@@ -551,8 +904,7 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
 
     @Override
     public void gsonPostProcess() throws IOException {
-        updateSchemaIndex();
-        relatedMaterializedViews = Sets.newConcurrentHashSet();
+        rebuildTableTransientState();
     }
 
     @Override
@@ -712,20 +1064,96 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
     }
 
     /**
-     * onCreate is called when this table is created
+     * Called when this table's in-memory state has to be (re)derived from the rest of the catalog: from
+     * {@link #onCreate}, when replaying a create-table journal entry, when loading an image, and when an
+     * alter job swaps in a new schema. Implementations rebuild derived state only -- see
+     * {@link OlapTable#onReload} (partition info, rollup index meta, constraints) and
+     * {@link MaterializedView#onReload}, which resolves every base table and may reach external catalogs.
+     *
+     * <p>The lock context is caller-specific, so an implementation must not rely on any lock being held, and
+     * must not take the database lock itself:
+     * <ul>
+     *   <li>{@link com.starrocks.server.LocalMetastore#replayCreateTable} calls this with no lock held: the
+     *   table is not visible to anyone yet, and for an MV the reload is slow and remote, so holding the
+     *   database write lock across it would stall every query on that database.</li>
+     *   <li>The alter jobs (e.g. {@link com.starrocks.alter.SchemaChangeJobV2}) call this under the
+     *   database/table write lock and from inside the edit-log applier, because there the table is already
+     *   visible and the schema flip plus this reload must land as one atomic step.</li>
+     * </ul>
+     *
+     * <p>Where it does run unlocked, a reload can be observed half-done -- an MV is transiently inactive
+     * while reloading -- so a consumer that cannot tolerate that must wait for it explicitly, see
+     * {@link MaterializedView#waitForReloaded}.
      */
     public void onReload() {
         // Do nothing by default.
     }
 
     /**
-     * This method is called right after the calling of {@link com.starrocks.server.LocalMetastore#onCreate)}.
+     * This method is called by {@link com.starrocks.server.LocalMetastore#onCreate}, still under the
+     * database write lock, right after the create-table journal record has been written.
      * If error occurs, DdlException should be thrown to abort the creation of the table.
      * @param database database where the table is created
      * @throws DdlException thrown if any error occurs during onCreate
      */
     public void onCreate(Database database) throws DdlException  {
+        reloadOnCreate();
+    }
+
+    /**
+     * The reload {@link #onCreate} performs, split out as its own step because {@code onCreate} runs under
+     * the database write lock: a subclass whose reload contacts external systems overrides this to do
+     * nothing and does the work in {@link #onCreateAfterUnlock} instead. See
+     * {@link MaterializedView#reloadOnCreate}.
+     */
+    protected void reloadOnCreate() {
         onReload();
+    }
+
+    /**
+     * The part of table creation that must not run under the database write lock, called by
+     * {@link com.starrocks.server.LocalMetastore#onCreate} once it has released that lock.
+     *
+     * <p>At this point the table is registered and the creation is journaled, so what runs here is
+     * observable by other threads and cannot be undone by simply not registering the table. Throwing from
+     * here aborts the DDL, and {@code LocalMetastore#onCreate} then rolls the creation back with a real,
+     * journaled drop -- the same contract as throwing from {@link #onCreate}, only the undo is more
+     * expensive. Whatever a reader can observe in between is the same thing it can observe between the
+     * journal record and {@code onReload} on a replaying follower, which registers first and reloads
+     * afterwards for the same reason.
+     *
+     * <h3>A concurrent drop is tolerated, not prevented</h3>
+     *
+     * A reader is not all that can arrive in this window: a concurrent {@code DROP} takes the database write
+     * lock, unregisters the table and runs its cleanup, and this method can then finish and re-publish
+     * relationships the drop has just taken down -- for an MV, the base tables' related-MV sets, the
+     * connector table info, and the global constraints. Closing that window means holding the database lock
+     * across the connector calls this split exists to get out of it, and the leftover does not justify that:
+     *
+     * <ul>
+     *   <li><b>It is not persisted.</b> {@link #gsonPostProcess} resets {@code relatedMaterializedViews} to
+     *       an empty set on load, {@code ConnectorTblMetaInfoMgr} and {@code GlobalConstraintManager} are
+     *       built fresh in {@code GlobalStateMgr}, so every one of these is rebuilt from scratch at image
+     *       load. The inconsistency is bounded by the time to the next restart or checkpoint.</li>
+     *   <li><b>It does not break a reader.</b> Everything that walks these sets resolves the id through the
+     *       catalog and skips it when it is gone -- {@code AlterJobMgr#invalidateRelatedMaterializedViews},
+     *       {@code AlterMVJobExecutor}, {@code LakeTableSchemaChangeJob}; {@code LoadJobMVListener} removes
+     *       the dangling entry as it walks, so writes to the base table heal it without a restart.</li>
+     *   <li><b>What it does cost</b>, until then: {@code AnalyzerUtils.CopyUnsafeTablesCollector} counts the
+     *       related-MV set without resolving it, so a dangling entry inflates that count and can push a
+     *       table over {@code skip_whole_phase_lock_mv_limit}; and a stale
+     *       {@code GlobalConstraintManager} entry keeps the dropped object reachable. Both are bounded, and
+     *       the race is rare enough that neither is worth a lock held across a connector round trip.</li>
+     * </ul>
+     *
+     * {@code LocalMetastore#onCreate} logs a warning naming the table when it detects this, so an operator
+     * seeing one of the effects above can tie it to the cause instead of guessing.
+     *
+     * @param database database where the table is created
+     * @throws DdlException thrown if any error occurs, aborting (and rolling back) the creation
+     */
+    public void onCreateAfterUnlock(Database database) throws DdlException {
+        // Do nothing by default.
     }
 
     /**
@@ -815,6 +1243,52 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         throw new NotImplementedException();
     }
 
+    /**
+     * The columns the table is partitioned by, for estimating a scan from the per-partition ANALYZE rows (see
+     * {@link com.starrocks.connector.statistics.PartitionAnalyzedRows}); a table that does not return any is planned
+     * from the whole-table statistics as before.
+     *
+     * @return lower-cased column name to the width, in seconds, of the finest partition the column is split into
+     *         (3600 for an hourly partition, 86400 for a daily one), 0 when the partition holds one value (identity
+     *         partitions); empty when unknown or unsupported
+     */
+    public Map<String, Double> getPartitionColumnGranules() {
+        return Map.of();
+    }
+
+    /**
+     * The lower-cased source columns of every partitioning the table's data files may use (after partition evolution,
+     * older ones too): a predicate on one of them may prune partitions without the scan statistics accounting for
+     * it exactly.
+     */
+    public Set<String> getPartitionSourceColumnNames() {
+        Set<String> names = new HashSet<>();
+        getPartitionColumnNames().forEach(name -> names.add(name.toLowerCase(Locale.ROOT)));
+        return names;
+    }
+
+    /**
+     * The lower-cased partition columns that hold one value per partition in every partitioning the data files may
+     * use (identity partitions): pruning by a predicate on them keeps exactly the matching rows. A plain partition
+     * column is one; a transformed one (a day, a bucket) is not.
+     */
+    public Set<String> getIdentityPartitionColumnNames() {
+        return getPartitionSourceColumnNames();
+    }
+
+    /**
+     * The partition columns whose per-partition ANALYZE statistics can be merged per value of the column when the
+     * table has more analyzed partitions than the FE keeps one by one (see
+     * {@link com.starrocks.connector.statistics.ConnectorPartitionSummaryLoader#maxPartitions}). A merged entry holds
+     * all the partitions of one value of the column, not one partition, so a column qualifies when its values are the
+     * partition values (an identity partition column) and the table can tell what was written since ANALYZE without
+     * the names of the analyzed partitions. None by default: such a table keeps the higher limit and, over it, plans
+     * from the whole-table statistics.
+     */
+    public Set<String> getPartitionSummaryMergeableColumnNames() {
+        return Set.of();
+    }
+
     public List<String> getPartitionColumnNames() {
         return Lists.newArrayList();
     }
@@ -827,8 +1301,12 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return false;
     }
 
-    public boolean supportPreCollectMetadata() {
-        return false;
+    /**
+     * How INSERT planning and execution treat this table. A table class that INSERT treats specially overrides it;
+     * empty by default.
+     */
+    public Set<TableWriteTrait> getWriteTraits() {
+        return Collections.emptySet();
     }
 
     public boolean isTemporal() {

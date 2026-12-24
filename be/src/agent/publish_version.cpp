@@ -26,9 +26,9 @@
 #include "fmt/format.h"
 #include "gen_cpp/AgentService_types.h"
 #include "gutil/strings/join.h"
-#include "runtime/exec_env.h"
 #include "storage/data_dir.h"
 #include "storage/replication_txn_manager.h"
+#include "storage/storage_cleanup_executor.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet.h"
 #include "storage/tablet_manager.h"
@@ -255,13 +255,20 @@ void run_publish_version_task(ThreadPoolToken* token, const TPublishVersionReque
             if (st.ok()) {
                 st = task.st;
             }
-        } else if (!task.is_shadow) {
+        } else if (!task.is_shadow && !task.is_double_write) {
+            // A sync publish reports the task finished only once these versions are applied.
             auto& pair = tablet_publish_versions.emplace_back();
             pair.__set_tablet_id(task.tablet_id);
             pair.__set_version(task.version);
         } else {
+            // A double write of an online optimize lands in a temp partition, where a primary key tablet keeps it
+            // pending until the rewrite of the partition puts its version overwrite there. Waiting for it to be
+            // applied would hold the load, and every later one in its partitions, until the rewrite is done; and
+            // a load that has to finish before the rewrite starts would never finish. Nothing reads the temp
+            // partition before it replaces the source one, and a read after that waits for the apply as a read of
+            // any primary key tablet does when its versions are not applied yet.
             VLOG(1) << "publish_version success tablet:" << task.tablet_id << " version:" << task.version
-                    << " is_shadow:" << task.is_shadow;
+                    << " is_shadow:" << task.is_shadow << " is_double_write:" << task.is_double_write;
         }
     }
     // return tablet and its version which has already finished.
@@ -318,9 +325,10 @@ void run_publish_version_task(ThreadPoolToken* token, const TPublishVersionReque
     g_publish_latency << publish_latency;
     if (st.ok()) {
         if (is_replication_txn) {
-            (void)ExecEnv::GetInstance()->delete_file_thread_pool()->submit_func([transaction_id]() {
+            auto submit_status = StorageEngine::instance()->storage_cleanup_executor()->submit([transaction_id]() {
                 StorageEngine::instance()->replication_txn_manager()->clear_txn(transaction_id);
             });
+            LOG_IF(WARNING, !submit_status.ok()) << "failed to submit replication txn cleanup: " << submit_status;
         }
         VLOG(1) << "publish_version success. txn_id: " << transaction_id << " gtid: " << publish_version_req.gtid
                 << " #partition:" << num_partition << " #tablet:" << tablet_tasks.size() << " time:" << publish_latency

@@ -1,6 +1,8 @@
 ---
 displayed_sidebar: docs
+description: "Query hints are directives that explicitly suggest the query optimizer on how to execute queries, including SET_VAR and Join hints."
 sidebar_position: 70
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 查询提示
@@ -41,7 +43,7 @@ CREATE MATERIALIZED VIEW mv
 PARTITION BY dt 
 DISTRIBUTED BY HASH(`key`) 
 BUCKETS 10 
-REFRESH ASYNC 
+REFRESH ON_CHANGE 
 AS SELECT /*+ SET_VAR(query_timeout=500) */ * from dual;
 ```
 

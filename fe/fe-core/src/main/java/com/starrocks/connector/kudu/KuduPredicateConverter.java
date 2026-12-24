@@ -243,6 +243,9 @@ public class KuduPredicateConverter extends ScalarOperatorVisitor<List<KuduPredi
         }
 
         public String visitCastOperator(CastOperator operator, Void context) {
+            if (operator.isTruncatingCharCast() || operator.checksDecimalPrecision()) {
+                return null;
+            }
             return operator.getChild(0).accept(this, context);
         }
     }

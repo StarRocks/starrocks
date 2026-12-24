@@ -34,15 +34,22 @@
 
 #include "exec/scan_node.h"
 
+#include <algorithm>
+#include <optional>
+#include <unordered_map>
+
 #include "common/config_scan_io_fwd.h"
 #include "exec/pipeline/query_context.h"
-#include "exec/pipeline/scan/morsel_queue_builder.h"
 #include "exec/pipeline/scan/morsel_queue_factory.h"
-#include "exec/pipeline/scan/olap_dynamic_morsel_queue.h"
-#include "exec/pipeline/scan/olap_fixed_morsel_queue_builder.h"
-#include "exec/pipeline/scan/scan_morsel.h"
+#include "exec_primitive/pipeline/scan/morsel_queue_builder.h"
+#include "exec_primitive/pipeline/scan/scan_morsel.h"
+#include "exprs/expr.h"
+#include "exprs/expr_context.h"
 #include "exprs/expr_factory.h"
 #include "runtime/runtime_state.h"
+#include "storage/query/olap_dynamic_morsel_queue.h"
+#include "storage/query/olap_fixed_morsel_queue_builder.h"
+#include "storage/query/range_group_task.h"
 
 namespace starrocks {
 
@@ -59,6 +66,18 @@ const string ScanNode::_s_num_scanner_threads_started = "NumScannerThreadsStarte
 
 ScanNode::ScanNode(ObjectPool* pool, const TPlanNode& tnode, const DescriptorTbl& descs)
         : ExecNode(pool, tnode, descs), _io_tasks_per_scan_operator(config::io_tasks_per_scan_operator) {}
+
+bool ScanNode::uses_heavy_expr_slot(ExprContext* context) const {
+    if (_heavy_expr_slot_ids.empty()) {
+        return false;
+    }
+    bool found = false;
+    context->root()->for_each_slot_id([&](SlotId slot_id) {
+        found |= std::find(_heavy_expr_slot_ids.begin(), _heavy_expr_slot_ids.end(), slot_id) !=
+                 _heavy_expr_slot_ids.end();
+    });
+    return found;
+}
 
 Status ScanNode::init(const TPlanNode& tnode, RuntimeState* state) {
     RETURN_IF_ERROR(ExecNode::init(tnode, state));
@@ -82,9 +101,9 @@ Status ScanNode::init(const TPlanNode& tnode, RuntimeState* state) {
     if (options.__isset.scan_use_query_mem_ratio) {
         mem_ratio = options.scan_use_query_mem_ratio;
     }
-    if (runtime_state()->query_ctx()) {
+    if (runtime_state()->query_runtime_state() != nullptr) {
         // Used in pipeline-engine
-        _mem_limit = state->query_ctx()->get_static_query_mem_limit() * mem_ratio;
+        _mem_limit = state->query_runtime_state()->static_query_mem_limit() * mem_ratio;
     } else if (runtime_state()->query_mem_tracker_ptr()) {
         // Fallback in non-pipeline
         _mem_limit = state->query_mem_tracker_ptr()->limit() * mem_ratio;
@@ -158,6 +177,65 @@ StatusOr<pipeline::MorselQueueFactoryPtr> ScanNode::convert_scan_range_to_morsel
         const std::map<int32_t, std::vector<TScanRangeParams>>& scan_ranges_per_driver_seq, int node_id,
         int pipeline_dop, bool in_colocate_exec_group, bool enable_tablet_internal_parallel,
         TTabletInternalParallelMode::type tablet_internal_parallel_mode, bool enable_shared_scan) {
+    if (type() == TPlanNodeType::LAKE_GROUPED_SCAN_NODE) {
+        if (!in_colocate_exec_group || pipeline_dop <= 0 || !global_scan_ranges.empty() ||
+            scan_ranges_per_driver_seq.empty() || output_chunk_by_bucket()) {
+            return Status::InvalidArgument("grouped scan requires per-driver ranges in a colocate execution group");
+        }
+        std::unordered_map<int32_t, int32_t> group_owner;
+        size_t task_count = 0;
+        for (const auto& [driver, ranges] : scan_ranges_per_driver_seq) {
+            if (driver < 0 || driver >= pipeline_dop) {
+                return Status::InvalidArgument("grouped scan driver sequence exceeds logical DOP");
+            }
+            std::optional<int32_t> driver_group;
+            for (const auto& range : ranges) {
+                if (range.__isset.has_more && range.has_more) {
+                    return Status::InvalidArgument("grouped scan requires complete fixed task queues");
+                }
+                if (range.__isset.empty && range.empty) continue;
+                const auto& scan = range.scan_range;
+                if (!scan.__isset.internal_scan_range || !scan.__isset.grouped_range_task) {
+                    return Status::InvalidArgument("grouped scan requires owned internal ranges and task envelopes");
+                }
+                ASSIGN_OR_RETURN(auto task, decode_range_group_task(scan.grouped_range_task));
+                if (!scan.internal_scan_range.__isset.bucket_sequence ||
+                    scan.internal_scan_range.bucket_sequence != task->group_id) {
+                    return Status::InvalidArgument("grouped scan bucket sequence must match its task group ID");
+                }
+                if (driver_group.has_value() && *driver_group != task->group_id) {
+                    return Status::InvalidArgument("grouped scan driver must own one complete group");
+                }
+                driver_group = task->group_id;
+                auto [owner, inserted] = group_owner.emplace(task->group_id, driver);
+                if (!inserted && owner->second != driver) {
+                    return Status::InvalidArgument("grouped scan group cannot span multiple drivers");
+                }
+                if (++task_count > 8192 || group_owner.size() > 1024) {
+                    return Status::InvalidArgument("grouped scan exceeds the group or clip-task budget");
+                }
+            }
+        }
+        std::map<int, pipeline::MorselQueuePtr> queues;
+        // Preserve one queue per logical driver, with truly empty padding. Dynamic
+        // children stay local and retained active sources guard aggregate finalization.
+        const std::vector<TScanRangeParams> empty_ranges;
+        for (int driver = 0; driver < pipeline_dop; ++driver) {
+            auto it = scan_ranges_per_driver_seq.find(driver);
+            const auto& ranges = it == scan_ranges_per_driver_seq.end() ? empty_ranges : it->second;
+            ASSIGN_OR_RETURN(auto builder, convert_scan_range_to_morsel_queue_builder(
+                                                   ranges, node_id, pipeline_dop, enable_tablet_internal_parallel,
+                                                   tablet_internal_parallel_mode, task_count));
+            ASSIGN_OR_RETURN(auto queue, builder->build());
+            if (queue->type() != pipeline::MorselQueue::FIXED && queue->type() != pipeline::MorselQueue::DYNAMIC) {
+                return Status::InvalidArgument("grouped scan requires independent fixed or dynamic driver queues");
+            }
+            queue->set_has_more_scan_ranges(false);
+            queue->set_has_more_from_split(false);
+            queues.emplace(driver, std::move(queue));
+        }
+        return std::make_unique<pipeline::IndividualMorselQueueFactory>(std::move(queues), false, false);
+    }
     if (scan_ranges_per_driver_seq.empty() && !in_colocate_exec_group) {
         ASSIGN_OR_RETURN(auto builder,
                          convert_scan_range_to_morsel_queue_builder(

@@ -18,7 +18,9 @@
 
 #include "base/decimal_types.h"
 #include "column/column_builder.h"
+#include "exprs/function_helper.h"
 #include "exprs/overflow.h"
+#include "exprs/unary_function.h"
 #include "types/decimalv3.h"
 #include "types/variant.h"
 
@@ -30,7 +32,19 @@ UNION_VALUE_GUARD(LogicalType, FixedNonDecimalTypeGuard, lt_is_fixed_non_decimal
 
 template <OverflowMode overflow_mode, LogicalType Type, LogicalType ResultType>
 struct DecimalDecimalCast {
-    static inline ColumnPtr evaluate(const ColumnPtr& column, int to_precision, int to_scale) {
+    static inline ColumnPtr evaluate(const ColumnPtr& column, int to_precision, int to_scale,
+                                     const uint8_t* input_nulls = nullptr) {
+        return _evaluate(column, to_precision, to_scale, input_nulls, false);
+    }
+
+    // An explicit cast, which also gives NULL, or an error, for a value with more digits than to_precision
+    static inline ColumnPtr evaluate_checking_precision(const ColumnPtr& column, int to_precision, int to_scale,
+                                                        const uint8_t* input_nulls = nullptr) {
+        return _evaluate(column, to_precision, to_scale, input_nulls, true);
+    }
+
+    static inline ColumnPtr _evaluate(const ColumnPtr& column, int to_precision, int to_scale,
+                                      const uint8_t* input_nulls, bool check_precision) {
         using FromCppType = RunTimeCppType<Type>;
         using FromColumnType = RunTimeColumnType<Type>;
         using ToCppType = RunTimeCppType<ResultType>;
@@ -39,8 +53,14 @@ struct DecimalDecimalCast {
         auto data_column = ColumnHelper::cast_to_raw<Type>(column);
         int from_scale = data_column->scale();
 
-        // source type and target type has the same logical type and scale
-        if (to_scale == from_scale && Type == ResultType) {
+        // A value can have more digits than the target's precision where the target has fewer integer digits, or
+        // as many and a lower scale, to which a value can round up
+        const bool check_digits = check_precision && check_overflow<overflow_mode> &&
+                                  to_precision - to_scale <= data_column->precision() - from_scale;
+
+        // source type and target type has the same logical type and scale, and every value fits the target
+        if (to_scale == from_scale && Type == ResultType &&
+            (!check_digits || to_precision >= data_column->precision())) {
             auto result = column->clone();
             ColumnHelper::cast_to_raw<Type>(result.get())->set_precision(to_precision);
             return result;
@@ -65,6 +85,19 @@ struct DecimalDecimalCast {
                 for (auto i = 0; i < num_rows; ++i) {
                     (void)DecimalV3Cast::to_decimal_trivial<FromCppType, ToCppType, check_overflow<overflow_mode>>(
                             data[i], &result_data[i]);
+                    if constexpr (check_overflow<overflow_mode>) {
+                        if (check_digits && DecimalV3Cast::exceeds_precision(result_data[i], to_precision)) {
+                            if constexpr (error_if_overflow<overflow_mode>) {
+                                if (!is_null_input_row(input_nulls, i)) {
+                                    throw std::overflow_error("The type cast from decimal to decimal overflows");
+                                }
+                            } else {
+                                static_assert(null_if_overflow<overflow_mode>);
+                                has_null = true;
+                                nulls[i] = DATUM_NULL;
+                            }
+                        }
+                    }
                 }
             } else {
                 for (auto i = 0; i < num_rows; ++i) {
@@ -72,9 +105,13 @@ struct DecimalDecimalCast {
                             DecimalV3Cast::to_decimal_trivial<FromCppType, ToCppType, check_overflow<overflow_mode>>(
                                     data[i], &result_data[i]);
                     if constexpr (check_overflow<overflow_mode>) {
+                        overflow = overflow ||
+                                   (check_digits && DecimalV3Cast::exceeds_precision(result_data[i], to_precision));
                         if (overflow) {
                             if constexpr (error_if_overflow<overflow_mode>) {
-                                throw std::overflow_error("The type cast from decimal to decimal overflows");
+                                if (!is_null_input_row(input_nulls, i)) {
+                                    throw std::overflow_error("The type cast from decimal to decimal overflows");
+                                }
                             } else {
                                 static_assert(null_if_overflow<overflow_mode>);
                                 has_null = true;
@@ -91,9 +128,13 @@ struct DecimalDecimalCast {
                                                           check_overflow<overflow_mode>>(data[i], scale_factor,
                                                                                          &result_data[i]);
                 if constexpr (check_overflow<overflow_mode>) {
+                    overflow = overflow ||
+                               (check_digits && DecimalV3Cast::exceeds_precision(result_data[i], to_precision));
                     if (overflow) {
                         if constexpr (error_if_overflow<overflow_mode>) {
-                            throw std::overflow_error("The type cast from decimal to decimal overflows");
+                            if (!is_null_input_row(input_nulls, i)) {
+                                throw std::overflow_error("The type cast from decimal to decimal overflows");
+                            }
                         } else {
                             static_assert(null_if_overflow<overflow_mode>);
                             has_null = true;
@@ -109,9 +150,13 @@ struct DecimalDecimalCast {
                                                           check_overflow<overflow_mode>>(data[i], scale_factor,
                                                                                          &result_data[i]);
                 if constexpr (check_overflow<overflow_mode>) {
+                    overflow = overflow ||
+                               (check_digits && DecimalV3Cast::exceeds_precision(result_data[i], to_precision));
                     if (overflow) {
                         if constexpr (error_if_overflow<overflow_mode>) {
-                            throw std::overflow_error("The type cast from decimal to decimal overflows");
+                            if (!is_null_input_row(input_nulls, i)) {
+                                throw std::overflow_error("The type cast from decimal to decimal overflows");
+                            }
                         } else {
                             static_assert(null_if_overflow<overflow_mode>);
                             has_null = true;
@@ -141,16 +186,29 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, NonDecimalType, Decimal
     using NonDecimalCppType = RunTimeCppType<NonDecimalType>;
     using NonDecimalColumnType = RunTimeColumnType<NonDecimalType>;
 
-    static inline ColumnPtr decimal_from(const ColumnPtr& column, int precision, int scale) {
+    static inline ColumnPtr decimal_from(const ColumnPtr& column, int precision, int scale,
+                                         const uint8_t* input_nulls = nullptr) {
+        return _decimal_from_any_scale(column, precision, scale, input_nulls, false);
+    }
+
+    // An explicit cast, which also gives NULL, or an error, for a value with more digits than the precision
+    static inline ColumnPtr decimal_from_checking_precision(const ColumnPtr& column, int precision, int scale,
+                                                            const uint8_t* input_nulls = nullptr) {
+        return _decimal_from_any_scale(column, precision, scale, input_nulls, true);
+    }
+
+    static inline ColumnPtr _decimal_from_any_scale(const ColumnPtr& column, int precision, int scale,
+                                                    const uint8_t* input_nulls, bool check_precision) {
         if (scale == 0) {
-            return _decimal_from<true>(column, precision, scale);
+            return _decimal_from<true>(column, precision, scale, input_nulls, check_precision);
         } else {
-            return _decimal_from<false>(column, precision, scale);
+            return _decimal_from<false>(column, precision, scale, input_nulls, check_precision);
         }
     }
 
     template <bool ZeroScale>
-    static inline ColumnPtr _decimal_from(const ColumnPtr& column, int precision, int scale) {
+    static inline ColumnPtr _decimal_from(const ColumnPtr& column, int precision, int scale, const uint8_t* input_nulls,
+                                          bool check_precision) {
         const auto num_rows = column->size();
         typename DecimalColumnType::MutablePtr result = DecimalColumnType::create(precision, scale, num_rows);
         const auto data = &ColumnHelper::cast_to_raw<NonDecimalType>(column.get())->immutable_data().front();
@@ -225,9 +283,12 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, NonDecimalType, Decimal
             }
 
             if constexpr (check_overflow<overflow_mode>) {
+                overflow = overflow || (check_precision && DecimalV3Cast::exceeds_precision(result_data[i], precision));
                 if (overflow) {
                     if constexpr (error_if_overflow<overflow_mode>) {
-                        throw std::overflow_error("The type cast from other types to decimal overflows");
+                        if (!is_null_input_row(input_nulls, i)) {
+                            throw std::overflow_error("The type cast from other types to decimal overflows");
+                        }
                     } else {
                         static_assert(null_if_overflow<overflow_mode>);
                         has_null = true;
@@ -245,7 +306,7 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, NonDecimalType, Decimal
         }
     }
 
-    static inline ColumnPtr decimal_to(const ColumnPtr& column) {
+    static inline ColumnPtr decimal_to(const ColumnPtr& column, const uint8_t* input_nulls = nullptr) {
         const auto num_rows = column->size();
         typename NonDecimalColumnType::MutablePtr result = NonDecimalColumnType::create();
         result->resize(num_rows);
@@ -335,7 +396,9 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, NonDecimalType, Decimal
             if (check_overflow<overflow_mode>) {
                 if (overflow) {
                     if constexpr (error_if_overflow<overflow_mode>) {
-                        throw std::overflow_error("The type cast from decimal to other types overflows");
+                        if (!is_null_input_row(input_nulls, i)) {
+                            throw std::overflow_error("The type cast from decimal to other types overflows");
+                        }
                     } else {
                         static_assert(null_if_overflow<overflow_mode>);
                         nulls[i] = DATUM_NULL;
@@ -362,7 +425,19 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, StringType, DecimalLTGu
     using StringCppType = RunTimeCppType<StringType>;
     using StringColumnType = RunTimeColumnType<StringType>;
 
-    static inline ColumnPtr decimal_from(const ColumnPtr& column, int precision, int scale) {
+    static inline ColumnPtr decimal_from(const ColumnPtr& column, int precision, int scale,
+                                         const uint8_t* input_nulls = nullptr) {
+        return _decimal_from(column, precision, scale, input_nulls, false);
+    }
+
+    // An explicit cast, which also gives NULL, or an error, for a value with more digits than the precision
+    static inline ColumnPtr decimal_from_checking_precision(const ColumnPtr& column, int precision, int scale,
+                                                            const uint8_t* input_nulls = nullptr) {
+        return _decimal_from(column, precision, scale, input_nulls, true);
+    }
+
+    static inline ColumnPtr _decimal_from(const ColumnPtr& column, int precision, int scale, const uint8_t* input_nulls,
+                                          bool check_precision) {
         const auto num_rows = column->size();
         typename DecimalColumnType::MutablePtr result = DecimalColumnType::create(precision, scale, num_rows);
         auto result_data = &ColumnHelper::cast_to_raw<DecimalType>(result.get())->get_data().front();
@@ -380,9 +455,12 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, StringType, DecimalLTGu
             auto overflow = DecimalV3Cast::from_string<DecimalCppType>(
                     &result_data[i], decimal_precision_limit<DecimalCppType>, scale, slice.data, slice.size);
             if constexpr (check_overflow<overflow_mode>) {
+                overflow = overflow || (check_precision && DecimalV3Cast::exceeds_precision(result_data[i], precision));
                 if (overflow) {
                     if constexpr (error_if_overflow<overflow_mode>) {
-                        throw std::overflow_error("The type cast from string to decimal overflows");
+                        if (!is_null_input_row(input_nulls, i)) {
+                            throw std::overflow_error("The type cast from string to decimal overflows");
+                        }
                     } else {
                         static_assert(null_if_overflow<overflow_mode>);
                         has_null = true;
@@ -399,14 +477,14 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, StringType, DecimalLTGu
         }
     }
 
-    static inline ColumnPtr decimal_to(const ColumnPtr& column) {
+    static inline ColumnPtr decimal_to(const ColumnPtr& column, const uint8_t* /*input_nulls*/ = nullptr) {
         const auto num_rows = column->size();
         auto result = BinaryColumn::create();
         auto& bytes = result->get_bytes();
         auto& offsets = result->get_offset();
-        raw::make_room(&offsets, num_rows + 1);
-        offsets[0] = 0;
         size_t max_length = decimal_precision_limit<DecimalCppType> + 4;
+        offsets.make_room(num_rows + 1, num_rows * max_length);
+        offsets.set(0, 0);
         bytes.resize(num_rows * max_length);
         auto bytes_data = &bytes.front();
         auto data_column = ColumnHelper::cast_to_raw<DecimalType>(column);
@@ -418,7 +496,7 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, StringType, DecimalLTGu
             auto s = DecimalV3Cast::to_string<DecimalCppType>(data[i], precision, scale);
             strings::memcpy_inlined(bytes_data + bytes_off, s.data(), s.size());
             bytes_off += s.size();
-            offsets[i + 1] = bytes_off;
+            offsets.set(i + 1, bytes_off);
         }
         bytes.resize(bytes_off);
         return result;
@@ -443,9 +521,10 @@ inline static bool convert_variant_decimal(SrcType src_value, int src_scale, Dst
     }
 }
 
+// check_precision: an explicit cast also overflows for a value with more digits than the precision
 template <typename DecimalCppType>
 inline static StatusOr<bool> cast_variant_to_decimal(DecimalCppType* dst_value, const VariantValue& variant,
-                                                     int precision, int scale) {
+                                                     int precision, int scale, bool check_precision = false) {
     if (scale < 0 || precision <= 0 || scale > precision || scale > decimal_precision_limit<DecimalCppType> ||
         precision > decimal_precision_limit<DecimalCppType>) {
         return Status::InvalidArgument(
@@ -547,7 +626,7 @@ inline static StatusOr<bool> cast_variant_to_decimal(DecimalCppType* dst_value, 
                                                 logical_type_to_string(decimal_type)));
     }
 
-    return overflow;
+    return overflow || (check_precision && DecimalV3Cast::exceeds_precision(*dst_value, precision));
 }
 template <OverflowMode overflow_mode, LogicalType DecimalType, LogicalType VariantType>
 struct DecimalNonDecimalCast<overflow_mode, DecimalType, VariantType, DecimalLTGuard<DecimalType>,
@@ -555,7 +634,19 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, VariantType, DecimalLTG
     using DecimalCppType = RunTimeCppType<DecimalType>;
     using DecimalColumnType = RunTimeColumnType<DecimalType>;
 
-    static inline ColumnPtr decimal_from(const ColumnPtr& column, int precision, int scale) {
+    static inline ColumnPtr decimal_from(const ColumnPtr& column, int precision, int scale,
+                                         const uint8_t* input_nulls = nullptr) {
+        return _decimal_from(column, precision, scale, input_nulls, false);
+    }
+
+    // An explicit cast, which also gives NULL, or an error, for a value with more digits than the precision
+    static inline ColumnPtr decimal_from_checking_precision(const ColumnPtr& column, int precision, int scale,
+                                                            const uint8_t* input_nulls = nullptr) {
+        return _decimal_from(column, precision, scale, input_nulls, true);
+    }
+
+    static inline ColumnPtr _decimal_from(const ColumnPtr& column, int precision, int scale, const uint8_t* input_nulls,
+                                          bool check_precision) {
         const auto num_rows = column->size();
         typename DecimalColumnType::MutablePtr result = DecimalColumnType::create(precision, scale, num_rows);
         auto result_data = &ColumnHelper::cast_to_raw<DecimalType>(result.get())->get_data().front();
@@ -570,6 +661,14 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, VariantType, DecimalLTG
 
         const auto variant_column = ColumnHelper::cast_to_raw<VariantType>(column);
         for (auto i = 0; i < num_rows; ++i) {
+            // The value under a NULL row is not looked at: it may not convert, or not fit the precision
+            if (is_null_input_row(input_nulls, i)) {
+                if constexpr (check_overflow<overflow_mode>) {
+                    has_null = true;
+                    nulls[i] = DATUM_NULL;
+                }
+                continue;
+            }
             const size_t variant_row = column->is_constant() ? 0 : i;
             VariantRowRef row_ref;
             VariantRowValue variant_buffer;
@@ -595,7 +694,8 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, VariantType, DecimalLTG
                 }
             }
 
-            auto overflow = cast_variant_to_decimal<DecimalCppType>(&result_data[i], value, precision, scale);
+            auto overflow =
+                    cast_variant_to_decimal<DecimalCppType>(&result_data[i], value, precision, scale, check_precision);
             if (!overflow.ok()) {
                 throw std::runtime_error(overflow.status().to_string());
             }
@@ -640,13 +740,59 @@ struct DecimalFrom {
     }
 };
 
+// An explicit cast to a DECIMAL, which also gives NULL, or an error, for a value with more digits than the precision
+template <OverflowMode overflow_mode>
+struct DecimalToDecimalCheckingPrecision {
+    template <LogicalType Type, LogicalType ResultType, typename... Args>
+    static inline ColumnPtr evaluate(const ColumnPtr& column, Args&&... args) {
+        return DecimalDecimalCast<overflow_mode, Type, ResultType>::evaluate_checking_precision(
+                column, std::forward<Args>(args)...);
+    }
+};
+
+template <OverflowMode overflow_mode>
+struct DecimalFromCheckingPrecision {
+    template <LogicalType Type, LogicalType ResultType, typename... Args>
+    static inline ColumnPtr evaluate(const ColumnPtr& column, Args&&... args) {
+        return DecimalNonDecimalCast<overflow_mode, ResultType, Type>::decimal_from_checking_precision(
+                column, std::forward<Args>(args)...);
+    }
+};
+
 // cast: convert to other types from decimal type
 template <OverflowMode overflow_mode>
 struct DecimalTo {
-    template <LogicalType Type, LogicalType ResultType>
-    static inline ColumnPtr evaluate(const ColumnPtr& column) {
-        return DecimalNonDecimalCast<overflow_mode, Type, ResultType>::decimal_to(column);
+    template <LogicalType Type, LogicalType ResultType, typename... Args>
+    static inline ColumnPtr evaluate(const ColumnPtr& column, Args&&... args) {
+        return DecimalNonDecimalCast<overflow_mode, Type, ResultType>::decimal_to(column, std::forward<Args>(args)...);
     }
 };
+
+// Drives a decimal cast op (DecimalFrom, DecimalTo, DecimalToDecimal) under REPORT_ERROR.
+// VectorizedUnaryFunction hands the op only the data column of a nullable input, so the op would also check the
+// undefined data slot of a null row and raise a spurious overflow error. Pass the input's null flags down instead,
+// so the op reports an overflow only for a non-null row.
+template <typename CastOp>
+class NullAwareReportErrorDecimalCastFunction {
+public:
+    template <LogicalType Type, LogicalType ResultType, typename... Args>
+    static ColumnPtr evaluate(const ColumnPtr& column, const Args&... args) {
+        if (column->is_constant() || !column->has_null()) {
+            return VectorizedUnaryFunction<CastOp>::template evaluate<Type, ResultType>(column, args...);
+        }
+        const auto* nullable = down_cast<const NullableColumn*>(column.get());
+        // Copy the null flags as DealNullableColumnUnaryFunction does: NullableColumn::create takes the null column
+        // without copy-on-write, so sharing it would let a later in-place write to the result's nulls reach the input.
+        NullColumnPtr null_column = NullColumn::static_pointer_cast(nullable->null_column()->clone());
+        ColumnPtr result = CastOp::template evaluate<Type, ResultType>(nullable->data_column(), args...,
+                                                                       null_column->immutable_data().data());
+        return FunctionHelper::merge_column_and_null_column(std::move(result), std::move(null_column));
+    }
+};
+
+template <template <OverflowMode> class CastOp, OverflowMode overflow_mode>
+using VectorizedDecimalCastFunction = std::conditional_t<error_if_overflow<overflow_mode>,
+                                                         NullAwareReportErrorDecimalCastFunction<CastOp<overflow_mode>>,
+                                                         VectorizedUnaryFunction<CastOp<overflow_mode>>>;
 
 } // namespace starrocks

@@ -1,0 +1,17 @@
+-- name: test_paimon_system_table_routing
+function: create_catalog("paimon_matrix_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
+set paimon_reader_mode = 'auto';
+select count(*) from paimon_matrix_${uuid0}.paimon_test.`pk_deduplicate_parquet_v1$snapshots`;
+function: assert_paimon_reader("select count(*) from paimon_matrix_${uuid0}.paimon_test.`pk_deduplicate_parquet_v1$snapshots`", "pk_deduplicate_parquet_v1$snapshots", "jni")
+select count(*) from paimon_matrix_${uuid0}.paimon_test.`pk_deduplicate_parquet_v1$schemas`;
+function: assert_paimon_reader("select count(*) from paimon_matrix_${uuid0}.paimon_test.`pk_deduplicate_parquet_v1$schemas`", "pk_deduplicate_parquet_v1$schemas", "jni")
+set paimon_reader_mode = 'jni';
+select count(*) from paimon_matrix_${uuid0}.paimon_test.`pk_deduplicate_parquet_v1$snapshots`;
+function: assert_paimon_reader("select count(*) from paimon_matrix_${uuid0}.paimon_test.`pk_deduplicate_parquet_v1$snapshots`", "pk_deduplicate_parquet_v1$snapshots", "jni")
+select count(*) from paimon_matrix_${uuid0}.paimon_test.`pk_deduplicate_parquet_v1$schemas`;
+function: assert_paimon_reader("select count(*) from paimon_matrix_${uuid0}.paimon_test.`pk_deduplicate_parquet_v1$schemas`", "pk_deduplicate_parquet_v1$schemas", "jni")
+set paimon_reader_mode = 'native';
+function: assert_query_error_contains("select count(*) from paimon_matrix_${uuid0}.paimon_test.`pk_deduplicate_parquet_v1$snapshots`", "SYSTEM_SPLIT")
+function: assert_query_error_contains("select count(*) from paimon_matrix_${uuid0}.paimon_test.`pk_deduplicate_parquet_v1$schemas`", "SYSTEM_SPLIT")
+set catalog default_catalog;
+drop catalog paimon_matrix_${uuid0};

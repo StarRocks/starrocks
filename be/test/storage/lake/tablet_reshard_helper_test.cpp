@@ -22,7 +22,10 @@
 #include <optional>
 #include <random>
 
+#include "base/testutil/assert.h"
 #include "storage/datum_variant.h"
+#include "storage/lake/fixed_location_provider.h"
+#include "storage/lake/tablet_manager.h"
 #include "storage/types.h"
 #include "storage/variant_tuple.h"
 
@@ -205,8 +208,8 @@ TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_covers_ssts) {
     {
         auto* op_write = txn_log.mutable_op_write();
         auto* rowset = op_write->mutable_rowset();
-        rowset->add_segments("seg1.dat");
-        rowset->add_segments("seg2.dat");
+        rowset->add_segment_metas()->set_filename("seg1.dat");
+        rowset->add_segment_metas()->set_filename("seg2.dat");
         auto* del = rowset->add_del_files();
         del->set_name("del1.dat");
 
@@ -222,7 +225,7 @@ TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_covers_ssts) {
     {
         auto* op_compaction = txn_log.mutable_op_compaction();
         auto* output_rowset = op_compaction->mutable_output_rowset();
-        output_rowset->add_segments("compact_seg.dat");
+        output_rowset->add_segment_metas()->set_filename("compact_seg.dat");
 
         op_compaction->mutable_output_sstable()->set_filename("output.sst");
         op_compaction->mutable_output_sstable()->set_shared(false);
@@ -243,7 +246,7 @@ TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_covers_ssts) {
     {
         auto* op_schema_change = txn_log.mutable_op_schema_change();
         auto* rowset = op_schema_change->add_rowsets();
-        rowset->add_segments("sc_seg.dat");
+        rowset->add_segment_metas()->set_filename("sc_seg.dat");
         auto* del = rowset->add_del_files();
         del->set_name("sc_del.dat");
         auto& delvec_file = (*op_schema_change->mutable_delvec_meta()->mutable_version_to_file())[1];
@@ -258,9 +261,9 @@ TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_covers_ssts) {
     {
         const auto& op_write = txn_log.op_write();
         // Rowset shared_segments
-        ASSERT_EQ(op_write.rowset().shared_segments_size(), 2);
-        EXPECT_TRUE(op_write.rowset().shared_segments(0));
-        EXPECT_TRUE(op_write.rowset().shared_segments(1));
+        ASSERT_EQ(op_write.rowset().segment_metas_size(), 2);
+        EXPECT_TRUE(op_write.rowset().segment_metas(0).shared());
+        EXPECT_TRUE(op_write.rowset().segment_metas(1).shared());
         // Del files
         EXPECT_TRUE(op_write.rowset().del_files(0).shared());
         // SSTs in OpWrite
@@ -273,8 +276,8 @@ TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_covers_ssts) {
     {
         const auto& op_compaction = txn_log.op_compaction();
         // Output rowset shared_segments
-        ASSERT_EQ(op_compaction.output_rowset().shared_segments_size(), 1);
-        EXPECT_TRUE(op_compaction.output_rowset().shared_segments(0));
+        ASSERT_EQ(op_compaction.output_rowset().segment_metas_size(), 1);
+        EXPECT_TRUE(op_compaction.output_rowset().segment_metas(0).shared());
         // Output sstable
         EXPECT_TRUE(op_compaction.output_sstable().shared());
         // Output sstables (repeated)
@@ -289,8 +292,8 @@ TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_covers_ssts) {
     // Verify OpSchemaChange
     {
         const auto& op_schema_change = txn_log.op_schema_change();
-        ASSERT_EQ(op_schema_change.rowsets(0).shared_segments_size(), 1);
-        EXPECT_TRUE(op_schema_change.rowsets(0).shared_segments(0));
+        ASSERT_EQ(op_schema_change.rowsets(0).segment_metas_size(), 1);
+        EXPECT_TRUE(op_schema_change.rowsets(0).segment_metas(0).shared());
         EXPECT_TRUE(op_schema_change.rowsets(0).del_files(0).shared());
         const auto& vtf = op_schema_change.delvec_meta().version_to_file();
         auto it = vtf.find(1);
@@ -299,25 +302,24 @@ TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_covers_ssts) {
     }
 }
 
-// Verify that set_all_data_files_shared populates op_write.shared_dels (parallel to
-// op_write.dels) so that new del files produced by an in-flight write that is
-// cross-published during tablet split are persisted with shared=true in the child
-// tablets' rowset.del_files.
-TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_populates_shared_dels) {
+// Verify that set_all_data_files_shared marks every op_write.dels_meta[].shared so that
+// new del files produced by an in-flight write that is cross-published during tablet
+// split are persisted with shared=true in the child tablets' rowset.del_files.
+TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_marks_dels_meta_shared) {
     TxnLogPB txn_log;
     auto* op_write = txn_log.mutable_op_write();
-    op_write->add_dels("del1.del");
-    op_write->add_dels("del2.del");
-    op_write->add_dels("del3.del");
-    // Start with shared_dels empty (pre-split state).
-    ASSERT_EQ(op_write->shared_dels_size(), 0);
+    op_write->add_dels_meta()->set_name("del1.del");
+    op_write->add_dels_meta()->set_name("del2.del");
+    op_write->add_dels_meta()->set_name("del3.del");
+    // Start with each del's shared flag unset (pre-split state).
+    ASSERT_FALSE(op_write->dels_meta(0).shared());
 
     set_all_data_files_shared(&txn_log);
 
-    ASSERT_EQ(txn_log.op_write().shared_dels_size(), 3);
-    EXPECT_TRUE(txn_log.op_write().shared_dels(0));
-    EXPECT_TRUE(txn_log.op_write().shared_dels(1));
-    EXPECT_TRUE(txn_log.op_write().shared_dels(2));
+    ASSERT_EQ(txn_log.op_write().dels_meta_size(), 3);
+    EXPECT_TRUE(txn_log.op_write().dels_meta(0).shared());
+    EXPECT_TRUE(txn_log.op_write().dels_meta(1).shared());
+    EXPECT_TRUE(txn_log.op_write().dels_meta(2).shared());
 }
 
 // Verify that set_all_data_files_shared marks every SST-related field inside each
@@ -334,7 +336,7 @@ TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_covers_parallel_c
         auto* subtask = op_parallel->add_subtask_compactions();
 
         auto* output_rowset = subtask->mutable_output_rowset();
-        output_rowset->add_segments("sub_seg.dat");
+        output_rowset->add_segment_metas()->set_filename("sub_seg.dat");
         auto* del = output_rowset->add_del_files();
         del->set_name("sub_del.dat");
 
@@ -362,8 +364,8 @@ TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_covers_parallel_c
     ASSERT_EQ(txn_log.op_parallel_compaction().subtask_compactions_size(), 2);
     for (const auto& subtask : txn_log.op_parallel_compaction().subtask_compactions()) {
         // Nested rowset data files
-        ASSERT_EQ(subtask.output_rowset().shared_segments_size(), 1);
-        EXPECT_TRUE(subtask.output_rowset().shared_segments(0));
+        ASSERT_EQ(subtask.output_rowset().segment_metas_size(), 1);
+        EXPECT_TRUE(subtask.output_rowset().segment_metas(0).shared());
         EXPECT_TRUE(subtask.output_rowset().del_files(0).shared());
         // Nested SST fields
         EXPECT_TRUE(subtask.output_sstable().shared());
@@ -394,14 +396,14 @@ TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_covers_op_replica
         auto* op_write = op_replication->add_op_writes();
 
         auto* rowset = op_write->mutable_rowset();
-        rowset->add_segments("rep_seg.dat");
+        rowset->add_segment_metas()->set_filename("rep_seg.dat");
         auto* del = rowset->add_del_files();
         del->set_name("rep_existing.del");
 
-        op_write->add_dels("rep_new1.del");
-        op_write->add_dels("rep_new2.del");
+        op_write->add_dels_meta()->set_name("rep_new1.del");
+        op_write->add_dels_meta()->set_name("rep_new2.del");
         // shared_dels starts empty — must be populated by set_all_data_files_shared.
-        ASSERT_EQ(op_write->shared_dels_size(), 0);
+        ASSERT_FALSE(op_write->dels_meta(0).shared());
 
         auto* sst = op_write->add_ssts();
         sst->set_name("rep_sst.sst");
@@ -413,13 +415,13 @@ TEST_F(TabletReshardHelperTest, test_set_all_data_files_shared_covers_op_replica
     ASSERT_EQ(txn_log.op_replication().op_writes_size(), 2);
     for (const auto& op_write : txn_log.op_replication().op_writes()) {
         // Rowset segment & existing del_file shared flags
-        ASSERT_EQ(op_write.rowset().shared_segments_size(), 1);
-        EXPECT_TRUE(op_write.rowset().shared_segments(0));
+        ASSERT_EQ(op_write.rowset().segment_metas_size(), 1);
+        EXPECT_TRUE(op_write.rowset().segment_metas(0).shared());
         EXPECT_TRUE(op_write.rowset().del_files(0).shared());
         // New-del shared_dels parallel to dels
-        ASSERT_EQ(op_write.shared_dels_size(), 2);
-        EXPECT_TRUE(op_write.shared_dels(0));
-        EXPECT_TRUE(op_write.shared_dels(1));
+        ASSERT_EQ(op_write.dels_meta_size(), 2);
+        EXPECT_TRUE(op_write.dels_meta(0).shared());
+        EXPECT_TRUE(op_write.dels_meta(1).shared());
         // ssts shared flag
         ASSERT_EQ(op_write.ssts_size(), 1);
         EXPECT_TRUE(op_write.ssts(0).shared());
@@ -466,6 +468,46 @@ TEST_F(TabletReshardHelperTest, test_update_rowset_data_stats_clamps_num_dels_to
     EXPECT_EQ(1, child.num_dels());
 }
 
+// An interior sibling retains the legacy singleton virtual-share allocation. The appliers key a
+// rowset's presence off its segments, so a sibling that may own rows is not harmed by drawing a zero
+// share of a counter. This used to round up to 1 to keep the rowset alive, which over-counted by up
+// to split_count - 1 rows.
+TEST_F(TabletReshardHelperTest, test_update_rowset_data_stats_interior_rowset_apportions_plainly) {
+    // 1 row split 4 ways: index 0 gets the row, indexes 1..3 get zero, and the sum stays exact.
+    RowsetMetadataPB rowset;
+    rowset.set_num_rows(1);
+    rowset.set_data_size(512);
+
+    std::vector<int64_t> rows;
+    int64_t total_rows = 0;
+    for (int i = 0; i < 4; ++i) {
+        RowsetMetadataPB child = rowset;
+        update_rowset_data_stats(&child, /*split_count=*/4, /*split_index=*/i);
+        rows.push_back(child.num_rows());
+        total_rows += child.num_rows();
+    }
+    EXPECT_THAT(rows, ::testing::ElementsAre(1, 0, 0, 0));
+    EXPECT_EQ(1, total_rows) << "the siblings' shares must still sum to the source";
+}
+
+// Interior apportionment conserves exactly: the siblings' shares sum to the source.
+TEST_F(TabletReshardHelperTest, test_update_rowset_data_stats_conserves_when_rows_exceed_split_count) {
+    RowsetMetadataPB rowset;
+    rowset.set_num_rows(10);
+    rowset.set_data_size(1000);
+
+    int64_t total_rows = 0;
+    int64_t total_size = 0;
+    for (int i = 0; i < 4; ++i) {
+        RowsetMetadataPB child = rowset;
+        update_rowset_data_stats(&child, /*split_count=*/4, /*split_index=*/i);
+        total_rows += child.num_rows();
+        total_size += child.data_size();
+    }
+    EXPECT_EQ(10, total_rows);
+    EXPECT_EQ(1000, total_size);
+}
+
 // Verify update_txn_log_data_stats scales num_dels across every op_* branch that already
 // scales num_rows / data_size (op_write / op_compaction / op_schema_change / op_replication /
 // op_parallel_compaction). Parallel tests pin down the set of branches that produce output
@@ -507,6 +549,115 @@ TEST_F(TabletReshardHelperTest, test_update_rowset_data_stats_skips_when_num_del
 
     update_rowset_data_stats(&rowset, /*split_count=*/2, /*split_index=*/0);
     EXPECT_FALSE(rowset.has_num_dels());
+}
+
+TEST_F(TabletReshardHelperTest, test_update_rowset_data_stats_basic) {
+    RowsetMetadataPB rowset;
+    rowset.set_num_rows(100);
+    rowset.set_data_size(1000);
+
+    // Split into 3, index 0: gets remainder
+    update_rowset_data_stats(&rowset, 3, 0);
+    EXPECT_EQ(34, rowset.num_rows());   // 100/3=33, 100%3=1, index 0 < 1 => +1
+    EXPECT_EQ(334, rowset.data_size()); // 1000/3=333, 1000%3=1, index 0 < 1 => +1
+}
+
+TEST_F(TabletReshardHelperTest, test_update_rowset_data_stats_remainder_distribution) {
+    // Verify that splitting 10 rows into 3 tablets gives 4+3+3 = 10
+    int64_t total_rows = 0;
+    int64_t total_size = 0;
+    for (int32_t i = 0; i < 3; i++) {
+        RowsetMetadataPB rowset;
+        rowset.set_num_rows(10);
+        rowset.set_data_size(100);
+        update_rowset_data_stats(&rowset, 3, i);
+        total_rows += rowset.num_rows();
+        total_size += rowset.data_size();
+    }
+    EXPECT_EQ(10, total_rows);
+    EXPECT_EQ(100, total_size);
+}
+
+TEST_F(TabletReshardHelperTest, test_update_rowset_data_stats_exact_division) {
+    RowsetMetadataPB rowset;
+    rowset.set_num_rows(9);
+    rowset.set_data_size(300);
+
+    update_rowset_data_stats(&rowset, 3, 0);
+    EXPECT_EQ(3, rowset.num_rows());
+    EXPECT_EQ(100, rowset.data_size());
+}
+
+TEST_F(TabletReshardHelperTest, test_update_rowset_data_stats_split_count_one) {
+    RowsetMetadataPB rowset;
+    rowset.set_num_rows(100);
+    rowset.set_data_size(1000);
+
+    update_rowset_data_stats(&rowset, 1, 0);
+    EXPECT_EQ(100, rowset.num_rows());
+    EXPECT_EQ(1000, rowset.data_size());
+}
+
+TEST_F(TabletReshardHelperTest, test_update_rowset_data_stats_split_count_zero) {
+    RowsetMetadataPB rowset;
+    rowset.set_num_rows(100);
+    rowset.set_data_size(1000);
+
+    update_rowset_data_stats(&rowset, 0, 0);
+    EXPECT_EQ(100, rowset.num_rows());
+    EXPECT_EQ(1000, rowset.data_size());
+}
+
+TEST_F(TabletReshardHelperTest, test_update_txn_log_data_stats_all_op_types) {
+    TxnLogPB txn_log;
+    txn_log.set_tablet_id(1);
+    txn_log.set_txn_id(1000);
+
+    // op_write
+    auto* op_write_rowset = txn_log.mutable_op_write()->mutable_rowset();
+    op_write_rowset->set_num_rows(10);
+    op_write_rowset->set_data_size(100);
+
+    // op_compaction
+    auto* op_compaction_rowset = txn_log.mutable_op_compaction()->mutable_output_rowset();
+    op_compaction_rowset->set_num_rows(20);
+    op_compaction_rowset->set_data_size(200);
+
+    // op_schema_change
+    auto* schema_change_rowset = txn_log.mutable_op_schema_change()->add_rowsets();
+    schema_change_rowset->set_num_rows(30);
+    schema_change_rowset->set_data_size(300);
+
+    // op_replication
+    auto* repl_rowset = txn_log.mutable_op_replication()->add_op_writes()->mutable_rowset();
+    repl_rowset->set_num_rows(40);
+    repl_rowset->set_data_size(400);
+
+    // op_parallel_compaction
+    auto* parallel_rowset =
+            txn_log.mutable_op_parallel_compaction()->add_subtask_compactions()->mutable_output_rowset();
+    parallel_rowset->set_num_rows(50);
+    parallel_rowset->set_data_size(500);
+
+    // split_count=3, split_index=0 (gets extra remainder)
+    update_txn_log_data_stats(&txn_log, 3, 0);
+
+    EXPECT_EQ(4, txn_log.op_write().rowset().num_rows());               // 10/3=3 + (0<1?1:0) = 4
+    EXPECT_EQ(34, txn_log.op_write().rowset().data_size());             // 100/3=33 + (0<1?1:0) = 34
+    EXPECT_EQ(7, txn_log.op_compaction().output_rowset().num_rows());   // 20/3=6 + (0<2?1:0) = 7
+    EXPECT_EQ(67, txn_log.op_compaction().output_rowset().data_size()); // 200/3=66 + (0<2?1:0) = 67
+    EXPECT_EQ(10, txn_log.op_schema_change().rowsets(0).num_rows());
+    EXPECT_EQ(100, txn_log.op_schema_change().rowsets(0).data_size());
+    EXPECT_EQ(14, txn_log.op_replication().op_writes(0).rowset().num_rows());   // 40/3=13 + (0<1?1:0) = 14
+    EXPECT_EQ(134, txn_log.op_replication().op_writes(0).rowset().data_size()); // 400/3=133 + (0<1?1:0) = 134
+    EXPECT_EQ(17, txn_log.op_parallel_compaction()
+                          .subtask_compactions(0)
+                          .output_rowset()
+                          .num_rows()); // 50/3=16 + (0<2?1:0) = 17
+    EXPECT_EQ(167, txn_log.op_parallel_compaction()
+                           .subtask_compactions(0)
+                           .output_rowset()
+                           .data_size()); // 500/3=166 + (0<2?1:0) = 167
 }
 
 // ---------------------------------------------------------------------------
@@ -554,85 +705,6 @@ bool ranges_pb_equal(const TabletRangePB& a, const TabletRangePB& b) {
 }
 
 } // namespace
-
-// ranges_are_contiguous --------------------------------------------------------
-
-TEST_F(TabletReshardHelperTest, test_ranges_are_contiguous_overlap) {
-    EXPECT_TRUE(ranges_are_contiguous(co_range(0, 15), co_range(10, 20)));
-    EXPECT_TRUE(ranges_are_contiguous(co_range(10, 20), co_range(0, 15)));
-}
-
-TEST_F(TabletReshardHelperTest, test_ranges_are_contiguous_touching_included) {
-    // [0, 10] + [10, 20) → contiguous (10 is in left side).
-    EXPECT_TRUE(ranges_are_contiguous(make_range(0, true, 10, true), make_range(10, false, 20, false)));
-    // [0, 10) + [10, 20) → contiguous (10 is in right side, lower_included).
-    EXPECT_TRUE(ranges_are_contiguous(co_range(0, 10), co_range(10, 20)));
-    // Reverse argument order.
-    EXPECT_TRUE(ranges_are_contiguous(co_range(10, 20), co_range(0, 10)));
-}
-
-TEST_F(TabletReshardHelperTest, test_ranges_are_contiguous_touching_excluded) {
-    // [0, 10) + (10, 20) → gap at value 10 (excluded both sides).
-    EXPECT_FALSE(ranges_are_contiguous(co_range(0, 10), make_range(10, false, 20, false)));
-}
-
-TEST_F(TabletReshardHelperTest, test_ranges_are_contiguous_gap) {
-    EXPECT_FALSE(ranges_are_contiguous(co_range(0, 10), co_range(20, 30)));
-    EXPECT_FALSE(ranges_are_contiguous(co_range(20, 30), co_range(0, 10)));
-}
-
-TEST_F(TabletReshardHelperTest, test_ranges_are_contiguous_unbounded_same_side) {
-    // (-∞, 10) + (-∞, 20) → both reach -∞, overlap → contiguous.
-    EXPECT_TRUE(ranges_are_contiguous(co_range(std::nullopt, 10), co_range(std::nullopt, 20)));
-    // [10, +∞) + [20, +∞) → both reach +∞, overlap → contiguous.
-    EXPECT_TRUE(ranges_are_contiguous(make_range(10, true, std::nullopt, false),
-                                      make_range(20, true, std::nullopt, false)));
-}
-
-TEST_F(TabletReshardHelperTest, test_ranges_are_contiguous_unbounded_inner) {
-    // (-∞, +∞) covers everything, contiguous with anything non-empty.
-    EXPECT_TRUE(ranges_are_contiguous(make_range(std::nullopt, false, std::nullopt, false), co_range(0, 10)));
-    // (-∞, 10) + [20, +∞) → strict gap [10, 20).
-    EXPECT_FALSE(ranges_are_contiguous(co_range(std::nullopt, 10), make_range(20, true, std::nullopt, false)));
-    // (-∞, 10) + [10, +∞) → touch at 10, contiguous.
-    EXPECT_TRUE(ranges_are_contiguous(make_range(std::nullopt, false, 10, false),
-                                      make_range(10, true, std::nullopt, false)));
-}
-
-// sort_and_merge_adjacent_ranges -----------------------------------------------
-
-TEST_F(TabletReshardHelperTest, test_sort_and_merge_adjacent_basic) {
-    auto result = sort_and_merge_adjacent_ranges({co_range(20, 30), co_range(0, 10)});
-    ASSERT_TRUE(result.ok());
-    ASSERT_EQ(2u, result.value().size());
-    EXPECT_TRUE(ranges_pb_equal(co_range(0, 10), result.value()[0]));
-    EXPECT_TRUE(ranges_pb_equal(co_range(20, 30), result.value()[1]));
-}
-
-TEST_F(TabletReshardHelperTest, test_sort_and_merge_adjacent_overlapping) {
-    auto result = sort_and_merge_adjacent_ranges({co_range(5, 15), co_range(0, 10), co_range(12, 20)});
-    ASSERT_TRUE(result.ok());
-    // [0,15) ∪ [12,20) merge to [0,20). [5,15) overlaps with [0,15) → [0,15).
-    ASSERT_EQ(1u, result.value().size());
-    EXPECT_TRUE(ranges_pb_equal(co_range(0, 20), result.value()[0]));
-}
-
-TEST_F(TabletReshardHelperTest, test_sort_and_merge_adjacent_touching) {
-    // [0,10) and [10,20) touch at 10 with right side included → merge.
-    auto result = sort_and_merge_adjacent_ranges({co_range(10, 20), co_range(0, 10)});
-    ASSERT_TRUE(result.ok());
-    ASSERT_EQ(1u, result.value().size());
-    EXPECT_TRUE(ranges_pb_equal(co_range(0, 20), result.value()[0]));
-}
-
-TEST_F(TabletReshardHelperTest, test_sort_and_merge_adjacent_unbounded) {
-    auto result =
-            sort_and_merge_adjacent_ranges({co_range(std::nullopt, 10), make_range(10, true, std::nullopt, false)});
-    ASSERT_TRUE(result.ok());
-    ASSERT_EQ(1u, result.value().size());
-    EXPECT_FALSE(result.value()[0].has_lower_bound());
-    EXPECT_FALSE(result.value()[0].has_upper_bound());
-}
 
 // compute_disjoint_gaps_within --------------------------------------------------
 
@@ -733,34 +805,479 @@ TEST_F(TabletReshardHelperTest, test_compute_non_contributed_ranges_empty_childr
     EXPECT_FALSE(result.value()[0].has_upper_bound());
 }
 
-// effective_child_local_range --------------------------------------------------
+// effective_old_tablet_local_range --------------------------------------------------
 
-TEST_F(TabletReshardHelperTest, test_effective_child_local_range_rowset_present) {
+TEST_F(TabletReshardHelperTest, test_effective_old_tablet_local_range_rowset_present) {
     RowsetMetadataPB rowset;
     *rowset.mutable_range() = co_range(0, 10);
     TabletMetadataPB ctx;
     *ctx.mutable_range() = co_range(0, 30);
 
-    const auto& result = effective_child_local_range(rowset, ctx);
+    const auto& result = effective_old_tablet_local_range(rowset, ctx);
     EXPECT_TRUE(ranges_pb_equal(co_range(0, 10), result));
 }
 
-TEST_F(TabletReshardHelperTest, test_effective_child_local_range_rowset_absent_ctx_present) {
+TEST_F(TabletReshardHelperTest, test_effective_old_tablet_local_range_rowset_absent_ctx_present) {
     RowsetMetadataPB rowset; // no range
     TabletMetadataPB ctx;
     *ctx.mutable_range() = co_range(0, 30);
 
-    const auto& result = effective_child_local_range(rowset, ctx);
+    const auto& result = effective_old_tablet_local_range(rowset, ctx);
     EXPECT_TRUE(ranges_pb_equal(co_range(0, 30), result));
 }
 
-TEST_F(TabletReshardHelperTest, test_effective_child_local_range_both_absent) {
+TEST_F(TabletReshardHelperTest, test_effective_old_tablet_local_range_both_absent) {
     RowsetMetadataPB rowset;
     TabletMetadataPB ctx;
 
-    const auto& result = effective_child_local_range(rowset, ctx);
+    const auto& result = effective_old_tablet_local_range(rowset, ctx);
     EXPECT_FALSE(result.has_lower_bound());
     EXPECT_FALSE(result.has_upper_bound());
+}
+
+// union_range -----------------------------------------------------------------
+
+TEST_F(TabletReshardHelperTest, test_union_range_equal_bound_included_excluded) {
+    const auto a = make_range(10, /*lower_included=*/true, 20, /*upper_included=*/false);
+    const auto b = make_range(10, /*lower_included=*/false, 20, /*upper_included=*/true);
+
+    ASSIGN_OR_ABORT(auto result, union_range(a, b));
+    // Lower: equal values, included = true || false = true
+    EXPECT_TRUE(result.lower_bound_included());
+    // Upper: equal values, included = false || true = true
+    EXPECT_TRUE(result.upper_bound_included());
+}
+
+TEST_F(TabletReshardHelperTest, test_union_range_one_side_unbounded) {
+    // a has no lower_bound (unbounded)
+    const auto a = make_range(std::nullopt, /*lower_included=*/false, 20, /*upper_included=*/false);
+    const auto b = make_range(10, /*lower_included=*/true, 30, /*upper_included=*/true);
+
+    ASSIGN_OR_ABORT(auto result, union_range(a, b));
+    // Lower: a is unbounded -> result lower is unbounded
+    EXPECT_FALSE(result.has_lower_bound());
+    // Upper: a=20 exclusive, b=30 inclusive -> take larger = 30 inclusive
+    ASSERT_TRUE(result.has_upper_bound());
+    EXPECT_TRUE(result.upper_bound_included());
+}
+
+TEST_F(TabletReshardHelperTest, test_union_range_both_unbounded) {
+    TabletRangePB a; // fully unbounded
+    TabletRangePB b; // fully unbounded
+
+    ASSIGN_OR_ABORT(auto result, union_range(a, b));
+    EXPECT_FALSE(result.has_lower_bound());
+    EXPECT_FALSE(result.has_upper_bound());
+}
+
+TEST_F(TabletReshardHelperTest, test_union_range_unequal_bounds) {
+    const auto a = make_range(5, /*lower_included=*/true, 15, /*upper_included=*/false);
+    const auto b = make_range(10, /*lower_included=*/true, 25, /*upper_included=*/true);
+
+    ASSIGN_OR_ABORT(auto result, union_range(a, b));
+    // Lower: take smaller = 5, included from a = true
+    ASSERT_TRUE(result.has_lower_bound());
+    EXPECT_TRUE(result.lower_bound_included());
+    // Upper: take larger = 25, included from b = true
+    ASSERT_TRUE(result.has_upper_bound());
+    EXPECT_TRUE(result.upper_bound_included());
+
+    // Verify the values
+    VariantTuple lower;
+    ASSERT_OK(lower.from_proto(result.lower_bound()));
+    VariantTuple expected_lower;
+    ASSERT_OK(expected_lower.from_proto(a.lower_bound()));
+    EXPECT_EQ(0, lower.compare(expected_lower));
+
+    VariantTuple upper;
+    ASSERT_OK(upper.from_proto(result.upper_bound()));
+    VariantTuple expected_upper;
+    ASSERT_OK(expected_upper.from_proto(b.upper_bound()));
+    EXPECT_EQ(0, upper.compare(expected_upper));
+}
+
+// -----------------------------------------------------------------------------
+// Per-segment shared refactor: set_non_segment_files_shared / rowset uid helpers /
+// the segment+non-segment wrapper.
+// -----------------------------------------------------------------------------
+
+TEST_F(TabletReshardHelperTest, SetNonSegmentFilesShared_leaves_segments_untouched) {
+    TabletMetadataPB md;
+    auto* rs = md.add_rowsets();
+    {
+        auto* sm = rs->add_segment_metas();
+        sm->set_filename("seg0");
+        sm->set_shared(false);
+    }
+    {
+        auto* sm = rs->add_segment_metas();
+        sm->set_filename("seg1");
+        sm->set_shared(false);
+    }
+    auto& dv = (*md.mutable_delvec_meta()->mutable_version_to_file())[1];
+    dv.set_name("dv1");
+    dv.set_shared(false);
+
+    set_non_segment_files_shared(&md);
+
+    // shared_segments left untouched (caller handles per-segment).
+    EXPECT_FALSE(rs->segment_metas(0).shared());
+    EXPECT_FALSE(rs->segment_metas(1).shared());
+    // non-segment file (delvec) flipped to shared.
+    EXPECT_TRUE(md.delvec_meta().version_to_file().at(1).shared());
+}
+
+TEST_F(TabletReshardHelperTest, SetAllDataFilesShared_TabletMetadata_shares_segments_and_non_segment) {
+    TabletMetadataPB md;
+    auto* rs = md.add_rowsets();
+    {
+        auto* sm = rs->add_segment_metas();
+        sm->set_filename("seg0");
+        sm->set_shared(false);
+    }
+    auto* del = rs->add_del_files();
+    del->set_name("del0");
+    del->set_shared(false);
+    auto& dv = (*md.mutable_delvec_meta()->mutable_version_to_file())[1];
+    dv.set_shared(false);
+
+    set_all_data_files_shared(&md);
+
+    EXPECT_TRUE(rs->segment_metas(0).shared());
+    EXPECT_TRUE(rs->del_files(0).shared());
+    EXPECT_TRUE(md.delvec_meta().version_to_file().at(1).shared());
+}
+
+TEST_F(TabletReshardHelperTest, MakeRowsetUid_is_fresh_and_nonzero) {
+    auto a = make_rowset_uid();
+    auto b = make_rowset_uid();
+    EXPECT_TRUE(a.hi() != 0 || a.lo() != 0);
+    EXPECT_TRUE(b.hi() != 0 || b.lo() != 0);
+    // Two independent mints must differ.
+    EXPECT_FALSE(a.hi() == b.hi() && a.lo() == b.lo());
+}
+
+TEST_F(TabletReshardHelperTest, SetRowsetUid_set_if_absent) {
+    RowsetMetadataPB rs;
+    EXPECT_FALSE(has_valid_uid(rs));
+
+    ensure_rowset_uid(&rs);
+    ASSERT_TRUE(has_valid_uid(rs));
+    auto minted = rs.uid();
+
+    // Idempotent: a second call preserves the existing uid (inherited via CopyFrom
+    // across split / cross-publish must not be overwritten).
+    ensure_rowset_uid(&rs);
+    EXPECT_EQ(minted.hi(), rs.uid().hi());
+    EXPECT_EQ(minted.lo(), rs.uid().lo());
+}
+
+TEST_F(TabletReshardHelperTest, HasValidUid_rejects_absent_and_zero) {
+    RowsetMetadataPB rs;
+    EXPECT_FALSE(has_valid_uid(rs)); // absent
+    rs.mutable_uid()->set_hi(0);
+    rs.mutable_uid()->set_lo(0);
+    EXPECT_FALSE(has_valid_uid(rs)); // present but zero
+    rs.mutable_uid()->set_lo(1);
+    EXPECT_TRUE(has_valid_uid(rs));
+}
+
+TEST_F(TabletReshardHelperTest, set_idg_shared_toggles_all_entries) {
+    IndexDeltaGroupVerPB idg;
+    auto* e0 = idg.add_entries();
+    e0->set_index_file("a.idx");
+    e0->set_shared_file(false);
+    auto* e1 = idg.add_entries();
+    e1->set_index_file("b.idx");
+    e1->set_shared_file(false);
+
+    set_idg_shared(&idg, true);
+    for (const auto& e : idg.entries()) EXPECT_TRUE(e.shared_file());
+
+    set_idg_shared(&idg, false);
+    for (const auto& e : idg.entries()) EXPECT_FALSE(e.shared_file());
+}
+
+TEST_F(TabletReshardHelperTest, set_non_segment_files_shared_marks_idg) {
+    TabletMetadataPB meta;
+    auto& idgs = *meta.mutable_idg_meta()->mutable_idgs();
+    IndexDeltaGroupVerPB idg;
+    idg.add_entries()->set_index_file("c.idx"); // shared_file defaults false
+    idgs[7] = idg;
+
+    set_non_segment_files_shared(&meta);
+    ASSERT_TRUE(meta.idg_meta().idgs().contains(7));
+    for (const auto& e : meta.idg_meta().idgs().at(7).entries()) EXPECT_TRUE(e.shared_file());
+}
+
+TEST_F(TabletReshardHelperTest, set_all_data_files_shared_covers_op_add_index) {
+    // A cross-published OpAddIndex on a split must have its .idx marked shared so a sibling
+    // cannot later reclaim a file the other child still references.
+    TxnLogPB txn_log;
+    auto* se = txn_log.mutable_op_add_index()->add_segment_entries();
+    se->set_segment_id(3);
+    auto* entry = se->mutable_entry();
+    entry->set_index_file("x.idx");
+    entry->set_shared_file(false);
+
+    set_all_data_files_shared(&txn_log);
+    ASSERT_EQ(1, txn_log.op_add_index().segment_entries_size());
+    EXPECT_TRUE(txn_log.op_add_index().segment_entries(0).entry().shared_file());
+}
+
+TEST_F(TabletReshardHelperTest, has_shared_files_all_private) {
+    TabletMetadataPB metadata;
+    auto* rowset = metadata.add_rowsets();
+    auto* segment = rowset->add_segment_metas();
+    segment->set_filename("seg0.dat");
+    segment->set_shared(false);
+    auto* del = rowset->add_del_files();
+    del->set_name("del0.del");
+    del->set_shared(false);
+    auto* sstable = metadata.mutable_sstable_meta()->add_sstables();
+    sstable->set_filename("index0.sst");
+    sstable->set_shared(false);
+
+    EXPECT_FALSE(has_shared_files(metadata));
+}
+
+TEST_F(TabletReshardHelperTest, has_shared_files_shared_segment) {
+    TabletMetadataPB metadata;
+    auto* rowset = metadata.add_rowsets();
+    rowset->add_segment_metas()->set_shared(false);
+    rowset->add_segment_metas()->set_shared(true);
+
+    EXPECT_TRUE(has_shared_files(metadata));
+}
+
+TEST_F(TabletReshardHelperTest, has_shared_files_shared_del_file) {
+    TabletMetadataPB metadata;
+    auto* rowset = metadata.add_rowsets();
+    rowset->add_segment_metas()->set_shared(false);
+    rowset->add_del_files()->set_shared(true);
+
+    EXPECT_TRUE(has_shared_files(metadata));
+}
+
+TEST_F(TabletReshardHelperTest, has_shared_files_shared_sstable) {
+    TabletMetadataPB metadata;
+    metadata.add_rowsets()->add_segment_metas()->set_shared(false);
+    metadata.mutable_sstable_meta()->add_sstables()->set_shared(true);
+
+    EXPECT_TRUE(has_shared_files(metadata));
+}
+
+TEST_F(TabletReshardHelperTest, has_shared_files_ignores_shared_delvec) {
+    // A merge rewrites delvec pages into a new file, so a shared source delvec never blocks it.
+    TabletMetadataPB metadata;
+    metadata.add_rowsets()->add_segment_metas()->set_shared(false);
+    auto& version_to_file = *metadata.mutable_delvec_meta()->mutable_version_to_file();
+    version_to_file[3].set_name("v3.delvec");
+    version_to_file[3].set_shared(true);
+
+    EXPECT_FALSE(has_shared_files(metadata));
+}
+
+TEST_F(TabletReshardHelperTest, has_shared_files_shared_dcg) {
+    // A shared .cols is checked directly, independent of its segment's own shared flag.
+    TabletMetadataPB metadata;
+    metadata.add_rowsets()->add_segment_metas()->set_shared(false);
+    auto& dcgs = *metadata.mutable_dcg_meta()->mutable_dcgs();
+    auto* dcg = &dcgs[0];
+    dcg->add_column_files("c0.cols");
+    dcg->add_shared_files(true);
+
+    EXPECT_TRUE(has_shared_files(metadata));
+}
+
+TEST_F(TabletReshardHelperTest, has_shared_files_shared_idg) {
+    // A cross-published OpAddIndex can mark an IDG entry shared without touching its segment's own
+    // shared flag, so the segment here stays private while the IDG entry alone must block the merge.
+    TabletMetadataPB metadata;
+    metadata.add_rowsets()->add_segment_metas()->set_shared(false);
+    auto& idgs = *metadata.mutable_idg_meta()->mutable_idgs();
+    idgs[0].add_entries()->set_shared_file(true);
+
+    EXPECT_TRUE(has_shared_files(metadata));
+}
+
+TEST_F(TabletReshardHelperTest, has_shared_files_ignores_garbage_records) {
+    // compaction_inputs is itself a repeated RowsetMetadataPB, so an implementation that walked every
+    // RowsetMetadataPB in the message instead of the live rowsets would wrongly block here.
+    TabletMetadataPB metadata;
+    metadata.add_rowsets()->add_segment_metas()->set_shared(false);
+    metadata.add_compaction_inputs()->add_segment_metas()->set_shared(true);
+    metadata.add_orphan_files()->set_shared(true);
+
+    EXPECT_FALSE(has_shared_files(metadata));
+}
+
+TEST_F(TabletReshardHelperTest, has_shared_files_empty_metadata) {
+    TabletMetadataPB metadata;
+    EXPECT_FALSE(has_shared_files(metadata));
+}
+
+// -----------------------------------------------------------------------------
+// collect_compaction_output_files: the compaction outputs a cross-publish drops.
+// -----------------------------------------------------------------------------
+
+// Regression: op_parallel_compaction subtasks synthesized by
+// tablet_parallel_compaction_manager do not set new_segment_count — their
+// output_rowset carries only newly written segments, so the helper should
+// treat all of them as new rather than silently skipping them (which would
+// leak segment files).
+TEST_F(TabletReshardHelperTest, test_collect_compaction_output_files_parallel_without_new_segment_count) {
+    const int64_t tablet_id = 10001;
+    TabletManager tablet_manager(std::make_shared<FixedLocationProvider>("test_collect_compaction_output_files"),
+                                 /*tablet_metadata_cache_capacity=*/1024,
+                                 /*segment_metadata_cache_capacity=*/1024);
+    TxnLogPB log;
+    log.set_tablet_id(tablet_id);
+    auto* op_parallel_compaction = log.mutable_op_parallel_compaction();
+    auto* subtask = op_parallel_compaction->add_subtask_compactions();
+    auto* output_rowset = subtask->mutable_output_rowset();
+    auto* indexed_segment = output_rowset->add_segment_metas();
+    indexed_segment->set_filename("parallel_new_0.dat");
+    indexed_segment->add_vector_index_ids(7);
+    indexed_segment->set_segment_vector_index_uid(8001);
+    output_rowset->add_segment_metas()->set_filename("parallel_new_1.dat");
+    // Intentionally NOT setting new_segment_offset/new_segment_count to
+    // reproduce the shape produced by the parallel-compaction manager.
+
+    auto paths = collect_compaction_output_files(log, &tablet_manager);
+    EXPECT_THAT(paths,
+                ::testing::UnorderedElementsAre(tablet_manager.segment_location(tablet_id, "parallel_new_0.dat"),
+                                                tablet_manager.segment_location(tablet_id, "parallel_new_0_8001_7.vi"),
+                                                tablet_manager.segment_location(tablet_id, "parallel_new_1.dat")));
+}
+
+// Regression: partial compaction's output_rowset.segment_metas() concatenates
+// reused input segments with newly written ones; only the new window
+// (new_segment_offset / new_segment_count) should be queued for deletion.
+// Deleting reused segments would corrupt the merged tablet because those
+// segments are still live as input rowsets absorbed by the merge.
+TEST_F(TabletReshardHelperTest, test_collect_compaction_output_files_partial_compaction) {
+    const int64_t tablet_id = 10001;
+    TabletManager tablet_manager(std::make_shared<FixedLocationProvider>("test_collect_compaction_output_files"),
+                                 /*tablet_metadata_cache_capacity=*/1024,
+                                 /*segment_metadata_cache_capacity=*/1024);
+    TxnLogPB log;
+    log.set_tablet_id(tablet_id);
+    auto* op_compaction = log.mutable_op_compaction();
+    auto* output_rowset = op_compaction->mutable_output_rowset();
+    // [reused_0, reused_1, new_0, new_1] — only new_0/new_1 are newly written.
+    auto* reused_segment = output_rowset->add_segment_metas();
+    reused_segment->set_filename("reused_0.dat");
+    reused_segment->add_vector_index_ids(7);
+    reused_segment->set_segment_vector_index_uid(8001);
+    output_rowset->add_segment_metas()->set_filename("reused_1.dat");
+    auto* new_segment = output_rowset->add_segment_metas();
+    new_segment->set_filename("new_0.dat");
+    new_segment->add_vector_index_ids(7);
+    new_segment->add_vector_index_ids(8);
+    new_segment->set_segment_vector_index_uid(8002);
+    output_rowset->add_segment_metas()->set_filename("new_1.dat");
+    op_compaction->set_new_segment_offset(2);
+    op_compaction->set_new_segment_count(2);
+
+    auto paths = collect_compaction_output_files(log, &tablet_manager);
+    EXPECT_THAT(paths, ::testing::UnorderedElementsAre(tablet_manager.segment_location(tablet_id, "new_0.dat"),
+                                                       tablet_manager.segment_location(tablet_id, "new_0_8002_7.vi"),
+                                                       tablet_manager.segment_location(tablet_id, "new_0_8002_8.vi"),
+                                                       tablet_manager.segment_location(tablet_id, "new_1.dat")));
+}
+
+// Verifies that collect_compaction_output_files() collects files of every
+// kind — segments (via output_rowset), ssts (compaction-ingested), output_sstable,
+// output_sstables, lcrm_file, plus op_parallel_compaction.output_sstable /
+// output_sstables / orphan_lcrm_files — so regressions don't silently reintroduce
+// leaks by dropping any one category.
+TEST_F(TabletReshardHelperTest, test_collect_compaction_output_files_covers_all_kinds) {
+    const int64_t tablet_id = 10001;
+    TabletManager tablet_manager(std::make_shared<FixedLocationProvider>("test_collect_compaction_output_files"),
+                                 /*tablet_metadata_cache_capacity=*/1024,
+                                 /*segment_metadata_cache_capacity=*/1024);
+    TxnLogPB log;
+    log.set_tablet_id(tablet_id);
+
+    // Top-level op_compaction with every output-file kind populated.
+    auto* op_compaction = log.mutable_op_compaction();
+    op_compaction->mutable_output_rowset()->add_segment_metas()->set_filename("out_seg.dat");
+    op_compaction->set_new_segment_offset(0);
+    op_compaction->set_new_segment_count(1);
+    op_compaction->add_ssts()->set_name("compact_ingest.sst");
+    op_compaction->mutable_output_sstable()->set_filename("compact_out.sst");
+    op_compaction->add_output_sstables()->set_filename("compact_out_multi.sst");
+    op_compaction->mutable_lcrm_file()->set_name("compact.crm");
+
+    // op_parallel_compaction top-level output sstables and orphan lcrms.
+    auto* op_parallel = log.mutable_op_parallel_compaction();
+    op_parallel->mutable_output_sstable()->set_filename("parallel_out.sst");
+    op_parallel->add_output_sstables()->set_filename("parallel_out_multi.sst");
+    op_parallel->add_orphan_lcrm_files()->set_name("parallel_orphan.crm");
+
+    auto paths = collect_compaction_output_files(log, &tablet_manager);
+    EXPECT_THAT(paths, ::testing::UnorderedElementsAre(tablet_manager.segment_location(tablet_id, "out_seg.dat"),
+                                                       tablet_manager.sst_location(tablet_id, "compact_ingest.sst"),
+                                                       tablet_manager.sst_location(tablet_id, "compact_out.sst"),
+                                                       tablet_manager.sst_location(tablet_id, "compact_out_multi.sst"),
+                                                       tablet_manager.lcrm_location(tablet_id, "compact.crm"),
+                                                       tablet_manager.sst_location(tablet_id, "parallel_out.sst"),
+                                                       tablet_manager.sst_location(tablet_id, "parallel_out_multi.sst"),
+                                                       tablet_manager.lcrm_location(tablet_id, "parallel_orphan.crm")));
+}
+
+// Regression: the persistent-index compaction "full contain / only do move"
+// optimization re-emits an input sstable as its own output verbatim (same
+// filename, only the fileset_id changes). Such a file is still referenced by the
+// base metadata and every sibling tablet, so when a pending compaction is dropped
+// during a split/merge cross-publish it must NOT be queued for deletion. Deleting
+// it removed shared PK-index sstables in production and stalled publishes with
+// "load primary index failed: ... .sst does not exist".
+//
+// Covers both message shapes (op_compaction and op_parallel_compaction) and both
+// output fields. Production emits reused files into the plural output_sstables,
+// so each op reuses via output_sstables; the singular output_sstable is exercised
+// too (reused on op_compaction, genuinely new on op_parallel_compaction).
+TEST_F(TabletReshardHelperTest, test_collect_compaction_output_files_skips_passthrough_reused_sstables) {
+    const int64_t tablet_id = 10001;
+    TabletManager tablet_manager(std::make_shared<FixedLocationProvider>("test_collect_compaction_output_files"),
+                                 /*tablet_metadata_cache_capacity=*/1024,
+                                 /*segment_metadata_cache_capacity=*/1024);
+    TxnLogPB log;
+    log.set_tablet_id(tablet_id);
+
+    // op_compaction: "reused.sst" (plural) and "reused_single.sst" (singular) are
+    // pass-through outputs that alias inputs; "compact_new.sst" is genuinely new.
+    auto* op_compaction = log.mutable_op_compaction();
+    op_compaction->add_input_sstables()->set_filename("reused.sst");
+    op_compaction->add_input_sstables()->set_filename("reused_single.sst");
+    op_compaction->mutable_output_sstable()->set_filename("reused_single.sst");
+    op_compaction->add_output_sstables()->set_filename("reused.sst");
+    op_compaction->add_output_sstables()->set_filename("compact_new.sst");
+
+    // op_parallel_compaction: "parallel_reused.sst" is reused via the plural
+    // output_sstables (the shape production actually emits); the singular
+    // output_sstable and the other plural entry are genuinely new.
+    auto* op_parallel = log.mutable_op_parallel_compaction();
+    op_parallel->add_input_sstables()->set_filename("parallel_reused.sst");
+    op_parallel->mutable_output_sstable()->set_filename("parallel_single_new.sst");
+    op_parallel->add_output_sstables()->set_filename("parallel_reused.sst");
+    op_parallel->add_output_sstables()->set_filename("parallel_new.sst");
+
+    auto paths = collect_compaction_output_files(log, &tablet_manager);
+    // Only the genuinely new outputs are collected for deletion.
+    EXPECT_THAT(paths,
+                ::testing::UnorderedElementsAre(tablet_manager.sst_location(tablet_id, "compact_new.sst"),
+                                                tablet_manager.sst_location(tablet_id, "parallel_single_new.sst"),
+                                                tablet_manager.sst_location(tablet_id, "parallel_new.sst")));
+    // The pass-through reused (still-live) sstables are never queued for deletion,
+    // whether they came through the singular output_sstable or the plural list.
+    EXPECT_THAT(paths, ::testing::Not(::testing::Contains(tablet_manager.sst_location(tablet_id, "reused.sst"))));
+    EXPECT_THAT(paths,
+                ::testing::Not(::testing::Contains(tablet_manager.sst_location(tablet_id, "reused_single.sst"))));
+    EXPECT_THAT(paths,
+                ::testing::Not(::testing::Contains(tablet_manager.sst_location(tablet_id, "parallel_reused.sst"))));
 }
 
 } // namespace starrocks::lake

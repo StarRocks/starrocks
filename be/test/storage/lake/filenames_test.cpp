@@ -48,6 +48,11 @@ TEST_F(FilenamesTest, extract_uuid_from) {
         std::string uuid = extract_uuid_from(file_name);
         ASSERT_EQ("6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b", uuid);
     }
+    {
+        std::string file_name = "0000000000000003_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b.sst";
+        std::string uuid = extract_uuid_from(file_name);
+        ASSERT_EQ("6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b", uuid);
+    }
 
     // Test valid delvec file names
     {
@@ -117,6 +122,13 @@ TEST_F(FilenamesTest, gen_segment_filename_from) {
         ASSERT_EQ(old_file_name, new_file_name);
     }
 
+    // Test valid sst file input with a txn id
+    {
+        std::string old_file_name = "0000000000000003_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b.sst";
+        std::string new_file_name = gen_filename_from(new_txn_id, old_file_name);
+        ASSERT_EQ("0000000000000004_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b.sst", new_file_name);
+    }
+
     // Test valid delvec file input
     {
         std::string old_file_name = "0000000000000003_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b.delvec";
@@ -129,6 +141,13 @@ TEST_F(FilenamesTest, gen_segment_filename_from) {
         std::string old_file_name = "0000000000000003_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b.cols";
         std::string new_file_name = gen_filename_from(new_txn_id, old_file_name);
         ASSERT_EQ("0000000000000004_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b.cols", new_file_name);
+    }
+
+    // Test valid idx file input (Index Delta Group payload)
+    {
+        std::string old_file_name = "0000000000000003_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b.idx";
+        std::string new_file_name = gen_filename_from(new_txn_id, old_file_name);
+        ASSERT_EQ("0000000000000004_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b.idx", new_file_name);
     }
 
     // Test invalid old file name
@@ -153,26 +172,45 @@ TEST_F(FilenamesTest, gen_segment_filename_from) {
     }
 }
 
+TEST_F(FilenamesTest, gen_sst_filename) {
+    auto txn_sst = gen_sst_filename(0x1234);
+    ASSERT_TRUE(is_sst(txn_sst));
+    ASSERT_EQ(0x1234, extract_txn_id_prefix(txn_sst).value_or(0));
+    ASSERT_EQ(36, extract_uuid_from(txn_sst).size());
+
+    auto index_sst = gen_sst_filename();
+    ASSERT_TRUE(is_sst(index_sst));
+    ASSERT_FALSE(extract_txn_id_prefix(index_sst).has_value());
+    ASSERT_EQ(36, extract_uuid_from(index_sst).size());
+}
+
 TEST_F(FilenamesTest, gen_vector_index_filename) {
-    // Standard segment filename with .dat extension: strip the extension and append _{index_id}.vi
+    // Standard segment filename with .dat extension: strip the extension and append _{tablet_id}_{index_id}.vi
     {
         std::string segment_filename = "0000000000000003_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b.dat";
-        std::string vi_filename = gen_vector_index_filename(segment_filename, 123);
-        ASSERT_EQ("0000000000000003_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b_123.vi", vi_filename);
+        std::string vi_filename = gen_vector_index_filename(segment_filename, 7, 123);
+        ASSERT_EQ("0000000000000003_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b_7_123.vi", vi_filename);
     }
 
-    // Different index_id
+    // Different tablet_id / index_id
     {
         std::string segment_filename = "0123_abcd.dat";
-        std::string vi_filename = gen_vector_index_filename(segment_filename, 456);
-        ASSERT_EQ("0123_abcd_456.vi", vi_filename);
+        std::string vi_filename = gen_vector_index_filename(segment_filename, 8, 456);
+        ASSERT_EQ("0123_abcd_8_456.vi", vi_filename);
     }
 
-    // Segment filename without .dat: append _{index_id}.vi to the raw name (fallback branch).
+    // Segment filename without .dat: append _{tablet_id}_{index_id}.vi to the raw name (fallback branch).
     {
         std::string segment_filename = "0123_abcd";
-        std::string vi_filename = gen_vector_index_filename(segment_filename, 789);
-        ASSERT_EQ("0123_abcd_789.vi", vi_filename);
+        std::string vi_filename = gen_vector_index_filename(segment_filename, 9, 789);
+        ASSERT_EQ("0123_abcd_9_789.vi", vi_filename);
+    }
+
+    // Two tablets sharing the same (bundle) segment filename get distinct .vi names.
+    {
+        std::string segment_filename = "bundle_shared.dat";
+        ASSERT_NE(gen_vector_index_filename(segment_filename, 100, 1),
+                  gen_vector_index_filename(segment_filename, 200, 1));
     }
 }
 
@@ -181,37 +219,37 @@ TEST_F(FilenamesTest, gen_vector_index_path_from_segment_path) {
     // the .dat suffix on the basename with _{index_id}.vi.
     {
         std::string seg_path = "/foo/bar/0000000000000003_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b.dat";
-        std::string vi_path = gen_vector_index_path_from_segment_path(seg_path, 0);
-        ASSERT_EQ("/foo/bar/0000000000000003_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b_0.vi", vi_path);
+        std::string vi_path = gen_vector_index_path_from_segment_path(seg_path, 5, 0);
+        ASSERT_EQ("/foo/bar/0000000000000003_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b_5_0.vi", vi_path);
     }
 
     // Single-level directory.
     {
         std::string seg_path = "data/0123_abcd.dat";
-        std::string vi_path = gen_vector_index_path_from_segment_path(seg_path, 42);
-        ASSERT_EQ("data/0123_abcd_42.vi", vi_path);
+        std::string vi_path = gen_vector_index_path_from_segment_path(seg_path, 5, 42);
+        ASSERT_EQ("data/0123_abcd_5_42.vi", vi_path);
     }
 
     // No directory part: return just the .vi filename.
     {
         std::string seg_path = "0123_abcd.dat";
-        std::string vi_path = gen_vector_index_path_from_segment_path(seg_path, 7);
-        ASSERT_EQ("0123_abcd_7.vi", vi_path);
+        std::string vi_path = gen_vector_index_path_from_segment_path(seg_path, 5, 7);
+        ASSERT_EQ("0123_abcd_5_7.vi", vi_path);
     }
 
     // Root-only directory (leading slash, nothing before it): treat as no parent dir.
     {
         std::string seg_path = "/seg.dat";
-        std::string vi_path = gen_vector_index_path_from_segment_path(seg_path, 1);
-        ASSERT_EQ("seg_1.vi", vi_path);
+        std::string vi_path = gen_vector_index_path_from_segment_path(seg_path, 5, 1);
+        ASSERT_EQ("seg_5_1.vi", vi_path);
     }
 
     // Segment basename without .dat suffix falls through gen_vector_index_filename's
-    // fallback branch: append _{index_id}.vi to the raw name.
+    // fallback branch: append _{tablet_id}_{index_id}.vi to the raw name.
     {
         std::string seg_path = "/foo/bar/0123_abcd";
-        std::string vi_path = gen_vector_index_path_from_segment_path(seg_path, 9);
-        ASSERT_EQ("/foo/bar/0123_abcd_9.vi", vi_path);
+        std::string vi_path = gen_vector_index_path_from_segment_path(seg_path, 5, 9);
+        ASSERT_EQ("/foo/bar/0123_abcd_5_9.vi", vi_path);
     }
 }
 

@@ -77,8 +77,16 @@ public class SplitTopNAggregateRule extends TransformationRule {
         LogicalAggregationOperator agg = input.inputAt(0).getOp().cast();
         LogicalOlapScanOperator scan = input.inputAt(0).inputAt(0).getOp().cast();
 
-        if (topN.getLimit() == Operator.DEFAULT_LIMIT
-                || topN.getLimit() > context.getSessionVariable().getSplitTopNAggLimit()) {
+        long splitLimit = context.getSessionVariable().getSplitTopNAggLimit();
+        if (topN.getLimit() == Operator.DEFAULT_LIMIT || topN.getLimit() > splitLimit) {
+            return false;
+        }
+        // the inner top-N would keep the partition-by columns of the outer one, which it does not produce
+        if (topN.getPartitionByColumns() != null && !topN.getPartitionByColumns().isEmpty()) {
+            return false;
+        }
+        // the inner top-N keeps limit + offset groups, see buildTopNAggregatePlan
+        if (topN.getOffset() > splitLimit - topN.getLimit()) {
             return false;
         }
         if (scan.getProjection() != null) {
@@ -96,7 +104,7 @@ public class SplitTopNAggregateRule extends TransformationRule {
         }
 
         Statistics ss = input.inputAt(0).getStatistics();
-        if (!FeConstants.runningUnitTest && ss != null && ss.getOutputRowCount() < (topN.getLimit() * 10)
+        if (!FeConstants.runningUnitTest && ss != null && ss.getOutputRowCount() < (innerTopNLimit(topN) * 10)
                 && ss.getColumnStatistics().values().stream().noneMatch(ColumnStatistic::isUnknown)) {
             return false;
         }
@@ -267,9 +275,22 @@ public class SplitTopNAggregateRule extends TransformationRule {
                 .build();
 
         // build join
+        //
+        // The join is what puts the two halves of the split back together, so it has to match a group
+        // to itself for every group the aggregate produced -- including the one whose key is NULL.
+        // Plain equality does not: NULL = NULL is NULL, the row finds no partner in the inner join,
+        // and the whole NULL group disappears from the answer. With `limit 1` over a table whose
+        // smallest group key is NULL that meant a query returning no rows at all, under the default
+        // configuration and with nothing in the output to suggest a row had been dropped.
+        //
+        // A null-safe comparison matches NULL to NULL and leaves every other key alone. Only nullable
+        // keys need it, and the common case of a non-nullable grouping key keeps the plain equality
+        // it had, so the join strategies that only accept `=` stay reachable wherever they were
+        // reachable before.
         List<ScalarOperator> eqPredicate = Lists.newArrayList();
         for (ColumnRefOperator groupingKey : agg.getGroupingKeys()) {
-            eqPredicate.add(new BinaryPredicateOperator(BinaryType.EQ, groupingKey, refToNew.get(groupingKey)));
+            BinaryType eq = groupingKey.isNullable() ? BinaryType.EQ_FOR_NULL : BinaryType.EQ;
+            eqPredicate.add(new BinaryPredicateOperator(eq, groupingKey, refToNew.get(groupingKey)));
         }
 
         LogicalJoinOperator join = LogicalJoinOperator.builder()
@@ -362,13 +383,21 @@ public class SplitTopNAggregateRule extends TransformationRule {
             }
         }
 
+        // The inner top-N only selects which groups the outer top-N sees; the outer top-N applies the
+        // OFFSET. So the inner one must keep the skipped groups too: limit + offset rows, no offset.
         LogicalTopNOperator newTopN = LogicalTopNOperator.builder()
                 .withOperator(topN)
                 .setOrderByElements(newOrdering)
+                .setLimit(innerTopNLimit(topN))
+                .setOffset((int) Operator.DEFAULT_OFFSET)
                 .setProjection(null)
                 .build();
 
         return OptExpression.create(newTopN, OptExpression.create(newAgg, OptExpression.create(newScan)));
+    }
+
+    private static long innerTopNLimit(LogicalTopNOperator topN) {
+        return topN.getLimit() + topN.getOffset();
     }
 
     private List<ColumnRefOperator> splitTopNAggregations(LogicalAggregationOperator agg,

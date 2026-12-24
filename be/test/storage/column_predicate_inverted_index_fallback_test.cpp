@@ -17,29 +17,30 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 #include "base/testutil/assert.h"
 #include "common/object_pool.h"
 #include "roaring/roaring.hh"
-#include "storage/column_expr_predicate.h"
-#include "storage/column_predicate.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/olap_common.h"
-#include "storage/predicate_tree/predicate_tree.h"
 #include "storage/rowset/or_match_fallback_visitor.h"
 #include "storage/types.h"
+#include "storage_primitive/column_expr_predicate.h"
+#include "storage_primitive/column_predicate_factory.h"
+#include "storage_primitive/predicate_tree/predicate_tree.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
 
 // Verifies that InvertedIndexFallbackPredicate, which is the wrapper introduced
 // by the OR-MATCH fallback path, evaluates correctly against its segment-local
-// rowid bitmap. The wrapped ColumnExprPredicate carries no real expression
-// context here (passing nullptr expr_ctx is a documented no-op), so calls into
-// the wrapped predicate that depend on the AST (is_negated_expr, is_match_expr)
-// return the safe defaults. That is precisely the surface we want to exercise:
-// the bitmap-vs-rowid loop and the [from, to) bounds contract.
+// rowid bitmap. The bitmap is always the set of rows for which the wrapped
+// predicate is TRUE (the visitor builds it through seek_inverted_index, which
+// folds in negation and NULL handling), so evaluate() is a plain membership
+// test with no negation flip. That is precisely the surface we want to
+// exercise: the bitmap-vs-rowid loop and the [from, to) bounds contract.
 class InvertedIndexFallbackPredicateTest : public ::testing::Test {
 protected:
     static ColumnExprPredicate* make_wrapped(ColumnId cid = 0) {
@@ -218,24 +219,24 @@ TEST_F(InvertedIndexFallbackPredicateTest, seek_inverted_index_is_rejected) {
     EXPECT_TRUE(st.is_internal_error());
 }
 
-// is_negated_expr() forwards to the wrapped predicate; with an empty expr ctx
-// chain the wrapped predicate reports false, so hits stay 1 and misses stay 0.
-// This is the same expectation as evaluate_mixed, just exercised through the
-// is_negated_expr() forwarding code path explicitly.
-TEST_F(InvertedIndexFallbackPredicateTest, non_negated_uses_hit_one) {
+// evaluate() no longer flips on negation: the bitmap already is the predicate's
+// TRUE-set. For a negated MATCH the visitor stores (all_rows - matches - nulls)
+// there, and evaluate must select exactly those rows by membership. Simulate
+// that TRUE-set directly and assert rows in the bitmap are selected, rows absent
+// (a match or a NULL row, both excluded upstream) are not.
+TEST_F(InvertedIndexFallbackPredicateTest, evaluate_treats_bitmap_as_true_set) {
     std::unique_ptr<ColumnExprPredicate> wrapped(make_wrapped());
-    EXPECT_FALSE(wrapped->is_negated_expr());
+    // rowids 10 and 40 are the negated-predicate TRUE-set; 20 (a match) and
+    // 30 (a NULL row) were dropped upstream and must stay unselected.
+    roaring::Roaring true_set;
+    true_set.add(10);
+    true_set.add(40);
+    std::vector<rowid_t> rowids{10, 20, 30, 40};
 
-    roaring::Roaring bitmap;
-    bitmap.add(50);
-    std::vector<rowid_t> rowids{50, 60};
-
-    InvertedIndexFallbackPredicate pred(wrapped.get(), std::move(bitmap), &rowids);
-    EXPECT_FALSE(pred.is_negated_expr());
-
-    std::vector<uint8_t> sel(2, 0);
-    ASSERT_OK(pred.evaluate(/*column=*/nullptr, sel.data(), 0, 2));
-    EXPECT_EQ("1,0", render(sel, 2));
+    InvertedIndexFallbackPredicate pred(wrapped.get(), std::move(true_set), &rowids);
+    std::vector<uint8_t> sel(4, 0);
+    ASSERT_OK(pred.evaluate(/*column=*/nullptr, sel.data(), 0, 4));
+    EXPECT_EQ("1,0,0,1", render(sel, 4));
 }
 
 // ---------------------------------------------------------------------------
@@ -246,14 +247,15 @@ TEST_F(InvertedIndexFallbackPredicateTest, non_negated_uses_hit_one) {
 // (non-Expr predicate, non-MATCH Expr predicate) and the compound-node
 // template overload that recurses through OR-subtrees.
 //
-// The "MATCH wrap" path (load bitmap, allocate InvertedIndexFallbackPredicate,
-// set_col_pred) is reachable only with a real MATCH expression whose AST
-// satisfies ColumnExprPredicate::read_inverted_index's structural checks
-// (MATCH_EXPR root with slot_ref + string_literal children). Standing up that
-// expression machinery at the BE unit-test level is significantly heavier than
-// the surface it would cover. End-to-end coverage of that path, plus the
-// SegmentIterator::do_get_next() branches that flip on
-// _inverted_index_ctx->has_fallback_predicates, comes from the SQL-tester
+// The "MATCH wrap" path (seek_inverted_index into the segment bitmap, allocate
+// InvertedIndexFallbackPredicate, set_col_pred) is reachable only with a real
+// MATCH expression whose AST satisfies seek_inverted_index's structural checks
+// (MATCH_EXPR root with slot_ref + string_literal children) plus a live
+// InvertedIndexIterator. Standing up that machinery at the BE unit-test level is
+// significantly heavier than the surface it would cover. End-to-end coverage of
+// that path -- including that a negated MATCH inside an OR excludes NULL rows --
+// plus the SegmentIterator::do_get_next() branches that flip on
+// InvertedIndexEvaluator::fallback_rowids(), comes from the SQL-tester
 // integration suite under test/sql/test_inverted_index.
 
 class OrMatchFallbackVisitorTest : public ::testing::Test {
@@ -264,7 +266,7 @@ protected:
     std::vector<rowid_t> rowid_buffer;
 
     OrMatchFallbackVisitor make_visitor() {
-        return OrMatchFallbackVisitor{iterators, pool, &rowid_buffer, &has_fallback};
+        return OrMatchFallbackVisitor{iterators, pool, &rowid_buffer, &has_fallback, /*num_rows=*/1024};
     }
 };
 
@@ -340,6 +342,199 @@ TEST_F(OrMatchFallbackVisitorTest, recurses_through_nested_compound) {
     ASSERT_OK(visitor(or_node));
 
     EXPECT_FALSE(has_fallback);
+}
+
+// Unit-tests the extracted query-type decision used by inverted-index pushdown,
+// including the new fallback (std::nullopt) for LIKE patterns containing '_'.
+TEST(ChooseInvertedIndexQueryTypeTest, all_branches) {
+    using QT = InvertedIndexQueryType;
+    // For valid_like cases valid_match is false, so `op` is ignored; pass any value.
+    const auto IGN = TExprOpcode::MATCH_ANY;
+
+    EXPECT_EQ(QT::MATCH_ANY_QUERY, choose_inverted_index_query_type(false, true, TExprOpcode::MATCH_ANY, "x").value());
+    EXPECT_EQ(QT::MATCH_ALL_QUERY, choose_inverted_index_query_type(false, true, TExprOpcode::MATCH_ALL, "x").value());
+
+    EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "foo_bar").has_value());
+    EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "中_文").has_value());
+    EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "a_b%c").has_value());
+
+    // LIKE's escape character: '\%' is a literal '%', which the index would read as a wildcard
+    EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "%50\\%%").has_value());
+    EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "back\\\\slash").has_value());
+    EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "a\\b").has_value());
+    // MATCH has no escape character: a backslash is literal there
+    EXPECT_EQ(QT::MATCH_WILDCARD_QUERY,
+              choose_inverted_index_query_type(false, true, TExprOpcode::MATCH, "%50\\%%").value());
+
+    EXPECT_EQ(QT::MATCH_WILDCARD_QUERY, choose_inverted_index_query_type(true, false, IGN, "foo%bar").value());
+    EXPECT_EQ(QT::EQUAL_QUERY, choose_inverted_index_query_type(true, false, IGN, "foobar").value());
+
+    // A MATCH pattern with '_' goes to the wildcard lookup; MATCH_ANY / MATCH_ALL keep their own.
+    EXPECT_EQ(QT::MATCH_WILDCARD_QUERY,
+              choose_inverted_index_query_type(false, true, TExprOpcode::MATCH, "c_che").value());
+    EXPECT_EQ(QT::EQUAL_QUERY, choose_inverted_index_query_type(false, true, TExprOpcode::MATCH, "cache").value());
+    EXPECT_EQ(QT::MATCH_ANY_QUERY,
+              choose_inverted_index_query_type(false, true, TExprOpcode::MATCH_ANY, "c_che").value());
+}
+
+namespace {
+
+PredicateTree make_or_tree(const std::vector<const ColumnPredicate*>& predicates) {
+    PredicateOrNode disjunction;
+    for (const auto* pred : predicates) {
+        disjunction.add_child(PredicateColumnNode(pred));
+    }
+    PredicateAndNode root;
+    root.add_child(std::move(disjunction));
+    return PredicateTree::create(std::move(root));
+}
+
+} // namespace
+
+// A column with no surviving predicate is prunable.
+TEST(RemainingPredicatesRequireColumnTest, column_absent) {
+    PredicateTree tree;
+    EXPECT_FALSE(remaining_predicates_require_column(tree, /*cid=*/7));
+}
+
+// An OR-resident predicate is invisible to the immediate map but still reads the column per row.
+TEST(RemainingPredicatesRequireColumnTest, ordinary_predicate_inside_or) {
+    std::unique_ptr<ColumnPredicate> ordinary(new_column_eq_predicate(get_type_info(TYPE_INT), /*cid=*/7, "1"));
+    std::unique_ptr<ColumnPredicate> sibling(new_column_eq_predicate(get_type_info(TYPE_INT), /*cid=*/8, "2"));
+    auto tree = make_or_tree({ordinary.get(), sibling.get()});
+
+    EXPECT_TRUE(remaining_predicates_require_column(tree, /*cid=*/7));
+}
+
+// A fallback predicate selects rows from its pre-loaded bitmap, so it alone does not keep the column.
+TEST_F(InvertedIndexFallbackPredicateTest, fallback_only_inside_or) {
+    std::unique_ptr<ColumnExprPredicate> wrapped(make_wrapped(/*cid=*/7));
+    roaring::Roaring bitmap;
+    std::vector<rowid_t> rowids;
+    InvertedIndexFallbackPredicate fallback(wrapped.get(), std::move(bitmap), &rowids);
+    std::unique_ptr<ColumnPredicate> sibling(new_column_eq_predicate(get_type_info(TYPE_INT), /*cid=*/8, "2"));
+    auto tree = make_or_tree({&fallback, sibling.get()});
+
+    EXPECT_FALSE(remaining_predicates_require_column(tree, /*cid=*/7));
+}
+
+// ---------------------------------------------------------------------------
+// OrMatchIndexEvaluator tests
+// ---------------------------------------------------------------------------
+//
+// The evaluator runs after OrMatchFallbackVisitor, so its MATCH leaves are
+// InvertedIndexFallbackPredicates carrying the rows on which the MATCH is TRUE.
+
+class OrMatchIndexEvaluatorTest : public InvertedIndexFallbackPredicateTest {
+protected:
+    // A MATCH leaf on `cid` that is TRUE on `rows`.
+    const ColumnPredicate* match(ColumnId cid, std::initializer_list<uint32_t> rows) {
+        auto* wrapped = pool.add(make_wrapped(cid));
+        return pool.add(new InvertedIndexFallbackPredicate(wrapped, roaring::Roaring(rows), &rowids));
+    }
+    // A leaf the inverted index cannot answer.
+    const ColumnPredicate* ordinary(ColumnId cid) {
+        return pool.add(new_column_eq_predicate(get_type_info(TYPE_INT), cid, "1"));
+    }
+
+    ObjectPool pool;
+    std::vector<rowid_t> rowids;
+};
+
+// A OR B OR C over MATCHes is the union of their rows, and needs no per-row evaluation.
+TEST_F(OrMatchIndexEvaluatorTest, or_of_matches_is_exact_union) {
+    PredicateOrNode or_node;
+    or_node.add_child(PredicateColumnNode(match(0, {1, 2})));
+    or_node.add_child(PredicateColumnNode(match(0, {2, 5})));
+    or_node.add_child(PredicateColumnNode(match(1, {9})));
+
+    auto result = or_node.visit(OrMatchIndexEvaluator{});
+    EXPECT_TRUE(result.exact);
+    ASSERT_TRUE(result.rows.has_value());
+    EXPECT_EQ(roaring::Roaring({1, 2, 5, 9}), *result.rows);
+}
+
+// (A AND B) OR C intersects inside the AND and unions at the OR.
+TEST_F(OrMatchIndexEvaluatorTest, nested_and_is_exact_intersection) {
+    PredicateAndNode and_node;
+    and_node.add_child(PredicateColumnNode(match(0, {1, 2, 3})));
+    and_node.add_child(PredicateColumnNode(match(1, {2, 3, 4})));
+    PredicateOrNode or_node;
+    or_node.add_child(std::move(and_node));
+    or_node.add_child(PredicateColumnNode(match(0, {7})));
+
+    auto result = or_node.visit(OrMatchIndexEvaluator{});
+    EXPECT_TRUE(result.exact);
+    ASSERT_TRUE(result.rows.has_value());
+    EXPECT_EQ(roaring::Roaring({2, 3, 7}), *result.rows);
+}
+
+// A OR x = 1: x = 1 may be TRUE on any row, so the index cannot bound the OR.
+TEST_F(OrMatchIndexEvaluatorTest, or_with_ordinary_leaf_is_unbounded) {
+    PredicateOrNode or_node;
+    or_node.add_child(PredicateColumnNode(match(0, {1})));
+    or_node.add_child(PredicateColumnNode(ordinary(1)));
+
+    auto result = or_node.visit(OrMatchIndexEvaluator{});
+    EXPECT_FALSE(result.exact);
+    EXPECT_FALSE(result.rows.has_value());
+}
+
+// (A AND x = 1) OR C: the rows of A bound the AND from above, so A | C bounds the OR,
+// but x = 1 still has to be evaluated per row.
+TEST_F(OrMatchIndexEvaluatorTest, and_with_ordinary_leaf_is_bounded_superset) {
+    PredicateAndNode and_node;
+    and_node.add_child(PredicateColumnNode(match(0, {1, 2})));
+    and_node.add_child(PredicateColumnNode(ordinary(1)));
+    PredicateOrNode or_node;
+    or_node.add_child(std::move(and_node));
+    or_node.add_child(PredicateColumnNode(match(0, {8})));
+
+    auto result = or_node.visit(OrMatchIndexEvaluator{});
+    EXPECT_FALSE(result.exact);
+    ASSERT_TRUE(result.rows.has_value());
+    EXPECT_EQ(roaring::Roaring({1, 2, 8}), *result.rows);
+}
+
+// An AND whose leaves are all ordinary bounds nothing, and makes the enclosing OR unbounded.
+TEST_F(OrMatchIndexEvaluatorTest, and_of_ordinary_leaves_is_unbounded) {
+    PredicateAndNode and_node;
+    and_node.add_child(PredicateColumnNode(ordinary(1)));
+    and_node.add_child(PredicateColumnNode(ordinary(2)));
+    PredicateOrNode or_node;
+    or_node.add_child(std::move(and_node));
+    or_node.add_child(PredicateColumnNode(match(0, {8})));
+
+    auto result = or_node.visit(OrMatchIndexEvaluator{});
+    EXPECT_FALSE(result.exact);
+    EXPECT_FALSE(result.rows.has_value());
+}
+
+// MATCHes with no matching row resolve the OR to no row at all.
+TEST_F(OrMatchIndexEvaluatorTest, or_of_empty_matches_is_exact_empty) {
+    PredicateOrNode or_node;
+    or_node.add_child(PredicateColumnNode(match(0, {})));
+    or_node.add_child(PredicateColumnNode(match(1, {})));
+
+    auto result = or_node.visit(OrMatchIndexEvaluator{});
+    EXPECT_TRUE(result.exact);
+    ASSERT_TRUE(result.rows.has_value());
+    EXPECT_TRUE(result.rows->isEmpty());
+}
+
+// The collector reports every leaf column of a nested subtree, which decides the
+// columns that become prunable once the subtree is dropped.
+TEST_F(OrMatchIndexEvaluatorTest, collects_leaf_column_ids) {
+    PredicateAndNode and_node;
+    and_node.add_child(PredicateColumnNode(match(3, {1})));
+    and_node.add_child(PredicateColumnNode(ordinary(4)));
+    PredicateOrNode or_node;
+    or_node.add_child(std::move(and_node));
+    or_node.add_child(PredicateColumnNode(match(5, {2})));
+
+    std::unordered_set<ColumnId> cids;
+    or_node.visit(PredicateColumnIdCollector{&cids});
+    EXPECT_EQ((std::unordered_set<ColumnId>{3, 4, 5}), cids);
 }
 
 } // namespace starrocks

@@ -22,6 +22,7 @@
 #include "common/statusor.h"
 #include "fs/encryption.h"
 #include "fs/fs_options.h"
+#include "fs/remote_read_context.h"
 #include "io/input_stream.h"
 #include "io/seekable_input_stream.h"
 
@@ -50,6 +51,8 @@ struct SequentialFileOptions {
     int64_t buffer_size = -1;
     FileEncryptionInfo encryption_info;
     bool skip_disk_cache = false;
+    // Who the remote reads of this file are for; only the starlet filesystem uses it.
+    RemoteReadContext remote_read;
 };
 
 struct RandomAccessFileOptions {
@@ -60,6 +63,12 @@ struct RandomAccessFileOptions {
     int64_t buffer_size = -1;
     FileEncryptionInfo encryption_info;
     bool skip_disk_cache = false;
+    // Who the remote reads of this file are for; only the starlet filesystem uses it.
+    RemoteReadContext remote_read;
+    // The object at this path is never rewritten in place, as with a uniquely named segment file, so a filesystem
+    // may keep blocks of it in memory beyond its own cache (see remote_read_retain_prefetched_bytes) without them
+    // going stale. Leave it false for anything that can be overwritten, such as metadata.
+    bool remote_read_retainable = false;
 };
 
 struct DirEntry {
@@ -76,6 +85,10 @@ struct FileInfo {
     std::shared_ptr<FileSystem> fs;
     // It is used to store the file offset of the bundle file.
     std::optional<int64_t> bundle_file_offset;
+    // Masked CRC32C (crc32c::Mask) of the file's logical content -- the bytes handed to append(),
+    // i.e. before encryption. Set only by producers that compute it (currently lake del files);
+    // absent means "not recorded" and consumers skip verification.
+    std::optional<uint32_t> crc32c;
 
     // Cache key uniquely identifying this FileInfo as a *slice* of a physical file. Caches keyed
     // on file identity (e.g. lake metacache for Segments) must use this rather than `path` so two
@@ -261,6 +274,13 @@ public:
     // Determines the information about the filesystem on which the pathname 'path' is located.
     virtual StatusOr<SpaceInfo> space(const std::string& path) { return Status::NotSupported("FileSystem::space()"); }
 
+    // Returns a URL that grants read access to |path| without credentials, valid for |expiration_seconds|
+    // after it is signed. The URL is computed locally without sending a request to the storage service,
+    // so neither the existence of the object nor the permission to read it is checked.
+    virtual StatusOr<std::string> presign_read(const std::string& path, int64_t expiration_seconds) {
+        return Status::NotSupported("FileSystem::presign_read()");
+    }
+
     // Given the path to a remote file, delete the file's cache on the local file system, if any.
     // On success, Status::OK is returned. If there is no cache, Status::NotFound is returned.
     virtual Status drop_local_cache(const std::string& path, int64_t offset = 0, int64_t size = -1) {
@@ -364,7 +384,7 @@ public:
 private:
     std::shared_ptr<io::SeekableInputStream> _stream;
     std::string _name;
-    // for cachefs in fs_starlet
+    // for cachefs in starlet_filesystem
     bool _is_cache_hit{false};
     // Slice base offset within the underlying physical file when this RandomAccessFile wraps a
     // BundleSeekableInputStream; 0 otherwise. Used only by page_cache_key to keep slices distinct.

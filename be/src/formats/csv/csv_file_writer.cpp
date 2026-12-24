@@ -19,10 +19,11 @@
 
 #include "base/compression/compression_utils.h"
 #include "base/utility/defer_op.h"
+#include "column/chunk.h"
 #include "column/column_helper.h"
 #include "common/http/content_type.h"
-#include "exec/hdfs_scanner/hdfs_scanner_text.h"
 #include "formats/column_evaluator.h"
+#include "formats/csv/csv_defaults.h"
 #include "formats/csv/csv_escape.h"
 #include "formats/io/formatted_output_stream_file.h"
 #include "formats/io/formatted_output_stream_string.h"
@@ -64,10 +65,10 @@ Status CSVFileWriter::init() {
         _converter_options->is_hive = true;
         _converter_options->array_format_type = csv::ArrayFormatType::kHive;
         _converter_options->array_hive_collection_delimiter = _writer_options->collection_delim.empty()
-                                                                      ? DEFAULT_COLLECTION_DELIM.front()
+                                                                      ? csv::DEFAULT_COLLECTION_DELIM.front()
                                                                       : _writer_options->collection_delim.front();
         _converter_options->array_hive_mapkey_delimiter = _writer_options->mapkey_delim.empty()
-                                                                  ? DEFAULT_MAPKEY_DELIM.front()
+                                                                  ? csv::DEFAULT_MAPKEY_DELIM.front()
                                                                   : _writer_options->mapkey_delim.front();
     }
 
@@ -223,8 +224,8 @@ Status CSVFileWriter::_write_enclosed_field(csv::Converter* converter, const Col
     return _write_enclosed_string(field_buf.as_string());
 }
 
-FileWriter::CommitResult CSVFileWriter::close() {
-    CommitResult result{
+FileCommitResult CSVFileWriter::close() {
+    FileCommitResult result{
             .io_status = Status::OK(), .format = CSV, .location = _location, .rollback_action = _rollback_action};
 
     // Ensure header is written even if no data was written
@@ -290,9 +291,11 @@ Status CSVFileWriterFactory::init() {
 }
 
 StatusOr<WriterAndStream> CSVFileWriterFactory::create(const std::string& path) const {
-    ASSIGN_OR_RETURN(auto file,
-                     _fs->new_writable_file(
-                             WritableFileOptions{.direct_write = true, .content_type = http::ContentType::CSV}, path));
+    auto mode = overwrite_existing() ? FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE : FileSystem::MUST_CREATE;
+    ASSIGN_OR_RETURN(auto file, _fs->new_writable_file(WritableFileOptions{.direct_write = true,
+                                                                           .mode = mode,
+                                                                           .content_type = http::ContentType::CSV},
+                                                       path));
     auto rollback_action = [fs = _fs, path = path]() {
         WARN_IF_ERROR(ignore_not_found(fs->delete_file(path)), "fail to delete file");
     };

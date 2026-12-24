@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "How to use Broker Load for asynchronous bulk data loading from HDFS or cloud storage (S3, GCS, Azure) into StarRocks, with job management and error handling."
+products: [oss, enterprise, anywhere]
 ---
 
 # Load data from HDFS or cloud storage
@@ -13,7 +14,7 @@ Broker Load runs in asynchronous loading mode. After you submit a load job, Star
 
 Broker Load supports single-table loads and multi-table loads. You can load one or multiple data files into one or multiple destination tables by running one Broker Load job. Broker Load ensures the transactional atomicity of each load job that is run to load multiple data files. Atomicity means that the loading of multiple data files in one load job must all succeed or fail. It never happens that the loading of some data files succeeds while the loading of the other files fails.
 
-Broker Load supports data transformation at data loading and supports data changes made by UPSERT and DELETE operations during data loading. For more information, see [Transform data at loading](../loading/Etl_in_loading.md) and [Change data through loading](../loading/Load_to_Primary_Key_tables.md).
+Broker Load supports data transformation at data loading and supports data changes made by UPSERT and DELETE operations during data loading. For more information, see [Transform data at loading](./Etl_in_loading.md) and [Change data through loading](./Load_to_Primary_Key_tables.md).
 
 <InsertPrivNote />
 
@@ -184,7 +185,7 @@ WITH BROKER
 
 In the preceding example, `StorageCredentialParams` represents a group of authentication parameters which vary depending on the authentication method you choose. For more information, see [BROKER LOAD](../sql-reference/sql-statements/loading_unloading/BROKER_LOAD.md#aws-s3).
 
-From v3.1 onwards, StarRocks supports directly loading the data of Parquet-formatted or ORC-formatted files from AWS S3 by using the INSERT command and the TABLE keyword, saving you from the trouble of creating an external table first. For more information, see [Load data using INSERT > Insert data directly from files in an external source using TABLE keyword](../loading/InsertInto.md#insert-data-directly-from-files-in-an-external-source-using-files).
+From v3.1 onwards, StarRocks supports directly loading the data of Parquet-formatted or ORC-formatted files from AWS S3 by using the INSERT command and the TABLE keyword, saving you from the trouble of creating an external table first. For more information, see [Load data using INSERT > Insert data directly from files in an external source using TABLE keyword](./InsertInto.md#insert-data-directly-from-files-in-an-external-source-using-files).
 
 #### Load data from Google GCS
 
@@ -346,6 +347,52 @@ WITH BROKER
 
 In the preceding examples, `StorageCredentialParams` represents a group of authentication parameters which vary depending on the authentication method you choose. For more information, see [BROKER LOAD](../sql-reference/sql-statements/loading_unloading/BROKER_LOAD.md#aws-s3).
 
+### Load native GEOGRAPHY and GEOMETRY from CSV
+
+On an isolated shared-nothing or shared-data OLAP test cluster, set the experimental parameter `enable_experimental_geo_table=true` in `fe.conf` before starting each FE. Use nullable GEO value columns in a `DUPLICATE KEY` table.
+
+Upload `a.csv` and `b.csv` to `s3://bucket_s3/geo_input/`. Each row contains WKT, an ID, hex-encoded WKB, and a tag. For example, put the first row below in `a.csv` and the second in `b.csv`.
+
+```text
+POINT (1 2)|1|0101000000000000000000F03F0000000000000040|point
+POINT EMPTY|3|0101000000000000000000F87F000000000000F87F|empty
+```
+
+Replace the bucket and S3 connection values with your own. The `SET` clause converts WKT to GEOGRAPHY and decodes the hex string to binary WKB before constructing GEOMETRY in EPSG:3857.
+
+```sql
+CREATE DATABASE geo_db;
+USE geo_db;
+CREATE TABLE places (
+    id INT NOT NULL, geog GEOGRAPHY NULL, geom GEOMETRY('EPSG:3857') NULL,
+    omitted GEOGRAPHY NULL DEFAULT NULL, tag VARCHAR(12) NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+
+LOAD LABEL geo_db.load_places (
+    DATA INFILE("s3://bucket_s3/geo_input/*.csv")
+    INTO TABLE places COLUMNS TERMINATED BY "|" FORMAT AS "csv" (wkt, id, wkb, tag)
+    SET (geog = ST_GeogFromText(wkt), geom = ST_GeomFromWKB(hex_decode_binary(wkb), 'EPSG:3857'))
+) WITH BROKER (
+    "aws.s3.endpoint" = "<s3-endpoint>",
+    "aws.s3.region" = "<s3-region>",
+    "aws.s3.access_key" = "<access-key>",
+    "aws.s3.secret_key" = "<secret-key>",
+    "aws.s3.enable_path_style_access" = "true"
+) PROPERTIES ("strict_mode" = "true", "max_filter_ratio" = "0");
+
+SHOW LOAD FROM geo_db WHERE LABEL = 'load_places';
+```
+
+Broker Load runs asynchronously. Repeat `SHOW LOAD` until the job reaches a terminal state.
+
+- When the job is `FINISHED`, query the loaded data.
+- When the job is `CANCELLED`, check the error message in `SHOW LOAD` and stop polling.
+
+```sql
+SELECT id, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(geom)), ST_SRID(geom), omitted IS NULL, tag
+FROM geo_db.places ORDER BY id;
+```
+
 ### View a load job
 
 Broker Load allows you to view a lob job by using the SHOW LOAD statement or the `curl` command.
@@ -413,7 +460,7 @@ A Broker Load job can be split into one or more tasks that concurrently run. The
 
 - If you declare multiple `data_desc` parameters, each of which specifies a distinct partition for the same table, a task is generated to load the data of each partition.
 
-Additionally, each task can be further split into one or more instances, which are evenly distributed to and concurrently run on the BEs of your StarRocks cluster. StarRocks splits each task based on the following [FE configurations](../administration/management/FE_configuration.md):
+Additionally, each task can be further split into one or more instances, which are evenly distributed to and concurrently run on the BEs of your StarRocks cluster. StarRocks splits each task based on the following [FE configurations](../administration/configuration/FE_parameters/FE_parameters.md):
 
 - `min_bytes_per_broker_scanner`: the minimum amount of data processed by each instance. The default amount is 64 MB.
 
@@ -427,7 +474,7 @@ In most cases, only one `data_desc` is declared for each load job, each load job
 
 ## Related configuration items
 
-The [FE configuration item](../administration/management/FE_configuration.md) `max_broker_load_job_concurrency` specifies the maximum number of Broker Load jobs that can be concurrently run within your StarRocks cluster.
+The [FE configuration item](../administration/configuration/FE_parameters/FE_parameters.md) `max_broker_load_job_concurrency` specifies the maximum number of Broker Load jobs that can be concurrently run within your StarRocks cluster.
 
 In StarRocks v2.4 and earlier, if the total number of Broker Load jobs that are submitted within a specific period of time exceeds the maximum number, excessive jobs are queued and scheduled based on their submission time.
 

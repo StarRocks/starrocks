@@ -34,6 +34,7 @@
 
 package com.starrocks.system;
 
+import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
@@ -49,6 +50,7 @@ import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.ResourceGroup;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.clone.TabletChecker;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -58,6 +60,7 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.Status;
+import com.starrocks.common.util.DnsCache;
 import com.starrocks.common.util.NetUtils;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
@@ -72,6 +75,9 @@ import com.starrocks.persist.DropComputeNodeLog;
 import com.starrocks.persist.UpdateBackendInfo;
 import com.starrocks.persist.UpdateHistoricalNodeLog;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.proto.BackendPB;
+import com.starrocks.persist.proto.ComputeNodePB;
+import com.starrocks.persist.proto.SystemInfoServicePB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.qe.ShowResultSetMetaData;
@@ -373,6 +379,12 @@ public class SystemInfoService implements GsonPostProcessable {
         info.setHost(fqdn);
         GlobalStateMgr.getCurrentState().getEditLog().logBackendStateChange(
                 info, wal -> replayBackendStateChange((UpdateBackendInfo) wal));
+        // DnsCache may still hold an IP the new hostname had for another node, e.g. one dropped shortly before, and
+        // the next heartbeat does not resolve it again, since the backend neither restarted nor came back. The ALTER
+        // statement has just resolved the hostname through the JVM (AlterSystemStmtAnalyzer), so resolve it again
+        // now. This runs on the leader only; followers leave the entry to the regular refresh, as for a replayed
+        // restart, since their JVM DNS cache may still hold the old IP.
+        DnsCache.invalidate(fqdn);
 
         // Message
         StringBuilder formatSb = new StringBuilder();
@@ -1040,6 +1052,20 @@ public class SystemInfoService implements GsonPostProcessable {
         return resultBackends;
     }
 
+    /**
+     * Returns backend ids whose location matches {@code location}.
+     * Callers with a null/empty location should use {@link #getBackendIds()} / {@link #getTotalBackendNumber()}
+     * instead — matching against an empty requirement is undefined for unlabelled BEs.
+     */
+    public List<Long> getLocationMatchedBackendIds(Multimap<String, String> location) {
+        Preconditions.checkArgument(location != null && !location.isEmpty(),
+                "location must be non-null and non-empty");
+        return idToBackendRef.values().stream()
+                .filter(backend -> TabletChecker.isLocationMatch(location, backend.getSingleLevelLocationKV()))
+                .map(Backend::getId)
+                .toList();
+    }
+
     public List<Long> getBackendIds() {
         return getBackendIds(false);
     }
@@ -1077,6 +1103,19 @@ public class SystemInfoService implements GsonPostProcessable {
 
     private <T extends ComputeNode> T getComputeNodeWithBePortCommon(String host, int bePort,
                                                                      Map<Long, T> nodeRef) {
+        // A node reports the host it was added with, so look for that first. It needs no DNS lookup, and it
+        // cannot pick another node whose resolved IP is out of date and now belongs to the reporting node.
+        T exactMatch = findWithHostAndBePort(nodeRef, host, bePort);
+        if (exactMatch != null) {
+            return exactMatch;
+        }
+        // The same goes for a node of the other kind, e.g. a CN when looking among BEs: callers look among BEs
+        // first, and comparing IPs there could attribute a CN's report to a BE whose old IP the CN now has.
+        if (findWithHostAndBePort(idToBackendRef, host, bePort) != null
+                || findWithHostAndBePort(idToComputeNodeRef, host, bePort) != null) {
+            return null;
+        }
+
         Pair<String, String> targetPair;
         try {
             targetPair = NetUtils.getIpAndFqdnByHost(host);
@@ -1103,6 +1142,15 @@ public class SystemInfoService implements GsonPostProcessable {
                 hostMatch = true;
             }
             if (hostMatch && (computeNode.getBePort() == bePort)) {
+                return computeNode;
+            }
+        }
+        return null;
+    }
+
+    private static <T extends ComputeNode> T findWithHostAndBePort(Map<Long, T> nodeRef, String host, int bePort) {
+        for (T computeNode : nodeRef.values()) {
+            if (computeNode.getHost().equals(host) && computeNode.getBePort() == bePort) {
                 return computeNode;
             }
         }
@@ -1526,8 +1574,18 @@ public class SystemInfoService implements GsonPostProcessable {
                 .sum();
     }
 
+    /**
+     * @deprecated only reached when a v2 (GSON) image is loaded: this object is never deserialized
+     *             from the edit log. Remove together with the v2 image format; the v3 path calls
+     *             {@link #rebuildDerivedState()} directly.
+     */
     @Override
     public void gsonPostProcess() throws IOException {
+        rebuildDerivedState();
+    }
+
+    /** Rebuilds the runtime state derived from the persisted node maps; runs after either image format is loaded. */
+    private void rebuildDerivedState() {
         Map<Long, AtomicLong> idToReportVersion = new HashMap<>();
         for (long beId : idToBackendRef.keySet()) {
             idToReportVersion.put(beId, new AtomicLong(0));
@@ -1549,5 +1607,36 @@ public class SystemInfoService implements GsonPostProcessable {
             }
         }
     }
-}
 
+
+    // ---- image v3 -------------------------------------------------------------------------------
+
+    public SystemInfoServicePB toProto() {
+        SystemInfoServicePB.Builder builder = SystemInfoServicePB.newBuilder();
+        if (idToBackendRef != null) {
+            for (Backend backend : idToBackendRef.values()) {
+                builder.addBackends(backend.toBackendProto());
+            }
+        }
+        if (idToComputeNodeRef != null) {
+            for (ComputeNode node : idToComputeNodeRef.values()) {
+                builder.addComputeNodes(node.toComputeNodeProto());
+            }
+        }
+        return builder.build();
+    }
+
+    public static SystemInfoService fromProto(SystemInfoServicePB pb) {
+        SystemInfoService systemInfo = new SystemInfoService();
+        for (BackendPB backendPb : pb.getBackendsList()) {
+            Backend backend = Backend.fromProto(backendPb);
+            systemInfo.idToBackendRef.put(backend.getId(), backend);
+        }
+        for (ComputeNodePB nodePb : pb.getComputeNodesList()) {
+            ComputeNode node = ComputeNode.fromProto(nodePb);
+            systemInfo.idToComputeNodeRef.put(node.getId(), node);
+        }
+        systemInfo.rebuildDerivedState();
+        return systemInfo;
+    }
+}

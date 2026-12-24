@@ -21,6 +21,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 public class GetRemoteFilesParams {
     private List<PartitionKey> partitionKeys;
@@ -33,8 +34,25 @@ public class GetRemoteFilesParams {
     private boolean useCache = true;
     private boolean checkPartitionExistence = true;
     private boolean enableColumnStats = false;
+    // With enableColumnStats, the columns whose file statistics the planned files must carry; null means all.
+    private Set<String> statsColumnNames;
+    // With enableColumnStats, the statistics are only wanted when they come cheap (e.g. from a cache): the scan
+    // must not change how it plans to get them, and may return files without them.
+    private boolean optionalColumnStats = false;
     private Optional<Boolean> isRecursive = Optional.empty();
     private boolean usedForDelete = false;
+    // Bounded-cost statistics-scan budgets. Each cap <= 0 means that dimension is unlimited; all three
+    // <= 0 (the default) disables the whole mechanism, so ordinary reads are byte-for-byte unaffected.
+    // A lazy split iterator that carries any positive cap accumulates as it emits tasks and stops early
+    // once a cap is reached, turning an oversized (partition, column) statistics scan into a bounded one.
+    private long scanBytesCap = -1;
+    private long scanFilesCap = -1;
+    private boolean scanWeighted = false;
+    private long scanRowsCap = -1;
+
+    // The scan node asking, -1 if none (statistics, metadata preparation). Only names the request in the profile;
+    // it is not part of a planning's identity, so scans with the same request still share one planning.
+    private int scanNodeId = -1;
 
     protected GetRemoteFilesParams(Builder builder) {
         this.partitionKeys = builder.partitionKeys;
@@ -47,8 +65,19 @@ public class GetRemoteFilesParams {
         this.useCache = builder.useCache;
         this.checkPartitionExistence = builder.checkPartitionExistence;
         this.enableColumnStats = builder.enableColumnStats;
+        this.statsColumnNames = builder.statsColumnNames;
+        this.optionalColumnStats = builder.optionalColumnStats;
         this.isRecursive = builder.isRecursive;
         this.usedForDelete = builder.usedForDelete;
+        this.scanBytesCap = builder.scanBytesCap;
+        this.scanFilesCap = builder.scanFilesCap;
+        this.scanWeighted = builder.scanWeighted;
+        this.scanRowsCap = builder.scanRowsCap;
+        this.scanNodeId = builder.scanNodeId;
+    }
+
+    public int getScanNodeId() {
+        return scanNodeId;
     }
 
     public int getPartitionSize() {
@@ -73,7 +102,14 @@ public class GetRemoteFilesParams {
                 .setUseCache(useCache)
                 .setCheckPartitionExistence(checkPartitionExistence)
                 .setEnableColumnStats(enableColumnStats)
-                .setUsedForDelete(usedForDelete);
+                .setStatsColumnNames(statsColumnNames)
+                .setOptionalColumnStats(optionalColumnStats)
+                .setUsedForDelete(usedForDelete)
+                .setScanBytesCap(scanBytesCap)
+                .setScanFilesCap(scanFilesCap)
+                .setScanWeighted(scanWeighted)
+                .setScanRowsCap(scanRowsCap)
+                .setScanNodeId(scanNodeId);
         if (isRecursive.isPresent()) {
             paramsBuilder.setIsRecursive(isRecursive.get());
         }
@@ -152,12 +188,44 @@ public class GetRemoteFilesParams {
         return enableColumnStats;
     }
 
+    public Set<String> getStatsColumnNames() {
+        return statsColumnNames;
+    }
+
+    public boolean isOptionalColumnStats() {
+        return optionalColumnStats;
+    }
+
     public Optional<Boolean> getIsRecursive() {
         return isRecursive;
     }
 
     public boolean usedForDelete() {
         return usedForDelete;
+    }
+
+    public long getScanBytesCap() {
+        return scanBytesCap;
+    }
+
+    public long getScanFilesCap() {
+        return scanFilesCap;
+    }
+
+    public long getScanRowsCap() {
+        return scanRowsCap;
+    }
+
+    // True when at least one bounded-cost statistics-scan budget is active. Used by connectors to
+    // decide whether to bypass the split cache and enforce early stop; false leaves reads untouched.
+    public boolean hasScanBudget() {
+        return scanBytesCap > 0 || scanFilesCap > 0 || scanRowsCap > 0;
+    }
+
+    // True when a capped statistics scan should pick a size-aware weighted sample (the external histogram job):
+    // the largest files are read for certain and every read row carries its weight in the sample weight column.
+    public boolean isScanWeighted() {
+        return scanWeighted;
     }
 
     public static class Builder {
@@ -171,8 +239,15 @@ public class GetRemoteFilesParams {
         private boolean useCache = true;
         private boolean checkPartitionExistence = true;
         private boolean enableColumnStats = false;
+        private Set<String> statsColumnNames;
+        private boolean optionalColumnStats = false;
         private Optional<Boolean> isRecursive = Optional.empty();
         private boolean usedForDelete = false;
+        private long scanBytesCap = -1;
+        private long scanFilesCap = -1;
+        private boolean scanWeighted = false;
+        private long scanRowsCap = -1;
+        private int scanNodeId = -1;
 
         public Builder setPartitionKeys(List<PartitionKey> partitionKeys) {
             this.partitionKeys = partitionKeys;
@@ -224,6 +299,16 @@ public class GetRemoteFilesParams {
             return this;
         }
 
+        public Builder setStatsColumnNames(Set<String> statsColumnNames) {
+            this.statsColumnNames = statsColumnNames == null ? null : Set.copyOf(statsColumnNames);
+            return this;
+        }
+
+        public Builder setOptionalColumnStats(boolean optionalColumnStats) {
+            this.optionalColumnStats = optionalColumnStats;
+            return this;
+        }
+
         public Builder setIsRecursive(boolean isRecursive) {
             this.isRecursive = Optional.of(isRecursive);
             return this;
@@ -231,6 +316,31 @@ public class GetRemoteFilesParams {
 
         public Builder setUsedForDelete(boolean usedForDelete) {
             this.usedForDelete = usedForDelete;
+            return this;
+        }
+
+        public Builder setScanBytesCap(long scanBytesCap) {
+            this.scanBytesCap = scanBytesCap;
+            return this;
+        }
+
+        public Builder setScanWeighted(boolean scanWeighted) {
+            this.scanWeighted = scanWeighted;
+            return this;
+        }
+
+        public Builder setScanFilesCap(long scanFilesCap) {
+            this.scanFilesCap = scanFilesCap;
+            return this;
+        }
+
+        public Builder setScanRowsCap(long scanRowsCap) {
+            this.scanRowsCap = scanRowsCap;
+            return this;
+        }
+
+        public Builder setScanNodeId(int scanNodeId) {
+            this.scanNodeId = scanNodeId;
             return this;
         }
 

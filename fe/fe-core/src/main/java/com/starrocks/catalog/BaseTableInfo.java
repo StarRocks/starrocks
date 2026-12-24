@@ -19,6 +19,7 @@ import com.google.common.base.Objects;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.proto.BaseTableInfoPB;
 import com.starrocks.server.CatalogMgr;
 import org.apache.commons.lang3.StringUtils;
 
@@ -30,6 +31,10 @@ public class BaseTableInfo {
     @SerializedName(value = "catalogName")
     private final String catalogName;
 
+    // dbId/tableId are only set by the internal-catalog constructor. For an external base table they stay at
+    // -1, which is never a valid internal id (ids start at GlobalStateMgr.NEXT_ID_INIT_VALUE, with the range
+    // below it reserved by SystemId). They must therefore never be used as a lock identity -- see
+    // MVRefreshProcessor.collectDatabases, which skips external base tables for exactly this reason.
     @SerializedName(value = "dbId")
     private long dbId = -1;
 
@@ -66,6 +71,37 @@ public class BaseTableInfo {
         this.tableIdentifier = tableIdentifier;
     }
 
+    public BaseTableInfoPB toProto() {
+        BaseTableInfoPB.Builder builder = BaseTableInfoPB.newBuilder().setDbId(dbId).setTableId(tableId);
+        if (catalogName != null) {
+            builder.setCatalogName(catalogName);
+        }
+        if (dbName != null) {
+            builder.setDbName(dbName);
+        }
+        if (tableIdentifier != null) {
+            builder.setTableIdentifier(tableIdentifier);
+        }
+        if (tableName != null) {
+            builder.setTableName(tableName);
+        }
+        return builder.build();
+    }
+
+    public static BaseTableInfo fromProto(BaseTableInfoPB pb) {
+        // catalogName is final, so it goes through the constructor that takes it verbatim; the ids follow.
+        BaseTableInfo info = new BaseTableInfo(pb.hasCatalogName() ? pb.getCatalogName() : null,
+                pb.hasDbName() ? pb.getDbName() : null, pb.hasTableName() ? pb.getTableName() : null,
+                pb.hasTableIdentifier() ? pb.getTableIdentifier() : null);
+        if (pb.hasDbId()) {
+            info.dbId = pb.getDbId();
+        }
+        if (pb.hasTableId()) {
+            info.tableId = pb.getTableId();
+        }
+        return info;
+    }
+
     public String getTableInfoStr() {
         if (CatalogMgr.isInternalCatalog(catalogName)) {
             return Joiner.on(".").join(dbId, tableId);
@@ -82,6 +118,11 @@ public class BaseTableInfo {
         }
     }
 
+    /**
+     * Whether dbId/tableId are usable, in particular as a lock identity. catalogName here is the one carried by
+     * the table object, so a resource-mapping base table lands in the external constructor and leaves tableId
+     * at -1, and its Database resolves through the connector -- neither id may be locked.
+     */
     public boolean isInternalCatalog() {
         return CatalogMgr.isInternalCatalog(catalogName);
     }

@@ -18,6 +18,7 @@
 #include <ios>
 #include <memory>
 
+#include "base/failpoint/fail_point.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
@@ -35,13 +36,13 @@
 #include "gen_cpp/PlanNodes_types.h"
 #include "gutil/strings/substitute.h"
 #include "runtime/current_thread.h"
+#include "runtime/java/java_env.h"
 #include "runtime/mem_pool.h"
 #include "runtime/runtime_state.h"
 #include "types/logical_type.h"
 #ifndef __APPLE__
-#include "udf/java/java_udf.h"
+#include "exprs/udf/java/java_udf_context.h"
 #endif
-#include "udf/java/utils.h"
 
 // This macro is used to perform common pre-processing for each ProcessByPartitionIfNecessaryFunc
 // 1. When set_finishing(), the has_output() may be false, so add the check here.
@@ -66,16 +67,8 @@ Analytor::~Analytor() {
     }
 }
 
-Analytor::Analytor(const TPlanNode& tnode, const RowDescriptor& child_row_desc,
-                   const TupleDescriptor* result_tuple_desc, bool use_hash_based_partition)
-        : _tnode(tnode),
-          _child_row_desc(child_row_desc),
-          _result_tuple_desc(result_tuple_desc),
-          _use_hash_based_partition(use_hash_based_partition) {
-    if (tnode.analytic_node.__isset.buffered_tuple_id) {
-        _buffered_tuple_id = tnode.analytic_node.buffered_tuple_id;
-    }
-
+Analytor::Analytor(const TPlanNode& tnode, const TupleDescriptor* result_tuple_desc, bool use_hash_based_partition)
+        : _tnode(tnode), _result_tuple_desc(result_tuple_desc), _use_hash_based_partition(use_hash_based_partition) {
     if (!config::pipeline_analytic_enable_streaming_process) {
         _need_partition_materializing = true;
     }
@@ -179,6 +172,10 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
         _runtime_profile->add_info_string("AggregateFunctions", _tnode.analytic_node.sql_aggregate_functions);
     }
 
+    if (_tnode.analytic_node.analytic_functions.empty()) {
+        return Status::InternalError(
+                strings::Substitute("analytic_functions is empty in analytic node (plan_node_id=$0)", _tnode.node_id));
+    }
     _is_merge_funcs = _tnode.analytic_node.analytic_functions[0].nodes[0].agg_expr.is_merge_agg;
     if (_is_merge_funcs) {
         for (size_t i = 1; i < _tnode.analytic_node.analytic_functions.size(); i++) {
@@ -202,6 +199,14 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
     _agg_fn_types.resize(agg_size);
     _agg_states_offsets.resize(agg_size);
     _partition_size_required_function_index.resize(0);
+    _window_result_ready_function_index.clear();
+
+    // Save the TFunction objects up front: close() walks _agg_fn_ctxs and indexes _fns with the same
+    // index, so _fns must be filled before any error return below can leave prepare half-done.
+    _fns.reserve(agg_size);
+    for (int i = 0; i < agg_size; ++i) {
+        _fns.emplace_back(analytic_node.analytic_functions[i].nodes[0].fn);
+    }
 
     bool has_outer_join_child = analytic_node.__isset.has_outer_join_child && analytic_node.has_outer_join_child;
 
@@ -254,6 +259,7 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
                                              fn.binary_type, state->func_version());
             _agg_functions[i] = func;
             _agg_fn_types[i] = {TypeDescriptor(return_type), false, false};
+            _agg_fn_types[i].is_result_non_nullable = func->is_result_non_nullable();
             // count(*) no input column, we manually resize it to 1 to process count(*)
             // like other agg function.
             _agg_intput_columns[i].resize(1);
@@ -285,22 +291,23 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
             } else {
                 _agg_fn_ctxs[i] = FunctionContext::create_context(state, _mem_pool.get(), return_type, arg_typedescs);
             }
+            if (state->query_options().__isset.max_array_length) {
+                _agg_fn_ctxs[i]->set_max_array_length(state->query_options().max_array_length);
+            }
             state->obj_pool()->add(_agg_fn_ctxs[i]);
 
             // For nullable aggregate function(sum, max, min, avg),
             // we should always use nullable aggregate function.
             is_input_nullable = true;
             const AggregateFunction* func = nullptr;
+            const auto& fname = fn.name.function_name;
             std::string real_fn_name = fn.name.function_name;
             if (fn.ignore_nulls) {
-                DCHECK(fn.name.function_name == "first_value" || fn.name.function_name == "last_value" ||
-                       fn.name.function_name == "lead" || fn.name.function_name == "lag");
+                DCHECK(fname == "first_value" || fname == "last_value" || fname == "lead" || fname == "lag");
                 // "in" means "ignore nulls", we use first_value_in/last_value_in instead of first_value/last_value
                 // to find right AggregateFunction to support ignore nulls.
                 real_fn_name += "_in";
-                _need_partition_materializing = true;
             }
-            const auto& fname = fn.name.function_name;
             auto real_arg_type = arg_type.type;
             if (fname == "max_by" || fname == "min_by" || fname == "max_by_v2" || fname == "min_by_v2") {
                 const TypeDescriptor arg1_type = TypeDescriptor::from_thrift(fn.arg_types[1]);
@@ -315,6 +322,7 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
             }
             _agg_functions[i] = func;
             _agg_fn_types[i] = {return_type, is_input_nullable, desc.nodes[0].is_nullable};
+            _agg_fn_types[i].is_result_non_nullable = func->is_result_non_nullable();
         }
 
         for (size_t j = 0; j < _agg_expr_ctxs[i].size(); ++j) {
@@ -332,6 +340,11 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
 
         DCHECK(_agg_functions[i] != nullptr);
         _is_lead_lag_functions[i] = (_agg_functions[i]->get_name() == "lead-lag");
+        // Ask once which functions can defer a row, so the per-row streaming loop does not
+        // virtual-dispatch into every other window function.
+        if (_agg_functions[i]->needs_window_result_ready_check()) {
+            _window_result_ready_function_index.emplace_back(i);
+        }
     }
 
     // Compute agg state total size and offsets.
@@ -349,6 +362,11 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
                                      next_state_align_size;
         }
     }
+
+    // Fails prepare after the aggregate FunctionContexts have been created, so that the analytor is
+    // destroyed (and closed) in a half-prepared state.
+    FAIL_POINT_TRIGGER_EXECUTE(analytor_prepare_failed,
+                               { return Status::InternalError("injected failure in Analytor::prepare"); });
 
     RETURN_IF_ERROR(ExprFactory::create_expr_trees(_pool, analytic_node.partition_exprs, &_partition_ctxs, state));
     _partition_columns.resize(_partition_ctxs.size());
@@ -415,28 +433,17 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
         RETURN_IF_ERROR(ExprExecutor::prepare(ctx, state));
     }
 
-    if (!_partition_ctxs.empty() || !_order_ctxs.empty()) {
-        vector<TTupleId> tuple_ids;
-        tuple_ids.push_back(_child_row_desc.tuple_descriptors()[0]->id());
-        tuple_ids.push_back(_buffered_tuple_id);
-        RowDescriptor cmp_row_desc(state->desc_tbl(), tuple_ids);
-        if (!_partition_ctxs.empty()) {
-            RETURN_IF_ERROR(ExprExecutor::prepare(_partition_ctxs, state));
-        }
-        if (!_order_ctxs.empty()) {
-            RETURN_IF_ERROR(ExprExecutor::prepare(_order_ctxs, state));
-        }
+    if (!_partition_ctxs.empty()) {
+        RETURN_IF_ERROR(ExprExecutor::prepare(_partition_ctxs, state));
+    }
+    if (!_order_ctxs.empty()) {
+        RETURN_IF_ERROR(ExprExecutor::prepare(_order_ctxs, state));
     }
     if (_range_start_boundary.expr_ctx != nullptr) {
         RETURN_IF_ERROR(ExprExecutor::prepare(_range_start_boundary.expr_ctx, state));
     }
     if (_range_end_boundary.expr_ctx != nullptr) {
         RETURN_IF_ERROR(ExprExecutor::prepare(_range_end_boundary.expr_ctx, state));
-    }
-
-    _fns.reserve(_agg_fn_ctxs.size());
-    for (int i = 0; i < _agg_fn_ctxs.size(); ++i) {
-        _fns.emplace_back(_tnode.analytic_node.analytic_functions[i].nodes[0].fn);
     }
 
     return _prepare_processing_mode(state, runtime_profile);
@@ -519,7 +526,7 @@ Status Analytor::open(RuntimeState* state) {
     RETURN_IF_ERROR(create_fn_states());
 #else
     if (_has_udaf) {
-        auto promise_st = call_function_in_pthread(state, create_fn_states);
+        auto promise_st = JavaEnv::GetInstance()->submit_java_udf_call(state, create_fn_states);
         RETURN_IF_ERROR(promise_st->get_future().get());
     } else {
         RETURN_IF_ERROR(create_fn_states());
@@ -575,7 +582,7 @@ void Analytor::close(RuntimeState* state) {
     (void)agg_close();
 #else
     if (_has_udaf) {
-        auto promise_st = call_function_in_pthread(state, agg_close);
+        auto promise_st = JavaEnv::GetInstance()->submit_java_udf_call(state, agg_close);
         (void)promise_st->get_future().get();
     } else {
         (void)agg_close();
@@ -586,8 +593,12 @@ void Analytor::close(RuntimeState* state) {
 Status Analytor::process(RuntimeState* state, const ChunkPtr& chunk) {
     _remove_unused_rows(state);
 
+    // Wrap the whole processing path in a bad-alloc scope so that all allocations inside _add_chunk and the window
+    // computation are checked against the BE memory limit.
+    TRY_CATCH_ALLOC_SCOPE_START()
     RETURN_IF_ERROR(_add_chunk(chunk));
     RETURN_IF_ERROR((this->*_process_impl)(state));
+    TRY_CATCH_ALLOC_SCOPE_END()
 
     return _check_has_error();
 }
@@ -596,7 +607,7 @@ Status Analytor::finish_process(RuntimeState* state) {
     _input_eos = true;
     RETURN_IF_ERROR((this->*_process_impl)(state));
     _is_sink_complete.store(true, std::memory_order_release);
-    return Status::OK();
+    return _check_has_error();
 }
 
 std::string Analytor::debug_string() const {
@@ -726,14 +737,24 @@ int64_t Analytor::_seek_range_frame_boundary_with_offset(const RangeBoundarySpec
 
     // Constant offsets make boundary keys monotonic in physical order, so cursors only move forward.
     cursor = std::clamp(cursor, _range_nonnull_start, _range_nonnull_end);
+    // Compare the data columns: the order keys in the cursor range and the boundary of the current row are all
+    // non-NULL here, but the order column and the boundary column can differ in nullability (e.g. a NOT NULL
+    // DECIMAL order key and a nullable `key - offset` boundary), and compare_at of a plain column down_casts its
+    // argument to its own column type.
+    DCHECK(!_order_columns[0]->is_constant());
+    const Column* order_data = ColumnHelper::get_data_column(_order_columns[0].get());
+    const Column* boundary_data = ColumnHelper::get_data_column(boundary.column.get());
+    const size_t boundary_row = boundary.column->is_constant() ? 0 : _current_row_position;
+    DCHECK(!boundary.column->is_null(_current_row_position));
     while (cursor < _range_nonnull_end) {
+        DCHECK(!_order_columns[0]->is_null(cursor));
         // cmp compares order_key[cursor] with boundary_value[current_row].
         // For the start boundary, keep skipping rows before the inclusive lower bound:
         //   ASC:  key < bound; DESC: key > bound.
         // For the end boundary, keep skipping rows still inside the inclusive upper bound:
         //   ASC:  key <= bound; DESC: key >= bound.
         // The returned cursor is therefore a half-open frame boundary [start, end).
-        const int cmp = _order_columns[0]->compare_at(cursor, _current_row_position, *boundary.column, 1);
+        const int cmp = order_data->compare_at(cursor, boundary_row, *boundary_data, 1);
         bool should_advance;
         if (is_start) {
             should_advance = _range_order_is_asc ? cmp < 0 : cmp > 0;
@@ -848,9 +869,13 @@ void Analytor::_remove_unused_rows(RuntimeState* state) {
             return;
         }
     } else if (_use_removable_cumulative_process || !_is_unbounded_preceding) {
-        // Both cumulative process or sliding process need to access position around range.start
+        // Both cumulative process or sliding process need to access position around range.start.
+        // For a frame starting at a FOLLOWING offset, range.start runs ahead of the current row, so the
+        // current row position is the one that must be kept, otherwise it would be removed along with the
+        // rows before it and turn negative.
         const auto frame = _get_frame_for_rows();
-        if (_get_global_position(frame.start - 1) <= remove_end_position) {
+        const int64_t referenced_position = std::min(_current_row_position, frame.start - 1);
+        if (_get_global_position(referenced_position) <= remove_end_position) {
             return;
         }
     } else {
@@ -858,6 +883,20 @@ void Analytor::_remove_unused_rows(RuntimeState* state) {
         const int64_t referenced_position =
                 _is_range_window ? _current_row_position : std::min(_current_row_position, _get_frame_for_rows().end);
         if (_get_global_position(referenced_position) <= remove_end_position) {
+            return;
+        }
+    }
+
+    // Respect per-function look-back watermarks (e.g. `lag ... IGNORE NULLS`, whose oldest needed
+    // row can be earlier than the frame bound when NULLs are skipped).
+    for (size_t i = 0; i < _agg_functions.size(); i++) {
+        const std::optional<int64_t> min_retained_position_opt = _agg_functions[i]->get_min_retained_position(
+                _agg_fn_ctxs[i], _managed_fn_states[0]->data() + _agg_states_offsets[i]);
+
+        // We can not remove any rows that the aggregation still needs.
+        // N.B.: `remove_end_position` is exclusive, so a `<` is appropriate.
+        if (min_retained_position_opt.has_value() &&
+            _get_global_position(min_retained_position_opt.value()) < remove_end_position) {
             return;
         }
     }
@@ -933,40 +972,20 @@ Status Analytor::_add_chunk(const ChunkPtr& chunk) {
                 // will not generate a single column larger than 4GB.
                 ASSIGN_OR_RETURN(ColumnPtr column, _agg_expr_ctxs[i][j]->evaluate(chunk.get()));
 
-                TRY_CATCH_BAD_ALLOC(
-                        _append_column(chunk_size, _agg_intput_columns[i][j]->as_mutable_raw_ptr(), column));
-
-                // Upgrade BinaryColumn to LargeBinaryColumn if it exceeds 4GB
-                Column* agg_column = _agg_intput_columns[i][j]->as_mutable_raw_ptr();
-                ASSIGN_OR_RETURN(auto upgrade_col, agg_column->upgrade_if_overflow());
-                if (upgrade_col != nullptr) {
-                    _agg_intput_columns[i][j] = std::move(upgrade_col);
-                }
+                _append_column(chunk_size, _agg_intput_columns[i][j]->as_mutable_raw_ptr(), column);
                 RETURN_IF_ERROR(_agg_intput_columns[i][j]->capacity_limit_reached());
             }
         }
 
         for (size_t i = 0; i < _partition_ctxs.size(); i++) {
             ASSIGN_OR_RETURN(ColumnPtr column, _partition_ctxs[i]->evaluate(chunk.get()));
-            TRY_CATCH_BAD_ALLOC(_append_column(chunk_size, _partition_columns[i].get(), column));
-
-            // Upgrade BinaryColumn to LargeBinaryColumn if it exceeds 4GB
-            ASSIGN_OR_RETURN(auto upgrade_col, _partition_columns[i]->upgrade_if_overflow());
-            if (upgrade_col != nullptr) {
-                _partition_columns[i] = std::move(upgrade_col);
-            }
+            _append_column(chunk_size, _partition_columns[i].get(), column);
             RETURN_IF_ERROR(_partition_columns[i]->capacity_limit_reached());
         }
 
         for (size_t i = 0; i < _order_ctxs.size(); i++) {
             ASSIGN_OR_RETURN(ColumnPtr column, _order_ctxs[i]->evaluate(chunk.get()));
-            TRY_CATCH_BAD_ALLOC(_append_column(chunk_size, _order_columns[i].get(), column));
-
-            // Upgrade BinaryColumn to LargeBinaryColumn if it exceeds 4GB
-            ASSIGN_OR_RETURN(auto order_upgrade_col, _order_columns[i]->upgrade_if_overflow());
-            if (order_upgrade_col != nullptr) {
-                _order_columns[i] = std::move(order_upgrade_col);
-            }
+            _append_column(chunk_size, _order_columns[i].get(), column);
             RETURN_IF_ERROR(_order_columns[i]->capacity_limit_reached());
         }
 
@@ -975,11 +994,7 @@ Status Analytor::_add_chunk(const ChunkPtr& chunk) {
                 return Status::OK();
             }
             ASSIGN_OR_RETURN(ColumnPtr column, boundary->expr_ctx->evaluate(chunk.get()));
-            TRY_CATCH_BAD_ALLOC(_append_column(chunk_size, boundary->column.get(), column));
-            ASSIGN_OR_RETURN(auto upgrade_col, boundary->column->upgrade_if_overflow());
-            if (upgrade_col != nullptr) {
-                boundary->column = std::move(upgrade_col);
-            }
+            _append_column(chunk_size, boundary->column.get(), column);
             return boundary->column->capacity_limit_reached();
         };
         RETURN_IF_ERROR(append_range_boundary_column(&_range_start_boundary));
@@ -1050,6 +1065,10 @@ Status Analytor::_materializing_process(RuntimeState* state) {
 Status Analytor::_streaming_process_for_half_unbounded_rows_frame(RuntimeState* state) {
     PRE_PROCESSING();
 
+    // Local to this invocation: buffer contraction cannot invalidate this bound, and it never
+    // extends beyond the partition in which it was established.
+    int64_t ready_end = _current_row_position;
+
     do {
         if (reached_limit() || state->is_cancelled()) {
             return Status::OK();
@@ -1068,6 +1087,18 @@ Status Analytor::_streaming_process_for_half_unbounded_rows_frame(RuntimeState* 
             // For window clause like `ROWS BETWEEN UNBOUNDED PRECEDING AND M FOLLOWING`,
             // if the current chunk has not reach the partition boundary, it may need more data.
             if (is_n_following_frame && !_partition.is_real && frame.end > _partition.end) {
+                return Status::OK();
+            }
+
+            // Data-dependent wait (e.g. `lead ... IGNORE NULLS`): the physical N FOLLOWING frame may
+            // already be buffered, but a function can still need more non-nulls ahead. Check every
+            // function before mutating any state; if one is not ready, leave `_current_row_position`
+            // unchanged so the next chunk resumes this row.
+            // A complete partition can never grow, so no function can still be waiting and every row
+            // below resolves to a value or to the default. For incomplete partitions, reuse the
+            // exclusive bound established by the previous successful readiness check.
+            if (!_partition.is_real && _has_window_result_ready_check() && _current_row_position >= ready_end &&
+                !_are_window_results_ready(_partition.start, _partition.end, frame.end - 1, frame.end, ready_end)) {
                 return Status::OK();
             }
 
@@ -1366,6 +1397,26 @@ void Analytor::_materializing_process_for_growing_range_frame(RuntimeState* stat
     }
 }
 
+bool Analytor::_are_window_results_ready(int64_t partition_start, int64_t available_end, int64_t frame_start,
+                                         int64_t frame_end, int64_t& ready_end) const {
+    int64_t common_ready_end = available_end;
+    for (size_t i : _window_result_ready_function_index) {
+        // Conservative default: only the current row is ready.
+        // frame_end = current_row + _rows_end_offset + 1.
+        int64_t function_ready_end = frame_end - _rows_end_offset;
+        // These functions are always lead/lag, so the frame is not clipped to the partition.
+        if (!_agg_functions[i]->is_window_result_ready(
+                    _agg_fn_ctxs[i], _managed_fn_states[0]->mutable_data() + _agg_states_offsets[i],
+                    _agg_intput_columns[i], partition_start, available_end, frame_start, frame_end, _partition.is_real,
+                    &function_ready_end)) {
+            return false;
+        }
+        common_ready_end = std::min(common_ready_end, function_ready_end);
+    }
+    ready_end = common_ready_end;
+    return true;
+}
+
 void Analytor::_update_window_batch(int64_t partition_start, int64_t partition_end, int64_t frame_start,
                                     int64_t frame_end) {
     SCOPED_THREAD_LOCAL_AGG_STATE_ALLOCATOR_SETTER(_allocator.get());
@@ -1414,6 +1465,9 @@ void Analytor::_update_window_batch_removable_cumulatively() {
 }
 
 Status Analytor::_output_result_chunk(ChunkPtr* chunk) {
+    // A window function that reported an error may have left its result column short, padded, or computed from
+    // incomplete state. Never assemble such a chunk or hand it to the source side.
+    RETURN_IF_ERROR(_check_has_error());
     ChunkPtr output_chunk = std::move(_input_chunks[_output_chunk_index]);
     for (size_t i = 0; i < _result_window_columns.size(); i++) {
         output_chunk->append_column(_result_window_columns[i], _result_tuple_desc->slots()[i]->id());
@@ -1467,8 +1521,15 @@ void Analytor::_init_window_result_columns() {
     const auto chunk_size = _current_chunk_size();
     _result_window_columns.resize(_agg_fn_types.size());
     for (size_t i = 0; i < _agg_fn_types.size(); ++i) {
+        // Materialize the result column with the function's window-result nullability (see
+        // FunctionTypes::is_result_nullable): a frame can be empty, so it is nullable when the input OR the
+        // declared result is nullable, unless the aggregate declares is_result_non_nullable(). An always-non-null
+        // aggregate such as bitmap_union_count() consumes a nullable input yet never emits a NULL, so this builds
+        // a non-null column for it; a downstream GROUP BY/DISTINCT that keys on the column then sees the type the
+        // plan promised. get_values() writes straight into the non-null column (see the non-nullable-dst fast path
+        // in NullableAggregateFunctionBase::get_values).
         _result_window_columns[i] =
-                ColumnHelper::create_column(_agg_fn_types[i].result_type, _agg_fn_types[i].has_nullable_child);
+                ColumnHelper::create_column(_agg_fn_types[i].result_type, _agg_fn_types[i].is_result_nullable());
         // Binary column cound't call resize method like Numeric Column,
         // so we only reserve it.
         if (_agg_functions[i]->get_name().ends_with("fused_multi_distinct")) {
@@ -1478,7 +1539,8 @@ void Analytor::_init_window_result_columns() {
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_JSON ||
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_ARRAY ||
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_MAP ||
-                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_STRUCT) {
+                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_STRUCT ||
+                   is_geo_type(_agg_fn_types[i].result_type.type)) {
             _result_window_columns[i]->reserve(chunk_size);
         } else {
             _result_window_columns[i]->resize(chunk_size);
@@ -1668,9 +1730,11 @@ void Analytor::_set_partition_size_for_function() {
 
 AnalytorPtr AnalytorFactory::create(int i) {
     if (!_analytors[i]) {
-        _analytors[i] =
-                std::make_shared<Analytor>(_tnode, _child_row_desc, _result_tuple_desc, _use_hash_based_partition);
+        _analytors[i] = std::make_shared<Analytor>(_tnode, _result_tuple_desc, _use_hash_based_partition);
     }
     return _analytors[i];
 }
+
+DEFINE_FAIL_POINT(analytor_prepare_failed);
+
 } // namespace starrocks

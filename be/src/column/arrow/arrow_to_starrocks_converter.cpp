@@ -18,12 +18,15 @@
 #include <arrow/compute/api.h>
 #include <fmt/format.h>
 
+#include <type_traits>
+
 #include "arrow/array/array_binary.h"
 #include "arrow/array/array_nested.h"
 #include "arrow/scalar.h"
 #include "arrow/type_fwd.h"
 #include "arrow/type_traits.h"
 #include "base/decimal_types.h"
+#include "base/time/tz_offset_cache.h"
 #include "base/utility/pred_guard.h"
 #include "column/array_column.h"
 #include "column/arrow/arrow_to_json_converter.h"
@@ -32,6 +35,7 @@
 #include "column/nullable_column.h"
 #include "column/runtime_type_traits.h"
 #include "column/struct_column.h"
+#include "column/variant_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/status.h"
 #include "common/statusor.h"
@@ -136,13 +140,17 @@ Status convert_arrow_array_to_column(ConvertFuncTree* conv_func, size_t num_elem
                                              chunk_start_idx, chunk_filter, conv_ctx);
     }
 
-    // for timestamp type, state->timezone which is specified by user. convert function
-    // obtains timezone from array. thus timezone in array should be rectified to
-    // state->timezone.
+    // Per Parquet LogicalTypes.md TIMESTAMP section, an INT64 timestamp with
+    // isAdjustedToUTC=false is surfaced by Arrow as timezone-naive (empty
+    // `timezone`, see arrow/type.h TimestampType docstring) and must be
+    // displayed identically regardless of session timezone. Only override the
+    // column timezone when it is already timezone-aware (isAdjustedToUTC=true
+    // -> non-empty Arrow tz). This preserves PR #50448's fix for complex-type
+    // timezone-aware timestamps while restoring spec compliance for naive ones.
     if (array->type_id() == ArrowTypeId::TIMESTAMP) {
         auto* timestamp_type = down_cast<arrow::TimestampType*>(array->type().get());
         auto& mutable_timezone = (std::string&)timestamp_type->timezone();
-        if (conv_ctx != nullptr && !conv_ctx->timezone.empty()) {
+        if (conv_ctx != nullptr && !conv_ctx->timezone.empty() && !mutable_timezone.empty()) {
             mutable_timezone = conv_ctx->timezone;
         }
     }
@@ -222,14 +230,14 @@ struct ArrowConverter {
 
 // {List, Binary, String}Type in arrow use int32_t as offset type, so offsets can be copied via SIMD,
 // Large{List, Binary, String}Type use int64_t, so must copy offset elements one by one.
-template <typename T>
+template <typename T, typename DstOffset>
 void offsets_copy(const T* __restrict arrow_offsets_data, T arrow_base_offset, size_t num_elements,
-                  uint32_t* __restrict offsets_data, uint32_t base_offset) {
+                  DstOffset* __restrict offsets_data, uint64_t base_offset) {
     for (auto i = 0; i < num_elements; ++i) {
         // never change following code to
         // base_offsets - arrow_base_offset + arrow_offsets_data[i],
         // that would cause underflow for unsigned int;
-        offsets_data[i] = base_offset + (arrow_offsets_data[i] - arrow_base_offset);
+        offsets_data[i] = static_cast<DstOffset>(base_offset + (arrow_offsets_data[i] - arrow_base_offset));
     }
 }
 
@@ -237,6 +245,24 @@ template <LogicalType LT, typename = StringOrBinaryGuard<LT>>
 static inline constexpr uint32_t binary_max_length = (LT == TYPE_VARCHAR || LT == TYPE_VARBINARY)
                                                              ? TypeDescriptor::MAX_VARCHAR_LENGTH
                                                              : TypeDescriptor::MAX_CHAR_LENGTH;
+
+template <LogicalType LT, typename = StringOrBinaryGuard<LT>>
+static inline size_t resolve_binary_max_length(const ArrowConvertContext* ctx) {
+    if constexpr (LT == TYPE_CHAR || LT == TYPE_VARCHAR) {
+        if (ctx != nullptr && ctx->string_max_length > 0) {
+            return ctx->string_max_length;
+        }
+    }
+    if (ctx != nullptr && ctx->current_type_length > 0) {
+        return ctx->current_type_length;
+    }
+    if constexpr (LT == TYPE_VARBINARY) {
+        if (ctx != nullptr && ctx->binary_default_max_length > 0) {
+            return ctx->binary_default_max_length;
+        }
+    }
+    return binary_max_length<LT>;
+}
 
 template <ArrowTypeId AT, LogicalType LT, bool is_nullable, bool is_strict>
 struct ArrowConverter<AT, LT, is_nullable, is_strict, BinaryATGuard<AT>, StringOrBinaryGuard<LT>> {
@@ -247,18 +273,12 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, BinaryATGuard<AT>, StringO
     static void optimize_not_nullable_fixed_size_binary(const ArrowArrayType* array, size_t array_start_idx,
                                                         size_t num_elements, ColumnType* column,
                                                         size_t column_start_idx) {
+        DCHECK_EQ(column_start_idx, column->size());
         uint32_t width = array->byte_width();
-        column->resize(column->size() + num_elements);
         const auto* array_data = array->GetValue(array_start_idx);
-        auto& bytes = column->get_bytes();
-        auto& offsets = column->get_offset();
-        size_t copy_size = width * num_elements;
-        bytes.resize(bytes.size() + width * num_elements);
-        const auto base_offset = offsets[column_start_idx];
-        strings::memcpy_inlined(bytes.data() + base_offset, array_data, copy_size);
-        for (auto i = 0; i < num_elements; ++i) {
-            offsets[column_start_idx + i + 1] = base_offset + (i + 1) * width;
-        }
+        auto ret = column->append_continuous_fixed_length_strings(reinterpret_cast<const char*>(array_data),
+                                                                  num_elements, static_cast<int>(width));
+        DCHECK(ret);
     }
 
     static void optimize_nullable_fixed_size_binary(const ArrowArrayType* array, size_t array_start_idx,
@@ -271,15 +291,20 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, BinaryATGuard<AT>, StringO
         size_t bytes_off = bytes.size();
         bytes.resize(bytes_off + width * num_elements);
         auto* bytes_start = (uint8_t*)&bytes.front();
-        for (auto i = 0; i < num_elements; ++i) {
-            size_t array_idx = array_start_idx + i;
-            size_t offsets_idx = column_start_idx + i + 1;
-            if (!array->IsNull(array_idx)) {
-                strings::memcpy_inlined(bytes_start + bytes_off, array_data + i * width, width);
-                bytes_off += width;
+        offsets.ensure_width_for_value(bytes_off + width * num_elements);
+        offsets.visit_storage([&](auto& offsets_buf) {
+            using OffsetValue = typename std::decay_t<decltype(offsets_buf)>::value_type;
+            auto* offsets_data = offsets_buf.data() + column_start_idx + 1;
+            for (size_t i = 0; i < num_elements; ++i) {
+                size_t array_idx = array_start_idx + i;
+                if (!array->IsNull(array_idx)) {
+                    strings::memcpy_inlined(bytes_start + bytes_off, array_data + static_cast<size_t>(i) * width,
+                                            width);
+                    bytes_off += width;
+                }
+                offsets_data[i] = static_cast<OffsetValue>(bytes_off);
             }
-            offsets[offsets_idx] = bytes_off;
-        }
+        });
         bytes.resize(bytes_off);
     }
 
@@ -299,19 +324,14 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, BinaryATGuard<AT>, StringO
         bytes.resize(bytes.size() + copy_size);
         const auto base_offset = offsets[column_start_idx];
         strings::memcpy_inlined(bytes.data() + base_offset, array_data, copy_size);
-        auto* offsets_data = &offsets[column_start_idx + 1];
-        auto* arrow_offsets_data = array->raw_value_offsets() + array_start_idx + 1;
         const auto arrow_base_offset = array->value_offset(array_start_idx);
-        offsets_copy<ArrowOffsetType>(arrow_offsets_data, arrow_base_offset, num_elements, offsets_data, base_offset);
-    }
-
-    // Fill num_elements# empty string into column, started at position column_start_idx
-    static void fill_empty_string(ColumnType* column, size_t column_start_idx, size_t num_elements) {
-        column->resize(column->size() + num_elements);
-        auto& offsets = column->get_offset();
-        const auto base_offset = offsets[column_start_idx];
-        auto* offsets_data = &offsets[column_start_idx + 1];
-        std::fill_n(offsets_data, num_elements, base_offset);
+        auto* arrow_offsets_data = array->raw_value_offsets() + array_start_idx + 1;
+        offsets.ensure_width_for_value(base_offset + copy_size);
+        offsets.visit_storage([&](auto& offsets_buf) {
+            auto* offsets_data = offsets_buf.data() + column_start_idx + 1;
+            offsets_copy<ArrowOffsetType>(arrow_offsets_data, arrow_base_offset, num_elements, offsets_data,
+                                          base_offset);
+        });
     }
 
     static Status length_exceeds_limit_error(int length, int limit) {
@@ -325,16 +345,14 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, BinaryATGuard<AT>, StringO
         auto concrete_array = down_cast<const ArrowArrayType*>(array);
         auto concrete_column = down_cast<ColumnType*>(column);
         auto* filter_data = (&chunk_filter->front()) + column_start_idx;
-        size_t max_length = binary_max_length<LT>;
-        if (ctx != nullptr && ctx->current_type_length > 0) {
-            max_length = ctx->current_type_length;
-        }
+        size_t max_length = resolve_binary_max_length<LT>(ctx);
 
         if constexpr (AT == ArrowTypeId::FIXED_SIZE_BINARY) {
             uint32_t width = concrete_array->byte_width();
             // FixedSizeBinary's length exceeds maximum length of varchar/var
             if (width > max_length) {
-                fill_empty_string(concrete_column, column_start_idx, num_elements);
+                DCHECK_EQ(column_start_idx, concrete_column->size());
+                concrete_column->append_default(num_elements);
                 // Invalid data are regarded as nulls if target Column is nullable and is_strict is
                 // false; a not-nullable column can not accept nulls, so discards invalid data;
                 // Strict-mode(is_strict=true) loading also discards invalid data.
@@ -443,10 +461,7 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, StringViewATGuard<AT>, Str
         auto* concrete_array = down_cast<const ArrowArrayType*>(array);
         auto* concrete_column = down_cast<ColumnType*>(column);
         auto* filter_data = (&chunk_filter->front()) + column_start_idx;
-        size_t max_length = binary_max_length<LT>;
-        if (ctx != nullptr && ctx->current_type_length > 0) {
-            max_length = ctx->current_type_length;
-        }
+        size_t max_length = resolve_binary_max_length<LT>(ctx);
 
         concrete_column->reserve(concrete_column->size() + num_elements);
         bool repeated = false;
@@ -696,13 +711,12 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, DateOrDateTimeATGuard<AT>,
         }
     }
 
-    static bool convert_one_datetime(CppType& datum, int64_t second, int64_t microsecond, const cctz::time_zone& ctz) {
+    // offset_cache is bound to the zone the value is shown in.
+    static bool convert_one_datetime(CppType& datum, int64_t second, int64_t microsecond, TzOffsetCache* offset_cache) {
         static_assert(at_is_datetime<AT>, "Invalid arrow type");
 
         DateTimeValue dtv;
-        if (UNLIKELY(!dtv.from_unixtime(second, microsecond, ctz))) {
-            return true;
-        }
+        dtv.from_unixtime_with_offset(second, microsecond, offset_cache->offset_in_bound_zone(second));
         if constexpr (lt_is_date<LT>) {
             datum.from_date(dtv.year(), dtv.month(), dtv.day());
         } else if constexpr (lt_is_datetime<LT>) {
@@ -710,6 +724,24 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, DateOrDateTimeATGuard<AT>,
                                  dtv.microsecond());
         }
         return false;
+    }
+
+    template <int64_t units_per_second>
+    static bool convert_subsecond_datetime(CppType& datum, int64_t timestamp, TzOffsetCache* offset_cache) {
+        int64_t second = timestamp / units_per_second;
+        int64_t fraction = timestamp % units_per_second;
+        // Civil-time conversion requires a nonnegative fraction, including before the Unix epoch.
+        if (fraction < 0) {
+            --second;
+            fraction += units_per_second;
+        }
+        int64_t microsecond;
+        if constexpr (units_per_second <= 1000000) {
+            microsecond = fraction * (1000000 / units_per_second);
+        } else {
+            microsecond = fraction / (units_per_second / 1000000);
+        }
+        return convert_one_datetime(datum, second, microsecond, offset_cache);
     }
 
     static void fill_null(CppType* data, int num_elements, const uint8_t* null_data) {
@@ -733,6 +765,8 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, DateOrDateTimeATGuard<AT>,
 
     static Status convert_datetime_from_second(CppType* data, const ArrowCppType* arrow_data, int num_elements,
                                                const cctz::time_zone& ctz, [[maybe_unused]] const uint8_t* null_data) {
+        TzOffsetCache offset_cache;
+        offset_cache.bind(ctz);
         for (int i = 0; i < num_elements; ++i) {
             if constexpr (is_nullable) {
                 if (null_data[i] == DATUM_NULL) {
@@ -740,7 +774,7 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, DateOrDateTimeATGuard<AT>,
                 }
             }
 
-            if (convert_one_datetime(data[i], arrow_data[i], 0, ctz)) {
+            if (convert_one_datetime(data[i], arrow_data[i], 0, &offset_cache)) {
                 return Status::InternalError(strings::Substitute("Illegal timestamp value($0)", arrow_data[i]));
             }
         }
@@ -750,6 +784,8 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, DateOrDateTimeATGuard<AT>,
     static Status convert_datetime_from_milisecond(CppType* data, const ArrowCppType* arrow_data, int num_elements,
                                                    const cctz::time_zone& ctz,
                                                    [[maybe_unused]] const uint8_t* null_data) {
+        TzOffsetCache offset_cache;
+        offset_cache.bind(ctz);
         for (int i = 0; i < num_elements; ++i) {
             if constexpr (is_nullable) {
                 if (null_data[i] == DATUM_NULL) {
@@ -757,7 +793,7 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, DateOrDateTimeATGuard<AT>,
                 }
             }
 
-            if (convert_one_datetime(data[i], arrow_data[i] / 1000, arrow_data[i] % 1000 * 1000, ctz)) {
+            if (convert_subsecond_datetime<1000>(data[i], arrow_data[i], &offset_cache)) {
                 return Status::InternalError(strings::Substitute("Illegal timestamp value($0)", arrow_data[i]));
             }
         }
@@ -767,6 +803,8 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, DateOrDateTimeATGuard<AT>,
     static Status convert_datetime_from_microsecond(CppType* data, const ArrowCppType* arrow_data, int num_elements,
                                                     const cctz::time_zone& ctz,
                                                     [[maybe_unused]] const uint8_t* null_data) {
+        TzOffsetCache offset_cache;
+        offset_cache.bind(ctz);
         for (int i = 0; i < num_elements; ++i) {
             if constexpr (is_nullable) {
                 if (null_data[i] == DATUM_NULL) {
@@ -774,7 +812,7 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, DateOrDateTimeATGuard<AT>,
                 }
             }
 
-            if (convert_one_datetime(data[i], arrow_data[i] / 1000000, arrow_data[i] % 1000000, ctz)) {
+            if (convert_subsecond_datetime<1000000>(data[i], arrow_data[i], &offset_cache)) {
                 return Status::InternalError(strings::Substitute("Illegal timestamp value($0)", arrow_data[i]));
             }
         }
@@ -784,6 +822,8 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, DateOrDateTimeATGuard<AT>,
     static Status convert_datetime_from_nanosecond(CppType* data, const ArrowCppType* arrow_data, int num_elements,
                                                    const cctz::time_zone& ctz,
                                                    [[maybe_unused]] const uint8_t* null_data) {
+        TzOffsetCache offset_cache;
+        offset_cache.bind(ctz);
         for (int i = 0; i < num_elements; ++i) {
             if constexpr (is_nullable) {
                 if (null_data[i] == DATUM_NULL) {
@@ -791,7 +831,7 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, DateOrDateTimeATGuard<AT>,
                 }
             }
 
-            if (convert_one_datetime(data[i], arrow_data[i] / 1000000000, arrow_data[i] % 1000000000 / 1000, ctz)) {
+            if (convert_subsecond_datetime<1000000000>(data[i], arrow_data[i], &offset_cache)) {
                 return Status::InternalError(strings::Substitute("Illegal timestamp value($0)", arrow_data[i]));
             }
         }
@@ -859,21 +899,16 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, DateOrDateTimeATGuard<AT>,
             }
         } else if constexpr (at_is_datetime<AT>) {
             auto timezone = concrete_type->timezone();
-            if (timezone.empty()) {
-                // Quote from https://github.com/apache/arrow/blob/4743e181596b9ee45c6b063bcf59fdf9eb72418f/cpp/src/arrow/type.h#L1217
-
-                /// If a TimestampType is constructed without a timezone (or, equivalently, if the
-                /// timezone supplied is an empty string) then the resulting Arrow field (column) is
-                /// considered "timezone-naive".  The producer of a timezone-naive column may populate
-                /// its constituent integer arrays with datetime values from any timezone; the consumer
-                /// of a timezone-naive column should make no assumptions about the interoperability or
-                /// comparability of the values of such a column with those of any other timestamp
-                /// column or datetime value.
-
-                // When the parquet timezone is empty, populate data with runtime timezone instead.
-                if (ctx != nullptr && !ctx->timezone.empty()) {
-                    timezone = ctx->timezone;
-                }
+            const bool is_timezone_naive = timezone.empty();
+            if (is_timezone_naive) {
+                // Arrow timezone-naive = Parquet isAdjustedToUTC=false. Per
+                // Parquet LogicalTypes.md TIMESTAMP, the value must be
+                // displayed "the same way, regardless of the local time zone
+                // in effect." Use UTC so the cctz lookup yields offset=0 and
+                // convert_datetime becomes a no-op for the wall-clock case.
+                // Matches Trino's `DateTimeZone.UTC` pattern in
+                // ColumnReaderFactory.java for the same case.
+                timezone = "UTC";
             }
 
             cctz::time_zone ctz;
@@ -1033,6 +1068,11 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, MapGuard<LT>> {
         Column* kv_columns[] = {keys_column, values_column};
         size_t kv_size[] = {keys_column->size(), values_column->size()};
         for (auto i = 0; i < 2; ++i) {
+            if (conv_func->children[i] == nullptr) {
+                // A pruned MAP child still needs one placeholder per entry.
+                kv_columns[i]->append_default(col_offsets->get_data().back() - kv_size[i]);
+                continue;
+            }
             size_t child_array_start_idx;
             size_t child_array_num_elements;
             const auto* child_array = get_list_map_array_child<arrow::MapType>(
@@ -1063,18 +1103,24 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, StructGurad<LT>> {
         for (size_t i = 0; i < conv_func->field_names.size(); i++) {
             const auto& child_name = conv_func->field_names[i];
             ASSIGN_OR_RETURN(auto* child_col, struct_col->field_column_raw_ptr(child_name));
-            auto child_array = struct_array->GetFieldByName(child_name);
+            const auto child_index = struct_array->struct_type()->GetFieldIndex(child_name);
 
-            if (child_array == nullptr) {
+            if (child_index < 0) {
                 // default null
                 DCHECK(child_col->is_nullable());
                 child_col->append_nulls(num_elements);
                 continue;
             }
 
-            RETURN_IF_ERROR(convert_arrow_array_to_column(conv_func->children[i].get(), num_elements, child_array.get(),
-                                                          child_col, array_start_idx, chunk_start_idx, chunk_filter,
-                                                          ctx));
+            // A child's own validity does not include its parent's. Merge both so converters
+            // skip values hidden by a NULL struct, including nested VARIANT payloads.
+            auto child_array = struct_array->GetFlattenedField(child_index);
+            if (!child_array.ok()) {
+                return Status::InternalError(child_array.status().ToString());
+            }
+            RETURN_IF_ERROR(convert_arrow_array_to_column(conv_func->children[i].get(), num_elements,
+                                                          child_array->get(), child_col, array_start_idx,
+                                                          chunk_start_idx, chunk_filter, ctx));
         }
 
         return Status::OK();
@@ -1094,6 +1140,45 @@ Status null_converter(const arrow::Array* array, size_t array_start_idx, size_t 
     }
     column->append_default(num_elements);
     return {};
+}
+
+// Convert an unshredded Arrow variant, i.e. struct<value: binary, metadata: binary> as emitted
+// by lake formats such as Paimon, into a VariantColumn. Wired up directly by
+// build_arrow_column_convert_plan instead of the [arrow type, logical type] converter table
+// because the match is on the struct layout, not on the Arrow type id alone.
+static Status variant_converter(const arrow::Array* array, size_t array_start_idx, size_t num_elements, Column* column,
+                                size_t column_start_idx, uint8_t* null_data, [[maybe_unused]] Filter* chunk_filter,
+                                ArrowConvertContext* ctx, [[maybe_unused]] ConvertFuncTree* conv_func) {
+    if (null_data == nullptr) {
+        return Status::InvalidArgument(
+                fmt::format("The variant column ({}) must be nullable", current_column_name_or_null(ctx)));
+    }
+    auto* variant_column = down_cast<VariantColumn*>(column);
+    const auto* struct_array = down_cast<const arrow::StructArray*>(array);
+    const auto value_array = struct_array->GetFieldByName("value");
+    const auto metadata_array = struct_array->GetFieldByName("metadata");
+    if (value_array == nullptr || metadata_array == nullptr || value_array->type_id() != ArrowTypeId::BINARY ||
+        metadata_array->type_id() != ArrowTypeId::BINARY) {
+        return Status::InternalError(
+                fmt::format("The variant column ({}) requires an arrow struct<value: binary, metadata: binary>, "
+                            "actual type is {}",
+                            current_column_name_or_null(ctx), array->type()->ToString()));
+    }
+    const auto* value_binary = down_cast<const arrow::BinaryArray*>(value_array.get());
+    const auto* metadata_binary = down_cast<const arrow::BinaryArray*>(metadata_array.get());
+    for (size_t i = 0; i < num_elements; ++i) {
+        const int64_t idx = array_start_idx + i;
+        if (array->IsNull(idx)) {
+            // The null flag is already set by fill_null_column(); keep the data column aligned.
+            variant_column->append_default();
+            continue;
+        }
+        const auto value_view = value_binary->GetView(idx);
+        const auto metadata_view = metadata_binary->GetView(idx);
+        variant_column->append_shredded(Slice(metadata_view.data(), metadata_view.size()),
+                                        Slice(value_view.data(), value_view.size()));
+    }
+    return Status::OK();
 }
 
 constexpr int32_t convert_idx(ArrowTypeId at, LogicalType lt, bool is_nullable, bool is_strict) {
@@ -1258,6 +1343,13 @@ Status build_arrow_column_convert_plan(const arrow::DataType* arrow_type, const 
 
         raw_type_desc->type = TYPE_MAP;
         for (auto i = 0; i < 2; i++) {
+            // Complex-type pruning marks an unused MAP key/value as UNKNOWN. Preserve its slot,
+            // but skip Arrow conversion; materialization fills defaults for that child.
+            if (type_desc->children[i].is_unknown_type()) {
+                raw_type_desc->children.emplace_back(TYPE_UNKNOWN);
+                conv_func->children.emplace_back(nullptr);
+                continue;
+            }
             TypeDescriptor type;
             auto cf = std::make_unique<ConvertFuncTree>();
             auto sub_at = i == 0 ? down_cast<const arrow::MapType*>(arrow_type)->key_type()
@@ -1276,7 +1368,7 @@ Status build_arrow_column_convert_plan(const arrow::DataType* arrow_type, const 
                                 arrow_type->name(), type_to_string(lt)));
         }
         auto field_size = type_desc->children.size();
-        auto arrow_field_size = arrow_type->num_fields();
+        const auto* struct_type = down_cast<const arrow::StructType*>(arrow_type);
 
         raw_type_desc->type = TYPE_STRUCT;
         raw_type_desc->field_names = type_desc->field_names;
@@ -1284,12 +1376,39 @@ Status build_arrow_column_convert_plan(const arrow::DataType* arrow_type, const 
         for (auto i = 0; i < field_size; i++) {
             TypeDescriptor type;
             auto cf = std::make_unique<ConvertFuncTree>();
-            auto sub_at = i >= arrow_field_size ? arrow::null() : arrow_type->field(i)->type();
-            RETURN_IF_ERROR(build_arrow_column_convert_plan(sub_at.get(), &type_desc->children[i], true, &type,
-                                                            cf.get(), need_cast, strict_mode));
+            // Match the name used by the converter, not the position in a pruned slot.
+            auto field = struct_type->GetFieldByName(type_desc->field_names[i]);
+            if (field == nullptr) {
+                // Materialization appends NULLs for absent fields, including complex children.
+                type = type_desc->children[i];
+                cf->func = null_converter;
+            } else {
+                RETURN_IF_ERROR(build_arrow_column_convert_plan(field->type().get(), &type_desc->children[i], true,
+                                                                &type, cf.get(), need_cast, strict_mode));
+            }
             raw_type_desc->children.emplace_back(std::move(type));
             conv_func->children.emplace_back(std::move(cf));
         }
+        break;
+    }
+    case TYPE_VARIANT: {
+        if (at != ArrowTypeId::STRUCT) {
+            return Status::InternalError(
+                    fmt::format("Apache Arrow type (nested) {} does not match the type {} in StarRocks",
+                                arrow_type->name(), type_to_string(lt)));
+        }
+        const auto* struct_type = down_cast<const arrow::StructType*>(arrow_type);
+        const auto value_field = struct_type->GetFieldByName("value");
+        const auto metadata_field = struct_type->GetFieldByName("metadata");
+        if (value_field == nullptr || metadata_field == nullptr || value_field->type()->id() != ArrowTypeId::BINARY ||
+            metadata_field->type()->id() != ArrowTypeId::BINARY) {
+            return Status::InternalError(
+                    fmt::format("The variant type requires an arrow struct<value: binary, metadata: binary>, "
+                                "actual type is {}",
+                                arrow_type->ToString()));
+        }
+        conv_func->func = variant_converter;
+        *raw_type_desc = *type_desc;
         break;
     }
     default: {

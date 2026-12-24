@@ -30,6 +30,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalCTEAnchorOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalCTEConsumeOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalCTEProduceOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalRepeatOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalUnionOperator;
@@ -43,6 +44,7 @@ import com.starrocks.sql.optimizer.rule.RuleType;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -72,7 +74,21 @@ public class RewriteGroupingSetsByCTERule extends TransformationRule {
     public boolean check(OptExpression input, OptimizerContext context) {
         LogicalAggregationOperator aggregate = (LogicalAggregationOperator) input.getOp();
         LogicalRepeatOperator repeatOperator = (LogicalRepeatOperator) input.inputAt(0).getOp();
-        return aggregate.getType() == AggType.GLOBAL && repeatOperator.getRepeatColumnRef().size() > 1;
+        if (aggregate.getType() != AggType.GLOBAL || repeatOperator.getRepeatColumnRef().size() <= 1) {
+            return false;
+        }
+        // Every grouping set becomes its own aggregation keyed by that set's columns. For the empty set () of
+        // a query without aggregate functions that aggregation would have neither keys nor aggregations, which no
+        // later rule or the BE can handle; keep the repeat plan for such a query.
+        if (aggregate.getAggregations().isEmpty() &&
+                repeatOperator.getRepeatColumnRef().stream().anyMatch(List::isEmpty)) {
+            return false;
+        }
+        // The predicate of the repeat is re-applied above the union, whose outputs are the grouping keys and
+        // aggregations of the aggregation: it can only be moved there when it reads grouping keys alone.
+        ScalarOperator repeatPredicate = repeatOperator.getPredicate();
+        return repeatPredicate == null ||
+                new ColumnRefSet(aggregate.getGroupingKeys()).containsAll(repeatPredicate.getUsedColumns());
     }
 
     @Override
@@ -114,8 +130,11 @@ public class RewriteGroupingSetsByCTERule extends TransformationRule {
             cteConsume.getCteOutputColumnRefMap().forEach((k, v) -> rewriteMap.put(v, k));
             ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(rewriteMap);
 
-            // rewrite agg functions by cte consume output
-            Map<ColumnRefOperator, CallOperator> newAggregations = new HashMap<>();
+            // rewrite agg functions by cte consume output.
+            // must keep the origin aggregations' order: the union node built below aligns each
+            // child's output columns with its own output columns by position, and its output
+            // columns follow the origin aggregations' order.
+            Map<ColumnRefOperator, CallOperator> newAggregations = new LinkedHashMap<>();
             for (Map.Entry<ColumnRefOperator, CallOperator> kv : aggregate.getAggregations().entrySet()) {
                 ColumnRefOperator originAggColRef = kv.getKey();
                 ColumnRefOperator aggColumnRef =
@@ -123,9 +142,11 @@ public class RewriteGroupingSetsByCTERule extends TransformationRule {
                 newAggregations.put(aggColumnRef, (CallOperator) rewriter.rewrite(kv.getValue()));
             }
 
-            // new group by keys
+            // new group by keys. A grouping set must never yield a duplicated group-by key: the aggregation
+            // tuple holds one slot per distinct key, while the BE builds its output from one column per
+            // group-by expression.
             List<ColumnRefOperator> rewriteGroupingKeys = groupingSetKeys.stream().
-                    map(column -> (ColumnRefOperator) rewriter.rewrite(column)).collect(
+                    map(column -> (ColumnRefOperator) rewriter.rewrite(column)).distinct().collect(
                             Collectors.toList());
             // add grouping id and grouping
             Map<ColumnRefOperator, ConstantOperator> groupingIdMap = new HashMap<>();
@@ -185,6 +206,25 @@ public class RewriteGroupingSetsByCTERule extends TransformationRule {
                 .setChildOutputColumns(childOutputColumns)
                 .isUnionAll(true);
         OptExpression rightTree = OptExpression.create(unionAllBuilder.build(), children);
+
+        // The aggregation being replaced may carry a HAVING predicate, a limit and a projection.
+        // The union above outputs exactly that aggregation's own column refs (see outputColumns),
+        // so they can be re-attached here without remapping. Without this the HAVING silently
+        // disappears and the query returns the rows it was supposed to filter out.
+        // A HAVING on grouping keys alone was pushed down onto the repeat instead, where it filters the rows of
+        // every grouping set with the keys outside the set already NULL. The repeat is gone too, so re-apply that
+        // predicate here as well: it reads grouping keys only (see check), which hold one value per group, so
+        // filtering the groups gives the same rows as filtering their input.
+        ScalarOperator predicate = Utils.compoundAnd(repeatOperator.getPredicate(), aggregate.getPredicate());
+        if (predicate != null) {
+            rightTree = OptExpression.create(new LogicalFilterOperator(predicate), rightTree);
+        }
+        if (aggregate.hasLimit()) {
+            rightTree.getOp().setLimit(aggregate.getLimit());
+        }
+        if (aggregate.getProjection() != null) {
+            rightTree.getOp().setProjection(aggregate.getProjection());
+        }
 
         context.getCteContext().addForceCTE(cteId);
 

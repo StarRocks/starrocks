@@ -36,21 +36,23 @@
 
 #ifdef WITH_TENANN
 #include "storage/del_vector.h"
-#include "storage/primitive/range.h"
+#include "storage_primitive/range.h"
 #include "tenann/common/type_traits.h"
 #include "tenann/searcher/id_filter.h"
 
 namespace starrocks {
 
+// Admits the rows of a roaring bitmap the caller owns: the candidates of a vector search.
 class DelIdFilter final : public tenann::IdFilter {
 public:
-    explicit DelIdFilter(const SparseRange<>& scan_range);
+    // |rows| must outlive the filter.
+    explicit DelIdFilter(const Roaring* rows);
     ~DelIdFilter() override = default;
 
     bool IsMember(tenann::idx_t id) const override;
 
 private:
-    Roaring _row_bitmap;
+    const Roaring* _row_bitmap;
 };
 
 } // namespace starrocks

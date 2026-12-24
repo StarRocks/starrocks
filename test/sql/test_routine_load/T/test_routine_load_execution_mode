@@ -1,0 +1,88 @@
+-- name: test_routine_load_execution_mode
+create database db_${uuid0};
+use db_${uuid0};
+
+create table t_classic (
+    col_0 int not null,
+    col_1 double not null,
+    col_2 string not null,
+    col_3 date not null,
+    col_4 string not null
+) PROPERTIES ("replication_num" = "1");
+
+create table t_coordinated like t_classic;
+
+CREATE ROUTINE LOAD rl_classic on t_classic
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, col_1, col_2, col_3, col_4)
+PROPERTIES (
+"format" = "csv",
+"execution_mode" = "classic"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2",
+"kafka_partitions" = "0",
+"kafka_offsets" = "OFFSET_BEGINNING"
+);
+
+CREATE ROUTINE LOAD rl_coordinated on t_coordinated
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, col_1, col_2, col_3, col_4)
+PROPERTIES (
+"format" = "csv",
+"execution_mode" = "coordinated",
+"load_interval" = "500ms"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2",
+"kafka_partitions" = "0",
+"kafka_offsets" = "OFFSET_BEGINNING"
+);
+
+CREATE ROUTINE LOAD rl_invalid on t_classic
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, col_1, col_2, col_3, col_4)
+PROPERTIES (
+"format" = "csv",
+"execution_mode" = "batch"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2"
+);
+
+CREATE ROUTINE LOAD rl_too_short on t_classic
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, col_1, col_2, col_3, col_4)
+PROPERTIES (
+"format" = "csv",
+"execution_mode" = "coordinated",
+"load_interval" = "100ms"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2"
+);
+
+SELECT sleep(30);
+
+select name, state from information_schema.routine_load_jobs where db_name = 'db_${uuid0}' order by name;
+select (select count(*) from t_classic) = (select count(*) from t_coordinated), (select count(*) from t_coordinated) > 0;
+select name, get_json_string(statistics, '$.executionMode'), get_json_string(statistics, '$.executionPath'), get_json_int(statistics, '$.currentParallelism') from information_schema.routine_load_jobs where db_name = 'db_${uuid0}' order by name;
+
+SHOW CREATE ROUTINE LOAD rl_coordinated;
+SHOW CREATE ROUTINE LOAD rl_classic;
+
+PAUSE ROUTINE LOAD FOR rl_classic;
+ALTER ROUTINE LOAD FOR rl_classic PROPERTIES ("execution_mode" = "coordinated") FROM KAFKA ("kafka_partitions" = "0", "kafka_offsets" = "OFFSET_BEGINNING");
+RESUME ROUTINE LOAD FOR rl_classic;
+SHOW CREATE ROUTINE LOAD rl_classic;
+
+SELECT sleep(30);
+select get_json_string(statistics, '$.executionMode'), get_json_string(statistics, '$.executionPath'), get_json_int(statistics, '$.currentParallelism') from information_schema.routine_load_jobs where db_name = 'db_${uuid0}' and name = 'rl_classic';
+select (select count(*) from t_classic) = 2 * (select count(*) from t_coordinated);
+
+STOP ROUTINE LOAD FOR rl_classic;
+STOP ROUTINE LOAD FOR rl_coordinated;

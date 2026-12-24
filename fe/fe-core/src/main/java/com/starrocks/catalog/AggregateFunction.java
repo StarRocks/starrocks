@@ -39,12 +39,15 @@ import com.google.common.collect.Maps;
 import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.credential.CloudConfiguration;
+import com.starrocks.persist.proto.AggregateFunctionPB;
+import com.starrocks.persist.proto.FunctionPB;
 import com.starrocks.sql.ast.CreateFunctionStmt;
 import com.starrocks.sql.ast.HdfsURI;
 import com.starrocks.thrift.TAggregateFunction;
 import com.starrocks.thrift.TFunction;
 import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.type.Type;
+import com.starrocks.type.TypeProtoConverter;
 import com.starrocks.type.TypeSerializer;
 import org.apache.logging.log4j.util.Strings;
 
@@ -120,6 +123,10 @@ public class AggregateFunction extends Function {
 
     private boolean isDistinct = false;
 
+    public boolean isDistinct() {
+        return isDistinct;
+    }
+
     public void setIsDistinct(boolean isDistinct) {
         this.isDistinct = isDistinct;
     }
@@ -134,6 +141,47 @@ public class AggregateFunction extends Function {
 
     // only used for serialization
     protected AggregateFunction() {
+    }
+
+    @Override
+    protected void fillProtoVariant(FunctionPB.Builder builder) {
+        AggregateFunctionPB.Builder aggregate = AggregateFunctionPB.newBuilder()
+                .setIgnoresDistinct(ignoresDistinct)
+                .setIsAnalyticFn(isAnalyticFn)
+                .setIsAggregateFn(isAggregateFn)
+                .setReturnsNonNullOnEmpty(returnsNonNullOnEmpty)
+                .setIsolated(isolationType);
+        if (intermediateType != null) {
+            aggregate.setIntermediateType(TypeProtoConverter.toProto(intermediateType));
+        }
+        if (symbolName != null) {
+            aggregate.setSymbolName(symbolName);
+        }
+        builder.setKind(FunctionPB.Kind.AGGREGATE).setAggregate(aggregate);
+    }
+
+    void fillFromVariantProto(AggregateFunctionPB pb) {
+        if (pb.hasIntermediateType()) {
+            intermediateType = TypeProtoConverter.fromProto(pb.getIntermediateType());
+        }
+        if (pb.hasSymbolName()) {
+            symbolName = pb.getSymbolName();
+        }
+        if (pb.hasIgnoresDistinct()) {
+            ignoresDistinct = pb.getIgnoresDistinct();
+        }
+        if (pb.hasIsAnalyticFn()) {
+            isAnalyticFn = pb.getIsAnalyticFn();
+        }
+        if (pb.hasIsAggregateFn()) {
+            isAggregateFn = pb.getIsAggregateFn();
+        }
+        if (pb.hasReturnsNonNullOnEmpty()) {
+            returnsNonNullOnEmpty = pb.getReturnsNonNullOnEmpty();
+        }
+        if (pb.hasIsolated()) {
+            isolationType = pb.getIsolated();
+        }
     }
 
     public AggregateFunction(FunctionName fnName, List<Type> argTypes,
@@ -257,6 +305,7 @@ public class AggregateFunction extends Function {
         String symbolName;
         CloudConfiguration cloudConfiguration;
         private boolean isolationType = true;
+        private String inputType;
 
         private AggregateFunctionBuilder(TFunctionBinaryType binaryType) {
             this.binaryType = binaryType;
@@ -316,6 +365,11 @@ public class AggregateFunction extends Function {
             return this;
         }
 
+        public AggregateFunctionBuilder inputType(String inputType) {
+            this.inputType = inputType;
+            return this;
+        }
+
         public void setIntermediateType(Type intermediateType) {
             this.intermediateType = intermediateType;
         }
@@ -329,6 +383,7 @@ public class AggregateFunction extends Function {
             fn.setLocation(new HdfsURI(objectFile));
             fn.setCloudConfiguration(cloudConfiguration);
             fn.setIsolationType(isolationType);
+            fn.setInputType(inputType);
             return fn;
         }
     }
@@ -394,10 +449,13 @@ public class AggregateFunction extends Function {
         }
         // Default isolation is isolated (true); only emit when explicitly shared.
         if (!isolationType) {
-            props.put(CreateFunctionStmt.ISOLATION_KEY, "shared");
+            props.put(CreateFunctionStmt.ISOLATION_KEY, CreateFunctionStmt.ISOLATION_SHARED);
         }
         if (isAnalyticFn) {
             props.put(CreateFunctionStmt.IS_ANALYTIC_NAME, "true");
+        }
+        if (!Strings.isEmpty(getInputType())) {
+            props.put(CreateFunctionStmt.INPUT_TYPE, getInputType());
         }
         return props;
     }
@@ -452,6 +510,10 @@ public class AggregateFunction extends Function {
         properties.put(CreateFunctionStmt.MD5_CHECKSUM, checksum);
         properties.put(CreateFunctionStmt.SYMBOL_KEY, symbolName == null ? "" : symbolName);
         properties.put(CreateFunctionStmt.TYPE_KEY, getBinaryType().name());
+        // isolationType defaults to true (isolated); surface it so users can tell whether the
+        // function was created with isolation = "shared".
+        properties.put(CreateFunctionStmt.ISOLATION_KEY,
+                isolationType ? CreateFunctionStmt.ISOLATION_ISOLATED : CreateFunctionStmt.ISOLATION_SHARED);
         return new Gson().toJson(properties);
     }
 

@@ -22,13 +22,18 @@ import com.starrocks.backup.Repository;
 import com.starrocks.backup.Status;
 import com.starrocks.common.Pair;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.BackupStmt;
+import com.starrocks.sql.ast.CatalogRef;
+import com.starrocks.sql.ast.DropResourceStmt;
 import mockit.Mock;
 import mockit.MockUp;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 
 import static com.starrocks.sql.analyzer.AnalyzeTestUtil.analyzeFail;
 import static com.starrocks.sql.analyzer.AnalyzeTestUtil.analyzeSuccess;
@@ -64,6 +69,26 @@ public class AnalyzeBackupRestoreTest {
 
         String sqlCatalog = "CREATE EXTERNAL CATALOG catalog1 PROPERTIES(\"type\"=\"hive\", \"hive.metastore.uris\"=\"thrift://127.0.0.1:9083\")";
         AnalyzeTestUtil.getStarRocksAssert().withCatalog(sqlCatalog);
+    }
+
+    @Test
+    public void testBackupSkipsResourceMappingCatalogs() throws Exception {
+        AnalyzeTestUtil.getStarRocksAssert().withResource("CREATE EXTERNAL RESOURCE hive_res PROPERTIES (" +
+                "\"type\" = \"hive\", \"hive.metastore.uris\" = \"thrift://127.0.0.1:9083\")");
+        String mappingCatalog = "resource_mapping_inside_catalog_hive_hive_res";
+        Assertions.assertTrue(GlobalStateMgr.getCurrentState().getCatalogMgr().catalogExists(mappingCatalog));
+        try {
+            BackupStmt stmt = (BackupStmt) analyzeSuccess("BACKUP ALL EXTERNAL CATALOGS SNAPSHOT snapshot_label2 " +
+                    "TO `repo` PROPERTIES (\"type\" = \"full\",\"timeout\" = \"3600\");");
+            List<String> catalogs = stmt.getExternalCatalogRefs().stream().map(CatalogRef::getCatalogName).toList();
+            Assertions.assertTrue(catalogs.contains("catalog1"), catalogs.toString());
+            Assertions.assertFalse(catalogs.contains(mappingCatalog), catalogs.toString());
+
+            analyzeFail("BACKUP EXTERNAL CATALOG (" + mappingCatalog + ") SNAPSHOT snapshot_label2 TO `repo` " +
+                    "PROPERTIES (\"type\" = \"full\",\"timeout\" = \"3600\");", "belongs to an external resource");
+        } finally {
+            GlobalStateMgr.getCurrentState().getResourceMgr().dropResource(new DropResourceStmt("hive_res"));
+        }
     }
 
     @Test
@@ -284,6 +309,19 @@ public class AnalyzeBackupRestoreTest {
         analyzeFail("CANCEL RESTORE;");
         analyzeSuccess("CANCEL BACKUP FOR EXTERNAL CATALOG;");
         analyzeSuccess("CANCEL RESTORE FOR EXTERNAL CATALOG;");
+    }
+
+    @Test
+    public void testBackupTtl() {
+        BackupStmt stmt = (BackupStmt) analyzeSuccess("BACKUP SNAPSHOT test.snapshot_label2 TO `repo` ON ( t0 ) " +
+                "PROPERTIES (\"type\" = \"full\",\"ttl\" = \"7 DAY\");");
+        Assertions.assertEquals("7 DAY", stmt.getTtl());
+
+        stmt = (BackupStmt) analyzeSuccess("BACKUP SNAPSHOT test.snapshot_label2 TO `repo` ON ( t0 );");
+        Assertions.assertNull(stmt.getTtl());
+
+        analyzeFail("BACKUP SNAPSHOT test.snapshot_label2 TO `repo` ON ( t0 ) " +
+                "PROPERTIES (\"ttl\" = \"7 fortnights\");");
     }
 
 }

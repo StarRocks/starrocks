@@ -17,6 +17,8 @@ package com.starrocks.lake.compaction;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.common.Config;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
@@ -28,6 +30,7 @@ import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.common.MetaUtils;
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -100,6 +103,27 @@ public class CompactionMgr implements MemoryTrackable {
         this.compactionScheduler = compactionScheduler;
     }
 
+    public int getRunningCompactionCount() {
+        if (compactionScheduler == null) {
+            return 0;
+        }
+        return compactionScheduler.getRunningCompactions().size();
+    }
+
+    public boolean isPartitionCompacting(PartitionIdentifier partition) {
+        return compactionScheduler != null && compactionScheduler.getRunningCompactions().containsKey(partition);
+    }
+
+    // Total running tablet-level compaction tasks across all running jobs (one task == one tablet
+    // still being compacted), the same unit bounded by Config.lake_compaction_max_tasks. This is
+    // finer-grained than getRunningCompactionCount(), which counts jobs (one per partition).
+    public int getRunningCompactionTaskCount() {
+        if (compactionScheduler == null) {
+            return 0;
+        }
+        return compactionScheduler.getRunningTabletCompactionTaskCount();
+    }
+
     public void start() {
         if (compactionScheduler == null) {
             compactionScheduler = new CompactionScheduler(this, GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo(),
@@ -107,6 +131,8 @@ public class CompactionMgr implements MemoryTrackable {
                     Config.lake_compaction_disable_ids);
             GlobalStateMgr.getCurrentState().getConfigRefreshDaemon().registerListener(() -> {
                 compactionScheduler.disableTableOrPartitionId(Config.lake_compaction_disable_ids);
+                compactionScheduler.updateCompactionAllowlist(
+                        Config.lake_compaction_admission_mode, Config.lake_compaction_allow_table_ids);
             });
             compactionScheduler.start();
         }
@@ -140,7 +166,7 @@ public class CompactionMgr implements MemoryTrackable {
     public void handleLoadingFinished(PartitionIdentifier partition, long version, long versionTime,
                                       Quantiles compactionScore) {
         PartitionVersion currentVersion = new PartitionVersion(version, versionTime);
-        PartitionStatistics statistics = partitionStatisticsHashMap.compute(partition, (k, v) -> {
+        partitionStatisticsHashMap.compute(partition, (k, v) -> {
             if (v == null) {
                 v = new PartitionStatistics(partition);
             }
@@ -148,15 +174,12 @@ public class CompactionMgr implements MemoryTrackable {
             v.setCompactionScore(compactionScore);
             return v;
         });
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("Finished loading: {}", statistics);
-        }
     }
 
     public void handleCompactionFinished(PartitionIdentifier partition, long version, long versionTime,
                                          Quantiles compactionScore, long txnId, boolean isPartialSuccess) {
         PartitionVersion compactionVersion = new PartitionVersion(version, versionTime);
-        PartitionStatistics statistics = partitionStatisticsHashMap.compute(partition, (k, v) -> {
+        partitionStatisticsHashMap.compute(partition, (k, v) -> {
             if (v == null) {
                 v = new PartitionStatistics(partition);
             }
@@ -165,8 +188,8 @@ public class CompactionMgr implements MemoryTrackable {
             v.setCompactionScoreAndAdjustPunishFactor(compactionScore, isPartialSuccess);
             return v;
         });
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("Finished compaction: {}", statistics);
+        if (compactionScheduler != null) {
+            compactionScheduler.setScoreAfter(partition, compactionScore);
         }
     }
 
@@ -208,6 +231,39 @@ public class CompactionMgr implements MemoryTrackable {
                 .mapToDouble(stat -> stat.getCompactionScore().getMax()).max().orElse(0);
     }
 
+    /**
+     * Drop a partition's compaction priority back to DEFAULT. Needed when a priority-carrying request is
+     * abandoned before it starts: the scheduler's own reset only covers partitions that reached
+     * runningCompactions, and ScoreSelector admits a non-DEFAULT priority regardless of its score.
+     */
+    void resetPriority(PartitionIdentifier partition) {
+        partitionStatisticsHashMap.computeIfPresent(partition, (k, v) -> {
+            v.resetPriority();
+            return v;
+        });
+    }
+
+    // The scheduler holds the table READ lock while setting this deadline.
+    void deferCompactionForAlter(PartitionIdentifier partition, long delayMs) {
+        PartitionStatistics statistics = getStatistics(partition);
+        if (statistics != null) {
+            statistics.setAlterCompactionRetryTime(System.currentTimeMillis() + delayMs);
+        }
+    }
+
+    /**
+     * Clears only deadlines caused by an alter. Call after setting the table to NORMAL under its WRITE lock,
+     * which prevents the scheduler from seeing the old table state and restoring a just-cleared deadline.
+     */
+    public void resumeCompactionAfterAlter(long dbId, OlapTable table) {
+        for (PhysicalPartition partition : table.getAllPhysicalPartitions()) {
+            PartitionStatistics statistics = getStatistics(new PartitionIdentifier(dbId, table.getId(), partition.getId()));
+            if (statistics != null) {
+                statistics.setAlterCompactionRetryTime(0);
+            }
+        }
+    }
+
     void enableCompactionAfter(PartitionIdentifier partition, long delayMs) {
         PartitionStatistics statistics = partitionStatisticsHashMap.computeIfPresent(partition, (k, v) -> {
             // FE's follower nodes may have a different timestamp with the leader node.
@@ -239,6 +295,17 @@ public class CompactionMgr implements MemoryTrackable {
 
     public void cancelCompaction(long txnId) {
         compactionScheduler.cancelCompaction(txnId);
+    }
+
+    public Set<Long> cancelPreviousCompactions(long endTransactionId, long dbId, long tableId,
+                                               Set<Long> includePartitionIds) {
+        return cancelPreviousCompactions(endTransactionId, dbId, tableId, includePartitionIds, includePartitionIds);
+    }
+
+    public Set<Long> cancelPreviousCompactions(long endTransactionId, long dbId, long tableId,
+                                               Set<Long> includePartitionIds, Set<Long> abortPartitionIds) {
+        return compactionScheduler.cancelPreviousCompactions(endTransactionId, dbId, tableId, includePartitionIds,
+                abortPartitionIds);
     }
 
     public boolean existCompaction(long txnId) {
@@ -276,9 +343,38 @@ public class CompactionMgr implements MemoryTrackable {
                 v = new PartitionStatistics(partition);
             }
             v.setPriority(PartitionStatistics.CompactionPriority.MANUAL_COMPACT);
+            // A new request runs on the next cycle even if the partition is cooling down.
+            v.clearCompactionRetryTimes();
             return v;
         });
         LOG.info("Trigger manual compaction, {}", statistics);
+        return statistics;
+    }
+
+    public PartitionStatistics triggerUnshareCompaction(PartitionIdentifier partition) {
+        boolean[] newRequest = new boolean[1];
+        PartitionStatistics statistics = partitionStatisticsHashMap.compute(partition, (k, v) -> {
+            if (v == null) {
+                v = new PartitionStatistics(partition);
+            }
+            if (v.getCompactionScore() == null) {
+                // Score-based selectors discard null scores even for an explicit priority. A
+                // synthetic zero score lets UNSHARE run for an empty/new partition as well.
+                v.setCompactionScore(new Quantiles(0, 0, 0));
+            }
+            if (v.getPriority() != PartitionStatistics.CompactionPriority.UNSHARE) {
+                // A new request runs on the next cycle even if the partition is cooling down. SplitTabletJob
+                // re-triggers a pending UNSHARE on every reshard tick, so keep the retry deadline of a request
+                // that is already pending, or one the scheduler deferred would be retried every cycle.
+                v.clearCompactionRetryTimes();
+                newRequest[0] = true;
+            }
+            v.setPriority(PartitionStatistics.CompactionPriority.UNSHARE);
+            return v;
+        });
+        // The priority stays UNSHARE until the compaction starts or the request is dropped, so the reshard tick's
+        // repeats of a pending request are logged at DEBUG only.
+        LOG.log(newRequest[0] ? Level.INFO : Level.DEBUG, "Trigger UNSHARE compaction, {}", statistics);
         return statistics;
     }
 

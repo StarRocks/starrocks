@@ -42,11 +42,14 @@ import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.sql.ast.AddRollupClause;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.CreateSyncMVStmt;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.MVColumnItem;
+import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.JsonType;
 import com.starrocks.type.VarcharType;
 import mockit.Expectations;
 import mockit.Injectable;
@@ -54,6 +57,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Set;
 
 public class MaterializedViewHandlerTest {
     @Test
@@ -195,8 +199,9 @@ public class MaterializedViewHandlerTest {
                                          @Injectable OlapTable olapTable, @Injectable Database db) {
         final String mvName = "mv1";
         final String mvColumName = "mv_sum_k1";
+        Column baseColumn = new Column("k1", IntegerType.BIGINT, false, AggregateType.SUM, "", "");
         MVColumnItem mvColumnItem = new MVColumnItem(mvColumName, IntegerType.BIGINT,
-                AggregateType.SUM, null, false, null, true, Sets.newHashSet());
+                AggregateType.SUM, null, false, null, true, Set.of("k1"));
         mvColumnItem.setIsKey(true);
         mvColumnItem.setAggregationType(null, false);
         new Expectations() {
@@ -211,6 +216,10 @@ public class MaterializedViewHandlerTest {
                 result = KeysType.AGG_KEYS;
                 olapTable.getKeysType();
                 result = KeysType.AGG_KEYS;
+                olapTable.getBaseColumn(mvColumName);
+                result = null;
+                olapTable.getColumn("k1");
+                result = baseColumn;
             }
         };
         MaterializedViewHandler materializedViewHandler = new MaterializedViewHandler();
@@ -219,7 +228,7 @@ public class MaterializedViewHandlerTest {
                     createMaterializedViewStmt, db, olapTable);
             Assertions.fail();
         } catch (Exception e) {
-            System.out.print(e.getMessage());
+            Assertions.assertTrue(e.getMessage().contains("must be same as the aggregate type"), e.getMessage());
         }
     }
 
@@ -252,7 +261,7 @@ public class MaterializedViewHandlerTest {
         final String columnName1 = "k1";
         Column baseColumn1 = new Column(columnName1, VarcharType.VARCHAR, false, AggregateType.NONE, "", "");
         MVColumnItem mvColumnItem = new MVColumnItem(columnName1, VarcharType.VARCHAR, AggregateType.NONE, null,
-                false, null, true, Sets.newHashSet());
+                false, new SlotRef(null, columnName1), true, Sets.newHashSet());
 
         mvColumnItem.setIsKey(true);
         mvColumnItem.setAggregationType(null, false);
@@ -288,12 +297,79 @@ public class MaterializedViewHandlerTest {
     }
 
     @Test
+    public void testRollupRejectsJsonKeyColumn(@Injectable OlapTable olapTable, @Injectable Database db) {
+        // Explicit DUPLICATE KEY listing a JSON column must be rejected, mirroring
+        // base-table key validation. Otherwise the JSON column becomes a rollup sort
+        // key and the BE crashes while building the sort-key tuple.
+        final long baseIndexMetaId = 1L;
+        final String rollupName = "r_json_key";
+        Column idColumn = new Column("id", IntegerType.BIGINT, true, AggregateType.NONE, "", "");
+        Column jsonColumn = new Column("j", JsonType.JSON, false, AggregateType.NONE, "", "");
+        AddRollupClause addRollupClause = new AddRollupClause(rollupName,
+                Lists.newArrayList("id", "j"), Lists.newArrayList("id", "j"), null, null);
+        new Expectations() {
+            {
+                olapTable.hasMaterializedIndex(rollupName);
+                result = false;
+                olapTable.getKeysType();
+                result = KeysType.DUP_KEYS;
+                olapTable.getSchemaByIndexMetaId(baseIndexMetaId);
+                result = Lists.newArrayList(idColumn, jsonColumn);
+            }
+        };
+        MaterializedViewHandler materializedViewHandler = new MaterializedViewHandler();
+        try {
+            Deencapsulation.invoke(materializedViewHandler, "checkAndPrepareMaterializedView",
+                    addRollupClause, olapTable, baseIndexMetaId);
+            Assertions.fail("expected DdlException for JSON key column");
+        } catch (Exception e) {
+            Assertions.assertTrue(e.getMessage().contains("Invalid data type of key column 'j'"),
+                    e.getMessage());
+        }
+    }
+
+    @Test
+    public void testRollupDemotesJsonToValueColumn(@Injectable OlapTable olapTable, @Injectable Database db) {
+        // Auto key derivation (no explicit DUPLICATE KEY) must stop promoting keys at a
+        // non-sortable type, so the JSON column is added as a value column rather than a key.
+        final long baseIndexMetaId = 1L;
+        final String rollupName = "r_json_value";
+        Column idColumn = new Column("id", IntegerType.BIGINT, true, AggregateType.NONE, "", "");
+        Column jsonColumn = new Column("j", JsonType.JSON, false, AggregateType.NONE, "", "");
+        AddRollupClause addRollupClause = new AddRollupClause(rollupName,
+                Lists.newArrayList("id", "j"), null, null, null);
+        new Expectations() {
+            {
+                olapTable.hasMaterializedIndex(rollupName);
+                result = false;
+                olapTable.getKeysType();
+                result = KeysType.DUP_KEYS;
+                olapTable.getSchemaByIndexMetaId(baseIndexMetaId);
+                result = Lists.newArrayList(idColumn, jsonColumn);
+            }
+        };
+        MaterializedViewHandler materializedViewHandler = new MaterializedViewHandler();
+        try {
+            List<Column> rollupSchema = Deencapsulation.invoke(materializedViewHandler,
+                    "checkAndPrepareMaterializedView", addRollupClause, olapTable, baseIndexMetaId);
+            Assertions.assertEquals(2, rollupSchema.size());
+            Column idResult = rollupSchema.stream().filter(c -> c.getName().equals("id")).findFirst().orElseThrow();
+            Column jsonResult = rollupSchema.stream().filter(c -> c.getName().equals("j")).findFirst().orElseThrow();
+            Assertions.assertTrue(idResult.isKey());
+            Assertions.assertFalse(jsonResult.isKey(), "JSON column must not be a rollup key");
+        } catch (Exception e) {
+            Assertions.fail(e.getMessage());
+        }
+    }
+
+    @Test
     public void checkInvalidPartitionKeyMV(@Injectable CreateSyncMVStmt createMaterializedViewStmt,
                                            @Injectable OlapTable olapTable, @Injectable Database db) {
         final String mvName = "mv1";
         final String columnName1 = "k1";
-        MVColumnItem mvColumnItem = new MVColumnItem(columnName1, IntegerType.BIGINT, null, null,
-                false, null, true, Sets.newHashSet());
+        final String mvColumnName = "mv_sum_k1";
+        MVColumnItem mvColumnItem = new MVColumnItem(mvColumnName, IntegerType.BIGINT, null, null,
+                false, new SlotRef(null, columnName1), true, Set.of(columnName1));
         mvColumnItem.setIsKey(false);
         mvColumnItem.setAggregationType(AggregateType.SUM, false);
         List<String> partitionColumnNames = Lists.newArrayList();
@@ -310,6 +386,8 @@ public class MaterializedViewHandlerTest {
                 result = KeysType.DUP_KEYS;
                 olapTable.getPartitionColumnNames();
                 result = partitionColumnNames;
+                olapTable.getBaseColumn(mvColumnName);
+                result = null;
             }
         };
         MaterializedViewHandler materializedViewHandler = new MaterializedViewHandler();
@@ -318,7 +396,7 @@ public class MaterializedViewHandlerTest {
                     createMaterializedViewStmt, db, olapTable);
             Assertions.fail();
         } catch (Exception e) {
-            System.out.print(e.getMessage());
+            Assertions.assertTrue(e.getMessage().contains("must be key column in mv"), e.getMessage());
         }
     }
 

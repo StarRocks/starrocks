@@ -1,6 +1,8 @@
 ---
 displayed_sidebar: docs
+description: "StarRocks v3.4 以降は IVFPQ、HNSW ベクターインデックスで高次元ベクターデータの近似最近傍探索をサポートします。"
 sidebar_position: 60
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Beta from '../../_assets/commonMarkdown/_beta.mdx'
@@ -10,8 +12,6 @@ import Beta from '../../_assets/commonMarkdown/_beta.mdx'
 <Beta />
 
 このトピックでは、StarRocks のベクターインデックス機能とそれを使用した近似最近傍探索 (ANNS) の方法について紹介します。
-
-ベクターインデックス機能は、v3.4 以降の共有なしクラスタでのみサポートされています。
 
 ## 概要
 
@@ -44,23 +44,15 @@ HNSW は効率性と精度の両方を提供し、さまざまなデータとク
 
 ## 使用方法
 
-各テーブルは 1 つのベクターインデックスのみをサポートします。
-
 ### 前提条件
 
-ベクターインデックスを作成する前に、FE 設定項目 `enable_experimental_vector` を `true` に設定して有効にする必要があります。
-
-次のステートメントを実行して動的に有効にします。
-
-```SQL
-ADMIN SET FRONTEND CONFIG ("enable_experimental_vector" = "true");
-```
-
-永続的に有効にするには、FE 設定ファイル `fe.conf` に `enable_experimental_vector = true` を追加し、FE を再起動する必要があります。
+- 各テーブルは 1 つのベクターインデックスのみをサポートします。
+- インデックス対象の列は、`ARRAY<FLOAT> NOT NULL`でなければなりません。
+- ネイティブの DUPLICATE KEY および PRIMARY KEY テーブルのみが、ベクトルインデックスをサポートします。
 
 ### ベクターインデックスの作成
 
-このチュートリアルでは、テーブルを作成しながらベクターインデックスを作成します。既存のテーブルにベクターインデックスを追加することもできます。詳細な手順については、[Append vector index](#append-vector-index) を参照してください。
+このチュートリアルでは、テーブルを作成しながらベクターインデックスを作成します。既存のテーブルにベクターインデックスを追加することもできます。詳細な手順については、[ベクターインデックスの追加](#ベクターインデックスの追加) を参照してください。
 
 - 次の例では、テーブル `hnsw` のカラム `vector` に HNSW ベクターインデックス `hnsw_vector` を作成します。
 
@@ -91,13 +83,49 @@ ADMIN SET FRONTEND CONFIG ("enable_experimental_vector" = "true");
             "dim"="5", 
             "metric_type" = "l2_distance", 
             "is_vector_normed" = "false", 
-            "nbits" = "16", 
-            "nlist" = "40"
+            "nbits" = "8",
+            "nlist" = "40",
+            "M_IVFPQ" = "1"
         )
     ) ENGINE=OLAP
     DUPLICATE KEY(id)
     DISTRIBUTED BY HASH(id) BUCKETS 1;
     ```
+
+- 以下の例では、`async` ビルドモードを使用して、共有データクラスタ内のクラウドネイティブテーブルに HNSW ベクトルインデックスを作成します。
+
+    ```SQL
+    CREATE TABLE hnsw_async (
+        id BIGINT NOT NULL,
+        vector ARRAY<FLOAT> NOT NULL,
+        INDEX hnsw_vector (vector) USING VECTOR (
+            "index_type" = "hnsw",
+            "dim" = "768",
+            "metric_type" = "cosine_similarity",
+            "is_vector_normed" = "true",
+            "index_build_mode" = "async"
+        )
+    ) ENGINE=OLAP
+    DUPLICATE KEY(id)
+    DISTRIBUTED BY HASH(id);
+    ```
+
+    `information_schema.partitions_meta` をクエリすることで、非同期ビルドの進行状況を確認できます。
+
+    ```SQL
+    SELECT
+        TABLE_NAME,
+        PARTITION_NAME,
+        VISIBLE_VERSION,
+        MIN_VI_BUILT_VERSION,
+        MAX_VI_BUILT_VERSION
+    FROM information_schema.partitions_meta
+    WHERE TABLE_NAME = 'hnsw_async';
+    ```
+
+    - `MIN_VI_BUILT_VERSION` が `VISIBLE_VERSION` と等しい場合、パーティション内のすべてのタブレットのインデックスが可視バージョンに達していることを示します。
+    - `MIN_VI_BUILT_VERSION` が `VISIBLE_VERSION` より小さい場合、少なくとも 1 つのインデックスが構築中であることを示します。このようなセグメントを含むクエリは、ブルートフォーススキャンに切り替わります。
+    - `MIN_VI_BUILT_VERSION` が `MAX_VI_BUILT_VERSION` より小さい場合、タブレットごとにインデックスの構築進捗状況が異なることを示しています。
 
 #### インデックス構築パラメータ
 
@@ -126,12 +154,27 @@ ADMIN SET FRONTEND CONFIG ("enable_experimental_vector" = "true");
 - **説明**: ベクターインデックスのメトリックタイプ（測定関数）。有効な値:
   - `l2_distance`: ユークリッド距離。値が小さいほど、類似性が高くなります。
   - `cosine_similarity`: コサイン類似度。値が大きいほど、類似性が高くなります。
+  - `inner_product`: 内積。値が大きいほど類似性が高くなります。コサイン類似度とは異なり、内積はベクトルの大きさを保持します。正確な計算には `inner_product`、ベクターインデックスによる top-k または範囲クエリには `approx_inner_product` を使用します。
 
 ##### is_vector_normed
 
 - **デフォルト**: false
 - **必須**: いいえ
 - **説明**: ベクトルが正規化されているかどうか。 有効な値は `true` と `false` です。`metric_type` が `cosine_similarity` の場合にのみ有効です。ベクトルが正規化されている場合、計算された距離の値は [-1, 1] の範囲内になります。ベクトルは平方和が `1` である必要があります。そうでない場合、エラーが返されます。
+
+##### index_build_threshold
+
+- **デフォルト**: 10000（BE 設定項目 [`config_vector_index_default_build_threshold`](../../administration/configuration/BE_parameters/query_loading.md#config_vector_index_default_build_threshold) により決定）
+- **必須**: いいえ
+- **説明**: ベクトルインデックスの構築をトリガーする行数のしきい値。書き込まれた行数がこのしきい値未満の場合、インデックスは構築されず、検索はブルートフォーススキャンにフォールバックします。`1` 以上の整数である必要があります。IVFPQ インデックスの場合、IVFPQ の k-means 学習には少なくとも `nlist` 件のベクトルが必要なため、この値は `nlist` 以上である必要もあります。この制約に違反する DDL 文は拒否されます。
+
+##### index_build_mode
+
+- **デフォルト**: `sync`
+- **必須**: いいえ
+- **説明**: 共有データクラスタでのインデックス構築方式です。有効な値：
+  - `sync`：データ書き込み時に同期してインデックスを構築します。クエリはすぐにインデックスを使用できますが、ロード遅延が増加します。
+  - `async`：書き込み完了後にバックグラウンドでインデックスを構築します。構築が完了するまで、該当 Segment のクエリは自動的にブルートフォース検索へフォールバックします。[`lake_vector_index_build_warehouse`](../../administration/configuration/FE_parameters/shared_lake_other.md#lake_vector_index_build_warehouse) で構築 Warehouse を選択し、[`lake_vi_build_load_tail_delay_ms`](../../administration/configuration/FE_parameters/shared_lake_other.md#lake_vi_build_load_tail_delay_ms) でロード末尾のディスパッチ遅延を制御できます。
 
 ##### M
 
@@ -144,6 +187,12 @@ ADMIN SET FRONTEND CONFIG ("enable_experimental_vector" = "true");
 - **デフォルト**: 40
 - **必須**: いいえ
 - **説明**: HNSW 固有のパラメータ。最も近い隣接点を含む候補リストのサイズ。`1` 以上の整数である必要があります。グラフ構築プロセス中の検索深度を制御するために使用されます。具体的には、`efconstruction` はグラフ構築プロセス中の各頂点の検索リスト（候補リストとも呼ばれる）のサイズを定義します。この候補リストは、現在の頂点の隣接候補を格納するために使用され、リストのサイズは `efconstruction` です。`efconstruction` の値が大きいほど、グラフ構築プロセス中に頂点の隣接候補として考慮される候補が増え、その結果、グラフの品質（接続性の向上など）が向上しますが、グラフ構築の時間消費と計算の複雑さも増加します。
+
+##### efsearch
+
+- **デフォルト**: 40
+- **必須**: いいえ
+- **説明**:  HNSW 固有のパラメータ。精度と速度のトレードオフを制御するパラメータ。階層的なグラフ構造の検索中に、このパラメータは検索中の候補リストのサイズを制御します。`efsearch` の値が大きいほど、精度が高くなりますが、速度が低下します。このパラメータはインデックス作成時に指定できます。クエリ内の `ann_params` にこのパラメータが含まれていない場合、システムはこの値に基づいて適応的なスケーリングを実行します。明示的に指定されたクエリレベルの値が優先され、適応的なスケーリングはバイパスされます。
 
 ##### quantizer
 
@@ -169,9 +218,9 @@ ADMIN SET FRONTEND CONFIG ("enable_experimental_vector" = "true");
 
 ##### nbits
 
-- **デフォルト**: 16
+- **デフォルト**: 8
 - **必須**: いいえ
-- **説明**: IVFPQ 固有のパラメータ。プロダクト量子化 (PQ) の精度。`8` の倍数である必要があります。IVFPQ では、各ベクトルが複数のサブベクトルに分割され、各サブベクトルが量子化されます。`Nbits` は量子化の精度を定義し、各サブベクトルが何ビットに量子化されるかを示します。`nbits` の値が大きいほど、量子化の精度が高くなりますが、ストレージと計算コストも増加します。
+- **説明**: IVFPQ 固有のパラメータ。プロダクト量子化 (PQ) で使用するビット数です。現在は `8` のみサポートされています。
 
 ##### nlist
 
@@ -181,12 +230,17 @@ ADMIN SET FRONTEND CONFIG ("enable_experimental_vector" = "true");
 
 ##### M_IVFPQ
 
+- **デフォルト**: N/A
 - **必須**: はい
-- **説明**: IVFPQ 固有のパラメータ。元のベクトルが分割されるサブベクトルの数。IVFPQ インデックスは、`dim` 次元のベクトルを `M_IVFPQ` 等長のサブベクトルに分割します。したがって、`dim` の値の因数である必要があります。
+- **説明**: IVFPQ 固有のパラメータ。元のベクトルが分割されるサブベクトルの数。IVFPQ インデックスは、`dim` 次元のベクトルを `M_IVFPQ` 個の等長サブベクトルに分割するため、`M_IVFPQ` は `dim` を割り切る必要があります。SQL プロパティ名は `M_IVFPQ` です。`M` は HNSW 専用の別のプロパティです。
 
 #### ベクターインデックスの追加
 
 既存のテーブルにベクターインデックスを追加するには、[CREATE INDEX](../../sql-reference/sql-statements/table_bucket_part_index/CREATE_INDEX.md) または [ALTER TABLE ADD INDEX](../../sql-reference/sql-statements/table_bucket_part_index/ALTER_TABLE.md) を使用します。
+
+:::note
+共有データクラスタ内のクラウドネイティブテーブルの場合、ALTER TABLE ADD INDEX ステートメントは既存のデータを書き換え、そのデータに基づいてインデックスを構築します。`index_build_mode` が `async` に設定されている場合でも、システムはスキーマ変更が完了する前にインデックスの構築を完了させます。
+:::
 
 例:
 
@@ -198,8 +252,9 @@ USING VECTOR (
     "metric_type" = "l2_distance", 
     "is_vector_normed" = "false",  
     "dim"="5", 
-    "nlist" = "256", 
-    "nbits"="10"
+    "nlist" = "256",
+    "nbits" = "8",
+    "M_IVFPQ" = "1"
 );
 
 ALTER TABLE ivfpq 
@@ -209,8 +264,9 @@ USING VECTOR (
     "metric_type" = "l2_distance", 
     "is_vector_normed" = "false", 
     "dim"="5", 
-    "nlist" = "256", 
-    "nbits"="10"
+    "nlist" = "256",
+    "nbits" = "8",
+    "M_IVFPQ" = "1"
 );
 ```
 
@@ -253,8 +309,6 @@ ALTER TABLE ivfpq DROP INDEX ivfpq_vector;
 
 ### ベクターインデックスを使用した ANNS の実行
 
-ベクター検索を実行する前に、FE 設定項目 `enable_experimental_vector` が `true` に設定されていることを確認してください。
-
 #### ベクターインデックスベースのクエリの要件
 
 ```SQL
@@ -272,24 +326,28 @@ LIMIT 10
     - `<vector_index_distance_func>` の関数名要件:
       - `metric_type` が `l2_distance` の場合、関数名は `approx_l2_distance` でなければなりません。
       - `metric_type` が `cosine_similarity` の場合、関数名は `approx_cosine_similarity` でなければなりません。
+      - `metric_type` が `inner_product` の場合、関数名は `approx_inner_product` でなければなりません。
     - `<vector_index_distance_func>` のパラメータ要件:
-      - カラムのうちの一つ `constant_array` は、ベクターインデックス `dim` と一致する次元を持つ定数 `ARRAY<FLOAT>` でなければなりません。
+      - カラムのうちの一つ `constant_array` は、ベクターインデックス `dim` と一致する次元を持つ定数 `ARRAY<FLOAT>` でなければなりません。v4.2 以降では、Prepared statement 内で `CAST(? AS ARRAY<FLOAT>)` と記述することもできます。[Prepared statement によるベクター検索](#prepared-statement-によるベクター検索) を参照してください。
       - もう一つのカラム `vector_column` は、ベクターインデックスに対応するカラムでなければなりません。
   - ORDER の方向要件:
     - `metric_type` が `l2_distance` の場合、順序は `ASC` でなければなりません。
     - `metric_type` が `cosine_similarity` の場合、順序は `DESC` でなければなりません。
+    - `metric_type` が `inner_product` の場合、順序は `DESC` でなければなりません。
   - `LIMIT N` 句が必要です。
 - **述語要件:**
-  - すべての述語は `<vector_index_distance_func>` 式でなければならず、`AND` と比較演算子（`>` または `<`）を使用して結合されます。比較演算子の方向は `ASC`/`DESC` の順序と一致している必要があります。具体的には:
+  - `<vector_index_distance_func>` に対する述語は範囲条件でなければならず、`AND` で結合し、比較演算子の方向は `ASC`/`DESC` の順序と一致している必要があります。`<vector_index_distance_func>` に対する述語が次の要件を満たさない場合、ベクターインデックスは使用されません。具体的には:
   - 要件 1:
     - `metric_type` が `l2_distance` の場合: `col_ref <= constant`。
     - `metric_type` が `cosine_similarity` の場合: `col_ref >= constant`。
+    - `metric_type` が `inner_product` の場合: `col_ref >= constant`。定数には負の値も指定できます。
     - ここで、`col_ref` は `<vector_index_distance_func>(vector_column, constant_array)` の結果を指し、`FLOAT` または `DOUBLE` 型にキャストできます。例:
       - `approx_l2_distance(v1, [1,2,3])`
       - `CAST(approx_l2_distance(v1, [1,2,3]) AS FLOAT)`
       - `CAST(approx_l2_distance(v1, [1,2,3]) AS DOUBLE)`
   - 要件 2:
-    - 述語は `AND` を使用し、各子述語が要件 1 を満たす必要があります。
+    - `<vector_index_distance_func>` に対する述語は `AND` を使用し、各子述語が要件 1 を満たす必要があります。
+  - v4.2 以降では、`WHERE` 句に `<vector_index_distance_func>` を参照しない条件（例: `id = 1`）を含めても、クエリはベクターインデックスを使用します。[スカラーとベクターの結合検索](#スカラーとベクターの結合検索) を参照してください。それより前のバージョンでは、すべての述語が上記の要件を満たす `<vector_index_distance_func>` 式である場合にのみ、ベクターインデックスが使用されます。
 
 #### 準備
 
@@ -303,8 +361,9 @@ CREATE TABLE test_hnsw (
         "index_type" = "hnsw",
         "metric_type" = "l2_distance", 
         "is_vector_normed" = "false", 
-        "M" = "512", 
-        "dim"="5")
+        "M" = "512",
+        "dim" = "5",
+        "index_build_threshold" = "1")
 ) ENGINE=OLAP
 DUPLICATE KEY(id)
 DISTRIBUTED BY HASH(id) BUCKETS 1;
@@ -320,10 +379,11 @@ CREATE TABLE test_ivfpq (
         "index_type" = "ivfpq",
         "metric_type" = "l2_distance", 
         "is_vector_normed" = "false", 
-        "nlist" = "256", 
-        "nbits"="8",
-        "dim"="5",
-        "M_IVFPQ"="1")
+        "nlist" = "1",
+        "nbits" = "8",
+        "dim" = "5",
+        "M_IVFPQ" = "1",
+        "index_build_threshold" = "1")
 ) ENGINE=OLAP
 DUPLICATE KEY(id)
 DISTRIBUTED BY HASH(id) BUCKETS 1;
@@ -360,21 +420,42 @@ ORDER BY approx_l2_distance([1,1,1,1,1], vector)
 LIMIT 1;
 ```
 
+v4.2 以降では、このようなクエリもベクターインデックスを使用します。距離の範囲条件は [範囲検索](#範囲検索) と同様にインデックスにプッシュダウンされ、その他の条件はベクター検索の前に評価されます。各 Segment で、StarRocks は次のように処理します。
+
+1. ストレージ層にプッシュダウンできる条件を評価し、一致する行の正確な集合を取得します。
+2. 一致する行の中だけでベクターインデックスを検索します。そのため、条件に一致しない行が Segment の結果の枠を占めることはありません。
+3. 一致する行数が Segment に要求する候補数（`LIMIT` に [`k_factor`](#候補数と結果のリファインを調整する) を掛けた値）以下の場合、または BE パラメータ [`vector_index_brute_selectivity_threshold`](../../administration/configuration/BE_parameters/query_loading.md#vector_index_brute_selectivity_threshold)（デフォルト: `0.01`）で指定した Segment 全体の行数に対する割合以下の場合は、インデックスを検索せず、一致するすべての行の正確な距離を計算します。一致する行が少ない場合は、インデックスを検索するよりも正確な計算のほうが高速です。
+
+ストレージ層にプッシュダウンできない条件（例: 複数のカラムを含む `col_a + col_b > 50`）と、Join によって生成されるランタイムフィルターは、各 Segment のベクター検索の後に評価されます。また、手順 2 のベクター検索が要求した件数より少ない行を返すこともあります。これらの場合、クエリの結果が `LIMIT` 件未満になることがあります。これを避けるには、BE パラメータ [`enable_vector_index_topk_underfill_fallback`](../../administration/configuration/BE_parameters/query_loading.md#enable_vector_index_topk_underfill_fallback) を `true` に設定します。StarRocks は、このような条件を含むクエリではインデックスを検索せずに正確な距離を計算し、手順 2 で返された行数が要求した件数より少ない場合は一致する行の正確な距離を再計算します。再計算は、距離の範囲条件を含まないクエリにのみ適用されます。正確な計算は CPU リソースを多く消費するため、このパラメータのデフォルトは `false` です。
+
 ##### 範囲検索
 
 ベクターデータに対して範囲検索を実行できます。
 
-次の例では、`score < 40` の条件をインデックスにプッシュダウンし、`score` の範囲でベクトルをフィルタリングします。
+次の例では、`score <= 40` の条件をインデックスにプッシュダウンし、`score` の範囲でベクトルをフィルタリングします。
 
 ```SQL
 SELECT * FROM (
     SELECT id, approx_l2_distance([1,1,1,1,1], vector) score 
     FROM test_hnsw
 ) a 
-WHERE score < 40 
+WHERE score <= 40 
 ORDER BY score 
 LIMIT 1;
 ```
+
+##### Prepared statement によるベクター検索
+
+v4.2 以降では、[Prepared statement](../../sql-reference/sql-statements/prepared_statement.md) 内のベクター検索でもベクターインデックスを使用できます。クエリベクトルは `CAST(? AS ARRAY<FLOAT>)` と記述し、`'[f1, f2, ...]'` 形式の文字列として渡します。
+
+```SQL
+PREPARE ann_stmt FROM 'SELECT id, approx_l2_distance(CAST(? AS ARRAY<FLOAT>), vector) AS score FROM test_hnsw ORDER BY score LIMIT 1';
+
+SET @query_vector = '[1,1,1,1,1]';
+EXECUTE ann_stmt USING @query_vector;
+```
+
+文字列内の値の数は、ベクターインデックスの `dim` と等しくなければなりません。文字列が `[]` で囲まれていない場合、空の要素や末尾のカンマを含む場合、または有限の数値ではない値（例: `NaN`）を含む場合は、エラーが返されます。
 
 ##### 正確な計算
 
@@ -395,7 +476,7 @@ LIMIT 1;
 
 パラメータの調整はベクター検索において重要であり、パフォーマンスと精度の両方に影響を与えます。小さなデータセットで検索パラメータを調整し、期待されるリコールと遅延が達成された場合にのみ大規模なデータセットに移行することをお勧めします。
 
-検索パラメータは SQL ステートメント内のヒントを通じて渡されます。
+検索パラメータは [`ann_params`](../../sql-reference/System_variable.md#ann_params) セッション変数、または SQL ステートメント内のヒントを通じて渡されます。
 
 ##### HNSW インデックスの場合
 
@@ -403,7 +484,7 @@ LIMIT 1;
 
 ```SQL
 SELECT 
-    /*+ SET_VAR (ann_params='{efsearch=256}') */ 
+    /*+ SET_VAR (ann_params='{"efsearch":"256"}') */
     id, approx_l2_distance([1,1,1,1,1], vector) 
 FROM test_hnsw 
 WHERE id = 1 
@@ -415,7 +496,7 @@ LIMIT 1;
 
 ###### efsearch
 
-- **デフォルト**: 16
+- **デフォルト**: 40
 - **必須**: いいえ
 - **説明**: 精度と速度のトレードオフを制御するパラメータ。階層的なグラフ構造の検索中に、このパラメータは検索中の候補リストのサイズを制御します。`efsearch` の値が大きいほど、精度が高くなりますが、速度が低下します。
 
@@ -425,7 +506,7 @@ LIMIT 1;
 
 ```SQL
 SELECT 
-    /*+ SET_VAR (ann_params='{nprobe=256,max_codes=0,scan_table_threshold=0,polysemous_ht=0,range_search_confidence=0.1}') */ 
+    /*+ SET_VAR (ann_params='{"nprobe":"256","max_codes":"0","scan_table_threshold":"0","polysemous_ht":"0","range_search_confidence":"0.1"}') */
     id, approx_l2_distance([1,1,1,1,1], vector) 
 FROM test_ivfpq 
 ORDER BY approx_l2_distance([1,1,1,1,1], vector) 
@@ -463,6 +544,24 @@ LIMIT 1;
 - **デフォルト**: 0.1
 - **必須**: いいえ
 - **説明**: 近似範囲検索の信頼度。値の範囲: [0, 1]。`1` に設定すると、最も正確な結果が得られます。
+
+#### 候補数と結果のリファインを調整する
+
+次のセッション変数は、インデックスが返す候補数と、StarRocks が候補の正確な距離を再計算するかどうかを制御します。
+
+- [`k_factor`](../../sql-reference/System_variable.md#k_factor)、デフォルト `1`：`LIMIT` にこの値を掛け、各 Segment に要求する候補数を決定します。値を大きくすると、複数 Segment の結果をマージした後の再現率が向上する可能性がありますが、CPU、メモリ、および後続処理のコストが増加します。
+- [`enable_vector_index_refine`](../../sql-reference/System_variable.md#enable_vector_index_refine)、デフォルト `false`：IVFPQ、および `sq4`、`sq8`、`pq` 量子化器を使用する HNSW インデックスについて、元のベクトルから正確な距離を再計算し、候補を再順位付けします。量子化されていない HNSW インデックス（`quantizer = flat`）には影響しません。
+- [`pq_refine_factor`](../../sql-reference/System_variable.md#pq_refine_factor)、デフォルト `1`：正確な距離によるリファインを有効にした範囲検索で、`k_factor` の適用後に候補数をさらに増やします。
+
+例：
+
+```SQL
+SET enable_vector_index_refine = true;
+SET k_factor = 2;
+SET pq_refine_factor = 2;
+```
+
+候補倍率を大きくすると一般に再現率は向上しますが、インデックス検索、I/O、および距離計算のコストも増加します。`EXPLAIN` の `Refine: ON/OFF` で、正確な距離によるリファインが有効かどうかを確認できます。
 
 #### 近似リコールの計算
 
@@ -549,7 +648,3 @@ LIMIT 5;
 |      avgRowSize=4.0                                                                                                                                 |
 +-----------------------------------------------------------------------------------------------------------------------------------------------------+
 ```
-
-## 制限事項
-
-- 各テーブルは 1 つのベクターインデックスのみをサポートします。

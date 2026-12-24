@@ -31,11 +31,13 @@ import com.starrocks.common.AnalysisException;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.RangeUtils;
+import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.connector.MVPartitionCellBuilder;
 import com.starrocks.connector.PartitionUtil;
 import com.starrocks.mv.pct.BaseToMVPartitionMapping;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
 import com.starrocks.type.Type;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -90,27 +92,39 @@ public final class RangePartitionDiffer extends PartitionDiffer {
     public PartitionDiff diff(PCellSortedSet srcRangeMap,
                               PCellSortedSet dstRangeMap) {
         Map<String, PCell> adds = null;
+        PCellSortedSet retentionPruned;
         try {
-            PCellSortedSet prunedAdd = pruneAddedPartitions(srcRangeMap);
-            adds = diffRange(prunedAdd, dstRangeMap);
+            PCellSortedSet inRefreshRange = applyRefreshRange(srcRangeMap);
+            PCellSortedSet retained = applyRetention(inRefreshRange, srcRangeMap);
+            retentionPruned = PCellSortedSet.minusByName(inRefreshRange, retained);
+            adds = diffRange(retained, dstRangeMap);
         } catch (Exception e) {
             LOG.warn("failed to prune partitions when creating");
             throw new RuntimeException(e);
         }
         Map<String, PCell> deletes = diffRange(dstRangeMap, srcRangeMap);
-        return new PartitionDiff(PCellSortedSet.of(adds), PCellSortedSet.of(deletes));
+        return new PartitionDiff(PCellSortedSet.of(adds), PCellSortedSet.of(deletes), retentionPruned);
     }
 
-    /**
-     * Prune based on TTL and refresh range
-     */
-    private PCellSortedSet pruneAddedPartitions(PCellSortedSet addPartitions)
-            throws AnalysisException {
+    /** Narrow to the range this refresh was asked for; unrelated to retention. */
+    private PCellSortedSet applyRefreshRange(PCellSortedSet addPartitions) {
         PCellSortedSet res = PCellSortedSet.of(addPartitions);
         if (rangeToInclude != null) {
             res.removeIf(p -> !isRangeIncluded(((PRangeCell) p.cell()).getRange(), rangeToInclude));
         }
+        return res;
+    }
 
+    /**
+     * Drop what partition_ttl / partition_ttl_number say the mv no longer keeps.
+     *
+     * @param candidates cells to filter, already narrowed to the range this refresh asked for
+     * @param countingScope every cell the base implies: partition_ttl_number keeps the mv's newest N measured
+     *                      against all of them, not only the ones this refresh is scoped to
+     */
+    private PCellSortedSet applyRetention(PCellSortedSet candidates, PCellSortedSet countingScope)
+            throws AnalysisException {
+        PCellSortedSet res = PCellSortedSet.of(candidates);
         if (partitionTTL != null && !partitionTTL.isZero() && partitionInfo.isRangePartition()) {
             Type partitionType = partitionColumns.get(0).getType();
             LocalDateTime ttlTime = LocalDateTime.now().minus(partitionTTL);
@@ -154,7 +168,7 @@ public final class RangePartitionDiffer extends PartitionDiffer {
             // and keep only partition_ttl_number of partitions
             Predicate<PCellWithName> finalIsShadowKey = isShadowKey;
             Predicate<PCellWithName> finalIsInFuture = isInFuture;
-            List<PCellWithName> ttlCandidate = addPartitions
+            List<PCellWithName> ttlCandidate = countingScope
                     .stream()
                     .filter(x -> !finalIsShadowKey.test(x) && !finalIsInFuture.test(x))
                     .collect(Collectors.toList());
@@ -239,15 +253,15 @@ public final class RangePartitionDiffer extends PartitionDiffer {
                 List<Column> refBTPartitionColumns = entry.getValue();
                 Preconditions.checkArgument(refBTPartitionColumns.size() == 1);
                 // Collect the ref base table's partition range map.
-                BaseToMVPartitionMapping mapping =
-                        MVPartitionCellBuilder.getPartitionKeyRange(refBT, refBTPartitionColumns.get(0),
-                                mvPartitionExprOpt.get(), pinnedRangeFor(refBT));
+                BaseToMVPartitionMapping mapping = MvUtils.readBaseTableUnderLock(mv, refBT, readsBaseTablesUnlocked(),
+                        () -> MVPartitionCellBuilder.getPartitionKeyRange(refBT, refBTPartitionColumns.get(0),
+                                mvPartitionExprOpt.get(), pinnedRangeFor(refBT)));
                 if (mapping.cells() == null) {
                     return null;
                 }
                 refBaseTablePartitionMap.put(refBT, mapping);
             }
-        } catch (StarRocksException | SemanticException e) {
+        } catch (StarRocksException | SemanticException | LockTimeoutException e) {
             LOG.warn("Partition differ collects ref base table partition failed.", e);
             return null;
         }
@@ -343,7 +357,11 @@ public final class RangePartitionDiffer extends PartitionDiffer {
     public PartitionDiffResult computePartitionDiff(Range<PartitionKey> rangeToInclude,
                                                     Map<Table, BaseToMVPartitionMapping> refBaseTablePartitionMap) {
         Map<Table, List<Column>> refBaseTablePartitionColumns = mv.getRefBaseTablePartitionColumns();
-        Preconditions.checkArgument(!refBaseTablePartitionColumns.isEmpty());
+        Preconditions.checkArgument(!refBaseTablePartitionColumns.isEmpty(),
+                "The partition columns of the ref base tables of materialized view %s are not analyzed " +
+                        "(active: %s, inactive reason: %s). Its metadata was probably reset by a concurrent change, " +
+                        "for example ALTER MATERIALIZED VIEW ... INACTIVE or ACTIVE; retry the operation.",
+                mv.getName(), mv.isActive(), mv.getInactiveReason());
         // get the materialized view's partition range map
         PCellSortedSet mvPartitionCells = mv.getRangePartitionMap();
 

@@ -49,8 +49,6 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.io.Writable;
-import com.starrocks.common.util.concurrent.LockUtils.SlowLockLogStats;
-import com.starrocks.common.util.concurrent.QueryableReentrantReadWriteLock;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.memory.estimate.IgnoreMemoryTrack;
@@ -69,6 +67,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -113,9 +112,6 @@ public class Database extends MetaObject implements Writable {
     // catalogName is set if the database comes from an external catalog
     private String catalogName;
 
-    private final QueryableReentrantReadWriteLock rwLock;
-    private SlowLockLogStats slowLockLogStats = new SlowLockLogStats();
-
     // This param is used to make sure db not dropped when leader node writes wal,
     // so this param does not need to be persisted,
     // and this param maybe not right when the db is dropped and the catalog has done a checkpoint,
@@ -143,25 +139,11 @@ public class Database extends MetaObject implements Writable {
         if (this.fullQualifiedName == null) {
             this.fullQualifiedName = "";
         }
-        this.rwLock = new QueryableReentrantReadWriteLock(true);
         this.idToTable = new ConcurrentHashMap<>();
         this.nameToTable = new ConcurrentHashMap<>();
         this.dataQuotaBytes = FeConstants.DEFAULT_DB_DATA_QUOTA_BYTES;
         this.replicaQuotaSize = FeConstants.DEFAULT_DB_REPLICA_QUOTA_SIZE;
         this.location = location;
-    }
-
-    /**
-     * Database rwLock will be deleted later, please do not use this interface directly.
-     * Use Locker.lockDatabase to obtain db lock
-     */
-    @Deprecated
-    public QueryableReentrantReadWriteLock getRwLock() {
-        return rwLock;
-    }
-
-    public SlowLockLogStats getSlowLockLogStats() {
-        return slowLockLogStats;
     }
 
     public long getId() {
@@ -316,6 +298,25 @@ public class Database extends MetaObject implements Writable {
         } finally {
             locker.unLockDatabase(id, LockType.WRITE);
         }
+
+        // A temporary table can never be recovered, so every drop of one deletes it, forced or not, as dropTable
+        // does for a force drop, and LocalMetastore#replayDropTable deletes it the same way. A cloud-native table
+        // then sits in the recycle bin as unrecoverable on every frontend until the leader's recycle bin erases it;
+        // that erase, journaled, is what takes it out of the other recycle bins and its tablets out of every
+        // TabletInvertedIndex.
+        try {
+            table.delete(getId(), false);
+        } catch (Exception e) {
+            // The drop is journaled and done, so the caller must still take the table out of its session: otherwise
+            // this frontend, once a follower, fails to replay the session's next temporary table of the same name.
+            // The delete fails so when this frontend stops being the leader while it runs, as the journal then
+            // refuses the record the delete writes for an auto-increment column. Delete the table as a replayed drop
+            // does, which writes nothing to the journal: this frontend then holds it in its recycle bin like every
+            // other one, and lets it go with the erase that the next leader journals.
+            LOG.warn("Failed to delete dropped temporary table '{}' of database '{}', deleting it as a replayed "
+                    + "drop does. tableId: {}", tableName, fullQualifiedName, tableId, e);
+            table.delete(getId(), true);
+        }
     }
 
     /**
@@ -435,23 +436,41 @@ public class Database extends MetaObject implements Writable {
         return nameToTable.get(tableName);
     }
 
-    public Pair<Table, MaterializedIndexMeta> getMaterializedViewIndex(String mvName) {
+    /**
+     * Every visible rollup or synchronous materialized view named {@code indexName}, with its table. A synchronous
+     * materialized view's name is unique in the database, but a rollup's only in its table, so more than one table
+     * can have one.
+     *
+     * <p>The base index of a table, which is named after the table, is left out: {@code [_SYNC_MV_]} reads a
+     * materialized index that cannot be read by a table name, and a table is read by its name.
+     *
+     * <p>A temporary table is visible only in the session that created it, and {@link #idToTable} holds every
+     * session's: the ones of other sessions than {@code sessionId} are left out, as a name lookup leaves them out.
+     */
+    public List<Pair<Table, MaterializedIndexMeta>> getMaterializedViewIndexes(String indexName, UUID sessionId) {
         // TODO: add an index to speed it up.
+        List<Pair<Table, MaterializedIndexMeta>> indexes = new ArrayList<>();
         for (Table table : idToTable.values()) {
             if (table instanceof OlapTable) {
                 OlapTable olapTable = (OlapTable) table;
+                if (olapTable.isTemporaryTable() && !olapTable.getSessionId().equals(sessionId)) {
+                    continue;
+                }
                 for (MaterializedIndexMeta mvMeta : olapTable.getVisibleIndexMetas()) {
-                    String indexName = olapTable.getIndexNameByMetaId(mvMeta.getIndexMetaId());
-                    if (indexName == null) {
+                    if (mvMeta.getIndexMetaId() == olapTable.getBaseIndexMetaId()) {
                         continue;
                     }
-                    if (indexName.equals(mvName)) {
-                        return Pair.create(table, mvMeta);
+                    String name = olapTable.getIndexNameByMetaId(mvMeta.getIndexMetaId());
+                    if (name == null) {
+                        continue;
+                    }
+                    if (name.equals(indexName)) {
+                        indexes.add(Pair.create(table, mvMeta));
                     }
                 }
             }
         }
-        return null;
+        return indexes;
     }
 
     @Override

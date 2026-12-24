@@ -42,10 +42,10 @@
 #include "base/failpoint/fail_point.h"
 #include "column/chunk_factory.h"
 #include "column/chunk_schema_helper.h"
+#include "column/sorting/sorting.h"
 #include "common/config_compaction_fwd.h"
 #include "common/config_exec_fwd.h"
 #include "common/config_storage_fwd.h"
-#include "compute_env/sorting/sorting.h"
 #include "exprs/expr.h"
 #include "exprs/expr_context.h"
 #include "exprs/expr_factory.h"
@@ -54,9 +54,7 @@
 #include "runtime/current_thread.h"
 #include "runtime/mem_pool.h"
 #include "runtime/runtime_state.h"
-#include "storage/chunk_aggregator.h"
 #include "storage/chunk_helper.h"
-#include "storage/convert_helper.h"
 #include "storage/memtable.h"
 #include "storage/memtable_rowset_writer_sink.h"
 #include "storage/metadata_util.h"
@@ -66,6 +64,7 @@
 #include "storage/tablet_manager.h"
 #include "storage/tablet_meta_manager.h"
 #include "storage/tablet_updates.h"
+#include "storage_primitive/chunk_aggregator.h"
 
 namespace starrocks {
 
@@ -361,10 +360,10 @@ Status LinkedSchemaChange::generate_delta_column_group_and_cols(const Tablet* ne
                 }
             }
             status = chunk_changer->append_generated_columns(read_chunk, new_chunk, all_ref_columns_ids,
-                                                             base_tablet_schema->num_columns());
+                                                             new_columns_ids);
             if (!status.ok()) {
-                LOG(WARNING) << "failed to append generated columns";
-                return Status::InternalError("failed to append generated columns");
+                LOG(WARNING) << "failed to append generated columns: " << status.to_string();
+                return Status::InternalError("failed to append generated columns: " + std::string(status.message()));
             }
         }
 
@@ -592,6 +591,11 @@ Status SchemaChangeWithSorting::process(TabletReader* reader, RowsetWriter* new_
             continue;
         }
 
+        if (auto st = _chunk_changer->fill_generated_columns(new_chunk); !st.ok()) {
+            LOG(WARNING) << alter_msg_header() << "fill generated columns failed: " << st.message();
+            return st;
+        }
+
         ChunkHelper::padding_char_columns(char_field_indexes, new_schema, new_tablet->tablet_schema(), new_chunk.get());
 
         auto res = mem_table->insert(*new_chunk, selective->data(), 0, new_chunk->num_rows());
@@ -745,7 +749,7 @@ Status SchemaChangeHandler::_do_process_alter_tablet(const TAlterTabletReqV2& re
             LOG(WARNING) << "Failed to preprocess default_expr in SchemaChange: " << preprocess_status.to_string();
         }
 
-        base_tablet_schema = TabletSchema::copy(*base_tablet->tablet_schema(), columns_copy);
+        ASSIGN_OR_RETURN(base_tablet_schema, TabletSchema::copy(*base_tablet->tablet_schema(), columns_copy));
     } else {
         base_tablet_schema = base_tablet->tablet_schema();
     }
@@ -767,7 +771,7 @@ Status SchemaChangeHandler::_do_process_alter_tablet(const TAlterTabletReqV2& re
             return Status::InternalError(_alter_msg_header +
                                          "change materialized view but query_options/query_globals is not set");
         }
-        chunk_changer->init_runtime_state(request.query_options, request.query_globals);
+        chunk_changer->init_runtime_state(request.query_options, request.query_globals, _exec_env);
 
         RuntimeState* runtime_state = chunk_changer->get_runtime_state();
         RETURN_IF_ERROR(DescriptorTbl::create(runtime_state, chunk_changer->get_object_pool(), request.desc_tbl,
@@ -797,13 +801,8 @@ Status SchemaChangeHandler::_do_process_alter_tablet(const TAlterTabletReqV2& re
     }
 
     if (request.__isset.materialized_column_req && request.materialized_column_req.mc_exprs.size() != 0) {
-        // Currently, a schema change task for generated column is just
-        // ADD/DROP/MODIFY a single generated column, so it is impossible
-        // that sc_sorting == true, for generated column can not be a KEY.
-        DCHECK_EQ(sc_params.sc_sorting, false);
-
         chunk_changer->init_runtime_state(request.materialized_column_req.query_options,
-                                          request.materialized_column_req.query_globals);
+                                          request.materialized_column_req.query_globals, _exec_env);
 
         for (const auto& it : request.materialized_column_req.mc_exprs) {
             ExprContext* ctx = nullptr;
@@ -880,9 +879,6 @@ Status SchemaChangeHandler::_do_process_alter_tablet_normal(const TAlterTabletRe
 
         for (auto& version : versions_to_be_changed) {
             rowsets_to_change.push_back(base_tablet->get_rowset_by_version(version));
-            if (rowsets_to_change.back()->rowset_meta()->gtid() > sc_params.gtid) {
-                sc_params.gtid = rowsets_to_change.back()->rowset_meta()->gtid();
-            }
             if (rowsets_to_change.back() == nullptr) {
                 std::vector<Version> base_tablet_versions;
                 base_tablet->list_versions(&base_tablet_versions);
@@ -896,6 +892,9 @@ Status SchemaChangeHandler::_do_process_alter_tablet_normal(const TAlterTabletRe
                     ss << ver << ",";
                 }
                 return Status::InternalError(fmt::format("fail to get rowset by version: {}", ss.str()));
+            }
+            if (rowsets_to_change.back()->rowset_meta()->gtid() > sc_params.gtid) {
+                sc_params.gtid = rowsets_to_change.back()->rowset_meta()->gtid();
             }
             // prepare tablet reader to prevent rowsets being compacted
             std::unique_ptr<TabletReader> tablet_reader =
@@ -1067,6 +1066,13 @@ Status SchemaChangeHandler::_convert_historical_rowsets(SchemaChangeParams& sc_p
         writer_context.tablet_schema_hash = new_tablet->schema_hash();
         writer_context.rowset_path_prefix = new_tablet->schema_hash_path();
         writer_context.tablet_schema = new_tablet->tablet_schema();
+        // Take the flat JSON config from the BASE tablet, not the new one. Both are the same table,
+        // so the table-level config is identical -- but FE does not put flat_json_config in the
+        // create-tablet request for the shadow tablet this job writes into, so the new tablet only
+        // receives one from the ~60s ReportHandler reconciliation. A schema change finishes in
+        // seconds, so new_tablet->flat_json_config() is still nullptr while these rowsets are
+        // rewritten, and reading it would leave the rewrite on the be.conf globals.
+        writer_context.flat_json_config = base_tablet->flat_json_config();
         writer_context.rowset_state = VISIBLE;
         writer_context.version = sc_params.rowsets_to_change[i]->version();
         writer_context.segments_overlap = sc_params.rowsets_to_change[i]->rowset_meta()->segments_overlap();

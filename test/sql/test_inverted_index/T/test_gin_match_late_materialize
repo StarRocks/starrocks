@@ -1,0 +1,25 @@
+-- name: test_gin_match_late_materialize
+-- A top-n that defers its other columns to a fetch by row id, over a MATCH the inverted index answers: the text
+-- column is only filtered on, so the scan no longer reads it. Results must match whether it is also read for LIKE,
+-- selected, or filtered on in both branches of a UNION ALL.
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+set enable_global_late_materialization = true;
+set enable_global_late_materialization_cost_based = false;
+CREATE TABLE t_glm_gin (
+  k int NOT NULL,
+  src varchar(32) NULL,
+  v varchar(128) NULL,
+  INDEX gin_v (v) USING GIN("imp_lib" = "builtin", "parser" = "english")
+) ENGINE=OLAP
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 2
+PROPERTIES ("replication_num" = "1");
+INSERT INTO t_glm_gin SELECT g, concat('s', g % 7), CASE g % 5 WHEN 0 THEN 'apple banana pie' WHEN 1 THEN 'cherry date cake' WHEN 2 THEN 'apple date bread' WHEN 3 THEN NULL ELSE 'lorem ipsum dolor' END FROM TABLE(generate_series(1, 4000)) AS t(g);
+SELECT k, src FROM t_glm_gin WHERE v MATCH 'apple' ORDER BY k DESC LIMIT 5;
+SELECT k, src FROM t_glm_gin WHERE v MATCH 'apple' AND v LIKE '%pie%' ORDER BY k DESC LIMIT 5;
+SELECT k, src, v FROM t_glm_gin WHERE v MATCH 'cherry' ORDER BY k LIMIT 5;
+SELECT k, src FROM t_glm_gin WHERE (v MATCH 'apple' AND v LIKE '%banana%') OR (v MATCH 'cherry' AND v LIKE '%date%') ORDER BY k DESC LIMIT 5;
+SELECT * FROM (SELECT k, src FROM t_glm_gin WHERE v MATCH 'apple' UNION ALL SELECT k, src FROM t_glm_gin WHERE v MATCH 'cherry') x ORDER BY k DESC LIMIT 6;
+SELECT k, src FROM t_glm_gin WHERE v NOT MATCH 'apple' AND v IS NOT NULL ORDER BY k LIMIT 5;
+DROP DATABASE db_${uuid0};

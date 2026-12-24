@@ -17,9 +17,9 @@
 #include <optional>
 
 #include "column/binary_column.h"
+#include "column/global_dict/types.h"
 #include "column/vectorized_fwd.h"
 #include "common/status.h"
-#include "runtime/global_dict/types.h"
 #include "storage/rowset/column_iterator.h"
 
 namespace starrocks {
@@ -30,6 +30,7 @@ public:
     ColumnDecoder() = default;
 
     void set_iterator(ColumnIterator* iter) { _iter = iter; }
+    bool has_iterator() const { return _iter != nullptr; }
 
     Status decode_dict_codes(const Column& codes, Column* words) {
         DCHECK(_iter != nullptr);

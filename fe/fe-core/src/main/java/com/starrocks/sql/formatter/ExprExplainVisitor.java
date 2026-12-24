@@ -220,12 +220,22 @@ public class ExprExplainVisitor implements AstVisitorExtendInterface<String, Voi
     @Override
     public String visitArithmeticExpr(ArithmeticExpr node, Void context) {
         if (node.getChildren().size() == 1) {
-            return node.getOp().toString() + " " + node.getChild(0).accept(this, context);
+            return node.getOp().toString() + " " + printArithmeticOperand(node, 0, context);
         } else {
-            String left = node.getChild(0).accept(this, context);
-            String right = node.getChild(1).accept(this, context);
+            String left = printArithmeticOperand(node, 0, context);
+            String right = printArithmeticOperand(node, 1, context);
             return left + " " + node.getOp().toString() + " " + right;
         }
+    }
+
+    // Groups a nested binary arithmetic operand, as MySQL does: (a + 1) * 2, (a + b) + c, a - (b - 1).
+    private String printArithmeticOperand(ArithmeticExpr node, int index, Void context) {
+        Expr operand = node.getChild(index);
+        String sql = operand.accept(this, context);
+        if (operand instanceof ArithmeticExpr arithmetic && arithmetic.getOp().isBinary()) {
+            return "(" + sql + ")";
+        }
+        return sql;
     }
 
     @Override
@@ -318,7 +328,7 @@ public class ExprExplainVisitor implements AstVisitorExtendInterface<String, Voi
         if (node.getFnParams().isStar()) {
             sb.append("*");
         }
-        if (node.isDistinct()) {
+        if (node.shouldPrintDistinct()) {
             sb.append("DISTINCT ");
         }
 
@@ -508,7 +518,9 @@ public class ExprExplainVisitor implements AstVisitorExtendInterface<String, Voi
 
     @Override
     public String visitDefaultValueExpr(DefaultValueExpr node, Void context) {
-        return null;
+        // Returning null here made every caller that joins child strings throw NPE, e.g. deparsing
+        // `INSERT INTO t VALUES (DEFAULT, 3)`. DEFAULT is also the literal input syntax, so it round-trips.
+        return "DEFAULT";
     }
 
     @Override
@@ -555,7 +567,20 @@ public class ExprExplainVisitor implements AstVisitorExtendInterface<String, Voi
     @Override
     public String visitDictionaryGetExpr(DictionaryGetExpr node, Void context) {
         String message = "DICTIONARY_GET(";
-        int size = (node.getChildren().size() == 3) ? node.getChildren().size() - 1 : node.getChildren().size();
+        // children = [dictionary name, key..., optional null_if_not_exist literal], and
+        // nullIfNotExist is kept as a field of its own. So the flag would be printed twice if
+        // the optional child were included here, and a key would be dropped if it were mistaken
+        // for that child.
+        //
+        // ExpressionAnalyzer sets keySize from the dictionary metadata, which is exactly where
+        // the keys end — the children count is not, because a call with N keys and no explicit
+        // flag has the same shape as one with N-1 keys and a flag. Unanalyzed expressions carry
+        // no keySize (0) and no reliable flag either, so they keep the previous behaviour rather
+        // than guessing differently.
+        int keySize = node.getKeySize();
+        int size = keySize > 0
+                ? Math.min(keySize + 1, node.getChildren().size())
+                : (node.getChildren().size() == 3 ? node.getChildren().size() - 1 : node.getChildren().size());
         message += node.getChildren().stream().limit(size)
                 .map(this::visit)
                 .collect(Collectors.joining(", "));

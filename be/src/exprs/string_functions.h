@@ -61,16 +61,18 @@ struct FieldFuncState {
     std::map<RunTimeCppType<T>, int> mp;
 };
 
-struct StringFunctionsState {
-    using DriverMap = phmap::parallel_flat_hash_map<int32_t, std::unique_ptr<re2::RE2>, phmap::Hash<int32_t>,
-                                                    phmap::EqualTo<int32_t>, phmap::Allocator<int32_t>,
-                                                    NUM_LOCK_SHARD_LOG, std::mutex>;
+// Per-execution-thread compiled RE2 for a constant pattern, obtained via
+// FunctionContext::get_or_create_thread_state<>() so each worker matches on its own RE2 instance
+// (avoiding contention on RE2's internal DFA cache_mutex) without a per-thread ExprContext clone.
+struct StringRe2ThreadState : FunctionThreadState {
+    std::unique_ptr<re2::RE2> re2;
+};
 
+struct StringFunctionsState {
     std::string pattern;
     std::unique_ptr<re2::RE2> regex;
     std::unique_ptr<re2::RE2::Options> options;
     bool const_pattern{false};
-    DriverMap driver_regex_map; // regex for each pipeline_driver, to make it driver-local
 
     bool use_hyperscan = false;
     bool use_hyperscan_vec = false;
@@ -87,26 +89,6 @@ struct StringFunctionsState {
     hs_scratch_t* scratch = nullptr;
 
     StringFunctionsState() : regex(), options() {}
-
-    // Implement a driver-local regex, to avoid lock contention on the RE2::cache_mutex
-    re2::RE2* get_or_prepare_regex() {
-        DCHECK(const_pattern);
-        int32_t driver_id = CurrentThread::current().get_driver_id();
-        if (driver_id == 0) {
-            return regex.get();
-        }
-        re2::RE2* res = nullptr;
-        driver_regex_map.lazy_emplace_l(
-                driver_id, [&](auto& value) { res = value.get(); },
-                [&](auto build) {
-                    auto regex = std::make_unique<re2::RE2>(pattern, *options);
-                    DCHECK(regex->ok());
-                    res = regex.get();
-                    build(driver_id, std::move(regex));
-                });
-        DCHECK(!!res);
-        return res;
-    }
 
     ~StringFunctionsState() {
         if (scratch != nullptr) {
@@ -147,6 +129,16 @@ public:
      * @return: BinaryColumn
      */
     DEFINE_VECTORIZED_FN(left);
+
+    /**
+     * Internal: group_concat's result over a single row, given max_len and the row's output expressions.
+     * Concatenates the strings and stops at max_len bytes without cutting a UTF-8 character, as group_concat
+     * does; NULL if any string is NULL.
+     * @param: [max_len, string_value, ...]
+     * @paramType: [Int64Column, BinaryColumn, ...]
+     * @return: BinaryColumn
+     */
+    DEFINE_VECTORIZED_FN(group_concat_truncate);
 
     /**
      * @param: [string_value, length]
@@ -624,6 +616,13 @@ public:
     DEFINE_VECTORIZED_FN(sm3);
 
     /**
+     * @param: [VARCHAR]
+     * @return: StringColumn
+     * Get the hexadecimal representation of BLAKE3 hash value
+     */
+    DEFINE_VECTORIZED_FN(blake3);
+
+    /**
      * Compare two strings. Returns 0 if lhs and rhs compare equal,
      * -1 if lhs appears before rhs in lexicographical order,
      * 1 if lhs appears after rhs in lexicographical order.
@@ -653,6 +652,9 @@ public:
      */
     DEFINE_VECTORIZED_FN(url_decode);
     static std::string url_decode_func(const std::string& value);
+
+    // Like url_decode, but malformed percent-encoding produces NULL for that row.
+    DEFINE_VECTORIZED_FN(try_url_decode);
 
     static inline char _DUMMY_STRING_FOR_EMPTY_PATTERN = 'A';
 
@@ -702,6 +704,7 @@ private:
         pattern do_pos_format() const override { return {{none, sign, none, value}}; }
         pattern do_neg_format() const override { return {{none, sign, none, value}}; }
         int do_frac_digits() const override { return 2; }
+        char_type do_decimal_point() const override { return '.'; }
         char_type do_thousands_sep() const override { return ','; }
         string_type do_grouping() const override { return "\003"; }
         string_type do_negative_sign() const override { return "-"; }
@@ -876,6 +879,11 @@ StatusOr<ColumnPtr> StringFunctions::field(FunctionContext* context, const Colum
         } else if (state->list_all_const) {
             const auto viewer = ColumnViewer<Type>(columns[0]);
             for (int i = 0; i < size; i++) {
+                // A NULL first argument matches nothing; the value under its null flag must not be looked up.
+                if (viewer.is_null(i)) {
+                    result.append(0);
+                    continue;
+                }
                 const auto& list_val = viewer.value(i);
                 auto it = state->mp.find(list_val);
                 if (it != state->mp.end()) {
@@ -895,6 +903,10 @@ StatusOr<ColumnPtr> StringFunctions::field(FunctionContext* context, const Colum
     }
 
     for (int row = 0; row < size; row++) {
+        if (list[0].is_null(row)) {
+            result.append(0);
+            continue;
+        }
         auto value = list[0].value(row);
         int res = 0, id = 1;
         for (auto it = std::next(list.begin()); it != list.end(); it++) {

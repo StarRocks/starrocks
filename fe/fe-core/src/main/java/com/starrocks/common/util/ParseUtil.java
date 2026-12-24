@@ -74,7 +74,11 @@ public class ParseUtil {
                 unit = tmpUnit.toUpperCase();
             }
             if (validDataVolumnUnitMultiplier.containsKey(unit)) {
-                dataVolumn = dataVolumn * validDataVolumnUnitMultiplier.get(unit);
+                try {
+                    dataVolumn = Math.multiplyExact(dataVolumn, validDataVolumnUnitMultiplier.get(unit));
+                } catch (ArithmeticException e) {
+                    throw new AnalysisException("data volume overflow: " + dataVolumeStr);
+                }
             } else {
                 throw new AnalysisException("invalid unit:" + tmpUnit);
             }
@@ -100,6 +104,14 @@ public class ParseUtil {
     public static long analyzeLongValue(String value) throws AnalysisException {
         try {
             return Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            throw new AnalysisException("invalid number: " + value);
+        }
+    }
+
+    public static double analyzeDoubleValue(String value) throws AnalysisException {
+        try {
+            return Double.parseDouble(value);
         } catch (NumberFormatException e) {
             throw new AnalysisException("invalid number: " + value);
         }

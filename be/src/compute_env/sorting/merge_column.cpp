@@ -23,11 +23,11 @@
 #include "column/german_string.h"
 #include "column/json_column.h"
 #include "column/nullable_column.h"
+#include "column/sorting/sort_helper.h"
+#include "column/sorting/sort_permute.h"
+#include "column/sorting/sorting.h"
 #include "column/vectorized_fwd.h"
 #include "compute_env/sorting/merge.h"
-#include "compute_env/sorting/sort_helper.h"
-#include "compute_env/sorting/sort_permute.h"
-#include "compute_env/sorting/sorting.h"
 #include "exprs/expr_context.h"
 #include "types/datum.h"
 
@@ -170,16 +170,15 @@ public:
         return merge_ordinary_column<Container, T>(left_data, right_data);
     }
 
-    template <typename SizeT>
-    Status do_visit(const BinaryColumnBase<SizeT>& _) {
-        using ColumnType = const BinaryColumnBase<SizeT>;
+    Status do_visit(const BinaryColumn& _) {
+        using ColumnType = const BinaryColumn;
         if (use_german_string) {
-            using Container = typename BinaryColumnBase<SizeT>::GermanStringContainer;
+            using Container = BinaryColumn::GermanStringContainer;
             auto& left_data = down_cast<const ColumnType*>(_left_col)->get_german_strings();
             auto& right_data = down_cast<const ColumnType*>(_right_col)->get_german_strings();
             return merge_ordinary_column<Container, GermanString>(left_data, right_data);
         } else {
-            using ImmContainer = typename BinaryColumnBase<SizeT>::ImmContainer;
+            using ImmContainer = BinaryColumn::ImmContainer;
             auto left_data = down_cast<const ColumnType*>(_left_col)->immutable_data();
             auto right_data = down_cast<const ColumnType*>(_right_col)->immutable_data();
             return merge_ordinary_column<ImmContainer, Slice>(left_data, right_data);

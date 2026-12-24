@@ -1,0 +1,36 @@
+-- name: test_large_in_predicate_clone_type
+CREATE DATABASE test_large_in_predicate_clone_type_${uuid0};
+-- result:
+-- !result
+USE test_large_in_predicate_clone_type_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_product (product_id INT NOT NULL, product_name VARCHAR(50) NULL) DUPLICATE KEY(product_id) DISTRIBUTED BY HASH(product_id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_product VALUES (1, 'hammer'), (2, 'ball'), (3, 'apple'), (4, NULL);
+-- result:
+-- !result
+SELECT product_id, MAP{(CAST(product_name NOT IN (SELECT product_name FROM t_product) AS DECIMAL(10,2)) = (NOT product_name = 'saw')) : MAP{(CAST(product_name LIKE 'a%' AS DATETIME) = (CAST(product_name AS VARCHAR) = product_name)) : ((product_name IS NULL) / (product_name NOT IN ('hammer','ball')))}, ((CASE product_name WHEN product_name THEN product_name WHEN product_name THEN product_name END) NOT IN (SELECT tr2.product_name FROM t_product tr2 JOIN t_product tr3 ON tr2.product_name = 'apple')) : MAP{((product_name NOT BETWEEN 'sawz' AND 'sawz') IS NULL) : (CAST(product_name <=> 'apple' AS DECIMALV2(27,9)))}} FROM t_product ORDER BY product_id;
+-- result:
+1	{0:{null:null},1:{0:0}}
+2	{0:{null:null},1:{0:0}}
+3	{0:{0:1}}
+4	{null:{1:0}}
+-- !result
+SET large_in_predicate_threshold = 2;
+-- result:
+-- !result
+SELECT product_id, MAP{(CAST(product_name NOT IN (SELECT product_name FROM t_product) AS DECIMAL(10,2)) = (NOT product_name = 'saw')) : MAP{(CAST(product_name LIKE 'a%' AS DATETIME) = (CAST(product_name AS VARCHAR) = product_name)) : ((product_name IS NULL) / (product_name NOT IN ('hammer','ball')))}, ((CASE product_name WHEN product_name THEN product_name WHEN product_name THEN product_name END) NOT IN (SELECT tr2.product_name FROM t_product tr2 JOIN t_product tr3 ON tr2.product_name = 'apple')) : MAP{((product_name NOT BETWEEN 'sawz' AND 'sawz') IS NULL) : (CAST(product_name <=> 'apple' AS DECIMALV2(27,9)))}} FROM t_product ORDER BY product_id;
+-- result:
+1	{0:{null:null},1:{0:0}}
+2	{0:{null:null},1:{0:0}}
+3	{0:{0:1}}
+4	{null:{1:0}}
+-- !result
+SET large_in_predicate_threshold = 100000;
+-- result:
+-- !result
+DROP DATABASE test_large_in_predicate_clone_type_${uuid0} FORCE;
+-- result:
+-- !result

@@ -1,5 +1,7 @@
 ---
 displayed_sidebar: docs
+description: "DECIMAL(P[,S]) 是高精度定点数值类型，P 代表精度，S 代表刻度。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # DECIMAL
@@ -26,7 +28,7 @@ Fast DECIMAL 使用可变宽度整数来表示小数。
   - 存储格式：int64
   - Delegate LogicalType：BIGINT
 
-- Decimal(P &gt; 18 & P &le; 38, S)
+- Decimal(P `>` 18 & P `<` 38, S)
   - LogicalType：Decimal128
   - 存储格式：int128
   - Delegate LogicalType：LARGEINT
@@ -43,7 +45,7 @@ DECIMAL256 将精度的上限扩展到 76 位。其数值容量是 DECIMAL128 �
 
 DECIMAL256 使用与 Fast DECIMAL 相同的策略来表示小数。除了上述两种小数类型外，它还支持：
 
-- Decimal(P &gt; 38 & P &le; 76, S)
+- Decimal(P `>` 38 & P `<` 76, S)
   - LogicalType：Decimal256
   - 存储格式：int256
   - Delegate LogicalType：INT_256

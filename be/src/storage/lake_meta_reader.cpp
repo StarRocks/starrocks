@@ -14,22 +14,42 @@
 
 #include "storage/lake_meta_reader.h"
 
+#include <algorithm>
 #include <vector>
 
 #include "column/chunk.h"
 #include "column/column_helper.h"
+#include "column/global_dict/config.h"
 #include "common/status.h"
-#include "exec/pipeline/fragment_context.h"
-#include "runtime/global_dict/config.h"
+#include "storage/extends_column_utils.h"
 #include "storage/lake/column_mode_partial_update_handler.h"
 #include "storage/lake/meta_file.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/table_schema_service.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/rowset.h"
+#include "storage/rowset/segment_iterator.h"
+#include "storage/rowset/segment_options.h"
 #include "storage/virtual_column_utils.h"
 
 namespace starrocks {
+
+// After a tablet split, a segment can be referenced by several tablets that each own only a key range of it.
+// Clips the segment the same way an ordinary scan does, so that both count the same rows. Returns nullopt when the
+// tablet owns the whole segment.
+static StatusOr<std::optional<uint32_t>> get_owned_num_rows(const lake::Rowset& rowset, size_t segment_pos,
+                                                            const std::optional<SeekRange>& range,
+                                                            const SegmentSharedPtr& segment) {
+    SegmentReadOptions read_options;
+    RETURN_IF_ERROR(rowset.set_segment_tablet_range(segment_pos, range, &read_options));
+    // An empty segment cannot be seeked.
+    if (!read_options.tablet_range.has_value() || segment->num_rows() == 0) {
+        return std::nullopt;
+    }
+    ASSIGN_OR_RETURN(auto rowids, segment_seek_range_to_rowid_range(segment, *read_options.tablet_range,
+                                                                    LakeIOOptions{.fill_data_cache = true}));
+    return std::optional<uint32_t>(rowids.has_value() ? rowids->span_size() : 0);
+}
 
 LakeMetaReader::LakeMetaReader() : MetaReader() {}
 
@@ -44,10 +64,13 @@ Status LakeMetaReader::init(const LakeMetaReaderParams& read_params) {
 
     TabletSchemaCSPtr base_schema;
     if (read_params.schema_key.has_value()) {
-        auto runtime_state = read_params.runtime_state;
-        ASSIGN_OR_RETURN(base_schema, tablet_manager->table_schema_service()->get_schema_for_scan(
-                                              *read_params.schema_key, read_params.tablet_id, runtime_state->query_id(),
-                                              runtime_state->fragment_ctx()->fe_addr(), tablet.metadata()));
+        RETURN_IF(!read_params.schema_scan_context.has_value(),
+                  Status::InternalError("schema scan context is not initialized"));
+        const auto& schema_scan_context = *read_params.schema_scan_context;
+        ASSIGN_OR_RETURN(base_schema,
+                         tablet_manager->table_schema_service()->get_schema_for_scan(
+                                 *read_params.schema_key, read_params.tablet_id, schema_scan_context.query_id,
+                                 schema_scan_context.coordinator_fe, tablet.metadata()));
     } else {
         // no schema key indicates FE has not been upgraded to use fast schema evolution v2,
         // so fallback to the old way to get schema from tablet metadata
@@ -60,6 +83,12 @@ Status LakeMetaReader::init(const LakeMetaReaderParams& read_params) {
         TabletSchemaSPtr tmp_schema = TabletSchema::copy(*base_schema);
         int field_number = read_params.next_uniq_id;
         for (auto& path : *read_params.column_access_paths) {
+            // See olap_meta_scanner: only JSONV2 extended (linear) paths become synthetic tablet
+            // columns; skip non-extended cbo_prune_subfield multi-child trees, which linear_path()
+            // cannot handle and which the reader consumes via its leaf iterator instead.
+            if (!path->is_extended()) {
+                continue;
+            }
             int root_column_index = tmp_schema->field_index(path->path());
             RETURN_IF(root_column_index < 0, Status::RuntimeError("unknown access path: " + path->path()));
 
@@ -69,8 +98,15 @@ Status LakeMetaReader::init(const LakeMetaReaderParams& read_params) {
             column.set_type(path->value_type().type);
             column.set_length(path->value_type().len);
             column.set_is_nullable(true);
-            int32_t root_uid = tmp_schema->column(static_cast<size_t>(root_column_index)).unique_id();
-            column.set_extended_info(std::make_unique<ExtendedColumnInfo>(path.get(), root_uid));
+            const auto& root_column = tmp_schema->column(static_cast<size_t>(root_column_index));
+            column.set_extended_info(std::make_unique<ExtendedColumnInfo>(path.get(), root_column.unique_id()));
+
+            // Same as the scan path (extend_schema_by_access_paths / LakeDataSource): inherit the
+            // root JSON column's default value. Segments written before the JSON column was added
+            // serve the subfield from a DefaultValueColumnIterator; without the default that
+            // iterator reports only_nulls() and dictionary collection skips those rows, so the
+            // global dictionary would miss the default value the scan actually returns.
+            inherit_default_value_from_json(&column, root_column, path.get());
 
             tmp_schema->append_column(column);
             VLOG(2) << "extend the tablet-schema: " << column.debug_string();
@@ -141,6 +177,13 @@ Status LakeMetaReader::_init_seg_meta_collecters(const lake::VersionedTablet& ta
     RETURN_IF_ERROR(_get_segments(tablet, &segments, &options_list));
     for (int i = 0; i < segments.size(); ++i) {
         auto& segment = segments[i];
+        // A null placeholder slot means a segment was dropped (e.g. a lost segment via
+        // experimental_lake_ignore_lost_segment); skip it whatever the cause. segments and options_list
+        // are built index-aligned in _get_segments(), so skipping the pair keeps every other segment at
+        // its correct position.
+        if (segment == nullptr) {
+            continue;
+        }
         auto& options = options_list[i];
         auto seg_collecter = std::make_unique<SegmentMetaCollecter>(segment);
 
@@ -153,12 +196,22 @@ Status LakeMetaReader::_init_seg_meta_collecters(const lake::VersionedTablet& ta
 
 Status LakeMetaReader::_get_segments(const lake::VersionedTablet& tablet, std::vector<SegmentSharedPtr>* segments,
                                      std::vector<SegmentMetaCollectOptions>* options_list) {
+    const auto& fields = _collect_context.seg_collecter_params.fields;
+    const bool count_rows = std::find(fields.begin(), fields.end(), META_COUNT_ROWS) != fields.end();
     auto rowsets = tablet.get_rowsets();
     for (const auto& rowset : rowsets) {
         ASSIGN_OR_RETURN(auto rowset_segs, rowset->segments(true));
+        std::optional<SeekRange> range;
+        if (count_rows) {
+            ASSIGN_OR_RETURN(range, rowset->get_seek_range());
+        }
         for (int seg_id = 0; seg_id < rowset_segs.size(); ++seg_id) {
             SegmentMetaCollectOptions options;
             options.is_primary_keys = tablet.get_schema()->keys_type() == KeysType::PRIMARY_KEYS;
+            if (range.has_value() && rowset_segs[seg_id] != nullptr) {
+                ASSIGN_OR_RETURN(options.owned_num_rows,
+                                 get_owned_num_rows(*rowset, seg_id, range, rowset_segs[seg_id]));
+            }
             // In shared-data arch, only primary key table support delta column group for now.
             if (options.is_primary_keys) {
                 options.tablet_id = tablet.metadata()->id();

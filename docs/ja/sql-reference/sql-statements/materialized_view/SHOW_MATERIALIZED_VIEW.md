@@ -1,12 +1,14 @@
 ---
 displayed_sidebar: docs
+description: "すべてまたは特定の非同期マテリアライズドビューを表示します。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # SHOW MATERIALIZED VIEWS
 
 ## 説明
 
-すべてまたは特定の非同期マテリアライズドビューを表示します。
+すべてまたは特定のマテリアライズドビューを表示します。
 
 バージョン 3.0 以降、このステートメントの名前は SHOW MATERIALIZED VIEW から SHOW MATERIALIZED VIEWS に変更されました。
 
@@ -47,8 +49,9 @@ WHERE NAME { = "mv_name" | LIKE "mv_name_matcher"}
 | id                         | マテリアライズドビューのID。                             |
 | database_name              | マテリアライズドビューが存在するデータベースの名前。 |
 | name                       | マテリアライズドビューの名前。                           |
-| refresh_type               | マテリアライズドビューのリフレッシュタイプ。ROLLUP、MANUAL、ASYNC、INCREMENTAL などがあります。 |
-| is_active                  | マテリアライズドビューの状態がアクティブかどうか。 有効な値: `true` と `false`。 |
+| refresh_type               | マテリアライズドビューのリフレッシュタイプ。有効な値: `SYNC` (同期マテリアライズドビュー) および `ASYNC` (非同期マテリアライズドビュー。リフレッシュのトリガー方法に関係なく)。 |
+| is_active                  | マテリアライズドビューの状態がアクティブかどうか。 有効な値: `true` と `false`。同期マテリアライズドビューは、定義が変更された場合、またはベーステーブルの現在のスキーマでは定義を解析できなくなった場合に `false` になります。詳細は [CREATE MATERIALIZED VIEW](CREATE_MATERIALIZED_VIEW.md#schema-changes-and-availability) を参照してください。 |
+| inactive_reason            | マテリアライズドビューが非アクティブである理由。同期マテリアライズドビューの例: `the type of column mv_x changed from INT to BIGINT; rebuild the materialized view`。 |
 | partition_type             | マテリアライズドビューのパーティションタイプ。RANGE と UNPARTITIONED があります。                |
 | task_id                    | マテリアライズドビューのリフレッシュタスクのID。                  |
 | task_name                  | マテリアライズドビューのリフレッシュタスクの名前。                |
@@ -65,6 +68,20 @@ WHERE NAME { = "mv_name" | LIKE "mv_name_matcher"}
 | last_refresh_error_message | マテリアライズドビューの最後のリフレッシュが失敗した理由（マテリアライズドビューの状態がアクティブでない場合）。 |
 | rows                       | マテリアライズドビューのデータ行数。            |
 | text                       | マテリアライズドビューを作成するために使用されたステートメント。          |
+| extra_message              | 最新のリフレッシュタスクに関する追加情報。                   |
+| query_rewrite_status       | マテリアライズドビューのクエリリライトステータス。           |
+| creator                    | マテリアライズドビューのリフレッシュタスクの作成者。         |
+| last_refresh_process_time  | 最新のリフレッシュタスクの処理開始時間。                     |
+| last_refresh_job_id        | 最新のリフレッシュタスクのジョブ ID。                        |
+| last_refresh_time          | ベーステーブルの更新がマテリアライズドビューに反映されている最新の時間。 |
+| warehouse                  | 非同期マテリアライズドビューがリフレッシュタスクに使用するウェアハウスの名前。ストレージ・コンピュート一体型モードの場合、または同期 (rollup) マテリアライズドビューの場合は空です。 |
+| refresh_mode               | 非同期マテリアライズドビューに設定されたリフレッシュモード。有効な値: `PCT` (パーティション変更追跡。変更されたパーティションのみをリフレッシュ)、`INCREMENTAL` (インクリメンタルビューメンテナンス)。同期マテリアライズドビューの場合は空です。 |
+| refresh_trigger            | リフレッシュがトリガーされる方法。有効な値: `NONE` (同期マテリアライズドビュー)、`MANUAL` (REFRESH MATERIALIZED VIEW 経由のみ)、`SCHEDULED` (EVERY 間隔による定期実行)、`ON_BASE_TABLE_CHANGE` (ベーステーブルのロードまたは変更時に自動実行)。 |
+| refresh_policy             | 人間が読めるリフレッシュポリシー。有効な値: `NONE`、`MANUAL`、`ON_BASE_TABLE_CHANGE`、または `START("yyyy-MM-dd HH:mm:ss") EVERY(INTERVAL n unit)` のようなスケジュール (`START` 句は開始時刻が定義されている場合にのみ含まれます)。 |
+| resource_group             | マテリアライズドビューのリフレッシュタスクに使用されるリソースグループ (マテリアライズドビューの `resource_group` プロパティから)。設定されていない場合は `default_mv_wg` がデフォルトです。 |
+| query_rewrite_status_reason | `query_rewrite_status` の理由。有効な値: `OK`、`MV_INACTIVE`、`QUERY_REWRITE_DISABLED`、`UNSUPPORTED_DEFINITION`、`UNKNOWN`。 |
+| last_freshness_confirmed_at | 最後に成功した更新の開始時刻。更新全体（そのすべてのタスク実行）が完了した時点で記録されます。ベーステーブルに変更がなく更新不要と確認された場合も新鮮さが確認されます。マテリアライズドビューはこの時点のベーステーブルのデータを反映します。`last_refresh_time`（ベーステーブルのデータバージョン時刻）とは異なり、これは実時刻です。最初の更新が成功するまで、および同期マテリアライズドビューの場合は空です。パーティション範囲を指定した REFRESH（部分更新）では値は進みません。 |
+| base_table_refresh_version_times | 各ベーステーブルのデータバージョン時刻を、ベーステーブルの `catalog.database.table` 名から観測された最新のデータバージョン時刻へのマッピングとして JSON オブジェクトで示します。これは `last_refresh_time`（それらの単一の最大値）の背後にあるテーブルごとの内訳です。外部/データレイクのベーステーブルはパーティションのソース更新時刻を、OLAP（内部）ベーステーブルは可視バージョンのコミット時刻を報告します。記録された時刻を持つベーステーブルがない場合は `{}` です。 |
 
 ## 例
 
@@ -115,7 +132,7 @@ mysql> SHOW MATERIALIZED VIEWS WHERE NAME='customer_mv'\G
                         id: 10142
                       name: customer_mv
              database_name: test
-              refresh_type: MANUAL
+              refresh_type: ASYNC
                  is_active: true
    last_refresh_start_time: 2023-02-17 10:27:33
 last_refresh_finished_time: 2023-02-17 10:27:33
@@ -135,6 +152,11 @@ AS SELECT `customer`.`c_custkey`, `customer`.`c_phone`, `customer`.`c_acctbal`, 
 FROM `test`.`customer`
 GROUP BY `customer`.`c_custkey`, `customer`.`c_phone`, `customer`.`c_acctbal`;
                       rows: 0
+                 warehouse:
+              refresh_mode: PCT
+           refresh_trigger: MANUAL
+            refresh_policy: MANUAL
+            resource_group: default_mv_wg
 1 row in set (0.11 sec)
 ```
 
@@ -146,7 +168,7 @@ mysql> SHOW MATERIALIZED VIEWS WHERE NAME LIKE 'customer_mv'\G
                         id: 10142
                       name: customer_mv
              database_name: test
-              refresh_type: MANUAL
+              refresh_type: ASYNC
                  is_active: true
    last_refresh_start_time: 2023-02-17 10:27:33
 last_refresh_finished_time: 2023-02-17 10:27:33
@@ -166,5 +188,10 @@ AS SELECT `customer`.`c_custkey`, `customer`.`c_phone`, `customer`.`c_acctbal`, 
 FROM `test`.`customer`
 GROUP BY `customer`.`c_custkey`, `customer`.`c_phone`, `customer`.`c_acctbal`;
                       rows: 0
+                 warehouse:
+              refresh_mode: PCT
+           refresh_trigger: MANUAL
+            refresh_policy: MANUAL
+            resource_group: default_mv_wg
 1 row in set (0.12 sec)
 ```

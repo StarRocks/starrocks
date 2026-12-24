@@ -1,5 +1,7 @@
 ---
 displayed_sidebar: docs
+description: "Broker Load 支持从 HDFS 或云存储异步批量导入数据至 StarRocks，提供作业管理功能。"
+products: [oss, enterprise, anywhere]
 ---
 
 # 从 HDFS 或外部云存储系统导入数据
@@ -10,7 +12,7 @@ Broker Load 是一种异步的导入方式。您提交导入作业以后，StarR
 
 Broker Load 支持单表导入 (Single-Table Load) 和多表导入 (Multi-Table Load)。您可以通过单次导入操作，把一个或多个数据文件导入单张或多张目标表。而且 Broker Load 能够保证单次导入事务的原子性，即单次导入的多个数据文件都成功或者都失败，而不会出现部分导入成功、部分导入失败的情况。
 
-Broker Load 支持在导入过程中做数据转换、以及通过 UPSERT 和 DELETE 操作实现数据变更。请参见[导入过程中实现数据转换](./Etl_in_loading.md)和[通过导入实现数据变更](../loading/Load_to_Primary_Key_tables.md)。
+Broker Load 支持在导入过程中做数据转换、以及通过 UPSERT 和 DELETE 操作实现数据变更。请参见[导入过程中实现数据转换](./Etl_in_loading.md)和[通过导入实现数据变更](./Load_to_Primary_Key_tables.md)。
 
 > **注意**
 >
@@ -161,7 +163,7 @@ PROPERTIES
 
 以上示例中，`StorageCredentialParams` 代表一组认证参数，具体包含哪些参数，需要根据您所使用的认证方式来确定，详情请参见 [BROKER LOAD](../sql-reference/sql-statements/loading_unloading/BROKER_LOAD.md#hdfs)。
 
-从 3.1 版本起，StarRocks 支持使用 INSERT 语句和 TABLE 关键字直接从 HDFS 导入 Parquet 或 ORC 格式的数据文件，避免了需事先创建外部表的麻烦。参见 [通过 INSERT 语句导入数据 > 通过 TABLE 关键字直接导入外部数据文件](../loading/InsertInto.md#通过-insert-into-select-以及表函数-files-导入外部数据文件)。
+从 3.1 版本起，StarRocks 支持使用 INSERT 语句和 TABLE 关键字直接从 HDFS 导入 Parquet 或 ORC 格式的数据文件，避免了需事先创建外部表的麻烦。参见 [通过 INSERT 语句导入数据 > 通过 TABLE 关键字直接导入外部数据文件](./InsertInto.md#通过-insert-into-select-以及表函数-files-导入外部数据文件)。
 
 #### 从 AWS S3 导入
 
@@ -192,7 +194,7 @@ WITH BROKER
 
 以上示例中，`StorageCredentialParams` 代表一组认证参数，具体包含哪些参数，需要根据您所使用的认证方式来确定，详情请参见 [BROKER LOAD](../sql-reference/sql-statements/loading_unloading/BROKER_LOAD.md#aws-s3)。
 
-从 3.1 版本起，StarRocks 支持使用 INSERT 语句和 TABLE 关键字直接从 AWS S3 导入 Parquet 或 ORC 格式的数据文件，避免了需事先创建外部表的麻烦。参见 [通过 INSERT 语句导入数据 > 通过 TABLE 关键字直接导入外部数据文件](../loading/InsertInto.md#通过-insert-into-select-以及表函数-files-导入外部数据文件)。
+从 3.1 版本起，StarRocks 支持使用 INSERT 语句和 TABLE 关键字直接从 AWS S3 导入 Parquet 或 ORC 格式的数据文件，避免了需事先创建外部表的麻烦。参见 [通过 INSERT 语句导入数据 > 通过 TABLE 关键字直接导入外部数据文件](./InsertInto.md#通过-insert-into-select-以及表函数-files-导入外部数据文件)。
 
 #### 从 Google GCS 导入
 
@@ -433,6 +435,52 @@ WITH BROKER
 
 以上两个示例中，`StorageCredentialParams` 代表一组认证参数，具体包含哪些参数，需要根据您所使用的认证方式来确定，详情请参见 [BROKER LOAD](../sql-reference/sql-statements/loading_unloading/BROKER_LOAD.md#aws-s3)。
 
+### 从 CSV 导入原生 GEOGRAPHY 和 GEOMETRY
+
+在隔离的存算一体或存算分离 OLAP 测试集群中，启动各个 FE 前，在其 `fe.conf` 中设置实验性参数 `enable_experimental_geo_table=true`。在 `DUPLICATE KEY` 表中使用允许为 NULL 的 GEO 值列。
+
+将 `a.csv` 和 `b.csv` 上传至 `s3://bucket_s3/geo_input/`。每行依次包含 WKT、ID、十六进制编码的 WKB 和标签。示例中，将下列第一行写入 `a.csv`，第二行写入 `b.csv`。
+
+```text
+POINT (1 2)|1|0101000000000000000000F03F0000000000000040|point
+POINT EMPTY|3|0101000000000000000000F87F000000000000F87F|empty
+```
+
+将存储桶和 S3 连接参数替换为实际值。`SET` 子句将 WKT 转换为 GEOGRAPHY，并将十六进制字符串解码为二进制 WKB，再构造采用 EPSG:3857 的 GEOMETRY。
+
+```sql
+CREATE DATABASE geo_db;
+USE geo_db;
+CREATE TABLE places (
+    id INT NOT NULL, geog GEOGRAPHY NULL, geom GEOMETRY('EPSG:3857') NULL,
+    omitted GEOGRAPHY NULL DEFAULT NULL, tag VARCHAR(12) NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+
+LOAD LABEL geo_db.load_places (
+    DATA INFILE("s3://bucket_s3/geo_input/*.csv")
+    INTO TABLE places COLUMNS TERMINATED BY "|" FORMAT AS "csv" (wkt, id, wkb, tag)
+    SET (geog = ST_GeogFromText(wkt), geom = ST_GeomFromWKB(hex_decode_binary(wkb), 'EPSG:3857'))
+) WITH BROKER (
+    "aws.s3.endpoint" = "<s3-endpoint>",
+    "aws.s3.region" = "<s3-region>",
+    "aws.s3.access_key" = "<access-key>",
+    "aws.s3.secret_key" = "<secret-key>",
+    "aws.s3.enable_path_style_access" = "true"
+) PROPERTIES ("strict_mode" = "true", "max_filter_ratio" = "0");
+
+SHOW LOAD FROM geo_db WHERE LABEL = 'load_places';
+```
+
+Broker Load 异步执行。重复执行 `SHOW LOAD`，直到作业进入终态。
+
+- 作业状态为 `FINISHED` 时，可以查询导入的数据。
+- 作业状态为 `CANCELLED` 时，查看 `SHOW LOAD` 返回的错误信息，并停止轮询。
+
+```sql
+SELECT id, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(geom)), ST_SRID(geom), omitted IS NULL, tag
+FROM geo_db.places ORDER BY id;
+```
+
 ### 查看导入作业
 
 Broker Load 支持通过 SHOW LOAD 语句和 curl 命令两种方式来查看导入作业的执行情况。
@@ -500,7 +548,7 @@ WHERE LABEL = "label";
 
 - 如果声明多个 `data_desc` 参数对应导入同一张表的不同分区，则每个分区数据的导入会拆分成一个子任务。
 
-每个子任务还会拆分成一个或者多个实例，然后这些实例会均匀地被分配到 BE 上并行执行。实例的拆分由以下 [FE 配置](../administration/management/FE_configuration.md)决定：
+每个子任务还会拆分成一个或者多个实例，然后这些实例会均匀地被分配到 BE 上并行执行。实例的拆分由以下 [FE 配置](../administration/configuration/FE_parameters/FE_parameters.md)决定：
 
 - `min_bytes_per_broker_scanner`：单个实例处理的最小数据量，默认为 64 MB。
 
@@ -514,7 +562,7 @@ WHERE LABEL = "label";
 
 ## 相关配置项
 
-[FE 配置项](../administration/management/FE_configuration.md) `max_broker_load_job_concurrency` 指定了 StarRocks 集群中可以并行执行的 Broker Load 作业的最大数量。
+[FE 配置项](../administration/configuration/FE_parameters/FE_parameters.md) `max_broker_load_job_concurrency` 指定了 StarRocks 集群中可以并行执行的 Broker Load 作业的最大数量。
 
 StarRocks v2.4 及以前版本中，如果某一时间段内提交的 Broker Load 作业总数超过最大数量，则超出作业会按照各自的提交时间放到队列中排队等待调度。
 
@@ -522,4 +570,4 @@ StarRocks v2.5 版本中，如果某一时间段内提交的 Broker Load 作业�
 
 ## 常见问题
 
-请参见 [Broker Load 常见问题](../faq/loading/Broker_load_faq.md)。
+请参见 [Broker Load 常见问题](../faq/data_migration/loading/Broker_load_faq.md)。

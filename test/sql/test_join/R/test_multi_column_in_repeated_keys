@@ -1,0 +1,38 @@
+-- name: test_multi_column_in_repeated_keys
+create table t_rf (id int, g int, b int) duplicate key(id) distributed by hash(id) buckets 3 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_rf values (1,1,1),(2,2,0),(3,3,1),(4,4,0),(5,0,1),(6,1,0),(7,2,1),(8,3,0),(9,4,1),(10,0,0),(11,1,1),(12,2,0),(13,3,1),(14,4,0),(15,0,1),(16,1,0),(17,2,1),(18,3,0),(19,4,1),(20,0,0);
+-- result:
+-- !result
+select count(*) from t_rf x where exists (select 1 from t_rf y where y.g = x.b);
+-- result:
+20
+-- !result
+select count(*) from t_rf where (b, b, b, b, b, b, b, b, b, b, b, b, b, b, b) in (with c as (select g, g as p1, g as p2, g as p3, g as p4, g as p5, g as p6, g as p7, g as p8, g as p9, g as p10, g as p11, g as p12, g as p13, g as p14 from t_rf) select * from c union all select * from c);
+-- result:
+20
+-- !result
+select count(*) from t_rf where (b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b) in (with c as (select g, g as p1, g as p2, g as p3, g as p4, g as p5, g as p6, g as p7, g as p8, g as p9, g as p10, g as p11, g as p12, g as p13, g as p14, g as p15 from t_rf) select * from c union all select * from c);
+-- result:
+20
+-- !result
+select count(*) from t_rf where (b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b) in (with c as (select g, g as p1, g as p2, g as p3, g as p4, g as p5, g as p6, g as p7, g as p8, g as p9, g as p10, g as p11, g as p12, g as p13, g as p14, g as p15, g as p16 from t_rf) select * from c union all select * from c);
+-- result:
+20
+-- !result
+select count(*) from t_rf where (b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b) in (with c as (select g, g as p1, g as p2, g as p3, g as p4, g as p5, g as p6, g as p7, g as p8, g as p9, g as p10, g as p11, g as p12, g as p13, g as p14, g as p15, g as p16, g as p17, g as p18, g as p19 from t_rf) select * from c union all select * from c);
+-- result:
+20
+-- !result
+create table t (k int, b boolean) duplicate key(k) distributed by hash(k) buckets 3 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t values (1, true), (2, false), (3, true);
+-- result:
+-- !result
+select k from t where (b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b) in (select b, row_number() over (partition by b order by b) as p1, row_number() over (partition by b order by b) as p2, row_number() over (partition by b order by b) as p3, row_number() over (partition by b order by b) as p4, row_number() over (partition by b order by b) as p5, row_number() over (partition by b order by b) as p6, row_number() over (partition by b order by b) as p7, row_number() over (partition by b order by b) as p8, row_number() over (partition by b order by b) as p9, row_number() over (partition by b order by b) as p10, row_number() over (partition by b order by b) as p11, row_number() over (partition by b order by b) as p12, row_number() over (partition by b order by b) as p13, row_number() over (partition by b order by b) as p14, row_number() over (partition by b order by b) as p15, row_number() over (partition by b order by b) as p16, row_number() over (partition by b order by b) as p17, row_number() over (partition by b order by b) as p18, row_number() over (partition by b order by b) as p19 from t union all select b, row_number() over (partition by b order by b) as p1, row_number() over (partition by b order by b) as p2, row_number() over (partition by b order by b) as p3, row_number() over (partition by b order by b) as p4, row_number() over (partition by b order by b) as p5, row_number() over (partition by b order by b) as p6, row_number() over (partition by b order by b) as p7, row_number() over (partition by b order by b) as p8, row_number() over (partition by b order by b) as p9, row_number() over (partition by b order by b) as p10, row_number() over (partition by b order by b) as p11, row_number() over (partition by b order by b) as p12, row_number() over (partition by b order by b) as p13, row_number() over (partition by b order by b) as p14, row_number() over (partition by b order by b) as p15, row_number() over (partition by b order by b) as p16, row_number() over (partition by b order by b) as p17, row_number() over (partition by b order by b) as p18, row_number() over (partition by b order by b) as p19 from t) order by k;
+-- result:
+1
+3
+-- !result

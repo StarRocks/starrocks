@@ -23,40 +23,64 @@ import com.starrocks.catalog.HudiTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.KuduTable;
 import com.starrocks.catalog.MvId;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.AlreadyExistsException;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.MetaNotFoundException;
+import com.starrocks.common.StarRocksException;
 import com.starrocks.common.tvr.TvrTableSnapshot;
+import com.starrocks.connector.CatalogConnectorMetadata;
+import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.connector.MetaPreparationItem;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.delta.DeltaLakeMetadata;
+import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.HiveMetadata;
 import com.starrocks.connector.hudi.HudiMetadata;
 import com.starrocks.connector.iceberg.IcebergMetaSpec;
 import com.starrocks.connector.iceberg.IcebergMetadata;
+import com.starrocks.connector.informationschema.InformationSchemaMetadata;
 import com.starrocks.connector.kudu.KuduMetadata;
+import com.starrocks.connector.metadata.TableMetaMetadata;
+import com.starrocks.connector.metadata.iceberg.IcebergSnapshotsTable;
 import com.starrocks.connector.paimon.PaimonMetadata;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.credential.CloudType;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.ShowResultSet;
+import com.starrocks.sql.ast.AlterTableStmt;
+import com.starrocks.sql.ast.CreateTableLikeStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.TableRef;
+import com.starrocks.sql.ast.TruncateTableStmt;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
 import mockit.Mocked;
+import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 import org.wildfly.common.Assert;
 
+import java.lang.reflect.InvocationTargetException;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import static com.starrocks.catalog.Table.TableType.DELTALAKE;
 import static com.starrocks.catalog.Table.TableType.HIVE;
@@ -67,8 +91,14 @@ import static com.starrocks.catalog.Table.TableType.PAIMON;
 import static com.starrocks.connector.unified.UnifiedMetadata.DELTA_LAKE_PROVIDER;
 import static com.starrocks.connector.unified.UnifiedMetadata.ICEBERG_TABLE_TYPE_NAME;
 import static com.starrocks.connector.unified.UnifiedMetadata.ICEBERG_TABLE_TYPE_VALUE;
+import static com.starrocks.connector.unified.UnifiedMetadata.PAIMON_STORAGE_HANDLER_KEY;
+import static com.starrocks.connector.unified.UnifiedMetadata.PAIMON_STORAGE_HANDLER_VALUE;
 import static com.starrocks.connector.unified.UnifiedMetadata.SPARK_TABLE_PROVIDER_KEY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class UnifiedMetadataTest {
@@ -113,6 +143,124 @@ public class UnifiedMetadataTest {
         );
         this.getRemoteFilesParams = GetRemoteFilesParams.newBuilder().setPartitionKeys(ImmutableList.of())
                 .setTableVersionRange(TvrTableSnapshot.empty()).build();
+    }
+
+    private CatalogConnectorMetadata unifiedCatalog() {
+        return new CatalogConnectorMetadata(unifiedMetadata, new InformationSchemaMetadata("unified"),
+                new TableMetaMetadata("unified", "unified"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"files", "manifests", "partitions", "snapshots", "SNAPSHOTS", "schemas", "options",
+            "branch_dev$schemas"})
+    public void testRoutesPaimonSystemTableToItsOwner(String suffix) {
+        String name = "orders$" + suffix;
+        PaimonTable system = new PaimonTable();
+        HiveTable base = HiveTable.builder().setTableName("orders").setFullSchema(List.of())
+                .setProperties(Map.of(PAIMON_STORAGE_HANDLER_KEY, PAIMON_STORAGE_HANDLER_VALUE)).build();
+        new Expectations() {{
+                hiveMetadata.getTable((ConnectContext) any, "db", "orders");
+                result = base;
+                hiveMetadata.tableExists(connectContext, "db", name);
+                result = false;
+                paimonMetadata.getTable(connectContext, "db", name);
+                result = system;
+                paimonMetadata.getTableComment(connectContext, "db", name);
+                result = "system table";
+                paimonMetadata.tableExists(connectContext, "db", name);
+                times = 0;
+            }};
+        CatalogConnectorMetadata catalog = unifiedCatalog();
+        assertSame(system, catalog.getTable(connectContext, "db", name));
+        assertEquals("system table", catalog.getTableComment(connectContext, "db", name));
+        assertFalse(catalog.tableExists(connectContext, "db", name));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"orders$custom", "orders$history", "orders$bad$schemas", "orders$"})
+    public void testUnclaimedNameUsesPhysicalTable(String name) {
+        HiveTable base = HiveTable.builder().setTableName("orders").setFullSchema(List.of())
+                .setProperties(Map.of(PAIMON_STORAGE_HANDLER_KEY, PAIMON_STORAGE_HANDLER_VALUE)).build();
+        HiveTable physical = HiveTable.builder().setTableName(name).setFullSchema(List.of()).setProperties(Map.of()).build();
+        new Expectations() {{
+                hiveMetadata.getTable((ConnectContext) any, "db", "orders");
+                result = base;
+                minTimes = 0;
+                hiveMetadata.getTable((ConnectContext) any, "db", name);
+                result = physical;
+                hiveMetadata.tableExists(connectContext, "db", name);
+                result = true;
+            }};
+        CatalogConnectorMetadata catalog = unifiedCatalog();
+        assertSame(physical, catalog.getTable(connectContext, "db", name));
+        assertTrue(catalog.tableExists(connectContext, "db", name));
+    }
+
+    @Test
+    public void testClaimedTableFailureIsNotRetriedAsPhysicalTable() {
+        HiveTable base = HiveTable.builder().setTableName("orders").setFullSchema(List.of())
+                .setProperties(Map.of(PAIMON_STORAGE_HANDLER_KEY, PAIMON_STORAGE_HANDLER_VALUE)).build();
+        var failure = new StarRocksConnectorException("Paimon system table unavailable");
+        new Expectations() {{
+                hiveMetadata.getTable((ConnectContext) any, "db", "orders");
+                result = base;
+                paimonMetadata.getTable(connectContext, "db", "orders$schemas");
+                result = failure;
+                hiveMetadata.getTable((ConnectContext) any, "db", "orders$schemas");
+                times = 0;
+            }};
+        assertSame(failure, assertThrows(StarRocksConnectorException.class,
+                () -> unifiedCatalog().getTable(connectContext, "db", "orders$schemas")));
+    }
+
+    @Test
+    public void testIcebergSystemTableInUnifiedCatalog() {
+        HiveTable base = HiveTable.builder().setTableName("orders").setFullSchema(List.of())
+                .setProperties(Map.of(ICEBERG_TABLE_TYPE_NAME, ICEBERG_TABLE_TYPE_VALUE)).build();
+        new Expectations() {{
+                hiveMetadata.getTable((ConnectContext) any, "db", "orders");
+                result = base;
+                minTimes = 0;
+            }};
+        CatalogConnectorMetadata catalog = unifiedCatalog();
+        assertInstanceOf(IcebergSnapshotsTable.class, catalog.getTable(connectContext, "db", "orders$snapshots"));
+        assertFalse(catalog.tableExists(connectContext, "db", "orders$snapshots"));
+    }
+
+    @Test
+    public void testSystemTableBaseLookupErrorsUseFullName() {
+        HiveTable physical = HiveTable.builder().setTableName("orders$schemas").setFullSchema(List.of())
+                .setProperties(Map.of()).build();
+        var fullNameFailure = new StarRocksConnectorException("Failed to read db.missing$snapshots");
+        new Expectations() {{
+                hiveMetadata.getTable((ConnectContext) any, "db", "orders");
+                result = new StarRocksConnectorException("db.orders is a hive transactional table(insert only)");
+                hiveMetadata.getTable((ConnectContext) any, "db", "orders$schemas");
+                result = physical;
+                hiveMetadata.getTable((ConnectContext) any, "db", "missing");
+                result = new StarRocksConnectorException("Failed to get table",
+                        new InvocationTargetException(new NoSuchObjectException("missing")));
+                hiveMetadata.getTable((ConnectContext) any, "db", "missing$snapshots");
+                result = fullNameFailure;
+            }};
+        CatalogConnectorMetadata catalog = unifiedCatalog();
+        assertSame(physical, catalog.getTable(connectContext, "db", "orders$schemas"));
+        assertSame(fullNameFailure, assertThrows(StarRocksConnectorException.class,
+                () -> catalog.getTable(connectContext, "db", "missing$snapshots")));
+    }
+
+    @Test
+    public void testSystemTableInDedicatedPaimonCatalog() {
+        PaimonTable snapshots = new PaimonTable();
+        new Expectations() {{
+                paimonMetadata.getTableType();
+                result = PAIMON;
+                paimonMetadata.getTable(connectContext, "db", "orders$snapshots");
+                result = snapshots;
+            }};
+        CatalogConnectorMetadata catalog = new CatalogConnectorMetadata(paimonMetadata, new InformationSchemaMetadata("paimon"),
+                new TableMetaMetadata("paimon", "paimon"));
+        assertSame(snapshots, catalog.getTable(connectContext, "db", "orders$snapshots"));
     }
 
     @Test
@@ -210,6 +358,11 @@ public class UnifiedMetadataTest {
             }
 
             {
+                hiveMetadata.invalidateTableForRead("test_db", hiveTable);
+                times = 1;
+            }
+
+            {
                 hiveMetadata.finishSink("test_db", "test_tbl", ImmutableList.of(), null);
                 times = 1;
             }
@@ -234,9 +387,56 @@ public class UnifiedMetadataTest {
         List<PartitionInfo> partitionInfos = unifiedMetadata.getPartitions(hiveTable, ImmutableList.of());
         assertEquals(ImmutableList.of(), partitionInfos);
         unifiedMetadata.refreshTable("test_db", hiveTable, ImmutableList.of(), false);
+        unifiedMetadata.invalidateTableForRead("test_db", hiveTable);
         unifiedMetadata.finishSink("test_db", "test_tbl", ImmutableList.of(), null);
         createTableStmt.setEngineName("hive");
         assertTrue(unifiedMetadata.createTable(connectContext, createTableStmt));
+    }
+
+    @Test
+    public void testAbortSinkRoutesToTableConnector() {
+        // Without the route the default no-op would leave the files of a failed write behind
+        HiveMetadata hive = Mockito.mock(HiveMetadata.class);
+        ConnectorMetadata paimon = Mockito.mock(ConnectorMetadata.class);
+        UnifiedMetadata unified = new UnifiedMetadata(ImmutableMap.of(HIVE, hive, PAIMON, paimon));
+        Mockito.when(hive.getTable(Mockito.any(), Mockito.eq("test_db"), Mockito.eq("hive_tbl"))).thenReturn(null);
+        HiveTable paimonTable = Mockito.mock(HiveTable.class);
+        Mockito.when(paimonTable.getProperties()).thenReturn(
+                ImmutableMap.of(UnifiedMetadata.PAIMON_STORAGE_HANDLER_KEY, UnifiedMetadata.PAIMON_STORAGE_HANDLER_VALUE));
+        Mockito.when(hive.getTable(Mockito.any(), Mockito.eq("test_db"), Mockito.eq("paimon_tbl")))
+                .thenReturn(paimonTable);
+
+        unified.abortSink("test_db", "hive_tbl", ImmutableList.of());
+        Mockito.verify(hive).abortSink("test_db", "hive_tbl", ImmutableList.of());
+
+        Object extra = new Object();
+        unified.abortSink("test_db", "paimon_tbl", ImmutableList.of(), extra, null);
+        Mockito.verify(paimon).abortSink("test_db", "paimon_tbl", ImmutableList.of(), extra, null);
+    }
+
+    @Test
+    public void testAbortSinkWithTableRoutesByItsTypeWithoutLookup() {
+        // The written table decides the connector: the name may no longer resolve, or resolve to another format
+        HiveMetadata hive = Mockito.mock(HiveMetadata.class);
+        ConnectorMetadata iceberg = Mockito.mock(ConnectorMetadata.class);
+        UnifiedMetadata unified = new UnifiedMetadata(ImmutableMap.of(HIVE, hive, ICEBERG, iceberg));
+        Table table = new IcebergTable();
+
+        unified.abortSink(table, "test_db", "test_tbl", ImmutableList.of());
+
+        Mockito.verify(iceberg).abortSink(table, "test_db", "test_tbl", ImmutableList.of());
+        Mockito.verify(hive, Mockito.never()).getTable(Mockito.any(), Mockito.anyString(), Mockito.anyString());
+    }
+
+    @Test
+    public void testInvalidateCachedTableReachesEveryConnector() {
+        // The table type is unknown without loading the table, so every connector drops its own copy
+        HiveMetadata hive = Mockito.mock(HiveMetadata.class);
+        ConnectorMetadata iceberg = Mockito.mock(ConnectorMetadata.class);
+        new UnifiedMetadata(ImmutableMap.of(HIVE, hive, ICEBERG, iceberg))
+                .invalidateCachedTable("test_db", "test_tbl");
+        Mockito.verify(hive).invalidateCachedTable("test_db", "test_tbl");
+        Mockito.verify(iceberg).invalidateCachedTable("test_db", "test_tbl");
     }
 
     @Test
@@ -308,11 +508,6 @@ public class UnifiedMetadataTest {
                 times = 1;
             }
 
-            {
-                icebergMetadata.prepareMetadata((MetaPreparationItem) any, null, null);
-                result = true;
-                times = 1;
-            }
         };
 
         Table table = unifiedMetadata.getTable(new ConnectContext(), "test_db", "test_tbl");
@@ -330,8 +525,6 @@ public class UnifiedMetadataTest {
         unifiedMetadata.finishSink("test_db", "test_tbl", ImmutableList.of(), null);
         createTableStmt.setEngineName("iceberg");
         assertTrue(unifiedMetadata.createTable(connectContext, createTableStmt));
-        Assert.assertTrue(unifiedMetadata.prepareMetadata(new MetaPreparationItem(icebergTable, null,
-                -1, TvrTableSnapshot.empty()), null, null));
         Assert.assertNotNull(unifiedMetadata.getSerializedMetaSpec("test_db", "test_tbl", -1, null, null));
     }
 
@@ -578,5 +771,258 @@ public class UnifiedMetadataTest {
 
         TvrTableSnapshot actual = unifiedMetadata.acquireTvrSnapshot("test_db", icebergTable, mvId);
         assertEquals(expected, actual);
+    }
+
+    @Test
+    public void testPlanPartitionStatisticsRoutesByTableType() {
+        // Mockito, not JMockit: the request and plan are records, which JMockit cannot redefine.
+        IcebergMetadata iceberg = Mockito.mock(IcebergMetadata.class);
+        IcebergTable table = Mockito.mock(IcebergTable.class);
+        Mockito.when(table.getType()).thenReturn(ICEBERG);
+        ScanStatsRequest request = new ScanStatsRequest(null, "unified", table, Map.of(), List.of(), null,
+                -1, TvrTableSnapshot.empty());
+        ScanStatsPlan expected = new ScanStatsPlan(null, new ScanStatsWork(0, 3, false), null, deadline -> null);
+        Mockito.when(iceberg.planFileStatistics(request)).thenReturn(expected);
+        UnifiedMetadata unified = new UnifiedMetadata(ImmutableMap.of(HIVE, hiveMetadata, ICEBERG, iceberg));
+        assertEquals(expected, unified.planFileStatistics(request));
+    }
+
+    @Test
+    public void testTruncateTableRoutesToIcebergConnector(@Mocked HiveTable hiveTable) throws DdlException {
+        TruncateTableStmt stmt = new TruncateTableStmt(
+                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO));
+
+        new Expectations() {
+            {
+                hiveTable.getProperties();
+                result = ImmutableMap.of(ICEBERG_TABLE_TYPE_NAME, ICEBERG_TABLE_TYPE_VALUE);
+                minTimes = 1;
+            }
+
+            {
+                hiveMetadata.getTable((ConnectContext) any, "test_db", "test_tbl");
+                result = hiveTable;
+                minTimes = 1;
+            }
+
+            {
+                icebergMetadata.truncateTable(stmt, connectContext);
+                times = 1;
+            }
+        };
+
+        unifiedMetadata.truncateTable(stmt, connectContext);
+    }
+
+    @Test
+    public void testTruncateTableRoutesToHiveConnector() throws DdlException {
+        HiveTable hiveTable = new HiveTable();
+        TruncateTableStmt stmt = new TruncateTableStmt(
+                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO));
+
+        new Expectations() {
+            {
+                hiveMetadata.getTable((ConnectContext) any, "test_db", "test_tbl");
+                result = hiveTable;
+                minTimes = 1;
+            }
+
+            {
+                hiveMetadata.truncateTable(stmt, connectContext);
+                times = 1;
+            }
+        };
+
+        unifiedMetadata.truncateTable(stmt, connectContext);
+    }
+
+    @Test
+    public void testTruncateTableRoutesToPaimonConnector(@Mocked HiveTable hiveTable) throws DdlException {
+        TruncateTableStmt stmt = new TruncateTableStmt(
+                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO));
+
+        new Expectations() {
+            {
+                hiveTable.getProperties();
+                result = ImmutableMap.of(PAIMON_STORAGE_HANDLER_KEY, PAIMON_STORAGE_HANDLER_VALUE);
+                minTimes = 1;
+            }
+
+            {
+                hiveMetadata.getTable((ConnectContext) any, "test_db", "test_tbl");
+                result = hiveTable;
+                minTimes = 1;
+            }
+
+            {
+                paimonMetadata.truncateTable(stmt, connectContext);
+                times = 1;
+            }
+        };
+
+        unifiedMetadata.truncateTable(stmt, connectContext);
+    }
+
+    @Test
+    public void testTruncateTableReportsUnconfiguredConnectorInsteadOfNpe(@Mocked HiveTable hiveTable) {
+        // A unified catalog created without "paimon.catalog.warehouse" has no PAIMON entry in the
+        // metadata map, yet a Paimon table in the shared metastore still resolves to TableType.PAIMON.
+        // The routing must report that clearly rather than dereference a null metadata.
+        UnifiedMetadata withoutPaimon = new UnifiedMetadata(ImmutableMap.of(
+                HIVE, hiveMetadata,
+                ICEBERG, icebergMetadata));
+        TruncateTableStmt stmt = new TruncateTableStmt(
+                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO));
+
+        new Expectations() {
+            {
+                hiveTable.getProperties();
+                result = ImmutableMap.of(PAIMON_STORAGE_HANDLER_KEY, PAIMON_STORAGE_HANDLER_VALUE);
+                minTimes = 1;
+            }
+
+            {
+                hiveMetadata.getTable((ConnectContext) any, "test_db", "test_tbl");
+                result = hiveTable;
+                minTimes = 1;
+            }
+        };
+
+        StarRocksConnectorException e = assertThrows(StarRocksConnectorException.class,
+                () -> withoutPaimon.truncateTable(stmt, connectContext));
+        assertTrue(e.getMessage().contains("PAIMON"));
+    }
+
+    @Test
+    public void testAlterTableRoutesToIcebergConnector(@Mocked HiveTable hiveTable) throws StarRocksException {
+        AlterTableStmt stmt = new AlterTableStmt(
+                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO),
+                ImmutableList.of());
+        ShowResultSet expected = new ShowResultSet(null, ImmutableList.of());
+
+        new Expectations() {
+            {
+                hiveTable.getProperties();
+                result = ImmutableMap.of(ICEBERG_TABLE_TYPE_NAME, ICEBERG_TABLE_TYPE_VALUE);
+                minTimes = 1;
+            }
+
+            {
+                hiveMetadata.getTable((ConnectContext) any, "test_db", "test_tbl");
+                result = hiveTable;
+                minTimes = 1;
+            }
+
+            {
+                icebergMetadata.alterTable(connectContext, stmt);
+                result = expected;
+                times = 1;
+            }
+        };
+
+        assertSame(expected, unifiedMetadata.alterTable(connectContext, stmt));
+    }
+
+    @Test
+    public void testAlterTableRoutesToHiveConnector() throws StarRocksException {
+        HiveTable hiveTable = new HiveTable();
+        AlterTableStmt stmt = new AlterTableStmt(
+                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO),
+                ImmutableList.of());
+        ShowResultSet expected = new ShowResultSet(null, ImmutableList.of());
+
+        new Expectations() {
+            {
+                hiveMetadata.getTable((ConnectContext) any, "test_db", "test_tbl");
+                result = hiveTable;
+                minTimes = 1;
+            }
+
+            {
+                hiveMetadata.alterTable(connectContext, stmt);
+                result = expected;
+                times = 1;
+            }
+        };
+
+        assertSame(expected, unifiedMetadata.alterTable(connectContext, stmt));
+    }
+
+    @Test
+    public void testGetVersionCommitTimeMillisRoutesByTableType(@Mocked IcebergTable icebergTable) {
+        Optional<Long> expected = Optional.of(1781000000000L);
+        new Expectations() {
+            {
+                icebergTable.getType();
+                result = ICEBERG;
+                minTimes = 1;
+            }
+            {
+                icebergMetadata.getVersionCommitTimeMillis("test_db", icebergTable, 42L);
+                result = expected;
+                times = 1;
+            }
+        };
+
+        assertEquals(expected, unifiedMetadata.getVersionCommitTimeMillis("test_db", icebergTable, 42L));
+    }
+
+    @Test
+    public void testGetDeleteFilesRoutesToIcebergConnector(@Mocked IcebergTable icebergTable,
+                                                          @Mocked DeleteFile deleteFile) {
+        Set<DeleteFile> expected = Set.of(deleteFile);
+        new Expectations() {
+            {
+                icebergTable.getType();
+                result = ICEBERG;
+                minTimes = 1;
+            }
+            {
+                icebergMetadata.getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES);
+                result = expected;
+                times = 1;
+            }
+        };
+
+        // Through the catalog wrapper, as MetadataMgr reaches it when planning equality deletes.
+        assertSame(expected, unifiedCatalog().getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES));
+    }
+
+    private static CreateTableLikeStmt createTableLikeStmt(String engine) {
+        CreateTableLikeStmt stmt = new CreateTableLikeStmt(false,
+                new TableRef(QualifiedName.of(Lists.newArrayList("unified", "test_db", "t2")), null, NodePosition.ZERO),
+                new TableRef(QualifiedName.of(Lists.newArrayList("unified", "test_db", "t1")), null, NodePosition.ZERO),
+                null, null, new HashMap<>(), NodePosition.ZERO);
+        CreateTableStmt createTableStmt = new CreateTableStmt(false, true,
+                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "t2")), null, NodePosition.ZERO),
+                ImmutableList.of(), engine, null, null, null, null, null, null);
+        stmt.setCreateTableStmt(createTableStmt);
+        return stmt;
+    }
+
+    // CREATE TABLE LIKE is routed by the engine of the replayed DDL, as CREATE TABLE is, instead of reaching the
+    // no-op default and reporting success without creating the table.
+    @Test
+    public void testCreateTableLikeRoutesByEngine() throws Exception {
+        CreateTableLikeStmt hiveLike = createTableLikeStmt("hive");
+        new Expectations() {
+            {
+                hiveMetadata.createTableLike(hiveLike);
+                times = 1;
+            }
+        };
+        unifiedCatalog().createTableLike(hiveLike);
+
+        assertThrows(StarRocksConnectorException.class,
+                () -> unifiedCatalog().createTableLike(createTableLikeStmt("olap")));
+    }
+
+    @Test
+    public void testCreateTableLikeDefaultIsUnsupported() {
+        ConnectorMetadata metadata = new ConnectorMetadata() {
+        };
+        StarRocksConnectorException e = assertThrows(StarRocksConnectorException.class,
+                () -> metadata.createTableLike(createTableLikeStmt("hive")));
+        assertTrue(e.getMessage().contains("doesn't support create table like"));
     }
 }

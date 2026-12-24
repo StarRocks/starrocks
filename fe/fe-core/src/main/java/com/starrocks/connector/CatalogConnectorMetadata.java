@@ -25,8 +25,8 @@ import com.starrocks.common.AlreadyExistsException;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.MetaNotFoundException;
+import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
-import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.tvr.TvrTableDeltaTrait;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
@@ -34,6 +34,8 @@ import com.starrocks.connector.informationschema.InformationSchemaMetadata;
 import com.starrocks.connector.metadata.MetadataTable;
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.metadata.TableMetaMetadata;
+import com.starrocks.connector.statistics.TableChangesSince;
+import com.starrocks.connector.unified.UnifiedMetadata;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
@@ -59,6 +61,8 @@ import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.thrift.TSinkCommitInfo;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -90,12 +94,21 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
         this.tableMetadata = tableMetadata;
     }
 
-    private ConnectorMetadata metadataOfTable(String tableName) {
-        // Paimon system table shares the same pattern, ignore it here
-        if (getTableType() != Table.TableType.PAIMON && TableMetaMetadata.isMetadataTable(tableName)) {
+    private ConnectorMetadata metadataOfTable(String dbName, String tableName) {
+        ConnectorMetadata dbMetadata = metadataOfDb(dbName);
+        if (dbMetadata == informationSchema) {
+            return dbMetadata;
+        }
+        if (dbMetadata instanceof UnifiedMetadata unified) {
+            return unified.resolveTableForRead(dbName, tableName, tableMetadata);
+        }
+        // Dedicated Paimon catalogs resolve native system tables through the Paimon connector.
+        if (tableMetadata != null && TableMetaMetadata.isMetadataTable(tableName)
+                && (getTableType() != Table.TableType.PAIMON
+                || tableName.endsWith(com.starrocks.connector.paimon.PaimonGlobalIndexMetadataTable.SUFFIX))) {
             return tableMetadata;
         }
-        return null;
+        return dbMetadata;
     }
 
     private ConnectorMetadata metadataOfTable(Table table) {
@@ -135,7 +148,8 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     @Override
     public List<String> listPartitionNames(String databaseName, String tableName,
                                            ConnectorMetadataRequestContext requestContext) {
-        return normal.listPartitionNames(databaseName, tableName, requestContext);
+        ConnectorMetadata metadata = normal instanceof UnifiedMetadata ? metadataOfTable(databaseName, tableName) : normal;
+        return metadata.listPartitionNames(databaseName, tableName, requestContext);
     }
 
     @Override
@@ -145,22 +159,18 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     }
 
     @Override
-    public Table getTable(ConnectContext context, String dbName, String tblName) {
-        ConnectorMetadata metadata = metadataOfTable(tblName);
-        if (metadata == null) {
-            metadata = metadataOfDb(dbName);
-        }
+    public Optional<List<String>> listPartitionNamesByFilter(String databaseName, String tableName, String filter) {
+        return normal.listPartitionNamesByFilter(databaseName, tableName, filter);
+    }
 
-        return metadata.getTable(context, dbName, tblName);
+    @Override
+    public Table getTable(ConnectContext context, String dbName, String tblName) {
+        return metadataOfTable(dbName, tblName).getTable(context, dbName, tblName);
     }
 
     @Override
     public String getTableComment(ConnectContext context, String dbName, String tblName) {
-        ConnectorMetadata metadata = metadataOfTable(tblName);
-        if (metadata == null) {
-            metadata = metadataOfDb(dbName);
-        }
-        return metadata.getTableComment(context, dbName, tblName);
+        return metadataOfTable(dbName, tblName).getTableComment(context, dbName, tblName);
     }
 
     @Override
@@ -213,6 +223,16 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     }
 
     @Override
+    public Optional<Long> getVersionCommitTimeMillis(String dbName, Table table, long version) {
+        ConnectorMetadata metadata = metadataOfTable(table);
+        if (metadata == null) {
+            metadata = metadataOfDb(dbName);
+        }
+
+        return metadata.getVersionCommitTimeMillis(dbName, table, version);
+    }
+
+    @Override
     public boolean tableExists(ConnectContext context, String dbName, String tblName) {
         ConnectorMetadata metadata = metadataOfDb(dbName);
         return metadata.tableExists(context, dbName, tblName);
@@ -226,11 +246,6 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     @Override
     public RemoteFileInfoSource getRemoteFilesAsync(Table table, GetRemoteFilesParams params) {
         return normal.getRemoteFilesAsync(table, params);
-    }
-
-    @Override
-    public boolean prepareMetadata(MetaPreparationItem item, Tracers tracers, ConnectContext connectContext) {
-        return normal.prepareMetadata(item, tracers, connectContext);
     }
 
     @Override
@@ -264,6 +279,42 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     }
 
     @Override
+    public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
+        return normal.planFileStatistics(request);
+    }
+
+    @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        return normal.metadataCount(request);
+    }
+
+    @Override
+    public long fileStatisticsBudgetMs(Table table) {
+        return normal.fileStatisticsBudgetMs(table);
+    }
+
+    @Override
+    public boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+        return normal.analyzedStatisticsDescribe(table, version);
+    }
+
+    @Override
+    public Map<String, Pair<Double, Double>> getPartitionSourceColumnRanges(Table table, TvrVersionRange version) {
+        return normal.getPartitionSourceColumnRanges(table, version);
+    }
+
+    @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis) {
+        return normal.getChangesSinceAnalyze(table, version, analyzedAtMillis);
+    }
+
+    @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis,
+                                                    long[] analyzedPartitionNameHashes) {
+        return normal.getChangesSinceAnalyze(table, version, analyzedAtMillis, analyzedPartitionNameHashes);
+    }
+
+    @Override
     public Set<DeleteFile> getDeleteFiles(IcebergTable table, Long snapshotId, ScalarOperator predicate, FileContent content) {
         return normal.getDeleteFiles(table, snapshotId, predicate, content);
     }
@@ -276,6 +327,26 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     @Override
     public void refreshTable(String srDbName, Table table, List<String> partitionNames, boolean onlyCachedPartitions) {
         normal.refreshTable(srDbName, table, partitionNames, onlyCachedPartitions);
+    }
+
+    @Override
+    public void invalidateTableForRead(String srDbName, Table table) {
+        normal.invalidateTableForRead(srDbName, table);
+    }
+
+    @Override
+    public void invalidateCachedTable(String dbName, String tableName) {
+        normal.invalidateCachedTable(dbName, tableName);
+    }
+
+    @Override
+    public boolean supportsRefreshTableByName() {
+        return normal.supportsRefreshTableByName();
+    }
+
+    @Override
+    public boolean refreshTableByName(String dbName, String tableName) {
+        return normal.refreshTableByName(dbName, tableName);
     }
 
     @Override
@@ -335,6 +406,17 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     @Override
     public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos) {
         normal.abortSink(dbName, table, commitInfos);
+    }
+
+    @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos, Object extra,
+                          ConnectContext context) {
+        normal.abortSink(dbName, table, commitInfos, extra, context);
+    }
+
+    @Override
+    public void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        normal.abortSink(table, dbName, tableName, commitInfos);
     }
 
     @Override

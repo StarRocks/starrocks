@@ -1,0 +1,40 @@
+-- name: test_iceberg_joint_preimage_cardinality
+-- description: year(d) = Y AND month(d) = M imply the month range together; month(d) = M has no range alone. The
+-- statistics predicate of an Iceberg scan replaces the two conjuncts with that range as a group (the year range is not
+-- kept next to it), and the source counts the rows of the matching partitions with it.
+--
+-- Single-table queries are short-circuited to default statistics by disable_table_stats_from_metadata_for_single_table
+-- (default true), so it is turned off to reach the metadata statistics; query-trigger-analyze is off and the stats are
+-- dropped so that ANALYZE statistics do not replace them. The estimate is checked with Iceberg column statistics off
+-- and on.
+function: create_catalog("ice_joint_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+create database ice_joint_${uuid0}.ice_db_${uuid0} properties ("location" = "${storage_root}/test_iceberg_joint_preimage_cardinality/${uuid0}/ice_db_${uuid0}");
+set catalog ice_joint_${uuid0};
+use ice_joint_${uuid0}.ice_db_${uuid0};
+
+create table t1_${uuid0} (k int, d date) partition by (d);
+-- one insert per partition: one manifest per partition
+insert into t1_${uuid0} select generate_series, '2024-02-10' from table(generate_series(1, 20));
+insert into t1_${uuid0} select generate_series, '2024-03-05' from table(generate_series(1, 30));
+insert into t1_${uuid0} select generate_series, '2024-03-20' from table(generate_series(1, 40));
+insert into t1_${uuid0} select generate_series, '2025-03-01' from table(generate_series(1, 50));
+
+set disable_table_stats_from_metadata_for_single_table = false;
+set enable_query_trigger_analyze = false;
+set catalog default_catalog;
+drop stats ice_joint_${uuid0}.ice_db_${uuid0}.t1_${uuid0};
+use ice_joint_${uuid0}.ice_db_${uuid0};
+
+-- the deprecated enable_iceberg_column_statistics is accepted and ignored
+set enable_iceberg_column_statistics = true;
+function: assert_explain_costs_cardinality_between("select * from t1_${uuid0} where year(d) = 2024 and month(d) = 3", 70, 70)
+function: assert_explain_costs_cardinality_between("select * from t1_${uuid0} where year(d) = 2024", 90, 90)
+select count(*) from t1_${uuid0} where year(d) = 2024 and month(d) = 3;
+
+CLEANUP {
+drop table if exists ice_joint_${uuid0}.ice_db_${uuid0}.t1_${uuid0} force;
+drop database if exists ice_joint_${uuid0}.ice_db_${uuid0} force;
+set catalog default_catalog;
+drop catalog if exists ice_joint_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_joint_preimage_cardinality/${uuid0}/ > /dev/null
+} END CLEANUP

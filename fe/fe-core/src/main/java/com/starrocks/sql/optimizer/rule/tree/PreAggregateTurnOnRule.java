@@ -100,6 +100,32 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
             return null;
         }
 
+        // The aggregate above a set operation refers to the set operation's own output columns, so nothing
+        // it records applies to the scans of a branch. All branches also used to share the one mutable
+        // context: an aggregate in one branch ("Only save the recently aggregate") stayed in it for the next
+        // branch, and a constant GROUP BY there switched pre-aggregation on for a scan of a UNIQUE / AGGREGATE
+        // KEY table that nothing aggregates, which then returned unmerged row versions. Each branch starts
+        // from an empty context, so only an aggregate inside that branch can turn pre-aggregation on.
+        @Override
+        public Void visitPhysicalUnion(OptExpression optExpression, PreAggregationContext context) {
+            return visitSetOperation(optExpression);
+        }
+
+        @Override
+        public Void visitPhysicalExcept(OptExpression optExpression, PreAggregationContext context) {
+            return visitSetOperation(optExpression);
+        }
+
+        @Override
+        public Void visitPhysicalIntersect(OptExpression optExpression, PreAggregationContext context) {
+            return visitSetOperation(optExpression);
+        }
+
+        private Void visitSetOperation(OptExpression optExpression) {
+            optExpression.getInputs().forEach(o -> process(o, new PreAggregationContext()));
+            return null;
+        }
+
         public Void process(OptExpression opt, PreAggregationContext context) {
             if (opt.getOp().getProjection() != null) {
                 rewriteProject(opt, context);
@@ -339,6 +365,25 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
                                                 Column column,
                                                 PhysicalOlapScanOperator scan) {
             String queryAggFuncName = queryAggFunc.getFnName();
+            if (column.getAggregationType() == null) {
+                // A scan column without an aggregation type is not a stored column of this table. The JSON
+                // subfield pushdown adds a synthetic column per `get_json_xxx(col, '<constant path>')` to the
+                // scan, and a derived subfield carries no aggregation semantics of its own -- nothing can be
+                // pre-aggregated through it, so turn pre-aggregation off. Reading the missing type instead
+                // threw, and the raw NullPointerException reached the client as ERROR 1064 for every
+                // aggregate over a JSON subfield of an AGGREGATE KEY table. Key columns never get here; they
+                // are handled by the caller.
+                scan.setTurnOffReason("Column " + column.getName() + " has no aggregate type");
+                return true;
+            }
+            // A DISTINCT aggregate must see the merged values: two unmerged parts of one SUM value (10 and 11
+            // for a stored 21) are different values to it. Only MAX / MIN give the same answer either way.
+            if (queryAggFunc.isDistinct() && !FunctionSet.MAX.equalsIgnoreCase(queryAggFuncName) &&
+                    !FunctionSet.MIN.equalsIgnoreCase(queryAggFuncName)) {
+                scan.setTurnOffReason("Aggregate function " + queryAggFuncName.toUpperCase() +
+                        " with DISTINCT needs merged values");
+                return true;
+            }
             if (FunctionSet.HLL_UNION_AGG.equalsIgnoreCase(queryAggFuncName) ||
                     FunctionSet.HLL_RAW_AGG.equalsIgnoreCase(queryAggFuncName)) {
                 return false;

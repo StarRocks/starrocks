@@ -14,18 +14,28 @@
 
 package com.starrocks.metric;
 
+import com.starrocks.alter.AlterMetricRegistry;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.UserIdentity;
 import com.starrocks.clone.TabletSchedCtx;
 import com.starrocks.clone.TabletScheduler;
 import com.starrocks.clone.TabletSchedulerStat;
 import com.starrocks.common.Config;
+import com.starrocks.common.Version;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.http.rest.MetricsAction;
+import com.starrocks.journal.JournalType;
+import com.starrocks.memory.ProcessMemoryStats;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.rpc.BrpcProxy;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.service.ExecuteEnv;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.thrift.TNetworkAddress;
+import mockit.Mock;
+import mockit.MockUp;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
@@ -34,8 +44,18 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class MetricRepoTest extends PlanTestBase {
+
+    private ConnectContext createConnectContextForUser(String qualifiedUser, int connectionId) {
+        ConnectContext context = new ConnectContext();
+        context.setQualifiedUser(qualifiedUser);
+        context.setCurrentUserIdentity(new UserIdentity(qualifiedUser, "%"));
+        context.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
+        context.setConnectionId(connectionId);
+        return context;
+    }
 
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -76,10 +96,152 @@ public class MetricRepoTest extends PlanTestBase {
         Assertions.assertTrue(StringUtils.isNotEmpty(json));
         Assertions.assertTrue(json.contains("test_metric"));
         Assertions.assertTrue(json.contains("brpc_pool_numactive"));
+        Assertions.assertTrue(json.contains("\"metric\":\"heap_actual_size_bytes\""));
+        Assertions.assertTrue(json.contains("\"metric\":\"heap_memory_ratio\""));
+        Assertions.assertTrue(json.contains("\"metric\":\"process_memory_bytes\""));
+        Assertions.assertTrue(json.contains("\"metric\":\"process_memory_ratio\""));
+
+        String prometheus = MetricRepo.getMetric(new PrometheusMetricVisitor("starrocks_fe"), params);
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_heap_actual_size_bytes "));
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_heap_memory_ratio "));
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_process_memory_bytes "));
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_process_memory_ratio "));
     }
 
     @Test
+    public void testMemoryIsReadOncePerScrape() {
+        final long gb = 1024L * 1024 * 1024;
+        AtomicInteger oldGenReads = new AtomicInteger();
+        AtomicInteger heapMaxReads = new AtomicInteger();
+        AtomicInteger rssReads = new AtomicInteger();
+        AtomicInteger memoryLimitReads = new AtomicInteger();
+        new MockUp<ProcessMemoryStats>() {
+            @Mock
+            public long getOldGenUsedAfterGcBytes() {
+                // a GC that ends between two readings would change the value
+                return (2L + oldGenReads.getAndIncrement()) * gb;
+            }
 
+            @Mock
+            public long getHeapMaxBytes() {
+                heapMaxReads.incrementAndGet();
+                return 8 * gb;
+            }
+
+            @Mock
+            public long getRssBytes() {
+                // and so would the process growing between two readings
+                return (10L + 2 * rssReads.getAndIncrement()) * gb;
+            }
+
+            @Mock
+            public long getMemoryLimitBytes() {
+                memoryLimitReads.incrementAndGet();
+                return 16 * gb;
+            }
+        };
+        MetricsAction.RequestParams params = new MetricsAction.RequestParams(false, false, false, false, false);
+
+        String prometheus = MetricRepo.getMetric(new PrometheusMetricVisitor("starrocks_fe"), params);
+        Assertions.assertEquals(1, oldGenReads.get());
+        Assertions.assertEquals(1, heapMaxReads.get());
+        Assertions.assertEquals(1, rssReads.get());
+        Assertions.assertEquals(1, memoryLimitReads.get());
+        // the bytes and the ratio of the scrape come from that one reading: 2 GB of 8 GB, 10 GB of 16 GB
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_heap_actual_size_bytes 2147483648\n"), prometheus);
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_heap_memory_ratio 25.0\n"), prometheus);
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_process_memory_bytes 10737418240\n"), prometheus);
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_process_memory_ratio 62.5\n"), prometheus);
+
+        // the next scrape reads again, once: 3 GB of 8 GB, 12 GB of 16 GB
+        JsonMetricVisitor jsonVisitor = new JsonMetricVisitor("starrocks_fe");
+        MetricRepo.getMetric(jsonVisitor, params);
+        String json = jsonVisitor.build();
+        Assertions.assertEquals(2, oldGenReads.get());
+        Assertions.assertEquals(2, heapMaxReads.get());
+        Assertions.assertEquals(2, rssReads.get());
+        Assertions.assertEquals(2, memoryLimitReads.get());
+        Assertions.assertTrue(json.contains("{\"tags\":{\"metric\":\"heap_actual_size_bytes\"},"
+                + "\"unit\":\"bytes\",\"value\":3221225472}"), json);
+        Assertions.assertTrue(json.contains("{\"tags\":{\"metric\":\"heap_memory_ratio\"},"
+                + "\"unit\":\"percent\",\"value\":37.5}"), json);
+        Assertions.assertTrue(json.contains("{\"tags\":{\"metric\":\"process_memory_bytes\"},"
+                + "\"unit\":\"bytes\",\"value\":12884901888}"), json);
+        Assertions.assertTrue(json.contains("{\"tags\":{\"metric\":\"process_memory_ratio\"},"
+                + "\"unit\":\"percent\",\"value\":75.0}"), json);
+    }
+
+    @Test
+    public void testConnectionTotalUsesLiveMapSize() {
+        ExecuteEnv.setup();
+        ConnectScheduler scheduler = ExecuteEnv.getInstance().getScheduler();
+        ConnectContext original = createConnectContextForUser("metric_user_1", 10001);
+        ConnectContext collision = createConnectContextForUser("metric_user_2", 10001);
+        try {
+            Assertions.assertTrue(scheduler.registerConnection(original).first);
+            Assertions.assertFalse(scheduler.registerConnection(collision).first);
+
+            SimpleCoreMetricVisitor visitor = new SimpleCoreMetricVisitor("starrocks_fe");
+            MetricsAction.RequestParams params = new MetricsAction.RequestParams(false, false, false, false, false);
+            String output = MetricRepo.getMetric(visitor, params);
+            Assertions.assertEquals(1, scheduler.getCurrentConnectionMap().size());
+            Assertions.assertEquals(1, scheduler.getConnectionNum());
+            Assertions.assertTrue(output.contains("starrocks_fe_connection_total LONG 1"), output);
+        } finally {
+            scheduler.unregisterConnection(collision);
+            scheduler.unregisterConnection(original);
+        }
+    }
+
+    @Test
+    public void testRetainedJournalMetrics() {
+        MetricRepo.initializeEditLogRetained(JournalType.FE_META, 1L, 10L);
+        MetricRepo.recordEditLogBatch(JournalType.FE_META, 11L, 1L, 100L);
+        MetricRepo.initializeEditLogRetained(JournalType.STAR_MGR, 21L, 25L);
+        MetricRepo.recordEditLogBatch(JournalType.STAR_MGR, 26L, 1L, 200L);
+
+        MetricRepo.updateEditLogRetainedMinJournalId(JournalType.FE_META, 6L);
+        Assertions.assertEquals(6L, MetricRepo.getEditLogRetainedCount(JournalType.FE_META));
+        Assertions.assertEquals(600L, MetricRepo.getEditLogRetainedBytesEstimate(JournalType.FE_META));
+        Assertions.assertEquals(6L, MetricRepo.getEditLogRetainedCount(JournalType.STAR_MGR));
+        Assertions.assertEquals(1200L, MetricRepo.getEditLogRetainedBytesEstimate(JournalType.STAR_MGR));
+
+        MetricVisitor visitor = new PrometheusMetricVisitor("");
+        MetricRepo.getMetricsByName("edit_log_retained").forEach(visitor::visit);
+        MetricRepo.getMetricsByName("edit_log_retained_bytes_estimate").forEach(visitor::visit);
+        String output = visitor.build();
+        Assertions.assertTrue(output.contains("journal=\"fe_meta\""), output);
+        Assertions.assertTrue(output.contains("journal=\"star_mgr\""), output);
+    }
+
+    @Test
+    public void testBuildInfoMetric() {
+        List<Metric> metrics = MetricRepo.getMetricsByName("build_info");
+        Assertions.assertEquals(1, metrics.size());
+
+        Metric metric = metrics.get(0);
+        Assertions.assertEquals(1L, metric.getValue());
+
+        MetricVisitor visitor = new PrometheusMetricVisitor("starrocks_fe");
+        visitor.visit(metric);
+        String output = visitor.build();
+
+        Assertions.assertTrue(
+                output.contains("# HELP starrocks_fe_build_info StarRocks FE build information"), output);
+        Assertions.assertTrue(output.contains("# TYPE starrocks_fe_build_info gauge"), output);
+
+        String buildInfoLine = output.lines()
+                .filter(line -> line.startsWith("starrocks_fe_build_info{"))
+                .findFirst()
+                .orElseThrow();
+        Assertions.assertTrue(
+                buildInfoLine.contains("version=\"" + Version.STARROCKS_VERSION + "\""), buildInfoLine);
+        Assertions.assertTrue(
+                buildInfoLine.contains("commit_hash=\"" + Version.STARROCKS_COMMIT_HASH + "\""), buildInfoLine);
+        Assertions.assertTrue(buildInfoLine.endsWith("} 1"), buildInfoLine);
+    }
+
+    @Test
     public void testSPMMetricsExposure() {
         MetricRepo.COUNTER_SPM_REWRITE_TOTAL.getMetric("hit").increase(1L);
         MetricRepo.COUNTER_SPM_CAPTURE_CANDIDATE_TOTAL.getMetric("captured").increase(1L);
@@ -94,6 +256,36 @@ public class MetricRepoTest extends PlanTestBase {
         Assertions.assertTrue(output.contains("spm_capture_candidate_total"));
         Assertions.assertTrue(output.contains("result=\"hit\""));
         Assertions.assertTrue(output.contains("result=\"captured\""));
+    }
+
+    @Test
+    public void testMaxJournalReplayLagMetricsExposure() {
+        MetricVisitor visitor = new PrometheusMetricVisitor("");
+        MetricsAction.RequestParams params = new MetricsAction.RequestParams(true, true, true, true, true);
+        MetricRepo.getMetric(visitor, params);
+        String output = visitor.build();
+
+        // registered by MetricRepo.init(), and leader-aware so it always carries the is_leader label
+        Assertions.assertTrue(output.contains("max_journal_replay_lag"), output);
+        Assertions.assertTrue(output.contains("max_journal_replay_lag{is_leader="), output);
+    }
+
+    @Test
+    public void testAlterColumnMetricsExposure() {
+        // Record one series of each metric, then drive the real MetricRepo.getMetric() path to guard the
+        // AlterMetricRegistry.getInstance().report(visitor) wiring (removing it would silently drop both metrics).
+        AlterMetricRegistry registry = AlterMetricRegistry.getInstance();
+        registry.updateAlterOperation(AlterMetricRegistry.AlterOperationType.ADD_COLUMN);
+        registry.updateAlterDuration(AlterMetricRegistry.AlterExecutionMode.FAST_SCHEMA_EVOLUTION, 5L);
+
+        MetricVisitor visitor = new PrometheusMetricVisitor("");
+        MetricsAction.RequestParams params = new MetricsAction.RequestParams(true, true, true, true, true);
+        MetricRepo.getMetric(visitor, params);
+        String output = visitor.build();
+
+        Assertions.assertTrue(output.contains("alter_operation_total{"), output);
+        Assertions.assertTrue(output.contains("alter_duration_ms"), output);
+        Assertions.assertTrue(output.contains("execution_mode=\"fse\""), output);
     }
   
     public void testPlanAdvisorMetricsExposure() {
@@ -666,5 +858,24 @@ public class MetricRepoTest extends PlanTestBase {
         Assertions.assertEquals("ctas", ConnectorMetricsMgr.normalizeWriteType("ctas"));
         Assertions.assertEquals("ctas", ConnectorMetricsMgr.normalizeWriteType("CTAS"));
         Assertions.assertEquals("unknown", ConnectorMetricsMgr.normalizeWriteType(null));
+    }
+
+    @Test
+    public void testDictCacheMemoryMetric() {
+        // The gauge must be registered and expose a non-negative byte value on read.
+        Assertions.assertNotNull(MetricRepo.GAUGE_LOW_CARDINALITY_DICT_CACHE_BYTES);
+        Long value = MetricRepo.GAUGE_LOW_CARDINALITY_DICT_CACHE_BYTES.getValue();
+        Assertions.assertNotNull(value);
+        Assertions.assertTrue(value >= 0L, "dict cache memory must be non-negative, got " + value);
+
+        PrometheusMetricVisitor visitor = new PrometheusMetricVisitor("ut");
+        MetricsAction.RequestParams params = new MetricsAction.RequestParams(true, true, true, true, true);
+        MetricRepo.getMetric(visitor, params);
+        String output = visitor.build();
+
+        Assertions.assertTrue(output.contains("ut_low_cardinality_dict_cache_bytes"),
+                "low_cardinality_dict_cache_bytes should be exposed");
+        Assertions.assertTrue(output.contains("# TYPE ut_low_cardinality_dict_cache_bytes gauge"),
+                "low_cardinality_dict_cache_bytes should be declared as a gauge");
     }
 }

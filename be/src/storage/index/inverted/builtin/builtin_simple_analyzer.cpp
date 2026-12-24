@@ -74,4 +74,28 @@ void SimpleAnalyzer::tokenize(char* mutable_text, size_t text_size, std::vector<
     }
 }
 
+bool SimpleAnalyzer::may_produce(const char* text, size_t text_size, std::string_view term) const {
+    if (term.empty()) {
+        return true;
+    }
+    if (text == nullptr || text_size < term.size()) {
+        return false;
+    }
+    for (size_t start = 0; start + term.size() <= text_size; ++start) {
+        // A token starts after a non-token character and ends before one.
+        if (start > 0 && _is_token_char(text[start - 1])) {
+            continue;
+        }
+        size_t i = 0;
+        while (i < term.size() && _is_token_char(text[start + i]) &&
+               (_normalize_case ? _normalize(text[start + i]) : text[start + i]) == term[i]) {
+            ++i;
+        }
+        if (i == term.size() && !_is_token_char_at(text, text_size, start + i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace starrocks

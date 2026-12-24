@@ -213,6 +213,34 @@ public class TimeUtils {
     }
 
     /**
+     * Infer the unit of an epoch timestamp by magnitude when the source unit is not carried with the value.
+     * Connectors persist partition modified times in seconds, milliseconds, or microseconds; a present-day instant
+     * is ~1e9 in seconds, ~1e12 in millis, ~1e15 in micros, which the thresholds separate without overlap for any
+     * realistic (post-1973) timestamp. Callers convert to their target unit (toMillis for display, toMicros for
+     * exact comparison) so no precision is lost. Heuristic; only valid for recent wall-clock timestamps.
+     */
+    public static TimeUnit inferEpochUnit(long epochTime) {
+        if (epochTime < 100_000_000_000L) {
+            return TimeUnit.SECONDS;
+        }
+        if (epochTime < 100_000_000_000_000L) {
+            return TimeUnit.MILLISECONDS;
+        }
+        return TimeUnit.MICROSECONDS;
+    }
+
+    /**
+     * Normalize an epoch timestamp of unknown unit to milliseconds (see {@link #inferEpochUnit}). Non-positive
+     * sentinels are returned unchanged. Display-side heuristic only; do not use where exact precision matters.
+     */
+    public static long normalizeToEpochMillis(long epochTime) {
+        if (epochTime <= 0L) {
+            return epochTime;
+        }
+        return inferEpochUnit(epochTime).toMillis(epochTime);
+    }
+
+    /**
      * Formats a timestamp using the session timezone and appends the UTC offset suffix.
      * e.g. "2024-01-01 08:00:00 (+08:00)"
      */
@@ -452,5 +480,41 @@ public class TimeUtils {
             return value.substring(0, timezoneStart).trim();
         }
         return value;
+    }
+
+    /**
+     * Parse the local date-time part of the given timestampLiteral
+     * using DATETIME_WITH_TIME_ZONE_PATTERN regular expressions.
+     * Like Trino, fields may have one digit (e.g. `2001-1-2 3:4:5`) and the time of day is optional.
+     *
+     * @param value the value of the timestampLiteral
+     * @return the local date-time, ignoring the time zone
+     */
+    public static LocalDateTime parseLocalDateTimeFromString(String value) {
+        Matcher matcher = DATETIME_WITH_TIME_ZONE_PATTERN.matcher(value);
+        if (!matcher.matches()) {
+            throw new IllegalArgumentException("Invalid TIMESTAMP:" + value);
+        }
+        int year = Integer.parseInt(matcher.group("year"));
+        if (year < 0 || year > 9999) {
+            throw new IllegalArgumentException("Invalid TIMESTAMP:" + value);
+        }
+        String fraction = matcher.group("fraction");
+        if (fraction != null && fraction.length() > 6) {
+            // DATETIME keeps at most microseconds
+            throw new IllegalArgumentException("Invalid TIMESTAMP:" + value);
+        }
+        int nano = fraction == null ? 0 : Integer.parseInt((fraction + "00000000").substring(0, 9));
+        return LocalDateTime.of(year,
+                Integer.parseInt(matcher.group("month")),
+                Integer.parseInt(matcher.group("day")),
+                parseIntOrZero(matcher.group("hour")),
+                parseIntOrZero(matcher.group("minute")),
+                parseIntOrZero(matcher.group("second")),
+                nano);
+    }
+
+    private static int parseIntOrZero(String value) {
+        return value == null ? 0 : Integer.parseInt(value);
     }
 }

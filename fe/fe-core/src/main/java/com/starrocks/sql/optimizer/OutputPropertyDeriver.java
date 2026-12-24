@@ -41,10 +41,12 @@ import com.starrocks.sql.optimizer.base.HashDistributionDesc;
 import com.starrocks.sql.optimizer.base.HashDistributionDescBP;
 import com.starrocks.sql.optimizer.base.HashDistributionSpec;
 import com.starrocks.sql.optimizer.base.PhysicalPropertySet;
+import com.starrocks.sql.optimizer.base.QueryGroupDistributionSpec;
 import com.starrocks.sql.optimizer.base.RangeDistributionSpec;
 import com.starrocks.sql.optimizer.base.SortProperty;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.Projection;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalAIProjectOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalAssertOneRowOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEAnchorOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEConsumeOperator;
@@ -352,14 +354,27 @@ public class OutputPropertyDeriver extends PropertyDeriverBase<PhysicalPropertyS
         List<DistributionCol> leftOnPredicateColumns = joinHelper.getLeftCols();
         List<DistributionCol> rightOnPredicateColumns = joinHelper.getRightCols();
 
-        // Range-colocate join: both children are RangeDistributionSpec.
-        // ChildOutputPropertyGuarantor.canRangeColocateJoin already rejected
-        // right-family / full-outer joins, so the join type here is safe.
+        // Range-colocate join: both children are RangeDistributionSpec. The
+        // dominated output side mirrors the hash-colocate mapping in
+        // computeColocateJoinOutputProperty: right-family joins (right outer /
+        // semi / anti) output the right-side range spec, full-outer outputs the
+        // null-relaxed left-side spec (either side may be NULL-padded), and
+        // everything else (inner / left outer / left semi / left anti) outputs
+        // the left-side spec.
         DistributionSpec leftRawSpec = leftChildOutputProperty.getDistributionProperty().getSpec();
         DistributionSpec rightRawSpec = rightChildOutputProperty.getDistributionProperty().getSpec();
         if (leftRawSpec instanceof RangeDistributionSpec && rightRawSpec instanceof RangeDistributionSpec) {
-            // Left-dominated output (inner / left-outer / left-semi / left-anti).
-            PhysicalPropertySet outputProperty = createPropertySetByDistribution(leftRawSpec);
+            JoinOperator joinType = node.getJoinType();
+            DistributionSpec dominatedRangeSpec;
+            if (joinType.isRightJoin()) {
+                dominatedRangeSpec = rightRawSpec;
+            } else if (joinType.isFullOuterJoin()) {
+                RangeDistributionSpec leftRange = (RangeDistributionSpec) leftRawSpec;
+                dominatedRangeSpec = leftRange.getNullRelaxSpec(leftRange.getEquivalentDescriptor());
+            } else {
+                dominatedRangeSpec = leftRawSpec;
+            }
+            PhysicalPropertySet outputProperty = createPropertySetByDistribution(dominatedRangeSpec);
             return updateEquivalentDescriptor(node, outputProperty,
                     leftOnPredicateColumns, rightOnPredicateColumns);
         }
@@ -407,8 +422,7 @@ public class OutputPropertyDeriver extends PropertyDeriverBase<PhysicalPropertyS
                 return updateEquivalentDescriptor(node, outputProperty,
                         leftOnPredicateColumns, rightOnPredicateColumns);
 
-            } else if ((leftDistributionDesc.isShuffle() || leftDistributionDesc.isShuffleEnforce()) &&
-                    (rightDistributionDesc.isShuffle()) || rightDistributionDesc.isShuffleEnforce()) {
+            } else if (leftDistributionDesc.isShuffleLike() && rightDistributionDesc.isShuffleLike()) {
                 // shuffle join
                 PhysicalPropertySet outputProperty = computeShuffleJoinOutputProperty(node.getJoinType(),
                         leftDistributionDesc.getDistributionCols(), rightDistributionDesc.getDistributionCols());
@@ -489,6 +503,12 @@ public class OutputPropertyDeriver extends PropertyDeriverBase<PhysicalPropertyS
     }
 
     @Override
+    public PhysicalPropertySet visitPhysicalAIProject(PhysicalAIProjectOperator node, ExpressionContext context) {
+        checkState(this.childrenOutputProperties.size() == 1);
+        return childrenOutputProperties.get(0);
+    }
+
+    @Override
     public PhysicalPropertySet visitPhysicalHashAggregate(PhysicalHashAggregateOperator node,
                                                           ExpressionContext context) {
         checkState(this.childrenOutputProperties.size() == 1);
@@ -552,7 +572,12 @@ public class OutputPropertyDeriver extends PropertyDeriverBase<PhysicalPropertyS
     public PhysicalPropertySet visitPhysicalOlapScan(PhysicalOlapScanOperator node, ExpressionContext context) {
         DistributionSpec olapDistributionSpec = node.getDistributionSpec();
 
-        if (olapDistributionSpec instanceof HashDistributionSpec) {
+        if (olapDistributionSpec instanceof QueryGroupDistributionSpec grouped) {
+            EquivalentDescriptor descriptor = new EquivalentDescriptor(node.getTable().getId(), node.getSelectedPartitionId());
+            descriptor.initDistributionUnionFind(grouped.getOrderedCColumns());
+            return createPropertySetByDistribution(new QueryGroupDistributionSpec(grouped.getTableId(),
+                    grouped.getOrderedCColumns(), grouped.getOrderedPhysicalCUniqueIds(), descriptor));
+        } else if (olapDistributionSpec instanceof HashDistributionSpec) {
             EquivalentDescriptor equivDesc = new EquivalentDescriptor(node.getTable().getId(), node.getSelectedPartitionId());
             return createPropertySetByDistribution(new HashDistributionSpec(
                     new HashDistributionDesc(((HashDistributionSpec) olapDistributionSpec).getShuffleColumns(),
@@ -596,12 +621,14 @@ public class OutputPropertyDeriver extends PropertyDeriverBase<PhysicalPropertyS
         if (requireColumnRefSet.isEmpty()) {
             return Optional.empty();
         } else {
-            // respect the order of column shuffle
-            List<BucketProperty> usedBP = require.getDistributionCols().stream()
+            // respect the order of column shuffle: the i-th column is hashed with the i-th bucket property,
+            // so both lists must follow the same (required) order, not the column-id order
+            List<Integer> usedColumnIds = require.getDistributionCols().stream()
                     .map(DistributionCol::getColId).filter(requireColumnRefSet::contains)
+                    .distinct().toList();
+            List<BucketProperty> usedBP = usedColumnIds.stream()
                     .map(id2Index::get).map(bucketProperties::get).toList();
-            return Optional.of(new HashDistributionDescBP(
-                    requireColumnRefSet.getStream().toList(), LOCAL, usedBP));
+            return Optional.of(new HashDistributionDescBP(usedColumnIds, LOCAL, usedBP));
         }
     }
 
@@ -778,6 +805,9 @@ public class OutputPropertyDeriver extends PropertyDeriverBase<PhysicalPropertyS
             RangeDistributionSpec rangeSpec = (RangeDistributionSpec) spec;
             distributionCols = rangeSpec.getColocateColumns();
             equivDesc = rangeSpec.getEquivalentDescriptor();
+        } else if (spec instanceof QueryGroupDistributionSpec grouped) {
+            distributionCols = grouped.getOrderedCColumns();
+            equivDesc = grouped.getEquivalentDescriptor();
         } else {
             return;
         }
@@ -786,6 +816,9 @@ public class OutputPropertyDeriver extends PropertyDeriverBase<PhysicalPropertyS
         distributionCols.forEach(e -> idToDistributionCol.put(e.getColId(), e));
 
         for (Map.Entry<ColumnRefOperator, ScalarOperator> entry : projection.getColumnRefMap().entrySet()) {
+            if (spec instanceof QueryGroupDistributionSpec && !entry.getValue().isColumnRef()) {
+                continue;
+            }
             ColumnRefSet usedCols = entry.getValue().getUsedColumns();
 
             Optional<Boolean> nullStrictInfo = remainDistributionFunc(entry.getValue(), idToDistributionCol);

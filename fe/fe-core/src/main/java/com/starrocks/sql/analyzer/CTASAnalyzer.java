@@ -15,11 +15,14 @@
 package com.starrocks.sql.analyzer;
 
 import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.Config;
+import com.starrocks.connector.ConnectorType;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.server.RunMode;
+import com.starrocks.server.CatalogMgr;
+import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateTableAsSelectStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
@@ -33,10 +36,10 @@ import com.starrocks.sql.ast.PartitionDesc;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.RangePartitionDesc;
 import com.starrocks.sql.ast.TableRef;
-import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.sql.parser.ParsingException;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.Type;
 
 import java.util.HashMap;
@@ -76,15 +79,10 @@ public class CTASAnalyzer {
             }
         }
 
-        boolean isPKTable = false;
         KeysDesc keysDesc = createTableStmt.getKeysDesc();
-        if (keysDesc != null) {
-            KeysType keysType = keysDesc.getKeysType();
-            if (keysType == KeysType.PRIMARY_KEYS) {
-                isPKTable = true;
-            } else if (keysType != KeysType.DUP_KEYS) {
-                throw new SemanticException("CTAS does not support %s table", keysDesc.getKeysType().toString());
-            }
+        if (keysDesc != null && keysDesc.getKeysType() != KeysType.PRIMARY_KEYS
+                && keysDesc.getKeysType() != KeysType.DUP_KEYS) {
+            throw new SemanticException("CTAS does not support %s table", keysDesc.getKeysType().toString());
         }
 
         TableRef tableRef = createTableStmt.getTableRef();
@@ -95,36 +93,40 @@ public class CTASAnalyzer {
         createTableStmt.setTableRef(normalizedTableRef);
         TableName tableNameObject = TableName.fromTableRef(normalizedTableRef);
         CreateTableAnalyzer.analyzeEngineName(createTableStmt, tableNameObject.getCatalog());
+        if (Table.TableType.PAIMON.name().equalsIgnoreCase(createTableStmt.getEngineName())
+                && ConnectorType.UNIFIED.getName().equalsIgnoreCase(
+                        GlobalStateMgr.getCurrentState().getCatalogMgr().getCatalogType(tableNameObject.getCatalog()))) {
+            throw new SemanticException("Paimon CTAS is not supported in Unified Catalog. Use a Paimon catalog instead");
+        }
 
-        for (int i = 0; i < allFields.size(); i++) {
-            Type type = AnalyzerUtils.transformTableColumnType(allFields.get(i).getType(),
-                    createTableStmt.isOlapEngine());
-            Expr originExpression = allFields.get(i).getOriginExpression();
-            ColumnDef columnDef = new ColumnDef(finalColumnNames.get(i), new TypeDef(type), false,
-                    null, null, originExpression.isNullable(), ColumnDef.DefaultValueDef.NOT_SET, "");
-            if (isPKTable && keysDesc.containsCol(finalColumnNames.get(i))) {
-                columnDef.setAllowNull(false);
+        // Recursive CTE execution rewrites and analyzes the same CTAS AST again. Preserve the columns
+        // inferred from the original query instead of appending columns derived from the rewritten query.
+        boolean reuseColumnDefs = !createTableStmt.getColumnDefs().isEmpty();
+        if (!reuseColumnDefs) {
+            for (int i = 0; i < allFields.size(); i++) {
+                Field field = allFields.get(i);
+                Type fieldType = field.getType();
+                boolean nativeGeo = fieldType instanceof GeoType;
+                if (fieldType.hasNestedGeoType()
+                        || (fieldType.isGeoType() && (!nativeGeo || !Config.enable_experimental_geo_table))) {
+                    throw new SemanticException("Unsupported data type: " + fieldType.toSql());
+                }
+                Type type = AnalyzerUtils.transformTableColumnType(fieldType,
+                        createTableStmt.isOlapEngine(), /* preferStringForVarchar */ false);
+                // GEO values must be nullable. Leave other nullable outputs implicit for primary keys.
+                Boolean allowNull = nativeGeo || field.isNullable() ? null : Boolean.FALSE;
+                ColumnDef columnDef = new ColumnDef(finalColumnNames.get(i), new TypeDef(type), false,
+                        null, null, allowNull, ColumnDef.DefaultValueDef.NOT_SET, "");
+                createTableStmt.addColumnDef(columnDef);
             }
-            createTableStmt.addColumnDef(columnDef);
         }
 
-        // For replication_num, The behavior is the same as creating a table
-        int defaultReplicationNum = RunMode.defaultReplicationNum();
-
-        Map<String, String> stmtProperties = createTableStmt.getProperties();
-        if (null == stmtProperties) {
-            Map<String, String> properties = Maps.newHashMap();
-            properties.put("replication_num", String.valueOf(defaultReplicationNum));
-            createTableStmt.setProperties(properties);
-        } else if (!stmtProperties.containsKey("replication_num")) {
-            stmtProperties.put("replication_num", String.valueOf(defaultReplicationNum));
-        }
+        CreateTableAnalyzer.applyCtasDefaultProperties(createTableStmt);
 
         PartitionDesc partitionDesc = createTableStmt.getPartitionDesc();
         List<ColumnDef> columnDefs = createTableStmt.getColumnDefs();
 
-        if (partitionDesc instanceof ExpressionPartitionDesc) {
-            ExpressionPartitionDesc expressionPartitionDesc = (ExpressionPartitionDesc) partitionDesc;
+        if (createTableStmt.isOlapEngine() && partitionDesc instanceof ExpressionPartitionDesc expressionPartitionDesc) {
             FunctionCallExpr functionCallExpr = (FunctionCallExpr) expressionPartitionDesc.getExpr();
             AnalyzerUtils.checkAndExtractPartitionCol(functionCallExpr, columnDefs);
             String currentGranularity = null;
@@ -145,7 +147,9 @@ public class CTASAnalyzer {
             }
             AnalyzerUtils.checkAutoPartitionTableLimit(functionCallExpr, currentGranularity);
             rangePartitionDesc.setAutoPartitionTable(true);
-        } else if (partitionDesc instanceof ListPartitionDesc) {
+        } else if (partitionDesc instanceof ListPartitionDesc && createTableStmt.isOlapEngine()) {
+            // Only OLAP needs a non-nullable list partition column. External engines keep the
+            // nullability the query derived: an Iceberg identity partition accepts NULL.
             for (ColumnDef columnDef : columnDefs) {
                 for (String partitionColName : ((ListPartitionDesc) partitionDesc).getPartitionColNames()) {
                     if (columnDef.getName().equalsIgnoreCase(partitionColName)) {
@@ -155,10 +159,23 @@ public class CTASAnalyzer {
             }
         }
 
-        Analyzer.analyze(createTableStmt, session);
+        if (reuseColumnDefs && createTableStmt.isOlapEngine()
+                && CatalogMgr.isInternalCatalog(tableNameObject.getCatalog())
+                && keysDesc != null && keysDesc.getKeysType() == KeysType.DUP_KEYS) {
+            clearInferredValueAggregation(columnDefs);
+        }
+        CreateTableAnalyzer.analyzeForCtas(createTableStmt, session);
 
         InsertStmt insertStmt = createTableAsSelectStmt.getInsertStmt();
         insertStmt.setQueryStatement(queryStatement);
     }
 
+    private static void clearInferredValueAggregation(List<ColumnDef> columnDefs) {
+        for (int i = 0; i < columnDefs.size(); i++) {
+            ColumnDef columnDef = columnDefs.get(i);
+            if (!columnDef.isKey() && columnDef.getAggregateType() == AggregateType.NONE) {
+                columnDef.setAggregateType(null);
+            }
+        }
+    }
 }

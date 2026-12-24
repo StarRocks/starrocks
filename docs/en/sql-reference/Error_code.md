@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
-description: "This section describes the common error codes for query requests."
+description: "Reference for common StarRocks error codes returned for query requests."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Error Codes

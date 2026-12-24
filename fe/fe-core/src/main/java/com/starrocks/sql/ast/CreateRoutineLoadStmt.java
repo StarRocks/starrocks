@@ -32,7 +32,9 @@ import com.starrocks.load.RoutineLoadDesc;
 import com.starrocks.load.routineload.KafkaProgress;
 import com.starrocks.load.routineload.LoadDataSourceType;
 import com.starrocks.load.routineload.PulsarRoutineLoadJob;
+import com.starrocks.load.routineload.RoutineLoadExecutionMode;
 import com.starrocks.load.routineload.RoutineLoadJob;
+import com.starrocks.load.routineload.RoutineLoadPropertyNames;
 import com.starrocks.persist.OriginStatementInfo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
@@ -131,6 +133,9 @@ public class CreateRoutineLoadStmt extends DdlStmt {
     public static final String KAFKA_PARTITIONS_PROPERTY = "kafka_partitions";
     public static final String KAFKA_OFFSETS_PROPERTY = "kafka_offsets";
     public static final String KAFKA_DEFAULT_OFFSETS = "kafka_default_offsets";
+    // when "true", kafka_partitions/kafka_offsets only seed the starting offsets and the job
+    // keeps discovering new partitions from the broker instead of pinning the partition list
+    public static final String KAFKA_PARTITION_DISCOVERY = "kafka_partition_discovery";
     // optional
     public static final String CONFLUENT_SCHEMA_REGISTRY_URL = "confluent.schema.registry.url";
 
@@ -171,6 +176,8 @@ public class CreateRoutineLoadStmt extends DdlStmt {
             .add(TASK_CONSUME_SECOND)
             .add(TASK_TIMEOUT_SECOND)
             .add(PropertyAnalyzer.PROPERTIES_WAREHOUSE)
+            .addAll(RoutineLoadPropertyNames.LEGACY_NAMES.keySet())
+            .add(RoutineLoadExecutionMode.PROPERTY)
             .build();
 
     private static final ImmutableSet<String> KAFKA_PROPERTIES_SET = new ImmutableSet.Builder<String>()
@@ -209,6 +216,9 @@ public class CreateRoutineLoadStmt extends DdlStmt {
     private long maxBatchRows = -1;
     private long taskConsumeSecond;
     private long taskTimeoutSecond;
+    // the descriptive property names the statement used, with normalized values; see RoutineLoadPropertyNames
+    private Map<String, String> descriptivePropertyValues = Maps.newHashMap();
+    private RoutineLoadExecutionMode executionMode = RoutineLoadExecutionMode.CLASSIC;
     private long logRejectedRecordNum = 0;
     private boolean strictMode = true;
     private String timezone = TimeUtils.DEFAULT_TIME_ZONE;
@@ -242,6 +252,10 @@ public class CreateRoutineLoadStmt extends DdlStmt {
     // custom kafka property map<key, value>
     private Map<String, String> customKafkaProperties = Maps.newHashMap();
 
+    // analyzed from property.kafka_partition_discovery; when true the kafka_partitions list
+    // only seeds the starting offsets instead of pinning the consumed partitions
+    private boolean kafkaPartitionDiscovery = false;
+
     // pulsar related properties
     private String pulsarServiceUrl;
     private String pulsarTopic;
@@ -255,7 +269,6 @@ public class CreateRoutineLoadStmt extends DdlStmt {
 
     public static final Predicate<Long> DESIRED_CONCURRENT_NUMBER_PRED = (v) -> v > 0L;
     public static final Predicate<Long> MAX_ERROR_NUMBER_PRED = (v) -> v >= 0L;
-    public static final Predicate<Long> MAX_BATCH_INTERVAL_PRED = (v) -> v >= 5;
     public static final Predicate<Long> MAX_BATCH_ROWS_PRED = (v) -> v >= 200000;
     public static final Predicate<Long> LOG_REJECTED_RECORD_NUM_PRED = (v) -> v >= -1L;
 
@@ -293,6 +306,14 @@ public class CreateRoutineLoadStmt extends DdlStmt {
 
     public long getTaskTimeoutSecond() {
         return taskTimeoutSecond;
+    }
+
+    public Map<String, String> getDescriptivePropertyValues() {
+        return descriptivePropertyValues;
+    }
+
+    public RoutineLoadExecutionMode getExecutionMode() {
+        return executionMode;
     }
 
     public boolean isTrimspace() {
@@ -431,6 +452,10 @@ public class CreateRoutineLoadStmt extends DdlStmt {
         return customKafkaProperties;
     }
 
+    public boolean isKafkaPartitionDiscovery() {
+        return kafkaPartitionDiscovery;
+    }
+
     public String getPulsarServiceUrl() {
         return pulsarServiceUrl;
     }
@@ -498,6 +523,7 @@ public class CreateRoutineLoadStmt extends DdlStmt {
         ImportColumnsStmt importColumnsStmt = null;
         ImportWhereStmt importWhereStmt = null;
         PartitionRef partitionNames = null;
+        ImportMetadataStmt importMetadataStmt = null;
         for (ParseNode parseNode : loadPropertyList) {
             if (parseNode instanceof ColumnSeparator) {
                 // check column separator
@@ -517,6 +543,12 @@ public class CreateRoutineLoadStmt extends DdlStmt {
                     throw new AnalysisException("repeat setting of columns info");
                 }
                 importColumnsStmt = (ImportColumnsStmt) parseNode;
+            } else if (parseNode instanceof ImportMetadataStmt) {
+                // check INCLUDE METADATA clause
+                if (importMetadataStmt != null) {
+                    throw new AnalysisException("repeat setting of INCLUDE METADATA");
+                }
+                importMetadataStmt = (ImportMetadataStmt) parseNode;
             } else if (parseNode instanceof ImportWhereStmt) {
                 // check where expr
                 if (importWhereStmt != null) {
@@ -543,11 +575,32 @@ public class CreateRoutineLoadStmt extends DdlStmt {
                 }
             }
         }
-        return new RoutineLoadDesc(columnSeparator, rowDelimiter, importColumnsStmt, importWhereStmt,
-                partitionNames);
+        RoutineLoadDesc routineLoadDesc = new RoutineLoadDesc(columnSeparator, rowDelimiter, importColumnsStmt,
+                importWhereStmt, partitionNames);
+        routineLoadDesc.setMetadata(importMetadataStmt);
+        return routineLoadDesc;
+    }
+
+    // A Kafka job without execution_mode takes the configured default; only Kafka jobs can run coordinated.
+    private RoutineLoadExecutionMode analyzeExecutionMode(String value) throws AnalysisException {
+        boolean kafka = LoadDataSourceType.KAFKA.name().equals(typeName);
+        if (value == null) {
+            return kafka ? RoutineLoadExecutionMode.defaultForNewJob() : RoutineLoadExecutionMode.CLASSIC;
+        }
+        RoutineLoadExecutionMode mode = RoutineLoadExecutionMode.parse(value);
+        if (mode == RoutineLoadExecutionMode.COORDINATED && !kafka) {
+            throw new AnalysisException(RoutineLoadExecutionMode.PROPERTY + " coordinated supports only Kafka");
+        }
+        return mode;
     }
 
     public void checkJobProperties() throws StarRocksException {
+        // the execution mode decides the bounds and defaults of the load interval below
+        executionMode = analyzeExecutionMode(this.jobProperties.get(RoutineLoadExecutionMode.PROPERTY));
+        // The checks below read the legacy names; a descriptive name is resolved into its legacy name first.
+        Map<String, String> jobProperties = RoutineLoadPropertyNames.resolve(this.jobProperties, executionMode);
+        descriptivePropertyValues = RoutineLoadPropertyNames.descriptiveValues(jobProperties);
+
         Optional<String> optional = jobProperties.keySet().stream().filter(
                 entity -> !PROPERTIES_SET.contains(entity)).findFirst();
         if (optional.isPresent()) {
@@ -576,9 +629,10 @@ public class CreateRoutineLoadStmt extends DdlStmt {
             }
         }
 
+        long minLoadIntervalSecond = executionMode.getMinLoadIntervalSecond();
         maxBatchIntervalS = Util.getLongPropertyOrDefault(jobProperties.get(MAX_BATCH_INTERVAL_SEC_PROPERTY),
-                RoutineLoadJob.DEFAULT_TASK_SCHED_INTERVAL_SECOND, MAX_BATCH_INTERVAL_PRED,
-                MAX_BATCH_INTERVAL_SEC_PROPERTY + " should >= 5");
+                executionMode.getDefaultLoadIntervalSecond(), v -> v >= minLoadIntervalSecond,
+                MAX_BATCH_INTERVAL_SEC_PROPERTY + " should >= " + minLoadIntervalSecond);
 
         maxBatchRows = Util.getLongPropertyOrDefault(jobProperties.get(MAX_BATCH_ROWS_PROPERTY),
                 RoutineLoadJob.DEFAULT_MAX_BATCH_ROWS, MAX_BATCH_ROWS_PRED,
@@ -755,6 +809,16 @@ public class CreateRoutineLoadStmt extends DdlStmt {
         if (kafkaOffsetsString != null) {
             analyzeKafkaOffsetProperty(kafkaOffsetsString, kafkaPartitionOffsets);
         }
+
+        // kafka_partition_discovery decides whether the kafka_partitions list pins the consumed
+        // partitions or only seeds their starting offsets, so it requires the list to be present
+        if (customKafkaProperties.containsKey(KAFKA_PARTITION_DISCOVERY) && kafkaPartitionOffsets.isEmpty()) {
+            throw new AnalysisException("property." + KAFKA_PARTITION_DISCOVERY + " is only meaningful when "
+                    + KAFKA_PARTITIONS_PROPERTY + " is specified");
+        }
+        // value format already validated in analyzeKafkaCustomProperties
+        kafkaPartitionDiscovery = Boolean.parseBoolean(customKafkaProperties.get(KAFKA_PARTITION_DISCOVERY));
+
         String confluentSchemaRegistryUrlString = dataSourceProperties.get(CONFLUENT_SCHEMA_REGISTRY_URL);
         if (confluentSchemaRegistryUrlString == null) {
             if (format == null) {
@@ -855,6 +919,15 @@ public class CreateRoutineLoadStmt extends DdlStmt {
         // check kafka_default_offsets
         if (customKafkaProperties.containsKey(KAFKA_DEFAULT_OFFSETS)) {
             getKafkaOffset(customKafkaProperties.get(KAFKA_DEFAULT_OFFSETS));
+        }
+
+        // check kafka_partition_discovery
+        if (customKafkaProperties.containsKey(KAFKA_PARTITION_DISCOVERY)) {
+            String value = customKafkaProperties.get(KAFKA_PARTITION_DISCOVERY);
+            if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
+                throw new AnalysisException("Invalid value " + value + " of property."
+                        + KAFKA_PARTITION_DISCOVERY + ", it must be true or false");
+            }
         }
     }
 

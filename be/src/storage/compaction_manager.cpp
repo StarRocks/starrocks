@@ -72,7 +72,7 @@ void CompactionManager::schedule() {
     DCHECK(st.ok());
 
     _dispatch_update_candidate_thread = std::thread([this] { _dispatch_worker(); });
-    Thread::set_thread_name(_dispatch_update_candidate_thread, "dispatch_candidate");
+    Thread::set_thread_name(_dispatch_update_candidate_thread, "disp_upd_cand");
 
     st = ThreadPoolBuilder("compact_pool")
                  .set_min_threads(1)
@@ -80,7 +80,7 @@ void CompactionManager::schedule() {
                  .set_max_queue_size(1000)
                  .build(&_compaction_pool);
     DCHECK(st.ok());
-    StorageMetrics::instance()->register_thread_pool_metrics("compact_pool", _compaction_pool.get());
+    REGISTER_STORAGE_THREAD_POOL_METRICS(StorageMetrics::instance(), compact_pool, _compaction_pool.get());
 
     _scheduler_thread = std::thread([this] { _schedule(); });
     Thread::set_thread_name(_scheduler_thread, "compact_sched");
@@ -521,7 +521,6 @@ void CompactionManager::get_running_status(std::string* json_result) {
     int64_t base_task_num;
     int64_t cumulative_task_num;
     int64_t running_task_num;
-    int64_t candidate_num;
     std::unordered_map<std::string, uint16_t> data_dir_to_base_task_num;
     std::unordered_map<std::string, uint16_t> data_dir_to_cumulative_task_num;
     vector<int64_t> running_tablet_ids;
@@ -542,8 +541,9 @@ void CompactionManager::get_running_status(std::string* json_result) {
         for (auto it : _data_dir_to_cumulative_task_num_map) {
             data_dir_to_cumulative_task_num[it.first->path()] = it.second;
         }
-        candidate_num = candidates_size();
     }
+    // pick_candidate() takes _candidates_mutex before _tasks_mutex. Avoid nesting the locks here.
+    const int64_t candidate_num = candidates_size();
 
     rapidjson::Document root;
     root.SetObject();

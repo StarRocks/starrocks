@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
-description: "This function returns the length of a string (in bytes)."
+description: "Returns the byte length of a string."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # length

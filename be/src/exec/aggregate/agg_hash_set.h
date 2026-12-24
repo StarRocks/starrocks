@@ -24,31 +24,59 @@
 #include "column/hash_set.h"
 #include "column/runtime_type_traits.h"
 #include "column/vectorized_fwd.h"
+#include "common/config_exec_flow_fwd.h"
+#include "common/system/cpu_info.h"
 #include "exec/aggregate/agg_profile.h"
+#include "exec/aggregate/serialized_key_buffer.h"
 #include "gutil/casts.h"
 #include "runtime/mem_pool.h"
 
 namespace starrocks {
 DECLARE_FAIL_POINT(agg_hash_set_bad_alloc);
 
-const constexpr int32_t prefetch_threhold = 8192;
-// This is just an empirical value based on benchmark, and you can tweak it if more proper value is found.
-static constexpr size_t AGG_HASH_MAP_DEFAULT_PREFETCH_DIST = 16;
+// Software prefetch only pays off once the bucket array spills L2. Below that
+// the table is L2-resident and the prefetch is a net loss of 4-9% (measured by
+// agg_prefetch_dist_bench across number/string keys, map and set; the crossover
+// sits right at the L2 size). So the prefetch path is gated on the resident
+// footprint vs L2 instead of the old fixed bucket_count >= 8192 threshold.
+inline size_t agg_prefetch_min_bytes() {
+    static const long l2 = []() {
+        const long v = CpuInfo::get_l2_cache_size();
+        return v > 0 ? v : 1L * 1024 * 1024;
+    }();
+    // Ratio read live (mutable knob); L2 size is constant so it is cached.
+    return static_cast<size_t>(static_cast<double>(l2) * config::agg_prefetch_l2_ratio);
+}
+
+// resident footprint = bucket_count * slot_bytes (+1 control byte per slot).
+template <typename Table>
+inline bool agg_should_prefetch_table(const Table& table) {
+    return table.bucket_count() * (sizeof(typename Table::value_type) + 1) >= agg_prefetch_min_bytes();
+}
+
+// Read once per chunk from config::agg_hash_map_prefetch_dist (default 16).
+// The macros below capture it into __prefetch_dist so each inner-loop
+// iteration is a register read, not an atomic load.
+inline size_t agg_hash_map_default_prefetch_dist() {
+    const int32_t v = config::agg_hash_map_prefetch_dist;
+    return v > 0 ? static_cast<size_t>(v) : 0;
+}
 
 #define AGG_HASH_SET_PRECOMPUTE_HASH_VALS()                  \
     hashes.reserve(chunk_size);                              \
     for (size_t i = 0; i < chunk_size; i++) {                \
         hashes[i] = this->hash_set.hash_function()(keys[i]); \
+    }                                                        \
+    const size_t __prefetch_dist = agg_hash_map_default_prefetch_dist();
+
+#define AGG_HASH_SET_PREFETCH_HASH_VAL()                            \
+    if (__prefetch_dist != 0 && i + __prefetch_dist < chunk_size) { \
+        this->hash_set.prefetch_hash(hashes[i + __prefetch_dist]);  \
     }
 
-#define AGG_HASH_SET_PREFETCH_HASH_VAL()                                              \
-    if (i + AGG_HASH_MAP_DEFAULT_PREFETCH_DIST < chunk_size) {                        \
-        this->hash_set.prefetch_hash(hashes[i + AGG_HASH_MAP_DEFAULT_PREFETCH_DIST]); \
-    }
-
-#define AGG_STRING_HASH_SET_PREFETCH_HASH_VAL()                                           \
-    if (i + AGG_HASH_MAP_DEFAULT_PREFETCH_DIST < chunk_size) {                            \
-        this->hash_set.prefetch_hash(cache[i + AGG_HASH_MAP_DEFAULT_PREFETCH_DIST].hash); \
+#define AGG_STRING_HASH_SET_PREFETCH_HASH_VAL()                        \
+    if (__prefetch_dist != 0 && i + __prefetch_dist < chunk_size) {    \
+        this->hash_set.prefetch_hash(cache[i + __prefetch_dist].hash); \
     }
 
 // =====================
@@ -115,6 +143,14 @@ struct AggHashSet {
         static_cast<Impl*>(this)->template build_set<false>(chunk_size, key_columns, pool, not_founds);
         defer.cancel();
     }
+
+    // Inserts every key like build_hash_set(), and sets (*new_keys)[i] to 1 when row i inserted a key that was not
+    // in the set yet: the first row of each distinct key, including the first NULL key.
+    void build_hash_set_with_new_keys(size_t chunk_size, const Columns& key_columns, MemPool* pool, Filter* new_keys) {
+        CancelableDefer defer = [this]() { hash_set.clear(); };
+        static_cast<Impl*>(this)->template build_set<true, true>(chunk_size, key_columns, pool, new_keys);
+        defer.cancel();
+    }
 };
 
 // handle one number hash key
@@ -135,24 +171,27 @@ struct AggHashSetOfOneNumberKey : public AggHashSet<HashSet, AggHashSetOfOneNumb
     // Elements queried in HashSet will be added to HashSet
     // elements that cannot be queried are not processed,
     // and are mainly used in the first stage of two-stage aggregation when aggr reduction is low
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     void build_set(size_t chunk_size, const Columns& key_columns, MemPool* pool, Filter* not_founds) {
         DCHECK(!key_columns[0]->is_nullable());
-        if constexpr (!compute_and_allocate) {
+        if constexpr (!compute_and_allocate || mark_new) {
             DCHECK(not_founds);
             not_founds->assign(chunk_size, 0);
         }
 
         if constexpr (is_no_prefetch_set<HashSet>) {
-            this->template build_set_noprefetch<compute_and_allocate>(chunk_size, key_columns, pool, not_founds);
-        } else if (this->hash_set.bucket_count() < prefetch_threhold) {
-            this->template build_set_noprefetch<compute_and_allocate>(chunk_size, key_columns, pool, not_founds);
+            this->template build_set_noprefetch<compute_and_allocate, mark_new>(chunk_size, key_columns, pool,
+                                                                                not_founds);
+        } else if (!agg_should_prefetch_table(this->hash_set)) {
+            this->template build_set_noprefetch<compute_and_allocate, mark_new>(chunk_size, key_columns, pool,
+                                                                                not_founds);
         } else {
-            this->template build_set_prefetch<compute_and_allocate>(chunk_size, key_columns, pool, not_founds);
+            this->template build_set_prefetch<compute_and_allocate, mark_new>(chunk_size, key_columns, pool,
+                                                                              not_founds);
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_noprefetch(size_t chunk_size, const Columns& key_columns, MemPool* pool,
                                               Filter* not_founds) {
         const auto* column = down_cast<const ColumnType*>(key_columns[0].get());
@@ -160,7 +199,11 @@ struct AggHashSetOfOneNumberKey : public AggHashSet<HashSet, AggHashSetOfOneNumb
 
         for (size_t i = 0; i < chunk_size; ++i) {
             if constexpr (compute_and_allocate) {
-                this->hash_set.emplace(keys[i]);
+                if constexpr (mark_new) {
+                    (*not_founds)[i] = this->hash_set.emplace(keys[i]).second;
+                } else {
+                    this->hash_set.emplace(keys[i]);
+                }
             } else {
                 (*not_founds)[i] = !this->hash_set.contains(keys[i]);
             }
@@ -170,7 +213,7 @@ struct AggHashSetOfOneNumberKey : public AggHashSet<HashSet, AggHashSetOfOneNumb
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_prefetch(size_t chunk_size, const Columns& key_columns, MemPool* pool,
                                             Filter* not_founds) {
         const auto* column = down_cast<const ColumnType*>(key_columns[0].get());
@@ -180,7 +223,11 @@ struct AggHashSetOfOneNumberKey : public AggHashSet<HashSet, AggHashSetOfOneNumb
         for (size_t i = 0; i < chunk_size; ++i) {
             AGG_HASH_SET_PREFETCH_HASH_VAL();
             if constexpr (compute_and_allocate) {
-                this->hash_set.emplace_with_hash(this->hashes[i], keys[i]);
+                if constexpr (mark_new) {
+                    (*not_founds)[i] = this->hash_set.emplace_with_hash(this->hashes[i], keys[i]).second;
+                } else {
+                    this->hash_set.emplace_with_hash(this->hashes[i], keys[i]);
+                }
             } else {
                 (*not_founds)[i] = this->hash_set.find(keys[i], this->hashes[i]) == this->hash_set.end();
             }
@@ -217,31 +264,38 @@ struct AggHashSetOfOneNullableNumberKey
     // Elements queried in HashSet will be added to HashSet
     // elements that cannot be queried are not processed,
     // and are mainly used in the first stage of two-stage aggregation when aggr reduction is low
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     void build_set(size_t chunk_size, const Columns& key_columns, MemPool* pool, Filter* not_founds) {
         DCHECK(key_columns[0]->is_nullable());
 
-        if constexpr (!compute_and_allocate) {
+        if constexpr (!compute_and_allocate || mark_new) {
             DCHECK(not_founds);
             not_founds->assign(chunk_size, 0);
         }
+        if constexpr (mark_new) {
+            // An empty chunk has no key to insert or mark, not even a constant NULL one.
+            if (chunk_size == 0) return;
+        }
         if (key_columns[0]->only_null()) {
+            if constexpr (mark_new) (*not_founds)[0] = !has_null_key;
             has_null_key = true;
         } else {
             if constexpr (is_no_prefetch_set<HashSet>) {
-                this->template build_set_noprefetch<compute_and_allocate>(chunk_size, key_columns, pool, not_founds);
+                this->template build_set_noprefetch<compute_and_allocate, mark_new>(chunk_size, key_columns, pool,
+                                                                                    not_founds);
             } else {
-                if (key_columns[0]->has_null() || this->hash_set.bucket_count() < prefetch_threhold) {
-                    this->template build_set_noprefetch<compute_and_allocate>(chunk_size, key_columns, pool,
-                                                                              not_founds);
+                if (key_columns[0]->has_null() || !agg_should_prefetch_table(this->hash_set)) {
+                    this->template build_set_noprefetch<compute_and_allocate, mark_new>(chunk_size, key_columns, pool,
+                                                                                        not_founds);
                 } else {
-                    this->template build_set_prefetch<compute_and_allocate>(chunk_size, key_columns, pool, not_founds);
+                    this->template build_set_prefetch<compute_and_allocate, mark_new>(chunk_size, key_columns, pool,
+                                                                                      not_founds);
                 }
             }
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_noprefetch(size_t chunk_size, const Columns& key_columns, MemPool* pool,
                                               Filter* not_founds) {
         const auto* nullable_column = down_cast<const NullableColumn*>(key_columns[0].get());
@@ -252,10 +306,15 @@ struct AggHashSetOfOneNullableNumberKey
         if (nullable_column->has_null()) {
             for (size_t i = 0; i < chunk_size; ++i) {
                 if (null_data[i]) {
+                    if constexpr (mark_new) (*not_founds)[i] = !has_null_key;
                     has_null_key = true;
                 } else {
                     if constexpr (compute_and_allocate) {
-                        this->hash_set.emplace(keys[i]);
+                        if constexpr (mark_new) {
+                            (*not_founds)[i] = this->hash_set.emplace(keys[i]).second;
+                        } else {
+                            this->hash_set.emplace(keys[i]);
+                        }
                     } else {
                         (*not_founds)[i] = !this->hash_set.contains(keys[i]);
                     }
@@ -264,7 +323,11 @@ struct AggHashSetOfOneNullableNumberKey
         } else {
             for (size_t i = 0; i < chunk_size; ++i) {
                 if constexpr (compute_and_allocate) {
-                    this->hash_set.emplace(keys[i]);
+                    if constexpr (mark_new) {
+                        (*not_founds)[i] = this->hash_set.emplace(keys[i]).second;
+                    } else {
+                        this->hash_set.emplace(keys[i]);
+                    }
                 } else {
                     (*not_founds)[i] = !this->hash_set.contains(keys[i]);
                 }
@@ -272,7 +335,7 @@ struct AggHashSetOfOneNullableNumberKey
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_prefetch(size_t chunk_size, const Columns& key_columns, MemPool* pool,
                                             Filter* not_founds) {
         const auto* nullable_column = down_cast<const NullableColumn*>(key_columns[0].get());
@@ -283,7 +346,11 @@ struct AggHashSetOfOneNullableNumberKey
         for (size_t i = 0; i < chunk_size; ++i) {
             AGG_HASH_SET_PREFETCH_HASH_VAL();
             if constexpr (compute_and_allocate) {
-                this->hash_set.emplace_with_hash(this->hashes[i], keys[i]);
+                if constexpr (mark_new) {
+                    (*not_founds)[i] = this->hash_set.emplace_with_hash(this->hashes[i], keys[i]).second;
+                } else {
+                    this->hash_set.emplace_with_hash(this->hashes[i], keys[i]);
+                }
             } else {
                 (*not_founds)[i] = this->hash_set.find(keys[i], hashes[i]) == this->hash_set.end();
             }
@@ -317,22 +384,24 @@ struct AggHashSetOfOneStringKey : public AggHashSet<HashSet, AggHashSetOfOneStri
     // Elements queried in HashSet will be added to HashSet
     // elements that cannot be queried are not processed,
     // and are mainly used in the first stage of two-stage aggregation when aggr reduction is low
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     void build_set(size_t chunk_size, const Columns& key_columns, MemPool* pool, Filter* not_founds) {
         DCHECK(key_columns[0]->is_binary());
-        if constexpr (!compute_and_allocate) {
+        if constexpr (!compute_and_allocate || mark_new) {
             DCHECK(not_founds);
             not_founds->assign(chunk_size, 0);
         }
 
-        if (this->hash_set.bucket_count() < prefetch_threhold) {
-            this->template build_set_noprefetch<compute_and_allocate>(chunk_size, key_columns, pool, not_founds);
+        if (!agg_should_prefetch_table(this->hash_set)) {
+            this->template build_set_noprefetch<compute_and_allocate, mark_new>(chunk_size, key_columns, pool,
+                                                                                not_founds);
         } else {
-            this->template build_set_prefetch<compute_and_allocate>(chunk_size, key_columns, pool, not_founds);
+            this->template build_set_prefetch<compute_and_allocate, mark_new>(chunk_size, key_columns, pool,
+                                                                              not_founds);
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_noprefetch(size_t chunk_size, const Columns& key_columns, MemPool* pool,
                                               Filter* not_founds) {
         auto* column = down_cast<const BinaryColumn*>(key_columns[0].get());
@@ -341,6 +410,7 @@ struct AggHashSetOfOneStringKey : public AggHashSet<HashSet, AggHashSetOfOneStri
             if constexpr (compute_and_allocate) {
                 KeyType key(tmp);
                 this->hash_set.lazy_emplace(key, [&](const auto& ctor) {
+                    if constexpr (mark_new) (*not_founds)[i] = 1;
                     // we must persist the slice before insert
                     uint8_t* pos = pool->allocate_with_reserve(key.size, SLICE_MEMEQUAL_OVERFLOW_PADDING);
                     memcpy(pos, key.data, key.size);
@@ -352,20 +422,25 @@ struct AggHashSetOfOneStringKey : public AggHashSet<HashSet, AggHashSetOfOneStri
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_prefetch(size_t chunk_size, const Columns& key_columns, MemPool* pool,
                                             Filter* not_founds) {
         const auto* column = down_cast<const BinaryColumn*>(key_columns[0].get());
+        // emplace_back, not cache[i] after reserve(): KeyType has no default constructor, and
+        // assigning past size() writes into elements that were never constructed.
+        cache.clear();
         cache.reserve(chunk_size);
         for (size_t i = 0; i < chunk_size; ++i) {
-            cache[i] = KeyType(column->get_slice(i));
+            cache.emplace_back(column->get_slice(i));
         }
 
+        const size_t __prefetch_dist = agg_hash_map_default_prefetch_dist();
         for (size_t i = 0; i < chunk_size; ++i) {
             AGG_STRING_HASH_SET_PREFETCH_HASH_VAL();
             const auto& key = cache[i];
             if constexpr (compute_and_allocate) {
                 this->hash_set.lazy_emplace_with_hash(key, key.hash, [&](const auto& ctor) {
+                    if constexpr (mark_new) (*not_founds)[i] = 1;
                     // we must persist the slice before insert
                     uint8_t* pos = pool->allocate_with_reserve(key.size, SLICE_MEMEQUAL_OVERFLOW_PADDING);
                     memcpy(pos, key.data, key.size);
@@ -403,25 +478,32 @@ struct AggHashSetOfOneNullableStringKey : public AggHashSet<HashSet, AggHashSetO
     // Elements queried in HashSet will be added to HashSet
     // elements that cannot be queried are not processed,
     // and are mainly used in the first stage of two-stage aggregation when aggr reduction is low
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     void build_set(size_t chunk_size, const Columns& key_columns, MemPool* pool, Filter* not_founds) {
         DCHECK(key_columns[0]->is_nullable());
-        if constexpr (!compute_and_allocate) {
+        if constexpr (!compute_and_allocate || mark_new) {
             DCHECK(not_founds);
             not_founds->assign(chunk_size, 0);
         }
+        if constexpr (mark_new) {
+            // An empty chunk has no key to insert or mark, not even a constant NULL one.
+            if (chunk_size == 0) return;
+        }
         if (key_columns[0]->only_null()) {
+            if constexpr (mark_new) (*not_founds)[0] = !has_null_key;
             has_null_key = true;
         } else {
-            if (key_columns[0]->has_null() || this->hash_set.bucket_count() < prefetch_threhold) {
-                this->template build_set_noprefetch<compute_and_allocate>(chunk_size, key_columns, pool, not_founds);
+            if (key_columns[0]->has_null() || !agg_should_prefetch_table(this->hash_set)) {
+                this->template build_set_noprefetch<compute_and_allocate, mark_new>(chunk_size, key_columns, pool,
+                                                                                    not_founds);
             } else {
-                this->template build_set_prefetch<compute_and_allocate>(chunk_size, key_columns, pool, not_founds);
+                this->template build_set_prefetch<compute_and_allocate, mark_new>(chunk_size, key_columns, pool,
+                                                                                  not_founds);
             }
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_noprefetch(size_t chunk_size, const Columns& key_columns, MemPool* pool,
                                               Filter* not_founds) {
         const auto* nullable_column = down_cast<const NullableColumn*>(key_columns[0].get());
@@ -431,10 +513,11 @@ struct AggHashSetOfOneNullableStringKey : public AggHashSet<HashSet, AggHashSetO
         if (nullable_column->has_null()) {
             for (size_t i = 0; i < chunk_size; ++i) {
                 if (null_data[i]) {
+                    if constexpr (mark_new) (*not_founds)[i] = !has_null_key;
                     has_null_key = true;
                 } else {
                     if constexpr (compute_and_allocate) {
-                        _handle_data_key_column(data_column, i, pool, not_founds);
+                        _handle_data_key_column<mark_new>(data_column, i, pool, not_founds);
                     } else {
                         _handle_data_key_column(data_column, i, not_founds);
                     }
@@ -443,7 +526,7 @@ struct AggHashSetOfOneNullableStringKey : public AggHashSet<HashSet, AggHashSetO
         } else {
             for (size_t i = 0; i < chunk_size; ++i) {
                 if constexpr (compute_and_allocate) {
-                    _handle_data_key_column(data_column, i, pool, not_founds);
+                    _handle_data_key_column<mark_new>(data_column, i, pool, not_founds);
                 } else {
                     _handle_data_key_column(data_column, i, not_founds);
                 }
@@ -451,21 +534,25 @@ struct AggHashSetOfOneNullableStringKey : public AggHashSet<HashSet, AggHashSetO
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_prefetch(size_t chunk_size, const Columns& key_columns, MemPool* pool,
                                             Filter* not_founds) {
         const auto* nullable_column = down_cast<const NullableColumn*>(key_columns[0].get());
         const auto* data_column = down_cast<const BinaryColumn*>(nullable_column->data_column().get());
 
+        // See the one-string set above: emplace_back, not cache[i] after reserve().
+        cache.clear();
         cache.reserve(chunk_size);
         for (size_t i = 0; i < chunk_size; ++i) {
-            cache[i] = KeyType(data_column->get_slice(i));
+            cache.emplace_back(data_column->get_slice(i));
         }
+        const size_t __prefetch_dist = agg_hash_map_default_prefetch_dist();
         for (size_t i = 0; i < chunk_size; ++i) {
             AGG_STRING_HASH_SET_PREFETCH_HASH_VAL();
             const auto& key = cache[i];
             if constexpr (compute_and_allocate) {
                 this->hash_set.lazy_emplace_with_hash(key, key.hash, [&](const auto& ctor) {
+                    if constexpr (mark_new) (*not_founds)[i] = 1;
                     uint8_t* pos = pool->allocate_with_reserve(key.size, SLICE_MEMEQUAL_OVERFLOW_PADDING);
                     memcpy(pos, key.data, key.size);
                     ctor(pos, key.size, key.hash);
@@ -476,11 +563,13 @@ struct AggHashSetOfOneNullableStringKey : public AggHashSet<HashSet, AggHashSetO
         }
     }
 
+    template <bool mark_new>
     void _handle_data_key_column(const BinaryColumn* data_column, size_t row, MemPool* pool, Filter* not_founds) {
         const auto tmp = data_column->get_slice(row);
         KeyType key(tmp);
 
         this->hash_set.lazy_emplace(key, [&](const auto& ctor) {
+            if constexpr (mark_new) (*not_founds)[row] = 1;
             uint8_t* pos = pool->allocate_with_reserve(key.size, SLICE_MEMEQUAL_OVERFLOW_PADDING);
             memcpy(pos, key.data, key.size);
             ctor(pos, key.size, key.hash);
@@ -515,74 +604,87 @@ struct AggHashSetOfSerializedKey : public AggHashSet<HashSet, AggHashSetOfSerial
     using KeyType = typename HashSet::key_type;
 
     template <class... Args>
-    AggHashSetOfSerializedKey(int32_t chunk_size, Args&&... args)
-            : Base(chunk_size, std::forward<Args>(args)...),
-              _mem_pool(std::make_unique<MemPool>()),
-              _buffer(_mem_pool->allocate(max_one_row_size * chunk_size + SLICE_MEMEQUAL_OVERFLOW_PADDING)),
-              _chunk_size(chunk_size) {}
+    AggHashSetOfSerializedKey(int32_t chunk_size, Args&&... args) : Base(chunk_size, std::forward<Args>(args)...) {}
 
     // When compute_and_allocate=false:
     // Elements queried in HashSet will be added to HashSet
     // elements that cannot be queried are not processed,
     // and are mainly used in the first stage of two-stage aggregation when aggr reduction is low
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     void build_set(size_t chunk_size, const Columns& key_columns, MemPool* pool, Filter* not_founds) {
-        slice_sizes.assign(_chunk_size, 0);
-        if constexpr (!compute_and_allocate) {
+        if constexpr (!compute_and_allocate || mark_new) {
             DCHECK(not_founds);
             not_founds->assign(chunk_size, 0);
         }
 
-        max_one_row_size = get_max_serialize_size(key_columns);
-        size_t new_buffer_size = max_one_row_size * chunk_size + SLICE_MEMEQUAL_OVERFLOW_PADDING;
-        if (UNLIKELY(new_buffer_size > _mem_pool->total_allocated_bytes())) {
-            _mem_pool->clear();
-            // reserved extra SLICE_MEMEQUAL_OVERFLOW_PADDING bytes to prevent SIMD instructions
-            // from accessing out-of-bound memory.
-            _buffer = _mem_pool->allocate(new_buffer_size);
+        if (UNLIKELY(!_key_buffer.serialize(key_columns, chunk_size))) {
+            build_set_by_rows<compute_and_allocate, mark_new>(chunk_size, key_columns, pool, not_founds,
+                                                              _key_buffer.max_row_size());
+            return;
         }
 
-        for (const auto& key_column : key_columns) {
-            key_column->serialize_batch(_buffer, slice_sizes, chunk_size, max_one_row_size);
-        }
-
-        if (this->hash_set.bucket_count() < prefetch_threhold) {
-            this->template build_set_noprefetch<compute_and_allocate>(chunk_size, pool, not_founds);
+        if (!agg_should_prefetch_table(this->hash_set)) {
+            this->template build_set_noprefetch<compute_and_allocate, mark_new>(chunk_size, pool, not_founds);
         } else {
-            this->template build_set_prefetch<compute_and_allocate>(chunk_size, pool, not_founds);
+            this->template build_set_prefetch<compute_and_allocate, mark_new>(chunk_size, pool, not_founds);
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_noprefetch(size_t chunk_size, MemPool* pool, Filter* not_founds) {
         for (size_t i = 0; i < chunk_size; ++i) {
-            Slice tmp = {_buffer + i * max_one_row_size, slice_sizes[i]};
-            if constexpr (compute_and_allocate) {
-                KeyType key(tmp);
-                this->hash_set.lazy_emplace(key, [&](const auto& ctor) {
-                    // we must persist the slice before insert
-                    uint8_t* pos = pool->allocate_with_reserve(key.size, SLICE_MEMEQUAL_OVERFLOW_PADDING);
-                    memcpy(pos, key.data, key.size);
-                    ctor(pos, key.size, key.hash);
-                });
-            } else {
-                (*not_founds)[i] = !this->hash_set.contains(tmp);
-            }
+            _probe_or_insert<compute_and_allocate, mark_new>(i, _key_buffer.key(i), pool, not_founds);
         }
     }
 
-    template <bool compute_and_allocate>
+    // A chunk whose keys do not fit one batch (see SerializedKeyBuffer::serialize()): serialize
+    // and probe one row at a time through a buffer sized for the largest row.
+    template <bool compute_and_allocate, bool mark_new = false>
+    ALWAYS_NOINLINE void build_set_by_rows(size_t chunk_size, const Columns& key_columns, MemPool* pool,
+                                           Filter* not_founds, size_t max_one_row_size) {
+        uint8_t* buffer = _key_buffer.row_buffer(max_one_row_size);
+        for (size_t i = 0; i < chunk_size; ++i) {
+            uint8_t* cursor = buffer;
+            for (const auto& key_column : key_columns) {
+                cursor += key_column->serialize_compact(i, cursor);
+            }
+            DCHECK(cursor <= buffer + max_one_row_size);
+            _probe_or_insert<compute_and_allocate, mark_new>(i, Slice(buffer, cursor - buffer), pool, not_founds);
+        }
+    }
+
+    template <bool compute_and_allocate, bool mark_new = false>
+    ALWAYS_INLINE void _probe_or_insert(size_t i, const Slice& tmp, MemPool* pool, Filter* not_founds) {
+        if constexpr (compute_and_allocate) {
+            KeyType key(tmp);
+            this->hash_set.lazy_emplace(key, [&](const auto& ctor) {
+                if constexpr (mark_new) (*not_founds)[i] = 1;
+                // we must persist the slice before insert
+                uint8_t* pos = pool->allocate_with_reserve(key.size, SLICE_MEMEQUAL_OVERFLOW_PADDING);
+                memcpy(pos, key.data, key.size);
+                ctor(pos, key.size, key.hash);
+            });
+        } else {
+            (*not_founds)[i] = !this->hash_set.contains(tmp);
+        }
+    }
+
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_prefetch(size_t chunk_size, MemPool* pool, Filter* not_founds) {
+        // See the one-string set above: emplace_back, not cache[i] after reserve().
+        cache.clear();
         cache.reserve(chunk_size);
         for (size_t i = 0; i < chunk_size; ++i) {
-            cache[i] = KeyType(Slice(_buffer + i * max_one_row_size, slice_sizes[i]));
+            cache.emplace_back(_key_buffer.key(i));
         }
 
+        const size_t __prefetch_dist = agg_hash_map_default_prefetch_dist();
         for (size_t i = 0; i < chunk_size; ++i) {
             AGG_STRING_HASH_SET_PREFETCH_HASH_VAL();
             const auto& key = cache[i];
             if constexpr (compute_and_allocate) {
                 this->hash_set.lazy_emplace_with_hash(key, key.hash, [&](const auto& ctor) {
+                    if constexpr (mark_new) (*not_founds)[i] = 1;
                     // we must persist the slice before insert
                     uint8_t* pos = pool->allocate_with_reserve(key.size, SLICE_MEMEQUAL_OVERFLOW_PADDING);
                     memcpy(pos, key.data, key.size);
@@ -594,14 +696,6 @@ struct AggHashSetOfSerializedKey : public AggHashSet<HashSet, AggHashSetOfSerial
         }
     }
 
-    size_t get_max_serialize_size(const Columns& key_columns) {
-        size_t max_size = 0;
-        for (const auto& key_column : key_columns) {
-            max_size += key_column->max_one_element_serialize_size();
-        }
-        return max_size;
-    }
-
     void insert_keys_to_columns(ResultVector& keys, MutableColumns& key_columns, int32_t chunk_size) {
         // When GroupBy has multiple columns, the memory is serialized by row.
         // If the length of a row is relatively long and there are multiple columns,
@@ -611,8 +705,8 @@ struct AggHashSetOfSerializedKey : public AggHashSet<HashSet, AggHashSetOfSerial
             // deserialize by row
             for (size_t i = 0; i < chunk_size; i++) {
                 for (auto& key_column : key_columns) {
-                    keys[i].data =
-                            (char*)(key_column->deserialize_and_append(reinterpret_cast<const uint8_t*>(keys[i].data)));
+                    keys[i].data = (char*)(key_column->deserialize_compact_and_append(
+                            reinterpret_cast<const uint8_t*>(keys[i].data)));
                 }
             }
         } else {
@@ -626,11 +720,7 @@ struct AggHashSetOfSerializedKey : public AggHashSet<HashSet, AggHashSetOfSerial
     static constexpr bool has_single_null_key = false;
     bool has_null_key = false;
 
-    Buffer<uint32_t> slice_sizes;
-    size_t max_one_row_size = 8;
-
-    std::unique_ptr<MemPool> _mem_pool;
-    uint8_t* _buffer;
+    SerializedKeyBuffer _key_buffer;
     ResultVector results;
 
     int32_t _chunk_size;
@@ -662,11 +752,11 @@ struct AggHashSetOfSerializedKeyFixedSize : public AggHashSet<HashSet, AggHashSe
     // Elements queried in HashSet will be added to HashSet
     // elements that cannot be queried are not processed,
     // and are mainly used in the first stage of two-stage aggregation when aggr reduction is low
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     void build_set(size_t chunk_size, const Columns& key_columns, MemPool* pool, Filter* not_founds) {
         DCHECK(fixed_byte_size != -1);
         slice_sizes.assign(chunk_size, 0);
-        if constexpr (!compute_and_allocate) {
+        if constexpr (!compute_and_allocate || mark_new) {
             DCHECK(not_founds);
             not_founds->assign(chunk_size, 0);
         }
@@ -686,27 +776,31 @@ struct AggHashSetOfSerializedKeyFixedSize : public AggHashSet<HashSet, AggHashSe
             }
         }
 
-        if (this->hash_set.bucket_count() < prefetch_threhold) {
-            this->template build_set_noprefetch<compute_and_allocate>(chunk_size, pool, not_founds);
+        if (!agg_should_prefetch_table(this->hash_set)) {
+            this->template build_set_noprefetch<compute_and_allocate, mark_new>(chunk_size, pool, not_founds);
         } else {
-            this->template build_set_prefetch<compute_and_allocate>(chunk_size, pool, not_founds);
+            this->template build_set_prefetch<compute_and_allocate, mark_new>(chunk_size, pool, not_founds);
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_noprefetch(size_t chunk_size, MemPool* pool, Filter* not_founds) {
         auto* key = reinterpret_cast<FixedSizeSliceKey*>(buffer);
 
         for (size_t i = 0; i < chunk_size; ++i) {
             if constexpr (compute_and_allocate) {
-                this->hash_set.insert(key[i]);
+                if constexpr (mark_new) {
+                    (*not_founds)[i] = this->hash_set.insert(key[i]).second;
+                } else {
+                    this->hash_set.insert(key[i]);
+                }
             } else {
                 (*not_founds)[i] = !this->hash_set.contains(key[i]);
             }
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_prefetch(size_t chunk_size, MemPool* pool, Filter* not_founds) {
         auto* keys = reinterpret_cast<FixedSizeSliceKey*>(buffer);
         AGG_HASH_SET_PRECOMPUTE_HASH_VALS();
@@ -714,7 +808,11 @@ struct AggHashSetOfSerializedKeyFixedSize : public AggHashSet<HashSet, AggHashSe
         for (size_t i = 0; i < chunk_size; ++i) {
             AGG_HASH_SET_PREFETCH_HASH_VAL();
             if constexpr (compute_and_allocate) {
-                this->hash_set.emplace_with_hash(hashes[i], keys[i]);
+                if constexpr (mark_new) {
+                    (*not_founds)[i] = this->hash_set.emplace_with_hash(hashes[i], keys[i]).second;
+                } else {
+                    this->hash_set.emplace_with_hash(hashes[i], keys[i]);
+                }
             } else {
                 (*not_founds)[i] = this->hash_set.find(keys[i], hashes[i]) == this->hash_set.end();
             }
@@ -779,9 +877,9 @@ struct AggHashSetCompressedFixedSize : public AggHashSet<HashSet, AggHashSetComp
     // Elements queried in HashSet will be added to HashSet
     // elements that cannot be queried are not processed,
     // and are mainly used in the first stage of two-stage aggregation when aggr reduction is low
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     void build_set(size_t chunk_size, const Columns& key_columns, MemPool* pool, Filter* not_founds) {
-        if constexpr (!compute_and_allocate) {
+        if constexpr (!compute_and_allocate || mark_new) {
             DCHECK(not_founds);
             not_founds->assign(chunk_size, 0);
         }
@@ -791,15 +889,15 @@ struct AggHashSetCompressedFixedSize : public AggHashSet<HashSet, AggHashSetComp
         bitcompress_serialize(key_columns, bases, offsets, chunk_size, sizeof(FixedSizeSliceKey), fixed_keys.data());
 
         if constexpr (is_no_prefetch_set<HashSet>) {
-            this->template build_set_noprefetch<compute_and_allocate>(chunk_size, pool, not_founds);
-        } else if (this->hash_set.bucket_count() < prefetch_threhold) {
-            this->template build_set_noprefetch<compute_and_allocate>(chunk_size, pool, not_founds);
+            this->template build_set_noprefetch<compute_and_allocate, mark_new>(chunk_size, pool, not_founds);
+        } else if (!agg_should_prefetch_table(this->hash_set)) {
+            this->template build_set_noprefetch<compute_and_allocate, mark_new>(chunk_size, pool, not_founds);
         } else {
-            this->template build_set_prefetch<compute_and_allocate>(chunk_size, pool, not_founds);
+            this->template build_set_prefetch<compute_and_allocate, mark_new>(chunk_size, pool, not_founds);
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_prefetch(size_t chunk_size, MemPool* pool, Filter* not_founds) {
         auto* keys = reinterpret_cast<FixedSizeSliceKey*>(fixed_keys.data());
         AGG_HASH_SET_PRECOMPUTE_HASH_VALS();
@@ -807,18 +905,26 @@ struct AggHashSetCompressedFixedSize : public AggHashSet<HashSet, AggHashSetComp
         for (size_t i = 0; i < chunk_size; ++i) {
             AGG_HASH_SET_PREFETCH_HASH_VAL();
             if constexpr (compute_and_allocate) {
-                this->hash_set.emplace_with_hash(hashes[i], keys[i]);
+                if constexpr (mark_new) {
+                    (*not_founds)[i] = this->hash_set.emplace_with_hash(hashes[i], keys[i]).second;
+                } else {
+                    this->hash_set.emplace_with_hash(hashes[i], keys[i]);
+                }
             } else {
                 (*not_founds)[i] = this->hash_set.find(keys[i], hashes[i]) == this->hash_set.end();
             }
         }
     }
 
-    template <bool compute_and_allocate>
+    template <bool compute_and_allocate, bool mark_new = false>
     ALWAYS_NOINLINE void build_set_noprefetch(size_t chunk_size, MemPool* pool, Filter* not_founds) {
         for (size_t i = 0; i < chunk_size; ++i) {
             if constexpr (compute_and_allocate) {
-                this->hash_set.insert(fixed_keys[i]);
+                if constexpr (mark_new) {
+                    (*not_founds)[i] = this->hash_set.insert(fixed_keys[i]).second;
+                } else {
+                    this->hash_set.insert(fixed_keys[i]);
+                }
             } else {
                 (*not_founds)[i] = !this->hash_set.contains(fixed_keys[i]);
             }

@@ -17,6 +17,7 @@ package com.starrocks.server;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.starrocks.alter.MaterializedViewHandler;
 import com.starrocks.binlog.BinlogConfig;
 import com.starrocks.catalog.ColocateTableIndex;
 import com.starrocks.catalog.Column;
@@ -39,6 +40,7 @@ import com.starrocks.catalog.RangePartitionInfo;
 import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableIndexes;
+import com.starrocks.catalog.TableProperty;
 import com.starrocks.catalog.constraint.ForeignKeyConstraint;
 import com.starrocks.catalog.constraint.UniqueConstraint;
 import com.starrocks.common.AnalysisException;
@@ -46,12 +48,14 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
+import com.starrocks.common.util.ColocatePropertyInfo;
 import com.starrocks.common.util.DynamicPartitionUtil;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.Util;
 import com.starrocks.lake.DataCacheInfo;
 import com.starrocks.lake.LakeTable;
 import com.starrocks.lake.StorageInfo;
+import com.starrocks.lake.compaction.CompactionControlScheduler;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.FeNameFormat;
 import com.starrocks.sql.analyzer.IndexAnalyzer;
@@ -79,7 +83,6 @@ import com.starrocks.thrift.TCompressionType;
 import com.starrocks.thrift.TPersistentIndexType;
 import com.starrocks.thrift.TPrimaryKeyEncodingType;
 import com.starrocks.thrift.TStorageType;
-import com.starrocks.thrift.TTabletType;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -339,6 +342,32 @@ public class OlapTableFactory implements AbstractTableFactory {
                 table.setBloomFilterInfo(bfColumnIds, bfFpp);
 
                 IndexAnalyzer.analyseBfWithNgramBf(table, new HashSet<>(stmt.getIndexes()), bfColumnIds);
+
+                // analyze compression dict columns
+                Map<String, Integer> zstdCompressionPageSizes =
+                        PropertyAnalyzer.analyzeZstdCompressionColumnPageSizes(properties, baseSchema);
+                Set<String> zstdCompressionColumns =
+                        zstdCompressionPageSizes == null ? null : zstdCompressionPageSizes.keySet();
+                if (zstdCompressionColumns != null && zstdCompressionColumns.isEmpty()) {
+                    zstdCompressionColumns = null;
+                }
+                Set<ColumnId> zstdCompressionColumnIds = null;
+                Map<ColumnId, Integer> zstdCompressionPageSizeIds = null;
+                if (zstdCompressionColumns != null && !zstdCompressionColumns.isEmpty()) {
+                    zstdCompressionColumnIds = Sets.newTreeSet(ColumnId.CASE_INSENSITIVE_ORDER);
+                    zstdCompressionColumnIds.addAll(
+                            zstdCompressionColumns.stream().map(ColumnId::create).collect(Collectors.toSet()));
+                    zstdCompressionPageSizeIds = Maps.newHashMap();
+                    for (Map.Entry<String, Integer> entry : zstdCompressionPageSizes.entrySet()) {
+                        if (entry.getValue() != null && entry.getValue() > 0) {
+                            zstdCompressionPageSizeIds.put(ColumnId.create(entry.getKey()), entry.getValue());
+                        }
+                    }
+                    if (zstdCompressionPageSizeIds.isEmpty()) {
+                        zstdCompressionPageSizeIds = null;
+                    }
+                }
+                table.setZstdCompressionColumns(zstdCompressionColumnIds, zstdCompressionPageSizeIds);
             } catch (AnalysisException e) {
                 throw new DdlException(e.getMessage());
             }
@@ -382,25 +411,18 @@ public class OlapTableFactory implements AbstractTableFactory {
                 }
             }
             if (table.isCloudNativeTable() && table.getKeysType() == KeysType.PRIMARY_KEYS) {
-                TPersistentIndexType persistentIndexType;
-                try {
-                    persistentIndexType = PropertyAnalyzer.analyzePersistentIndexType(properties);
-                } catch (AnalysisException e) {
-                    throw new DdlException(e.getMessage());
+                // Shared-data primary key tables only support the cloud-native persistent index.
+                // The local-disk persistent index and the in-memory index are deprecated: reject an
+                // explicit LOCAL (or any non-CLOUD_NATIVE) request, and force CLOUD_NATIVE regardless
+                // of enable_cloud_native_persistent_index_by_default. Consume the property from the map
+                // so it is not later flagged as an unknown property.
+                String specifiedType = properties == null ? null :
+                        properties.remove(PropertyAnalyzer.PROPERTIES_PERSISTENT_INDEX_TYPE);
+                if (specifiedType != null && !TableProperty.CLOUD_NATIVE_INDEX_TYPE.equalsIgnoreCase(specifiedType)) {
+                    throw new DdlException("Only cloud native persistent index (persistent_index_type = " +
+                            "CLOUD_NATIVE) is supported for shared-data primary key tables, but got: " + specifiedType);
                 }
-                // Judge there are whether compute nodes without storagePath or not.
-                // Cannot create cloud native table with persistent_index = true when ComputeNode without storagePath
-                Set<Long> cnUnSetStoragePath =
-                        GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getAvailableComputeNodeIds().
-                                stream()
-                                .filter(id -> !GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getComputeNode(id).
-                                        isSetStoragePath()).collect(Collectors.toSet());
-                if (cnUnSetStoragePath.size() != 0 && persistentIndexType == TPersistentIndexType.LOCAL) {
-                    // Check CN storage path when using local persistent index
-                    throw new DdlException("Cannot create cloud native table with local persistent index" +
-                            "when ComputeNode without storage_path, nodeId:" + cnUnSetStoragePath);
-                }
-                table.setPersistentIndexType(persistentIndexType);
+                table.setPersistentIndexType(TPersistentIndexType.CLOUD_NATIVE);
             }
 
             if (table.isCloudNativeTable()) {
@@ -483,6 +505,18 @@ public class OlapTableFactory implements AbstractTableFactory {
                 throw new DdlException(e.getMessage());
             }
 
+            if (properties != null && properties.containsKey(PropertyAnalyzer.PROPERTIES_TABLET_RESHARD_TARGET_SIZE)) {
+                if (!table.isRangeDistribution()) {
+                    throw new DdlException(PropertyAnalyzer.TABLET_RESHARD_TARGET_SIZE_RANGE_ONLY_MSG);
+                }
+                String value = properties.remove(PropertyAnalyzer.PROPERTIES_TABLET_RESHARD_TARGET_SIZE);
+                try {
+                    table.setTabletReshardTargetSize(PropertyAnalyzer.analyzeTableTabletReshardTargetSize(value, false));
+                } catch (SemanticException e) {
+                    throw new DdlException(e.getMessage(), e);
+                }
+            }
+
             try {
                 long mutableBucketNum = PropertyAnalyzer.analyzeLongProp(properties,
                         PropertyAnalyzer.PROPERTIES_MUTABLE_BUCKET_NUM, 0);
@@ -499,27 +533,53 @@ public class OlapTableFactory implements AbstractTableFactory {
                 table.setEnableLoadProfile(true);
             }
 
-            if (PropertyAnalyzer.analyzeBooleanProp(properties,
-                    PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_COLLECT_ON_FIRST_LOAD, true)) {
-                table.setEnableStatisticCollectOnFirstLoad(true);
-            } else {
-                table.setEnableStatisticCollectOnFirstLoad(false);
+            if (properties != null &&
+                    properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_COLLECT_ON_FIRST_LOAD)) {
+                table.setEnableStatisticCollectOnFirstLoad(PropertyAnalyzer.analyzeBooleanProp(properties,
+                        PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_COLLECT_ON_FIRST_LOAD, true));
+            }
+
+            if (properties != null &&
+                    properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT)) {
+                try {
+                    table.setEnableStatisticAutoCollect(PropertyAnalyzer.analyzeBooleanPropStrictly(properties,
+                            PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT, true));
+                } catch (SemanticException e) {
+                    throw new DdlException(e.getMessage(), e);
+                }
+            }
+
+            if (properties != null && properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG)) {
+                if (!table.isCloudNativeTable()) {
+                    throw new DdlException("Property " + PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG +
+                            " can only be set for cloud native tables");
+                }
+                try {
+                    table.setEnableTabletWriteLog(PropertyAnalyzer.analyzeBooleanPropStrictly(properties,
+                            PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, false));
+                } catch (SemanticException e) {
+                    throw new DdlException(e.getMessage(), e);
+                }
             }
 
             try {
-                table.setBaseCompactionForbiddenTimeRanges(PropertyAnalyzer.analyzeBaseCompactionForbiddenTimeRanges(properties));
+                String forbiddenTimeRanges = PropertyAnalyzer.analyzeBaseCompactionForbiddenTimeRanges(properties);
+                CompactionControlScheduler.toQuartzExpression(forbiddenTimeRanges);
+                table.setBaseCompactionForbiddenTimeRanges(forbiddenTimeRanges);
                 if (!table.getBaseCompactionForbiddenTimeRanges().isEmpty()) {
                     if (table instanceof OlapTable) {
                         OlapTable olapTable = (OlapTable) table;
                         if (olapTable.getKeysType() == KeysType.PRIMARY_KEYS
-                                || olapTable.isCloudNativeTableOrMaterializedView()) {
+                                && !olapTable.isCloudNativeTableOrMaterializedView()) {
                             throw new SemanticException("Property " +
                                     PropertyAnalyzer.PROPERTIES_BASE_COMPACTION_FORBIDDEN_TIME_RANGES +
-                                    " not support primary keys table or cloud native table");
+                                    " not support shared-nothing primary keys table");
                         }
                     }
-                    GlobalStateMgr.getCurrentState().getCompactionControlScheduler().updateTableForbiddenTimeRanges(
-                            table.getId(), table.getBaseCompactionForbiddenTimeRanges());
+                    if (!table.isCloudNativeTableOrMaterializedView()) {
+                        GlobalStateMgr.getCurrentState().getCompactionControlScheduler().updateTableForbiddenTimeRanges(
+                                table.getId(), forbiddenTimeRanges);
+                    }
                 }
                 if (properties != null) {
                     properties.remove(PropertyAnalyzer.PROPERTIES_BASE_COMPACTION_FORBIDDEN_TIME_RANGES);
@@ -577,9 +637,8 @@ public class OlapTableFactory implements AbstractTableFactory {
                 }
             }
 
-            TTabletType tabletType = TTabletType.TABLET_TYPE_DISK;
             try {
-                tabletType = PropertyAnalyzer.analyzeTabletType(properties);
+                PropertyAnalyzer.analyzeTabletType(properties);
             } catch (AnalysisException e) {
                 throw new DdlException(e.getMessage());
             }
@@ -689,17 +748,6 @@ public class OlapTableFactory implements AbstractTableFactory {
                         shortKeyColumnCount, baseIndexStorageType, keysType, null);
             }
 
-            // check colocation properties and set up colocate group before tablet creation.
-            // Must be after setIndexMeta because range colocate needs baseIndexMeta to resolve sort key columns.
-            String colocateGroup = PropertyAnalyzer.analyzeColocate(properties);
-            if (StringUtils.isNotEmpty(colocateGroup)) {
-                if (!distributionInfo.supportColocate()) {
-                    throw new DdlException("random distribution does not support 'colocate_with'");
-                }
-
-                colocateTableIndex.addTableToGroup(db, table, colocateGroup, false /* afterTabletCreation */);
-            }
-
             for (AlterClause alterClause : stmt.getRollupAlterClauseList()) {
                 AddRollupClause addRollupClause = (AddRollupClause) alterClause;
 
@@ -722,6 +770,32 @@ public class OlapTableFactory implements AbstractTableFactory {
                 long rollupIndexMetaId = metastore.getNextId();
                 table.setIndexMeta(rollupIndexMetaId, addRollupClause.getRollupName(), rollupColumns, schemaVersion,
                         rollupSchemaHash, rollupShortKeyColumnCount, rollupIndexStorageType, keysType);
+            }
+
+            // check colocation properties and set up colocate group before tablet creation.
+            // Must be after setIndexMeta because range colocate needs baseIndexMeta to resolve sort key columns,
+            // and after the rollup index metas are set: the sort key of every rollup of a range table must start
+            // with the table's colocate columns, and it is checked before the table joins the group so that a
+            // rejected CREATE TABLE leaves no member behind. The base colocate columns are checked against the
+            // group by addTableToGroup; a rollup column is a copy of its base column.
+            String colocateGroup = PropertyAnalyzer.analyzeColocate(properties);
+            if (StringUtils.isNotEmpty(colocateGroup)) {
+                if (!distributionInfo.supportColocate()) {
+                    throw new DdlException("random distribution does not support 'colocate_with'");
+                }
+                if (table.isRangeDistribution() && !stmt.getRollupAlterClauseList().isEmpty()) {
+                    List<Column> colocateColumns = MetaUtils.getRangeColocateColumns(table,
+                            ColocatePropertyInfo.of(colocateGroup).getColocateColumnNames());
+                    for (AlterClause alterClause : stmt.getRollupAlterClauseList()) {
+                        String rollupName = ((AddRollupClause) alterClause).getRollupName();
+                        List<Column> routingColumns = MetaUtils.getRangeDistributionColumns(table,
+                                table.getIndexMetaIdByName(rollupName));
+                        MaterializedViewHandler.checkRangeColocateRollupPrefix(colocateColumns, rollupName,
+                                routingColumns);
+                    }
+                }
+
+                colocateTableIndex.addTableToGroup(db, table, colocateGroup, false /* afterTabletCreation */);
             }
 
             // analyze version info
@@ -758,6 +832,14 @@ public class OlapTableFactory implements AbstractTableFactory {
             if (properties != null && properties.containsKey(PropertyAnalyzer.PROPERTIES_PARTITION_LIVE_NUMBER)) {
                 int partitionLiveNumber = PropertyAnalyzer.analyzePartitionLiveNumber(properties, true);
                 table.setPartitionLiveNumber(partitionLiveNumber);
+            }
+
+            // load initial open partition number
+            if (properties != null
+                    && properties.containsKey(PropertyAnalyzer.PROPERTIES_LOAD_INITIAL_OPEN_PARTITION_NUMBER)) {
+                int loadInitialOpenPartitionNumber =
+                        PropertyAnalyzer.analyzeLoadInitialOpenPartitionNumber(properties, true);
+                table.setLoadInitialOpenPartitionNumber(loadInitialOpenPartitionNumber);
             }
 
             // analyze partition ttl duration
@@ -927,37 +1009,62 @@ public class OlapTableFactory implements AbstractTableFactory {
         }
 
         try {
-            boolean enableFlatJson = PropertyAnalyzer.analyzeBooleanProp(properties,
-                    PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE, false);
+            // Use the same analyzers the ALTER path uses (AlterTableClauseAnalyzer and
+            // SchemaChangeHandler.updateFlatJsonMeta) so CREATE and ALTER accept exactly the same
+            // values and report the same message. The generic analyzeBooleanProp/analyzerDoubleProp/
+            // analyzeIntProp helpers used here before only parse, they do not range-check, so
+            // CREATE TABLE stored values ALTER TABLE rejects -- e.g. a negative flat_json.column.max,
+            // which JsonPathDeriver::_finalize() reads as "no limit" (_max_column > 0 ? _max_column
+            // : SIZE_MAX), the opposite of what the user asked for.
+            boolean enableFlatJson = PropertyAnalyzer.analyzeFlatJsonEnabled(properties);
 
             // Check if other flat JSON properties are set when flat_json.enable is false
-            if (!enableFlatJson && (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR) ||
-                    properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR) ||
-                    properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX))) {
+            if (!enableFlatJson && PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
                 throw new DdlException("flat JSON configuration must be set after enabling flat JSON.");
             }
 
-            double flatJsonNullFactor = PropertyAnalyzer.analyzerDoubleProp(properties,
-                    PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR, Config.flat_json_null_factor);
-            double flatJsonSparsityFactory = PropertyAnalyzer.analyzerDoubleProp(properties,
-                    PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR, Config.flat_json_sparsity_factory);
-            int flatJsonColumnMax = PropertyAnalyzer.analyzeIntProp(properties,
-                    PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX, Config.flat_json_column_max);
+            double flatJsonNullFactor =
+                    properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR)
+                            ? PropertyAnalyzer.analyzeFlatJsonNullFactor(properties)
+                            : Config.flat_json_null_factor;
+            double flatJsonSparsityFactory =
+                    properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR)
+                            ? PropertyAnalyzer.analyzeFlatJsonSparsityFactor(properties)
+                            : Config.flat_json_sparsity_factory;
+            int flatJsonColumnMax =
+                    properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)
+                            ? PropertyAnalyzer.analyzeFlatJsonColumnMax(properties)
+                            : Config.flat_json_column_max;
+            boolean zeroNullSlots = properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS)
+                    && PropertyAnalyzer.analyzeFlatJsonZeroNullSlots(properties);
+
+            // The analyzers above only read. Drop the keys they consumed, as the generic helpers
+            // did, so the leftover "Unknown properties" check still passes.
+            removeFlatJsonProperties(properties);
 
             FlatJsonConfig flatJsonConfig = new FlatJsonConfig(enableFlatJson, flatJsonNullFactor,
                     flatJsonSparsityFactory, flatJsonColumnMax);
+            flatJsonConfig.setZeroNullSlots(zeroNullSlots);
 
             table.setFlatJsonConfig(flatJsonConfig);
             LOG.info("create table {} set flat json config: {}", tableName, flatJsonConfig.toString());
-        } catch (AnalysisException e) {
-            throw new DdlException("Failed to process flat JSON configuration: " + e.getMessage(), e);
+        } catch (SemanticException e) {
+            // Report the analyzer's message verbatim, so CREATE and ALTER read the same, but as a
+            // DdlException: createTable() only unwinds (and unbinds the storage volume) for that.
+            throw new DdlException(e.getMessage(), e);
         }
     }
 
     private boolean hasFlatJsonProperties(Map<String, String> properties) {
         return properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX);
+                PropertyAnalyzer.containsFlatJsonTuningProperty(properties);
+    }
+
+    private void removeFlatJsonProperties(Map<String, String> properties) {
+        properties.remove(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE);
+        properties.remove(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR);
+        properties.remove(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR);
+        properties.remove(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX);
+        properties.remove(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS);
     }
 }

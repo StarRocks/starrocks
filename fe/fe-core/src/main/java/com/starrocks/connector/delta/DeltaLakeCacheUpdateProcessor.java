@@ -33,6 +33,14 @@ public class DeltaLakeCacheUpdateProcessor implements CacheUpdateProcessor {
         cachingMetastore.refreshTable(dbName, table.getName(), onlyCachedPartitions);
     }
 
+    public void invalidateTable(String dbName, String tableName) {
+        cachingMetastore.invalidateTable(dbName, tableName);
+    }
+
+    public boolean refreshDeletedTable(String dbName, String tableName) {
+        return cachingMetastore.refreshDeletedTable(dbName, tableName);
+    }
+
     @Override
     public Set<DatabaseTableName> getCachedTableNames() {
         return cachingMetastore.getCachedTableNames();

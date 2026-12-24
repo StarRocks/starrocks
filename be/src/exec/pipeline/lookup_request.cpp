@@ -24,60 +24,26 @@
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "column/column_helper.h"
+#include "column/serde/column_array_serde.h"
+#include "column/sorting/sort_permute.h"
+#include "column/sorting/sorting.h"
 #include "column/vectorized_fwd.h"
 #include "common/object_pool.h"
 #include "common/runtime_profile.h"
-#include "compute_env/sorting/sort_permute.h"
-#include "compute_env/sorting/sorting.h"
-#include "connector/hive_connector.h"
+#include "connector/hive/hive_connector.h"
+#include "connector/hive/iceberg_global_late_materialization_context.h"
 #include "exec/pipeline/lookup_operator.h"
 #include "exec/pipeline/query_context.h"
-#include "exec/pipeline/scan/glm_manager.h"
 #include "exprs/expr_executor.h"
 #include "exprs/expr_factory.h"
+#include "runtime/chunk_accumulator.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
-#include "serde/column_array_serde.h"
-#include "storage/chunk_helper.h"
-#include "storage/primitive/range.h"
+#include "storage_primitive/range.h"
 
 namespace starrocks::pipeline {
 
 DEFINE_FAIL_POINT(lookup_request_failed);
-
-// Copy the prepared request columns into the execution chunk so the local
-// lookup operator can execute without additional marshaling.
-Status LocalLookUpRequestContext::collect_input_columns(ChunkPtr chunk) {
-    // put all related columns into chunk, include source_id column and other related columns
-    size_t num_rows = fetch_ctx->request_chunk->num_rows();
-    for (const auto& [slot_id, idx] : fetch_ctx->request_chunk->get_slot_id_to_index_map()) {
-        auto src_col = fetch_ctx->request_chunk->get_column_by_index(idx);
-        auto dst_col = chunk->get_column_by_slot_id(slot_id)->as_mutable_raw_ptr();
-        dst_col->append(*src_col, 0, num_rows);
-    }
-    chunk->check_or_die();
-    return Status::OK();
-}
-StatusOr<size_t> LocalLookUpRequestContext::fill_response(const ChunkPtr& result_chunk,
-                                                          const std::vector<SlotDescriptor*>& slots,
-                                                          size_t start_offset) {
-    size_t num_rows = fetch_ctx->request_chunk->num_rows();
-    for (const auto& slot : slots) {
-        auto src_col = result_chunk->get_column_by_slot_id(slot->id());
-        auto dst_col = src_col->clone_empty();
-        dst_col->append(*src_col, start_offset, num_rows);
-        DCHECK(!fetch_ctx->response_columns.contains(slot->id()))
-                << "slot id: " << slot->id() << " already exists in response columns";
-        fetch_ctx->response_columns[slot->id()] = std::move(dst_col);
-    }
-    return num_rows;
-}
-
-void LocalLookUpRequestContext::callback(const Status& status) {
-    if (auto unit = fetch_ctx->unit.lock(); unit != nullptr) {
-        unit->finished_request_num++;
-    }
-}
 
 // Deserialize remote request payload into a reusable chunk for processing.
 Status RemoteLookUpRequestContext::collect_input_columns(ChunkPtr chunk) {
@@ -554,7 +520,7 @@ StatusOr<ChunkPtr> IcebergV3LookUpTask::_get_data_from_storage(
 
         // Build HiveDataSource for this scan range
         auto glm_ctx = down_cast<IcebergGlobalLateMaterilizationContext*>(
-                state->query_ctx()->global_late_materialization_ctx_mgr()->get_ctx(_ctx->scan_id));
+                state->query_runtime_state()->global_late_materialization_ctx_mgr()->get_ctx(_ctx->scan_id));
         if (glm_ctx == nullptr) {
             return Status::InternalError("GlobalLateMaterilizationContext not found for scan_id: " +
                                          std::to_string(_ctx->scan_id));
@@ -562,7 +528,7 @@ StatusOr<ChunkPtr> IcebergV3LookUpTask::_get_data_from_storage(
         auto hdfs_scan_node = glm_ctx->hdfs_scan_node;
         hdfs_scan_node.tuple_id = _ctx->request_tuple_id;
 
-        auto provider = std::make_unique<connector::HiveDataSourceProvider>(nullptr, _ctx->scan_id, hdfs_scan_node);
+        auto provider = std::make_unique<connector::HiveDataSourceProvider>(_ctx->scan_id, hdfs_scan_node);
         const auto& scan_range = glm_ctx->get_hdfs_scan_range(scan_range_id);
         auto data_source = std::make_shared<connector::HiveDataSource>(provider.get(), scan_range);
         data_source->set_runtime_profile(_ctx->profile);
@@ -580,25 +546,32 @@ StatusOr<ChunkPtr> IcebergV3LookUpTask::_get_data_from_storage(
                 break;
             }
 
-            // Accumulate data from multiple chunks, excluding row_id columns
+            // Accumulate data from multiple chunks. Keep the row_id column and tag every row with its
+            // scan range: process() orders the rows by (scan_range_id, row_id) to pair them with the
+            // requests, because neither the file order nor the scan range iteration order follows it.
+            auto scan_range_id_col = Int32Column::create(chunk->num_rows(), scan_range_id);
             if (result_chunk == nullptr) {
                 result_chunk = std::make_shared<Chunk>();
                 for (const auto& [slot_id, idx] : chunk->get_slot_id_to_index_map()) {
-                    if (slot_id == _ctx->lookup_ref_slot_ids[0] || slot_id == _ctx->lookup_ref_slot_ids[1]) {
+                    if (slot_id == _ctx->lookup_ref_slot_ids[0]) {
                         continue;
                     }
                     auto src_col = chunk->get_column_by_index(idx);
                     result_chunk->append_column(std::move(src_col), slot_id);
                 }
+                result_chunk->append_column(std::move(scan_range_id_col), _ctx->lookup_ref_slot_ids[0]);
             } else {
                 for (const auto& [slot_id, idx] : chunk->get_slot_id_to_index_map()) {
-                    if (slot_id == _ctx->lookup_ref_slot_ids[0] || slot_id == _ctx->lookup_ref_slot_ids[1]) {
+                    if (slot_id == _ctx->lookup_ref_slot_ids[0]) {
                         continue;
                     }
                     auto src_col = chunk->get_column_by_index(idx);
                     auto dst_col = result_chunk->get_column_by_slot_id(slot_id)->as_mutable_raw_ptr();
                     dst_col->append(*src_col, 0, chunk->num_rows());
                 }
+                result_chunk->get_column_by_slot_id(_ctx->lookup_ref_slot_ids[0])
+                        ->as_mutable_raw_ptr()
+                        ->append(*scan_range_id_col, 0, chunk->num_rows());
             }
         } while (true);
         data_source->close(state);
@@ -620,6 +593,20 @@ Status IcebergV3LookUpTask::process(RuntimeState* state, const ChunkPtr& request
     ASSIGN_OR_RETURN(auto sorted_chunk,
                      _calculate_row_id_range(state, request_chunk, &row_id_ranges, &replicated_offsets));
     ASSIGN_OR_RETURN(auto result_chunk, _get_data_from_storage(state, {}, row_id_ranges));
+
+    // sorted_chunk is ordered by (scan_range_id, row_id) with duplicates collapsed, while storage returns
+    // each file's rows in file order and the scan ranges in hash-map order. A file's row ids need not
+    // ascend with the row position (an UPDATE or a sorted rewrite keeps each row's original _row_id), so
+    // order the fetched rows by the same key before pairing them with the requests by position.
+    const size_t expected_rows = replicated_offsets.empty() ? sorted_chunk->num_rows() : replicated_offsets.size() - 1;
+    if (result_chunk == nullptr || result_chunk->num_rows() != expected_rows) {
+        return Status::InternalError(fmt::format("Iceberg lookup fetched {} rows for {} requested row ids",
+                                                 result_chunk == nullptr ? 0 : result_chunk->num_rows(),
+                                                 expected_rows));
+    }
+    ASSIGN_OR_RETURN(result_chunk, _sort_chunk(state, result_chunk,
+                                               {result_chunk->get_column_by_slot_id(_ctx->lookup_ref_slot_ids[0]),
+                                                result_chunk->get_column_by_slot_id(_ctx->lookup_ref_slot_ids[1])}));
 
     {
         auto unordered_position_column = sorted_chunk->get_column_by_slot_id(Chunk::SORT_ORDINAL_COLUMN_SLOT_ID);
@@ -781,7 +768,7 @@ auto NativeLookUpTask::_build_row_id_range(RuntimeState* state, const Columns& r
     std::vector<RowLocatorTuple> locators;
 
     if (num_rows == 0) {
-        return Status::OK();
+        return locators;
     }
 
     int64_t cur_tablet = tablet_ids[0];
@@ -862,7 +849,7 @@ auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, co
 
     // acquire global late materialization context
     auto scan_id = _ctx->scan_id;
-    auto glm_ctx = state->query_ctx()->global_late_materialization_ctx_mgr()->get_ctx(_ctx->scan_id);
+    auto glm_ctx = state->query_runtime_state()->global_late_materialization_ctx_mgr()->get_ctx(_ctx->scan_id);
     if (glm_ctx == nullptr) {
         return Status::InternalError("GlobalLateMaterilizationContext not found for scan_id: " +
                                      std::to_string(scan_id));

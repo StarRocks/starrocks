@@ -17,17 +17,17 @@
 #include <unordered_map>
 
 #include "gtest/gtest.h"
-#include "storage/primitive/aggregate_type.h"
-#include "storage/primitive/edit_version.h"
-#include "storage/primitive/flat_json_config.h"
-#include "storage/primitive/primary_key_encoding_types.h"
-#include "storage/primitive/storage_enums.h"
-#include "storage/primitive/storage_ids.h"
-#include "storage/primitive/storage_stats.h"
-#include "storage/primitive/storage_version.h"
-#include "storage/primitive/type_utils.h"
-#include "storage/primitive/vector_search_option.h"
-#include "storage/primitive/zone_map_detail.h"
+#include "storage_primitive/aggregate_type.h"
+#include "storage_primitive/edit_version.h"
+#include "storage_primitive/flat_json_config.h"
+#include "storage_primitive/primary_key_encoding_types.h"
+#include "storage_primitive/storage_enums.h"
+#include "storage_primitive/storage_ids.h"
+#include "storage_primitive/storage_stats.h"
+#include "storage_primitive/storage_version.h"
+#include "storage_primitive/type_utils.h"
+#include "storage_primitive/vector_search_option.h"
+#include "storage_primitive/zone_map_detail.h"
 
 namespace starrocks {
 
@@ -107,7 +107,6 @@ TEST(StorageValueTypesTest, PrimitiveEnumHelpers) {
     EXPECT_TRUE(is_compaction(READER_CUMULATIVE_COMPACTION));
     EXPECT_FALSE(is_compaction(READER_QUERY));
 
-    EXPECT_EQ(OLAP_MATERIALIZE_TYPE_COUNT, 4);
     EXPECT_EQ(PUSH_NORMAL_V2, 4);
 }
 
@@ -136,6 +135,51 @@ TEST(StorageValueTypesTest, StatisticsDefaultToZero) {
     EXPECT_TRUE(reader_stats.flat_json_hits.empty());
     EXPECT_EQ(0, writer_stats.bytes_write_remote);
     EXPECT_EQ(0, writer_stats.segment_count);
+}
+
+TEST(StorageValueTypesTest, AddRemoteIoWaits) {
+    OlapReaderStatistics from;
+    from.remote_io_queue_wait_ns = 10;
+    from.remote_io_fill_wait_ns = 20;
+    from.remote_io_fill_joins = 3;
+    OlapReaderStatistics total;
+    total.remote_io_queue_wait_ns = 1;
+    total.add_remote_io_waits(from);
+    total.merge_from(from);
+    EXPECT_EQ(21, total.remote_io_queue_wait_ns);
+    EXPECT_EQ(40, total.remote_io_fill_wait_ns);
+    EXPECT_EQ(6, total.remote_io_fill_joins);
+    EXPECT_EQ(0, total.io_ns_remote);
+}
+
+TEST(StorageValueTypesTest, MergeSegmentInitPhaseStatistics) {
+    // Parallel rowset readers contribute to an existing total. Neither an empty reader nor a later
+    // reader should reset or drop a phase that was already measured.
+    const auto phases = {
+            &OlapReaderStatistics::segment_init_prepare_ns,     &OlapReaderStatistics::rowid_range_filter_ns,
+            &OlapReaderStatistics::precomputed_range_filter_ns, &OlapReaderStatistics::tablet_range_filter_ns,
+            &OlapReaderStatistics::del_vector_apply_ns,         &OlapReaderStatistics::segment_init_finalize_ns};
+    OlapReaderStatistics total;
+    OlapReaderStatistics first;
+    OlapReaderStatistics second;
+    int64_t value = 1;
+    for (auto phase : phases) {
+        total.*phase = value;
+        first.*phase = value * 10;
+        second.*phase = value * 100;
+        ++value;
+    }
+    total.merge_from(first);
+    total.merge_from(OlapReaderStatistics{});
+    total.merge_from(second);
+
+    value = 1;
+    for (auto phase : phases) {
+        EXPECT_EQ(value * 111, total.*phase);
+        EXPECT_EQ(value * 10, first.*phase);
+        EXPECT_EQ(value * 100, second.*phase);
+        ++value;
+    }
 }
 
 TEST(StorageValueTypesTest, AggregateTypeStringSemantics) {
@@ -181,7 +225,7 @@ TEST(StorageValueTypesTest, FlatJsonConfigUpdateAndSerializationSemantics) {
     EXPECT_EQ(12, config.get_flat_json_max_column_max());
     EXPECT_EQ(
             "FlatJsonConfig{flat_json_enable=true, flat_json_null_factor=0.25, "
-            "flat_json_sparsity_factor=0.75, flat_json_max_column_max=12}",
+            "flat_json_sparsity_factor=0.75, flat_json_max_column_max=12, version=0, zero_null_slots=false}",
             config.to_string());
 
     FlatJsonConfigPB pb;
@@ -252,8 +296,9 @@ TEST(StorageValueTypesTest, VectorSearchOptionStoresAssignedValues) {
     option.vector_slot_id = 4;
     option.query_params = {{"metric_type", "l2"}};
     option.vector_range = 0.5;
+    option.has_vector_range = true;
     option.result_order = 1;
-    option.use_ivfpq = true;
+    option.refine_distance = true;
     option.pq_refine_factor = 2.5;
     option.k_factor = 1.5;
 
@@ -267,8 +312,9 @@ TEST(StorageValueTypesTest, VectorSearchOptionStoresAssignedValues) {
     EXPECT_EQ(4, option.vector_slot_id);
     EXPECT_EQ("l2", option.query_params["metric_type"]);
     EXPECT_DOUBLE_EQ(0.5, option.vector_range);
+    EXPECT_TRUE(option.has_vector_range);
     EXPECT_EQ(1, option.result_order);
-    EXPECT_TRUE(option.use_ivfpq);
+    EXPECT_TRUE(option.refine_distance);
     EXPECT_DOUBLE_EQ(2.5, option.pq_refine_factor);
     EXPECT_DOUBLE_EQ(1.5, option.k_factor);
 }

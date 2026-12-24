@@ -64,6 +64,7 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.lake.LakeTableHelper;
 import com.starrocks.load.loadv2.ManualLoadTxnCommitAttachment;
+import com.starrocks.load.routineload.KafkaProgress;
 import com.starrocks.load.routineload.RLTaskTxnCommitAttachment;
 import com.starrocks.memory.estimate.Estimator;
 import com.starrocks.metric.MetricRepo;
@@ -77,6 +78,9 @@ import com.starrocks.replication.ReplicationTxnCommitAttachment;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.FeNameFormat;
+import com.starrocks.task.AgentBatchTask;
+import com.starrocks.task.AgentTaskExecutor;
+import com.starrocks.task.ClearTransactionTask;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import io.opentelemetry.api.trace.Span;
@@ -98,8 +102,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.LongPredicate;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.validation.constraints.NotNull;
@@ -147,6 +153,10 @@ public class DatabaseTransactionMgr {
     private final Map<Long, TransactionState> idToRunningTransactionState = Maps.newHashMap();
     private final Map<Long, TransactionState> idToFinalStatusTransactionState = Maps.newHashMap();
     private final ArrayDeque<TransactionState> finalStatusTransactionStateDeque = new ArrayDeque<>();
+    // Size of idToFinalStatusTransactionState, refreshed under the write lock whenever the map changes, so
+    // that the historical_object_num metric can read it without taking the lock. It follows the map and not the
+    // deque: a transaction that failed to be cleaned has left the deque but is still held by the map.
+    private volatile int finalStatusTxnNum = 0;
 
     // store committed transactions' dependency relationships
     private final TransactionGraph transactionGraph = new TransactionGraph();
@@ -286,6 +296,23 @@ public class DatabaseTransactionMgr {
         }
     }
 
+    public TransactionState activateTransactionTable(long transactionId, long tableId)
+            throws TransactionNotFoundException {
+        writeLock();
+        try {
+            TransactionState transactionState = unprotectedGetTransactionState(transactionId);
+            if (transactionState == null || !transactionState.isRunning()) {
+                throw new TransactionNotFoundException(transactionId);
+            }
+            if (!transactionState.getTableIdList().contains(tableId)) {
+                transactionState.addTableIdList(tableId);
+            }
+            return transactionState;
+        } finally {
+            writeUnlock();
+        }
+    }
+
     private void checkLabel(String label, TUniqueId requestId)
             throws LabelAlreadyUsedException, DuplicatedRequestException {
         /*
@@ -337,10 +364,11 @@ public class DatabaseTransactionMgr {
                                    List<TabletCommitInfo> tabletCommitInfos,
                                    List<TabletFailInfo> tabletFailInfos,
                                    TxnCommitAttachment txnCommitAttachment,
-                                   boolean writeEditLog)
+                                   TransactionState.TxnPrepareMode txnPrepareMode)
             throws StarRocksException {
         Preconditions.checkNotNull(tabletCommitInfos, "tabletCommitInfos is null");
         Preconditions.checkNotNull(tabletFailInfos, "tabletFailInfos is null");
+        Preconditions.checkNotNull(txnPrepareMode, "txnPrepareMode is null");
         // 1. check status
         // the caller method already own db lock, we do not obtain db lock here
         Database db = globalStateMgr.getLocalMetastore().getDb(dbId);
@@ -348,13 +376,16 @@ public class DatabaseTransactionMgr {
             throw new MetaNotFoundException("could not find db [" + dbId + "]");
         }
 
-        TransactionState transactionState = getTransactionState(transactionId);
-        if (transactionState == null) {
+        TransactionState lockedState = getTransactionState(transactionId);
+        if (lockedState == null) {
             throw new TransactionNotFoundException(transactionId);
         }
 
-        transactionState.writeLock();
+        lockedState.writeLock();
         try {
+            // An abort (a rollback, a cancel, the timeout checker) may have run after the lookup above, so prepare
+            // the current state: preparing the looked-up copy would write PREPARED over the abort.
+            TransactionState transactionState = getLatestTransactionStateInTxnLock(transactionId, lockedState);
             if (transactionState.getTransactionStatus() == TransactionStatus.ABORTED) {
                 throw new TransactionCommitFailedException(transactionState.getReason());
             }
@@ -371,9 +402,16 @@ public class DatabaseTransactionMgr {
                 return;
             }
             // For compatible reason, the default behavior of empty load is still returning
-            // "No rows were imported from upstream" and abort transaction.
+            // "No rows were imported from upstream" and abort transaction. A shadow-rewrite txn is exempt
+            // too: an empty-partition range rewrite produces zero rows but must still commit so the flip
+            // can anchor an empty op_schema_change@W on that partition (the BE converter tolerates an empty
+            // source). Without this it would abort with ERR_NO_ROWS_IMPORTED and cancel the schema change.
+            // Kafka routine load must also commit successful empty batches carrying consumption progress:
+            // aborting them prevents the BE from committing the corresponding Kafka consumer-group offsets.
             if (Config.empty_load_as_error && tabletCommitInfos.isEmpty()
-                    && transactionState.getSourceType() != TransactionState.LoadJobSourceType.INSERT_STREAMING) {
+                    && transactionState.getSourceType() != TransactionState.LoadJobSourceType.INSERT_STREAMING
+                    && !transactionState.isShadowRewrite()
+                    && !canCommitEmptyKafkaRoutineLoad(transactionState, txnCommitAttachment)) {
                 throw new TransactionCommitFailedException(ERR_NO_ROWS_IMPORTED.formatErrorMsg());
             }
 
@@ -396,7 +434,7 @@ public class DatabaseTransactionMgr {
 
             List<TransactionStateListener> stateListeners = populateTransactionStateListeners(copiedState, db);
             for (TransactionStateListener listener : stateListeners) {
-                listener.preCommit(copiedState, tabletCommitInfos, tabletFailInfos);
+                listener.prePrepared(copiedState, tabletCommitInfos, tabletFailInfos);
             }
             copiedState.beforeStateTransform(TransactionStatus.PREPARED);
 
@@ -404,7 +442,7 @@ public class DatabaseTransactionMgr {
             if (copiedState.getTransactionStatus() == TransactionStatus.PREPARE) {
                 // update transaction state version
                 copiedState.setTransactionStatus(TransactionStatus.PREPARED);
-                copiedState.setPreparedTimeAndTimeout(System.currentTimeMillis(), preparedTimeoutMs);
+                copiedState.setPreparedTimeAndTimeout(System.currentTimeMillis(), preparedTimeoutMs, txnPrepareMode);
                 for (TransactionStateListener listener : stateListeners) {
                     listener.preWriteCommitLog(copiedState);
                 }
@@ -414,7 +452,7 @@ public class DatabaseTransactionMgr {
                 return;
             }
 
-            if (writeEditLog) {
+            if (txnPrepareMode == TransactionState.TxnPrepareMode.EXPLICIT_TWO_PHASE) {
                 persistTxnStateInTxnLevelLock(copiedState, wal -> {
                     writeLock();
                     try {
@@ -443,7 +481,7 @@ public class DatabaseTransactionMgr {
 
             LOG.debug("transaction:[{}] successfully prepare", copiedState);
         } finally {
-            transactionState.writeUnlock();
+            lockedState.writeUnlock();
         }
     }
 
@@ -470,12 +508,18 @@ public class DatabaseTransactionMgr {
             throw new MetaNotFoundException("could not find db [" + dbId + "]");
         }
 
-        TransactionState transactionState = getTransactionState(transactionId);
-        if (transactionState == null) {
+        TransactionState lockedState = getTransactionState(transactionId);
+        if (lockedState == null) {
             throw new TransactionNotFoundException(transactionId);
         }
-        transactionState.writeLock();
+        lockedState.writeLock();
+        // The callbacks that beforeStateTransform prepared, kept until afterStateTransform is about to run.
+        List<TxnStateChangeCallback> pendingCallbacks = null;
         try {
+            // A rollback sent together with this commit may have aborted the transaction after the lookup above.
+            // Commit the current state: committing the looked-up PREPARED copy would write COMMITTED over the abort,
+            // while the abort has told the backends to delete the load's txn logs and segments.
+            TransactionState transactionState = getLatestTransactionStateInTxnLock(transactionId, lockedState);
             if (transactionState.getTransactionStatus() == TransactionStatus.ABORTED) {
                 throw new TransactionCommitFailedException(transactionState.getReason());
             }
@@ -494,17 +538,24 @@ public class DatabaseTransactionMgr {
             txnSpan.addEvent("commit_start");
             txnSpan.setAttribute("tables", buildTableListString(db, transactionState));
 
+            List<TransactionStateListener> stateListeners = populateTransactionStateListeners(transactionState, db);
+            for (TransactionStateListener listener : stateListeners) {
+                listener.preCommit(transactionState);
+            }
+
             // before state transform
-            transactionState.beforeStateTransform(TransactionStatus.COMMITTED);
+            pendingCallbacks = transactionState.beforeStateTransform(TransactionStatus.COMMITTED);
             // COW
             TransactionState copiedState = new TransactionState(transactionState);
             Span unprotectedCommitSpan = TraceManager.startSpan("unprotectedCommitPreparedTransaction", txnSpan);
 
             // transaction state transform
             boolean txnOperated;
+            List<Long> leftOutDoubleWritePartitionIds = new ArrayList<>();
             writeLock();
             try {
-                txnOperated = unprotectedCommitPreparedTransaction(copiedState, db);
+                checkPartitionsStillEmptyForPlainInsert(copiedState, db);
+                txnOperated = unprotectedCommitPreparedTransaction(copiedState, db, leftOutDoubleWritePartitionIds);
             } finally {
                 writeUnlock();
             }
@@ -520,15 +571,22 @@ public class DatabaseTransactionMgr {
                     writeUnlock();
                 }
             });
+            // Not before the commit is logged: a commit that fails before and is retried can take a version above the
+            // rewrite version by then, and keep these partitions.
+            clearLeftOutDoubleWrites(copiedState, leftOutDoubleWritePartitionIds);
 
             txnSpan.setAttribute("num_partition", calculateNumPartitions(copiedState));
             unprotectedCommitSpan.end();
             // after state transform
+            List<TxnStateChangeCallback> preparedCallbacks = pendingCallbacks;
+            pendingCallbacks = null;
             try {
-                copiedState.afterStateTransform(TransactionStatus.COMMITTED, true, null);
+                copiedState.afterStateTransform(preparedCallbacks, TransactionStatus.COMMITTED, null);
             } catch (Throwable t) {
                 LOG.warn("transaction after state transform failed: {}", transactionState, t);
             }
+            // the commit went through, so the rows of the tablets it skipped are lost now
+            TxnStateLogUtils.logIgnoredTablets(copiedState);
 
             // 6. update nextVersion because of the failure of persistent transaction resulting in error version
             Span updateCatalogAfterCommittedSpan = TraceManager.startSpan("updateCatalogAfterCommitted", txnSpan);
@@ -540,8 +598,34 @@ public class DatabaseTransactionMgr {
             LOG.info("transaction:[{}] successfully committed", copiedState);
             return waiter;
         } finally {
-            transactionState.writeUnlock();
+            if (pendingCallbacks != null) {
+                lockedState.abandonStateTransform(pendingCallbacks, TransactionStatus.COMMITTED);
+            }
+            lockedState.writeUnlock();
         }
+    }
+
+    /**
+     * Returns the current state object of a transaction. Call it while holding the transaction's write lock, which
+     * the caller took on {@code lockedState}, the object it looked up before.
+     * <p>
+     * Every state change stores a new copy in the transaction maps, so the looked-up object can be replaced before
+     * the caller gets the lock: a concurrent abort, which does not take the table locks, may already have stored an
+     * ABORTED copy. All copies share one lock, so the map entry no longer changes while the caller holds it, and a
+     * caller that checks and copies the returned object cannot write its change over a newer state.
+     */
+    private TransactionState getLatestTransactionStateInTxnLock(long transactionId, TransactionState lockedState)
+            throws TransactionNotFoundException {
+        TransactionState latest = getTransactionState(transactionId);
+        if (latest == null) {
+            // Only a finished transaction leaves the maps, when it expires.
+            throw new TransactionNotFoundException(transactionId);
+        }
+        if (latest != lockedState) {
+            LOG.info("transaction {} changed from {} to {} before its lock was taken, using the current state",
+                    transactionId, lockedState.getTransactionStatus(), latest.getTransactionStatus());
+        }
+        return latest;
     }
 
     private String buildTableListString(Database db, TransactionState transactionState) {
@@ -585,7 +669,8 @@ public class DatabaseTransactionMgr {
                                                 @Nullable TxnCommitAttachment txnCommitAttachment)
             throws StarRocksException {
         prepareTransaction(transactionId, TransactionState.DEFAULT_PREPARED_TIMEOUT_MS,
-                tabletCommitInfos, tabletFailInfos, txnCommitAttachment, false);
+                tabletCommitInfos, tabletFailInfos, txnCommitAttachment,
+                TransactionState.TxnPrepareMode.INTERNAL_ONE_PHASE);
         return commitPreparedTransaction(transactionId);
     }
 
@@ -624,13 +709,47 @@ public class DatabaseTransactionMgr {
             transactionState.setTxnCommitAttachment(txnCommitAttachment);
         }
 
-        transactionState.writeLock();
+        // Keep a stable reference to the object whose writeLock we actually acquire,
+        // so the finally block always unlocks the same object. The local
+        // `transactionState` reference may be reassigned to `latest` below when a
+        // concurrent commit has replaced the map entry; unlocking that reassigned
+        // object (which this thread never locked) would throw IllegalMonitorStateException
+        // and leak the lock on the original object.
+        final TransactionState lockedState = transactionState;
+        lockedState.writeLock();
         TransactionState copiedState = null;
+        // The callbacks that beforeStateTransform prepared, kept until afterStateTransform is about to run.
+        List<TxnStateChangeCallback> pendingCallbacks = null;
         try {
+            // Re-fetch the latest TransactionState under writeLock. Between releasing
+            // readLock above and acquiring writeLock here, a concurrent commit path may
+            // have COW'd a new TransactionState object and replaced the map entry via
+            // unprotectUpsertTransactionState. The local `transactionState` reference
+            // would then point at a stale snapshot whose status is still PREPARED, even
+            // though the canonical map entry has already advanced to COMMITTED. Without
+            // this re-fetch, unprotectAbortTransaction's status-guard reads from the
+            // stale copy, the abort proceeds, and the freshly committed map entry gets
+            // overwritten with an ABORTED state carrying version=-1.
+            TransactionState latest;
+            readLock();
+            try {
+                latest = unprotectedGetTransactionState(transactionId);
+            } finally {
+                readUnlock();
+            }
+            if (latest != null && latest != transactionState) {
+                transactionState = latest;
+            }
             // COW
             copiedState = new TransactionState(transactionState);
+            // Decide on the copy before calling the callbacks. beforeAborted may keep a resource for afterAborted, as
+            // RoutineLoadJob keeps its write lock, and a transaction that cannot be aborted never gets to afterAborted.
+            if (!checkAbortable(copiedState, abortPrepared)) {
+                return;
+            }
             // before state transform
-            copiedState.beforeStateTransform(TransactionStatus.ABORTED);
+            pendingCallbacks = copiedState.beforeStateTransform(TransactionStatus.ABORTED);
+            // Marking the copy ABORTED counts a failed transaction and ends its span, so it waits for the callbacks.
             boolean txnOperated = unprotectAbortTransaction(copiedState, abortPrepared, reason);
             if (!txnOperated) {
                 return;
@@ -646,13 +765,18 @@ public class DatabaseTransactionMgr {
                 }
             });
 
+            List<TxnStateChangeCallback> preparedCallbacks = pendingCallbacks;
+            pendingCallbacks = null;
             try {
-                copiedState.afterStateTransform(TransactionStatus.ABORTED, true, reason);
+                copiedState.afterStateTransform(preparedCallbacks, TransactionStatus.ABORTED, reason);
             } catch (Throwable t) {
                 LOG.warn("transaction after state transform failed: {}", transactionState, t);
             }
         } finally {
-            transactionState.writeUnlock();
+            if (pendingCallbacks != null) {
+                copiedState.abandonStateTransform(pendingCallbacks, TransactionStatus.ABORTED);
+            }
+            lockedState.writeUnlock();
         }
 
         if (copiedState.getTransactionStatus() != TransactionStatus.ABORTED) {
@@ -692,6 +816,7 @@ public class DatabaseTransactionMgr {
                             finalStatusTransactionStateDeque.getFirst().getTransactionId()) {
                 finalStatusTransactionStateDeque.pop();
                 clearTransactionState(transactionState);
+                finalStatusTxnNum = idToFinalStatusTransactionState.size();
             }
         } finally {
             writeUnlock();
@@ -754,6 +879,12 @@ public class DatabaseTransactionMgr {
     @VisibleForTesting
     protected int getFinishedTxnNums() {
         return finalStatusTransactionStateDeque.size();
+    }
+
+    // Number of final status transactions this database still retains. Does not take the lock, so the value
+    // may lag a cleanup round that is in progress.
+    public int getFinalStatusTxnNum() {
+        return finalStatusTxnNum;
     }
 
     public List<List<String>> getTxnStateInfoList(boolean running, int limit) {
@@ -887,6 +1018,135 @@ public class DatabaseTransactionMgr {
         }
     }
 
+    // Return the time in milliseconds that the oldest committed-but-not-yet-visible transaction has been
+    // pending publish, i.e. (currentTimeMs - oldest commit time). Returns 0 when there is no committed
+    // transaction. A continuously growing value indicates that version publishing is stuck or lagging
+    // behind commits.
+    public long getMaxCommittedTxnPendingPublishMs(long currentTimeMs) {
+        readLock();
+        try {
+            long oldestCommitTime = idToRunningTransactionState.values().stream()
+                    .filter(transactionState -> transactionState.getTransactionStatus() == TransactionStatus.COMMITTED)
+                    .mapToLong(TransactionState::getCommitTime)
+                    .min()
+                    .orElse(0L);
+            return oldestCommitTime <= 0 ? 0L : Math.max(0L, currentTimeMs - oldestCommitTime);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    /**
+     * Find, per physical partition, the running transactions of this database that may write to it.
+     * <p>
+     * A transaction is reported as conflicting when either
+     * <ul>
+     *   <li>it is already COMMITTED and its commit info covers the partition, or</li>
+     *   <li>it is still in flight (PREPARE/PREPARED) and its tablet sink has registered the partition as a
+     *       write target, see {@link TransactionState#getLoadedPhysicalPartitionIds}.</li>
+     * </ul>
+     * Each running transaction is looked at once whatever the number of partitions, so the cost stays linear
+     * even when a load targets every one of the thousands of partitions that a whole table optimize replaces.
+     * Callers that are about to replace or drop those partitions must invoke this while holding the table write
+     * lock, so that no transaction can commit in between.
+     * <p>
+     * An explicit transaction joins this manager only right before its statement starts writing, after its plan
+     * registered the write targets. Callers go through
+     * {@link GlobalTransactionMgr#getConflictingTxnIdsByPartition(long, long, Set)}, which covers that window.
+     *
+     * @param physicalPartitionIds physical partition ids, NOT logical partition ids
+     * @return physical partition id -> ids of the conflicting transactions, only for the partitions that have any
+     */
+    public Map<Long, List<Long>> getConflictingTxnIdsByPartition(long tableId, Set<Long> physicalPartitionIds) {
+        if (physicalPartitionIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+
+        Map<Long, List<Long>> conflictingTxnIds = Maps.newHashMap();
+        for (TransactionState txn : getRunningTxnsOfTable(tableId)) {
+            for (Long physicalPartitionId : getTouchedPartitions(txn, tableId, physicalPartitionIds)) {
+                conflictingTxnIds.computeIfAbsent(physicalPartitionId, id -> Lists.newArrayList())
+                        .add(txn.getTransactionId());
+            }
+        }
+        return conflictingTxnIds;
+    }
+
+    /**
+     * The given physical partitions that a COMMITTED, not yet VISIBLE transaction of the table covers.
+     * <p>
+     * One pass over one snapshot of the running transactions of the table, however many partitions are checked.
+     * Checking them one at a time with {@link GlobalTransactionMgr#existCommittedTxns} copies and sorts every
+     * committed transaction of the database for each of them, see {@link #getCommittedTxnList()}, which adds up
+     * while a caller holds the table lock over all the temp partitions of a job.
+     *
+     * @param physicalPartitionIds physical partition ids, NOT logical partition ids
+     */
+    public Set<Long> getPhysicalPartitionsWithCommittedTxns(long tableId, Set<Long> physicalPartitionIds) {
+        if (physicalPartitionIds.isEmpty()) {
+            return Collections.emptySet();
+        }
+
+        Set<Long> partitionsWithCommittedTxns = Sets.newHashSet();
+        for (TransactionState txn : getRunningTxnsOfTable(tableId)) {
+            if (txn.getTransactionStatus() != TransactionStatus.COMMITTED) {
+                continue;
+            }
+            TableCommitInfo tableCommitInfo = txn.getTableCommitInfo(tableId);
+            if (tableCommitInfo != null && tableCommitInfo.getIdToPartitionCommitInfo() != null) {
+                addIntersection(tableCommitInfo.getIdToPartitionCommitInfo().keySet(), physicalPartitionIds,
+                        partitionsWithCommittedTxns);
+            }
+        }
+        return partitionsWithCommittedTxns;
+    }
+
+    private List<TransactionState> getRunningTxnsOfTable(long tableId) {
+        // Take a snapshot under the transaction manager lock and evaluate the candidates outside of it:
+        // transaction level locks are taken before the manager lock elsewhere (see abortTransaction),
+        // so holding both at the same time would invert the lock order.
+        readLock();
+        try {
+            return idToRunningTransactionState.values().stream()
+                    .filter(txn -> txn.isRunning() && txn.getTableIdList().contains(tableId))
+                    .collect(Collectors.toList());
+        } finally {
+            readUnlock();
+        }
+    }
+
+    /**
+     * The given physical partitions that the transaction committed into or may still write to.
+     */
+    static Set<Long> getTouchedPartitions(TransactionState txn, long tableId, Set<Long> physicalPartitionIds) {
+        Set<Long> touched = Sets.newHashSet();
+        TableCommitInfo tableCommitInfo = txn.getTableCommitInfo(tableId);
+        Map<Long, PartitionCommitInfo> committedPartitions = tableCommitInfo == null ? null
+                : tableCommitInfo.getIdToPartitionCommitInfo();
+        if (committedPartitions != null) {
+            addIntersection(committedPartitions.keySet(), physicalPartitionIds, touched);
+            // Once committed, no more partitions can be written. Planned targets may include partitions
+            // that received no rows, so the actual commit metadata (even an empty map) is authoritative.
+            if (txn.getTransactionStatus() == TransactionStatus.COMMITTED) {
+                return touched;
+            }
+        }
+        // Keep the conservative planning fallback while in flight or when commit metadata is missing.
+        addIntersection(txn.getLoadedPhysicalPartitionIds(tableId), physicalPartitionIds, touched);
+        return touched;
+    }
+
+    // Iterates the smaller set, so a load that targets every partition costs one pass over its targets
+    private static void addIntersection(Set<Long> left, Set<Long> right, Set<Long> intersection) {
+        Set<Long> smaller = left.size() <= right.size() ? left : right;
+        Set<Long> larger = smaller == left ? right : left;
+        for (Long id : smaller) {
+            if (larger.contains(id)) {
+                intersection.add(id);
+            }
+        }
+    }
+
     public Map<Long, Long> getLakeCompactionActiveTxnMap() {
         readLock();
         try {
@@ -942,6 +1202,11 @@ public class DatabaseTransactionMgr {
     private record PartitionCommitState(long version, List<Long> loadedIndexIds) {
     }
 
+    private boolean hasSentPublishTask(long txnId) {
+        TransactionState state = idToRunningTransactionState.get(txnId);
+        return state != null && state.hasSendTask();
+    }
+
     public List<TransactionStateBatch> getReadyToPublishTxnListBatch() {
         List<TransactionStateBatch> result = new ArrayList<>();
         readLock();
@@ -949,9 +1214,22 @@ public class DatabaseTransactionMgr {
         try {
             List<Long> txnIds = transactionGraph.getTxnsWithoutDependency();
             for (long txnId : txnIds) {
-                List<Long> txnsWithDependency = transactionGraph.getTxnsWithTxnDependencyBatch(
-                        Config.lake_batch_publish_min_version_num,
-                        Config.lake_batch_publish_max_version_num, txnId);
+                // A head that was already sent belongs to a publish attempt that did not finish. Retry it with
+                // only the txns of that attempt, the only ones sent: taking in txns committed since would move
+                // every partition's new version and waste what the attempt already published. Such a retry is
+                // as big as the attempt was.
+                TransactionState head = idToRunningTransactionState.get(txnId);
+                boolean retryLastAttempt = Config.lake_enable_batch_publish_retry_freeze
+                        && head != null && head.hasSendTask();
+                LongPredicate canJoin = retryLastAttempt ? this::hasSentPublishTask : id -> true;
+                List<Long> txnsWithDependency;
+                if (Config.lake_enable_batch_publish_multi_table) {
+                    txnsWithDependency = transactionGraph.getTxnsWithTxnDependencyBatchMultiTable(
+                            Config.lake_batch_publish_max_version_num, txnId, canJoin);
+                } else {
+                    txnsWithDependency = transactionGraph.getTxnsWithTxnDependencyBatch(
+                            Config.lake_batch_publish_max_version_num, txnId, canJoin);
+                }
                 List<TransactionState> states = txnsWithDependency.stream().map(idToRunningTransactionState::get)
                         .filter(Objects::nonNull)
                         .collect(Collectors.toList());
@@ -963,51 +1241,63 @@ public class DatabaseTransactionMgr {
                     continue;
                 }
 
-                // Only single table transactions will be batched together.
-                Preconditions.checkState(states.get(0).getTableIdList().size() == 1);
+                // Without lake_enable_batch_publish_multi_table only single table transactions are
+                // batched together. With it, txns whose dependencies are all inside the batch are
+                // grouped regardless of table set, so the checks below iterate each txn's own
+                // table list.
 
-                long tableId = states.get(0).getTableIdList().get(0);
-
-                // Cut the batch whenever a per-partition invariant breaks: version must stay
+                // Cut the batch whenever a per-(table, partition) invariant breaks: version must stay
                 // consecutive (schema change can occupy a version) and the loaded materialized-index
                 // id snapshot must stay identical (so a SplitTabletJob window does not let one batch
                 // mix old + new tablet ids and produce overlapping PublishTabletInfo tasks on BE).
+                // Partition ids are globally unique, so one map keyed by partition id covers all tables.
                 Map<Long, PartitionCommitState> partitionCommitStates = new HashMap<>();
 
                 outerLoop:
                 for (int i = 0; i < states.size(); i++) {
                     TransactionState state = states.get(i);
-                    TableCommitInfo tableInfo = state.getTableCommitInfo(tableId);
-                    // TableCommitInfo could be null if the table has been dropped before this transaction is committed.
                     // Handle special transaction types separately to prevent batching:
                     // 1. Replication transactions: may have non-consecutive versions
                     // 2. DELETE transactions: each delete predicate needs its own version
                     //    to ensure proper ordering during tablet merge operations
+                    // 3. Shadow-rewrite transactions: allocate no partition version, so they must
+                    //    never be mixed into a normal-version batch (the version-adjacency check and
+                    //    checkTxnStateBatchConsistent() would otherwise see the sentinel version).
                     // e.g. assume there are 4 txns in `states`: <txn_normal_0, txn_rep_0, txn_normal_1, txn_normal_2>
                     // 3 txn batch will be generated as: <txn_normal_0>, <txn_rep_0>, <txn_normal_1, txn_normal_2>
-                    if (tableInfo == null
-                            || state.getSourceType() == TransactionState.LoadJobSourceType.REPLICATION
-                            || state.getSourceType() == TransactionState.LoadJobSourceType.DELETE) {
+                    if (state.getSourceType() == TransactionState.LoadJobSourceType.REPLICATION
+                            || state.getSourceType() == TransactionState.LoadJobSourceType.DELETE
+                            || state.isShadowRewrite()) {
                         states = states.subList(0, Math.max(i, 1));
                         break;
                     }
 
-                    Map<Long, PartitionCommitInfo> partitionInfoMap = tableInfo.getIdToPartitionCommitInfo();
-                    for (Map.Entry<Long, PartitionCommitInfo> item : partitionInfoMap.entrySet()) {
-                        PartitionCommitInfo currTxnInfo = item.getValue();
-                        PartitionCommitState previousCommitState = partitionCommitStates.get(item.getKey());
-                        List<Long> currentLoadedIndexIds =
-                                state.getPartitionLoadedIndexIdsWithoutLock(tableId, item.getKey());
-                        if (previousCommitState != null
-                                && (previousCommitState.version() + 1 != currTxnInfo.getVersion()
-                                        || !Objects.equals(previousCommitState.loadedIndexIds(),
-                                                currentLoadedIndexIds))) {
-                            assert i > 0;
-                            states = states.subList(0, i);
+                    for (Long tableId : state.getTableIdList()) {
+                        TableCommitInfo tableInfo = state.getTableCommitInfo(tableId);
+                        // TableCommitInfo could be null if the table has been dropped
+                        // before this transaction is committed.
+                        if (tableInfo == null) {
+                            states = states.subList(0, Math.max(i, 1));
                             break outerLoop;
                         }
-                        partitionCommitStates.put(item.getKey(),
-                                new PartitionCommitState(currTxnInfo.getVersion(), currentLoadedIndexIds));
+
+                        Map<Long, PartitionCommitInfo> partitionInfoMap = tableInfo.getIdToPartitionCommitInfo();
+                        for (Map.Entry<Long, PartitionCommitInfo> item : partitionInfoMap.entrySet()) {
+                            PartitionCommitInfo currTxnInfo = item.getValue();
+                            PartitionCommitState previousCommitState = partitionCommitStates.get(item.getKey());
+                            List<Long> currentLoadedIndexIds =
+                                    state.getPartitionLoadedIndexIdsWithoutLock(tableId, item.getKey());
+                            if (previousCommitState != null
+                                    && (previousCommitState.version() + 1 != currTxnInfo.getVersion()
+                                            || !Objects.equals(previousCommitState.loadedIndexIds(),
+                                                    currentLoadedIndexIds))) {
+                                assert i > 0;
+                                states = states.subList(0, i);
+                                break outerLoop;
+                            }
+                            partitionCommitStates.put(item.getKey(),
+                                    new PartitionCommitState(currTxnInfo.getVersion(), currentLoadedIndexIds));
+                        }
                     }
                 }
 
@@ -1018,6 +1308,18 @@ public class DatabaseTransactionMgr {
             readUnlock();
         }
         return result;
+    }
+
+    private static boolean canCommitEmptyKafkaRoutineLoad(TransactionState transactionState,
+                                                          TxnCommitAttachment attachment) {
+        if (transactionState.getSourceType() != TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK
+                || !(attachment instanceof RLTaskTxnCommitAttachment)) {
+            return false;
+        }
+        RLTaskTxnCommitAttachment routineLoadAttachment = (RLTaskTxnCommitAttachment) attachment;
+        return routineLoadAttachment.getLoadedRows() == 0
+                && !routineLoadAttachment.isNonRetryable()
+                && routineLoadAttachment.getProgress() instanceof KafkaProgress;
     }
 
     // check whether transaction can be finished or not
@@ -1065,7 +1367,8 @@ public class DatabaseTransactionMgr {
                     // The version of a replication transaction may not continuously
                     if (txn.getSourceType() != TransactionState.LoadJobSourceType.REPLICATION &&
                             !txn.isVersionOverwrite() &&
-                            !partitionCommitInfo.isDoubleWrite() &&
+                            !isDoubleWriteToTempPartition(table, partition, partitionCommitInfo) &&
+                            !txn.isShadowRewrite() &&
                             partition.getVisibleVersion() != partitionCommitInfo.getVersion() - 1) {
                         return false;
                     }
@@ -1079,6 +1382,11 @@ public class DatabaseTransactionMgr {
                             // if most replica's version have been updated to version published
                             // which means publish version task finished in replica
                             for (Replica replica : ((LocalTablet) tablet).getImmutableReplicas()) {
+                                // A double write to the temp partition moves the version of a replica in the
+                                // catalog past the versions that a version overwrite fills: for an overwrite,
+                                // trust the version its backend reports, as finishTransaction does.
+                                long publishedVersion =
+                                        txn.isVersionOverwrite() ? replica.getLastReportVersion() : replica.getVersion();
                                 if (!errReplicas.contains(replica.getId())) {
                                     // success healthy replica condition:
                                     // 1. version is equal to partition's visible version
@@ -1090,13 +1398,13 @@ public class DatabaseTransactionMgr {
                                         ++successHealthyReplicaNum;
                                         // replica report version has greater cur transaction commit version
                                         // This can happen when the BE publish succeeds but fails to send a response to FE
-                                    } else if (replica.getVersion() >= partitionCommitInfo.getVersion()) {
+                                    } else if (publishedVersion >= partitionCommitInfo.getVersion()) {
                                         ++successHealthyReplicaNum;
                                     } else if (unfinishedBackends != null
                                             && unfinishedBackends.contains(replica.getBackendId())) {
                                         errReplicas.add(replica.getId());
                                     }
-                                } else if (replica.getVersion() >= partitionCommitInfo.getVersion()) {
+                                } else if (publishedVersion >= partitionCommitInfo.getVersion()) {
                                     // the replica's version is larger than or equal to current transaction partition's version
                                     // the replica is normal, then remove it from error replica ids
                                     // this branch will be true if BE's replica reports it's version to FE
@@ -1189,6 +1497,9 @@ public class DatabaseTransactionMgr {
         try {
             transactionState.writeLock();
             try {
+                // Fold in the stats the BEs reported through their publish tasks before snapshotting,
+                // so the finishing thread is the only writer of the commit infos (see issue #77595).
+                transactionState.applyPublishTaskTabletStats();
                 copiedState = new TransactionState(transactionState);
                 boolean hasError = false;
                 Set<Long> droppedTableIds = Sets.newHashSet();
@@ -1219,16 +1530,14 @@ public class DatabaseTransactionMgr {
                         // partition maybe dropped between commit and publish version, ignore this error
                         if (physicalPartition == null) {
                             droppedPartitionIds.add(physicalPartitionId);
-                            LOG.warn(
-                                    "partition {} is dropped, skip version check and remove it from transaction state {}",
-                                    physicalPartitionId,
-                                    copiedState);
+                            TxnStateLogUtils.logDroppedCommittedPartition(copiedState, tableId, physicalPartitionId);
                             continue;
                         }
                         // The version of a replication transaction may not continuously
                         if (copiedState.getSourceType() != TransactionState.LoadJobSourceType.REPLICATION &&
                                 !copiedState.isVersionOverwrite() &&
-                                !partitionCommitInfo.isDoubleWrite() &&
+                                !isDoubleWriteToTempPartition(table, physicalPartition, partitionCommitInfo) &&
+                                !copiedState.isShadowRewrite() &&
                                 physicalPartition.getVisibleVersion() != partitionCommitInfo.getVersion() - 1) {
                             // prevent excessive logging
                             if (copiedState.getLastErrTimeMs() + 3000 < System.nanoTime() / 1000000) {
@@ -1264,7 +1573,16 @@ public class DatabaseTransactionMgr {
                                 int healthReplicaNum = 0;
                                 for (Replica replica : ((LocalTablet) tablet).getImmutableReplicas()) {
                                     if (copiedState.isVersionOverwrite()) {
-                                        ++healthReplicaNum;
+                                        // A replica whose overwrite failed lacks the versions it overwrites until a
+                                        // republish or a clone brings them, which its backend then reports. Its
+                                        // version in the catalog proves nothing: a double write to the temp
+                                        // partition published since moves it past them.
+                                        if (replica.getLastReportVersion() >= partitionCommitInfo.getVersion()) {
+                                            errorReplicaIds.remove(replica.getId());
+                                        }
+                                        if (!errorReplicaIds.contains(replica.getId())) {
+                                            ++healthReplicaNum;
+                                        }
                                         continue;
                                     }
                                     if (!errorReplicaIds.contains(replica.getId())
@@ -1424,7 +1742,43 @@ public class DatabaseTransactionMgr {
         return copiedState;
     }
 
-    protected boolean unprotectedCommitPreparedTransaction(TransactionState transactionState, Database db) {
+    // A column-subset INSERT that InsertAnalyzer planned as a plain insert filled its missing columns
+    // with defaults, which is only correct while no row exists in its target partitions. Any
+    // transaction committed to those partitions since it was planned would have its columns
+    // overwritten. nextVersion advances only under this manager's lock, when a transaction is
+    // assigned its version, so checking it here settles the race for every concurrent writer: the
+    // first one through takes the initial version, every later one sees a larger value and must be
+    // re-planned, which the retry does as a partial update.
+    private void checkPartitionsStillEmptyForPlainInsert(TransactionState transactionState, Database db)
+            throws TransactionException {
+        if (!transactionState.requiresEmptyPartitions()) {
+            return;
+        }
+        for (TableCommitInfo tableCommitInfo : transactionState.getIdToTableCommitInfos().values()) {
+            Table table = globalStateMgr.getLocalMetastore().getTable(db.getId(), tableCommitInfo.getTableId());
+            if (!(table instanceof OlapTable)) {
+                continue;
+            }
+            OlapTable olapTable = (OlapTable) table;
+            for (PartitionCommitInfo partitionCommitInfo : tableCommitInfo.getIdToPartitionCommitInfo().values()) {
+                PhysicalPartition partition = olapTable.getPhysicalPartition(partitionCommitInfo.getPhysicalPartitionId());
+                if (partition == null) {
+                    continue;
+                }
+                if (partition.getNextVersion() != PhysicalPartition.PARTITION_INIT_VERSION + 1) {
+                    throw new PlainInsertOnEmptyPartitionsConflictException(String.format(
+                            "partition %d of table %s received other writes while this INSERT was planned as a "
+                                    + "plain insert on an empty partition, retry the statement",
+                            partition.getId(), olapTable.getName()));
+                }
+            }
+        }
+    }
+
+    // Adds to leftOutDoubleWritePartitionIds the physical partitions of online optimize temp partitions that the
+    // transaction double wrote but leaves out of its commit.
+    protected boolean unprotectedCommitPreparedTransaction(TransactionState transactionState, Database db,
+                                                           List<Long> leftOutDoubleWritePartitionIds) {
         // transaction state is modified during check if the transaction could be committed
         if (transactionState.getTransactionStatus() != TransactionStatus.PREPARED) {
             return false;
@@ -1454,6 +1808,7 @@ public class DatabaseTransactionMgr {
             }
             Map<Long, PartitionCommitInfo> doubleWritePartitionCommitInfos = Maps.newHashMap();
             Map<Long, Long> doubleWritePartitionVersions = Maps.newHashMap();
+            Map<Long, PartitionCommitInfo> doubleWriteSourceCommitInfos = Maps.newHashMap();
             Iterator<PartitionCommitInfo> partitionCommitInfoIterator = tableCommitInfo.getIdToPartitionCommitInfo()
                     .values().iterator();
             while (partitionCommitInfoIterator.hasNext()) {
@@ -1466,6 +1821,11 @@ public class DatabaseTransactionMgr {
                     LOG.warn("partition {} is dropped, skip and remove it from transaction state {}",
                             partitionId,
                             transactionState);
+                    continue;
+                }
+                // A shadow-rewrite txn allocates no partition version; its PartitionCommitInfo keeps
+                // its sentinel version (-1) and is converted to an op_schema_change log at publish.
+                if (transactionState.isShadowRewrite()) {
                     continue;
                 }
                 long parentPartitionId = partition.getParentId();
@@ -1489,7 +1849,7 @@ public class DatabaseTransactionMgr {
                     // reset data version to visible version
                     partitionCommitInfo.setDataVersion(partitionCommitInfo.getVersion());
                     if (partition.getVersionTxnType() == TransactionType.TXN_REPLICATION) {
-                        partitionCommitInfo.setVersionEpoch(partition.nextVersionEpoch());
+                        partitionCommitInfo.setVersionEpoch(GlobalStateMgr.getCurrentState().getGtidGenerator().nextGtid());
                     }
                 } else {
                     // double write logic partition
@@ -1502,6 +1862,8 @@ public class DatabaseTransactionMgr {
                             if (doubleWritePartitions.containsKey(parentPartitionId)) {
                                 doubleWritePartitionVersions.put(doubleWritePartitions.get(parentPartitionId),
                                         partition.getNextVersion());
+                                doubleWriteSourceCommitInfos.put(doubleWritePartitions.get(parentPartitionId),
+                                        partitionCommitInfo);
                             }
                             partitionCommitInfo.setVersion(partition.getNextVersion());
                             LOG.info("set partition {}:{} version to {} in transaction {}",
@@ -1514,7 +1876,7 @@ public class DatabaseTransactionMgr {
                     partitionCommitInfo.setDataVersion(partition.getNextDataVersion());
                     if (transactionState.getSourceType() != TransactionState.LoadJobSourceType.LAKE_COMPACTION &&
                             partition.getVersionTxnType() == TransactionType.TXN_REPLICATION) {
-                        partitionCommitInfo.setVersionEpoch(partition.nextVersionEpoch());
+                        partitionCommitInfo.setVersionEpoch(GlobalStateMgr.getCurrentState().getGtidGenerator().nextGtid());
                     }
                     LOG.debug("set partition {} version to {} in transaction {}",
                             partitionId, partitionCommitInfo.getVersion(), transactionState);
@@ -1528,19 +1890,69 @@ public class DatabaseTransactionMgr {
             }
 
             // set double write partition version
-            for (Map.Entry<Long, Long> entry : doubleWritePartitionVersions.entrySet()) {
-                PartitionCommitInfo partitionCommitInfo = doubleWritePartitionCommitInfos.get(entry.getKey());
-                if (partitionCommitInfo != null) {
-                    partitionCommitInfo.setVersion(entry.getValue());
-                    partitionCommitInfo.setIsDoubleWrite(true);
-                    LOG.info("set double write partition {}:{} version to {} in transaction {}",
-                            entry.getKey(), table.getPartition(entry.getKey()).getDefaultPhysicalPartition().getId(),
-                            entry.getValue(), transactionState);
+            for (Map.Entry<Long, PartitionCommitInfo> entry : doubleWritePartitionCommitInfos.entrySet()) {
+                long tempPartitionId = entry.getKey();
+                PartitionCommitInfo partitionCommitInfo = entry.getValue();
+                Long version = doubleWritePartitionVersions.get(tempPartitionId);
+                if (version == null) {
+                    continue;
                 }
+                Long rewriteVersion = table.getDoubleWriteRewriteVersion(tempPartitionId);
+                if (rewriteVersion == null || version <= rewriteVersion) {
+                    // The online optimize rewrite copies this load from the source partition: the job fixes the
+                    // version it reads at no lower than any version committed before. The temp partition must hold
+                    // no double-written version at or below the rewrite's version overwrite, see
+                    // OnlineOptimizeJobV2.fixRewriteVersion.
+                    // The listener may have put the dictionary metadata of the load on this partition only.
+                    doubleWriteSourceCommitInfos.get(tempPartitionId).takeDictMetadataFrom(partitionCommitInfo);
+                    tableCommitInfo.getIdToPartitionCommitInfo().remove(partitionCommitInfo.getPhysicalPartitionId());
+                    leftOutDoubleWritePartitionIds.add(partitionCommitInfo.getPhysicalPartitionId());
+                    LOG.info("leave double write partition {}:{} out of transaction {}: version {} is not above the "
+                                    + "rewrite version {}", tempPartitionId, partitionCommitInfo.getPhysicalPartitionId(),
+                            transactionState.getTransactionId(), version, rewriteVersion);
+                    continue;
+                }
+                partitionCommitInfo.setVersion(version);
+                partitionCommitInfo.setIsDoubleWrite(true);
+                // The job swaps the temp partition in without waiting for this load to become visible, and the swap
+                // drops the source partition, which the listener may have put the dictionary metadata of the load on.
+                partitionCommitInfo.takeDictMetadataFrom(doubleWriteSourceCommitInfos.get(tempPartitionId));
+                LOG.info("set double write partition {}:{} version to {} in transaction {}",
+                        tempPartitionId, partitionCommitInfo.getPhysicalPartitionId(), version, transactionState);
             }
         }
 
         return true;
+    }
+
+    /**
+     * A double write of an online optimize takes the version of its source partition, so its temp partition sees
+     * gaps and does not wait for the version below it: the source partition already orders the transactions. Once
+     * the job has swapped the temp partition in, the source partition is gone and the double writes still pending
+     * are the next versions of the swapped-in partition, which have to become visible in order like any load.
+     */
+    private static boolean isDoubleWriteToTempPartition(OlapTable table, PhysicalPartition partition,
+                                                        PartitionCommitInfo partitionCommitInfo) {
+        return partitionCommitInfo.isDoubleWrite() && table.isTempPartition(partition.getParentId());
+    }
+
+    /**
+     * Drops the double writes a committed transaction left out of online optimize temp partitions from the backends
+     * that took part in it. No publish of the transaction reaches these partitions, so the backends would otherwise
+     * keep the committed rowsets in their transaction manager until they expire, and under steady loads enough of
+     * them pile up there to make the backends refuse new transactions. A backend this misses reports them as
+     * expired later, see ReportHandler.
+     */
+    private static void clearLeftOutDoubleWrites(TransactionState transactionState, List<Long> partitionIds) {
+        if (partitionIds.isEmpty()) {
+            return;
+        }
+        AgentBatchTask batchTask = new AgentBatchTask();
+        for (long backendId : transactionState.getPublishVersionTasks().keySet()) {
+            batchTask.addTask(new ClearTransactionTask(backendId, transactionState.getTransactionId(), partitionIds,
+                    transactionState.getTransactionType()));
+        }
+        AgentTaskExecutor.submit(batchTask);
     }
 
     private long reserveCommitTs() {
@@ -1582,8 +1994,14 @@ public class DatabaseTransactionMgr {
                         .removeFromStartupActiveCompactionTransactionMap(transactionState.getTransactionId());
             }
             transactionGraph.remove(transactionState.getTransactionId());
-            idToFinalStatusTransactionState.put(transactionState.getTransactionId(), transactionState);
-            finalStatusTransactionStateDeque.add(transactionState);
+            // A transaction may reach a final status more than once (a duplicated finish, a replayed edit
+            // log, an image load). The deque is what removeExpiredTxns walks and it must hold every
+            // transaction exactly once: a second entry would count twice against label_keep_max_num and
+            // be cleaned a second time after its label mapping was already removed.
+            if (idToFinalStatusTransactionState.put(transactionState.getTransactionId(), transactionState) == null) {
+                finalStatusTransactionStateDeque.add(transactionState);
+                finalStatusTxnNum = idToFinalStatusTransactionState.size();
+            }
         }
         updateTxnLabels(transactionState);
     }
@@ -1630,8 +2048,11 @@ public class DatabaseTransactionMgr {
                         .removeFromStartupActiveCompactionTransactionMap(transactionState.getTransactionId());
             }
             transactionGraph.remove(transactionState.getTransactionId());
-            idToFinalStatusTransactionState.put(transactionState.getTransactionId(), transactionState);
-            finalStatusTransactionStateDeque.add(transactionState);
+            // See unprotectUpsertTransactionState(): enqueue a transaction at most once.
+            if (idToFinalStatusTransactionState.put(transactionState.getTransactionId(), transactionState) == null) {
+                finalStatusTransactionStateDeque.add(transactionState);
+                finalStatusTxnNum = idToFinalStatusTransactionState.size();
+            }
             updateTxnLabels(transactionState);
         }
     }
@@ -1883,8 +2304,10 @@ public class DatabaseTransactionMgr {
         }
     }
 
-    private boolean unprotectAbortTransaction(TransactionState transactionState, boolean abortPrepared, String reason)
-            throws StarRocksException {
+    // Whether the transaction can be aborted, without changing it: false when there is nothing to abort, and
+    // TransactionAlreadyCommitException when it is already committed.
+    private static boolean checkAbortable(TransactionState transactionState, boolean abortPrepared)
+            throws TransactionAlreadyCommitException {
         if (transactionState.getTransactionStatus() == TransactionStatus.ABORTED) {
             return false;
         }
@@ -1897,6 +2320,14 @@ public class DatabaseTransactionMgr {
                     transactionState.getTransactionId(), transactionState.getTransactionStatus().toString());
             LOG.warn(msg);
             throw new TransactionAlreadyCommitException(msg);
+        }
+        return true;
+    }
+
+    private boolean unprotectAbortTransaction(TransactionState transactionState, boolean abortPrepared, String reason)
+            throws StarRocksException {
+        if (!checkAbortable(transactionState, abortPrepared)) {
+            return false;
         }
         transactionState.setFinishTime(System.currentTimeMillis());
         transactionState.setReason(reason);
@@ -1954,17 +2385,32 @@ public class DatabaseTransactionMgr {
             StringBuilder expiredTxnMsgs = new StringBuilder(1024);
             String prefix = "";
             int numJobsToRemove = getTransactionNum() - Config.label_keep_max_num;
+            int countFailed = 0;
+            long firstFailedTxnId = -1;
+            Exception firstFailure = null;
             while (!finalStatusTransactionStateDeque.isEmpty()) {
                 TransactionState transactionState = finalStatusTransactionStateDeque.getFirst();
                 if (transactionState.isExpired(currentMillis) || numJobsToRemove > 0) {
                     finalStatusTransactionStateDeque.pop();
-                    clearTransactionState(transactionState);
+                    // The transaction has left the deque whether or not the cleanup below succeeds, so it
+                    // always counts against the quota. Counting only the successes would evict one more
+                    // unexpired transaction for every failure.
                     --numJobsToRemove;
+                    try {
+                        clearTransactionState(transactionState);
+                    } catch (Exception e) {
+                        // One transaction that cannot be cleaned must not end the round for the ones behind it.
+                        if (countFailed++ == 0) {
+                            firstFailedTxnId = transactionState.getTransactionId();
+                            firstFailure = e;
+                        }
+                        continue;
+                    }
                     expiredTxnMsgs.append(prefix);
                     prefix = ", ";
                     expiredTxnMsgs.append(transactionState.getTransactionId());
                     if (expiredTxnMsgs.length() > 4096) {
-                        LOG.info("transaction list [{}] are expired, remove them from transaction manager",
+                        LOG.debug("transaction list [{}] are expired, remove them from transaction manager",
                                 expiredTxnMsgs);
                         expiredTxnMsgs = new StringBuilder(1024);
                     }
@@ -1973,10 +2419,22 @@ public class DatabaseTransactionMgr {
                 }
             }
             if (expiredTxnMsgs.length() > 0) {
-                LOG.info("transaction list [{}] are expired, remove them from transaction manager",
+                LOG.debug("transaction list [{}] are expired, remove them from transaction manager",
                         expiredTxnMsgs);
             }
+            if (countFailed > 0) {
+                // One line per round however many failed, so a failure that repeats cannot flood the log.
+                LOG.warn("db[{}] failed to clean {} finished transaction(s) while removing expired ones, the first "
+                                + "one is txn {}. They can still be queried, and stay in memory until this FE restarts.",
+                        dbId, countFailed, firstFailedTxnId, firstFailure);
+                // Not counted on the checkpoint copy: the checkpoint worker runs this on a throwaway copy of the
+                // state, and the serving manager reports its own failures.
+                if (!GlobalStateMgr.isCheckpointThread() && MetricRepo.hasInit) {
+                    MetricRepo.COUNTER_TXN_CLEANUP_FAILED.increase((long) countFailed);
+                }
+            }
         } finally {
+            finalStatusTxnNum = idToFinalStatusTransactionState.size();
             writeUnlock();
         }
     }
@@ -1984,9 +2442,12 @@ public class DatabaseTransactionMgr {
     private void clearTransactionState(TransactionState transactionState) {
         idToFinalStatusTransactionState.remove(transactionState.getTransactionId());
         Set<Long> txnIds = unprotectedGetTxnIdsByLabel(transactionState.getLabel());
-        txnIds.remove(transactionState.getTransactionId());
-        if (txnIds.isEmpty()) {
-            labelToTxnIds.remove(transactionState.getLabel());
+        // No mapping means the label has been released already, so there is nothing left to remove.
+        if (txnIds != null) {
+            txnIds.remove(transactionState.getTransactionId());
+            if (txnIds.isEmpty()) {
+                labelToTxnIds.remove(transactionState.getLabel());
+            }
         }
     }
 
@@ -2012,6 +2473,27 @@ public class DatabaseTransactionMgr {
             readUnlock();
         }
         return txnInfos;
+    }
+
+    // The PREPARE transactions that a process of a backend began, told by its process uid. The uid is not persisted,
+    // so a transaction replayed from the edit log has none and is left out.
+    public List<Long> getPrepareTxnIdsByCoordinateProcess(long backendId, TUniqueId processUid) {
+        List<Long> txnIds = new ArrayList<>();
+        readLock();
+        try {
+            for (TransactionState txn : idToRunningTransactionState.values()) {
+                TransactionState.TxnCoordinator coordinator = txn.getCoordinator();
+                if (txn.getTransactionStatus() == TransactionStatus.PREPARE
+                        && coordinator.sourceType == TransactionState.TxnSourceType.BE
+                        && coordinator.getBackendId() == backendId
+                        && processUid.equals(coordinator.getProcessUid())) {
+                    txnIds.add(txn.getTransactionId());
+                }
+            }
+        } finally {
+            readUnlock();
+        }
+        return txnIds;
     }
 
     public Long getTransactionNumByCoordinateBe(String coordinateHost) {
@@ -2102,22 +2584,44 @@ public class DatabaseTransactionMgr {
 
     // the write lock of database has been hold
     private boolean updateCatalogAfterVisibleBatch(TransactionStateBatch transactionStateBatch, Database db) {
-        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
-                .getTable(db.getId(), transactionStateBatch.getTableId());
-        if (table == null) {
-            return true;
+        // one applier per table; a single-table batch loops exactly once
+        for (Long tableId : transactionStateBatch.getTableIdList()) {
+            Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .getTable(db.getId(), tableId);
+            if (table == null) {
+                continue;
+            }
+            TransactionLogApplier applier = txnLogApplierFactory.create(table);
+            ((LakeTableTxnLogApplier) applier).applyVisibleLogBatch(transactionStateBatch, db);
         }
-        TransactionLogApplier applier = txnLogApplierFactory.create(table);
-        ((LakeTableTxnLogApplier) applier).applyVisibleLogBatch(transactionStateBatch, db);
+        // same per-transaction load row accounting as updateCatalogAfterVisible
+        for (TransactionState transactionState : transactionStateBatch.getTransactionStates()) {
+            try {
+                GlobalStateMgr.getCurrentState().getAnalyzeMgr().updateLoadRows(transactionState);
+            } catch (Throwable t) {
+                LOG.warn("update load rows failed for txn: {}", transactionState, t);
+            }
+        }
         return true;
     }
 
     public boolean isPreviousTransactionsFinished(long endTransactionId, List<Long> tableIdList) {
+        return isPreviousTransactionsFinished(endTransactionId, tableIdList, Collections.emptySet());
+    }
+
+    public boolean isPreviousTransactionsFinished(long endTransactionId, List<Long> tableIdList,
+                                                  Set<Long> excludeTransactionIds) {
         readLock();
         try {
             for (Map.Entry<Long, TransactionState> entry : idToRunningTransactionState.entrySet()) {
+                // An explicit transaction adds a table to its list only when one of its statements writes it, so one
+                // passed over here may still write these tables. A caller that must not miss it also waits for the
+                // explicit transactions (GlobalTransactionMgr#getOldestExplicitTransactionBefore).
                 if (entry.getValue().getDbId() != dbId || !isIntersectionNotEmpty(entry.getValue().getTableIdList(),
                         tableIdList) || !entry.getValue().isRunning()) {
+                    continue;
+                }
+                if (excludeTransactionIds.contains(entry.getKey())) {
                     continue;
                 }
                 if (entry.getKey() <= endTransactionId) {
@@ -2130,6 +2634,27 @@ public class DatabaseTransactionMgr {
             readUnlock();
         }
         return true;
+    }
+
+    /**
+     * The oldest of the running transactions that {@link #isPreviousTransactionsFinished(long, List)} waits for, or
+     * null when there is none.
+     */
+    public TransactionState getOldestPreviousRunningTransaction(long endTransactionId, List<Long> tableIdList) {
+        readLock();
+        try {
+            TransactionState oldest = null;
+            for (TransactionState state : idToRunningTransactionState.values()) {
+                if (state.getDbId() == dbId && isIntersectionNotEmpty(state.getTableIdList(), tableIdList)
+                        && state.isRunning() && state.getTransactionId() <= endTransactionId
+                        && (oldest == null || state.getTransactionId() < oldest.getTransactionId())) {
+                    oldest = state;
+                }
+            }
+            return oldest;
+        } finally {
+            readUnlock();
+        }
     }
 
     /**
@@ -2183,6 +2708,16 @@ public class DatabaseTransactionMgr {
 
     public void replayUpsertTransactionState(TransactionState transactionState) {
         boolean isCheckpoint = GlobalStateMgr.isCheckpointThread();
+        Database db = globalStateMgr.getLocalMetastore().getDb(transactionState.getDbId());
+        // A VISIBLE record moves the version of every partition the transaction wrote, one at a time. Hold the tables'
+        // WRITE locks as the leader and the batch replay do, before this manager's lock, or a reader holding a table
+        // lock could see the transaction in some partitions only (StarRocksTest#12648).
+        List<Long> lockedTableIds = db != null && transactionState.getTransactionStatus() == TransactionStatus.VISIBLE
+                ? tablesToLockForReplay(transactionState, db) : List.of();
+        Locker locker = new Locker();
+        if (!lockedTableIds.isEmpty()) {
+            locker.lockTablesWithIntensiveDbLock(db.getId(), lockedTableIds, LockType.WRITE);
+        }
         writeLock();
         try {
             if (transactionState.getTransactionStatus() == TransactionStatus.UNKNOWN) {
@@ -2191,7 +2726,6 @@ public class DatabaseTransactionMgr {
             }
             // set transaction status will call txn state change listener
             transactionState.replaySetTransactionStatus();
-            Database db = globalStateMgr.getLocalMetastore().getDb(transactionState.getDbId());
             if (db != null) {
                 if (transactionState.getTransactionStatus() == TransactionStatus.COMMITTED) {
                     if (!isCheckpoint) {
@@ -2217,16 +2751,34 @@ public class DatabaseTransactionMgr {
             }
         } finally {
             writeUnlock();
+            if (!lockedTableIds.isEmpty()) {
+                locker.unLockTablesWithIntensiveDbLock(db.getId(), lockedTableIds, LockType.WRITE);
+            }
         }
+    }
+
+    /**
+     * The tables to lock while a transaction's record is replayed: the ones it was opened on and any other it carries a
+     * commit for, that still exist. A DROP is replayed by this same thread, so the set cannot change meanwhile.
+     */
+    private List<Long> tablesToLockForReplay(TransactionState transactionState, Database db) {
+        Set<Long> tableIds = new TreeSet<>(transactionState.getTableIdList());
+        tableIds.addAll(transactionState.getIdToTableCommitInfos().keySet());
+        List<Long> existing = new ArrayList<>(tableIds.size());
+        for (long tableId : tableIds) {
+            if (globalStateMgr.getLocalMetastore().getTable(db.getId(), tableId) != null) {
+                existing.add(tableId);
+            }
+        }
+        return existing;
     }
 
     public void replayUpsertTransactionStateBatch(TransactionStateBatch transactionStateBatch) {
         // Locks are held to ensure that updates of visible version in the same batch are atomic,
         // so that intermediate versions cannot be seen.
+        List<Long> tableIdList = transactionStateBatch.getTableIdList();
         Locker locker = new Locker();
-        locker.lockTablesWithIntensiveDbLock(transactionStateBatch.getDbId(),
-                List.of(transactionStateBatch.getTableId()),
-                LockType.WRITE);
+        locker.lockTablesWithIntensiveDbLock(transactionStateBatch.getDbId(), tableIdList, LockType.WRITE);
         writeLock();
 
         try {
@@ -2241,8 +2793,7 @@ public class DatabaseTransactionMgr {
             unprotectSetTransactionStateBatch(transactionStateBatch);
         } finally {
             writeUnlock();
-            locker.unLockTablesWithIntensiveDbLock(transactionStateBatch.getDbId(),
-                    List.of(transactionStateBatch.getTableId()), LockType.WRITE);
+            locker.unLockTablesWithIntensiveDbLock(transactionStateBatch.getDbId(), tableIdList, LockType.WRITE);
         }
     }
 
@@ -2310,6 +2861,9 @@ public class DatabaseTransactionMgr {
         try {
             transactionState.writeLock();
             try {
+                // See the sibling call in finishTransaction(): merge the publish tasks' reported stats
+                // here, under the txn write lock, so nothing mutates the commit infos while we copy.
+                transactionState.applyPublishTaskTabletStats();
                 copiedState = new TransactionState(transactionState);
 
                 finishSpan.addEvent("txnmgr_lock");
@@ -2365,15 +2919,20 @@ public class DatabaseTransactionMgr {
     }
 
     private boolean isTxnStateBatchConsistent(Database db, TransactionStateBatch stateBatch) {
+        // Partition ids are globally unique, so one version map covers all tables of the batch.
         Map<Long, PartitionCommitInfo> versions = new HashMap<>();
         List<TransactionState> states = stateBatch.getTransactionStates();
-        long tableId = stateBatch.getTableId();
-        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
-                .getTable(db.getId(), tableId);
-        if (table != null) {
-            for (int i = 0; i < states.size(); i++) {
-                TransactionState state = states.get(i);
-                TableCommitInfo tableInfo = state.getTableCommitInfo(tableId);
+        Map<Long, Table> tableCache = new HashMap<>();
+        for (int i = 0; i < states.size(); i++) {
+            TransactionState state = states.get(i);
+            for (TableCommitInfo tableInfo : state.getIdToTableCommitInfos().values()) {
+                long tableId = tableInfo.getTableId();
+                Table table = tableCache.computeIfAbsent(tableId,
+                        id -> GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getId(), id));
+                if (table == null) {
+                    // table has been dropped
+                    continue;
+                }
 
                 Map<Long, PartitionCommitInfo> partitionInfoMap = tableInfo.getIdToPartitionCommitInfo();
                 for (Map.Entry<Long, PartitionCommitInfo> item : partitionInfoMap.entrySet()) {

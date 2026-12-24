@@ -21,14 +21,3 @@ select distinct value from information_schema.be_configs where name = "starlet_c
 update information_schema.be_configs set value = "0.1" where name = "starlet_cache_evict_low_water";
 -- result:
 -- !result
-
-update information_schema.be_configs set value = "true" where name = "starlet_fs_read_prefetch_enable";
--- result:
--- !result
-select distinct value from information_schema.be_configs where name = "starlet_fs_read_prefetch_enable";
--- result:
-true
--- !result
-update information_schema.be_configs set value = "false" where name = "starlet_fs_read_prefetch_enable";
--- result:
--- !result

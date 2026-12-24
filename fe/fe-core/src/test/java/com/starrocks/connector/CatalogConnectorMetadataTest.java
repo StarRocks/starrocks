@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -181,6 +182,8 @@ public class CatalogConnectorMetadataTest {
                 connectorMetadata.listPartitionNames("test_db", "test_tbl", ConnectorMetadataRequestContext.DEFAULT);
                 connectorMetadata.dropTable(ctx, null);
                 connectorMetadata.refreshTable("test_db", null, null, false);
+                connectorMetadata.invalidateTableForRead("test_db", null);
+                connectorMetadata.invalidateCachedTable("test_db", "test_tbl");
                 connectorMetadata.alterMaterializedView(null);
                 connectorMetadata.addPartitions(ctx, null, null, null);
                 connectorMetadata.dropPartition(null, null, null);
@@ -218,6 +221,8 @@ public class CatalogConnectorMetadataTest {
         catalogConnectorMetadata.listPartitionNames("test_db", "test_tbl", ConnectorMetadataRequestContext.DEFAULT);
         catalogConnectorMetadata.dropTable(ctx, null);
         catalogConnectorMetadata.refreshTable("test_db", null, null, false);
+        catalogConnectorMetadata.invalidateTableForRead("test_db", null);
+        catalogConnectorMetadata.invalidateCachedTable("test_db", "test_tbl");
         catalogConnectorMetadata.alterMaterializedView(null);
         catalogConnectorMetadata.addPartitions(com.starrocks.common.util.Util.getOrCreateInnerContext(), null, null, null);
         catalogConnectorMetadata.dropPartition(null, null, null);
@@ -242,6 +247,22 @@ public class CatalogConnectorMetadataTest {
         catalogConnectorMetadata.getPartitions(null, null);
         catalogConnectorMetadata.getTableStatistics(null, null, null, null, null, -1,
                 TvrTableSnapshot.empty());
+    }
+
+    @Test
+    void testContextualAbortSinkDelegatesToNormal(@Mocked ConnectorMetadata connectorMetadata,
+                                                  @Mocked InformationSchemaMetadata informationSchemaMetadata,
+                                                  @Mocked TableMetaMetadata metaMetadata) {
+        // A connector that only implements the contextual abort, such as Paimon, must receive it
+        Object extra = new Object();
+        new Expectations() {
+            {
+                connectorMetadata.abortSink("test_db", "test_tbl", null, extra, null);
+                times = 1;
+            }
+        };
+        new CatalogConnectorMetadata(connectorMetadata, informationSchemaMetadata, metaMetadata)
+                .abortSink("test_db", "test_tbl", null, extra, null);
     }
 
     @Test
@@ -289,5 +310,26 @@ public class CatalogConnectorMetadataTest {
 
         TvrTableSnapshot actual = catalogConnectorMetadata.acquireTvrSnapshot("test_db", table, mvId);
         assertEquals(expected, actual);
+    }
+
+    @Test
+    void testGetVersionCommitTimeMillisDelegatesToChild(@Mocked ConnectorMetadata connectorMetadata,
+                                                        @Mocked Table table) {
+        Optional<Long> expected = Optional.of(1781000000000L);
+        new Expectations() {
+            {
+                connectorMetadata.getVersionCommitTimeMillis("test_db", table, 42L);
+                result = expected;
+                times = 1;
+            }
+        };
+
+        CatalogConnectorMetadata catalogConnectorMetadata = new CatalogConnectorMetadata(
+                connectorMetadata,
+                informationSchemaMetadata,
+                metaMetadata
+        );
+
+        assertEquals(expected, catalogConnectorMetadata.getVersionCommitTimeMillis("test_db", table, 42L));
     }
 }

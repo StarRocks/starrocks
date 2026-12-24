@@ -42,6 +42,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.Status;
 import com.starrocks.common.util.DebugUtil;
+import com.starrocks.connector.iceberg.IcebergEncryption;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
 import com.starrocks.qe.scheduler.Coordinator;
@@ -106,6 +107,26 @@ public final class QeProcessorImpl implements QeProcessor, MemoryTrackable {
                 .map(QueryInfo::getCoord)
                 .filter(Objects::nonNull)
                 .collect(Collectors.toList());
+    }
+
+    /**
+     * Find the ConnectContext of a running query by the query id string shown in
+     * "SHOW PROC '/current_queries'" (i.e. {@code DebugUtil.printId(executionId)}). This lets KILL QUERY
+     * target coordinator-backed queries that are not registered as client connections in ConnectScheduler,
+     * such as statistics collection (ANALYZE), task runs and materialized view refreshes. Queries without a
+     * ConnectContext are not visible in current_queries, so a context-based lookup mirrors that visibility.
+     */
+    public ConnectContext getConnectContextByQueryId(String queryId) {
+        if (queryId == null) {
+            return null;
+        }
+        for (QueryInfo info : coordinatorMap.values()) {
+            ConnectContext ctx = info.getConnectContext();
+            if (ctx != null && queryId.equals(DebugUtil.printId(ctx.getExecutionId()))) {
+                return ctx;
+            }
+        }
+        return null;
     }
 
     @Override
@@ -176,14 +197,20 @@ public final class QeProcessorImpl implements QeProcessor, MemoryTrackable {
                         DebugUtil.printId(entry.getKey()), context.getEndTime());
                 continue;
             }
-            if (!context.getState().isRunning()) {
+            // Determine liveness from the coordinator once the query is executing. Internal queries (e.g.
+            // statistics collection) reuse a single ConnectContext across many statements, so the context's
+            // last-command state may already be EOF/OK while a new coordinator-backed statement is actively
+            // running; context.getState().isRunning() must not be used to filter those out. Planning-phase
+            // entries have no coordinator yet and fall back to the context state.
+            if (info.coord != null) {
+                if (info.coord.isDone()) {
+                    LOG.warn("query {} is done, but doesn't clean from coordinator",
+                            DebugUtil.printId(entry.getKey()));
+                    continue;
+                }
+            } else if (!context.getState().isRunning()) {
                 LOG.warn("query {} is not running, context state: {}, but doesn't clean from coordinator",
                         DebugUtil.printId(entry.getKey()), context.getState());
-                continue;
-            }
-            if (info.coord != null && info.coord.isDone()) {
-                LOG.warn("query {} is done, but doesn't clean from coordinator",
-                        DebugUtil.printId(entry.getKey()));
                 continue;
             }
 
@@ -207,7 +234,8 @@ public final class QeProcessorImpl implements QeProcessor, MemoryTrackable {
                     .user(context.getQualifiedUser())
                     .connId(String.valueOf(context.getConnectionId()))
                     .db(context.getDatabase())
-                    .execState(execState);
+                    .execState(execState)
+                    .queryType(getQueryType(context));
 
             if (info.getCoord() != null) {
                 itemBuilder
@@ -227,13 +255,38 @@ public final class QeProcessorImpl implements QeProcessor, MemoryTrackable {
         return querySet;
     }
 
+    /**
+     * Classify a running query by the origin of its ConnectContext, so that "SHOW PROC '/current_queries'"
+     * (and '/global_current_queries') can distinguish user queries from internal ones such as statistics
+     * collection (ANALYZE), task runs and materialized view refreshes.
+     */
+    private static String getQueryType(ConnectContext context) {
+        if (context.isStatisticsConnection()) {
+            return "Statistics";
+        }
+        if (context.getQuerySource() == null) {
+            return "Query";
+        }
+        switch (context.getQuerySource()) {
+            case TASK:
+                return "Task";
+            case MV:
+                return "MV";
+            case INTERNAL:
+                return "Internal";
+            case EXTERNAL:
+            default:
+                return "Query";
+        }
+    }
+
     @Override
     public TReportExecStatusResult reportExecStatus(TReportExecStatusParams params, TNetworkAddress beAddr) {
         if (LOG.isDebugEnabled() && params.isSetProfile()) {
             LOG.debug("ReportExecStatus(): fragment_instance_id={}, query_id={}, backend num: {}, ip: {}",
                     DebugUtil.printId(params.fragment_instance_id), DebugUtil.printId(params.query_id),
                     params.backend_num, beAddr);
-            LOG.trace("params: {}", params);
+            LOG.trace("params: {}", IcebergEncryption.redactKeysForLog(params));
         }
         final TReportExecStatusResult result = new TReportExecStatusResult();
         final QueryInfo info = coordinatorMap.get(params.query_id);
@@ -306,7 +359,7 @@ public final class QeProcessorImpl implements QeProcessor, MemoryTrackable {
                 LOG.debug("ReportExecStatus(): fragment_instance_id={}, query_id={}, backend num: {}, ip: {}",
                         DebugUtil.printId(params.fragment_instance_id), DebugUtil.printId(params.query_id),
                         params.backend_num, beAddr);
-                LOG.debug("params: {}", params);
+                LOG.debug("params: {}", IcebergEncryption.redactKeysForLog(params));
             }
             TReportExecStatusResult result = new TReportExecStatusResult();
             final QueryInfo info = coordinatorMap.get(params.query_id);

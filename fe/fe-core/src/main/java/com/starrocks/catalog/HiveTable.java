@@ -52,6 +52,10 @@ import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.connector.hive.HiveUtils;
 import com.starrocks.connector.hive.Partition;
 import com.starrocks.persist.ModifyTableColumnOperationLog;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.HiveTablePB;
+import com.starrocks.persist.proto.TablePB;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.server.CatalogMgr;
@@ -68,8 +72,11 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -78,6 +85,12 @@ import static com.starrocks.server.CatalogMgr.ResourceMappingCatalog.getResource
 import static com.starrocks.server.CatalogMgr.ResourceMappingCatalog.isResourceMappingCatalog;
 
 public class HiveTable extends Table {
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.DATA_FILE_SINK, TableWriteTrait.PIPELINE_SINK, TableWriteTrait.TABLE_SINK_FRAGMENT,
+            TableWriteTrait.HIVE_STYLE_STATIC_PARTITION, TableWriteTrait.EXTERNAL_WRITE_TARGET,
+            TableWriteTrait.CONNECTOR_SINK_OVERWRITE, TableWriteTrait.INTERNAL_CATALOG_UNSUPPORTED,
+            TableWriteTrait.NO_LOAD_TRANSACTION));
+
     public enum HiveTableType {
         VIRTUAL_VIEW,
         EXTERNAL_TABLE,
@@ -144,6 +157,61 @@ public class HiveTable extends Table {
         super(TableType.HIVE);
     }
 
+    @Override
+    protected void fillProtoVariant(TablePB.Builder builder) {
+        HiveTablePB.Builder hive = HiveTablePB.newBuilder();
+        if (hiveDbName != null) {
+            hive.setHiveDbName(hiveDbName);
+        }
+        if (hiveTableName != null) {
+            hive.setHiveTableName(hiveTableName);
+        }
+        if (resourceName != null) {
+            hive.setResourceName(resourceName);
+        }
+        if (tableLocation != null) {
+            hive.setTableLocation(tableLocation);
+        }
+        if (partColumnNames != null) {
+            hive.addAllPartColumnNames(ProtoLists.nonNullValues(partColumnNames));
+        }
+        if (dataColumnNames != null) {
+            hive.addAllDataColumnNames(ProtoLists.nonNullValues(dataColumnNames));
+        }
+        if (hiveProperties != null) {
+            hive.putAllHiveProperties(ProtoMaps.withoutNullValues(hiveProperties));
+        }
+        if (serdeProperties != null) {
+            hive.putAllSerdeProperties(ProtoMaps.withoutNullValues(serdeProperties));
+        }
+        if (avroSchemaJson != null) {
+            hive.setAvroSchemaJson(avroSchemaJson);
+        }
+        builder.setHive(hive);
+    }
+
+    void fillFromVariantProto(HiveTablePB pb) {
+        if (pb.hasHiveDbName()) {
+            hiveDbName = pb.getHiveDbName();
+        }
+        if (pb.hasHiveTableName()) {
+            hiveTableName = pb.getHiveTableName();
+        }
+        if (pb.hasResourceName()) {
+            resourceName = pb.getResourceName();
+        }
+        if (pb.hasTableLocation()) {
+            tableLocation = pb.getTableLocation();
+        }
+        partColumnNames = Lists.newArrayList(pb.getPartColumnNamesList());
+        dataColumnNames = Lists.newArrayList(pb.getDataColumnNamesList());
+        hiveProperties = Maps.newHashMap(pb.getHivePropertiesMap());
+        serdeProperties = Maps.newHashMap(pb.getSerdePropertiesMap());
+        if (pb.hasAvroSchemaJson()) {
+            avroSchemaJson = pb.getAvroSchemaJson();
+        }
+    }
+
     public HiveTable(long id, String name, List<Column> fullSchema, String resourceName, String catalog,
                      String hiveDbName, String hiveTableName, String tableLocation, String comment, long createTime,
                      List<String> partColumnNames, List<String> dataColumnNames, Map<String, String> properties,
@@ -208,6 +276,16 @@ public class HiveTable extends Table {
                 .collect(Collectors.toList());
     }
 
+    // Hive partitions are identity partitions: a partition holds one value of every partition column.
+    @Override
+    public Map<String, Double> getPartitionColumnGranules() {
+        Map<String, Double> granules = new HashMap<>();
+        for (String name : getPartitionColumnNames()) {
+            granules.put(name.toLowerCase(Locale.ROOT), 0.0);
+        }
+        return granules;
+    }
+
     @Override
     public List<String> getPartitionColumnNames() {
         return partColumnNames;
@@ -244,14 +322,16 @@ public class HiveTable extends Table {
 
     @Override
     public Map<String, String> getProperties() {
-        // The user may alter the resource properties
-        // So we do this to get the fresh properties
+        // The user may alter the resource properties, so the metastore URIs are read fresh from the resource.
+        // They are merged into a copy rather than into hiveProperties: a resource-mapping table is planned
+        // without the meta lock (see isMetaLockTarget), so this getter must not write to the shared object.
+        Map<String, String> properties = hiveProperties == null ? new HashMap<>() : new HashMap<>(hiveProperties);
         Resource resource = GlobalStateMgr.getCurrentState().getResourceMgr().getResource(resourceName);
         if (resource != null) {
             HiveResource hiveResource = (HiveResource) resource;
-            hiveProperties.put(HIVE_METASTORE_URIS, hiveResource.getHiveMetastoreURIs());
+            properties.put(HIVE_METASTORE_URIS, hiveResource.getHiveMetastoreURIs());
         }
-        return hiveProperties == null ? new HashMap<>() : hiveProperties;
+        return properties;
     }
 
     public Map<String, String> getSerdeProperties() {
@@ -307,15 +387,30 @@ public class HiveTable extends Table {
         }
     }
 
-    protected void modifyTableSchemaInternal(ImmutableList<Column> newFullSchema,
-                                           ImmutableList<String> newDataColumnNames) {
-        this.fullSchema.clear();
-        this.nameToColumn.clear();
-        this.dataColumnNames.clear();
+    /**
+     * Replays {@link #modifyTableSchema}. The edit log only carries the new full schema, so the data columns are
+     * derived from it the way the leader got them: every column that is not a partition column, in order.
+     */
+    public void replayModifyTableSchema(List<Column> newFullSchema) {
+        Set<String> partitionColumnNames = Sets.newHashSet(partColumnNames);
+        modifyTableSchemaInternal(ImmutableList.copyOf(newFullSchema), newFullSchema.stream()
+                .map(Column::getName)
+                .filter(name -> !partitionColumnNames.contains(name))
+                .collect(ImmutableList.toImmutableList()));
+    }
 
-        this.fullSchema.addAll(newFullSchema);
+    /**
+     * Swaps in new collections instead of refilling the current ones. A resource-mapping table is planned
+     * without the meta lock (see {@link #isMetaLockTarget}), so a query may still be iterating the old schema;
+     * it keeps seeing that one whole, where clearing it in place would show it an empty or half-filled list.
+     * The three fields are still replaced one by one, so the swap excludes {@link #copyForQuery}: a copy holds
+     * either the old schema or the new one, never a mix.
+     */
+    protected synchronized void modifyTableSchemaInternal(ImmutableList<Column> newFullSchema,
+                                                        ImmutableList<String> newDataColumnNames) {
+        this.fullSchema = new ArrayList<>(newFullSchema);
         updateSchemaIndex();
-        this.dataColumnNames.addAll(newDataColumnNames);
+        this.dataColumnNames = new ArrayList<>(newDataColumnNames);
     }
 
     @Override
@@ -364,8 +459,9 @@ public class HiveTable extends Table {
                     })
                     .collect(Collectors.toList());
         } catch (StarRocksConnectorException e) {
+            // Rethrown: a null descriptor surfaced as an NPE inside thrift serialization, hiding the cause.
             LOG.warn("table {} gets partition info failed.", name, e);
-            return null;
+            throw e;
         }
 
         for (int i = 0; i < hivePartitions.size(); i++) {
@@ -430,9 +526,76 @@ public class HiveTable extends Table {
         }
     }
 
+    /**
+     * Not a lock target, even when it lives in an internal database (ENGINE=HIVE from a resource). The data is
+     * in the metastore, and the definition held here is never written in place once published: ALTER TABLE
+     * rejects the table, and a schema refresh swaps in new collections ({@link #modifyTableSchemaInternal}).
+     * A query plans on a private copy taken in one step ({@link #forQueryPlanning}), so it sees one schema from
+     * analysis to the scan descriptor, and planning -- which reaches the metastore for statistics and
+     * partitions -- runs without the lock, as it does for a catalog table.
+     */
+    @Override
+    public boolean isMetaLockTarget() {
+        return false;
+    }
+
+    /**
+     * A private copy of a table published in an internal database (ENGINE=HIVE from a resource), for one query
+     * to plan and run on. The published object is shared by every query and read without the meta lock, and a
+     * schema refresh replaces its fullSchema, column index and data column names one after the other. A query
+     * reading them from the published object could see the old full schema and the new base schema: the
+     * analyzer only exposes the columns found in both, so {@code SELECT *} silently lost a column whose type
+     * changed. The copy is taken under the same monitor as the swap, and the collections it shares are never
+     * written in place, so it is one generation of the schema. The related MVs and constraints are shared, since
+     * the planner only reads them.
+     */
+    public synchronized HiveTable copyForQuery() {
+        HiveTable table = new HiveTable(id, name, fullSchema, resourceName, catalogName, hiveDbName, hiveTableName,
+                tableLocation, comment, createTime, partColumnNames, dataColumnNames, hiveProperties,
+                serdeProperties, storageFormat, hiveTableType);
+        table.avroSchemaJson = avroSchemaJson;
+        table.relatedMaterializedViews = relatedMaterializedViews;
+        table.setUniqueConstraints(getUniqueConstraints());
+        table.setForeignKeyConstraints(getForeignKeyConstraints());
+        return table;
+    }
+
+    /**
+     * A resource-mapping table is one object shared by every query, and it is planned without the meta lock
+     * ({@link #isMetaLockTarget}), so a query plans on a private copy ({@link #copyForQuery}). A catalog table is
+     * resolved per query already.
+     */
+    @Override
+    public Table forQueryPlanning() {
+        return isResourceMappingCatalog(getCatalogName()) ? copyForQuery() : this;
+    }
+
     @Override
     public boolean isSupported() {
         return true;
+    }
+
+    // its statistics source reports the conjuncts it counted with
+    @Override
+    public boolean reportsCountedConjuncts() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsHistogramStatistics() {
+        return true;
+    }
+
+    // its statistics scans honor the connector_table_analyze_scan_* caps
+    @Override
+    public boolean capsStatisticsScans() {
+        return true;
+    }
+
+    // every partition carries the value of a partition column as it is
+    @Override
+    public boolean isIdentityPartitionColumn(String columnName) {
+        return getPartitionColumnNames().contains(columnName);
     }
 
     @Override
@@ -590,5 +753,10 @@ public class HiveTable extends Table {
     public Set<TableOperation> getSupportedOperations() {
         return Sets.newHashSet(TableOperation.READ, TableOperation.CREATE, TableOperation.INSERT, TableOperation.DROP,
                 TableOperation.ALTER, TableOperation.CREATE_TABLE_LIKE);
+    }
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 }

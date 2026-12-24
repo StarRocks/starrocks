@@ -96,4 +96,9 @@ public abstract class RangerAccessResourceBuilder implements ObjectTypeConverter
         rangerAccessResource.setValue(convertToRangerType(ObjectType.PIPE), pipe);
         return this;
     }
+
+    public RangerAccessResourceBuilder setAIProvider(String aiProvider) {
+        rangerAccessResource.setValue(convertToRangerType(ObjectType.AI_PROVIDER), aiProvider);
+        return this;
+    }
 }

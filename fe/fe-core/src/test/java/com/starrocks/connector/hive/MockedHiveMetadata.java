@@ -42,6 +42,7 @@ import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.RemoteFileOperations;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.ast.CreateTableLikeStmt;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
@@ -84,6 +85,11 @@ import static java.lang.Double.NEGATIVE_INFINITY;
 import static java.lang.Double.POSITIVE_INFINITY;
 
 public class MockedHiveMetadata implements ConnectorMetadata {
+    // CREATE TABLE LIKE goes through, as in HiveMetadata.
+    @Override
+    public void createTableLike(CreateTableLikeStmt stmt) {
+    }
+
     // db -> tableName -> table
     private static final Map<String, Map<String, HiveTableInfo>> MOCK_TABLE_MAP = new CaseInsensitiveMap<>();
     private final AtomicLong idGen = new AtomicLong(0L);
@@ -105,6 +111,7 @@ public class MockedHiveMetadata implements ConnectorMetadata {
         mockView();
         mockPartUnionViewItem();
         mockSubfieldTable();
+        mockSubfieldMapTable();
         mockFileSplitTable();
     }
 
@@ -397,6 +404,46 @@ public class MockedHiveMetadata implements ConnectorMetadata {
                         "VIRTUAL_VIEW");
         HiveView view5 = HiveMetastoreApiConverter.toHiveView(hmsView5, MOCKED_HIVE_CATALOG_NAME);
         mockTables.put(hmsView5.getTableName(), new HiveTableInfo(view5));
+    }
+
+    // A struct next to a map, so a test can check that an expression reading the map does not stop the
+    // struct from being pruned. Kept separate from mockSubfieldTable() so existing expectations there
+    // (including "select *") stay untouched.
+    private static void mockSubfieldMapTable() {
+        MOCK_TABLE_MAP.putIfAbsent(MOCKED_SUBFIELD_DB, new CaseInsensitiveMap<>());
+        Map<String, HiveTableInfo> mockTables = MOCK_TABLE_MAP.get(MOCKED_SUBFIELD_DB);
+
+        List<FieldSchema> cols = Lists.newArrayList();
+        cols.add(new FieldSchema("col_int", "int", null));
+        cols.add(new FieldSchema("col_struct", "struct<c0: int, c1: struct<c11: int>>", null));
+        cols.add(new FieldSchema("col_map", "map<int,int>", null));
+        cols.add(new FieldSchema("col_arr", "array<struct<c0: int, c1: int>>", null));
+        // An array of structs that holds another array of structs, for nested lambdas.
+        cols.add(new FieldSchema("col_nested", "array<struct<c0: int, items: array<struct<a: int, b: int>>>>", null));
+        cols.add(new FieldSchema("col_map_struct", "map<int,struct<a: int, b: int>>", null));
+        cols.add(new FieldSchema("col_struct_arr", "struct<id: int, items: array<struct<a: int, b: int>>>", null));
+        cols.add(new FieldSchema("col_two_arrs",
+                "array<struct<items: array<struct<a: int, b: int>>, other: array<struct<c: int, d: int>>>>", null));
+        StorageDescriptor sd =
+                new StorageDescriptor(cols, "", MAPRED_PARQUET_INPUT_FORMAT_CLASS, "", false,
+                        -1, null, Lists.newArrayList(), Lists.newArrayList(), Maps.newHashMap());
+
+        CaseInsensitiveMap<String, ColumnStatistic> stats = new CaseInsensitiveMap<>();
+        stats.put("col_int", ColumnStatistic.unknown());
+        stats.put("col_struct", ColumnStatistic.unknown());
+        stats.put("col_map", ColumnStatistic.unknown());
+        stats.put("col_arr", ColumnStatistic.unknown());
+        stats.put("col_nested", ColumnStatistic.unknown());
+        stats.put("col_map_struct", ColumnStatistic.unknown());
+        stats.put("col_struct_arr", ColumnStatistic.unknown());
+        stats.put("col_two_arrs", ColumnStatistic.unknown());
+
+        Table tbl =
+                new Table("subfield_map", MOCKED_SUBFIELD_DB, null, 0, 0, 0, sd, Lists.newArrayList(), Maps.newHashMap(),
+                        null, null, "EXTERNAL_TABLE");
+        mockTables.put(tbl.getTableName(),
+                new HiveTableInfo(HiveMetastoreApiConverter.toHiveTable(tbl, MOCKED_HIVE_CATALOG_NAME),
+                        ImmutableList.of(), 5, stats, MOCKED_FILES));
     }
 
     private static void mockSubfieldTable() {
@@ -1581,7 +1628,6 @@ public class MockedHiveMetadata implements ConnectorMetadata {
                         new FieldSchema("hour", "int", null)), Maps.newHashMap(), null, null,
                 "EXTERNAL_TABLE");
         List<String> partitionNames = Lists.newArrayList("day=2012-01-01/hour=6", "day=2012-01-01/hour=06");
-        Map<String, HivePartitionStats> hivePartitionStatsMap = Maps.newHashMap();
 
         Map<String, ColumnStatistic> columnStatisticMap;
         List<String> colNames = cols.stream().map(FieldSchema::getName).collect(Collectors.toList());

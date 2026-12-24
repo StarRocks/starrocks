@@ -19,9 +19,12 @@ import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalMetaScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
@@ -49,13 +52,18 @@ public class PushDownAggFunPredicateRule extends TransformationRule {
 
     public PushDownAggFunPredicateRule() {
         super(RuleType.TF_PUSH_DOWN_AGG_FUN_PREDICATE, Pattern.create(OperatorType.LOGICAL_AGGR)
-                .addChildren(Pattern.create(OperatorType.LOGICAL_PROJECT)));
+                .addChildren(Pattern.create(OperatorType.LOGICAL_PROJECT, OperatorType.PATTERN_LEAF)));
     }
 
     @Override
     public boolean check(OptExpression input, OptimizerContext context) {
         LogicalAggregationOperator logicalAggOperator = (LogicalAggregationOperator) input.getOp();
         if (logicalAggOperator.getAggregations().size() != 1 || logicalAggOperator.getPredicate() == null) {
+            return false;
+        }
+        // [_META_] aggregates are computed from meta values; a meta scan cannot filter rows, and the HAVING
+        // predicate stays on the aggregation anyway
+        if (readsMetaScan(input.inputAt(0))) {
             return false;
         }
 
@@ -87,6 +95,14 @@ public class PushDownAggFunPredicateRule extends TransformationRule {
         return Lists.newArrayList(input);
     }
 
+    private static boolean readsMetaScan(OptExpression project) {
+        OptExpression child = project.inputAt(0);
+        while (child.getOp() instanceof LogicalProjectOperator && child.arity() == 1) {
+            child = child.inputAt(0);
+        }
+        return child.getOp() instanceof LogicalMetaScanOperator;
+    }
+
     private ScalarOperator buildScalarPrdFormAggFunPrd(LogicalAggregationOperator logicalAggOperator) {
         BinaryPredicateOperator matchedPredicate = getMatchedPredicate(logicalAggOperator).get();
         CallOperator aggFun = logicalAggOperator.getAggregations().get(matchedPredicate.getChild(0));
@@ -110,12 +126,16 @@ public class PushDownAggFunPredicateRule extends TransformationRule {
     private Optional<BinaryPredicateOperator> getMatchedPredicate(LogicalAggregationOperator logicalAggOperator) {
         List<ScalarOperator> sourcePrd = Utils.extractConjuncts(logicalAggOperator.getPredicate());
         Map<ColumnRefOperator, CallOperator> aggFunMap = logicalAggOperator.getAggregations();
+        ColumnRefSet aggOutputs = new ColumnRefSet(aggFunMap.keySet());
         for (ScalarOperator so : sourcePrd) {
             if (so instanceof BinaryPredicateOperator) {
                 BinaryPredicateOperator binarySo = (BinaryPredicateOperator) so;
                 ScalarOperator key = binarySo.getChild(0);
                 CallOperator aggFun = aggFunMap.get(key);
-                if (aggFun != null) {
+                // The pushed-down filter compares the aggregate argument with the other side below the aggregate,
+                // so the other side must not read an aggregate output (HAVING max(x) = max(x)); such a filter
+                // would reference a column the child does not produce
+                if (aggFun != null && !binarySo.getChild(1).getUsedColumns().isIntersect(aggOutputs)) {
                     return Optional.of(binarySo);
                 }
             }

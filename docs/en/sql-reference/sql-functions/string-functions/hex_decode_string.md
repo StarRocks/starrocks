@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
-description: "This function performs the opposite operation of [hex()](hex.md)."
+description: "Converts a hexadecimal-encoded string back to its original string value; inverse of hex."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # hex_decode_string

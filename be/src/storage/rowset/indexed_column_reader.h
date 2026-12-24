@@ -36,19 +36,20 @@
 
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "base/compression/block_compression.h"
 #include "base/string/slice.h"
+#include "cache/mem_cache/page_handle.h"
 #include "common/status.h"
 #include "fs/fs.h"
 #include "gen_cpp/segment.pb.h"
-#include "storage/primitive/rowid_types.h"
 #include "storage/rowset/index_page.h"
 #include "storage/rowset/options.h"
-#include "storage/rowset/page_handle.h"
 #include "storage/rowset/page_pointer.h"
 #include "storage/rowset/parsed_page.h"
 #include "storage/types.h"
+#include "storage_primitive/rowid_types.h"
 
 namespace starrocks {
 
@@ -120,6 +121,16 @@ public:
     Status new_iterator(const IndexReadOptions& opts, std::unique_ptr<IndexedColumnIterator>* iter);
 
     int64_t num_values() const { return _num_values; }
+
+    // The data page IndexedColumnIterator::seek_at_or_after(|key|) reads first, looked up in the index load() read,
+    // without any I/O. When |key| is greater than every value of that page, the iterator also reads the next page,
+    // which is not returned here. Returns false if the column has no value index or no values.
+    bool data_page_at_or_after(const void* key, PagePointer* page) const;
+
+    // Appends to |pages| the data pages holding the entries [|from|, |to|), at most |max_pages| of them, looked up in
+    // the index load() read, without any I/O. Returns false if the column has no ordinal index.
+    bool data_pages_of_ordinals(ordinal_t from, ordinal_t to, size_t max_pages, std::vector<PagePointer>* pages) const;
+
     const EncodingInfo* encoding_info() const { return _encoding_info; }
     const TypeInfoPtr& type_info() const { return _type_info; }
     bool support_ordinal_seek() const { return _meta.has_ordinal_index_meta(); }

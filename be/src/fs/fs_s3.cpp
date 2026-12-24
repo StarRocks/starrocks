@@ -16,8 +16,11 @@
 
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/auth/AWSCredentialsProviderChain.h>
+#include <aws/core/auth/STSCredentialsProvider.h>
 #include <aws/core/client/SpecifiedRetryableErrorsRetryStrategy.h>
+#include <aws/core/http/HttpTypes.h>
 #include <aws/identity-management/auth/STSAssumeRoleCredentialsProvider.h>
+#include <aws/s3/S3Client.h>
 #include <aws/s3/model/CopyObjectRequest.h>
 #include <aws/s3/model/DeleteObjectRequest.h>
 #include <aws/s3/model/DeleteObjectsRequest.h>
@@ -29,6 +32,7 @@
 #include <aws/sts/STSClient.h>
 #include <fmt/core.h>
 
+#include <algorithm>
 #include <ctime>
 #include <limits>
 
@@ -41,12 +45,12 @@
 #include "fs/fs_registry.h"
 #include "fs/fs_scheme.h"
 #include "fs/output_stream_adapter.h"
+#include "fs/plain_aws_http_client_scope.h"
 #include "gutil/casts.h"
 #include "gutil/strings/util.h"
 #include "io/direct_s3_output_stream.h"
 #include "io/s3_input_stream.h"
 #include "io/s3_output_stream.h"
-#include "util/hdfs_util.h"
 
 namespace starrocks {
 
@@ -69,7 +73,8 @@ static Status to_status(Aws::S3::S3Errors error, const std::string& msg) {
 
 bool operator==(const Aws::Client::ClientConfiguration& lhs, const Aws::Client::ClientConfiguration& rhs) {
     return lhs.endpointOverride == rhs.endpointOverride && lhs.region == rhs.region &&
-           lhs.maxConnections == rhs.maxConnections && lhs.scheme == rhs.scheme;
+           lhs.maxConnections == rhs.maxConnections && lhs.scheme == rhs.scheme &&
+           lhs.requestTimeoutMs == rhs.requestTimeoutMs;
 }
 
 bool S3ClientFactory::ClientCacheKey::operator==(const ClientCacheKey& rhs) const {
@@ -90,6 +95,8 @@ std::shared_ptr<Aws::Auth::AWSCredentialsProvider> S3ClientFactory::_get_aws_cre
         credential_provider = std::make_shared<Aws::Auth::DefaultAWSCredentialsProviderChain>();
     } else if (aws_cloud_credential.use_instance_profile) {
         credential_provider = std::make_shared<Aws::Auth::InstanceProfileCredentialsProvider>();
+    } else if (aws_cloud_credential.use_web_identity_profile) {
+        credential_provider = std::make_shared<Aws::Auth::STSAssumeRoleWebIdentityCredentialsProvider>();
     } else if (!aws_cloud_credential.access_key.empty() && !aws_cloud_credential.secret_key.empty()) {
         credential_provider = std::make_shared<Aws::Auth::SimpleAWSCredentialsProvider>(
                 aws_cloud_credential.access_key, aws_cloud_credential.secret_key, aws_cloud_credential.session_token);
@@ -117,9 +124,23 @@ std::shared_ptr<Aws::Auth::AWSCredentialsProvider> S3ClientFactory::_get_aws_cre
 
 void S3ClientFactory::close() {
     std::lock_guard l(_lock);
-    for (auto& item : _clients) {
-        item.reset();
+    _clients.clear();
+    _client_cache_keys.clear();
+}
+
+void S3ClientFactory::_put_client(const ClientCacheKey& client_cache_key, const S3ClientPtr& client, size_t max_items) {
+    // caller holds _lock
+    // Honor the (possibly reduced) capacity by evicting random victims first, so that a lowered
+    // object_storage_client_cache_size shrinks the cache instead of only overwriting entries.
+    while (!_clients.empty() && _clients.size() >= max_items) {
+        int idx = _rand.Uniform(static_cast<int>(_clients.size()));
+        std::swap(_client_cache_keys[idx], _client_cache_keys.back());
+        std::swap(_clients[idx], _clients.back());
+        _client_cache_keys.pop_back();
+        _clients.pop_back();
     }
+    _client_cache_keys.push_back(client_cache_key);
+    _clients.push_back(client);
 }
 
 // clang-format: off
@@ -127,6 +148,21 @@ static const std::vector<Aws::String> retryable_errors = {
         // tos qps limit ExceptionName
         "ExceedAccountQPSLimit", "ExceedAccountRateLimit", "ExceedBucketQPSLimit", "ExceedBucketRateLimit"};
 // clang-format: on
+
+static void set_request_timeout(Aws::Client::ClientConfiguration& client_config,
+                                S3ClientFactory::OperationType operation_type) {
+    if (operation_type == S3ClientFactory::OperationType::RENAME_FILE &&
+        config::object_storage_rename_file_request_timeout_ms >= 0) {
+        client_config.requestTimeoutMs = config::object_storage_rename_file_request_timeout_ms;
+    } else if (config::object_storage_request_timeout_ms >= 0) {
+        // Zero explicitly disables the timeout.
+        client_config.requestTimeoutMs = config::object_storage_request_timeout_ms;
+    } else if (config::enable_poco_client_for_aws_sdk) {
+        // The SDK default and an explicit zero are both represented as zero. Preserve an unset
+        // StarRocks value with a negative sentinel so Poco can restore its own finite default.
+        client_config.requestTimeoutMs = -1;
+    }
+}
 
 S3ClientFactory::S3ClientPtr S3ClientFactory::new_client(const TCloudConfiguration& t_cloud_configuration,
                                                          S3ClientFactory::OperationType operation_type) {
@@ -153,25 +189,23 @@ S3ClientFactory::S3ClientPtr S3ClientFactory::new_client(const TCloudConfigurati
         config.connectTimeoutMs = config::object_storage_connect_timeout_ms;
     }
 
-    if (operation_type == S3ClientFactory::OperationType::RENAME_FILE &&
-        config::object_storage_rename_file_request_timeout_ms >= 0) {
-        config.requestTimeoutMs = config::object_storage_rename_file_request_timeout_ms;
-    } else if (config::object_storage_request_timeout_ms >= 0) {
-        // 0 is meaningful for object_storage_request_timeout_ms
-        config.requestTimeoutMs = config::object_storage_request_timeout_ms;
-    }
+    set_request_timeout(config, operation_type);
 
     auto client_conf = std::make_shared<Aws::Client::ClientConfiguration>(config);
     auto aws_config = std::make_shared<AWSCloudConfiguration>(aws_cloud_configuration);
     ClientCacheKey client_cache_key{client_conf, aws_config};
+    // Snapshot the runtime-mutable cache capacity once for this creation.
+    const size_t max_items = std::max<int64_t>(1, config::object_storage_client_cache_size);
     {
         // Duplicate code for cache s3 client
         std::lock_guard l(_lock);
-        for (size_t i = 0; i < _items; i++) {
+        for (size_t i = 0; i < _client_cache_keys.size(); i++) {
             if (_client_cache_keys[i] == client_cache_key) return _clients[i];
         }
     }
 
+    // Object storage fast retry is only for the clients that starlet creates for shared-data storage.
+    fs::ScopedPlainAwsHttpClient plain_http_client;
     auto credential_provider = _get_aws_credentials_provider(aws_cloud_credential);
 
     config.retryStrategy = std::make_shared<Aws::Client::SpecifiedRetryableErrorsRetryStrategy>(
@@ -181,27 +215,23 @@ S3ClientFactory::S3ClientPtr S3ClientFactory::new_client(const TCloudConfigurati
 
     {
         std::lock_guard l(_lock);
-        if (UNLIKELY(_items >= kMaxItems)) {
-            int idx = _rand.Uniform(kMaxItems);
-            _client_cache_keys[idx] = client_cache_key;
-            _clients[idx] = client;
-        } else {
-            _client_cache_keys[_items] = client_cache_key;
-            _clients[_items] = client;
-            _items++;
-        }
+        _put_client(client_cache_key, client, max_items);
     }
     return client;
 }
 
 S3ClientFactory::S3ClientPtr S3ClientFactory::new_client(const ClientConfiguration& config, const FSOptions& opts) {
     std::lock_guard l(_lock);
+    // Snapshot the runtime-mutable cache capacity once for this creation.
+    const size_t max_items = std::max<int64_t>(1, config::object_storage_client_cache_size);
     auto client_conf = std::make_shared<Aws::Client::ClientConfiguration>(config);
     ClientCacheKey client_cache_key{client_conf, std::make_shared<AWSCloudConfiguration>()};
-    for (size_t i = 0; i < _items; i++) {
+    for (size_t i = 0; i < _client_cache_keys.size(); i++) {
         if (_client_cache_keys[i] == client_cache_key) return _clients[i];
     }
 
+    // Object storage fast retry is only for the clients that starlet creates for shared-data storage.
+    fs::ScopedPlainAwsHttpClient plain_http_client;
     S3ClientPtr client;
     string access_key_id;
     string secret_access_key;
@@ -245,23 +275,16 @@ S3ClientFactory::S3ClientPtr S3ClientFactory::new_client(const ClientConfigurati
                                                      !path_style_access);
     }
 
-    if (UNLIKELY(_items >= kMaxItems)) {
-        int idx = _rand.Uniform(kMaxItems);
-        _client_cache_keys[idx] = client_cache_key;
-        _clients[idx] = client;
-    } else {
-        _client_cache_keys[_items] = client_cache_key;
-        _clients[_items] = client;
-        _items++;
-    }
+    _put_client(client_cache_key, client, max_items);
     return client;
 }
 
 // Only use for UT
 bool S3ClientFactory::_find_client_cache_keys_by_config_TEST(const Aws::Client::ClientConfiguration& config,
                                                              AWSCloudConfiguration* cloud_config) {
+    std::lock_guard l(_lock);
     auto aws_config = cloud_config == nullptr ? AWSCloudConfiguration{} : *cloud_config;
-    for (size_t i = 0; i < _items; i++) {
+    for (size_t i = 0; i < _client_cache_keys.size(); i++) {
         if (_client_cache_keys[i] == ClientCacheKey{std::make_shared<Aws::Client::ClientConfiguration>(config),
                                                     std::make_shared<AWSCloudConfiguration>(aws_config)})
             return true;
@@ -348,13 +371,7 @@ static std::shared_ptr<Aws::S3::S3Client> new_s3client(
         config.connectTimeoutMs = config::object_storage_connect_timeout_ms;
     }
 
-    if (operation_type == S3ClientFactory::OperationType::RENAME_FILE &&
-        config::object_storage_rename_file_request_timeout_ms >= 0) {
-        config.requestTimeoutMs = config::object_storage_rename_file_request_timeout_ms;
-    } else if (config::object_storage_request_timeout_ms >= 0) {
-        // 0 is meaningful for object_storage_request_timeout_ms
-        config.requestTimeoutMs = config::object_storage_request_timeout_ms;
-    }
+    set_request_timeout(config, operation_type);
 
     return S3ClientFactory::instance().new_client(config, opts);
 } // namespace starrocks
@@ -437,6 +454,8 @@ public:
     }
 
     StatusOr<SpaceInfo> space(const std::string& path) override;
+
+    StatusOr<std::string> presign_read(const std::string& path, int64_t expiration_seconds) override;
 
 private:
     Status iterate_dir_v1(const std::string& dir, const std::function<bool(std::string_view)>& cb);
@@ -535,7 +554,7 @@ StatusOr<std::unique_ptr<WritableFile>> S3FileSystem::new_writable_file(const Wr
     } else {
         output_stream = std::make_unique<io::S3OutputStream>(
                 std::move(client), uri.bucket(), uri.key(), config::experimental_s3_max_single_part_size,
-                config::experimental_s3_min_upload_part_size, content_type);
+                config::experimental_s3_min_upload_part_size, content_type, config::s3_multipart_equal_part_size);
     }
 
     return wrap_encrypted(std::make_unique<OutputStreamAdapter>(std::move(output_stream), fname), opts.encryption_info);
@@ -581,6 +600,50 @@ StatusOr<SpaceInfo> S3FileSystem::space(const std::string& path) {
     return SpaceInfo{.capacity = std::numeric_limits<int64_t>::max(),
                      .free = std::numeric_limits<int64_t>::max(),
                      .available = std::numeric_limits<int64_t>::max()};
+}
+
+// Signature Version 4 limits the lifetime of a presigned URL to seven days.
+static constexpr int64_t kMaxPresignExpirationSeconds = 7 * 24 * 3600;
+
+// Whether |url| carries a SigV4 signature. Query parameter names are matched case-insensitively.
+static bool is_valid_presigned_url(std::string_view url) {
+    static constexpr std::string_view kSignatureParameter = "x-amz-signature=";
+    auto it = std::search(
+            url.begin(), url.end(), kSignatureParameter.begin(), kSignatureParameter.end(),
+            [](char actual, char expected) { return ::tolower(static_cast<unsigned char>(actual)) == expected; });
+    return it != url.end();
+}
+
+StatusOr<std::string> S3FileSystem::presign_read(const std::string& path, int64_t expiration_seconds) {
+    if (expiration_seconds <= 0 || expiration_seconds > kMaxPresignExpirationSeconds) {
+        return Status::InvalidArgument(fmt::format("S3: presign expiration must be between 1 and {} seconds, got {}",
+                                                   kMaxPresignExpirationSeconds, expiration_seconds));
+    }
+    // S3URI drops everything from the first '?' as a query string. Reading such a path fails with a missing
+    // object, but presigning it would silently grant access to a different object, so it is rejected.
+    if (path.find('?') != std::string::npos) {
+        return Status::InvalidArgument(fmt::format("S3: cannot presign a URI with a query string: {}", path));
+    }
+    S3URI uri;
+    if (!uri.parse(path)) {
+        return Status::InvalidArgument(fmt::format("Invalid S3 URI: {}", path));
+    }
+    if (uri.key().empty()) {
+        return Status::InvalidArgument(fmt::format("S3: cannot presign a URI without an object key: {}", path));
+    }
+    auto client = new_s3client(uri, _options);
+    // A read is an HTTP GET of the object. Signing is a local computation: no request is sent.
+    const Aws::String url = client->GeneratePresignedUrl(uri.bucket(), uri.key(), Aws::Http::HttpMethod::HTTP_GET,
+                                                         static_cast<uint64_t>(expiration_seconds));
+    if (url.empty()) {
+        return Status::InternalError(fmt::format(
+                "S3: fail to presign {}: the endpoint could not be resolved or the request could not be signed", path));
+    }
+    // Without credentials the SDK returns an unsigned URL instead of reporting an error.
+    if (!is_valid_presigned_url(std::string_view(url.data(), url.size()))) {
+        return Status::InternalError(fmt::format("S3: fail to presign {}: no credentials to sign with", path));
+    }
+    return std::string(url.data(), url.size());
 }
 
 Status S3FileSystem::iterate_dir(const std::string& dir, const std::function<bool(std::string_view)>& cb) {

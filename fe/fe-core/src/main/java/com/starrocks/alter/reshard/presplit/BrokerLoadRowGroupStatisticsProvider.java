@@ -20,9 +20,7 @@ import com.starrocks.load.BrokerFileGroup;
 import com.starrocks.load.Load;
 import com.starrocks.sql.ast.BrokerDesc;
 import com.starrocks.thrift.TBrokerFileStatus;
-import com.starrocks.thrift.TFileFormatType;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.fs.FileStatus;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -38,9 +36,10 @@ import java.util.List;
  * <p>Format detection follows Broker Load's own rule
  * ({@link Load#getFormatType}): the file group's declared
  * {@code FileFormat} takes precedence; when absent we fall back to the
- * file-extension inference the load uses at scan time. Any non-Parquet
- * file makes the provider throw {@link MetaTierUnavailableException} so the
- * pipeline falls back to data tier.
+ * file-extension inference the load uses at scan time. The resolved format is
+ * dispatched to the matching {@link MetaTierFormat} reader (Parquet or ORC);
+ * any other format makes the provider throw {@link MetaTierUnavailableException}
+ * so the pipeline falls back to data tier.
  *
  * <p>Only direct HDFS-style loads (no broker) are supported today. When
  * {@code brokerDesc.hasBroker()} is true the real load reads through the
@@ -50,9 +49,19 @@ import java.util.List;
  * FE-local access cannot reach. Routing footer reads through a
  * broker-backed seekable input is a deliberate follow-up.
  *
+ * <p>The load's column mapping is read from the scan context the hook resolved
+ * ({@link BrokerLoadColumnMapping}), never from the file groups. Before any
+ * footer read the provider defers to the data tier when the load has a
+ * {@code WHERE} clause (a footer describes rows the load leaves out) or when a
+ * sampled key column is filled with its default or taken from the file path
+ * (no footer carries that value). Any other mapping, such as a {@code SET} on
+ * a column no key reads, leaves the footers describing the keys the load
+ * writes. A format shape only the data tier's single FILES call cannot read is
+ * ignored here: each file is read with its own footer reader.
+ *
  * <p>Hadoop-side wiring (configuration build, broker → Hadoop file-status
- * conversion) is shared with the INSERT-from-FILES provider via
- * {@link PreSplitHadoopAccess}.
+ * conversion, concurrent footer reads) is shared with the INSERT-from-FILES
+ * provider via {@link PreSplitHadoopAccess}.
  */
 final class BrokerLoadRowGroupStatisticsProvider implements RowGroupStatisticsProvider {
 
@@ -61,19 +70,39 @@ final class BrokerLoadRowGroupStatisticsProvider implements RowGroupStatisticsPr
         BrokerLoadScanContext context = requireBrokerLoadContext(request);
         BrokerDesc brokerDesc = requireBrokerDesc(context);
         rejectIfBrokerBacked(brokerDesc);
+        // No footer describes a generated column, and a file column that merely shares its name is not the
+        // value the load computes; the data tier evaluates the column's definition instead.
+        for (Column column : BrokerLoadSampleSubqueryExecutor.sampledKeyColumns(request)) {
+            if (column.isGeneratedColumn()) {
+                throw new MetaTierUnavailableException("sort-key column \"" + column.getName()
+                        + "\" is a generated column, which no file footer describes; falling back to data tier");
+            }
+        }
         List<BrokerFileGroup> fileGroups = context.fileGroups();
         List<List<TBrokerFileStatus>> fileStatusesPerGroup = context.fileStatusesPerGroup();
-        // ParquetMetadataSampler.rejectCompositeSortKey runs upstream in tryPlan
-        // before this provider is invoked, so a single-element sort key is the
-        // contract by the time we get here.
-        Column sortKeyColumn = request.getSortKey().get(0);
+        List<Column> sortKeyColumns = request.getSortKey();
+
+        // A footer describes every row of a file, including the rows the WHERE leaves out.
+        if (context.wherePredicateSqlOrNull() != null) {
+            throw new MetaTierUnavailableException(
+                    "the load filters its rows with a WHERE clause, which no file footer reflects; falling back to data tier");
+        }
+        // A key the load fills with its default or takes from the file path is not the file column a footer describes.
+        for (Column column : BrokerLoadSampleSubqueryExecutor.sampledKeyColumns(request)) {
+            String name = column.getName().toLowerCase();
+            if (context.targetToConstantSql().containsKey(name) || context.targetToExpressionSql().containsKey(name)) {
+                throw new MetaTierUnavailableException("sort-key column \"" + column.getName()
+                        + "\" is not read from the files, so no file footer describes it; falling back to data tier");
+            }
+        }
 
         Configuration hadoopConfig = PreSplitHadoopAccess.buildHadoopConfiguration(brokerDesc.getProperties());
 
-        // Read every non-directory file's footer across all file groups. The
-        // pipeline picks K from total file bytes, so partial enumeration would
-        // bias the planner's quantile cuts.
-        List<RowGroupStatistics> aggregated = new ArrayList<>();
+        // Resolve every non-directory file's reader across all file groups. The pipeline picks K
+        // from total file bytes, so partial enumeration would bias the planner's quantile cuts.
+        // Format resolution runs first for every file: it touches no storage, so an unsupported
+        // format defers to the data tier without having paid for a single footer read.
+        List<PreSplitHadoopAccess.FooterRead> footerReads = new ArrayList<>();
         for (int groupIndex = 0; groupIndex < fileGroups.size(); groupIndex++) {
             BrokerFileGroup fileGroup = fileGroups.get(groupIndex);
             String declaredFormat = fileGroup.getFileFormat();
@@ -81,13 +110,15 @@ final class BrokerLoadRowGroupStatisticsProvider implements RowGroupStatisticsPr
                 if (brokerFileStatus.isDir) {
                     continue;
                 }
-                rejectIfNotParquet(declaredFormat, brokerFileStatus.path);
-                FileStatus hadoopFileStatus = PreSplitHadoopAccess.toHadoopFileStatus(brokerFileStatus);
-                aggregated.addAll(
-                        ParquetRowGroupStatisticsReader.read(hadoopFileStatus, hadoopConfig, sortKeyColumn));
+                // Follow Broker Load's own scan-time decision (declared FileFormat
+                // wins; otherwise the file extension), then pick the reader.
+                MetaTierFormat format = MetaTierFormat.fromBrokerFormatType(
+                        Load.getFormatType(declaredFormat, brokerFileStatus.path), brokerFileStatus.path);
+                footerReads.add(new PreSplitHadoopAccess.FooterRead(
+                        format, PreSplitHadoopAccess.toHadoopFileStatus(brokerFileStatus)));
             }
         }
-        return aggregated;
+        return PreSplitHadoopAccess.readFooters(footerReads, hadoopConfig, sortKeyColumns, context.loadTimeZone());
     }
 
     private static BrokerLoadScanContext requireBrokerLoadContext(SampleRequest request)
@@ -119,18 +150,5 @@ final class BrokerLoadRowGroupStatisticsProvider implements RowGroupStatisticsPr
                     "Broker Load pre-split sample request is missing BrokerDesc");
         }
         return brokerDesc;
-    }
-
-    private static void rejectIfNotParquet(String declaredFormat, String filePath) throws MetaTierUnavailableException {
-        // Load.getFormatType matches Broker Load's own scan-time decision:
-        // declared FileFormat wins; otherwise the file extension is consulted.
-        // Both `*.parquet`-without-FORMAT-AS-PARQUET and explicit-Parquet groups
-        // route through meta tier here.
-        TFileFormatType formatType = Load.getFormatType(declaredFormat, filePath);
-        if (formatType != TFileFormatType.FORMAT_PARQUET) {
-            throw new MetaTierUnavailableException(String.format(
-                    "meta tier supports Parquet sources only; Broker Load file \"%s\" resolved to format %s",
-                    filePath, formatType));
-        }
     }
 }

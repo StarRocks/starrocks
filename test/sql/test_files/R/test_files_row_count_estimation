@@ -1,0 +1,21 @@
+-- name: test_files_row_count_estimation
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+function: assert_explain_costs_contains('select * from files("path"="${storage_root}/test_files/parquet_format/${uuid0}/*", "format"="parquet", ${storage_props}, "schema"="k2 INT");', "cardinality: 8")
+-- result:
+None
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

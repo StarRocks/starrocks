@@ -44,113 +44,6 @@ PARALLEL_TEST(MapColumnTest, test_create) {
 }
 
 // NOLINTNEXTLINE
-PARALLEL_TEST(MapColumnTest, test_map_column_update_if_overflow) {
-    // normal
-    auto offsets = UInt32Column::create();
-    auto keys_data = BinaryColumn::create();
-    auto keys_null = NullColumn::create();
-    auto keys = NullableColumn::create(std::move(keys_data), std::move(keys_null));
-    auto values_data = BinaryColumn::create();
-    auto null_column = NullColumn::create();
-    auto values = NullableColumn::create(std::move(values_data), std::move(null_column));
-    auto column = MapColumn::create(std::move(keys), std::move(values), std::move(offsets));
-
-    DatumMap map;
-    map[(Slice) "a"] = (Slice) "hello";
-    map[(Slice) "b"] = (Slice) " ";
-    map[(Slice) "c"] = (Slice) "world";
-    column->append_datum(map);
-
-    DatumMap map1;
-    map1[(Slice) "def"] = (Slice) "haha";
-    map1[(Slice) "g h"] = (Slice) "let's dance";
-    column->append_datum(map1);
-
-    // it does not upgrade because of not overflow
-    auto ret = column->upgrade_if_overflow();
-    ASSERT_TRUE(ret.ok());
-    ASSERT_TRUE(ret.value() == nullptr);
-    ASSERT_EQ(column->size(), 2);
-    ASSERT_EQ("{'a':'hello','b':' ','c':'world'}", column->debug_item(0));
-    ASSERT_EQ("{'def':'haha','g h':'let's dance'}", column->debug_item(1));
-
-#ifdef NDEBUG
-    /*
-    // the test case case will use a lot of memory, so temp comment it
-    // upgrade
-    auto offsets_large = UInt32Column::create();
-    auto keys_large = BinaryColumn::create();
-    auto values_data_large = Int32Column::create();
-    auto values_null_large = NullColumn::create();
-    auto values_large = NullableColumn::create(std::move(values_data_large), std::move(values_null_large));
-    auto column_large = MapColumn::create(std::move(keys_large), std::move(values_large), std::move(offsets_large));
-
-    size_t item_count = 1<<30;
-    for (size_t i = 0; i < item_count; i++) {
-        column_large->append_datum(DatumMap{{Slice(std::to_string(i)), (int32_t)i}});
-    }
-
-    ret = column->upgrade_if_overflow();
-    ASSERT_TRUE(ret.ok());
-    ASSERT_TRUE(ret.value() == nullptr);
-    ASSERT_TRUE(column->has_large_column());
-    */
-#endif
-}
-
-// NOLINTNEXTLINE
-PARALLEL_TEST(MapColumnTest, test_map_column_downgrade) {
-    auto offsets = UInt32Column::create();
-    auto keys_data = BinaryColumn::create();
-    auto keys_null = NullColumn::create();
-    auto keys = NullableColumn::create(std::move(keys_data), std::move(keys_null));
-    auto values_data = BinaryColumn::create();
-    auto null_column = NullColumn::create();
-    auto values = NullableColumn::create(std::move(values_data), std::move(null_column));
-    auto column = MapColumn::create(std::move(keys), std::move(values), std::move(offsets));
-
-    DatumMap map;
-    map[(Slice) "a"] = (Slice) "hello";
-    map[(Slice) "b"] = (Slice) " ";
-    map[(Slice) "c"] = (Slice) "world";
-    column->append_datum(map);
-
-    DatumMap map1;
-    map1[(Slice) "def"] = (Slice) "haha";
-    map1[(Slice) "g h"] = (Slice) "let's dance";
-    column->append_datum(map1);
-
-    ASSERT_FALSE(column->has_large_column());
-    auto ret = column->downgrade();
-    ASSERT_TRUE(ret.ok());
-    ASSERT_TRUE(ret.value() == nullptr);
-
-    auto offsets_large = UInt32Column::create();
-    auto keys_data_large = LargeBinaryColumn::create();
-    auto keys_null_large = NullColumn::create();
-    auto keys_large = NullableColumn::create(std::move(keys_data_large), std::move(keys_null_large));
-    auto values_data_large = LargeBinaryColumn::create();
-    auto null_column_large = NullColumn::create();
-    auto values_large = NullableColumn::create(std::move(values_data_large), std::move(null_column_large));
-    auto column_large = MapColumn::create(std::move(keys_large), std::move(values_large), std::move(offsets_large));
-
-    for (size_t i = 0; i < 10; i++) {
-        column_large->append_datum(DatumMap{{Slice(std::to_string(i)), Slice(std::to_string(i))}});
-    }
-
-    ASSERT_TRUE(column_large->has_large_column());
-    ret = column_large->downgrade();
-    ASSERT_TRUE(ret.ok());
-    ASSERT_TRUE(ret.value() == nullptr);
-    ASSERT_FALSE(column_large->has_large_column());
-    ASSERT_EQ(column_large->size(), 10);
-    for (size_t i = 0; i < 10; i++) {
-        ASSERT_EQ(column_large->get(i).get<DatumMap>().find(std::to_string(i))->second.get_slice(),
-                  Slice(std::to_string(i)));
-    }
-}
-
-// NOLINTNEXTLINE
 PARALLEL_TEST(MapColumnTest, test_get_kvs) {
     auto offsets = UInt32Column::create();
     auto keys_data = Int32Column::create();
@@ -468,6 +361,188 @@ PARALLEL_TEST(MapColumnTest, test_filter) {
         ASSERT_EQ(1, column->offsets_column()->size());
         ASSERT_EQ(0, column->keys_column()->size());
         ASSERT_EQ(0, column->values_column()->size());
+    }
+}
+
+// NOLINTNEXTLINE
+PARALLEL_TEST(MapColumnTest, test_filter_noncanonical_bytes) {
+    const std::vector<uint8_t> non_zero_bytes = {0x01, 0x02, 0x7f, 0x80, 0xff};
+    for (size_t n : {size_t(16), size_t(32), size_t(48), size_t(64), size_t(65), size_t(97)}) {
+        auto column = MapColumn::create(NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                        NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                        UInt32Column::create());
+        Filter filter(n, 0);
+        std::vector<int32_t> expected_key;
+        for (size_t i = 0; i < n; ++i) {
+            column->append_datum(DatumMap{{static_cast<int32_t>(i), static_cast<int32_t>(i * 10)}});
+            bool select_row = ((n == 64 || n == 97) && i >= 32 && i < 64) ? true : (i % 2 == 0);
+            if (select_row) {
+                filter[i] = non_zero_bytes[expected_key.size() % non_zero_bytes.size()];
+                expected_key.push_back(static_cast<int32_t>(i));
+            }
+        }
+        size_t ret = column->filter_range(filter, 0, n);
+        ASSERT_EQ(expected_key.size(), ret) << "n=" << n;
+        ASSERT_EQ(expected_key.size(), column->size()) << "n=" << n;
+        for (size_t i = 0; i < expected_key.size(); ++i) {
+            auto map = column->get(i).get<DatumMap>();
+            ASSERT_EQ(1u, map.size()) << "n=" << n << " i=" << i;
+            auto it = map.find(expected_key[i]);
+            ASSERT_NE(map.end(), it) << "n=" << n << " i=" << i;
+            ASSERT_EQ(expected_key[i] * 10, it->second.get_int32()) << "n=" << n << " i=" << i;
+        }
+    }
+    // Exact multiples of AVX2 batch width (N = 32 and N = 64) across all-zero, all-nonzero
+    // (including non-canonical truthy bytes 0x02, 0x80, 0xFF), single-winner, and mixed patterns.
+    {
+        const uint8_t non_canonical_truthy[3] = {0x02, 0x80, 0xff};
+        // Pattern 0: all-zero
+        // Pattern 1: all-nonzero cycling {0x02, 0x80, 0xff}
+        // Pattern 2: all-nonzero uniform 0x80
+        // Pattern 3: all-nonzero uniform 0xff
+        // Pattern 4: single-winner at first lane (index 0)
+        // Pattern 5: single-winner at last lane of final 32-row batch (index n - 1)
+        // Pattern 6: single-winner per 32-row batch (lane 0 in batch 0, lane 31 in batch 1)
+        // Pattern 7: mixed (for N = 64: batch 0 sparse/all-zero -> batch 1 all-nonzero memmove fast path on final batch)
+        for (size_t n : {size_t(32), size_t(64)}) {
+            for (int pat : {0, 1, 2, 3, 4, 5, 6, 7}) {
+                auto column = MapColumn::create(NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                                NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                                UInt32Column::create());
+                Filter filter(n, 0);
+                std::vector<int32_t> expected_key;
+                for (size_t i = 0; i < n; ++i) {
+                    column->append_datum(DatumMap{{static_cast<int32_t>(i), static_cast<int32_t>(i * 10)}});
+                    uint8_t f_byte = 0;
+                    switch (pat) {
+                    case 0:
+                        f_byte = 0x00;
+                        break;
+                    case 1:
+                        f_byte = non_canonical_truthy[i % 3];
+                        break;
+                    case 2:
+                        f_byte = 0x80;
+                        break;
+                    case 3:
+                        f_byte = 0xff;
+                        break;
+                    case 4:
+                        f_byte = (i == 0) ? 0x02 : 0x00;
+                        break;
+                    case 5:
+                        f_byte = (i == n - 1) ? 0x80 : 0x00;
+                        break;
+                    case 6: {
+                        size_t batch = i / 32;
+                        size_t lane = i % 32;
+                        size_t target_lane = (batch == 0) ? 0 : 31;
+                        f_byte = (lane == target_lane) ? non_canonical_truthy[batch % 3] : 0x00;
+                        break;
+                    }
+                    case 7:
+                        if (n == 64) {
+                            // Batch 0 has 2 hits so result_offset != check_offset when batch 1 (all-nonzero)
+                            // executes the memmove fast path on the final 32-row batch (check_offset + 32 == to).
+                            if (i < 32) {
+                                f_byte = (i == 3 || i == 19) ? 0x02 : 0x00;
+                            } else {
+                                f_byte = non_canonical_truthy[i % 3];
+                            }
+                        } else {
+                            f_byte = ((i % 3) == 1) ? non_canonical_truthy[i % 3] : 0x00;
+                        }
+                        break;
+                    }
+                    filter[i] = f_byte;
+                    if (f_byte != 0) {
+                        expected_key.push_back(static_cast<int32_t>(i));
+                    }
+                }
+                size_t ret = column->filter_range(filter, 0, n);
+                ASSERT_EQ(expected_key.size(), ret) << "n=" << n << " pat=" << pat;
+                ASSERT_EQ(expected_key.size(), column->size()) << "n=" << n << " pat=" << pat;
+                for (size_t i = 0; i < expected_key.size(); ++i) {
+                    auto map = column->get(i).get<DatumMap>();
+                    ASSERT_EQ(1u, map.size()) << "n=" << n << " pat=" << pat << " i=" << i;
+                    auto it = map.find(expected_key[i]);
+                    ASSERT_NE(map.end(), it) << "n=" << n << " pat=" << pat << " i=" << i;
+                    ASSERT_EQ(expected_key[i] * 10, it->second.get_int32())
+                            << "n=" << n << " pat=" << pat << " i=" << i;
+                }
+            }
+        }
+    }
+    // All-empty column (elements_end == 0): exercises empty element_filter (data() == nullptr)
+    // across all-hit SIMD batch, mixed-hit SIMD batch, and scalar tail.
+    {
+        constexpr size_t n = 97;
+        auto col = MapColumn::create(NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                     NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                     UInt32Column::create());
+        Filter filter(n, 0);
+        size_t expected_kept = 0;
+        for (size_t i = 0; i < n; ++i) {
+            col->append_datum(DatumMap{});
+            bool select_row = (i >= 32 && i < 64) ? true : (i % 2 == 0);
+            if (select_row) {
+                filter[i] = non_zero_bytes[expected_kept % non_zero_bytes.size()];
+                ++expected_kept;
+            }
+        }
+        ASSERT_EQ(0u, col->keys_column()->size());
+        ASSERT_EQ(0u, col->values_column()->size());
+        size_t ret = col->filter_range(filter, 0, n);
+        ASSERT_EQ(expected_kept, ret);
+        ASSERT_EQ(expected_kept, col->size());
+        ASSERT_EQ(0u, col->keys_column()->size());
+        ASSERT_EQ(0u, col->values_column()->size());
+        for (size_t i = 0; i < expected_kept; ++i) {
+            ASSERT_EQ(0u, col->get(i).get<DatumMap>().size()) << "i=" << i;
+        }
+    }
+    // Non-empty prefix [0, from) followed by all-empty sub-range [from, to) (elements_end == elements_start > 0),
+    // plus empty range (from == to).
+    {
+        constexpr size_t from = 4;
+        constexpr size_t to = 69;
+        const std::vector<uint8_t> sub_non_zero_bytes = {0x01, 0x80, 0xff};
+        auto col = MapColumn::create(NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                     NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                     UInt32Column::create());
+        for (size_t i = 0; i < from; ++i) {
+            col->append_datum(DatumMap{{static_cast<int32_t>(i), static_cast<int32_t>(i + 100)}});
+        }
+        for (size_t i = from; i < to; ++i) {
+            col->append_datum(DatumMap{});
+        }
+        Filter filter(to, 0);
+        size_t expected_kept = 0;
+        for (size_t i = from; i < to; ++i) {
+            bool select_row = (i >= 36 && i < 68) ? true : ((i - from) % 2 == 0);
+            if (select_row) {
+                filter[i] = sub_non_zero_bytes[expected_kept % sub_non_zero_bytes.size()];
+                ++expected_kept;
+            }
+        }
+        ASSERT_EQ(to, col->filter_range(filter, to, to));
+        ASSERT_EQ(to, col->size());
+
+        size_t ret = col->filter_range(filter, from, to);
+        ASSERT_EQ(from + expected_kept, ret);
+        ASSERT_EQ(from + expected_kept, col->size());
+        ASSERT_EQ(from, col->keys_column()->size());
+        ASSERT_EQ(from, col->values_column()->size());
+        for (size_t i = 0; i < from; ++i) {
+            auto map = col->get(i).get<DatumMap>();
+            ASSERT_EQ(1u, map.size()) << "i=" << i;
+            auto it = map.find(static_cast<int32_t>(i));
+            ASSERT_NE(map.end(), it) << "i=" << i;
+            ASSERT_EQ(static_cast<int32_t>(i + 100), it->second.get_int32()) << "i=" << i;
+        }
+        for (size_t i = from; i < col->size(); ++i) {
+            ASSERT_EQ(0u, col->get(i).get<DatumMap>().size()) << "i=" << i;
+        }
     }
 }
 

@@ -27,9 +27,9 @@
 #include "gen_cpp/data.pb.h"
 #include "platform/platform_env.h"
 #include "runtime/current_thread.h"
-#include "runtime/env/global_env.h"
 #include "runtime/load_fail_point.h"
 #include "runtime/mem_tracker.h"
+#include "runtime/runtime_env.h"
 #include "storage/delta_writer.h"
 
 namespace starrocks {
@@ -100,7 +100,7 @@ Status ReplicateChannel::_init() {
         return Status::InternalError(msg);
     }
     _mem_tracker = std::make_unique<MemTracker>(-1, "replicate: " + UniqueId(_opt->load_id).to_string(),
-                                                GlobalEnv::GetInstance()->load_mem_tracker());
+                                                RuntimeEnv::GetInstance()->load_mem_tracker());
     if (!_mem_tracker) {
         auto msg = fmt::format("Failed to get load mem tracker for {} failed.", debug_string().c_str());
         LOG(WARNING) << msg;
@@ -258,9 +258,12 @@ void ReplicateToken::shutdown() {
 }
 
 Status ReplicateToken::wait() {
-    _replicate_token->wait();
+    // A replicate task that a shutdown dropped never ran and set no status, so the error has to come from the
+    // token.
+    Status dropped = _replicate_token->wait();
     std::lock_guard l(_status_lock);
-    return _status;
+    RETURN_IF_ERROR(_status);
+    return dropped;
 }
 
 Status ReplicateToken::get_replica_status(int64_t node_id) const {
@@ -432,7 +435,7 @@ Status SegmentReplicateExecutor::init(const std::vector<DataDir*>& data_dirs) {
     int data_dir_num = static_cast<int>(data_dirs.size());
     int min_threads = std::max<int>(1, config::flush_thread_num_per_store);
     int max_threads = std::max(data_dir_num * min_threads, min_threads);
-    return ThreadPoolBuilder("segment_replicate")
+    return ThreadPoolBuilder("seg_replicate")
             .set_min_threads(min_threads)
             .set_max_threads(max_threads)
             .build(&_replicate_pool);

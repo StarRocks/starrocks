@@ -42,15 +42,16 @@
 #include "base/string/string_util.h"
 #include "base/system/errno.h"
 #include "base/time/monotime.h"
+#include "base/time/time.h"
 #include "base/utility/defer_op.h"
 #include "common/config_storage_fwd.h"
+#include "common/storage_define.h"
 #include "common/system/backend_options.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
 #include "gutil/strings/substitute.h"
-#include "runtime/exec_env.h"
-#include "storage/olap_define.h"
+#include "platform/path_rw.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_meta_manager.h"
@@ -59,7 +60,6 @@
 #include "storage/tablet_meta_manager.h"
 #include "storage/tablet_updates.h"
 #include "storage/txn_manager.h"
-#include "storage/utils.h" // for check_dir_existed
 
 using strings::Substitute;
 
@@ -95,7 +95,6 @@ Status DataDir::init(bool read_only) {
     RETURN_IF_ERROR_WITH_WARN(_init_data_dir(), "_init_data_dir failed");
     RETURN_IF_ERROR_WITH_WARN(_init_tmp_dir(), "_init_tmp_dir failed");
     RETURN_IF_ERROR_WITH_WARN(_init_meta(read_only), "_init_meta failed");
-    RETURN_IF_ERROR_WITH_WARN(init_persistent_index_dir(), "_init_persistent_index_dir failed");
 
     _state = DiskState::ONLINE;
     return Status::OK();
@@ -109,13 +108,6 @@ Status DataDir::_init_data_dir() {
     std::string data_path = _path + DATA_PREFIX;
     auto st = _fs->create_dir_recursive(data_path);
     LOG_IF(ERROR, !st.ok()) << "failed to create data directory " << data_path;
-    return st;
-}
-
-Status DataDir::init_persistent_index_dir() {
-    std::string persistent_index_path = get_persistent_index_path();
-    auto st = _fs->create_dir_recursive(persistent_index_path);
-    LOG_IF(ERROR, !st.ok()) << "failed to create persistent directory " << persistent_index_path;
     return st;
 }
 

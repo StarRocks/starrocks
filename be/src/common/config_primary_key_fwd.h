@@ -38,12 +38,48 @@ CONF_mInt32(update_compaction_per_tablet_min_interval_seconds, "120"); // 2min
 // This config controls max memory that we can use for partial update.
 CONF_mInt64(partial_update_memory_limit_per_worker, "2147483648"); // 2GB
 
-// Enable eager build of PK index files during import and compaction.
-CONF_mBool(enable_pk_index_eager_build, "true");
+// Rows per chunk when a primary key table reads segments to apply a load or a compaction, in both shared-data
+// and shared-nothing mode: the primary keys of the loaded rowset, the columns that partial updates read, and the
+// primary keys of a compaction output. Kept apart from vector_chunk_size so the apply batch can be tuned without
+// touching query execution. A value <= 0 falls back to 4096 and a value above 65535 is capped at 65535. Rebuilding
+// the primary key index from segments does not use it.
+CONF_mInt32(pk_vector_chunk_size, "4096");
+
+// Column-mode partial update: partition the update rows by source segment into the local spill
+// directories (spill_local_storage_dir) once per column batch, so every update file is read from object storage once instead of once per
+// source segment. Applies when the update files feed at least this many source segments each on
+// average (weighted by their matched rows), which is how often the per-segment re-read would read
+// every update file, and all such spills together fit in half of what the spill directory with the
+// least room has left (quota and free disk space). Below the
+// default the serialize, local write and local read of the spill cost more than the remote reads it
+// saves (measured on a shared-data cluster: slower up to 16, faster from 32 on).
+// The count is of source segments, not of the ranges a segment is applied in: a segment too large
+// for one range (see partial_update_memory_limit_per_worker) re-reads every update file once per
+// range, and a lower value, down to 1 for always, spills that as well. <= 0 always uses the
+// re-read.
+CONF_mInt32(lake_pk_column_mode_spill_min_source_segments, "32");
+
+// Bytes of rows the partition pass may buffer before flushing to the spill file, kept between 1 MB
+// and 1 GB. The buffers are flushed as soon as they pass this, also in the middle of a batch read
+// from an update file, and before a row that does not fit is added, so they pass it by a single
+// row larger than the limit and by the capacity their columns add when they grow (at most
+// doubling). A flush also holds their serialized copy, and the pass holds the batch it is reading
+// from the update file and that file's routing entries (12 bytes per row) next to both, so it
+// peaks at about twice what is buffered plus those, and what is buffered can be up to twice this
+// while a column of a large buffer grows. A segment task reading the spill back holds one record
+// as read and as decoded, about twice this at most when a single source segment takes most of a
+// flush, plus that segment's rows of one update file and their sorted copy, and the tasks of a
+// publish run in parallel.
+CONF_mInt64(lake_pk_column_mode_spill_buffer_bytes, "67108864"); // 64MB
 
 // The minimum threshold of data size for enabling pk index eager build.
 // Default is 100MB.
 CONF_mInt64(pk_index_eager_build_threshold_bytes, "104857600");
+
+// A delete file holding at least this many rows also gets its tombstone sstable built at import time, in addition
+// to the pk_index_eager_build_threshold_bytes trigger, so publish ingests the sstable instead of writing every
+// deleted key into the primary key index memtable. Not positive disables the row trigger.
+CONF_mInt64(pk_index_del_sst_min_rows, "1000000");
 
 // Compaction threadpool max thread num for cloud native pk index compact in shared-data mode.
 CONF_mInt32(pk_index_parallel_compaction_threadpool_max_threads, "0");
@@ -60,6 +96,18 @@ CONF_mInt64(pk_index_parallel_compaction_task_split_threshold_bytes, "33554432")
 // Default is 64MB.
 CONF_mInt64(pk_index_target_file_size, "67108864");
 
+// Bloom filter bits per key of the sstables that a large shared-data primary key index compaction writes: one that
+// merges the base level, or whose inputs are at least a quarter of the tablet's index bytes. Those filesets hold most
+// keys, so their filters take most of the resident index memory. A lower value saves memory and raises the false
+// positive rate, so lookups of keys that do not exist (inserts, deletes of missing keys) read more blocks; 8 saves
+// about 18% of the filter memory. Smaller compaction outputs and memtable flushes always use 10.
+CONF_mInt32(pk_index_large_sstable_bloom_filter_bits_per_key, "10");
+
+// Prefix-compress the index block of new shared-data primary key index sstables (restart interval 16 instead of 1).
+// It shrinks the index block that stays in memory; a lookup of a key that is not in the sstable costs a little more.
+// Readers of every version accept both layouts.
+CONF_mBool(enable_pk_index_sstable_index_block_prefix_compression, "false");
+
 // Compaction score ratio for primary key index in shared-data mode.
 // E.g. if we have N fileset, the compaction score will be N * pk_index_compaction_score_ratio
 // Default is 1.5.
@@ -68,17 +116,33 @@ CONF_mDouble(pk_index_compaction_score_ratio, "1.5");
 // early sst compaction threshold for primary key index in shared-data mode.
 CONF_mInt32(pk_index_early_sst_compaction_threshold, "5");
 
-// Whether enable parallel get for primary key index in shared-data mode.
-CONF_mBool(enable_pk_index_parallel_execution, "true");
-
 // The minimum rows threshold to enable parallel get for primary key index in shared-data mode.
 CONF_mInt64(pk_index_parallel_execution_min_rows, "16384");
 
-// Skip the parallel two-phase prefetch in LakePersistentIndex::load_dels when the update
-// mem tracker is already past this percent (0-100) of its limit. In that regime the function
-// falls back to a single-pass loop that holds only one decoded del-file column at a time,
-// trading the cold-start latency win for bounded peak memory.
-CONF_mInt32(pk_index_parallel_load_dels_mem_ratio, "50");
+// Maximum number of per-output-segment .lcrm reads kept in flight by
+// RowsMapperIterator during light COMPACTION publish. The unit is **sub-chunks**
+// (each lake_rows_mapper_sub_chunk_bytes in size, never crossing a segment
+// boundary): K controls how many sub-chunk reads stay in flight, decoupled from
+// segment count. Memory bound = K * lake_rows_mapper_sub_chunk_bytes. Each chunk
+// owns its own RandomAccessFile (no shared file-class state across tasks) and
+// is consumed in segment order via vector::swap (zero memcpy when a segment
+// fits one sub-chunk). Set to 1 to disable pipelining and fall back to the
+// sequential single-shot read path.
+CONF_mInt32(lake_rows_mapper_read_parallelism, "32");
+
+// Sub-chunk granularity for RowsMapperIterator pipelined reads. Each segment is
+// split into ceil(segment_bytes / sub_chunk_bytes) sub-chunks that the iterator
+// pipelines independently. Smaller values raise the achievable parallelism for
+// few-but-large output segments at the cost of more range-reads and an extra
+// memcpy on consume. Defaults to 4 MiB (starcache disk-tier block-friendly).
+CONF_mInt64(lake_rows_mapper_sub_chunk_bytes, "4194304");
+
+// Memory-pressure gate for the parallel prefetch paths used while rebuilding the shared-data
+// primary key index. When the update mem tracker is already past this percent (0-100) of its
+// limit, the rebuild falls back to a single-pass loop that holds only one decoded column at a
+// time, trading the cold-start latency win for bounded peak memory. Gates parallel reads of
+// del, segment, and other files during the rebuild.
+CONF_mInt32(pk_index_parallel_rebuild_mem_ratio, "50");
 
 // The maximum number of memtables for pk index in shared-data mode.
 CONF_mInt32(pk_index_memtable_max_count, "2");
@@ -104,7 +168,8 @@ CONF_mInt64(pk_index_sstable_sample_interval_bytes, "16777216");
 // Default: false (conservative, validates all conditions even within same transaction)
 CONF_mBool(ignore_merge_condition_inside_same_transaction, "false");
 
-CONF_Int32(update_memory_limit_percent, "60");
+// Percentage of the process memory limit used by the update (primary key) mem tracker and index cache.
+CONF_mInt32(update_memory_limit_percent, "60");
 
 // If enable_retry_apply is set to true, the system will attempt retries when apply fails.
 // Retry scenarios for apply operations include the following cases:
@@ -117,8 +182,8 @@ CONF_mInt32(retry_apply_interval_second, "30");
 
 CONF_mInt32(retry_apply_timeout_second, "7200");
 
-// The value must be power of two.
-CONF_Int32(pk_index_map_shard_size, "4096");
+// The chunk size for vector query engine
+CONF_Int32(vector_chunk_size, "4096");
 
 // The maximum number of version per tablet. If the
 // number of version exceeds this value, new write
@@ -127,19 +192,52 @@ CONF_mInt16(tablet_max_versions, "1000");
 
 CONF_mBool(experimental_lake_ignore_pk_consistency_check, "false");
 
+// Persist the in-transaction upsert/delete order (op_offset) for shared-data PK del files.
+// When off, deletes apply after all segments of the load, so a key the load deletes and then
+// upserts again is deleted if the delete and the upsert are flushed separately. A table with a
+// separate sort key keeps the order either way (pk_preserve_txn_delete_order_enabled).
+// Downgrade safety: when on, a correctly-interleaved load can persist a del file that references a
+// key still live in the same rowset (the re-upsert wins). A pre-fix BE (rollback, or a
+// not-yet-upgraded node / cross-version OpReplication target) treats deletes as "after all
+// segments" and would erase that key on index rebuild while the delvec keeps it live, turning a
+// benign "missing row" into a duplicate primary key. Leaving op_offset unset keeps the whole
+// apply/persist/rebuild chain on the legacy "delete after all segments" path. Enabled by default;
+// set it to false before rolling back to (or running a mixed cluster with) a pre-fix BE so the
+// legacy path is used and no incompatible on-disk state is written.
+CONF_mBool(lake_enable_pk_preserve_txn_delete_order, "true");
+
 CONF_mBool(enable_primary_key_recover, "false");
 
-// Used for control memory usage of update state cache and compaction state cache
+// Used for control memory usage of update state cache and compaction state cache in shared-data mode
 CONF_mInt32(lake_pk_preload_memory_limit_percent, "30");
+
+// Upper bound of the shared-data primary key index cache, as a percentage of its capacity, checked after every
+// publish that does not fail on the update memory limit. A backstop for when the background evict thread has
+// not yet brought the cache down to primary_key_index_memory_high_percent.
+CONF_mInt32(primary_key_index_memory_urgent_percent, "85");
+
+// The background update cache evict thread shrinks the shared-data primary key index cache to this percentage
+// of its capacity whenever it holds more.
+CONF_mInt32(primary_key_index_memory_high_percent, "75");
+
+// When a shared-data primary key publish fails because it exceeds the update memory limit, the primary key
+// index cache is shrunk to this percentage of its capacity, so that the retry has memory to work with.
+CONF_mInt32(primary_key_index_memory_middle_percent, "50");
 
 CONF_mInt32(lake_pk_index_sst_min_compaction_versions, "2");
 
 CONF_mInt32(lake_pk_index_sst_max_compaction_versions, "100");
 
-// When the ratio of cumulative level to base level is greater than this config, use base merge.
-CONF_mDouble(lake_pk_index_cumulative_base_compaction_ratio, "0.1");
+// Verify sstable block checksums on cloud-native PK index reads (open, point lookup,
+// and compaction merge), so corrupted bytes (usually a bad local cache copy) fail
+// deterministically as Corruption — and get healed by the drop-corrupted-cache
+// fallback — instead of being misparsed or silently returning wrong index values.
+// Mutable so the verification can be switched off quickly if the crc32c overhead
+// ever becomes a concern on a hot read path.
+CONF_mBool(lake_pk_index_sst_verify_checksum, "true");
 
-CONF_Int32(lake_pk_index_block_cache_limit_percent, "10");
+// Capacity of the shared-data primary key index sstable block cache, as a percentage of the update mem limit.
+CONF_mInt32(lake_pk_index_block_cache_limit_percent, "10");
 
 // The maximum number of files which need to rebuilt in cloud native pk index.
 // If files which need to rebuilt larger than this, we will flush memtable immediately.
@@ -172,6 +270,10 @@ CONF_mInt64(max_tmp_l1_num, "10");
 
 CONF_mBool(enable_parallel_get_and_bf, "false");
 
+// Skip duplicate-key checks in immutable L1/L2 files during local persistent-index inserts.
+// L0 (memtable) duplicate-key checks are always performed.
+CONF_mBool(skip_pindex_l1_l2_check_in_insert, "true");
+
 // Control if using the minor compaction strategy
 CONF_Bool(enable_pindex_minor_compaction, "true");
 
@@ -187,9 +289,6 @@ CONF_mInt32(pindex_major_compaction_limit_per_disk, "1");
 
 // control the persistent index schedule compaction interval
 CONF_mInt64(pindex_major_compaction_schedule_interval_seconds, "15");
-
-// control the local persistent index in shared_data gc/evict interval
-CONF_mInt64(pindex_shared_data_gc_evict_interval_seconds, "18000"); // 5 hour
 
 // enable use bloom filter for pindex or not
 CONF_mBool(enable_pindex_filter, "true");

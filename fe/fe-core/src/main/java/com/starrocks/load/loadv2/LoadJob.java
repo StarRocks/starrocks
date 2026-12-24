@@ -112,6 +112,8 @@ public abstract class LoadJob extends AbstractTxnStateChangeCallback
     public static final String DPP_ABNORMAL_ALL = "dpp.abnorm.ALL";
     public static final String UNSELECTED_ROWS = "unselected.rows";
     public static final String LOADED_BYTES = "loaded.bytes";
+    // bytes a load received through stream load pipes; only reported by a load that reads them
+    public static final String RECEIVED_BYTES = "received.bytes";
 
     private static final int TASK_SUBMIT_RETRY_NUM = 2;
 
@@ -122,8 +124,12 @@ public abstract class LoadJob extends AbstractTxnStateChangeCallback
     protected long dbId;
     @SerializedName("l")
     protected String label;
+    // Read on the daemon thread (LoadsHistorySyncer.collectShowingLoadJobs,
+    // SHOW LOAD result builders) and on cancel paths without holding the
+    // job's writeLock — declare volatile so transitions made under the
+    // writeLock are visible to lock-free readers.
     @SerializedName("s")
-    protected JobState state = JobState.PENDING;
+    protected volatile JobState state = JobState.PENDING;
     @SerializedName("j")
     protected EtlJobType jobType;
 
@@ -336,6 +342,17 @@ public abstract class LoadJob extends AbstractTxnStateChangeCallback
         return transactionId;
     }
 
+    /**
+     * Whether {@link #beginTxn()} has run and registered a transaction with the
+     * Global Transaction Manager. Subclasses that defer {@code beginTxn} (e.g.
+     * {@link com.starrocks.load.loadv2.BrokerLoadJob}, where the pre-split hook
+     * fires first) can fail before {@code beginTxn} runs; abort paths must skip
+     * the GTM call in that window because there is no transaction to abort.
+     */
+    public boolean hasBegunTransaction() {
+        return transactionId != 0L;
+    }
+
     public long getLoadStartTimestamp() {
         return loadStartTimestamp;
     }
@@ -419,6 +436,11 @@ public abstract class LoadJob extends AbstractTxnStateChangeCallback
      * @return
      */
     public abstract Set<String> getTableNames(boolean noThrow) throws MetaNotFoundException;
+
+    /**
+     * Ids of the tables this job loads into, whether or not they still exist.
+     */
+    public abstract Set<Long> getTableIds();
 
     protected abstract List<TabletCommitInfo> getTabletCommitInfos();
 
@@ -777,8 +799,10 @@ public abstract class LoadJob extends AbstractTxnStateChangeCallback
         // remove callback before abortTransaction(), so that the afterAborted() callback will not be called again
         GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory().removeCallback(id);
 
-        if (abortTxn) {
-            // abort txn
+        if (abortTxn && hasBegunTransaction()) {
+            // abort txn. !hasBegunTransaction() means the job was cancelled before
+            // beginTxn ran (e.g. BrokerLoadJob defers beginTxn until after the
+            // pre-split hook returns); there is no GTM record to abort.
             try {
                 LOG.debug(new LogBuilder(LogKey.LOAD_JOB, id)
                         .add("transaction_id", transactionId)
@@ -871,6 +895,10 @@ public abstract class LoadJob extends AbstractTxnStateChangeCallback
      */
     public void unprotectUpdateFailMsg(FailMsg failMsg) {
         this.failMsg = failMsg;
+    }
+
+    public FailMsg getFailMsg() {
+        return failMsg;
     }
 
     public List<Comparable> getShowInfo() throws DdlException {

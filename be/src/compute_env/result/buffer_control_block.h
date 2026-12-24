@@ -28,8 +28,8 @@
 #include "common/runtime_profile.h"
 #include "common/status.h"
 #include "common/statusor.h"
-#include "compute_env/pipeline/observer.h"
-#include "exec/pipeline/pipeline_fwd.h"
+#include "exec_primitive/pipeline/pipeline_fwd.h"
+#include "exec_primitive/pipeline/primitives/pipeline_observer.h"
 #include "gen_cpp/Types_types.h"
 #include "runtime/current_thread.h"
 #include "runtime/descriptors.h"
@@ -109,11 +109,15 @@ public:
 
     const TUniqueId& fragment_id() const { return _fragment_id; }
 
+    // _query_statistics is read under _lock by get_batch / close / cancel on RPC and timer threads, so it is
+    // replaced under the same lock. The previous statistics are released after unlocking.
     void set_query_statistics(std::shared_ptr<QueryStatistics> statistics) {
-        _query_statistics = std::move(statistics);
+        std::unique_lock<std::mutex> l(_lock);
+        _query_statistics.swap(statistics);
     }
 
     void update_num_written_rows(int64_t num_rows) {
+        std::unique_lock<std::mutex> l(_lock);
         // _query_statistics may be null when the result sink init failed
         // or some other failure.
         // and the number of written rows is only needed when all things go well.

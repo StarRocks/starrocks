@@ -161,6 +161,12 @@ public class RangeExtractor {
             if (left.isConstant() || right.isConstant()) {
                 return null;
             }
+            // `v > v` says nothing about the range of v. Deriving a bound from v's own range would give v a
+            // second descriptor whose source count includes v's range predicates again, so the conjuncts
+            // look fully covered by the derived range and the caller drops `v > v` and the others.
+            if (left.equals(right)) {
+                return null;
+            }
             BinaryType binaryType = predicate.getBinaryType();
             generateBound(left, binaryType, right);
             generateBound(right, binaryType.commutative(), left);
@@ -364,7 +370,12 @@ public class RangeExtractor {
 
         @Override
         public Range<ConstantOperator> toRange() {
-            Preconditions.checkState(!values.isEmpty());
+            // An empty value set means the source predicate is contradictory (e.g. col > X AND col < X),
+            // so there is no derivable range. Return Range.all() so callers (e.g. generateBound) derive
+            // no extra bound instead of failing the !values.isEmpty() precondition.
+            if (values.isEmpty()) {
+                return Range.all();
+            }
             ConstantOperator min = values.stream().min(ConstantOperator::compareTo).get();
             ConstantOperator max = values.stream().max(ConstantOperator::compareTo).get();
             return Range.closed(min, max);
@@ -431,6 +442,13 @@ public class RangeExtractor {
         public List<ScalarOperator> toScalarOperator() {
             Preconditions.checkState(range != null, "invalid scalar range predicate extract");
             List<ScalarOperator> operators = Lists.newArrayList();
+            // [v, v] holds the single value v: say so with an equality, which point lookups and pruning recognize
+            if (range.hasLowerBound() && range.hasUpperBound()
+                    && range.lowerBoundType() == BoundType.CLOSED && range.upperBoundType() == BoundType.CLOSED
+                    && range.lowerEndpoint().compareTo(range.upperEndpoint()) == 0) {
+                operators.add(new BinaryPredicateOperator(BinaryType.EQ, columnRef, range.lowerEndpoint()));
+                return operators;
+            }
             if (range.hasLowerBound()) {
                 BinaryType type = range.lowerBoundType() == BoundType.CLOSED ? BinaryType.GE : BinaryType.GT;
                 operators.add(new BinaryPredicateOperator(type, columnRef, range.lowerEndpoint()));

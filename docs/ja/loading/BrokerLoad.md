@@ -1,5 +1,7 @@
 ---
 displayed_sidebar: docs
+description: "Broker Load は HDFS またはクラウドストレージ（S3・GCS・Azure）から大量データを非同期ロードし、ジョブ管理とエラー処理機能を提供します。"
+products: [oss, enterprise, anywhere]
 ---
 
 # HDFS またはクラウドストレージからデータをロードする
@@ -12,7 +14,7 @@ Broker Load は非同期ロードモードで動作します。ロードジョ�
 
 Broker Load は単一テーブルのロードと複数テーブルのロードをサポートしています。1 つの Broker Load ジョブを実行することで、1 つまたは複数のデータファイルを 1 つまたは複数の宛先テーブルにロードできます。Broker Load は、複数のデータファイルをロードする各ロードジョブのトランザクションの原子性を保証します。原子性とは、1 つのロードジョブで複数のデータファイルをロードする場合、すべてのロードが成功するか失敗するかのいずれかであることを意味します。あるデータファイルのロードが成功し、他のファイルのロードが失敗することはありません。
 
-Broker Load はデータロード時のデータ変換をサポートし、データロード中に UPSERT および DELETE 操作によるデータ変更をサポートします。詳細については、[Transform data at loading](../loading/Etl_in_loading.md) および [Change data through loading](../loading/Load_to_Primary_Key_tables.md) を参照してください。
+Broker Load はデータロード時のデータ変換をサポートし、データロード中に UPSERT および DELETE 操作によるデータ変更をサポートします。詳細については、[Transform data at loading](./Etl_in_loading.md) および [Change data through loading](./Load_to_Primary_Key_tables.md) を参照してください。
 
 <InsertPrivNote />
 
@@ -183,7 +185,7 @@ WITH BROKER
 
 上記の例では、`StorageCredentialParams` は選択した認証方法に応じて異なる認証パラメータのグループを表します。詳細については、[BROKER LOAD](../sql-reference/sql-statements/loading_unloading/BROKER_LOAD.md#aws-s3) を参照してください。
 
-v3.1 以降、StarRocks は Parquet 形式または ORC 形式のファイルのデータを AWS S3 から直接ロードすることをサポートしており、INSERT コマンドと TABLE キーワードを使用することで、外部テーブルを最初に作成する手間を省くことができます。詳細については、[Load data using INSERT > Insert data directly from files in an external source using TABLE keyword](../loading/InsertInto.md#insert-data-directly-from-files-in-an-external-source-using-files) を参照してください。
+v3.1 以降、StarRocks は Parquet 形式または ORC 形式のファイルのデータを AWS S3 から直接ロードすることをサポートしており、INSERT コマンドと TABLE キーワードを使用することで、外部テーブルを最初に作成する手間を省くことができます。詳細については、[Load data using INSERT > Insert data directly from files in an external source using TABLE keyword](./InsertInto.md#insert-data-directly-from-files-in-an-external-source-using-files) を参照してください。
 
 #### Google GCS からデータをロードする
 
@@ -345,6 +347,52 @@ WITH BROKER
 
 上記の例では、`StorageCredentialParams` は選択した認証方法に応じて異なる認証パラメータのグループを表します。詳細については、[BROKER LOAD](../sql-reference/sql-statements/loading_unloading/BROKER_LOAD.md#aws-s3) を参照してください。
 
+### CSV からネイティブの GEOGRAPHY と GEOMETRY をロードする
+
+分離された shared-nothing または shared-data の OLAP テストクラスターで、各 FE を起動する前に、その `fe.conf` に実験的なパラメータ `enable_experimental_geo_table=true` を設定します。`DUPLICATE KEY` テーブルで NULL を許容する GEO 値列を使用します。
+
+`a.csv` と `b.csv` を `s3://bucket_s3/geo_input/` にアップロードします。各行には WKT、ID、16 進数でエンコードした WKB、タグをこの順に記述します。以下の例では 1 行目を `a.csv` に、2 行目を `b.csv` に記述します。
+
+```text
+POINT (1 2)|1|0101000000000000000000F03F0000000000000040|point
+POINT EMPTY|3|0101000000000000000000F87F000000000000F87F|empty
+```
+
+バケット名と S3 接続パラメータを実際の値に置き換えます。`SET` 句は WKT を GEOGRAPHY に変換し、16 進文字列をバイナリの WKB にデコードしてから EPSG:3857 の GEOMETRY を作成します。
+
+```sql
+CREATE DATABASE geo_db;
+USE geo_db;
+CREATE TABLE places (
+    id INT NOT NULL, geog GEOGRAPHY NULL, geom GEOMETRY('EPSG:3857') NULL,
+    omitted GEOGRAPHY NULL DEFAULT NULL, tag VARCHAR(12) NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+
+LOAD LABEL geo_db.load_places (
+    DATA INFILE("s3://bucket_s3/geo_input/*.csv")
+    INTO TABLE places COLUMNS TERMINATED BY "|" FORMAT AS "csv" (wkt, id, wkb, tag)
+    SET (geog = ST_GeogFromText(wkt), geom = ST_GeomFromWKB(hex_decode_binary(wkb), 'EPSG:3857'))
+) WITH BROKER (
+    "aws.s3.endpoint" = "<s3-endpoint>",
+    "aws.s3.region" = "<s3-region>",
+    "aws.s3.access_key" = "<access-key>",
+    "aws.s3.secret_key" = "<secret-key>",
+    "aws.s3.enable_path_style_access" = "true"
+) PROPERTIES ("strict_mode" = "true", "max_filter_ratio" = "0");
+
+SHOW LOAD FROM geo_db WHERE LABEL = 'load_places';
+```
+
+Broker Load は非同期で実行されます。ジョブが終了状態になるまで `SHOW LOAD` を繰り返し実行します。
+
+- ジョブが `FINISHED` になったら、ロードされたデータを確認します。
+- ジョブが `CANCELLED` になったら、`SHOW LOAD` のエラーメッセージで原因を確認し、ポーリングを終了します。
+
+```sql
+SELECT id, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(geom)), ST_SRID(geom), omitted IS NULL, tag
+FROM geo_db.places ORDER BY id;
+```
+
 ### ロードジョブを表示する
 
 Broker Load を使用すると、SHOW LOAD ステートメントまたは `curl` コマンドを使用してロードジョブを表示できます。
@@ -412,7 +460,7 @@ Broker Load ジョブは、1 つ以上のタスクに分割され、並行して
 
 - 複数の `data_desc` パラメータを宣言し、それぞれが同じテーブルの異なるパーティションを指定する場合、各パーティションのデータをロードするタスクが生成されます。
 
-さらに、各タスクは 1 つ以上のインスタンスにさらに分割され、StarRocks クラスターの BE に均等に分散され、並行して実行されます。StarRocks は、次の [FE 設定](../administration/management/FE_configuration.md) に基づいて各タスクを分割します。
+さらに、各タスクは 1 つ以上のインスタンスにさらに分割され、StarRocks クラスターの BE に均等に分散され、並行して実行されます。StarRocks は、次の [FE 設定](../administration/configuration/FE_parameters/FE_parameters.md) に基づいて各タスクを分割します。
 
 - `min_bytes_per_broker_scanner`: 各インスタンスが処理するデータの最小量。デフォルトは 64 MB です。
 
@@ -426,7 +474,7 @@ Broker Load ジョブは、1 つ以上のタスクに分割され、並行して
 
 ## 関連設定項目
 
-[FE 設定項目](../administration/management/FE_configuration.md) `max_broker_load_job_concurrency` は、StarRocks クラスター内で並行して実行できる Broker Load ジョブの最大数を指定します。
+[FE 設定項目](../administration/configuration/FE_parameters/FE_parameters.md) `max_broker_load_job_concurrency` は、StarRocks クラスター内で並行して実行できる Broker Load ジョブの最大数を指定します。
 
 StarRocks v2.4 以前では、特定の期間内に送信された Broker Load ジョブの総数が最大数を超える場合、過剰なジョブはキューに入れられ、送信時間に基づいてスケジュールされます。
 

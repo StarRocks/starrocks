@@ -9,8 +9,11 @@
 #include <vector>
 
 #include "base/testutil/id_generator.h"
+#include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "common/status.h"
 #include "common/statusor.h"
+#include "fs/remote_read_context.h"
 #include "gen_cpp/lake_types.pb.h"
 #include "gen_cpp/types.pb.h"
 #include "storage/lake/fixed_location_provider.h"
@@ -68,7 +71,7 @@ static Status put_combined_txn_log_with_dir(TabletManager* tablet_mgr, const Com
 
 TEST(TransactionsLoadIdsTest, AllLoadIdsPresent_RealApiWithMockMgr) {
     auto location_provider = std::make_shared<FixedLocationProvider>("/tmp/test_lake");
-    TabletManager mgr(location_provider, 1);
+    TabletManager mgr(location_provider, 1, 1);
     const int64_t tablet_id = 1001;
     const int64_t txn_id = 2002;
     std::vector<std::pair<int64_t, int64_t>> load_ids = {{1, 11}, {2, 22}, {3, 33}};
@@ -95,7 +98,7 @@ TEST(TransactionsLoadIdsTest, AllLoadIdsPresent_RealApiWithMockMgr) {
 
 TEST(TransactionsLoadIdsTest, SomeLoadIdsMissingAreSkipped_RealApiWithMockMgr) {
     auto location_provider = std::make_shared<FixedLocationProvider>("/tmp/test_lake");
-    TabletManager mgr(location_provider, 1);
+    TabletManager mgr(location_provider, 1, 1);
     const int64_t tablet_id = 1002; // Use different tablet_id to avoid conflicts
     const int64_t txn_id = 2003;
     std::vector<std::pair<int64_t, int64_t>> load_ids = {{10, 100}, {20, 200}, {30, 300}};
@@ -124,7 +127,7 @@ TEST(TransactionsLoadIdsTest, SomeLoadIdsMissingAreSkipped_RealApiWithMockMgr) {
 
 TEST(TransactionsLoadIdsTest, AnyOtherErrorShouldFail_RealApiWithMockMgr) {
     auto location_provider = std::make_shared<FixedLocationProvider>("/tmp/test_lake");
-    TabletManager mgr(location_provider, 1);
+    TabletManager mgr(location_provider, 1, 1);
     const int64_t tablet_id = 1003; // Use different tablet_id
     const int64_t txn_id = 2004;
     std::vector<std::pair<int64_t, int64_t>> load_ids = {{100, 1000}}; // Only test one load_id
@@ -142,9 +145,11 @@ TEST(TransactionsLoadIdsTest, AnyOtherErrorShouldFail_RealApiWithMockMgr) {
     }
 }
 
-TEST(TransactionsLoadIdsTest, AllMissingReturnsEmptyVectorOk_RealApiWithMockMgr) {
+// A tablet published for a multi-statement transaction was loaded by at least one of its statements, so no log
+// under any load id is reported like a missing single txn log rather than as nothing to apply.
+TEST(TransactionsLoadIdsTest, AllMissingReturnsNotFound_RealApiWithMockMgr) {
     auto location_provider = std::make_shared<FixedLocationProvider>("/tmp/test_lake");
-    TabletManager mgr(location_provider, 1);
+    TabletManager mgr(location_provider, 1, 1);
     const int64_t tablet_id = 1004; // Use different tablet_id
     const int64_t txn_id = 2005;
     std::vector<std::pair<int64_t, int64_t>> load_ids = {{7, 70}, {8, 80}};
@@ -152,14 +157,37 @@ TEST(TransactionsLoadIdsTest, AllMissingReturnsEmptyVectorOk_RealApiWithMockMgr)
     // Don't create any files, all missing
     auto info = make_txn_info(txn_id, load_ids);
     auto st = load_txn_log(&mgr, {tablet_id}, info);
-    ASSERT_TRUE(st.ok()) << st.status();
-    ASSERT_EQ(st->size(), 1);
-    ASSERT_EQ((*st)[0].size(), 0);
+    ASSERT_TRUE(st.status().is_not_found()) << st.status();
+}
+
+TEST(TransactionsLoadIdsTest, TabletWithoutAnyLogReturnsNotFound_RealApiWithMockMgr) {
+    auto location_provider = std::make_shared<FixedLocationProvider>("/tmp/test_lake");
+    TabletManager mgr(location_provider, 1, 1);
+    const int64_t tablet_id_1 = 1012;
+    const int64_t tablet_id_2 = 1013;
+    const int64_t txn_id = 2010;
+    std::vector<std::pair<int64_t, int64_t>> load_ids = {{9, 90}, {10, 100}};
+
+    // Only tablet_id_1 has logs, one per statement.
+    for (const auto& [hi, lo] : load_ids) {
+        PUniqueId load_id;
+        load_id.set_hi(hi);
+        load_id.set_lo(lo);
+        auto log = make_txn_log(tablet_id_1, txn_id);
+        log->mutable_load_id()->CopyFrom(load_id);
+        auto put_st = put_txn_log_with_dir(&mgr, log, mgr.txn_log_location(tablet_id_1, txn_id, load_id));
+        ASSERT_TRUE(put_st.ok()) << put_st.to_string();
+    }
+
+    auto info = make_txn_info(txn_id, load_ids);
+    auto st = load_txn_log(&mgr, {tablet_id_1, tablet_id_2}, info);
+    ASSERT_TRUE(st.status().is_not_found()) << st.status();
+    ASSERT_NE(std::string::npos, st.status().message().find(std::to_string(tablet_id_2))) << st.status();
 }
 
 TEST(TransactionsLoadIdsTest, SingleTxnLogWithoutLoadIds_RealApiWithMockMgr) {
     auto location_provider = std::make_shared<FixedLocationProvider>("/tmp/test_lake");
-    TabletManager mgr(location_provider, 1);
+    TabletManager mgr(location_provider, 1, 1);
     const int64_t tablet_id = 1005; // Use different tablet_id
     const int64_t txn_id = 2006;
 
@@ -181,7 +209,7 @@ TEST(TransactionsLoadIdsTest, SingleTxnLogWithoutLoadIds_RealApiWithMockMgr) {
 
 TEST(TransactionsLoadIdsTest, MultiTabletLoadIdsPresent_RealApiWithMockMgr) {
     auto location_provider = std::make_shared<FixedLocationProvider>("/tmp/test_lake");
-    TabletManager mgr(location_provider, 1);
+    TabletManager mgr(location_provider, 1, 1);
     const int64_t tablet_id_1 = 1006;
     const int64_t tablet_id_2 = 1007;
     const int64_t txn_id = 2007;
@@ -214,7 +242,7 @@ TEST(TransactionsLoadIdsTest, MultiTabletLoadIdsPresent_RealApiWithMockMgr) {
 
 TEST(TransactionsLoadIdsTest, CombinedTxnLogForMultipleTablets_RealApiWithMockMgr) {
     auto location_provider = std::make_shared<FixedLocationProvider>("/tmp/test_lake");
-    TabletManager mgr(location_provider, 1);
+    TabletManager mgr(location_provider, 1, 1);
     const int64_t partition_id = 3001;
     const int64_t tablet_id_1 = 1008;
     const int64_t tablet_id_2 = 1009;
@@ -251,7 +279,7 @@ TEST(TransactionsLoadIdsTest, CombinedTxnLogForMultipleTablets_RealApiWithMockMg
 
 TEST(TransactionsLoadIdsTest, PreserveInputTabletIdsOrder_RealApiWithMockMgr) {
     auto location_provider = std::make_shared<FixedLocationProvider>("/tmp/test_lake");
-    TabletManager mgr(location_provider, 1);
+    TabletManager mgr(location_provider, 1, 1);
     const int64_t partition_id = 3002;
     const int64_t tablet_id_1 = 1010;
     const int64_t tablet_id_2 = 1011;
@@ -327,6 +355,24 @@ TEST_F(NoOpPublishTest, no_op_publish_advances_version_without_txnlog) {
     ASSERT_EQ(_tablet_metadata->rowsets_size(), new_metadata->rowsets_size());
 }
 
+TEST_F(NoOpPublishTest, aggregate_publish_caches_bundled_metadata_marker) {
+    const int64_t tablet_id = _tablet_metadata->id();
+
+    TxnInfoPB txn_info;
+    txn_info.set_txn_id(next_id());
+    txn_info.set_txn_type(TXN_NORMAL);
+    txn_info.set_combined_txn_log(false);
+    txn_info.set_commit_time(time(nullptr));
+    txn_info.set_no_op_publish(true);
+
+    std::vector<TxnInfoPB> txns{txn_info};
+    auto result = publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), 1, 2, txns,
+                                  /*skip_write_tablet_metadata=*/true);
+    ASSERT_OK(result.status());
+
+    EXPECT_TRUE(_tablet_mgr->lookup_cached_bundled_metadata_partition_marker(tablet_id));
+}
+
 // Verifies that has_no_op_publish_in_batch causes the metacache early-return
 // to be bypassed. We pre-populate the metacache with a deliberately-different
 // metadata at the target version (commit_time=999999) to simulate a stale
@@ -342,7 +388,7 @@ TEST_F(NoOpPublishTest, no_op_publish_bypasses_stale_metacache) {
     stale_metadata->set_version(2);
     stale_metadata->set_commit_time(kStaleSentinelCommitTime);
     auto stale_path = _tablet_mgr->tablet_metadata_location(tablet_id, 2);
-    _tablet_mgr->metacache()->cache_tablet_metadata(stale_path, stale_metadata);
+    _tablet_mgr->metacache()->cache_tablet_metadata(MetacacheKey::tablet_metadata(stale_path), stale_metadata);
 
     TxnInfoPB txn_info;
     txn_info.set_txn_id(txn_id);
@@ -484,6 +530,58 @@ TEST_F(NoOpPublishTest, multi_txn_first_missing_txnlog_no_force_publish_errors) 
     ASSERT_FALSE(result.ok());
 }
 
+// Regression test: a txn already published in single mode (meta@2 written,
+// txnlog gone) gets re-sent as the first element of a batch publish, hitting
+// the base_version skip branch. Confirms publish_version succeeds without
+// tripping the log_applier-init DCHECK.
+TEST_F(NoOpPublishTest, single_to_batch_conversion_keeps_base_version_in_sync) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    const int64_t txn_id_1 = next_id(); // already published in single mode; its txnlog is gone
+    const int64_t txn_id_2 = next_id();
+    const int64_t txn_id_3 = next_id();
+
+    // txn_id_1 already published: meta@2 exists, its txnlog is gone.
+    auto meta_v2 = std::make_shared<TabletMetadataPB>(*_tablet_metadata);
+    meta_v2->set_version(2);
+    CHECK_OK(_tablet_mgr->put_tablet_metadata(meta_v2));
+
+    // Real txnlogs for txn_id_2/3 so the batch can proceed past the skip.
+    for (auto txn_id : {txn_id_2, txn_id_3}) {
+        auto txn_log = std::make_shared<TxnLogPB>();
+        txn_log->set_tablet_id(tablet_id);
+        txn_log->set_txn_id(txn_id);
+        auto log_path = _tablet_mgr->txn_log_location(tablet_id, txn_id);
+        CHECK_OK(_tablet_mgr->put_txn_log(txn_log, log_path));
+    }
+
+    TxnInfoPB t1;
+    t1.set_txn_id(txn_id_1);
+    t1.set_txn_type(TXN_NORMAL);
+    t1.set_combined_txn_log(false);
+    t1.set_commit_time(time(nullptr));
+
+    TxnInfoPB t2;
+    t2.set_txn_id(txn_id_2);
+    t2.set_txn_type(TXN_NORMAL);
+    t2.set_combined_txn_log(false);
+    t2.set_commit_time(time(nullptr));
+
+    TxnInfoPB t3;
+    t3.set_txn_id(txn_id_3);
+    t3.set_txn_type(TXN_NORMAL);
+    t3.set_combined_txn_log(false);
+    t3.set_commit_time(time(nullptr));
+
+    // Re-sent as one batch with the stale base_version=1.
+    std::vector<TxnInfoPB> txns{t1, t2, t3};
+    auto result = publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), 1, 4, txns,
+                                  /*skip_write_tablet_metadata=*/false);
+    ASSERT_OK(result.status());
+
+    auto new_metadata = result.value();
+    ASSERT_EQ(4, new_metadata->version());
+}
+
 // Coverage test for the i>0 + missing-txnlog + !force_publish branch (legacy
 // hard-error path). When a non-first txn in a batch is missing its log and is
 // not flagged for force_publish, the publish loop must abort rather than
@@ -517,6 +615,262 @@ TEST_F(NoOpPublishTest, mid_batch_missing_txnlog_without_force_publish_errors) {
     auto result = publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), 1, 3, txns,
                                   /*skip_write_tablet_metadata=*/false);
     ASSERT_FALSE(result.ok());
+}
+
+// ===========================================================================
+// Tests for cal_new_base_version — the helper that decides which version a
+// (possibly retried) publish uses as its base when the in-memory primary
+// index is ahead of the durable base version.
+//
+// Regression scenario (file bundling): an aggregate publish caches each
+// tablet's metadata in the metacache and only writes one durable bundle at
+// the batch's final version. If a batch publish is retried after a prior
+// attempt advanced the primary index but before the bundle was written, the
+// index version exists ONLY in the metacache. cal_new_base_version must not
+// adopt such a cache-only version as the publish base — it would be recorded
+// as prev_garbage_version and dangle (NotFound) once the cache evicts,
+// permanently breaking the vacuum version walk below it.
+// ===========================================================================
+
+int64_t cal_new_base_version(int64_t tablet_id, TabletManager* tablet_mgr, int64_t base_version, int64_t new_version,
+                             const std::span<const TxnInfoPB>& txns);
+
+class CalNewBaseVersionTest : public TestBase {
+public:
+    CalNewBaseVersionTest() : TestBase(kTestDirectory) {
+        _tablet_metadata = generate_simple_tablet_metadata(PRIMARY_KEYS);
+    }
+
+    void SetUp() override {
+        clear_and_init_test_dir();
+        // Durable base: version 1.
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    }
+
+    void TearDown() override { remove_test_dir_ignore_error(); }
+
+protected:
+    constexpr static const char* const kTestDirectory = "test_cal_new_base_version";
+
+    // Simulate a prior publish attempt that advanced the primary index to |version|.
+    void set_primary_index_data_version(int64_t tablet_id, int64_t version) {
+        auto& index_cache = _primary_key_mgr->index_cache();
+        auto* entry = index_cache.get_or_create(tablet_id);
+        entry->value().update_data_version(version);
+        index_cache.release(entry);
+    }
+
+    // Two-txn batch matching the base_version=1 -> new_version=3 retry scenario.
+    std::vector<TxnInfoPB> make_txns() {
+        return {TEST_txn_info(next_id(), time(nullptr)), TEST_txn_info(next_id(), time(nullptr))};
+    }
+
+    std::shared_ptr<TabletMetadataPB> _tablet_metadata;
+};
+
+// Core regression: the index version's metadata sits in the metacache but was
+// never durably written. cal_new_base_version must keep the durable base and
+// drop the stale index instead of adopting the cache-only version.
+TEST_F(CalNewBaseVersionTest, cache_only_version_not_adopted) {
+    const int64_t tablet_id = _tablet_metadata->id();
+
+    auto meta_v2 = std::make_shared<TabletMetadataPB>(*_tablet_metadata);
+    meta_v2->set_version(2);
+    _tablet_mgr->metacache()->cache_tablet_metadata(
+            MetacacheKey::tablet_metadata(_tablet_mgr->tablet_metadata_location(tablet_id, 2)), meta_v2);
+    set_primary_index_data_version(tablet_id, 2);
+
+    auto txns = make_txns();
+    ASSERT_EQ(1, cal_new_base_version(tablet_id, _tablet_mgr.get(), 1, 3, txns));
+    // The index referencing the non-durable version must have been removed so
+    // it gets rebuilt from the durable base.
+    ASSERT_EQ(0, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+}
+
+// Same as above but with the partition marked as using bundled metadata, so
+// the read goes through get_single_tablet_metadata
+// first -- the exact metacache lookup the original bug hit.
+TEST_F(CalNewBaseVersionTest, cache_only_version_not_adopted_on_bundled_metadata_partition) {
+    const int64_t tablet_id = _tablet_metadata->id();
+
+    auto meta_v2 = std::make_shared<TabletMetadataPB>(*_tablet_metadata);
+    meta_v2->set_version(2);
+    _tablet_mgr->metacache()->cache_tablet_metadata(
+            MetacacheKey::tablet_metadata(_tablet_mgr->tablet_metadata_location(tablet_id, 2)), meta_v2);
+    _tablet_mgr->cache_bundled_metadata_partition_marker(tablet_id);
+    set_primary_index_data_version(tablet_id, 2);
+
+    auto txns = make_txns();
+    ASSERT_EQ(1, cal_new_base_version(tablet_id, _tablet_mgr.get(), 1, 3, txns));
+    ASSERT_EQ(0, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+}
+
+// Counterpart: when the index version IS durably persisted (plain metadata
+// file), it remains a valid publish base and the index is kept.
+TEST_F(CalNewBaseVersionTest, durable_version_adopted) {
+    const int64_t tablet_id = _tablet_metadata->id();
+
+    auto meta_v2 = std::make_shared<TabletMetadataPB>(*_tablet_metadata);
+    meta_v2->set_version(2);
+    CHECK_OK(_tablet_mgr->put_tablet_metadata(*meta_v2));
+    // Evict the metacache so only the durable copy can satisfy the read.
+    _tablet_mgr->metacache()->prune();
+    set_primary_index_data_version(tablet_id, 2);
+
+    auto txns = make_txns();
+    ASSERT_EQ(2, cal_new_base_version(tablet_id, _tablet_mgr.get(), 1, 3, txns));
+    ASSERT_EQ(2, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+}
+
+// Counterpart on the file-bundling path: a durable BUNDLE at the index
+// version must still be adopted with the metacache fully evicted — the
+// skip_meta_cache read reaches durable storage, not just the cache.
+TEST_F(CalNewBaseVersionTest, durable_bundle_version_adopted) {
+    const int64_t tablet_id = _tablet_metadata->id();
+
+    TabletMetadataPB meta_v2(*_tablet_metadata);
+    meta_v2.set_version(2);
+    std::map<int64_t, TabletMetadataPB> tablet_metas;
+    tablet_metas.emplace(tablet_id, meta_v2);
+    CHECK_OK(_tablet_mgr->put_bundle_tablet_metadata(tablet_metas));
+    _tablet_mgr->metacache()->prune();
+    _tablet_mgr->cache_bundled_metadata_partition_marker(tablet_id);
+    set_primary_index_data_version(tablet_id, 2);
+
+    auto txns = make_txns();
+    ASSERT_EQ(2, cal_new_base_version(tablet_id, _tablet_mgr.get(), 1, 3, txns));
+    ASSERT_EQ(2, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+}
+
+// Pre-existing contract: an index version beyond new_version is unusable for
+// this publish; the index is dropped and the base version kept.
+TEST_F(CalNewBaseVersionTest, index_version_beyond_new_version_unloads_index) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    set_primary_index_data_version(tablet_id, 5);
+
+    auto txns = make_txns();
+    ASSERT_EQ(1, cal_new_base_version(tablet_id, _tablet_mgr.get(), 1, 3, txns));
+    ASSERT_EQ(0, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+}
+
+// ===========================================================================
+// Remote read attribution of a publish: it reads as a load, one flow per
+// transaction (see fs/remote_read_context.h).
+// ===========================================================================
+
+class PublishRemoteReadContextTest : public TestBase {
+public:
+    PublishRemoteReadContextTest() : TestBase(kTestDirectory) {
+        _tablet_metadata = generate_simple_tablet_metadata(DUP_KEYS);
+    }
+
+    void SetUp() override {
+        clear_and_init_test_dir();
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    }
+
+    void TearDown() override {
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+        remove_test_dir_ignore_error();
+    }
+
+protected:
+    constexpr static const char* const kTestDirectory = "test_publish_remote_read_context";
+
+    // Writes an empty txn log of a new transaction and drops it from the cache, so that the publish reads it from
+    // storage. Returns the transaction.
+    TxnInfoPB write_txn_log(const PUniqueId* load_id = nullptr) {
+        const int64_t txn_id = next_id();
+        auto txn_log = std::make_shared<TxnLogPB>();
+        txn_log->set_tablet_id(_tablet_metadata->id());
+        txn_log->set_txn_id(txn_id);
+        auto info = TEST_txn_info(txn_id, time(nullptr));
+        std::string path;
+        if (load_id != nullptr) {
+            txn_log->mutable_load_id()->CopyFrom(*load_id);
+            info.add_load_ids()->CopyFrom(*load_id);
+            path = _tablet_mgr->txn_log_location(_tablet_metadata->id(), txn_id, *load_id);
+        } else {
+            path = _tablet_mgr->txn_log_location(_tablet_metadata->id(), txn_id);
+        }
+        CHECK_OK(_tablet_mgr->put_txn_log(txn_log, path));
+        _tablet_mgr->metacache()->erase(MetacacheKey::txn_log(path));
+        return info;
+    }
+
+    // Records the remote read context of the thread at each pass of `point`.
+    void record_context_at(const std::string& point, std::vector<RemoteReadContext>* out) {
+        SyncPoint::GetInstance()->SetCallBack(
+                point, [out](void*) { out->push_back(ScopedRemoteReadContext::or_current(RemoteReadContext{})); });
+        SyncPoint::GetInstance()->EnableProcessing();
+    }
+
+    std::shared_ptr<TabletMetadataPB> _tablet_metadata;
+};
+
+// In a batch, the steps of one transaction -- loading and applying its txn log -- read as that transaction; the rest
+// of the batch, such as writing the new metadata, as the first one. Nothing is left on the thread afterwards.
+TEST_F(PublishRemoteReadContextTest, batch_publish_reads_as_its_transactions) {
+    std::vector<TxnInfoPB> txns{write_txn_log(), write_txn_log()};
+    std::vector<RemoteReadContext> txn_log_reads;
+    std::vector<RemoteReadContext> metadata_writes;
+    record_context_at("TabletManager::load_txn_log", &txn_log_reads);
+    record_context_at("TabletManager::put_tablet_metadata", &metadata_writes);
+
+    ASSIGN_OR_ABORT(auto metadata, publish_version(_tablet_mgr.get(), PublishTabletInfo(_tablet_metadata->id()), 1, 3,
+                                                   txns, /*skip_write_tablet_metadata=*/false));
+    ASSERT_EQ(3, metadata->version());
+
+    ASSERT_EQ(2, txn_log_reads.size());
+    for (size_t i = 0; i < txn_log_reads.size(); i++) {
+        EXPECT_TRUE(txn_log_reads[i].is_set) << i;
+        EXPECT_EQ(RemoteReadContext::Workload::LOAD, txn_log_reads[i].workload) << i;
+        EXPECT_EQ(static_cast<uint64_t>(txns[i].txn_id()), txn_log_reads[i].flow_id) << i;
+    }
+    ASSERT_FALSE(metadata_writes.empty());
+    for (const auto& ctx : metadata_writes) {
+        EXPECT_EQ(RemoteReadContext::Workload::LOAD, ctx.workload);
+        EXPECT_EQ(static_cast<uint64_t>(txns[0].txn_id()), ctx.flow_id);
+    }
+    EXPECT_FALSE(ScopedRemoteReadContext::or_current(RemoteReadContext{}).is_set);
+}
+
+// A failed publish keeps its original error and leaves no context on the thread.
+TEST_F(PublishRemoteReadContextTest, failed_publish_keeps_its_error) {
+    std::vector<TxnInfoPB> txns{write_txn_log()};
+    SyncPoint::GetInstance()->SetCallBack("TabletManager::load_txn_log",
+                                          [](void* arg) { *static_cast<Status*>(arg) = Status::IOError("injected"); });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    auto res = publish_version(_tablet_mgr.get(), PublishTabletInfo(_tablet_metadata->id()), 1, 2, txns,
+                               /*skip_write_tablet_metadata=*/false);
+    ASSERT_FALSE(res.ok());
+    EXPECT_TRUE(res.status().is_io_error()) << res.status();
+    EXPECT_NE(std::string::npos, res.status().message().find("injected")) << res.status();
+    EXPECT_FALSE(ScopedRemoteReadContext::or_current(RemoteReadContext{}).is_set);
+}
+
+// publish_log_version reads the txn logs of each transaction as that transaction.
+TEST_F(PublishRemoteReadContextTest, publish_log_version_reads_as_each_transaction) {
+    std::vector<TxnInfoPB> txns;
+    for (int i = 0; i < 2; i++) {
+        PUniqueId load_id;
+        load_id.set_hi(next_id());
+        load_id.set_lo(i);
+        txns.push_back(write_txn_log(&load_id));
+    }
+    std::vector<RemoteReadContext> txn_log_reads;
+    record_context_at("TabletManager::load_txn_log", &txn_log_reads);
+
+    const int64_t log_versions[] = {2, 3};
+    ASSERT_OK(publish_log_version(_tablet_mgr.get(), _tablet_metadata->id(), txns, log_versions));
+
+    ASSERT_EQ(2, txn_log_reads.size());
+    for (size_t i = 0; i < txn_log_reads.size(); i++) {
+        EXPECT_EQ(RemoteReadContext::Workload::LOAD, txn_log_reads[i].workload) << i;
+        EXPECT_EQ(static_cast<uint64_t>(txns[i].txn_id()), txn_log_reads[i].flow_id) << i;
+    }
 }
 
 } // namespace starrocks::lake

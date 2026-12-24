@@ -34,14 +34,16 @@
 
 #pragma once
 
+#include "cache/mem_cache/page_handle.h"
 #include "column/fixed_length_column.h"
-#include "storage/primitive/range.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/ordinal_page_index.h"
-#include "storage/rowset/page_handle.h"
 #include "storage/rowset/parsed_page.h"
+#include "storage_primitive/range.h"
 
 namespace starrocks {
+
+class Datum;
 
 // TODO: rename to ScalarColumnIterator
 class ScalarColumnIterator final : public ColumnIterator {
@@ -87,6 +89,8 @@ public:
 
     int dict_lookup(const Slice& word) override;
 
+    void dict_lookup_batch(const std::vector<Datum>& words, std::vector<int>* codes) override;
+
     Status next_dict_codes(size_t* n, Column* dst) override;
 
     Status next_dict_codes(const SparseRange<>& range, Column* dst) override;
@@ -127,12 +131,17 @@ public:
     bool support_push_down_predicate(const std::vector<const ColumnPredicate*>& compound_and_predicates) override;
 
 private:
+    // Only called by DCHECKs.
+    bool _geo_destination_matches(const Column* dst) const;
     static Status _seek_to_pos_in_page(ParsedPage* page, ordinal_t offset_in_page);
     Status _load_next_page(bool* eos);
     Status _read_data_page(const OrdinalPageIndexIterator& iter);
 
     template <LogicalType Type>
     int _do_dict_lookup(const Slice& word);
+
+    template <LogicalType Type>
+    void _do_dict_lookup_batch(const std::vector<Datum>& words, std::vector<int>* codes);
 
     template <LogicalType Type>
     Status _do_next_dict_codes(size_t* n, Column* dst);
@@ -198,6 +207,16 @@ private:
     int64_t _element_ordinal = 0;
 
     UInt32Column _array_size;
+
+    // Cached IDG probe result from init(). `_reader` alone only sees the
+    // segment-footer-embedded bloom filter, so for fast-path-built bloom
+    // filters (sidecar .idx file, no footer payload) we need supplemental
+    // bits to surface via has_{original,ngram}_bloom_filter_index() to
+    // BloomFilterSupportChecker and to the short-circuit in
+    // get_row_ranges_by_bloom_filter. At most one flavor can be present per
+    // column at a time, matching the footer constraint.
+    bool _has_idg_ngram_bf = false;
+    bool _has_idg_original_bf = false;
 };
 
 } // namespace starrocks

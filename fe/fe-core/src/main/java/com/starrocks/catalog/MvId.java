@@ -18,6 +18,7 @@ import com.google.common.base.Strings;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.proto.MvIdPB;
 import com.starrocks.server.GlobalStateMgr;
 
 import java.util.Objects;
@@ -45,6 +46,14 @@ public class MvId {
         return id;
     }
 
+    public MvIdPB toProto() {
+        return MvIdPB.newBuilder().setDbId(dbId).setId(id).build();
+    }
+
+    public static MvId fromProto(MvIdPB pb) {
+        return new MvId(pb.getDbId(), pb.getId());
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -63,7 +72,8 @@ public class MvId {
     }
 
     public String getName() {
-        return lazyName.get();
+        // gson does not call the constructor, so a deserialized MvId has no lazyName
+        return lazyName != null ? lazyName.get() : getNameByMVId();
     }
 
     /**

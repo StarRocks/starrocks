@@ -13,15 +13,44 @@
 # limitations under the License.
 
 set(PLATFORM_TEST_FILES
+    ../fs/poco_http_client_test.cpp
     ../base/cxa_throw_wrap.cpp
     download_util_test.cpp
+    fs_broker_test.cpp
+    http_client_test.cpp
+    http_metrics_test.cpp
+    key_cache_test.cpp
+    llm/ai_admission_controller_test.cpp
+    llm/ai_http_client_test.cpp
+    llm/ai_metrics_test.cpp
+    llm/ai_media_input_test.cpp
+    llm/dashscope_provider_test.cpp
+    llm/ai_task_dispatcher_test.cpp
+    llm/openai_compatible_provider_test.cpp
+    llm/ai_rate_limiter_test.cpp
+    llm/ai_runtime_test.cpp
+    object_storage_fast_retry_test.cpp
+    object_storage_shared_dns_test.cpp
+    path_rw_test.cpp
     platform_env_test.cpp
+    platform_http_test.cpp
     platform_metrics_test.cpp
     python_env_test.cpp
+    small_file_mgr_test.cpp
     store_path_test.cpp
     thrift_rpc_helper_test.cpp
     user_function_cache_test.cpp
 )
+
+if(NOT APPLE)
+    list(APPEND PLATFORM_TEST_FILES
+        ev_http_server_test.cpp
+    )
+else()
+    # The libevent-backed HTTP suites can hang on macOS in EvHttpServer::join()
+    # during teardown. Keep them in platform_test for non-Apple builds until
+    # the platform HTTP teardown issue is fixed.
+endif()
 
 set(PLATFORM_TEST_LINK_LIBS
     Platform

@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
-description: "CANCEL LOAD cancels a given load job: [Broker Load](BROKER_LOAD.md), [Spark Load](SPARK_LOAD.md), or [INSERT](INSERT.md)."
+description: "CANCEL LOAD cancels a given load job: Broker Load, Spark Load, or INSERT."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # CANCEL LOAD

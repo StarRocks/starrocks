@@ -16,6 +16,7 @@
 package com.starrocks.sql.optimizer.rewrite.scalar;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
@@ -23,23 +24,24 @@ import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.ScalarOperatorEvaluator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriteContext;
 
 import java.util.Map;
+import java.util.Set;
 
 import static com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorUtil.findArithmeticFunction;
 
 public class ArithmeticCommutativeRule extends BottomUpScalarOperatorRewriteRule {
     // Don't support DIVIDE, because DIVIDE will use double type, Double is not efficient and will lose precision
+    // Don't support years/months add/sub: they clamp to the month end, so they are not invertible, e.g.
+    // months_add(c, 1) = '2024-02-29' holds for c in 2024-01-29..31, not only for months_sub('2024-02-29', 1)
     private static final Map<String, String> LEFT_COMMUTATIVE_MAP = ImmutableMap.<String, String>builder()
             .put(FunctionSet.ADD, FunctionSet.SUBTRACT)
             .put(FunctionSet.SUBTRACT, FunctionSet.ADD)
             .put(FunctionSet.DIVIDE, FunctionSet.MULTIPLY)
-            .put(FunctionSet.YEARS_ADD, FunctionSet.YEARS_SUB)
-            .put(FunctionSet.YEARS_SUB, FunctionSet.YEARS_ADD)
-            .put(FunctionSet.MONTHS_ADD, FunctionSet.MONTHS_SUB)
-            .put(FunctionSet.MONTHS_SUB, FunctionSet.MONTHS_ADD)
             .put(FunctionSet.DAYS_ADD, FunctionSet.DAYS_SUB)
             .put(FunctionSet.DAYS_SUB, FunctionSet.DAYS_ADD)
             .put(FunctionSet.ADDDATE, FunctionSet.SUBDATE)
@@ -47,6 +49,9 @@ public class ArithmeticCommutativeRule extends BottomUpScalarOperatorRewriteRule
             .put(FunctionSet.DATE_ADD, FunctionSet.DATE_SUB)
             .put(FunctionSet.DATE_SUB, FunctionSet.DATE_ADD)
             .build();
+
+    private static final Set<String> DAY_SHIFT_FUNCTIONS = ImmutableSet.of(FunctionSet.DAYS_ADD, FunctionSet.DAYS_SUB,
+            FunctionSet.ADDDATE, FunctionSet.SUBDATE, FunctionSet.DATE_ADD, FunctionSet.DATE_SUB);
 
     private static final Map<String, String> RIGHT_COMMUTATIVE_MAP = ImmutableMap.<String, String>builder()
             .put(FunctionSet.ADD, FunctionSet.SUBTRACT)
@@ -83,6 +88,13 @@ public class ArithmeticCommutativeRule extends BottomUpScalarOperatorRewriteRule
             String fnName = LEFT_COMMUTATIVE_MAP.get(functionName);
             Function fn = findArithmeticFunction(call, fnName);
             CallOperator n = new CallOperator(fnName, fn.getReturnType(), Lists.newArrayList(result, s2), fn);
+            // The shifted constant is NULL outside [0000-01-01, 9999-12-31], which would reject every row:
+            // days_sub(c, 1) <= '9999-12-31' must not become c <= NULL
+            if (DAY_SHIFT_FUNCTIONS.contains(fnName) && !result.isConstantNull() && !s2.isConstantNull()
+                    && ScalarOperatorEvaluator.INSTANCE.evaluation(n) instanceof ConstantOperator shifted
+                    && shifted.isNull()) {
+                return predicate;
+            }
             // Negative numbers need to be swapped binary children
             if (FunctionSet.MULTIPLY.equalsIgnoreCase(fnName) && predicate.getBinaryType().isRange()) {
                 if (s2.isConstantRef()) {

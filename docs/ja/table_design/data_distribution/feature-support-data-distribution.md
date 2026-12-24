@@ -1,7 +1,9 @@
 ---
 displayed_sidebar: docs
+description: "StarRocks でサポートされるパーティション化とバケット化機能の参照: 式に基づくパーティション化、リストパーティション化、ランダムバケット化。"
 sidebar_position: 50
 sidebar_label: 機能サポート
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 機能サポート: データ分散
@@ -58,7 +60,7 @@ sidebar_label: 機能サポート
 </table>
 
 :::note
-v4.1 以降、タブレットの最大容量は 100 GB に変更されました。
+v4.1 以降、共有データクラスタは大容量タブレットをサポートします。各タブレットは 50 GB 以下に抑えてください。[v4.1 以降の共有データクラスタにおけるテーブル設計のベストプラクティス](../../best_practices/table_design_v41.md) を参照してください。
 :::
 
 ## パーティション化

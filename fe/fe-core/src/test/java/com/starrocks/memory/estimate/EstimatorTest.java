@@ -14,9 +14,12 @@
 
 package com.starrocks.memory.estimate;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.openjdk.jol.info.GraphLayout;
 
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
@@ -26,6 +29,7 @@ import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -51,9 +55,10 @@ class EstimatorTest {
 
     @AfterEach
     void tearDown() {
-        // Clear registries after each test
+        // Restore the class-load defaults so later tests in this JVM see what production sees
         Estimator.CUSTOM_ESTIMATORS.clear();
         Estimator.SHALLOW_MEMORY_CLASS_NAMES.clear();
+        Estimator.registerDefaultEstimators();
     }
 
     // ==================== Null and Basic Tests ====================
@@ -261,6 +266,198 @@ class EstimatorTest {
         assertTrue(size > Estimator.estimate(new HashMap<>()));
     }
 
+    // A small value type whose full size the estimator can see without --add-opens. String is
+    // unusable here: its internal byte[] is not reflectively accessible under the FE-UT surefire
+    // argLine, so the estimator would skip it while GraphLayout still counts it.
+    private static final class IntBox {
+        final int v;
+
+        IntBox(int v) {
+            this.v = v;
+        }
+
+        @Override
+        public int hashCode() {
+            return v;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof IntBox && ((IntBox) o).v == v;
+        }
+    }
+
+    // The estimate must include the internal node/entry wrappers and backing table; before counting
+    // them these under-estimated the retained size by ~50%, which let weigher-bounded caches hold
+    // far more than their configured budget. GraphLayout gives the true retained size as the oracle.
+    @Test
+    void testHashMapCountsNodeAndTableOverhead() {
+        Map<IntBox, IntBox> map = new HashMap<>();
+        for (int i = 0; i < 1000; i++) {
+            map.put(new IntBox(i), new IntBox(i + 1));
+        }
+        long real = GraphLayout.parseInstance(map).totalSize();
+        long est = Estimator.estimate(map);
+        assertTrue(est >= real * 0.9 && est <= real * 1.1,
+                "HashMap estimate " + est + " not within 10% of retained " + real);
+    }
+
+    @Test
+    void testHashSetCountsBackingOverhead() {
+        Set<IntBox> set = new HashSet<>();
+        for (int i = 0; i < 1000; i++) {
+            set.add(new IntBox(i));
+        }
+        long real = GraphLayout.parseInstance(set).totalSize();
+        long est = Estimator.estimate(set);
+        assertTrue(est >= real * 0.9 && est <= real * 1.1,
+                "HashSet estimate " + est + " not within 10% of retained " + real);
+    }
+
+    @Test
+    void testConcurrentKeySetViewCountsBackingOverhead() {
+        Set<IntBox> keySet = ConcurrentHashMap.newKeySet();
+        Set<IntBox> hashSet = new HashSet<>();
+        for (int i = 0; i < 1000; i++) {
+            keySet.add(new IntBox(i));
+            hashSet.add(new IntBox(i));
+        }
+        // Before the fix the KeySetView got zero backing overhead and weighed far less than an
+        // equivalent HashSet; it is now charged the same node + table overhead.
+        long keySetEst = Estimator.estimate(keySet);
+        long hashSetEst = Estimator.estimate(hashSet);
+        assertTrue(keySetEst >= hashSetEst * 0.9,
+                "KeySetView estimate " + keySetEst + " should be comparable to HashSet " + hashSetEst);
+    }
+
+    // Mirrors Iceberg's SerializableMap/SerializableByteBufferMap: a non-JDK Map that wraps its real
+    // storage in a field. The estimator must field-walk such wrappers so the inner HashMap's node and
+    // table overhead is counted — element sampling alone would skip it entirely.
+    private static final class WrapperMap implements Map<IntBox, IntBox> {
+        private final Map<IntBox, IntBox> wrapped;
+
+        WrapperMap(Map<IntBox, IntBox> wrapped) {
+            this.wrapped = wrapped;
+        }
+
+        @Override
+        public int size() {
+            return wrapped.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return wrapped.isEmpty();
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            return wrapped.containsKey(key);
+        }
+
+        @Override
+        public boolean containsValue(Object value) {
+            return wrapped.containsValue(value);
+        }
+
+        @Override
+        public IntBox get(Object key) {
+            return wrapped.get(key);
+        }
+
+        @Override
+        public IntBox put(IntBox key, IntBox value) {
+            return wrapped.put(key, value);
+        }
+
+        @Override
+        public IntBox remove(Object key) {
+            return wrapped.remove(key);
+        }
+
+        @Override
+        public void putAll(Map<? extends IntBox, ? extends IntBox> m) {
+            wrapped.putAll(m);
+        }
+
+        @Override
+        public void clear() {
+            wrapped.clear();
+        }
+
+        @Override
+        public Set<IntBox> keySet() {
+            return wrapped.keySet();
+        }
+
+        @Override
+        public java.util.Collection<IntBox> values() {
+            return wrapped.values();
+        }
+
+        @Override
+        public Set<Entry<IntBox, IntBox>> entrySet() {
+            return wrapped.entrySet();
+        }
+    }
+
+    @Test
+    void testWrapperMapCountsInnerMapStructure() {
+        Map<IntBox, IntBox> inner = new HashMap<>();
+        for (int i = 0; i < 1000; i++) {
+            inner.put(new IntBox(i), new IntBox(i + 1));
+        }
+        WrapperMap wrapper = new WrapperMap(inner);
+        long real = GraphLayout.parseInstance(wrapper).totalSize();
+        long est = Estimator.estimate(wrapper);
+        assertTrue(est >= real * 0.9 && est <= real * 1.1,
+                "wrapper-map estimate " + est + " not within 10% of retained " + real);
+    }
+
+    @Test
+    void testImmutableMapNotOvercharged() {
+        Map<String, Integer> immutable = Map.of("a", 1, "b", 2, "c", 3);
+        // java.util immutable maps store entries inline: no node/table overhead may be charged
+        long est = Estimator.estimate(immutable);
+        assertTrue(est < 512, "Map.of estimate " + est + " unexpectedly large");
+    }
+
+    @Test
+    void testArrayListCountsBackingArray() {
+        ArrayList<IntBox> list = new ArrayList<>();
+        for (int i = 0; i < 1000; i++) {
+            list.add(new IntBox(i));
+        }
+        list.trimToSize();   // make backing-array capacity == size so the oracle comparison is exact
+        long real = GraphLayout.parseInstance(list).totalSize();
+        long est = Estimator.estimate(list);
+        assertTrue(est >= real * 0.9 && est <= real * 1.1,
+                "ArrayList estimate " + est + " not within 10% of retained " + real);
+    }
+
+    @Test
+    void testCacheViewNotFieldWalked() {
+        // Mirrors CachingIcebergCatalog.estimateDataFileCacheSize: the connector hands the Estimator a
+        // cache keySet() view plus the entry count as sampleSize. Field-walking the view would re-enter
+        // the whole cache (double-counting every value); for an empty cache it also passes sampleSize=0
+        // to the array sampler, which used to divide by zero.
+        Cache<IntBox, byte[]> cache = Caffeine.newBuilder().build();
+
+        int emptyCnt = cache.asMap().size();
+        long emptyEst = Estimator.estimate(cache.asMap().keySet(), emptyCnt);   // must not throw
+        assertTrue(emptyEst >= 0);
+
+        int n = 200;
+        int valueBytes = 4096;
+        for (int i = 0; i < n; i++) {
+            cache.put(new IntBox(i), new byte[valueBytes]);
+        }
+        int cnt = cache.asMap().size();
+        long keyEst = Estimator.estimate(cache.asMap().keySet(), cnt);
+        assertTrue(keyEst < (long) n * valueBytes / 4,
+                "keySet-view estimate " + keyEst + " looks like it pulled in the cache values");
+    }
+
     // ==================== Custom Object Tests ====================
 
     @Test
@@ -428,10 +625,12 @@ class EstimatorTest {
         }
 
         long size = Estimator.estimate(list);
-        // Size should be list shallow size + element shallow size * count
+        // List shallow size + element shallow size * count + the ArrayList's backing Object[]
+        // (header + one reference slot per element).
         long listShallow = Estimator.shallow(list);
         long elementShallow = Estimator.shallow(SimpleObject.class);
-        long expected = listShallow + elementShallow * 100;
+        long backingArray = Estimator.ARRAY_HEADER_SIZE + 4L * 100;
+        long expected = listShallow + elementShallow * 100 + backingArray;
         assertEquals(expected, size);
     }
 
@@ -640,7 +839,10 @@ class EstimatorTest {
         list.add(null);
 
         long size = Estimator.estimate(list);
-        assertEquals(Estimator.shallow(list), size);
+        // Elements are null, but the ArrayList's backing Object[] (header + a reference slot per
+        // element) is still retained and charged.
+        long backingArray = Estimator.ARRAY_HEADER_SIZE + 4L * 3;
+        assertEquals(Estimator.shallow(list) + backingArray, size);
     }
 
     @Test
@@ -1398,6 +1600,156 @@ class EstimatorTest {
         // Verify SharedData is not counted
         long normalSize = Estimator.estimate(container);
         assertTrue(sizeWithoutShared < normalSize);
+    }
+
+    // ==================== Sampling bias tests ====================
+
+    @Test
+    void testSampledNullSlotsWeighZero() {
+        // Two thirds of the slots are null, interleaved: dropping the sampled nulls would extrapolate the
+        // non-null third over the whole array and triple its payload.
+        byte[][] array = new byte[1000][];
+        for (int i = 0; i < array.length; i += 3) {
+            array[i] = new byte[100];
+        }
+        // 20 samples at step 50: 7 of them land on a non-null slot, close to the real third
+        long expected = GraphLayout.parseInstance((Object) array).totalSize();
+        long estimated = Estimator.estimate(array, 20);
+        assertTrue(Math.abs(estimated - expected) <= expected * 0.1, "estimated=" + estimated + " expected=" + expected);
+    }
+
+    @Test
+    void testSparseArrayWithOnlyFirstSampleNonNull() {
+        // The non-null slots are clustered at the front, so of the sampled positions (0, 51, 102, ...) only the
+        // first holds a value. It is the only evidence for the 51 non-null slots, not a shared overhead.
+        byte[][] array = new byte[1024][];
+        for (int i = 0; i < 51; i++) {
+            array[i] = new byte[4096];
+        }
+        long expected = GraphLayout.parseInstance((Object) array).totalSize();
+        long estimated = Estimator.estimate(array, 20);
+        assertTrue(Math.abs(estimated - expected) <= expected * 0.1, "estimated=" + estimated + " expected=" + expected);
+    }
+
+    @Test
+    void testSparseArrayWithSeveralNonNullSamples() {
+        // 100 of 1000 slots hold a value; of the 20 sampled positions (0, 50, 100, ...) two are non-null. The
+        // non-null share of the sample, not the full length, is what the non-null samples stand for.
+        byte[][] array = new byte[1000][];
+        for (int i = 0; i < 100; i++) {
+            array[i] = new byte[4096];
+        }
+        long expected = GraphLayout.parseInstance((Object) array).totalSize();
+        long estimated = Estimator.estimate(array, 20);
+        assertTrue(Math.abs(estimated - expected) <= expected * 0.1, "estimated=" + estimated + " expected=" + expected);
+    }
+
+    @Test
+    void testSparseElementsSharingOneObjectChargedOnce() {
+        // every seventh slot holds an element (3 of the 20 samples at step 150); every element references one
+        // 100 KB array
+        SharedData shared = new SharedData();
+        shared.largeArray = new int[25_000];
+        ObjectWithSharedData[] array = new ObjectWithSharedData[3000];
+        for (int i = 0; i < array.length; i += 7) {
+            ObjectWithSharedData o = new ObjectWithSharedData();
+            o.sharedData = shared;
+            array[i] = o;
+        }
+        Estimator.registerDefaultEstimators();
+        long expected = GraphLayout.parseInstance((Object) array).totalSize();
+        long estimated = Estimator.estimate(array, 20);
+        assertTrue(Math.abs(estimated - expected) <= expected * 0.1, "estimated=" + estimated + " expected=" + expected);
+    }
+
+    @Test
+    void testObjectsSharedByElementsChargedOnce() {
+        // every element references one 100 KB array; it exists once
+        SharedData shared = new SharedData();
+        shared.largeArray = new int[25_000];
+        List<ObjectWithSharedData> list = new ArrayList<>();
+        for (int i = 0; i < 1000; i++) {
+            ObjectWithSharedData o = new ObjectWithSharedData();
+            o.sharedData = shared;
+            list.add(o);
+        }
+        Estimator.registerDefaultEstimators();
+        long expected = GraphLayout.parseInstance(list).totalSize();
+        long estimated = Estimator.estimate(list, 3);
+        assertTrue(Math.abs(estimated - expected) <= expected * 0.1, "estimated=" + estimated + " expected=" + expected);
+    }
+
+    @Test
+    void testOptionalValueCounted() {
+        Holder holder = new Holder();
+        holder.value = Optional.of(new boolean[1024]);
+        assertTrue(Estimator.estimate(holder) >= 1024 + Estimator.ARRAY_HEADER_SIZE);
+    }
+
+    static class Holder {
+        Optional<boolean[]> value;
+    }
+
+    @Test
+    void testGuavaImmutableMapEntriesCounted() {
+        // Guava's entries keep key and value in java.util.AbstractMap.SimpleImmutableEntry fields, which the
+        // FE cannot read reflectively; they must still be charged.
+        Map<Integer, int[]> map = com.google.common.collect.ImmutableMap.of(1000, new int[1000], 2000, new int[1000]);
+        Estimator.registerDefaultEstimators();
+        long expected = GraphLayout.parseInstance(map).totalSize();
+        long estimated = Estimator.estimate(map);
+        assertTrue(estimated >= 2 * 4000, "estimated=" + estimated);
+        assertTrue(Math.abs(estimated - expected) <= expected * 0.1, "estimated=" + estimated + " expected=" + expected);
+        Map.Entry<Integer, int[]> entry = new java.util.AbstractMap.SimpleImmutableEntry<>(1000, new int[1000]);
+        assertTrue(Estimator.estimate(entry) >= 4000);
+    }
+
+    @Test
+    void testGuavaMapIndexingAListChargedOnce() {
+        // TableMetadata-style: a list of objects plus an id -> object map over the same objects
+        List<int[]> list = new ArrayList<>();
+        com.google.common.collect.ImmutableMap.Builder<Integer, int[]> byId = com.google.common.collect.ImmutableMap.builder();
+        for (int i = 0; i < 200; i++) {
+            int[] value = new int[250];
+            list.add(value);
+            byId.put(1000 + i, value);
+        }
+        Object[] both = new Object[] {list, byId.build()};
+        Estimator.registerDefaultEstimators();
+        long expected = GraphLayout.parseInstance(both).totalSize();
+        long estimated = Estimator.estimate(both);
+        assertTrue(Math.abs(estimated - expected) <= expected * 0.1, "estimated=" + estimated + " expected=" + expected);
+    }
+
+    @Test
+    void testCachedBoxesAreFree() {
+        Estimator.registerDefaultEstimators();
+        assertEquals(0, Estimator.estimate(Integer.valueOf(7)));
+        assertEquals(0, Estimator.estimate(Long.valueOf(0)));
+        assertEquals(0, Estimator.estimate(Boolean.TRUE));
+        assertEquals(Estimator.shallow(Integer.valueOf(100_000)), Estimator.estimate(Integer.valueOf(100_000)));
+        assertEquals(Estimator.shallow(Long.valueOf(-129)), Estimator.estimate(Long.valueOf(-129)));
+    }
+
+    @Test
+    @SuppressWarnings({"deprecation", "removal"})
+    void testUncachedSmallBoxesAreCharged() {
+        Estimator.registerDefaultEstimators();
+        Long ownLong = new Long(0);
+        Integer ownInt = new Integer(7);
+        Boolean ownBool = new Boolean(true);
+        Byte ownByte = new Byte((byte) 1);
+        assertEquals(Estimator.shallow(ownLong), Estimator.estimate(ownLong));
+        assertEquals(Estimator.shallow(ownInt), Estimator.estimate(ownInt));
+        assertEquals(Estimator.shallow(ownBool), Estimator.estimate(ownBool));
+        assertEquals(Estimator.shallow(ownByte), Estimator.estimate(ownByte));
+    }
+
+    @Test
+    void testEstimateAllSharesVisited() {
+        int[] shared = new int[1000];
+        long one = Estimator.estimate(shared);
+        assertEquals(one, Estimator.estimateAll(Set.of(), shared, shared));
     }
 
     // Helper classes for ignore classes tests

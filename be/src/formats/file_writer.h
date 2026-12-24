@@ -15,15 +15,13 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
-#include <future>
-#include <map>
+#include <memory>
 #include <string>
-#include <vector>
 
 #include "column/vectorized_fwd.h"
 #include "common/status.h"
 #include "common/statusor.h"
+#include "formats/file_commit_result.h"
 
 namespace starrocks::formats {
 
@@ -35,36 +33,13 @@ struct FileWriterOptions {
 
 class FileWriter {
 public:
-    struct FileStatistics {
-        int64_t record_count;
-        int64_t file_size;
-        std::optional<std::vector<int64_t>> split_offsets;
-        std::optional<std::map<int32_t, int64_t>> column_sizes;
-        std::optional<std::map<int32_t, int64_t>> value_counts;
-        std::optional<std::map<int32_t, int64_t>> null_value_counts;
-        std::optional<std::map<int32_t, std::string>> lower_bounds;
-        std::optional<std::map<int32_t, std::string>> upper_bounds;
-    };
-
-    struct CommitResult {
-        Status io_status;
-        std::string format;
-        FileStatistics file_statistics;
-        std::string location;
-        std::function<void()> rollback_action;
-        std::string extra_data;
-        std::string referenced_data_file;
-        CommitResult& set_extra_data(std::string extra_data);
-        CommitResult& set_referenced_data_file(std::string referenced_data_file);
-    };
-
     virtual ~FileWriter() = default;
     virtual Status init() = 0;
     virtual int64_t get_written_bytes() = 0;
     virtual int64_t get_allocated_bytes() = 0;
     virtual int64_t get_flush_batch_size() = 0;
     virtual Status write(Chunk* chunk) = 0;
-    virtual CommitResult close() = 0;
+    virtual FileCommitResult close() = 0;
 };
 
 struct WriterAndStream {
@@ -79,6 +54,14 @@ public:
     virtual Status init() = 0;
 
     virtual StatusOr<WriterAndStream> create(const std::string& path) const = 0;
+
+    // Whether create() truncates a file that already exists at the path. By default the path must not have a file
+    // yet, which file systems that can tell, such as HDFS and local disks, enforce with an AlreadyExist error.
+    void set_overwrite_existing(bool overwrite_existing) { _overwrite_existing = overwrite_existing; }
+    bool overwrite_existing() const { return _overwrite_existing; }
+
+private:
+    bool _overwrite_existing = false;
 };
 
 class UnknownFileWriterFactory : public FileWriterFactory {

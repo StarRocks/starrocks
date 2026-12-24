@@ -259,10 +259,43 @@ class WindowSkewTest extends PlanTestBase {
                         "  |  window: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\n" +
                         "  |  cardinality: 300\n" +
                         "  |  column statistics: \n" +
-                        "  |  * p-->[1.0, 1.0, 0.0, NaN, NaN] MCV: [[1:300]] ESTIMATE\n" +
+                        "  |  * p-->[1.0, 1.0, 0.0, NaN, 1.0] MCV: [[1:300]] ESTIMATE\n" +
                         "  |  * s-->[-Infinity, Infinity, 0.0, 1.0, 1.0] UNKNOWN\n" +
                         "  |  * x-->[-Infinity, Infinity, 0.0, 1.0, 1.0] UNKNOWN\n" +
                         "  |  * sum(3: x)-->[-Infinity, Infinity, 0.0, 1.0, 1.0] UNKNOWN");
+    }
+
+    @Test
+    void testWindowBothSkewNullWins() throws Exception {
+        Histogram histogram = new Histogram(
+                /* buckets */ List.of(),
+                /* mcv */ Map.of("1", 300L));
+
+        refreshAndSetColumnStatForP(
+                ColumnStatistic.builder().setNullsFraction(0.4).setHistogram(histogram).build());
+
+        String plan = getCostPlan(BASIC_WINDOW_SQL);
+
+        assertContains(plan, "UNION");
+        // NULL split branch
+        assertNullSplit(plan);
+        // Did NOT split on MCV
+        assertNotContains(plan, "Predicates: [1: p, INT, true] = 1");
+    }
+
+    @Test
+    void testWindowBothSkewMcvWins() throws Exception {
+        Histogram histogram = new Histogram(
+                /* buckets */ List.of(),
+                /* mcv */ Map.of("1", 500L));
+
+        refreshAndSetColumnStatForP(
+                ColumnStatistic.builder().setNullsFraction(0.3).setHistogram(histogram).build());
+
+        String plan = getCostPlan(BASIC_WINDOW_SQL);
+
+        assertContains(plan, "UNION");
+        assertContains(plan, "Predicates: [1: p, INT, true] = 1");
     }
 
     @Test

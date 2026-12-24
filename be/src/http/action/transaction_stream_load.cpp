@@ -14,8 +14,10 @@
 
 #include "http/action/transaction_stream_load.h"
 
+#include <cstdint>
 #include <deque>
 #include <future>
+#include <limits>
 #include <sstream>
 #include <utility>
 
@@ -28,6 +30,7 @@
 #include <thrift/protocol/TDebugProtocol.h>
 
 #include "base/auth/auth_info.h"
+#include "base/json/json_util.h"
 #include "base/testutil/sync_point.h"
 #include "base/time/time.h"
 #include "base/uid_util.h"
@@ -38,27 +41,28 @@
 #include "common/system/master_info.h"
 #include "common/util/debug_util.h"
 #include "common/util/thrift_client_cache.h"
+#include "common/util/thrift_util.h"
+#include "compute_env/load/http_load_params.h"
+#include "compute_env/load/load_stream_mgr.h"
+#include "compute_env/load/stream_context_mgr.h"
+#include "compute_env/load/stream_load_context.h"
+#include "compute_env/load/stream_load_pipe.h"
+#include "compute_env/load_path/base_load_path_mgr.h"
+#include "data_workflows/load/stream_load/stream_load_executor.h"
+#include "data_workflows/load/stream_load/transaction_mgr.h"
+#include "exec/exec_env.h"
 #include "gen_cpp/FrontendService.h"
 #include "gen_cpp/FrontendService_types.h"
 #include "gen_cpp/HeartbeatService_types.h"
-#include "http/http_channel.h"
-#include "http/http_common.h"
-#include "http/http_headers.h"
-#include "http/http_request.h"
-#include "http/http_response.h"
+#include "http/utils.h"
+#include "orchestration/stream_load_orchestrator.h"
+#include "platform/http/http_channel.h"
+#include "platform/http/http_headers.h"
+#include "platform/http/http_request.h"
+#include "platform/http/http_response.h"
 #include "platform/thrift_rpc_helper.h"
+#include "runtime/byte_buffer.h"
 #include "runtime/current_thread.h"
-#include "runtime/exec_env.h"
-#include "runtime/fragment_mgr.h"
-#include "runtime/load_path_mgr.h"
-#include "runtime/plan_fragment_executor.h"
-#include "runtime/stream_load/load_stream_mgr.h"
-#include "runtime/stream_load/stream_load_context.h"
-#include "runtime/stream_load/stream_load_executor.h"
-#include "runtime/stream_load/stream_load_pipe.h"
-#include "runtime/stream_load/transaction_mgr.h"
-#include "util/byte_buffer.h"
-#include "util/json_util.h"
 
 namespace starrocks {
 
@@ -85,7 +89,8 @@ static TFileFormatType::type parse_stream_load_format(const std::string& format_
     return TFileFormatType::FORMAT_UNKNOWN;
 }
 
-TransactionManagerAction::TransactionManagerAction(ExecEnv* exec_env) : _exec_env(exec_env) {}
+TransactionManagerAction::TransactionManagerAction(ExecEnv* exec_env, TransactionMgr* transaction_mgr)
+        : _exec_env(exec_env), _transaction_mgr(transaction_mgr) {}
 
 TransactionManagerAction::~TransactionManagerAction() = default;
 
@@ -98,7 +103,7 @@ static void _send_reply(HttpRequest* req, const std::string& str) {
 }
 
 void TransactionManagerAction::_send_error_reply(HttpRequest* req, const Status& st) {
-    auto ctx = std::make_unique<StreamLoadContext>(_exec_env);
+    auto ctx = std::make_unique<StreamLoadContext>(_exec_env->load_stream_mgr());
     ctx->label = req->header(HTTP_LABEL_KEY);
 
     auto str = ctx->to_resp_json(req->param(HTTP_TXN_OP_KEY), st);
@@ -111,7 +116,7 @@ void TransactionManagerAction::handle(HttpRequest* req) {
 
     auto txn_op = req->param(HTTP_TXN_OP_KEY);
     if (boost::iequals(txn_op, TXN_LIST)) {
-        st = _exec_env->transaction_mgr()->list_transactions(req, &resp);
+        st = _transaction_mgr->list_transactions(req, &resp);
         return _send_reply(req, resp);
     }
 
@@ -128,11 +133,11 @@ void TransactionManagerAction::handle(HttpRequest* req) {
     }
 
     if (boost::iequals(txn_op, TXN_BEGIN)) {
-        st = _exec_env->transaction_mgr()->begin_transaction(req, &resp);
+        st = _transaction_mgr->begin_transaction(req, &resp);
     } else if (boost::iequals(txn_op, TXN_COMMIT) || boost::iequals(txn_op, TXN_PREPARE)) {
-        st = _exec_env->transaction_mgr()->commit_transaction(req, &resp);
+        st = _transaction_mgr->commit_transaction(req, &resp);
     } else if (boost::iequals(txn_op, TXN_ROLLBACK)) {
-        st = _exec_env->transaction_mgr()->rollback_transaction(req, &resp);
+        st = _transaction_mgr->rollback_transaction(req, &resp);
     } else {
         return _send_error_reply(req,
                                  Status::InvalidArgument(fmt::format("unsupport transaction operation {}", txn_op)));
@@ -174,12 +179,17 @@ private:
     bool _released{false};
 };
 
-TransactionStreamLoadAction::TransactionStreamLoadAction(ExecEnv* exec_env) : _exec_env(exec_env) {}
+TransactionStreamLoadAction::TransactionStreamLoadAction(
+        ExecEnv* exec_env, orchestration::StreamLoadOrchestrator* stream_load_orchestrator,
+        TransactionMgr* transaction_mgr)
+        : _exec_env(exec_env), _stream_load_orchestrator(stream_load_orchestrator), _transaction_mgr(transaction_mgr) {
+    DCHECK(_stream_load_orchestrator != nullptr);
+}
 
 TransactionStreamLoadAction::~TransactionStreamLoadAction() = default;
 
 void TransactionStreamLoadAction::_send_error_reply(HttpRequest* req, const Status& st) {
-    auto ctx = std::make_unique<StreamLoadContext>(_exec_env);
+    auto ctx = std::make_unique<StreamLoadContext>(_exec_env->load_stream_mgr());
     ctx->label = req->header(HTTP_LABEL_KEY);
 
     auto str = ctx->to_resp_json(TXN_LOAD, st);
@@ -213,8 +223,8 @@ void TransactionStreamLoadAction::handle(HttpRequest* req) {
     ctx->last_active_ts = MonotonicNanos();
 
     if (!ctx->status.ok()) {
-        if (ctx->need_rollback) {
-            (void)_exec_env->transaction_mgr()->_rollback_transaction(ctx);
+        if (ctx->need_rollback()) {
+            (void)_transaction_mgr->_rollback_transaction(ctx);
         }
     }
 
@@ -228,7 +238,7 @@ void TransactionStreamLoadAction::handle(HttpRequest* req) {
         ctx->buffer = nullptr;
     }
 
-    auto resp = _exec_env->transaction_mgr()->_build_reply(TXN_LOAD, ctx);
+    auto resp = _transaction_mgr->_build_reply(TXN_LOAD, ctx);
     _finish_and_reply(req, resp);
 }
 
@@ -247,8 +257,15 @@ int TransactionStreamLoadAction::on_header(HttpRequest* req) {
 
     StreamLoadContext* ctx = nullptr;
     if (!req->header(HTTP_CHANNEL_ID).empty()) {
-        int channel_id = std::stoi(req->header(HTTP_CHANNEL_ID));
-        ctx = _exec_env->stream_context_mgr()->get_channel_context(label, table_name, channel_id);
+        int64_t channel_id = 0;
+        // channel_id is narrowed to int for the channel lookup below.
+        Status st = parse_int64_param(HTTP_CHANNEL_ID, req->header(HTTP_CHANNEL_ID), &channel_id, 0,
+                                      std::numeric_limits<int>::max());
+        if (!st.ok()) {
+            _send_error_reply(req, st);
+            return -1;
+        }
+        ctx = _exec_env->stream_context_mgr()->get_channel_context(label, table_name, static_cast<int>(channel_id));
     } else {
         ctx = _exec_env->stream_context_mgr()->get(label);
         if (ctx == nullptr) {
@@ -296,10 +313,10 @@ int TransactionStreamLoadAction::on_header(HttpRequest* req) {
     auto st = _on_header(req, ctx);
     if (!st.ok()) {
         ctx->status = st;
-        if (ctx->need_rollback) {
-            (void)_exec_env->transaction_mgr()->_rollback_transaction(ctx);
+        if (ctx->need_rollback()) {
+            (void)_transaction_mgr->_rollback_transaction(ctx);
         }
-        auto resp = _exec_env->transaction_mgr()->_build_reply(TXN_LOAD, ctx);
+        auto resp = _transaction_mgr->_build_reply(TXN_LOAD, ctx);
         _finish_and_reply(req, resp);
         return -1;
     }
@@ -313,7 +330,10 @@ Status TransactionStreamLoadAction::_on_header(HttpRequest* http_req, StreamLoad
     // check content length
     size_t max_body_bytes = config::streaming_load_max_mb * 1024 * 1024;
     if (!http_req->header(HttpHeaders::CONTENT_LENGTH).empty()) {
-        ctx->body_bytes += std::stol(http_req->header(HttpHeaders::CONTENT_LENGTH));
+        int64_t body_bytes = 0;
+        RETURN_IF_ERROR(parse_int64_param(HttpHeaders::CONTENT_LENGTH, http_req->header(HttpHeaders::CONTENT_LENGTH),
+                                          &body_bytes, 0));
+        ctx->body_bytes += body_bytes;
         if (ctx->body_bytes > max_body_bytes) {
             std::stringstream ss;
             ss << "body size " << ctx->body_bytes << " exceed limit: " << max_body_bytes << ", " << ctx->brief()
@@ -368,6 +388,34 @@ Status TransactionStreamLoadAction::_on_header(HttpRequest* http_req, StreamLoad
     return _exec_plan_fragment(http_req, ctx);
 }
 
+// Parses and checks the CSV format headers as StreamLoadAction does. The FE plans the CSV scan with them.
+static Status parse_csv_format_headers(HttpRequest* http_req, TStreamLoadPutRequest* request) {
+    if (!http_req->header(HTTP_SKIP_HEADER).empty()) {
+        int64_t skip_header = 0;
+        RETURN_IF_ERROR(parse_int64_param(HTTP_SKIP_HEADER, http_req->header(HTTP_SKIP_HEADER), &skip_header));
+        if (skip_header < 0) {
+            return Status::InvalidArgument("skip_header must be equal or greater than 0");
+        }
+        request->__set_skipHeader(skip_header);
+    }
+    if (!http_req->header(HTTP_TRIM_SPACE).empty()) {
+        if (boost::iequals(http_req->header(HTTP_TRIM_SPACE), "false")) {
+            request->__set_trimSpace(false);
+        } else if (boost::iequals(http_req->header(HTTP_TRIM_SPACE), "true")) {
+            request->__set_trimSpace(true);
+        } else {
+            return Status::InvalidArgument("Invalid trim space format. Must be bool type");
+        }
+    }
+    if (!http_req->header(HTTP_ENCLOSE).empty()) {
+        request->__set_enclose(http_req->header(HTTP_ENCLOSE)[0]);
+    }
+    if (!http_req->header(HTTP_ESCAPE).empty()) {
+        request->__set_escape(http_req->header(HTTP_ESCAPE)[0]);
+    }
+    return Status::OK();
+}
+
 Status TransactionStreamLoadAction::_parse_request(HttpRequest* http_req, StreamLoadContext* ctx,
                                                    TStreamLoadPutRequest& request) {
     set_request_auth(&request, ctx->auth);
@@ -394,6 +442,13 @@ Status TransactionStreamLoadAction::_parse_request(HttpRequest* http_req, Stream
     }
     if (!http_req->header(HTTP_ROW_DELIMITER).empty()) {
         request.__set_rowDelimiter(http_req->header(HTTP_ROW_DELIMITER));
+    }
+    // A load with a channel (a parallel or multi-table transaction) was planned by the FE from these same headers,
+    // with the FE's own parsing (trim_space: 1 is true there), so they are left to that plan. For any other
+    // transaction stream load this request is the plan request. All its load calls feed one data stream, so
+    // skip_header skips the first rows of the transaction's data, counted across the calls, not of each call.
+    if (!ctx->is_channel_stream_load_context()) {
+        RETURN_IF_ERROR(parse_csv_format_headers(http_req, &request));
     }
     if (!http_req->header(HTTP_PARTITIONS).empty()) {
         request.__set_partitions(http_req->header(HTTP_PARTITIONS));
@@ -427,15 +482,12 @@ Status TransactionStreamLoadAction::_parse_request(HttpRequest* http_req, Stream
         request.__set_timezone(http_req->header(HTTP_TIMEZONE));
     }
     if (!http_req->header(HTTP_LOAD_MEM_LIMIT).empty()) {
-        try {
-            auto load_mem_limit = std::stoll(http_req->header(HTTP_LOAD_MEM_LIMIT));
-            if (load_mem_limit < 0) {
-                return Status::InvalidArgument("load_mem_limit must be equal or greater than 0");
-            }
-            request.__set_loadMemLimit(load_mem_limit);
-        } catch (const std::invalid_argument& e) {
-            return Status::InvalidArgument("Invalid load mem limit format");
+        int64_t load_mem_limit = 0;
+        RETURN_IF_ERROR(parse_int64_param(HTTP_LOAD_MEM_LIMIT, http_req->header(HTTP_LOAD_MEM_LIMIT), &load_mem_limit));
+        if (load_mem_limit < 0) {
+            return Status::InvalidArgument("load_mem_limit must be equal or greater than 0");
         }
+        request.__set_loadMemLimit(load_mem_limit);
     }
     if (!http_req->header(HTTP_JSONPATHS).empty()) {
         request.__set_jsonpaths(http_req->header(HTTP_JSONPATHS));
@@ -460,8 +512,19 @@ Status TransactionStreamLoadAction::_parse_request(HttpRequest* http_req, Stream
             return Status::InvalidArgument(fmt::format("Unknown envelope type: {}", envelope_str));
         }
     }
-    if (http_req->header(HTTP_PARTIAL_UPDATE) == "true") {
-        request.__set_partial_update(true);
+    // Match the regular stream load endpoint: accept "true"/"false" case-insensitively and
+    // reject anything else. This endpoint used to compare the header byte-exactly against
+    // "true", so "TRUE" (the casing the docs list as valid) or any other casing of true silently
+    // degraded into a full upsert that overwrote every column the columns header did not list
+    // with NULL or its default value.
+    if (!http_req->header(HTTP_PARTIAL_UPDATE).empty()) {
+        if (boost::iequals(http_req->header(HTTP_PARTIAL_UPDATE), "false")) {
+            request.__set_partial_update(false);
+        } else if (boost::iequals(http_req->header(HTTP_PARTIAL_UPDATE), "true")) {
+            request.__set_partial_update(true);
+        } else {
+            return Status::InvalidArgument("Invalid partial update flag format. Must be bool type");
+        }
     } else {
         request.__set_partial_update(false);
     }
@@ -475,18 +538,56 @@ Status TransactionStreamLoadAction::_parse_request(HttpRequest* http_req, Stream
             request.__set_partial_update_mode(TPartialUpdateMode::type::AUTO_MODE);
         } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "column") {
             request.__set_partial_update_mode(TPartialUpdateMode::type::COLUMN_UPSERT_MODE);
+        } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible" ||
+                   http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible_row") {
+            // A channel context belongs to a load the FE plans itself: a transaction with channels, or one table
+            // of a multi-table transaction. All of them share a txn_id while their scanners can run on different
+            // nodes, and a flexible load needs a single scanner-side column-set dictionary per txn_id (see
+            // FlexiblePartialUpdateRegistry). Refuse the token rather than ignore it: run as a plain partial
+            // update of the union of the columns, the load would overwrite the columns a row omits with NULL.
+            if (ctx->is_channel_stream_load_context()) {
+                return Status::NotSupported(fmt::format(
+                        "partial_update_mode={} is not supported by a transaction stream load with channels or a "
+                        "multi-table transaction; use a transaction stream load without channels instead",
+                        http_req->header(HTTP_PARTIAL_UPDATE_MODE)));
+            }
+            if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible") {
+                return Status::NotSupported(
+                        "partial_update_mode=flexible (flexible partial update in column mode) is not supported yet; "
+                        "use partial_update_mode=flexible_row");
+            }
+            if (!config::enable_flexible_partial_update) {
+                return Status::NotSupported(
+                        "partial_update_mode=flexible_row requires enable_flexible_partial_update to be enabled on "
+                        "the BE and the FE");
+            }
+            // Row mode plus the flexible bit, as on the stream load endpoint. Every load call of this transaction
+            // feeds the plan and the scanner of the first call, so the column sets of all the calls land in one
+            // dictionary.
+            request.__set_partial_update_mode(TPartialUpdateMode::type::ROW_MODE);
+            request.__set_flexible_partial_update(true);
         }
     }
     if (!http_req->header(HTTP_TRANSMISSION_COMPRESSION_TYPE).empty()) {
         request.__set_transmission_compression_type(http_req->header(HTTP_TRANSMISSION_COMPRESSION_TYPE));
     }
     if (!http_req->header(HTTP_LOAD_DOP).empty()) {
-        try {
-            auto parallel_request_num = std::stoll(http_req->header(HTTP_LOAD_DOP));
-            request.__set_load_dop(parallel_request_num);
-        } catch (const std::invalid_argument& e) {
-            return Status::InvalidArgument("Invalid load_dop format");
+        int64_t parallel_request_num = 0;
+        // load_dop is an i32 on the wire, so a wider value used to be truncated.
+        RETURN_IF_ERROR(parse_int64_param(HTTP_LOAD_DOP, http_req->header(HTTP_LOAD_DOP), &parallel_request_num,
+                                          std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
+        request.__set_load_dop(static_cast<int32_t>(parallel_request_num));
+    }
+    // Parsed as on the streaming endpoint. The FE plans the load with this value, and without it the compute
+    // nodes record none of the load's rejected rows.
+    if (!http_req->header(HTTP_LOG_REJECTED_RECORD_NUM).empty()) {
+        int64_t log_rejected_record_num = 0;
+        RETURN_IF_ERROR(parse_int64_param(HTTP_LOG_REJECTED_RECORD_NUM, http_req->header(HTTP_LOG_REJECTED_RECORD_NUM),
+                                          &log_rejected_record_num));
+        if (log_rejected_record_num < -1) {
+            return Status::InvalidArgument("log_rejected_record_num must be equal or greater than -1");
         }
+        request.__set_log_rejected_record_num(log_rejected_record_num);
     }
     if (ctx->timeout_second != -1) {
         request.__set_timeout(ctx->timeout_second);
@@ -536,7 +637,9 @@ Status TransactionStreamLoadAction::_exec_plan_fragment(HttpRequest* http_req, S
         return Status::OK();
     }
 
-    request.__set_thrift_rpc_timeout_ms(config::thrift_rpc_timeout_ms);
+    int32_t rpc_timeout_ms = ctx->calc_put_and_commit_rpc_timeout_ms();
+    request.__set_thrift_rpc_timeout_ms(rpc_timeout_ms);
+    TEST_SYNC_POINT_CALLBACK("TransactionStreamLoadAction::_exec_plan_fragment::rpc_timeout", &request);
     // plan this load
     auto master_addr = get_master_address();
 #ifndef BE_TEST
@@ -547,7 +650,8 @@ Status TransactionStreamLoadAction::_exec_plan_fragment(HttpRequest* http_req, S
     int64_t stream_load_put_start_time = MonotonicNanos();
     RETURN_IF_ERROR(ThriftRpcHelper::rpc<FrontendServiceClient>(
             master_addr.hostname, master_addr.port,
-            [&request, ctx](FrontendServiceConnection& client) { client->streamLoadPut(ctx->put_result, request); }));
+            [&request, ctx](FrontendServiceConnection& client) { client->streamLoadPut(ctx->put_result, request); },
+            rpc_timeout_ms));
     ctx->stream_load_put_cost_nanos = MonotonicNanos() - stream_load_put_start_time;
     ctx->timeout_second = ctx->put_result.params.query_options.query_timeout;
     ctx->request.__set_timeout(ctx->timeout_second);
@@ -559,10 +663,12 @@ Status TransactionStreamLoadAction::_exec_plan_fragment(HttpRequest* http_req, S
         LOG(WARNING) << "plan streaming load failed. errmsg=" << plan_status.message() << " " << ctx->brief();
         return plan_status;
     }
-    VLOG(3) << "params is " << apache::thrift::ThriftDebugString(ctx->put_result.params);
+    RETURN_IF_ERROR(check_planned_as_flexible_partial_update(request, ctx->put_result.params));
+    VLOG(3) << "params is " << thrift_plan_debug_string(ctx->put_result.params);
 
     if (!http_req->header(HTTP_EXEC_MEM_LIMIT).empty()) {
-        auto exec_mem_limit = std::stoll(http_req->header(HTTP_EXEC_MEM_LIMIT));
+        int64_t exec_mem_limit = 0;
+        RETURN_IF_ERROR(parse_int64_param(HTTP_EXEC_MEM_LIMIT, http_req->header(HTTP_EXEC_MEM_LIMIT), &exec_mem_limit));
         if (exec_mem_limit <= 0) {
             return Status::InvalidArgument("exec_mem_limit must be greater than 0");
         }
@@ -571,7 +677,7 @@ Status TransactionStreamLoadAction::_exec_plan_fragment(HttpRequest* http_req, S
     request.__set_warehouse(ctx->warehouse);
 
     // check reuse
-    return _exec_env->stream_load_executor()->execute_plan_fragment(ctx);
+    return _stream_load_orchestrator->execute_plan_fragment(ctx);
 }
 
 void TransactionStreamLoadAction::on_chunk_data(HttpRequest* req) {

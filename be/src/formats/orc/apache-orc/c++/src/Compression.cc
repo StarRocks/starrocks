@@ -35,9 +35,7 @@
 
 #include "Compression.hh"
 
-#ifdef __x86_64__
 #include <libdeflate.h>
-#endif
 
 #include <algorithm>
 #include <iomanip>
@@ -78,6 +76,7 @@ public:
 
     std::string getName() const override = 0;
     uint64_t flush() override;
+    void suppress() override;
 
     bool isCompressed() const override { return true; }
     uint64_t getSize() const override;
@@ -135,6 +134,12 @@ uint64_t CompressionStreamBase::flush() {
     BufferedOutputStream::BackUp(outputSize - outputPosition);
     bufferSize = outputSize = outputPosition = 0;
     return BufferedOutputStream::flush();
+}
+
+void CompressionStreamBase::suppress() {
+    outputBuffer = nullptr;
+    bufferSize = outputPosition = outputSize = 0;
+    BufferedOutputStream::suppress();
 }
 
 uint64_t CompressionStreamBase::getSize() const {
@@ -728,7 +733,6 @@ void BlockDecompressionStream::NextDecompress(const void** data, int* size, size
     outputBufferLength = 0;
 }
 
-#ifdef __x86_64__
 class LibDeflateDecompressionStream : public BlockDecompressionStream {
 public:
     LibDeflateDecompressionStream(std::unique_ptr<SeekableInputStream> inStream, size_t blockSize, MemoryPool& _pool,
@@ -761,7 +765,6 @@ protected:
 private:
     libdeflate_decompressor* decompressor;
 };
-#endif
 
 class SnappyDecompressionStream : public BlockDecompressionStream {
 public:
@@ -860,6 +863,7 @@ public:
     }
 
     bool Next(void** data, int* size) override;
+    void suppress() override;
     std::string getName() const override = 0;
 
 protected:
@@ -924,6 +928,11 @@ bool BlockCompressionStream::Next(void** data, int* size) {
     compressorBuffer.resize(estimateMaxCompressionSize());
 
     return true;
+}
+
+void BlockCompressionStream::suppress() {
+    compressorBuffer.resize(0);
+    CompressionStreamBase::suppress();
 }
 
 /**
@@ -1155,7 +1164,6 @@ std::unique_ptr<SeekableInputStream> createDecompressor(CompressionKind kind,
     case CompressionKind_NONE:
         return REDUNDANT_MOVE(input);
     case CompressionKind_ZLIB:
-#ifdef __x86_64__
         if (starrocks::config::enable_orc_libdeflate_decompression) {
             return std::unique_ptr<SeekableInputStream>(
                     new LibDeflateDecompressionStream(std::move(input), blockSize, pool, metrics));
@@ -1163,10 +1171,6 @@ std::unique_ptr<SeekableInputStream> createDecompressor(CompressionKind kind,
             return std::unique_ptr<SeekableInputStream>(
                     new ZlibDecompressionStream(std::move(input), blockSize, pool, metrics));
         }
-#else
-        return std::unique_ptr<SeekableInputStream>(
-                new ZlibDecompressionStream(std::move(input), blockSize, pool, metrics));
-#endif
     case CompressionKind_SNAPPY:
         return std::unique_ptr<SeekableInputStream>(
                 new SnappyDecompressionStream(std::move(input), blockSize, pool, metrics));

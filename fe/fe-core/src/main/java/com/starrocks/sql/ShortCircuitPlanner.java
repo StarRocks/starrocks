@@ -17,17 +17,24 @@
 
 package com.starrocks.sql;
 
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.planner.PartitionColumnFilter;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.ColumnFilterConverter;
 import com.starrocks.sql.optimizer.operator.Operator;
+import com.starrocks.sql.optimizer.operator.Projection;
+import com.starrocks.sql.optimizer.operator.logical.LogicalAIProjectOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalLimitOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 
@@ -39,45 +46,56 @@ public class ShortCircuitPlanner {
 
     public static final long MAX_RETURN_ROWS = 2048;
 
-    public static class ShortCircuitContext {
-        private long maxReturnRows = 0;
-        private boolean isPoint;
-
-        public ShortCircuitContext(boolean isPoint) {
-            this.isPoint = isPoint;
-        }
-
-        public long getMaxReturnRows() {
-            return maxReturnRows;
-        }
-
-        public void setMaxReturnRows(long maxReturnRows) {
-            this.maxReturnRows = maxReturnRows;
-        }
-
-        public boolean isPoint() {
-            return isPoint;
-        }
-    }
-
-    public static BaseLogicalPlanChecker createLogicalPlanChecker(OptExpression root, boolean allowFilter,
-                                                                  boolean allowLimit, boolean allowProject,
-                                                                  boolean allowSort, ScalarOperator predicate,
-                                                                  List<String> orderByColumns, long limit) {
-        if (root.getOp() instanceof LogicalOlapScanOperator) {
-            return new ShortCircuitPlannerHybrid.LogicalPlanChecker(allowFilter, allowLimit, allowProject,
-                    allowSort, predicate, orderByColumns, limit);
-        } else {
-            return new BaseLogicalPlanChecker();
-        }
-    }
-
     public static boolean checkSupportShortCircuitRead(OptExpression root, ConnectContext connectContext) {
         if (!connectContext.getSessionVariable().isEnableShortCircuit()) {
             return false;
         }
+        if (containsAIFunction(root)) {
+            return false;
+        }
         return root.getOp().accept(new LogicalPlanChecker(), root, null);
     }
+
+    private static boolean containsAIFunction(OptExpression expression) {
+        Operator operator = expression.getOp();
+        if (containsAIFunction(operator.getPredicate())
+                || containsAIFunction(operator.getPredicateCommonOperators())) {
+            return true;
+        }
+
+        Projection projection = operator.getProjection();
+        if (projection != null && (containsAIFunction(projection.getColumnRefMap())
+                || containsAIFunction(projection.getCommonSubOperatorMap()))) {
+            return true;
+        }
+
+        if (operator instanceof LogicalProjectOperator project
+                && containsAIFunction(project.getColumnRefMap())) {
+            return true;
+        }
+        if (operator instanceof LogicalAIProjectOperator aiProject
+                && (containsAIFunction(aiProject.getColumnRefMap())
+                || containsAIFunction(aiProject.getCommonSubOperatorMap()))) {
+            return true;
+        }
+        return expression.getInputs().stream().anyMatch(ShortCircuitPlanner::containsAIFunction);
+    }
+
+    private static boolean containsAIFunction(Map<ColumnRefOperator, ScalarOperator> expressions) {
+        return expressions != null && expressions.values().stream().anyMatch(ShortCircuitPlanner::containsAIFunction);
+    }
+
+    private static boolean containsAIFunction(ScalarOperator expression) {
+        if (expression == null) {
+            return false;
+        }
+        if (expression instanceof CallOperator call
+                && call.getFunction() != null && call.getFunction().isAI()) {
+            return true;
+        }
+        return expression.getChildren().stream().anyMatch(ShortCircuitPlanner::containsAIFunction);
+    }
+
     protected static boolean isRedundant(Map<ColumnRefOperator, ScalarOperator> projections) {
         for (Map.Entry<ColumnRefOperator, ScalarOperator> entry : projections.entrySet()) {
             if (!entry.getKey().equals(entry.getValue())) {
@@ -118,17 +136,8 @@ public class ShortCircuitPlanner {
         protected List<String> orderByColumns = null;
 
         protected long limit = Operator.DEFAULT_LIMIT;
-        protected ShortCircuitContext shortCircuitContext = new ShortCircuitContext(false);
 
         public LogicalPlanChecker() {
-        }
-
-        public LogicalPlanChecker(boolean allowFilter, boolean allowLimit, boolean allowProject, boolean allowSort,
-                                  ScalarOperator predicate, List<String> orderByColumns, long limit) {
-            this.allowFilter = allowFilter;
-            this.allowProject = allowProject;
-            this.predicate = predicate;
-            this.orderByColumns = orderByColumns;
         }
 
         @Override
@@ -161,45 +170,56 @@ public class ShortCircuitPlanner {
 
         @Override
         public Boolean visitLogicalLimit(OptExpression optExpression, Void context) {
-            LogicalLimitOperator logicalLimitOperator = (LogicalLimitOperator) optExpression.getOp();
-            shortCircuitContext.setMaxReturnRows(logicalLimitOperator.getLimit());
+            LogicalLimitOperator limitOp = optExpression.getOp().cast();
+            // ShortCircuitOptimizer drops the limit operator, so it must not skip or cut any row of the lookup:
+            // no offset, at least one row, and (checked on the scan) no more keys looked up than the limit
+            if (limitOp.hasOffset() || limitOp.getLimit() < 1) {
+                return false;
+            }
+            limit = limitOp.getLimit();
             return visitChild(optExpression, context);
         }
 
         @Override
         public Boolean visitLogicalTableScan(OptExpression optExpression, Void context) {
-            return createLogicalPlanChecker(optExpression, allowFilter, allowLimit, allowProject,
-                    allowSort, predicate, orderByColumns, limit).visitLogicalTableScan(optExpression, context);
+            if (!(optExpression.getOp() instanceof LogicalOlapScanOperator)) {
+                return false;
+            }
+            Table table = ((LogicalOlapScanOperator) optExpression.getOp()).getTable();
+            if (!(table instanceof OlapTable) || !KeysType.PRIMARY_KEYS.equals(((OlapTable) table).getKeysType())) {
+                return false;
+            }
+            List<String> keyColumns = ((OlapTable) table).getKeyColumns().stream().map(Column::getName).toList();
+            long keys = countLookupKeys(table, keyColumns, Utils.extractConjuncts(predicate));
+            return keys >= 0 && (limit == Operator.DEFAULT_LIMIT || keys <= limit);
         }
 
-        protected static boolean isPointScan(Table table,
-                                             List<String> keyColumns,
-                                             List<ScalarOperator> conjuncts,
-                                             ShortCircuitContext shortCircuitContext) {
+        /**
+         * The number of keys the conjuncts look up when they fix every key column to one value or an IN list,
+         * at most MAX_RETURN_ROWS; -1 when they do not, or look up more keys.
+         */
+        protected static long countLookupKeys(Table table, List<String> keyColumns, List<ScalarOperator> conjuncts) {
             Map<String, PartitionColumnFilter> filters = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
             filters.putAll(ColumnFilterConverter.convertColumnFilter(conjuncts, table));
             if (keyColumns == null || keyColumns.isEmpty()) {
-                return false;
+                return -1;
             }
-            long cardinality = 1;
+            long keys = 1;
             for (String keyColumn : keyColumns) {
-                if (filters.containsKey(keyColumn)) {
-                    PartitionColumnFilter filter = filters.get(keyColumn);
-                    if (filter.getInPredicateLiterals() != null) {
-                        cardinality *= filter.getInPredicateLiterals().size();
-                        // TODO(limit operator place fe)
-                        if (cardinality > MAX_RETURN_ROWS ||
-                                (shortCircuitContext.getMaxReturnRows() != 0 && cardinality != 1)) {
-                            return false;
-                        }
-                    } else if (!filter.isPoint()) {
-                        return false;
+                PartitionColumnFilter filter = filters.get(keyColumn);
+                if (filter == null) {
+                    return -1;
+                }
+                if (filter.getInPredicateLiterals() != null) {
+                    keys *= filter.getInPredicateLiterals().size();
+                    if (keys > MAX_RETURN_ROWS) {
+                        return -1;
                     }
-                } else {
-                    return false;
+                } else if (!filter.isPoint()) {
+                    return -1;
                 }
             }
-            return true;
+            return keys;
         }
     }
 

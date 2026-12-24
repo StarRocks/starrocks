@@ -18,13 +18,19 @@
 #include <emmintrin.h>
 #endif
 
+#ifndef BUILD_FORMAT_LIB
+#include <jemalloc/jemalloc.h>
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <limits>
 #include <sstream>
+#include <type_traits>
 
 #include "base/container/raw_container.h"
 #include "base/simd/simd.h"
+#include "base/testutil/sync_point.h"
 #include "column/append_with_mask.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
@@ -32,18 +38,67 @@
 #include "column/vectorized_fwd.h"
 #include "common/config_rowset_fwd.h"
 #include "gutil/casts.h"
-#include "storage/column_predicate.h"
+#include "storage_primitive/column_predicate_factory.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
 
 void BinaryPlainPageBuilder::reset() {
     _offsets.clear();
-    _buffer.reserve(_options.data_page_size == 0 ? config::data_page_size : _options.data_page_size);
+    // The buffer grows as values are added; add() reserves each batch at once. Reserving the whole page up front cost
+    // every column writer a page however few values it wrote, and a dictionary page is 1 MB: a flush of a flat JSON
+    // column split into thousands of sub-columns reserved about 1 GB for a few hundred rows.
     _buffer.resize(_reserved_head_size);
     _next_offset = 0;
     _size_estimate = sizeof(uint32_t);
     _finished = false;
+}
+
+// Below the page the buffer at least doubles, so that values added in small batches (a nullable column adds each run of
+// non-null values on its own) or one by one (a dictionary page) do not copy the page every time, and it stops at the
+// page, the size main reserves for it. Past the page, for a value that does not fit in the page or for the trailer of
+// a full page, it grows 1/16 more than it needs: room for the next pages to grow a little without a copy, and less than
+// the tenth of the buffer left free that makes the column writer shrink a page it stores uncompressed, with a copy. A
+// page that the column writer hands out uncompressed in a larger size class than its size needs is shrunk there
+// (shrinking_saves_a_size_class()).
+void BinaryPlainPageBuilder::_grow(size_t size) {
+    size_t grown = _buffer.capacity() * 2;
+    if (_options.data_page_size != 0) {
+        if (size <= _options.data_page_size) {
+            grown = std::min<size_t>(grown, _options.data_page_size);
+        } else {
+            grown = size + size / 16;
+        }
+    }
+    _buffer.reserve(std::max(size, grown));
+}
+
+// A value that fills the page while the values still fit in it leaves the trailer to finish(), and the buffer grows at
+// most to the page for the values. add() reserves each batch in a buffer below the page, so a data page only gets here
+// in a buffer of the page or more, where the values fit and finish() copies the page once, as main does. A dictionary
+// page, built one value at a time, stays in the builder until its segment ends: room for its trailer past the page
+// would hold the next jemalloc size class, 1.25 MB against main's 1 MB, until then.
+void BinaryPlainPageBuilder::_reserve_for_value(size_t page_end, size_t value_size) {
+    const size_t values_end = _buffer.size() + value_size;
+    if (_options.data_page_size != 0 && page_end - _reserved_head_size > _options.data_page_size &&
+        values_end <= _options.data_page_size) {
+        _reserve(values_end);
+        return;
+    }
+    _grow(page_end);
+}
+
+// A page handed out uncompressed keeps its buffer until the segment is written, and the memory trackers count the
+// jemalloc size class of the buffer, not its capacity. The room _grow() leaves past the page, a buffer that a longer
+// page left behind, or doubling on a last page that never filled can each take the buffer into a larger class than the
+// page needs while less than a tenth of it is free.
+bool BinaryPlainPageBuilder::shrinking_saves_a_size_class(const faststring& page) const {
+#ifdef BUILD_FORMAT_LIB
+    // The Format SDK library links no jemalloc, and no memory tracker counts its allocations.
+    return false;
+#else
+    return page.size() > 0 && je_nallocx(page.size(), 0) < je_nallocx(page.capacity(), 0);
+#endif
 }
 
 template <LogicalType Type>
@@ -58,10 +113,27 @@ Status BinaryPlainPageDecoder<Type>::init() {
         return Status::Corruption(ss.str());
     }
 
-    // Decode trailer
+    // Decode trailer. Whether the offset array is delta-encoded (string lengths) or absolute
+    // offsets is determined by the column encoding (PLAIN_ENCODING_DELTA_OFFSET), passed in as
+    // `_delta_offset`; the count field is a plain element count.
     _num_elems = decode_fixed32_le((const uint8_t*)&_data[_data.get_size() - sizeof(uint32_t)]);
     _offsets_pos = static_cast<uint32_t>(_data.get_size()) - (_num_elems + 1) * static_cast<uint32_t>(sizeof(uint32_t));
-    _offsets_ptr = reinterpret_cast<uint32_t*>(_data.data + _offsets_pos);
+    if (!_delta_offset) {
+        // Absolute offsets: alias directly into the page (zero-copy).
+        _offsets_ptr = reinterpret_cast<uint32_t*>(_data.data + _offsets_pos);
+    } else {
+        // Delta-encoded: prefix-sum the on-disk deltas into an owned absolute-offset array so
+        // that every other decoder method (which expects absolute offsets) is unchanged.
+        const auto* const deltas = reinterpret_cast<const uint8_t*>(_data.data + _offsets_pos);
+        _abs_offsets.resize(_num_elems);
+        uint32_t acc = 0;
+        for (uint32_t i = 0; i < _num_elems; i++) {
+            acc += decode_fixed32_le(deltas + i * sizeof(uint32_t));
+            _abs_offsets[i] = acc;
+        }
+        _offsets_ptr = _abs_offsets.data();
+        _offsets_materialized = true;
+    }
     // TODO: align offset
 
     if (_data.size < config::small_dictionary_page_size) {
@@ -115,16 +187,19 @@ Status BinaryPlainPageDecoder<Type>::get_dict_filter_selection(const std::vector
             const uint32_t chunk_elems = end - begin;
 
             BinaryColumn::Offsets offsets;
-            offsets.resize(chunk_elems + 1);
-            offsets[0] = 0;
-
             const uint32_t base_abs_off = offset_uncheck(static_cast<int>(begin));
-            // Intermediate offsets: i in (begin, end)
-            for (uint32_t i = begin + 1; i < end; ++i) {
-                offsets[i - begin] = offset_uncheck(static_cast<int>(i)) - base_abs_off;
-            }
             const uint32_t chunk_bytes = offset(static_cast<int>(end)) - base_abs_off;
-            offsets[chunk_elems] = chunk_bytes;
+            offsets.resize_uninitialized(chunk_elems + 1, chunk_bytes);
+            offsets.visit_storage([&](auto& offsets_buf) {
+                using OffsetValue = typename std::decay_t<decltype(offsets_buf)>::value_type;
+                offsets_buf[0] = 0;
+                // Intermediate offsets: i in (begin, end)
+                for (uint32_t i = begin + 1; i < end; ++i) {
+                    offsets_buf[i - begin] =
+                            static_cast<OffsetValue>(offset_uncheck(static_cast<int>(i)) - base_abs_off);
+                }
+                offsets_buf[chunk_elems] = static_cast<OffsetValue>(chunk_bytes);
+            });
 
             ContainerResource container(_page_handle, &_data[base_abs_off], chunk_bytes);
             auto dict_chunk_column = BinaryColumn::create(std::move(container), std::move(offsets));
@@ -224,30 +299,34 @@ bool BinaryPlainPageDecoder<Type>::append_range(uint32_t idx, uint32_t end, Colu
         auto& offsets = down_cast<BinaryColumn*>(data_column)->get_offset();
         DCHECK_GE(offsets.size(), 1);
 
-        uint32_t begin_offset = offsets.back();
+        const uint64_t begin_offset = offsets.back();
         size_t current_offset_sz = offsets.size();
-        offsets.resize(current_offset_sz + end - idx);
-
         const uint32_t page_data_offset = offset_uncheck(idx);
-        // vectorized loop
-        for (uint32_t i = idx; i < end - 1; i++) {
+        const uint32_t append_bytes_length = offset(end) - page_data_offset;
+        const uint64_t final_offset = begin_offset + append_bytes_length;
+        offsets.resize_uninitialized(current_offset_sz + end - idx, final_offset);
+        offsets.visit_storage([&](auto& offsets_buf) {
+            using OffsetValue = typename std::decay_t<decltype(offsets_buf)>::value_type;
+            auto* dst_offsets = offsets_buf.data() + current_offset_sz;
+            // vectorized loop
+            for (uint32_t i = idx; i < end - 1; i++) {
 #if __BYTE_ORDER == __LITTLE_ENDIAN
-            auto offset = _offsets_ptr[i + 1];
+                auto offset = _offsets_ptr[i + 1];
 #else
-            // direct call offset_uncheck() will break auto-vectorized
-            // maybe we can remove this condition compile after we upgrade the toolchain
-            auto offset = offset_uncheck(i + 1);
+                // direct call offset_uncheck() will break auto-vectorized
+                // maybe we can remove this condition compile after we upgrade the toolchain
+                auto offset = offset_uncheck(i + 1);
 #endif
-            uint32_t current_offset = offset - page_data_offset + begin_offset;
-            offsets[current_offset_sz++] = current_offset;
-        }
+                const uint64_t current_offset = begin_offset + static_cast<uint64_t>(offset - page_data_offset);
+                *dst_offsets++ = static_cast<OffsetValue>(current_offset);
+            }
 
-        for (uint32_t i = end - 1; i < end; i++) {
-            uint32_t current_offset = offset(i + 1) - page_data_offset + begin_offset;
-            offsets[current_offset_sz++] = current_offset;
-        }
+            for (uint32_t i = end - 1; i < end; i++) {
+                const uint64_t current_offset = begin_offset + static_cast<uint64_t>(offset(i + 1) - page_data_offset);
+                *dst_offsets++ = static_cast<OffsetValue>(current_offset);
+            }
+        });
 
-        size_t append_bytes_length = offsets.back() - begin_offset;
         size_t old_bytes_size = bytes.size();
 
         bytes.resize(old_bytes_size + append_bytes_length);
@@ -323,8 +402,10 @@ Status BinaryPlainPageDecoder<Type>::next_batch_with_filter(
         Range<> r = iter.next(to_read);
         size_t length = r.span_size();
         size_t end = _cur_idx + length;
+        // null_data is indexed by the in-page ordinal (see PageDecoder::next_batch_with_filter), while selection and
+        // selected_idx are packed by the rows read so far. A sparse range makes the two offsets differ.
         RETURN_IF_ERROR(next_range_with_filter(_cur_idx, end, column, compound_and_predicates,
-                                               null_data != nullptr ? null_data + index : nullptr, selection + index,
+                                               null_data != nullptr ? null_data + _cur_idx : nullptr, selection + index,
                                                selected_idx + index));
         index += length;
         to_read -= length;
@@ -345,7 +426,7 @@ Status BinaryPlainPageDecoder<Type>::next_range_with_filter(
 
         BinaryColumn::Offsets temp_offsets;
         temp_offsets.resize(num_rows + 1);
-        temp_offsets[0] = 0;
+        temp_offsets.set(0, 0);
 
         const uint32_t page_data_offset = offset_uncheck(idx);
         for (uint32_t i = idx; i < end - 1; i++) {
@@ -358,12 +439,12 @@ Status BinaryPlainPageDecoder<Type>::next_range_with_filter(
 #endif
 
             uint32_t current_offset = offset - page_data_offset;
-            temp_offsets[i - idx + 1] = current_offset;
+            temp_offsets.set(i - idx + 1, current_offset);
         }
 
         for (uint32_t i = end - 1; i < end; i++) {
             uint32_t current_offset = offset(i + 1) - page_data_offset;
-            temp_offsets[i - idx + 1] = current_offset;
+            temp_offsets.set(i - idx + 1, current_offset);
         }
 
         size_t data_length = temp_offsets.back();
@@ -459,9 +540,19 @@ Status BinaryPlainPageDecoder<Type>::read_by_rowids(const ordinal_t first_ordina
     SliceContainerAdaptor adaptor(slices, total);
     if (column->append_strings(adaptor)) {
         *count = total;
+        if constexpr (lt_is_geo<Type>) {
+            if (total != 0) {
+                TEST_SYNC_POINT_CALLBACK("BinaryPlainPageDecoder::read_by_rowids:geo", count);
+            }
+        }
         return Status::OK();
     }
     return Status::InvalidArgument("Column::append_strings() not supported");
+}
+
+template <LogicalType Type>
+bool BinaryPlainPageDecoder<Type>::supports_read_by_rowids() const {
+    return Type == TYPE_VARCHAR || lt_is_geo<Type>;
 }
 
 template class BinaryPlainPageDecoder<TYPE_CHAR>;
@@ -471,5 +562,7 @@ template class BinaryPlainPageDecoder<TYPE_OBJECT>;
 template class BinaryPlainPageDecoder<TYPE_PERCENTILE>;
 template class BinaryPlainPageDecoder<TYPE_JSON>;
 template class BinaryPlainPageDecoder<TYPE_VARBINARY>;
+template class BinaryPlainPageDecoder<TYPE_GEOGRAPHY>;
+template class BinaryPlainPageDecoder<TYPE_GEOMETRY>;
 
 } // namespace starrocks

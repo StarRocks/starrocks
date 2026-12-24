@@ -138,6 +138,7 @@ public class ConstArrayFunctionFoldingTest extends PlanTestBase {
                 "SELECT 'array_contains_seq' as func_name, array_contains_seq([1, 2], NULL) as result;",
                 "SELECT 'all_match' as func_name, all_match(NULL) as result;",
                 "SELECT 'any_match' as func_name, any_match(NULL) as result;",
+                "SELECT 'none_match' as func_name, none_match(NULL) as result;",
                 "SELECT 'array_generate' as func_name, array_generate(NULL, 1, 1) as result;",
                 "SELECT 'array_generate' as func_name, array_generate(1, NULL, 1) as result;",
                 "SELECT 'array_generate' as func_name, array_generate(1, 1, NULL) as result;",
@@ -149,10 +150,13 @@ public class ConstArrayFunctionFoldingTest extends PlanTestBase {
                 "SELECT 'map_values' as func_name, map_values(NULL) as result;",
                 "SELECT 'map_from_arrays' as func_name, map_from_arrays(NULL, [1, 2]) as result;",
                 "SELECT 'map_from_arrays' as func_name, map_from_arrays(['a', 'b'], NULL) as result;",
+                "SELECT 'map_from_entries' as func_name, map_from_entries(NULL) as result;",
                 "SELECT 'distinct_map_keys' as func_name, distinct_map_keys(NULL) as result;",
                 "SELECT 'cardinality' as func_name, cardinality(NULL) as result;",
                 "SELECT 'tokenize' as func_name, tokenize(NULL, ' ') as result;",
-                "SELECT 'tokenize' as func_name, tokenize('hello world', NULL) as result;"};
+                // The tokenizer name must now name a tokenizer the BE implements; what this case
+                // covers is the NULL content folding to NULL, so use a real tokenizer for it.
+                "SELECT 'tokenize' as func_name, tokenize('english', NULL) as result;"};
         for (String q : queryList) {
             System.out.println(q);
             String plan = getFragmentPlan(q);

@@ -1,5 +1,7 @@
 ---
 displayed_sidebar: docs
+description: "向 StarRocks 表中插入或覆盖写入数据，支持同步和异步导入。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # INSERT
@@ -46,7 +48,7 @@ displayed_sidebar: docs
 | BY NAME     | 系统根据列名匹配相同名称的列。**不可同时指定 `column_name` 和 `BY NAME`。**如果未指定 `BY NAME`，则目标列的对应关系与列名无关，但与其顺序一一对应。|
 | PROPERTIES  | INSERT 作业的属性Properties of the INSERT job. 每个属性必须为一对键值。关于支持的属性，参考 [PROPERTIES](#properties)。 |
 | expression  | 表达式，用以为对应列赋值。                                   |
-| DEFAULT     | 为对应列赋予默认值。                                         |
+| DEFAULT     | 为对应列赋予默认值。 向 StarRocks 原生表执行 `INSERT ... VALUES` 时，如果可空列的默认值为 `NULL` 或未指定默认值，`DEFAULT` 会插入 SQL `NULL`。 |
 | query       | 查询语句，查询的结果会导入至目标表中。查询语句支持任意 StarRocks 支持的 SQL 查询语法。 |
 | FILES()       | 表函数 [FILES()](../../sql-functions/table-functions/files.md)。您可以通过该函数将数据导出至远端存储。更多信息，请参考 [使用 INSERT INTO FILES() 导出数据](../../../unloading/unload_using_insert_into_files.md). |
 
@@ -57,8 +59,9 @@ INSERT statements support configuring PROPERTIES from v3.4.0 onwards.
 | 属性              | 说明                                                         |
 | ---------------- | ------------------------------------------------------------ |
 | timeout          | INSERT 作业的超时时间。单位：秒。您也可以通过变量 `insert_timeout` 在当前 Session 中或全局设置 INSERT 的超时时间。 |
-| strict_mode      | 是否在使用 INSERT from FILES() 导入数据时启用严格模式。有效值：`true` 和 `false`（默认值）。启用严格模式时，系统仅导入合格的数据行，过滤掉不合格的行，并返回不合格行的详细信息。更多信息请参见 [严格模式](../../../loading/load_concept/strict_mode.md)。您也可以通过变量 `enable_insert_strict` 在当前 Session 中或全局启用 INSERT 的严格模式。 |
+| strict_mode      | 是否在使用 INSERT from FILES() 导入数据时启用严格模式。有效值：`true` 和 `false`（默认值）。启用严格模式时，系统仅导入合格的数据行，过滤掉不合格的行，并返回不合格行的详细信息。更多信息请参见 [严格模式](../../../loading/strict_mode.md)。您也可以通过变量 `enable_insert_strict` 在当前 Session 中或全局启用 INSERT 的严格模式。 |
 | max_filter_ratio | INSERT from FILES() 导入作业的最大容忍率，即导入作业能够容忍的因数据质量不合格而过滤掉的数据行所占的最大比例。当不合格行数比例超过该限制时，导入作业失败。默认值：`0`。范围：[0, 1]。您也可以通过变量 `insert_max_filter_ratio` 在当前 Session 中或全局设置 INSERT 的最大错误容忍度。 |
+| merge_condition  | 用于判断更新是否生效的条件列名。只有当导入的数据中该列的值大于等于当前值时，更新才会生效。该属性仅适用于主键表，自 v3.5.8、v4.0.1 和 v4.1.0 起支持。不能指定主键列作为条件列。更多信息，参见[条件更新](../../../loading/Load_to_Primary_Key_tables.md#条件更新)。 |
 
 :::note
 
@@ -82,7 +85,7 @@ INSERT statements support configuring PROPERTIES from v3.4.0 onwards.
 
 当覆盖整个分区表时，新数据会替换对应分区中的数据。但未涉及的分区会保留，而不会被清空或删除。如果新数据对应不存在的分区，系统会自动创建该分区。
 
-Dynamic Overwrite 语义默认禁用。如需启用，需要将系统变量 `dynamic_overwrite` 设置为 `true`。
+默认禁用动态覆盖。将 `dynamic_overwrite` 设置为 `true` 可为 StarRocks 内表启用动态覆盖。自 v4.2.1 起，对 Paimon 分区表执行 `INSERT OVERWRITE` 时，如果省略 `PARTITION` 子句，也可以通过该变量启用动态覆盖。对 Iceberg 表执行 `INSERT OVERWRITE` 时，无论该变量如何设置，始终只覆盖写入了新数据的分区。
 
 在当前 Session 中启用 Dynamic Overwrite:
 
@@ -113,6 +116,35 @@ SELECT * FROM source_wiki_edit;
 - Dynamic Overwrite 支持混合表达式分区。
 
 ## 示例
+
+### 写入原生 GEO 列（实验性）
+
+向[实验性原生 GEO 表](../table_bucket_part_index/CREATE_TABLE.md)写入 `VARCHAR` 中的 WKT 或 `VARBINARY` 中的 WKB 时，请使用显式构造函数。`GEOMETRY` 值的 CRS 必须与目标列匹配，比较时忽略 ASCII 字母大小写，但保留前导零的区别。不支持从字符串或二进制值隐式转换为 GEO 类型，也不支持两种 GEO 类型之间的隐式转换。
+
+在测试集群上，启动 FE 之前在 `fe.conf` 中将 `enable_experimental_geo_table` 设为 `true`。在 `default_catalog` 下的数据库中运行此示例。无论是否显式声明 `DEFAULT NULL`，`DEFAULT` 都写入 SQL `NULL`。
+
+```sql
+CREATE TABLE locations (
+    id BIGINT NOT NULL, location GEOGRAPHY NULL, shape GEOMETRY('EPSG:03857') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+
+INSERT INTO locations (id, location, shape)
+VALUES (1, ST_GeogFromText('POINT (1 2)'),
+           ST_GeomFromText('POINT (1000 2000)', 'EpSg:03857'));
+INSERT INTO locations (id, location, shape) VALUES (2, DEFAULT, DEFAULT);
+```
+
+使用 `INSERT SELECT` 时，如果源列和目标列的 GEO 类型及描述符（包括 CRS）一致，就可以直接复制原生 GEO 值。以下示例将 `location` 和 `shape` 复制到 `locations_copy`。
+
+```sql
+CREATE TABLE locations_copy (
+    id BIGINT NOT NULL, location GEOGRAPHY NULL, shape GEOMETRY('EPSG:03857') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+
+INSERT INTO locations_copy (id, location, shape)
+SELECT id, location, shape
+FROM locations;
+```
 
 ### 示例一：一般用法
 

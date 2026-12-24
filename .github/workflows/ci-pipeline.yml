@@ -1,3 +1,9 @@
+# The pipeline runs on AWS (the runners [self-hosted, aws-*] and the EKS / EC2 clusters of the QA account). Its jobs are those of the AWS
+# shadow that ran next to the Aliyun pipeline (ci-pipeline-aws-shadow.yml): generated from this workflow by scripts/gen-aws-shadow-workflow.py
+# of CelerData/ci-tool (--literal-labels --no-metrics: the runners are the labels aws-normal / aws-quick / aws-light), and nine jobs taken whole
+# from the pipeline of CelerData/celerdata-enterprise by scripts/gen-sr-shadow-with-cd-steps.py (DEPLOY SR, CLUSTER SMOKE, SQL-Tester, Restart
+# FE / BE, ADMIT TEST, Restart FE(Admit) / BE(Admit), Teardown), which run the steps of ci-tool for AWS (cloud/aws/lib/job.sh). The job names
+# are those of before, so the required checks of main do not change. Its report is ci-report-aws.yml.
 name: CI PIPELINE
 
 on:
@@ -19,7 +25,7 @@ permissions:
 
 jobs:
   basic-checker:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: RUN CHECKER
     env:
       PR_NUMBER: ${{ github.event.number }}
@@ -92,8 +98,11 @@ jobs:
           cd ci-tool
           ./scripts/check-testcase.sh
 
-      - name: Check Feature Issue
+      - name: Check Linked Issue
         id: check_issue
+        env:
+          # off / warn / enforce; unset = off. Logic lives in ci-tool (scripts/get_pr_issue.py).
+          ISSUE_CHECK_MODE: ${{ vars.ISSUE_CHECK_MODE }}
         run: |
           cd ci-tool
           python3 scripts/get_pr_issue.py check_issue ${GITHUB_REPOSITORY} ${PR_NUMBER}
@@ -126,20 +135,13 @@ jobs:
         if: github.base_ref != 'main'
         uses: actions/checkout@v6
         with:
-          fetch-depth: 0
-          ref: refs/pull/${{ github.event.pull_request.number }}/head
-
-      - name: Checkout PR
-        id: checkout_pr
-        if: steps.checkout_code.outcome == 'success'
-        run: |
-          git remote add upstream https://github.com/${{ github.event.pull_request.base.repo.full_name }}.git
-          git fetch upstream
-          git merge upstream/${{ github.event.pull_request.base.ref }} --no-edit
+          fetch-depth: 1
+          ref: refs/heads/${{ github.base_ref }}
+          sparse-checkout: .github
 
       - name: Branch Access Check
         id: branch_access_check
-        if: steps.checkout_pr.outcome =='success'
+        if: steps.checkout_code.outcome == 'success'
         env:
           PR_TITLE: ${{ steps.get_title.outputs.PR_TITLE }}
         run: |
@@ -262,6 +264,7 @@ jobs:
               - 'build-support/runtime_state_header_include_allowlist.txt'
               - 'be/src/common/config_fwd_headers_manifest.json'
 
+      # Keep aligned with THIRDPARTY_PATHSPECS in build-support/check_thirdparty_merge_base.py.
       - uses: dorny/paths-filter@v3
         id: linux-thirdparty-filter
         with:
@@ -297,15 +300,41 @@ jobs:
           retention-days: 7
           overwrite: true
 
+  # Once a PR that changes the thirdparty build is merged, the merge pipeline (ci-merged.yml)
+  # promotes its CI image to the base branch's CI image, so such PRs must land in order: the PR
+  # must be based on every thirdparty change already merged into its base branch, or the image
+  # it promotes drops them. When this job does not pass, Thirdparty Update builds no image and
+  # Thirdparty Info fails. Logic: build-support/check_thirdparty_merge_base.py.
+  thirdparty-merge-base:
+    runs-on: ubuntu-latest
+    needs: be-checker
+    name: Thirdparty Merge Base
+    if: needs.be-checker.outputs.thirdparty_filter == 'true'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check Merge Base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Check the PR head, not the checked-out test-merge commit (always based on the base tip),
+          # against the base branch as it is now, so a re-run sees changes merged since the push.
+          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${HEAD_SHA}"
+          python3 build-support/check_thirdparty_merge_base.py --head "${HEAD_SHA}" --base "origin/${BASE_REF}"
+
   thirdparty-update:
-    runs-on: [self-hosted, normal]
-    needs: [be-checker]
+    runs-on: [self-hosted, aws-normal]
+    needs: [be-checker, thirdparty-merge-base]
     name: Thirdparty Update
     if: needs.be-checker.outputs.thirdparty_filter == 'true'
     strategy:
       fail-fast: false
       matrix:
-        linux: [centos7, ubuntu]
+        linux: [rocky9, ubuntu]
     env:
       PR_NUMBER: ${{ github.event.number }}
       BRANCH: ${{ github.base_ref }}
@@ -314,6 +343,8 @@ jobs:
       PRE_COMMIT_CONCLUSION: ${{ needs.be-checker.outputs.pre_commit_conclusion }}
       ONLY_TEST: ${{ needs.be-checker.outputs.only_test }}
       BE_CHANGE: ${{ needs.be-checker.outputs.be_change }}
+      # the image builder runs PR code: the token of the job (it reads this repository), not the broader one of lib/init.sh
+      GITHUB_ACCESS_TOKEN: ${{ github.token }}
 
     steps:
       - name: clean
@@ -491,11 +522,12 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - be-checker
+      - thirdparty-merge-base
       - thirdparty-update
     if: "!cancelled() && (needs.be-checker.outputs.src_filter == 'true' || needs.be-checker.outputs.test_filter == 'true')"
     name: Thirdparty Info
     outputs:
-      centos7_image_cache_id: ${{ steps.info.outputs.centos7_image_cache_id }}
+      rocky9_image_cache_id: ${{ steps.info.outputs.rocky9_image_cache_id }}
       ubuntu_image_cache_id: ${{ steps.info.outputs.ubuntu_image_cache_id }}
     steps:
       - name: Download Thirdparty Artifact
@@ -507,14 +539,25 @@ jobs:
 
       - name: Check Result
         run: |
+          thirdparty_filter='${{ needs.be-checker.outputs.thirdparty_filter }}'
+          merge_base_result='${{ needs.thirdparty-merge-base.result }}'
           update_result='${{ needs.thirdparty-update.result }}'
+          if [[ "$thirdparty_filter" == 'true' && "$merge_base_result" != 'success' ]]; then
+            echo "::error::Thirdparty Merge Base did not pass (result=$merge_base_result). If it reports missing thirdparty changes, rebase this PR onto the latest ${{ github.base_ref }} and push again."
+            exit 1
+          fi
           if [[ "$update_result" == 'failure' || "$update_result" == 'cancelled' ]]; then
             echo "::error::thirdparty-update did not complete (result=$update_result)"
             exit 1
           fi
-          # 'skipped' means this PR didn't touch thirdparty - nothing to verify,
-          # downstream BUILD reuses the default cached image.
           if [[ "$update_result" != 'success' ]]; then
+            # A thirdparty PR must build its own image; never fall back to the default one.
+            if [[ "$thirdparty_filter" == 'true' ]]; then
+              echo "::error::This PR changes thirdparty but thirdparty-update did not run (result=$update_result)"
+              exit 1
+            fi
+            # 'skipped' means this PR didn't touch thirdparty - nothing to verify,
+            # downstream BUILD reuses the default cached image.
             exit 0
           fi
           # Defensive (only when update reported success): verify both platforms
@@ -522,7 +565,7 @@ jobs:
           # `continue-on-error: true`, silent upload-artifact failures, and
           # empty image_cache.info files.
           missing=()
-          for platform in centos7 ubuntu; do
+          for platform in rocky9 ubuntu; do
             f="./outputs/THIRDPARTY-RESULT-${platform}/image_cache.info"
             if [[ ! -s "$f" ]]; then
               missing+=("${platform}")
@@ -537,17 +580,17 @@ jobs:
         id: info
         run: |
           if [[ "${{ needs.thirdparty-update.result }}" == 'success' ]]; then
-            image_cache_id=$(cat "./outputs/THIRDPARTY-RESULT-centos7/image_cache.info")
-            echo "centos7_image_cache_id=${image_cache_id}" >> $GITHUB_OUTPUT
+            image_cache_id=$(cat "./outputs/THIRDPARTY-RESULT-rocky9/image_cache.info")
+            echo "rocky9_image_cache_id=${image_cache_id}" >> $GITHUB_OUTPUT
             image_cache_id=$(cat "./outputs/THIRDPARTY-RESULT-ubuntu/image_cache.info")
             echo "ubuntu_image_cache_id=${image_cache_id}" >> $GITHUB_OUTPUT
           else
-            echo "centos7_image_cache_id=" >> $GITHUB_OUTPUT
+            echo "rocky9_image_cache_id=" >> $GITHUB_OUTPUT
             echo "ubuntu_image_cache_id=" >> $GITHUB_OUTPUT
           fi
 
   be-ut:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: 
       - thirdparty-info
       - be-checker
@@ -600,7 +643,7 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   clang-tidy:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: [be-checker, thirdparty-info]
     if: >
       !cancelled() &&
@@ -781,14 +824,14 @@ jobs:
         with:
           workdir: "./fe"
           checkstyle_config: checkstyle.xml
-          reporter: "github-pr-check"
+          reporter: "github-pr-annotations"
           github_token: ${{ secrets.GITHUB_TOKEN }}
           fail_on_error: true
           level: error
           reviewdog_flags: "-tee"
 
   fe-ut:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs:
       - fe-codestyle-check
       - fe-checker
@@ -841,7 +884,9 @@ jobs:
         run: |
           echo ${{ steps.run_ut.outputs.ECI_ID }}
           echo "::group::>>> Dmesg info:"
-          eci exec ${{ steps.run_ut.outputs.ECI_ID }} bash -c "dmesg -T"
+          # the Pods of AWS may not read the kernel buffer ("dmesg: read kernel buffer failed: Operation not permitted"): it is a diagnostic,
+          # and with `bash -e` its failure ended the step before `eci rm`, so the Pod was never released by it
+          eci exec ${{ steps.run_ut.outputs.ECI_ID }} bash -c "dmesg -T" || true
           echo "::endgroup::"
           eci rm ${{ steps.run_ut.outputs.ECI_ID }} || true
 
@@ -892,7 +937,7 @@ jobs:
           echo "pre_build_conclusion=${pre_build_conclusion}" >> $GITHUB_OUTPUT
 
   build:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: [basic-checker, test-checker, thirdparty-info, fe-codestyle-check]
     name: BUILD
     env:
@@ -959,7 +1004,7 @@ jobs:
           if [[ -e be-path-filter ]]; then
             cd be-path-filter/; ls;
             echo "src_filter=`cat src_filter.txt`" >> $GITHUB_OUTPUT
-            echo "test_filter.txt=`cat test_filter.txt`" >> $GITHUB_OUTPUT
+            echo "test_filter=`cat test_filter.txt`" >> $GITHUB_OUTPUT
             echo "thirdparty_filter=`cat thirdparty_filter.txt`" >> $GITHUB_OUTPUT
           fi
 
@@ -970,17 +1015,12 @@ jobs:
           if [[ -e fe-path-filter ]]; then
             cd fe-path-filter/; ls;
             echo "src_filter=`cat src_filter.txt`" >> $GITHUB_OUTPUT
-            echo "test_filter.txt=`cat test_filter.txt`" >> $GITHUB_OUTPUT
+            echo "test_filter=`cat test_filter.txt`" >> $GITHUB_OUTPUT
             echo "java_filter=`cat java_filter.txt`" >> $GITHUB_OUTPUT
             echo "extension_filter=`cat extension_filter.txt`" >> $GITHUB_OUTPUT
             echo "pom_filter=`cat pom_filter.txt`" >> $GITHUB_OUTPUT
           fi
 
-      - name: Checkout Code
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.base_ref }}
-          
       - name: UPDATE ECI & RUN BUILD
         id: run_build
         shell: bash
@@ -993,6 +1033,20 @@ jobs:
           pr_fe_change: ${{ steps.parsing-fe-path-filter.outputs.src_filter }}
           pr_test_change: ${{ needs.test-checker.outputs.test_change }}
         run: |
+          if [[ "${sys_test_need}" == "" ]]; then
+            if [[ "${{ env.pr_pom_change}}" == 'true' || "${{ env.pr_be_change}}" == 'true' || "${{ env.pr_fe_change}}" == 'true' || "${{ env.pr_test_change }}" == 'true' ]]; then
+              sys_test_need=true
+            fi
+          fi
+          echo "sys_test_need=${sys_test_need}" >> $GITHUB_OUTPUT
+
+          # The package only feeds DEPLOY SR and the system tests behind it, which run
+          # only when sys_test_need is true; a PR that touches UT sources alone needs none.
+          if [[ "${sys_test_need}" != 'true' ]]; then
+            echo "No FE/BE source, pom or test/ change in this PR; skip the build."
+            exit 0
+          fi
+
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
           if [[ "${{ steps.parsing-be-path-filter.outputs.thirdparty_filter }}" == 'true' ]]; then
             export image_cache_id=${IMAGE_CACHE_ID}
@@ -1001,17 +1055,9 @@ jobs:
 
           ./bin/elastic-build.sh --pr ${PR_NUMBER} --repository ${{ github.repository }} --linuxdistro ${LINUX_DISTRO} --with-gcov --with-trivy
 
-          if [[ "${sys_test_need}" == "" ]]; then
-            if [[ "${{ env.pr_pom_change}}" == 'true' || "${{ env.pr_be_change}}" == 'true' || "${{ env.pr_fe_change}}" == 'true' || "${{ env.pr_test_change }}" == 'true' ]]; then
-              echo "sys_test_need=true" >> $GITHUB_OUTPUT
-            fi
-          else
-            echo "sys_test_need=${sys_test_need}" >> $GITHUB_OUTPUT
-          fi
-
       - name: build result
         id: build_result
-        if: steps.run_build.outcome == 'success'
+        if: steps.run_build.outcome == 'success' && steps.run_build.outputs.sys_test_need == 'true'
         run: |
           echo ${{ steps.run_build.outputs.BE_OUTPUT_TAR }}
           echo ${{ steps.run_build.outputs.FE_OUTPUT_TAR }}
@@ -1032,13 +1078,14 @@ jobs:
           rm -f ${{ steps.run_build.outputs.RES_FILE }}
           rm -f ${{ steps.run_build.outputs.RES_LOG }}
   deploy:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: build
     if: "!cancelled() && needs.build.result == 'success' && needs.build.outputs.sys_test_need == 'true'"
     name: DEPLOY SR
     env:
       PR_NUMBER: ${{ github.event.number }}
       LINUX_DISTRO: ubuntu
+      CLOUD: aws
       BE_OUTPUT_TAR: ${{ needs.build.outputs.build_be_output_tar }}
       FE_OUTPUT_TAR: ${{ needs.build.outputs.build_fe_output_tar }}
     outputs:
@@ -1053,47 +1100,48 @@ jobs:
       pre_commit_job_status_dict: ${{ needs.build.outputs.pre_commit_job_status_dict}}
     steps:
       - name: Clean Workspace
-        uses: AutoModality/action-clean@v1.1.0
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-workspace
 
       - name: Choose mode
         id: choose-mode
-        run: |
-          rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
-          cluster_type=$(./bin/choose-mode.sh)
-          if [[ "${cluster_type}" == "cloud" ]]; then
-            echo "cloud=true" >> "$GITHUB_OUTPUT"
-          fi
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh deploy-mode
 
       - name: Apply for resources
         id: apply_resource
         env:
           CLUSTER_NAME: ci-admit
-        run: |
-          cd ci-tool && source lib/init.sh
-          ./bin/elastic-cluster.sh --template ${CLUSTER_NAME} --linuxdistro ${LINUX_DISTRO}
-          cp conf/starrocks_deploy.conf /var/local/env/${PR_NUMBER}-starrocks_deploy.conf
-          echo "deploy_conf_file=/var/local/env/${PR_NUMBER}-starrocks_deploy.conf" >> $GITHUB_OUTPUT
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh deploy-apply
 
       - name: Deploy SR
         id: deploy_sr
         env:
           CLUSTER_NAME: "${{ steps.choose-mode.outputs.cloud == 'true' && 'ci-admit-cloud' || 'ci-admit' }}"
           repo: ${{ github.repository }}
-        run: |
-          cd ci-tool && source lib/init.sh
-          echo "##### Package(BE): ${BE_OUTPUT_TAR}" >> $GITHUB_STEP_SUMMARY
-          echo "##### Package(FE): ${FE_OUTPUT_TAR}" >> $GITHUB_STEP_SUMMARY
-          echo "cluster_name=${CLUSTER_NAME}" >> $GITHUB_OUTPUT
-          ./bin/deploy-cluster.sh -c ${CLUSTER_NAME} --with-coverage
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh deploy
 
       - name: Clean ENV
         if: always()
-        run: |
-          echo "FE: ${{steps.deploy_sr.outputs.fe}}, BE: ${{steps.deploy_sr.outputs.be}}"
-          rm -rf ${{ github.workspace }}/*
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-env
+
+  cluster-smoke:
+    runs-on: [self-hosted, aws-normal]
+    name: CLUSTER SMOKE
+    needs: [deploy]
+    if: "!cancelled() && needs.deploy.result == 'success'"
+    timeout-minutes: 30
+    env:
+      PR_NUMBER: ${{ github.event.number }}
+      FE_NODE: ${{ needs.deploy.outputs.fe }}
+    steps:
+      - name: Smoke test (${{ needs.deploy.outputs.fe }})
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh smoke
+
+      - name: Clean ENV
+        if: always()
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-env
 
   docgen:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: deploy
     name: Generate Documentation
     if: >
@@ -1179,68 +1227,44 @@ jobs:
           \n\n Generate Documents PR: ${link}\n- FE Config: ${FE_RES}\n- BE Config: ${BE_RES}\n- Variables: ${VAR_RES}\n- Function: ${FUNC_RES}\n\n(Generated by [DocsAgent](https://github.com/starrocks/docsagent))"
           gh pr comment ${{ github.event.number }} -R ${{ github.repository }} -b "${comment}"
 
-  SQL-Tester:
-    runs-on: [self-hosted, normal]
+  sql-tester:
+    runs-on: [self-hosted, aws-normal]
     name: SQL-Tester
     needs: [build, deploy]
     if: "!cancelled() && needs.deploy.result == 'success'"
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
+      CI_SCOPE: ${{ vars.CI_SCOPE }}
       PR_NUMBER: ${{ github.event.number }}
       CLUSTER_NAME: ${{ needs.deploy.outputs.cluster_name }}
       FE_NODE: ${{ needs.deploy.outputs.fe }}
       BE_NODE: ${{ needs.deploy.outputs.be }}
       BASE_VERSION: ${{ needs.build.outputs.base_version }}
+      BASE_REF: ${{ github.base_ref }}
+      BRANCH: ${{ github.base_ref }}
+      CLOUD: aws
+      LINUX_DISTRO: ubuntu
     outputs:
-      MYSQL_ECI_ID: ${{ steps.run_case.outputs.MYSQL_ECI_ID }}
       MYSQL_ECI_IP: ${{ steps.run_case.outputs.MYSQL_ECI_IP }}
     steps:
       - name: CLEAN
-        run: |
-          rm -rf ${{ github.workspace }} && mkdir -p ${{ github.workspace }}
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-workspace
 
       - name: Checkout Code
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
-      - name: BRANCH INFO
-        id: branch
-        run: |
-          echo "branch=${{github.base_ref}}" >> $GITHUB_OUTPUT
-          repo="${{ github.repository }}"
-          bucket_prefix=`echo ${repo%/*} | tr '[:upper:]' '[:lower:]'` 
-          echo "bucket_prefix=${bucket_prefix}" >> $GITHUB_OUTPUT
-
       - name: Checkout PR
-        run: |
-          BRANCH=${{steps.branch.outputs.branch}}
-          git config --global user.name "wanpengfei-git";
-          git config --global user.email "wanpengfei91@163.com";
-          git checkout $BRANCH;
-          git reset ${BASE_VERSION} --hard || true;
-          BRANCH_NAME="${BRANCH}-${PR_NUMBER}";
-          git fetch origin pull/${PR_NUMBER}/head:${BRANCH_NAME};
-          git checkout $BRANCH_NAME;
-          git checkout -b merge_pr;
-          git merge --squash --no-edit ${BRANCH} || (echo "::error::Merge conflict, please check." && exit -1);
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh checkout-pr
 
       - name: Run Case (${{ needs.deploy.outputs.fe }})
         id: run_case
-        env:
-          is_self_build: ${{ needs.deploy.outputs.is_self_build }}
-        run: |
-          rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
-          ./bin/run-sql-tester.sh
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh sql-tester
 
       - name: Upload SQL-Tester XML
         if: success() || failure()
-        run: |
-          branch=${{ steps.branch.outputs.branch }}
-          bucket_prefix=${{ steps.branch.outputs.bucket_prefix }}
-          xml_oss_path=oss://${bucket_prefix}-ci-release/$branch/Release/pr/SQL-Tester-XML/${PR_NUMBER}/
-          ossutil64 --config-file ~/.ossutilconfig rm ${xml_oss_path} -rf
-          ossutil64 --config-file ~/.ossutilconfig cp test/ ${xml_oss_path} --include "*.xml" --recursive --force --tagging="type=ci"
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh upload-sql-xml
 
       - name: Upload log
         uses: actions/upload-artifact@v6
@@ -1256,40 +1280,13 @@ jobs:
 
       - name: Clean ENV
         if: always()
-        run: |
-          rm -rf ${{ github.workspace }}/*
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-env
 
   restart-fe:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: Restart FE
-    needs: [deploy, SQL-Tester]
-    if: "!cancelled() && needs.SQL-Tester.result == 'success'"
-    env:
-      PR_NUMBER: ${{ github.event.number }}
-      CLUSTER_NAME: ${{ needs.deploy.outputs.cluster_name }}
-      FE_NODE: ${{ needs.deploy.outputs.fe }}
-    outputs:
-      MYSQL_ECI_IP: ${{ needs.SQL-Tester.outputs.MYSQL_ECI_IP }}
-    steps:
-      - name: CLEAN
-        run: |
-          rm -rf ${{ github.workspace }} && mkdir -p ${{ github.workspace }}
-
-      - name: Restart FE (${{needs.deploy.outputs.fe}})
-        run: |
-          rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
-          ./bin/restart-fe.sh --pr ${PR_NUMBER} --branch ${{ github.base_ref }} --build Release --repository ${{ github.repository }}
-
-      - name: Clean ENV
-        if: always()
-        run: |
-          rm -rf ${{ github.workspace }}/*
-
-  restart-be:
-    runs-on: [self-hosted, normal]
-    name: Restart BE
-    needs: [deploy, SQL-Tester]
-    if: "!cancelled() && needs.SQL-Tester.result == 'success'"
+    needs: [deploy, sql-tester]
+    if: "!cancelled() && needs.sql-tester.result == 'success'"
     timeout-minutes: 20
     env:
       PR_NUMBER: ${{ github.event.number }}
@@ -1297,29 +1294,50 @@ jobs:
       FE_NODE: ${{ needs.deploy.outputs.fe }}
       BE_NODE: ${{ needs.deploy.outputs.be }}
       BE_LIST: ${{ needs.deploy.outputs.be_list }}
+      IS_SELF_BUILD: ${{ needs.deploy.outputs.is_self_build }}
+      BASE_REF: ${{ github.base_ref }}
+      CLOUD: aws
+      LINUX_DISTRO: ubuntu
     steps:
       - name: CLEAN
-        run: |
-          rm -rf ${{ github.workspace }} && mkdir -p ${{ github.workspace }}
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-workspace
 
-      - name: Restart BE (${{needs.deploy.outputs.be_list}})
-        run: |
-          rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
-          [[ "${{ needs.deploy.outputs.is_self_build }}" != "true" ]] && gcov_cmd="--skip-gcov"
-          ./bin/system-cov-be.sh \
-            --pr ${PR_NUMBER} \
-            --branch ${{ github.base_ref }} \
-            --build Release \
-            --repository ${{ github.repository }} \
-            --gcov_next_suffix admit ${gcov_cmd}
+      - name: Restart FE (${{ needs.deploy.outputs.fe }})
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh restart-fe
 
       - name: Clean ENV
         if: always()
-        run: |
-          rm -rf ${{ github.workspace }}/*
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-env
+
+  restart-be:
+    runs-on: [self-hosted, aws-normal]
+    name: Restart BE
+    needs: [deploy, sql-tester]
+    if: "!cancelled() && needs.sql-tester.result == 'success'"
+    timeout-minutes: 20
+    env:
+      PR_NUMBER: ${{ github.event.number }}
+      CLUSTER_NAME: ${{ needs.deploy.outputs.cluster_name }}
+      FE_NODE: ${{ needs.deploy.outputs.fe }}
+      BE_NODE: ${{ needs.deploy.outputs.be }}
+      BE_LIST: ${{ needs.deploy.outputs.be_list }}
+      IS_SELF_BUILD: ${{ needs.deploy.outputs.is_self_build }}
+      BASE_REF: ${{ github.base_ref }}
+      CLOUD: aws
+      LINUX_DISTRO: ubuntu
+    steps:
+      - name: CLEAN
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-workspace
+
+      - name: Restart BE (${{ needs.deploy.outputs.be_list }})
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh restart-be
+
+      - name: Clean ENV
+        if: always()
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-env
 
   admit:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: ADMIT TEST
     needs: [deploy, restart-fe, restart-be]
     if: "!cancelled() && needs.restart-fe.result == 'success' && needs.restart-be.result == 'success' && needs.deploy.outputs.is_self_build == 'true'"
@@ -1330,64 +1348,27 @@ jobs:
       FE_NODE: ${{ needs.deploy.outputs.fe }}
       BE_NODE: ${{ needs.deploy.outputs.be }}
       TEST_PR: ${{ needs.deploy.outputs.test_pr }}
-      MYSQL_ECI_IP: ${{ needs.restart-fe.outputs.MYSQL_ECI_IP }}
+      SHARED_DATA: ${{ needs.deploy.outputs.shared_data }}
+      BASE_REF: ${{ github.base_ref }}
+      CLOUD: aws
+      LINUX_DISTRO: ubuntu
     steps:
       - name: CLEAN
-        run: |
-          rm -rf ${{ github.workspace }} && mkdir -p ${{ github.workspace }}
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-workspace
 
-      - name: BRANCH INFO
-        id: branch
-        run: |
-          echo "branch=${{github.base_ref}}" >> $GITHUB_OUTPUT
-          repo="${{ github.repository }}"
-          bucket_prefix=`echo ${repo%/*} | tr '[:upper:]' '[:lower:]'` 
-          echo "bucket_prefix=${bucket_prefix}" >> $GITHUB_OUTPUT
-
-      - name: Run Case
-        env:
-          BRANCH: ${{ steps.branch.outputs.branch }}
-        run: |
-          rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
-
-          cd ${{ github.workspace }}/..
-          rm -rf ./StarRocksTest && cp -rf /var/lib/StarRocksTest ./StarRocksTest && cd ./StarRocksTest && git pull >/dev/null
-
-          if [[ "${TEST_PR}" != "" ]]; then
-            echo "Test pr: ${TEST_PR}..."
-            BRANCH_NAME="${BRANCH}-${PR_NUMBER}"
-            git fetch origin pull/${TEST_PR}/head:${BRANCH_NAME}
-            git checkout $BRANCH_NAME
-            git checkout -b merge_pr
-            git merge --squash --no-edit master || (echo "::error::Merge conflict, please check." && exit -1);
-          fi
-          mv ${{ github.workspace }}/../StarRocksTest ${{ github.workspace }}/StarRocksTest
-
-          cd ${{ github.workspace }}/ci-tool
-          if [[ "${{ needs.deploy.outputs.shared_data }}" == "true" ]]; then
-              cluster_type=cloud
-          else
-              cluster_type=native
-          fi
-          ./bin/run-admit-single.sh --pr ${PR_NUMBER} --branch ${{steps.branch.outputs.branch}} --build Release --repository ${{ github.repository }} --cluster ${cluster_type}
+      - name: Run Case (${{ needs.deploy.outputs.fe }})
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh admit
 
       - name: Upload Admit XML
         if: success() || failure()
-        run: |
-          branch=${{ steps.branch.outputs.branch }}
-          bucket_prefix=${{ steps.branch.outputs.bucket_prefix }}
-          xml_oss_path=oss://${bucket_prefix}-ci-release/$branch/Release/pr/Admit-XML/${PR_NUMBER}/
-          ossutil64 --config-file ~/.ossutilconfig rm ${xml_oss_path} -rf
-          ossutil64 --config-file ~/.ossutilconfig cp StarRocksTest/nosetests.xml ${xml_oss_path} -f
-          ossutil64 --config-file ~/.ossutilconfig cp StarRocksTest/result ${xml_oss_path} --include "*.xml" -rf
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh upload-admit-xml
 
       - name: Clean ENV
         if: always()
-        run: |
-          rm -rf ${{ github.workspace }}/*
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-env
 
   restart-fe-after-admit:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: Restart FE(Admit)
     needs: [deploy, admit]
     if: "!cancelled() && needs.admit.result == 'success'"
@@ -1398,29 +1379,23 @@ jobs:
       FE_NODE: ${{ needs.deploy.outputs.fe }}
       BE_NODE: ${{ needs.deploy.outputs.be }}
       BE_LIST: ${{ needs.deploy.outputs.be_list }}
+      IS_SELF_BUILD: ${{ needs.deploy.outputs.is_self_build }}
+      BASE_REF: ${{ github.base_ref }}
+      CLOUD: aws
+      LINUX_DISTRO: ubuntu
     steps:
       - name: CLEAN
-        run: |
-          rm -rf ${{ github.workspace }} && mkdir -p ${{ github.workspace }}
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-workspace
 
-      - name: Restart FE (${{needs.deploy.outputs.be_list}})
-        run: |
-          rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
-          ./bin/restart-fe.sh \
-            --pr ${PR_NUMBER} \
-            --branch ${{ github.base_ref }} \
-            --build Release \
-            --exec-module admit \
-            --repository ${{ github.repository }} \
-            --exec-module admit
+      - name: Restart FE (${{ needs.deploy.outputs.fe }})
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh restart-fe admit
 
       - name: Clean ENV
         if: always()
-        run: |
-          rm -rf ${{ github.workspace }}/*
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-env
 
   restart-be-after-admit:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: Restart BE(Admit)
     needs: [deploy, admit]
     if: "!cancelled() && needs.admit.result == 'success'"
@@ -1431,82 +1406,38 @@ jobs:
       FE_NODE: ${{ needs.deploy.outputs.fe }}
       BE_NODE: ${{ needs.deploy.outputs.be }}
       BE_LIST: ${{ needs.deploy.outputs.be_list }}
+      IS_SELF_BUILD: ${{ needs.deploy.outputs.is_self_build }}
+      BASE_REF: ${{ github.base_ref }}
+      CLOUD: aws
+      LINUX_DISTRO: ubuntu
     steps:
       - name: CLEAN
-        run: |
-          rm -rf ${{ github.workspace }} && mkdir -p ${{ github.workspace }}
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-workspace
 
-      - name: Restart BE (${{needs.deploy.outputs.be_list}})
-        run: |
-          rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
-          [[ "${{ needs.deploy.outputs.is_self_build }}" != "true" ]] && gcov_cmd="--skip-gcov"
-          ./bin/system-cov-be.sh \
-            --pr ${PR_NUMBER} \
-            --branch ${{ github.base_ref }} \
-            --build Release \
-            --repository ${{ github.repository }} \
-            --gcov_pre_suffix admit --restart-without-gcov ${gcov_cmd}
+      - name: Restart BE (${{ needs.deploy.outputs.be_list }})
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh restart-be admit
 
       - name: Clean ENV
         if: always()
-        run: |
-          rm -rf ${{ github.workspace }}/*
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh clean-env
 
   Teardown:
-    runs-on: [self-hosted, quick]
+    runs-on: [self-hosted, aws-quick]
     name: Teardown
-    needs:
-      - deploy
-      - SQL-Tester
-      - restart-fe-after-admit
-      - restart-be-after-admit
-      - fe-ut
-      - be-ut
-    if: always()
+    needs: [deploy, cluster-smoke, sql-tester, admit, restart-fe-after-admit, restart-be-after-admit]
+    # whatever happened before, when a cluster was opened it is deleted (the Aliyun Teardown backs the logs up first
+    # and only deletes if that worked; the backup is not converted yet)
+    if: always() && needs.deploy.outputs.deploy_conf_file != ''
     env:
       PR_NUMBER: ${{ github.event.number }}
-      BRANCH: ${{ github.base_ref }}
       CONF_FILE: ${{ needs.deploy.outputs.deploy_conf_file }}
-      linuxdistro: ubuntu
+      CLOUD: aws
     steps:
-      - name: Upload info
-        run: |
-          echo $PR_NUMBER > pr_num.txt
-
-      - name: Upload the PR number
-        uses: actions/upload-artifact@v6
-        with:
-          name: pr_num
-          path: ./pr_num.txt
-          retention-days: 7
-          overwrite: true
-
-      - name: Backup SR Info
-        if: needs.deploy.outputs.deploy_conf_file != ''
-        id: backup
-        run: |
-          rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
-          ./bin/backup_log_cores.sh \
-            --branch $BRANCH \
-            --pr $PR_NUMBER \
-            --build Release \
-            --linuxdistro "${{ env.linuxdistro }}" \
-            --conf $CONF_FILE \
-            --repository ${{ github.repository }}
-
-      - name: Clean ECS
-        if: steps.backup.outcome == 'success'
-        run: |
-          cd ci-tool && source lib/init.sh
-          ./bin/elastic-cluster.sh --delete
-
-      - name: clean ECI
-        if: always() && needs.SQL-Tester.outputs.MYSQL_ECI_ID != ''
-        run: |
-          eci rm ${{ needs.SQL-Tester.outputs.MYSQL_ECI_ID }}
+      - name: Delete the cluster
+        id: delete
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh teardown
 
       - name: Clean
         if: always()
-        run: |
-          rm -f $CONF_FILE
-          rm -rf ${{ github.workspace }}/*
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh teardown-clean "${{ steps.delete.outcome }}"
+

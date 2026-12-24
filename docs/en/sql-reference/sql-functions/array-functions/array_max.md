@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
-description: "Obtains the maximum value of all data in an ARRAY and return this result."
+description: "Returns the maximum value among all elements in an ARRAY."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # array_max

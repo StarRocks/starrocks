@@ -15,24 +15,10 @@
 package com.starrocks.alter.reshard.presplit;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonParser;
 import com.starrocks.catalog.Column;
-import com.starrocks.catalog.Variant;
 import com.starrocks.common.StarRocksException;
-import com.starrocks.common.util.SqlUtils;
-import com.starrocks.qe.ConnectContext;
-import com.starrocks.qe.SimpleExecutor;
-import com.starrocks.statistic.StatisticUtils;
-import com.starrocks.thrift.TResultBatch;
-import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -44,79 +30,57 @@ import java.util.stream.Collectors;
  * Subclasses provide a {@link Source} (FILES property map plus the load's
  * total input byte total and {@link ComputeResource}); everything else —
  * sampling-rate math, SQL synthesis, BE invocation, JSON row decode — is
- * shared.
+ * inherited from {@link AbstractSqlSampleSubqueryExecutor}.
  *
- * <p>The sub-query is submitted through {@link SimpleExecutor#executeDQL}
- * with a {@link ConnectContext} pinned to the load's compute resource, so
+ * <p>The sub-query is submitted through {@link com.starrocks.qe.SimpleExecutor#executeDQL}
+ * with a {@link com.starrocks.qe.ConnectContext} pinned to the load's compute resource, so
  * cluster resources, audit logging, and credential redaction are inherited
  * rather than reimplemented. Result rows arrive as JSON
- * {@code {"data":[...]}} envelopes (HTTP_PROTOCAL sink); each row's single
- * column is fed to {@link Variant#of} using the sort-key column's declared
- * type.
+ * {@code {"data":[...]}} envelopes (HTTP_PROTOCAL sink); each row's projected
+ * columns are fed to {@link com.starrocks.catalog.Variant#of} using their
+ * respective declared types.
  */
-abstract class FilesSampleSubqueryExecutor implements SampleSubqueryExecutor {
-
-    private static final String EXECUTOR_NAME = "TabletPreSplitDataTierFilesSubquery";
-
-    private static final SimpleExecutor PRODUCTION_SIMPLE_EXECUTOR =
-            new SimpleExecutor(EXECUTOR_NAME, TResultSinkType.HTTP_PROTOCAL);
-
-    /** Soft target row count the sampling rate is sized to deliver. */
-    static final int TARGET_SAMPLE_ROW_COUNT = 50_000;
+abstract class FilesSampleSubqueryExecutor extends AbstractSqlSampleSubqueryExecutor {
 
     /**
-     * Coarse FE-side estimate of an average input row's serialized byte size,
-     * used only to convert the FE-known input byte total into a sampling rate
-     * targeting {@link #TARGET_SAMPLE_ROW_COUNT} rows. Wrong by a constant
-     * factor is fine — the SQL {@code LIMIT} caps over-sampling and the byte
-     * cap in {@link ReservoirSampler} bounds FE memory regardless.
+     * Subclass-supplied FILES sub-query inputs.
+     *
+     * <p>{@code wherePredicateSqlOrNull} becomes the sampling sub-query's hit flag, and
+     * {@code targetToSourceColumnNames} re-points each projected target column at the FILES column
+     * that backs it. An EMPTY map means the file's columns already carry the target's names.
+     * {@code targetToConstantSql} carries the key columns the load feeds with a literal rather
+     * than a FILES column, and {@code targetToExpressionSql} those it computes from FILES columns.
+     * {@code scannedFileBytes} is how much of {@code totalFileBytes} the
+     * sample scans, and {@code partitionSourceBytes} the exact per-path-partition breakdown when a
+     * file subset is sampled. {@code sessionSemantics} are the load session's variables the sub-query runs under.
      */
-    static final long AVERAGE_ROW_BYTES_ESTIMATE = 256L;
-
-    /**
-     * Hard ceiling on rows returned to FE, in addition to the rate-derived
-     * Bernoulli filter. Two over-shoot paths are guarded: a small input
-     * pushes the rate to ~1.0, and a narrow-column input delivers more rows
-     * than expected at a given rate. The 4× factor is large enough to absorb
-     * both without truncating an unbiased sample at the cap.
-     */
-    static final int SAMPLE_ROW_HARD_LIMIT = TARGET_SAMPLE_ROW_COUNT * 4;
-
-    /**
-     * Submits a built sampling SELECT under the supplied {@link ComputeResource}
-     * and returns the BE-side result batches. Constructor-injected to keep the
-     * executor unit-testable without bringing up the full FE planner/coordinator
-     * stack — production wires this to {@link SimpleExecutor#executeDQL} via a
-     * scoped {@link ConnectContext} carrying the load's compute resource.
-     */
-    @FunctionalInterface
-    interface SampleQueryRunner {
-        List<TResultBatch> run(String sampleSql, ComputeResource computeResource) throws StarRocksException;
-    }
-
-    /** Subclass-supplied FILES sub-query inputs. */
     protected record Source(
-            Map<String, String> filesProperties, long totalFileBytes, ComputeResource computeResource) {
+            Map<String, String> filesProperties, long totalFileBytes, ComputeResource computeResource,
+            String wherePredicateSqlOrNull, Map<String, String> targetToSourceColumnNames,
+            Map<String, String> targetToConstantSql, Map<String, String> targetToExpressionSql,
+            long scannedFileBytes, List<Estimates.PartitionSourceBytes> partitionSourceBytes,
+            SampleSessionSemantics sessionSemantics) {
         public Source {
             Objects.requireNonNull(filesProperties, "filesProperties");
             Objects.requireNonNull(computeResource, "computeResource");
+            Objects.requireNonNull(targetToSourceColumnNames, "targetToSourceColumnNames");
+            Objects.requireNonNull(targetToConstantSql, "targetToConstantSql");
+            Objects.requireNonNull(targetToExpressionSql, "targetToExpressionSql");
+            Objects.requireNonNull(partitionSourceBytes, "partitionSourceBytes");
+            Objects.requireNonNull(sessionSemantics, "sessionSemantics");
             if (totalFileBytes < 0) {
                 throw new IllegalArgumentException("totalFileBytes must be non-negative, was " + totalFileBytes);
             }
         }
     }
 
-    private final String errorPrefix;
-    private final SampleQueryRunner sampleQueryRunner;
-
     FilesSampleSubqueryExecutor(String errorPrefix) {
-        this(errorPrefix, FilesSampleSubqueryExecutor::runViaSimpleExecutor);
+        super(errorPrefix, "TabletPreSplitDataTierFilesSubquery");
     }
 
     @VisibleForTesting
     FilesSampleSubqueryExecutor(String errorPrefix, SampleQueryRunner sampleQueryRunner) {
-        this.errorPrefix = Objects.requireNonNull(errorPrefix, "errorPrefix");
-        this.sampleQueryRunner = Objects.requireNonNull(sampleQueryRunner, "sampleQueryRunner");
+        super(errorPrefix, sampleQueryRunner);
     }
 
     /**
@@ -128,102 +92,72 @@ abstract class FilesSampleSubqueryExecutor implements SampleSubqueryExecutor {
     protected abstract Source resolveSource(SampleRequest request) throws StarRocksException;
 
     @Override
-    public final SampleExecution execute(SampleRequest request) throws StarRocksException {
+    protected final SampleSpec resolveSampleSpec(SampleRequest request) throws StarRocksException {
         Source source = resolveSource(request);
+        String fromClauseSql = "FILES(" + buildPropertiesClause(source.filesProperties()) + ")";
         List<Column> sortKeyColumns = request.getSortKey();
         List<Column> partitionSourceColumns = request.getPartitionSourceColumns();
-
-        double samplingRate = pickSamplingRate(source.totalFileBytes());
-        int rowLimit = pickRowLimit(request.getSampleByteLimit());
-
-        String sampleSql = buildSampleSql(
-                source.filesProperties(), sortKeyColumns, partitionSourceColumns,
-                samplingRate, rowLimit, request.getSeed());
-        List<TResultBatch> resultBatches = runSampleQuery(sampleSql, source.computeResource());
-        Iterator<SampleRow> rowIterator =
-                decodeRows(resultBatches, sortKeyColumns, partitionSourceColumns).iterator();
-        return new SampleExecution(rowIterator, new Estimates(source.totalFileBytes(), 0L));
-    }
-
-    private static double pickSamplingRate(long totalFileBytes) {
-        if (totalFileBytes <= 0L) {
-            return 1.0;
-        }
-        double rate = (double) TARGET_SAMPLE_ROW_COUNT * AVERAGE_ROW_BYTES_ESTIMATE / totalFileBytes;
-        return Math.min(1.0, rate);
+        Map<String, String> targetToSource = source.targetToSourceColumnNames();
+        Map<String, String> targetToConstantSql = source.targetToConstantSql();
+        Map<String, String> targetToExpressionSql = source.targetToExpressionSql();
+        return new SampleSpec(fromClauseSql, source.wherePredicateSqlOrNull(),
+                source.totalFileBytes(), source.computeResource(),
+                filesProjections(sortKeyColumns, targetToSource, targetToConstantSql, targetToExpressionSql),
+                filesProjections(partitionSourceColumns, targetToSource, targetToConstantSql, targetToExpressionSql),
+                sortKeyColumns, partitionSourceColumns, 0L, false,
+                source.scannedFileBytes(), source.partitionSourceBytes(), source.sessionSemantics(),
+                source.wherePredicateSqlOrNull() != null);
     }
 
     /**
-     * Caps the SQL-side {@code LIMIT} at whichever is smaller: the per-feature
-     * hard cap, or the FE-memory cap implied by {@code sampleByteLimit}. The
-     * byte cap matters because {@code SimpleExecutor.executeDQL} materializes
-     * every result batch on the FE heap before this executor decodes — without
-     * this cap, a rate over-estimate against narrow rows can balloon FE memory
-     * before {@link ReservoirSampler}'s soft byte cap engages.
+     * Like {@link #filesProjectionIdents}, except that a column the load feeds with a literal or
+     * computes from FILES columns is projected as that literal or expression cast to the column type.
      */
-    private static int pickRowLimit(long sampleByteLimit) {
-        long rowLimitFromBytes = sampleByteLimit / AVERAGE_ROW_BYTES_ESTIMATE;
-        return (int) Math.min(SAMPLE_ROW_HARD_LIMIT, Math.max(1L, rowLimitFromBytes));
+    static List<String> filesProjections(
+            List<Column> columns, Map<String, String> targetToSourceColumnNames,
+            Map<String, String> targetToConstantSql, Map<String, String> targetToExpressionSql)
+            throws StarRocksException {
+        if (targetToConstantSql.isEmpty() && targetToExpressionSql.isEmpty()) {
+            return filesProjectionIdents(columns, targetToSourceColumnNames);
+        }
+        List<String> projections = InsertSelectSourceColumns.projections(
+                columns, targetToSourceColumnNames, targetToConstantSql, targetToExpressionSql);
+        if (projections == null) {
+            throw new StarRocksException("a projected column has no FILES column, constant, or expression");
+        }
+        return projections;
     }
 
     /**
-     * Builds the sampling SELECT against the supplied FILES properties. Projects
-     * every sort-key column followed by every partition-source column (so the
-     * projection list is {@code sortKey, partitionSource} in order) — multi-
-     * column sort keys produce tuple-valued samples that {@link BoundaryPlanner}
-     * can lex-sort and quantile-cut, and the trailing partition-source columns
-     * feed a downstream multi-partition grouper. When
-     * {@code partitionSourceColumns} is empty the projection collapses to the
-     * sort key alone, identical to the pre-extension shape.
-     *
-     * <p>String literal escaping covers both {@code "} and {@code \} so a
+     * Projects each target column by the FILES column that backs it, or by its own name when the
+     * mapping is empty (the projection is name-identity). Throws -&gt; the sample fails -&gt; the
+     * load proceeds without pre-split, rather than letting a boundary be computed from the wrong
+     * FILES column; the admitting gate in {@code FilesPreSplitSource#prepare} already proved every
+     * projected column is mapped, so this remains a fail-safe.
+     */
+    static List<String> filesProjectionIdents(List<Column> columns, Map<String, String> targetToSourceColumnNames)
+            throws StarRocksException {
+        if (targetToSourceColumnNames.isEmpty()) {
+            return columnIdentsOf(columns);
+        }
+        List<String> sourceNames = InsertSelectSourceColumns.lookup(columns, targetToSourceColumnNames);
+        if (sourceNames == null) {
+            throw new StarRocksException("a projected column has no FILES column mapping");
+        }
+        return identsOf(sourceNames);
+    }
+
+    /**
+     * Builds the {@code FILES(...)} properties clause from the supplied map.
+     * String literal escaping covers both {@code "} and {@code \} so a
      * crafted property value cannot break out of the double-quoted form and
-     * inject SQL into the internal-context sub-query. The {@code ORDER BY
-     * rand(seed XOR 0x5...)} before {@code LIMIT} re-shuffles the
-     * {@code WHERE}-survivors so an over-rate truncation does not bias
-     * toward earlier files in scan order.
+     * inject SQL into the internal-context sub-query.
      */
-    @VisibleForTesting
-    static String buildSampleSql(
-            Map<String, String> filesProperties,
-            List<Column> sortKeyColumns,
-            List<Column> partitionSourceColumns,
-            double samplingRate, int rowLimit, long seed) {
-        List<String> projectedIdentifiers = new ArrayList<>(
-                sortKeyColumns.size() + partitionSourceColumns.size());
-        for (Column column : sortKeyColumns) {
-            projectedIdentifiers.add(SqlUtils.getIdentSql(column.getName()));
-        }
-        for (Column column : partitionSourceColumns) {
-            projectedIdentifiers.add(SqlUtils.getIdentSql(column.getName()));
-        }
-        String projection = String.join(", ", projectedIdentifiers);
-        String propertiesClause = filesProperties.entrySet().stream()
+    static String buildPropertiesClause(Map<String, String> filesProperties) {
+        return filesProperties.entrySet().stream()
                 .map(property -> '"' + escapeDoubleQuoted(property.getKey()) + "\" = \""
                         + escapeDoubleQuoted(property.getValue()) + '"')
                 .collect(Collectors.joining(", "));
-        long orderShuffleSeed = seed ^ 0x5A5A5A5A5A5A5A5AL;
-        return String.format(
-                "SELECT %s FROM FILES(%s) WHERE rand(%d) < %s ORDER BY rand(%d) LIMIT %d",
-                projection,
-                propertiesClause,
-                seed,
-                Double.toString(samplingRate),
-                orderShuffleSeed,
-                rowLimit);
-    }
-
-    /**
-     * Backwards-compatible overload for callers that have only a sort key
-     * (unpartitioned target). Delegates with an empty partition-source list so
-     * the synthesized SQL matches the pre-extension shape exactly.
-     */
-    @VisibleForTesting
-    static String buildSampleSql(
-            Map<String, String> filesProperties, List<Column> sortKeyColumns,
-            double samplingRate, int rowLimit, long seed) {
-        return buildSampleSql(filesProperties, sortKeyColumns, List.of(),
-                samplingRate, rowLimit, seed);
     }
 
     /**
@@ -239,170 +173,4 @@ abstract class FilesSampleSubqueryExecutor implements SampleSubqueryExecutor {
         }
         return value.replace("\\", "\\\\").replace("\"", "\\\"");
     }
-
-    private List<TResultBatch> runSampleQuery(String sampleSql, ComputeResource computeResource)
-            throws StarRocksException {
-        try {
-            return sampleQueryRunner.run(sampleSql, computeResource);
-        } catch (RuntimeException runtimeFailure) {
-            throw new StarRocksException(
-                    errorPrefix + "sample sub-query failed: " + runtimeFailure.getMessage(), runtimeFailure);
-        }
-    }
-
-    /**
-     * Production sub-query runner: builds a {@link ConnectContext} pinned to
-     * the load's {@link ComputeResource} so the sample executes on the same
-     * warehouse the user load will use, not the statistics-default one
-     * {@link SimpleExecutor#executeDQL(String)} would build implicitly. Thread-
-     * local context handling follows the same prior-context save/restore
-     * pattern {@code SimpleExecutor.executeDQL(String)} uses internally.
-     */
-    private static List<TResultBatch> runViaSimpleExecutor(String sampleSql, ComputeResource computeResource) {
-        ConnectContext priorContext = ConnectContext.get();
-        ConnectContext sampleContext = configureSampleContext(StatisticUtils.buildConnectContext(), computeResource);
-        sampleContext.setThreadLocalInfo();
-        try {
-            return PRODUCTION_SIMPLE_EXECUTOR.executeDQL(sampleSql, sampleContext);
-        } finally {
-            ConnectContext.remove();
-            if (priorContext != null) {
-                priorContext.setThreadLocalInfo();
-            }
-        }
-    }
-
-    /**
-     * Aligns a freshly built {@link ConnectContext} with the load's compute
-     * resource. The warehouse id MUST be set before
-     * {@code setCurrentComputeResource}: {@code ConnectContext.getCurrentComputeResource}
-     * discards and re-acquires the resource if its {@code getWarehouseId()}
-     * disagrees with the context's {@code currentWarehouseId}, so omitting
-     * the warehouse-id alignment silently routes the sub-query to the
-     * statistics-default warehouse instead of the load's.
-     */
-    @VisibleForTesting
-    static ConnectContext configureSampleContext(ConnectContext context, ComputeResource computeResource) {
-        context.setCurrentWarehouseId(computeResource.getWarehouseId());
-        context.setCurrentComputeResource(computeResource);
-        context.setNeedQueued(false);
-        context.setStartTime();
-        return context;
-    }
-
-    private List<SampleRow> decodeRows(
-            List<TResultBatch> resultBatches,
-            List<Column> sortKeyColumns,
-            List<Column> partitionSourceColumns) throws StarRocksException {
-        List<SampleRow> rows = new ArrayList<>();
-        if (resultBatches == null) {
-            return rows;
-        }
-        for (TResultBatch resultBatch : resultBatches) {
-            List<ByteBuffer> batchRows = resultBatch.getRows();
-            if (batchRows == null) {
-                continue;
-            }
-            for (ByteBuffer rowBuffer : batchRows) {
-                rows.add(decodeRow(rowBuffer, sortKeyColumns, partitionSourceColumns));
-            }
-        }
-        return rows;
-    }
-
-    /**
-     * Decode one HTTP_PROTOCAL JSON row ({@code {"data":[<val0>, ...]}}) into a
-     * {@link SampleRow}. The JSON array carries
-     * {@code sortKeyColumns.size() + partitionSourceColumns.size()} cells in
-     * projection order: the first slice fills the row's sort-key tuple, the
-     * trailing slice fills its partition-source tuple. When
-     * {@code partitionSourceColumns} is empty the trailing slice is empty and
-     * the row collapses to the pre-extension single-tuple shape.
-     *
-     * <p>Nullable columns accept JSON nulls and decode to
-     * {@link com.starrocks.catalog.NullVariant}; non-nullable columns surface a
-     * null cell as an executor failure rather than silently dropping the row.
-     * Any shape deviation or type-coerce failure becomes a
-     * {@link StarRocksException} so the coordinator records SAMPLE_FAILED
-     * instead of letting an unchecked exception unwind the load thread.
-     */
-    private SampleRow decodeRow(
-            ByteBuffer rowBuffer,
-            List<Column> sortKeyColumns,
-            List<Column> partitionSourceColumns) throws StarRocksException {
-        int expectedArity = sortKeyColumns.size() + partitionSourceColumns.size();
-        JsonArray dataArray = extractDataArray(rowBuffer, expectedArity);
-        List<Variant> sortKeyValues = new ArrayList<>(sortKeyColumns.size());
-        for (int columnIndex = 0; columnIndex < sortKeyColumns.size(); columnIndex++) {
-            sortKeyValues.add(decodeCell(
-                    dataArray.get(columnIndex), sortKeyColumns.get(columnIndex), COLUMN_ROLE_SORT_KEY));
-        }
-        List<Variant> partitionSourceValues = new ArrayList<>(partitionSourceColumns.size());
-        for (int columnIndex = 0; columnIndex < partitionSourceColumns.size(); columnIndex++) {
-            partitionSourceValues.add(decodeCell(
-                    dataArray.get(sortKeyColumns.size() + columnIndex),
-                    partitionSourceColumns.get(columnIndex),
-                    COLUMN_ROLE_PARTITION_SOURCE));
-        }
-        return new SampleRow(sortKeyValues, partitionSourceValues);
-    }
-
-    /**
-     * Parse {@code rowBuffer} as JSON and return its {@code data} array,
-     * validating shape (non-empty UTF-8, root is JSON object, has a
-     * {@code data} array, arity matches the expected projection count).
-     */
-    private JsonArray extractDataArray(ByteBuffer rowBuffer, int expectedArity) throws StarRocksException {
-        String jsonRow = StandardCharsets.UTF_8.decode(rowBuffer.duplicate()).toString();
-        JsonElement root;
-        try {
-            root = JsonParser.parseString(jsonRow);
-        } catch (RuntimeException parseFailure) {
-            throw new StarRocksException(
-                    errorPrefix + "row decode failed: " + parseFailure.getMessage(), parseFailure);
-        }
-        if (!root.isJsonObject()) {
-            throw new StarRocksException(errorPrefix + "row root is not a JSON object: " + jsonRow);
-        }
-        JsonElement dataElement = root.getAsJsonObject().get("data");
-        if (dataElement == null || !dataElement.isJsonArray()) {
-            throw new StarRocksException(errorPrefix + "row is missing a JSON array `data` field: " + jsonRow);
-        }
-        JsonArray dataArray = dataElement.getAsJsonArray();
-        if (dataArray.size() != expectedArity) {
-            throw new StarRocksException(errorPrefix + "expected " + expectedArity
-                    + " projected column(s) per row but row carried " + dataArray.size());
-        }
-        return dataArray;
-    }
-
-    /**
-     * Coerce one JSON cell into a {@link Variant} of {@code column}'s declared
-     * type. Null cells produce a typed {@link Variant#nullVariant} for nullable
-     * columns (BoundaryPlanner's compareTo orders {@code NullVariant} lower
-     * than any non-null value); non-nullable columns reject null as a schema
-     * invariant violation. {@code columnRole} names the projection slice the
-     * cell belongs to (sort-key or partition-source) so a non-null violation
-     * reports the schema an operator should actually inspect.
-     */
-    private Variant decodeCell(JsonElement valueElement, Column column, String columnRole) throws StarRocksException {
-        if (valueElement.isJsonNull()) {
-            if (column.isAllowNull()) {
-                return Variant.nullVariant(column.getType());
-            }
-            throw new StarRocksException(errorPrefix + "sample returned a null value for non-nullable "
-                    + columnRole + " column " + column.getName());
-        }
-        try {
-            return Variant.of(column.getType(), valueElement.getAsString());
-        } catch (RuntimeException variantFailure) {
-            throw new StarRocksException(errorPrefix + "failed to coerce sample value for " + columnRole
-                    + " column " + column.getName() + " to " + column.getType().toSql() + ": "
-                    + variantFailure.getMessage(),
-                    variantFailure);
-        }
-    }
-
-    private static final String COLUMN_ROLE_SORT_KEY = "sort-key";
-    private static final String COLUMN_ROLE_PARTITION_SOURCE = "partition-source";
 }

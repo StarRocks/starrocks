@@ -168,6 +168,32 @@ public class AggTableTest extends PlanTestBase {
     }
 
     @Test
+    public void testAggregateOverJsonSubfieldOfAggTable() throws Exception {
+        // The JSON path pushdown rewrites get_json_xxx(col, '<constant path>') into a synthetic subfield
+        // column on the scan, and a synthetic subfield has no aggregation type. This rule compares the
+        // query's aggregate against every scanned column's aggregation type, so it dereferenced null and
+        // the raw NullPointerException reached the client as ERROR 1064 -- only for AGGREGATE KEY tables,
+        // which are the ones that run this rule at all. Nothing can be pre-aggregated through a derived
+        // subfield, so the scan turns pre-aggregation off.
+        starRocksAssert.withTable("CREATE TABLE IF NOT EXISTS `agg_json` (\n" +
+                "  `k` int(11) NULL,\n" +
+                "  `v` json REPLACE\n" +
+                ") ENGINE=OLAP\n" +
+                "AGGREGATE KEY(`k`)\n" +
+                "DISTRIBUTED BY HASH(`k`) BUCKETS 1\n" +
+                "PROPERTIES (\n" +
+                "\"replication_num\" = \"1\"\n" +
+                ");");
+
+        String plan = getFragmentPlan("select sum(get_json_int(v, '$.a')) from agg_json");
+        assertContains(plan, "TABLE: agg_json");
+        assertContains(plan, "PREAGGREGATION: OFF");
+
+        // A key-column aggregate on the same table still pre-aggregates.
+        assertContains(getFragmentPlan("select max(k) from agg_json"), "PREAGGREGATION: ON");
+    }
+
+    @Test
     public void testMultiDistinctCountWithSum() throws Exception {
         starRocksAssert.withTable("CREATE TABLE IF NOT EXISTS `reproduce` (\n" +
                 "  `id` int(11) NULL COMMENT \"\",\n" +
@@ -186,6 +212,42 @@ public class AggTableTest extends PlanTestBase {
                       "FROM reproduce";
         String plan = getFragmentPlan(sql);
         assertContains(plan, "output: multi_distinct_count(NULL), multi_distinct_count(2: v2), sum(3: v3)");
+    }
+
+    @Test
+    public void testDistinctAggOnValueColumn() throws Exception {
+        // v3 is a SUM column: unmerged parts of one stored value are different values to a DISTINCT aggregate.
+        int aggStage = connectContext.getSessionVariable().getNewPlannerAggStage();
+        try {
+            for (int stage : new int[] {0, 1}) {
+                connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+                String plan = getFragmentPlan("select SUM(DISTINCT v3) from test_agg");
+                assertNotContains(plan, "PREAGGREGATION: ON");
+            }
+            connectContext.getSessionVariable().setNewPlanerAggStage(1);
+            assertTestAggOFF(getFragmentPlan("select SUM(DISTINCT v3) from test_agg"),
+                    "Aggregate function SUM with DISTINCT needs merged values");
+            // MAX / MIN ignore DISTINCT, so v1 (MAX) and v2 (MIN) can still skip the merge.
+            assertTestAggON(getFragmentPlan("select MAX(DISTINCT v1), MIN(DISTINCT v2) from test_agg"));
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(aggStage);
+        }
+    }
+
+    @Test
+    public void testSetOperationBranchDoesNotInheritAggregate() throws Exception {
+        // The constant GROUP BY of the first branch must not turn pre-aggregation on for the scan of the second.
+        String[] sqls = {
+                "select a from (select distinct 0 as a group by a union all select v3 from test_agg) s",
+                "select a from (select v3 as a from test_agg union all select distinct 0 as a group by a) s",
+                "select distinct 0 as a group by a except select v3 from test_agg",
+                "select distinct 0 as a group by a intersect select v3 from test_agg",
+        };
+        for (String sql : sqls) {
+            assertTestAggOFF(getFragmentPlan(sql), "None aggregate function");
+        }
+        // An aggregate inside a branch still turns pre-aggregation on for that branch.
+        assertTestAggON(getFragmentPlan("select distinct 0 as a group by a union all select MAX(v1) from test_agg"));
     }
 
     @Test

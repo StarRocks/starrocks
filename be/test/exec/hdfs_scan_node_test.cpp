@@ -23,12 +23,12 @@
 #include "common/metrics/process_metrics_registry.h"
 #include "common/system/disk_info.h"
 #include "common/system/mem_info.h"
+#include "compute_env/global_dict/fragment_dict_state.h"
 #include "exec/connector_scan_node.h"
+#include "exec/exec_env.h"
 #include "exec/pipeline/fragment_context.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors_ext.h"
-#include "runtime/exec_env.h"
-#include "runtime/global_dict/fragment_dict_state.h"
 #include "runtime/runtime_state.h"
 #include "storage/storage_engine.h"
 
@@ -76,10 +76,10 @@ private:
 ChunkPtr HdfsScanNodeTest::_create_chunk() {
     ChunkPtr chunk = std::make_shared<Chunk>();
 
-    auto col1 = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT), true);
-    auto col2 = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), true);
-    auto col3 = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_VARCHAR), true);
-    auto col4 = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_DATETIME), true);
+    auto col1 = ColumnHelper::create_column(TYPE_INT_DESC, true);
+    auto col2 = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
+    auto col3 = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
+    auto col4 = ColumnHelper::create_column(TYPE_DATETIME_DESC, true);
     chunk->append_column(std::move(col1), 0);
     chunk->append_column(std::move(col2), 1);
     chunk->append_column(std::move(col3), 2);
@@ -153,7 +153,7 @@ void HdfsScanNodeTest::_create_runtime_state() {
     _runtime_state->init_mem_trackers(id);
     pipeline::FragmentContext* fragment_context = _runtime_state->obj_pool()->add(new pipeline::FragmentContext());
     fragment_context->set_pred_tree_params({true, true});
-    _runtime_state->set_fragment_ctx(fragment_context);
+    _runtime_state->set_fragment_ctx(fragment_context, &fragment_context->fragment_runtime_state());
     _runtime_state->set_fragment_dict_state(_fragment_dict_state.get());
 }
 

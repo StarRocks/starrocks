@@ -21,11 +21,16 @@ import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
+import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Assertions;
@@ -34,6 +39,7 @@ import org.junit.jupiter.api.Test;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class PredicateStatisticsCalculatorTest {
     @Test
@@ -264,7 +270,8 @@ public class PredicateStatisticsCalculatorTest {
         Statistics result = HistogramStatisticsUtils.estimateInPredicateWithHistogram(
                 columnRef, columnStatistic, constants, false, statistics);
 
-        Assertions.assertEquals(350, (int) result.getOutputRowCount());
+        // apple + banana (110 of the 350 histogram rows); the MCV holds every histogram row, so 'cherry' adds none
+        Assertions.assertEquals(346, (int) result.getOutputRowCount());
         Assertions.assertEquals(3, result.getColumnStatistic(columnRef).getDistinctValuesCount(), 0.001);
         Assertions.assertEquals(0, result.getColumnStatistic(columnRef).getNullsFraction(), 0.001);
     }
@@ -448,7 +455,7 @@ public class PredicateStatisticsCalculatorTest {
                         List.of(c1Ge30Condition, c2Eq50Predicate, innerIfPredicate));
 
         result = PredicateStatisticsCalculator.statisticsCalculate(outerIfPredicate, statistics);
-        Assertions.assertEquals(15.0, (int) result.getOutputRowCount());
+        Assertions.assertEquals(14.0, (int) result.getOutputRowCount());
 
         // IF ( IF ( c1 >= 20 , c2 >= 50 , c2 <= 70 ) , c3 = 80 , c3 = 70 )
         BinaryPredicateOperator c1Ge20Predicate =
@@ -586,5 +593,371 @@ public class PredicateStatisticsCalculatorTest {
 
         result = PredicateStatisticsCalculator.statisticsCalculate(outerIfPredicate, statistics);
         Assertions.assertEquals(11.0, (int) result.getOutputRowCount());
+    }
+
+    @Test
+    public void testLargeOrNullsFractionIsAveragedNotFloored() {
+        // GIVEN a column with no nulls
+        final var aColumn = new ColumnRefOperator(0, VarcharType.VARCHAR, "a", true);
+        final var statistics = Statistics.builder()
+                .setOutputRowCount(1000)
+                .addColumnStatistic(aColumn, ColumnStatistic.builder()
+                        .setNullsFraction(0.0)
+                        .setDistinctValuesCount(100)
+                        .setAverageRowSize(10)
+                        .build())
+                .build();
+
+        // (a IS NULL) OR (a IS NOT NULL), ANDed together more than
+        // StatisticsEstimateCoefficient.DEFAULT_OR_OPERATOR_LIMIT (16) times so the estimator
+        // routes through LargeOrCalculatingVisitor's averaging heuristic instead of the
+        // inclusion-exclusion path.
+        ScalarOperator group = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                new IsNullPredicateOperator(false, aColumn), new IsNullPredicateOperator(true, aColumn));
+        ScalarOperator predicate = group;
+        for (int i = 0; i < StatisticsEstimateCoefficient.DEFAULT_OR_OPERATOR_LIMIT; i++) {
+            predicate = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, predicate, group);
+        }
+
+        // WHEN
+        Statistics result = PredicateStatisticsCalculator.statisticsCalculate(predicate, statistics);
+
+        // THEN
+        // Each OR arm hard-sets nullsFraction to 1.0 (IS NULL) and 0.0 (IS NOT NULL), so the
+        // averaging heuristic should land on 0.5, not be floored up to 1.0.
+        Assertions.assertEquals(0.5, result.getColumnStatistic(aColumn).getNullsFraction(), 0.001);
+    }
+
+    @Test
+    public void testOrPredicateShouldCorrectlyModifyNullsFractionWithoutNulls() {
+        // GIVEN
+        final var aColumn = new ColumnRefOperator(0, VarcharType.VARCHAR, "a", true);
+        final var bColumn = new ColumnRefOperator(1, VarcharType.VARCHAR, "b", true);
+
+        double origRowCount = 10_000_000;
+        final var statistics = Statistics.builder()
+                .setOutputRowCount(origRowCount)
+                .addColumnStatistic(aColumn, ColumnStatistic.builder()
+                        .setNullsFraction(0.0)
+                        .setDistinctValuesCount(1_000_000)
+                        .setAverageRowSize(10)
+                        .build())
+                .addColumnStatistic(bColumn, ColumnStatistic.builder()
+                        .setNullsFraction(0.0)
+                        .setDistinctValuesCount(1_000_000)
+                        .setAverageRowSize(10)
+                        .build())
+                .build();
+
+        // WHEN
+        // (a IS NULL) OR (b IS NOT NULL)
+        final var or1 = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                new IsNullPredicateOperator(false, aColumn), new IsNullPredicateOperator(true, bColumn));
+        final var afterOr1 = PredicateStatisticsCalculator.statisticsCalculate(or1, statistics);
+
+        // THEN
+        Assertions.assertEquals(origRowCount, afterOr1.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(0.0, afterOr1.getColumnStatistic(aColumn).getNullsFraction(), 0.001);
+
+        // GIVEN
+        // (a IS NOT NULL) OR (b IS NULL)
+        final var or2 = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                new IsNullPredicateOperator(true, aColumn), new IsNullPredicateOperator(false, bColumn));
+
+        // WHEN
+        final var afterOr2 = PredicateStatisticsCalculator.statisticsCalculate(or2, statistics);
+
+        // THEN
+        Assertions.assertEquals(origRowCount, afterOr2.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(0.0, afterOr2.getColumnStatistic(bColumn).getNullsFraction(), 0.001);
+
+        // GIVEN
+        // ((a IS NULL) OR (b IS NOT NULL)) AND ((a IS NOT NULL) OR (b IS NULL))
+        final var andOfOrs = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, or1, or2);
+
+        // WHEN
+        final var afterAnd = PredicateStatisticsCalculator.statisticsCalculate(andOfOrs, statistics);
+
+        // THEN
+        Assertions.assertEquals(origRowCount, afterAnd.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(0.0, afterAnd.getColumnStatistic(aColumn).getNullsFraction(), 0.001);
+        Assertions.assertEquals(0.0, afterAnd.getColumnStatistic(bColumn).getNullsFraction(), 0.001);
+    }
+
+    @Test
+    public void testOrPredicateShouldCorrectlyModifyNullsFractionWithNulls() {
+        final var aColumn = new ColumnRefOperator(0, VarcharType.VARCHAR, "a", true);
+        final var bColumn = new ColumnRefOperator(1, VarcharType.VARCHAR, "b", true);
+
+        double origRowCount = 10_000_000;
+        final var statistics = Statistics.builder()
+                .setOutputRowCount(origRowCount)
+                .addColumnStatistic(aColumn, ColumnStatistic.builder()
+                        .setNullsFraction(0.2)
+                        .setDistinctValuesCount(1_000_000)
+                        .setAverageRowSize(10)
+                        .build())
+                .addColumnStatistic(bColumn, ColumnStatistic.builder()
+                        .setNullsFraction(0.3).
+                        setDistinctValuesCount(1_000_000)
+                        .setAverageRowSize(10)
+                        .build())
+                .build();
+
+        // (a IS NULL) OR (b IS NOT NULL)
+        CompoundPredicateOperator or1 = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                new IsNullPredicateOperator(false, aColumn), new IsNullPredicateOperator(true, bColumn));
+
+        // WHEN
+        Statistics afterOr = PredicateStatisticsCalculator.statisticsCalculate(or1, statistics);
+
+        // THEN
+        double origNulls = 0.2 * origRowCount;
+        double afterOrNulls = afterOr.getColumnStatistic(aColumn).getNullsFraction() * afterOr.getOutputRowCount();
+        Assertions.assertTrue(afterOrNulls <= origNulls);
+    }
+
+    @Test
+    public void testOrPredicateShouldNotDoubleCountOverlappingNulls() {
+        // GIVEN a 1000-row table where:
+        //   - a has 20% nulls -> 200 rows have a = NULL
+        //   - b and c each match half the rows on "= 1" (2 distinct values 0/1, no nulls)
+        final var aColumn = new ColumnRefOperator(0, VarcharType.VARCHAR, "a", true);
+        final var bColumn = new ColumnRefOperator(1, IntegerType.INT, "b", true);
+        final var cColumn = new ColumnRefOperator(2, IntegerType.INT, "c", true);
+
+        double rows = 1000;
+        final var statistics = Statistics.builder()
+                .setOutputRowCount(rows)
+                .addColumnStatistic(aColumn, ColumnStatistic.builder()
+                        .setNullsFraction(0.2).setDistinctValuesCount(100).setAverageRowSize(10).build())
+                .addColumnStatistic(bColumn, ColumnStatistic.builder()
+                        .setNullsFraction(0.0).setMinValue(0).setMaxValue(1).setDistinctValuesCount(2).build())
+                .addColumnStatistic(cColumn, ColumnStatistic.builder()
+                        .setNullsFraction(0.0).setMinValue(0).setMaxValue(1).setDistinctValuesCount(2).build())
+                .build();
+
+        // WHEN
+        // (a IS NULL AND b = 1) OR (c = 1)
+        final var leftArm = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
+                new IsNullPredicateOperator(false, aColumn),
+                new BinaryPredicateOperator(BinaryType.EQ, bColumn, ConstantOperator.createInt(1)));
+        final var rightArm = new BinaryPredicateOperator(BinaryType.EQ, cColumn, ConstantOperator.createInt(1));
+        final var or = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, leftArm, rightArm);
+        final var afterOr = PredicateStatisticsCalculator.statisticsCalculate(or, statistics);
+
+        // THEN
+        // The two arms' null rows are unioned, counting the rows they share only once:
+        //   left arm  (a IS NULL AND b = 1): 100 null rows
+        //   right arm (c = 1):               100 null rows  (20% of its 500 rows)
+        //   shared    (both, b = 1 AND c = 1): 50 null rows
+        //   => 100 + 100 - 50 = 150 null rows
+        double nullRows = afterOr.getColumnStatistic(aColumn).getNullsFraction() * afterOr.getOutputRowCount();
+        Assertions.assertEquals(150, nullRows, 0.001);
+
+        // WHEN
+        // The two arms are complementary on the same column: a IS NOT NULL OR a IS NULL.
+        // All 200 null rows should survive.
+        final var isNotNull = new IsNullPredicateOperator(true, aColumn);
+        final var isNull = new IsNullPredicateOperator(false, aColumn);
+
+        // WHEN
+        final var notNullOrNull = PredicateStatisticsCalculator.statisticsCalculate(
+                new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, isNotNull, isNull), statistics);
+        double notNullOrNullNulls =
+                notNullOrNull.getColumnStatistic(aColumn).getNullsFraction() * notNullOrNull.getOutputRowCount();
+
+        // THEN
+        Assertions.assertEquals(200, notNullOrNullNulls, 0.001);
+
+        // WHEN
+        final var nullOrNotNull = PredicateStatisticsCalculator.statisticsCalculate(
+                new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, isNull, isNotNull), statistics);
+        double nullOrNotNullNulls =
+                nullOrNotNull.getColumnStatistic(aColumn).getNullsFraction() * nullOrNotNull.getOutputRowCount();
+
+        // THEN
+        Assertions.assertEquals(200, nullOrNotNullNulls, 0.001);
+    }
+
+    // The NDV a predicate leaves on the column it narrows.
+    @Test
+    public void testDistinctValuesAfterPredicate() {
+        try (var ignored = new ConnectContext().bindScope()) {
+            ColumnRefOperator a = new ColumnRefOperator(0, IntegerType.INT, "a", true);
+            ColumnRefOperator b = new ColumnRefOperator(1, IntegerType.INT, "b", true);
+            ColumnRefOperator s = new ColumnRefOperator(2, VarcharType.VARCHAR, "s", true);
+            ColumnStatistic numbers = ColumnStatistic.builder().setMinValue(0).setMaxValue(100)
+                    .setDistinctValuesCount(100).setNullsFraction(0).setAverageRowSize(4).build();
+            Statistics statistics = Statistics.builder().setOutputRowCount(1000000)
+                    .addColumnStatistic(a, numbers).addColumnStatistic(b, numbers)
+                    .addColumnStatistic(s, ColumnStatistic.builder().setDistinctValuesCount(100).setNullsFraction(0)
+                            .setAverageRowSize(8).build())
+                    .build();
+            ConstantOperator one = ConstantOperator.createInt(1);
+
+            // without a histogram: one value for a point predicate, the kept fraction for a range
+            Statistics eq = PredicateStatisticsCalculator.statisticsCalculate(
+                    new BinaryPredicateOperator(BinaryType.EQ, a, one), statistics);
+            Assertions.assertEquals(1, eq.getColumnStatistic(a).getDistinctValuesCount(), 0.001);
+            Statistics lt = PredicateStatisticsCalculator.statisticsCalculate(
+                    new BinaryPredicateOperator(BinaryType.LT, a, ConstantOperator.createInt(10)), statistics);
+            Assertions.assertEquals(10, lt.getColumnStatistic(a).getDistinctValuesCount(), 0.001);
+            // a range on a string column has no kept fraction: its NDV is only capped by the rows
+            Statistics stringRange = PredicateStatisticsCalculator.statisticsCalculate(
+                    new BinaryPredicateOperator(BinaryType.GE, s, ConstantOperator.createVarchar("a")), statistics);
+            Assertions.assertEquals(100, stringRange.getColumnStatistic(s).getDistinctValuesCount(), 0.001);
+            ColumnRefOperator p = new ColumnRefOperator(3, VarcharType.VARCHAR, "p", true);
+            Statistics placeholder = Statistics.builder().setOutputRowCount(1000000)
+                    .addColumnStatistic(p, ColumnStatistic.builder().setMinValue(0).setMaxValue(0)
+                            .setDistinctValuesCount(100).setNullsFraction(0).setAverageRowSize(8).build())
+                    .build();
+            Statistics placeholderRange = PredicateStatisticsCalculator.statisticsCalculate(
+                    new BinaryPredicateOperator(BinaryType.GT, p, ConstantOperator.createVarchar("m")), placeholder);
+            Assertions.assertEquals(Math.min(100, placeholderRange.getOutputRowCount()),
+                    placeholderRange.getColumnStatistic(p).getDistinctValuesCount(), 0.001);
+
+            // equalities on several columns
+            Statistics both = PredicateStatisticsCalculator.statisticsCalculate(
+                    new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
+                            new BinaryPredicateOperator(BinaryType.EQ, a, one),
+                            new BinaryPredicateOperator(BinaryType.EQ, b, ConstantOperator.createInt(2))), statistics);
+            Assertions.assertEquals(1, both.getColumnStatistic(a).getDistinctValuesCount(), 0.001);
+            Assertions.assertEquals(1, both.getColumnStatistic(b).getDistinctValuesCount(), 0.001);
+
+            // CAST(s AS INT) = 1 keeps '1', '01', ...: s keeps its NDV, while a widening cast narrows the column
+            Statistics lossy = PredicateStatisticsCalculator.statisticsCalculate(
+                    new BinaryPredicateOperator(BinaryType.EQ, new CastOperator(IntegerType.INT, s), one), statistics);
+            Assertions.assertEquals(10000, lossy.getOutputRowCount(), 0.001);
+            Assertions.assertEquals(100, lossy.getColumnStatistic(s).getDistinctValuesCount(), 0.001);
+            Statistics lossyIn = PredicateStatisticsCalculator.statisticsCalculate(
+                    new InPredicateOperator(false, new CastOperator(IntegerType.INT, s), one,
+                            ConstantOperator.createInt(2)), statistics);
+            Assertions.assertEquals(100, lossyIn.getColumnStatistic(s).getDistinctValuesCount(), 0.001);
+            Statistics widening = PredicateStatisticsCalculator.statisticsCalculate(
+                    new BinaryPredicateOperator(BinaryType.EQ, new CastOperator(IntegerType.BIGINT, a),
+                            ConstantOperator.createBigint(1)), statistics);
+            Assertions.assertEquals(1, widening.getColumnStatistic(a).getDistinctValuesCount(), 0.001);
+        }
+    }
+
+    // A predicate through a cast that merges values keeps the NDV and range of the source column, but not the
+    // NULLs it rejects or the histogram of the unfiltered values.
+    @Test
+    public void testSourceColumnUnderLossyCast() {
+        ColumnRefOperator s = new ColumnRefOperator(0, VarcharType.VARCHAR, "s", true);
+        ColumnRefOperator f = new ColumnRefOperator(1, FloatType.FLOAT, "f", true);
+        ColumnRefOperator d = new ColumnRefOperator(2, FloatType.DOUBLE, "d", true);
+        ColumnStatistic numbers = ColumnStatistic.builder().setMinValue(0).setMaxValue(100)
+                .setDistinctValuesCount(100).setNullsFraction(0).setAverageRowSize(8).build();
+        Statistics statistics = Statistics.builder().setOutputRowCount(1000000)
+                .addColumnStatistic(s, ColumnStatistic.builder().setDistinctValuesCount(100).setNullsFraction(0.9)
+                        .setAverageRowSize(8).setHistogram(new Histogram(List.of(), Map.of("1", 1000L))).build())
+                .addColumnStatistic(f, numbers).addColumnStatistic(d, numbers)
+                .build();
+        ConstantOperator one = ConstantOperator.createInt(1);
+
+        Statistics eq = PredicateStatisticsCalculator.statisticsCalculate(
+                new BinaryPredicateOperator(BinaryType.EQ, new CastOperator(IntegerType.INT, s), one), statistics);
+        Assertions.assertEquals(100, eq.getColumnStatistic(s).getDistinctValuesCount(), 0.001);
+        Assertions.assertEquals(0, eq.getColumnStatistic(s).getNullsFraction(), 0.001);
+        Assertions.assertNull(eq.getColumnStatistic(s).getHistogram());
+        Statistics in = PredicateStatisticsCalculator.statisticsCalculate(
+                new InPredicateOperator(false, new CastOperator(IntegerType.INT, s), one,
+                        ConstantOperator.createInt(2)), statistics);
+        Assertions.assertEquals(0, in.getColumnStatistic(s).getNullsFraction(), 0.001);
+        Assertions.assertNull(in.getColumnStatistic(s).getHistogram());
+        // `<=> NULL` keeps the NULL rows: the estimate is left as it is
+        Statistics nullSafe = PredicateStatisticsCalculator.statisticsCalculate(
+                new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL, new CastOperator(IntegerType.INT, s),
+                        ConstantOperator.createNull(IntegerType.INT)), statistics);
+        Assertions.assertEquals(1, nullSafe.getColumnStatistic(s).getNullsFraction(), 0.001);
+        Assertions.assertEquals(1, nullSafe.getColumnStatistic(s).getDistinctValuesCount(), 0.001);
+
+        // FLOAT to DOUBLE keeps values apart, DOUBLE to FLOAT does not
+        Statistics widening = PredicateStatisticsCalculator.statisticsCalculate(
+                new InPredicateOperator(false, new CastOperator(FloatType.DOUBLE, f),
+                        ConstantOperator.createDouble(1), ConstantOperator.createDouble(2)), statistics);
+        Assertions.assertEquals(2, widening.getColumnStatistic(f).getDistinctValuesCount(), 0.001);
+        Statistics narrowing = PredicateStatisticsCalculator.statisticsCalculate(
+                new InPredicateOperator(false, new CastOperator(FloatType.FLOAT, d),
+                        ConstantOperator.createFloat(1), ConstantOperator.createFloat(2)), statistics);
+        Assertions.assertEquals(100, narrowing.getColumnStatistic(d).getDistinctValuesCount(), 0.001);
+
+        // `<=> const` keeps the source values as `=` does; a range through the cast does not narrow their NDV
+        Statistics nullSafeOne = PredicateStatisticsCalculator.statisticsCalculate(
+                new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL, new CastOperator(IntegerType.INT, d), one),
+                statistics);
+        Assertions.assertEquals(100, nullSafeOne.getColumnStatistic(d).getDistinctValuesCount(), 0.001);
+        Statistics range = PredicateStatisticsCalculator.statisticsCalculate(
+                new BinaryPredicateOperator(BinaryType.LE, new CastOperator(IntegerType.INT, d), one), statistics);
+        Assertions.assertEquals(100, range.getColumnStatistic(d).getDistinctValuesCount(), 0.001);
+        Statistics plainRange = PredicateStatisticsCalculator.statisticsCalculate(
+                new BinaryPredicateOperator(BinaryType.LE, d, ConstantOperator.createDouble(1)), statistics);
+        Assertions.assertEquals(1, plainRange.getColumnStatistic(d).getDistinctValuesCount(), 0.001);
+
+        // the kept NDV is capped by the estimated rows, also when another output column has no statistics
+        ColumnRefOperator u = new ColumnRefOperator(3, IntegerType.INT, "u", true);
+        Statistics wide = Statistics.builder().setOutputRowCount(10000000)
+                .addColumnStatistic(d, ColumnStatistic.builder().setMinValue(0).setMaxValue(1000000)
+                        .setDistinctValuesCount(1000000).setNullsFraction(0).setAverageRowSize(8).build())
+                .addColumnStatistic(u, ColumnStatistic.unknown())
+                .build();
+        Statistics capped = PredicateStatisticsCalculator.statisticsCalculate(
+                new InPredicateOperator(false, new CastOperator(IntegerType.INT, d), one,
+                        ConstantOperator.createInt(2)), wide);
+        Assertions.assertTrue(capped.getColumnStatistic(d).getDistinctValuesCount()
+                <= Math.max(1, capped.getOutputRowCount()), capped.getColumnStatistic(d).toString());
+    }
+
+    // Equalities on several columns leave one value in each column, and a histogram holding only that value.
+    @Test
+    public void testMultiColumnEqualityPinsColumns() {
+        try (var ignored = new ConnectContext().bindScope()) {
+            ColumnRefOperator a = new ColumnRefOperator(0, IntegerType.INT, "a", true);
+            ColumnRefOperator b = new ColumnRefOperator(1, IntegerType.INT, "b", true);
+            ColumnRefOperator c = new ColumnRefOperator(2, IntegerType.INT, "c", true);
+            ColumnStatistic numbers = ColumnStatistic.builder().setMinValue(0).setMaxValue(100)
+                    .setDistinctValuesCount(100).setNullsFraction(0).setAverageRowSize(4).build();
+            ColumnStatistic withHistogram = ColumnStatistic.buildFrom(numbers)
+                    .setHistogram(new Histogram(List.of(new Bucket(0, 100, 1000000L, 10L)), Map.of())).build();
+            Statistics statistics = Statistics.builder().setOutputRowCount(1000000)
+                    .addColumnStatistic(a, withHistogram).addColumnStatistic(b, numbers)
+                    .addColumnStatistic(c, numbers)
+                    .build();
+
+            Statistics pinned = PredicateStatisticsCalculator.statisticsCalculate(
+                    new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
+                            new BinaryPredicateOperator(BinaryType.EQ, a, ConstantOperator.createInt(1)),
+                            new BinaryPredicateOperator(BinaryType.EQ, b, ConstantOperator.createInt(2))),
+                    statistics);
+            Histogram histogram = pinned.getColumnStatistic(a).getHistogram();
+            Assertions.assertTrue(histogram.getBuckets().isEmpty());
+            Assertions.assertEquals(Set.of("1"), histogram.getMCV().keySet());
+            Assertions.assertEquals(1, pinned.getColumnStatistic(b).getDistinctValuesCount(), 0.001);
+            Assertions.assertNull(pinned.getColumnStatistic(b).getHistogram());
+            Assertions.assertNull(pinned.getColumnStatistic(c).getHistogram());
+
+            // `a <=> NULL` keeps no non-NULL value, so no one-value histogram either
+            Statistics nullPinned = PredicateStatisticsCalculator.statisticsCalculate(
+                    new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
+                            new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL, a,
+                                    ConstantOperator.createNull(IntegerType.INT)),
+                            new BinaryPredicateOperator(BinaryType.EQ, b, ConstantOperator.createInt(2))),
+                    statistics);
+            Assertions.assertNull(nullPinned.getColumnStatistic(a).getHistogram());
+
+            // an OR whose arms keep different values of a has no histogram for it
+            Statistics either = PredicateStatisticsCalculator.statisticsCalculate(
+                    new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                            new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
+                                    new BinaryPredicateOperator(BinaryType.EQ, a, ConstantOperator.createInt(1)),
+                                    new BinaryPredicateOperator(BinaryType.EQ, b, ConstantOperator.createInt(2))),
+                            new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
+                                    new BinaryPredicateOperator(BinaryType.EQ, a, ConstantOperator.createInt(3)),
+                                    new BinaryPredicateOperator(BinaryType.EQ, b, ConstantOperator.createInt(4)))),
+                    statistics);
+            Assertions.assertNull(either.getColumnStatistic(a).getHistogram());
+        }
     }
 }
