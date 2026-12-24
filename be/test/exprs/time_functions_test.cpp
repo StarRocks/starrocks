@@ -1300,6 +1300,69 @@ TEST_F(TimeFunctionsTest, toUnixFromDatetime) {
     }
 }
 
+// unix_timestamp of DATETIME and DATE values, in zones with daylight saving time, must be what cctz::convert gives for
+// their fields, including the local times a transition skips or repeats, with the values in any order.
+TEST_F(TimeFunctionsTest, to_unix_matches_cctz_convert) {
+    std::mt19937_64 rng(20261224);
+    for (const char* zone : {"America/Los_Angeles", "Europe/London", "Australia/Lord_Howe", "Asia/Shanghai", "UTC",
+                             "+05:30", "America/Sao_Paulo"}) {
+        TQueryGlobals globals;
+        globals.__set_now_string("2019-08-06 01:38:57");
+        globals.__set_timestamp_ms(1565080737805);
+        globals.__set_time_zone(zone);
+        RuntimeState state(globals);
+        FunctionUtils utils(&state);
+        cctz::time_zone ctz;
+        ASSERT_TRUE(TimezoneUtils::find_cctz_time_zone(zone, ctz));
+
+        auto datetimes = TimestampColumn::create();
+        auto dates = DateColumn::create();
+        for (int i = 0; i < 4000; ++i) {
+            int year;
+            if (i % 4 == 0) {
+                year = rng() % 9999 + 1;
+            } else {
+                year = 1900 + rng() % 200;
+            }
+            // Around the hours daylight saving time starts or ends in one of the zones.
+            const int month = i % 3 == 0 ? std::array{3, 4, 9, 10, 11}[rng() % 5] : rng() % 12 + 1;
+            const int day = rng() % 28 + 1;
+            const int hour = i % 2 == 0 ? rng() % 4 : rng() % 24;
+            datetimes->append(TimestampValue::create(year, month, day, hour, rng() % 60, rng() % 60, rng() % 1000000));
+            dates->append(DateValue::create(year, month, day));
+        }
+        datetimes->append(TimestampValue::create(1970, 1, 1, 0, 0, 0));
+        datetimes->append(TimestampValue::create(9999, 12, 31, 23, 59, 59));
+        auto expected_unix = [](int64_t timestamp) {
+            return timestamp < 0 || timestamp > 253402243199L ? 0 : timestamp;
+        };
+
+        Columns datetime_columns{std::move(datetimes)};
+        auto datetime_result = TimeFunctions::to_unix_from_datetime_64(utils.get_fn_ctx(), datetime_columns).value();
+        const auto& datetime_values = down_cast<const TimestampColumn*>(datetime_columns[0].get())->get_data();
+        const auto& datetime_unix = ColumnHelper::cast_to_raw<TYPE_BIGINT>(datetime_result)->get_data();
+        for (size_t i = 0; i < datetime_values.size(); ++i) {
+            int year, month, day, hour, minute, second, usec;
+            datetime_values[i].to_timestamp(&year, &month, &day, &hour, &minute, &second, &usec);
+            const auto tp = cctz::convert(cctz::civil_second(year, month, day, hour, minute, second), ctz);
+            ASSERT_EQ(expected_unix(tp.time_since_epoch().count()), datetime_unix[i])
+                    << zone << " " << datetime_values[i].to_string();
+        }
+
+        Columns date_columns{std::move(dates)};
+        auto date_result = TimeFunctions::to_unix_from_date_64(utils.get_fn_ctx(), date_columns).value();
+        const auto& date_values = down_cast<const DateColumn*>(date_columns[0].get())->get_data();
+        const auto& date_unix = ColumnHelper::cast_to_raw<TYPE_BIGINT>(date_result)->get_data();
+        for (size_t i = 0; i < date_values.size(); ++i) {
+            int year, month, day;
+            date_values[i].to_date(&year, &month, &day);
+            const auto tp = cctz::convert(cctz::civil_second(year, month, day, 0, 0, 0), ctz);
+            ASSERT_EQ(expected_unix(tp.time_since_epoch().count()), date_unix[i])
+                    << zone << " " << date_values[i].to_string();
+        }
+    }
+}
+
 TEST_F(TimeFunctionsTest, toUnixFromDate) {
     {
         Columns columns;
