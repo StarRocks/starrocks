@@ -14,44 +14,20 @@
 
 #include "exprs/agg/factory/aggregate_resolver.hpp"
 #include "exprs/agg/ols.h"
+#include "types/logical_type.h"
 
 namespace starrocks {
 
 void AggregateFuncResolver::register_regression() {
-    // register for ols
-    add_aggregate_mapping<TYPE_JSON, OlsState>(std::string("ols_train"),
-                                               std::vector{TYPE_DOUBLE, TYPE_ARRAY, TYPE_BOOLEAN}, false,
-                                               std::make_shared<OlsAggregateFunction<true, false>>());
-
-    add_aggregate_mapping<TYPE_VARCHAR, OlsState>(std::string("ols"),
-                                                  std::vector{TYPE_DOUBLE, TYPE_ARRAY, TYPE_BOOLEAN}, false,
-                                                  std::make_shared<OlsAggregateFunction<false, false>>());
-
-    add_aggregate_mapping<TYPE_VARCHAR, OlsState>(std::string("ols"),
-                                                  std::vector{TYPE_DOUBLE, TYPE_ARRAY, TYPE_BOOLEAN, TYPE_VARCHAR},
-                                                  false, std::make_shared<OlsAggregateFunction<false, false>>());
-
-    add_aggregate_mapping<TYPE_VARCHAR, OlsState>(
-            std::string("ols"), std::vector{TYPE_DOUBLE, TYPE_ARRAY, TYPE_BOOLEAN, TYPE_VARCHAR, TYPE_JSON, TYPE_JSON},
-            false, std::make_shared<OlsAggregateFunction<false, false>>());
-
-    // register for ols
-    add_aggregate_mapping<TYPE_JSON, OlsState>(std::string("wls_train"),
-                                               std::vector{TYPE_DOUBLE, TYPE_ARRAY, TYPE_DOUBLE, TYPE_BOOLEAN}, false,
-                                               std::make_shared<OlsAggregateFunction<true, true>>());
-
-    add_aggregate_mapping<TYPE_VARCHAR, OlsState>(std::string("wls"),
-                                                  std::vector{TYPE_DOUBLE, TYPE_ARRAY, TYPE_DOUBLE, TYPE_BOOLEAN},
-                                                  false, std::make_shared<OlsAggregateFunction<false, true>>());
-
-    add_aggregate_mapping<TYPE_VARCHAR, OlsState>(
-            std::string("wls"), std::vector{TYPE_DOUBLE, TYPE_ARRAY, TYPE_DOUBLE, TYPE_BOOLEAN, TYPE_VARCHAR}, false,
-            std::make_shared<OlsAggregateFunction<false, true>>());
-
-    add_aggregate_mapping<TYPE_VARCHAR, OlsState>(
-            std::string("wls"),
-            std::vector{TYPE_DOUBLE, TYPE_ARRAY, TYPE_DOUBLE, TYPE_BOOLEAN, TYPE_VARCHAR, TYPE_JSON, TYPE_JSON}, false,
-            std::make_shared<OlsAggregateFunction<false, true>>());
+    // Each function is looked up by its first argument, y, and its return type; one instance serves every arity.
+    add_aggregate_mapping_variadic<TYPE_DOUBLE, TYPE_JSON, OlsState>("ols_train", false,
+                                                                     new OlsAggregateFunction<true, false>());
+    add_aggregate_mapping_variadic<TYPE_DOUBLE, TYPE_VARCHAR, OlsState>("ols", false,
+                                                                        new OlsAggregateFunction<false, false>());
+    add_aggregate_mapping_variadic<TYPE_DOUBLE, TYPE_JSON, OlsState>("wls_train", false,
+                                                                     new OlsAggregateFunction<true, true>());
+    add_aggregate_mapping_variadic<TYPE_DOUBLE, TYPE_VARCHAR, OlsState>("wls", false,
+                                                                        new OlsAggregateFunction<false, true>());
 }
 
 } // namespace starrocks
