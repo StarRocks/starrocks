@@ -29,8 +29,10 @@ TRINO_FLAG = "trino: "
 SPARK_FLAG = "spark: "
 HIVE_FLAG = "hive: "
 ARROW_FLAG = "arrow: "
-# Run the statement on another FE of the cluster, see README "RUN A STATEMENT ON ANOTHER FE".
-OTHER_FE_FLAG = "other_fe: "
+# Run the statement on an observer FE, see README "RUN A STATEMENT ON AN OBSERVER FE".
+OBSERVER_FLAG = "observer: "
+# What OBSERVER_FLAG was called before. It runs nothing: a case that still has it fails, see check_renamed_flag.
+RENAMED_OBSERVER_FLAG = "other_fe: "
 FUNCTION_FLAG = "function: "
 NAME_FLAG = "-- name: "
 UNCHECK_FLAG = "[UC]"
@@ -60,10 +62,10 @@ END_SET_VAR_FLAG = "END SET_VAR"
 DEFAULT_SESSION_VARIABLES = [
     "new_planner_optimize_timeout = 10000",
 ]
-# The tag of a case that runs other_fe: statements; only such a case carries it.
+# The tag of a case that runs observer: statements; only such a case carries it.
 MULTI_FE_TAG = "multi_fe"
 # Whether a non-leader FE runs a query itself or forwards it to the leader. The other FE's connection
-# sets it to 'follower', so an other_fe: statement may not set it.
+# sets it to 'follower', so an observer: statement may not set it.
 FOLLOWER_QUERY_FORWARD_MODE = "follower_query_forward_mode"
 # An assignment to it: in a SET statement (`SET [GLOBAL] [@@session.]x = ...`, possibly after other
 # assignments) or in a SET_VAR hint. A statement that only reads or names it does not match.
@@ -74,8 +76,8 @@ _SETS_FORWARD_MODE = (
 )
 
 
-def other_fe_statements(statements):
-    """The other_fe: statements of a case, prefix removed, including LOOP/CONCURRENCY/CLEANUP/SET_VAR blocks."""
+def _statements_with_flag(statements, flag):
+    """The statements of a case that have flag, flag removed, including LOOP/CONCURRENCY/CLEANUP/SET_VAR blocks."""
     flat = []
     for each in statements or []:
         if isinstance(each, str):
@@ -91,34 +93,51 @@ def other_fe_statements(statements):
         stmt = stmt.lstrip()
         if stmt.startswith(UNCHECK_FLAG):
             stmt = stmt[len(UNCHECK_FLAG) :]
-        if stmt.startswith(OTHER_FE_FLAG):
-            yield stmt[len(OTHER_FE_FLAG) :]
+        if stmt.startswith(flag):
+            yield stmt[len(flag) :]
 
 
-def statements_use_other_fe(statements) -> bool:
-    """Whether any statement of a case, including LOOP/CONCURRENCY/CLEANUP/SET_VAR blocks, is other_fe:."""
-    return any(True for _ in other_fe_statements(statements))
+def observer_statements(statements):
+    """The observer: statements of a case, prefix removed."""
+    return _statements_with_flag(statements, OBSERVER_FLAG)
+
+
+def statements_use_observer(statements) -> bool:
+    """Whether any statement of a case is observer:."""
+    return any(True for _ in observer_statements(statements))
+
+
+def check_renamed_flag(name, statements):
+    """Fail a case that still has other_fe: statements, the name observer: had before."""
+    if any(True for _ in _statements_with_flag(statements, RENAMED_OBSERVER_FLAG)):
+        raise AssertionError("case %s: `other_fe:` was renamed to `observer:`, update the T and R files of the case"
+                             % name)
 
 
 def check_multi_fe_case(file, name, tags, statements):
-    """Fail a case that runs other_fe: statements without the @multi_fe tag, or carries the tag without them,
-    or sets follower_query_forward_mode in one.
+    """Fail a case that runs observer: statements without the @multi_fe tag, or carries the tag without
+    them, or sets follower_query_forward_mode in one.
 
-    Untagged, the case is not picked by `-a multi_fe`; tagged with no other_fe: statement, a one-FE case
+    Untagged, the case is not picked by `-a multi_fe`; tagged with no observer: statement, a one-FE case
     passes for a cross-FE check. The variable keeps the other FE's reads on it: set to anything else, the
     FE may forward them to the leader and the case passes without reading on the other FE.
+
+    An error here stops the whole run, so a case with the old name of the prefix is let through: it fails alone
+    when it runs (check_renamed_flag).
     """
-    on_other_fe = list(other_fe_statements(statements))
+    if any(True for _ in _statements_with_flag(statements, RENAMED_OBSERVER_FLAG)):
+        return
+    on_observer = list(observer_statements(statements))
     tagged = MULTI_FE_TAG in (tags or [])
-    if on_other_fe and not tagged:
-        raise AssertionError("case %s in %s runs other_fe: statements but is not tagged @%s"
+    if on_observer and not tagged:
+        raise AssertionError("case %s in %s runs observer: statements but is not tagged @%s"
                              % (name, file, MULTI_FE_TAG))
-    if tagged and not on_other_fe:
-        raise AssertionError("case %s in %s is tagged @%s but runs no other_fe: statement"
+    if tagged and not on_observer:
+        raise AssertionError("case %s in %s is tagged @%s but runs no observer: statement"
                              % (name, file, MULTI_FE_TAG))
-    for stmt in on_other_fe:
+    for stmt in on_observer:
         if any(pattern.search(stmt) for pattern in _SETS_FORWARD_MODE):
-            raise AssertionError("case %s in %s sets %s in an other_fe: statement; the other FE's connection keeps "
+            raise AssertionError("case %s in %s sets %s in an observer: statement; the other FE's connection keeps "
                                  "it 'follower' so that its reads are not forwarded to the leader: %s"
                                  % (name, file, FOLLOWER_QUERY_FORWARD_MODE, stmt.strip()))
 

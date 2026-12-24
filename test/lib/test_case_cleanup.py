@@ -62,7 +62,7 @@ class FakeCase(test_sql_cases.TestSQLCases):
         self.execute_shell = mock.Mock(name="execute_shell", return_value=[0, ""])
         self.execute_single_statement = mock.Mock(name="execute_single_statement")
         for name in ("drop_database", "drop_resource", "close_starrocks", "close_trino", "close_spark",
-                     "close_hive", "close_other_fe"):
+                     "close_hive", "close_observer"):
             setattr(self, name, mock.Mock(name=name))
 
     def ran(self):

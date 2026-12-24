@@ -31,7 +31,7 @@ Map the SQL-tester framework and the end-to-end regression surface used to valid
 - `T/` files define statements; `R/` files define validation expectations.
 - Use `[ORDER]`, `[UC]`, shell commands, and helper functions deliberately so expectations stay deterministic.
 - Cloud/native mode tags should reflect the actual runtime dependency of a case.
-- Cross-FE behavior (a change made through one FE seen through another, e.g. external-table cache invalidation) is checked with `other_fe:` statements in `@multi_fe` cases. They check cross-FE behavior only on a cluster with a second FE; on a one-FE cluster their `other_fe:` statements run on the case's own FE. The PR pipeline deploys a second FE only for a PR labeled `multi-fe`; the inspection's Release/Ubuntu runs deploy one too. Rules in `test/README.md`, "RUN A STATEMENT ON ANOTHER FE".
+- Cross-FE behavior (a change made through one FE seen through another, e.g. external-table cache invalidation) is checked with `observer:` statements (`other_fe:` before the rename) in `@multi_fe` cases. They check cross-FE behavior only on a cluster with an observer; without one their `observer:` statements run on the case's own FE. The PR pipeline deploys a second FE only for a PR labeled `multi-fe`; the inspection's Release/Ubuntu runs deploy one too. Rules in `test/README.md`, "RUN A STATEMENT ON AN OBSERVER FE".
 
 ## Sequential CI Coverage
 
