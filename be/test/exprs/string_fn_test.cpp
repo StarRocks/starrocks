@@ -1707,6 +1707,87 @@ PARALLEL_TEST(VecStringFunctionsTest, Utf8LengthAsciiFastPathTest) {
             }
         }
     }
+
+    // 7. All-null NullableColumn with large nonempty ASCII/UTF-8 payloads (e.g., ArrayElementExpr output):
+    // must hit DealNullableColumnUnaryFunction's all-null short circuit before ASCII validation or offset subtraction.
+    {
+        constexpr size_t kNumRows = 100;
+        const std::string large_ascii(64, 'a'); // 6400 bytes total (> 4096)
+        const std::string large_utf8 = std::string(60, 'a') + "🚀";
+        for (const std::string& payload : {large_ascii, large_utf8}) {
+            auto data = BinaryColumn::create();
+            auto null_col = NullColumn::create();
+            for (size_t i = 0; i < kNumRows; ++i) {
+                data->append(payload);
+                null_col->append(1);
+            }
+            auto nullable = NullableColumn::create(data, null_col);
+            Columns cols{nullable};
+
+            auto utf8_res = StringFunctions::utf8_length(ctx.get(), cols).value();
+            auto byte_res = StringFunctions::length(ctx.get(), cols).value();
+            for (const auto& res : {utf8_res, byte_res}) {
+                ASSERT_EQ(kNumRows, res->size());
+                ASSERT_TRUE(res->is_nullable());
+                auto nullable_res = down_cast<const NullableColumn*>(res.get());
+                ASSERT_NE(nullable->null_column().get(), nullable_res->null_column().get());
+                auto v = ColumnHelper::cast_to<TYPE_INT>(nullable_res->data_column());
+                for (size_t i = 0; i < kNumRows; ++i) {
+                    ASSERT_TRUE(nullable_res->is_null(i));
+                    EXPECT_EQ(0, v->get_data()[i]);
+                }
+            }
+        }
+    }
+
+    // 8. Const-null (only_null) columns with nonempty payload or generic const-null column
+    {
+        auto data = BinaryColumn::create();
+        data->append(std::string(8192, 'z'));
+        auto null_col = NullColumn::create();
+        null_col->append(1);
+        auto nullable = NullableColumn::create(data, null_col);
+        auto const_null_with_payload = ConstColumn::create(nullable, 5);
+        auto generic_const_null = ColumnHelper::create_const_null_column(5);
+
+        for (const ColumnPtr& col : {ColumnPtr(const_null_with_payload), ColumnPtr(generic_const_null)}) {
+            Columns cols{col};
+            auto utf8_res = StringFunctions::utf8_length(ctx.get(), cols).value();
+            auto byte_res = StringFunctions::length(ctx.get(), cols).value();
+            for (const auto& res : {utf8_res, byte_res}) {
+                ASSERT_EQ(5, res->size());
+                ASSERT_TRUE(res->is_constant());
+                ASSERT_TRUE(res->only_null());
+                ASSERT_TRUE(res->is_null(0));
+                EXPECT_EQ(col.get(), res.get());
+            }
+        }
+    }
+
+    // 9. Partially-null NullableColumn where null rows hold non-ASCII payloads and non-null rows are ASCII
+    {
+        auto data = BinaryColumn::create();
+        auto null_col = NullColumn::create();
+        data->append("hello");
+        null_col->append(0);
+        data->append("你好🚀");
+        null_col->append(1);
+        data->append("world!");
+        null_col->append(0);
+
+        auto nullable = NullableColumn::create(data, null_col);
+        Columns cols{nullable};
+        auto res = StringFunctions::utf8_length(ctx.get(), cols).value();
+        ASSERT_EQ(3, res->size());
+        ASSERT_TRUE(res->is_nullable());
+        auto nullable_res = down_cast<const NullableColumn*>(res.get());
+        auto v = ColumnHelper::cast_to<TYPE_INT>(nullable_res->data_column());
+        ASSERT_FALSE(nullable_res->is_null(0));
+        EXPECT_EQ(5, v->get_data()[0]);
+        ASSERT_TRUE(nullable_res->is_null(1));
+        ASSERT_FALSE(nullable_res->is_null(2));
+        EXPECT_EQ(6, v->get_data()[2]);
+    }
 }
 
 PARALLEL_TEST(VecStringFunctionsTest, upperTest) {
