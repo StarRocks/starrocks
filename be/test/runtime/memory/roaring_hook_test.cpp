@@ -20,7 +20,7 @@
 #include <roaring/roaring.hh>
 #include <vector>
 
-#include "common/memory/mem_hook_allocator.h"
+#include "runtime/memory/mem_hook_allocator.h"
 
 namespace starrocks {
 
