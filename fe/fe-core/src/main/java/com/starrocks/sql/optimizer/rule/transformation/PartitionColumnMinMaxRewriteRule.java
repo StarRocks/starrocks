@@ -172,9 +172,7 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
             OptExpression result = null;
             if (checkPartitionPrune(scanOperator, table)) {
                 PartitionInfo info = table.getPartitionInfo();
-                // Even a wide integer range needs evidence of a row before pruning can stop.
-                boolean integerRange = info.getType() == PartitionType.RANGE && info.getPartitionColumnsSize() == 1
-                        && table.getPartitionColumns().get(0).getType().isIntegerType();
+                boolean integerRange = isNonNullableIntegerRange(table);
                 if (info.isListPartition()) {
                     result = optimizeWithListPartitionValues(aggregationOperator, table);
                 } else if (checkRewriteSingleValueRangePartition(table, integerRange)) {
@@ -445,16 +443,23 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
         return SqlToScalarOperatorTranslator.translate(partitionValue);
     }
 
+    // A row proves the existence of a non-null key only for NOT NULL columns.
+    // Even wide ranges need this proof for pruning, although they cannot be folded.
+    private boolean isNonNullableIntegerRange(OlapTable table) {
+        PartitionInfo info = table.getPartitionInfo();
+        if (info.getType() != PartitionType.RANGE || info.getPartitionColumnsSize() != 1) {
+            return false;
+        }
+        Column column = table.getPartitionColumns().get(0);
+        return column.getType().isIntegerType() && !column.isAllowNull();
+    }
+
     // A one-day DATE range or a unit-width integer range admits only its lower bound.
     private boolean checkRewriteSingleValueRangePartition(OlapTable olapTable, boolean integerRange) {
         if (!(olapTable.getPartitionInfo() instanceof RangePartitionInfo partitionInfo)) {
             return false;
         }
-        if (integerRange) {
-            if (olapTable.getPartitionColumns().get(0).isAllowNull()) {
-                return false;
-            }
-        } else if (!partitionInfo.isPartitionedBy(olapTable, PrimitiveType.DATE)) {
+        if (!integerRange && !partitionInfo.isPartitionedBy(olapTable, PrimitiveType.DATE)) {
             return false;
         }
         if (partitionInfo.getType() == PartitionType.RANGE) {
