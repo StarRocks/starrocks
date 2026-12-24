@@ -86,7 +86,6 @@ public class MapTypeTest extends PlanTestBase {
     }
 
     @Test
-<<<<<<< HEAD
     public void testMapLiteralInAggregateQuery() throws Exception {
         String[] sqls = {
                 "select count(*), map{1:'a'} from test_map",
@@ -95,7 +94,19 @@ public class MapTypeTest extends PlanTestBase {
                 "select c0 from test_map group by c0 having map_size(map{1:'a'}) > 0",
                 "select c0 from test_map group by c0 order by map_size(map{1:'a'})",
                 "select c0, map{c0:'a'} from test_map group by c0",
-=======
+        };
+        for (String sql : sqls) {
+            getFragmentPlan(sql);
+        }
+        try {
+            getFragmentPlan("select count(*), map{c0:'a'} from test_map");
+            Assertions.fail("map on a non-grouped column must be rejected");
+        } catch (Exception e) {
+            assertContains(e.getMessage(), "GROUP BY clause");
+        }
+    }
+
+    @Test
     public void testIsNullOnMapLiteralWithNullType() throws Exception {
         // map{} is MAP<NULL_TYPE, NULL_TYPE>; the strict lookup found no map_size signature for it
         String[] sqls = {
@@ -105,25 +116,15 @@ public class MapTypeTest extends PlanTestBase {
                 "select map{NULL:'a'} is null",
                 "select count(*) from test_map where map{} is null",
                 "select map{} is null from test_map",
->>>>>>> 7b0ff8d ([BugFix] Keep IS NULL on a map/array whose type has no map_size/array_length signature (#84302))
         };
         for (String sql : sqls) {
             getFragmentPlan(sql);
         }
-<<<<<<< HEAD
-        try {
-            getFragmentPlan("select count(*), map{c0:'a'} from test_map");
-            Assertions.fail("map on a non-grouped column must be rejected");
-        } catch (Exception e) {
-            assertContains(e.getMessage(), "GROUP BY clause");
-        }
-=======
         String plan = getFragmentPlan("select map{1:'a'} is null from test_map");
         assertContains(plan, "map_size");
         // the NULL_TYPE literals are rewritten to map_size as well, cast to the generated argument type
         plan = getFragmentPlan("select map{} is null, map{1:NULL} is not null from test_map");
         assertContains(plan, "map_size(CAST(map{} AS MAP<BOOLEAN,BOOLEAN>)) IS NULL");
         assertContains(plan, "map_size(CAST(map{1:NULL} AS MAP<TINYINT,BOOLEAN>)) IS NOT NULL");
->>>>>>> 7b0ff8d ([BugFix] Keep IS NULL on a map/array whose type has no map_size/array_length signature (#84302))
     }
 }
