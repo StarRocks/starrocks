@@ -1373,6 +1373,10 @@ public class Config extends ConfigBase {
     @ConfField
     public static boolean brpc_inner_reuse_pool = true;
 
+    // Halt this FE if a brpc client I/O thread stops unexpectedly, even if the client replaces it.
+    @ConfField
+    public static boolean exit_on_brpc_client_fatal_error = false;
+
     /**
      * FE mysql server port
      */
