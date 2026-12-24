@@ -336,7 +336,7 @@ public class TaskRun implements Comparable<TaskRun> {
     /**
      * Sets the identity that a materialized view's unattended work (refresh, building its plan for query rewrite)
      * runs as, following {@link Config#mv_use_creator_based_authorization}: the creator {@code user} with all its
-     * roles and the roles of its groups, or ROOT. Nobody can SET ROLE for this work, so all the creator's roles are
+     * roles, or ROOT. Nobody can SET ROLE for this work, so all the creator's roles are
      * activated, not only its default ones. {@code owner} names the work in the warnings.
      */
     public static void switchToRunAsUser(ConnectContext context, String user, @Nullable UserIdentity userIdentity,
@@ -345,34 +345,13 @@ public class TaskRun implements Comparable<TaskRun> {
             context.setQualifiedUser(AuthenticationMgr.ROOT_USER);
             context.setCurrentUserIdentity(UserIdentity.ROOT);
             context.setCurrentRoleIds(Sets.newHashSet(PrivilegeBuiltinConstants.ROOT_ROLE_ID));
-<<<<<<< HEAD
-        } else {
-            context.setQualifiedUser(status.getUser());
-            if (status.getUserIdentity() != null) {
-                context.setCurrentUserIdentity(status.getUserIdentity());
-            } else {
-                context.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(status.getUser(), "%"));
-            }
-            // For internal task runs (e.g., MV refresh), always activate all roles of the task user
-            // to avoid relying on session default roles which may be empty (causing privilege errors).
-            try {
-                context.setCurrentRoleIds(GlobalStateMgr.getCurrentState().getAuthorizationMgr()
-                        .getRoleIdsByUser(context.getCurrentUserIdentity()));
-            } catch (PrivilegeException e) {
-                LOG.warn("TaskRun {} set role failed", taskRunId, e);
-                // Fallback to previous behavior if fetching roles fails
-                context.setCurrentRoleIds(context.getCurrentUserIdentity());
-            }
-        }
-    }
-
-    public TaskRunContext buildTaskRunContext() throws Exception {
-=======
             return;
         }
         context.setQualifiedUser(user);
         context.setCurrentUserIdentity(
                 userIdentity != null ? userIdentity : UserIdentity.createAnalyzedUserIdentWithIp(user, "%"));
+        // For internal task runs (e.g., MV refresh), always activate all roles of the task user
+        // to avoid relying on session default roles which may be empty (causing privilege errors).
         try {
             context.setCurrentRoleIds(GlobalStateMgr.getCurrentState().getAuthorizationMgr()
                     .getRoleIdsByUser(context.getCurrentUserIdentity()));
@@ -381,29 +360,9 @@ public class TaskRun implements Comparable<TaskRun> {
             // Fallback to previous behavior if fetching roles fails
             context.setCurrentRoleIds(context.getCurrentUserIdentity());
         }
-        Set<String> groups = resolveCreatorGroups(context, owner);
-        context.setGroups(groups);
-        if (!groups.isEmpty()) {
-            AuthorizationMgr authorizationMgr = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
-            Set<Long> roleIds = new HashSet<>(context.getCurrentRoleIds());
-            groups.forEach(group -> roleIds.addAll(authorizationMgr.getRoleIdListByGroup(group)));
-            context.setCurrentRoleIds(roleIds);
-        }
     }
 
-    private static Set<String> resolveCreatorGroups(ConnectContext context, String owner) {
-        try {
-            return ExecuteAsExecutor.resolveGroups(context, context.getCurrentUserIdentity());
-        } catch (Exception e) {
-            // Unlike a login, a failed lookup does not fail the task: it runs without groups, as EXECUTE AS does.
-            LOG.warn("{} failed to resolve the groups of {}, running without them",
-                    owner, context.getCurrentUserIdentity(), e);
-            return Set.of();
-        }
-    }
-
-    public TaskRunContext buildTaskRunContext() {
->>>>>>> f7b9737 ([BugFix] Set maintenance user when building MV plan cache to fix global UDF NPE (#76826))
+    public TaskRunContext buildTaskRunContext() throws Exception {
         TaskRunContext taskRunContext = new TaskRunContext();
 
         // Definition will cause a lot of repeats and cost a lot of metadata memory resources, so

@@ -15,20 +15,19 @@
 package com.starrocks.sql.optimizer.rule.transformation.materialization;
 
 import com.google.common.collect.Lists;
-import com.starrocks.catalog.FunctionName;
+import com.starrocks.analysis.FunctionName;
 import com.starrocks.catalog.GlobalFunctionMgr;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvPlanContext;
 import com.starrocks.catalog.ScalarFunction;
-import com.starrocks.catalog.UserIdentity;
+import com.starrocks.catalog.Type;
 import com.starrocks.common.Config;
 import com.starrocks.scheduler.Task;
 import com.starrocks.scheduler.TaskManager;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.UserIdentity;
 import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
 import com.starrocks.sql.optimizer.MvPlanContextBuilder;
-import com.starrocks.type.Type;
-import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -43,8 +42,8 @@ public class MvUdfPlanCacheTest extends MVTestBase {
         Config.enable_udf = true;
         FunctionName fnName = FunctionName.createFnName("udf_upper");
         fnName.setAsGlobalFunction();
-        Type[] argTypes = {VarcharType.VARCHAR};
-        ScalarFunction udfUpper = new ScalarFunction(fnName, argTypes, VarcharType.VARCHAR, false);
+        Type[] argTypes = {Type.VARCHAR};
+        ScalarFunction udfUpper = new ScalarFunction(fnName, argTypes, Type.VARCHAR, false);
         GlobalFunctionMgr.assignIdToUserDefinedFunction(udfUpper);
         GlobalStateMgr.getCurrentState().getGlobalFunctionMgr().replayAddFunction(udfUpper);
 
@@ -145,7 +144,7 @@ public class MvUdfPlanCacheTest extends MVTestBase {
         TaskManager taskManager = GlobalStateMgr.getCurrentState().getTaskManager();
         Task task = taskManager.getTask(mv);
         Assertions.assertNotNull(task, "precondition: refresh task should exist before it is dropped");
-        taskManager.dropTasks(Lists.newArrayList(task.getId()));
+        taskManager.dropTasks(Lists.newArrayList(task.getId()), false);
         Assertions.assertNull(taskManager.getTask(mv), "precondition: refresh task must be gone");
 
         connectContext.setThreadLocalInfo();

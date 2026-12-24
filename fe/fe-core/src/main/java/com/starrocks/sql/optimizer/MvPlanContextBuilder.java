@@ -18,17 +18,13 @@ import com.google.common.collect.Lists;
 import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvPlanContext;
-import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
-<<<<<<< HEAD
-=======
 import com.starrocks.scheduler.Task;
 import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.scheduler.TaskRun;
 import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
->>>>>>> f7b9737 ([BugFix] Set maintenance user when building MV plan cache to fix global UDF NPE (#76826))
+import com.starrocks.sql.ast.UserIdentity;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -56,22 +52,11 @@ public class MvPlanContextBuilder {
         ConnectContext connectContext = ConnectContext.get() == null ? new ConnectContext() : ConnectContext.get();
 
         List<MvPlanContext> results = Lists.newArrayList();
-<<<<<<< HEAD
-        try (var guard = connectContext.bindScope()) {
-=======
-        ConnectContext.ContextScope scope = ConnectContext.enterOnlyReadIcebergCacheScope(ConnectContext.get());
-        // The plan of a synchronous MV is built in the fixed context of its definition, so the session that
-        // happens to build it does not change it.
-        ConnectContext connectContext = mv.getRefreshScheme().isSync()
-                ? CreateSyncMVStmtAnalyzer.buildDefinitionContext(mv.getIndexMetaByMetaId(mv.getBaseIndexMetaId()),
-                        scope.getContext())
-                : scope.getContext();
         if (!mv.getRefreshScheme().isSync() && connectContext.getCurrentUserIdentity() == null) {
             switchMvMaintenanceUser(connectContext, mv);
         }
 
-        try (scope; var guard = connectContext.bindScope()) {
->>>>>>> f7b9737 ([BugFix] Set maintenance user when building MV plan cache to fix global UDF NPE (#76826))
+        try (var guard = connectContext.bindScope()) {
             Optional.ofNullable(doGetOptimizePlan(() -> mvOptimizer.optimize(mv, connectContext), isThrowException))
                     .map(results::add);
 
