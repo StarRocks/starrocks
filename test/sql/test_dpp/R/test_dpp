@@ -1,9 +1,11 @@
 -- name: test_dpp
-create external catalog hive_catalog_${uuid0} PROPERTIES ("type"="hive", "hive.metastore.uris"="${hive_metastore_uris}");
+function: create_catalog("hive_catalog_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
-create database hive_catalog_${uuid0}.hive_db_${uuid0};
+function: create_hive_database("hive_catalog_${uuid0}.hive_db_${uuid0}")
 -- result:
+None
 -- !result
 create table hive_catalog_${uuid0}.hive_db_${uuid0}.fact (payload string, dt date) partition by(dt);
 -- result:
@@ -48,15 +50,10 @@ select * from hive_catalog_${uuid0}.hive_db_${uuid0}.fact as f join hive_catalog
 -- result:
 B	2020-01-02	2020-01-01
 -- !result
-drop table hive_catalog_${uuid0}.hive_db_${uuid0}.fact force;
--- result:
--- !result
-drop table hive_catalog_${uuid0}.hive_db_${uuid0}.dim force;
--- result:
--- !result
-drop database hive_catalog_${uuid0}.hive_db_${uuid0};
--- result:
--- !result
-drop catalog hive_catalog_${uuid0};
--- result:
--- !result
+CLEANUP {
+set catalog default_catalog;
+drop table if exists hive_catalog_${uuid0}.hive_db_${uuid0}.fact force;
+drop table if exists hive_catalog_${uuid0}.hive_db_${uuid0}.dim force;
+drop database if exists hive_catalog_${uuid0}.hive_db_${uuid0} force;
+drop catalog if exists hive_catalog_${uuid0};
+} END CLEANUP

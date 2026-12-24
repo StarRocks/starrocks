@@ -1,4 +1,5 @@
 -- name: test_transparent_mv_hive @slow
+<<<<<<< HEAD
 create external catalog mv_hive_${uuid0}
 properties
 (
@@ -6,7 +7,14 @@ properties
     "hive.catalog.type" = "hive",
     "hive.metastore.uris" = "${hive_metastore_uris}"
 );
+=======
+-- Test Point: Checked Hive MV queries preserve current data across refreshed and changed partitions.
+-- Method: Strict refresh results, dirty/clean partition checks, independent Hive oracles and complete ordered results.
+-- Scope: Hive partition compensation, DATE/STRING expressions, transparent and nested UNION MVs.
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+>>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 -- result:
+None
 -- !result
 set new_planner_optimize_timeout=10000;
 -- result:
@@ -17,8 +25,9 @@ set enable_materialized_view_transparent_union_rewrite = true;
 set catalog mv_hive_${uuid0};
 -- result:
 -- !result
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 -- result:
+None
 -- !result
 use mv_hive_db_${uuid0};
 -- result:
@@ -1166,6 +1175,7 @@ SELECT dt,sum(num) FROM test_mv1 GROUP BY dt order by 1, 2 limit 3;
 2020-06-16	3
 2020-06-18	13
 -- !result
+<<<<<<< HEAD
 drop materialized view default_catalog.db_${uuid0}.test_mv1;
 -- result:
 -- !result
@@ -1184,3 +1194,14 @@ drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
 drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
 -- result:
 -- !result
+=======
+
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
+} END CLEANUP
+>>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))

@@ -1,4 +1,5 @@
 -- name: test_transparent_mv_union_hive2
+<<<<<<< HEAD
 create external catalog mv_hive_${uuid0}
 properties
 (
@@ -6,11 +7,17 @@ properties
     "hive.catalog.type" = "hive",
     "hive.metastore.uris" = "${hive_metastore_uris}"
 );
+=======
+-- Test Point: Checked uses current Hive data; loose preserves existing snapshots and compensates missing coverage.
+-- Method: Assert refresh success, snapshot/current result differences and genuine new-partition UNION results.
+-- Scope: Hive transparent union rewrite mode 0; checked and loose consistency.
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+>>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 
 set new_planner_optimize_timeout=10000;
 -- create hive table
 set catalog mv_hive_${uuid0};
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 use mv_hive_db_${uuid0};
 
 CREATE TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 (
@@ -171,6 +178,37 @@ SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 jo
 SELECT * FROM (SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 join mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 on t1.dt = t2.dt where t2.dt > '2024-11-20' GROUP BY t2.dt having sum(t2.num) > 10 UNION ALL SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 join mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 on t1.dt = t2.dt where t2.dt > '2024-11-20' GROUP BY t2.dt having sum(t2.num) > 10) t order by 1, 2 limit 3;
 
 DROP MATERIALIZED VIEW test_mv1;
+<<<<<<< HEAD
 drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
 drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
 drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+=======
+
+-- Loose permits an old partition snapshot, but a genuinely new partition must be compensated.
+CREATE TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition (num int, dt date) PARTITION BY (dt);
+INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition VALUES (1, '2025-01-01');
+REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition;
+CREATE MATERIALIZED VIEW test_mv_loose_new_partition
+PARTITION BY dt
+REFRESH DEFERRED MANUAL
+PROPERTIES ("replication_num"="1", "query_rewrite_consistency"="loose")
+AS SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition;
+function: refresh_mv_manual("db_${uuid0}", "test_mv_loose_new_partition")
+INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition VALUES (2, '2025-01-01'), (3, '2025-01-02');
+REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition;
+function: check_mv_to_refresh_contains("test_mv_loose_new_partition", "p20250102")
+function: check_mv_to_refresh_not_contains("test_mv_loose_new_partition", "p20250101")
+function: print_hit_materialized_view("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ num, dt FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition ORDER BY dt, num;", "test_mv_loose_new_partition", "UNION", "TABLE: loose_new_partition")
+[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ num, dt FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition ORDER BY dt, num;
+[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ num, dt FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition ORDER BY dt, num;
+
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
+} END CLEANUP
+>>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))

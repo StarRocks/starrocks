@@ -1,4 +1,5 @@
 -- name: test_mv_partition_compensate_hive @slow
+<<<<<<< HEAD
 create external catalog mv_hive_${uuid0}
 properties
 (
@@ -8,10 +9,16 @@ properties
 );
 
 
+=======
+-- Test Point: Checked Hive MV queries preserve current data across refreshed and changed partitions.
+-- Method: Strict refresh results, dirty/clean partition checks, independent Hive oracles and complete ordered results.
+-- Scope: Hive partition compensation, DATE/STRING expressions.
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+>>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 set enable_materialized_view_transparent_union_rewrite = true;
 -- create hive table
 set catalog mv_hive_${uuid0};
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 use mv_hive_db_${uuid0};
 
 CREATE TABLE t1 (
@@ -348,9 +355,30 @@ SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 where date_trunc
 SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 where date_trunc('month', dt) ='2020-07-01' GROUP BY dt order by dt;
 SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt order by dt;
 
+<<<<<<< HEAD
 drop materialized view default_catalog.db_${uuid0}.test_mv1;
 
 drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
 drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
 drop database default_catalog.db_${uuid0} force;
 drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+=======
+-- The oracle reads only Hive; disabling ordinary rewrite alone would not disable transparent MV expansion.
+function: check_no_hit_materialized_view('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', "TABLE: test_mv1", "TABLE: test_mv10", "TABLE: test_mv12")
+function: assert_equal_result('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', 'SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;')
+
+-- Check the complete result, including rows beyond the original LIMIT 3.
+SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;
+
+-- Require the mixed-partition MV and Hive compensation path, without fixing an empty-branch pruning shape.
+function: print_hit_materialized_view('SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', 'test_mv1', 'UNION', 'TABLE: t2')
+
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
+} END CLEANUP
+>>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))

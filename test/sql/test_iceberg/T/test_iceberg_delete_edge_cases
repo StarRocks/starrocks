@@ -20,7 +20,7 @@ create external catalog hive_del_edge_${uuid0} PROPERTIES ("type"="hive",
 );
 
 create database iceberg_del_edge_${uuid0}.db_${uuid0};
-create database hive_del_edge_${uuid0}.hdb_${uuid0};
+create database hive_del_edge_${uuid0}.hdb_${uuid0} properties ("location" = "${storage_root}/del_edge_${uuid0}/hdb");
 set catalog iceberg_del_edge_${uuid0};
 use db_${uuid0};
 

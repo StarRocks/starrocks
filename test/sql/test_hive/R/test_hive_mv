@@ -1,12 +1,14 @@
 -- name: test_hive_mv
-create external catalog hive_mv_test_${uuid0} PROPERTIES ("type"="hive", "hive.metastore.uris"="${hive_metastore_uris}");
+function: create_catalog("hive_mv_test_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog hive_mv_test_${uuid0};
 -- result:
 -- !result
-create database hive_db_${uuid0};
+function: create_hive_database("hive_db_${uuid0}")
 -- result:
+None
 -- !result
 use hive_db_${uuid0};
 -- result:
@@ -46,6 +48,7 @@ select max(k1) from mv1 group by k3 having k3 = '2021-02-01';
 -- result:
 2
 -- !result
+<<<<<<< HEAD
 select /*+set_var(low_cardinality_optimize_v2 = false) */ max(k1) from mv1 group by k3 having k3 = '2021-02-01';
 -- result:
 2
@@ -65,3 +68,12 @@ drop catalog hive_mv_test_${uuid0};
 set catalog default_catalog;
 -- result:
 -- !result
+=======
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.hive_mv_${uuid0} force;
+drop table if exists hive_mv_test_${uuid0}.hive_db_${uuid0}.t1 force;
+drop database if exists hive_mv_test_${uuid0}.hive_db_${uuid0} force;
+drop catalog if exists hive_mv_test_${uuid0};
+} END CLEANUP
+>>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
