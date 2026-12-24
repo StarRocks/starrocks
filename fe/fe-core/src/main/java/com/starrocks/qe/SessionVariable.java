@@ -620,6 +620,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_JSON_V2_REWRITE = "cbo_json_v2_rewrite";
     public static final String CBO_JSON_V2_DICT_OPT = "cbo_json_v2_dict_opt";
     public static final String CBO_VARIANT_PATH_REWRITE = "cbo_variant_path_rewrite";
+    // An explicit cast to DECIMAL(p, s) gives NULL (or the overflow error with ERROR_IF_OVERFLOW) for a value with
+    // more than p digits. Off keeps the former behavior, which checks only the range of the storage type.
+    public static final String ENABLE_DECIMAL_CAST_PRECISION_CHECK = "enable_decimal_cast_precision_check";
 
     public static final String CBO_DISABLED_RULES = "cbo_disabled_rules";
 
@@ -1773,6 +1776,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = CBO_VARIANT_PATH_REWRITE)
     private boolean cboVariantPathRewrite = false;
+
+    @VarAttr(name = ENABLE_DECIMAL_CAST_PRECISION_CHECK)
+    private boolean enableDecimalCastPrecisionCheck = true;
 
     @VarAttr(name = ENABLE_SPLIT_TOPN_AGG)
     private boolean enableSplitTopNAgg = true;
@@ -7170,6 +7176,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableVariantPathRewrite(boolean enableVariantPathRewrite) {
         this.cboVariantPathRewrite = enableVariantPathRewrite;
+    }
+
+    public boolean isEnableDecimalCastPrecisionCheck() {
+        return enableDecimalCastPrecisionCheck;
+    }
+
+    public void setEnableDecimalCastPrecisionCheck(boolean enableDecimalCastPrecisionCheck) {
+        this.enableDecimalCastPrecisionCheck = enableDecimalCastPrecisionCheck;
     }
 
     public boolean isEnableDropTableCheckMvDependency() {

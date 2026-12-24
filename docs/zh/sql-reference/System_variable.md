@@ -652,6 +652,13 @@ FROM test;
 - 默认值：true
 - 引入版本：v3.5.1
 
+### enable_decimal_cast_precision_check
+
+* 描述：显式 `CAST` 为 `DECIMAL(p, s)` 时是否检查精度 `p`。启用时，位数超过 `p`、但 DECIMAL 的存储类型仍能容纳的值会转换为 NULL，与超出存储类型范围的值相同；在 SQL 模式 `ERROR_IF_OVERFLOW` 下则报溢出错误。显式 CAST 中 ARRAY、MAP 或 STRUCT 内的 DECIMAL 元素同样适用。例如 `CAST('99999' AS DECIMAL(3, 0))` 和 `CAST(1234567.89 AS DECIMAL(5, 2))` 都返回 NULL。INSERT 或导入时为匹配目标列而加入的隐式转换不受影响：位数过多的值仍然无法通过该列的范围检查。设置为 `false` 时与以前一样只检查存储类型的范围，此时这类 CAST 原样返回该值。
+* 默认值：true
+* 类型：Boolean
+* 引入版本：-
+
 ### enable_delta_lake_function_predicate_pruning
 
 * 描述：对 Delta Lake 表列取函数后的谓词，是否用于跳过数据文件。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而通过分区值和文件列统计信息跳过文件，并通过 Parquet row group 的列统计信息跳过 row group。适用于 `enable_iceberg_function_predicate_pruning` 中列出的字符串函数及日期或日期时间列上的函数。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
