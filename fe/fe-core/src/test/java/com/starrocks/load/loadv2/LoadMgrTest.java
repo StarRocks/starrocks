@@ -337,13 +337,16 @@ public class LoadMgrTest {
         Config.label_keep_max_second = -1;
         try {
             loadManager = newLoadMgrWithFinishedJobs(System.currentTimeMillis(), 4);
-            LoadJob failing = loadManager.idToLoadJob.get(2L);
+            Map<Long, LoadJob> idToLoadJob = Deencapsulation.getField(loadManager, "idToLoadJob");
+            LoadJob failing = idToLoadJob.get(2L);
             failRemovalOf(loadManager, failing);
 
             loadManager.removeOldLoadJob();
 
-            Assertions.assertTrue(loadManager.idToLoadJob.isEmpty());
-            Map<String, List<LoadJob>> labelToLoadJobs = loadManager.dbIdToLabelToLoadJobs.get(1L);
+            Assertions.assertTrue(idToLoadJob.isEmpty());
+            Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToLoadJobs =
+                    Deencapsulation.getField(loadManager, "dbIdToLabelToLoadJobs");
+            Map<String, List<LoadJob>> labelToLoadJobs = dbIdToLabelToLoadJobs.get(1L);
             Assertions.assertEquals(Set.of("lh_job2"), labelToLoadJobs.keySet());
             Assertions.assertEquals(List.of(failing), labelToLoadJobs.get("lh_job2"));
             Assertions.assertEquals(1L, MetricRepo.COUNTER_LOAD_CLEANUP_FAILED.getValue().longValue());
@@ -371,12 +374,13 @@ public class LoadMgrTest {
         try {
             // six finished jobs, the oldest finished 6 s ago: the two to remove are jobs 1 and 2
             loadManager = newLoadMgrWithFinishedJobs(System.currentTimeMillis(), 6);
-            failRemovalOf(loadManager, loadManager.idToLoadJob.get(1L));
+            Map<Long, LoadJob> idToLoadJob = Deencapsulation.getField(loadManager, "idToLoadJob");
+            failRemovalOf(loadManager, idToLoadJob.get(1L));
 
             loadManager.removeOldLoadJob();
 
             // exactly two have left idToLoadJob: the one that failed and the one after it
-            Assertions.assertEquals(Set.of(3L, 4L, 5L, 6L), loadManager.idToLoadJob.keySet());
+            Assertions.assertEquals(Set.of(3L, 4L, 5L, 6L), idToLoadJob.keySet());
             Assertions.assertEquals(1L, MetricRepo.COUNTER_LOAD_CLEANUP_FAILED.getValue().longValue());
         } finally {
             Config.label_keep_max_second = origLabelKeepMaxSecond;
@@ -407,11 +411,12 @@ public class LoadMgrTest {
                 }
             };
             loadManager = newLoadMgrWithFinishedJobs(System.currentTimeMillis(), 2);
-            failRemovalOf(loadManager, loadManager.idToLoadJob.get(1L));
+            Map<Long, LoadJob> idToLoadJob = Deencapsulation.getField(loadManager, "idToLoadJob");
+            failRemovalOf(loadManager, idToLoadJob.get(1L));
 
             loadManager.removeOldLoadJob();
 
-            Assertions.assertTrue(loadManager.idToLoadJob.isEmpty());
+            Assertions.assertTrue(idToLoadJob.isEmpty());
             Assertions.assertEquals(0L, MetricRepo.COUNTER_LOAD_CLEANUP_FAILED.getValue().longValue());
         } finally {
             Config.label_keep_max_second = origLabelKeepMaxSecond;
@@ -428,7 +433,9 @@ public class LoadMgrTest {
                 throw new IllegalStateException("injected failure");
             }
         };
-        loadMgr.dbIdToLabelToLoadJobs.get(job.getDbId()).put(job.getLabel(), brokenList);
+        Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToLoadJobs =
+                Deencapsulation.getField(loadMgr, "dbIdToLabelToLoadJobs");
+        dbIdToLabelToLoadJobs.get(job.getDbId()).put(job.getLabel(), brokenList);
     }
 
     @Test
