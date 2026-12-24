@@ -151,6 +151,8 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         for each_resource in self.resource:
             self.drop_resource(each_resource)
 
+        self.remove_default_warehouses()
+
         res = None
         if record_mode:
             # save case result into db

@@ -1,18 +1,11 @@
 -- name: test_transparent_mv_hive @slow
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
-
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 set new_planner_optimize_timeout=10000;
 set enable_materialized_view_transparent_union_rewrite = true;
 -- create hive table
 set catalog mv_hive_${uuid0};
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 use mv_hive_db_${uuid0};
 
 CREATE TABLE t1 (
@@ -356,10 +349,11 @@ SELECT dt,sum(num) FROM test_mv1 where date_trunc('month', dt) ='2020-06-01' GRO
 SELECT dt,sum(num) FROM test_mv1 where date_trunc('month', dt) ='2020-07-01' GROUP BY dt order by 1, 2 limit 3;
 SELECT dt,sum(num) FROM test_mv1 GROUP BY dt order by 1, 2 limit 3;
 
-drop materialized view default_catalog.db_${uuid0}.test_mv1;
-drop materialized view default_catalog.db_${uuid0}.test_mv10;
-drop materialized view default_catalog.db_${uuid0}.test_mv12;
-
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
-drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
+} END CLEANUP
