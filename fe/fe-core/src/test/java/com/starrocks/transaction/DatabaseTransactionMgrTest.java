@@ -138,6 +138,10 @@ import static org.mockito.Mockito.spy;
 
 public class DatabaseTransactionMgrTest {
 
+    // The WRITE lock holder signals latchLock, then waits up to 5 seconds for latchUnlock.
+    // Keep the acquisition timeout positive but well below that limit when testing contention.
+    private static final long CONTENDED_LOCK_TIMEOUT_MS = 10L;
+
     private static FakeEditLog fakeEditLog;
     private static FakeGlobalStateMgr fakeGlobalStateMgr;
     private static FakeTransactionIDGenerator fakeTransactionIDGenerator;
@@ -2680,7 +2684,8 @@ public class DatabaseTransactionMgrTest {
         latchLock.await();
         // now the locker is held by the lockThread
         StarRocksException exception = Assertions.assertThrows(StarRocksException.class,
-                () -> masterTransMgr.finishTransaction(GlobalStateMgrTestUtil.testDbId1, transactionId, null, 1000L));
+                () -> masterTransMgr.finishTransaction(GlobalStateMgrTestUtil.testDbId1, transactionId, null,
+                        CONTENDED_LOCK_TIMEOUT_MS));
         Assertions.assertEquals(ErrorCode.ERR_LOCK_ERROR, exception.getErrorCode());
         latchUnlock.countDown();
 
@@ -2786,7 +2791,7 @@ public class DatabaseTransactionMgrTest {
         // WRITE lock is held — canTxnFinished should time out and throw ERR_LOCK_ERROR
         Assertions.assertThrows(LockTimeoutException.class,
                 () -> masterTransMgr.canTxnFinished(txnState, Sets.newHashSet(), null,
-                        Config.finish_transaction_default_lock_timeout_ms));
+                        CONTENDED_LOCK_TIMEOUT_MS));
 
         latchUnlock.countDown();
         lockThread.join();
