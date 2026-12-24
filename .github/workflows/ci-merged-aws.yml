@@ -1,18 +1,23 @@
 name: MERGE PIPELINE (AWS)
 
-# The image promotion of the merge pipeline on AWS: the dev-env image of a merged pull request that changes thirdparty/ becomes main-latest in ECR,
-# as elastic-update-image.sh does on Aliyun, and the multi-arch build is started on the Jenkins of AWS (StarRocks-Dev-Env-Image: main-YYYYMMDD,
-# latest and main-latest, built from origin/main, pushed to ECR and not to Docker Hub). The other jobs of the merge pipeline are in ci-merged.yml;
-# its job thirdparty-update-image still renames the image in the Aliyun registry, for what reads it there.
+# The image promotion of the merge pipeline on AWS: the dev-env image of a merged pull request that changes thirdparty/ becomes main-latest in ECR
+# (on main) or <x.y>-latest (on a release branch branch-X.Y), as elastic-update-image.sh does on Aliyun, and the multi-arch build is started on the
+# Jenkins of AWS (StarRocks-Dev-Env-Image, built from origin/<branch>, pushed to ECR and not to Docker Hub; for main: main-YYYYMMDD, latest and
+# main-latest). The other jobs of the merge pipeline are in ci-merged.yml; its job thirdparty-update-image still renames the image in the Aliyun
+# registry, for what reads it there.
 #
-# The image <branch>-<pr> exists because the pipeline of the pull request (ci-pipeline.yml, thirdparty-update) builds it. A merge whose image
-# was not built stops at "not in ECR".
+# The image <branch>-<pr> exists because the pipeline of the pull request (ci-pipeline.yml on main, ci-pipeline-branch.yml on a release branch,
+# job thirdparty-update) builds it. A merge whose image was not built stops at "not in ECR".
 #
-# Only main: a push runs the file of the branch that was pushed, and the release branches have no copy of it.
+# A push runs the file of the branch that was pushed: each release branch has its own copy (branch-4.2, 4.1, 4.0 got theirs by hand). The pattern
+# below does nothing on main; it is for the copy a new release branch gets when it is cut from main, which then runs for that branch with no
+# change. Such a branch must also be added to the trust of the role (qa-infra ci_promote_sr_branches) before its first merge. The three-digit
+# branches are image-rebuild-three-digit.yml's.
 on:
   push:
     branches:
       - main
+      - "branch-[0-9]+.[0-9]+"
   workflow_dispatch:
     inputs:
       pr:
