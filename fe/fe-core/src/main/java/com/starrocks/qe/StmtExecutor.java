@@ -2129,11 +2129,12 @@ public class StmtExecutor {
                 context.getState().setOk(statisticsForAuditLog.returnedRows, 0, "");
             }
 
-            // A failed batch is still passed here so its statistics reach the audit log, but its
-            // elapsed time and exec stats must not feed the plan advisor.
-            boolean queryFailed = batch.getStatus() != null && batch.getInternalErrorCode() != null;
+            // A failed query may still deliver statistics for the audit log, but its elapsed time and exec
+            // stats must not feed the plan advisor.
+            Status execStatus = coord != null ? coord.getExecStatus() : Status.OK;
+            boolean queryFailed = execStatus != null && !execStatus.ok();
             if (queryFailed) {
-                handleTuningGuidesOfFailedQuery(batch.getStatus());
+                handleTuningGuidesOfFailedQuery(execStatus);
             }
 
             if (null == statisticsForAuditLog) {
@@ -2189,6 +2190,9 @@ public class StmtExecutor {
             return;
         }
         PlanTuningAdvisor.getInstance().removeOptimizedQueryRecord(context.getQueryId());
+        if (status == null) {
+            return;
+        }
         TStatusCode code = status.getErrorCode();
         if (code != TStatusCode.MEM_LIMIT_EXCEEDED && code != TStatusCode.MEM_ALLOC_FAILED) {
             return;

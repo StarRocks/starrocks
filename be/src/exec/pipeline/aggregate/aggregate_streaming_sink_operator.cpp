@@ -195,11 +195,6 @@ Status AggregateStreamingSinkOperator::_push_chunk_by_force_preaggregation(Runti
     return Status::OK();
 }
 
-<<<<<<< HEAD
-Status AggregateStreamingSinkOperator::_push_chunk_by_selective_preaggregation(const ChunkPtr& chunk,
-                                                                               const size_t chunk_size,
-                                                                               bool need_build) {
-=======
 // FORCE_PREAGGREGATION keeps every group it sees. When the groups are spread across instances, every instance builds a
 // hash table of nearly all groups, which can run the BE out of memory. Bound it: up to the limited memory budget the
 // table grows freely; beyond it, it grows only while AUTO's reduction test would grow it, and otherwise is handed to
@@ -244,9 +239,9 @@ void AggregateStreamingSinkOperator::_hand_off_hash_table_if_needed() {
     _aggregator->set_streaming_all_states(true);
 }
 
-Status AggregateStreamingSinkOperator::_push_chunk_by_selective_preaggregation(
-        const ChunkPtr& chunk, const size_t chunk_size, bool need_build, std::optional<size_t> precomputed_zero_count) {
->>>>>>> e9a008c ([BugFix] Bound FORCE_PREAGGREGATION hash tables so scattered keys cannot OOM (#88178))
+Status AggregateStreamingSinkOperator::_push_chunk_by_selective_preaggregation(const ChunkPtr& chunk,
+                                                                               const size_t chunk_size,
+                                                                               bool need_build) {
     TRY_CATCH_ALLOC_SCOPE_START();
     if (need_build) {
         SCOPED_TIMER(_aggregator->agg_compute_timer());
