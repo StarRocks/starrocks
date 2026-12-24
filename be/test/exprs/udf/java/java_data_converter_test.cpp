@@ -182,6 +182,33 @@ TEST_F(DataConverterTest, cast_to_jval) {
     }
 }
 
+// A primitive parameter (is_boxed = false) takes the value itself, in the jvalue member of its Java type.
+TEST_F(DataConverterTest, cast_to_primitive_jval) {
+    auto value_of = [](LogicalType type, const Datum& datum) -> StatusOr<jvalue> {
+        auto column = ColumnHelper::create_column(TypeDescriptor(type), true);
+        column->append_datum(datum);
+        return cast_to_jvalue(TypeDescriptor(type), false, column.get(), 0);
+    };
+    ASSIGN_OR_ASSERT_FAIL(jvalue v, value_of(TYPE_BOOLEAN, Datum(static_cast<uint8_t>(1))));
+    EXPECT_EQ(JNI_TRUE, v.z);
+    ASSIGN_OR_ASSERT_FAIL(v, value_of(TYPE_TINYINT, Datum(static_cast<int8_t>(-8))));
+    EXPECT_EQ(-8, v.b);
+    ASSIGN_OR_ASSERT_FAIL(v, value_of(TYPE_SMALLINT, Datum(static_cast<int16_t>(-16))));
+    EXPECT_EQ(-16, v.s);
+    ASSIGN_OR_ASSERT_FAIL(v, value_of(TYPE_INT, Datum(static_cast<int32_t>(-32))));
+    EXPECT_EQ(-32, v.i);
+    ASSIGN_OR_ASSERT_FAIL(v, value_of(TYPE_BIGINT, Datum(static_cast<int64_t>(-64))));
+    EXPECT_EQ(-64, v.j);
+    ASSIGN_OR_ASSERT_FAIL(v, value_of(TYPE_FLOAT, Datum(1.5f)));
+    EXPECT_EQ(1.5f, v.f);
+    ASSIGN_OR_ASSERT_FAIL(v, value_of(TYPE_DOUBLE, Datum(2.5)));
+    EXPECT_EQ(2.5, v.d);
+
+    auto status = value_of(TYPE_LARGEINT, Datum(static_cast<int128_t>(1))).status();
+    EXPECT_TRUE(status.is_not_supported());
+    EXPECT_NE(std::string::npos, status.message().find("primitive Java parameter for type"));
+}
+
 TEST_F(DataConverterTest, convert_to_boxed_array) {
     std::vector<LogicalType> types = {TYPE_SMALLINT, TYPE_INT, TYPE_BIGINT, TYPE_VARCHAR};
     FunctionContext context;

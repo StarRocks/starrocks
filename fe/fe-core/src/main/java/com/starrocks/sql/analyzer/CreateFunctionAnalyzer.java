@@ -19,6 +19,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.primitives.Primitives;
 import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionName;
@@ -218,9 +219,9 @@ public class CreateFunctionAnalyzer {
             ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
                     "'" + CreateFunctionStmt.STRICT_KEY + "' must be 'true' or 'false', but was '" + value + "'");
         }
-        if (!stmt.isScalar()) {
+        if ("true".equalsIgnoreCase(stmt.getProperties().get(CreateFunctionStmt.IS_ANALYTIC_NAME))) {
             ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
-                    "'" + CreateFunctionStmt.STRICT_KEY + "' = 'true' is only supported for scalar functions");
+                    "'" + CreateFunctionStmt.STRICT_KEY + "' = 'true' is not supported for window functions");
         }
         return true;
     }
@@ -423,16 +424,19 @@ public class CreateFunctionAnalyzer {
         Method method = mainClass.getMethod(CreateFunctionStmt.EVAL_METHOD_NAME, true);
         mainClass.checkMethodNonStaticAndPublic(method);
         mainClass.checkArgumentCount(method, argsDef.getArgTypes().length, argsDef.isVariadic());
-        mainClass.checkScalarReturnUdfType(method, returnType.getType());
+        if (!argsDef.isVariadic() && method.getReturnType().isPrimitive()) {
+            mainClass.checkPrimitiveScalarUdfType(method, returnType.getType(), method.getReturnType(),
+                    CreateFunctionStmt.RETURN_FIELD_NAME);
+        } else {
+            mainClass.checkScalarReturnUdfType(method, returnType.getType());
+        }
 
         // Validate parameter types
         if (argsDef.isVariadic()) {
             mainClass.checkVarargsScalarParameters(method, argsDef.getArgTypes());
         } else {
             for (int i = 0; i < method.getParameters().length; i++) {
-                Parameter p = method.getParameters()[i];
-                mainClass.checkScalarUdfType(method, argsDef.getArgTypes()[i], p.getType(),
-                        p.getParameterizedType(), p.getName());
+                mainClass.checkParamUdfType(method, argsDef.getArgTypes()[i], method.getParameters()[i]);
             }
         }
     }
@@ -652,9 +656,7 @@ public class CreateFunctionAnalyzer {
                 mainClass.checkVarargsParameters(method, argsDef.getArgTypes(), 0);
             } else {
                 for (int i = 0; i < method.getParameters().length; i++) {
-                    Parameter p = method.getParameters()[i];
-                    mainClass.checkScalarUdfType(method, argsDef.getArgTypes()[i], p.getType(),
-                            p.getParameterizedType(), p.getName());
+                    mainClass.checkParamUdfType(method, argsDef.getArgTypes()[i], method.getParameters()[i]);
                 }
             }
         }
@@ -835,10 +837,14 @@ public class CreateFunctionAnalyzer {
         }
 
         private void checkParamUdfType(Method method, Type expType, Parameter p) {
-            // UDAF/UDTF args go through this path; STRUCT support requires the formal
-            // generic Java type for record-class binding, so delegate to the same recursive
-            // scalar/array/map/struct validator used by scalar UDF.
-            checkScalarUdfType(method, expType, p.getType(), p.getParameterizedType(), p.getName());
+            // A parameter that takes a SQL argument, of a function that is not variadic. It may have a primitive
+            // type (int for INT, ...). Otherwise STRUCT support requires the formal generic Java type for
+            // record-class binding, so delegate to the recursive scalar/array/map/struct validator.
+            if (p.getType().isPrimitive()) {
+                checkPrimitiveScalarUdfType(method, expType, p.getType(), p.getName());
+            } else {
+                checkScalarUdfType(method, expType, p.getType(), p.getParameterizedType(), p.getName());
+            }
         }
 
         private void checkReturnUdfType(Method method, Type expType) {
@@ -855,6 +861,19 @@ public class CreateFunctionAnalyzer {
             // parameterized type at the call site (see checkParamUdfType for UDAF and the
             // direct checkScalarUdfType call for UDTF in analyzeStarrocksJarUdtf).
             checkScalarUdfType(method, expType, ptype, ptype, pname);
+        }
+
+        // int for INT, double for DOUBLE, ...: for a parameter that takes a SQL argument (and the return value of a
+        // scalar UDF), when the function is not variadic.
+        private void checkPrimitiveScalarUdfType(Method method, Type expType, Class<?> ptype, String pname) {
+            Class<?> cls = expType instanceof ScalarType
+                    ? PRIMITIVE_TYPE_TO_JAVA_CLASS_TYPE.get(((ScalarType) expType).getPrimitiveType()) : null;
+            if (cls == null || !cls.equals(Primitives.wrap(ptype))) {
+                ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                        String.format("UDF class '%s' method '%s' parameter %s[%s] type does not match %s",
+                                clazz.getCanonicalName(), method.getName(), pname, ptype.getName(),
+                                cls == null ? expType.toSql() : cls.getCanonicalName()));
+            }
         }
 
         private void checkScalarReturnUdfType(Method method, Type expType) {

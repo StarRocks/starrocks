@@ -19,6 +19,7 @@ import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Type;
 
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
 
@@ -37,6 +38,7 @@ import static org.objectweb.asm.Opcodes.ICONST_0;
 import static org.objectweb.asm.Opcodes.IF_ICMPGE;
 import static org.objectweb.asm.Opcodes.ILOAD;
 import static org.objectweb.asm.Opcodes.INTEGER;
+import static org.objectweb.asm.Opcodes.INVOKESTATIC;
 import static org.objectweb.asm.Opcodes.INVOKEVIRTUAL;
 import static org.objectweb.asm.Opcodes.ISTORE;
 import static org.objectweb.asm.Opcodes.RETURN;
@@ -112,21 +114,18 @@ public class CallStubGenerator {
             }
         }
 
-        // Original non-varargs implementation (unchanged).
+        // Non-varargs. A primitive parameter (int, ...) gets a column of its boxed type and is unboxed for the
+        // call: the BE passes no NULL to it, since it skips such rows of a strict function and fails any other.
         private void genNonVarargs() {
             final Parameter[] parameters = udafUpdate.getParameters();
             StringBuilder desc = new StringBuilder("(");
             desc.append("I");
             desc.append(Type.getDescriptor(udafClazz));
             for (int i = 0; i < parameters.length; i++) {
-                final Class<?> type = parameters[i].getType();
-                if (type.isPrimitive()) {
-                    throw new UnsupportedOperationException("Unsupported Primitive Type:" + type.getTypeName());
-                }
                 if (i > 0) {
                     desc.append("[");
                 }
-                desc.append(Type.getDescriptor(type));
+                desc.append(Type.getDescriptor(boxed(parameters[i].getType())));
             }
 
             final Class<?> returnType = udafUpdate.getReturnType();
@@ -165,6 +164,7 @@ public class CallStubGenerator {
                 batchCall.visitVarInsn(ALOAD, i);
                 batchCall.visitVarInsn(ILOAD, iIdx);
                 batchCall.visitInsn(AALOAD);
+                unbox(batchCall, parameters[i - 2].getType());
             }
 
             batchCall.visitMethodInsn(INVOKEVIRTUAL, Type.getInternalName(udafClazz), udafUpdate.getName(),
@@ -181,7 +181,8 @@ public class CallStubGenerator {
             final Label l5 = new Label();
             batchCall.visitLabel(l5);
             int callStubInputParameters = 3 + parameters.length;
-            batchCall.visitMaxs(callStubInputParameters, callStubInputParameters + 1);
+            // An unboxed long or double takes two stack slots.
+            batchCall.visitMaxs(callStubInputParameters + parameters.length, callStubInputParameters + 1);
             batchCall.visitEnd();
         }
 
@@ -298,6 +299,27 @@ public class CallStubGenerator {
         return generateCallStubV(clazz, method, 0);
     }
 
+    // Integer for int, ...; any other class is returned as it is.
+    private static Class<?> boxed(Class<?> type) {
+        return type.isPrimitive() ? MethodType.methodType(type).wrap().returnType() : type;
+    }
+
+    // Integer on the stack -> int, by Integer.intValue(). Nothing for a class that is not primitive.
+    private static void unbox(MethodVisitor mv, Class<?> type) {
+        if (type.isPrimitive()) {
+            mv.visitMethodInsn(INVOKEVIRTUAL, Type.getInternalName(boxed(type)), type.getName() + "Value",
+                    Type.getMethodDescriptor(Type.getType(type)), false);
+        }
+    }
+
+    // int on the stack -> Integer, by Integer.valueOf(int). Nothing for a class that is not primitive.
+    private static void box(MethodVisitor mv, Class<?> type) {
+        if (type.isPrimitive()) {
+            mv.visitMethodInsn(INVOKESTATIC, Type.getInternalName(boxed(type)), "valueOf",
+                    Type.getMethodDescriptor(Type.getType(boxed(type)), Type.getType(type)), false);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Scalar UDF batch-evaluate stub generator
     //
@@ -340,25 +362,20 @@ public class CallStubGenerator {
             }
         }
 
-        // Original non-varargs implementation (unchanged).
+        // Non-varargs. A primitive parameter (int, ...) gets a column of its boxed type and is unboxed for the
+        // call: the BE passes no NULL to it, since it skips such rows of a strict function and fails any other.
+        // A primitive return value is boxed.
         private void genNonVarargs() {
             final Parameter[] parameters = udfEvaluate.getParameters();
             StringBuilder desc = new StringBuilder("(");
             desc.append("I");
             desc.append(Type.getDescriptor(udfClazz));
             for (Parameter parameter : parameters) {
-                final Class<?> type = parameter.getType();
-                if (type.isPrimitive()) {
-                    throw new UnsupportedOperationException("Unsupported Primitive Type:" + type.getTypeName());
-                }
                 desc.append("[");
-                desc.append(Type.getDescriptor(type));
+                desc.append(Type.getDescriptor(boxed(parameter.getType())));
             }
 
-            final Class<?> returnType = udfEvaluate.getReturnType();
-            if (returnType.isPrimitive()) {
-                throw new UnsupportedOperationException("Unsupported return Type:" + returnType.getTypeName());
-            }
+            final Class<?> returnType = boxed(udfEvaluate.getReturnType());
             desc.append(")");
             desc.append("[").append(Type.getDescriptor(returnType));
 
@@ -400,10 +417,12 @@ public class CallStubGenerator {
                 batchCall.visitVarInsn(ALOAD, i + padding);
                 batchCall.visitVarInsn(ILOAD, iIndex);
                 batchCall.visitInsn(AALOAD);
+                unbox(batchCall, parameters[i].getType());
             }
 
             batchCall.visitMethodInsn(INVOKEVIRTUAL, Type.getInternalName(udfClazz), udfEvaluate.getName(),
                     Type.getMethodDescriptor(udfEvaluate), false);
+            box(batchCall, udfEvaluate.getReturnType());
             batchCall.visitInsn(AASTORE);
 
             final Label l5 = new Label();
@@ -420,7 +439,8 @@ public class CallStubGenerator {
             batchCall.visitLabel(l6);
             batchCall.visitLocalVariable("i", "I", null, l2, l3, iIndex);
             batchCall.visitLocalVariable("res", Type.getDescriptor(returnType), null, l1, l6, resIndex);
-            batchCall.visitMaxs(iIndex + 1, iIndex + 1);
+            // An unboxed long or double takes two stack slots.
+            batchCall.visitMaxs(iIndex + 1 + parameters.length, iIndex + 1);
             batchCall.visitEnd();
         }
 

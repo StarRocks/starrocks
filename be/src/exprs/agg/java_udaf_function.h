@@ -34,6 +34,7 @@
 #include "exprs/udf/java/java_udf.h"
 #include "exprs/udf/java/java_udf_context.h"
 #include "exprs/udf/java/java_udf_reflection.h"
+#include "exprs/udf/udf_strict.h"
 #include "gutil/casts.h"
 #include "jni.h"
 #include "types/logical_type.h"
@@ -129,35 +130,12 @@ public:
         auto rets =
                 helper.batch_call(ctx, udf_ctxs->handle.handle(), udf_ctxs->ctx->create->method.handle(), batch_size);
         RETURN_IF_UNLIKELY_NULL(rets, (void)0);
-        // 1.2 convert input as input array
-        int num_cols = ctx->get_num_args();
-        std::vector<jobject> args;
-        DeferOp defer = DeferOp([&]() {
-            // clean up arrays
-            for (auto& arg : args) {
-                if (arg) {
-                    env->DeleteLocalRef(arg);
-                }
-            }
-        });
-        args.emplace_back(rets);
-        std::vector<const Column*> raw_input_ptrs(src.size());
-        for (int i = 0; i < src.size(); ++i) {
-            raw_input_ptrs[i] = src[i].get();
+        LOCAL_REF_GUARD_ENV(env, rets);
+        // 2 update the states with the rows to update; the states of the other rows are serialized as created
+        auto rows = rows_to_update(ctx, src, batch_size);
+        if (!rows.has_value() || (rows->size() > 0 && !update_for_serialize(ctx, env, udf_ctxs, rets, src, *rows))) {
+            return;
         }
-        std::vector<jobject> arg_type_descs;
-        arg_type_descs.reserve(udf_ctxs->ctx->update_arg_type_descs.size());
-        for (const auto& gref : udf_ctxs->ctx->update_arg_type_descs) {
-            arg_type_descs.emplace_back(gref.handle());
-        }
-        auto st = JavaDataTypeConverter::convert_to_boxed_array(ctx, raw_input_ptrs.data(), num_cols, batch_size, &args,
-                                                                &arg_type_descs);
-        SET_FUNCTION_CONTEXT_ERR(st, ctx);
-        RETURN_IF_UNLIKELY(!st.ok(), (void)0);
-
-        // 2 batch call update
-        helper.batch_update_state(ctx, udf_ctxs->handle.handle(), udf_ctxs->ctx->update->method.handle(), args.data(),
-                                  args.size());
         // 3 get serialize size
         auto serialize_szs =
                 (jintArray)helper.int_batch_call(ctx, rets, udf_ctxs->ctx->serialize_size->method.handle(), batch_size);
@@ -231,6 +209,15 @@ public:
 
     void update_batch(FunctionContext* ctx, size_t batch_size, size_t state_offset, const Column** columns,
                       AggDataPtr* states) const override {
+        auto rows = rows_to_update(ctx, as_columns(ctx, columns), batch_size);
+        if (!rows.has_value() || rows->size() == 0) {
+            return;
+        }
+        if (!rows->is_all()) {
+            // The rows that are left out are skipped like rows that are filtered out.
+            _update_batch_selectively(ctx, batch_size, state_offset, columns, states, rows->left_out());
+            return;
+        }
         auto& helper = JVMFunctionHelper::getInstance();
         auto* env = JVMHelper::getInstance().getEnv();
         auto* udf_ctxs = get_java_udaf_context(ctx);
@@ -255,6 +242,28 @@ public:
 
     void update_batch_selectively(FunctionContext* ctx, size_t batch_size, size_t state_offset, const Column** columns,
                                   AggDataPtr* states, const Filter& filter) const override {
+        auto rows = rows_to_update(ctx, as_columns(ctx, columns), batch_size);
+        if (!rows.has_value() || rows->size() == 0) {
+            return;
+        }
+        _update_batch_selectively(ctx, batch_size, state_offset, columns, states, rows->left_out_with(filter));
+    }
+
+    void update_batch_single_state(FunctionContext* ctx, size_t batch_size, const Column** columns,
+                                   AggDataPtr __restrict state) const override {
+        Columns args = as_columns(ctx, columns);
+        auto rows = rows_to_update(ctx, args, batch_size);
+        if (!rows.has_value() || rows->size() == 0) {
+            return;
+        }
+        Columns selected = select_udf_arguments(*rows, args);
+        std::vector<const Column*> selected_ptrs = raw_pointers(selected);
+        _update_batch_single_state(ctx, rows->size(), selected_ptrs.data(), state);
+    }
+
+    // update() for the rows that `filter` does not mark (filter[i] == 0).
+    void _update_batch_selectively(FunctionContext* ctx, size_t batch_size, size_t state_offset, const Column** columns,
+                                   AggDataPtr* states, const Filter& filter) const {
         auto* env = JVMHelper::getInstance().getEnv();
         auto& helper = JVMFunctionHelper::getInstance();
         auto* udf_ctxs = get_java_udaf_context(ctx);
@@ -277,8 +286,10 @@ public:
         }
     }
 
-    void update_batch_single_state(FunctionContext* ctx, size_t batch_size, const Column** columns,
-                                   AggDataPtr __restrict state) const override {
+    // update() for every row of `columns` into one state. update_batch_single_state() calls it after dealing
+    // with the NULL arguments.
+    virtual void _update_batch_single_state(FunctionContext* ctx, size_t batch_size, const Column** columns,
+                                            AggDataPtr __restrict state) const {
         auto& helper = JVMFunctionHelper::getInstance();
         auto* udf_ctxs = get_java_udaf_context(ctx);
         DCHECK(udf_ctxs != nullptr);
@@ -523,6 +534,88 @@ public:
     }
 
     std::string get_name() const override { return "java_udaf"; }
+
+protected:
+    // The rows of `columns` to call update() with. On an error, sets it on `ctx` and returns nothing.
+    static std::optional<RowSelection> rows_to_update(FunctionContext* ctx, const Columns& columns, size_t num_rows) {
+        auto rows = get_java_udaf_context(ctx)->null_policy.select_rows(columns, num_rows);
+        if (!rows.ok()) {
+            ctx->set_error(std::string(rows.status().message()).c_str());
+            return std::nullopt;
+        }
+        return std::move(rows).value();
+    }
+
+    // Calls update() with the rows `rows` of `src`, the input of convert_to_serialize_format(), and their states
+    // from `rets`. Returns false, with the error set on `ctx`, if the input cannot be converted.
+    static bool update_for_serialize(FunctionContext* ctx, JNIEnv* env, JavaUDAFUniqueContext* udf_ctxs, jobject rets,
+                                     const Columns& src, const RowSelection& rows) {
+        jobject selected_states = nullptr;
+        LOCAL_REF_GUARD_ENV(env, selected_states);
+        if (!rows.is_all()) {
+            selected_states = select_objects(env, static_cast<jobjectArray>(rets), rows);
+            RETURN_IF_UNLIKELY_NULL(selected_states, false);
+        }
+        // args[0] is the states, which the caller or the guard above deletes; the defer deletes the others.
+        std::vector<jobject> args{selected_states != nullptr ? selected_states : rets};
+        DeferOp defer = DeferOp([&]() {
+            for (size_t i = 1; i < args.size(); ++i) {
+                if (args[i]) {
+                    env->DeleteLocalRef(args[i]);
+                }
+            }
+        });
+        Columns selected = select_udf_arguments(rows, src);
+        std::vector<const Column*> selected_ptrs = raw_pointers(selected);
+        auto arg_type_descs = _collect_update_arg_type_descs(udf_ctxs);
+        auto st = JavaDataTypeConverter::convert_to_boxed_array(ctx, selected_ptrs.data(), ctx->get_num_args(),
+                                                                rows.size(), &args, &arg_type_descs);
+        SET_FUNCTION_CONTEXT_ERR(st, ctx);
+        RETURN_IF_UNLIKELY(!st.ok(), false);
+        JVMFunctionHelper::getInstance().batch_update_state(
+                ctx, udf_ctxs->handle.handle(), udf_ctxs->ctx->update->method.handle(), args.data(), args.size());
+        return true;
+    }
+
+    // A new Object[] of the elements of `objects` for the rows `rows`.
+    static jobjectArray select_objects(JNIEnv* env, jobjectArray objects, const RowSelection& rows) {
+        jclass object_class = env->FindClass("java/lang/Object");
+        if (object_class == nullptr) {
+            return nullptr;
+        }
+        jobjectArray selected = env->NewObjectArray(static_cast<jsize>(rows.size()), object_class, nullptr);
+        env->DeleteLocalRef(object_class);
+        if (selected == nullptr) {
+            return nullptr;
+        }
+        const jsize num_rows = env->GetArrayLength(objects);
+        for (jsize i = 0, to = 0; i < num_rows; ++i) {
+            if (rows.contains(i)) {
+                jobject element = env->GetObjectArrayElement(objects, i);
+                env->SetObjectArrayElement(selected, to++, element);
+                env->DeleteLocalRef(element);
+            }
+        }
+        return selected;
+    }
+
+    static Columns as_columns(FunctionContext* ctx, const Column** columns) {
+        Columns result;
+        result.reserve(ctx->get_num_args());
+        for (int i = 0; i < ctx->get_num_args(); ++i) {
+            result.push_back(columns[i]->get_ptr());
+        }
+        return result;
+    }
+
+    static std::vector<const Column*> raw_pointers(const Columns& columns) {
+        std::vector<const Column*> ptrs;
+        ptrs.reserve(columns.size());
+        for (const auto& column : columns) {
+            ptrs.push_back(column.get());
+        }
+        return ptrs;
+    }
 };
 
 // Vectorized ("input"="arrow") Java UDAF. Isolates the arrow calling convention from the shared
@@ -537,8 +630,8 @@ public:
 
     // Single-state update: convert the whole batch to Arrow and invoke update(State, FieldVector...)
     // via com.starrocks.udf.ArrowUDFHelper.batchUpdateSingle over the C Data Interface.
-    void update_batch_single_state(FunctionContext* ctx, size_t batch_size, const Column** columns,
-                                   AggDataPtr __restrict state) const override {
+    void _update_batch_single_state(FunctionContext* ctx, size_t batch_size, const Column** columns,
+                                    AggDataPtr __restrict state) const override {
         auto& helper = JVMFunctionHelper::getInstance();
         auto* udf_ctxs = get_java_udaf_context(ctx);
         DCHECK(udf_ctxs != nullptr);
