@@ -1,0 +1,89 @@
+-- name: test_ivm_agg_implicit_argument_cast @cloud
+SET enable_materialized_view_rewrite = false;
+-- result:
+-- !result
+CREATE TABLE ic_dup (id INT NOT NULL, g INT, c CHAR(8), v VARCHAR(8))
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 2
+PROPERTIES ('replication_num' = '1', 'enable_change_data_capture' = 'true');
+-- result:
+-- !result
+CREATE TABLE ic_pk (id INT NOT NULL, g INT, c CHAR(8), v VARCHAR(8))
+PRIMARY KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 2
+PROPERTIES ('replication_num' = '1', 'enable_change_data_capture' = 'true');
+-- result:
+-- !result
+INSERT INTO ic_dup VALUES (1, 1, 'b', '1'), (2, 1, 'c', '2'), (3, 2, NULL, NULL), (4, 3, 'x', '9');
+-- result:
+-- !result
+INSERT INTO ic_pk VALUES (1, 1, 'b', '1'), (2, 1, 'c', '2'), (3, 2, NULL, NULL), (4, 3, 'x', '9');
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mv_ic_dup DISTRIBUTED BY HASH(g) BUCKETS 2 REFRESH DEFERRED MANUAL
+PROPERTIES ('refresh_mode' = 'INCREMENTAL')
+AS SELECT g, MIN(c) AS mn, MAX(c) AS mx, BITMAP_AGG(v) AS bm FROM ic_dup GROUP BY g;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mv_ic_pk DISTRIBUTED BY HASH(g) BUCKETS 2 REFRESH DEFERRED MANUAL
+PROPERTIES ('refresh_mode' = 'INCREMENTAL')
+AS SELECT g, MIN(c) AS mn, MAX(c) AS mx, BITMAP_AGG(v) AS bm FROM ic_pk GROUP BY g;
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW mv_ic_dup WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mv_ic_pk WITH SYNC MODE;
+CREATE VIEW ic_drift AS
+SELECT 'mv_ic_dup' AS mv, COUNT(*) AS drift FROM (
+  SELECT g, mn, mx, bm, SUM(n) AS n FROM (
+    SELECT g, mn, mx, BITMAP_TO_STRING(bm) AS bm, 1 AS n FROM mv_ic_dup
+    UNION ALL SELECT g, MIN(c), MAX(c), BITMAP_TO_STRING(BITMAP_AGG(v)), -1 FROM ic_dup GROUP BY g
+  ) u GROUP BY g, mn, mx, bm HAVING SUM(n) <> 0) d
+UNION ALL
+SELECT 'mv_ic_pk', COUNT(*) FROM (
+  SELECT g, mn, mx, bm, SUM(n) AS n FROM (
+    SELECT g, mn, mx, BITMAP_TO_STRING(bm) AS bm, 1 AS n FROM mv_ic_pk
+    UNION ALL SELECT g, MIN(c), MAX(c), BITMAP_TO_STRING(BITMAP_AGG(v)), -1 FROM ic_pk GROUP BY g
+  ) u GROUP BY g, mn, mx, bm HAVING SUM(n) <> 0) p;
+-- result:
+-- !result
+SELECT mv, drift FROM ic_drift ORDER BY mv;
+-- result:
+mv_ic_dup	0
+mv_ic_pk	0
+-- !result
+INSERT INTO ic_dup VALUES (5, 1, 'a', '3'), (6, 2, 'm', '4'), (7, 4, 'z', '5');
+-- result:
+-- !result
+INSERT INTO ic_pk VALUES (5, 1, 'a', '3'), (6, 2, 'm', '4'), (7, 4, 'z', '5');
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW mv_ic_dup WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mv_ic_pk WITH SYNC MODE;
+SELECT mv, drift FROM ic_drift ORDER BY mv;
+-- result:
+mv_ic_dup	0
+mv_ic_pk	0
+-- !result
+SELECT g, mn, mx, BITMAP_TO_STRING(bm) FROM mv_ic_dup ORDER BY g;
+-- result:
+1	a	c	1,2,3
+2	m	m	4
+3	x	x	9
+4	z	z	5
+-- !result
+UPDATE ic_pk SET c = 'd', v = '7' WHERE id = 5;
+-- result:
+-- !result
+DELETE FROM ic_pk WHERE id IN (2, 4);
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW mv_ic_pk WITH SYNC MODE;
+SELECT mv, drift FROM ic_drift ORDER BY mv;
+-- result:
+mv_ic_dup	0
+mv_ic_pk	0
+-- !result
+SELECT g, mn, mx, BITMAP_TO_STRING(bm) FROM mv_ic_pk ORDER BY g;
+-- result:
+1	b	d	1,7
+2	m	m	4
+4	z	z	5
+-- !result
