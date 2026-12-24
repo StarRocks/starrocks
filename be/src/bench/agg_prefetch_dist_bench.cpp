@@ -72,6 +72,7 @@
 #include <vector>
 
 #include "base/phmap/phmap.h"
+#include "column/binary_column.h"
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
 #include "column/vectorized_fwd.h"
@@ -403,6 +404,127 @@ static void RegisterArgs(benchmark::Benchmark* b) {
 
 BENCHMARK(BM_PrefetchProbe)->Apply(RegisterArgs)->Unit(benchmark::kMillisecond);
 BENCHMARK(BM_PrefetchProbeSet)->Apply(RegisterArgs)->Unit(benchmark::kMillisecond);
+
+namespace {
+
+std::vector<Columns> make_url_chunks(size_t num_rows, size_t distinct_urls, uint64_t seed) {
+    std::vector<std::string> universe(distinct_urls);
+    for (size_t i = 0; i < distinct_urls; ++i) {
+        universe[i] = "https://example.yandex.ru/search/touch?text=clickbench_q23_url_" + std::to_string(i) +
+                      "&lr=213&clid=2270455";
+    }
+    std::mt19937_64 rng(seed);
+    std::uniform_int_distribution<size_t> dist(0, distinct_urls - 1);
+    const size_t num_chunks = (num_rows + kBenchChunkSize - 1) / kBenchChunkSize;
+    std::vector<Columns> chunks;
+    chunks.reserve(num_chunks);
+    for (size_t c = 0; c < num_chunks; ++c) {
+        auto col = BinaryColumn::create();
+        col->reserve(kBenchChunkSize, kBenchChunkSize * 80);
+        for (size_t i = 0; i < kBenchChunkSize; ++i) {
+            const std::string& s =
+                    (seed == 0) ? universe[(c * kBenchChunkSize + i) % distinct_urls] : universe[dist(rng)];
+            col->append(Slice(s));
+        }
+        chunks.push_back(Columns{std::move(col)});
+    }
+    return chunks;
+}
+
+} // namespace
+
+static void BM_SliceAggHashSet_Insert(benchmark::State& state) {
+    const int n = static_cast<int>(state.range(0));
+    std::vector<std::string> pool(n);
+    for (int i = 0; i < n; ++i) {
+        pool[i] = "str_key_value_" + std::to_string(i);
+    }
+    MemPool scratch;
+    for (auto _ : state) {
+        SliceAggHashSet<PhmapSeed1> set;
+        for (int i = 0; i < n; ++i) {
+            Slice s(pool[i].data(), pool[i].size());
+            set.insert(make_agg_slice_key<SliceWithHash32<PhmapSeed1>>(s, &scratch));
+        }
+        benchmark::DoNotOptimize(set);
+    }
+}
+BENCHMARK(BM_SliceAggHashSet_Insert)->Arg(1000)->Arg(100000)->Arg(1000000);
+
+// Sweeps L1D (1K-2K), L2 (8K-32K), and L3 (128K-512K) resident cache bands for
+// AggHashSetOfOneStringKey::build_set_prefetch.
+static void BM_SliceAggHashSet_PrefetchProbe_CacheBands(benchmark::State& state) {
+    CpuInfo::init();
+    const size_t target_size = static_cast<size_t>(state.range(0));
+    const double saved_ratio = config::agg_prefetch_l2_ratio;
+    const int32_t saved_dist = config::agg_hash_map_prefetch_dist;
+    config::agg_prefetch_l2_ratio = 0.0;
+    config::agg_hash_map_prefetch_dist = 16;
+
+    RuntimeProfile profile("q23_cache_band_bench");
+    AggStatistics agg_stat(&profile);
+    MemPool pool;
+    AggHashSetOfOneStringKey<SliceAggHashSet<PhmapSeed1>> wrapper(kBenchChunkSize, &agg_stat);
+
+    const auto prefill = make_url_chunks(target_size, target_size, 0);
+    for (const auto& cols : prefill) {
+        wrapper.build_hash_set(kBenchChunkSize, cols, &pool);
+    }
+    const size_t probe_rows = std::max<size_t>(target_size, 64 * 1024);
+    const auto probe_chunks = make_url_chunks(probe_rows, target_size, 0xBEEFCAFEULL);
+
+    int64_t total_rows = 0;
+    for (auto _ : state) {
+        for (const auto& cols : probe_chunks) {
+            wrapper.build_hash_set(kBenchChunkSize, cols, &pool);
+            total_rows += kBenchChunkSize;
+        }
+        benchmark::ClobberMemory();
+    }
+
+    const auto& cache_sizes = CpuInfo::get_cache_sizes();
+    if (cache_sizes.size() > static_cast<size_t>(CpuInfo::L3_CACHE)) {
+        state.counters["l1_bytes"] = static_cast<double>(cache_sizes[CpuInfo::L1_CACHE]);
+        state.counters["l2_bytes"] = static_cast<double>(cache_sizes[CpuInfo::L2_CACHE]);
+        state.counters["l3_bytes"] = static_cast<double>(cache_sizes[CpuInfo::L3_CACHE]);
+    }
+    state.counters["resident_slot_bytes"] =
+            static_cast<double>(wrapper.hash_set.capacity() * (sizeof(SliceWithHash32<PhmapSeed1>) + 1));
+    state.SetItemsProcessed(total_rows);
+
+    config::agg_prefetch_l2_ratio = saved_ratio;
+    config::agg_hash_map_prefetch_dist = saved_dist;
+}
+BENCHMARK(BM_SliceAggHashSet_PrefetchProbe_CacheBands)
+        ->Arg(1024)
+        ->Arg(2048)
+        ->Arg(8192)
+        ->Arg(32768)
+        ->Arg(131072)
+        ->Arg(524288);
+
+// Exercises SliceAggTwoLevelHashSet in the DRAM Q23 regime (~80% duplicate URLs across 16 subtables).
+static void BM_SliceAggTwoLevelHashSet_Q23_BuildAndProbe(benchmark::State& state) {
+    CpuInfo::init();
+    const size_t total_rows_per_iter = static_cast<size_t>(state.range(0));
+    const size_t distinct_urls = total_rows_per_iter / 5;
+    const auto stream_chunks = make_url_chunks(total_rows_per_iter, distinct_urls, 0xC0FFEE1234ULL);
+
+    int64_t total_rows = 0;
+    for (auto _ : state) {
+        RuntimeProfile profile("q23_two_level_bench");
+        AggStatistics agg_stat(&profile);
+        MemPool pool;
+        AggHashSetOfOneStringKey<SliceAggTwoLevelHashSet<PhmapSeed1>> wrapper(kBenchChunkSize, &agg_stat);
+        for (const auto& cols : stream_chunks) {
+            wrapper.build_hash_set(kBenchChunkSize, cols, &pool);
+            total_rows += kBenchChunkSize;
+        }
+        benchmark::DoNotOptimize(wrapper.hash_set.size());
+    }
+    state.SetItemsProcessed(total_rows);
+}
+BENCHMARK(BM_SliceAggTwoLevelHashSet_Q23_BuildAndProbe)->Arg(262144)->Arg(1048576);
 
 } // namespace starrocks
 
