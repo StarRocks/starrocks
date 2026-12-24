@@ -109,3 +109,81 @@ Residual standard error: 1.538968 on 2 degrees of freedom
 Multiple R-squared: 0.729323, Adjusted R-squared: 0.323308
 F-statistic: 1.796296 on 3 and 2 DF,  p-value: 0.377155
 ```
+
+## ols_train
+
+`ols_train` 拟合与 `ols` 相同的模型，但以 JSON 返回拟合出的系数，而不是报告。
+
+### Syntax
+
+```Haskell
+ols_train (y, X, use_bias)
+```
+
+参数与 `ols` 相同。
+
+### Return value
+
+一个包含以下字段的 JSON 对象：
+
+- `name`：模型名称，为 `"ols"`。
+- `num_variables`：`X` 中的元素个数。
+- `use_bias`：模型是否包含截距。
+- `coef`：系数，按 `X` 中元素的顺序排列。如果 `use_bias` 为 `true`，截距为最后一个元素。
+
+如果行数不足以拟合模型，返回的对象只包含一个 `Error` 字段，说明原因。
+
+### Examples
+
+```SQL
+SELECT ols_train(y, [x1, x2, x3], true) FROM testing_data;
+```
+
+结果：
+
+```Plain
+{"coef": [0.47368421052612675, -2.2631578947368, 1.473684210526379, 6.0526315789474125], "name": "ols", "num_variables": 3, "use_bias": true}
+```
+
+## wls 和 wls_train
+
+`wls` 和 `wls_train` 使用加权最小二乘法拟合线性模型，分别返回与 `ols` 和 `ols_train` 相同格式的报告和 JSON 对象。权重为 `w` 的行，相当于把该行重复 `w` 次。
+
+### Syntax
+
+```Haskell
+wls (y, X, weight, use_bias[, variable_names])
+wls_train (y, X, weight, use_bias)
+```
+
+### Parameters
+
+- `weight`：该行的权重，DOUBLE 类型。不能为负数，否则查询报错。权重为 NULL 的行会被忽略。
+
+其他参数与 `ols` 相同。
+
+### Examples
+
+为 `testing_data` 增加权重列 `w`，`id` 为 1 到 6 的行的值依次为 1、2、1、2、1、2。
+
+```SQL
+SELECT wls(y, [x1, x2, x3], w, true) FROM testing_data;
+```
+
+结果：
+
+```Plain
+Call:
+  lm( formula = y ~ x1 + x2 + x3 )
+
+Coefficients:
+.               Estimate    Std. Error  t value     Pr(>|t|)    
+(Intercept)     6.727273    1.681204    4.001462    0.057153    
+x1              0.681818    3.793753    0.179721    0.873932    
+x2              -2.772727   2.207238    -1.256198   0.335896    
+x3              1.681818    1.140900    1.474115    0.278384    
+
+Residual standard error: 1.809068 on 2 degrees of freedom
+Multiple R-squared: 0.369682, Adjusted R-squared: -0.575794
+F-statistic: 0.391001 on 3 and 2 DF,  p-value: 0.775227
+```
