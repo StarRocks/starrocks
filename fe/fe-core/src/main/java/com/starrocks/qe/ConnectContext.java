@@ -59,6 +59,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.util.SqlUtils;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.iceberg.IcebergRewriteDataJob.FinishSinkHandler;
 import com.starrocks.http.HttpConnectContext;
 import com.starrocks.mysql.MysqlCapability;
@@ -116,12 +117,14 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 import static com.starrocks.common.util.Util.normalizeName;
 
@@ -269,6 +272,17 @@ public class ConnectContext {
     private final Set<CTERelation> recursiveCteAnalysisPath = Sets.newIdentityHashSet();
 
     private final Map<String, PrepareStmtContext> preparedStmtCtxs = Maps.newHashMap();
+
+    // Correctness state for Lance snapshots, independent of MetadataMgr's evictable cache.
+    private final Map<String, ConnectorMetadata> lanceQueryMetadata = Maps.newHashMap();
+
+    public synchronized ConnectorMetadata getOrCreateLanceMetadata(String catalog, Supplier<ConnectorMetadata> factory) {
+        return queryId == null ? factory.get() : lanceQueryMetadata.computeIfAbsent(catalog, ignored -> factory.get());
+    }
+
+    public synchronized void clearLanceQueryMetadata() {
+        lanceQueryMetadata.clear();
+    }
 
     // Control whether to read Iceberg caches without populating/updating them for the current execution.
     private boolean onlyReadIcebergCache = false;
@@ -1099,7 +1113,10 @@ public class ConnectContext {
         return queryId;
     }
 
-    public void setQueryId(UUID queryId) {
+    public synchronized void setQueryId(UUID queryId) {
+        if (!Objects.equals(this.queryId, queryId)) {
+            clearLanceQueryMetadata();
+        }
         this.queryId = queryId;
     }
 

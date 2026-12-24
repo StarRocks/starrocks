@@ -224,6 +224,9 @@ public class MetadataMgr {
     }
 
     public void removeQueryMetadata() {
+        if (ConnectContext.get() != null) {
+            ConnectContext.get().clearLanceQueryMetadata();
+        }
         Optional<String> queryId = getOptionalQueryID();
         if (queryId.isPresent()) {
             QueryMetadatas queryMetadatas = metadataCacheByQueryId.getIfPresent(queryId.get());
