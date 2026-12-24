@@ -939,85 +939,70 @@ public:
         RETURN_IF_COLUMNS_ONLY_NULL(columns);
 
         ColumnPtr src_column = ColumnHelper::unpack_and_duplicate_const_column(chunk_size, columns[0]);
+        // byte_size may be smaller or larger than the size used: it only sizes the reservation.
+        size_t byte_size = ColumnHelper::get_data_column(src_column.get())->byte_size() +
+                           ColumnHelper::get_data_column(columns[1].get())->byte_size(0) * chunk_size;
         if (columns.size() <= 2) {
-            return _join_column_ignore_null(src_column, columns[1], chunk_size);
+            return _join_column<false>(src_column, columns[1], columns[1], chunk_size, byte_size);
         } else {
-            return _join_column_replace_null(src_column, columns[1], columns[2], chunk_size);
+            byte_size += ColumnHelper::get_data_column(columns[2].get())->byte_size(0) *
+                         ColumnHelper::count_nulls(src_column);
+            return _join_column<true>(src_column, columns[1], columns[2], chunk_size, byte_size);
         }
     }
 
 private:
-    static ColumnPtr _join_column_replace_null(const ColumnPtr& src_column, const ColumnPtr& sep_column,
-                                               const ColumnPtr& null_replace_column, size_t chunk_size) {
+    // Reads the offsets and the string elements of the array column directly: a Datum array per row would cost
+    // an allocation and a copy of every element.
+    template <bool ReplaceNull>
+    static ColumnPtr _join_column(const ColumnPtr& src_column, const ColumnPtr& sep_column,
+                                  const ColumnPtr& null_replace_column, size_t chunk_size, size_t byte_size) {
         NullableBinaryColumnBuilder res;
-        // byte_size may be smaller or larger than actual used size
-        // byte_size is only one reserve size
-        size_t byte_size = ColumnHelper::get_data_column(src_column.get())->byte_size() +
-                           ColumnHelper::get_data_column(sep_column.get())->byte_size(0) * src_column->size() +
-                           ColumnHelper::get_data_column(null_replace_column.get())->byte_size(0) *
-                                   ColumnHelper::count_nulls(src_column);
         res.resize(chunk_size, byte_size);
 
-        for (size_t i = 0; i < chunk_size; i++) {
-            if (src_column->is_null(i) || sep_column->is_null(i) || null_replace_column->is_null(i)) {
-                res.set_null(i);
-                continue;
+        const uint8_t* row_nulls = nullptr;
+        if (src_column->is_nullable()) {
+            const auto* nullable = down_cast<const NullableColumn*>(src_column.get());
+            if (nullable->has_null()) {
+                row_nulls = nullable->immutable_null_column_data().data();
             }
-            auto tmp_datum = src_column->get(i);
-            const auto& datum_array = tmp_datum.get_array();
-            bool append = false;
-            Slice sep_slice = sep_column->get(i).get_slice();
-            Slice null_slice = null_replace_column->get(i).get_slice();
-            for (const auto& datum : datum_array) {
-                if (append) {
-                    res.append_partial(sep_slice);
-                }
-                if (datum.is_null()) {
-                    res.append_partial(null_slice);
-                } else {
-                    Slice value_slice = datum.get_slice();
-                    res.append_partial(value_slice);
-                }
-                append = true;
-            }
-            res.append_complete(i);
         }
-        return res.build_nullable_column();
-    }
-
-    static ColumnPtr _join_column_ignore_null(const ColumnPtr& src_column, const ColumnPtr& sep_column,
-                                              size_t chunk_size) {
-        NullableBinaryColumnBuilder res;
-        // bytes_size may be smaller or larger then actual used size
-        // byte_size is only one reserve size
-        size_t byte_size = ColumnHelper::get_data_column(src_column.get())->byte_size() +
-                           ColumnHelper::get_data_column(sep_column.get())->byte_size(0) * src_column->size();
-        res.resize(chunk_size, byte_size);
+        const auto* array = down_cast<const ArrayColumn*>(ColumnHelper::get_data_column(src_column.get()));
+        const auto offsets = array->offsets().immutable_data();
+        const Column* elements = array->elements_column_raw_ptr();
+        const uint8_t* element_nulls = nullptr;
+        if (elements->is_nullable()) {
+            const auto* nullable = down_cast<const NullableColumn*>(elements);
+            if (nullable->has_null()) {
+                element_nulls = nullable->immutable_null_column_data().data();
+            }
+        }
+        const auto* strings = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(elements));
+        ColumnViewer<TYPE_VARCHAR> sep(sep_column);
+        ColumnViewer<TYPE_VARCHAR> null_replace(null_replace_column);
 
         for (size_t i = 0; i < chunk_size; i++) {
-            if (src_column->is_null(i) || sep_column->is_null(i)) {
+            if ((row_nulls != nullptr && row_nulls[i]) || sep.is_null(i) || (ReplaceNull && null_replace.is_null(i))) {
                 res.set_null(i);
                 continue;
             }
-
-            auto tmp_datum = src_column->get(i);
-            const auto& datum_array = tmp_datum.get_array();
+            const Slice sep_slice = sep.value(i);
             bool append = false;
-            Slice sep_slice = sep_column->get(i).get_slice();
-            for (const auto& datum : datum_array) {
-                if (datum.is_null()) {
-                    continue;
+            for (size_t e = offsets[i]; e < offsets[i + 1]; e++) {
+                const bool is_null = element_nulls != nullptr && element_nulls[e];
+                if constexpr (!ReplaceNull) {
+                    if (is_null) {
+                        continue;
+                    }
                 }
                 if (append) {
                     res.append_partial(sep_slice);
                 }
-                Slice value_slice = datum.get_slice();
-                res.append_partial(value_slice);
+                res.append_partial(is_null ? null_replace.value(i) : strings->get_slice(e));
                 append = true;
             }
             res.append_complete(i);
         }
-
         return res.build_nullable_column();
     }
 };
