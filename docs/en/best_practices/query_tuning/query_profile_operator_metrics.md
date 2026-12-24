@@ -379,6 +379,7 @@ Typical scenarios that can make Exchange Operator the bottleneck of a query:
 | `GetResultsTime` | Time to extract aggregate results. |
 | `HashTableSize` | Size of the Hash Table. |
 | `HashTableMemoryUsage` | Memory size of the Hash Table. |
+| `HashTableHandOffCount` | In `force_preaggregation` mode, the number of times the Hash Table, larger than 128 MB and aggregating poorly, sent its partially aggregated results downstream instead of growing. |
 | `InputRowCount` | Number of input rows. |
 | `PassThroughRowCount` | In Auto mode, the number of data rows processed in streaming mode after low aggregation leads to degradation to streaming mode. |
 | `ResultAggAppendTime` | Time taken to append aggregate result columns. |

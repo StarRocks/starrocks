@@ -1267,6 +1267,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String ENABLE_PLAN_ADVISOR = "enable_plan_advisor";
     public static final String ENABLE_PLAN_ADVISOR_BLACKLIST = "enable_plan_advisor_blacklist";
+    public static final String ENABLE_BOUNDED_FORCE_PREAGGREGATION = "enable_bounded_force_preaggregation";
 
     public static final String DISABLE_GENERATED_COLUMN_REWRITE = "disable_generated_column_rewrite";
 
@@ -2534,6 +2535,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = ENABLE_PLAN_ADVISOR_BLACKLIST)
     private boolean enablePlanAdvisorBlacklist = true;
+
+    // Lets a forced streaming pre-aggregation hand a large, poorly reducing hash table downstream and start a new
+    // one instead of growing it until the BE runs out of memory. False keeps the whole table, as before.
+    @VarAttr(name = ENABLE_BOUNDED_FORCE_PREAGGREGATION)
+    private boolean enableBoundedForcePreaggregation = true;
 
     @VarAttr(name = COUNT_DISTINCT_IMPLEMENTATION)
     private String countDistinctImplementation = "default";
@@ -6875,6 +6881,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnablePlanAdvisorBlacklist(boolean enablePlanAdvisorBlacklist) {
         this.enablePlanAdvisorBlacklist = enablePlanAdvisorBlacklist;
+    }
+
+    public boolean isEnableBoundedForcePreaggregation() {
+        return enableBoundedForcePreaggregation;
+    }
+
+    public void setEnableBoundedForcePreaggregation(boolean enableBoundedForcePreaggregation) {
+        this.enableBoundedForcePreaggregation = enableBoundedForcePreaggregation;
     }
 
     public void setCountDistinctImplementation(String countDistinctImplementation) {
