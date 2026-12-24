@@ -5496,7 +5496,6 @@ TEST_F(TimeFunctionsTest, currentTimezoneTest) {
     ASSERT_EQ("America/Los_Angeles", v);
 }
 
-<<<<<<< HEAD
 TEST_F(TimeFunctionsTest, unixtimeToDatetimeConstScaleMatchesPerRowScale) {
     std::mt19937_64 rng(20261216);
     const int64_t min_civil_second = -62135596800LL;
@@ -5614,7 +5613,8 @@ TEST_F(TimeFunctionsTest, unixtimeToDatetimeConstScaleMatchesPerRowScale) {
             }
         }
     }
-=======
+}
+
 // The date part of last_day is case-insensitive, but the per-row path must match it without rewriting the
 // argument column: the same column can be projected, filtered or grouped on after last_day has read it.
 TEST_F(TimeFunctionsTest, lastDayWithFormatKeepsFormatColumn) {
@@ -5669,7 +5669,6 @@ TEST_F(TimeFunctionsTest, lastDayWithConstFormat) {
     ASSIGN_OR_ABORT(auto result, TimeFunctions::last_day_date_with_format(ctx.get(), columns));
     ASSERT_EQ("[2024-06-30]", result->debug_string());
     ASSERT_EQ("Quarter", ColumnHelper::get_const_value<TYPE_VARCHAR>(format_col).to_string());
->>>>>>> 248a66b535f... [BugFix][RB-2585] Stop last_day from lower-casing its date-part argument column  (#73878)
 }
 
 } // namespace starrocks
