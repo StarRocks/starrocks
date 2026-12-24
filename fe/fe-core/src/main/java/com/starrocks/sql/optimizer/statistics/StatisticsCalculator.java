@@ -358,10 +358,14 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     }
 
     // Whether the ANALYZE statistics of an external table, those of its latest data, describe what the scan reads:
-    // a read of another version may hold other values.
+    // a read of another version may hold other values. A metadata table (t$partitions) has no ANALYZE statistics, and
+    // a unified catalog has no connector to ask about it.
     private static boolean analyzedStatisticsDescribeScan(Operator scan, Table table) {
         if (table.isNativeTableOrMaterializedView()) {
             return true;
+        }
+        if (table.isMetadataTable()) {
+            return false;
         }
         TvrVersionRange version = scan instanceof LogicalScanOperator logical ? logical.getTvrVersionRange()
                 : scan instanceof PhysicalScanOperator physical ? physical.getTvrVersionRange() : null;
@@ -374,8 +378,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     // statistics stay unknown.
     private Statistics withPredicateSubfieldStatistics(Operator scan, Table table, ScalarOperator predicate,
                                                        Statistics statistics) {
-        if (predicate == null || table.isNativeTableOrMaterializedView()
-                || !analyzedStatisticsDescribeScan(scan, table)) {
+        if (predicate == null || table.isNativeTableOrMaterializedView()) {
             return statistics;
         }
         Map<SubfieldOperator, String> paths = Maps.newLinkedHashMap();
@@ -385,7 +388,8 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                 paths.putIfAbsent(subfield, path);
             }
         }
-        if (paths.isEmpty()) {
+        // ask the connector only about a scan that filters on a path: most scans do not
+        if (paths.isEmpty() || !analyzedStatisticsDescribeScan(scan, table)) {
             return statistics;
         }
         List<SubfieldOperator> subfields = new ArrayList<>(paths.keySet());

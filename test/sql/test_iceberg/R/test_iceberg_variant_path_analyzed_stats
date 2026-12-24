@@ -61,7 +61,10 @@ select k, get_variant_int(data, '$.id') from t_${uuid0} where k > 1002 order by 
 1003	1003
 1004	1004
 -- !result
-analyze full table t_${uuid0} (data.id);
+function: assert_query_error_contains("analyze full table t_${uuid0} (data.id)", "Statistics of the VARIANT path 'data.id' are disabled")
+-- result:
+None
+-- !result
 select count(*) from default_catalog._statistics_.external_column_statistics where catalog_name = 'ice_vps_${uuid0}' and db_name = 'db_${uuid0}' and table_name = 't_${uuid0}' and column_name = 'data.id';
 -- result:
 0
