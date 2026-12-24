@@ -20,6 +20,7 @@
 #include <velocypack/vpack.h>
 
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -123,6 +124,213 @@ TEST_F(JsonFunctionsTest, get_json_string_casting) {
     ASSERT_TRUE(JsonFunctions::native_json_path_close(
                         ctx.get(), FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
+}
+
+// Random JSON text for get_json_* with a constant key path: valid documents with duplicate keys, every kind of
+// value, escapes and invalid UTF-8, plus truncated and corrupted ones.
+class RandomJsonText {
+public:
+    explicit RandomJsonText(uint64_t seed) : _rng(seed) {}
+
+    std::string next() {
+        std::string out;
+        if (_rng() % 8 == 0) {
+            out.push_back(" \t\n\v"[_rng() % 4]);
+        }
+        if (_rng() % 10 == 0) {
+            value(&out, 0);
+        } else {
+            object(&out, 0);
+        }
+        switch (_rng() % 12) {
+        case 0:
+            out.resize(_rng() % (out.size() + 1));
+            break;
+        case 1:
+            out.insert(out.begin() + _rng() % (out.size() + 1), static_cast<char>(_rng() % 256));
+            break;
+        case 2:
+            out += " x";
+            break;
+        case 3:
+            out += "  ";
+            break;
+        default:
+            break;
+        }
+        return out;
+    }
+
+private:
+    void key(std::string* out) {
+        static const char* keys[] = {"a", "b", "k1", "a.b", "", "A", "\\u0061", "é"};
+        out->push_back('"');
+        out->append(keys[_rng() % std::size(keys)]);
+        out->push_back('"');
+    }
+
+    void object(std::string* out, int depth) {
+        out->push_back('{');
+        int n = _rng() % 5;
+        for (int i = 0; i < n; ++i) {
+            if (i > 0) out->append(_rng() % 2 ? "," : ", ");
+            key(out);
+            out->append(_rng() % 2 ? ":" : ": ");
+            value(out, depth + 1);
+        }
+        out->push_back('}');
+    }
+
+    void value(std::string* out, int depth) {
+        static const char* scalars[] = {"0",
+                                        "-0",
+                                        "1",
+                                        "-1",
+                                        "42",
+                                        "2147483647",
+                                        "2147483648",
+                                        "-2147483648",
+                                        "-2147483649",
+                                        "9223372036854775807",
+                                        "9223372036854775808",
+                                        "-9223372036854775808",
+                                        "-9223372036854775809",
+                                        "18446744073709551615",
+                                        "18446744073709551616",
+                                        "1.5",
+                                        "-0.0",
+                                        "0.3",
+                                        "1e2",
+                                        "1E400",
+                                        "-1e-400",
+                                        "123456789012345678901234567890",
+                                        "true",
+                                        "false",
+                                        "null",
+                                        "01",
+                                        "+1",
+                                        "nan",
+                                        "\"x\"",
+                                        "\"\"",
+                                        "\"12\"",
+                                        "\"\\u00e9\"",
+                                        "\"\\ud83d\\ude00\"",
+                                        "\"\\ud800\"",
+                                        "\"a\\u0000b\"",
+                                        "\"\\n\\t\\\"\\\\/\"",
+                                        "\"\xff\xfe\"",
+                                        "\"\xe4\xb8\xad\"",
+                                        "\"\x01\"",
+                                        "\"tr\\x\""};
+        int pick = depth >= 3 ? 0 : _rng() % 5;
+        if (pick == 1 || pick == 3) {
+            object(out, depth);
+        } else if (pick == 2) {
+            out->push_back('[');
+            int n = _rng() % 3;
+            for (int i = 0; i < n; ++i) {
+                if (i > 0) out->push_back(',');
+                value(out, depth + 1);
+            }
+            out->push_back(']');
+        } else {
+            out->append(scalars[_rng() % std::size(scalars)]);
+        }
+    }
+
+    std::mt19937_64 _rng;
+};
+
+// A constant key path takes the simdjson lookup; the same path as a column takes the general velocypack path.
+// Both must give the same result for every row.
+TEST_F(JsonFunctionsTest, get_json_value_key_path_matches_general_path) {
+    RandomJsonText gen(20261224);
+    auto docs = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    std::vector<std::string> texts;
+    for (int i = 0; i < 20000; ++i) {
+        texts.push_back(gen.next());
+    }
+    for (const auto& t : texts) {
+        docs->append_datum(Datum(Slice(t)));
+    }
+    docs->append_nulls(1);
+
+    for (const std::string path : {"$.a", "$.k1", "$.a.b", "$.\"a.b\"", "$.b.a.k1", "$.A", "$.é"}) {
+        auto run = [&](auto fn, bool constant_path) {
+            std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+            ColumnPtr path_column;
+            if (constant_path) {
+                path_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(path), docs->size());
+            } else {
+                auto c = BinaryColumn::create();
+                for (size_t i = 0; i < docs->size(); ++i) c->append(Slice(path));
+                path_column = std::move(c);
+            }
+            Columns columns{docs, path_column};
+            ctx->set_constant_columns(columns);
+            EXPECT_OK(JsonFunctions::native_json_path_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+            auto res = fn(ctx.get(), columns);
+            EXPECT_OK(JsonFunctions::native_json_path_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+            return res.value();
+        };
+        auto compare = [&](auto fn, const char* name) {
+            ColumnPtr fast = run(fn, true);
+            ColumnPtr general = run(fn, false);
+            ASSERT_EQ(general->size(), fast->size());
+            size_t found = 0;
+            for (size_t i = 0; i < fast->size(); ++i) {
+                ASSERT_EQ(general->debug_item(i), fast->debug_item(i))
+                        << name << " " << path << " row " << i << ": " << (i < texts.size() ? texts[i] : "NULL");
+                found += !fast->is_null(i);
+            }
+            // The documents reach every path, so the lookup's results are compared, not only rejections.
+            ASSERT_GT(found, 0) << name << " " << path;
+        };
+        compare(JsonFunctions::get_json_string, "get_json_string");
+        compare(JsonFunctions::get_json_int, "get_json_int");
+        compare(JsonFunctions::get_json_bigint, "get_json_bigint");
+    }
+}
+
+// Documents nested around velocypack's depth limit: what velocypack rejects must not be found by the lookup.
+TEST_F(JsonFunctionsTest, get_json_value_key_path_nesting_limit) {
+    const int old_depth = config::json_max_parse_nesting_depth;
+    config::json_max_parse_nesting_depth = 8;
+    DeferOp restore([&] { config::json_max_parse_nesting_depth = old_depth; });
+    auto docs = BinaryColumn::create();
+    std::vector<std::string> texts;
+    for (int depth = 1; depth <= 12; ++depth) {
+        std::string t = R"({"a": 1, "b": )";
+        for (int i = 1; i < depth; ++i) t += "[";
+        t += "0";
+        for (int i = 1; i < depth; ++i) t += "]";
+        t += "}";
+        texts.push_back(t);
+        docs->append(Slice(texts.back()));
+    }
+    ColumnPtr results[2];
+    for (bool constant_path : {true, false}) {
+        std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+        ColumnPtr path_column;
+        if (constant_path) {
+            path_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice("$.a"), docs->size());
+        } else {
+            auto c = BinaryColumn::create();
+            for (size_t i = 0; i < docs->size(); ++i) c->append(Slice("$.a"));
+            path_column = std::move(c);
+        }
+        Columns columns{docs, path_column};
+        ctx->set_constant_columns(columns);
+        ASSERT_OK(JsonFunctions::native_json_path_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+        results[constant_path] = JsonFunctions::get_json_string(ctx.get(), columns).value();
+        ASSERT_OK(JsonFunctions::native_json_path_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+    }
+    for (size_t i = 0; i < texts.size(); ++i) {
+        ASSERT_EQ(results[false]->debug_item(i), results[true]->debug_item(i)) << texts[i];
+    }
+    // The documents cross the limit: the shallow ones are found, the deep ones are rejected.
+    ASSERT_EQ("'1'", results[true]->debug_item(0));
+    ASSERT_EQ("NULL", results[true]->debug_item(texts.size() - 1));
 }
 
 TEST_F(JsonFunctionsTest, get_json_string_large_negative_double) {
