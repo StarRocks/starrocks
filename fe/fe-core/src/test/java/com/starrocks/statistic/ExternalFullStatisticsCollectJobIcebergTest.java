@@ -16,43 +16,58 @@ package com.starrocks.statistic;
 
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.iceberg.Partition;
 import com.starrocks.connector.partitiontraits.IcebergPartitionTraits;
 import mockit.Mock;
 import mockit.MockUp;
-import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.mockito.Mockito;
 
+import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import static com.starrocks.type.VarcharType.VARCHAR;
 
-public class IcebergStatsCollectTraitsTest {
+public class ExternalFullStatisticsCollectJobIcebergTest {
     private static final Schema SCHEMA = new Schema(
             Types.NestedField.optional(1, "c1", Types.StringType.get()),
             Types.NestedField.optional(2, "c2", Types.StringType.get()));
 
-    private static List<String> predicates(PartitionSpec spec, String partitionName) {
+    private static IcebergTable table(PartitionSpec spec) {
         new MockUp<IcebergPartitionTraits>() {
             @Mock
             public List<PartitionInfo> getPartitions(List<String> names) {
                 return List.of(new Partition(1L, spec.specId()));
             }
         };
-        BaseTable nativeTable = Mockito.mock(BaseTable.class);
-        Mockito.when(nativeTable.schema()).thenReturn(SCHEMA);
-        Mockito.when(nativeTable.spec()).thenReturn(spec);
-        Mockito.when(nativeTable.specs()).thenReturn(Map.of(spec.specId(), spec));
-        IcebergTable table = IcebergTable.builder()
+        org.apache.iceberg.Table nativeTable = (org.apache.iceberg.Table) Proxy.newProxyInstance(
+                IcebergTable.class.getClassLoader(), new Class<?>[] {org.apache.iceberg.Table.class},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "schema":
+                            return SCHEMA;
+                        case "spec":
+                            return spec;
+                        case "specs":
+                            return Map.of(spec.specId(), spec);
+                        case "toString":
+                            return "MockIcebergTable";
+                        case "hashCode":
+                            return System.identityHashCode(proxy);
+                        case "equals":
+                            return proxy == args[0];
+                        default:
+                            throw new UnsupportedOperationException(method.getName());
+                    }
+                });
+        return IcebergTable.builder()
                 .setId(1)
                 .setSrTableName("t1")
                 .setCatalogName("cat")
@@ -63,7 +78,17 @@ public class IcebergStatsCollectTraitsTest {
                 .setIcebergProperties(Maps.newHashMap())
                 .setNativeTable(nativeTable)
                 .build();
-        return ExternalStatsCollectTraits.build(table).partitionPredicates(partitionName, Set.of());
+    }
+
+    private static ExternalFullStatisticsCollectJob job(IcebergTable table, String partitionName) {
+        return new ExternalFullStatisticsCollectJob("cat", new Database(1, "db1"), table,
+                List.of(partitionName), List.of("c1", "c2"), List.of(VARCHAR, VARCHAR),
+                StatsConstants.AnalyzeType.FULL, StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+    }
+
+    private static List<String> predicates(PartitionSpec spec, String partitionName) {
+        IcebergTable table = table(spec);
+        return job(table, partitionName).generatePartitionPredicatesForIcebergTable(table, partitionName);
     }
 
     @Test
@@ -72,6 +97,9 @@ public class IcebergStatsCollectTraitsTest {
                 predicates(PartitionSpec.builderFor(SCHEMA).identity("c1").build(), "c1=a'b"));
         Assertions.assertEquals(List.of("__iceberg_transform_truncate(`c1`, 3) = 'a''b'"),
                 predicates(PartitionSpec.builderFor(SCHEMA).truncate("c1", 3).build(), "c1_trunc=a'b"));
+        Assertions.assertEquals(List.of("`c1` = 'C:\\\\tmp\\\\O''Brien'"),
+                predicates(PartitionSpec.builderFor(SCHEMA).identity("c1").build(),
+                        "c1=C:\\tmp\\O'Brien"));
     }
 
     // A format v1 table keeps a dropped partition field in the spec as a void one, which partition names leave out.
@@ -81,5 +109,17 @@ public class IcebergStatsCollectTraitsTest {
                 predicates(PartitionSpec.builderFor(SCHEMA).alwaysNull("c1").identity("c2").build(), "c2=x"));
         Assertions.assertEquals(List.of("`c1` IS NULL"),
                 predicates(PartitionSpec.builderFor(SCHEMA).identity("c1").alwaysNull("c2").build(), "c1=null"));
+    }
+
+    @Test
+    public void testPartitionNameLiteralEscapesBackslashAndApostrophe() {
+        IcebergTable table = table(PartitionSpec.builderFor(SCHEMA).identity("c1").build());
+        String partitionName = "c1=C:\\tmp\\O'Brien";
+        ExternalFullStatisticsCollectJob job = job(table, partitionName);
+        List<ExternalFullStatisticsCollectJob.CollectTask> tasks = job.buildCollectSQLList(1);
+        Assertions.assertEquals(1, tasks.size());
+        String sql = tasks.get(0).getSql();
+        Assertions.assertTrue(sql.contains("'c1=C:\\\\tmp\\\\O''Brien'"), sql);
+        Assertions.assertTrue(sql.contains("`c1` = 'C:\\\\tmp\\\\O''Brien'"), sql);
     }
 }

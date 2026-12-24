@@ -28,6 +28,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.util.DebugUtil;
+import com.starrocks.common.util.SqlUtils;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.ConnectorPartitionTraits;
 import com.starrocks.connector.PartitionInfo;
@@ -699,254 +700,8 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         return tasks;
     }
 
-<<<<<<< HEAD
     // Number of columns in one branch when a single partition is split into parallel scan branches.
     // No split at parallelism <= 1 (the single-scan path is the default); otherwise the branch width is
-=======
-    // Groups small partitions so one query collects several of them, grouped by partition, instead of one
-    // query each: a query costs ~0.1 s of planning and scheduling no matter how few rows it reads, which for a
-    // table of small partitions is most of the job. A group stays within the rows cap by the metadata row
-    // counts, so its scan is no bigger than the budget already allows one query. Partitions without a known
-    // count, the empty ones, and those of a connector that cannot batch keep one query each.
-    private List<List<String>> batchSmallPartitions(List<String> partitionsToScan) {
-        List<String> toScan = new ArrayList<>();
-        for (String partitionName : partitionsToScan) {
-            if (DO_NOT_COLLECT_PARTITIONS.contains(partitionName)) {
-                LOG.info("Skip collect full statistics for partition: {} in table: {}",
-                        partitionName, table.getName());
-                continue;
-            }
-            toScan.add(partitionName);
-        }
-        boolean canBatch = !table.isUnPartitioned() && collectTraits.canBatchPartitions();
-        return packPartitions(toScan, canBatch ? partitionTotalRowCounts : Collections.emptyMap(),
-                partitionScanSizes, Config.connector_table_analyze_partitions_per_query, resolvedScanRowsCap,
-                resolvedScanFilesCap, resolvedScanBytesCap);
-    }
-
-    // Packs partitions in order into groups whose summed metadata rows, files and bytes stay within the caps,
-    // with at most maxPerQuery partitions each. A partition goes alone when its sizes are unknown or empty,
-    // or when it alone takes more than half of a cap (it would leave little room, and a big partition is
-    // better read on its own anyway). With no rows cap, or maxPerQuery <= 1, every partition goes alone.
-    @VisibleForTesting
-    static List<List<String>> packPartitions(List<String> partitions, Map<String, Long> rowCounts,
-                                             Map<String, long[]> scanSizes, int maxPerQuery, long rowsCap,
-                                             long filesCap, long bytesCap) {
-        boolean canBatch = maxPerQuery > 1 && rowsCap > 0;
-        List<List<String>> batches = new ArrayList<>();
-        List<String> current = new ArrayList<>();
-        long currentRows = 0;
-        long currentFiles = 0;
-        long currentBytes = 0;
-        for (String partitionName : partitions) {
-            Long rows = rowCounts.get(partitionName);
-            long[] size = scanSizes.get(partitionName);
-            // The scan enforces the rows cap on pre-delete data-file rows, so pack by those when they are known.
-            if (rows != null && size != null && size.length > 2 && size[2] > rows) {
-                rows = size[2];
-            }
-            if (!canBatch || rows == null || rows <= 0 || size == null || size[0] <= 0
-                    || rows > rowsCap / 2 || !withinCap(size[0], filesCap / 2) || !withinCap(size[1], bytesCap / 2)) {
-                batches.add(Collections.singletonList(partitionName));
-                continue;
-            }
-            if (current.size() >= maxPerQuery || currentRows + rows > rowsCap
-                    || !withinCap(currentFiles + size[0], filesCap) || !withinCap(currentBytes + size[1], bytesCap)) {
-                batches.add(current);
-                current = new ArrayList<>();
-                currentRows = 0;
-                currentFiles = 0;
-                currentBytes = 0;
-            }
-            current.add(partitionName);
-            currentRows += rows;
-            currentFiles += size[0];
-            currentBytes += size[1];
-        }
-        if (!current.isEmpty()) {
-            batches.add(current);
-        }
-        return batches;
-    }
-
-    // A cap <= 0 is off.
-    private static boolean withinCap(long value, long cap) {
-        return cap <= 0 || value <= cap;
-    }
-
-    private static final String PARTITION_NAME_COLUMN = "__sr_stats_partition_name";
-
-    // Like buildPartitionCTESQL over several partitions at once: the CTE tags each row with the name of the
-    // partition it belongs to, and every column's aggregate groups by that name, so the output rows are the
-    // same (partition, column) rows the single-partition queries return.
-    private String buildPartitionsGroupedCTESQL(Table table, List<String> batchPartitions,
-                                                List<String> batchColumnNames, List<Type> batchColumnTypes) {
-        StringBuilder caseExpr = new StringBuilder("CASE");
-        List<String> predicates = new ArrayList<>();
-        for (String partitionName : batchPartitions) {
-            String predicate = "(" + Joiner.on(" AND ").join(generatePartitionPredicates(partitionName,
-                    resolveNullValues(table))) + ")";
-            predicates.add(predicate);
-            caseExpr.append(" WHEN ").append(predicate).append(" THEN '")
-                    .append(SqlUtils.escapeSqlString(partitionName)).append("'");
-        }
-        caseExpr.append(" END");
-
-        // With identity partitions only, group by the partition columns themselves and name each group once
-        // (the CASE over a group's key), instead of evaluating the CASE on every row.
-        List<String> keyColumns = collectTraits.identityKeyColumns(batchPartitions);
-        List<String> projection = new ArrayList<>();
-        String groupBy;
-        String nameExpr;
-        if (keyColumns != null) {
-            for (String keyColumn : keyColumns) {
-                projection.add(StatisticUtils.quoting(table, keyColumn));
-            }
-            groupBy = Joiner.on(", ").join(projection);
-            nameExpr = caseExpr.toString();
-        } else {
-            projection.add(caseExpr + " AS " + PARTITION_NAME_COLUMN);
-            groupBy = PARTITION_NAME_COLUMN;
-            nameExpr = PARTITION_NAME_COLUMN;
-        }
-        List<String> unionSelects = new ArrayList<>();
-        for (int i = 0; i < batchColumnNames.size(); i++) {
-            Type columnType = batchColumnTypes.get(i);
-            String quoted = StatisticUtils.quoting(table, batchColumnNames.get(i));
-            if (columnType.canStatistic() && !columnType.isCollectionType() && !projection.contains(quoted)) {
-                projection.add(quoted);
-            }
-            unionSelects.add(buildColumnSelectFromCTE(table, nameExpr, batchColumnNames.get(i), columnType, true)
-                    + " GROUP BY " + groupBy);
-        }
-
-        VelocityContext context = new VelocityContext();
-        context.put("catalogName", this.catalogName);
-        context.put("dbName", db.getOriginName());
-        context.put("tableName", table.getName());
-        context.put("projection", Joiner.on(", ").join(projection));
-        context.put("partitionPredicate", Joiner.on(" OR ").join(predicates));
-        context.put("unionSelects", Joiner.on(" UNION ALL ").join(unionSelects));
-        return build(context, BATCH_FULL_STATISTIC_CTE_TEMPLATE);
-    }
-
-    // True when every column of this query already has this partition from an earlier run of a collection
-    // that never finished, so reading it again would spend the budget on work already done.
-    //
-    // Only columns whose recorded coverage is short are resumable (see resumeAlreadyCollectedByColumn):
-    // for any other column this run is a refresh and must read every partition it asked for, and one such
-    // column in the group is enough to keep the query. The rows the skipped partitions already have stay
-    // valid - the metadata committed at the end unions this run's partitions with the recorded ones, so
-    // the coverage it describes is the rows that exist, not just the rows this run wrote. A resumed column
-    // becomes complete once its missing partitions are filled in, after which the ordinary interval
-    // refresh re-reads all of them, so nothing stays stale indefinitely.
-    private boolean alreadyCollectedForEveryColumn(String partitionName, List<String> batchColumnNames) {
-        if (resumeAlreadyCollectedByColumn.isEmpty()) {
-            return false;
-        }
-        long partitionHash = Hashing.murmur3_128().hashUnencodedChars(partitionName).asLong();
-        for (String columnName : batchColumnNames) {
-            Set<Long> collected = resumeAlreadyCollectedByColumn.get(columnName);
-            if (collected == null || !collected.contains(partitionHash)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // Reads the committed metadata - in memory, not from the connector - and works out which partitions
-    // this run may leave alone, per column. Called once, before the query list is built.
-    protected void resolveResumableCollectedPartitions() {
-        ExternalBasicStatsMeta basicStatsMeta = GlobalStateMgr.getCurrentState().getAnalyzeMgr()
-                .getExternalTableBasicStatsMeta(catalogName, db.getFullName(), table.getName());
-        if (basicStatsMeta == null) {
-            return;
-        }
-        Map<String, Set<Long>> resumable = Maps.newHashMap();
-        for (String columnName : columnNames) {
-            ColumnStatsMeta columnStatsMeta = basicStatsMeta.getColumnStatsMetaMap().get(columnName);
-            if (columnStatsMeta != null && columnStatsMeta.isCoverageIncomplete()) {
-                resumable.put(columnName, columnStatsMeta.getSampledPartitionsHashValue());
-            }
-        }
-        resumeAlreadyCollectedByColumn = resumable;
-    }
-
-    // Builds one CTE query that collects `batchColumnNames` of a single partition in a shared scan.
-    private String buildPartitionCTESQL(Table table, String partitionName, List<String> batchColumnNames,
-                                        List<Type> batchColumnTypes) {
-        Collection<String> nullValues = resolveNullValues(table);
-        String partitionPredicate = table.isUnPartitioned() ? "1=1" :
-                Joiner.on(" AND ").join(generatePartitionPredicates(partitionName, nullValues));
-
-        // CTE projection: only the columns in this group actually read by an aggregate (statable,
-        // non-collection). Non-statable columns emit constant sketches and need nothing beyond COUNT(1).
-        List<String> projection = new ArrayList<>();
-        List<String> unionSelects = new ArrayList<>();
-        for (int i = 0; i < batchColumnNames.size(); i++) {
-            Type columnType = batchColumnTypes.get(i);
-            if (columnType.canStatistic() && !columnType.isCollectionType()) {
-                projection.add(StatisticUtils.quoting(table, batchColumnNames.get(i)));
-            }
-            unionSelects.add(buildColumnSelectFromCTE(table, partitionName, batchColumnNames.get(i), columnType));
-        }
-
-        VelocityContext context = new VelocityContext();
-        context.put("catalogName", this.catalogName);
-        context.put("dbName", db.getOriginName());
-        context.put("tableName", table.getName());
-        context.put("projection", projection.isEmpty() ? "1" : Joiner.on(", ").join(projection));
-        context.put("partitionPredicate", partitionPredicate);
-        context.put("unionSelects", Joiner.on(" UNION ALL ").join(unionSelects));
-        return build(context, BATCH_FULL_STATISTIC_CTE_TEMPLATE);
-    }
-
-    // Builds one statistics row (COUNT/dataSize/HLL/null-count/max/min) for a single column, reading from the
-    // shared base_cte_table. The output columns match the legacy per-(partition, column) query verbatim.
-    // The six statistics values of one column, as aggregate expressions (same expressions and types as
-    // BATCH_FULL_STATISTIC_SELECT_TEMPLATE).
-    private List<String> columnAggregates(Table table, String columnName, Type columnType) {
-        String quoted = StatisticUtils.quoting(table, columnName);
-        List<String> aggregates = new ArrayList<>();
-        aggregates.add("cast(COUNT(1) as BIGINT)");
-        aggregates.add("cast(" + fullAnalyzeGetDataSize(quoted, columnType) + " as BIGINT)");
-        if (!columnType.canStatistic() || columnType.isCollectionType()) {
-            aggregates.add("hex(hll_serialize(hll_empty()))");
-            aggregates.add("cast(0 as BIGINT)");
-            aggregates.add("''");
-            aggregates.add("''");
-        } else {
-            aggregates.add("hex(hll_serialize(IFNULL(hll_raw(" + quoted + "), hll_empty())))");
-            aggregates.add("cast(COUNT(1) - COUNT(" + quoted + ") as BIGINT)");
-            aggregates.add(getMinMaxFunction(columnType, quoted, true));
-            aggregates.add(getMinMaxFunction(columnType, quoted, false));
-        }
-        return aggregates;
-    }
-
-    // A partition name as the collection stores it. Iceberg names are taken as they are (a value with an
-    // apostrophe is a valid name); other connectors use the normalized name, in which null values are spelled out.
-    @VisibleForTesting
-    static String storedPartitionName(Table table, String partitionName, Collection<String> nullValues) {
-        return table.keepsListedPartitionNames() ? partitionName
-                : PartitionUtil.normalizePartitionName(partitionName, table.getPartitionColumnNames(), nullValues);
-    }
-
-    // The partition_name the rows of a partition are written under: storedPartitionName, hashed when it is too long
-    // for the key (StatisticUtils#toStoredPartitionName).
-    public static String partitionNameKey(Table table, String partitionName) {
-        return StatisticUtils.toStoredPartitionName(storedPartitionName(table, partitionName, resolveNullValues(table)));
-    }
-
-    // A partition name as a SQL string literal.
-    @VisibleForTesting
-    static String partitionNameLiteral(Table table, String partitionName, Collection<String> nullValues) {
-        return "'" + SqlUtils.escapeSqlString(storedPartitionName(table, partitionName, nullValues)) + "'";
-    }
-
-    // Number of columns in one branch when a single partition is split into parallel aggregation branches.
-    // No split at parallelism <= 1 (the single-agg query is the default path); otherwise the branch width is
->>>>>>> c91e47a ([BugFix] Escape partition values and skip void fields in Iceberg ANALYZE partition predicates (#88180))
     // ceil(columns / parallelism), raised to the configured minimum if one is set. The resulting number of
     // branches is therefore at most parallelism.
     @VisibleForTesting
@@ -1029,49 +784,8 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     // Builds one CTE query that collects columns [startCol, endCol) of a single partition in a shared scan.
     private String buildPartitionCTESQL(Table table, String partitionName, int startCol, int endCol) {
         Collection<String> nullValues = resolveNullValues(table);
-<<<<<<< HEAD
         String partitionPredicate = table.isUnPartitioned() ? "1=1" :
                 Joiner.on(" AND ").join(generatePartitionPredicates(table, partitionName, nullValues));
-=======
-        String source = "`" + catalogName + "`.`" + db.getOriginName() + "`.`" + table.getName() + "`";
-        String from;
-        String keys = null;
-        String nameExpr;
-        if (batchPartitions.size() == 1) {
-            String partitionName = batchPartitions.get(0);
-            String predicate = table.isUnPartitioned() ? "1=1" :
-                    Joiner.on(" AND ").join(generatePartitionPredicates(partitionName, nullValues));
-            from = source + " WHERE " + predicate;
-            nameExpr = partitionNameLiteral(table, partitionName, nullValues);
-        } else {
-            StringBuilder caseExpr = new StringBuilder("CASE");
-            List<String> predicates = new ArrayList<>();
-            for (String partitionName : batchPartitions) {
-                String predicate = "(" + Joiner.on(" AND ").join(
-                        generatePartitionPredicates(partitionName, nullValues)) + ")";
-                predicates.add(predicate);
-                caseExpr.append(" WHEN ").append(predicate).append(" THEN '")
-                        .append(SqlUtils.escapeSqlString(partitionName)).append("'");
-            }
-            caseExpr.append(" END");
-            String where = " WHERE " + Joiner.on(" OR ").join(predicates);
-            List<String> keyColumns = collectTraits.identityKeyColumns(batchPartitions);
-            if (keyColumns != null) {
-                List<String> quotedKeys = new ArrayList<>();
-                for (String keyColumn : keyColumns) {
-                    quotedKeys.add(StatisticUtils.quoting(table, keyColumn));
-                }
-                keys = Joiner.on(", ").join(quotedKeys);
-                from = source + where;
-                nameExpr = caseExpr.toString();
-            } else {
-                // The CASE runs once per row here, so this is only for partitions that are not identity ones.
-                keys = PARTITION_NAME_COLUMN;
-                from = "(SELECT " + caseExpr + " AS " + PARTITION_NAME_COLUMN + ", * FROM " + source + where + ") t";
-                nameExpr = PARTITION_NAME_COLUMN;
-            }
-        }
->>>>>>> c91e47a ([BugFix] Escape partition values and skip void fields in Iceberg ANALYZE partition predicates (#88180))
 
         // CTE projection: only the columns in this group actually read by an aggregate (statable,
         // non-collection). Non-statable columns emit constant sketches and need nothing beyond COUNT(1).
@@ -1110,8 +824,8 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         Collection<String> nullValues = resolveNullValues(table);
 
         context.put("version", StatsConstants.STATISTIC_EXTERNAL_VERSION);
-        context.put("partitionNameStr", table.isIcebergTable() ? partitionName :
-                PartitionUtil.normalizePartitionName(partitionName, table.getPartitionColumnNames(), nullValues));
+        context.put("partitionNameStr", SqlUtils.escapeSqlString(table.isIcebergTable() ? partitionName :
+                PartitionUtil.normalizePartitionName(partitionName, table.getPartitionColumnNames(), nullValues)));
         context.put("columnNameStr", columnNameStr);
         context.put("sourceTable", sourceTable);
         context.put("dataSize", fullAnalyzeGetDataSize(quoteColumnName, columnType));
@@ -1160,7 +874,8 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         return partitionPredicate;
     }
 
-    private List<String> generatePartitionPredicatesForIcebergTable(IcebergTable table, String partitionName) {
+    @VisibleForTesting
+    List<String> generatePartitionPredicatesForIcebergTable(IcebergTable table, String partitionName) {
         List<PartitionInfo> partitionInfos = IcebergPartitionTraits.build(table).
                 getPartitions(Lists.newArrayList(partitionName));
         Preconditions.checkArgument(partitionInfos.size() == 1,
@@ -1173,7 +888,10 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         }
 
         Schema schema = spec.schema();
-        List<PartitionField> partitionFields = spec.fields();
+        // A format v1 table keeps a dropped partition field in the spec as a void one, and a partition name leaves it out
+        // (see PartitionUtil#convertIcebergPartitionToPartitionName).
+        List<PartitionField> partitionFields = spec.fields().stream()
+                .filter(field -> !field.transform().isVoid()).toList();
         List<String> partitionValues = PartitionUtil.toPartitionValues(partitionName);
         if (partitionValues.size() != partitionFields.size()) {
             throw new StarRocksConnectorException("Partition values size %s not match spec fields size %s in %s",
