@@ -1,20 +1,12 @@
 
 -- name: test_mv_increment_refresh_on_hive
 
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 -- create hive table
 set catalog mv_hive_${uuid0};
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 use mv_hive_db_${uuid0};
-
-shell: hadoop fs -test -d ${hdfs_path}/tbl_for_refresh && hadoop fs -rm -r ${hdfs_path}/tbl_for_refresh >/dev/null || echo "exit 0" >/dev/null
 
 CREATE EXTERNAL TABLE tbl_for_refresh (
   num int,
@@ -60,7 +52,10 @@ REFRESH MATERIALIZED VIEW test_mv1 WITH SYNC MODE;
 
 select * from test_mv1 order by dt;
 
-drop database db_${uuid0} force;
--- drop external catalog & db
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.tbl_for_refresh;
-drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.tbl_for_refresh force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
+} END CLEANUP
