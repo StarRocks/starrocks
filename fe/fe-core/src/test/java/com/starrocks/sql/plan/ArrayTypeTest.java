@@ -872,10 +872,15 @@ public class ArrayTypeTest extends PlanTestBase {
         String plan = getFragmentPlan(sql);
         assertContains(plan, "TableValueFunction");
         assertContains(plan, "tableFunctionName: unnest");
+        // Both flags have to reach the BE, which checks the array lengths and keeps the empty rows.
+        plan = getThriftPlan(sql);
+        assertContains(plan, "is_left_join:false", "is_array_join:true");
 
         sql = "select c0, c1 from test_array left array join c2 as c1";
-        plan = getFragmentPlan(sql);
-        assertContains(plan, "join op: LEFT OUTER JOIN");
-        assertContains(plan, "tableFunctionName: unnest");
+        plan = getThriftPlan(sql);
+        assertContains(plan, "is_left_join:true", "is_array_join:true");
+
+        plan = getThriftPlan("select c0, unnest from test_array, unnest(c2)");
+        assertContains(plan, "is_array_join:false");
     }
 }

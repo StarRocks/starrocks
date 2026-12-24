@@ -10362,6 +10362,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         return QualifiedName.of(parts, qualifiedName.getPos());
     }
 
+    private static final String ARRAY_JOIN_TABLE_ALIAS = "__array_join";
+
     private SelectRelation transFormArrayJoinToUnnest(SelectList selectList,
                           Relation fromRelation,
                           com.starrocks.sql.parser.StarRocksParser.QuerySpecificationContext context,
@@ -10397,8 +10399,11 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             String alias = null;
             if (exprContext.identifier() != null) {
                 alias = ((Identifier) visit(exprContext.identifier())).getValue();
+            } else if (arrayExpr instanceof SlotRef slotRef) {
+                // `ARRAY JOIN arr` names its output `arr`, also when written as t.arr or with backquotes.
+                alias = slotRef.getColumnName();
             } else {
-                //If no alias is provided, use the expression string as the column name
+                // Any other expression is named after its text.
                 alias = exprContext.expression().getText();
                 if (alias.length() > 128) {
                     alias = alias.substring(0, 128);
@@ -10410,11 +10415,11 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
         FunctionCallExpr unnestFunction = createUnnestFunction(arrayExprs);
 
-        String tableAlias = generateTableAlias(aliasList.get(0));
-
         TableFunctionRelation unnestRelation = new TableFunctionRelation(unnestFunction);
         unnestRelation.setChildExpressions(arrayExprs);
-        unnestRelation.setAlias(new TableName(null, tableAlias));
+        // A query block has at most one ARRAY JOIN clause, so a fixed alias cannot collide within its scope.
+        // It must stay deterministic: the alias is part of the analyzed query, e.g. of a view definition.
+        unnestRelation.setAlias(new TableName(null, ARRAY_JOIN_TABLE_ALIAS));
         unnestRelation.setColumnOutputNames(aliasList);
         unnestRelation.setIsArrayJoin(true);
         BoolLiteral boolLiteral = null;
@@ -10434,11 +10439,6 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     private FunctionCallExpr createUnnestFunction(List<Expr> params) {
         FunctionCallExpr unnestFunc = new FunctionCallExpr("unnest", params);
         return unnestFunc;
-    }
-
-    private String generateTableAlias(String columnAlias) {
-        // Generate table aliases to avoid conflicts
-        return "t_array_" + columnAlias + "_" + System.currentTimeMillis();
     }
 
     public static IndexDef.IndexType getIndexType(com.starrocks.sql.parser.StarRocksParser.IndexTypeContext indexTypeContext) {

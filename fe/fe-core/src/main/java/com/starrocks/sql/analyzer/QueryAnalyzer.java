@@ -1426,6 +1426,10 @@ public class QueryAnalyzer {
                 RelationFields joinedFields = leftScope.getRelationFields().joinWith(rightScope.getRelationFields());
                 scope = new Scope(RelationId.of(join), createJoinRelationFields(joinedFields, join, leftScope, rightScope));
             }
+            if (join.getRight() instanceof TableFunctionRelation tableFunctionRelation
+                    && tableFunctionRelation.getIsArrayJoin()) {
+                scope = shadowArrayJoinedColumns(join, scope, leftScope, rightScope);
+            }
             scope.setParent(parentScope);
             join.setScope(scope);
 
@@ -1433,6 +1437,26 @@ public class QueryAnalyzer {
             collector.process(join, scope);
 
             return scope;
+        }
+
+        // In ClickHouse, `SELECT arr FROM t ARRAY JOIN arr` (or `ARRAY JOIN arr AS arr`) reads the expanded
+        // element: an ARRAY JOIN output hides the left-side column of the same name from unqualified references
+        // and from an unqualified *. The join scope lists the left fields first, then the ARRAY JOIN outputs.
+        // The hidden fields are copies, so the left relation's own scope is left as it was.
+        private Scope shadowArrayJoinedColumns(JoinRelation join, Scope scope, Scope leftScope, Scope rightScope) {
+            Set<String> outputNames = rightScope.getRelationFields().getAllFields().stream()
+                    .map(field -> field.getName().toLowerCase())
+                    .collect(Collectors.toSet());
+            List<Field> fields = scope.getRelationFields().getAllFields();
+            int leftFieldCount = leftScope.getRelationFields().size();
+            Preconditions.checkState(fields.size() == leftFieldCount + rightScope.getRelationFields().size());
+            List<Field> shadowed = new ArrayList<>(fields.size());
+            for (int i = 0; i < fields.size(); i++) {
+                Field field = fields.get(i);
+                boolean hidden = i < leftFieldCount && outputNames.contains(field.getName().toLowerCase());
+                shadowed.add(hidden ? field.shadowedByArrayJoin() : field);
+            }
+            return new Scope(RelationId.of(join), new RelationFields(shadowed));
         }
 
         private List<Field> getFieldsWithNullable(Scope scope) {
