@@ -57,6 +57,7 @@
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
+#include "storage/del_vector.h"
 #include "storage/index/index_descriptor.h"
 #include "storage/index/vector/tenann/del_id_filter.h"
 #include "storage/index/vector/vector_index_cache.h"
@@ -227,8 +228,8 @@ TEST_F(VectorIndexSearchTest, test_search_vector_index) {
         // vectors must be sized to at least k before the call so .data() is non-null.
         std::vector<int64_t> result_ids(kTopK);
         std::vector<float> result_distances(kTopK);
-        SparseRange<> scan_range;
-        DelIdFilter del_id_filter(scan_range);
+        Roaring no_rows;
+        DelIdFilter del_id_filter(&no_rows);
         std::vector<float> query_vector = {1.0f, 2.0f, 3.0f};
         tenann::PrimitiveSeqView query_view =
                 tenann::PrimitiveSeqView{.data = reinterpret_cast<uint8_t*>(query_vector.data()),
@@ -278,8 +279,8 @@ TEST_F(VectorIndexSearchTest, test_search_hnsw_quantizer_sq8) {
         constexpr int kTopK = 1;
         std::vector<int64_t> result_ids(kTopK);
         std::vector<float> result_distances(kTopK);
-        SparseRange<> scan_range;
-        DelIdFilter del_id_filter(scan_range);
+        Roaring no_rows;
+        DelIdFilter del_id_filter(&no_rows);
         std::vector<float> query_vector = {1.0f, 2.0f, 3.0f};
         tenann::PrimitiveSeqView query_view =
                 tenann::PrimitiveSeqView{.data = reinterpret_cast<uint8_t*>(query_vector.data()),
@@ -2077,6 +2078,9 @@ protected:
         // Storage delete predicates (DELETE ... WHERE on a DUP table). When set, they must be pre-applied
         // before the ANN top-k narrowing, so the search ranks live rows only. Empty -> no delete.
         DisjunctivePredicates delete_predicates;
+        // Primary-key delete vector: when set, the segment is read as a primary-key segment whose delete vector
+        // holds these rowids. Empty -> no delete vector.
+        std::vector<uint32_t> deleted_rowids;
     };
 
     struct ResidualCaseResult {
@@ -2086,8 +2090,25 @@ protected:
         int64_t vector_stage_ns = -1;
         int64_t search_ns = -1;
         int64_t raw_rows_read = -1;
-        int64_t del_pruned = -1;   // rows the delete-predicate zone-map prune skipped from row-level eval
-        int64_t del_filtered = -1; // rows the delete pre-apply actually removed (rows_del_filtered)
+        int64_t del_pruned = -1;       // rows the delete-predicate zone-map prune skipped from row-level eval
+        int64_t del_filtered = -1;     // rows the delete pre-apply actually removed (rows_del_filtered)
+        int64_t del_vec_filtered = -1; // rows the delete vector removed (rows_del_vec_filtered)
+        int64_t vector_filtered = -1;  // live rows the vector stage removed (rows_vector_index_filtered)
+    };
+
+    // Hands every segment the same delete vector.
+    class FixedDelvecLoader final : public DelvecLoader {
+    public:
+        explicit FixedDelvecLoader(std::vector<uint32_t> rowids) : _rowids(std::move(rowids)) {}
+        Status load(const TabletSegmentId&, int64_t version, DelVectorPtr* pdelvec) override {
+            auto dv = std::make_shared<DelVector>();
+            dv->init(version, _rowids.data(), _rowids.size());
+            *pdelvec = dv;
+            return Status::OK();
+        }
+
+    private:
+        std::vector<uint32_t> _rowids;
     };
 
     // L2 and cosine disagree on this data: row 6 is cosine-best (1.0) but l2-worst; row 7 ~0.707.
@@ -2212,6 +2233,11 @@ protected:
         seg_opts.enable_predicate_col_late_materialize = pred_col_late_mat;
         seg_opts.pred_tree = std::move(pred_tree);
         seg_opts.delete_predicates = cfg.delete_predicates;
+        if (!cfg.deleted_rowids.empty()) {
+            seg_opts.is_primary_keys = true;
+            seg_opts.version = 1;
+            seg_opts.delvec_loader = std::make_shared<FixedDelvecLoader>(cfg.deleted_rowids);
+        }
 
         // Activate a global dictionary on the tag column (cid 3) when requested, so _rewrite_predicates
         // rewrites a delete predicate on tag into a global-dict-code (INT) predicate. The maps must outlive
@@ -2314,6 +2340,8 @@ protected:
         result->raw_rows_read = static_cast<int64_t>(stats.raw_rows_read);
         result->del_pruned = stats.rows_del_predicate_zone_map_pruned;
         result->del_filtered = stats.rows_del_filtered;
+        result->del_vec_filtered = stats.rows_del_vec_filtered;
+        result->vector_filtered = stats.rows_vector_index_filtered;
     }
 };
 
@@ -2384,6 +2412,79 @@ TEST_F(VectorResidualPrefilterTest, delete_preapplied_short_circuit_bounds_topk)
     run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
     EXPECT_EQ(res.ids, (std::vector<int64_t>{4, 5, 6})) << "rescan must bound to the k nearest live rows";
     EXPECT_EQ(res.search_ns, 0) << "sparse-ratio gate should have short-circuited the search";
+}
+
+// Primary-key delete vector on a segment answered by its own index search: the delete vector goes into the
+// search filter instead of the scan range. vecs[i] = {i,0,0,0}, query [0,0,0,0] -> dist = i^2, k = 3.
+TEST_F(VectorResidualPrefilterTest, delete_vector_excluded_from_ann_topk) {
+    // The two nearest rows are deleted: the top-3 is the three nearest live rows, not {0,1,2} minus deletes.
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.deleted_rowids = {0, 1};
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{2, 3, 4}));
+    EXPECT_EQ(res.distances, (std::vector<float>{4.f, 9.f, 16.f}));
+    EXPECT_EQ(res.del_vec_filtered, 2);
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_with_residual_predicate) {
+    // filter_col >= 4 matches {4..7}; row 4 is deleted, so the residual runs over live rows only and the
+    // top-3 is {5,6,7}.
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseConfig cfg;
+    cfg.deleted_rowids = {4};
+    ResidualCaseResult res;
+    run_residual_case(make_ge4_tree(pred), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{5, 6, 7}));
+    EXPECT_EQ(res.del_vec_filtered, 1);
+    EXPECT_EQ(res.vector_filtered, 4) << "the residual drops live rows {0,1,2,3}";
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_removes_every_residual_match) {
+    // Every row matching filter_col >= 4 is deleted: nothing to search, nothing returned.
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseConfig cfg;
+    cfg.deleted_rowids = {4, 5, 6, 7};
+    ResidualCaseResult res;
+    run_residual_case(make_ge4_tree(pred), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_TRUE(res.ids.empty());
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_short_circuit_rescans_live_rows) {
+    // Only rows {5,6,7} survive: no more than k, so the vector stage scores them exactly instead of searching.
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.deleted_rowids = {0, 1, 2, 3, 4};
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{5, 6, 7}));
+    EXPECT_EQ(res.search_ns, 0) << "three live rows must be scored exactly, not searched";
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_range_search) {
+    // dist = i^2 <= 9 keeps {0,1,2,3}; row 1 is deleted.
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.vector_range = 9.0;
+    cfg.deleted_rowids = {1};
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{0, 2, 3}));
+    EXPECT_EQ(res.distances, (std::vector<float>{0.f, 4.f, 9.f}));
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_brute_force_fallback) {
+    // No .vi: brute force reads every row of the scan range, so the delete vector is applied to it first. It
+    // returns every live row with its distance (the TopN above the scan cuts k), and never a deleted one.
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.build_vi = false;
+    cfg.deleted_rowids = {0, 1};
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{2, 3, 4, 5, 6, 7}));
+    EXPECT_EQ(res.del_vec_filtered, 2);
 }
 
 TEST_F(VectorResidualPrefilterTest, delete_on_global_dict_column_preapplied) {
