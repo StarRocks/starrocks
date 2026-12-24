@@ -90,6 +90,7 @@ enum TExprNodeType {
   JIT_EXPR,
 
   MATCH_EXPR,
+  // Value 40 is reserved for downstream use. Assign 41 explicitly to the next expression type.
 }
 
 struct TAggregateExpr {
