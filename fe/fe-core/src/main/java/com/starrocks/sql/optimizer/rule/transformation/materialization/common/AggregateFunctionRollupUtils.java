@@ -110,21 +110,6 @@ public class AggregateFunctionRollupUtils {
         return null;
     }
 
-<<<<<<< HEAD
-    public static ScalarOperator genRollupProject(CallOperator aggCall, ColumnRefOperator oldColRef,
-=======
-    public static boolean isSupportedAggFunctionRollup(CallOperator aggCall) {
-        if (aggCall == null) {
-            return false;
-        }
-        String funcName = aggCall.getFnName();
-        if (REWRITE_ROLLUP_FUNCTION_MAP.containsKey(funcName)) {
-            return true;
-        }
-
-        return false;
-    }
-
     /**
      * Project the rolled-up result as the query's aggregate: cast a scalar rollup back to the aggregate's type,
      * and wrap the rollup of a count in `coalesce(..., 0)` when the query has no group-by keys.
@@ -133,7 +118,6 @@ public class AggregateFunctionRollupUtils {
      *               such as array_length(array_unique_agg(...)) for count(distinct)
      */
     public static ScalarOperator genRollupProject(CallOperator aggCall, ScalarOperator rollup,
->>>>>>> 03aeb93 ([BugFix] Keep count at 0 when an aggregate pushed below a join is rolled up from an MV (#87959))
                                                   boolean hasGroupByKeys) {
         // array_length(...), the rollup of count(distinct), returns INT for a BIGINT count
         if (rollup instanceof CallOperator && !rollup.getType().equals(aggCall.getType())) {
