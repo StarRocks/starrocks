@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <utility>
 
 #include "column/column_helper.h"
 #include "common/object_pool.h"
@@ -68,6 +69,35 @@ Status post_hook_handle_dict_only(ObjectPool* pool, const TExprNode& node, Expr*
     return Status::OK();
 }
 
+// Types a downstream build would add to TExprEnumExt.
+constexpr int kExtTypeA = 1001;
+constexpr int kExtTypeB = 1002;
+
+void set_ext_creator(int type, ExprFactory::ExprCreateHook creator) {
+    ExprFactory::set_ext_expr_creator(static_cast<TExprEnumExt::type>(type), creator);
+}
+
+template <int marker>
+Status create_ext_marker(ObjectPool* pool, const TExprNode& node, Expr** expr, RuntimeState*) {
+    *expr = pool->add(new MarkerExpr(node, marker));
+    return Status::OK();
+}
+
+Status create_ext_nothing(ObjectPool*, const TExprNode&, Expr**, RuntimeState*) {
+    return Status::OK();
+}
+
+TExpr make_ext_expr(int type) {
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::EXT_EXPR);
+    node.__set_num_children(0);
+    node.__set_type(gen_type_desc(TPrimitiveType::BOOLEAN));
+    node.__set_ext_type(static_cast<TExprEnumExt::type>(type));
+    TExpr texpr;
+    texpr.nodes.emplace_back(node);
+    return texpr;
+}
+
 TExprNode make_function_call_node(const std::string& function_name,
                                   TFunctionBinaryType::type binary_type = TFunctionBinaryType::BUILTIN) {
     TExprNode node;
@@ -87,7 +117,11 @@ TExprNode make_function_call_node(const std::string& function_name,
 
 class ExprFactoryCoreTest : public ::testing::Test {
 protected:
-    void TearDown() override { ExprFactory::set_non_core_create_post_hook(nullptr); }
+    void TearDown() override {
+        ExprFactory::set_non_core_create_post_hook(nullptr);
+        set_ext_creator(kExtTypeA, nullptr);
+        set_ext_creator(kExtTypeB, nullptr);
+    }
 };
 
 TEST_F(ExprFactoryCoreTest, UnsupportedCastReturnsError) {
@@ -238,6 +272,41 @@ TEST_F(ExprFactoryCoreTest, FunctionCallPostHookHandlesFallback) {
     auto* marker_expr = dynamic_cast<MarkerExpr*>(root_expr);
     ASSERT_NE(nullptr, marker_expr);
     EXPECT_EQ(202, marker_expr->marker());
+}
+
+TEST_F(ExprFactoryCoreTest, ExtExprDispatchesByExtType) {
+    set_ext_creator(kExtTypeA, create_ext_marker<1>);
+    set_ext_creator(kExtTypeB, create_ext_marker<2>);
+
+    ObjectPool pool;
+    RuntimeState state;
+    for (auto [type, marker] : {std::pair{kExtTypeA, 1}, std::pair{kExtTypeB, 2}}) {
+        Expr* root_expr = nullptr;
+        ASSERT_TRUE(ExprFactory::create_expr_tree(&pool, make_ext_expr(type), &root_expr, &state).ok());
+        auto* marker_expr = dynamic_cast<MarkerExpr*>(root_expr);
+        ASSERT_NE(nullptr, marker_expr);
+        EXPECT_EQ(marker, marker_expr->marker());
+        EXPECT_EQ(TExprNodeType::EXT_EXPR, root_expr->node_type());
+    }
+}
+
+TEST_F(ExprFactoryCoreTest, ExtExprWithoutUsableCreatorReturnsError) {
+    ObjectPool pool;
+    RuntimeState state;
+    Expr* root_expr = nullptr;
+
+    Status st = ExprFactory::create_expr_tree(&pool, make_ext_expr(kExtTypeA), &root_expr, &state);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(std::string::npos, st.message().find("not supported, type: 1001"));
+
+    TExpr without_type = make_ext_expr(kExtTypeA);
+    without_type.nodes[0].__isset.ext_type = false;
+    st = ExprFactory::create_expr_tree(&pool, without_type, &root_expr, &state);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(std::string::npos, st.message().find("type not set"));
+
+    set_ext_creator(kExtTypeA, create_ext_nothing);
+    ASSERT_FALSE(ExprFactory::create_expr_tree(&pool, make_ext_expr(kExtTypeA), &root_expr, &state).ok());
 }
 
 TEST_F(ExprFactoryCoreTest, DictNodeDelegatesToPostHook) {

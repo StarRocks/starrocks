@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/status.h"
+#include "gen_cpp/Exprs_types.h"
 
 namespace starrocks {
 
@@ -24,8 +25,6 @@ class Expr;
 class ExprContext;
 class ObjectPool;
 class RuntimeState;
-class TExpr;
-class TExprNode;
 
 class ExprFactory {
 public:
@@ -39,6 +38,10 @@ public:
     // core MatchExpr, which only the index can answer.
     using MatchExprCreator = Expr* (*)(ObjectPool* pool, const TExprNode& texpr_node);
     static void set_match_expr_creator(MatchExprCreator creator);
+
+    // Registers the creator of one EXT_EXPR type, normally from a static registrar in the library that defines the
+    // expression. Not thread-safe: register before any expression is created. A null creator removes the entry.
+    static void set_ext_expr_creator(TExprEnumExt::type type, ExprCreateHook creator);
 
     static Status create_expr_tree(ObjectPool* pool, const TExpr& texpr, Expr** root_expr, RuntimeState* state,
                                    bool can_jit = false);
