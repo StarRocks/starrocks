@@ -14,6 +14,7 @@
 
 package com.starrocks.qe.scheduler.dag;
 
+import com.baidu.jprotobuf.pbrpc.ErrorDataException;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.starrocks.common.Status;
@@ -279,6 +280,15 @@ public class FragmentInstanceExecState {
 
         public TStatusCode getStatusCode() {
             return statusCode;
+        }
+
+        public boolean isWorkerShuttingDown() {
+            // Both fragment RPCs report shutdown via brpc EINTERNAL. Other internal errors share the code.
+            if (!(failure instanceof ExecutionException) || !(failure.getCause() instanceof ErrorDataException error)) {
+                return false;
+            }
+            return error.getErrorCode() == 2001 && error.getMessage() != null &&
+                    error.getMessage().endsWith("[E2001]BE is shutting down");
         }
 
         public Throwable getFailure() {

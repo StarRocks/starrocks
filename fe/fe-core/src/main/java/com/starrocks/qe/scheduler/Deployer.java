@@ -30,6 +30,7 @@ import com.starrocks.proto.PExecPlanFragmentResult;
 import com.starrocks.proto.StatusPB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ExecuteExceptionHandler;
+import com.starrocks.qe.SimpleScheduler;
 import com.starrocks.qe.scheduler.dag.ExecutionDAG;
 import com.starrocks.qe.scheduler.dag.ExecutionFragment;
 import com.starrocks.qe.scheduler.dag.FragmentInstance;
@@ -376,6 +377,7 @@ public class Deployer {
         }
         DeploymentResult firstErrResult = null;
         FragmentInstanceExecState firstErrExecution = null;
+        Set<Long> workersToBlock = null;
         for (FragmentInstanceExecState execution : executions) {
             DeploymentResult res = execution.waitForDeploymentCompletion(deliveryTimeoutMs);
             if (TStatusCode.OK == res.getStatusCode()) {
@@ -387,6 +389,7 @@ public class Deployer {
             // Otherwise, the cancellation RPC may arrive at BE before the delivery fragment instance RPC,
             // causing the instances to become stale and only able to be released after a timeout.
             if (firstErrResult == null) {
+                workersToBlock = Sets.newHashSet();
                 firstErrResult = res;
                 firstErrExecution = execution;
             } else if (firstErrResult.getStatusCode() == TStatusCode.CANCELLED &&
@@ -396,13 +399,26 @@ public class Deployer {
                 firstErrResult = res;
                 firstErrExecution = execution;
             }
+            // Only one error is propagated, but a retry must avoid every worker that rejected new work.
+            if (res.isWorkerShuttingDown()) {
+                workersToBlock.add(execution.getWorker().getId());
+            }
             if (TStatusCode.TIMEOUT == res.getStatusCode()) {
                 break;
             }
         }
 
         if (firstErrResult != null) {
-            failureHandler.apply(firstErrResult.getStatus(), firstErrExecution, firstErrResult.getFailure());
+            // Preserve the existing policy for the selected RPC error. Count each worker once per group.
+            if (firstErrResult.getStatusCode() == TStatusCode.THRIFT_RPC_ERROR) {
+                workersToBlock.add(firstErrExecution.getWorker().getId());
+            }
+            try {
+                failureHandler.apply(firstErrResult.getStatus(), firstErrExecution, firstErrResult.getFailure());
+            } finally {
+                // Cancellation can outlast the blocklist penalty. Start it just before the retry sees the failure.
+                workersToBlock.forEach(SimpleScheduler::addToBlocklist);
+            }
         }
     }
 
