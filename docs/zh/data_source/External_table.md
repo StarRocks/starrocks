@@ -994,7 +994,7 @@ select count(*) from iceberg_tbl;
 
 ## (已弃用) Hudi 外部表
 
-从 2.2.0 版本开始，StarRocks 支持通过外表的方式查询 Hudi 数据湖中的数据，帮助您实现对数据湖的极速分析。本文介绍如何在 StarRock 创建外表，查询 Hudi 中的数据。
+从 2.2.0 版本开始，StarRocks 支持通过外表的方式查询 Hudi 数据湖中的数据，帮助您实现对数据湖的极速分析。本文介绍如何在 StarRocks 中创建外表，查询 Hudi 中的数据。
 
 ### 前提条件
 

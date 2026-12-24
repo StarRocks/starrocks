@@ -164,7 +164,7 @@ Iceberg catalog の説明です。このパラメーターはオプションで�
 
 #### SecurityParams
 
-StarRock sがカタログへのデータアクセスを管理する方法に関するパラメータ。
+StarRocksがカタログへのデータアクセスを管理する方法に関するパラメータ。
 
 Iceberg REST カタログのデータアクセス管理の詳細な手順については、[Iceberg REST カタログのセキュリティ設定](./iceberg_rest_security.md)を参照してください。
 
