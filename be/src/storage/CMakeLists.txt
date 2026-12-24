@@ -144,6 +144,7 @@ set(STORAGE_FILES
     rowset/horizontal_update_rowset_writer.cpp
     rowset/bitmap_index_evaluator.cpp
     rowset/inverted_index_evaluator.cpp
+    rowset/vector_index_evaluator.cpp
     rowset/metadata_cache.cpp
     async_delta_writer.cpp
     chunk_helper.cpp
