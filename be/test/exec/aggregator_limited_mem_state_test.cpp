@@ -18,13 +18,10 @@
 #include <optional>
 
 #include "base/testutil/assert.h"
-<<<<<<< HEAD
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
-=======
-#include "base/utility/defer_op.h"
->>>>>>> ed3eb083155... [BugFix][RB-2645] Bound FORCE_PREAGGREGATION hash tables so scattered keys cannot OOM (#75086)
 #include "common/config_exec_flow_fwd.h"
 #include "exec/aggregator.h"
 #include "exec/pipeline/aggregate/aggregate_distinct_streaming_sink_operator.h"
@@ -279,7 +276,6 @@ TEST_F(StreamingAggSinkHandoffTest, distinct_sink_skips_hash_set_handed_to_sourc
     EXPECT_TRUE(aggregator->is_sink_complete());
 }
 
-<<<<<<< HEAD
 TEST_F(StreamingAggSinkExecuteModeTest,
        selective_preaggregation_reuses_precomputed_zero_count_and_dispatches_all_branches) {
     auto aggregator_factory = std::make_shared<AggregatorFactory>(_tnode);
@@ -394,7 +390,8 @@ TEST_F(StreamingAggSinkExecuteModeTest,
     ASSERT_TRUE(aggregator._build_group_by_columns(4, none_selector, out_cols).ok());
     EXPECT_EQ(2u, out_cols[0]->size());
     EXPECT_EQ(2u, out_cols[1]->size());
-=======
+}
+
 // FORCE_PREAGGREGATION keeps every group, so the sink hands its table to the source (streaming_all_states), which
 // drains and rebuilds it, instead of growing it until the BE runs out of memory. These cases cover the hand-off under
 // memory pressure, when the driver has latched a budget.
@@ -653,7 +650,6 @@ TEST_F(ForcePreaggReductionHandoffTest, distinct_sink_hands_off_only_on_poor_red
     sink->_hand_off_hash_table_if_needed();
     EXPECT_TRUE(aggregator->is_streaming_all_states());
     EXPECT_EQ(1, sink->_hash_table_hand_off_counter->value());
->>>>>>> ed3eb083155... [BugFix][RB-2645] Bound FORCE_PREAGGREGATION hash tables so scattered keys cannot OOM (#75086)
 }
 
 } // namespace starrocks::pipeline

@@ -108,8 +108,7 @@ Status AggregateDistinctStreamingSinkOperator::push_chunk(RuntimeState* state, c
     size_t chunk_size = chunk->num_rows();
 
     _aggregator->update_num_input_rows(chunk_size);
-<<<<<<< HEAD
-    COUNTER_SET(_aggregator->input_row_count(), _aggregator->num_input_rows());
+    COUNTER_UPDATE(_aggregator->input_row_count(), chunk_size);
     // Without aggregate functions a key is final once it is in the hash set, so when the set holds as many keys
     // as the LIMIT needs, no later input can change the result.
     const bool limit_with_no_agg = _aggregator->limit() != -1;
@@ -119,16 +118,6 @@ Status AggregateDistinctStreamingSinkOperator::push_chunk(RuntimeState* state, c
     if (reached_limit()) {
         (void)set_finishing(state);
         return Status::OK();
-=======
-    COUNTER_UPDATE(_aggregator->input_row_count(), chunk_size);
-    bool limit_with_no_agg = _aggregator->limit() != -1;
-    if (limit_with_no_agg) {
-        auto size = _aggregator->hash_set_variant().size();
-        if (size >= _aggregator->limit()) {
-            (void)set_finishing(state);
-            return Status::OK();
-        }
->>>>>>> ed3eb083155... [BugFix][RB-2645] Bound FORCE_PREAGGREGATION hash tables so scattered keys cannot OOM (#75086)
     }
     RETURN_IF_ERROR(_aggregator->evaluate_groupby_exprs(chunk.get()));
 
