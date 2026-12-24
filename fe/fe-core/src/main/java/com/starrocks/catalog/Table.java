@@ -590,15 +590,7 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return type == TableType.METADATA;
     }
 
-<<<<<<< HEAD
-=======
-    /** True for a table resolved for an earlier planning attempt: the current one has to resolve it afresh. */
-    public boolean isStaleForPlanning() {
-        return false;
-    }
-
     /** Whether ANALYZE can collect the statistics of this external table; false for a native table. */
->>>>>>> 8652e82fbb1... [Refactor] Move the remaining connector checks of external statistics collection into table capabilities (#75219)
     public boolean isAnalyzableExternalTable() {
         return false;
     }
