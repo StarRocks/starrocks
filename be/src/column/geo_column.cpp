@@ -22,6 +22,7 @@
 #include "column/column_visitor.h"
 #include "column/column_visitor_mutable.h"
 #include "column/mysql_row_buffer.h"
+#include "gutil/strings/escaping.h"
 #include "types/type_descriptor.h"
 
 namespace starrocks {
@@ -205,10 +206,11 @@ GeoColumn::ValueType GeoColumn::max_value() {
     unsupported("range bounds");
 }
 
-std::string GeoColumn::debug_item(size_t) const {
-    // Generic fingerprinting uses this as a value representation. A byte count
-    // is not a GEO value and must not silently become its hash input.
-    unsupported("generic scalar rendering");
+std::string GeoColumn::debug_item(size_t row) const {
+    // Row diagnostics call this for any column, so it must not throw. Some callers also use the text as a value
+    // representation, so render the whole WKB: a truncated value or a placeholder would make different values equal.
+    const auto wkb = get_wkb(row);
+    return strings::b2a_hex(wkb.data, static_cast<int>(wkb.size));
 }
 
 Status GeoColumn::accept(ColumnVisitor* visitor) const {
