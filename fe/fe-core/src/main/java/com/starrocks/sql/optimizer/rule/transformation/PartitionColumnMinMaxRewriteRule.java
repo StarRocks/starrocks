@@ -228,6 +228,12 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
         if (scanOperator.getLimit() != -1) {
             return false;
         }
+        // A [_SYNC_MV_] query copy has the MV as its base index, but shares the source table's physical partitions.
+        // Their versions and row counts do not describe the MV, whose WHERE may leave a partition empty.
+        Long tableBaseIndexMetaId = table.getIndexMetaIdByName(table.getName());
+        if (tableBaseIndexMetaId == null || tableBaseIndexMetaId != table.getBaseIndexMetaId()) {
+            return false;
+        }
         // An earlier pruning pass can remove the predicate and leave only its partition selection.
         return scanOperator.getPredicate() == null && scanOperator.getSelectedPartitionId() == null;
     }

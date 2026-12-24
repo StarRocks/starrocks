@@ -17,6 +17,7 @@ package com.starrocks.sql.plan;
 
 import com.starrocks.catalog.ExpressionRangePartitionInfo;
 import com.starrocks.catalog.LocalTablet;
+import com.starrocks.catalog.MaterializedIndex.IndexExtState;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PhysicalPartition;
@@ -1564,6 +1565,51 @@ public class PartitionPruneTest extends PlanTestBase {
         } finally {
             FeConstants.runningUnitTest = runningUnitTest;
             starRocksAssert.dropTable("t_range_stats");
+        }
+    }
+
+    @Test
+    public void testMinMaxRangePartitionWithSyncMv() throws Exception {
+        checkRangePartitionWithSyncMv("int", new String[] {"20261220", "20261221", "20261222", "20261223"}, "20261222");
+        checkRangePartitionWithSyncMv("date", new String[] {"2026-12-20", "2026-12-21", "2026-12-22", "2026-12-23"},
+                "'2026-12-22'");
+    }
+
+    private void checkRangePartitionWithSyncMv(String type, String[] bounds, String max) throws Exception {
+        StringBuilder partitions = new StringBuilder();
+        for (int i = 1; i < bounds.length; i++) {
+            partitions.append(String.format("%spartition p%d values [('%s'), ('%s'))",
+                    i == 1 ? "" : ", ", i, bounds[i - 1], bounds[i]));
+        }
+        starRocksAssert.withTable("create table t_range_smv (k " + type + " not null, v int, v2 int) duplicate key(k) " +
+                "partition by range(k) (" + partitions + ") " +
+                "distributed by hash(v) buckets 1 properties('replication_num'='1')");
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        try {
+            starRocksAssert.withMaterializedView(
+                    "create materialized view t_range_smv_filter as select k, v from t_range_smv where v > 100");
+            FeConstants.runningUnitTest = false;
+            OlapTable table = (OlapTable) starRocksAssert.getTable("test", "t_range_smv");
+            // Only the source table's index has proven rows.
+            table.getPartitions().forEach(p -> setIntegerRangeStats(table, p.getName(), 2, 1));
+            // The MV's replicas are readable at the same version, without a row count.
+            table.getPartitions().stream()
+                    .flatMap(p -> p.getDefaultPhysicalPartition().getLatestMaterializedIndices(IndexExtState.VISIBLE).stream())
+                    .filter(index -> index.getMetaId() != table.getBaseIndexMetaId())
+                    .flatMap(index -> index.getTablets().stream())
+                    .forEach(tablet -> ((LocalTablet) tablet).getImmutableReplicas().get(0).updateVersion(2));
+            String maxPlan = getFragmentPlan("select max(k) from t_range_smv_filter [_SYNC_MV_]");
+            assertContains(maxPlan, "rollup: t_range_smv_filter", "partitions=3/3", "TOP-N");
+            assertNotContains(maxPlan, "constant exprs");
+            String minMaxPlan = getFragmentPlan("select min(k), max(k) from t_range_smv_filter [_SYNC_MV_]");
+            assertContains(minMaxPlan, "rollup: t_range_smv_filter", "partitions=3/3");
+            assertNotContains(minMaxPlan, "constant exprs");
+            // A query on the table itself still folds. MV rewrite is off because its early stage keeps this rule from matching.
+            assertContains(getFragmentPlan("select /*+ SET_VAR(enable_materialized_view_rewrite=false) */ max(k) " +
+                    "from t_range_smv"), "constant exprs: \n         " + max + "\n");
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+            starRocksAssert.dropTable("t_range_smv");
         }
     }
 
