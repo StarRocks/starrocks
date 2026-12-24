@@ -40,16 +40,7 @@ namespace starrocks {
 class StateMergeFunction final : public StateCombinator {
 public:
     StateMergeFunction(AggStateDesc agg_state_desc, TypeDescriptor intermediate_type, std::vector<bool> arg_nullables)
-            : StateCombinator(std::move(agg_state_desc), std::move(intermediate_type), std::move(arg_nullables)) {
-        DCHECK(_function != nullptr);
-    }
-
-    Status prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) override {
-        if (_function == nullptr) {
-            return Status::InternalError("AggStateBaseFunction is nullptr  for " + _agg_state_desc.get_func_name());
-        }
-        return Status::OK();
-    }
+            : StateCombinator(std::move(agg_state_desc), std::move(intermediate_type), std::move(arg_nullables)) {}
 
     StatusOr<ColumnPtr> execute(FunctionContext* context, const Columns& columns) override {
         RETURN_IF_UNLIKELY(
