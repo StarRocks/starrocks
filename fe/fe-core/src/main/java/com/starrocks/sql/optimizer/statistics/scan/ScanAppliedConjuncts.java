@@ -98,9 +98,10 @@ public final class ScanAppliedConjuncts {
                 && ((OlapTable) olapScan.getTable()).getPartitionInfo().isListPartition()) {
             Set<String> partitionColumns = partitionColumnNames(olapScan);
             return conjuncts.stream()
-                    .filter(conjunct -> ListPartitionPruner.canPruneWithConjunct(conjunct)
+                    .filter(conjunct -> olapScan.getFullyAppliedPartitionConjuncts().contains(conjunct)
+                            || (ListPartitionPruner.canPruneWithConjunct(conjunct)
                             && (isPartitionColumn(conjunct.getChild(0), partitionColumns)
-                            || isCompoundOnPartitionColumns(conjunct, olapScan.getTable().getPartitionColumnNames())))
+                            || isCompoundOnPartitionColumns(conjunct, olapScan.getTable().getPartitionColumnNames()))))
                     .toList();
         }
         return List.of();
@@ -280,15 +281,12 @@ public final class ScanAppliedConjuncts {
     // The partition expression conjuncts (e.g. p * 2 IN (2, 4)) the scan's pruner applied exactly; they are not in the
     // column-op-constant shape the check above accepts, but the kept partitions hold exactly their rows all the same.
     static List<ScalarOperator> fullyAppliedPartitionConjuncts(Operator operator) {
-        if (!(operator instanceof LogicalScanOperator scan) || scan instanceof LogicalOlapScanOperator) {
-            return List.of();
-        }
-        return fullyAppliedPartitionConjuncts(scan);
+        return operator instanceof LogicalScanOperator scan ? fullyAppliedPartitionConjuncts(scan) : List.of();
     }
 
     private static List<ScalarOperator> fullyAppliedPartitionConjuncts(LogicalScanOperator scan) {
-        if (scan instanceof LogicalOlapScanOperator) {
-            return List.of();
+        if (scan instanceof LogicalOlapScanOperator olapScan) {
+            return olapScan.getFullyAppliedPartitionConjuncts();
         }
         try {
             ScanOperatorPredicates predicates = scan.getScanOperatorPredicates();

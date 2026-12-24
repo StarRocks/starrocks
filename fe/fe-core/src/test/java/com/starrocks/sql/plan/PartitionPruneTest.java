@@ -35,6 +35,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -572,11 +573,98 @@ public class PartitionPruneTest extends PlanTestBase {
             starRocksAssert.query("select id from t_list_uncastable where s = 'hello'")
                     .explainContains("partitions=1/3");
             // CAST('hello' AS INT) is NULL at run time, so IS NULL over the CAST can hold in p1 even
-            // though s itself is never NULL there.
-            starRocksAssert.query("select id from t_list_uncastable where cast(s as int) is null")
-                    .explainContains("partitions=3/3");
+            // though s itself is never NULL there. It is FALSE for the values of p2 and p3.
+            String castIsNull = "select id from t_list_uncastable where cast(s as int) is null";
+            String tablet = getFragmentPlan("select id from t_list_uncastable partition(p1)");
+            tablet = tablet.substring(tablet.indexOf("tabletList="), tablet.indexOf('\n', tablet.indexOf("tabletList=")));
+            starRocksAssert.query(castIsNull).explainContains("partitions=1/3", tablet);
         } finally {
             starRocksAssert.dropTable("t_list_uncastable");
+        }
+    }
+
+    /**
+     * A predicate on an expression over LIST partition columns is evaluated on the values of each partition.
+     */
+    @Test
+    public void testListPruneByPartitionExpression() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_list_expr (id int, y varchar(4), m varchar(2)) DUPLICATE KEY(id)"
+                + " PARTITION BY LIST(y, m) (PARTITION p1 VALUES IN (('2026', '09')),"
+                + " PARTITION p2 VALUES IN (('2026', '10')), PARTITION p3 VALUES IN (('2025', '09')),"
+                + " PARTITION p4 VALUES IN (('2024', '01'), ('2024', '02')), PARTITION pn VALUES IN ((NULL, '09')))"
+                + " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        String from = "select id from t_list_expr where ";
+        try {
+            // p4 holds several values of m, so it is kept; concat of NULL is NULL, so pn is pruned
+            starRocksAssert.query(from + "concat(y, m) = '202609'").explainContains("partitions=2/5",
+                    "concat(2: y, 3: m) = '202609'");
+            // p4 holds one value of y
+            starRocksAssert.query(from + "concat(y, '-') = '2026-'").explainContains("partitions=2/5");
+            starRocksAssert.query(from + "cast(y as int) + 1 = 2026").explainContains("partitions=1/5");
+            starRocksAssert.query(from + "concat(y, '-') = '2026-' and m = '10'").explainContains("partitions=1/5");
+            starRocksAssert.query(from + "concat(y, '-') = '2026-' or id = 1").explainContains("partitions=5/5");
+            starRocksAssert.query("select id from t_list_expr partition(p1, p3) where concat(y, '-') = '2026-'")
+                    .explainContains("partitions=1/5");
+            // not evaluated by the FE: its regular expressions differ from the backend's
+            starRocksAssert.query(from + "regexp_replace(y, '2', 'x') = 'x0x6'").explainContains("partitions=5/5");
+
+            connectContext.getSessionVariable().setEnableListPartitionExpressionPruning(false);
+            starRocksAssert.query(from + "concat(y, m) = '202609'").explainContains("partitions=5/5");
+        } finally {
+            connectContext.getSessionVariable().setEnableListPartitionExpressionPruning(true);
+            starRocksAssert.dropTable("t_list_expr");
+        }
+    }
+
+    /**
+     * The backend reads a stored CHAR up to its first NUL, so 'a\\0b' of p1 reads as 'a'; a VARCHAR is read whole.
+     */
+    @Test
+    public void testListPruneByExpressionKeepsCharValueWithNul() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_list_char_nul (id int, c char(3), v varchar(3)) DUPLICATE KEY(id)"
+                + " PARTITION BY LIST(c, v) (PARTITION p1 VALUES IN (('a\\0b', 'a\\0b')),"
+                + " PARTITION p2 VALUES IN (('abc', 'abc'))) DISTRIBUTED BY HASH(id) BUCKETS 1"
+                + " PROPERTIES('replication_num'='1')");
+        try {
+            // p1 is kept: its CHAR value with a NUL is not bound. p2 does not match and is pruned.
+            starRocksAssert.query("select id from t_list_char_nul where substr(c, 2, 1) = 'a'")
+                    .explainContains("partitions=1/2");
+            // p1's VARCHAR value is read whole ('a\\0b'), so neither partition matches.
+            starRocksAssert.query("select id from t_list_char_nul where substr(v, 2, 1) = 'a'")
+                    .explainContains("partitions=0/2");
+        } finally {
+            starRocksAssert.dropTable("t_list_char_nul");
+        }
+    }
+
+    /**
+     * The selected partitions already hold exactly the rows of a partition expression predicate the pruning applied, so
+     * the scan estimate does not apply a selectivity for it again.
+     */
+    @Test
+    public void testListPruneByPartitionExpressionIsNotEstimatedTwice() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_list_expr_rows (id int, y varchar(4)) DUPLICATE KEY(id)"
+                + " PARTITION BY LIST(y) (PARTITION p1 VALUES IN ('2025'), PARTITION p2 VALUES IN ('2026'),"
+                + " PARTITION p3 VALUES IN ('2027'), PARTITION p4 VALUES IN ('2028'))"
+                + " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        try {
+            OlapTable table = (OlapTable) starRocksAssert.getTable(connectContext.getDatabase(), "t_list_expr_rows");
+            table.getPartitions().forEach(partition ->
+                    partition.getDefaultPhysicalPartition().getLatestBaseIndex().setRowCount(1000));
+            // the conjunct stays in the scan, though an expression is otherwise evaluated in a filter above it
+            for (String predicate : List.of("concat(y, '-') = '2026-'", "cast(y as int) + 1 = 2027")) {
+                String plan = getCostExplain("select id from t_list_expr_rows where " + predicate);
+                assertContains(plan, "partitionsRatio=1/4");
+                assertContains(plan, "cardinality: 1000");
+                assertNotContains(plan, "SELECT");
+            }
+            // the rest of the predicate is still evaluated above the scan
+            String plan = getFragmentPlan(
+                    "select id from t_list_expr_rows where concat(y, '-') = '2026-' and concat(y, id) = '20261'");
+            assertContains(plan, "PREDICATES: concat(2: y, '-') = '2026-'");
+            assertContains(plan, "SELECT");
+        } finally {
+            starRocksAssert.dropTable("t_list_expr_rows");
         }
     }
 
