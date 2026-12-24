@@ -50,6 +50,27 @@ PARALLEL_TEST(TimezoneUtilTest, utc_to_offset) {
     EXPECT_EQ(offset, -28800);
 }
 
+PARALLEL_TEST(TimezoneUtilTest, find_offset_time_zone) {
+    // the zone and its offset from UTC in seconds
+    std::vector<std::pair<std::string, int64_t>> test_cases{
+            {"+08:00", 8 * 3600},
+            {"+8:00", 8 * 3600},
+            {"-05:30", -(5 * 3600 + 30 * 60)},
+            {"GMT+08:00", 8 * 3600},
+            {"UTC-5:30", -(5 * 3600 + 30 * 60)},
+            {"GMT+7", 7 * 3600},
+            {"UTC-12", -12 * 3600},
+            {"UTC+14", 14 * 3600},
+            {"GMT+0", 0},
+            {"UTC+5:45", 5 * 3600 + 45 * 60},
+    };
+    for (const auto& [zone, offset] : test_cases) {
+        cctz::time_zone ctz;
+        ASSERT_TRUE(TimezoneUtils::find_cctz_time_zone(zone, ctz)) << zone;
+        EXPECT_EQ(offset, TimezoneUtils::to_utc_offset(ctz)) << zone;
+    }
+}
+
 PARALLEL_TEST(TimezoneUtilTest, find_time_zone) {
     std::vector<std::pair<std::string, bool>> test_cases{
             {"Asia/Shanghai", true},
@@ -75,6 +96,18 @@ PARALLEL_TEST(TimezoneUtilTest, find_time_zone) {
             {"GMT+15", false},
             {"GMT-13", false},
             {"UTC+15", false},
+            // malformed offsets
+            {"+8", false},
+            {"+008:00", false},
+            {"+08:0", false},
+            {"+08:000", false},
+            {"+08-00", false},
+            {"++8:00", false},
+            {"GMT+", false},
+            {"GMT+8:", false},
+            {"UTC+:30", false},
+            {"gmt+8", false},
+            {"GMT 8", false},
     };
     cctz::time_zone ctz;
     for (const auto& test_case : test_cases) {
