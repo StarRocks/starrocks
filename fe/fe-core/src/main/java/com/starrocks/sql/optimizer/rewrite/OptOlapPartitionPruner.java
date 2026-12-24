@@ -81,7 +81,18 @@ public class OptOlapPartitionPruner {
      * carries an explicit PARTITION hint, or null when the scan supplies none. Returns the surviving
      * logical partition ids (never null).
      */
+<<<<<<< HEAD
     private static List<Long> computeSelectedPartitionIds(LogicalScanOperator scan, PartitionNames partitionNames) {
+=======
+    public static List<Long> computeSelectedPartitionIds(LogicalScanOperator scan, PartitionNames partitionNames) {
+        return computeSelectedPartitionIds(scan, partitionNames, Lists.newArrayList());
+    }
+
+    // fullyAppliedConjuncts: receives the partition expression conjuncts the pruning applied exactly, see
+    // LogicalOlapScanOperator#getFullyAppliedPartitionConjuncts
+    private static List<Long> computeSelectedPartitionIds(LogicalScanOperator scan, PartitionNames partitionNames,
+                                                          List<ScalarOperator> fullyAppliedConjuncts) {
+>>>>>>> 7f29cdca1b5... [BugFix][RB-1306] Fix Iceberg metadata DELETE with an OR of casts and prune LIST partitions by expressions (#75255)
         OlapTable table = (OlapTable) scan.getTable();
         PartitionInfo partitionInfo = table.getPartitionInfo();
 
@@ -89,7 +100,8 @@ public class OptOlapPartitionPruner {
         if (partitionInfo.isRangePartition()) {
             selectedPartitionIds = rangePartitionPrune(table, (RangePartitionInfo) partitionInfo, scan, partitionNames);
         } else if (partitionInfo.getType() == PartitionType.LIST) {
-            selectedPartitionIds = listPartitionPrune(table, (ListPartitionInfo) partitionInfo, scan, partitionNames);
+            selectedPartitionIds = listPartitionPrune(table, (ListPartitionInfo) partitionInfo, scan, partitionNames,
+                    fullyAppliedConjuncts);
         }
 
         if (selectedPartitionIds == null) {
@@ -111,8 +123,9 @@ public class OptOlapPartitionPruner {
     }
 
     public static LogicalOlapScanOperator prunePartitions(LogicalOlapScanOperator logicalOlapScanOperator) {
-        List<Long> selectedPartitionIds =
-                computeSelectedPartitionIds(logicalOlapScanOperator, logicalOlapScanOperator.getPartitionNames());
+        List<ScalarOperator> fullyAppliedConjuncts = Lists.newArrayList();
+        List<Long> selectedPartitionIds = computeSelectedPartitionIds(logicalOlapScanOperator,
+                logicalOlapScanOperator.getPartitionNames(), fullyAppliedConjuncts);
 
         try {
             checkScanPartitionLimit(selectedPartitionIds.size());
@@ -126,7 +139,8 @@ public class OptOlapPartitionPruner {
 
         final LogicalOlapScanOperator.Builder builder = new LogicalOlapScanOperator.Builder();
         builder.withOperator(logicalOlapScanOperator)
-                .setSelectedPartitionId(selectedPartitionIds);
+                .setSelectedPartitionId(selectedPartitionIds)
+                .setFullyAppliedPartitionConjuncts(fullyAppliedConjuncts);
 
         if (prunePartitionPredicate != null) {
             builder.setPredicate(Utils.compoundAnd(prunePartitionPredicate.first))
@@ -336,7 +350,8 @@ public class OptOlapPartitionPruner {
     }
 
     private static List<Long> listPartitionPrune(OlapTable olapTable, ListPartitionInfo listPartitionInfo,
-                                                 LogicalScanOperator operator, PartitionNames partitionNames) {
+                                                 LogicalScanOperator operator, PartitionNames partitionNames,
+                                                 List<ScalarOperator> fullyAppliedConjuncts) {
 
         Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap =
                 Maps.newConcurrentMap();
@@ -373,8 +388,12 @@ public class OptOlapPartitionPruner {
         ListPartitionPruner partitionPruner = new ListPartitionPruner(columnToPartitionValuesMap,
                 columnToNullPartitions, scalarOperatorList, specifyPartitionIds, listPartitionInfo);
         partitionPruner.prepareDeduceExtraConjuncts(operator);
+        if (ConnectContext.getSessionVariableOrDefault().isEnableListPartitionExpressionPruning()) {
+            partitionPruner.enablePartitionExpressionPruning();
+        }
         try {
             List<Long> prune = partitionPruner.prune();
+            fullyAppliedConjuncts.addAll(partitionPruner.getFullyAppliedExpressionConjuncts());
             if (prune == null && isTemporaryPartitionPrune) {
                 return Lists.newArrayList(partitionIds);
             } else {

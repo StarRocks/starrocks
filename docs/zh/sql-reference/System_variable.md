@@ -856,6 +856,22 @@ FROM test;
 * 类型：Boolean
 * 引入版本：v3.3.0
 
+<<<<<<< StarRocks
+=======
+### enable_global_late_materialization
+
+* 描述：控制 Global Late Materialization（GLM），这是一种通用的查询优化器重写规则。对于包含行数限制算子的执行计划，例如带有 `LIMIT` 的 TopN（如 `ORDER BY ... LIMIT`），或 JOIN 上方的 `LIMIT`，GLM 会延迟物化谓词、排序或连接键不需要的列，并仅针对实际通过 `LIMIT` 的行，通过行 ID 查找在之后获取这些延迟列。这样可以避免读取和传输最终会被 `LIMIT` 丢弃的行的完整列数据。该功能适用于使用非聚合键（明细、更新 或主键）的原生 OLAP 表以及 Iceberg 表。
+* 默认值：true
+* 数据类型：Boolean
+* 引入版本：v26.2
+
+### enable_list_partition_expression_pruning
+
+* 描述：对使用 List 分区的 StarRocks 内表，分区列表达式上的谓词是否用于裁剪分区。只引用分区列的确定性谓词，例如 `concat(y, m) = '202609'` 或 `p % 2 = 0`，会代入每个分区的值求值，只有确定不满足时才跳过该分区。如果分区在所引用的列上包含多个值，则不会跳过该分区。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 默认值：true
+* 引入版本：v26.3
+
+>>>>>>> celerdata-enterprise
 ### enable_load_profile
 
 * **作用域**: Session

@@ -1301,10 +1301,26 @@ public class ListPartitionPrunerTest {
 
         pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null, null);
         pruner.enablePartitionExpressionPruning();
-        // the NULL partition 9 is kept, and the conjunct still goes to the scan
-        Assertions.assertEquals(Sets.newHashSet(1L, 4L, 7L, 9L), new HashSet<>(pruner.prune()));
+        // NULL + 1 = 2 is NULL, so the NULL partition 9 is pruned too; the conjunct still goes to the scan
+        Assertions.assertEquals(Sets.newHashSet(1L, 4L, 7L), new HashSet<>(pruner.prune()));
         Assertions.assertEquals(List.of(addOne), pruner.getNoEvalConjuncts());
-        // the NULL partition is kept for an indeterminate result, so the conjunct is not applied exactly
+        Assertions.assertEquals(List.of(addOne), pruner.getFullyAppliedExpressionConjuncts());
+
+        // coalesce does not propagate NULL: the NULL partition 9 is kept, undecided
+        Function coalesceFn = ExprUtils.getBuiltinFunction("coalesce", new Type[] {IntegerType.INT},
+                Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+        Assertions.assertNotNull(coalesceFn);
+        ScalarOperator coalesce = new BinaryPredicateOperator(BinaryType.EQ,
+                fn("add", IntegerType.BIGINT, new CastOperator(IntegerType.BIGINT,
+                        new CallOperator("coalesce", IntegerType.INT,
+                                Lists.newArrayList(intColumn, ConstantOperator.createInt(5)), coalesceFn)),
+                        ConstantOperator.createBigint(1)),
+                ConstantOperator.createBigint(2));
+        conjuncts.clear();
+        conjuncts.add(coalesce);
+        pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null, null);
+        pruner.enablePartitionExpressionPruning();
+        Assertions.assertEquals(Sets.newHashSet(1L, 4L, 7L, 9L), new HashSet<>(pruner.prune()));
         Assertions.assertTrue(pruner.getFullyAppliedExpressionConjuncts().isEmpty());
 
         // two partition columns: int_col = day(date_col) - 1, and intersected with a value-map conjunct
@@ -1367,15 +1383,16 @@ public class ListPartitionPrunerTest {
     }
 
     // Whether an expression conjunct applied exactly is decided on the partitions finally selected: a partition it
-    // cannot decide (a NULL value) but another conjunct removes does not make it inexact, in either order.
+    // cannot decide (several values) but another conjunct removes does not make it inexact, in either order.
     @Test
     public void testPartitionExpressionExactnessIndependentOfOrder() throws AnalysisException {
         ColumnRefOperator a = new ColumnRefOperator(11, IntegerType.INT, "a", true);
         ColumnRefOperator b = new ColumnRefOperator(12, IntegerType.INT, "b", true);
-        // partitions (a, b): 1 = (1, 1), 2 = (2, 2), 3 = (NULL, 5)
+        // partitions (a, b): 1 = (1, 1), 2 = (2, 2), 3 = (NULL or 7, 5), undecided on a
         ConcurrentNavigableMap<LiteralExpr, Set<Long>> aValues = new ConcurrentSkipListMap<>();
         aValues.put(new IntLiteral(1, IntegerType.INT), Sets.newHashSet(1L));
         aValues.put(new IntLiteral(2, IntegerType.INT), Sets.newHashSet(2L));
+        aValues.put(new IntLiteral(7, IntegerType.INT), Sets.newHashSet(3L));
         ConcurrentNavigableMap<LiteralExpr, Set<Long>> bValues = new ConcurrentSkipListMap<>();
         bValues.put(new IntLiteral(1, IntegerType.INT), Sets.newHashSet(1L));
         bValues.put(new IntLiteral(2, IntegerType.INT), Sets.newHashSet(2L));
@@ -1400,7 +1417,7 @@ public class ListPartitionPrunerTest {
             Assertions.assertTrue(orderedPruner.isKeptByExactConjuncts());
         }
 
-        // b + 1 > 2 keeps 2 and 3, so the NULL partition stays: a + 1 < 3 did not apply exactly and removed 2
+        // b + 1 > 2 keeps 2 and 3, so the undecided partition stays: a + 1 < 3 did not apply exactly and removed 2
         ScalarOperator onBGt = new BinaryPredicateOperator(BinaryType.GT,
                 fn("add", IntegerType.BIGINT, new CastOperator(IntegerType.BIGINT, b), ConstantOperator.createBigint(1)),
                 ConstantOperator.createBigint(2));

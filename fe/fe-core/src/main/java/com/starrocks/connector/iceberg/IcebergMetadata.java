@@ -656,8 +656,9 @@ public class IcebergMetadata implements ConnectorMetadata {
             // function (rand(), uuid(), ...) only materializes per row at execution and never folds to a constant,
             // so executeMetadataDelete could evaluate nothing and silently delete nothing. Such predicates must be
             // evaluated per row -> fall back to row-level delete.
+            // The same holds for a predicate the FE cannot decide as the backend does.
             for (ScalarOperator conjunct : residual.residual) {
-                if (Utils.hasNonDeterministicFunc(conjunct)) {
+                if (Utils.hasNonDeterministicFunc(conjunct) || !PartitionCastPredicatePruner.isDecidable(conjunct)) {
                     return false;
                 }
             }
@@ -1594,6 +1595,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         List<VariantBoundsPruner.PathPredicate> variantPredicates =
                 VariantBoundsPruner.extract(scalarOperators, icebergTable.getReadSchema());
 
+        PartitionCastPredicatePruner.ResidualMatcher residualMatcher =
+                new PartitionCastPredicatePruner.ResidualMatcher(residual.residual);
         List<FileScanTask> icebergScanTasks = Lists.newArrayList();
         try (CloseableIterator<FileScanTask> iterator =
                      maybeApplyScanBudget(
@@ -1601,8 +1604,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                              applyScanBudget ? params : null)) {
             while (iterator.hasNext()) {
                 FileScanTask scanTask = iterator.next();
-                if (residual.hasResidual() && !PartitionCastPredicatePruner.partitionMayMatch(residual.residual,
-                        icebergPartitionValues(scanTask, icebergTable))) {
+                if (residual.hasResidual() && !residualMatcher.mayMatch(icebergPartitionValues(scanTask, icebergTable))) {
                     continue;
                 }
                 if (!VariantBoundsPruner.mayMatch(scanTask.file(), variantPredicates)) {
@@ -2083,6 +2085,7 @@ public class IcebergMetadata implements ConnectorMetadata {
     private RemoteFileInfoSource filterByPartitionResidual(RemoteFileInfoSource base,
                                                            List<ScalarOperator> residual,
                                                            IcebergTable table) {
+        PartitionCastPredicatePruner.ResidualMatcher matcher = new PartitionCastPredicatePruner.ResidualMatcher(residual);
         return new RemoteFileInfoSource() {
             private RemoteFileInfo next;
 
@@ -2091,8 +2094,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                     RemoteFileInfo candidate = base.getOutput();
                     if (candidate instanceof IcebergRemoteFileInfo) {
                         FileScanTask task = ((IcebergRemoteFileInfo) candidate).getFileScanTask();
-                        if (!PartitionCastPredicatePruner.partitionMayMatch(
-                                residual, icebergPartitionValues(task, table))) {
+                        if (!matcher.mayMatch(icebergPartitionValues(task, table))) {
                             continue;
                         }
                     }
@@ -2189,7 +2191,8 @@ public class IcebergMetadata implements ConnectorMetadata {
             // Names as the read sees them (a time-travel read keeps its snapshot's schema). An older spec can reference a
             // since-dropped column; a null key would NPE in partitionMayMatch.
             String name = table.getPartitionSourceName(table.getReadSchema(), field);
-            if (name != null && value != null) {
+            if (name != null) {
+                // null: a NULL partition value, unlike a column without an entry, which is unknown
                 result.put(name, value);
             }
         }
@@ -2870,9 +2873,10 @@ public class IcebergMetadata implements ConnectorMetadata {
             // Keep a delete file unless its partition value definitely cannot satisfy the residual (partitionMayMatch
             // drops only on a definitive false). Dropping a possibly-matching delete file would under-apply deletes,
             // so this only prunes delete files from partitions that provably cannot match.
+            PartitionCastPredicatePruner.ResidualMatcher matcher =
+                    new PartitionCastPredicatePruner.ResidualMatcher(residual.residual);
             deleteFiles = deleteFiles.stream()
-                    .filter(f -> PartitionCastPredicatePruner.partitionMayMatch(
-                            residual.residual, deleteFilePartitionValues(f, icebergTable)))
+                    .filter(f -> matcher.mayMatch(deleteFilePartitionValues(f, icebergTable)))
                     .collect(Collectors.toSet());
         }
         return deleteFiles;

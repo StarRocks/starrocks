@@ -743,6 +743,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING = "enable_hive_function_predicate_pruning";
     public static final String ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING = "enable_fluss_function_predicate_pruning";
     public static final String ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING = "enable_paimon_function_predicate_pruning";
+    public static final String ENABLE_LIST_PARTITION_EXPRESSION_PRUNING = "enable_list_partition_expression_pruning";
 
     public static final String DISABLE_TABLE_STATS_FROM_METADATA_FOR_SINGLE_TABLE =
             "disable_table_stats_from_metadata_for_single_table";
@@ -3684,6 +3685,23 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING)
     private boolean enablePaimonFunctionPredicatePruning = true;
 
+<<<<<<< HEAD
+=======
+    // Prune the partitions of a native LIST partitioned table by any expression over partition columns.
+    @VarAttr(name = ENABLE_LIST_PARTITION_EXPRESSION_PRUNING)
+    private boolean enableListPartitionExpressionPruning = true;
+
+    // Salt buckets that spread one partition of an Iceberg V3 UPDATE / MERGE INTO over more sink drivers. All rows of
+    // one data file get the same salt. 1 means no salt.
+    @VarAttr(name = ICEBERG_ROW_DELTA_SALT_BUCKETS, flag = VariableMgr.INVISIBLE)
+    private int icebergRowDeltaSaltBuckets = 1;
+
+    // Spreads the rows an Iceberg V3 MERGE INTO inserts into one partition over all workers, as a plain INSERT does.
+    // Off: they go with the partition's salt-0 rows, which keeps one new file per partition.
+    @VarAttr(name = ENABLE_ICEBERG_MERGE_INSERT_SPREAD, flag = VariableMgr.INVISIBLE)
+    private boolean enableIcebergMergeInsertSpread = false;
+
+>>>>>>> 7f29cdca1b5... [BugFix][RB-1306] Fix Iceberg metadata DELETE with an OR of casts and prune LIST partitions by expressions (#75255)
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
 
@@ -3884,6 +3902,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableHiveFunctionPredicatePruning(boolean enableHiveFunctionPredicatePruning) {
         this.enableHiveFunctionPredicatePruning = enableHiveFunctionPredicatePruning;
+    }
+
+    public boolean isEnableListPartitionExpressionPruning() {
+        return enableListPartitionExpressionPruning;
+    }
+
+    public void setEnableListPartitionExpressionPruning(boolean enableListPartitionExpressionPruning) {
+        this.enableListPartitionExpressionPruning = enableListPartitionExpressionPruning;
     }
 
     public boolean isEnableFlussFunctionPredicatePruning() {
