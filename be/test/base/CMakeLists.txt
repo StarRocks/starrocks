@@ -80,6 +80,7 @@ set(BASE_TEST_FILES
     simd/filter_test.cpp
     simd/simd_expand_test.cpp
     simd/simd_test.cpp
+    simd/tie_detect_test.cpp
     simd/rle_simd_test.cpp
     simd/string_length_filter_test.cpp
     stats/ndv_estimator_test.cpp
