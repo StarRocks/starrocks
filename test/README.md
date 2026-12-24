@@ -81,6 +81,22 @@ passes the properties it needs:
 function: create_catalog("iceberg_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/db/warehouse/"})
 ```
 
+For an Iceberg catalog on a Hive metastore (`iceberg.catalog.type = hive`) it
+also sets `"warehouse" = "${storage_root}/sqltest_warehouse/<catalog name>"`,
+unless the case passes a warehouse or its own credentials, or `[env.oss]` is not
+configured (the PR pipeline). A database created
+without a `location` then lands on the test backend, and tearDown removes the
+whole warehouse after CLEANUP. A Hive catalog has no such
+property, so create its databases with a helper that sets a `location` there:
+
+```sql
+function: create_hive_database("hive_cat_${uuid0}.db_${uuid0}")
+```
+
+Without a configured backend both helpers leave the data in the metastore's own
+default warehouse, so the case still runs. A case that names `${storage_root}`
+itself is skipped there.
+
 Select the backend under `[replace]` and keep the credentials in `[env.oss]`:
 
 ```ini
