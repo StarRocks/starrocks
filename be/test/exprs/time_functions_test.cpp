@@ -1357,6 +1357,66 @@ TEST_F(TimeFunctionsTest, fromUnixToDatetime) {
     }
 }
 
+// from_unixtime with a constant numeric pattern formats each row without DateTimeValue::to_format_string; with the
+// pattern in a column it formats each row with to_format_string. Both must give the same strings.
+TEST_F(TimeFunctionsTest, from_unixtime_constant_pattern_matches_per_row_pattern) {
+    std::mt19937_64 rng(20261224);
+    const int kRows = 512;
+    auto seconds = Int64Column::create();
+    for (int i = 0; i < kRows; ++i) {
+        int64_t value = static_cast<int64_t>(rng() % (TimeFunctions::MAX_UNIX_TIMESTAMP + 1));
+        if (i % 50 == 0) value = -1;
+        if (i % 50 == 1) value = TimeFunctions::MAX_UNIX_TIMESTAMP;
+        if (i % 50 == 2) value = TimeFunctions::MAX_UNIX_TIMESTAMP + 1;
+        if (i % 50 == 3) value = rng() % 100000;
+        seconds->append(value);
+    }
+    const ColumnPtr second_values = std::move(seconds);
+    static const char* pieces[] = {"%Y", "%y", "%m", "%c", "%d",   "%e", "%H", "%k", "%h", "%I", "%l", "%i",
+                                   "%s", "%S", "%f", "%p", "%T",   "%%", "%q", "%",  "-",  ":",  " ",  "x",
+                                   "%a", "%M", "%j", "%W", "yyyy", "MM", "dd", "HH", "mm", "ss"};
+    std::vector<std::string> patterns = {"%Y-%m-%d %H:%i:%s", "%Y-%m-%d %H:00:00", "%Y%m%d%H", "yyyy-MM-dd HH:mm:ss",
+                                         "yyyyMMdd", "yyyy-MM-dd", "%H:%i", std::string(95, 'a') + "%H%i",
+                                         // At most 100 characters, but formatted beyond the 127-byte limit.
+                                         [] {
+                                             std::string p;
+                                             for (int i = 0; i < 25; ++i) p += "%f";
+                                             return p;
+                                         }()};
+    for (int i = 0; i < 300; ++i) {
+        std::string pattern;
+        const int n = rng() % 8 + 1;
+        for (int j = 0; j < n; ++j) {
+            pattern += pieces[rng() % std::size(pieces)];
+        }
+        patterns.push_back(pattern);
+    }
+    for (const auto& pattern : patterns) {
+        ColumnPtr results[2];
+        for (bool constant : {true, false}) {
+            ColumnPtr pattern_column;
+            if (constant) {
+                pattern_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(pattern), kRows);
+            } else {
+                auto c = BinaryColumn::create();
+                for (int i = 0; i < kRows; ++i) c->append(Slice(pattern));
+                pattern_column = std::move(c);
+            }
+            Columns columns{second_values, pattern_column};
+            FunctionContext* ctx = _utils->get_fn_ctx();
+            ctx->set_constant_columns(columns);
+            ASSERT_OK(TimeFunctions::from_unix_prepare(ctx, FunctionContext::FRAGMENT_LOCAL));
+            results[constant] = TimeFunctions::from_unix_to_datetime_with_format_64(ctx, columns).value();
+            ASSERT_OK(TimeFunctions::from_unix_close(ctx, FunctionContext::FRAGMENT_LOCAL));
+        }
+        ASSERT_EQ(kRows, results[true]->size());
+        for (int i = 0; i < kRows; ++i) {
+            ASSERT_EQ(results[false]->debug_item(i), results[true]->debug_item(i))
+                    << "pattern '" << pattern << "' row " << i << " " << second_values->debug_item(i);
+        }
+    }
+}
+
 TEST_F(TimeFunctionsTest, fromUnixToDatetimeWithFormat) {
     {
         Columns columns;
@@ -1959,6 +2019,81 @@ TEST_F(TimeFunctionsTest, str_to_date_microsecond) {
         ASSERT_EQ(TimestampValue::create(2026, 2, 9, 0, 15, 1, 535569), nullable_col->get(1).get_timestamp());
         ASSERT_EQ(TimestampValue::create(2026, 2, 9, 12, 30, 45, 123000), nullable_col->get(2).get_timestamp());
         ASSERT_EQ(TimestampValue::create(2026, 2, 9, 12, 30, 45, 0), nullable_col->get(3).get_timestamp());
+    }
+}
+
+// date_format and datetime_format with a constant pattern format numeric patterns without DateTimeValue; with the
+// pattern in a column they format each row with DateTimeValue::to_format_string. Both must give the same strings.
+TEST_F(TimeFunctionsTest, date_format_constant_pattern_matches_per_row_pattern) {
+    std::mt19937_64 rng(20261224);
+    auto datetimes = TimestampColumn::create();
+    auto dates = DateColumn::create();
+    const int kRows = 512;
+    for (int i = 0; i < kRows; ++i) {
+        const int year = i % 7 == 0 ? static_cast<int>(rng() % 30) : static_cast<int>(rng() % 9999 + 1);
+        const int month = rng() % 12 + 1;
+        const int day = rng() % 28 + 1;
+        datetimes->append(TimestampValue::create(year, month, day, rng() % 24, rng() % 60, rng() % 60,
+                                                 i % 3 == 0 ? 0 : rng() % 1000000));
+        dates->append(DateValue::create(year, month, day));
+    }
+    const ColumnPtr datetime_values = std::move(datetimes);
+    const ColumnPtr date_values = std::move(dates);
+    static const char* pieces[] = {"%Y", "%y", "%m", "%c", "%d", "%e", "%H", "%k", "%h", "%I", "%l", "%i", "%s",
+                                   "%S", "%f", "%p", "%T", "%%", "%q", "%",  "-",  ":",  " ",  "x",  "%a", "%M",
+                                   "%j", "%W", "%U", "%x", "00", "T",  "%D", "%r", "%w", "%b", "%v", "%X"};
+    std::vector<std::string> patterns = {"%Y-%m-%d %H:%i:%s",
+                                         "yyyy-MM-dd HH:mm:ss",
+                                         "%Y-%m-%d %H:00:00",
+                                         "%Y%m%d%H",
+                                         "%H:%i",
+                                         "%Y-%m-%d %H:%i:%s.%f",
+                                         "%y/%c/%e %l %p",
+                                         "%T",
+                                         "%",
+                                         "%%",
+                                         std::string(60, 'a') + "%Y%m%d%H%i%s%f",
+                                         std::string(110, 'a') + "%Y%m%d%f",
+                                         std::string(121, 'a') + "%f",
+                                         std::string(126, 'a') + "%H",
+                                         std::string(127, 'a'),
+                                         std::string("a%\0b", 4),
+                                         std::string("%\0", 2)};
+    for (int i = 0; i < 400; ++i) {
+        std::string pattern;
+        const int n = rng() % 8 + 1;
+        for (int j = 0; j < n; ++j) {
+            pattern += pieces[rng() % std::size(pieces)];
+        }
+        patterns.push_back(pattern);
+    }
+    for (const auto& pattern : patterns) {
+        for (bool is_date : {false, true}) {
+            const ColumnPtr& values = is_date ? date_values : datetime_values;
+            ColumnPtr results[2];
+            for (bool constant : {true, false}) {
+                std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+                ColumnPtr pattern_column;
+                if (constant) {
+                    pattern_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(pattern), kRows);
+                } else {
+                    auto c = BinaryColumn::create();
+                    for (int i = 0; i < kRows; ++i) c->append(Slice(pattern));
+                    pattern_column = std::move(c);
+                }
+                Columns columns{values, pattern_column};
+                ctx->set_constant_columns(columns);
+                ASSERT_OK(TimeFunctions::format_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+                results[constant] = is_date ? TimeFunctions::date_format(ctx.get(), columns).value()
+                                            : TimeFunctions::datetime_format(ctx.get(), columns).value();
+                ASSERT_OK(TimeFunctions::format_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+            }
+            ASSERT_EQ(kRows, results[true]->size());
+            for (int i = 0; i < kRows; ++i) {
+                ASSERT_EQ(results[false]->debug_item(i), results[true]->debug_item(i))
+                        << "pattern '" << pattern << "' row " << i << " " << values->debug_item(i);
+            }
+        }
     }
 }
 
