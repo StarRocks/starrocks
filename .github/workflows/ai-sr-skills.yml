@@ -299,12 +299,17 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+    # off: it ran the model in the claude-cli docker sandbox of the Aliyun build hosts, which are going; the AWS runners have no such
+    # sandbox, and the AI host runs claude bare (assign-reviewer.sh with its trust gate and read-only tools), which this job does not
+    # have. On again when it has a sandboxed home.
     if: >
-      (github.event.action == 'opened' || github.event.action == 'reopened' ||
-       github.event.action == 'synchronize' || github.event.action == 'ready_for_review') &&
-      !startsWith(github.head_ref, 'mergify/') &&
-      !contains(github.head_ref, '-sync-pr-') &&
-      github.event.pull_request.user.type != 'Bot'
+      false && (
+        (github.event.action == 'opened' || github.event.action == 'reopened' ||
+         github.event.action == 'synchronize' || github.event.action == 'ready_for_review') &&
+        !startsWith(github.head_ref, 'mergify/') &&
+        !contains(github.head_ref, '-sync-pr-') &&
+        github.event.pull_request.user.type != 'Bot'
+      )
     outputs:
       # base64 of the marker-to-EOF briefing (empty when there is nothing to post). base64 keeps the
       # untrusted body to a single [A-Za-z0-9+/=] line so it can neither forge the job-output framing
@@ -338,7 +343,7 @@ jobs:
 
   module-risk-comment:
     needs: module-risk
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-quick]
     continue-on-error: true
     # Holds the write token and does the posting; it never runs the model, so untrusted PR content
     # never meets a write-capable token. Skipped when the brief produced no briefing (empty output),

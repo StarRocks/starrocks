@@ -205,7 +205,9 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   close_msg:
-    runs-on: [self-hosted, normal]
+    # bin/upload_cov_after_merge.sh: on AWS only the notice of a new contributor (CelerData/ci-tool#6162); the coverage upload to codecov read
+    # the OSS of Aliyun, which the pipeline on AWS does not write
+    runs-on: [self-hosted, aws-quick]
     if: >
       github.event.pull_request.merged == true && 
       github.base_ref == 'main' &&
