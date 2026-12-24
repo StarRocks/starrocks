@@ -41,7 +41,6 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.IdentityPartitionCount;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
-import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
@@ -168,8 +167,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                                          List<PartitionKey> partitionKeys, ScalarOperator predicate, long limit,
                                          TvrVersionRange versionRange) {
         // The file-level statistics of a Delta scan are a ScanStatsPlan (planFileStatistics); without them the scan
-        // has no estimate from table metadata.
-        return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+        // has no estimate from table metadata, and the scan statistics policy gives it the default statistics.
+        return null;
     }
 
     @Override

@@ -3318,17 +3318,12 @@ public class IcebergMetadataTest extends TableTestBase {
 
     private static double columnStatisticsNdv(IcebergMetadata metadata, IcebergTable icebergTable,
                                               ColumnRefOperator column, long snapshotId) {
-        return columnStatisticsNdv(metadata, icebergTable, column, TvrTableSnapshot.of(Optional.of(snapshotId)));
-    }
-
-    private static double columnStatisticsNdv(IcebergMetadata metadata, IcebergTable icebergTable,
-                                              ColumnRefOperator column, TvrVersionRange version) {
-        // the metadata count planned without ANALYZE statistics; an incremental read is not counted
+        // the metadata count planned without ANALYZE statistics
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
+        TvrVersionRange version = TvrTableSnapshot.of(Optional.of(snapshotId));
         Map<ColumnRefOperator, Column> columns = Map.of(column, new Column(column.getName(), column.getType()));
-        ScanStatsRequest request = new ScanStatsRequest(context, CATALOG_NAME, icebergTable, columns, List.of(), null,
-                -1, version);
-        Statistics count = request.isIncrementalRead() ? null : metadata.metadataCount(request);
+        Statistics count = metadata.metadataCount(new ScanStatsRequest(context, CATALOG_NAME, icebergTable, columns,
+                List.of(), null, -1, version));
         Statistics statistics = count != null ? ScanStatsCombiner.withVersionDistinctValues(count)
                 : scanStatistics(metadata, context, icebergTable, columns, null, version);
         return statistics.getColumnStatistic(column).getDistinctValuesCount();
@@ -3374,10 +3369,11 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertEquals(1.0, columnStatisticsNdv(metadata, icebergTable, id, unanalyzed), 0.001);
         Assertions.assertEquals(1.0, columnStatisticsNdv(metadata, icebergTable, id, largeAppend), 0.001);
         Assertions.assertEquals(1.0, columnStatisticsNdv(metadata, icebergTable, id, deleted), 0.001);
-        // A whole-snapshot NDV says nothing about the rows an incremental delta added (2 here), even when the delta
-        // starts at the analyzed snapshot: the estimate of the 2 rows, not min(3, 2).
-        Assertions.assertEquals(1.0, columnStatisticsNdv(metadata, icebergTable, id,
-                TvrTableDelta.of(TvrVersion.of(analyzed), TvrVersion.of(smallAppend))), 0.001);
+        // A whole-snapshot NDV says nothing about the rows an incremental delta added, even when the delta starts at the
+        // analyzed snapshot: no estimate from metadata.
+        Assertions.assertNull(scanStatistics(metadata, OptimizerFactory.mockContext(new ColumnRefFactory()), icebergTable,
+                Map.of(id, new Column("id", INT)), null,
+                TvrTableDelta.of(TvrVersion.of(analyzed), TvrVersion.of(smallAppend))));
 
         // A blob is judged by the snapshot it was computed on, not by the file carrying it: carried over from the
         // analyzed snapshot to the compacted one it is fresh, carried over past the delete it is stale.
@@ -3448,7 +3444,7 @@ public class IcebergMetadataTest extends TableTestBase {
     // An incremental delta is not estimated from metadata, even with column statistics on: the Puffin NDV of the end
     // snapshot describes the whole table, not the delta.
     @Test
-    public void testIncrementalDeltaHasNoColumnStatistics() {
+    public void testIncrementalDeltaHasNoMetadataStatistics() {
         mockedNativeTableB.newFastAppend().appendFile(FILE_B_3).commit();
         long start = mockedNativeTableB.currentSnapshot().snapshotId();
         mockedNativeTableB.newFastAppend()
@@ -3464,10 +3460,9 @@ public class IcebergMetadataTest extends TableTestBase {
                 mockedNativeTableB, Maps.newHashMap());
         ColumnRefOperator k2 = new ColumnRefOperator(4, INT, "k2", true);
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
-        Statistics statistics = scanStatistics(newStatsMetadata(), context, icebergTable,
-                Map.of(k2, new Column("k2", INT)), null, TvrTableDelta.of(TvrVersion.of(start), TvrVersion.of(end)));
-        Assertions.assertEquals(Statistics.StatsSource.NONE, statistics.getStatsSource());
-        Assertions.assertTrue(statistics.getColumnStatistic(k2).isUnknown());
+        Assertions.assertNull(scanStatistics(newStatsMetadata(), context, icebergTable,
+                Map.of(k2, new Column("k2", INT)), null,
+                TvrTableDelta.of(TvrVersion.of(start), TvrVersion.of(end))));
     }
 
     // A time-travel read resolves columns against the snapshot's schema: after a rename, `id` of the old snapshot is
@@ -3538,13 +3533,11 @@ public class IcebergMetadataTest extends TableTestBase {
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
 
         // An append-only delta snap1(exclusive) -> snap2(inclusive) is not estimated from metadata: its own rows need
-        // its data files planned. It gets the defaults (left to ANALYZE), never the full-table count (4 rows), and
+        // its data files planned. It has no estimate (left to ANALYZE), never the full-table count (4 rows), and
         // plans no files.
         TvrTableDelta delta = TvrTableDelta.of(TvrVersion.of(snap1.snapshotId()), TvrVersion.of(snap2.snapshotId()));
-        Statistics statistics = metadata.getTableStatistics(
-                context, icebergTable, colRefToColumnMetaMap, null, null, -1, delta);
-        Assertions.assertEquals(Statistics.StatsSource.NONE, statistics.getStatsSource());
-        Assertions.assertEquals(Config.default_statistics_output_row_count, statistics.getOutputRowCount(), 0.001);
+        Assertions.assertNull(metadata.getTableStatistics(
+                context, icebergTable, colRefToColumnMetaMap, null, null, -1, delta));
     }
 
     @Test
