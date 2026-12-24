@@ -3836,6 +3836,428 @@ TEST_P(PersistentIndexTest, pindex_major_compact_meta) {
     ASSERT_FALSE(PersistentIndex::modify_l2_versions(input_l2_versions, input_l2_versions.back(), index_meta).ok());
 }
 
+namespace {
+
+struct ScopedShardTestDir {
+    std::string dir;
+    explicit ScopedShardTestDir(std::string d) : dir(std::move(d)) {
+        (void)fs::remove_all(dir);
+        CHECK_OK(fs::create_directories(dir));
+    }
+    ~ScopedShardTestDir() { (void)fs::remove_all(dir); }
+};
+
+struct ShardTestData {
+    std::vector<std::string> keys;
+    std::vector<std::string> kv_bufs;
+    std::vector<IndexValue> values;
+    std::vector<KVRef> kv_refs;
+    std::vector<Slice> key_slices;
+    KeysInfo keys_info;
+
+    void add(std::string key, IndexValue val) {
+        keys.push_back(std::move(key));
+        values.push_back(val);
+    }
+
+    void finalize() {
+        kv_bufs.resize(keys.size());
+        kv_refs.clear();
+        key_slices.clear();
+        keys_info.key_infos.clear();
+        kv_refs.reserve(keys.size());
+        key_slices.reserve(keys.size());
+        keys_info.key_infos.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); i++) {
+            kv_bufs[i].resize(keys[i].size() + kIndexValueSize);
+            memcpy(kv_bufs[i].data(), keys[i].data(), keys[i].size());
+            UNALIGNED_STORE64(kv_bufs[i].data() + keys[i].size(), values[i].get_value());
+            uint64_t h = key_index_hash(keys[i].data(), keys[i].size());
+            kv_refs.emplace_back(reinterpret_cast<const uint8_t*>(kv_bufs[i].data()), h,
+                                 static_cast<uint16_t>(kv_bufs[i].size()));
+            key_slices.emplace_back(keys[i].data(), keys[i].size());
+            keys_info.key_infos.emplace_back(static_cast<uint32_t>(i), h);
+        }
+    }
+};
+
+struct ShardWriteStats {
+    uint32_t npage = 0;
+    size_t total_moved = 0;
+};
+
+std::string make_fixlen_key(size_t key_size, uint64_t val, char fill = '\0') {
+    std::string k(key_size, fill);
+    memcpy(k.data(), &val, std::min(key_size, sizeof(val)));
+    return k;
+}
+
+void write_and_verify_shard(const std::shared_ptr<FileSystem>& fs, const std::string& path, size_t key_size,
+                            size_t npage_hint, size_t page_size, size_t nbucket, ShardTestData& data,
+                            ShardWriteStats* stats = nullptr, const std::vector<std::string>& absent_keys = {}) {
+    data.finalize();
+    auto writer = std::make_unique<ImmutableIndexWriter>();
+    ASSERT_OK(writer->init(path, EditVersion(1, 0), false));
+    ASSERT_OK(writer->write_shard(key_size, npage_hint, page_size, nbucket, data.kv_refs));
+    if (stats != nullptr) {
+        stats->npage = writer->_meta.shards(0).npage();
+        stats->total_moved = writer->_total_moved;
+    }
+    ASSERT_OK(writer->finish());
+
+    ASSIGN_OR_ABORT(auto rf, fs->new_random_access_file(path));
+    ASSIGN_OR_ABORT(auto idx, ImmutableIndex::load(std::move(rf), true));
+
+    if (!data.keys.empty()) {
+        std::vector<IndexValue> got(data.keys.size());
+        KeysInfo found;
+        ASSERT_OK(idx->get(data.keys.size(), data.key_slices.data(), data.keys_info, got.data(), &found, key_size));
+        ASSERT_EQ(data.keys.size(), found.size()) << "path=" << path;
+        for (size_t i = 0; i < data.keys.size(); i++) {
+            ASSERT_EQ(data.values[i], got[i]) << "path=" << path << " i=" << i;
+        }
+    }
+    for (const auto& absent_key : absent_keys) {
+        Slice absent_slice(absent_key.data(), absent_key.size());
+        KeysInfo absent_info;
+        absent_info.key_infos.emplace_back(0, key_index_hash(absent_key.data(), absent_key.size()));
+        IndexValue absent_got(0);
+        KeysInfo absent_found;
+        ASSERT_OK(idx->get(1, &absent_slice, absent_info, &absent_got, &absent_found, key_size));
+        ASSERT_EQ(0, absent_found.size()) << "path=" << path;
+    }
+}
+
+ShardTestData collect_bucket0_keys(size_t target, size_t key_size, size_t varlen_size_even, size_t varlen_size_odd) {
+    ShardTestData data;
+    for (uint32_t k = 0; data.keys.size() < target; k++) {
+        size_t len = (key_size != 0) ? key_size : ((k % 2 == 0) ? varlen_size_even : varlen_size_odd);
+        std::string key = make_fixlen_key(len, k, 'v');
+        uint64_t h = key_index_hash(key.data(), key.size());
+        if (((h >> 8) & 15ULL) != 0) {
+            continue;
+        }
+        data.add(std::move(key), IndexValue(static_cast<uint64_t>(k) * 13 + 9));
+    }
+    return data;
+}
+
+} // namespace
+
+TEST_P(PersistentIndexTest, test_immutable_shard_fixlen_and_varlen_roundtrip) {
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString("posix://"));
+    ScopedShardTestDir dir("./test_immutable_shard_roundtrip_" + std::to_string(GetParam().enable_pindex_compression));
+
+    // 1. Empty shard (fixed-len and varlen)
+    {
+        ShardTestData empty;
+        write_and_verify_shard(fs, dir.dir + "/idx_empty_fix8", 8, 1, 4096, 16, empty);
+        write_and_verify_shard(fs, dir.dir + "/idx_empty_varlen", 0, 1, 4096, 16, empty);
+    }
+
+    // 2. Single-key shard (fixed-len and varlen)
+    {
+        ShardTestData single_fix;
+        single_fix.add(std::string(8, 'a'), IndexValue(42));
+        write_and_verify_shard(fs, dir.dir + "/idx_single_fix8", 8, 1, 4096, 16, single_fix);
+
+        ShardTestData single_var;
+        single_var.add("only_one_varlen_key", IndexValue(99));
+        write_and_verify_shard(fs, dir.dir + "/idx_single_varlen", 0, 1, 4096, 16, single_var);
+    }
+
+    // 3. Fixed-length keys across all specialized sizes (4, 8, 16, 32, 64, 128) + generic fallback (12)
+    for (size_t ks : {size_t(4), size_t(8), size_t(12), size_t(16), size_t(32), size_t(64), size_t(128)}) {
+        const size_t N = 500;
+        ShardTestData data;
+        for (size_t i = 0; i < N; i++) {
+            data.add(make_fixlen_key(ks, i, static_cast<char>('A' + (i % 26))), IndexValue((i << 16) ^ 0x5a5a5a5aULL));
+        }
+        auto [nshard, npage_hint, page_size] = MutableIndex::estimate_nshard_and_npage((ks + kIndexValueSize) * N, N);
+        auto nbucket = MutableIndex::estimate_nbucket(ks, N, 1, npage_hint);
+        write_and_verify_shard(fs, dir.dir + "/idx_fix_" + std::to_string(ks), ks, npage_hint, page_size, nbucket,
+                               data);
+    }
+
+    // 4. Variable-length keys with mixed sizes (including 1B up to 128B)
+    {
+        const size_t N = 600;
+        const size_t lens[] = {1, 3, 7, 15, 31, 64, 128};
+        ShardTestData data;
+        for (size_t i = 0; i < N; i++) {
+            size_t len = lens[i % 7];
+            std::string key(len, '\0');
+            for (size_t j = 0; j < len; j++) {
+                key[j] = static_cast<char>((i * 31 + j * 17) & 0x7f);
+            }
+            if (len >= 4) {
+                uint32_t v = static_cast<uint32_t>(i);
+                memcpy(key.data(), &v, sizeof(v));
+            } else {
+                key = std::to_string(i) + "_v";
+            }
+            data.add(std::move(key), IndexValue(i * 13 + 7));
+        }
+        write_and_verify_shard(fs, dir.dir + "/idx_varlen_mixed", 0, 2, 4096, 16, data);
+    }
+}
+
+TEST_P(PersistentIndexTest, test_immutable_shard_skewed_moves_and_retries) {
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString("posix://"));
+    ScopedShardTestDir dir("./test_immutable_shard_skewed_" + std::to_string(GetParam().enable_pindex_compression));
+
+    auto run_skewed_case = [&](const std::string& tag, size_t key_size, size_t n_keys, size_t npage_hint,
+                               bool expect_moves) {
+        ShardTestData data;
+        uint64_t candidate = 0;
+        while (data.keys.size() < n_keys) {
+            std::string k =
+                    (key_size != 0)
+                            ? make_fixlen_key(key_size, candidate)
+                            : ("skew_key_" + std::to_string(candidate) + "_" + std::string(candidate % 24, 'x'));
+            uint64_t h = key_index_hash(k.data(), k.size());
+            uint64_t page_hash = (h >> 16) & 0xffffffffULL;
+            if (data.keys.size() >= n_keys / 2 || (page_hash % 8 == 0)) {
+                data.add(std::move(k), IndexValue(candidate * 3 + 1));
+            }
+            candidate++;
+        }
+        ShardWriteStats stats;
+        write_and_verify_shard(fs, dir.dir + "/idx_" + tag, key_size, npage_hint, 4096, 16, data, &stats);
+        if (expect_moves) {
+            ASSERT_GT(stats.total_moved, 0) << "expected move_buckets to relocate buckets for tag=" << tag;
+        }
+    };
+
+    run_skewed_case("fix8_retry", 8, 3000, 1, /*expect_moves=*/false);
+    run_skewed_case("fix16_retry", 16, 2500, 1, /*expect_moves=*/false);
+    run_skewed_case("varlen_retry", 0, 2000, 1, /*expect_moves=*/false);
+    run_skewed_case("fix8_moves", 8, 2500, 16, /*expect_moves=*/true);
+    run_skewed_case("varlen_moves", 0, 1400, 16, /*expect_moves=*/true);
+}
+
+TEST_P(PersistentIndexTest, test_immutable_shard_bucket_uint8_overflow) {
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString("posix://"));
+    ScopedShardTestDir dir("./test_immutable_shard_uint8_overflow_" +
+                           std::to_string(GetParam().enable_pindex_compression));
+
+    // Regression test for uint8_t bucket_sizes wraparound when page_size > 4096:
+    // 260 distinct keys all hashing to bucket 0 fit in < 8192B on npage = 1 and must trigger retry.
+    constexpr size_t kTargetKeys = 260;
+    constexpr size_t kPageSize = 8192;
+
+    ShardWriteStats fix_stats;
+    auto fix_data = collect_bucket0_keys(kTargetKeys, /*key_size=*/4, 0, 0);
+    write_and_verify_shard(fs, dir.dir + "/idx_uint8_overflow_fixlen", 4, 1, kPageSize, 16, fix_data, &fix_stats);
+    ASSERT_GT(fix_stats.npage, 1) << "fixlen uint8 overflow must force npage retry";
+
+    ShardWriteStats var_stats;
+    auto var_data = collect_bucket0_keys(kTargetKeys, /*key_size=*/0, /*even=*/4, /*odd=*/5);
+    write_and_verify_shard(fs, dir.dir + "/idx_uint8_overflow_varlen", 0, 1, kPageSize, 16, var_data, &var_stats);
+    ASSERT_GT(var_stats.npage, 1) << "varlen uint8 overflow must force npage retry";
+}
+
+TEST_P(PersistentIndexTest, test_immutable_shard_full_last_page_trailing_empty_bucket) {
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString("posix://"));
+    ScopedShardTestDir dir("./test_immutable_shard_full_last_page_empty_bucket_" +
+                           std::to_string(GetParam().enable_pindex_compression));
+
+    // 1-page fixed-length shard (key_size = 8, page_size = 4096, nbucket = 16, limit = 252 packs):
+    // buckets 0..13 have 16 keys (17 packs each = 238), bucket 14 has 13 keys (14 packs), bucket 15 is empty.
+    // cur_packid reaches 4 + 252 = 256 upon entering empty bucket 15.
+    constexpr size_t kKeySize = 8;
+    constexpr size_t kNBucket = 16;
+    constexpr size_t kTargetPerBucket[kNBucket] = {16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 13, 0};
+    constexpr size_t kTotalKeys = 14 * 16 + 13;
+
+    size_t bucket_counts[kNBucket] = {0};
+    ShardTestData data;
+    std::string missing_bucket15_key;
+    for (uint64_t k = 0; data.keys.size() < kTotalKeys || missing_bucket15_key.empty(); k++) {
+        std::string key = make_fixlen_key(kKeySize, k);
+        uint64_t bucket = (key_index_hash(key.data(), kKeySize) >> 8) & (kNBucket - 1);
+        if (bucket == 15) {
+            if (missing_bucket15_key.empty()) {
+                missing_bucket15_key = std::move(key);
+            }
+            continue;
+        }
+        if (bucket_counts[bucket] < kTargetPerBucket[bucket]) {
+            bucket_counts[bucket]++;
+            data.add(std::move(key), IndexValue(k * 11 + 5));
+        }
+    }
+
+    write_and_verify_shard(fs, dir.dir + "/idx_full_last_page_empty_bucket", kKeySize, 1, 4096, kNBucket, data, nullptr,
+                           {missing_bucket15_key});
+}
+
+TEST_P(PersistentIndexTest, test_immutable_shard_small_nbucket) {
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString("posix://"));
+    ScopedShardTestDir dir("./test_immutable_shard_small_nbucket_" +
+                           std::to_string(GetParam().enable_pindex_compression));
+
+    auto run_small_nbucket = [&](const std::string& tag, size_t key_size, size_t nbucket, size_t n_keys) {
+        ShardTestData data;
+        for (size_t i = 0; i < n_keys; i++) {
+            std::string k = (key_size != 0) ? make_fixlen_key(key_size, i + 1000)
+                                            : ("small_nb_" + std::to_string(i) + "_" + std::string(i % 19, 'a'));
+            data.add(std::move(k), IndexValue(i * 17 + 11));
+        }
+        std::string absent = (key_size != 0) ? std::string(key_size, '\xff') : std::string("absent_small_nb_key");
+        write_and_verify_shard(fs, dir.dir + "/idx_" + tag, key_size, 2, 4096, nbucket, data, nullptr, {absent});
+    };
+
+    for (size_t nb : {size_t(1), size_t(4), size_t(7)}) {
+        run_small_nbucket("fix8_nb" + std::to_string(nb), 8, nb, 200);
+        run_small_nbucket("varlen_nb" + std::to_string(nb), 0, nb, 150);
+    }
+}
+
+TEST_P(PersistentIndexTest, test_immutable_shard_large_page_size_max_npack) {
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString("posix://"));
+    ScopedShardTestDir dir("./test_immutable_shard_large_page_" + std::to_string(GetParam().enable_pindex_compression));
+
+    // For page_size >= 16384, page_pack_size_limit == 255. Packing all keys onto page 0 leaves
+    // page 1 empty (MoveDest(255, 1)), exercising dest_head[255] and bit 63 of occupied[3].
+    auto run_large_page_case = [&](const std::string& tag, size_t key_size, size_t page_size, size_t n_keys) {
+        ShardTestData data;
+        for (uint64_t candidate = 0; data.keys.size() < n_keys; candidate++) {
+            std::string k = make_fixlen_key(key_size, candidate);
+            uint64_t page_hash = (key_index_hash(k.data(), key_size) >> 16) & 0xffffffffULL;
+            if (page_hash % 2 == 0) {
+                data.add(std::move(k), IndexValue(candidate * 19 + 2));
+            }
+        }
+        ShardWriteStats stats;
+        write_and_verify_shard(fs, dir.dir + "/idx_" + tag, key_size, 2, page_size, 16, data, &stats);
+        ASSERT_EQ(2, stats.npage) << "expected npage == 2 without retry for tag=" << tag;
+        ASSERT_GT(stats.total_moved, 0) << "expected bucket moves onto empty npack==255 page for tag=" << tag;
+    };
+
+    run_large_page_case("ps16k_fix8", 8, 16384, 1300);
+    run_large_page_case("ps64k_fix64", 64, 65536, 1200);
+}
+
+TEST_P(PersistentIndexTest, test_immutable_shard_limits_and_error_paths) {
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString("posix://"));
+    ScopedShardTestDir dir("./test_immutable_shard_limits_" + std::to_string(GetParam().enable_pindex_compression));
+
+    // 1. Defensive npage_hint == 0 with non-empty kvs upgrades npage to 1.
+    {
+        ShardTestData data;
+        data.add(make_fixlen_key(8, 1), IndexValue(101));
+        ShardWriteStats stats;
+        write_and_verify_shard(fs, dir.dir + "/idx_npage0", 8, /*npage_hint=*/0, 4096, 16, data, &stats);
+        ASSERT_EQ(1, stats.npage);
+    }
+
+    // 2. npage_hint >= kPageMaxNum (1 << 16) fails immediately in ImmutableIndexShard::create.
+    {
+        ShardTestData data;
+        data.add(make_fixlen_key(8, 2), IndexValue(102));
+        data.finalize();
+        auto writer = std::make_unique<ImmutableIndexWriter>();
+        ASSERT_OK(writer->init(dir.dir + "/idx_max_npage", EditVersion(1, 0), false));
+        ASSERT_TRUE(writer->write_shard(8, /*npage_hint=*/1ULL << 16, 4096, 16, data.kv_refs).is_internal_error());
+    }
+
+    // 3. Fixlen Pass 1 byte-limit overflow (sz=105 < 255, pad(sz)+sz*40 > 4096) triggers retry.
+    {
+        ShardWriteStats stats;
+        auto data = collect_bucket0_keys(105, /*key_size=*/32, 0, 0);
+        write_and_verify_shard(fs, dir.dir + "/idx_fix_byte_limit", 32, 1, 4096, 16, data, &stats);
+        ASSERT_GT(stats.npage, 1);
+    }
+
+    // 4. Fixlen bucket_packs npack >= page_pack_size_limit (237 fix8 keys: 240+3792=4032 <= 4096, npack=252).
+    {
+        ShardWriteStats stats;
+        auto data = collect_bucket0_keys(237, /*key_size=*/8, 0, 0);
+        write_and_verify_shard(fs, dir.dir + "/idx_fix_pack_limit", 8, 1, 4096, 16, data, &stats);
+        ASSERT_GT(stats.npage, 1);
+    }
+
+    // 5. Varlen Pass 1 byte-limit overflow (60 x 70B keys in bucket 0: 64+60*78 > 4096) triggers retry.
+    {
+        ShardWriteStats stats;
+        auto data = collect_bucket0_keys(60, /*key_size=*/0, 70, 70);
+        write_and_verify_shard(fs, dir.dir + "/idx_var_byte_limit", 0, 1, 4096, 16, data, &stats);
+        ASSERT_GT(stats.npage, 1);
+    }
+
+    // 6. Varlen bucket_packs npack >= page_pack_size_limit (100 x 31B keys: 112+3900=4012 <= 4096,
+    //    but adding offset table 2*101 pushes npack to 264 >= 252).
+    {
+        ShardWriteStats stats;
+        auto data = collect_bucket0_keys(100, /*key_size=*/0, 31, 31);
+        write_and_verify_shard(fs, dir.dir + "/idx_var_pack_limit", 0, 1, 4096, 16, data, &stats);
+        ASSERT_GT(stats.npage, 1);
+    }
+
+    // Helper: fill exact per-(page, bucket) key counts for a 2-page fix8 shard (16 keys -> 17 packs, 13 -> 14).
+    auto fill_two_page_fix8 = [](const size_t targets[2][16]) {
+        size_t counts[2][16] = {};
+        size_t total = 0;
+        for (size_t p = 0; p < 2; p++) {
+            for (size_t b = 0; b < 16; b++) {
+                total += targets[p][b];
+            }
+        }
+        ShardTestData data;
+        for (uint64_t k = 0; data.keys.size() < total; k++) {
+            std::string key = make_fixlen_key(8, k);
+            uint64_t h = key_index_hash(key.data(), 8);
+            size_t p = ((h >> 16) & 0xffffffffULL) % 2;
+            size_t b = (h >> 8) & 15ULL;
+            if (counts[p][b] < targets[p][b]) {
+                counts[p][b]++;
+                data.add(std::move(key), IndexValue(k * 5 + 3));
+            }
+        }
+        return data;
+    };
+
+    // 7. move_buckets failure (find_best_fit returns -1): page 0 has 16*17=272 packs (needs >= 20 moved),
+    //    page 1 has 14*17=238 packs (only 14 free < 17), forcing npage retry past 2.
+    {
+        constexpr size_t kTargets[2][16] = {
+                {16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16},
+                {16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 0, 0},
+        };
+        auto data = fill_two_page_fix8(kTargets);
+        ShardWriteStats stats;
+        write_and_verify_shard(fs, dir.dir + "/idx_move_fail", 8, /*npage_hint=*/2, 4096, 16, data, &stats);
+        ASSERT_GT(stats.npage, 2);
+    }
+
+    // 8. move_buckets exact-fit (rem == 0): page 0 has 15*17+14=269 packs (moves 1 bucket of 17 packs),
+    //    page 1 has 13*17+14=235 packs (exactly 17 free packs).
+    {
+        constexpr size_t kTargets[2][16] = {
+                {16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 13},
+                {16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 13, 0, 0},
+        };
+        auto data = fill_two_page_fix8(kTargets);
+        ShardWriteStats stats;
+        write_and_verify_shard(fs, dir.dir + "/idx_move_exact_fit", 8, /*npage_hint=*/2, 4096, 16, data, &stats);
+        ASSERT_EQ(2, stats.npage);
+        ASSERT_EQ(16, stats.total_moved);
+    }
+
+    // 9. High retry count (retry_cnt > 10): 4500 fix128 keys starting from npage_hint = 1 cannot fit in
+    //    npage = 139 (retry 10), forcing at least 11 retries (npage >= 209).
+    {
+        ShardTestData data;
+        for (uint64_t i = 0; i < 4500; i++) {
+            data.add(make_fixlen_key(128, i, 'r'), IndexValue(i * 7 + 1));
+        }
+        ShardWriteStats stats;
+        write_and_verify_shard(fs, dir.dir + "/idx_many_retries", 128, /*npage_hint=*/1, 4096, 16, data, &stats);
+        ASSERT_GE(stats.npage, 209);
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(PersistentIndexTest, PersistentIndexTest,
                          ::testing::Values(PersistentIndexTestParam{true, false},
                                            PersistentIndexTestParam{false, true}));
