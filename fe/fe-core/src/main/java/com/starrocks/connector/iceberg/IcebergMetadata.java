@@ -166,6 +166,11 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
+<<<<<<< HEAD
+=======
+import org.apache.iceberg.encryption.StarRocksKeyMetadata;
+import org.apache.iceberg.exceptions.CleanableFailure;
+>>>>>>> 5498d57 ([BugFix] Keep Iceberg data files when a commit may have landed (#87997))
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
@@ -3557,15 +3562,35 @@ public class IcebergMetadata implements ConnectorMetadata {
             return String.format("Iceberg table %s was changed by another commit after this statement read it, " +
                     "and the change conflicts with this statement: %s. %s", table, e.getMessage(), remedy);
         }
-        // Raised by Iceberg when the commit applies the BE's Parquet position deletes to a table that is now
-        // format version 3 or later: the statement was planned against older, format-version-2 metadata.
-        if (e instanceof IllegalArgumentException && e.getMessage() != null
-                && e.getMessage().startsWith("Must use DVs for position deletes")) {
+        if (isPositionDeletesOnV3Refusal(e)) {
             return String.format("Iceberg table %s was upgraded to a newer format version after this statement " +
                     "was planned against its format-version-2 metadata, so the position delete files it wrote " +
                     "are no longer accepted (%s). %s", table, e.getMessage(), remedy);
         }
         return e.getMessage();
+    }
+
+    // Raised by Iceberg when it applies the BE's Parquet position deletes to a table that is now format version 3
+    // or later (the statement was planned against format-version-2 metadata): while staging, or while replaying the
+    // staged update on a refreshed table inside commitTransaction(), in both cases before the catalog is called.
+    private static boolean isPositionDeletesOnV3Refusal(Exception e) {
+        return e instanceof IllegalArgumentException && e.getMessage() != null
+                && e.getMessage().startsWith("Must use DVs for position deletes");
+    }
+
+    private void publishStagedTransaction(Transaction transaction) {
+        try {
+            transaction.commitTransaction();
+        } catch (CommitStateUnknownException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            // Only a refusal proves nothing landed. Anything else, e.g. a lost REST response or a failed post-commit
+            // cleanup, can follow a commit the catalog applied, and commitWithCleanup must then keep the files.
+            if (e instanceof CleanableFailure || isPositionDeletesOnV3Refusal(e)) {
+                throw e;
+            }
+            throw new CommitStateUnknownException(e);
+        }
     }
 
     private void invalidateCacheAfterCommit(String dbName, String tableName) {
@@ -3812,7 +3837,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                             referencedDataFileMap));
                 }
                 rowDelta.commit();
-                transaction.commitTransaction();
+                publishStagedTransaction(transaction);
             }, () -> invalidateCacheAfterCommit(dbName, tableName), dataFiles, dbName, tableName);
 
             // Record metrics after successful commit, from the head of the branch it committed to
@@ -3948,7 +3973,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                     }
                 }
                 rowDelta.commit();
-                transaction.commitTransaction();
+                publishStagedTransaction(transaction);
             }, () -> invalidateCacheAfterCommit(dbName, tableName), dataFiles, dbName, tableName);
 
             if (isMerge) {
@@ -4060,7 +4085,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                     try {
                         icebergDataFiles.forEach(batchWrite::addFile);
                         batchWrite.commit();
-                        txn.commitTransaction();
+                        publishStagedTransaction(txn);
                         return;
                     } catch (CommitFailedException e) {
                         // A rewrite's commit only fails here after Iceberg's own retries all lost the
