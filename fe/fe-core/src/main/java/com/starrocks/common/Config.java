@@ -3882,13 +3882,6 @@ public class Config extends ConfigBase {
     public static int connector_metadata_summary_build_queue_size = 256;
 
     /**
-     * Deprecated and ignored: use {@link #iceberg_scan_stats_planning_budget_ms}. Kept so that an existing fe.conf or
-     * ADMIN SET FRONTEND CONFIG naming it still succeeds.
-     */
-    @ConfField(mutable = true)
-    public static long external_scan_stats_planning_budget_ms = 500L;
-
-    /**
      * The planning time, in milliseconds, one Delta Lake scan may spend counting its rows over the partition summary of
      * its version (built in the background) and, while there is none, reading the add-files of its snapshot for its
      * statistics when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is

@@ -3,12 +3,7 @@
 create database db_${uuid0};
 use db_${uuid0};
 
-create external catalog  mv_hudi_${uuid0}
-PROPERTIES
-(
-    "type"="hudi",
-    "hive.metastore.uris"= "${hudi_hive_metastore_uris}"
-);
+function: create_catalog("mv_hudi_${uuid0}", {"type": "hudi", "hive.metastore.uris": "${hudi_hive_metastore_uris}"})
 
 CREATE MATERIALIZED VIEW mv1 DISTRIBUTED BY HASH(col_int) BUCKETS 10 
 REFRESH DEFERRED MANUAL
@@ -38,5 +33,8 @@ refresh materialized view mv3 with sync mode;
 function: print_hit_materialized_view("SELECT col_int, count_ts, sum_int from mv2 where col_int >1;", "mv3")
 SELECT col_int, count_ts, sum_int from mv2 where col_int >1 order by 1, 2 limit 5;
 
-drop catalog mv_hudi_${uuid0};
-drop database db_${uuid0};
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop catalog if exists mv_hudi_${uuid0};
+} END CLEANUP
