@@ -235,7 +235,7 @@ def main():
                           "--gtest_filter=" + args.gtest_filter], out, args.timeout_per_test)
     plan = lanes(suites(listing), width)
     if not plan:
-        parser.error("No matching DW tests. Check the filter or unset STARROCKS_DW_TEST_LANES.")
+        parser.error("No matching DW tests. Check the filter or set STARROCKS_DW_TEST_LANES=off.")
     selected = list(enumerate(plan, 1))
     if args.lane is not None:
         if not 1 <= args.lane <= len(plan):

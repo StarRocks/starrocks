@@ -85,7 +85,10 @@ Usage: $0 <options>
      --with-arm-pmull               build ARM64 Backend with PMULL instructions
      -j                             build parallel
 
-  Experimental DW grouping (same script for CI and local use):
+  DW grouping (starrocks_dw_test only):
+    CI uses one group per worker from GTEST_PARALLEL_OPTIONS by default.
+    Set STARROCKS_DW_TEST_LANES=off to restore per-case execution in CI.
+    Local runs keep the original behavior unless grouping is requested:
     STARROCKS_DW_TEST_LANES=auto GTEST_PARALLEL_OPTIONS='-w 18' $0
     Use a fixed lane count to reproduce the same grouping with fewer workers.
     STARROCKS_DW_TEST_LANES=18 GTEST_PARALLEL_OPTIONS='-w 1 --lane 3' $0 --module starrocks_dw_test
@@ -539,7 +542,12 @@ run_test_module() {
     if [[ $TEST_MODULE == '.*'  || $TEST_MODULE == $TARGET ]]; then
         echo "Run test: ${STARROCKS_TEST_BINARY_DIR}/$TARGET"
         if [ ${DRY_RUN} -eq 0 ]; then
-            if [[ $TARGET == starrocks_dw_test && -n ${STARROCKS_DW_TEST_LANES:-} ]]; then
+            local dw_lanes=${STARROCKS_DW_TEST_LANES:-}
+            # The elastic BE UT container exports its report path even when CI is not forwarded.
+            if [[ -z $dw_lanes && ( ${CI:-} == true || ${CI:-} == 1 || -n ${OSS_UT_REPORT_PATH:-} ) ]]; then
+                dw_lanes=auto
+            fi
+            if [[ $TARGET == starrocks_dw_test && -n $dw_lanes && $dw_lanes != off ]]; then
                 if [[ -n ${GTEST_OPTIONS:-} ]]; then
                     echo "DW lanes do not support GTEST_OPTIONS" >&2
                     return 2
@@ -561,7 +569,7 @@ run_test_module() {
                 done
                 python3 "${STARROCKS_HOME}/build-support/run_dw_lanes.py" \
                     "${STARROCKS_TEST_BINARY_DIR}/$TARGET" "--gtest_filter=$TEST_NAME" \
-                    --lanes "$STARROCKS_DW_TEST_LANES" "${lane_options[@]}"
+                    --lanes "$dw_lanes" "${lane_options[@]}"
             elif [ -x "${GTEST_PARALLEL}" ]; then
                 ${GTEST_PARALLEL} ${STARROCKS_TEST_BINARY_DIR}/$TARGET \
                     --gtest_filter=${TEST_NAME} \

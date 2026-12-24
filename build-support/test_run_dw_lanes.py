@@ -18,6 +18,7 @@
 
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -25,6 +26,38 @@ from unittest.mock import patch
 import sys
 
 import run_dw_lanes as runner
+
+
+class DispatchTests(unittest.TestCase):
+    def dispatch(self, target="starrocks_dw_test", **env):
+        script = (Path(__file__).resolve().parents[1] / "run-be-ut.sh").read_text()
+        start = script.index("run_test_module() {")
+        function = script[start:script.index("\n}", start) + 2]
+        # Capture the helper's argv or the original gtest-parallel command.
+        command = function + """
+python3() { printf '%s\\n' "$@"; }
+run_test_module "$1"
+"""
+        result = subprocess.run(["bash", "-ec", command, "test", target], check=True,
+                                text=True, capture_output=True,
+                                env=dict(PATH=os.environ["PATH"], TEST_MODULE=".*", DRY_RUN="0",
+                                         STARROCKS_HOME="/src", STARROCKS_TEST_BINARY_DIR="/bin",
+                                         TEST_NAME="A.*", GTEST_PARALLEL="/bin/echo", **env))
+        return result.stdout.splitlines()[1:]
+
+    def test_ci_worker_options(self):
+        for marker, workers in [({"OSS_UT_REPORT_PATH": "reports"}, "18"), ({"CI": "true"}, "3")]:
+            options = ["-w", workers, "-d", "/tmp/log", "--timeout_per_test", "300"]
+            self.assertEqual(self.dispatch(**marker, GTEST_PARALLEL_OPTIONS=" ".join(options)),
+                             ["/src/build-support/run_dw_lanes.py", "/bin/starrocks_dw_test",
+                              "--gtest_filter=A.*", "--lanes", "auto", *options])
+
+    def test_overrides_and_other_targets(self):
+        for env in ({}, {"CI": "true", "STARROCKS_DW_TEST_LANES": "off"}):
+            self.assertIn("--serialize_test_cases", self.dispatch(**env)[0])
+        self.assertIn("--serialize_test_cases", self.dispatch("starrocks_test", CI="true")[0])
+        for env in ({}, {"CI": "true"}):
+            self.assertEqual(self.dispatch(**env, STARROCKS_DW_TEST_LANES="7")[-2:], ["--lanes", "7"])
 
 
 class GroupTests(unittest.TestCase):
