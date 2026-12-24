@@ -663,31 +663,40 @@ TEST_F(AggregatorStreamingSelectionTest, merge_pass_through_keeps_input_chunk) {
     }
 }
 
-// Merge path without a selection: the output chunk takes the input chunk's intermediate columns as they are (no
-// copy; the input chunk is not used again by its producer). With force_use_intermediate_as_output, max's
-// intermediate column, not nullable in this chunk, becomes a new nullable column and the input column is not changed.
+// Without a selection the merge arguments go to the output unchanged, but as copies: the operators downstream modify the
+// output in place, e.g. ChunkPipelineAccumulator and the spill mem table append the next chunk to it.
 TEST_F(AggregatorStreamingSelectionTest, merge_pass_through_without_selection) {
     create_aggregator(_input_slots, {0}, _merge_aggs, true);
-    for (bool force_use_intermediate_as_output : {false, true}) {
+    enum class Output { STREAMING, STREAMING_AS_INTERMEDIATE, SPILL };
+    for (auto output : {Output::STREAMING, Output::STREAMING_AS_INTERMEDIATE, Output::SPILL}) {
         auto chunk = make_merge_chunk({3, 1, 4}, {"p", "", "r"}, {0, 1, 0}, {21, 22, 23}, {30, 10, 40});
         const auto before = snapshot(*chunk);
-        auto result = pass_through(chunk, force_use_intermediate_as_output);
+        ChunkPtr result;
+        if (output == Output::SPILL) {
+            ASSERT_OK(_aggregator->evaluate_groupby_exprs(chunk.get()));
+            ASSERT_OK(_aggregator->convert_to_spill_format(chunk.get(), &result));
+        } else {
+            result = pass_through(chunk, output == Output::STREAMING_AS_INTERMEDIATE);
+        }
 
         ASSERT_EQ(3u, result->num_rows());
-        for (size_t i = 0; i < 4; i++) {
-            const SlotId input_slot = std::vector<SlotId>{0, 5, 1, 2}[i];
-            EXPECT_EQ(rows_of(*chunk->get_column_by_slot_id(input_slot)),
+        const std::vector<SlotId> input_slots{0, 5, 1, 2};
+        for (size_t i = 0; i < input_slots.size(); i++) {
+            EXPECT_EQ(rows_of(*chunk->get_column_by_slot_id(input_slots[i])),
                       rows_of(*result->get_column_by_slot_id(output_slot(i))));
         }
-        const Column* max_output = result->get_column_by_slot_id(output_slot(1)).get();
-        if (force_use_intermediate_as_output) {
-            EXPECT_TRUE(max_output->is_nullable());
-            EXPECT_NE(chunk->get_column_by_slot_id(5).get(), max_output);
-        } else {
-            EXPECT_EQ(chunk->get_column_by_slot_id(5).get(), max_output);
-        }
-        EXPECT_EQ(chunk->get_column_by_slot_id(2).get(), result->get_column_by_slot_id(output_slot(3)).get());
+        EXPECT_EQ(output == Output::STREAMING_AS_INTERMEDIATE,
+                  result->get_column_by_slot_id(output_slot(1))->is_nullable());
         EXPECT_FALSE(chunk->get_column_by_slot_id(5)->is_nullable());
+
+        for (size_t i = 1; i < input_slots.size(); i++) {
+            const auto& input = chunk->get_column_by_slot_id(input_slots[i]);
+            const auto& merged = result->get_column_by_slot_id(output_slot(i));
+            EXPECT_NE(input.get(), merged.get());
+            // Appends to the data column and to the null column of a nullable output.
+            merged->as_mutable_raw_ptr()->append(*merged->clone(), 0, 2);
+            EXPECT_EQ(5u, merged->size());
+        }
         EXPECT_EQ(before, snapshot(*chunk));
     }
 }

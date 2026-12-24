@@ -1201,13 +1201,16 @@ Status Aggregator::output_chunk_by_streaming(Chunk* input_chunk, ChunkPtr* chunk
             auto slot_id = slots[id]->id();
             if (_is_merge_funcs[i] || use_intermediate_as_input) {
                 DCHECK(i < _agg_input_columns.size() && _agg_input_columns[i].size() >= 1);
-                if (force_use_intermediate_as_output) {
-                    if (agg_result_column[i]->is_nullable()) {
-                        _agg_input_columns[i][0] =
-                                ColumnHelper::cast_to_nullable_column(std::move(_agg_input_columns[i][0]));
-                    }
+                // The argument may be the input chunk's own column, but the operators downstream may modify the result
+                // in place (e.g. ChunkPipelineAccumulator appends to it), so the result must own its column.
+                // cast_to_nullable_column() detaches it as well.
+                ColumnPtr result_column;
+                if (force_use_intermediate_as_output && agg_result_column[i]->is_nullable()) {
+                    result_column = ColumnHelper::cast_to_nullable_column(std::move(_agg_input_columns[i][0]));
+                } else {
+                    result_column = Column::mutate(std::move(_agg_input_columns[i][0]));
                 }
-                result_chunk->append_column(std::move(_agg_input_columns[i][0]), slot_id);
+                result_chunk->append_column(std::move(result_column), slot_id);
             } else {
                 {
                     SCOPED_THREAD_LOCAL_STATE_ALLOCATOR_SETTER(_allocator.get());
@@ -1261,7 +1264,9 @@ Status Aggregator::convert_to_spill_format(Chunk* input_chunk, ChunkPtr* chunk) 
             // and it can be directly converted to intermediate result type at this time
             if (_is_merge_funcs[i] || use_intermediate_as_input) {
                 DCHECK(i < _agg_input_columns.size() && _agg_input_columns[i].size() >= 1);
-                result_chunk->append_column(std::move(_agg_input_columns[i][0]), slot_id);
+                // The spiller may modify the result in place (UnorderedMemTable appends to it), see
+                // output_chunk_by_streaming().
+                result_chunk->append_column(Column::mutate(std::move(_agg_input_columns[i][0])), slot_id);
             } else {
                 _agg_functions[i]->convert_to_serialize_format(_agg_fn_ctxs[i], _agg_input_columns[i],
                                                                result_chunk->num_rows(), agg_result_column[i]);

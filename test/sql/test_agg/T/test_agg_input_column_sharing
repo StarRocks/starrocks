@@ -1,5 +1,5 @@
 -- name: test_agg_input_column_sharing @sequential
--- Arguments that are also group keys, nullable strings, object columns and one column read by several aggregates,
+-- Arguments that are also group keys (also as the argument of count distinct), nullable strings, object columns and one column read by several aggregates,
 -- through selective pre-aggregation and pass-through (the spill failpoints), in the update path (one stage) and the
 -- merge path (two stages). Each block must return the same rows as the block without spill.
 CREATE TABLE t1 (
@@ -35,6 +35,8 @@ set new_planner_agg_stage = 1;
 set enable_spill = false;
 -- stage 1, no spill
 select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
 select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
@@ -45,6 +47,8 @@ set spill_mode = 'force';
 -- stage 1, spill_always_selection_streaming
 admin enable failpoint 'spill_always_selection_streaming';
 select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
 select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
@@ -54,6 +58,8 @@ admin disable failpoint 'spill_always_selection_streaming';
 -- stage 1, spill_always_streaming
 admin enable failpoint 'spill_always_streaming';
 select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
 select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
@@ -66,6 +72,8 @@ set new_planner_agg_stage = 2;
 set enable_spill = false;
 -- stage 2, no spill
 select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
 select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
@@ -76,6 +84,8 @@ set spill_mode = 'force';
 -- stage 2, spill_always_selection_streaming
 admin enable failpoint 'spill_always_selection_streaming';
 select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
 select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
@@ -85,6 +95,8 @@ admin disable failpoint 'spill_always_selection_streaming';
 -- stage 2, spill_always_streaming
 admin enable failpoint 'spill_always_streaming';
 select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
 select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
@@ -95,6 +107,8 @@ set enable_spill = false;
 -- stage 2, the first stage passes every row through
 set streaming_preaggregation_mode = 'force_streaming';
 select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
 select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
@@ -104,6 +118,8 @@ select count(*), sum(s), sum(m), sum(n), sum(c), sum(s2), sum(m2), sum(c2) from 
 set enable_spill = true;
 admin enable failpoint 'spill_always_selection_streaming';
 select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
 select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;

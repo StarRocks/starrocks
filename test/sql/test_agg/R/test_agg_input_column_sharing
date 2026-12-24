@@ -50,6 +50,14 @@ select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (s
 -- result:
 20000	50000	199990000	20000	20000
 -- !result
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+-- result:
+20000	20000
+-- !result
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
+-- result:
+9001	9000	9001
+-- !result
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 -- result:
 9001	42858	9001	127006734239
@@ -83,6 +91,14 @@ select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (s
 -- result:
 20000	50000	199990000	20000	20000
 -- !result
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+-- result:
+20000	20000
+-- !result
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
+-- result:
+9001	9000	9001
+-- !result
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 -- result:
 9001	42858	9001	127006734239
@@ -112,6 +128,14 @@ admin enable failpoint 'spill_always_streaming';
 select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
 -- result:
 20000	50000	199990000	20000	20000
+-- !result
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+-- result:
+20000	20000
+-- !result
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
+-- result:
+9001	9000	9001
 -- !result
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 -- result:
@@ -149,6 +173,14 @@ select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (s
 -- result:
 20000	50000	199990000	20000	20000
 -- !result
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+-- result:
+20000	20000
+-- !result
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
+-- result:
+9001	9000	9001
+-- !result
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 -- result:
 9001	42858	9001	127006734239
@@ -182,6 +214,14 @@ select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (s
 -- result:
 20000	50000	199990000	20000	20000
 -- !result
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+-- result:
+20000	20000
+-- !result
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
+-- result:
+9001	9000	9001
+-- !result
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 -- result:
 9001	42858	9001	127006734239
@@ -211,6 +251,14 @@ admin enable failpoint 'spill_always_streaming';
 select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
 -- result:
 20000	50000	199990000	20000	20000
+-- !result
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+-- result:
+20000	20000
+-- !result
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
+-- result:
+9001	9000	9001
 -- !result
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 -- result:
@@ -245,6 +293,14 @@ select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (s
 -- result:
 20000	50000	199990000	20000	20000
 -- !result
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+-- result:
+20000	20000
+-- !result
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
+-- result:
+9001	9000	9001
+-- !result
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 -- result:
 9001	42858	9001	127006734239
@@ -274,6 +330,14 @@ admin enable failpoint 'spill_always_selection_streaming';
 select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
 -- result:
 20000	50000	199990000	20000	20000
+-- !result
+select count(*), sum(d) from (select k1, count(distinct k1) d from t1 group by k1) q;
+-- result:
+20000	20000
+-- !result
+select count(*), sum(d), sum(if(d = if(v1 is null, 0, 1), 1, 0)) from (select v1, count(distinct v1) d from t1 group by v1) q;
+-- result:
+9001	9000	9001
 -- !result
 select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
 -- result:
