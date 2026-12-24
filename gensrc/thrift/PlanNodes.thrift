@@ -1040,10 +1040,11 @@ struct TAsofJoinCondition {
 }
 
 enum TStreamingPreaggregationMode {
-  AUTO,
-  FORCE_STREAMING,
-  FORCE_PREAGGREGATION,
-  LIMITED_MEM
+  AUTO = 0,
+  FORCE_STREAMING = 1,
+  FORCE_PREAGGREGATION = 2,
+  LIMITED_MEM = 3
+  // Value 4 is reserved (allocated separately for extensions). Next value must start at 5.
 }
 
 enum TJoinOp {
