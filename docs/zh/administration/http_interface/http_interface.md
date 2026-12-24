@@ -40,7 +40,7 @@ products: [oss, enterprise, anywhere]
 | GET              | `/api/profile?query_id={}`                                        | 获取指定 query ID 的 profile 信息。如果 FE 配置项 `authorization_enable_query_profile_access_check` 设置为 `true`，只有执行该查询的用户或拥有 SYSTEM 级 OPERATE 权限的用户才能获取。 |
 | GET              | `/api/query_detail`                                              | 获取 query detail 信息，详见 [Query detail API](./query_detail.md)。                                     |
 | GET              | `/api/connection` | |
-| GET              | `/api/show_data?db={}`                                            | 查询指定数据库的大小。                                                                                                    |
+| GET              | `/api/show_data?db={}&table={}`                                   | 查询指定数据库或表的数据大小（省略参数时查询全部数据库）。                                                                |
 | POST             | `/api/query_dump`                                                 | 获取 query dump 信息，详见 [Query dump](../../faq/Dump_query.md) 。                       |
 | GET              | `/api/stop` | |
 | GET              | `/image` | |
