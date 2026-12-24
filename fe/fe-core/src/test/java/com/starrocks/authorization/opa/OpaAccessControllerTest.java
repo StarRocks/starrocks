@@ -101,6 +101,15 @@ public class OpaAccessControllerTest {
     }
 
     @Test
+    public void testMayHavePolicyWithoutQueryingOpa() {
+        FakeOpaPolicyClient client = new FakeOpaPolicyClient();
+        OpaAccessController controller = new OpaAccessController(client);
+
+        Assertions.assertTrue(controller.mayHavePolicy(context(), new TableName("hive_catalog", "db1", "tbl1")));
+        Assertions.assertTrue(client.accessRequests.isEmpty());
+    }
+
+    @Test
     public void testDeniedThrows() {
         FakeOpaPolicyClient client = new FakeOpaPolicyClient();
         client.allow = false;

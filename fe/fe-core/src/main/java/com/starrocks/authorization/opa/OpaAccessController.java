@@ -250,6 +250,11 @@ public class OpaAccessController extends ExternalAccessController implements Aut
     }
 
     @Override
+    public boolean mayHavePolicy(ConnectContext context, TableName tableName) {
+        return true;
+    }
+
+    @Override
     public Map<String, Expr> getColumnMaskingPolicy(ConnectContext context, TableName tableName, List<Column> columns) {
         Map<String, String> columnToExpression = getColumnMaskingExpressions(context, tableName, columns);
         Map<String, Expr> columnToMask = Maps.newHashMap();
