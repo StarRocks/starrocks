@@ -28,32 +28,115 @@
 #include <boost/numeric/ublas/matrix.hpp>
 #include <boost/numeric/ublas/matrix_expression.hpp>
 #include <cstddef>
+#include <optional>
+#include <string>
+#include <vector>
 
-#include "column/type_traits.h"
+#include "column/array_column.h"
+#include "column/binary_column.h"
+#include "column/const_column.h"
+#include "column/fixed_length_column.h"
+#include "column/json_column.h"
+#include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/statusor.h"
 #include "exprs/agg/aggregate.h"
+#include "exprs/agg/helpers/math_helpers.hpp"
 #include "exprs/agg/helpers/serialize_helpers.hpp"
-#include "exprs/function_helper.h"
-#include "exprs/helpers/serialize_helpers.hpp"
+#include "exprs/function_context.h"
 #include "gutil/casts.h"
-#include "storage/types.h"
+#include "types/json_value.h"
 #include "types/logical_type.h"
-#include "util/json.h"
 
 namespace starrocks {
 
-using OlsYColumnType = RunTimeColumnType<TYPE_DOUBLE>;
-using OlsXArrayColumnType = RunTimeColumnType<TYPE_ARRAY>;
-using OlsXColumnType = RunTimeColumnType<TYPE_DOUBLE>;
-using OlsUseBiasColumnType = RunTimeColumnType<TYPE_BOOLEAN>;
-using OlsModelColumnType = RunTimeColumnType<TYPE_JSON>;
-using OlsJsonKeyColumnType = RunTimeColumnType<TYPE_VARCHAR>;
-using OlsModelArrayColumnType = RunTimeColumnType<TYPE_ARRAY>;
-using OlsResultColumnType = RunTimeColumnType<TYPE_VARCHAR>;
-using OlsWeightColumnType = RunTimeColumnType<TYPE_DOUBLE>;
-using OlsArgNamesColumnType = RunTimeColumnType<TYPE_VARCHAR>;
-using OlsMatrixColumnType = RunTimeColumnType<TYPE_JSON>;
+namespace ols_detail {
+
+// Returns the column holding row `row` of `col` and the row to read there, looking through a constant column.
+inline std::pair<const Column*, size_t> unwrap_const(const Column* col, size_t row) {
+    if (col->is_constant()) {
+        return {down_cast<const ConstColumn*>(col)->data_column().get(), 0};
+    }
+    return {col, row};
+}
+
+// Returns the data column holding row `row` of `col`, or nullptr when that row is NULL.
+inline const Column* data_column_of(const Column* col, size_t& row) {
+    auto [data, data_row] = unwrap_const(col, row);
+    row = data_row;
+    if (data->is_nullable()) {
+        if (data->is_null(row)) {
+            return nullptr;
+        }
+        return down_cast<const NullableColumn*>(data)->data_column().get();
+    }
+    return data;
+}
+
+inline bool get_double(const Column* col, size_t row, double& value) {
+    const Column* data = data_column_of(col, row);
+    if (data == nullptr) {
+        return false;
+    }
+    value = down_cast<const DoubleColumn*>(data)->immutable_data()[row];
+    return true;
+}
+
+inline bool get_bool(const Column* col, size_t row, bool& value) {
+    const Column* data = data_column_of(col, row);
+    if (data == nullptr) {
+        return false;
+    }
+    value = down_cast<const BooleanColumn*>(data)->immutable_data()[row] != 0;
+    return true;
+}
+
+inline bool get_string(const Column* col, size_t row, std::string& value) {
+    const Column* data = data_column_of(col, row);
+    if (data == nullptr) {
+        return false;
+    }
+    value = down_cast<const BinaryColumn*>(data)->get_slice(row).to_string();
+    return true;
+}
+
+inline const JsonValue* get_json(const Column* col, size_t row) {
+    const Column* data = data_column_of(col, row);
+    if (data == nullptr) {
+        return nullptr;
+    }
+    return down_cast<const JsonColumn*>(data)->get_object(row);
+}
+
+// Reads row `row` of an ARRAY<DOUBLE> column. Returns false when the array or one of its elements is NULL.
+inline bool get_double_array(const Column* col, size_t row, std::vector<double>& values) {
+    const Column* data = data_column_of(col, row);
+    if (data == nullptr) {
+        return false;
+    }
+    const auto* array = down_cast<const ArrayColumn*>(data);
+    const auto offsets = array->offsets_column_raw_ptr()->immutable_data();
+    const size_t begin = offsets[row];
+    const size_t end = offsets[row + 1];
+    const Column* elements = array->elements_column_raw_ptr();
+    const NullColumn* element_nulls = nullptr;
+    if (elements->is_nullable()) {
+        element_nulls = down_cast<const NullableColumn*>(elements)->null_column_raw_ptr();
+        elements = down_cast<const NullableColumn*>(elements)->data_column().get();
+    }
+    const auto element_data = down_cast<const DoubleColumn*>(elements)->immutable_data();
+    values.clear();
+    values.reserve(end - begin);
+    for (size_t i = begin; i < end; ++i) {
+        if (element_nulls != nullptr && element_nulls->immutable_data()[i] != 0) {
+            return false;
+        }
+        values.push_back(element_data[i]);
+    }
+    return true;
+}
+
+} // namespace ols_detail
 
 class OlsParams {
 public:
@@ -87,37 +170,37 @@ public:
             return;
         }
         uint8_t use_bias = _use_bias;
-        SerializeHelpers::serialize(&use_bias, data);
+        SerializeHelpers::serialize(use_bias, data);
         uint32_t length = _arg_names.length();
-        SerializeHelpers::serialize(&length, data);
+        SerializeHelpers::serialize(length, data);
         SerializeHelpers::serialize(_arg_names.data(), data, length);
         Slice XTX_slice = _XTX.get_slice();
         length = XTX_slice.size;
-        SerializeHelpers::serialize(&length, data);
+        SerializeHelpers::serialize(length, data);
         SerializeHelpers::serialize(XTX_slice.data, data, length);
         Slice XTX_inv_slice = _XTX_inv.get_slice();
         length = XTX_inv_slice.size;
-        SerializeHelpers::serialize(&length, data);
+        SerializeHelpers::serialize(length, data);
         SerializeHelpers::serialize(XTX_inv_slice.data, data, length);
     }
 
     void deserialize(const uint8_t*& data) {
-        SerializeHelpers::deserialize(data, &_num_variables);
+        SerializeHelpers::deserialize(data, _num_variables);
         if (is_uninitialized()) {
             return;
         }
         uint8_t use_bias;
-        SerializeHelpers::deserialize(data, &use_bias);
+        SerializeHelpers::deserialize(data, use_bias);
         _use_bias = use_bias;
         uint32_t length = 0;
-        SerializeHelpers::deserialize(data, &length);
+        SerializeHelpers::deserialize(data, length);
         _arg_names.resize(length);
         SerializeHelpers::deserialize(data, _arg_names.data(), length);
-        SerializeHelpers::deserialize(data, &length);
+        SerializeHelpers::deserialize(data, length);
         std::string XTX_str(length, ' ');
         SerializeHelpers::deserialize(data, XTX_str.data(), length);
         _XTX = JsonValue(std::move(XTX_str));
-        SerializeHelpers::deserialize(data, &length);
+        SerializeHelpers::deserialize(data, length);
         std::string XTX_inv_str(length, ' ');
         SerializeHelpers::deserialize(data, XTX_inv_str.data(), length);
         _XTX_inv = JsonValue(std::move(XTX_inv_str));
@@ -174,7 +257,7 @@ public:
     }
 
     void update(const double* input, int length) {
-        CHECK_EQ(_num_variables, length);
+        DCHECK_EQ(_num_variables, length);
         for (uint32_t i = 0; i < _num_variables; ++i) {
             _sum_x(i) += input[i];
         }
@@ -187,7 +270,7 @@ public:
     }
 
     void merge(OlsBaseStats const& other) {
-        CHECK_EQ(_num_variables, other._num_variables);
+        DCHECK_EQ(_num_variables, other._num_variables);
         _sum_x += other._sum_x;
         _sum_xy += other._sum_xy;
         _count += other._count;
@@ -217,14 +300,14 @@ public:
 
     void serialize(uint8_t*& data) const {
         CHECK(!is_uninitialized());
-        SerializeHelpers::serialize(&_count, data);
+        SerializeHelpers::serialize(_count, data);
         SerializeHelpers::serialize(_sum_x.data().begin(), data, _num_variables);
         SerializeHelpers::serialize(_sum_xy.data().begin(), data, _num_variables * (_num_variables + 1) / 2);
     }
 
     void deserialize(const uint8_t*& data) {
         CHECK(!is_uninitialized());
-        SerializeHelpers::deserialize(data, &_count);
+        SerializeHelpers::deserialize(data, _count);
         SerializeHelpers::deserialize(data, _sum_x.data().begin(), _num_variables);
         SerializeHelpers::deserialize(data, _sum_xy.data().begin(), _num_variables * (_num_variables + 1) / 2);
     }
@@ -270,7 +353,7 @@ public:
     void reset() { _stats.reset(); }
 
     void update(double y, const double* X, int length) {
-        CHECK_EQ(_stats.num_variables(), length);
+        DCHECK_EQ(_stats.num_variables(), length);
         _stats.update(X, length);
         for (uint32_t i = 0; i < length; ++i) {
             _XTy(i, 0) += y * X[i];
@@ -279,7 +362,7 @@ public:
     }
 
     void merge(OlsStats const& other) {
-        CHECK_EQ(_stats.num_variables(), other._stats.num_variables());
+        DCHECK_EQ(_stats.num_variables(), other._stats.num_variables());
         _stats.merge(other._stats);
         for (uint32_t i = 0; i < num_variables(); ++i) {
             _XTy(i, 0) += other._XTy(i, 0);
@@ -355,8 +438,6 @@ public:
 
     bool operator==(OlsState const& other) const { return _params == other._params; }
 
-    void check_params(OlsState const& other) const { DCHECK(_params == other._params); }
-
     OlsState(const uint8_t* serialized_data) { deserialize(serialized_data); }
 
     bool is_uninitialized() const { return _params.is_uninitialized(); }
@@ -366,9 +447,12 @@ public:
         _stats.reset();
     }
 
-    void update(double y, const double* X, int num_variables) {
-        CHECK(!is_uninitialized());
-        _stats.update(y, X, num_variables + use_bias());
+    int num_variables() const { return _params.num_variables(); }
+
+    // `X` holds num_variables() values, followed by the constant 1 when the model has an intercept.
+    void update(double y, const double* X) {
+        DCHECK(!is_uninitialized());
+        _stats.update(y, X, _params.num_variables() + use_bias());
     }
 
     void init(int32_t num_variables, std::optional<bool> use_bias, std::optional<std::string> const& arg_names,
@@ -381,13 +465,17 @@ public:
         _stats.init(num_variables + use_bias.value());
     }
 
-    void merge(OlsState const& other) {
+    // Returns false when the two states were built for different models, for example X of different lengths.
+    bool merge(OlsState const& other) {
         if (other.is_uninitialized()) {
-            reset();
-            return;
+            // A partial state that saw no rows adds nothing.
+            return true;
         }
-        CHECK(_params == other._params);
+        if (!(_params == other._params)) {
+            return false;
+        }
         _stats.merge(other._stats);
+        return true;
     }
 
     void serialize(uint8_t*& data) const {
@@ -584,7 +672,6 @@ public:
         }
 
         std::string result;
-        result += "\nCall:\n  lm( formula = y ~";
         std::vector<std::string> argument_names;
         boost::split(argument_names, _params.arg_names(), boost::is_any_of(","));
         for (auto& name : argument_names) {
@@ -602,6 +689,7 @@ public:
             return fmt::format("Size of argument_names should be {}, but get {}", _params.num_variables() + 1,
                                argument_names.size());
         }
+        result += "\nCall:\n  lm( formula = " + argument_names[0] + " ~";
         for (size_t i = 1; i <= _params.num_variables(); ++i) {
             auto const& argument_name = argument_names[i];
             if (i > 1) {
@@ -675,119 +763,41 @@ private:
     }
 };
 
+// ols(y, X, use_bias[, arg_names[, XTX_inv, XTX]]) and wls(y, X, weight, use_bias[, ...]) fit a linear model of
+// y on the array X. `return_model` gives the fitted coefficients as JSON (ols_train, wls_train) instead of the report.
 template <bool return_model, bool use_weights>
-class OlsAggregateFunction
+class OlsAggregateFunction final
         : public AggregateFunctionBatchHelper<OlsState, OlsAggregateFunction<return_model, use_weights>> {
 public:
-    void reset(FunctionContext* ctx, const Columns& args, AggDataPtr state) const override {}
+    static constexpr size_t kUseBiasArg = 2 + use_weights;
+    static constexpr size_t kArgNamesArg = 3 + use_weights;
+    static constexpr size_t kXTXInvArg = 4 + use_weights;
+    static constexpr size_t kXTXArg = 5 + use_weights;
+
+    void reset(FunctionContext* ctx, const Columns& args, AggDataPtr state) const override {
+        this->data(state).reset();
+    }
 
     void update(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
                 size_t row_num) const override {
-        // y, X, weight(?), use_bias, arg_names, XTX, XTX_inv
-        const Column* data_col = columns[1];
-        auto [input, array_size] = FunctionHelper::get_data_of_array<OlsXColumnType, double>(data_col, row_num);
-        if (input == nullptr) {
-            ctx->set_error("Internal Error: fail to get X.");
-            return;
-        }
-
-        if (this->data(state).is_uninitialized()) {
-            const Column* use_bias_col = columns[2 + use_weights];
-            std::optional<bool> use_bias_opt;
-            bool use_bias;
-            if (FunctionHelper::get_data_of_column<OlsUseBiasColumnType>(use_bias_col, 0, use_bias)) {
-                use_bias_opt = use_bias;
-            }
-
-            std::optional<std::string> arg_names_opt;
-            if (ctx->get_num_args() > 3 + use_weights) {
-                const auto* arg_names_col =
-                        FunctionHelper::unwrap_if_const<const OlsArgNamesColumnType*>(columns[3 + use_weights]);
-                if (arg_names_col == nullptr) {
-                    ctx->set_error("Internal Error: fail to get `arg_names`.");
-                    return;
-                }
-                arg_names_opt = arg_names_col->get_data()[0].to_string();
-            }
-
-            std::optional<JsonValue> XTX_inv_opt;
-            if (ctx->get_num_args() > 4 + use_weights) {
-                JsonValue* value;
-                if (!FunctionHelper::get_data_of_column<OlsMatrixColumnType>(columns[4 + use_weights], 0, value)) {
-                    ctx->set_error("Internal Error: fail to get `XTX_inv`.");
-                    return;
-                }
-                XTX_inv_opt = *value;
-            }
-
-            std::optional<JsonValue> XTX_opt;
-            if (ctx->get_num_args() > 5 + use_weights) {
-                JsonValue* value;
-                if (!FunctionHelper::get_data_of_column<OlsMatrixColumnType>(columns[5 + use_weights], 0, value)) {
-                    ctx->set_error("Internal Error: fail to get `XTX`.");
-                    return;
-                }
-                XTX_opt = *value;
-            }
-
-            this->data(state).init(array_size, use_bias_opt, arg_names_opt, XTX_opt, XTX_inv_opt);
-        }
-
-        const Column* y_col = columns[0];
-        double y = 0;
-        if (!FunctionHelper::get_data_of_column<OlsYColumnType>(y_col, row_num, y)) {
-            LOG(WARNING) << "ols: fail to get y.";
-            ctx->set_error("Internal Error: fail to get y");
-            return;
-        }
-
-        std::vector<double> x(input, input + array_size);
-        if (this->data(state).use_bias()) {
-            x.emplace_back(1);
-        }
-
-        if constexpr (use_weights) {
-            const Column* weight_col = columns[2];
-            double weight = 0;
-            if (!FunctionHelper::get_data_of_column<OlsWeightColumnType>(weight_col, row_num, weight)) {
-                ctx->set_error("Internal Error: fail to get weight.");
-                return;
-            }
-            if (weight < 0) {
-                ctx->set_error(
-                        fmt::format("Internal Error: weight should be no less than zero, but get {}.", weight).c_str());
-                return;
-            }
-            weight = std::sqrt(weight);
-            std::transform(x.begin(), x.end(), x.begin(), [weight](double t) { return t * weight; });
-            y *= weight;
-        }
-        this->data(state).update(y, x.data(), array_size);
+        update_state(ctx, columns, this->data(state), row_num);
     }
 
     void merge(FunctionContext* ctx, const Column* column, AggDataPtr __restrict state, size_t row_num) const override {
-        column = FunctionHelper::unwrap_if_nullable<const Column*>(column, row_num);
-        if (column == nullptr) {
-            this->data(state).reset();
-            ctx->set_error("Internal Error: fail to get intermidiate column");
-            return;
-        }
         DCHECK(column->is_binary());
-        const uint8_t* serialized_data = reinterpret_cast<const uint8_t*>(column->get(row_num).get_slice().data);
+        const auto* serialized_data = reinterpret_cast<const uint8_t*>(column->get(row_num).get_slice().data);
         if (this->data(state).is_uninitialized()) {
             this->data(state).deserialize(serialized_data);
             return;
         }
         OlsState other(serialized_data);
-        this->data(state).merge(other);
+        if (!this->data(state).merge(other)) {
+            ctx->set_error(fmt::format("{}: every row's X must have the same length", get_name()).c_str());
+        }
     }
 
     void serialize_to_column(FunctionContext* ctx, ConstAggDataPtr __restrict state, Column* to) const override {
-        if (to->is_nullable()) {
-            auto* dst_nullable_col = down_cast<NullableColumn*>(to);
-            dst_nullable_col->null_column_data().emplace_back(false);
-            to = dst_nullable_col->data_column().get();
-        }
+        DCHECK(to->is_binary());
         auto* column = down_cast<BinaryColumn*>(to);
         Bytes& bytes = column->get_bytes();
         size_t old_size = bytes.size();
@@ -799,42 +809,128 @@ public:
     }
 
     void finalize_to_column(FunctionContext* ctx, ConstAggDataPtr __restrict state, Column* to) const override {
-        if (to->is_nullable()) {
-            auto* dst_nullable_col = down_cast<NullableColumn*>(to);
-            if (this->data(state).is_uninitialized()) {
-                ctx->set_error("Internal Error: state not initialized.");
-                return;
+        if (this->data(state).is_uninitialized()) {
+            // No row was fitted, e.g. over an empty input.
+            if (to->is_nullable()) {
+                to->append_nulls(1);
+            } else {
+                ctx->set_error(fmt::format("{}: no input rows", get_name()).c_str());
             }
-            dst_nullable_col->null_column_data().emplace_back(false);
-            to = dst_nullable_col->data_column().get();
+            return;
         }
-
+        if (to->is_nullable()) {
+            auto* nullable = down_cast<NullableColumn*>(to);
+            nullable->null_column_data().emplace_back(0);
+            to = nullable->data_column_raw_ptr();
+        }
         if constexpr (return_model) {
             vpack::Builder result_builder;
             this->data(state).build_model(result_builder);
-            auto slice = result_builder.slice();
-            JsonValue result_json(slice);
-            down_cast<OlsModelColumnType&>(*to).append(std::move(result_json));
+            JsonValue result_json(result_builder.slice());
+            down_cast<JsonColumn*>(to)->append(std::move(result_json));
         } else {
-            auto result_string = this->data(state).get_result();
-            down_cast<OlsResultColumnType&>(*to).append(std::move(result_string));
+            down_cast<BinaryColumn*>(to)->append(this->data(state).get_result());
         }
     }
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
-                                     ColumnPtr* dst) const override {}
+                                     MutableColumnPtr& dst) const override {
+        std::vector<const Column*> columns(src.size());
+        for (size_t i = 0; i < src.size(); ++i) {
+            columns[i] = src[i].get();
+        }
+        for (size_t row = 0; row < chunk_size; ++row) {
+            OlsState state;
+            update_state(ctx, columns.data(), state, row);
+            serialize_to_column(ctx, reinterpret_cast<AggDataPtr>(&state), dst->as_mutable_raw_ptr());
+        }
+    }
 
     std::string get_name() const override {
         if constexpr (use_weights) {
-            if constexpr (return_model) {
-                return std::string(AllInSqlFunctions::wls_train);
+            return return_model ? "wls_train" : "wls";
+        } else {
+            return return_model ? "ols_train" : "ols";
+        }
+    }
+
+private:
+    // Adds row `row_num` to `state`. A row whose y, X, an element of X or weight is NULL is skipped.
+    void update_state(FunctionContext* ctx, const Column** columns, OlsState& state, size_t row_num) const {
+        std::vector<double> x;
+        if (!ols_detail::get_double_array(columns[1], row_num, x)) {
+            return;
+        }
+        double y = 0;
+        if (!ols_detail::get_double(columns[0], row_num, y)) {
+            return;
+        }
+        double weight = 1;
+        if constexpr (use_weights) {
+            if (!ols_detail::get_double(columns[2], row_num, weight)) {
+                return;
             }
-            return std::string(AllInSqlFunctions::wls);
+            if (weight < 0) {
+                ctx->set_error(fmt::format("{}: weight must not be negative, but got {}", get_name(), weight).c_str());
+                return;
+            }
         }
-        if constexpr (return_model) {
-            return std::string(AllInSqlFunctions::ols_train);
+
+        if (state.is_uninitialized() && !init_state(ctx, columns, state, row_num, x.size())) {
+            return;
         }
-        return std::string(AllInSqlFunctions::ols);
+        if (x.size() != static_cast<size_t>(state.num_variables())) {
+            ctx->set_error(fmt::format("{}: every row's X must have the same length, expected {} but got {}",
+                                       get_name(), state.num_variables(), x.size())
+                                   .c_str());
+            return;
+        }
+
+        if (state.use_bias()) {
+            x.emplace_back(1);
+        }
+        if constexpr (use_weights) {
+            // Weighted least squares is ordinary least squares on rows scaled by sqrt(weight).
+            weight = std::sqrt(weight);
+            for (double& value : x) {
+                value *= weight;
+            }
+            y *= weight;
+        }
+        state.update(y, x.data());
+    }
+
+    bool init_state(FunctionContext* ctx, const Column** columns, OlsState& state, size_t row_num,
+                    size_t num_variables) const {
+        std::optional<bool> use_bias;
+        bool use_bias_value = false;
+        if (ols_detail::get_bool(columns[kUseBiasArg], row_num, use_bias_value)) {
+            use_bias = use_bias_value;
+        }
+
+        std::optional<std::string> arg_names;
+        if (ctx->get_num_args() > kArgNamesArg) {
+            std::string value;
+            if (ols_detail::get_string(columns[kArgNamesArg], row_num, value)) {
+                arg_names = std::move(value);
+            }
+        }
+
+        std::optional<JsonValue> XTX_inv;
+        std::optional<JsonValue> XTX;
+        if (ctx->get_num_args() > kXTXArg) {
+            const JsonValue* XTX_inv_value = ols_detail::get_json(columns[kXTXInvArg], row_num);
+            const JsonValue* XTX_value = ols_detail::get_json(columns[kXTXArg], row_num);
+            if (XTX_inv_value == nullptr || XTX_value == nullptr) {
+                ctx->set_error(fmt::format("{}: XTX_inv and XTX must not be NULL", get_name()).c_str());
+                return false;
+            }
+            XTX_inv = *XTX_inv_value;
+            XTX = *XTX_value;
+        }
+
+        state.init(static_cast<int32_t>(num_variables), use_bias, arg_names, XTX, XTX_inv);
+        return true;
     }
 };
 

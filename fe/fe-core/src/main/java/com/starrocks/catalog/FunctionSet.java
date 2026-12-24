@@ -1813,39 +1813,25 @@ public class FunctionSet {
     }
 
     private void registerBuiltinRegressionFunctions() {
-        // oridinary linear regression
+        // ordinary least squares: ols(y, X, use_bias[, arg_names[, XTX_inv, XTX]])
         addBuiltin(AggregateFunction.createBuiltin(OLS_TRAIN,
-                Lists.newArrayList(Type.DOUBLE, Type.ARRAY_DOUBLE, Type.BOOLEAN), Type.JSON, Type.VARBINARY, false,
-                true, false));
-
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, BooleanType.BOOLEAN), JsonType.JSON, VarbinaryType.VARBINARY, false, false, false));
         addBuiltin(AggregateFunction.createBuiltin(OLS,
-                Lists.newArrayList(Type.DOUBLE, Type.ARRAY_DOUBLE, Type.BOOLEAN), Type.VARCHAR, Type.VARBINARY, false,
-                true, false));
-
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, BooleanType.BOOLEAN), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
         addBuiltin(AggregateFunction.createBuiltin(OLS,
-                Lists.newArrayList(Type.DOUBLE, Type.ARRAY_DOUBLE, Type.BOOLEAN, Type.VARCHAR), Type.VARCHAR,
-                Type.VARBINARY, false, true, false));
-
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, BooleanType.BOOLEAN, VarcharType.VARCHAR), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
         addBuiltin(AggregateFunction.createBuiltin(OLS,
-                Lists.newArrayList(Type.DOUBLE, Type.ARRAY_DOUBLE, Type.BOOLEAN, Type.VARCHAR, Type.JSON, Type.JSON),
-                Type.VARCHAR, Type.VARBINARY, false, true, false));
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, BooleanType.BOOLEAN, VarcharType.VARCHAR, JsonType.JSON, JsonType.JSON), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
 
-        // weighted linear regression
+        // weighted least squares: wls(y, X, weight, use_bias[, arg_names[, XTX_inv, XTX]])
         addBuiltin(AggregateFunction.createBuiltin(WLS_TRAIN,
-                Lists.newArrayList(Type.DOUBLE, Type.ARRAY_DOUBLE, Type.DOUBLE, Type.BOOLEAN), Type.JSON,
-                Type.VARBINARY, false, true, false));
-
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, FloatType.DOUBLE, BooleanType.BOOLEAN), JsonType.JSON, VarbinaryType.VARBINARY, false, false, false));
         addBuiltin(AggregateFunction.createBuiltin(WLS,
-                Lists.newArrayList(Type.DOUBLE, Type.ARRAY_DOUBLE, Type.DOUBLE, Type.BOOLEAN), Type.VARCHAR,
-                Type.VARBINARY, false, true, false));
-
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, FloatType.DOUBLE, BooleanType.BOOLEAN), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
         addBuiltin(AggregateFunction.createBuiltin(WLS,
-                Lists.newArrayList(Type.DOUBLE, Type.ARRAY_DOUBLE, Type.DOUBLE, Type.BOOLEAN, Type.VARCHAR), Type.VARCHAR,
-                Type.VARBINARY, false, true, false));
-
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, FloatType.DOUBLE, BooleanType.BOOLEAN, VarcharType.VARCHAR), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
         addBuiltin(AggregateFunction.createBuiltin(WLS,
-                Lists.newArrayList(Type.DOUBLE, Type.ARRAY_DOUBLE, Type.DOUBLE, Type.BOOLEAN, Type.VARCHAR, Type.JSON, Type.JSON),
-                Type.VARCHAR, Type.VARBINARY, false, true, false));
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, FloatType.DOUBLE, BooleanType.BOOLEAN, VarcharType.VARCHAR, JsonType.JSON, JsonType.JSON), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
     }
 
 

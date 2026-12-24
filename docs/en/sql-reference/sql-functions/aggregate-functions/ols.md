@@ -1,5 +1,7 @@
 ---
-displayed_sidebar: "English"
+displayed_sidebar: "docs"
+description: "ols fits a linear regression model by ordinary least squares and returns a report of the fit."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # ols
@@ -34,7 +36,9 @@ A report containing the following information:
 
 ## Usage notes
 
-This function ignores NULLs.
+- This function ignores rows in which `y` or any element of `X` is NULL.
+- `X` must have the same number of elements in every row. Otherwise, the query returns an error.
+- If there is no input row, the function returns NULL.
 
 ## Examples
 
@@ -99,9 +103,9 @@ Call:
 Coefficients:
 .               Estimate    Std. Error  t value     Pr(>|t|)    
 (Intercept)     6.052632    1.693232    3.574602    0.070128    
-x1              0.473684    3.626427    0.130620    0.908029    
-x2              -2.263158   2.558187    -0.884673   0.469661    
-x3              1.473684    1.144056    1.288122    0.326620    
+a               0.473684    3.626427    0.130620    0.908029    
+b               -2.263158   2.558187    -0.884673   0.469661    
+c               1.473684    1.144056    1.288122    0.326620    
 
 Residual standard error: 1.538968 on 2 degrees of freedom
 Multiple R-squared: 0.729323, Adjusted R-squared: 0.323308

@@ -1,5 +1,7 @@
 ---
-displayed_sidebar: "Chinese"
+displayed_sidebar: "docs"
+description: "ols 使用普通最小二乘法拟合线性回归模型，并返回拟合结果报告。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # ols
@@ -31,7 +33,9 @@ ols (y, X, use_bias[, variable_names])
 
 ## Usage notes
 
-函数忽略空值。
+- 函数忽略 `y` 或 `X` 中任一元素为 NULL 的行。
+- 每一行的 `X` 必须包含相同数量的元素，否则查询报错。
+- 如果没有输入行，函数返回 NULL。
 
 ## Examples
 
@@ -97,9 +101,9 @@ Call:
 Coefficients:
 .               Estimate    Std. Error  t value     Pr(>|t|)    
 (Intercept)     6.052632    1.693232    3.574602    0.070128    
-x1              0.473684    3.626427    0.130620    0.908029    
-x2              -2.263158   2.558187    -0.884673   0.469661    
-x3              1.473684    1.144056    1.288122    0.326620    
+a               0.473684    3.626427    0.130620    0.908029    
+b               -2.263158   2.558187    -0.884673   0.469661    
+c               1.473684    1.144056    1.288122    0.326620    
 
 Residual standard error: 1.538968 on 2 degrees of freedom
 Multiple R-squared: 0.729323, Adjusted R-squared: 0.323308
