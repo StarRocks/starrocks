@@ -389,24 +389,14 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     }
 
     // A scan predicate on a subfield path of an external table (s.a = 1) is estimated with the statistics collected
-<<<<<<< HEAD
-    // for the path, read the same way as for a path the scan projects (addSubFiledStatistics). Paths without
-    // statistics stay unknown.
-    private Statistics withPredicateSubfieldStatistics(Operator scan, Table table, ScalarOperator predicate,
-                                                       Statistics statistics) {
-        if (predicate == null || table.isNativeTableOrMaterializedView()) {
-            return statistics;
-=======
     // for the path, read the same way as for a path the scan projects (addSubFiledStatistics). Each path with
     // statistics is bound to a temporary column ref for the estimate, so conjuncts on the path refine its statistic
     // one after another as they do for a table column, and IS NULL / IN lists use it too. Paths without statistics
     // stay unknown. The temporary refs are removed from the estimated statistics afterwards.
     private SubfieldPredicate withPredicateSubfieldStatistics(Operator scan, Table table, ScalarOperator predicate,
                                                                Statistics statistics) {
-        if (predicate == null || table.isNativeTableOrMaterializedView()
-                || !analyzedStatisticsDescribeScan(scan, table)) {
+        if (predicate == null || table.isNativeTableOrMaterializedView()) {
             return new SubfieldPredicate(predicate, statistics, List.of());
->>>>>>> 3c428133625... [BugFix][RB-1306] Fix external statistics estimates, bound Hive statistics scans and summary build accounting (#75143)
         }
         Map<SubfieldOperator, String> paths = Maps.newLinkedHashMap();
         for (SubfieldOperator subfield : Utils.collect(predicate, SubfieldOperator.class)) {
@@ -415,14 +405,9 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                 paths.putIfAbsent(subfield, path);
             }
         }
-<<<<<<< HEAD
         // ask the connector only about a scan that filters on a path: most scans do not
         if (paths.isEmpty() || !analyzedStatisticsDescribeScan(scan, table)) {
-            return statistics;
-=======
-        if (paths.isEmpty()) {
             return new SubfieldPredicate(predicate, statistics, List.of());
->>>>>>> 3c428133625... [BugFix][RB-1306] Fix external statistics estimates, bound Hive statistics scans and summary build accounting (#75143)
         }
         List<SubfieldOperator> subfields = new ArrayList<>(paths.keySet());
         // without auto collection, a path's statistics are read only if an explicit ANALYZE collected them

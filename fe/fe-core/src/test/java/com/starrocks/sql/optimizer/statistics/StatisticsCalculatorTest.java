@@ -31,14 +31,11 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
-<<<<<<< HEAD
 import com.starrocks.connector.CatalogConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.hive.HiveMetadata;
-=======
 import com.starrocks.connector.hive.HiveStorageFormat;
->>>>>>> 3c428133625... [BugFix][RB-1306] Fix external statistics estimates, bound Hive statistics scans and summary build accounting (#75143)
 import com.starrocks.connector.iceberg.IcebergManifestConjuncts;
 import com.starrocks.connector.informationschema.InformationSchemaMetadata;
 import com.starrocks.connector.metadata.MetadataTable;

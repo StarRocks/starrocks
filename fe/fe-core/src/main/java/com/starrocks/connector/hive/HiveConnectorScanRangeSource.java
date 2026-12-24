@@ -144,12 +144,7 @@ public class HiveConnectorScanRangeSource extends ConnectorScanRangeSource {
         GetRemoteFilesParams.Builder builder =
                 GetRemoteFilesParams.newBuilder().setPartitionKeys(partitionKeys)
                         .setPartitionAttachments(partitionAttachments)
-                        .setUseCache(useMetadataCache())
-<<<<<<< HEAD
-                        .build();
-        remoteFileInfoSource = GlobalStateMgr.getCurrentState().getMetadataMgr().getRemoteFilesAsync(table, params);
-=======
-                        .setQueryScopedCredentials(queryScopedCredentials);
+                        .setUseCache(useMetadataCache());
         // bounded-cost statistics-scan budgets, honored only inside a statistics-collection context
         StatisticsScanCaps.apply(builder, ConnectContext.get());
         GetRemoteFilesParams params = builder.build();
@@ -160,7 +155,6 @@ public class HiveConnectorScanRangeSource extends ConnectorScanRangeSource {
                     params.getScanRowsCap(), estimatedRowSize(table));
         }
         remoteFileInfoSource = files;
->>>>>>> 3c428133625... [BugFix][RB-1306] Fix external statistics estimates, bound Hive statistics scans and summary build accounting (#75143)
     }
 
     private Optional<List<DataCacheOptions>> generateDataCacheOptions(Table table,
