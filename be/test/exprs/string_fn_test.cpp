@@ -15,10 +15,14 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <random>
 
+#include "base/string/utf8.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/parallel_test.h"
 #include "base/types/int128.h"
@@ -731,6 +735,73 @@ PARALLEL_TEST(VecStringFunctionsTest, splitChinese) {
 
             ASSERT_EQ(expected_out, result->debug_string());
         }
+    }
+}
+
+// str_to_map_v1 over many rows of random pieces and delimiters: each key keeps the value of its last piece, the keys
+// come in the order of those last pieces, an empty array gives {"": NULL} and a piece without the delimiter a NULL
+// value. The entries of one row must not leak into the next.
+PARALLEL_TEST(VecStringFunctionsTest, str_to_map_v1_random_rows) {
+    std::mt19937_64 rng(20261224);
+    static const char* fragments[] = {"a", "b", "ab", ":", "::", "", "中", "x"};
+    static const char* delimiters[] = {":", "::", "", "中"};
+    auto arrays = ColumnHelper::create_column(TYPE_ARRAY_VARCHAR_DESC, true);
+    auto delimiter_column = BinaryColumn::create();
+    std::vector<std::vector<std::string>> rows;
+    std::vector<std::string> row_delimiters;
+    for (int i = 0; i < 2000; ++i) {
+        std::vector<std::string> pieces(rng() % 6);
+        DatumArray datums;
+        for (auto& piece : pieces) {
+            const int n = rng() % 4;
+            for (int j = 0; j < n; ++j) piece += fragments[rng() % std::size(fragments)];
+        }
+        rows.push_back(pieces);
+        for (const auto& piece : rows.back()) datums.emplace_back(Slice(piece));
+        arrays->append_datum(Datum(datums));
+        row_delimiters.emplace_back(delimiters[rng() % std::size(delimiters)]);
+        delimiter_column->append(Slice(row_delimiters.back()));
+    }
+    auto result = StringFunctions::str_to_map_v1(nullptr, {arrays, std::move(delimiter_column)}).value();
+    ASSERT_EQ(rows.size(), result->size());
+
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const std::string& delimiter = row_delimiters[i];
+        // key -> (index of its last piece, value or nullopt)
+        std::map<std::string, std::pair<size_t, std::optional<std::string>>> last;
+        for (size_t p = 0; p < rows[i].size(); ++p) {
+            const std::string& piece = rows[i][p];
+            std::string key;
+            std::optional<std::string> value;
+            if (piece.empty()) {
+                key = "";
+            } else if (delimiter.empty()) {
+                const size_t char_size =
+                        std::min<size_t>(UTF8_BYTE_LENGTH_TABLE[static_cast<uint8_t>(piece[0])], piece.size());
+                key = piece.substr(0, char_size);
+                value = piece.substr(char_size);
+            } else if (auto pos = piece.find(delimiter); pos != std::string::npos) {
+                key = piece.substr(0, pos);
+                value = piece.substr(pos + delimiter.size());
+            } else {
+                key = piece;
+            }
+            last[key] = {p, value};
+        }
+        std::vector<std::pair<size_t, std::string>> order;
+        for (const auto& [key, entry] : last) order.emplace_back(entry.first, key);
+        std::sort(order.begin(), order.end());
+        std::string expected = "{";
+        if (rows[i].empty()) {
+            expected += "'':NULL";
+        }
+        for (size_t k = 0; k < order.size(); ++k) {
+            if (k > 0) expected += ",";
+            const auto& value = last[order[k].second].second;
+            expected += "'" + order[k].second + "':" + (value ? "'" + *value + "'" : "NULL");
+        }
+        expected += "}";
+        ASSERT_EQ(expected, result->debug_item(i)) << "row " << i << " delimiter '" << delimiter << "'";
     }
 }
 
