@@ -28,6 +28,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.util.DebugUtil;
+import com.starrocks.common.util.SqlUtils;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.ConnectorPartitionTraits;
 import com.starrocks.connector.PartitionInfo;
@@ -823,8 +824,8 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         Collection<String> nullValues = resolveNullValues(table);
 
         context.put("version", StatsConstants.STATISTIC_EXTERNAL_VERSION);
-        context.put("partitionNameStr", table.isIcebergTable() ? partitionName :
-                PartitionUtil.normalizePartitionName(partitionName, table.getPartitionColumnNames(), nullValues));
+        context.put("partitionNameStr", SqlUtils.escapeSqlString(table.isIcebergTable() ? partitionName :
+                PartitionUtil.normalizePartitionName(partitionName, table.getPartitionColumnNames(), nullValues)));
         context.put("columnNameStr", columnNameStr);
         context.put("sourceTable", sourceTable);
         context.put("dataSize", fullAnalyzeGetDataSize(quoteColumnName, columnType));
@@ -873,7 +874,8 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         return partitionPredicate;
     }
 
-    private List<String> generatePartitionPredicatesForIcebergTable(IcebergTable table, String partitionName) {
+    @VisibleForTesting
+    List<String> generatePartitionPredicatesForIcebergTable(IcebergTable table, String partitionName) {
         List<PartitionInfo> partitionInfos = IcebergPartitionTraits.build(table).
                 getPartitions(Lists.newArrayList(partitionName));
         Preconditions.checkArgument(partitionInfos.size() == 1,
@@ -886,7 +888,10 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         }
 
         Schema schema = spec.schema();
-        List<PartitionField> partitionFields = spec.fields();
+        // A format v1 table keeps a dropped partition field in the spec as a void one, and a partition name leaves it out
+        // (see PartitionUtil#convertIcebergPartitionToPartitionName).
+        List<PartitionField> partitionFields = spec.fields().stream()
+                .filter(field -> !field.transform().isVoid()).toList();
         List<String> partitionValues = PartitionUtil.toPartitionValues(partitionName);
         if (partitionValues.size() != partitionFields.size()) {
             throw new StarRocksConnectorException("Partition values size %s not match spec fields size %s in %s",
