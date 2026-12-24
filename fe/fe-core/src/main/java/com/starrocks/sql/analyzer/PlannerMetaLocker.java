@@ -168,9 +168,6 @@ public class PlannerMetaLocker implements AutoCloseable {
         return mayReachExternalTablePolicy;
     }
 
-<<<<<<< HEAD
-    private PlannerMetaLocker(UUID queryId, long acquireTimeoutMs) {
-=======
     /**
      * Locks what planning a load into {@code destTable} reads: the table itself, and the dictionary tables dict_mapping
      * names in {@code exprs} (the load's column mappings and filter) or in the table's generated columns. Unlike the
@@ -184,7 +181,7 @@ public class PlannerMetaLocker implements AutoCloseable {
     }
 
     private PlannerMetaLocker(ConnectContext session, Database db, OlapTable destTable, Collection<Expr> exprs) {
-        TableCollector collector = new TableCollector(session, dbs, tables, false, false);
+        TableCollector collector = new TableCollector(session, dbs, tables);
         Pair<Database, Table> dest = new Pair<>(db, destTable);
         collector.put(dest);
         // The full schema: a load also computes the generated columns a running schema change is adding
@@ -196,33 +193,9 @@ public class PlannerMetaLocker implements AutoCloseable {
         this.walkedViews = collector.walkedViews;
         this.walkedSyncMVs = collector.walkedSyncMVs;
         this.walkedDicts = collector.walkedDicts;
-        this.resolveAgentBaseRelations = false;
     }
 
-    /**
-     * Locks tables strictly by captured IDs and never resolves a name: the caller checks under the lock that the IDs
-     * still denote the objects it analyzed. Such a locker resolves no {@link Database}, so it supports {@link #lock()}
-     * and {@link #unlock()} but not {@link #tryLock}.
-     *
-     * @param tableIdsByDatabaseId database ID to the IDs of the tables to READ-lock in that database
-     */
-    public static PlannerMetaLocker forCapturedTableIds(ConnectContext session, Map<Long, Set<Long>> tableIdsByDatabaseId) {
-        return new PlannerMetaLocker(session, tableIdsByDatabaseId);
-    }
-
-    private PlannerMetaLocker(ConnectContext session, Map<Long, Set<Long>> tableIdsByDatabaseId) {
-        tables.putAll(tableIdsByDatabaseId);
-        session.setCurrentSqlDbIds(new HashSet<>(tables.keySet()));
-        this.queryId = session.getQueryId();
-        this.session = session;
-        this.walkedViews = List.of();
-        this.walkedSyncMVs = List.of();
-        this.walkedDicts = List.of();
-        this.resolveAgentBaseRelations = false;
-    }
-
-    private PlannerMetaLocker(UUID queryId, long acquireTimeoutMs, boolean resolveAgentBaseRelations) {
->>>>>>> 1f06b9d6952... [BugFix][RB-225] Lock the dictionary tables dict_mapping reads while planning a load (#75195)
+    private PlannerMetaLocker(UUID queryId, long acquireTimeoutMs) {
         this.queryId = queryId;
         this.acquireTimeoutMs = acquireTimeoutMs;
         this.session = null;

@@ -1918,16 +1918,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     "get database read lock timeout, database=" + dbName + ", timeout=" + timeoutMs + "ms");
         }
         try {
-<<<<<<< HEAD
-            StreamLoadInfo streamLoadInfo = StreamLoadInfo.fromTStreamLoadPutRequest(request, db);
-=======
-            if (result != null) {
-                // Report what this FE actually settled on rather than what was asked for, so the BE
-                // can tell an applied option from one an older FE dropped on the floor.
-                result.setFill_default_on_absent_key(streamLoadInfo.isFillDefaultOnAbsentKey());
-            }
->>>>>>> 1f06b9d6952... [BugFix][RB-225] Lock the dictionary tables dict_mapping reads while planning a load (#75195)
-
             TExecPlanFragmentParams plan;
             Coordinator coord;
             StreamLoadTask streamLoadTask;
