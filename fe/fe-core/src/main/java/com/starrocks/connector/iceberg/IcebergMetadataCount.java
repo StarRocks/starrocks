@@ -277,8 +277,7 @@ final class IcebergMetadataCount {
         };
     }
 
-    // iceberg_scan_stats_planning_budget_ms, the planning budget of the count; the deprecated
-    // external_scan_stats_planning_budget_ms still applies while it is at its default
+    // the planning budget of the count
     static long planningBudgetMs() {
         return ScanStatsSwitches.configuredIcebergPlanningBudgetMs();
     }

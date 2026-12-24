@@ -16,6 +16,8 @@ package com.starrocks.sql.optimizer.statistics.scan;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Pair;
+import com.starrocks.common.profile.Tracers;
+import com.starrocks.common.profile.Var;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.sql.ast.expression.BinaryType;
@@ -45,6 +47,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -626,5 +629,44 @@ public class HybridScanStatsPolicyTest {
         assertEquals(false, seen[0].passed());
         assertEquals(true, ScanStatsDeadline.afterMillis(-1).passed());
         assertEquals(false, ScanStatsDeadline.NONE.passed());
+    }
+
+    private static Map<String, String> fileSourceVars() {
+        return Tracers.getAllVars().stream().filter(v -> v.getName().startsWith(FileStatsCollectionRunner.TRACE))
+                .collect(Collectors.toMap(Var::getName, v -> String.valueOf(v.getValue())));
+    }
+
+    // Each collection of a query records under its own key what it did: skipped, collected, reused or declined.
+    @Test
+    public void testFileSourceTrace() {
+        Tracers.register();
+        Tracers.init(Tracers.Mode.VARS, Tracers.Module.EXTERNAL, false, false);
+        try {
+            ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
+            FakeSources sources = new FakeSources(metadata(false));
+            ScanStatsRequest request = request(true, eq);
+            sources.partitionPlan = new ScanStatsPlan("k", new ScanStatsWork(0, 10, false), null,
+                    deadline -> metadata(true));
+            String key = FileStatsCollectionRunner.TRACE + ".t1";
+
+            collect(request.withEstimateId(1), sources);
+            collect(request.withEstimateId(2), sources);
+            sources.budgetMs = 0;
+            collect(request.withEstimateId(3), sources);
+            sources.budgetMs = 1;
+            sources.partitionPlan = plan(1000, 10, null, deadline -> metadata(true));
+            collect(request.withEstimateId(4), sources);
+
+            Map<String, String> vars = fileSourceVars();
+            assertEquals("collected", vars.get(key + ".1"));
+            assertEquals(true, vars.containsKey(key + ".1.work"));
+            assertEquals(true, vars.containsKey(key + ".1.predictedMs"));
+            assertEquals(true, vars.containsKey(key + ".1.actualMs"));
+            assertEquals("reused", vars.get(key + ".2"));
+            assertEquals("declined: " + DeclineReason.OFF + ": budget = 0", vars.get(key + ".3.skipped"));
+            assertEquals("declined: " + DeclineReason.OVER_BUDGET + ": over budget", vars.get(key + ".4"));
+        } finally {
+            Tracers.close();
+        }
     }
 }
