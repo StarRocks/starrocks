@@ -16,6 +16,7 @@ package com.starrocks.connector.paimon;
 import com.starrocks.catalog.Column;
 import com.starrocks.common.Config;
 import com.starrocks.connector.statistics.ConnectorMetadataSummary;
+import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.IdentityPartitionCount;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
 import com.starrocks.sql.optimizer.Utils;
@@ -134,6 +135,24 @@ public class PaimonPartitionSummariesTest {
         IdentityPartitionSummary summary = PaimonPartitionSummaries.build(first, 1);
         assertEquals(4, summary.partitionCount());
         assertEquals(5, summary.totalRows());
+    }
+
+    // The summary of a later snapshot is kept while the table still has that snapshot; after a rollback to before it,
+    // the summary of the snapshot read replaces it
+    @Test
+    public void testRollbackReplacesTheSummaryOfALaterSnapshot(@TempDir java.nio.file.Path dir) throws Exception {
+        FileStoreTable table = table(dir);
+        ConnectorMetadataSummaryStore store = new ConnectorMetadataSummaryStore();
+        assertEquals(7, ((IdentityPartitionSummary) store.buildNow("t", "t",
+                PaimonPartitionSummaries.builder(table, 2))).totalRows());
+
+        FileStoreTable first = table.copy(Map.of("scan.snapshot-id", "1"));
+        assertEquals(2, store.buildNow("t", "t", PaimonPartitionSummaries.builder(first, 1)).version());
+
+        table.rollbackTo(1);
+        ConnectorMetadataSummary summary = store.buildNow("t", "t", PaimonPartitionSummaries.builder(first, 1));
+        assertEquals(1, summary.version());
+        assertEquals(5, ((IdentityPartitionSummary) summary).totalRows());
     }
 
     // A partition whose files are all removed is merged away, as the SDK's listPartitionEntries does
