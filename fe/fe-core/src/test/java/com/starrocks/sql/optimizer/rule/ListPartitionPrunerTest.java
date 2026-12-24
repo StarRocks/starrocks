@@ -1365,4 +1365,51 @@ public class ListPartitionPrunerTest {
         Assertions.assertNull(pruner.prune());
         Assertions.assertTrue(pruner.getFullyAppliedExpressionConjuncts().isEmpty());
     }
+
+    // Whether an expression conjunct applied exactly is decided on the partitions finally selected: a partition it
+    // cannot decide (a NULL value) but another conjunct removes does not make it inexact, in either order.
+    @Test
+    public void testPartitionExpressionExactnessIndependentOfOrder() throws AnalysisException {
+        ColumnRefOperator a = new ColumnRefOperator(11, IntegerType.INT, "a", true);
+        ColumnRefOperator b = new ColumnRefOperator(12, IntegerType.INT, "b", true);
+        // partitions (a, b): 1 = (1, 1), 2 = (2, 2), 3 = (NULL, 5)
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> aValues = new ConcurrentSkipListMap<>();
+        aValues.put(new IntLiteral(1, IntegerType.INT), Sets.newHashSet(1L));
+        aValues.put(new IntLiteral(2, IntegerType.INT), Sets.newHashSet(2L));
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> bValues = new ConcurrentSkipListMap<>();
+        bValues.put(new IntLiteral(1, IntegerType.INT), Sets.newHashSet(1L));
+        bValues.put(new IntLiteral(2, IntegerType.INT), Sets.newHashSet(2L));
+        bValues.put(new IntLiteral(5, IntegerType.INT), Sets.newHashSet(3L));
+        Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> valueMaps = Map.of(a, aValues, b, bValues);
+        Map<ColumnRefOperator, Set<Long>> nullPartitions = Map.of(a, Set.of(3L), b, Set.of());
+
+        // a + 1 < 3 keeps 1 and the undecided 3; b + 1 = 2 keeps only 1
+        ScalarOperator onA = new BinaryPredicateOperator(BinaryType.LT,
+                fn("add", IntegerType.BIGINT, new CastOperator(IntegerType.BIGINT, a), ConstantOperator.createBigint(1)),
+                ConstantOperator.createBigint(3));
+        ScalarOperator onB = new BinaryPredicateOperator(BinaryType.EQ,
+                fn("add", IntegerType.BIGINT, new CastOperator(IntegerType.BIGINT, b), ConstantOperator.createBigint(1)),
+                ConstantOperator.createBigint(2));
+        for (List<ScalarOperator> order : List.of(List.of(onA, onB), List.of(onB, onA))) {
+            ListPartitionPruner orderedPruner =
+                    new ListPartitionPruner(valueMaps, nullPartitions, Lists.newArrayList(order), null);
+            orderedPruner.enablePartitionExpressionPruning();
+            Assertions.assertEquals(List.of(1L), orderedPruner.prune());
+            Assertions.assertEquals(Set.of(onA, onB), new HashSet<>(orderedPruner.getFullyAppliedExpressionConjuncts()));
+            Assertions.assertTrue(orderedPruner.getInexactPruningConjuncts().isEmpty());
+            Assertions.assertTrue(orderedPruner.isKeptByExactConjuncts());
+        }
+
+        // b + 1 > 2 keeps 2 and 3, so the NULL partition stays: a + 1 < 3 did not apply exactly and removed 2
+        ScalarOperator onBGt = new BinaryPredicateOperator(BinaryType.GT,
+                fn("add", IntegerType.BIGINT, new CastOperator(IntegerType.BIGINT, b), ConstantOperator.createBigint(1)),
+                ConstantOperator.createBigint(2));
+        ListPartitionPruner keptPruner =
+                new ListPartitionPruner(valueMaps, nullPartitions, Lists.newArrayList(onA, onBGt), null);
+        keptPruner.enablePartitionExpressionPruning();
+        Assertions.assertEquals(List.of(3L), keptPruner.prune());
+        Assertions.assertEquals(List.of(onBGt), keptPruner.getFullyAppliedExpressionConjuncts());
+        Assertions.assertEquals(List.of(onA), keptPruner.getInexactPruningConjuncts());
+        Assertions.assertFalse(keptPruner.isKeptByExactConjuncts());
+    }
 }
