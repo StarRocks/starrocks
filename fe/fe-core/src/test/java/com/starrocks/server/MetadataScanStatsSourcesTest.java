@@ -18,6 +18,7 @@ import com.starrocks.connector.CatalogConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.informationschema.InformationSchemaMetadata;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.rule.tree.VariantPathRewriteRule;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
@@ -56,6 +57,17 @@ public class MetadataScanStatsSourcesTest {
         columns.put(c1, new Column("c1", IntegerType.INT));
         columns.put(count, new Column("___count___", IntegerType.BIGINT));
         assertEquals(List.of(c1), MetadataScanStatsSources.analyzedColumnRefs(columns));
+    }
+
+    @Test
+    public void testAnalyzedColumnsSkipVariantPathColumn() {
+        ColumnRefOperator k = new ColumnRefOperator(1, IntegerType.INT, "k", true);
+        ColumnRefOperator path = new ColumnRefOperator(2, IntegerType.BIGINT, "data.id", true);
+        path.setHints(List.of(VariantPathRewriteRule.COLUMN_REF_HINT));
+        Map<ColumnRefOperator, Column> columns = new LinkedHashMap<>();
+        columns.put(k, new Column("k", IntegerType.INT));
+        columns.put(path, new Column("data.id", IntegerType.BIGINT));
+        assertEquals(List.of(k), MetadataScanStatsSources.analyzedColumnRefs(columns));
     }
 
     @Test
