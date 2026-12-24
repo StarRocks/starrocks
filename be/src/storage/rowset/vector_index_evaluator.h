@@ -44,6 +44,7 @@ class Schema;
 class Segment;
 class TabletIndex;
 class VectorIndexReader;
+struct VectorIndexPendingLoad;
 struct FileInfo;
 struct OlapReaderStatistics;
 class SegmentReadOptions;
@@ -64,7 +65,7 @@ enum class VectorMetricType {
 // ArrayColumn and corrupt memory.
 StatusOr<ColumnPtr> resolve_brute_force_vector_column(const Chunk* chunk, const Chunk* dict_chunk, ColumnId vec_col_id);
 
-// Answers a vector search over one segment: opens its vector index (or falls back to brute force), narrows the scan
+// Answers a vector search over one segment: probes its vector index (or falls back to brute force), narrows the scan
 // range to the rows to return, and produces their distance column while the segment is read.
 class VectorIndexEvaluator {
 public:
@@ -79,14 +80,15 @@ public:
     VectorIndexEvaluator(const VectorIndexEvaluator&) = delete;
     VectorIndexEvaluator& operator=(const VectorIndexEvaluator&) = delete;
 
-    // Opens the segment's vector index, or routes the search to brute force when the index is unusable or cannot
+    // Probes the segment's vector index, or routes the search to brute force when the index is unusable or cannot
     // serve the query. Returns the embedding column the read must add to `read_schema` for brute force, or nullptr.
     // `post_iterator_filtering` is whether rows the iterator emits can still be dropped above it.
     StatusOr<FieldPtr> init(const Segment& segment, const SegmentReadOptions& opts, const DeltaColumnGroupList& dcgs,
                             const Schema& read_schema, bool post_iterator_filtering);
 
     // Narrows `scan_range` to the rows the search returns and records their distances. A residual left in
-    // `pred_tree` is folded into the candidates first and the tree is cleared. `scan_range_filtered` is whether
+    // `pred_tree` is folded into the candidates first and the tree is cleared. An uncached index is loaded only
+    // after the candidate gates decide an ANN search is needed. `scan_range_filtered` is whether
     // filters no longer in `pred_tree` (delete predicates, or predicates an index answered) already narrowed the range.
     // `stats` is taken per call: the reader may swap it between creating the iterator and reading.
     Status evaluate(const Segment& segment, SparseRange<>& scan_range, PredicateTree& pred_tree,
@@ -119,8 +121,10 @@ public:
     }
 
 private:
-    Status _init_reader_from_file(const Segment& segment, FileInfo* vi_file,
-                                  const std::shared_ptr<TabletIndex>& tablet_index_meta, OlapReaderStatistics* stats);
+    Status _probe_index_file(const Segment& segment, FileInfo* vi_file,
+                             const std::shared_ptr<TabletIndex>& tablet_index_meta, OlapReaderStatistics* stats);
+    // Reads the pending index, or returns false when loading cannot supply it.
+    StatusOr<bool> _load_pending_index(OlapReaderStatistics* stats);
     StatusOr<FieldPtr> _setup_brute_force_fallback(const Segment& segment, const TabletIndex& index,
                                                    const Schema& read_schema);
     StatusOr<roaring::Roaring> _narrow_scan_range_by_residual(SparseRange<>& scan_range, PredicateTree& pred_tree,
@@ -156,6 +160,8 @@ private:
     bool _added_vector_data_column = false; // true if init() asked the read to add the embedding column
 
     std::shared_ptr<VectorIndexReader> _ann_reader;
+    // A usable index left unread until evaluate() needs an ANN search.
+    std::shared_ptr<VectorIndexPendingLoad> _pending_load;
     // The delete vector take_delete_vector() handed over, consumed by the next evaluate().
     const roaring::Roaring* _deferred_deletes = nullptr;
 };
