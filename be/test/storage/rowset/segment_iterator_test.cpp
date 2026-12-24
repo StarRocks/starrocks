@@ -2096,6 +2096,91 @@ TEST_F(SegmentIteratorTest, TestDictLookupBatchInListLarge) {
     ASSERT_EQ(total, 6256);
 }
 
+// IN predicate where dict_size >= 100 and words.size() <= dict_size, exercising the
+// `words.size() <= dict_sz` hash-set branch of ScalarColumnIterator::_do_dict_lookup_batch.
+TEST_F(SegmentIteratorTest, TestDictLookupBatchInListFewerWordsThanDict) {
+    using namespace starrocks::test;
+
+    const int num_distinct = 128;
+    const int num_in_dict = 10;
+    const int num_not_in_dict = 5;
+    const size_t num_rows = 10000;
+
+    std::vector<std::string> values(num_distinct);
+    for (int i = 0; i < num_distinct; ++i) {
+        values[i] = fmt::format("value_{:03d}", i);
+    }
+    auto slice_provider = [&](int32_t i) { return Slice(values[i % num_distinct]); };
+
+    std::string file_name = kSegmentDir + "/dict_lookup_batch_inlist_fewer_words_than_dict";
+    ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema = builder.create(1, false, TYPE_VARCHAR).set_length(32).build();
+
+    SegmentWriterOptions opts;
+    opts.num_rows_per_block = 10;
+    SegmentWriter writer(std::move(wfile), 0, tablet_schema, opts);
+
+    const int32_t chunk_size = config::vector_chunk_size;
+    TabletDataBuilder data_builder(writer, tablet_schema, chunk_size, num_rows);
+    ASSERT_OK(data_builder.append(0, slice_provider));
+    ASSERT_OK(data_builder.finalize_footer());
+
+    auto segment = *Segment::open(_fs, FileInfo{file_name}, 0, tablet_schema);
+    ASSERT_EQ(segment->num_rows(), num_rows);
+
+    VecSchemaBuilder schema_builder;
+    schema_builder.add(0, "c0", TYPE_VARCHAR);
+    auto vec_schema = schema_builder.build();
+
+    ObjectPool pool;
+    std::vector<std::string> in_values;
+    for (int i = 0; i < num_in_dict; ++i) {
+        in_values.push_back(values[i]);
+    }
+    for (int i = 0; i < num_not_in_dict; ++i) {
+        in_values.push_back(fmt::format("not_in_dict_{:03d}", i));
+    }
+
+    auto* predicate = pool.add(new_column_in_predicate(get_type_info(TYPE_VARCHAR), 0, in_values));
+    PredicateAndNode pred_root;
+    pred_root.add_child(PredicateColumnNode{predicate});
+
+    SegmentReadOptions seg_opts;
+    OlapReaderStatistics stats;
+    seg_opts.fs = _fs;
+    seg_opts.stats = &stats;
+    seg_opts.tablet_schema = tablet_schema;
+    seg_opts.pred_tree = PredicateTree::create(std::move(pred_root));
+
+    auto chunk_iter = new_segment_iterator(segment, vec_schema, seg_opts);
+    ASSERT_OK(chunk_iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+    ASSERT_OK(chunk_iter->init_output_schema(std::unordered_set<uint32_t>()));
+
+    auto res_chunk = ChunkFactory::new_chunk(chunk_iter->output_schema(), chunk_size);
+    size_t total = 0;
+    while (true) {
+        res_chunk->reset();
+        auto st = chunk_iter->get_next(res_chunk.get());
+        if (st.is_end_of_file()) break;
+        ASSERT_OK(st);
+        size_t n = res_chunk->num_rows();
+        total += n;
+        auto* col = down_cast<const BinaryColumn*>(res_chunk->get_column_raw_ptr_by_index(0));
+        for (size_t i = 0; i < n; ++i) {
+            Slice s = col->get_slice(i);
+            ASSERT_TRUE(s.starts_with(Slice("value_"))) << "Unexpected value: " << s.to_string();
+            int idx = _extract_idx(s, 6);
+            ASSERT_LT(idx, num_in_dict) << "v=" << s.to_string() << " idx=" << idx;
+        }
+    }
+
+    // Distribution of 10000 rows / 128 distinct: first 16 values appear 79 times.
+    // Matching values 0-9: 10 * 79 = 790
+    ASSERT_EQ(total, 790);
+}
+
 // NOT IN predicate with large value list on dict-encoded VARCHAR column.
 TEST_F(SegmentIteratorTest, TestDictLookupBatchNotInListLarge) {
     using namespace starrocks::test;
