@@ -118,6 +118,12 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
+<<<<<<< HEAD
+=======
+import org.apache.iceberg.encryption.StarRocksKeyMetadata;
+import org.apache.iceberg.exceptions.CleanableFailure;
+import org.apache.iceberg.exceptions.CommitFailedException;
+>>>>>>> 5498d57 ([BugFix] Keep Iceberg data files when a commit may have landed (#87997))
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
@@ -1676,9 +1682,897 @@ public class IcebergMetadata implements ConnectorMetadata {
         List<TIcebergDataFile> dataFiles = commitInfos.stream()
                 .map(TSinkCommitInfo::getIceberg_data_file).collect(Collectors.toList());
 
+<<<<<<< HEAD
         IcebergTable table = (IcebergTable) getTable(new ConnectContext(), dbName, tableName);
         org.apache.iceberg.Table nativeTbl = table.getNativeTable();
         Transaction transaction = nativeTbl.newTransaction();
+=======
+        // Commit task that performs the actual Iceberg transaction commit
+        IcebergCommitQueueManager.CommitTask commitTask = () -> {
+            IcebergTable table = (IcebergTable) getTable(new ConnectContext(), dbName, tableName);
+            org.apache.iceberg.Table nativeTbl = table.getNativeTable();
+            Transaction transaction = nativeTbl.newTransaction();
+
+            // Validate the whole file set before any file is built or committed.
+            //
+            // These are refusals, not commit failures, so commitWithCleanup never sees them -- and it
+            // is the only thing that calls deleteUncommittedDataFiles. Throwing straight out of the
+            // build loops therefore left the BE's output on object storage forever, unreferenced by
+            // any snapshot: for an encrypted table, permanent plaintext copies of exactly the rows
+            // the refusal was protecting. So refuse here, and delete what the BE wrote.
+            //
+            // The equality-delete check needs a full pass because the flag scan below short-circuits
+            // on `break` and would miss a delete that is not first.
+            for (TIcebergDataFile dataFile : dataFiles) {
+                if (dataFile.isSetFile_content() &&
+                        dataFile.getFile_content() == TIcebergFileContent.EQUALITY_DELETES) {
+                    // The dispatch below is a two-way split on POSITION_DELETES, so an equality
+                    // delete falls into the data-file arm and would be committed through
+                    // buildDataFile as a DataFile -- its rows ADDED to the table instead of deleting
+                    // anything, silently. StarRocks emits none today; this makes that an enforced
+                    // invariant. On an encrypted table it would also carry the literal column values
+                    // that table encryption exists to protect.
+                    refuseAndDeleteUncommitted(dataFiles, dbName, tableName,
+                            "Refusing to commit %s into %s: equality-delete files are not supported. " +
+                                    "Committing one would add its rows to the table rather than delete " +
+                                    "them, and on an encrypted table would expose the column values it " +
+                                    "matches on.",
+                            dataFile.path, nativeTbl.name());
+                }
+            }
+            try {
+                for (TIcebergDataFile dataFile : dataFiles) {
+                    validateFileEncryption(dataFile, nativeTbl);
+                }
+            } catch (StarRocksConnectorException e) {
+                deleteUncommittedQuietly(dataFiles, dbName, tableName);
+                throw e;
+            }
+
+            boolean hasPositionDeletes = false;
+            boolean hasDataFiles = false;
+            for (TIcebergDataFile dataFile : dataFiles) {
+                if (dataFile.isSetFile_content() &&
+                        dataFile.getFile_content() == TIcebergFileContent.POSITION_DELETES) {
+                    hasPositionDeletes = true;
+                } else {
+                    hasDataFiles = true;
+                }
+                if (hasPositionDeletes && hasDataFiles) {
+                    break;
+                }
+            }
+
+            // Route MERGE by its operation type, not by the emitted file mix. Routing on
+            // the file mix alone is wrong for a MERGE in two ways: (1) an INSERT-only MERGE
+            // emits data files only and would take the plain-append path, which ignores the
+            // frozen base snapshot and conflict-detection filter and so escapes SERIALIZABLE
+            // conflict detection; (2) a delete-only MERGE would take the pure-DELETE path,
+            // which records iceberg_delete_* metrics instead of the merge accounting and
+            // skips validateNoConflictingDeleteFiles. Sending every MERGE that emits files
+            // through commitRowDeltaOperation gives it uniform SERIALIZABLE validation and
+            // merge metrics; commitRowDeltaOperation handles a data-only or delete-only file
+            // set (it conditionally addRows()/addDeletes()). An empty MERGE (no files) has
+            // nothing to validate or count and falls through to the no-op append path.
+            boolean isMerge = extra instanceof IcebergSinkExtra
+                    && ((IcebergSinkExtra) extra).getOperationType() == IcebergSinkExtra.OperationType.MERGE;
+
+            if ((hasPositionDeletes && hasDataFiles) || (isMerge && (hasDataFiles || hasPositionDeletes))) {
+                // UPDATE, or any MERGE that emitted files: RowDelta with delete and/or data files
+                commitRowDeltaOperation(transaction, nativeTbl, dataFiles, branch,
+                        dbName, tableName, extra, context);
+            } else if (hasPositionDeletes) {
+                // Pure (non-MERGE) DELETE (unchanged)
+                commitDeleteOperation(transaction, nativeTbl, dataFiles, branch,
+                        dbName, tableName, extra, context);
+            } else {
+                // Pure INSERT/OVERWRITE, or an empty MERGE (unchanged)
+                commitDataOperation(transaction, nativeTbl, dataFiles, branch, isOverwrite,
+                        isRewrite, extra, dbName, tableName, context);
+            }
+        };
+
+        try {
+            // Use commit queue if available and enabled, otherwise execute directly (original logic)
+            if (commitQueueManager != null && commitQueueManager.isEnabled()) {
+                // Use commit queue to serialize commits to the same table and avoid optimistic locking conflicts
+                commitQueueManager.submitCommitAndRethrow(catalogName, queueDbName, queueTableName, commitTask);
+            } else {
+                // Direct execution without queueing (original logic)
+                // The commit task internally uses commitWithCleanup which already handles exceptions
+                // and converts them to RuntimeException. We need to catch Exception due to the
+                // CommitTask.execute() signature, but RuntimeException and Error will propagate as-is.
+                try {
+                    commitTask.execute();
+                } catch (RuntimeException | Error e) {
+                    throw e;
+                } catch (Exception e) {
+                    // Should not reach here as commitWithCleanup already handles all exceptions
+                    throw new RuntimeException(e);
+                }
+            }
+        } catch (RuntimeException e) {
+            // The commit may have landed although its state is unknown, so tell the other FEs as on success (this
+            // FE's copy is dropped by the cleanup of commitWithCleanup, on the commit thread once the commit ends).
+            // The commit queue throws the unknown state itself when it stops waiting; commitWithCleanup wraps
+            // Iceberg's one, so one cause level is enough.
+            if (e instanceof CommitStateUnknownException || e.getCause() instanceof CommitStateUnknownException) {
+                LOG.warn("Commit state of {}.{}.{} is unknown, telling the other FEs to drop the table",
+                        catalogName, dbName, tableName);
+                notifyOthersFeTableChanged(dbName, tableName);
+            }
+            throw e;
+        }
+
+        // Outside the commit queue, so a slow peer does not hold up the next commit to the table.
+        invalidateOthersFeTable(dbName, tableName);
+    }
+
+    // Dispatches the asynchronous refresh of the other FEs and waits for them to drop the table: what every path
+    // that changes an Iceberg table calls, so that none of them does only one of the two. Never throws.
+    private void notifyOthersFeTableChanged(String dbName, String tableName) {
+        LOG.info("Tell the other FEs that iceberg table {}.{}.{} changed", catalogName, dbName, tableName);
+        GlobalStateMgr.getCurrentState().notifyOthersFeTableChanged(new TableName(catalogName, dbName, tableName),
+                Config.external_table_commit_invalidate_other_fe_timeout_ms);
+    }
+
+    // A change to an Iceberg table writes no edit log, so the journal wait of a forwarded statement does nothing
+    // for it, and the refresh dispatched to the other FEs is not waited for: make them drop the pre-change table
+    // before the statement returns, so that a read on any FE sees the change. Never throws.
+    private void invalidateOthersFeTable(String dbName, String tableName) {
+        GlobalStateMgr.getCurrentState().invalidateOthersFeTable(new TableName(catalogName, dbName, tableName),
+                Config.external_table_commit_invalidate_other_fe_timeout_ms);
+    }
+
+    private void commitWithCleanup(Runnable commitAction, Runnable cleanupAction,
+                                   List<TIcebergDataFile> dataFiles, String dbName, String tableName) {
+        try {
+            commitAction.run();
+        } catch (Exception e) {
+            // Check if this is a "commit state unknown" exception
+            // - Iceberg's CommitStateUnknownException: from the actual Iceberg commit operation
+            // - or from commit queue timeout/interruption where the actual commit may still be in progress
+            boolean isCommitStateUnknown = e instanceof CommitStateUnknownException;
+
+            if (!isCommitStateUnknown) {
+                // Only delete files if we're certain the commit failed
+                List<String> toDeleteFiles = dataFiles.stream()
+                        .map(TIcebergDataFile::getPath)
+                        .collect(Collectors.toList());
+                icebergCatalog.deleteUncommittedDataFiles(toDeleteFiles);
+            } else {
+                // Commit state is unknown - the commit may have succeeded, failed, or still be in progress
+                // Do NOT delete the data files as they may have been committed
+                LOG.warn("Commit state unknown for {}.{}.{}, data files may have been committed. " +
+                                "Do NOT retry without verification to avoid duplicate data ingestion.",
+                        catalogName, dbName, tableName);
+            }
+            LOG.error("Failed to commit iceberg transaction on {}.{}", dbName, tableName, e);
+            String message = commitFailureMessage(e, catalogName, dbName, tableName);
+            // finishSink must still see an unknown state, to tell the other FEs
+            throw isCommitStateUnknown ? new StarRocksConnectorException(message, e)
+                    : new StarRocksConnectorException(message);
+        } finally {
+            cleanupAction.run();
+        }
+    }
+
+    // Iceberg's own text for a commit rejected because the table moved on after this statement read it
+    // names neither cause nor remedy. The failed commit drops this FE's cached table (cleanupAction), but a
+    // retry may run on another FE that still caches the old metadata, so point at REFRESH EXTERNAL TABLE.
+    @VisibleForTesting
+    static String commitFailureMessage(Exception e, String catalogName, String dbName, String tableName) {
+        String table = dbName + "." + tableName;
+        String remedy = String.format("Run REFRESH EXTERNAL TABLE %s.%s and retry the statement.", catalogName, table);
+        if (e instanceof ValidationException) {
+            return String.format("Iceberg table %s was changed by another commit after this statement read it, " +
+                    "and the change conflicts with this statement: %s. %s", table, e.getMessage(), remedy);
+        }
+        if (isPositionDeletesOnV3Refusal(e)) {
+            return String.format("Iceberg table %s was upgraded to a newer format version after this statement " +
+                    "was planned against its format-version-2 metadata, so the position delete files it wrote " +
+                    "are no longer accepted (%s). %s", table, e.getMessage(), remedy);
+        }
+        return e.getMessage();
+    }
+
+    // Raised by Iceberg when it applies the BE's Parquet position deletes to a table that is now format version 3
+    // or later (the statement was planned against format-version-2 metadata): while staging, or while replaying the
+    // staged update on a refreshed table inside commitTransaction(), in both cases before the catalog is called.
+    private static boolean isPositionDeletesOnV3Refusal(Exception e) {
+        return e instanceof IllegalArgumentException && e.getMessage() != null
+                && e.getMessage().startsWith("Must use DVs for position deletes");
+    }
+
+    private void publishStagedTransaction(Transaction transaction) {
+        try {
+            transaction.commitTransaction();
+        } catch (CommitStateUnknownException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            // Only a refusal proves nothing landed. Anything else, e.g. a lost REST response or a failed post-commit
+            // cleanup, can follow a commit the catalog applied, and commitWithCleanup must then keep the files.
+            if (e instanceof CleanableFailure || isPositionDeletesOnV3Refusal(e)) {
+                throw e;
+            }
+            throw new CommitStateUnknownException(e);
+        }
+    }
+
+    private void invalidateCacheAfterCommit(String dbName, String tableName) {
+        // Invalidate cache after commit
+        tables.remove(TableIdentifier.of(dbName, tableName));
+        icebergCatalog.invalidateTableCache(dbName, tableName);
+        icebergCatalog.invalidatePartitionCache(dbName, tableName);
+    }
+
+    // The spec the BE partitioned this DML's output by: frozen at plan time, it differs from the current spec
+    // when the spec evolved between planning and commit.
+    private static PartitionSpec writeSpec(org.apache.iceberg.Table nativeTbl, Object extra) {
+        Integer specId = extra instanceof IcebergSinkExtra ? ((IcebergSinkExtra) extra).getWriteSpecId() : null;
+        if (specId == null) {
+            return nativeTbl.spec();
+        }
+        PartitionSpec spec = nativeTbl.specs().get(specId);
+        if (spec == null) {
+            // Expiring snapshots can remove an unused spec; the BE paths cannot be parsed without it.
+            throw new StarRocksConnectorException("partition spec " + specId + " the statement was planned with "
+                    + "no longer exists");
+        }
+        return spec;
+    }
+
+    // Finds, in the base snapshot, the referenced data files for position deletes so each delete file inherits
+    // the exact spec and partition tuple of its target data file instead of relying on BE-recomputed paths
+    // (which diverge under partition evolution, timestamptz transforms, partition-column updates, or legacy files).
+    // Manifests that the DML scan left complete in the manifest cache are looked up there first; the rest are
+    // read in parallel.
+    private Map<String, DataFile> findReferencedDataFiles(org.apache.iceberg.Table nativeTbl,
+                                                          List<TIcebergDataFile> dataFiles,
+                                                          Long baseSnapshotId) {
+        if (baseSnapshotId == null || nativeTbl.specs().values().stream().allMatch(PartitionSpec::isUnpartitioned)) {
+            return Map.of();
+        }
+        Set<String> referenced = dataFiles.stream()
+                .filter(f -> isPositionDelete(f) && f.isSetReferenced_data_file())
+                .map(TIcebergDataFile::getReferenced_data_file)
+                .collect(Collectors.toSet());
+        if (referenced.isEmpty()) {
+            return Map.of();
+        }
+        Snapshot snapshot = nativeTbl.snapshot(baseSnapshotId);
+        if (snapshot == null) {
+            throw new StarRocksConnectorException("base snapshot " + baseSnapshotId + " not found");
+        }
+        Map<String, DataFile> found = new ConcurrentHashMap<>();
+        List<ManifestFile> uncached = new ArrayList<>();
+        for (ManifestFile manifest : snapshot.dataManifests(nativeTbl.io())) {
+            Map<String, DataFile> cached = icebergCatalog instanceof CachingIcebergCatalog
+                    ? ((CachingIcebergCatalog) icebergCatalog).findCachedDataFiles(manifest, referenced) : null;
+            if (cached == null) {
+                uncached.add(manifest);
+            } else {
+                found.putAll(cached);
+                if (found.size() == referenced.size()) {
+                    return found;
+                }
+            }
+        }
+        if (found.size() == referenced.size() || uncached.isEmpty()) {
+            return found;
+        }
+
+        int groups = Math.min(uncached.size(), MAX_OTHER_SPEC_MANIFEST_READERS);
+        List<CompletableFuture<Void>> reads = new ArrayList<>();
+        for (int g = 0; g < groups; g++) {
+            List<ManifestFile> group = new ArrayList<>();
+            for (int i = g; i < uncached.size(); i += groups) {
+                group.add(uncached.get(i));
+            }
+            reads.add(CompletableFuture.runAsync(
+                    () -> readReferencedDataFiles(nativeTbl, group, referenced, found), jobPlanningExecutor));
+        }
+        try {
+            CompletableFuture.allOf(reads.toArray(new CompletableFuture[0])).get();
+        } catch (InterruptedException e) {
+            // The commit queue interrupts a timed-out commit; stop reading instead of committing afterwards.
+            reads.forEach(read -> read.cancel(true));
+            Thread.currentThread().interrupt();
+            throw new StarRocksConnectorException("interrupted while looking up referenced data files", e);
+        } catch (ExecutionException e) {
+            throw new StarRocksConnectorException("failed to look up referenced data files: "
+                    + e.getCause().getMessage(), e.getCause());
+        }
+        return found;
+    }
+
+    private static void readReferencedDataFiles(org.apache.iceberg.Table nativeTbl, List<ManifestFile> manifests,
+                                                Set<String> referenced, Map<String, DataFile> found) {
+        for (ManifestFile manifest : manifests) {
+            if (found.size() == referenced.size()) {
+                return;
+            }
+            try (ManifestReader<DataFile> reader = ManifestFiles.read(manifest, nativeTbl.io(), nativeTbl.specs())
+                    .select(ImmutableList.of("file_path", "partition"))) {
+                for (DataFile file : reader) {
+                    if (referenced.contains(file.location())) {
+                        found.put(file.location(), file);
+                    }
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException("failed to read manifest " + manifest.path(), e);
+            }
+        }
+    }
+
+    private static boolean isPositionDelete(TIcebergDataFile dataFile) {
+        return dataFile.isSetFile_content() && dataFile.getFile_content() == TIcebergFileContent.POSITION_DELETES;
+    }
+
+    // The AAD prefix length BE generates for every encrypted file (ParquetFileWriter). Fixed rather than
+    // configurable, so a commit can check it exactly.
+    private static final int AAD_PREFIX_LENGTH = 16;
+
+    /**
+     * Refuses this file if the table declares encryption but the file was not encrypted to the
+     * table's policy. Split out from {@link #encryptionKeyMetadata} so {@code finishSink} can run it
+     * over the whole file set <em>before</em> anything is built or committed: the throw has to happen
+     * somewhere that can still delete what the BE wrote, and the build loops cannot.
+     */
+    private void validateFileEncryption(TIcebergDataFile file, org.apache.iceberg.Table nativeTbl) {
+        // The same predicate the sinks used to decide whether BE should encrypt (writeSignalOrNull), so the
+        // plan and the commit cannot disagree about which tables are encrypted.
+        boolean tableIsEncrypted = IcebergEncryption.declaresEncryption(nativeTbl.properties());
+        if (!tableIsEncrypted) {
+            // The other direction matters as much: a file BE encrypted reaching a commit that would record no
+            // key. The commit re-reads the table, so if encryption.key-id was removed after planning, the key
+            // would be dropped here and the encrypted file committed with nothing able to decrypt it -- the
+            // data lost for good. Refuse instead; finishSink then deletes what BE wrote.
+            if (file.isSetFile_dek()) {
+                throw new StarRocksConnectorException(
+                        "Refusing to commit %s into %s: the file was written encrypted but the table no longer " +
+                                "declares encryption (%s), so its data key would not be recorded and the file " +
+                                "could never be read. Retry the statement.",
+                        file.path, nativeTbl.name(), ENCRYPTION_TABLE_KEY);
+            }
+            return;
+        }
+        // An encrypted table is format version 3, where Iceberg accepts only deletion vectors, and
+        // StarRocks writes Parquet position deletes. Planning refuses the statements that would write them;
+        // this keeps one that got past it from reaching the commit.
+        if (isPositionDelete(file)) {
+            throw new StarRocksConnectorException(
+                    "Refusing to commit %s into encrypted table %s: position delete files are not supported " +
+                            "on encrypted Iceberg tables.",
+                    file.path, nativeTbl.name());
+        }
+        if (!file.isSetFile_dek()) {
+            throw new StarRocksConnectorException(
+                    "Refusing to commit %s into encrypted table %s: the backend returned no data " +
+                            "encryption key, which means the file was written unencrypted. This usually " +
+                            "means the BE does not support Iceberg table encryption; check that FE and BE " +
+                            "are the same version.",
+                    file.path, nativeTbl.name());
+        }
+        // The key BE returned must be the length the table's policy asked for. Nothing else checks
+        // this: BE picks the length from what FE sent, and a mismatch would commit a file encrypted
+        // below the table's declared strength with no error anywhere.
+        int expectedDekLength = PropertyUtil.propertyAsInt(
+                nativeTbl.properties(), ENCRYPTION_DEK_LENGTH, ENCRYPTION_DEK_LENGTH_DEFAULT);
+        int actualDekLength = file.getFile_dek().length;
+        if (actualDekLength != expectedDekLength) {
+            throw new StarRocksConnectorException(
+                    "Refusing to commit %s: it was encrypted with a %d-byte data key but the table's " +
+                            "encryption.data-key-length is %d. Committing would record a file weaker " +
+                            "than the table's encryption policy.",
+                    file.path, actualDekLength, expectedDekLength);
+        }
+        // BE withholds the AAD prefix from the file (disable_aad_prefix_storage), so the copy recorded in
+        // key_metadata is the only one. Committing without it, or with a wrong-sized one, records a file whose
+        // module AADs no reader can rebuild: GCM verification then fails on every read, forever.
+        if (!file.isSetAad_prefix() || file.getAad_prefix().length != AAD_PREFIX_LENGTH) {
+            throw new StarRocksConnectorException(
+                    "Refusing to commit %s: the backend returned %s AAD prefix, but an encrypted file needs its " +
+                            "%d-byte prefix recorded in key_metadata to be readable.",
+                    file.path, file.isSetAad_prefix() ? "a " + file.getAad_prefix().length + "-byte" : "no",
+                    AAD_PREFIX_LENGTH);
+        }
+    }
+
+    /**
+     * Deletes files the BE already wrote, for a refusal that never reaches
+     * {@link #commitWithCleanup} (the only other caller of
+     * {@code deleteUncommittedDataFiles}). Best-effort: a cleanup failure must not mask the refusal
+     * that caused it, so it is logged and the original exception still propagates.
+     */
+    private void deleteUncommittedQuietly(List<TIcebergDataFile> dataFiles, String dbName, String tableName) {
+        try {
+            icebergCatalog.deleteUncommittedDataFiles(
+                    dataFiles.stream().map(TIcebergDataFile::getPath).collect(Collectors.toList()));
+        } catch (Exception cleanupFailure) {
+            LOG.warn("Failed to delete uncommitted data files for {}.{} after refusing the commit; " +
+                    "they remain on storage and must be removed manually", dbName, tableName, cleanupFailure);
+        }
+    }
+
+    /** Deletes what the BE wrote, then refuses. See {@link #deleteUncommittedQuietly}. */
+    private void refuseAndDeleteUncommitted(List<TIcebergDataFile> dataFiles, String dbName, String tableName,
+                                            String message, Object... args) {
+        deleteUncommittedQuietly(dataFiles, dbName, tableName);
+        throw new StarRocksConnectorException(message, args);
+    }
+
+    /**
+     * The Iceberg {@code key_metadata} for a file BE just wrote, or null when the table is not
+     * encrypted.
+     *
+     * <p>The requirement is driven by the TABLE, not by what BE happened to send. Keying it off
+     * {@code isSetFile_dek()} fails OPEN: a BE that does not implement encryption ignores the unknown
+     * optional thrift field, writes plaintext, and returns no key -- so the check would be skipped and
+     * the plaintext file committed into an encrypted table. That is reachable during a rolling upgrade
+     * with a new FE and an old BE.
+     */
+    private ByteBuffer encryptionKeyMetadata(TIcebergDataFile file, org.apache.iceberg.Table nativeTbl) {
+        // Re-checked rather than assumed: this is the last point before the key is recorded, and the
+        // data-file builder calls it independently of finishSink's pre-pass. Keeping the check here means
+        // a new caller cannot skip it.
+        validateFileEncryption(file, nativeTbl);
+        if (!IcebergEncryption.declaresEncryption(nativeTbl.properties())) {
+            return null;
+        }
+        return StarRocksKeyMetadata.serialize(file.getFile_dek(), file.getAad_prefix());
+    }
+
+    private org.apache.iceberg.DeleteFile buildPositionDeleteFile(
+            TIcebergDataFile dataFile, PartitionSpec partitionSpec, org.apache.iceberg.Table nativeTbl,
+            Map<String, DataFile> referencedDataFiles) {
+        // Position delete files must carry the referenced data file's own spec and partition tuple, not a tuple
+        // recomputed from row values on BE (which can diverge under partition evolution, timestamptz transforms,
+        // partition-column updates, or legacy files).
+        DataFile referenced = dataFile.isSetReferenced_data_file()
+                ? referencedDataFiles.get(dataFile.getReferenced_data_file()) : null;
+        PartitionSpec deleteSpec = partitionSpec;
+        StructLike partition = null;
+        if (referenced != null) {
+            deleteSpec = nativeTbl.specs().get(referenced.specId());
+            partition = referenced.partition();
+        } else if (partitionSpec.isPartitioned()) {
+            partition = IcebergPartitionData.partitionDataFromPath(
+                    getIcebergRelativePartitionPath(IcebergUtil.tableDataLocation(nativeTbl), dataFile.partition_path),
+                    dataFile.isSetPartition_null_fingerprint() ?
+                            dataFile.getPartition_null_fingerprint() :
+                            "0".repeat(partitionSpec.fields().size()),
+                    partitionSpec);
+        }
+
+        FileMetadata.Builder builder = FileMetadata.deleteFileBuilder(deleteSpec)
+                .ofPositionDeletes()
+                .withPath(dataFile.path)
+                .withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(dataFile.file_size_in_bytes)
+                .withRecordCount(dataFile.record_count)
+                .withPartition(deleteSpec.isPartitioned() ? partition : null)
+                .withMetrics(dataFile.isSetColumn_stats() ?
+                        IcebergApiConverter.buildDataFileMetrics(dataFile, nativeTbl) : null);
+
+        if (dataFile.isSetReferenced_data_file()) {
+            builder.withReferencedDataFile(dataFile.getReferenced_data_file());
+        }
+        return builder.build();
+    }
+
+    private org.apache.iceberg.DataFile buildDataFile(
+            TIcebergDataFile dataFile, PartitionSpec partitionSpec, org.apache.iceberg.Table nativeTbl) {
+        Metrics metrics = IcebergApiConverter.applyWriteMetricsConfig(
+                IcebergApiConverter.buildDataFileMetrics(dataFile, nativeTbl), nativeTbl);
+        DataFiles.Builder builder = DataFiles.builder(partitionSpec)
+                .withMetrics(metrics)
+                .withPath(dataFile.path)
+                .withFormat(dataFile.format)
+                .withRecordCount(dataFile.record_count)
+                .withFileSizeInBytes(dataFile.file_size_in_bytes)
+                .withSplitOffsets(dataFile.split_offsets);
+
+        ByteBuffer keyMetadata = encryptionKeyMetadata(dataFile, nativeTbl);
+        if (keyMetadata != null) {
+            builder.withEncryptionKeyMetadata(keyMetadata);
+        }
+
+        if (partitionSpec.isPartitioned()) {
+            String nullFingerprint = dataFile.isSetPartition_null_fingerprint() ?
+                    dataFile.getPartition_null_fingerprint() :
+                    "0".repeat(partitionSpec.fields().size());
+            String relativePartitionLocation = getIcebergRelativePartitionPath(
+                    IcebergUtil.tableDataLocation(nativeTbl), dataFile.partition_path);
+            builder.withPartition(IcebergPartitionData.partitionDataFromPath(
+                    relativePartitionLocation, nullFingerprint, partitionSpec));
+        }
+        return builder.build();
+    }
+
+    private void commitDeleteOperation(Transaction transaction, org.apache.iceberg.Table nativeTbl,
+                                       List<TIcebergDataFile> dataFiles, String branch,
+                                       String dbName, String tableName, Object extra,
+                                       ConnectContext context) {
+        long startMs = System.currentTimeMillis();
+        String deleteType = "position";
+
+        // DELETE operations - use RowDelta
+        RowDelta rowDelta = transaction.newRowDelta();
+        if (branch != null) {
+            rowDelta.toBranch(branch);
+        }
+
+        ImmutableSet.Builder<String> referencedDataFiles = ImmutableSet.builder();
+        for (TIcebergDataFile dataFile : dataFiles) {
+            if (dataFile.isSetReferenced_data_file()) {
+                referencedDataFiles.add(dataFile.getReferenced_data_file());
+            }
+        }
+
+        // Use the base snapshot id frozen at plan time so conflict detection covers
+        // every commit landed between scan and commit. Falling back to currentSnapshot
+        // here would silently skip that window and defeat SERIALIZABLE isolation.
+        Long baseSnapshotId = extra instanceof IcebergSinkExtra
+                ? ((IcebergSinkExtra) extra).getBaseSnapshotId() : null;
+        if (baseSnapshotId == null) {
+            Snapshot head = headSnapshot(nativeTbl, branch);
+            if (head != null) {
+                baseSnapshotId = head.snapshotId();
+            }
+        }
+        if (baseSnapshotId != null) {
+            rowDelta.validateFromSnapshot(baseSnapshotId);
+        }
+        final Long lookupSnapshotId = baseSnapshotId;
+
+        // Validate that referenced data files exist and haven't been deleted
+        rowDelta.validateDataFilesExist(referencedDataFiles.build());
+        rowDelta.validateDeletedFiles();
+
+        // Set conflict detection filter if available
+        // This filter defines which data files should be checked for conflicts during validation
+        if (extra instanceof IcebergSinkExtra) {
+            Expression conflictDetectionFilterObj = ((IcebergSinkExtra) extra).getConflictDetectionFilter();
+            if (conflictDetectionFilterObj != null) {
+                rowDelta.conflictDetectionFilter(conflictDetectionFilterObj);
+            }
+        }
+
+        IsolationLevel isolationLevel = IsolationLevel.fromName(nativeTbl.properties().
+                getOrDefault(DELETE_ISOLATION_LEVEL, DELETE_ISOLATION_LEVEL_DEFAULT));
+        if (isolationLevel == IsolationLevel.SERIALIZABLE) {
+            rowDelta.validateNoConflictingDataFiles();
+        }
+
+        // Set audit info for the commit
+        if (context != null) {
+            updateCommitInfo(rowDelta, context);
+        }
+
+        try {
+            // Build the delete files inside commitWithCleanup so a failed lookup deletes the BE-written files.
+            commitWithCleanup(() -> {
+                // Validate the plan-time spec and resolve each delete file's target data file partition.
+                PartitionSpec partitionSpec = writeSpec(nativeTbl, extra);
+                Map<String, DataFile> referencedDataFileMap =
+                        findReferencedDataFiles(nativeTbl, dataFiles, lookupSnapshotId);
+                for (TIcebergDataFile dataFile : dataFiles) {
+                    rowDelta.addDeletes(buildPositionDeleteFile(dataFile, partitionSpec, nativeTbl,
+                            referencedDataFileMap));
+                }
+                rowDelta.commit();
+                publishStagedTransaction(transaction);
+            }, () -> invalidateCacheAfterCommit(dbName, tableName), dataFiles, dbName, tableName);
+
+            // Record metrics after successful commit, from the head of the branch it committed to
+            Snapshot newSnapshot = headSnapshot(nativeTbl, branch);
+            if (newSnapshot != null && newSnapshot.summary() != null) {
+                Map<String, String> summary = newSnapshot.summary();
+                long deletedRows = Long.parseLong(
+                        summary.getOrDefault(SnapshotSummary.ADDED_POS_DELETES_PROP, "0"));
+                long deletedBytes = Long.parseLong(
+                        summary.getOrDefault(SnapshotSummary.ADDED_FILE_SIZE_PROP, "0"));
+                ConnectorMetricsMgr.increaseDeleteTotalSuccess(ConnectorMetricsMgr.CONNECTOR_ICEBERG, deleteType);
+                ConnectorMetricsMgr.increaseDeleteRows(ConnectorMetricsMgr.CONNECTOR_ICEBERG, deletedRows, deleteType);
+                ConnectorMetricsMgr.increaseDeleteBytes(ConnectorMetricsMgr.CONNECTOR_ICEBERG, deletedBytes, deleteType);
+            } else {
+                ConnectorMetricsMgr.increaseDeleteTotalSuccess(ConnectorMetricsMgr.CONNECTOR_ICEBERG, deleteType);
+            }
+        } catch (Exception e) {
+            // Delete failure metrics are recorded centrally in StmtExecutor.recordExternalSinkFailure(),
+            // which covers both commit-time failures and BE-level write failures.
+            throw e;
+        } finally {
+            ConnectorMetricsMgr.increaseDeleteDurationMs(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                    System.currentTimeMillis() - startMs, deleteType);
+        }
+
+        asyncRefreshOthersFeMetadataCache(dbName, tableName);
+    }
+
+    // The head of the branch a row delta commits to: validation must start from an ancestor of it
+    private static Snapshot headSnapshot(org.apache.iceberg.Table nativeTbl, String branch) {
+        return branch == null ? nativeTbl.currentSnapshot() : nativeTbl.snapshot(branch);
+    }
+
+    private void commitRowDeltaOperation(Transaction transaction, org.apache.iceberg.Table nativeTbl,
+                                          List<TIcebergDataFile> dataFiles, String branch,
+                                          String dbName, String tableName, Object extra,
+                                          ConnectContext context) {
+        long startMs = System.currentTimeMillis();
+
+        // UPDATE operations - use RowDelta with both delete and data files
+        RowDelta rowDelta = transaction.newRowDelta();
+        if (branch != null) {
+            rowDelta.toBranch(branch);
+        }
+
+        ImmutableSet.Builder<String> referencedDataFiles = ImmutableSet.builder();
+        long deleteFileCount = 0;
+        long dataFileCount = 0;
+        long deleteBytes = 0;
+        long dataBytes = 0;
+        for (TIcebergDataFile dataFile : dataFiles) {
+            if (isPositionDelete(dataFile)) {
+                if (dataFile.isSetReferenced_data_file()) {
+                    referencedDataFiles.add(dataFile.getReferenced_data_file());
+                }
+                deleteFileCount++;
+                deleteBytes += dataFile.file_size_in_bytes;
+            } else {
+                dataFileCount++;
+                dataBytes += dataFile.file_size_in_bytes;
+            }
+        }
+
+        boolean isMerge = extra instanceof IcebergSinkExtra
+                && ((IcebergSinkExtra) extra).getOperationType() == IcebergSinkExtra.OperationType.MERGE;
+
+        // Use the base snapshot id frozen at plan time so conflict detection covers every
+        // commit landed between scan and commit. The MERGE/UPDATE planners freeze it from the
+        // target scan whenever existing rows are modified; the fallback to the head of the target
+        // branch below covers paths that do not (plain appends, target-less MERGE).
+        Long baseSnapshotId = extra instanceof IcebergSinkExtra
+                ? ((IcebergSinkExtra) extra).getBaseSnapshotId() : null;
+        if (baseSnapshotId == null) {
+            Snapshot head = headSnapshot(nativeTbl, branch);
+            if (head != null) {
+                baseSnapshotId = head.snapshotId();
+            }
+        }
+        if (baseSnapshotId != null) {
+            rowDelta.validateFromSnapshot(baseSnapshotId);
+        }
+        final Long lookupSnapshotId = baseSnapshotId;
+
+        // Validate that referenced data files exist and haven't been deleted
+        rowDelta.validateDataFilesExist(referencedDataFiles.build());
+        rowDelta.validateDeletedFiles();
+
+        // Set conflict detection filter if available
+        // This filter defines which data files should be checked for conflicts during validation
+        if (extra instanceof IcebergSinkExtra) {
+            Expression conflictDetectionFilterObj = ((IcebergSinkExtra) extra).getConflictDetectionFilter();
+            if (conflictDetectionFilterObj != null) {
+                rowDelta.conflictDetectionFilter(conflictDetectionFilterObj);
+            }
+        }
+
+        // MERGE and UPDATE have separate Iceberg isolation-level properties; pick by op type
+        // so a table that relaxes one but not the other validates at the right level.
+        IsolationLevel isolationLevel = IsolationLevel.fromName(nativeTbl.properties().getOrDefault(
+                isMerge ? MERGE_ISOLATION_LEVEL : UPDATE_ISOLATION_LEVEL,
+                isMerge ? MERGE_ISOLATION_LEVEL_DEFAULT : UPDATE_ISOLATION_LEVEL_DEFAULT));
+        if (isolationLevel == IsolationLevel.SERIALIZABLE) {
+            rowDelta.validateNoConflictingDataFiles();
+        }
+        // Per Iceberg's RowDelta contract, validateNoConflictingDeleteFiles must be
+        // called for UPDATE/MERGE "independently of the isolation level" — a concurrent
+        // writer adding position-delete files that overlap rows being updated would
+        // otherwise commit silently and resurrect rows that were concurrently deleted.
+        // Not required for pure DELETE (deleting an already-deleted record is
+        // idempotent), which is why the sibling DELETE-commit path above does not call
+        // this method.
+        // Reference: https://github.com/apache/iceberg/blob/main/api/src/main/java/org/apache/iceberg/RowDelta.java#L149-L163
+        rowDelta.validateNoConflictingDeleteFiles();
+
+        if (context != null) {
+            updateCommitInfo(rowDelta, context);
+        }
+
+        try {
+            // Build the files inside commitWithCleanup so a rejected entry deletes the BE-written files.
+            commitWithCleanup(() -> {
+                // New data rows use the plan-time write spec; position deletes inherit their target data file's
+                // spec and partition tuple from the base snapshot.
+                PartitionSpec partitionSpec = writeSpec(nativeTbl, extra);
+                Map<String, DataFile> referencedDataFileMap =
+                        findReferencedDataFiles(nativeTbl, dataFiles, lookupSnapshotId);
+                for (TIcebergDataFile dataFile : dataFiles) {
+                    if (isPositionDelete(dataFile)) {
+                        rowDelta.addDeletes(buildPositionDeleteFile(dataFile, partitionSpec, nativeTbl,
+                                referencedDataFileMap));
+                    } else {
+                        rowDelta.addRows(buildDataFile(dataFile, partitionSpec, nativeTbl));
+                    }
+                }
+                rowDelta.commit();
+                publishStagedTransaction(transaction);
+            }, () -> invalidateCacheAfterCommit(dbName, tableName), dataFiles, dbName, tableName);
+
+            if (isMerge) {
+                ConnectorMetricsMgr.increaseIcebergMergeTotalSuccess();
+
+                Snapshot newSnapshot = headSnapshot(nativeTbl, branch);
+                if (newSnapshot != null && newSnapshot.summary() != null) {
+                    // position_delete = target rows hit by UPDATE/DELETE (added position deletes);
+                    // data = data rows written (UPDATE rewrites + INSERTs).
+                    long positionDeleteRows = Long.parseLong(newSnapshot.summary()
+                            .getOrDefault(SnapshotSummary.ADDED_POS_DELETES_PROP, "0"));
+                    long dataRows = Long.parseLong(newSnapshot.summary()
+                            .getOrDefault(SnapshotSummary.ADDED_RECORDS_PROP, "0"));
+                    ConnectorMetricsMgr.increaseIcebergMergeRows(positionDeleteRows,
+                            ConnectorMetricsMgr.FILE_TYPE_POSITION_DELETE);
+                    ConnectorMetricsMgr.increaseIcebergMergeRows(dataRows,
+                            ConnectorMetricsMgr.FILE_TYPE_DATA);
+                }
+
+                ConnectorMetricsMgr.increaseIcebergMergeBytes(deleteBytes,
+                        ConnectorMetricsMgr.FILE_TYPE_POSITION_DELETE);
+                ConnectorMetricsMgr.increaseIcebergMergeBytes(dataBytes,
+                        ConnectorMetricsMgr.FILE_TYPE_DATA);
+                ConnectorMetricsMgr.increaseIcebergMergeFiles(deleteFileCount,
+                        ConnectorMetricsMgr.FILE_TYPE_POSITION_DELETE);
+                ConnectorMetricsMgr.increaseIcebergMergeFiles(dataFileCount,
+                        ConnectorMetricsMgr.FILE_TYPE_DATA);
+            } else {
+                ConnectorMetricsMgr.increaseUpdateTotalSuccess(ConnectorMetricsMgr.CONNECTOR_ICEBERG);
+
+                Snapshot updateSnapshot = headSnapshot(nativeTbl, branch);
+                if (updateSnapshot != null && updateSnapshot.summary() != null) {
+                    long affectedRows = Long.parseLong(updateSnapshot.summary()
+                            .getOrDefault(SnapshotSummary.ADDED_POS_DELETES_PROP, "0"));
+                    ConnectorMetricsMgr.increaseUpdateRows(ConnectorMetricsMgr.CONNECTOR_ICEBERG, affectedRows);
+                }
+
+                ConnectorMetricsMgr.increaseUpdateBytes(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                        deleteBytes, ConnectorMetricsMgr.FILE_TYPE_POSITION_DELETE);
+                ConnectorMetricsMgr.increaseUpdateBytes(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                        dataBytes, ConnectorMetricsMgr.FILE_TYPE_DATA);
+                ConnectorMetricsMgr.increaseUpdateFiles(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                        deleteFileCount, ConnectorMetricsMgr.FILE_TYPE_POSITION_DELETE);
+                ConnectorMetricsMgr.increaseUpdateFiles(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                        dataFileCount, ConnectorMetricsMgr.FILE_TYPE_DATA);
+            }
+        } finally {
+            if (isMerge) {
+                ConnectorMetricsMgr.increaseIcebergMergeDurationMs(System.currentTimeMillis() - startMs);
+            } else {
+                ConnectorMetricsMgr.increaseUpdateDurationMs(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                        System.currentTimeMillis() - startMs);
+            }
+        }
+
+        asyncRefreshOthersFeMetadataCache(dbName, tableName);
+    }
+
+    private void commitDataOperation(Transaction transaction, org.apache.iceberg.Table nativeTbl,
+                                     List<TIcebergDataFile> dataFiles, String branch,
+                                     boolean isOverwrite, boolean isRewrite, Object extra,
+                                     String dbName, String tableName,
+                                     ConnectContext context) {
+        long startMs = System.currentTimeMillis();
+        // Determine write type: ctas, overwrite, insert (default)
+        String writeType;
+        if (context != null && context.isCTAS()) {
+            writeType = "ctas";
+        } else if (isOverwrite) {
+            writeType = "overwrite";
+        } else {
+            writeType = "insert";
+        }
+
+        // Validate a rewrite from the snapshot it planned against, not the one current at
+        // commit time. RewriteFiles checks for row-level deletes added to the files being
+        // replaced over the range (startingSnapshot, current]; passing the commit-time
+        // snapshot makes that range empty, so a DELETE/UPDATE that landed while the rewrite
+        // was running is never seen. Replacing its data files then strands the position
+        // deletes on paths no longer in the table, silently resurrecting deleted rows.
+        // Resolved once, so a retried rewrite commit keeps validating from the same snapshot.
+        Long baseSnapshotId = null;
+        if (isRewrite && extra != null) {
+            baseSnapshotId = ((IcebergSinkExtra) extra).getBaseSnapshotId();
+            if (baseSnapshotId == null) {
+                Snapshot currentSnapshot = nativeTbl.currentSnapshot();
+                if (currentSnapshot != null) {
+                    baseSnapshotId = currentSnapshot.snapshotId();
+                }
+            }
+        }
+        final Long rewriteBaseSnapshotId = baseSnapshotId;
+
+        try {
+            // Build the files inside commitWithCleanup so a rejected entry deletes the BE-written files.
+            commitWithCleanup(() -> {
+                // Built once and reused by every retry: the BE wrote these files under the spec current
+                // now, which a refresh between retries could replace, and buildDataFile converts the
+                // thrift bounds in place, so it must not run twice on the same TIcebergDataFile.
+                PartitionSpec partitionSpec = nativeTbl.spec();
+                List<org.apache.iceberg.DataFile> icebergDataFiles = new ArrayList<>(dataFiles.size());
+                for (TIcebergDataFile dataFile : dataFiles) {
+                    icebergDataFiles.add(buildDataFile(dataFile, partitionSpec, nativeTbl));
+                }
+                Transaction txn = transaction;
+                for (int retry = 0; ; retry++) {
+                    BatchWrite batchWrite = newBatchWrite(txn, isOverwrite, isRewrite, branch, extra,
+                            rewriteBaseSnapshotId, context);
+                    try {
+                        icebergDataFiles.forEach(batchWrite::addFile);
+                        batchWrite.commit();
+                        publishStagedTransaction(txn);
+                        return;
+                    } catch (CommitFailedException e) {
+                        // A rewrite's commit only fails here after Iceberg's own retries all lost the
+                        // metadata swap to other writers; a rewrite does not conflict with their appends,
+                        // so try again on the latest table. Conflicts (ValidationException) and an unknown
+                        // commit state are not CommitFailedException and are never retried.
+                        if (!isRewrite || retry >= Config.iceberg_rewrite_commit_max_retries) {
+                            throw e;
+                        }
+                        long sleepMs = Math.min(30_000L, 1000L << Math.min(retry, 5));
+                        sleepMs += ThreadLocalRandom.current().nextLong(sleepMs / 5 + 1);
+                        LOG.warn("Iceberg rewrite commit on {}.{}.{} lost to concurrent commits, retry {}/{} in {} ms",
+                                catalogName, dbName, tableName, retry + 1, Config.iceberg_rewrite_commit_max_retries,
+                                sleepMs, e);
+                        try {
+                            Thread.sleep(sleepMs);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw e;
+                        }
+                        nativeTbl.refresh();
+                        txn = nativeTbl.newTransaction();
+                    }
+                }
+            }, () -> invalidateCacheAfterCommit(dbName, tableName), dataFiles, dbName, tableName);
+
+            // Record metrics after successful commit
+            Snapshot newSnapshot = nativeTbl.currentSnapshot();
+            if (newSnapshot != null && newSnapshot.summary() != null) {
+                Map<String, String> summary = newSnapshot.summary();
+                long writtenRows = Long.parseLong(
+                        summary.getOrDefault(SnapshotSummary.ADDED_RECORDS_PROP, "0"));
+                long writtenBytes = Long.parseLong(
+                        summary.getOrDefault(SnapshotSummary.ADDED_FILE_SIZE_PROP, "0"));
+                ConnectorMetricsMgr.increaseWriteTotalSuccess(ConnectorMetricsMgr.CONNECTOR_ICEBERG, writeType);
+                ConnectorMetricsMgr.increaseWriteRows(ConnectorMetricsMgr.CONNECTOR_ICEBERG, writtenRows, writeType);
+                ConnectorMetricsMgr.increaseWriteBytes(ConnectorMetricsMgr.CONNECTOR_ICEBERG, writtenBytes, writeType);
+                ConnectorMetricsMgr.increaseWriteFiles(ConnectorMetricsMgr.CONNECTOR_ICEBERG, dataFiles.size(), writeType);
+            } else {
+                ConnectorMetricsMgr.increaseWriteTotalSuccess(ConnectorMetricsMgr.CONNECTOR_ICEBERG, writeType);
+            }
+        } catch (Exception e) {
+            // Write failure metrics are recorded centrally in StmtExecutor.recordExternalSinkFailure(),
+            // which covers both commit-time failures and BE-level write failures.
+            throw e;
+        } finally {
+            ConnectorMetricsMgr.increaseWriteDurationMs(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                    System.currentTimeMillis() - startMs, writeType);
+        }
+
+        asyncRefreshOthersFeMetadataCache(dbName, tableName);
+    }
+
+    private void asyncRefreshOthersFeMetadataCache(String dbName, String tableName) {
+        LOG.info("Submit async refresh others fe iceberg metadata cache on {}.{}.{}", catalogName, dbName, tableName);
+        GlobalStateMgr.getCurrentState().refreshOthersFeTableAsync(
+                new TableName(catalogName, dbName, tableName), new ArrayList<>());
+    }
+
+    private BatchWrite newBatchWrite(Transaction transaction, boolean isOverwrite, boolean isRewrite, String branch,
+                                     Object extra, Long rewriteBaseSnapshotId, ConnectContext context) {
+>>>>>>> 5498d57 ([BugFix] Keep Iceberg data files when a commit may have landed (#87997))
         BatchWrite batchWrite = getBatchWrite(transaction, isOverwrite, isRewrite);
 
         if (branch != null) {
