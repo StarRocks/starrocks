@@ -124,7 +124,10 @@ class IcebergStatsCollectTraits extends ExternalStatsCollectTraits {
         }
 
         Schema schema = spec.schema();
-        List<PartitionField> partitionFields = spec.fields();
+        // A format v1 table keeps a dropped partition field in the spec as a void one, and a partition name leaves it out
+        // (see PartitionUtil#convertIcebergPartitionToPartitionName).
+        List<PartitionField> partitionFields = spec.fields().stream()
+                .filter(field -> !field.transform().isVoid()).toList();
         List<String> partitionValues = PartitionUtil.toPartitionValues(partitionName);
         if (partitionValues.size() != partitionFields.size()) {
             throw new StarRocksConnectorException("Partition values size %s not match spec fields size %s in %s",
