@@ -30,6 +30,7 @@ import com.starrocks.server.CatalogMgr;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -69,6 +70,9 @@ public class PredicateColumnsMgr {
             .expireAfterWrite(Config.statistic_external_predicate_columns_cache_ttl_sec, TimeUnit.SECONDS)
             .maximumSize(10000)
             .<String, List<ExternalColumnUsage>>build();
+
+    // how many projections a column ref is followed through to the subfield path it stands for
+    private static final int MAX_PROJECTED_SUBFIELD_DEPTH = 4;
 
     public static PredicateColumnsMgr getInstance() {
         return INSTANCE;
@@ -154,6 +158,11 @@ public class PredicateColumnsMgr {
     // name a path.
     private void addOrUpdateSubfieldUsage(ScalarOperator expr, ColumnRefFactory factory, ColumnUsage.UseCase useCase,
                                           OptExpression optExpr) {
+        addOrUpdateSubfieldUsage(expr, factory, useCase, optExpr, 0);
+    }
+
+    private void addOrUpdateSubfieldUsage(ScalarOperator expr, ColumnRefFactory factory, ColumnUsage.UseCase useCase,
+                                          OptExpression optExpr, int depth) {
         if (!Config.enable_external_predicate_columns_collection
                 || !Config.enable_external_subfield_statistics_auto_collection) {
             return;
@@ -173,6 +182,42 @@ public class PredicateColumnsMgr {
                 LOG.warn("failed to resolve subfield {} from expr {}", subfield, optExpr);
             }
         }
+        if (depth >= MAX_PROJECTED_SUBFIELD_DEPTH) {
+            return;
+        }
+        // A rewrite can move the path into a projection below and leave a column ref in its place (a join's
+        // `ON s.a = t.b` becomes `ON x = t.b` over a Project `x: s.a`): follow the ref to the path it stands for.
+        for (ColumnRefOperator ref : Utils.collect(expr, ColumnRefOperator.class)) {
+            ScalarOperator projected = projectedExpression(ref, optExpr);
+            if (projected != null && !Utils.collect(projected, SubfieldOperator.class).isEmpty()) {
+                addOrUpdateSubfieldUsage(projected, factory, useCase, optExpr, depth + 1);
+            }
+        }
+    }
+
+    // The expression a projection under `optExpr` (a Project, or an operator's projection) computes `ref` with; null
+    // when `ref` is not computed by one, or is just renamed.
+    private static ScalarOperator projectedExpression(ColumnRefOperator ref, OptExpression optExpr) {
+        if (optExpr == null) {
+            return null;
+        }
+        Map<ColumnRefOperator, ScalarOperator> map = null;
+        if (optExpr.getOp() instanceof LogicalProjectOperator project) {
+            map = project.getColumnRefMap();
+        } else if (optExpr.getOp().getProjection() != null) {
+            map = optExpr.getOp().getProjection().getColumnRefMap();
+        }
+        ScalarOperator impl = map == null ? null : map.get(ref);
+        if (impl != null && !impl.equals(ref)) {
+            return impl;
+        }
+        for (OptExpression child : optExpr.getInputs()) {
+            ScalarOperator found = projectedExpression(ref, child);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
     }
 
     private void addOrUpdateColumnUsage(Table table, Column column, ColumnUsage.UseCase useCase) {
