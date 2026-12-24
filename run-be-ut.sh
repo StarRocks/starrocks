@@ -85,6 +85,12 @@ Usage: $0 <options>
      --with-arm-pmull               build ARM64 Backend with PMULL instructions
      -j                             build parallel
 
+  Experimental DW grouping (same script for CI and local use):
+    STARROCKS_DW_TEST_LANES=auto GTEST_PARALLEL_OPTIONS='-w 18' $0
+    Use a fixed lane count to reproduce the same grouping with fewer workers.
+    STARROCKS_DW_TEST_LANES=18 GTEST_PARALLEL_OPTIONS='-w 1 --lane 3' $0 --module starrocks_dw_test
+    Use the same build and filter when replaying a lane. Lane numbers start at 1.
+
   Eg.
     $0                              run all unit tests
     $0 --test CompactionUtilsTest   run compaction test
@@ -533,7 +539,30 @@ run_test_module() {
     if [[ $TEST_MODULE == '.*'  || $TEST_MODULE == $TARGET ]]; then
         echo "Run test: ${STARROCKS_TEST_BINARY_DIR}/$TARGET"
         if [ ${DRY_RUN} -eq 0 ]; then
-            if [ -x "${GTEST_PARALLEL}" ]; then
+            if [[ $TARGET == starrocks_dw_test && -n ${STARROCKS_DW_TEST_LANES:-} ]]; then
+                if [[ -n ${GTEST_OPTIONS:-} ]]; then
+                    echo "DW lanes do not support GTEST_OPTIONS" >&2
+                    return 2
+                fi
+                if [[ ${GTEST_PARALLEL_OPTIONS:-} == *$'\n'* || ${GTEST_PARALLEL_OPTIONS:-} == *$'\r'* ]]; then
+                    echo "DW lane options must be a single line" >&2
+                    return 2
+                fi
+                local -a lane_options=()
+                read -r -a lane_options <<< "${GTEST_PARALLEL_OPTIONS:-}"
+                local option
+                for option in "${lane_options[@]}"; do
+                    case "$option" in
+                        --gtest_filter|--gtest_filter=*|--lanes|--lanes=*)
+                            echo "Set the filter and lane count through run-be-ut.sh" >&2
+                            return 2
+                            ;;
+                    esac
+                done
+                python3 "${STARROCKS_HOME}/build-support/run_dw_lanes.py" \
+                    "${STARROCKS_TEST_BINARY_DIR}/$TARGET" "--gtest_filter=$TEST_NAME" \
+                    --lanes "$STARROCKS_DW_TEST_LANES" "${lane_options[@]}"
+            elif [ -x "${GTEST_PARALLEL}" ]; then
                 ${GTEST_PARALLEL} ${STARROCKS_TEST_BINARY_DIR}/$TARGET \
                     --gtest_filter=${TEST_NAME} \
                     --serialize_test_cases ${GTEST_PARALLEL_OPTIONS}
