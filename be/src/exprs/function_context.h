@@ -170,7 +170,8 @@ public:
 
     ssize_t get_group_concat_max_len() { return group_concat_max_len; }
     // min value is 4, default is 1024
-    void set_group_concat_max_len(ssize_t len) { group_concat_max_len = len < 4 ? 4 : len; }
+    static ssize_t normalize_group_concat_max_len(ssize_t len) { return len < 4 ? 4 : len; }
+    void set_group_concat_max_len(ssize_t len) { group_concat_max_len = normalize_group_concat_max_len(len); }
 
     bool error_if_overflow() const;
 
