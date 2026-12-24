@@ -1,0 +1,91 @@
+-- name: test_iceberg_variant_path_analyzed_stats
+function: create_catalog("ice_vps_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_path_analyzed_stats/${uuid0}/warehouse/"})
+-- result:
+None
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_path_analyzed_stats/${uuid0}/warehouse/db_${uuid0} > /dev/null
+-- result:
+0
+
+-- !result
+set catalog ice_vps_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE src_${uuid0} (
+    data VARIANT
+) properties(
+  'format-version' = '3',
+  'iceberg.enableVariantShredding' = 'true'
+);
+-- result:
+-- !result
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_shredding.parquet ${storage_root}/test_iceberg_variant_path_analyzed_stats/${uuid0}/data/shredding.parquet > /dev/null
+-- result:
+0
+
+-- !result
+alter table src_${uuid0} execute add_files(location='${storage_root}/test_iceberg_variant_path_analyzed_stats/${uuid0}/data/shredding.parquet', file_format='parquet');
+-- result:
+-- !result
+CREATE TABLE t_${uuid0} (
+    k INT,
+    data VARIANT
+) properties(
+  'format-version' = '3'
+);
+-- result:
+-- !result
+insert into t_${uuid0} select get_variant_int(data, '$.id'), data from src_${uuid0};
+-- result:
+-- !result
+set enable_query_trigger_analyze = false;
+-- result:
+-- !result
+analyze full table t_${uuid0};
+set cbo_variant_path_rewrite = true;
+-- result:
+-- !result
+function: assert_explain_verbose_contains("select k, get_variant_int(data, '$.id') from t_${uuid0} where k > 0", "ExtendedColumnAccessPath")
+-- result:
+None
+-- !result
+function: wait_plan_contains("costs select k, get_variant_int(data, '$.id') from t_${uuid0} where k > 0", "k-->[1000.0, 1004.0")
+-- result:
+None
+-- !result
+select k, get_variant_int(data, '$.id') from t_${uuid0} where k > 1002 order by k;
+-- result:
+1003	1003
+1004	1004
+-- !result
+function: assert_query_error_contains("analyze full table t_${uuid0} (data.id)", "Statistics of the VARIANT path 'data.id' are disabled")
+-- result:
+None
+-- !result
+select count(*) from default_catalog._statistics_.external_column_statistics where catalog_name = 'ice_vps_${uuid0}' and db_name = 'db_${uuid0}' and table_name = 't_${uuid0}' and column_name = 'data.id';
+-- result:
+0
+-- !result
+admin set frontend config ("enable_external_variant_path_statistics" = "true");
+-- result:
+-- !result
+analyze full table t_${uuid0} (data.id);
+select column_name, row_count, null_count from default_catalog._statistics_.external_column_statistics where catalog_name = 'ice_vps_${uuid0}' and db_name = 'db_${uuid0}' and table_name = 't_${uuid0}' and column_name = 'data.id';
+-- result:
+data.id	5	0
+-- !result
+function: wait_plan_contains("costs select get_variant_int(data, '$.id') from t_${uuid0}", "data.id-->[-Infinity, Infinity, 0.0, 4.0, 5.0] ESTIMATE")
+-- result:
+None
+-- !result
+CLEANUP {
+admin set frontend config ("enable_external_variant_path_statistics" = "false");
+drop table if exists ice_vps_${uuid0}.db_${uuid0}.t_${uuid0} force;
+drop table if exists ice_vps_${uuid0}.db_${uuid0}.src_${uuid0} force;
+set catalog default_catalog;
+drop catalog if exists ice_vps_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_path_analyzed_stats/${uuid0}/ > /dev/null
+} END CLEANUP

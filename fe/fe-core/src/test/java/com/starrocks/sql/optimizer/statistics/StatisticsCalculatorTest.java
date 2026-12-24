@@ -30,9 +30,17 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
+import com.starrocks.connector.CatalogConnectorMetadata;
+import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.connector.MockedMetadataMgr;
+import com.starrocks.connector.hive.HiveMetadata;
 import com.starrocks.connector.iceberg.IcebergManifestConjuncts;
+import com.starrocks.connector.informationschema.InformationSchemaMetadata;
+import com.starrocks.connector.metadata.MetadataTable;
+import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
+import com.starrocks.connector.unified.UnifiedMetadata;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
@@ -65,6 +73,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalHiveScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalKuduScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalMetadataScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalUnionOperator;
@@ -108,6 +117,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import java.io.File;
 import java.io.IOException;
@@ -474,6 +484,44 @@ public class StatisticsCalculatorTest {
             Assertions.assertEquals(expected.getDistinctValuesCount(), actual.getDistinctValuesCount());
         } finally {
             globalStateMgr.setStatisticStorage(originalStorage);
+        }
+    }
+
+    // A unified catalog has no connector for a metadata table (t$history, t$partitions), so estimating its scan must
+    // not ask the catalog whether ANALYZE statistics describe it.
+    @Test
+    public void testMetadataTableScanInUnifiedCatalog() {
+        ConnectorMetadata unified = new CatalogConnectorMetadata(
+                new UnifiedMetadata(ImmutableMap.of(Table.TableType.HIVE, Mockito.mock(HiveMetadata.class))),
+                new InformationSchemaMetadata("unified_catalog"), null);
+        ((MockedMetadataMgr) connectContext.getGlobalStateMgr().getMetadataMgr())
+                .registerMockedMetadata("unified_catalog", unified);
+
+        Type structType = new StructType(new ArrayList<>(List.of(new StructField("k1", IntegerType.INT))));
+        Column idColumn = new Column("parent_id", IntegerType.BIGINT, true);
+        Column structColumn = new Column("partition_value", structType, true);
+        MetadataTable table = new MetadataTable("unified_catalog", 1, "metadata_table", Table.TableType.METADATA,
+                List.of(idColumn, structColumn), "db", "t", MetadataTableType.PARTITIONS);
+        ColumnRefOperator idRef = columnRefFactory.create("parent_id", IntegerType.BIGINT, true);
+        ColumnRefOperator structRef = columnRefFactory.create("partition_value", structType, true);
+        ColumnRefOperator outputRef = columnRefFactory.create("k1", IntegerType.INT, true);
+        SubfieldOperator subfield = new SubfieldOperator(structRef, IntegerType.INT, List.of("k1"));
+
+        List<ScalarOperator> predicates = List.of(
+                new IsNullPredicateOperator(true, idRef),
+                new BinaryPredicateOperator(BinaryType.EQ, subfield, ConstantOperator.createInt(1)));
+        for (ScalarOperator predicate : predicates) {
+            LogicalMetadataScanOperator scan = new LogicalMetadataScanOperator(table,
+                    ImmutableMap.of(idRef, idColumn, structRef, structColumn),
+                    ImmutableMap.of(idColumn, idRef, structColumn, structRef), -1, predicate);
+            scan.setProjection(new Projection(ImmutableMap.of(outputRef, subfield)));
+            GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+            groupExpression.setGroup(new Group(0));
+            ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+
+            new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+
+            Assertions.assertTrue(expressionContext.getStatistics().getColumnStatistic(outputRef).isUnknown());
         }
     }
 

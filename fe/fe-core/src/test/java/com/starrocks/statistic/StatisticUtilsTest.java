@@ -448,4 +448,54 @@ class StatisticUtilsTest extends PlanTestBase {
         Assertions.assertEquals(List.of("c1", hashed),
                 StatisticUtils.toStoredExternalColumnNames(List.of("c1", overLimit, overLimit)));
     }
+<<<<<<< HEAD
+=======
+
+    // A short name that looks like a stored hash must not share a row with the long name it was hashed from.
+    @Test
+    void testShortNameWithHashPrefixIsHashed() {
+        String longName = "c".repeat(StatisticUtils.COLUMN_NAME_PK_MAX_BYTES + 1);
+        String hashOfLong = StatisticUtils.toStoredColumnName(longName);
+
+        String hashOfLookalike = StatisticUtils.toStoredColumnName(hashOfLong);
+        Assertions.assertNotEquals(hashOfLong, hashOfLookalike);
+        Assertions.assertTrue(hashOfLookalike.startsWith(StatisticUtils.HASHED_COLUMN_NAME_PREFIX), hashOfLookalike);
+    }
+
+    // Shared-data stats tables are UNIQUE_KEYS without a key size limit, and old rows hold raw long names.
+    @Test
+    void testSharedDataStoresRawNames() {
+        // Reverted by JMockit when the test ends.
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+        String longName = "c".repeat(StatisticUtils.HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES + 1);
+        String prefixed = StatisticUtils.HASHED_COLUMN_NAME_PREFIX + "c1";
+        Assertions.assertEquals(longName, StatisticUtils.toStoredColumnName(longName));
+        Assertions.assertEquals(longName, StatisticUtils.toStoredHistogramColumnName(longName));
+        Assertions.assertEquals(prefixed, StatisticUtils.toStoredColumnName(prefixed));
+        String longPartition = "p=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
+        Assertions.assertEquals(longPartition, StatisticUtils.toStoredPartitionName(longPartition));
+        Assertions.assertEquals(longName, StatisticUtils.toStoredExternalColumnName(longName));
+    }
+    @Test
+    public void testVariantPathStatisticsName() {
+        Table table = Mockito.mock(Table.class);
+        Column data = new Column("data", VariantType.VARIANT);
+        Mockito.when(table.getColumn("data")).thenReturn(data);
+        Mockito.when(table.getColumn("k")).thenReturn(new Column("k", IntegerType.INT));
+
+        Assertions.assertSame(data, StatisticUtils.variantPathBase(table, "data.a.b-c_1"));
+        Assertions.assertEquals(VarcharType.VARCHAR, StatisticUtils.resolveQueryStatisticsColumnType(table, "data.a"));
+        Assertions.assertEquals("get_variant_string(`data`, '$.a.b')", StatisticUtils.quoting(table, "data.a.b"));
+        // not a VARIANT column, a segment the path rewrite does not accept, an empty segment
+        Assertions.assertNull(StatisticUtils.variantPathBase(table, "k.a"));
+        Assertions.assertNull(StatisticUtils.variantPathBase(table, "data.a'b"));
+        Assertions.assertNull(StatisticUtils.variantPathBase(table, "data.a..b"));
+        Assertions.assertNull(StatisticUtils.resolveQueryStatisticsColumnType(table, "data.a'b"));
+    }
+>>>>>>> a3a0139 ([Enhancement] Use statistics of external STRUCT subfield and VARIANT paths in scan estimation (#88018))
 }
