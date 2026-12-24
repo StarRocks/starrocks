@@ -17,6 +17,7 @@
 #include <queue>
 #include <unordered_set>
 
+#include "base/simd/multi_byte_search.h"
 #include "formats/csv/converter.h"
 #include "gutil/port.h"
 
@@ -205,11 +206,23 @@ protected:
     CSVParseOptions _parse_options;
     size_t _row_delimiter_length;
     size_t _column_delimiter_length;
+    SIMD::MultiByteSearcher _row_delimiter_searcher;
+    SIMD::MultiByteSearcher _column_delimiter_searcher;
     raw::RawVector<char> _storage;
     CSVBuffer _buff;
     raw::RawVector<char> _escape_data;
     virtual Status _fill_buffer() { return Status::InternalError("unsupported csv reader!"); }
     virtual char* _find_line_delimiter(CSVBuffer& buffer, size_t pos) = 0;
+
+    // Fast row-delimiter lookup using memchr for 1-byte delimiters and the precomputed
+    // SIMD MultiByteSearcher for multi-byte delimiters.
+    char* _find_row_delimiter(CSVBuffer& buffer, size_t pos) const {
+        if (LIKELY(_row_delimiter_length == 1)) {
+            return buffer.find(_parse_options.row_delimiter[0], pos);
+        }
+        const char* match = _row_delimiter_searcher.find(buffer.position() + pos, buffer.available() - pos);
+        return const_cast<char*>(match);
+    }
     std::queue<CSVRow> _csv_buff;
     std::unordered_set<size_t> _escape_pos;
     std::vector<CSVColumn> _columns;
