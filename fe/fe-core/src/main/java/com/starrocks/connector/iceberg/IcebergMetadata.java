@@ -147,6 +147,7 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
@@ -2784,6 +2785,21 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
     }
 
+    private void publishStagedTransaction(Transaction transaction) {
+        try {
+            transaction.commitTransaction();
+        } catch (CommitStateUnknownException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            // Only a refusal proves nothing landed. Anything else, e.g. a lost REST response or a failed post-commit
+            // cleanup, can follow a commit the catalog applied, and commitWithCleanup must then keep the files.
+            if (e instanceof CleanableFailure) {
+                throw e;
+            }
+            throw new CommitStateUnknownException(e);
+        }
+    }
+
     private void invalidateCacheAfterCommit(String dbName, String tableName) {
         // Invalidate cache after commit
         tables.remove(TableIdentifier.of(dbName, tableName));
@@ -3004,7 +3020,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                             referencedDataFileMap));
                 }
                 rowDelta.commit();
-                transaction.commitTransaction();
+                publishStagedTransaction(transaction);
             }, () -> invalidateCacheAfterCommit(dbName, tableName), dataFiles, dbName, tableName);
 
             // Record metrics after successful commit
@@ -3107,7 +3123,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                     try {
                         icebergDataFiles.forEach(batchWrite::addFile);
                         batchWrite.commit();
-                        txn.commitTransaction();
+                        publishStagedTransaction(txn);
                         return;
                     } catch (CommitFailedException e) {
                         // A rewrite's commit only fails here after Iceberg's own retries all lost the
