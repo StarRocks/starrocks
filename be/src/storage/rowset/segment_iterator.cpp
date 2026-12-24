@@ -1372,14 +1372,9 @@ StatusOr<SparseRange<>> SegmentIterator::_get_prepared_pruned_row_ranges() {
     return _scan_range;
 }
 
-<<<<<<< HEAD
-// Opens the vector index, or sets up the brute-force fallback, before _init_column_iterators so a column the
-// fallback adds to _schema is read in the same pass.
-=======
 // Probes the vector index, or sets up the brute-force fallback, before _init_column_iterators so a column the
 // fallback adds to _schema is read in the same pass. A .vi not in memory is read by the vector stage, after the
 // index and residual filters, only when the search needs it.
->>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
 Status SegmentIterator::_init_ann_reader() {
     if (_vector_index_evaluator == nullptr) {
         return Status::OK();

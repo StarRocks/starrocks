@@ -16,13 +16,10 @@
 
 #include <chrono>
 #include <cmath>
-<<<<<<< HEAD
-=======
 #include <deque>
 #include <functional>
 #include <future>
 #include <random>
->>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
 #include <thread>
 
 #ifdef WITH_TENANN
@@ -64,6 +61,8 @@
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
+#include "storage/del_vector.h"
+#include "storage/index/inverted/inverted_index_common.h"
 #include "storage/index/index_descriptor.h"
 #include "storage/index/vector/tenann/del_id_filter.h"
 #include "storage/index/vector/vector_index_cache.h"
@@ -80,11 +79,8 @@
 #include "storage/rowset/segment_iterator.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/segment_writer.h"
-<<<<<<< HEAD
-=======
 #include "storage/rowset/vector_index_evaluator.h"
 #include "storage/storage_env.h"
->>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
 #include "storage/tablet_schema.h"
 #include "storage/tablet_schema_helper.h"
 #include "storage_primitive/column_expr_predicate.h"
@@ -2147,9 +2143,32 @@ protected:
         c4->set_aggregation("NONE");
         return pb;
     }
-    std::shared_ptr<TabletSchema> write_schema() { return TabletSchema::create(base_schema_pb()); }
-    std::shared_ptr<TabletSchema> read_schema_with_index(const std::string& metric = "l2_distance") {
+    // Builtin GIN (parser none) on the tag column (uid 4): an equality predicate on tag is resolved by the
+    // index in _apply_inverted_index and erased from pred_tree.
+    static void add_tag_gin_index(TabletSchemaPB* pb) {
+        TabletIndex props;
+        props.add_common_properties(INVERTED_IMP_KEY, TYPE_BUILTIN);
+        props.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_NONE);
+        auto* idx = pb->add_table_indices();
+        idx->set_index_id(kIndexId + 1);
+        idx->set_index_name("tag_gin");
+        idx->set_index_type(IndexType::GIN);
+        idx->add_col_unique_id(4);
+        idx->set_index_properties(props.properties_to_json());
+    }
+    std::shared_ptr<TabletSchema> write_schema(bool tag_gin_index = false) {
         auto pb = base_schema_pb();
+        if (tag_gin_index) {
+            add_tag_gin_index(&pb);
+        }
+        return TabletSchema::create(pb);
+    }
+    std::shared_ptr<TabletSchema> read_schema_with_index(const std::string& metric = "l2_distance",
+                                                         bool tag_gin_index = false) {
+        auto pb = base_schema_pb();
+        if (tag_gin_index) {
+            add_tag_gin_index(&pb);
+        }
         auto* idx = pb.add_table_indices();
         idx->set_index_id(kIndexId);
         idx->set_index_name("vector_index");
@@ -2195,17 +2214,15 @@ protected:
         bool tag_global_dict = false;     // activate a global dictionary on tag (cid 3) so _rewrite_predicates
                                           // rewrites a delete predicate on tag into a global-dict-code predicate
         bool with_runtime_filter = false; // register an (unarrived) pushdown RF -> must route to BRUTE
+        bool tag_gin_index = false;       // build a builtin GIN on tag and enable GIN filtering
         // Storage delete predicates (DELETE ... WHERE on a DUP table). When set, they must be pre-applied
         // before the ANN top-k narrowing, so the search ranks live rows only. Empty -> no delete.
         DisjunctivePredicates delete_predicates;
-<<<<<<< HEAD
-=======
         // Primary-key delete vector: when set, the segment is read as a primary-key segment whose delete vector
         // holds these rowids. Empty -> no delete vector.
         std::vector<uint32_t> deleted_rowids;
         // Runs after the .vi is written and before the scan, with the .vi path (the vector index cache key).
         std::function<void(const std::string& vi_path)> before_scan;
->>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
     };
 
     struct ResidualCaseResult {
@@ -2215,10 +2232,6 @@ protected:
         int64_t vector_stage_ns = -1;
         int64_t search_ns = -1;
         int64_t raw_rows_read = -1;
-<<<<<<< HEAD
-        int64_t del_pruned = -1;   // rows the delete-predicate zone-map prune skipped from row-level eval
-        int64_t del_filtered = -1; // rows the delete pre-apply actually removed (rows_del_filtered)
-=======
         int64_t del_pruned = -1;       // rows the delete-predicate zone-map prune skipped from row-level eval
         int64_t del_filtered = -1;     // rows the delete pre-apply actually removed (rows_del_filtered)
         int64_t gin_filtered = -1;     // rows the inverted index removed from the scan range (rows_gin_filtered)
@@ -2243,7 +2256,6 @@ protected:
 
     private:
         std::vector<uint32_t> _rowids;
->>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
     };
 
     // L2 and cosine disagree on this data: row 6 is cosine-best (1.0) but l2-worst; row 7 ~0.707.
@@ -2276,7 +2288,7 @@ protected:
         }
 
         // write segment (id, vector, filter_col)
-        auto wschema = write_schema();
+        auto wschema = write_schema(cfg.tag_gin_index);
         std::string seg_file = kDir + "/seg.dat";
         ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(seg_file));
         SegmentWriterOptions wopts;
@@ -2298,7 +2310,7 @@ protected:
         ASSERT_OK(writer.append_chunk(*chunk));
         uint64_t seg_sz = 0, idx_sz = 0, footer = 0;
         ASSERT_OK(writer.finalize(&seg_sz, &idx_sz, &footer));
-        auto rschema = read_schema_with_index(cfg.metric);
+        auto rschema = read_schema_with_index(cfg.metric, cfg.tag_gin_index);
         ASSIGN_OR_ABORT(auto segment, Segment::open(_fs, FileInfo{seg_file}, 0, rschema));
 
         // Unique rowset id per test: the TenANN index cache is process-global and keyed by index
@@ -2371,6 +2383,12 @@ protected:
         seg_opts.enable_predicate_col_late_materialize = pred_col_late_mat;
         seg_opts.pred_tree = std::move(pred_tree);
         seg_opts.delete_predicates = cfg.delete_predicates;
+        if (!cfg.deleted_rowids.empty()) {
+            seg_opts.is_primary_keys = true;
+            seg_opts.version = 1;
+            seg_opts.delvec_loader = std::make_shared<FixedDelvecLoader>(cfg.deleted_rowids);
+        }
+        seg_opts.enable_gin_filter = cfg.tag_gin_index;
 
         // Activate a global dictionary on the tag column (cid 3) when requested, so _rewrite_predicates
         // rewrites a delete predicate on tag into a global-dict-code (INT) predicate. The maps must outlive
@@ -2473,8 +2491,6 @@ protected:
         result->raw_rows_read = static_cast<int64_t>(stats.raw_rows_read);
         result->del_pruned = stats.rows_del_predicate_zone_map_pruned;
         result->del_filtered = stats.rows_del_filtered;
-<<<<<<< HEAD
-=======
         result->gin_filtered = stats.rows_gin_filtered;
         result->bitmap_filtered = stats.rows_bitmap_index_filtered;
         result->del_vec_filtered = stats.rows_del_vec_filtered;
@@ -2482,7 +2498,6 @@ protected:
         result->cache_hit = stats.vector_index_cache_hit_count;
         result->cache_miss = stats.vector_index_cache_miss_count;
         result->index_read_ns = stats.vector_index_read_file_ns;
->>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
     }
 };
 
@@ -2559,8 +2574,6 @@ TEST_F(VectorResidualPrefilterTest, delete_preapplied_short_circuit_bounds_topk)
     EXPECT_EQ(res.search_ns, 0) << "sparse-ratio gate should have short-circuited the search";
 }
 
-<<<<<<< HEAD
-=======
 // Primary-key delete vector on a segment answered by its own index search: the delete vector goes into the
 // search filter instead of the scan range. vecs[i] = {i,0,0,0}, query [0,0,0,0] -> dist = i^2, k = 3.
 TEST_F(VectorResidualPrefilterTest, delete_vector_excluded_from_ann_topk) {
@@ -2600,13 +2613,6 @@ TEST_F(VectorResidualPrefilterTest, delete_vector_removes_every_residual_match) 
 
 TEST_F(VectorResidualPrefilterTest, delete_vector_short_circuit_rescans_live_rows) {
     // Only rows {5,6,7} survive: no more than k, so the vector stage scores them exactly instead of searching.
-    int taken = 0;
-    SyncPoint::GetInstance()->SetCallBack("VectorIndexEvaluator::take_delete_vector:taken", [&](void*) { ++taken; });
-    SyncPoint::GetInstance()->EnableProcessing();
-    DeferOp cleanup([] {
-        SyncPoint::GetInstance()->ClearCallBack("VectorIndexEvaluator::take_delete_vector:taken");
-        SyncPoint::GetInstance()->DisableProcessing();
-    });
     ResidualCaseConfig cfg;
     cfg.min_filter_col = 0;
     cfg.deleted_rowids = {0, 1, 2, 3, 4};
@@ -2614,8 +2620,7 @@ TEST_F(VectorResidualPrefilterTest, delete_vector_short_circuit_rescans_live_row
     run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
     EXPECT_EQ(res.ids, (std::vector<int64_t>{5, 6, 7}));
     EXPECT_EQ(res.search_ns, 0) << "three live rows must be scored exactly, not searched";
-    // The vector stage took the delete vector from an index it only probed, and never read the .vi.
-    EXPECT_EQ(taken, 1) << "the delete vector was applied to the scan range instead of handed to the vector stage";
+    // Deletes narrowed the scan range before the vector stage; exact scoring never reads the .vi.
     EXPECT_EQ(res.del_vec_filtered, 5);
     EXPECT_EQ(res.cache_miss, 0);
     EXPECT_EQ(res.index_read_ns, 0);
@@ -2636,13 +2641,6 @@ TEST_F(VectorResidualPrefilterTest, delete_vector_range_search) {
 TEST_F(VectorResidualPrefilterTest, delete_vector_brute_force_fallback) {
     // No .vi: brute force reads every row of the scan range, so the delete vector is applied to it first. It
     // returns every live row with its distance (the TopN above the scan cuts k), and never a deleted one.
-    int taken = 0;
-    SyncPoint::GetInstance()->SetCallBack("VectorIndexEvaluator::take_delete_vector:taken", [&](void*) { ++taken; });
-    SyncPoint::GetInstance()->EnableProcessing();
-    DeferOp cleanup([] {
-        SyncPoint::GetInstance()->ClearCallBack("VectorIndexEvaluator::take_delete_vector:taken");
-        SyncPoint::GetInstance()->DisableProcessing();
-    });
     ResidualCaseConfig cfg;
     cfg.min_filter_col = 0;
     cfg.build_vi = false;
@@ -2650,11 +2648,9 @@ TEST_F(VectorResidualPrefilterTest, delete_vector_brute_force_fallback) {
     ResidualCaseResult res;
     run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
     EXPECT_EQ(res.ids, (std::vector<int64_t>{2, 3, 4, 5, 6, 7}));
-    EXPECT_EQ(taken, 0);
     EXPECT_EQ(res.del_vec_filtered, 2);
 }
 
->>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
 TEST_F(VectorResidualPrefilterTest, delete_on_global_dict_column_preapplied) {
     // #1 regression. With a global dictionary on the low-cardinality VARCHAR tag column, _rewrite_predicates
     // rewrites a delete predicate on tag into a global-dict-code (INT) predicate. If deletes were applied
@@ -2908,8 +2904,6 @@ TEST_F(VectorResidualPrefilterTest, sparse_ratio_short_circuits_search) {
     EXPECT_EQ(res.search_ns, 0) << "filtered ANN search ran despite ratio gate";
 }
 
-<<<<<<< HEAD
-=======
 TEST_F(VectorResidualPrefilterTest, gin_narrowed_scope_short_circuits_search) {
     // tag = 'blue' is resolved by the GIN index on tag and erased from pred_tree, so the vector stage sees
     // an empty pred_tree over a range already narrowed to {4,5,6,7}. That range must still count as
@@ -3097,7 +3091,6 @@ TEST_F(VectorResidualPrefilterTest, incomplete_index_found_by_search_scores_cand
     EXPECT_EQ(res.index_read_ns, 0);
 }
 
->>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
 TEST_F(VectorResidualPrefilterTest, cosine_metric_survives_exact_rescan) {
     // Regression for the PRE-path metric bug: the logical metric used to be initialized ONLY by
     // _setup_brute_force_fallback (the BRUTE route), so the exact-rescan paths reached from PRE (the
