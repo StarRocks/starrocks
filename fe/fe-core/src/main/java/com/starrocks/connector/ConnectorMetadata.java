@@ -459,6 +459,7 @@ public interface ConnectorMetadata {
     }
 
     default void createTableLike(CreateTableLikeStmt stmt) throws DdlException {
+        throw new StarRocksConnectorException("This connector doesn't support create table like");
     }
 
     default void addPartitions(ConnectContext ctx, Database db, String tableName, AddPartitionClause addPartitionClause)

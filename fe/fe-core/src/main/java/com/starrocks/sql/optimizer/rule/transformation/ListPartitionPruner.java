@@ -65,6 +65,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -279,23 +280,40 @@ public class ListPartitionPruner implements PartitionPruner {
             keptByExactConjuncts = (exactMatches == null ? allPartitions : exactMatches)
                     .equals(matches == null ? allPartitions : matches);
         }
-        // Fold the expression conjuncts only over the partitions the value maps kept.
+        // Fold the expression conjuncts only over the partitions the value maps kept. Whether a conjunct applied
+        // exactly is decided on the partitions finally selected: a partition one conjunct cannot decide (a NULL
+        // value, say) does not make it inexact when another conjunct removes that partition, in whichever order.
+        Map<ScalarOperator, Set<Long>> undecidedByConjunct = new LinkedHashMap<>();
+        Set<ScalarOperator> prunedByConjunct = new HashSet<>();
         for (ScalarOperator operator : expressionConjuncts) {
             if (matches != null && matches.isEmpty()) {
                 break;
             }
             Collection<Long> candidates = matches == null ? allPartitions : matches;
             int candidateCount = candidates.size();
-            Set<Long> expressionMatches = evalPartitionExpression(operator, candidates);
+            Set<Long> undecided = new HashSet<>();
+            Set<Long> expressionMatches = evalPartitionExpression(operator, candidates, undecided);
             if (expressionMatches != null) {
                 matches = expressionMatches;
-                boolean exact = fullyAppliedExpressionConjuncts.contains(operator);
-                if (!exact) {
-                    inexactPruningConjuncts.add(operator);
+                undecidedByConjunct.put(operator, undecided);
+                if (expressionMatches.size() < candidateCount) {
+                    prunedByConjunct.add(operator);
                 }
-                if ((!exact || operator.isFromPredicateRangeDerive()) && expressionMatches.size() < candidateCount) {
-                    keptByExactConjuncts = false;
-                }
+            }
+        }
+        for (Map.Entry<ScalarOperator, Set<Long>> entry : undecidedByConjunct.entrySet()) {
+            ScalarOperator operator = entry.getKey();
+            Set<Long> selected = matches;
+            boolean exact = entry.getValue().stream()
+                    .noneMatch(id -> selected.contains(id)
+                            && (CollectionUtils.isEmpty(specifyPartitionIds) || specifyPartitionIds.contains(id)));
+            if (exact) {
+                fullyAppliedExpressionConjuncts.add(operator);
+            } else {
+                inexactPruningConjuncts.add(operator);
+            }
+            if ((!exact || operator.isFromPredicateRangeDerive()) && prunedByConjunct.contains(operator)) {
+                keptByExactConjuncts = false;
             }
         }
         // Null represents the full set. If a partition is specified,
@@ -643,7 +661,8 @@ public class ListPartitionPruner implements PartitionPruner {
      * conjunct definitely folds to false or NULL for it: a NULL value, a value that does not bind, or a partition with
      * several values for a referenced column keeps it.
      */
-    private Set<Long> evalPartitionExpression(ScalarOperator conjunct, Collection<Long> candidates) {
+    private Set<Long> evalPartitionExpression(ScalarOperator conjunct, Collection<Long> candidates,
+                                              Set<Long> undecided) {
         if (containsTruncatingCharCast(conjunct)
                 || !PartitionExpressionEvaluator.isEvaluable(conjunct, columnToPartitionValuesMap::containsKey)
                 || !PartitionExpressionEvaluator.isFoldSafe(conjunct)) {
@@ -678,31 +697,33 @@ public class ListPartitionPruner implements PartitionPruner {
 
         // partition value tuple -> partitions, so the conjunct is folded once per tuple
         Map<List<ConstantOperator>, List<Long>> tupleToPartitions = new HashMap<>();
+        Set<Long> tupled = new HashSet<>();
         for (Map.Entry<Long, ConstantOperator[]> entry : partitionValues.entrySet()) {
             ConstantOperator[] values = entry.getValue();
             if (!unbound.contains(entry.getKey()) && Arrays.stream(values).allMatch(v -> v != null)) {
                 tupleToPartitions.computeIfAbsent(Arrays.asList(values), k -> new ArrayList<>()).add(entry.getKey());
+                tupled.add(entry.getKey());
             }
         }
-        // Partitions not in a tuple (NULL or unbound values) are kept.
+        // Partitions not in a tuple (NULL or unbound values) are kept, undecided. Only the undecided ones are recorded:
+        // the sets are kept until every conjunct ran.
         Set<Long> matches = Sets.newHashSet(candidateSet);
-        int tupledPartitions = 0;
-        boolean definite = true;
+        for (Long id : candidateSet) {
+            if (!tupled.contains(id)) {
+                undecided.add(id);
+            }
+        }
         Map<ColumnRefOperator, ConstantOperator> binding = new HashMap<>();
         for (Map.Entry<List<ConstantOperator>, List<Long>> entry : tupleToPartitions.entrySet()) {
             for (int i = 0; i < refs.size(); i++) {
                 binding.put(refs.get(i), entry.getKey().get(i));
             }
-            tupledPartitions += entry.getValue().size();
             Boolean result = PartitionExpressionEvaluator.evaluate(conjunct, binding);
             if (result == null) {
-                definite = false;
+                undecided.addAll(entry.getValue());
             } else if (!result) {
                 entry.getValue().forEach(matches::remove);
             }
-        }
-        if (definite && tupledPartitions == candidateSet.size()) {
-            fullyAppliedExpressionConjuncts.add(conjunct);
         }
         LOG.debug("prune by partition expression: {}, {} of {} partitions, {} tuples folded", conjunct,
                 matches.size(), candidateSet.size(), tupleToPartitions.size());
