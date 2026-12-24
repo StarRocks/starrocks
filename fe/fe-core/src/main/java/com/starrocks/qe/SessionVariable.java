@@ -3319,12 +3319,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.exprChildrenLimit = exprChildrenLimit;
     }
 
-<<<<<<< HEAD
-=======
-    public long getMaxArrayLength() {
-        return maxArrayLength;
-    }
-
     public long getGroupConcatMaxLen() {
         return groupConcatMaxLen;
     }
@@ -3333,11 +3327,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.groupConcatMaxLen = groupConcatMaxLen;
     }
 
-    public void setMaxArrayLength(long maxArrayLength) {
-        this.maxArrayLength = maxArrayLength;
-    }
-
->>>>>>> 0a690fe ([BugFix] Keep every output expression of group_concat when e… (#87952))
     public void setFullSortMaxBufferedRows(long v) {
         fullSortMaxBufferedRows = v;
     }

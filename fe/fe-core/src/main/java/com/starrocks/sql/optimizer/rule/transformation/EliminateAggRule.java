@@ -16,11 +16,8 @@ package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
-<<<<<<< HEAD
 import com.starrocks.analysis.Expr;
-=======
 import com.starrocks.catalog.AggregateFunction;
->>>>>>> 0a690fe ([BugFix] Keep every output expression of group_concat when e… (#87952))
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.Type;
@@ -41,11 +38,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.RuleType;
-<<<<<<< HEAD
-=======
-import com.starrocks.type.Type;
-import com.starrocks.type.VarcharType;
->>>>>>> 0a690fe ([BugFix] Keep every output expression of group_concat when e… (#87952))
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -204,12 +196,12 @@ public class EliminateAggRule extends TransformationRule {
         List<ScalarOperator> args = new ArrayList<>(outputNum + 1);
         args.add(ConstantOperator.createBigint(groupConcatMaxLen));
         callOperator.getArguments().subList(0, outputNum).stream()
-                .map(arg -> rewriteCastFunction(VarcharType.VARCHAR, arg))
+                .map(arg -> rewriteCastFunction(Type.VARCHAR, arg))
                 .forEach(args::add);
         Type[] argTypes = args.stream().map(ScalarOperator::getType).toArray(Type[]::new);
-        Function fn = ExprUtils.getBuiltinFunction(FunctionSet.GROUP_CONCAT_TRUNCATE, argTypes,
+        Function fn = Expr.getBuiltinFunction(FunctionSet.GROUP_CONCAT_TRUNCATE, argTypes,
                 Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
-        CallOperator truncate = new CallOperator(FunctionSet.GROUP_CONCAT_TRUNCATE, VarcharType.VARCHAR, args, fn);
+        CallOperator truncate = new CallOperator(FunctionSet.GROUP_CONCAT_TRUNCATE, Type.VARCHAR, args, fn);
         return rewriteCastFunction(callOperator.getType(), truncate);
     }
 
