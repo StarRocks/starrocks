@@ -5,8 +5,8 @@ name: MERGE PIPELINE (AWS)
 # 4.0-latest, built from origin/branch-4.0, pushed to ECR and not to Docker Hub). The other jobs of the merge pipeline are in ci-merged.yml;
 # its job thirdparty-update-image still renames the image in the Aliyun registry, for what reads it there.
 #
-# The image <branch>-<pr> exists because the pipeline of the pull request builds it: until the pipeline of this branch moves to AWS, its AWS
-# shadow (ci-shadow-branch.yml) runs every pull request that changes thirdparty/ for that. A merge whose image was not built stops at "not in ECR".
+# The image <branch>-<pr> exists because the pipeline of the pull request (ci-pipeline-branch.yml, thirdparty-update) builds it. A merge whose image
+# was not built stops at "not in ECR".
 #
 # The copy of this branch: a push runs the file of the branch that was pushed. main has its own.
 on:
