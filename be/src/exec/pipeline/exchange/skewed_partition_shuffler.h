@@ -40,27 +40,39 @@ namespace starrocks::pipeline {
 // without taking locks unless an actual spread event bumps `_version`.
 class SharedSkewedPartitionRebalancer {
 public:
+    using CanScaleTaskFn = SkewedPartitionRebalancer::CanScaleTaskFn;
+
     struct AssignmentSnapshot {
-        // logical partition_id -> ordered list of downstream channel IDs assigned to it.
-        std::array<std::vector<int32_t>, SkewedPartitionRebalancer::kPartitionCount> assignments;
+        // Flat CSR layout: logical partition `p` owns downstream target IDs in
+        // `tasks[offsets[p] .. offsets[p + 1])`. Keeps snapshot creation/destruction
+        // to a single contiguous heap allocation rather than 4096 separate vectors.
+        std::array<uint32_t, SkewedPartitionRebalancer::kPartitionCount + 1> offsets{};
+        std::vector<int32_t> tasks;
     };
 
+    // `can_scale_task_fn` is optional; when provided (e.g., local backpressure gating in
+    // KeyPartitionExchanger), it is invoked while holding `_mutex`, so it must be lightweight
+    // and must not call back into this SharedSkewedPartitionRebalancer.
     SharedSkewedPartitionRebalancer(int32_t task_count, int64_t min_partition_rebalance_bytes,
-                                    int64_t min_global_rebalance_bytes);
+                                    int64_t min_global_rebalance_bytes, CanScaleTaskFn can_scale_task_fn = nullptr);
 
     // Builds a shared rebalancer from the current mutable BE configs, clamping
     // non-positive values to at least 1 byte.
-    static std::shared_ptr<SharedSkewedPartitionRebalancer> create_from_config(int32_t task_count);
+    static std::shared_ptr<SharedSkewedPartitionRebalancer> create_from_config(
+            int32_t task_count, CanScaleTaskFn can_scale_task_fn = nullptr);
 
     int32_t task_count() const { return _task_count; }
+    int64_t min_global_rebalance_bytes() const { return _rebalancer.min_global_rebalance_bytes(); }
 
     uint64_t version() const { return _version.load(std::memory_order_acquire); }
 
     std::pair<uint64_t, std::shared_ptr<const AssignmentSnapshot>> snapshot() const;
 
-    // Batch-commits one chunk's partition row counts and byte volume, running a
-    // rebalance pass if the global threshold has been crossed.
-    void record_chunk(const std::vector<std::pair<uint32_t, int64_t>>& partition_row_counts, int64_t chunk_bytes);
+    // Batch-commits accumulated per-partition byte counts and total byte volume,
+    // running a rebalance pass if the global threshold has been crossed.
+    // An explicit `can_scale_task_fn` overrides the instance-level callback for this call.
+    void record_batch(const std::vector<std::pair<uint32_t, int64_t>>& partition_bytes, int64_t batch_bytes,
+                      const CanScaleTaskFn& can_scale_task_fn = nullptr);
 
     SkewedPartitionRebalancer::Metrics metrics() const;
 
@@ -72,6 +84,7 @@ private:
     std::shared_ptr<const AssignmentSnapshot> _build_snapshot_locked() const;
 
     const int32_t _task_count;
+    CanScaleTaskFn _can_scale_task_fn;
     mutable std::mutex _mutex;
     SkewedPartitionRebalancer _rebalancer;
     std::shared_ptr<const AssignmentSnapshot> _snapshot;
@@ -88,30 +101,36 @@ private:
 //   channels happens at chunk granularity.
 // - Scratch state resets only partitions touched in the current chunk
 //   (O(distinct partitions in chunk)), avoiding O(4096) per-chunk clears.
-// - Supports both single-level (`num_shuffles_per_channel == 1`) and two-level
-//   (`num_shuffles_per_channel > 1`) shuffle IDs.
+// - Per-driver local batching accumulates proportional per-partition bytes and
+//   flushes to SharedSkewedPartitionRebalancer once `_pending_bytes` reaches
+//   `_local_flush_bytes` (or on explicit `flush()` at finishing/close).
+// - Operates strictly at single-level BE/channel granularity (`dest_dop == 1`).
 //
 // NOT thread-safe: owned by a single ExchangeSinkOperator driver.
 class SkewedPartitionShuffler {
 public:
-    SkewedPartitionShuffler(std::shared_ptr<SharedSkewedPartitionRebalancer> shared_rebalancer,
-                            int32_t num_shuffles_per_channel = 1, bool is_two_level_shuffle = false,
-                            int32_t driver_sequence = 0);
+    static constexpr int64_t kMaxLocalFlushBytes = 1L * 1024L * 1024L;
+
+    explicit SkewedPartitionShuffler(std::shared_ptr<SharedSkewedPartitionRebalancer> shared_rebalancer,
+                                     int32_t driver_sequence = 0);
 
     // Convenience constructor for standalone / single-driver usage and tests.
     SkewedPartitionShuffler(int32_t num_channels, int64_t min_partition_rebalance_bytes,
-                            int64_t min_global_rebalance_bytes, int32_t num_shuffles_per_channel = 1,
-                            bool is_two_level_shuffle = false, int32_t driver_sequence = 0);
+                            int64_t min_global_rebalance_bytes, int32_t driver_sequence = 0);
 
     void exchange_shuffle(std::vector<uint32_t>& shuffle_channel_ids, const std::vector<uint32_t>& hash_values,
                           size_t num_rows, int64_t chunk_bytes);
+
+    // Flushes any buffered local byte counts to `_shared_rebalancer`. Idempotent when empty.
+    void flush();
+
+    int64_t local_flush_bytes() const { return _local_flush_bytes; }
 
     const std::shared_ptr<SharedSkewedPartitionRebalancer>& shared_rebalancer() const { return _shared_rebalancer; }
 
 private:
     std::shared_ptr<SharedSkewedPartitionRebalancer> _shared_rebalancer;
-    const int32_t _num_shuffles_per_channel;
-    const bool _is_two_level_shuffle;
+    const int64_t _local_flush_bytes;
 
     uint64_t _cached_version = 0;
     std::shared_ptr<const SharedSkewedPartitionRebalancer::AssignmentSnapshot> _cached_snapshot;
@@ -120,12 +139,18 @@ private:
     // drivers immediately spread across newly assigned channels without herding.
     std::vector<int64_t> _partition_rr_cursors;
 
-    // Per-chunk scratch; only entries listed in _touched_partitions are mutated
+    // Per-chunk scratch; only entries listed in _chunk_touched_partitions are mutated
     // and cleared each chunk.
     std::vector<int32_t> _partition_channel_cache;
-    std::vector<int64_t> _partition_row_counts;
-    std::vector<uint32_t> _touched_partitions;
-    std::vector<std::pair<uint32_t, int64_t>> _chunk_partition_row_counts;
+    std::vector<int64_t> _chunk_partition_row_counts;
+    std::vector<uint32_t> _chunk_touched_partitions;
+
+    // Per-driver batched stats flushed once `_pending_bytes >= _local_flush_bytes`
+    // or on explicit `flush()`.
+    std::vector<int64_t> _pending_partition_bytes;
+    std::vector<uint32_t> _pending_touched_partitions;
+    int64_t _pending_bytes = 0;
+    std::vector<std::pair<uint32_t, int64_t>> _flush_partition_bytes;
 };
 
 } // namespace starrocks::pipeline

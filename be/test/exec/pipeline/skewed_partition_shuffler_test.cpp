@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <set>
 #include <thread>
 #include <vector>
@@ -25,8 +26,9 @@
 namespace starrocks::pipeline {
 
 namespace {
+constexpr int64_t kKB = 1024L;
 constexpr int64_t kMB = 1024L * 1024L;
-}
+} // namespace
 
 TEST(SkewedPartitionShufflerTest, PerChunkCacheAndCrossChunkRotation) {
     SkewedPartitionShuffler shuffler(4, 120 * kMB, 200 * kMB);
@@ -34,7 +36,7 @@ TEST(SkewedPartitionShufflerTest, PerChunkCacheAndCrossChunkRotation) {
     std::vector<uint32_t> hashes(kRows, 0); // all map to logical partition 0 -> initially channel 0
     std::vector<uint32_t> channel_ids(kRows, 0);
 
-    // First chunk crosses 200 MB -> triggers spread of partition 0 from [0] to [0, 1] at chunk end.
+    // First chunk crosses 200 MB -> flushes and triggers spread of partition 0 from [0] to [0, 1] at chunk end.
     shuffler.exchange_shuffle(channel_ids, hashes, kRows, 200 * kMB);
     for (uint32_t cid : channel_ids) {
         EXPECT_EQ(cid, 0U);
@@ -54,43 +56,117 @@ TEST(SkewedPartitionShufflerTest, PerChunkCacheAndCrossChunkRotation) {
     EXPECT_EQ(chunk_targets.size(), 2);
 }
 
-TEST(SkewedPartitionShufflerTest, TwoLevelShuffleProducesValidShuffleIds) {
-    // 4 channels * 4 shuffles per channel = 16 shuffle IDs in [0, 16).
-    constexpr int32_t kChannels = 4;
-    constexpr int32_t kShufflesPerChannel = 4;
-    SkewedPartitionShuffler shuffler(kChannels, 120 * kMB, 200 * kMB, kShufflesPerChannel, true);
+TEST(SkewedPartitionShufflerTest, LocalBatchingFlushesAtThresholdAndExplicitFlush) {
+    auto shared = std::make_shared<SharedSkewedPartitionRebalancer>(4, 120 * kMB, 200 * kMB);
+    SkewedPartitionShuffler shuffler(shared, 0);
+    EXPECT_EQ(shuffler.local_flush_bytes(), SkewedPartitionShuffler::kMaxLocalFlushBytes);
 
-    constexpr size_t kRows = 512;
-    std::vector<uint32_t> hashes(kRows);
-    for (size_t i = 0; i < kRows; ++i) {
-        // Different upper bits (so xorshift32 spreads driver_sequence),
-        // identical lower 12 bits (all map to logical partition 2 -> initially channel 2).
-        hashes[i] = (static_cast<uint32_t>(i) << 12) | 2U;
+    constexpr size_t kRows = 64;
+    std::vector<uint32_t> hashes(kRows, 0);
+    std::vector<uint32_t> channel_ids(kRows, 0);
+
+    // Three 256 KB chunks stay below the 1 MB local flush threshold -> no lock commit yet.
+    for (int i = 0; i < 3; ++i) {
+        shuffler.exchange_shuffle(channel_ids, hashes, kRows, 256 * kKB);
     }
-    std::vector<uint32_t> shuffle_ids(kRows, 0);
+    EXPECT_EQ(shared->metrics().total_data_processed, 0);
 
-    shuffler.exchange_shuffle(shuffle_ids, hashes, kRows, 200 * kMB);
-    std::set<uint32_t> driver_seqs;
-    for (uint32_t sid : shuffle_ids) {
-        EXPECT_LT(sid, static_cast<uint32_t>(kChannels * kShufflesPerChannel));
-        // Channel 2 occupies shuffle IDs [8, 12).
-        EXPECT_EQ(sid / kShufflesPerChannel, 2U);
-        driver_seqs.insert(sid % kShufflesPerChannel);
-    }
-    EXPECT_GT(driver_seqs.size(), 1);
+    // 4th 256 KB chunk reaches 1 MB -> auto-flushes to shared rebalancer.
+    shuffler.exchange_shuffle(channel_ids, hashes, kRows, 256 * kKB);
+    EXPECT_EQ(shared->metrics().total_data_processed, 1 * kMB);
 
-    // After spreading partition 2 to a second channel, consecutive chunks must hit a second channel's shuffle range.
-    std::set<uint32_t> channels_seen;
-    for (int c = 0; c < 4; ++c) {
-        shuffler.exchange_shuffle(shuffle_ids, hashes, kRows, 1 * kMB);
-        uint32_t ch = shuffle_ids[0] / kShufflesPerChannel;
-        for (uint32_t sid : shuffle_ids) {
-            EXPECT_LT(sid, static_cast<uint32_t>(kChannels * kShufflesPerChannel));
-            EXPECT_EQ(sid / kShufflesPerChannel, ch);
+    // Sub-threshold tail chunk remains local until explicit flush(); repeated flush() is a no-op.
+    shuffler.exchange_shuffle(channel_ids, hashes, kRows, 128 * kKB);
+    EXPECT_EQ(shared->metrics().total_data_processed, 1 * kMB);
+    shuffler.flush();
+    EXPECT_EQ(shared->metrics().total_data_processed, 1 * kMB + 128 * kKB);
+    shuffler.flush();
+    EXPECT_EQ(shared->metrics().total_data_processed, 1 * kMB + 128 * kKB);
+
+    // Small global rebalance threshold scales local flush threshold down proportionally (G / 16).
+    auto small_shared = std::make_shared<SharedSkewedPartitionRebalancer>(4, 800, 1600);
+    SkewedPartitionShuffler small_shuffler(small_shared, 0);
+    EXPECT_EQ(small_shuffler.local_flush_bytes(), 100);
+}
+
+TEST(SkewedPartitionShufflerTest, FlatSnapshotLayoutMatchesAssignments) {
+    auto shared = std::make_shared<SharedSkewedPartitionRebalancer>(4, 120 * kMB, 200 * kMB);
+    auto [v0, snap0] = shared->snapshot();
+    EXPECT_EQ(v0, 0U);
+    ASSERT_EQ(snap0->offsets.size(), static_cast<size_t>(SkewedPartitionRebalancer::kPartitionCount + 1));
+    EXPECT_EQ(snap0->tasks.size(), static_cast<size_t>(SkewedPartitionRebalancer::kPartitionCount));
+    EXPECT_EQ(snap0->offsets[SkewedPartitionRebalancer::kPartitionCount], snap0->tasks.size());
+
+    // Trigger spread of hot partition 0 from [0] to [0, 1].
+    shared->record_batch({{0, 200 * kMB}}, 200 * kMB);
+    auto [v1, snap1] = shared->snapshot();
+    EXPECT_EQ(v1, 1U);
+    EXPECT_EQ(snap1->tasks.size(), static_cast<size_t>(SkewedPartitionRebalancer::kPartitionCount + 1));
+    EXPECT_EQ(snap1->offsets[1] - snap1->offsets[0], 2U);
+
+    const auto assignments = shared->partition_assignments();
+    for (int32_t p = 0; p < SkewedPartitionRebalancer::kPartitionCount; ++p) {
+        const uint32_t begin = snap1->offsets[p];
+        const uint32_t end = snap1->offsets[p + 1];
+        ASSERT_EQ(end - begin, assignments[p].size());
+        for (uint32_t i = 0; i < end - begin; ++i) {
+            EXPECT_EQ(snap1->tasks[begin + i], assignments[p][i]);
         }
-        channels_seen.insert(ch);
     }
-    EXPECT_EQ(channels_seen.size(), 2);
+}
+
+TEST(SkewedPartitionShufflerTest, SharedRebalancerForwardsCanScaleTaskFn) {
+    std::atomic<bool> allow_scale{false};
+    auto shared = std::make_shared<SharedSkewedPartitionRebalancer>(
+            4, 120 * kMB, 200 * kMB, [&](int32_t /*task_id*/) { return allow_scale.load(); });
+    SkewedPartitionShuffler shuffler(shared, 0);
+
+    constexpr size_t kRows = 128;
+    std::vector<uint32_t> hashes(kRows, 0);
+    std::vector<uint32_t> channel_ids(kRows, 0);
+
+    // Instance-level predicate returns false -> pass executes, but spread is suppressed.
+    shuffler.exchange_shuffle(channel_ids, hashes, kRows, 200 * kMB);
+    EXPECT_EQ(shared->version(), 0U);
+    EXPECT_EQ(shared->metrics().rebalance_pass_count, 1);
+    EXPECT_EQ(shared->metrics().spread_events_count, 0);
+
+    // Enabling instance-level predicate allows the next pass to spread.
+    allow_scale.store(true);
+    shuffler.exchange_shuffle(channel_ids, hashes, kRows, 200 * kMB);
+    EXPECT_EQ(shared->version(), 1U);
+    EXPECT_EQ(shared->metrics().spread_events_count, 1);
+    EXPECT_EQ(shared->metrics().max_assigned_tasks, 2);
+
+    // Explicit per-call callback overrides the instance-level predicate.
+    shared->record_batch({{0, 200 * kMB}}, 200 * kMB, [](int32_t /*task_id*/) { return false; });
+    EXPECT_EQ(shared->version(), 1U);
+    EXPECT_EQ(shared->metrics().spread_events_count, 1);
+
+    allow_scale.store(false);
+    shared->record_batch({{0, 200 * kMB}}, 200 * kMB, [](int32_t task_id) { return task_id == 0 || task_id == 1; });
+    EXPECT_EQ(shared->version(), 2U);
+    EXPECT_EQ(shared->metrics().spread_events_count, 2);
+    EXPECT_EQ(shared->metrics().max_assigned_tasks, 3);
+}
+
+TEST(SkewedPartitionShufflerTest, WideRowAndNarrowRowChunksTrackedAccurately) {
+    // Partition 0 has wide rows (1000 rows = 250 MB); partition 1 has narrow rows (1000 rows = 1 MB).
+    // Global row-average estimation would misassign ~125.5 MB to both (skewness = 0 -> no spread).
+    // Per-chunk proportional byte accumulation tracks 250 MB vs 1 MB accurately and spreads only partition 0.
+    SkewedPartitionShuffler shuffler(4, 120 * kMB, 200 * kMB);
+    constexpr size_t kRows = 1000;
+    std::vector<uint32_t> wide_hashes(kRows, 0);
+    std::vector<uint32_t> narrow_hashes(kRows, 1);
+    std::vector<uint32_t> channel_ids(kRows, 0);
+
+    shuffler.exchange_shuffle(channel_ids, narrow_hashes, kRows, 1 * kMB);
+    shuffler.exchange_shuffle(channel_ids, wide_hashes, kRows, 250 * kMB);
+
+    const auto assignments = shuffler.shared_rebalancer()->partition_assignments();
+    EXPECT_EQ(assignments[0].size(), 2);
+    EXPECT_EQ(assignments[1].size(), 1);
+    EXPECT_EQ(shuffler.shared_rebalancer()->metrics().spread_partition_count, 1);
 }
 
 TEST(SkewedPartitionShufflerTest, SharedRebalancerAggregatesAcrossDrivers) {
@@ -99,7 +175,7 @@ TEST(SkewedPartitionShufflerTest, SharedRebalancerAggregatesAcrossDrivers) {
     auto shared = std::make_shared<SharedSkewedPartitionRebalancer>(4, 120 * kMB, 200 * kMB);
     std::vector<SkewedPartitionShuffler> shufflers;
     for (int d = 0; d < 4; ++d) {
-        shufflers.emplace_back(shared, 1, false, d);
+        shufflers.emplace_back(shared, d);
     }
 
     constexpr size_t kRows = 256;
@@ -136,7 +212,7 @@ TEST(SkewedPartitionShufflerTest, ConcurrentMultiThreadedDriversSafe) {
 
     for (int d = 0; d < kDrivers; ++d) {
         threads.emplace_back([&, d]() {
-            SkewedPartitionShuffler shuffler(shared, 1, false, d);
+            SkewedPartitionShuffler shuffler(shared, d);
             constexpr size_t kRows = 128;
             std::vector<uint32_t> hashes(kRows, 8); // hot partition 8 -> starts on channel 0
             std::vector<uint32_t> channel_ids(kRows, 0);
@@ -148,6 +224,7 @@ TEST(SkewedPartitionShufflerTest, ConcurrentMultiThreadedDriversSafe) {
                     EXPECT_EQ(cid, first);
                 }
             }
+            shuffler.flush();
         });
     }
     for (auto& t : threads) {
@@ -163,7 +240,7 @@ TEST(SkewedPartitionShufflerTest, ConcurrentMultiThreadedDriversSafe) {
 
 TEST(SkewedPartitionShufflerTest, UpdateProfileAndEmptyChunk) {
     auto shared = std::make_shared<SharedSkewedPartitionRebalancer>(4, 120 * kMB, 200 * kMB);
-    SkewedPartitionShuffler shuffler(shared, 1, false, 0);
+    SkewedPartitionShuffler shuffler(shared, 0);
 
     std::vector<uint32_t> empty_ids;
     std::vector<uint32_t> empty_hashes;
@@ -172,8 +249,14 @@ TEST(SkewedPartitionShufflerTest, UpdateProfileAndEmptyChunk) {
 
     std::vector<uint32_t> ids(64, 0);
     std::vector<uint32_t> hashes(64, 0);
+    // Zero-byte chunk routes safely without touching shared metrics.
+    shuffler.exchange_shuffle(ids, hashes, 64, 0);
+    shuffler.flush();
+    EXPECT_EQ(shared->metrics().total_data_processed, 0);
+
     shuffler.exchange_shuffle(ids, hashes, 64, 200 * kMB);
 
+    shared->update_profile(nullptr);
     RuntimeProfile profile("test_exchange_sink");
     shared->update_profile(&profile);
 
@@ -198,7 +281,7 @@ TEST(SkewedPartitionShufflerTest, UpdateProfileAndEmptyChunk) {
 
 TEST(SkewedPartitionShufflerTest, MultiPartitionChunkSparseScratchReset) {
     // Mix a hot partition (p=0 -> task 0) and two cold partitions (p=1 -> task 1, p=2 -> task 2)
-    // in every chunk to verify _touched_partitions sparse scratch reset across consecutive chunks.
+    // in every chunk to verify _chunk_touched_partitions sparse scratch reset across consecutive chunks.
     SkewedPartitionShuffler shuffler(4, 120 * kMB, 200 * kMB);
     constexpr size_t kHotRows = 950;
     constexpr size_t kColdRows = 25;
@@ -217,7 +300,7 @@ TEST(SkewedPartitionShufflerTest, MultiPartitionChunkSparseScratchReset) {
     }
     std::vector<uint32_t> channel_ids(kTotalRows, 0);
 
-    // Chunk 1 crosses 200 MB -> spreads only hot partition 0 (estimated ~190 MB >= 120 MB).
+    // Chunk 1 crosses 200 MB -> spreads only hot partition 0 (190 MB >= 120 MB).
     shuffler.exchange_shuffle(channel_ids, hashes, kTotalRows, 200 * kMB);
     for (size_t i = 0; i < kHotRows; ++i) {
         EXPECT_EQ(channel_ids[i], 0U);

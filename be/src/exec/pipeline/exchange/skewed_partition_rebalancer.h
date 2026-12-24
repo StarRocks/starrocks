@@ -28,7 +28,7 @@ namespace starrocks::pipeline {
 // pinned to a single task (`partition_id % task_count`), keeping small
 // partitions consolidated on one target. As data flows, rebalance passes check
 // for load skew across tasks and progressively assign additional idle tasks to
-// hot partitions whose estimated volume exceeds
+// hot partitions whose accumulated byte volume exceeds
 // `min_partition_rebalance_bytes * current_assigned_task_count`.
 //
 // This class is NOT thread-safe; callers that share an instance across drivers
@@ -59,11 +59,13 @@ public:
 
     int32_t partition_count() const { return kPartitionCount; }
     int32_t task_count() const { return _task_count; }
+    int64_t min_partition_rebalance_bytes() const { return _min_partition_rebalance_bytes; }
+    int64_t min_global_rebalance_bytes() const { return _min_global_rebalance_bytes; }
 
     int32_t get_task_id(uint32_t partition_id, int64_t round_robin_index) const;
 
     void add_data_processed(int64_t data_bytes);
-    void add_partition_row_count(uint32_t partition_id, int64_t row_count);
+    void add_partition_bytes(uint32_t partition_id, int64_t data_bytes);
 
     // Executes a rebalance pass when accumulated bytes since the last pass
     // reach the global threshold. Returns true if at least one partition
@@ -82,7 +84,6 @@ public:
 private:
     bool _should_rebalance(int64_t total_bytes) const;
     bool _rebalance_partitions(int64_t total_bytes, const CanScaleTaskFn& can_scale_task_fn);
-    void _estimate_partition_bytes(int64_t total_bytes);
 
     const int32_t _task_count;
     const int64_t _min_partition_rebalance_bytes;
@@ -94,10 +95,10 @@ private:
     int64_t _rebalance_pass_count = 0;
     int64_t _spread_events_count = 0;
 
-    std::vector<int64_t> _partition_row_counts;
     std::vector<int64_t> _partition_bytes;
     std::vector<int64_t> _partition_bytes_at_last_rebalance;
     std::vector<int64_t> _partition_delta_bytes_per_task;
+    std::vector<uint32_t> _dirty_partitions;
     std::vector<int64_t> _task_delta_bytes;
 
     // partition_id -> ordered list of task_ids assigned to this logical partition.

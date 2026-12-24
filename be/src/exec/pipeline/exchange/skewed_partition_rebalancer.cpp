@@ -30,7 +30,6 @@ SkewedPartitionRebalancer::SkewedPartitionRebalancer(int32_t task_count, int64_t
           _min_partition_rebalance_bytes(std::max<int64_t>(1, min_partition_rebalance_bytes)),
           _min_global_rebalance_bytes(
                   std::max<int64_t>(_min_partition_rebalance_bytes, std::max<int64_t>(1, min_global_rebalance_bytes))),
-          _partition_row_counts(kPartitionCount, 0),
           _partition_bytes(kPartitionCount, 0),
           _partition_bytes_at_last_rebalance(kPartitionCount, 0),
           _partition_delta_bytes_per_task(kPartitionCount, 0),
@@ -65,12 +64,23 @@ void SkewedPartitionRebalancer::add_data_processed(int64_t data_bytes) {
     }
 }
 
-void SkewedPartitionRebalancer::add_partition_row_count(uint32_t partition_id, int64_t row_count) {
+void SkewedPartitionRebalancer::add_partition_bytes(uint32_t partition_id, int64_t data_bytes) {
     DCHECK_LT(partition_id, static_cast<uint32_t>(kPartitionCount));
-    if (partition_id >= static_cast<uint32_t>(kPartitionCount) || row_count <= 0) {
+    if (partition_id >= static_cast<uint32_t>(kPartitionCount) || data_bytes <= 0) {
         return;
     }
-    _partition_row_counts[partition_id] += row_count;
+    int64_t& entry = _partition_bytes[partition_id];
+    if (entry == std::numeric_limits<int64_t>::max()) {
+        return;
+    }
+    if (entry == _partition_bytes_at_last_rebalance[partition_id]) {
+        _dirty_partitions.push_back(partition_id);
+    }
+    if (data_bytes > std::numeric_limits<int64_t>::max() - entry) {
+        entry = std::numeric_limits<int64_t>::max();
+    } else {
+        entry += data_bytes;
+    }
 }
 
 bool SkewedPartitionRebalancer::rebalance(const CanScaleTaskFn& can_scale_task_fn) {
@@ -113,45 +123,23 @@ bool SkewedPartitionRebalancer::_should_rebalance(int64_t total_bytes) const {
     return (total_bytes - _bytes_at_last_rebalance) >= _min_global_rebalance_bytes;
 }
 
-void SkewedPartitionRebalancer::_estimate_partition_bytes(int64_t total_bytes) {
-    int64_t total_rows = 0;
-    for (int32_t partition_id = 0; partition_id < kPartitionCount; ++partition_id) {
-        total_rows += _partition_row_counts[partition_id];
-    }
-    if (total_rows <= 0) {
-        return;
-    }
-    for (int32_t partition_id = 0; partition_id < kPartitionCount; ++partition_id) {
-        if (_partition_row_counts[partition_id] == 0) {
-            continue;
-        }
-        // Use __int128 to prevent int64_t overflow on large writes (e.g. 1e8 rows * 1e11 bytes).
-        const __int128 numerator = static_cast<__int128>(_partition_row_counts[partition_id]) * total_bytes;
-        const int64_t estimated_bytes = static_cast<int64_t>(numerator / total_rows);
-        if (estimated_bytes > _partition_bytes[partition_id]) {
-            _partition_bytes[partition_id] = estimated_bytes;
-        }
-    }
-}
-
 bool SkewedPartitionRebalancer::_rebalance_partitions(int64_t total_bytes, const CanScaleTaskFn& can_scale_task_fn) {
     DCHECK(_should_rebalance(total_bytes));
     ++_rebalance_pass_count;
-
-    _estimate_partition_bytes(total_bytes);
     _bytes_at_last_rebalance = total_bytes;
 
     if (_task_count <= 1) {
-        for (int32_t partition_id = 0; partition_id < kPartitionCount; ++partition_id) {
+        for (uint32_t partition_id : _dirty_partitions) {
             _partition_bytes_at_last_rebalance[partition_id] = _partition_bytes[partition_id];
         }
+        _dirty_partitions.clear();
         return false;
     }
 
     std::vector<std::vector<int32_t>> task_active_partitions(_task_count);
     std::fill(_task_delta_bytes.begin(), _task_delta_bytes.end(), 0);
 
-    for (int32_t partition_id = 0; partition_id < kPartitionCount; ++partition_id) {
+    for (uint32_t partition_id : _dirty_partitions) {
         const int64_t current_bytes = _partition_bytes[partition_id];
         const int64_t delta_bytes = current_bytes - _partition_bytes_at_last_rebalance[partition_id];
         _partition_bytes_at_last_rebalance[partition_id] = current_bytes;
@@ -162,11 +150,12 @@ bool SkewedPartitionRebalancer::_rebalance_partitions(int64_t total_bytes, const
 
         if (delta_bytes_per_task > 0) {
             for (int32_t task_id : assigned_tasks) {
-                task_active_partitions[task_id].push_back(partition_id);
+                task_active_partitions[task_id].push_back(static_cast<int32_t>(partition_id));
                 _task_delta_bytes[task_id] += delta_bytes_per_task;
             }
         }
     }
+    _dirty_partitions.clear();
 
     for (auto& active_partitions : task_active_partitions) {
         if (active_partitions.size() > 1) {

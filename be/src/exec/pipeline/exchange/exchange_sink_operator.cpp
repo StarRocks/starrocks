@@ -465,7 +465,8 @@ ExchangeSinkOperator::ExchangeSinkOperator(
         const std::vector<ExprContext*>& partition_expr_ctxs, bool enable_exchange_pass_through,
         bool enable_exchange_perf, FragmentContext* const fragment_ctx, const std::vector<int32_t>& output_columns,
         const std::vector<TBucketProperty>& bucket_properties, std::atomic<int32_t>& num_sinkers,
-        std::shared_ptr<SharedSkewedPartitionRebalancer> shared_skew_rebalancer)
+        std::shared_ptr<SharedSkewedPartitionRebalancer> shared_skew_rebalancer,
+        std::shared_ptr<RuntimeProfile> skew_metrics_profile)
         : Operator(factory, id, "exchange_sink", plan_node_id, false, driver_sequence),
           _buffer(buffer),
           _part_type(part_type),
@@ -524,13 +525,16 @@ ExchangeSinkOperator::ExchangeSinkOperator(
     _is_pipeline_level_shuffle = is_pipeline_level_shuffle && (_num_shuffles > 1);
 
     if (_part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED && _channels.size() > 1) {
+        // Layer 1 skew rebalancing operates strictly at BE/channel granularity (dest_dop == 1).
+        // Pipeline-level shuffle stays off so all downstream ExchangeSourceOperator drivers pull
+        // concurrently from shared queue 0 and intra-BE fan-out is handled by KeyPartitionExchanger.
+        DCHECK_EQ(_num_shuffles_per_channel, 1);
         if (shared_skew_rebalancer == nullptr) {
             shared_skew_rebalancer =
                     SharedSkewedPartitionRebalancer::create_from_config(static_cast<int32_t>(_channels.size()));
         }
-        _skew_shuffler =
-                std::make_unique<SkewedPartitionShuffler>(std::move(shared_skew_rebalancer), _num_shuffles_per_channel,
-                                                          !_is_channel_bound_driver_sequence, driver_sequence);
+        _skew_shuffler = std::make_unique<SkewedPartitionShuffler>(std::move(shared_skew_rebalancer), driver_sequence);
+        _skew_metrics_profile = skew_metrics_profile != nullptr ? std::move(skew_metrics_profile) : _unique_metrics;
     } else {
         _shuffler = std::make_unique<Shuffler>(get_factory()->runtime_state()->func_version() <= 3,
                                                !_is_channel_bound_driver_sequence, _part_type, _channels.size(),
@@ -902,14 +906,17 @@ void ExchangeSinkOperator::_compute_hash_values_and_bucket_ids() {
 void ExchangeSinkOperator::update_metrics(RuntimeState* state) {
     if (_driver_sequence == 0) {
         _buffer->update_profile(_unique_metrics.get());
-        if (_skew_shuffler != nullptr) {
-            _skew_shuffler->shared_rebalancer()->update_profile(_unique_metrics.get());
-        }
+    }
+    if (_skew_shuffler != nullptr && _skew_metrics_profile != nullptr) {
+        _skew_shuffler->shared_rebalancer()->update_profile(_skew_metrics_profile.get());
     }
 }
 
 Status ExchangeSinkOperator::set_finishing(RuntimeState* state) {
     _is_finished = true;
+    if (_skew_shuffler != nullptr) {
+        _skew_shuffler->flush();
+    }
 
     if (_chunk_request != nullptr) {
         butil::IOBuf attachment;
@@ -934,13 +941,16 @@ Status ExchangeSinkOperator::set_finishing(RuntimeState* state) {
 }
 
 void ExchangeSinkOperator::close(RuntimeState* state) {
+    if (_skew_shuffler != nullptr) {
+        _skew_shuffler->flush();
+    }
     if (_driver_sequence == 0) {
         _buffer->update_profile(_unique_metrics.get());
-        if (_skew_shuffler != nullptr) {
-            _skew_shuffler->shared_rebalancer()->update_profile(_unique_metrics.get());
-        }
     }
     if (_num_sinkers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        if (_skew_shuffler != nullptr && _skew_metrics_profile != nullptr) {
+            _skew_shuffler->shared_rebalancer()->update_profile(_skew_metrics_profile.get());
+        }
         state->query_ctx()->incr_transmitted_bytes(_buffer->get_sent_bytes());
     }
     Operator::close(state);
@@ -1098,10 +1108,15 @@ ExchangeSinkOperatorFactory::ExchangeSinkOperatorFactory(
 
 OperatorPtr ExchangeSinkOperatorFactory::create(int32_t degree_of_parallelism, int32_t driver_sequence) {
     _increment_num_sinkers_no_barrier();
-    return std::make_shared<ExchangeSinkOperator>(
+    auto op = std::make_shared<ExchangeSinkOperator>(
             this, _id, _plan_node_id, driver_sequence, _buffer, _part_type, _destinations, _is_pipeline_level_shuffle,
             _num_shuffles_per_channel, _sender_id, _dest_node_id, _partition_expr_ctxs, _enable_exchange_pass_through,
-            _enable_exchange_perf, _fragment_ctx, _output_columns, _bucket_properties, _num_sinkers, _skew_rebalancer);
+            _enable_exchange_perf, _fragment_ctx, _output_columns, _bucket_properties, _num_sinkers, _skew_rebalancer,
+            _skew_metrics_profile);
+    if (_skew_rebalancer != nullptr && _skew_metrics_profile == nullptr) {
+        _skew_metrics_profile = op->_skew_metrics_profile;
+    }
+    return op;
 }
 
 Status ExchangeSinkOperatorFactory::prepare(RuntimeState* state) {
@@ -1119,6 +1134,7 @@ Status ExchangeSinkOperatorFactory::prepare(RuntimeState* state) {
 void ExchangeSinkOperatorFactory::close(RuntimeState* state) {
     _buffer.reset();
     _skew_rebalancer.reset();
+    _skew_metrics_profile.reset();
     ExprExecutor::close(_partition_expr_ctxs, state);
     OperatorFactory::close(state);
 }
