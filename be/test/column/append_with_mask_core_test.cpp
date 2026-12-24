@@ -248,11 +248,16 @@ TEST(AppendWithMaskCoreTest, appendViewsConstNullAndFallbackPaths) {
         EXPECT_TRUE(null_neg->is_null(i));
     }
 
-    // 4. ConstColumn(non-null) -> FixedLengthColumn triggers fallback path
+    // 4. ConstColumn(non-null) -> FixedLengthColumn & NullableColumn (partial & all-selected)
     auto const_int = ConstColumn::create(make_int_col<Int32Column>(1, 77), 4);
     auto int_dst = Int32Column::create();
     ASSERT_TRUE(append_with_mask<true>(int_dst.get(), *const_int, partial_mask, 4).ok());
     EXPECT_EQ("[77, 77]", int_dst->debug_string());
+
+    auto null_const_dst = NullableColumn::create(Int32Column::create(), NullColumn::create());
+    ASSERT_TRUE(append_with_mask<true>(null_const_dst.get(), *const_int, all_mask, 4).ok());
+    EXPECT_FALSE(null_const_dst->has_null());
+    EXPECT_EQ("[77, 77, 77, 77]", null_const_dst->debug_string());
 }
 
 TEST(AppendWithMaskCoreTest, appendAdaptiveNullableColumnStates) {
