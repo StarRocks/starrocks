@@ -1384,91 +1384,12 @@ Status SegmentIterator::_init_ann_reader() {
             _opts.enable_join_runtime_filter_pushdown &&
             (!_opts.runtime_filter_preds.empty() || _opts.runtime_range_pruner.has_runtime_filters());
     ASSIGN_OR_RETURN(FieldPtr vector_data_field,
-                     _vector_index_evaluator->init(*_segment, _opts, _schema,
+                     _vector_index_evaluator->init(*_segment, _opts, _dcgs, _schema,
                                                    _opts.has_predicate_above_iterator || has_runtime_filter));
     if (vector_data_field != nullptr) {
         // Pruned by the FE, but brute force needs the embedding column.
         _schema.append(std::move(vector_data_field));
     }
-<<<<<<< HEAD
-=======
-    if (!tablet_index_meta) {
-        // Vector query but no VECTOR index in this segment's schema -- fail rather than deref a null reader.
-        return Status::InternalError(
-                fmt::format("vector index is missing from the schema of segment {}", _segment->file_name()));
-    }
-
-    // A column-mode partial update moves the vector column into a .cols file, which this segment's .vi does
-    // not index: searching the .vi would rank rows by their old vectors.
-    const ColumnUID vector_col_uid = tablet_index_meta->col_unique_ids()[0];
-    const bool vector_column_in_dcg = std::any_of(_dcgs.begin(), _dcgs.end(), [&](const auto& dcg) {
-        return dcg->get_column_idx(vector_col_uid).first >= 0;
-    });
-    if (_segment->skip_vector_index() || vector_column_in_dcg) {
-        // Footer marks no .vi for this segment, or the .vi is stale.
-        _vector_index_ctx->use_vector_index = false;
-    } else {
-#ifdef WITH_TENANN
-        std::string index_path;
-        if (_opts.belonged_to_cloud_native) {
-            // Owner tablet id for the .vi name, filled from SegmentMetadataPB by lake Rowset::read()
-            // (the only producer of belonged_to_cloud_native) for every vector-indexed segment.
-            DCHECK_GE(_opts.segment_vector_index_uid, 0)
-                    << "cloud-native ANN read without a resolved .vi owner tablet id";
-            index_path = lake::gen_vector_index_path_from_segment_path(
-                    _segment->file_name(), _opts.segment_vector_index_uid, tablet_index_meta->index_id());
-        } else {
-            index_path = IndexDescriptor::vector_index_file_path(_opts.rowset_path, _opts.rowsetid.to_string(),
-                                                                 segment_id(), tablet_index_meta->index_id());
-        }
-        // Hold the FileSystem by shared_ptr: the .vi reader built from it lands in the tenann
-        // index cache and outlives this iterator, so a raw Segment::file_system() would dangle.
-        FileInfo vi_file{.path = index_path};
-        if (_opts.belonged_to_cloud_native) {
-            vi_file.fs = _segment->shared_file_system();
-        }
-        // Turns off use_vector_index on a runtime NotFound / not-supported.
-        {
-            SCOPED_RAW_TIMER(&_opts.stats->vector_index_load_ns);
-            RETURN_IF_ERROR(_init_reader_from_file(&vi_file, tablet_index_meta, _vector_index_ctx->query_params));
-        }
-#else
-        _vector_index_ctx->use_vector_index = false; // no TenANN
-#endif
-    }
-
-    if (!_vector_index_ctx->use_vector_index && !_vector_index_ctx->refine_distance) {
-        // No usable index: trust needs brute-force to produce the distance column; refine recomputes above.
-        RETURN_IF_ERROR(_setup_brute_force_fallback(*tablet_index_meta));
-    }
-
-    if (_vector_index_ctx->use_vector_index) {
-        // Exact rescans reached from the ANN route still need the logical metric from tablet metadata.
-        ASSIGN_OR_RETURN(_vector_index_ctx->metric_type, get_vector_metric_type(*tablet_index_meta));
-    }
-
-    // Decide PRE vs brute now: routing to brute must add the embedding column to _schema before
-    // _init_column_iterators runs (refine re-ranks above the scan, stays out).
-    if (_vector_index_ctx->use_vector_index && !_vector_index_ctx->refine_distance) {
-        // PRE picks the top-k inside the segment, so anything that drops rows above the iterator --
-        // an above-iterator predicate, or a runtime filter evaluated after the per-segment ANN -- can
-        // make it under-return. When the underfill fallback is enabled, route those queries to exact
-        // brute-force (the upper TopN cuts its k after the filter). When it is disabled, keep the ANN
-        // physical plan and accept that evaluating those predicates later may return fewer than k
-        // rows. A residual additionally needs index filtered-search support; no residual is a plain
-        // top-k.
-        const bool has_runtime_filter =
-                _opts.enable_join_runtime_filter_pushdown &&
-                (!_opts.runtime_filter_preds.empty() || _opts.runtime_range_pruner.has_runtime_filters());
-        const bool must_fallback_for_post_ann_filter = config::enable_vector_index_topk_underfill_fallback &&
-                                                       (_opts.has_predicate_above_iterator || has_runtime_filter);
-        if (must_fallback_for_post_ann_filter ||
-            (!_opts.pred_tree.empty() && !_vector_index_ctx->ann_reader->supports_efficient_filtered_search())) {
-            RETURN_IF_ERROR(_setup_brute_force_fallback(*tablet_index_meta));
-        }
-    }
-
->>>>>>> 3d301af ([BugFix] Fix vector-indexed columns in primary key partial updates (#81596))
     return Status::OK();
 }
 

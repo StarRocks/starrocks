@@ -30,6 +30,7 @@
 #include "common/global_types.h"
 #include "common/status.h"
 #include "common/statusor.h"
+#include "storage/delta_column_group.h"
 #include "storage_primitive/range.h"
 #include "storage_primitive/rowid_types.h"
 
@@ -81,8 +82,8 @@ public:
     // Opens the segment's vector index, or routes the search to brute force when the index is unusable or cannot
     // serve the query. Returns the embedding column the read must add to `read_schema` for brute force, or nullptr.
     // `post_iterator_filtering` is whether rows the iterator emits can still be dropped above it.
-    StatusOr<FieldPtr> init(const Segment& segment, const SegmentReadOptions& opts, const Schema& read_schema,
-                            bool post_iterator_filtering);
+    StatusOr<FieldPtr> init(const Segment& segment, const SegmentReadOptions& opts, const DeltaColumnGroupList& dcgs,
+                            const Schema& read_schema, bool post_iterator_filtering);
 
     // Narrows `scan_range` to the rows the search returns and records their distances. A residual left in
     // `pred_tree` is folded into the candidates first and the tree is cleared. `scan_range_filtered` is whether
