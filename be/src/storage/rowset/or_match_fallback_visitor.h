@@ -69,8 +69,8 @@ struct OrMatchFallbackVisitor {
             return Status::OK();
         }
         InvertedIndexIterator* iter = iterators[pred->column_id()];
-        // An index that cannot answer the MATCH exactly leaves it to be evaluated per row; asked first, so that no index
-        // is read for it.
+        // An index that cannot answer the MATCH exactly leaves it to be evaluated per row; asked first, so that no
+        // index is read for it.
         if (iter == nullptr || expr_pred->inverted_index_answer(iter) != InvertedIndexAnswer::kExact) {
             return Status::OK();
         }
