@@ -5,7 +5,7 @@ CREATE DATABASE geo_not_null_observer_${uuid0};
 other_fe: sync;
 -- result:
 -- !result
-CREATE TABLE default_catalog.geo_not_null_observer_${uuid0}.places
+other_fe: CREATE TABLE default_catalog.geo_not_null_observer_${uuid0}.places
     (id INT NOT NULL, g GEOGRAPHY NOT NULL, p GEOMETRY('LOCAL:CITY') NOT NULL, optional GEOGRAPHY)
 DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
 -- result:
@@ -18,7 +18,7 @@ g	GEOGRAPHY	NO
 p	GEOMETRY('LOCAL:CITY')	NO
 optional	GEOGRAPHY	YES
 -- !result
-INSERT INTO default_catalog.geo_not_null_observer_${uuid0}.places
+other_fe: INSERT INTO default_catalog.geo_not_null_observer_${uuid0}.places
 VALUES (1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('LINESTRING EMPTY', 'LOCAL:CITY'), NULL);
 -- result:
 -- !result
