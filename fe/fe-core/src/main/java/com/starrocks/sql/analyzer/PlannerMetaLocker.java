@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.starrocks.sql.analyzer;
 
+import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
@@ -105,6 +106,12 @@ public class PlannerMetaLocker implements AutoCloseable {
     private Map<Long, Set<Long>> tables = Maps.newTreeMap(Long::compareTo);
 
     /**
+     * The database to READ-lock as a whole, in its turn among {@link #tables}, instead of only its tables there; null
+     * for none. See {@link #forLoadUnderDatabaseLock}.
+     */
+    private Long wholeDbId = null;
+
+    /**
      * Stack of acquisitions still owed a matching {@code unlock()}. Each successful
      * {@link #lock()} / {@link #tryLock} pushes the list of {@code (dbId, tableIds)} entries it
      * acquired; each {@link #unlock()} pops the most recent frame and releases its entries in
@@ -177,16 +184,35 @@ public class PlannerMetaLocker implements AutoCloseable {
      */
     public static PlannerMetaLocker forLoad(ConnectContext session, Database db, OlapTable destTable,
                                             Collection<Expr> exprs) {
-        return new PlannerMetaLocker(session, db, destTable, exprs);
+        return new PlannerMetaLocker(session, db, List.of(destTable), exprs);
     }
 
-    private PlannerMetaLocker(ConnectContext session, Database db, OlapTable destTable, Collection<Expr> exprs) {
+    /**
+     * {@link #forLoad} for a load into several tables of {@code db} that is planned under the READ lock of the whole
+     * database. The database is locked in its turn among those of the dictionary tables: taking it on its own, before
+     * or after them, would break the order by database id. Such a locker supports {@link #lock()} but not
+     * {@link #tryLock}.
+     */
+    public static PlannerMetaLocker forLoadUnderDatabaseLock(ConnectContext session, Database db,
+                                                             Collection<OlapTable> destTables,
+                                                             Collection<Expr> exprs) {
+        PlannerMetaLocker locker = new PlannerMetaLocker(session, db, destTables, exprs);
+        locker.wholeDbId = db.getId();
+        locker.dbs.put(db.getId(), db);
+        locker.tables.computeIfAbsent(db.getId(), id -> new HashSet<>());
+        return locker;
+    }
+
+    private PlannerMetaLocker(ConnectContext session, Database db, Collection<OlapTable> destTables,
+                              Collection<Expr> exprs) {
         TableCollector collector = new TableCollector(session, dbs, tables);
-        Pair<Database, Table> dest = new Pair<>(db, destTable);
-        collector.put(dest);
-        // The full schema: a load also computes the generated columns a running schema change is adding
-        // (Load#initColumns), which the base schema does not have yet.
-        collector.visitGeneratedColumns(destTable.getFullSchema());
+        for (OlapTable destTable : destTables) {
+            Pair<Database, Table> dest = new Pair<>(db, destTable);
+            collector.put(dest);
+            // The full schema: a load also computes the generated columns a running schema change is adding
+            // (Load#initColumns), which the base schema does not have yet.
+            collector.visitGeneratedColumns(destTable.getFullSchema());
+        }
         exprs.forEach(collector::visit);
         this.queryId = session.getQueryId();
         this.session = session;
@@ -336,6 +362,7 @@ public class PlannerMetaLocker implements AutoCloseable {
     }
 
     private boolean tryLock(TablesAcquirer acquirer) {
+        Preconditions.checkState(wholeDbId == null, "a whole database lock has no bounded wait");
         Locker locker = new Locker(queryId);
 
         boolean isLockSuccess = false;
@@ -408,9 +435,12 @@ public class PlannerMetaLocker implements AutoCloseable {
         List<Map.Entry<Long, Set<Long>>> lockedEntries = new ArrayList<>(tables.size());
         try {
             for (Map.Entry<Long, Set<Long>> entry : tables.entrySet()) {
-                Database database = dbs.get(entry.getKey());
-                List<Long> tableIds = new ArrayList<>(entry.getValue());
-                locker.lockTablesWithIntensiveDbLock(database.getId(), tableIds, LockType.READ);
+                if (entry.getKey().equals(wholeDbId)) {
+                    locker.lockDatabase(wholeDbId, LockType.READ);
+                } else {
+                    locker.lockTablesWithIntensiveDbLock(entry.getKey(), new ArrayList<>(entry.getValue()),
+                            LockType.READ);
+                }
                 lockedEntries.add(entry);
             }
             // Record this acquisition so the matching unlock() releases exactly what it locked.
@@ -427,8 +457,7 @@ public class PlannerMetaLocker implements AutoCloseable {
             for (int i = lockedEntries.size() - 1; i >= 0; i--) {
                 Map.Entry<Long, Set<Long>> entry = lockedEntries.get(i);
                 try {
-                    locker.unLockTablesWithIntensiveDbLock(
-                            entry.getKey(), new ArrayList<>(entry.getValue()), LockType.READ);
+                    release(locker, entry);
                 } catch (Throwable releaseEx) {
                     LOG.warn("PlannerMetaLocker.lock partial rollback: db {} release failed, continuing",
                             entry.getKey(), releaseEx);
@@ -457,15 +486,21 @@ public class PlannerMetaLocker implements AutoCloseable {
         List<Map.Entry<Long, Set<Long>>> entriesToRelease = heldStack.pop();
         for (int i = entriesToRelease.size() - 1; i >= 0; i--) {
             Map.Entry<Long, Set<Long>> entry = entriesToRelease.get(i);
-            Database database = dbs.get(entry.getKey());
-            List<Long> tableIds = new ArrayList<>(entry.getValue());
             try {
-                locker.unLockTablesWithIntensiveDbLock(database.getId(), tableIds, LockType.READ);
+                release(locker, entry);
             } catch (Throwable t) {
                 // A fully-balanced lock state should never trigger this; if it does, log and
                 // continue so the remaining entries still get released.
-                LOG.warn("PlannerMetaLocker.unlock: db {} release failed, continuing", database.getId(), t);
+                LOG.warn("PlannerMetaLocker.unlock: db {} release failed, continuing", entry.getKey(), t);
             }
+        }
+    }
+
+    private void release(Locker locker, Map.Entry<Long, Set<Long>> entry) {
+        if (entry.getKey().equals(wholeDbId)) {
+            locker.unLockDatabase(wholeDbId, LockType.READ);
+        } else {
+            locker.unLockTablesWithIntensiveDbLock(entry.getKey(), new ArrayList<>(entry.getValue()), LockType.READ);
         }
     }
 
