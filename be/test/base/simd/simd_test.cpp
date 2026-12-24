@@ -844,4 +844,91 @@ TEST_F(SIMDTest, count_zero_unaligned_tails_256b_blocks_and_contains_nonzero_bit
     }
 }
 
+TEST_F(SIMDTest, count_zero_deferred_rollover_and_unaligned_offsets) {
+    // 1. All-zero overflow stress across deferred 8-bit accumulator rollover boundaries:
+    //    255 * 64 = 16,320 bytes (1 block) and 2 * 16,320 = 32,640 bytes (2 blocks).
+    const std::vector<size_t> rollover_sizes = {
+            511,   512,   513,   4095,  4096,  4097,  16319, 16320, 16321, 16351,
+            16352, 16383, 16384, 32639, 32640, 32641, 32767, 32768, 65535, 65536,
+    };
+    for (size_t n : rollover_sizes) {
+        std::vector<uint8_t> u8_zeros(n, 0);
+        std::vector<int8_t> i8_zeros(n, 0);
+        EXPECT_EQ(n, SIMD::count_zero(u8_zeros.data(), n)) << "u8 all-zero n=" << n;
+        EXPECT_EQ(n, SIMD::count_zero(i8_zeros.data(), n)) << "i8 all-zero n=" << n;
+        EXPECT_EQ(0u, SIMD::count_nonzero(u8_zeros.data(), n)) << "u8 all-zero nonzero n=" << n;
+
+        // Flip first, middle, and last byte to non-zero (including signed negative -1 and INT8_MIN)
+        u8_zeros[0] = 1;
+        u8_zeros[n / 2] = 0x80;
+        u8_zeros[n - 1] = 0xFF;
+        i8_zeros[0] = 1;
+        i8_zeros[n / 2] = INT8_MIN;
+        i8_zeros[n - 1] = -1;
+        EXPECT_EQ(n - 3, SIMD::count_zero(u8_zeros.data(), n)) << "u8 3-nonzero n=" << n;
+        EXPECT_EQ(n - 3, SIMD::count_zero(i8_zeros.data(), n)) << "i8 3-nonzero n=" << n;
+    }
+
+    // 2. Unaligned pointer offsets across all dispatch thresholds (small, medium, deferred large)
+    std::mt19937_64 rng(0x51AD2026ULL);
+    constexpr size_t kMaxBytes = 16500;
+    std::vector<uint8_t> u8_buf(kMaxBytes + 64);
+    std::vector<int8_t> i8_buf(kMaxBytes + 64);
+    for (size_t i = 0; i < u8_buf.size(); ++i) {
+        uint8_t v = (rng() % 3 == 0) ? 0 : static_cast<uint8_t>((rng() % 255) + 1);
+        u8_buf[i] = v;
+        i8_buf[i] = static_cast<int8_t>(v);
+    }
+
+    std::vector<size_t> u8_sizes;
+    for (size_t n = 0; n <= 300; ++n) {
+        u8_sizes.push_back(n);
+    }
+    for (size_t n : {size_t(511), size_t(512), size_t(513), size_t(1024), size_t(4095), size_t(4096), size_t(4097),
+                     size_t(16319), size_t(16320), size_t(16321), size_t(16384)}) {
+        u8_sizes.push_back(n);
+    }
+
+    for (size_t off : {size_t(0), size_t(1), size_t(3), size_t(7), size_t(15), size_t(31)}) {
+        for (size_t n : u8_sizes) {
+            size_t expected = 0;
+            for (size_t i = 0; i < n; ++i) {
+                expected += (u8_buf[off + i] == 0);
+            }
+            EXPECT_EQ(expected, SIMD::count_zero(u8_buf.data() + off, n)) << "u8 off=" << off << " n=" << n;
+            EXPECT_EQ(expected, SIMD::count_zero(i8_buf.data() + off, n)) << "i8 off=" << off << " n=" << n;
+        }
+    }
+
+    // 3. 32-bit unsigned & signed unaligned offsets and dispatch boundaries (0..140, 255..257, 4095..4097)
+    constexpr size_t kMaxElems = 4200;
+    std::vector<uint32_t> u32_buf(kMaxElems + 16);
+    std::vector<int32_t> i32_buf(kMaxElems + 16);
+    for (size_t i = 0; i < u32_buf.size(); ++i) {
+        uint32_t r = static_cast<uint32_t>(rng());
+        uint32_t v = (r % 3 == 0) ? 0u : ((r & 1u) ? 0x80000000u : (r | 1u));
+        u32_buf[i] = v;
+        i32_buf[i] = static_cast<int32_t>(v);
+    }
+
+    std::vector<size_t> u32_sizes;
+    for (size_t n = 0; n <= 140; ++n) {
+        u32_sizes.push_back(n);
+    }
+    for (size_t n : {size_t(255), size_t(256), size_t(257), size_t(1024), size_t(4095), size_t(4096), size_t(4097)}) {
+        u32_sizes.push_back(n);
+    }
+
+    for (size_t off : {size_t(0), size_t(1), size_t(2), size_t(3), size_t(7)}) {
+        for (size_t n : u32_sizes) {
+            size_t expected = 0;
+            for (size_t i = 0; i < n; ++i) {
+                expected += (u32_buf[off + i] == 0);
+            }
+            EXPECT_EQ(expected, SIMD::count_zero(u32_buf.data() + off, n)) << "u32 off=" << off << " n=" << n;
+            EXPECT_EQ(expected, SIMD::count_zero(i32_buf.data() + off, n)) << "i32 off=" << off << " n=" << n;
+        }
+    }
+}
+
 } // namespace starrocks
