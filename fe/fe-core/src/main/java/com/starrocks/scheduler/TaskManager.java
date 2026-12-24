@@ -22,6 +22,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.ResourceGroupClassifier;
@@ -69,9 +70,11 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -93,6 +96,8 @@ public class TaskManager implements MemoryTrackable {
     private final Map<Long, Task> idToTaskMap;
     // taskName -> Task, include Manual Task, Periodical Task
     private final Map<String, Task> nameToTaskMap;
+    // Secondary index: lower(taskName) -> Tasks sharing that lowercase key for O(k) case-insensitive lookup.
+    private final Map<String, Set<Task>> lowerNameToTasksMap = Maps.newConcurrentMap();
     // Package-private so same-package tests can assert the cleared-on-stop contract without
     // reflection.
     final Map<Long, ScheduledFuture<?>> periodFutureMap;
@@ -416,9 +421,28 @@ public class TaskManager implements MemoryTrackable {
         }
     }
 
+    private void removeFromLowerNameIndex(Task oldTask, Task currentTask) {
+        if (oldTask == null || oldTask == currentTask || oldTask.getName() == null) {
+            return;
+        }
+        lowerNameToTasksMap.computeIfPresent(oldTask.getName().toLowerCase(Locale.ROOT), (k, bucket) -> {
+            bucket.remove(oldTask);
+            return bucket.isEmpty() ? null : bucket;
+        });
+    }
+
     private void addTask(Task task) {
-        nameToTaskMap.put(task.getName(), task);
-        idToTaskMap.put(task.getId(), task);
+        Task oldByName = nameToTaskMap.put(task.getName(), task);
+        Task oldById = idToTaskMap.put(task.getId(), task);
+        removeFromLowerNameIndex(oldByName, task);
+        if (oldById != oldByName) {
+            removeFromLowerNameIndex(oldById, task);
+        }
+        lowerNameToTasksMap.compute(task.getName().toLowerCase(Locale.ROOT), (k, v) -> {
+            Set<Task> bucket = v != null ? v : ConcurrentHashMap.newKeySet();
+            bucket.add(task);
+            return bucket;
+        });
     }
 
     public void replayCreateTask(Task task) {
@@ -896,6 +920,7 @@ public class TaskManager implements MemoryTrackable {
             }
             idToTaskMap.remove(task.getId());
             nameToTaskMap.remove(task.getName());
+            removeFromLowerNameIndex(task, null);
         }
     }
 
@@ -924,6 +949,19 @@ public class TaskManager implements MemoryTrackable {
     }
 
     public List<Task> filterTasks(TGetTasksParams params) {
+        if (params != null && params.isSetTask_name() && params.getTask_name() != null) {
+            Set<Task> bucket = lowerNameToTasksMap.get(params.getTask_name().toLowerCase(Locale.ROOT));
+            if (bucket == null || bucket.isEmpty()) {
+                return Lists.newArrayList();
+            }
+            List<Task> taskList = Lists.newArrayList();
+            for (Task t : bucket) {
+                if (isTaskMatched(t, params)) {
+                    taskList.add(t);
+                }
+            }
+            return taskList;
+        }
         List<Task> taskList = Lists.newArrayList();
         nameToTaskMap.values().stream()
                 .filter(t -> isTaskMatched(t, params))
@@ -1231,19 +1269,51 @@ public class TaskManager implements MemoryTrackable {
             matchedByQueryId.put(queryId, status);
         };
 
-        // pending task runs
-        List<TaskRun> pendingTaskRuns = taskRunScheduler.getCopiedPendingTaskRuns();
-        pendingTaskRuns.stream()
-                .map(TaskRun::getStatus)
-                .filter(t -> t.match(params))
-                .forEach(collector);
+        Set<Task> matchedTasks = (params != null && params.isSetTask_name() && params.getTask_name() != null)
+                ? lowerNameToTasksMap.get(params.getTask_name().toLowerCase(Locale.ROOT))
+                : null;
+        if (matchedTasks != null && !matchedTasks.isEmpty()) {
+            Set<Long> matchedTaskIds = Sets.newLinkedHashSet();
+            for (Task task : matchedTasks) {
+                if (task.getName().equalsIgnoreCase(params.getTask_name())) {
+                    matchedTaskIds.add(task.getId());
+                }
+            }
+            // Include taskId 0 for unregistered TaskRuns (e.g. TaskBuilder.buildMvTask in tests).
+            matchedTaskIds.add(0L);
+            for (long taskId : matchedTaskIds) {
+                Set<TaskRun> pendingTaskRuns = taskRunScheduler.getPendingTaskRunsByTaskId(taskId);
+                if (pendingTaskRuns != null) {
+                    pendingTaskRuns.stream()
+                            .map(TaskRun::getStatus)
+                            .filter(t -> t.match(params))
+                            .forEach(collector);
+                }
+            }
+            for (long taskId : matchedTaskIds) {
+                TaskRun runningTaskRun = taskRunScheduler.getRunningTaskRun(taskId);
+                if (runningTaskRun != null) {
+                    TaskRunStatus status = runningTaskRun.getStatus();
+                    if (status != null && status.match(params)) {
+                        collector.accept(status);
+                    }
+                }
+            }
+        } else {
+            // pending task runs
+            List<TaskRun> pendingTaskRuns = taskRunScheduler.getCopiedPendingTaskRuns();
+            pendingTaskRuns.stream()
+                    .map(TaskRun::getStatus)
+                    .filter(t -> t.match(params))
+                    .forEach(collector);
 
-        // running task runs
-        Set<TaskRun> runningTaskRuns = taskRunScheduler.getCopiedRunningTaskRuns();
-        runningTaskRuns.stream()
-                .map(TaskRun::getStatus)
-                .filter(t -> t.match(params))
-                .forEach(collector);
+            // running task runs
+            Set<TaskRun> runningTaskRuns = taskRunScheduler.getCopiedRunningTaskRuns();
+            runningTaskRuns.stream()
+                    .map(TaskRun::getStatus)
+                    .filter(t -> t.match(params))
+                    .forEach(collector);
+        }
 
         // history task runs
         taskRunManager.getTaskRunHistory().lookupHistory(params).forEach(collector);
