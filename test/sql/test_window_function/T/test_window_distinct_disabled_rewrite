@@ -1,0 +1,41 @@
+-- name: test_window_distinct_disabled_rewrite
+SET enable_distinct_agg_over_window = false;
+SET enable_constant_execute_in_fe = false;
+SET enable_plan_validation = false;
+CREATE TABLE t (id INT NOT NULL, g INT, x INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ('replication_num'='1');
+INSERT INTO t VALUES (1,1,1),(2,1,2),(3,1,2);
+SET enable_push_down_pre_agg_with_rank = true;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, count(DISTINCT x) OVER (PARTITION BY g) v FROM t) q ;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, count(DISTINCT x) OVER (PARTITION BY g) v FROM t) q WHERE rn<=1;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, count(DISTINCT x) OVER (PARTITION BY g) v FROM t) q ORDER BY rn LIMIT 1;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, sum(DISTINCT x) OVER (PARTITION BY g) v FROM t) q ;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, sum(DISTINCT x) OVER (PARTITION BY g) v FROM t) q WHERE rn<=1;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, sum(DISTINCT x) OVER (PARTITION BY g) v FROM t) q ORDER BY rn LIMIT 1;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, avg(DISTINCT x) OVER (PARTITION BY g) v FROM t) q ;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, avg(DISTINCT x) OVER (PARTITION BY g) v FROM t) q WHERE rn<=1;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, avg(DISTINCT x) OVER (PARTITION BY g) v FROM t) q ORDER BY rn LIMIT 1;
+SELECT DISTINCT array_sort(array_agg(DISTINCT x) OVER()) FROM t;
+SET enable_push_down_pre_agg_with_rank = false;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, count(DISTINCT x) OVER (PARTITION BY g) v FROM t) q ;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, count(DISTINCT x) OVER (PARTITION BY g) v FROM t) q WHERE rn<=1;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, count(DISTINCT x) OVER (PARTITION BY g) v FROM t) q ORDER BY rn LIMIT 1;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, sum(DISTINCT x) OVER (PARTITION BY g) v FROM t) q ;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, sum(DISTINCT x) OVER (PARTITION BY g) v FROM t) q WHERE rn<=1;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, sum(DISTINCT x) OVER (PARTITION BY g) v FROM t) q ORDER BY rn LIMIT 1;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, avg(DISTINCT x) OVER (PARTITION BY g) v FROM t) q ;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, avg(DISTINCT x) OVER (PARTITION BY g) v FROM t) q WHERE rn<=1;
+SELECT * FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, avg(DISTINCT x) OVER (PARTITION BY g) v FROM t) q ORDER BY rn LIMIT 1;
+SELECT DISTINCT array_sort(array_agg(DISTINCT x) OVER()) FROM t;
+SET enable_plan_validation = true;
+SELECT count(DISTINCT x) OVER() FROM t;
+SET enable_distinct_agg_over_window = true;
+SET enable_push_down_pre_agg_with_rank = true;
+
+CLEANUP {
+DROP TABLE IF EXISTS t;
+SET enable_distinct_agg_over_window = true;
+SET enable_push_down_pre_agg_with_rank = true;
+SET enable_plan_validation = true;
+SET enable_constant_execute_in_fe = true;
+SET pipeline_dop = 0;
+} END CLEANUP
