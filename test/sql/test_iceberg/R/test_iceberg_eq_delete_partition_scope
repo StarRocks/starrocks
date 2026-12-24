@@ -1,23 +1,14 @@
 -- name: test_iceberg_eq_delete_partition_scope
-create external catalog iceberg_eq_scope_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_eq_scope_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
-create external catalog hive_eq_scope_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
-);
+function: create_catalog("hive_eq_scope_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/eq_scope_db_${uuid0}/db"
+    "location" = "${storage_root}/eq_scope_db_${uuid0}/db"
 );
 -- result:
 -- !result
@@ -34,13 +25,13 @@ insert into iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.by_id values (1, 'a1'
 create table hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.by_id_deletes(
     id int,
     p string
-) partition by(p) properties ("location" = "oss://${oss_bucket}/eq_scope_db_${uuid0}/by_id_deletes");
+) partition by(p) properties ("location" = "${storage_root}/eq_scope_db_${uuid0}/by_id_deletes");
 -- result:
 -- !result
 insert into hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.by_id_deletes values (1, 'a'), (2, 'b');
 -- result:
 -- !result
-alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.by_id execute add_equality_delete_files(location="oss://${oss_bucket}/eq_scope_db_${uuid0}/by_id_deletes", file_format="parquet", equality_columns="id");
+alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.by_id execute add_equality_delete_files(location="${storage_root}/eq_scope_db_${uuid0}/by_id_deletes", file_format="parquet", equality_columns="id");
 -- result:
 -- !result
 select * from iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.by_id order by p, id;
@@ -89,13 +80,13 @@ insert into iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.by_id_p values (1, 'a
 create table hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.by_id_p_deletes(
     id int,
     p string
-) properties ("location" = "oss://${oss_bucket}/eq_scope_db_${uuid0}/by_id_p_deletes/p=a");
+) properties ("location" = "${storage_root}/eq_scope_db_${uuid0}/by_id_p_deletes/p=a");
 -- result:
 -- !result
 insert into hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.by_id_p_deletes values (1, 'a');
 -- result:
 -- !result
-alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.by_id_p execute add_equality_delete_files(location="oss://${oss_bucket}/eq_scope_db_${uuid0}/by_id_p_deletes", file_format="parquet", equality_columns="id,p");
+alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.by_id_p execute add_equality_delete_files(location="${storage_root}/eq_scope_db_${uuid0}/by_id_p_deletes", file_format="parquet", equality_columns="id,p");
 -- result:
 -- !result
 select * from iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.by_id_p order by p, id;
@@ -123,13 +114,13 @@ alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.mixed drop partition 
 -- !result
 create table hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.mixed_global_deletes(
     id int
-) properties ("location" = "oss://${oss_bucket}/eq_scope_db_${uuid0}/mixed_global_deletes");
+) properties ("location" = "${storage_root}/eq_scope_db_${uuid0}/mixed_global_deletes");
 -- result:
 -- !result
 insert into hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.mixed_global_deletes values (1);
 -- result:
 -- !result
-alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.mixed execute add_equality_delete_files(location="oss://${oss_bucket}/eq_scope_db_${uuid0}/mixed_global_deletes", file_format="parquet", equality_columns="id");
+alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.mixed execute add_equality_delete_files(location="${storage_root}/eq_scope_db_${uuid0}/mixed_global_deletes", file_format="parquet", equality_columns="id");
 -- result:
 -- !result
 alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.mixed add partition column p;
@@ -138,13 +129,13 @@ alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.mixed add partition c
 create table hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.mixed_part_deletes(
     id int,
     p string
-) partition by(p) properties ("location" = "oss://${oss_bucket}/eq_scope_db_${uuid0}/mixed_part_deletes");
+) partition by(p) properties ("location" = "${storage_root}/eq_scope_db_${uuid0}/mixed_part_deletes");
 -- result:
 -- !result
 insert into hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.mixed_part_deletes values (2, 'a');
 -- result:
 -- !result
-alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.mixed execute add_equality_delete_files(location="oss://${oss_bucket}/eq_scope_db_${uuid0}/mixed_part_deletes", file_format="parquet", equality_columns="id");
+alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.mixed execute add_equality_delete_files(location="${storage_root}/eq_scope_db_${uuid0}/mixed_part_deletes", file_format="parquet", equality_columns="id");
 -- result:
 -- !result
 select * from iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.mixed order by p, id;
@@ -164,13 +155,13 @@ insert into iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.global_key values (1,
 create table hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.global_key_part_deletes(
     id int,
     p string
-) properties ("location" = "oss://${oss_bucket}/eq_scope_db_${uuid0}/global_key_part_deletes/p=b");
+) properties ("location" = "${storage_root}/eq_scope_db_${uuid0}/global_key_part_deletes/p=b");
 -- result:
 -- !result
 insert into hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.global_key_part_deletes values (9, 'b');
 -- result:
 -- !result
-alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.global_key execute add_equality_delete_files(location="oss://${oss_bucket}/eq_scope_db_${uuid0}/global_key_part_deletes", file_format="parquet", equality_columns="id,p");
+alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.global_key execute add_equality_delete_files(location="${storage_root}/eq_scope_db_${uuid0}/global_key_part_deletes", file_format="parquet", equality_columns="id,p");
 -- result:
 -- !result
 alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.global_key drop partition column p;
@@ -178,13 +169,13 @@ alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.global_key drop parti
 -- !result
 create table hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.global_key_deletes(
     id int
-) properties ("location" = "oss://${oss_bucket}/eq_scope_db_${uuid0}/global_key_deletes");
+) properties ("location" = "${storage_root}/eq_scope_db_${uuid0}/global_key_deletes");
 -- result:
 -- !result
 insert into hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.global_key_deletes values (2);
 -- result:
 -- !result
-alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.global_key execute add_equality_delete_files(location="oss://${oss_bucket}/eq_scope_db_${uuid0}/global_key_deletes", file_format="parquet", equality_columns="id");
+alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.global_key execute add_equality_delete_files(location="${storage_root}/eq_scope_db_${uuid0}/global_key_deletes", file_format="parquet", equality_columns="id");
 -- result:
 -- !result
 select * from iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.global_key order by id;
@@ -218,7 +209,7 @@ insert into iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.two_keys values (null
 create table hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.two_keys_a_deletes(
     a int,
     p string
-) partition by(p) properties ("location" = "oss://${oss_bucket}/eq_scope_db_${uuid0}/two_keys_a_deletes");
+) partition by(p) properties ("location" = "${storage_root}/eq_scope_db_${uuid0}/two_keys_a_deletes");
 -- result:
 -- !result
 insert into hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.two_keys_a_deletes values (1, 'x');
@@ -227,16 +218,16 @@ insert into hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.two_keys_a_deletes value
 create table hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.two_keys_b_deletes(
     b int,
     p string
-) partition by(p) properties ("location" = "oss://${oss_bucket}/eq_scope_db_${uuid0}/two_keys_b_deletes");
+) partition by(p) properties ("location" = "${storage_root}/eq_scope_db_${uuid0}/two_keys_b_deletes");
 -- result:
 -- !result
 insert into hive_eq_scope_${uuid0}.eq_scope_db_${uuid0}.two_keys_b_deletes values (40, 'x');
 -- result:
 -- !result
-alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.two_keys execute add_equality_delete_files(location="oss://${oss_bucket}/eq_scope_db_${uuid0}/two_keys_a_deletes", file_format="parquet", equality_columns="a");
+alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.two_keys execute add_equality_delete_files(location="${storage_root}/eq_scope_db_${uuid0}/two_keys_a_deletes", file_format="parquet", equality_columns="a");
 -- result:
 -- !result
-alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.two_keys execute add_equality_delete_files(location="oss://${oss_bucket}/eq_scope_db_${uuid0}/two_keys_b_deletes", file_format="parquet", equality_columns="b");
+alter table iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.two_keys execute add_equality_delete_files(location="${storage_root}/eq_scope_db_${uuid0}/two_keys_b_deletes", file_format="parquet", equality_columns="b");
 -- result:
 -- !result
 select * from iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0}.two_keys order by b;
@@ -292,7 +283,7 @@ drop catalog iceberg_eq_scope_${uuid0};
 drop catalog hive_eq_scope_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/eq_scope_db_${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/eq_scope_db_${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

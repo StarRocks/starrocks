@@ -1,5 +1,5 @@
 -- name: test_mv_iceberg_dropped_partition
-function: create_iceberg_catalog("mv_icedrop_${uuid0}", "${iceberg_sql_test_catalog_type}")
+function: create_catalog("mv_icedrop_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
 None
 -- !result

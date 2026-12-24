@@ -171,11 +171,11 @@ public class ExternalStatsBatchStrataTest extends PlanTestNoneDBBase {
     public void testNoBatchingAcrossPartitionSpecs() {
         // After partition evolution an older spec's partitions overlap the newer ones', which a CASE over their
         // predicates cannot split row by row: every partition keeps its own query.
-        Assertions.assertFalse(ExternalFullStatisticsCollectJob.partitionsSafeToBatch(
+        Assertions.assertFalse(IcebergStatsCollectTraits.partitionsSafeToBatch(
                 (IcebergTable) table("partitioned_transforms_db", "t0_date_month_identity_evolution")));
-        Assertions.assertTrue(ExternalFullStatisticsCollectJob.partitionsSafeToBatch(
+        Assertions.assertTrue(IcebergStatsCollectTraits.partitionsSafeToBatch(
                 (IcebergTable) table("partitioned_transforms_db", "t0_month")));
-        Assertions.assertTrue(ExternalFullStatisticsCollectJob.partitionsSafeToBatch(
+        Assertions.assertTrue(IcebergStatsCollectTraits.partitionsSafeToBatch(
                 (IcebergTable) table("partitioned_db", "t1")));
     }
 
@@ -297,6 +297,31 @@ public class ExternalStatsBatchStrataTest extends PlanTestNoneDBBase {
         return new ExternalSampleStatisticsCollectJob(CATALOG, db("partitioned_db"), table, sampled,
                 columnsOf(table), typesOf(table), StatsConstants.AnalyzeType.SAMPLE,
                 StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), all);
+    }
+
+    // The strata read the rows under the names they were written under: a long name hashed, a NULL value spelled out.
+    @Test
+    public void testStrataSqlUsesStoredPartitionNames() {
+        String longName = "p=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
+        ExternalSampleStatisticsCollectJob job = sampleJob(List.of("r0", longName), List.of("r0", longName));
+        job.setStrata(List.of(longName), new ExternalSampleStatisticsCollectJob.PartitionSizes(
+                Map.of("r0", 100L, longName, 500L), true));
+        String sql = job.buildStrataSQL(List.of(job.columnNames.get(0)));
+        String hashed = StatisticUtils.toStoredPartitionName(longName);
+        assertContains(sql, "partition_name IN ('" + hashed + "')");
+        assertContains(sql, "partition_name IN ('r0', '" + hashed + "')");
+        Assertions.assertFalse(sql.contains(longName), sql);
+
+        Table hiveTable = connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, "hive0",
+                "partitioned_db", "t1");
+        Database hiveDb = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, "hive0",
+                "partitioned_db");
+        List<String> partitions = List.of("par_col=0", "par_col=__HIVE_DEFAULT_PARTITION__");
+        ExternalSampleStatisticsCollectJob hiveJob = new ExternalSampleStatisticsCollectJob("hive0", hiveDb,
+                hiveTable, partitions, columnsOf(hiveTable), typesOf(hiveTable), StatsConstants.AnalyzeType.SAMPLE,
+                StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), partitions);
+        assertContains(hiveJob.buildStrataSQL(List.of(hiveJob.columnNames.get(0))),
+                "partition_name IN ('par_col=0', 'par_col=NULL')");
     }
 
     @Test

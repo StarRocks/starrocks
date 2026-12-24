@@ -1,5 +1,5 @@
 -- name: test_iceberg_variant_mixed_files
-function: create_iceberg_catalog("iceberg_variant_mixed_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_variant_mixed_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/warehouse/"})
 -- result:
 None
 -- !result
@@ -89,6 +89,24 @@ function: assert_equal_result("select id from mixed where variant_query(v, '$.i'
 -- result:
 None
 -- !result
+set cbo_variant_path_rewrite = true;
+-- result:
+-- !result
+function: assert_equal_result("select id from mixed where get_variant_int(v, '$.i') between 5 and 160 order by id", "select id from plain where get_variant_int(v, '$.i') between 5 and 160 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from mixed where get_variant_string(v, '$.s') in ('alpha', 'r150', 'ten') order by id", "select id from plain where get_variant_string(v, '$.s') in ('alpha', 'r150', 'ten') order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from mixed where variant_query(v, '$.i') is null order by id", "select id from plain where variant_query(v, '$.i') is null order by id")
+-- result:
+None
+-- !result
+set cbo_variant_path_rewrite = false;
+-- result:
+-- !result
 function: assert_equal_result("select variant_typeof(variant_query(v, '$.i')), count(*), sum(get_variant_int(v, '$.i')) from mixed group by 1 order by 1", "select variant_typeof(variant_query(v, '$.i')), count(*), sum(get_variant_int(v, '$.i')) from plain group by 1 order by 1")
 -- result:
 None
@@ -117,7 +135,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_mixed_files/${
 
 -- !result
 -- name: test_iceberg_variant_schema_evolution
-function: create_iceberg_catalog("iceberg_variant_evo_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_variant_evo_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/warehouse/"})
 -- result:
 None
 -- !result
@@ -343,6 +361,52 @@ function: assert_equal_result("select id from evo where get_variant_string(v, '$
 -- result:
 None
 -- !result
+set cbo_variant_path_rewrite = true;
+-- result:
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') = 5 order by id", "select id from evo_plain where get_variant_int(v, '$.a') = 5 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') between 20 and 30 order by id", "select id from evo_plain where get_variant_int(v, '$.a') between 20 and 30 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') > 100000 order by id", "select id from evo_plain where get_variant_int(v, '$.a') > 100000 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') = 9007199254742993 order by id", "select id from evo_plain where get_variant_int(v, '$.a') = 9007199254742993 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') < 0 order by id", "select id from evo_plain where get_variant_int(v, '$.a') < 0 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') = 'a5001' order by id", "select id from evo_plain where get_variant_string(v, '$.a') = 'a5001' order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id", "select id from evo_plain where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') > 'a5050' order by id", "select id from evo_plain where get_variant_string(v, '$.a') > 'a5050' order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.b') = 'b1050' order by id", "select id from evo_plain where get_variant_string(v, '$.b') = 'b1050' order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.b') >= 'b4090' order by id", "select id from evo_plain where get_variant_string(v, '$.b') >= 'b4090' order by id")
+-- result:
+None
+-- !result
+set cbo_variant_path_rewrite = false;
+-- result:
+-- !result
 function: assert_equal_result("select id, cast(v as string) from evo order by id % 7, id", "select id, cast(v as string) from evo_plain order by id % 7, id")
 -- result:
 None
@@ -350,6 +414,58 @@ None
 function: assert_equal_result("select * from (select id, v from evo union all select id, v from evo_plain) t order by id, cast(v as string)", "select * from (select id, v from evo_plain union all select id, v from evo_plain) t order by id, cast(v as string)")
 -- result:
 None
+-- !result
+alter table evo create tag tag_before_rename;
+-- result:
+-- !result
+alter table evo_plain create tag tag_before_rename;
+-- result:
+-- !result
+alter table evo rename column v to w;
+-- result:
+-- !result
+alter table evo_plain rename column v to w;
+-- result:
+-- !result
+alter table evo add column v variant;
+-- result:
+-- !result
+alter table evo_plain add column v variant;
+-- result:
+-- !result
+set cbo_variant_path_rewrite = true;
+-- result:
+-- !result
+select count(*), min(id), max(id) from evo for version as of 'tag_before_rename' where get_variant_int(v, '$.a') between 20 and 30;
+-- result:
+11	1020	1030
+-- !result
+select count(*), min(id), max(id) from evo where get_variant_int(w, '$.a') between 20 and 30;
+-- result:
+11	1020	1030
+-- !result
+select count(*) from evo where get_variant_int(v, '$.a') between 20 and 30;
+-- result:
+0
+-- !result
+function: assert_equal_result("select id from evo for version as of 'tag_before_rename' where get_variant_int(v, '$.a') between 20 and 30 order by id", "select id from evo_plain for version as of 'tag_before_rename' where get_variant_int(v, '$.a') between 20 and 30 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo for version as of 'tag_before_rename' where get_variant_string(v, '$.a') > 'a5050' order by id", "select id from evo_plain for version as of 'tag_before_rename' where get_variant_string(v, '$.a') > 'a5050' order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(w, '$.a') > 100000 order by id", "select id from evo_plain where get_variant_int(w, '$.a') > 100000 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_string(w, '$.a') in ('a5001', 'a7001') order by id", "select id from evo_plain where get_variant_string(w, '$.a') in ('a5001', 'a7001') order by id")
+-- result:
+None
+-- !result
+set cbo_variant_path_rewrite = false;
+-- result:
 -- !result
 drop table evo force;
 -- result:
@@ -366,7 +482,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_schema_evoluti
 
 -- !result
 -- name: test_iceberg_variant_shredded_pruning
-function: create_iceberg_catalog("iceberg_variant_prune_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_variant_prune_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/warehouse/"})
 -- result:
 None
 -- !result

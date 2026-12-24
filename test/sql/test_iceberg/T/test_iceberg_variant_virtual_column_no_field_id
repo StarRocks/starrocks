@@ -2,7 +2,7 @@
 -- get_variant_*(v, path) is rewritten to a virtual column read from v. A data file without field ids (add_files of a
 -- file not written by Iceberg) must still bind it to v: every query runs with and without the rewrite.
 
-function: create_iceberg_catalog("iceberg_variant_no_field_id_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_variant_no_field_id_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/warehouse/"})
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/warehouse/db_${uuid0} > /dev/null
 

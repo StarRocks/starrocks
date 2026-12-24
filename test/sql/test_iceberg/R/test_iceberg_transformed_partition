@@ -1,6 +1,7 @@
 -- name: test_iceberg_transformed_partition
-create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","enable_iceberg_metadata_cache"="true","aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}");
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
 -- result:
+None
 -- !result
 select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_identity_to_bucket_partition;
 -- result:
@@ -68,7 +69,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_day_to_mont
 -- result:
 iceberg_sql_test_9b5179fb8fe44ee0a352473d2bd47108.iceberg_ci_db.test_partition_day_to_month	analyze	status	OK
 -- !result
-function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_day_to_month order by k1;","cardinality=7", "ESTIMATE")
+function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_day_to_month order by k1;","cardinality=5", "ESTIMATE")
 -- result:
 None
 -- !result
@@ -84,7 +85,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_month_to_ye
 -- result:
 iceberg_sql_test_9b5179fb8fe44ee0a352473d2bd47108.iceberg_ci_db.test_partition_month_to_year	analyze	status	OK
 -- !result
-function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_month_to_year order by k1;","cardinality=7", "ESTIMATE")
+function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_month_to_year order by k1;","cardinality=5", "ESTIMATE")
 -- result:
 None
 -- !result
@@ -101,7 +102,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_day_bucket_
 -- result:
 iceberg_sql_test_9b5179fb8fe44ee0a352473d2bd47108.iceberg_ci_db.test_partition_day_bucket_drop_bucket	analyze	status	OK
 -- !result
-function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_day_bucket_drop_bucket order by k1;","cardinality=7", "ESTIMATE")
+function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_day_bucket_drop_bucket order by k1;","cardinality=6", "ESTIMATE")
 -- result:
 None
 -- !result
@@ -117,7 +118,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_day_to_buck
 -- result:
 iceberg_sql_test_9b5179fb8fe44ee0a352473d2bd47108.iceberg_ci_db.test_partition_day_to_bucket	analyze	status	OK
 -- !result
-function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_day_to_bucket order by k1;","cardinality=6", "ESTIMATE")
+function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_day_to_bucket order by k1;","cardinality=5", "ESTIMATE")
 -- result:
 None
 -- !result
@@ -132,7 +133,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_day_to_trun
 -- result:
 iceberg_sql_test_9b5179fb8fe44ee0a352473d2bd47108.iceberg_ci_db.test_partition_day_to_truncate	analyze	status	OK
 -- !result
-function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_day_to_truncate order by k1;","cardinality=8", "ESTIMATE")
+function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_day_to_truncate order by k1;","cardinality=4", "ESTIMATE")
 -- result:
 None
 -- !result
@@ -162,7 +163,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_drop_day_ad
 -- result:
 iceberg_sql_test_9b5179fb8fe44ee0a352473d2bd47108.iceberg_ci_db.test_partition_drop_day_add_month	analyze	status	OK
 -- !result
-function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_drop_day_add_month order by k1;","cardinality=5", "ESTIMATE")
+function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_drop_day_add_month order by k1;","cardinality=4", "ESTIMATE")
 -- result:
 None
 -- !result
@@ -178,7 +179,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_drop_month_
 -- result:
 iceberg_sql_test_9b5179fb8fe44ee0a352473d2bd47108.iceberg_ci_db.test_partition_drop_month_add_bucket	analyze	status	OK
 -- !result
-function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_drop_month_add_bucket order by k1;","cardinality=7", "ESTIMATE")
+function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_drop_month_add_bucket order by k1;","cardinality=5", "ESTIMATE")
 -- result:
 None
 -- !result
@@ -198,7 +199,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_drop_bucket
 -- result:
 iceberg_sql_test_9b5179fb8fe44ee0a352473d2bd47108.iceberg_ci_db.test_partition_drop_bucket_add_truncate	analyze	status	OK
 -- !result
-function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_drop_bucket_add_truncate order by k1;","cardinality=8", "ESTIMATE")
+function: assert_explain_costs_contains("select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.test_partition_drop_bucket_add_truncate order by k1;","cardinality=9", "ESTIMATE")
 -- result:
 None
 -- !result

@@ -14,11 +14,14 @@
 
 package com.starrocks.sql.ast.expression;
 
+import com.google.common.base.Preconditions;
 import com.starrocks.sql.ast.AstVisitor;
 import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Objects;
 
 public class StringLiteral extends LiteralExpr {
@@ -42,6 +45,16 @@ public class StringLiteral extends LiteralExpr {
         analysisDone();
     }
 
+    /**
+     * A literal of the given string type, such as CHAR(n) or VARCHAR(n). The other constructors type it VARCHAR.
+     */
+    public StringLiteral(String value, Type type) {
+        this(value, NodePosition.ZERO);
+        Preconditions.checkArgument(type != null && (type.isChar() || type.isVarchar()),
+                "not a CHAR or VARCHAR type: %s", type);
+        this.type = type;
+    }
+
     protected StringLiteral(StringLiteral other) {
         super(other);
         value = other.value;
@@ -60,34 +73,32 @@ public class StringLiteral extends LiteralExpr {
         if (expr == MaxLiteral.MAX_VALUE) {
             return -1;
         }
-        // Compare the UTF-8 bytes as unsigned values, the way BE and the storage engine compare strings
-        // (memcmp). Java bytes are signed, so a plain byte compare puts every non-ASCII value before 'A'.
+        // Compare the UTF-8 bytes as unsigned values, then the lengths, the way BE and the storage engine compare
+        // strings (memcmp, a prefix first). Java bytes are signed, so a plain byte compare puts every non-ASCII value
+        // before 'A'.
         byte[] thisBytes = value.getBytes(StandardCharsets.UTF_8);
         byte[] otherBytes = expr.getStringValue().getBytes(StandardCharsets.UTF_8);
-
-        int minLength = Math.min(thisBytes.length, otherBytes.length);
-        int i;
-        for (i = 0; i < minLength; i++) {
-            int cmp = Integer.compare(Byte.toUnsignedInt(thisBytes[i]), Byte.toUnsignedInt(otherBytes[i]));
-            if (cmp != 0) {
-                return cmp < 0 ? -1 : 1;
-            }
-        }
-        if (thisBytes.length > otherBytes.length) {
-            if (thisBytes[i] == 0x00) {
-                return 0;
-            } else {
-                return 1;
-            }
-        } else if (thisBytes.length < otherBytes.length) {
-            if (otherBytes[i] == 0x00) {
-                return 0;
-            } else {
-                return -1;
-            }
-        } else {
+        int i = Arrays.mismatch(thisBytes, otherBytes);
+        if (i < 0) {
             return 0;
         }
+        if (i < thisBytes.length && i < otherBytes.length) {
+            return Integer.compare(Byte.toUnsignedInt(thisBytes[i]), Byte.toUnsignedInt(otherBytes[i]));
+        }
+        // One value is a prefix of the other. BE stores a CHAR value padded with NULs and cuts it at the first NUL when
+        // it reads it, so a CHAR value that goes on with a NUL equals its prefix. A NUL is an ordinary byte in a
+        // VARCHAR: 'a' and 'a\0b' are two values, and 'a' sorts first.
+        // TODO: this is not all of the CHAR semantics. BE sees a CHAR value only up to its first NUL, so 'a\0b' and
+        // 'a\0c' are both 'a' there and equal, but they differ at the byte after the NUL and compare unequal above.
+        // Cutting the CHAR side at its first NUL before comparing would fix that; it waits for BE to cut CHAR values
+        // at the first NUL on write as well, and for a plan for existing CHAR partition values that would then clash.
+        if (getType().isChar() || expr.getType().isChar()) {
+            byte next = thisBytes.length > otherBytes.length ? thisBytes[i] : otherBytes[i];
+            if (next == 0x00) {
+                return 0;
+            }
+        }
+        return thisBytes.length < otherBytes.length ? -1 : 1;
     }
 
     @Override
@@ -129,7 +140,18 @@ public class StringLiteral extends LiteralExpr {
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), value);
+        // Leaves out the type: a CHAR and a VARCHAR literal of the same text are equal.
+        return Objects.hashCode(value);
+    }
+
+    /**
+     * A literal for a value of a column of the given type: typed CHAR for a CHAR column, so that it compares with CHAR
+     * semantics (see {@link #compareLiteral}), VARCHAR for any other column.
+     */
+    public static StringLiteral forColumnType(String value, Type columnType) {
+        return columnType != null && columnType.isChar()
+                ? new StringLiteral(value, columnType)
+                : new StringLiteral(value);
     }
 
     public static StringLiteral create(String value) {

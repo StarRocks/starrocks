@@ -184,7 +184,7 @@ Status VerticalCompactionTask::execute(CancelFunc cancel_func, ThreadPool* flush
         SCOPED_RAW_TIMER(&_context->stats->txn_log_write_ns);
         RETURN_IF_ERROR(_tablet.tablet_manager()->put_txn_log(txn_log));
     }
-    if (config::enable_tablet_write_log) {
+    if (config::enable_tablet_write_log || _context->enable_tablet_write_log) {
         SCOPED_RAW_TIMER(&_context->stats->tablet_write_log_ns);
         int64_t begin_time = _context->start_time.load(std::memory_order_relaxed) * 1000; // Convert to ms
         int64_t finish_time = UnixMillis();
@@ -212,6 +212,7 @@ StatusOr<int32_t> VerticalCompactionTask::calculate_chunk_size_for_column_group(
 
     int64_t total_mem_footprint = 0;
     int64_t held_segments_bytes = 0;
+    int64_t total_num_rows = 0;
     for (auto& rowset : _input_rowsets) {
         // in vertical compaction, there may be a lot of column groups, it will waste a lot of time to
         // load segments (footer and column index) every time if segments are not in the cache.
@@ -233,6 +234,7 @@ StatusOr<int32_t> VerticalCompactionTask::calculate_chunk_size_for_column_group(
                                    .hold_segments = _hold_input_segments,
                                    .remote_read = remote_read_context()};
         ASSIGN_OR_RETURN(auto segments, rowset->segments(lake_io_opts));
+        total_num_rows += num_rows_for_chunk_size(*rowset, segments);
         // Ask the rowset what it actually pins rather than re-measuring the vector: a rowset that
         // could not hold (segment-range / partial compaction) or that has given holding up reports
         // zero, and one whose held set is still pinned by the get_segments_checked() memo after a
@@ -263,7 +265,7 @@ StatusOr<int32_t> VerticalCompactionTask::calculate_chunk_size_for_column_group(
     // resident regardless of this group's width -- and it grows as later passes touch more column
     // indexes, so this re-decides every pass: once holding would starve the budget the task stops
     // holding, for this pass and every later one. See there.
-    return chunk_size_with_held_segments(held_segments_bytes, _total_num_rows, total_mem_footprint, _total_input_segs,
+    return chunk_size_with_held_segments(held_segments_bytes, total_num_rows, total_mem_footprint, _total_input_segs,
                                          num_streams * _stream_buffer_size);
 }
 

@@ -93,6 +93,8 @@ struct ParquetWriterOptions : FileWriterOptions {
     std::string time_zone = TimezoneUtils::default_time_zone;
     bool use_legacy_decimal_encoding = false;
     bool use_int96_timestamp_encoding = false;
+    // Fill FileStatistics::column_statistics_by_name, for formats without field ids.
+    bool collect_column_statistics_by_name = false;
     ::parquet::ParquetVersion::type version = ::parquet::ParquetVersion::PARQUET_2_6;
     ::parquet::ParquetDataPageVersion data_page_version = ::parquet::ParquetDataPageVersion::V1;
 
@@ -113,6 +115,7 @@ struct ParquetWriterOptions : FileWriterOptions {
 
     inline static std::string USE_LEGACY_DECIMAL_ENCODING = "use_legacy_decimal_encoding";
     inline static std::string USE_INT96_TIMESTAMP_ENCODING = "use_int96_timestamp_encoding";
+    inline static std::string COLLECT_COLUMN_STATISTICS_BY_NAME = "collect_column_statistics_by_name";
     inline static std::string VERSION = "version";
     inline static std::string PAGE_SIZE_BYTES = "write.parquet.page-size-bytes";
     inline static std::string DICT_SIZE_BYTES = "write.parquet.dict-size-bytes";
@@ -148,7 +151,9 @@ private:
             const std::vector<std::string>& file_column_names, const std::vector<TypeDescriptor>& type_descs,
             const std::vector<FileColumnId>& file_column_ids, const std::vector<bool>& nullable);
 
-    static FileStatistics _statistics(const ::parquet::FileMetaData* meta_data, bool has_field_id);
+    static FileColumnStatistics _column_statistics(const ::parquet::FileMetaData* meta_data, int col_idx);
+
+    static FileStatistics _statistics(const ::parquet::FileMetaData* meta_data, bool has_field_id, bool by_name);
 
     Status _flush_row_group();
 
@@ -157,7 +162,7 @@ private:
 
     const std::string _location;
     std::shared_ptr<arrow::io::OutputStream> _output_stream;
-    ArrowMemoryPool _memory_pool;
+    std::shared_ptr<ArrowMemoryPool> _memory_pool = std::make_shared<ArrowMemoryPool>();
     const std::vector<std::string> _column_names;
     const std::vector<TypeDescriptor> _type_descs;
     std::vector<std::unique_ptr<ColumnEvaluator>> _column_evaluators;

@@ -1,12 +1,7 @@
 -- name: test_iceberg_rewrite_delete_aware
-create external catalog iceberg_rw_del_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_rw_del_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database iceberg_rw_del_${uuid0}.db_${uuid0};
 -- result:
@@ -20,7 +15,7 @@ use db_${uuid0};
 create table v2_t(
     id int,
     p int
-) partition by(p) properties ("format-version" = "2", "location" = "oss://${oss_bucket}/rw_del_${uuid0}/v2_t");
+) partition by(p) properties ("format-version" = "2", "location" = "${storage_root}/rw_del_${uuid0}/v2_t");
 -- result:
 -- !result
 insert into v2_t select x, x % 3 from table(generate_series(1, 30)) s(x);
@@ -86,20 +81,11 @@ alter table v2_t execute rewrite_data_files(delete_file_threshold = 0);
 -- result:
 E: (1064, 'invalid argument type for delete_file_threshold, expected positive BIGINT')
 -- !result
-drop table v2_t force;
--- result:
--- !result
-drop database db_${uuid0};
--- result:
--- !result
+CLEANUP {
+drop table if exists iceberg_rw_del_${uuid0}.db_${uuid0}.v3_t force;
+drop table if exists iceberg_rw_del_${uuid0}.db_${uuid0}.v2_t force;
+drop database if exists iceberg_rw_del_${uuid0}.db_${uuid0};
 set catalog default_catalog;
--- result:
--- !result
-drop catalog iceberg_rw_del_${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/rw_del_${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+drop catalog if exists iceberg_rw_del_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/rw_del_${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP

@@ -17,6 +17,7 @@ package com.starrocks.external.starrocks;
 
 import com.starrocks.catalog.ExternalOlapTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.leader.LeaderImpl;
 import com.starrocks.qe.DDLStmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
@@ -163,5 +164,53 @@ public class TableMetaSyncerTest {
         extTable.updateMeta(request.getDb_name(), response.getTable_meta(), response.getBackends());
         Assertions.assertNotNull(extTable.getFlatJsonConfig());
         Assertions.assertFalse(extTable.getFlatJsonConfig().getFlatJsonEnable());
+    }
+
+    // A sink into an external table whose source table is cloud-native sends enable_tablet_write_log to the writing
+    // CNs (OlapTableSink), so every metadata sync must rebuild it from the synced properties: on, off and unset.
+    @Test
+    public void syncTableMetaBuildsEnableTabletWriteLog() throws Exception {
+        DDLStmtExecutor.execute(analyzeSuccess(
+                "CREATE TABLE test_tablet_write_log_table (k1 INT, v1 INT) " +
+                "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 " +
+                "properties (\"replication_num\" = \"1\")"),
+                starRocksAssert.getCtx());
+        DDLStmtExecutor.execute(analyzeSuccess(
+                "CREATE EXTERNAL TABLE test_tablet_write_log_ext_table (k1 INT, v1 INT) " +
+                "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) " +
+                "properties (" +
+                    "\"host\" = \"127.0.0.2\"," +
+                    "\"port\" = \"9020\"," +
+                    "\"user\" = \"root\"," +
+                    "\"password\" = \"\"," +
+                    "\"database\" = \"test_db\"," +
+                    "\"table\" = \"test_tablet_write_log_table\"" +
+                ")"), starRocksAssert.getCtx());
+        ExternalOlapTable extTable = (ExternalOlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getDb("test_db").getTable("test_tablet_write_log_ext_table");
+        Assertions.assertFalse(extTable.enableTabletWriteLog());
+
+        syncEnableTabletWriteLog(extTable, "true");
+        Assertions.assertTrue(extTable.enableTabletWriteLog());
+        syncEnableTabletWriteLog(extTable, "false");
+        Assertions.assertFalse(extTable.enableTabletWriteLog());
+        syncEnableTabletWriteLog(extTable, "true");
+        Assertions.assertTrue(extTable.enableTabletWriteLog());
+        syncEnableTabletWriteLog(extTable, null);
+        Assertions.assertFalse(extTable.enableTabletWriteLog());
+    }
+
+    // Syncs test_tablet_write_log_table into |extTable| with enable_tablet_write_log set to |value|, or unset when it
+    // is null. Only a cloud-native table takes the property, and this cluster cannot create one, so the property goes
+    // into the metadata the source FE returns, which carries every table property (LeaderImpl.getTableMeta).
+    private static void syncEnableTabletWriteLog(ExternalOlapTable extTable, String value) throws Exception {
+        TGetTableMetaRequest request = new TGetTableMetaRequest();
+        request.setDb_name("test_db");
+        request.setTable_name("test_tablet_write_log_table");
+        TGetTableMetaResponse response = new LeaderImpl().getTableMeta(request);
+        if (value != null) {
+            response.getTable_meta().putToProperties(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, value);
+        }
+        extTable.updateMeta(request.getDb_name(), response.getTable_meta(), response.getBackends());
     }
 }

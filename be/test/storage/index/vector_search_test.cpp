@@ -57,9 +57,11 @@
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
+#include "storage/del_vector.h"
 #include "storage/index/index_descriptor.h"
 #include "storage/index/vector/tenann/del_id_filter.h"
 #include "storage/index/vector/vector_index_cache.h"
+#include "storage/index/vector/vector_index_file_footer.h"
 #include "storage/index/vector/vector_index_reader.h"
 #include "storage/index/vector/vector_index_reader_factory.h"
 #include "storage/index/vector/vector_index_writer.h"
@@ -72,6 +74,7 @@
 #include "storage/rowset/segment_iterator.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/segment_writer.h"
+#include "storage/rowset/vector_index_evaluator.h"
 #include "storage/tablet_schema.h"
 #include "storage/tablet_schema_helper.h"
 #include "storage_primitive/column_expr_predicate.h"
@@ -225,8 +228,8 @@ TEST_F(VectorIndexSearchTest, test_search_vector_index) {
         // vectors must be sized to at least k before the call so .data() is non-null.
         std::vector<int64_t> result_ids(kTopK);
         std::vector<float> result_distances(kTopK);
-        SparseRange<> scan_range;
-        DelIdFilter del_id_filter(scan_range);
+        Roaring no_rows;
+        DelIdFilter del_id_filter(&no_rows);
         std::vector<float> query_vector = {1.0f, 2.0f, 3.0f};
         tenann::PrimitiveSeqView query_view =
                 tenann::PrimitiveSeqView{.data = reinterpret_cast<uint8_t*>(query_vector.data()),
@@ -276,8 +279,8 @@ TEST_F(VectorIndexSearchTest, test_search_hnsw_quantizer_sq8) {
         constexpr int kTopK = 1;
         std::vector<int64_t> result_ids(kTopK);
         std::vector<float> result_distances(kTopK);
-        SparseRange<> scan_range;
-        DelIdFilter del_id_filter(scan_range);
+        Roaring no_rows;
+        DelIdFilter del_id_filter(&no_rows);
         std::vector<float> query_vector = {1.0f, 2.0f, 3.0f};
         tenann::PrimitiveSeqView query_view =
                 tenann::PrimitiveSeqView{.data = reinterpret_cast<uint8_t*>(query_vector.data()),
@@ -482,6 +485,74 @@ TEST_F(VectorIndexSearchTest, factory_falls_back_when_lazily_opened_vi_is_missin
     ASSIGN_OR_ABORT(auto result, factory.create_and_init(vi_file, tablet_index, {}, {.stats = stats}));
     EXPECT_EQ(VectorIndexReaderInitResult::kFallback, result.state);
     EXPECT_EQ(nullptr, result.reader);
+}
+
+// A .vi written before the footer existed -- the same index bytes without it -- loads and returns the same rows as one
+// with it, which is also what a version that predates the footer does with a .vi that has one. An empty .vi, one too
+// short for an index, or one whose footer does not match its size, is incomplete: the factory falls back to brute
+// force without loading it (StarRocksTest#12734).
+TEST_F(VectorIndexSearchTest, factory_loads_vi_with_or_without_footer_and_skips_an_incomplete_one) {
+    auto tablet_index = prepare_tablet_index();
+    tablet_index->add_common_properties("index_type", "hnsw");
+    tablet_index->add_common_properties("dim", "3");
+    tablet_index->add_common_properties("is_vector_normed", "false");
+    tablet_index->add_common_properties("metric_type", "l2_distance");
+    tablet_index->add_common_properties("index_build_threshold", "0");
+    tablet_index->add_index_properties("efconstruction", "40");
+    tablet_index->add_index_properties("m", "16");
+
+    const auto with_footer = test_vector_index_dir + "/with_footer.vi";
+    write_vector_index(with_footer, tablet_index);
+    ASSIGN_OR_ABORT(auto full_file, _fs->new_random_access_file(with_footer));
+    ASSIGN_OR_ABORT(auto full_bytes, full_file->read_all());
+    ASSERT_GT(full_bytes.size(), VectorIndexFileFooter::kSize);
+    const size_t content_length = full_bytes.size() - VectorIndexFileFooter::kSize;
+    auto write_file = [&](const std::string& path, const std::string& bytes) {
+        ASSIGN_OR_ABORT(auto wf, _fs->new_writable_file(path));
+        ASSERT_OK(wf->append(bytes));
+        ASSERT_OK(wf->close());
+    };
+    const auto without_footer = test_vector_index_dir + "/without_footer.vi";
+    write_file(without_footer, full_bytes.substr(0, content_length));
+    // One content byte short, footer kept: the footer no longer matches the size. And an empty .vi.
+    const auto incomplete = test_vector_index_dir + "/incomplete.vi";
+    write_file(incomplete, full_bytes.substr(0, content_length - 1) + full_bytes.substr(content_length));
+    const auto empty = test_vector_index_dir + "/empty.vi";
+    write_file(empty, "");
+    const auto too_short = test_vector_index_dir + "/too_short.vi";
+    write_file(too_short, full_bytes.substr(0, 6));
+
+    const bool saved_async_load = config::enable_vector_index_cache_async_load_on_miss;
+    config::enable_vector_index_cache_async_load_on_miss = false;
+    DeferOp restore_config([&] { config::enable_vector_index_cache_async_load_on_miss = saved_async_load; });
+    VectorIndexReaderFactory factory(*_reader_cache);
+
+    std::vector<float> query = {1.0f, 2.0f, 3.0f};
+    tenann::PrimitiveSeqView query_view{.data = reinterpret_cast<uint8_t*>(query.data()),
+                                        .size = 3,
+                                        .elem_type = tenann::PrimitiveType::kFloatType};
+    std::vector<std::vector<int64_t>> ids;
+    for (const auto& path : {with_footer, without_footer}) {
+        OlapReaderStatistics stats;
+        ASSIGN_OR_ABORT(auto result,
+                        factory.create_and_init(FileInfo{.path = path, .fs = _fs}, tablet_index, {}, {.stats = stats}));
+        ASSERT_EQ(VectorIndexReaderInitResult::kReady, result.state) << path;
+        ASSERT_NE(nullptr, result.reader) << path;
+        std::vector<int64_t> row_ids(3);
+        std::vector<float> distances(3);
+        ASSERT_OK(result.reader->search(query_view, 3, row_ids.data(), reinterpret_cast<uint8_t*>(distances.data())));
+        ids.push_back(row_ids);
+    }
+    EXPECT_EQ(ids[0], ids[1]);
+
+    for (const auto& path : {incomplete, empty, too_short}) {
+        OlapReaderStatistics stats;
+        ASSIGN_OR_ABORT(auto result,
+                        factory.create_and_init(FileInfo{.path = path, .fs = _fs}, tablet_index, {}, {.stats = stats}));
+        EXPECT_EQ(VectorIndexReaderInitResult::kFallback, result.state) << path;
+        EXPECT_EQ(nullptr, result.reader) << path;
+        EXPECT_EQ(0, stats.vector_index_cache_miss_count) << "loaded an incomplete .vi: " << path;
+    }
 }
 
 TEST_F(VectorIndexSearchTest, reports_index_load_timing_and_query_cache_hit_miss) {
@@ -2055,6 +2126,9 @@ protected:
         // Storage delete predicates (DELETE ... WHERE on a DUP table). When set, they must be pre-applied
         // before the ANN top-k narrowing, so the search ranks live rows only. Empty -> no delete.
         DisjunctivePredicates delete_predicates;
+        // Primary-key delete vector: when set, the segment is read as a primary-key segment whose delete vector
+        // holds these rowids. Empty -> no delete vector.
+        std::vector<uint32_t> deleted_rowids;
     };
 
     struct ResidualCaseResult {
@@ -2064,8 +2138,25 @@ protected:
         int64_t vector_stage_ns = -1;
         int64_t search_ns = -1;
         int64_t raw_rows_read = -1;
-        int64_t del_pruned = -1;   // rows the delete-predicate zone-map prune skipped from row-level eval
-        int64_t del_filtered = -1; // rows the delete pre-apply actually removed (rows_del_filtered)
+        int64_t del_pruned = -1;       // rows the delete-predicate zone-map prune skipped from row-level eval
+        int64_t del_filtered = -1;     // rows the delete pre-apply actually removed (rows_del_filtered)
+        int64_t del_vec_filtered = -1; // rows the delete vector removed (rows_del_vec_filtered)
+        int64_t vector_filtered = -1;  // live rows the vector stage removed (rows_vector_index_filtered)
+    };
+
+    // Hands every segment the same delete vector.
+    class FixedDelvecLoader final : public DelvecLoader {
+    public:
+        explicit FixedDelvecLoader(std::vector<uint32_t> rowids) : _rowids(std::move(rowids)) {}
+        Status load(const TabletSegmentId&, int64_t version, DelVectorPtr* pdelvec) override {
+            auto dv = std::make_shared<DelVector>();
+            dv->init(version, _rowids.data(), _rowids.size());
+            *pdelvec = dv;
+            return Status::OK();
+        }
+
+    private:
+        std::vector<uint32_t> _rowids;
     };
 
     // L2 and cosine disagree on this data: row 6 is cosine-best (1.0) but l2-worst; row 7 ~0.707.
@@ -2190,6 +2281,11 @@ protected:
         seg_opts.enable_predicate_col_late_materialize = pred_col_late_mat;
         seg_opts.pred_tree = std::move(pred_tree);
         seg_opts.delete_predicates = cfg.delete_predicates;
+        if (!cfg.deleted_rowids.empty()) {
+            seg_opts.is_primary_keys = true;
+            seg_opts.version = 1;
+            seg_opts.delvec_loader = std::make_shared<FixedDelvecLoader>(cfg.deleted_rowids);
+        }
 
         // Activate a global dictionary on the tag column (cid 3) when requested, so _rewrite_predicates
         // rewrites a delete predicate on tag into a global-dict-code (INT) predicate. The maps must outlive
@@ -2292,6 +2388,8 @@ protected:
         result->raw_rows_read = static_cast<int64_t>(stats.raw_rows_read);
         result->del_pruned = stats.rows_del_predicate_zone_map_pruned;
         result->del_filtered = stats.rows_del_filtered;
+        result->del_vec_filtered = stats.rows_del_vec_filtered;
+        result->vector_filtered = stats.rows_vector_index_filtered;
     }
 };
 
@@ -2362,6 +2460,79 @@ TEST_F(VectorResidualPrefilterTest, delete_preapplied_short_circuit_bounds_topk)
     run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
     EXPECT_EQ(res.ids, (std::vector<int64_t>{4, 5, 6})) << "rescan must bound to the k nearest live rows";
     EXPECT_EQ(res.search_ns, 0) << "sparse-ratio gate should have short-circuited the search";
+}
+
+// Primary-key delete vector on a segment answered by its own index search: the delete vector goes into the
+// search filter instead of the scan range. vecs[i] = {i,0,0,0}, query [0,0,0,0] -> dist = i^2, k = 3.
+TEST_F(VectorResidualPrefilterTest, delete_vector_excluded_from_ann_topk) {
+    // The two nearest rows are deleted: the top-3 is the three nearest live rows, not {0,1,2} minus deletes.
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.deleted_rowids = {0, 1};
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{2, 3, 4}));
+    EXPECT_EQ(res.distances, (std::vector<float>{4.f, 9.f, 16.f}));
+    EXPECT_EQ(res.del_vec_filtered, 2);
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_with_residual_predicate) {
+    // filter_col >= 4 matches {4..7}; row 4 is deleted, so the residual runs over live rows only and the
+    // top-3 is {5,6,7}.
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseConfig cfg;
+    cfg.deleted_rowids = {4};
+    ResidualCaseResult res;
+    run_residual_case(make_ge4_tree(pred), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{5, 6, 7}));
+    EXPECT_EQ(res.del_vec_filtered, 1);
+    EXPECT_EQ(res.vector_filtered, 4) << "the residual drops live rows {0,1,2,3}";
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_removes_every_residual_match) {
+    // Every row matching filter_col >= 4 is deleted: nothing to search, nothing returned.
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseConfig cfg;
+    cfg.deleted_rowids = {4, 5, 6, 7};
+    ResidualCaseResult res;
+    run_residual_case(make_ge4_tree(pred), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_TRUE(res.ids.empty());
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_short_circuit_rescans_live_rows) {
+    // Only rows {5,6,7} survive: no more than k, so the vector stage scores them exactly instead of searching.
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.deleted_rowids = {0, 1, 2, 3, 4};
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{5, 6, 7}));
+    EXPECT_EQ(res.search_ns, 0) << "three live rows must be scored exactly, not searched";
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_range_search) {
+    // dist = i^2 <= 9 keeps {0,1,2,3}; row 1 is deleted.
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.vector_range = 9.0;
+    cfg.deleted_rowids = {1};
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{0, 2, 3}));
+    EXPECT_EQ(res.distances, (std::vector<float>{0.f, 4.f, 9.f}));
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_brute_force_fallback) {
+    // No .vi: brute force reads every row of the scan range, so the delete vector is applied to it first. It
+    // returns every live row with its distance (the TopN above the scan cuts k), and never a deleted one.
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.build_vi = false;
+    cfg.deleted_rowids = {0, 1};
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{2, 3, 4, 5, 6, 7}));
+    EXPECT_EQ(res.del_vec_filtered, 2);
 }
 
 TEST_F(VectorResidualPrefilterTest, delete_on_global_dict_column_preapplied) {

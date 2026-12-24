@@ -15,9 +15,17 @@
 package com.starrocks.sql.optimizer;
 
 import com.google.common.collect.Lists;
+import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvPlanContext;
+import com.starrocks.catalog.UserIdentity;
+import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.scheduler.Task;
+import com.starrocks.scheduler.TaskBuilder;
+import com.starrocks.scheduler.TaskRun;
+import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -44,7 +52,16 @@ public class MvPlanContextBuilder {
         // NPE in the planning.
         List<MvPlanContext> results = Lists.newArrayList();
         ConnectContext.ContextScope scope = ConnectContext.enterOnlyReadIcebergCacheScope(ConnectContext.get());
-        ConnectContext connectContext = scope.getContext();
+        // The plan of a synchronous MV is built in the fixed context of its definition, so the session that
+        // happens to build it does not change it.
+        ConnectContext connectContext = mv.getRefreshScheme().isSync()
+                ? CreateSyncMVStmtAnalyzer.buildDefinitionContext(mv.getIndexMetaByMetaId(mv.getBaseIndexMetaId()),
+                        scope.getContext())
+                : scope.getContext();
+        if (!mv.getRefreshScheme().isSync() && connectContext.getCurrentUserIdentity() == null) {
+            switchMvMaintenanceUser(connectContext, mv);
+        }
+
         try (scope; var guard = connectContext.bindScope()) {
             Optional.ofNullable(doGetOptimizePlan(() -> mvOptimizer.optimize(mv, connectContext), isThrowException))
                     .map(results::add);
@@ -70,5 +87,28 @@ public class MvPlanContextBuilder {
             }
         }
         return null;
+    }
+
+    /**
+     * On a background thread (the mv-plan-cache pool) the context has no user, and analyzing a MV that calls a UDF
+     * checks the UDF's privilege against it. Build the plan as the identity the MV's refresh runs as (see
+     * {@link TaskRun#switchToRunAsUser}), so it is authorized the same way. A refresh task not registered yet
+     * (while the MV is created or the FE starts) leaves no creator to use, and the plan is built as ROOT.
+     */
+    private static void switchMvMaintenanceUser(ConnectContext connectContext, MaterializedView mv) {
+        String owner = "MV " + mv.getName() + " plan build";
+        Task task = GlobalStateMgr.getCurrentState().getTaskManager().getTask(TaskBuilder.getMvTaskName(mv.getId()));
+        UserIdentity creatorIdentity = task == null ? null : task.getUserIdentity();
+        String creator = task == null ? null
+                : task.getCreateUser() != null ? task.getCreateUser()
+                : creatorIdentity != null ? creatorIdentity.getUser() : null;
+        if (creator == null) {
+            if (Config.mv_use_creator_based_authorization) {
+                LOG.warn("{}: the creator of its refresh task is unknown, building the plan as root", owner);
+            }
+            TaskRun.switchToRunAsUser(connectContext, AuthenticationMgr.ROOT_USER, UserIdentity.ROOT, owner);
+            return;
+        }
+        TaskRun.switchToRunAsUser(connectContext, creator, creatorIdentity, owner);
     }
 }

@@ -33,8 +33,12 @@ import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static com.starrocks.server.WarehouseManager.DEFAULT_WAREHOUSE_ID;
 import static org.hamcrest.CoreMatchers.containsString;
@@ -583,6 +587,31 @@ public class AggregateTest extends PlanTestBase {
                 "has_nullable_child:false, is_nullable:false, is_monotonic:true, is_index_only_filter:false)])], " +
                 "intermediate_tuple_id:2");
         connectContext.getSessionVariable().setNewPlanerAggStage(0);
+    }
+
+    @Test
+    public void testOrthogonalBitmapFunctions() throws Exception {
+        connectContext.getSessionVariable().setNewPlanerAggStage(2);
+        try {
+            String sql = "select orthogonal_bitmap_intersect(b1, v1, 2, 1), orthogonal_bitmap_difference(b1, v1, 2, 1), " +
+                    "bitmap_intersect_count_each_column(b1, v1, 2, 1, 3), " +
+                    "bitmap_difference_count_each_column(b1, v1, 2, 1, 3) from test_object";
+            String plan = getVerboseExplain(sql);
+            // The merge phase gets the filter values back, in order, after the intermediate column.
+            assertContains(plan, "orthogonal_bitmap_difference[([14: orthogonal_bitmap_difference, VARCHAR, true], " +
+                    "2, 1); args: BITMAP,INT,INT; result: BITMAP;");
+            assertContains(plan, "bitmap_intersect_count_each_column[([15: bitmap_intersect_count_each_column, " +
+                    "VARCHAR, true], 2, 1, 3); args: BITMAP,INT,INT; result: ARRAY<BIGINT>;");
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(0);
+        }
+
+        Exception e = assertThrows(SemanticException.class,
+                () -> getFragmentPlan("select orthogonal_bitmap_difference(b1, v1) from test_object"));
+        assertContains(e.getMessage(), "No matching function with signature: orthogonal_bitmap_difference(bitmap, int(11))");
+        e = assertThrows(SemanticException.class,
+                () -> getFragmentPlan("select bitmap_intersect_count_each_column(b1, v1, v2) from test_object"));
+        assertContains(e.getMessage(), "bitmap_intersect_count_each_column function filter_values arg must be constant");
     }
 
     @Test
@@ -1897,7 +1926,7 @@ public class AggregateTest extends PlanTestBase {
         sql = "select sum(t1c + 1), sum(t1c + 1 + 2), sum(t1d + 1 + 3) from test_all_type";
         plan = getFragmentPlan(sql);
         assertContains(plan, "  2:AGGREGATE (update finalize)\n" +
-                "  |  output: sum(11: expr), sum(18: add + 2), sum(4: t1d + 1 + 3)\n" +
+                "  |  output: sum(11: expr), sum(18: add + 2), sum((4: t1d + 1) + 3)\n" +
                 "  |  group by: \n" +
                 "  |  \n" +
                 "  1:Project\n" +
@@ -2237,13 +2266,14 @@ public class AggregateTest extends PlanTestBase {
         // for each sum(col + 1), should rewrite to sum(col) + count(col) * 1
         assertContains(plan, "  3:Project\n" +
                 "  |  output columns:\n" +
-                "  |  18 <-> [25: sum, BIGINT, true] + [26: count, BIGINT, true] * 1\n" +
-                "  |  19 <-> [27: sum, BIGINT, true] + [28: count, BIGINT, true] * 1\n" +
-                "  |  20 <-> [29: sum, BIGINT, true] + [30: count, BIGINT, true] * 1\n" +
-                "  |  21 <-> [32: sum, DOUBLE, true] + cast([33: count, BIGINT, true] as DOUBLE) * 1.0\n" +
-                "  |  22 <-> [34: sum, DOUBLE, true] + cast([35: count, BIGINT, true] as DOUBLE) * 1.0\n" +
-                "  |  23 <-> [36: sum, BIGINT, true] + [37: count, BIGINT, true] * 1\n" +
-                "  |  24 <-> [38: sum, DECIMAL128(38,2), true] + cast([39: count, BIGINT, true] as DECIMAL128(18,0)) * 1");
+                "  |  18 <-> [25: sum, BIGINT, true] + ([26: count, BIGINT, true] * 1)\n" +
+                "  |  19 <-> [27: sum, BIGINT, true] + ([28: count, BIGINT, true] * 1)\n" +
+                "  |  20 <-> [29: sum, BIGINT, true] + ([30: count, BIGINT, true] * 1)\n" +
+                "  |  21 <-> [32: sum, DOUBLE, true] + (cast([33: count, BIGINT, true] as DOUBLE) * 1.0)\n" +
+                "  |  22 <-> [34: sum, DOUBLE, true] + (cast([35: count, BIGINT, true] as DOUBLE) * 1.0)\n" +
+                "  |  23 <-> [36: sum, BIGINT, true] + ([37: count, BIGINT, true] * 1)\n" +
+                "  |  24 <-> [38: sum, DECIMAL128(38,2), true] + " +
+                "(cast([39: count, BIGINT, true] as DECIMAL128(18,0)) * 1)");
         // if a column can cast to target type safely, we can remove the implicit cast directly.
         // in this case, t1b is SMALLINT,and need to be cast to INT implicitly before calculate sum,
         // after we rewrite sum(add(cast t1b as int), 1),
@@ -2251,7 +2281,7 @@ public class AggregateTest extends PlanTestBase {
         sql = "select sum(t1b+1) from test_all_type";
         plan = getFragmentPlan(sql);
         assertContains(plan, "  2:Project\n" +
-                "  |  <slot 12> : 13: sum + 14: count * 1\n" +
+                "  |  <slot 12> : 13: sum + (14: count * 1)\n" +
                 "  |  \n" +
                 "  1:AGGREGATE (update finalize)\n" +
                 "  |  output: sum(2: t1b), count(2: t1b)\n" +
@@ -2265,7 +2295,7 @@ public class AggregateTest extends PlanTestBase {
         sql = "select sum(t1b+1+1) from test_all_type";
         plan = getFragmentPlan(sql);
         assertContains(plan, "  3:Project\n" +
-                "  |  <slot 12> : 16: sum + 17: count * 1 + 15: count * 1\n" +
+                "  |  <slot 12> : (16: sum + (17: count * 1)) + (15: count * 1)\n" +
                 "  |  \n" +
                 "  2:AGGREGATE (update finalize)\n" +
                 "  |  output: count(2: t1b), count(CAST(2: t1b AS INT) + 1), sum(2: t1b)\n" +
@@ -2280,7 +2310,8 @@ public class AggregateTest extends PlanTestBase {
         sql = "select sum(id_decimal + 1 + 2) from test_all_type";
         plan = getFragmentPlan(sql);
         assertContains(plan, "  3:Project\n" +
-                "  |  <slot 12> : 16: sum + CAST(17: count AS DECIMAL128(18,0)) * 1 + CAST(15: count AS DECIMAL128(18,0)) * 2\n" +
+                "  |  <slot 12> : (16: sum + (CAST(17: count AS DECIMAL128(18,0)) * 1)) + " +
+                "(CAST(15: count AS DECIMAL128(18,0)) * 2)\n" +
                 "  |  \n" +
                 "  2:AGGREGATE (update finalize)\n" +
                 "  |  output: count(10: id_decimal), count(CAST(10: id_decimal AS DECIMAL64(12,2)) + 1), sum(10: id_decimal)\n" +
@@ -2299,8 +2330,8 @@ public class AggregateTest extends PlanTestBase {
         assertContains(plan, "  2:Project\n" +
                 "  |  output columns:\n" +
                 "  |  13 <-> [18: sum, BIGINT, true]\n" +
-                "  |  14 <-> [18: sum, BIGINT, true] + [17: count, BIGINT, true] * 1\n" +
-                "  |  15 <-> [18: sum, BIGINT, true] + [17: count, BIGINT, true] * 2");
+                "  |  14 <-> [18: sum, BIGINT, true] + ([17: count, BIGINT, true] * 1)\n" +
+                "  |  15 <-> [18: sum, BIGINT, true] + ([17: count, BIGINT, true] * 2)");
 
         sql = "select sum(id_decimal), sum(id_decimal+1.0), sum(id_decimal+1.00), sum(id_decimal+1.000), " +
                 "sum(id_decimal+1.000000000000000000) from test_all_type";
@@ -2315,10 +2346,11 @@ public class AggregateTest extends PlanTestBase {
         assertContains(plan, "  2:Project\n" +
                 "  |  output columns:\n" +
                 "  |  15 <-> [20: sum, DECIMAL128(38,2), true]\n" +
-                "  |  16 <-> [20: sum, DECIMAL128(38,2), true] + [28: cast, DECIMAL128(18,0), true] * 1.0\n" +
-                "  |  17 <-> [20: sum, DECIMAL128(38,2), true] + [28: cast, DECIMAL128(18,0), true] * 1.00\n" +
-                "  |  18 <-> [20: sum, DECIMAL128(38,2), true] + [28: cast, DECIMAL128(18,0), true] * 1.000\n" +
-                "  |  19 <-> [20: sum, DECIMAL128(38,2), true] + [28: cast, DECIMAL128(18,0), true] * 1.000000000000000000\n" +
+                "  |  16 <-> [20: sum, DECIMAL128(38,2), true] + ([28: cast, DECIMAL128(18,0), true] * 1.0)\n" +
+                "  |  17 <-> [20: sum, DECIMAL128(38,2), true] + ([28: cast, DECIMAL128(18,0), true] * 1.00)\n" +
+                "  |  18 <-> [20: sum, DECIMAL128(38,2), true] + ([28: cast, DECIMAL128(18,0), true] * 1.000)\n" +
+                "  |  19 <-> [20: sum, DECIMAL128(38,2), true] + " +
+                "([28: cast, DECIMAL128(18,0), true] * 1.000000000000000000)\n" +
                 "  |  common expressions:\n" +
                 "  |  28 <-> cast([21: count, BIGINT, true] as DECIMAL128(18,0))");
 
@@ -2330,7 +2362,7 @@ public class AggregateTest extends PlanTestBase {
                 "  |  12 <-> [12: avg, DOUBLE, true]\n" +
                 "  |  13 <-> [13: max, SMALLINT, true]\n" +
                 "  |  14 <-> [14: sum, BIGINT, true]\n" +
-                "  |  15 <-> [14: sum, BIGINT, true] + [17: count, BIGINT, true] * 1");
+                "  |  15 <-> [14: sum, BIGINT, true] + ([17: count, BIGINT, true] * 1)");
 
         // 4. with group by key
         // if the number of agg function can be reduced after applying this rule, do it
@@ -2340,8 +2372,8 @@ public class AggregateTest extends PlanTestBase {
                 "  |  output columns:\n" +
                 "  |  3 <-> [3: t1c, INT, true]\n" +
                 "  |  13 <-> [18: sum, BIGINT, true]\n" +
-                "  |  14 <-> [18: sum, BIGINT, true] + [17: count, BIGINT, true] * 1\n" +
-                "  |  15 <-> [18: sum, BIGINT, true] + [17: count, BIGINT, true] * 2");
+                "  |  14 <-> [18: sum, BIGINT, true] + ([17: count, BIGINT, true] * 1)\n" +
+                "  |  15 <-> [18: sum, BIGINT, true] + ([17: count, BIGINT, true] * 2)");
         assertContains(plan, "  |  group by: [3: t1c, INT, true]");
         // if the number of agg function cannot be reduced after applying this rule, skip it
         sql = "select t1c, sum(t1b+1),avg(t1b) from test_all_type group by t1c";
@@ -2358,11 +2390,11 @@ public class AggregateTest extends PlanTestBase {
         assertContains(plan, "  2:Project\n" +
                 "  |  output columns:\n" +
                 "  |  3 <-> [3: t1c, INT, true]\n" +
-                "  |  14 <-> [18: sum, BIGINT, true] + [19: count, BIGINT, true] * 1\n" +
+                "  |  14 <-> [18: sum, BIGINT, true] + ([19: count, BIGINT, true] * 1)\n" +
                 "  |  16 <-> [18: sum, BIGINT, true] + 2\n" +
-                "  |  17 <-> [18: sum, BIGINT, true] + [19: count, BIGINT, true] * 2 + 1");
+                "  |  17 <-> ([18: sum, BIGINT, true] + ([19: count, BIGINT, true] * 2)) + 1");
         assertContains(plan, "  |  group by: [3: t1c, INT, true]\n" +
-                "  |  having: [18: sum, BIGINT, true] + [19: count, BIGINT, true] * 1 > 10");
+                "  |  having: [18: sum, BIGINT, true] + ([19: count, BIGINT, true] * 1) > 10");
         // 5. agg after join
         sql = "select sum(t2.t1b+1) from test_all_type as t1 join test_all_type_not_null as t2 " +
                 "on t1.t1c = t2.t1c";
@@ -2455,7 +2487,7 @@ public class AggregateTest extends PlanTestBase {
                 "  |  \n" +
                 "  1:Project\n" +
                 "  |  <slot 11> : 14: cast + rand()\n" +
-                "  |  <slot 12> : 14: cast + rand() + 1.0\n" +
+                "  |  <slot 12> : (14: cast + rand()) + 1.0\n" +
                 "  |  common expressions:\n" +
                 "  |  <slot 14> : CAST(2: t1b AS DOUBLE)");
         sql =
@@ -2483,7 +2515,7 @@ public class AggregateTest extends PlanTestBase {
                 "  1:Project\n" +
                 "  |  <slot 1> : 1: v4\n" +
                 "  |  <slot 5> : CAST(2: v5 AS LARGEINT)\n" +
-                "  |  <slot 6> : 1: v4 + 2: v5 + 3: v6");
+                "  |  <slot 6> : (1: v4 + 2: v5) + 3: v6");
         // if all group by keys are constant and the query has aggregations
         // we should reserve one key to ensure the correct result
         sql = "select 'a',count(t1b) from test_all_type where t1c>10 group by 'c'";
@@ -3327,7 +3359,7 @@ public class AggregateTest extends PlanTestBase {
         assertContains(plan, "  1:AGGREGATE (update finalize)\n" +
                 "  |  output: sum(1: v1)\n" +
                 "  |  group by: 2: v2, 3: v3\n" +
-                "  |  having: 2: v2 + 2 + 5: sum > 0");
+                "  |  having: (2: v2 + 2) + 5: sum > 0");
     }
 
     @Test
@@ -3488,7 +3520,7 @@ public class AggregateTest extends PlanTestBase {
             // '1' is the aggregated value, so it is not re-appended to the merge phase args --
             // only the remaining constant args ('2' and the separator) are carried over.
             assertContains(plan, "  2:AGGREGATE (merge finalize)\n" +
-                    "  |  output: group_concat(4: group_concat, '2', ',')\n" +
+                    "  |  output: group_concat(DISTINCT 4: group_concat, '2', ',')\n" +
                     "  |  group by: 1: v1\n" +
                     "  |  \n" +
                     "  1:AGGREGATE (update serialize)\n" +
@@ -3511,6 +3543,28 @@ public class AggregateTest extends PlanTestBase {
                     "  0:OlapScanNode");
         } finally {
             FeConstants.runningUnitTest = false;
+        }
+    }
+
+    @Test
+    public void testSplitTopNAggWithOffset() throws Exception {
+        boolean old = connectContext.getSessionVariable().isEnableSplitTopNAgg();
+        connectContext.getSessionVariable().setEnableSplitTopNAgg(true);
+        try {
+            // The inner top-N picks the first limit + offset groups, the outer top-N skips offset of them.
+            String plan = getFragmentPlan("select v1, count(distinct v2), count(*) from t0 "
+                    + "group by v1 order by 1, 2 limit 5 offset 10");
+            assertContains(plan, "equal join conjunct");
+            Assertions.assertEquals(1, StringUtils.countMatches(plan, "offset: 10"), plan);
+            assertContains(plan, "limit: 15");
+
+            // limit + offset over enable_split_topn_agg_limit: not split
+            plan = getFragmentPlan("select v1, count(distinct v2), count(*) from t0 "
+                    + "group by v1 order by 1, 2 limit 5 offset 9999");
+            assertNotContains(plan, "equal join conjunct");
+            assertContains(plan, "offset: 9999");
+        } finally {
+            connectContext.getSessionVariable().setEnableSplitTopNAgg(old);
         }
     }
 
@@ -3817,6 +3871,59 @@ public class AggregateTest extends PlanTestBase {
         } finally {
             sv.setEnableRuntimeAdaptiveDop(oldAdaptive);
             sv.setEnableSpill(oldSpill);
+        }
+    }
+
+    @Test
+    public void testLocalAggLimitIsNotAppliedBeforeHaving() throws Exception {
+        // The HAVING predicate is evaluated by the global aggregation, so a local aggregation that stops
+        // after LIMIT groups may hand over only groups that HAVING then filters out
+        int stage = connectContext.getSessionVariable().getNewPlannerAggStage();
+        boolean eliminateAgg = connectContext.getSessionVariable().isEnableEliminateAgg();
+        connectContext.getSessionVariable().setNewPlanerAggStage(2);
+        connectContext.getSessionVariable().setEnableEliminateAgg(true);
+        try {
+            // max(v1) grouped by v1 is eliminated, so the aggregation is a plain GROUP BY with a HAVING
+            String plan = getFragmentPlan("select v1 from t0 group by v1 having max(v1) = 2 limit 1");
+            assertContains(plan, "having: 1: v1 = 2");
+            assertContains(plan, "1:AGGREGATE (update serialize)\n" +
+                    "  |  STREAMING\n" +
+                    "  |  group by: 1: v1\n" +
+                    "  |  \n");
+            // without a HAVING the local aggregation still stops early
+            plan = getFragmentPlan("select v1 from t0 group by v1 limit 1");
+            assertContains(plan, "1:AGGREGATE (update serialize)\n" +
+                    "  |  STREAMING\n" +
+                    "  |  group by: 1: v1\n" +
+                    "  |  limit: 1");
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+            connectContext.getSessionVariable().setEnableEliminateAgg(eliminateAgg);
+        }
+    }
+
+    @Test
+    public void testWideAggregateKeepsOneCallPerColumn() throws Exception {
+        int width = 200;
+        String columns = IntStream.range(0, width).mapToObj(i -> ", c" + i + " bigint").collect(Collectors.joining());
+        starRocksAssert.withTable("CREATE TABLE t_wide_sum (k int NOT NULL" + columns + ") " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        try {
+            List<String> items = new ArrayList<>();
+            for (int i = 0; i < width; i++) {
+                items.add(switch (i % 3) {
+                    case 0 -> "sum(c" + i + ")";
+                    case 1 -> "SUM(C" + i + ") + 1";
+                    default -> "sum(c" + i + ") * sum(C" + i + ")";
+                });
+            }
+            String plan = getFragmentPlan("select k, " + String.join(", ", items) + ", sum(C0) + sum(c" + (width - 1) +
+                    ") from t_wide_sum group by k having sum(C3) > 0 order by sum(c7), max(C5)");
+            String expectedOutput = IntStream.range(0, width).mapToObj(i -> "sum(" + (i + 2) + ": c" + i + ")")
+                    .collect(Collectors.joining(", ")) + ", max(7: c5)";
+            assertContains(plan, "output: " + expectedOutput + "\n");
+        } finally {
+            starRocksAssert.dropTable("t_wide_sum");
         }
     }
 }

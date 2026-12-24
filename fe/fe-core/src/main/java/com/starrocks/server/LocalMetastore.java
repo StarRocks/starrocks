@@ -134,6 +134,7 @@ import com.starrocks.lake.LakeTable;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.StorageInfo;
 import com.starrocks.listener.LoadJobMVListener;
+import com.starrocks.load.PartitionUtils;
 import com.starrocks.load.pipe.PipeManager;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
@@ -628,8 +629,12 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 idToDb.put(db.getId(), db);
                 Locker locker = new Locker();
                 locker.lockDatabase(db.getId(), LockType.WRITE);
-                db.setExist(true);
-                locker.unLockDatabase(db.getId(), LockType.WRITE);
+                try {
+                    db.setExist(true);
+                    resolveRecoveredSyncMvDefinitions(db);
+                } finally {
+                    locker.unLockDatabase(db.getId(), LockType.WRITE);
+                }
 
                 try {
                     recoverMvTasks(db);
@@ -735,8 +740,25 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
 
         // add db to globalStateMgr
         replayCreateDb(db);
+        Locker locker = new Locker();
+        locker.lockDatabase(db.getId(), LockType.WRITE);
+        try {
+            resolveRecoveredSyncMvDefinitions(db);
+        } finally {
+            locker.unLockDatabase(db.getId(), LockType.WRITE);
+        }
 
         LOG.info("replay recover db[{}], name: {}", dbId, db.getOriginName());
+    }
+
+    // The synchronous MVs of a recovered database resolve once the database is registered again, as they find
+    // their database by id.
+    private static void resolveRecoveredSyncMvDefinitions(Database db) {
+        for (Table table : db.getTables()) {
+            if (table instanceof OlapTable olapTable) {
+                olapTable.resolveSyncMvDefinitions();
+            }
+        }
     }
 
     public void alterDatabaseQuota(AlterDatabaseQuotaStmt stmt) throws DdlException {
@@ -1676,30 +1698,32 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             return;
         }
 
-        // check committed txns
-        for (String partitionName : existPartitions) {
-            if (!isTempPartition) {
-                Partition partition = olapTable.getPartition(partitionName);
-                if (!clause.isForceDrop()) {
-                    if (partition != null) {
-                        if (stateMgr.getGlobalTransactionMgr()
-                                .existCommittedTxns(db.getId(), olapTable.getId(), partition.getId())) {
-                            throw new DdlException(
-                                    "There are still some transactions in the COMMITTED state waiting to be completed." +
-                                            " The partition [" + partitionName +
-                                            "] cannot be dropped. If you want to forcibly drop(cannot be recovered)," +
-                                            " please use \"DROP PARTITION <partition> FORCE\".");
-                        }
-                        // A tablet split or merge reserves its publish version without registering a transaction,
-                        // so the check above cannot see it, and a recovered partition would sit below that version.
-                        for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
-                            if (stateMgr.getTabletReshardJobMgr()
-                                    .isPhysicalPartitionReshardingLocked(olapTable, physicalPartition.getId())) {
-                                throw new DdlException("A tablet split or merge is in progress on the partition [" +
-                                        partitionName + "]. Wait until it completes, or use " +
-                                        "\"DROP PARTITION <partition> FORCE\" to drop it forcibly (cannot be recovered).");
-                            }
-                        }
+        if (!isTempPartition && !clause.isForceDrop()) {
+            List<Partition> partitions = new ArrayList<>(existPartitions.size());
+            for (String partitionName : existPartitions) {
+                partitions.add(olapTable.getPartition(partitionName));
+            }
+            // A partition dropped without FORCE can be recovered. A committed load has already taken a version of the
+            // partition, and its publish may skip the partition while the partition is dropped. The recovered partition
+            // would then miss that version, or have it visible without the data of the load.
+            Set<Long> partitionIdsWithCommittedTxn =
+                    PartitionUtils.getPartitionsWithCommittedNotVisibleTxn(dbId, tableId, partitions);
+            for (Partition partition : partitions) {
+                if (partitionIdsWithCommittedTxn.contains(partition.getId())) {
+                    throw new DdlException(
+                            "There are still some transactions in the COMMITTED state waiting to be completed." +
+                                    " The partition [" + partition.getName() +
+                                    "] cannot be dropped. If you want to forcibly drop(cannot be recovered)," +
+                                    " please use \"DROP PARTITION <partition> FORCE\".");
+                }
+                // A tablet split or merge reserves its publish version without registering a transaction,
+                // so the check above cannot see it, and a recovered partition would sit below that version.
+                for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
+                    if (stateMgr.getTabletReshardJobMgr()
+                            .isPhysicalPartitionReshardingLocked(olapTable, physicalPartition.getId())) {
+                        throw new DdlException("A tablet split or merge is in progress on the partition [" +
+                                partition.getName() + "]. Wait until it completes, or use " +
+                                "\"DROP PARTITION <partition> FORCE\" to drop it forcibly (cannot be recovered).");
                     }
                 }
             }
@@ -2515,7 +2539,7 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 if (table.isTemporaryTable()) {
                     TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
                     UUID sessionId = ((OlapTable) table).getSessionId();
-                    temporaryTableMgr.addTemporaryTable(sessionId, db.getId(), table.getName(), table.getId());
+                    temporaryTableMgr.addLoadedTemporaryTable(sessionId, db.getId(), table.getName(), table.getId());
                 }
             } finally {
                 locker.unLockDatabase(db.getId(), LockType.WRITE);
@@ -2921,14 +2945,15 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 table = db.unprotectDropTemporaryTable(tableId, isForceDrop, true);
                 UUID sessionId = ((OlapTable) table).getSessionId();
                 TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
-                temporaryTableMgr.dropTemporaryTable(sessionId, db.getId(), table.getName());
+                temporaryTableMgr.dropTemporaryTable(sessionId, db.getId(), table.getName(), tableId);
             } else {
                 table = db.unprotectDropTable(tableId, isForceDrop, true);
             }
         } finally {
             locker.unLockDatabase(db.getId(), LockType.WRITE);
         }
-        if (table != null && isForceDrop) {
+        // A temporary table is deleted on every drop, forced or not, as on the leader (Database#dropTemporaryTable).
+        if (table != null && (isForceDrop || table.isTemporaryTable())) {
             table.delete(db.getId(), true);
         }
     }
@@ -4568,6 +4593,18 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         appliers.add(() -> table.setEnableStatisticAutoCollect(enable));
     }
 
+    private void alterEnableTabletWriteLog(OlapTable table,
+                                           Map<String, String> properties,
+                                           List<Runnable> appliers) throws DdlException {
+        if (!table.isCloudNativeTable()) {
+            throw new DdlException("Property " + PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG +
+                    " can only be set for cloud native tables");
+        }
+        boolean enable = PropertyAnalyzer.analyzeBooleanPropStrictly(properties,
+                PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, false);
+        appliers.add(() -> table.setEnableTabletWriteLog(enable));
+    }
+
     private void alterCloudNativeFastSchemaEvolutionV2(OlapTable table,
                                                        Map<String, String> properties,
                                                        List<Runnable> appliers) {
@@ -4772,6 +4809,9 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         }
         if (propertiesToPersist.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT)) {
             alterEnableStatisticAutoCollect(table, properties, appliers);
+        }
+        if (propertiesToPersist.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG)) {
+            alterEnableTabletWriteLog(table, properties, appliers);
         }
         if (propertiesToPersist.containsKey(PropertyAnalyzer.PROPERTIES_CLOUD_NATIVE_FAST_SCHEMA_EVOLUTION_V2)) {
             alterCloudNativeFastSchemaEvolutionV2(table, properties, appliers);

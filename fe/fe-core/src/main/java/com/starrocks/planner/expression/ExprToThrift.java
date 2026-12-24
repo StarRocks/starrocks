@@ -79,6 +79,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.thrift.TAggregateExpr;
 import com.starrocks.thrift.TAnalyticWindow;
 import com.starrocks.thrift.TAnalyticWindowBoundary;
@@ -474,7 +475,12 @@ public final class ExprToThrift {
         public Void visitCaseWhenExpr(CaseExpr node, TExprNode msg) {
             msg.node_type = TExprNodeType.CASE_EXPR;
             msg.case_expr = new TCaseExpr(node.hasCaseExpr(), node.hasElseExpr());
-            msg.setChild_type(TypeSerializer.toThrift(node.getChild(0).getType().getPrimitiveType()));
+            Type childType = node.getChild(0).getType();
+            msg.setChild_type(TypeSerializer.toThrift(childType.getPrimitiveType()));
+            if (node.hasCaseExpr() && childType.isComplexType()) {
+                // see ExecCaseWhen.toThrift
+                msg.setChild_type_desc(TypeSerializer.toThrift(childType));
+            }
             return null;
         }
 
@@ -538,6 +544,9 @@ public final class ExprToThrift {
         public Void visitMatchExpr(MatchExpr node, TExprNode msg) {
             msg.node_type = TExprNodeType.MATCH_EXPR;
             msg.setOpcode(ExprOpcodeRegistry.getMatchOpcode(node.getMatchOperator()));
+            if (node.getGinProperties() != null) {
+                msg.setMatch_gin_properties(node.getGinProperties());
+            }
             return null;
         }
 
@@ -586,6 +595,10 @@ public final class ExprToThrift {
                         SqlModeHelper.MODE_STRUCT_CAST_BY_NAME)) {
                     msg.setCast_struct_by_name(true);
                 }
+            }
+            if (CastOperator.checksDecimalPrecision(childType, node.getType(), node.isImplicit(),
+                    msg.isCast_struct_by_name())) {
+                msg.setCast_decimal_check_precision(true);
             }
             return null;
         }

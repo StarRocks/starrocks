@@ -487,6 +487,36 @@ public class MaterializedViewAggRollupTest extends MaterializedViewTestBase {
     }
 
     @Test
+    public void testAggPushDown_HLLUnionOfCharCast() {
+        // cast(x as char(N)) keeps only N characters: its HLL does not answer a count over x, nor the reverse
+        String mv = "CREATE MATERIALIZED VIEW mv0 REFRESH MANUAL as " +
+                "select LO_ORDERDATE, LO_CUSTKEY, hll_union(hll_hash(cast(LO_SHIPMODE as char(2)))) as h\n" +
+                "from lineorder l group by LO_ORDERDATE, LO_CUSTKEY";
+        starRocksAssert.withMaterializedView(mv, () -> {
+            sql("select LO_ORDERDATE, approx_count_distinct(LO_SHIPMODE) from lineorder l group by LO_ORDERDATE")
+                    .nonMatch("mv0");
+            sql("select LO_ORDERDATE, hll_union_agg(hll_hash(LO_SHIPMODE)) from lineorder l group by LO_ORDERDATE")
+                    .nonMatch("mv0");
+            sql("select LO_ORDERDATE, approx_count_distinct(cast(LO_SHIPMODE as char(2))) " +
+                    "from lineorder l group by LO_ORDERDATE").contains("mv0");
+            sql("select LO_ORDERDATE, hll_union_agg(hll_hash(cast(LO_SHIPMODE as char(2)))) " +
+                    "from lineorder l group by LO_ORDERDATE").contains("mv0");
+        });
+
+        mv = "CREATE MATERIALIZED VIEW mv0 REFRESH MANUAL as " +
+                "select LO_ORDERDATE, LO_CUSTKEY, hll_union(hll_hash(LO_SHIPMODE)) as h\n" +
+                "from lineorder l group by LO_ORDERDATE, LO_CUSTKEY";
+        starRocksAssert.withMaterializedView(mv, () -> {
+            sql("select LO_ORDERDATE, hll_union_agg(hll_hash(cast(LO_SHIPMODE as char(2)))) " +
+                    "from lineorder l group by LO_ORDERDATE").nonMatch("mv0");
+            sql("select LO_ORDERDATE, approx_count_distinct(cast(LO_SHIPMODE as char(2))) " +
+                    "from lineorder l group by LO_ORDERDATE").nonMatch("mv0");
+            sql("select LO_ORDERDATE, hll_union_agg(hll_hash(cast(LO_SHIPMODE as varchar))) " +
+                    "from lineorder l group by LO_ORDERDATE").contains("mv0");
+        });
+    }
+
+    @Test
     public void testAggPushDown_HLLUnion2() {
         String aggArg = "case when (LO_REVENUE > 10) then 0 else LO_REVENUE end";
         String mv = String.format("CREATE MATERIALIZED VIEW mv0 REFRESH MANUAL as " +

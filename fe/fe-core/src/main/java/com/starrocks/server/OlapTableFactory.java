@@ -549,6 +549,19 @@ public class OlapTableFactory implements AbstractTableFactory {
                 }
             }
 
+            if (properties != null && properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG)) {
+                if (!table.isCloudNativeTable()) {
+                    throw new DdlException("Property " + PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG +
+                            " can only be set for cloud native tables");
+                }
+                try {
+                    table.setEnableTabletWriteLog(PropertyAnalyzer.analyzeBooleanPropStrictly(properties,
+                            PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, false));
+                } catch (SemanticException e) {
+                    throw new DdlException(e.getMessage(), e);
+                }
+            }
+
             try {
                 String forbiddenTimeRanges = PropertyAnalyzer.analyzeBaseCompactionForbiddenTimeRanges(properties);
                 CompactionControlScheduler.toQuartzExpression(forbiddenTimeRanges);
@@ -1006,9 +1019,7 @@ public class OlapTableFactory implements AbstractTableFactory {
             boolean enableFlatJson = PropertyAnalyzer.analyzeFlatJsonEnabled(properties);
 
             // Check if other flat JSON properties are set when flat_json.enable is false
-            if (!enableFlatJson && (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR) ||
-                    properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR) ||
-                    properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX))) {
+            if (!enableFlatJson && PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
                 throw new DdlException("flat JSON configuration must be set after enabling flat JSON.");
             }
 
@@ -1024,6 +1035,8 @@ public class OlapTableFactory implements AbstractTableFactory {
                     properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)
                             ? PropertyAnalyzer.analyzeFlatJsonColumnMax(properties)
                             : Config.flat_json_column_max;
+            boolean zeroNullSlots = properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS)
+                    && PropertyAnalyzer.analyzeFlatJsonZeroNullSlots(properties);
 
             // The analyzers above only read. Drop the keys they consumed, as the generic helpers
             // did, so the leftover "Unknown properties" check still passes.
@@ -1031,6 +1044,7 @@ public class OlapTableFactory implements AbstractTableFactory {
 
             FlatJsonConfig flatJsonConfig = new FlatJsonConfig(enableFlatJson, flatJsonNullFactor,
                     flatJsonSparsityFactory, flatJsonColumnMax);
+            flatJsonConfig.setZeroNullSlots(zeroNullSlots);
 
             table.setFlatJsonConfig(flatJsonConfig);
             LOG.info("create table {} set flat json config: {}", tableName, flatJsonConfig.toString());
@@ -1043,9 +1057,7 @@ public class OlapTableFactory implements AbstractTableFactory {
 
     private boolean hasFlatJsonProperties(Map<String, String> properties) {
         return properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX);
+                PropertyAnalyzer.containsFlatJsonTuningProperty(properties);
     }
 
     private void removeFlatJsonProperties(Map<String, String> properties) {
@@ -1053,5 +1065,6 @@ public class OlapTableFactory implements AbstractTableFactory {
         properties.remove(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR);
         properties.remove(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR);
         properties.remove(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX);
+        properties.remove(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS);
     }
 }

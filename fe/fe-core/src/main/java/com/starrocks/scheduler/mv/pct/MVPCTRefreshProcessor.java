@@ -47,6 +47,7 @@ import com.starrocks.scheduler.TaskRunBuilder;
 import com.starrocks.scheduler.TaskRunContext;
 import com.starrocks.scheduler.mv.BaseTableSnapshotInfo;
 import com.starrocks.scheduler.mv.MVRefreshExecutor;
+import com.starrocks.scheduler.mv.MVRefreshPinState;
 import com.starrocks.scheduler.mv.MVRefreshProcessor;
 import com.starrocks.scheduler.mv.MVVersionManager;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
@@ -111,9 +112,14 @@ public final class MVPCTRefreshProcessor extends MVRefreshProcessor {
         super(db, mv, mvContext, mvEntity, refreshMode, MVPCTRefreshProcessor.class);
     }
 
-    private Runnable beforePartitionAlignHook;
+    @FunctionalInterface
+    public interface PartitionAlignHook {
+        void run() throws LockTimeoutException;
+    }
 
-    public void setBeforePartitionAlignHook(Runnable beforePartitionAlignHook) {
+    private PartitionAlignHook beforePartitionAlignHook;
+
+    public void setBeforePartitionAlignHook(PartitionAlignHook beforePartitionAlignHook) {
         this.beforePartitionAlignHook = beforePartitionAlignHook;
     }
 
@@ -122,8 +128,8 @@ public final class MVPCTRefreshProcessor extends MVRefreshProcessor {
      * the same frozen snapshot.
      */
     @Override
-    public void freezeSnapshotBeforePartitionAlign() {
-        final Runnable hook = this.beforePartitionAlignHook;
+    public void freezeSnapshotBeforePartitionAlign() throws LockTimeoutException {
+        final PartitionAlignHook hook = this.beforePartitionAlignHook;
         this.beforePartitionAlignHook = null;
         if (hook != null) {
             hook.run();
@@ -507,12 +513,18 @@ public final class MVPCTRefreshProcessor extends MVRefreshProcessor {
         // Clear only if we still own it (defence-in-depth behind the early-SKIP in
         // getProcessExecPlan); otherwise a stale batch would wipe a newer job's pending state.
         if (isLastBatch) {
-            MaterializedView.AsyncRefreshContext ctxAfter = mv.getRefreshScheme().getAsyncRefreshContext();
-            if (ownsPinningState(ctxAfter, startTaskRunId)) {
-                ctxAfter.clearTempBaseTableInfoTvrDeltaState();
-            } else {
-                logger.warn("Skip clearTempBaseTableInfoTvrDeltaState: pinning owner={}, startTaskRunId={}",
-                        ctxAfter.getTempTvrOwnerStartTaskRunId(), startTaskRunId);
+            try {
+                MVRefreshPinState.updateTempTvrState(mv, ctxAfter -> {
+                    if (ownsPinningState(ctxAfter, startTaskRunId)) {
+                        ctxAfter.clearTempBaseTableInfoTvrDeltaState();
+                    } else {
+                        logger.warn("Skip clearTempBaseTableInfoTvrDeltaState: pinning owner={}, startTaskRunId={}",
+                                ctxAfter.getTempTvrOwnerStartTaskRunId(), startTaskRunId);
+                    }
+                });
+            } catch (LockTimeoutException e) {
+                // The write is committed; a slot left owned is what a run that fails after its write leaves too.
+                logger.warn("Skip clearTempBaseTableInfoTvrDeltaState: {}", e.getMessage());
             }
         }
     }

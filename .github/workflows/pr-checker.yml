@@ -62,7 +62,7 @@ jobs:
   backport-assign:
     needs: sync-checker
     if: needs.sync-checker.outputs.BACKPORT_SOURCE_PR != ''
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK_CHECK || '["self-hosted","quick"]') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REPO: ${{ github.repository }}
@@ -144,7 +144,7 @@ jobs:
   # new or retired release branch needs no workflow edit. The static list is the fallback when
   # the map cannot be read.
   backport-versions:
-    runs-on: [ self-hosted, quick ]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK_CHECK || '["self-hosted","quick"]') }}
     outputs:
       versions: ${{ steps.map.outputs.versions || '["4.2", "4.1", "4.0"]' }}
     steps:
@@ -353,7 +353,7 @@ jobs:
           merge-method: squash
 
   changelist-check:
-    runs-on: [self-hosted, normal]
+    runs-on: ${{ fromJSON(vars.RUNNER_NORMAL_CHECK || '["self-hosted","normal"]') }}
     if: >
       (github.event.action == 'opened' || github.event.action == 'synchronize') &&
       !contains(github.event.pull_request.title, 'cherry-pick') &&
@@ -372,7 +372,7 @@ jobs:
     # Deliberately NOT exempted for backport / cherry-pick PRs the way changelist-check
     # is: an automated backport that hits a conflict and commits its own markers is
     # exactly the case this gate exists for.
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK_CHECK || '["self-hosted","quick"]') }}
     env:
       REPO: ${{ github.repository }}
       PR_NUMBER: ${{ github.event.number }}

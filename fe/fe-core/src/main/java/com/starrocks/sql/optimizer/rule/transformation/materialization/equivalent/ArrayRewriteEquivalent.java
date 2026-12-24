@@ -24,6 +24,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -136,9 +137,23 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
         return finishArrayAggregate(rollup, call, compareMode, mapped);
     }
 
-    CallOperator makeNoRollupAggFunc(ScalarOperator replace, CallOperator call,
-                                   Function.CompareMode compareMode, String mapped) {
-        return finishArrayAggregate(replace, call, compareMode, mapped);
+    ScalarOperator makeNoRollupAggFunc(ScalarOperator replace, CallOperator call,
+                                         Function.CompareMode compareMode, String mapped) {
+        CallOperator mappedCall = finishArrayAggregate(replace, call, compareMode, mapped);
+        if (mappedCall == null || mappedCall.getType().equals(call.getType())) {
+            return mappedCall;
+        }
+        return new CastOperator(call.getType(), mappedCall, true);
+    }
+
+    /**
+     * array_length returns INT while count returns BIGINT: type the mapped call as what it really returns, or
+     * BE reads its INT result as a BIGINT. array_sum's integer and floating results already match sum's, and
+     * its decimal result takes the precision of the query's sum.
+     */
+    private static Type getMappedType(CallOperator call, Function mapped) {
+        Type returnType = mapped.getReturnType();
+        return returnType.isDecimalV3() ? call.getType() : returnType;
     }
 
     private CallOperator finishArrayAggregate(ScalarOperator array, CallOperator call,
@@ -160,7 +175,7 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
             array = new CallOperator(FunctionSet.ARRAY_REMOVE, array.getType(),
                     Lists.newArrayList(array, ConstantOperator.createNull(elementType)), remove);
         }
-        return new CallOperator(mapped, call.getType(), Lists.newArrayList(array), replaced);
+        return new CallOperator(mapped, getMappedType(call, replaced), Lists.newArrayList(array), replaced);
     }
 
     @Override

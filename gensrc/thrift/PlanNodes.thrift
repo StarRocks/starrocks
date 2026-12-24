@@ -345,6 +345,13 @@ struct TBrokerScanRangeParams {
     // Flexible partial update: the plan carries the hidden "__cset__" slot and the JSON scanner must fill
     // it with each row's column-set id. Set only when FE planned the load as a flexible partial update.
     300: optional bool flexible_partial_update
+
+    // Flexible partial update: destination slot id -> the source slots read by the `columns` mapping expression
+    // that computes it. A row updates the column only when it carries every one of these source columns; an
+    // empty list (an expression that reads none) is carried by every row. "__op" is listed when mapped, for its
+    // source slots, but is never a column of a row's set. A destination copied from a source slot is in
+    // dest_sid_to_src_sid_without_trans instead. Only set when flexible_partial_update is.
+    302: optional map<Types.TSlotId, list<Types.TSlotId>> flexible_dest_sid_to_src_sids
 }
 
 // The Kafka partitions that one instance of a routine load round consumes in the coordinated execution mode. The BE
@@ -448,7 +455,7 @@ struct TPaimonDeletionFile {
 // original index segment's offset, which may differ from the task's lower bound.
 struct TPaimonGlobalIndexFile {
     1: optional i32 field_id
-    2: optional string field_type
+    2: optional string deprecated_field_type // v5 only. v6 binds the key type once per field.
     3: optional string path
     4: optional i64 file_size
     5: optional i64 row_range_from
@@ -456,17 +463,50 @@ struct TPaimonGlobalIndexFile {
     7: optional binary metadata
 }
 
-// Versioned request for one Paimon Global Index shard. Keep this typed instead
-// of adding loosely related fields directly to THdfsScanRange so FE/BE skew is
-// detected before an index reader is opened.
+enum TPaimonGlobalIndexRequestKind {
+    SCALAR = 0,
+    ANN = 1
+}
+
+enum TPaimonVectorMetricType {
+    L2_DISTANCE = 0,
+    COSINE_SIMILARITY = 1,
+    INNER_PRODUCT = 2
+}
+
+struct TPaimonGlobalIndexFieldBinding {
+    1: optional i32 field_id
+    2: optional string field_type
+}
+
+struct TPaimonGlobalIndexVectorQuery {
+    1: optional i32 field_id
+    2: optional string field_name
+    3: optional TPaimonVectorMetricType metric_type
+    4: optional binary query_vector_f32_le
+    5: optional i32 k
+}
+
+struct TPaimonGlobalIndexRequest {
+    // Covers execution semantics and the binary result layout as well as the request.
+    1: optional i32 version
+    2: optional i64 result_bytes_limit
+    3: optional TPaimonGlobalIndexRequestKind kind
+    // Compact ScalarOperator JSON produced by PaimonIndexPredicateSerializer.
+    4: optional string predicate_json
+    5: optional map<string, TPaimonGlobalIndexFieldBinding> indexes
+    6: optional TPaimonGlobalIndexVectorQuery vector
+}
+
+// v6 sends only shard-local data. Older FEs send the v5 scalar request on each shard.
 struct TPaimonGlobalIndexScanRange {
-    1: optional i32 protocol_version
+    1: optional i32 deprecated_protocol_version
     2: optional i32 shard_id
     3: optional i64 range_from
     4: optional i64 range_to
-    5: optional string query_json
-    6: optional string table_path
-    7: optional i64 snapshot_id
+    5: optional string deprecated_query_json
+    6: optional string deprecated_table_path
+    7: optional i64 deprecated_snapshot_id
     8: optional list<TPaimonGlobalIndexFile> index_files
 }
 
@@ -1590,6 +1630,7 @@ struct THdfsScanNode {
     // while some BE/CN runs another build.
     30: optional string iceberg_metadata_payload
     31: optional string iceberg_predicate_json
+    32: optional TPaimonGlobalIndexRequest paimon_global_index_request
 }
 
 struct TProjectNode {

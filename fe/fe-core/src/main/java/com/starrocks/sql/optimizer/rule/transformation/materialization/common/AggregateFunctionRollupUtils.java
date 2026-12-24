@@ -26,6 +26,7 @@ import com.starrocks.catalog.combinator.AggStateUnionCombinator;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -126,18 +127,30 @@ public class AggregateFunctionRollupUtils {
         return false;
     }
 
-    public static ScalarOperator genRollupProject(CallOperator aggCall, ColumnRefOperator oldColRef,
+    /**
+     * Project the rolled-up result as the query's aggregate: cast a scalar rollup back to the aggregate's type,
+     * and wrap the rollup of a count in `coalesce(..., 0)` when the query has no group-by keys.
+     * @param aggCall the original aggregate of the query
+     * @param rollup the rolled-up result: the new aggregate's column ref, or a scalar function over it
+     *               such as array_length(array_unique_agg(...)) for count(distinct)
+     */
+    public static ScalarOperator genRollupProject(CallOperator aggCall, ScalarOperator rollup,
                                                   boolean hasGroupByKeys) {
+        // array_length(...), the rollup of count(distinct), returns INT for a BIGINT count
+        if (rollup instanceof CallOperator && !rollup.getType().equals(aggCall.getType())) {
+            rollup = new CastOperator(aggCall.getType(), rollup, true);
+        }
         if (!hasGroupByKeys && aggCall.getFnName().equals(FunctionSet.COUNT)) {
             // NOTE: This can only happen when query has no group-by keys.
-            // The behavior is different between count(NULL) and sum(NULL),  count(NULL) = 0, sum(NULL) = NULL.
-            // Add `coalesce(count_col, 0)` to avoid return NULL instead of 0 for count rollup.
-            List<ScalarOperator> args = Arrays.asList(oldColRef, ConstantOperator.createBigint(0L));
+            // A scalar aggregate returns one row even over no input: count returns 0 there, but its rollup
+            // (sum(count_col), array_length(array_unique_agg(...)), ...) returns NULL.
+            // Add `coalesce(rollup, 0)` to avoid return NULL instead of 0 for count rollup.
+            List<ScalarOperator> args = Arrays.asList(rollup, ConstantOperator.createBigint(0L));
             Type[] argTypes = args.stream().map(a -> a.getType()).toArray(Type[]::new);
             return new CallOperator(FunctionSet.COALESCE, aggCall.getType(), args,
                     ExprUtils.getBuiltinFunction(FunctionSet.COALESCE, argTypes, IS_NONSTRICT_SUPERTYPE_OF));
         } else {
-            return oldColRef;
+            return rollup;
         }
     }
 

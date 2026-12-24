@@ -147,7 +147,7 @@ ColumnReader::~ColumnReader() {
 
 Status ColumnReader::_init(ColumnMetaPB* meta, const TabletColumn* column) {
     _column_type = static_cast<LogicalType>(meta->type());
-    if (_column_type == TYPE_GEOGRAPHY || _column_type == TYPE_GEOMETRY) {
+    if (is_geo_type(_column_type)) {
         const auto* descriptor = column == nullptr ? nullptr : column->geo_descriptor();
         if (descriptor == nullptr) {
             return Status::InvalidArgument("Missing GEO descriptor in the storage schema");
@@ -254,6 +254,16 @@ Status ColumnReader::_init(ColumnMetaPB* meta, const TabletColumn* column) {
                 break;
             case BUILTIN_INVERTED_INDEX:
                 _builtin_inverted_index_meta.reset(index_meta->release_builtin_inverted_index());
+                if (_builtin_inverted_index_meta->has_bitmap_index()) {
+                    IndexRootPages gin_roots;
+                    set_bitmap_index_root_pages(_builtin_inverted_index_meta->bitmap_index(), &gin_roots);
+                    _index_root_pages.gin_dict_value = gin_roots.bitmap_dict_value;
+                    _index_root_pages.gin_dict_value_root_is_data = gin_roots.bitmap_dict_value_root_is_data;
+                    _index_root_pages.gin_dict_ordinal = gin_roots.bitmap_dict_ordinal;
+                    _index_root_pages.gin_dict_ordinal_root_is_data = gin_roots.bitmap_dict_ordinal_root_is_data;
+                    _index_root_pages.gin_bitmap_ordinal = gin_roots.bitmap_ordinal;
+                    _index_root_pages.gin_bitmap_ordinal_root_is_data = gin_roots.bitmap_ordinal_root_is_data;
+                }
                 MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker(),
                                          _builtin_inverted_index_meta->SpaceUsedLong());
                 _meta_mem_usage.fetch_add(_builtin_inverted_index_meta->SpaceUsedLong(), std::memory_order_relaxed);
@@ -957,6 +967,9 @@ Status ColumnReader::_load_inverted_index(const std::shared_ptr<TabletIndex>& in
                                                     meta_bytes);
                            _builtin_inverted_index_meta.reset();
                            _update_mem_usage_after_load(meta_bytes, builtin_inverted_index->mem_usage());
+                           // The ngram index is loaded later, by the first wildcard query.
+                           builtin_inverted_index->set_ngram_load_callback(
+                                   [this](size_t bytes) { _update_mem_usage_after_load(0, bytes); });
                        }
                        return Status::OK();
                    })

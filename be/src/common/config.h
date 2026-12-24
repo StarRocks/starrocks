@@ -630,6 +630,16 @@ CONF_mInt64(pk_index_parallel_compaction_task_split_threshold_bytes, "33554432")
 // Target file size for primary key index in shared-data mode.
 // Default is 64MB.
 CONF_mInt64(pk_index_target_file_size, "67108864");
+// Bloom filter bits per key of the sstables that a large shared-data primary key index compaction writes: one that
+// merges the base level, or whose inputs are at least a quarter of the tablet's index bytes. Those filesets hold most
+// keys, so their filters take most of the resident index memory. A lower value saves memory and raises the false
+// positive rate, so lookups of keys that do not exist (inserts, deletes of missing keys) read more blocks; 8 saves
+// about 18% of the filter memory. Smaller compaction outputs and memtable flushes always use 10.
+CONF_mInt32(pk_index_large_sstable_bloom_filter_bits_per_key, "10");
+// Prefix-compress the index block of new shared-data primary key index sstables (restart interval 16 instead of 1).
+// It shrinks the index block that stays in memory; a lookup of a key that is not in the sstable costs a little more.
+// Readers of every version accept both layouts.
+CONF_mBool(enable_pk_index_sstable_index_block_prefix_compression, "false");
 // Compaction score ratio for primary key index in shared-data mode.
 // E.g. if we have N fileset, the compaction score will be N * pk_index_compaction_score_ratio
 // Default is 1.5.
@@ -704,6 +714,24 @@ CONF_mInt64(size_tiered_level_num, "7");
 CONF_mBool(chaos_test_enable_random_compaction_strategy, "false");
 
 CONF_Bool(enable_check_string_lengths, "true");
+
+// Whether a load rejects a row whose CHAR value holds a byte other than NUL after a NUL byte, such as 'b\0x'. A CHAR
+// value ends at its first NUL. When false, the load keeps the bytes before the first NUL and drops the others. NUL bytes
+// alone after the first NUL are accepted and dropped either way. Covers the loads that write through the table sink
+// (INSERT, Stream Load, Broker Load, Routine Load, FILES() and pipes), not Spark Load. The sink reads the value once per
+// chunk, so a change applies to the chunks validated after it, including chunks of loads that are running.
+CONF_mBool(enable_check_char_bytes_after_nul, "false");
+
+// Whether the CSV reader uses SIMD compares to split rows into fields: to find the column delimiters of a row when the
+// column delimiter is one character, and, when an enclose or escape character is set, to skip the bytes of a field that
+// are none of the delimiter, enclose and escape characters. When false it uses one memchr per field, or looks at one
+// byte at a time when an enclose or escape character is set. Rows of long fields, 256 bytes a field and more, are split
+// with one memchr per field whatever the value: that is the faster way for them. Only the speed differs: the parsed
+// rows are the same either way. This covers CSV data in loading and in queries on files, and Hive text files that set
+// neither an enclose nor an escape character (with one set, Hive text files are split by other code, which this does
+// not change). A change applies to readers created after it, that is, to files and Stream Load pipes opened from then
+// on.
+CONF_mBool(enable_simd_csv, "true");
 
 // Max row source mask memory bytes, default is 200M.
 // Should be smaller than compaction_mem_limit.
@@ -2511,6 +2539,9 @@ CONF_Int64(local_exchange_buffer_mem_limit_per_driver, "134217728"); // 128MB
 CONF_mBool(local_exchange_buffer_mem_limit_by_consumer_dop, "true");
 // only used for test. default: 128M
 CONF_mInt64(streaming_agg_limited_memory_size, "134217728");
+// Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted, instead of
+// outputting the whole hash set after all input arrived. Only without LIMIT, HAVING, spill and query cache.
+CONF_mBool(enable_distinct_agg_output_new_keys, "true");
 // mem limit for partition hash join probe side buffer
 CONF_mInt64(partition_hash_join_probe_limit_size, "134217728");
 // pipeline streaming aggregate chunk buffer size
@@ -2728,6 +2759,11 @@ CONF_mInt32(config_tenann_default_build_threshold, "0");
 // Set to true to enable socket_keepalive option in brpc
 CONF_mBool(brpc_socket_keepalive, "false");
 CONF_mBool(apply_del_vec_after_all_index_filter, "true");
+// Convert a roaring bitmap such as a delete vector to row ranges by reading CRoaring's containers directly
+// (roaring2range). That depends on CRoaring's internal container layout. false falls back to CRoaring's public
+// iterator: the same result, but every row is decoded. Turn it off if the container walk is suspected to be wrong,
+// for example after a CRoaring upgrade.
+CONF_mBool(enable_roaring_container_walk, "true");
 
 // connector sink memory watermark
 CONF_mDouble(connector_sink_mem_high_watermark_ratio, "0.3");
@@ -2918,7 +2954,8 @@ CONF_Int32(compaction_parallel_merge_init_threads, "16");
 // this pool, so increasing the count can increase CPU and memory contention as well as IO concurrency.
 CONF_Int32(compaction_parallel_merge_init_pool_threads, "64");
 
-// Enable tablet write log tracking for write amplification analysis
+// Enable tablet write log tracking for write amplification analysis, for every table on this node. A single
+// table is tracked with its enable_tablet_write_log property, whatever this config says.
 CONF_mBool(enable_tablet_write_log, "false");
 // Maximum number of log entries to keep in memory buffer (per CN/BE)
 CONF_mInt32(tablet_write_log_buffer_size, "100000");

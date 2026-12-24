@@ -373,7 +373,7 @@ actualRows=0, avgRowSize=33.0
 cardinality: 133500
 column statistics:
 * P_PARTKEY-->[1.0, 2.0E7, 0.0, 8.0, 133500.0] ESTIMATE
-* P_TYPE-->[-Infinity, Infinity, 0.0, 25.0, 150.0] MCV: [[ECONOMY ANODIZED STEEL:133500]] ESTIMATE
+* P_TYPE-->[-Infinity, Infinity, 0.0, 25.0, 1.0] MCV: [[ECONOMY ANODIZED STEEL:133500]] ESTIMATE
 
 PLAN FRAGMENT 8(F02)
 

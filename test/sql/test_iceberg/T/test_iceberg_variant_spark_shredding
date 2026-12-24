@@ -5,7 +5,7 @@
 -- be/test/formats/parquet/test_data/variant_spark/ (gen_variant_spark.sh); expected_variant_spark.tsv there
 -- holds Spark's answers for the per-path query below. Every query must return the same rows on all tables.
 
-function: create_iceberg_catalog("iceberg_variant_spark_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_variant_spark_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/warehouse/"})
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/warehouse/db > /dev/null
 shell: ${storage_cli} cp -r ../be/test/formats/parquet/test_data/variant_spark/ ${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/ --include "*.parquet" > /dev/null
 

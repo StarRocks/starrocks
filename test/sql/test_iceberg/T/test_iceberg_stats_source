@@ -1,15 +1,8 @@
 -- name: test_iceberg_stats_source
-create external catalog iceberg_stats_source_${uuid0} PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_stats_source_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 create database iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/iceberg_stats_source_${uuid0}/test_iceberg_stats_source/${uuid0}"
+    "location" = "${storage_root}/iceberg_stats_source_${uuid0}/test_iceberg_stats_source/${uuid0}"
 );
 
 create table iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1 (
@@ -29,16 +22,24 @@ set disable_table_stats_from_metadata_for_single_table = false;
 function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'TABLE_METADATA')
 
 -- Case 2: after an explicit analyze, the default hybrid policy still takes the row count from the file-level
--- metadata of the snapshot read (with the value distribution from ANALYZE), so StatsSource stays TABLE_METADATA.
+-- metadata of the snapshot read and the value distribution from ANALYZE: StatsSource is TABLE_METADATA_WITH_ANALYZE.
 [UC] analyze table iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1;
-function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'TABLE_METADATA')
+-- The ANALYZE statistics reach the optimizer through an asynchronously loaded cache: wait until a plan uses them.
+function: wait_plan_contains('costs select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 'stats source: TABLE_METADATA_WITH_ANALYZE')
+function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'TABLE_METADATA_WITH_ANALYZE')
 
--- Case 3: with metadata stats disabled for single-table queries, hybrid falls back to the ANALYZE statistics.
+-- Case 3: with metadata stats disabled for single-table queries, a single-table query still takes the row count from
+-- the background partition summary once it is built (it costs nothing to read): wait until it is.
 set disable_table_stats_from_metadata_for_single_table = true;
-function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'ANALYZE')
+function: wait_plan_contains('costs select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 'stats source: TABLE_METADATA_WITH_ANALYZE')
+function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'TABLE_METADATA_WITH_ANALYZE')
+
+-- Case 4: the deprecated enable_iceberg_metadata_count is accepted and ignored: the count is still used.
+set enable_iceberg_metadata_count = false;
+function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'TABLE_METADATA_WITH_ANALYZE')
 
 drop table iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1 force;
 drop database iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0};
 drop catalog iceberg_stats_source_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/iceberg_stats_source_${uuid0}/test_iceberg_stats_source/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/iceberg_stats_source_${uuid0}/test_iceberg_stats_source/${uuid0} >/dev/null || echo "exit 0" >/dev/null

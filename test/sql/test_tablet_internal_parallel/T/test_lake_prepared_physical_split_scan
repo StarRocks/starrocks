@@ -105,9 +105,10 @@ select k2, count(*) from t group by k2 order by k2;
 select k, k2 from t order by k limit 5;
 select count(*) from t join ds8 on t.k2 = ds8.id;
 
--- Restore the split-tuning BE configs to their defaults.
-function: update_be_config('tablet_internal_parallel_min_splitted_scan_rows', '16384')
-function: update_be_config('tablet_internal_parallel_max_splitted_scan_rows', '1048576')
-function: update_be_config('lake_tablet_rows_splitted_ratio', '1.5')
-
-drop database db_${uuid0};
+-- Restore the split-tuning BE configs to their defaults even if an assertion fails above.
+CLEANUP {
+    function: update_be_config('tablet_internal_parallel_min_splitted_scan_rows', '16384')
+    function: update_be_config('tablet_internal_parallel_max_splitted_scan_rows', '1048576')
+    function: update_be_config('lake_tablet_rows_splitted_ratio', '1.5')
+    drop database if exists db_${uuid0} force;
+} END CLEANUP

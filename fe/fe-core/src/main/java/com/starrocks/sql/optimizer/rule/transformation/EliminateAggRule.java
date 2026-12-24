@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
+import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.ast.expression.ExprUtils;
@@ -37,6 +38,7 @@ import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.type.Type;
+import com.starrocks.type.VarcharType;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -119,11 +121,13 @@ public class EliminateAggRule extends TransformationRule {
     public List<OptExpression> transform(OptExpression input, OptimizerContext context) {
         LogicalAggregationOperator aggOp = input.getOp().cast();
 
+        long groupConcatMaxLen = context.getSessionVariable().getGroupConcatMaxLen();
         Map<ColumnRefOperator, ScalarOperator> newProjectMap = new HashMap<>();
         for (Map.Entry<ColumnRefOperator, CallOperator> entry : aggOp.getAggregations().entrySet()) {
             ColumnRefOperator aggColumnRef = entry.getKey();
             CallOperator callOperator = entry.getValue();
-            ScalarOperator newOperator = handleAggregationFunction(callOperator.getFnName(), callOperator);
+            ScalarOperator newOperator =
+                    handleAggregationFunction(callOperator.getFnName(), callOperator, groupConcatMaxLen);
             newProjectMap.put(aggColumnRef, newOperator);
         }
         aggOp.getGroupingKeys().forEach(ref -> newProjectMap.put(ref, ref));
@@ -137,13 +141,16 @@ public class EliminateAggRule extends TransformationRule {
         return List.of(OptExpression.create(newProjectOp, input.inputAt(0)));
     }
 
-    private ScalarOperator handleAggregationFunction(String fnName, CallOperator callOperator) {
+    private ScalarOperator handleAggregationFunction(String fnName, CallOperator callOperator,
+                                                     long groupConcatMaxLen) {
         if (fnName.equals(FunctionSet.COUNT)) {
             return rewriteCountFunction(callOperator);
         } else if (fnName.equals(FunctionSet.SUM) || fnName.equals(FunctionSet.AVG) ||
                 fnName.equals(FunctionSet.FIRST_VALUE) || fnName.equals(FunctionSet.MAX) ||
-                fnName.equals(FunctionSet.MIN) || fnName.equals(FunctionSet.GROUP_CONCAT)) {
+                fnName.equals(FunctionSet.MIN)) {
             return rewriteNormalFunction(callOperator);
+        } else if (fnName.equals(FunctionSet.GROUP_CONCAT)) {
+            return rewriteGroupConcatFunction(callOperator, groupConcatMaxLen);
         }
         return callOperator;
     }
@@ -173,6 +180,30 @@ public class EliminateAggRule extends TransformationRule {
     private ScalarOperator rewriteNormalFunction(CallOperator callOperator) {
         ScalarOperator argument = callOperator.getArguments().get(0);
         return rewriteCastFunction(callOperator.getType(), argument);
+    }
+
+    // group_concat(e1, ..., en, separator [ORDER BY o1, ...]) skips a row in which any of e1..en is NULL and
+    // concatenates e1..en of a row with nothing in between; the separator only goes between rows and the
+    // ORDER BY items only order the rows. It stops at group_concat_max_len bytes without cutting a UTF-8
+    // character, even for a single row. __group_concat_truncate(max_len, e1, ..., en) does exactly that for one
+    // row, without building the whole concatenation first.
+    private ScalarOperator rewriteGroupConcatFunction(CallOperator callOperator, long groupConcatMaxLen) {
+        int orderByNum = 0;
+        if (callOperator.getFunction() instanceof AggregateFunction aggFn && aggFn.getIsAscOrder() != null) {
+            orderByNum = aggFn.getIsAscOrder().size();
+        }
+        int outputNum = callOperator.getArguments().size() - orderByNum - 1;
+
+        List<ScalarOperator> args = new ArrayList<>(outputNum + 1);
+        args.add(ConstantOperator.createBigint(groupConcatMaxLen));
+        callOperator.getArguments().subList(0, outputNum).stream()
+                .map(arg -> rewriteCastFunction(VarcharType.VARCHAR, arg))
+                .forEach(args::add);
+        Type[] argTypes = args.stream().map(ScalarOperator::getType).toArray(Type[]::new);
+        Function fn = ExprUtils.getBuiltinFunction(FunctionSet.GROUP_CONCAT_TRUNCATE, argTypes,
+                Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+        CallOperator truncate = new CallOperator(FunctionSet.GROUP_CONCAT_TRUNCATE, VarcharType.VARCHAR, args, fn);
+        return rewriteCastFunction(callOperator.getType(), truncate);
     }
 
     private ScalarOperator rewriteCastFunction(Type outType, ScalarOperator func) {

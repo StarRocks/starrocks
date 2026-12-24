@@ -24,6 +24,7 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
+import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.load.EtlStatus;
@@ -228,14 +229,25 @@ public class StatisticsCollectionTrigger {
                     if (table.isTemporaryTable()) {
                         statsConnectCtx.setSessionId(((OlapTable) table).getSessionId());
                     }
-                    StatisticsCollectJob job = StatisticsCollectJobFactory.buildStatisticsCollectJob(db, table,
-                            new ArrayList<>(partitionIds), null, null,
-                            analyzeType, StatsConstants.ScheduleType.ONCE,
-                            analyzeStatus.getProperties(), List.of(), List.of(), false);
+                    // Broker Load submits this task before the publisher applies the visible versions.
+                    // Take a READ lock on the worker so the sampler cannot see the still-empty partition.
+                    boolean waitForPublish = txnState != null && !useLock;
+                    StatisticsCollectJob job;
+                    try (AutoCloseableLock ignored = waitForPublish
+                            ? new AutoCloseableLock(db.getId(), table.getId(), LockType.READ) : null) {
+                        job = StatisticsCollectJobFactory.buildStatisticsCollectJob(db, table,
+                                new ArrayList<>(partitionIds), null, null,
+                                analyzeType, StatsConstants.ScheduleType.ONCE,
+                                analyzeStatus.getProperties(), List.of(), List.of(), false);
+                    }
                     if (!partitionTabletRowCounts.isEmpty()) {
                         job.setPartitionTabletRowCounts(partitionTabletRowCounts);
                     }
 
+                    if (dmlType == DmlType.INSERT_OVERWRITE || dmlType == DmlType.INSERT_INTO
+                            || dmlType == DmlType.UPDATE) {
+                        job.markFirstLoadRowCountScope();
+                    }
                     statisticExecutor.collectStatistics(statsConnectCtx, job, analyzeStatus, false,
                             true /* resetWarehouse */);
                     if (dmlType == DmlType.INSERT_OVERWRITE && overwriteJobStats != null) {
@@ -333,8 +345,14 @@ public class StatisticsCollectionTrigger {
                     partitionIds.add(partitionId);
                     putTabletRowCounts(partitionTabletRowCounts, partitionId, tabletStats);
                 } else if (dmlType == DmlType.INSERT_INTO) {
-                    // For INSERT, only consider the first load of a partition
-                    if (partitionCommitInfo.getVersion() == Partition.PARTITION_INIT_VERSION + 1) {
+                    // Pre-splitting advances the partition version without consuming a data version.
+                    // Use this commit's data version because a later load may already be visible.
+                    long dataVersion = partitionCommitInfo.getDataVersion();
+                    if (dataVersion == 0) {
+                        // Older commit records may lack a data version.
+                        dataVersion = partitionCommitInfo.getVersion();
+                    }
+                    if (dataVersion == Partition.PARTITION_INIT_VERSION + 1) {
                         partitionIds.add(partitionId);
                         putTabletRowCounts(partitionTabletRowCounts, partitionId, tabletStats);
                     }

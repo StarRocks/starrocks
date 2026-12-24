@@ -428,7 +428,12 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
                                 .orElseGet(() -> child.getRowOutputInfo().getColumnRefMap().entrySet()
                                         .stream().collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getKey)));
 
-                pushDownDistinctArgs.forEach((k, v) -> childColRefMap.put(v, k));
+                // The arguments read the output of the child, but its projection is evaluated over the input of the
+                // child; when the child has a projection, express them in its input first
+                ReplaceColumnRefRewriter childOutputRewriter = child.getOp().getProjection() == null ? null :
+                        new ReplaceColumnRefRewriter(Maps.newHashMap(childColRefMap));
+                pushDownDistinctArgs.forEach((k, v) -> childColRefMap.put(v,
+                        childOutputRewriter == null ? k : childOutputRewriter.rewrite(k)));
                 child.getOp().setProjection(new Projection(childColRefMap));
             }
 
@@ -592,7 +597,11 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
                     groupBy.stream().map(replaceRewriter::rewrite).map(expr -> (ColumnRefOperator) expr)
                             .collect(Collectors.toList());
 
-            groupByColumnRefs.add((ColumnRefOperator) replaceRewriter.rewrite(result.distinctColRef));
+            ColumnRefOperator distinctColRef = (ColumnRefOperator) replaceRewriter.rewrite(result.distinctColRef);
+            // the DISTINCT argument may itself be a window key (the same expression shares one column ref)
+            if (!groupByColumnRefs.contains(distinctColRef)) {
+                groupByColumnRefs.add(distinctColRef);
+            }
 
             LogicalCTEConsumeOperator cteConsumeOp = new LogicalCTEConsumeOperator(cteId, cteConsumeOutputColumnRefMap);
             LogicalAggregationOperator distinctOp1 =
@@ -641,7 +650,7 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
             newPartitionExprs.forEach(e -> joinColumnRefs.add((ColumnRefOperator) e));
             newOrderByElements.forEach(e -> joinColumnRefs.add(e.getColumnRef()));
 
-            List<ScalarOperator> eqConjuncts = joinColumnRefs.stream()
+            List<ScalarOperator> eqConjuncts = joinColumnRefs.stream().distinct()
                     .map(expr -> BinaryPredicateOperator.null_safe_eq(expr, cteConsumeOutputColumnRefMap.get(expr)))
                     .collect(Collectors.toList());
 
@@ -671,7 +680,9 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
                 Utils.calculateStatistics(childOpt, optimizerContext);
                 Statistics inputStatistics = childOpt.getStatistics();
                 List<ColumnRefOperator> distinctColumns = Lists.newArrayList(groupBy);
-                distinctColumns.add(distinctColumnRef);
+                if (!distinctColumns.contains(distinctColumnRef)) {
+                    distinctColumns.add(distinctColumnRef);
+                }
                 Map<ColumnRefOperator, ColumnStatistic> distinctColumnStatistics = Maps.newHashMap();
                 double rowCount = StatisticsCalculator.computeGroupByStatistics(distinctColumns, inputStatistics,
                         distinctColumnStatistics);
@@ -701,12 +712,14 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
             }
             checkSingleArgDistinctAgg(distinctAggCalls);
 
-            List<ColumnRefOperator> groupBy = Lists.newArrayList();
+            List<ColumnRefOperator> windowKeys = Lists.newArrayList();
             Optional.ofNullable(windowOp.getPartitionExpressions())
-                    .ifPresent(exprs -> exprs.stream().map(e -> (ColumnRefOperator) e).forEach(groupBy::add));
+                    .ifPresent(exprs -> exprs.stream().map(e -> (ColumnRefOperator) e).forEach(windowKeys::add));
 
             Optional.ofNullable(windowOp.getOrderByElements())
-                    .ifPresent(orderings -> orderings.stream().map(Ordering::getColumnRef).forEach(groupBy::add));
+                    .ifPresent(orderings -> orderings.stream().map(Ordering::getColumnRef).forEach(windowKeys::add));
+            // an expression used both in PARTITION BY and ORDER BY is one column ref; group by it once
+            List<ColumnRefOperator> groupBy = windowKeys.stream().distinct().collect(Collectors.toList());
 
             OptExpression child = optExpression.inputAt(0);
             int cteId = context.getOptimizerContext().getCteContext().getNextCteId();

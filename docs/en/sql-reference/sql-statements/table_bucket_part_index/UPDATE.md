@@ -75,12 +75,16 @@ Partial updates in column mode are suitable for scenarios where only a small num
 
 The system variable `partial_update_mode` controls the mode of partial updates and supports the following values:
 
-- `auto` (default): The system automatically determines the mode of partial updates by analyzing the UPDATE statement and the columns involved. If the following criteria are met, the system automatically uses the column mode:
-  - The percentage of updated columns compared to the total number of columns is less than 30%, and the number of updated columns is fewer than 4.
-  - The update statement does not use a WHERE condition.
+- `auto` (default): The system automatically determines the mode of partial updates by analyzing the UPDATE statement and the columns involved:
+  - For an UPDATE statement without a WHERE condition, the system uses the column mode if the percentage of updated columns compared to the total number of columns is less than 30%, and the number of updated columns is fewer than 4. Otherwise, the statement fails because it does not specify a WHERE condition.
+  - For an UPDATE statement with a WHERE condition, the system writes the primary key columns and the updated columns, and takes the other columns from the current rows when the update is applied. If other transactions change the other columns of the matched rows after the statement reads them, these changes are kept. If another transaction deletes a matched row in the meantime, the statement writes the row back, with default values in the columns that it does not write (NULL in a generated column). The statement also writes the following columns with the values that it read, so changes that other transactions make to these columns after the read are overwritten:
+    - The columns of the sort key (ORDER BY).
+    - The generated columns that refer only to primary key columns or to a non-key column that the statement writes, and the columns that these generated columns refer to. The other generated columns are taken from the current rows.
+    - `AUTO_INCREMENT` columns, columns whose default value is `uuid()`, `uuid_numeric()`, or `current_timestamp` with a precision argument, such as `current_timestamp(6)`, and columns that have a vector index and no valid default value.
 
-  Otherwise, the system does not use the column mode.
+    The system writes whole rows instead if the table uses [hybrid row-column storage](../../../table_design/hybrid_table.md) or is being altered, for example by a schema change.
 - `column`: The column mode is used for the partial updates, which is particularly suitable for the partial updates which involve a small number of columns and a large number of rows.
+- `row`: The system writes whole rows. The columns that the statement does not update keep the values that it read, so changes that other transactions make to these columns after the read are overwritten.
 
 You can use `EXPLAIN UPDATE xxx` to view the mode of partial updates.
 

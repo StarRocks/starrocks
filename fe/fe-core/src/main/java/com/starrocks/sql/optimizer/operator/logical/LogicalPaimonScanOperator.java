@@ -20,19 +20,20 @@ import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
-import com.starrocks.connector.paimon.PaimonAppliedConjunctResolver;
+import com.starrocks.connector.paimon.PaimonVectorSearchQuery;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.OperatorVisitor;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-import com.starrocks.sql.optimizer.statistics.scan.AppliedConjunctResolver;
 
 import java.util.Map;
+import java.util.Objects;
 
 public class LogicalPaimonScanOperator extends LogicalScanOperator {
     private ScanOperatorPredicates predicates = new ScanOperatorPredicates();
     private boolean hasUnknownColumn;
+    private PaimonVectorSearchQuery vectorSearchQuery;
 
     public LogicalPaimonScanOperator(Table table,
                                      Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
@@ -83,6 +84,21 @@ public class LogicalPaimonScanOperator extends LogicalScanOperator {
         this.predicates = predicates;
     }
 
+    public PaimonVectorSearchQuery getVectorSearchQuery() {
+        return vectorSearchQuery;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        return super.equals(other)
+                && Objects.equals(vectorSearchQuery, ((LogicalPaimonScanOperator) other).vectorSearchQuery);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(super.hashCode(), vectorSearchQuery);
+    }
+
     public static class Builder
             extends LogicalScanOperator.Builder<LogicalPaimonScanOperator, LogicalPaimonScanOperator.Builder> {
 
@@ -95,12 +111,14 @@ public class LogicalPaimonScanOperator extends LogicalScanOperator {
         public LogicalPaimonScanOperator.Builder withOperator(LogicalPaimonScanOperator scanOperator) {
             super.withOperator(scanOperator);
             builder.predicates = scanOperator.predicates.clone();
+            builder.hasUnknownColumn = scanOperator.hasUnknownColumn;
+            builder.vectorSearchQuery = scanOperator.vectorSearchQuery;
             return this;
         }
-    }
 
-    @Override
-    public AppliedConjunctResolver appliedConjunctResolver() {
-        return PaimonAppliedConjunctResolver.INSTANCE;
+        public Builder setVectorSearchQuery(PaimonVectorSearchQuery vectorSearchQuery) {
+            builder.vectorSearchQuery = vectorSearchQuery;
+            return this;
+        }
     }
 }

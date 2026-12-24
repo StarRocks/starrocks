@@ -15,9 +15,9 @@ package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
+import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
@@ -29,11 +29,11 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.Bucket;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.type.IntegerType;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
@@ -46,27 +46,14 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class HybridScanStatsPolicyTest {
     private static final ColumnRefOperator C1 = new ColumnRefOperator(1, IntegerType.INT, "c1", true);
     // the partition source column: the table is partitioned by day(ts) or identity(ts)
     private static final ColumnRefOperator TS = new ColumnRefOperator(2, IntegerType.INT, "ts", true);
-
-    private long previousBudget;
-
-    // 1 s for one scan
-    @BeforeEach
-    public void setBudget() {
-        previousBudget = Config.external_scan_stats_planning_budget_ms;
-        Config.external_scan_stats_planning_budget_ms = 1000;
-    }
-
-    @AfterEach
-    public void restoreBudget() {
-        Config.external_scan_stats_planning_budget_ms = previousBudget;
-    }
 
     // A file-level plan reading `coldManifests` manifests and `entries` entries, not shared with other scans.
     private static ScanStatsPlan plan(long coldManifests, long entries, List<ScalarOperator> applied,
@@ -80,9 +67,17 @@ public class HybridScanStatsPolicyTest {
 
     private static final class FakeSources implements ScanStatsSources {
         final Statistics metadata;
+        // the planning budget of the file-level source: 1 s for one scan
+        long budgetMs = 1000;
         int metadataCalls;
         boolean blocked;
         boolean hasAnalyze = true;
+        // ANALYZE statistics with every column unknown, as a blacklisted table reads them
+        boolean unknownAnalyze;
+        // only a histogram (UPDATE HISTOGRAM without a column ANALYZE): no row count
+        boolean histogramOnlyAnalyze;
+        // the histogram of the ANALYZE statistics, with the counts of the rows its collection read
+        Histogram histogram;
         ScanStatsPlan partitionPlan;
         int partitionCollectCalls;
         // how long planning the file-level source takes
@@ -121,9 +116,17 @@ public class HybridScanStatsPolicyTest {
             if (!hasAnalyze) {
                 return null;
             }
+            if (unknownAnalyze || histogramOnlyAnalyze) {
+                ColumnStatistic c1 = !histogramOnlyAnalyze ? ColumnStatistic.unknown()
+                        : ColumnStatistic.buildFrom(ColumnStatistic.unknown()).setHistogram(
+                                new Histogram(List.of(new Bucket(0, 10, 40L, 5L)), Map.of("3", 10L))).build();
+                return Statistics.builder().addColumnStatistic(C1, c1)
+                        .setStatsSource(Statistics.StatsSource.ANALYZE).build();
+            }
             return Statistics.builder().setOutputRowCount(100)
                     .addColumnStatistic(C1, ColumnStatistic.builder().setMinValue(0).setMaxValue(10)
-                            .setDistinctValuesCount(10).setAverageRowSize(4).build())
+                            .setDistinctValuesCount(10).setAverageRowSize(4).setNullsFraction(0)
+                            .setHistogram(histogram).build())
                     .setStatsSource(Statistics.StatsSource.ANALYZE).build();
         }
 
@@ -133,8 +136,27 @@ public class HybridScanStatsPolicyTest {
             return metadata;
         }
 
+        // what the table-level metadata count answers
+        Statistics count;
+
+        @Override
+        public long fileSourceBudgetMs(ScanStatsRequest request) {
+            return budgetMs;
+        }
+
+        @Override
+        public Statistics metadataCount(ScanStatsRequest request) {
+            return count;
+        }
+
+        // a partition range read failing, as a cold manifest list read timing out
+        boolean rangesFail;
+
         @Override
         public Map<String, Pair<Double, Double>> partitionSourceColumnRanges(ScanStatsRequest request) {
+            if (rangesFail) {
+                throw new RuntimeException("read timed out");
+            }
             return Map.of();
         }
 
@@ -206,6 +228,62 @@ public class HybridScanStatsPolicyTest {
     }
 
     @Test
+    public void testMetadataCountIsCombinedAsItIs() {
+        ScalarOperator day = new BinaryPredicateOperator(BinaryType.GE, TS, ConstantOperator.createInt(3));
+        ScalarOperator hour = new BinaryPredicateOperator(BinaryType.LT, TS, ConstantOperator.createInt(5));
+        // the count owns `ts >= 3` and leaves `ts < 5` whole: no fallback, the count kept with what it applied
+        Statistics count = Statistics.buildFrom(metadata(true, List.of(day))).setOutputRowCount(700).build();
+        FakeSources sources = new FakeSources(metadata(true));
+        sources.count = count;
+        ScanStatsRequest request = request(true, Utils.compoundAnd(day, hour), false);
+        ScanStatsResult result = estimate(request, sources);
+        assertEquals(700, result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(List.of(day), result.scanStatistics().getAppliedConjuncts());
+        assertEquals(0, sources.metadataCalls);
+        // the ANALYZE distribution of the other columns
+        assertEquals(10, result.scanStatistics().getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
+        // without ANALYZE statistics the count stands alone
+        sources.hasAnalyze = false;
+        result = estimate(request, sources);
+        assertEquals(700, result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(List.of("table metadata count"), result.decisions());
+        // a failed partition range read leaves the ranges unknown, the count kept
+        sources.hasAnalyze = true;
+        sources.rangesFail = true;
+        result = estimate(request, sources);
+        assertEquals(700, result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(List.of(day), result.scanStatistics().getAppliedConjuncts());
+        sources.rangesFail = false;
+        // a count over whole manifests leaving a partition conjunct to the optimizer: the analyze policy estimates it
+        sources.count = Statistics.buildFrom(metadata(false, List.of(day))).setOutputRowCount(700)
+                .setRowCountGranularity(Statistics.RowCountGranularity.MANIFEST).build();
+        assertNotEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
+        // a count it cannot give: the analyze policy
+        sources.count = null;
+        assertNotEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testSingleTableTakesOnlyACountOverPartitions() {
+        ScalarOperator day = new BinaryPredicateOperator(BinaryType.GE, TS, ConstantOperator.createInt(3));
+        FakeSources sources = new FakeSources(metadata(true));
+        sources.hasAnalyze = false;
+        ScanStatsRequest request = request(true, day, false);
+        request.session().getSessionVariable().setDisableTableStatsFromMetadataForSingleTable(true);
+        request.session().setSourceTablesCount(1);
+        // over the manifests, before the summary is built: the default statistics
+        sources.count = Statistics.buildFrom(metadata(false, List.of(day))).setOutputRowCount(700)
+                .setRowCountGranularity(Statistics.RowCountGranularity.MANIFEST).build();
+        assertNotEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
+        // over the partitions of the summary
+        sources.count = Statistics.buildFrom(metadata(true, List.of(day))).setOutputRowCount(700).build();
+        assertEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
+        // a blacklisted table keeps ANALYZE only
+        sources.blocked = true;
+        assertNotEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
+    }
+
+    @Test
     public void testSourcesWithoutPartitionStatisticsReportNone() {
         ScanStatsSources plain = new ScanStatsSources() {
             @Override
@@ -230,6 +308,19 @@ public class HybridScanStatsPolicyTest {
             }
         };
         assertEquals(null, plain.fileMetadata(request(true)));
+    }
+
+    @Test
+    public void testMetadataWithoutStatisticsFallsBackToDefault() {
+        // no ANALYZE statistics and a connector that declines: the default statistics, applying nothing
+        FakeSources sources = new FakeSources(null);
+        sources.hasAnalyze = false;
+        ScanStatsResult result = new AnalyzeScanStatsPolicy().estimate(request(false), sources, false);
+        assertEquals(1, sources.metadataCalls);
+        assertEquals(StatisticsUtils.buildDefaultStatistics(Set.of(C1)).getOutputRowCount(),
+                result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(Statistics.StatsSource.NONE, result.scanStatistics().getStatsSource());
+        assertTrue(result.decisions().contains("no table metadata: default statistics"), result.decisions().toString());
     }
 
     @Test
@@ -260,158 +351,31 @@ public class HybridScanStatsPolicyTest {
     }
 
     @Test
-    public void testAbsorbedOrNonPartitionPredicatesKeepTheMetadataRowCount() {
-        // an identity partition equality the planned files absorb exactly
-        ScalarOperator tsEq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
-        FakeSources sources = new FakeSources(metadata(true, List.of(tsEq)));
-        assertEquals(5000, estimate(request(true, tsEq), sources)
-                .scanStatistics().getOutputRowCount(), 0.001);
-        // a predicate on another column only
-        ScalarOperator c1Eq = new BinaryPredicateOperator(BinaryType.EQ, C1, ConstantOperator.createInt(1));
-        sources = new FakeSources(metadata(true, List.of()));
-        assertEquals(5000, estimate(request(true, c1Eq), sources)
-                .scanStatistics().getOutputRowCount(), 0.001);
-        // both: the absorbed partition equality and another column
-        sources = new FakeSources(metadata(true, List.of(tsEq)));
-        assertEquals(5000, estimate(request(true, Utils.compoundAnd(tsEq, c1Eq)),
-                sources).scanStatistics().getOutputRowCount(), 0.001);
-    }
-
-    @Test
-    public void testPerFileMetadataRowCountWithAnalyzedDistribution() {
-        FakeSources sources = new FakeSources(metadata(true));
-        ScanStatsResult result = estimate(request(true), sources);
-        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
-        assertEquals(10, result.scanStatistics().getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
-    }
-
-    @Test
-    public void testManifestLevelMetadataCountsTheWholeSnapshot() {
-        // without a predicate the manifest list counts the current snapshot, which the ANALYZE row count may predate
-        FakeSources sources = new FakeSources(metadata(false));
-        ScanStatsResult result = estimate(request(true), sources);
-        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
-        assertEquals(10, result.scanStatistics().getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
-        // with one, whole manifests cannot tell the partitions apart: the ANALYZE rows estimate it
-        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
-        result = estimate(request(true, eq), sources);
-        assertEquals(Statistics.StatsSource.ANALYZE, result.scanStatistics().getStatsSource());
-    }
-
-    @Test
     public void testOtherFormatsDoNotReadMetadataWhenAnalyzed() {
         FakeSources sources = new FakeSources(metadata(true));
         ScanStatsResult result = estimate(request(false), sources);
         assertEquals(0, sources.metadataCalls);
         assertEquals(100, result.scanStatistics().getOutputRowCount(), 0.001);
     }
-    @Test
-    public void testBudgetIsReadWhenTheFileSourceStarts() {
-        // the budget is read when the collection starts, after the ANALYZE statistics are looked up
-        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
-        FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionPlan = plan(1, () -> {
-            sources.partitionCollectCalls++;
-            return Statistics.buildFrom(metadata(false, List.of(eq)))
-                    .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build();
-        });
-        Config.external_scan_stats_planning_budget_ms = 0;
-        sources.onAnalyzed = () -> Config.external_scan_stats_planning_budget_ms = 1000;
-        estimate(request(true, eq), sources);
-        assertEquals(1, sources.partitionCollectCalls);
-
-        FakeSources off = new FakeSources(metadata(false));
-        off.partitionPlan = plan(1, () -> {
-            throw new AssertionError("the file-level source was turned off before it started");
-        });
-        Config.external_scan_stats_planning_budget_ms = 1000;
-        off.onAnalyzed = () -> Config.external_scan_stats_planning_budget_ms = 0;
-        estimate(request(true, eq), off);
-        assertEquals(null, off.fileRequest);
-    }
 
     @Test
-    public void testFileSourceBudgetAndAnalyzedDistribution() {
-        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
-        FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionPlan = plan(1, () -> {
-            sources.partitionCollectCalls++;
-            return Statistics.buildFrom(metadata(false, List.of(eq)))
-                    .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build();
-        });
-        ScanStatsResult result = estimate(request(true, eq), sources);
-        assertEquals(5000, result.scanStatistics().getOutputRowCount());
-        assertEquals(10, result.scanStatistics().getColumnStatistic(C1).getDistinctValuesCount());
+    public void testAnyConnectorCountTaken() {
+        // not an Iceberg table: the count is taken whenever its connector answers one (Paimon, Delta Lake)
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(3));
+        ScanStatsRequest request = request(false, eq);
+        FakeSources sources = new FakeSources(metadata(true));
+        sources.count = Statistics.buildFrom(metadata(true, List.of(eq))).setOutputRowCount(700).build();
+        ScanStatsResult result = estimate(request, sources);
+        assertEquals(700, result.scanStatistics().getOutputRowCount(), 0.001);
         assertEquals(List.of(eq), result.scanStatistics().getAppliedConjuncts());
-        assertEquals(0, sources.metadataCalls);
-        assertEquals(1, sources.partitionCollectCalls);
-        // paired with the ANALYZE distribution: the bounds of the other conjuncts' columns are asked for
-        assertTrue(sources.fileRequest.predicateColumnBounds());
-
-        // 1,000,000 entries at 20 us are 20 s: over the 1 s scan budget
-        sources.partitionPlan = plan(1_000_000, () -> {
-            throw new AssertionError("An over-budget source must not be collected");
-        });
-        result = estimate(request(true, eq), sources);
-        assertEquals(Statistics.StatsSource.ANALYZE, result.scanStatistics().getStatsSource());
-    }
-
-    @Test
-    public void testInterpolatedPartitionConjunctIsLeftToThePartitionRowsWhenTheyAnswer() {
-        // a range on day(ts) that may keep a day in part. The exact collection declines at the partly kept day; the
-        // estimating one interpolates it.
-        ScalarOperator tsGe = new BinaryPredicateOperator(BinaryType.GE, TS, ConstantOperator.createInt(10));
-        Statistics interpolated = Statistics.buildFrom(metadata(false, List.of(tsGe)))
-                .setEstimatedConjuncts(List.of(tsGe))
-                .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build();
-        int[] calls = new int[2];
-        ScanStatsPlan plan = new ScanStatsPlan("key", new ScanStatsWork(0, 1, false), List.of(tsGe), List.of(tsGe),
-                (deadline, interpolate) -> {
-                    calls[interpolate ? 0 : 1]++;
-                    return interpolate ? interpolated : null;
-                });
-
-        // the per-partition ANALYZE rows answer: only the exact count is asked for, and they estimate the range
-        FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionRows = 25;
-        sources.partitionPlan = plan;
-        ScanStatsResult result = estimate(request(true, tsGe, false), sources);
-        assertEquals(25, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(0, calls[0]);
-        assertEquals(1, calls[1]);
-
-        // they cannot answer (a bound they do not resolve): the interpolated count is absorbed
-        sources = new FakeSources(metadata(false));
-        sources.partitionPlan = plan;
-        result = estimate(request(true, tsGe, false), sources);
-        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
-        assertEquals(1, calls[0]);
-
-        // rows that apply only some of the partition conjuncts cannot estimate the partly kept partitions: the
-        // interpolated count is absorbed
-        sources = new FakeSources(metadata(false));
-        sources.partitionRows = 25;
-        sources.partitionApplied = List.of();
-        sources.partitionPlan = plan;
-        result = estimate(request(true, tsGe, false), sources);
-        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
-
-        // a count that is exact anyway stands either way
-        sources = new FakeSources(metadata(false));
-        sources.partitionRows = 25;
-        sources.partitionPlan = plan(1, () -> Statistics.buildFrom(metadata(false, List.of(tsGe)))
-                .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build());
-        result = estimate(request(true, tsGe, false), sources);
-        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
+        // no count (a Delta table without a summary): the analyze policy, as before
+        sources.count = null;
+        assertNotEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
     }
 
     @Test
     public void testZeroBudgetDoesNotPrepareFileSource() {
-        Config.external_scan_stats_planning_budget_ms = 0;
+        // a mock gives a budget of 0
         ScanStatsSources sources = Mockito.mock(ScanStatsSources.class);
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
         assertEquals(null, collect(request(true, eq), sources));
@@ -434,6 +398,81 @@ public class HybridScanStatsPolicyTest {
         Statistics whole = metadata(false);
         sources.partitionPlan = plan(1, () -> whole);
         assertEquals(whole, collect(request(true), sources));
+    }
+
+    // A statistics connection reads no statistics for its table: a NaN row count would make every plan cost NaN.
+    @Test
+    public void testBlacklistWithoutAnalyzeGetsDefaultRowCount() {
+        FakeSources sources = new FakeSources(metadata(false));
+        sources.blocked = true;
+        sources.unknownAnalyze = true;
+        assertEquals(1, estimate(request(true), sources).scanStatistics().getOutputRowCount());
+        sources.unknownAnalyze = false;
+        sources.histogramOnlyAnalyze = true;
+        assertEquals(1, estimate(request(true), sources).scanStatistics().getOutputRowCount());
+        sources.hasAnalyze = false;
+        assertEquals(1, estimate(request(true), sources).scanStatistics().getOutputRowCount());
+        assertEquals(0, sources.metadataCalls);
+    }
+
+    // A histogram collected over 1M rows next to column statistics of 100 rows: scaled once, to the chosen row count,
+    // so the most common value keeps its 90% share instead of being rounded through the older row count first.
+    @Test
+    public void testHistogramScaledOnceToTheChosenRowCount() {
+        FakeSources sources = new FakeSources(metadata(false));
+        sources.histogram = new Histogram(List.of(new Bucket(0, 10, 100000L, 5000L)), Map.of("3", 900000L));
+        // the metadata count of an Iceberg table
+        sources.count = metadata(true);
+        Histogram hybrid = estimate(request(true), sources).scanStatistics().getColumnStatistic(C1).getHistogram();
+        assertEquals(4500L, hybrid.getMCV().get("3"));
+        // the ANALYZE row count of a table whose connector does not count
+        sources.count = null;
+        Histogram analyze = estimate(request(false), sources).scanStatistics().getColumnStatistic(C1).getHistogram();
+        assertEquals(90L, analyze.getMCV().get("3"));
+    }
+
+    // A histogram alone has no row count: the metadata gives it, and the histogram is kept.
+    @Test
+    public void testHistogramWithoutColumnStatisticsUsesMetadataRowCount() {
+        FakeSources sources = new FakeSources(metadata(false));
+        sources.histogramOnlyAnalyze = true;
+        Statistics statistics = estimate(request(true), sources).scanStatistics();
+        assertEquals(5000, statistics.getOutputRowCount());
+        assertNotNull(statistics.getColumnStatistic(C1).getHistogram());
+    }
+
+    // With a metadata count and only histograms from ANALYZE, the count keeps the histograms, scaled once to it, and
+    // its own granularity.
+    @Test
+    public void testMetadataCountKeepsHistogramsWithoutColumnStatistics() {
+        FakeSources sources = new FakeSources(metadata(false));
+        sources.histogramOnlyAnalyze = true;
+        Statistics count = Statistics.buildFrom(metadata(true)).setOutputRowCount(2500).build();
+        sources.count = count;
+        ScanStatsResult result = estimate(request(true), sources);
+        Statistics statistics = result.scanStatistics();
+        assertEquals(2500, statistics.getOutputRowCount());
+        assertNotNull(statistics.getColumnStatistic(C1).getHistogram());
+        assertEquals(Statistics.RowCountGranularity.PARTITION, statistics.getRowCountGranularity());
+        assertEquals(List.of("table metadata count with ANALYZE histograms"), result.decisions());
+    }
+
+    @Test
+    public void testColumnsWithoutAnalyzeKeepTheVersionNdvOfTheCount() {
+        // ANALYZE covers c1 only; the count read 7 identity values of ts
+        Statistics count = Statistics.buildFrom(metadata(true)).setOutputRowCount(2500)
+                .addColumnStatistic(TS, ColumnStatistic.unknown())
+                .setVersionDistinctValues(Map.of(TS, Statistics.VersionNdv.exact(7))).build();
+        FakeSources sources = new FakeSources(metadata(false));
+        sources.count = count;
+        Statistics statistics = estimate(request(true), sources).scanStatistics();
+        assertEquals(2500, statistics.getOutputRowCount(), 0.001);
+        assertEquals(10, statistics.getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
+        assertEquals(7, statistics.getColumnStatistic(TS).getDistinctValuesCount(), 0.001);
+        // the same NDV as without any ANALYZE statistics
+        sources.hasAnalyze = false;
+        assertEquals(7, estimate(request(true), sources).scanStatistics().getColumnStatistic(TS)
+                .getDistinctValuesCount(), 0.001);
     }
 
     @Test
@@ -466,8 +505,6 @@ public class HybridScanStatsPolicyTest {
         assertEquals(5000, result.scanStatistics().getOutputRowCount());
         assertEquals(List.of(eq), result.scanStatistics().getAppliedConjuncts());
         assertEquals(0, sources.metadataCalls);
-        // the metadata statistics stand alone: nothing more than the switch asks for
-        assertFalse(sources.fileRequest.predicateColumnBounds());
     }
 
     @Test
@@ -523,8 +560,8 @@ public class HybridScanStatsPolicyTest {
     @Test
     public void testPlanningCountsAgainstTheDeadline() {
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
-        Config.external_scan_stats_planning_budget_ms = 10;
         FakeSources sources = new FakeSources(metadata(false));
+        sources.budgetMs = 10;
         // planning the source alone runs past the deadline (1.5 x 10 ms): nothing is collected
         sources.planningMillis = 50;
         sources.partitionPlan = plan(0, 1, null, deadline -> {
@@ -539,7 +576,7 @@ public class HybridScanStatsPolicyTest {
         ScanStatsRequest request = request(true, eq);
         Statistics collected = metadata(false);
         FakeSources sources = new FakeSources(collected);
-        Config.external_scan_stats_planning_budget_ms = 10;
+        sources.budgetMs = 10;
         int[] calls = new int[1];
         // the collection finishes, but past its deadline: its result is dropped
         sources.partitionPlan = new ScanStatsPlan("t1@1|ts=1", new ScanStatsWork(0, 1, false), null,
@@ -555,7 +592,7 @@ public class HybridScanStatsPolicyTest {
         assertEquals(null, collect(request, sources));
         assertEquals(1, calls[0]);
         // under another budget it is tried again
-        Config.external_scan_stats_planning_budget_ms = 20;
+        sources.budgetMs = 20;
         assertEquals(null, collect(request, sources));
         assertEquals(2, calls[0]);
     }

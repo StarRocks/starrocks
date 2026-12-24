@@ -145,6 +145,24 @@ This topic introduces the following types of FE configurations:
 - Description: Whether to record predicate column usage (columns used in WHERE/JOIN/GROUP BY) for external (non-native) tables during query optimization. StarRocks uses this usage information to narrow down which columns ANALYZE collects statistics for on wide external tables. When disabled, external table predicate columns are not recorded, and ANALYZE falls back to collecting statistics for all columns.
 - Introduced in: v4.1.4
 
+### `enable_external_subfield_statistics_auto_collection`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to collect statistics of the STRUCT subfield paths (for example `s.a`) of external tables automatically. When enabled, the paths that queries filter or join on are recorded as predicate columns, `ANALYZE TABLE ... PREDICATE COLUMNS` collects up to 16 such paths per table, and a query can trigger the collection of the paths its scans filter on or project. VARIANT paths are collected this way only when `enable_external_variant_path_statistics` is also enabled. Statistics collected by an explicit `ANALYZE TABLE t (s.a)` are used by the optimizer whether this item is enabled or not.
+- Introduced in: -
+
+### `enable_external_variant_path_statistics`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to allow statistics of the VARIANT paths (for example `v.a`) of external tables. When enabled, an explicit `ANALYZE TABLE t (v.a)` collects the statistics of the path, and the optimizer uses them for scans that read the path. When `enable_external_subfield_statistics_auto_collection` is also enabled, a query can trigger their collection. Collecting a VARIANT path decodes the whole VARIANT value of every row it reads, so it costs much more than collecting a column or a STRUCT subfield.
+- Introduced in: -
+
 ### `statistic_external_predicate_columns_ttl_hours`
 
 - Default: 168
@@ -319,6 +337,14 @@ This topic introduces the following types of FE configurations:
 - Is mutable: Yes
 - Description: Whether to enable the hybrid row-column storage feature.
 - Introduced in: v3.2.3
+
+### `enable_experimental_geo_table`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: No
+- Description: Allows experimental native GEO table creation on isolated shared-nothing and shared-data test clusters. Set the parameter in `fe.conf` before starting each FE. Disabling it prevents new GEO table creation and allows existing GEO metadata to be recovered on restart. GEOMETRY CRS identifiers are stored in ASCII uppercase (for example, `EpSg:03857` becomes `EPSG:03857` and `Local:City` becomes `LOCAL:CITY`). Mixed-version operation and downgrade compatibility have not been established.
 
 ### `enable_fast_schema_evolution`
 
