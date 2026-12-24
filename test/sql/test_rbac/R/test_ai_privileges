@@ -19,6 +19,13 @@ PROPERTIES ('endpoint' = 'https://models.example.test/v1/chat/completions', 'mod
 EXECUTE AS ai_user_${uuid0} WITH NO REVERT;
 -- result:
 -- !result
+SHOW AI PROVIDERS LIKE 'ai_provider_${uuid0}';
+-- result:
+-- !result
+function: assert_query_error_contains("ALTER AI PROVIDER ai_provider_${uuid0} SET ('model' = 'updated-model')", "Access denied", "ALTER privilege(s) on AI PROVIDER ai_provider_${uuid0}")
+-- result:
+None
+-- !result
 function: assert_query_error_contains("EXPLAIN SELECT ai_complete(prompt => 'prompt', provider => 'ai_provider_${uuid0}', model => 'explicit-model')", "Access denied", "USAGE privilege(s) on AI FUNCTION ai_complete")
 -- result:
 None

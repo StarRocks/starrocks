@@ -38,6 +38,7 @@ from parameterized import parameterized
 from cup import log
 
 from lib import sr_sql_lib
+from lib import case_timing
 from lib import choose_cases
 from lib import random_settings
 from lib import sql_annotation
@@ -473,6 +474,10 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
     @parameterized.expand([[case_info] for case_info in case_list], doc_func=doc_func, name_func=name_func)
     @sql_annotation.timeout(case_time)
     @note_random_settings
+    # One [CASE-TIME] stdout line per attempt. Boundary: the body below (banner, _set_up
+    # connection, _init_data, statements and checks); setUp/tearDown/CLEANUP are outside.
+    # Validate mode only: record mode (generating R files) prints no timing line.
+    @case_timing.timed_attempt(enabled=lambda: not record_mode)
     def test_sql_basic(self, case_info: choose_cases.ChooseCase.CaseTR):
         """
         sql tester

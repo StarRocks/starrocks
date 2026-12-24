@@ -28,6 +28,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
@@ -92,10 +93,23 @@ public final class ScanAppliedConjuncts {
             Set<String> partitionColumns = partitionColumnNames(olapScan);
             return conjuncts.stream()
                     .filter(conjunct -> ListPartitionPruner.canPruneWithConjunct(conjunct)
-                            && isPartitionColumn(conjunct.getChild(0), partitionColumns))
+                            && (isPartitionColumn(conjunct.getChild(0), partitionColumns)
+                            || isCompoundOnPartitionColumns(conjunct, olapScan.getTable().getPartitionColumnNames())))
                     .toList();
         }
         return List.of();
+    }
+
+    // An AND / OR of prunable comparisons of the partition columns themselves (p < 2 OR p > 8), which the list pruner
+    // evaluates exactly. Not of a column a generated partition column derives from: a compound deduces nothing there.
+    private static boolean isCompoundOnPartitionColumns(ScalarOperator conjunct, List<String> partitionColumns) {
+        if (!(conjunct instanceof CompoundPredicateOperator compound) || compound.isNot()) {
+            return false;
+        }
+        return compound.getChildren().stream().allMatch(child -> child instanceof CompoundPredicateOperator
+                ? isCompoundOnPartitionColumns(child, partitionColumns)
+                : child.getChild(0) instanceof ColumnRefOperator column
+                && partitionColumns.stream().anyMatch(column.getName()::equalsIgnoreCase));
     }
 
     /**

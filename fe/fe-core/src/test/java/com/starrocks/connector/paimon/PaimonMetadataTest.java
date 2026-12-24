@@ -1392,9 +1392,9 @@ public class PaimonMetadataTest {
         Map<DataEvolutionBatchScan, GlobalIndexResult> attached = new IdentityHashMap<>();
         new MockUp<PaimonGlobalIndexPlanner>() {
             @Mock
-            public PaimonGlobalIndexRequest planRequest(Invocation invocation, FileStoreTable table, long snapshotId,
-                                                        PaimonVectorSearchQuery vectorQuery, ScalarOperator predicate,
-                                                        Map<Integer, String> columnNames) {
+            public PaimonGlobalIndexPlanner.Selection discover(Invocation invocation, FileStoreTable table,
+                    long snapshotId, PaimonVectorSearchQuery vectorQuery, ScalarOperator predicate,
+                    Map<Integer, String> columnNames) {
                 return failure.equals("unsupported")
                         ? null
                         : invocation.proceed(table, snapshotId, vectorQuery, predicate, columnNames);
@@ -1402,7 +1402,12 @@ public class PaimonMetadataTest {
         };
         new MockUp<PaimonGlobalIndexCollectJob>() {
             @Mock
-            public CollectedIndex collect(ConnectContext caller) {
+            public void prepare(ConnectContext caller) {
+                assertSame(context, caller);
+            }
+
+            @Mock
+            public CollectedIndex collect(PaimonGlobalIndexPlanner.Metadata metadata) {
                 collections.incrementAndGet();
                 if (failure.equals("collection")) {
                     throw indexFailure;
@@ -1581,7 +1586,7 @@ public class PaimonMetadataTest {
         AtomicInteger discoveries = new AtomicInteger();
         new MockUp<PaimonGlobalIndexPlanner>() {
             @Mock
-            public PaimonGlobalIndexRequest planRequest(FileStoreTable table, long snapshotId,
+            public PaimonGlobalIndexPlanner.Selection discover(FileStoreTable table, long snapshotId,
                     PaimonVectorSearchQuery vectorQuery, ScalarOperator predicate,
                     Map<Integer, String> columnNames) {
                 context.setStartTime(Instant.now().minusSeconds(31));
@@ -1593,7 +1598,7 @@ public class PaimonMetadataTest {
         };
         new MockUp<PaimonGlobalIndexCollectJob>() {
             @Mock
-            public CollectedIndex collect(ConnectContext caller) {
+            public CollectedIndex collect(PaimonGlobalIndexPlanner.Metadata metadata) {
                 throw new AssertionError("Expired discovery must not start an internal query");
             }
         };
@@ -1658,8 +1663,13 @@ public class PaimonMetadataTest {
             AtomicInteger evaluations = new AtomicInteger();
             new MockUp<PaimonGlobalIndexCollectJob>() {
                 @Mock
-                public CollectedIndex collect(ConnectContext caller) {
+                public void prepare(ConnectContext caller) {
                     assertSame(context, caller);
+                }
+
+                @Mock
+                public CollectedIndex collect(PaimonGlobalIndexPlanner.Metadata metadata) {
+                    assertSame(context, ConnectContext.get());
                     if (evaluations.incrementAndGet() == 1) {
                         throw new IllegalStateException("index temporarily unavailable");
                     }
@@ -1718,7 +1728,12 @@ public class PaimonMetadataTest {
         AtomicInteger collections = new AtomicInteger();
         new MockUp<PaimonGlobalIndexCollectJob>() {
             @Mock
-            public CollectedIndex collect(ConnectContext caller) {
+            public void prepare(ConnectContext caller) {
+                assertSame(context, caller);
+            }
+
+            @Mock
+            public CollectedIndex collect(PaimonGlobalIndexPlanner.Metadata metadata) {
                 collections.incrementAndGet();
                 return mockCollectedIndex(false);
             }

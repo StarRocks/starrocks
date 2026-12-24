@@ -185,6 +185,17 @@ public class TestTables {
         };
     }
 
+    // Lands the commit, then throws what the caller gets instead of the result, e.g. a lost REST response
+    public static TestTable tableWithCommitSucceedButThrowing(File temp, String name, RuntimeException failure) {
+        return new TestTable(new TestTableOperations(name, temp) {
+            @Override
+            public void commit(TableMetadata base, TableMetadata updatedMetadata) {
+                super.commit(base, updatedMetadata);
+                throw failure;
+            }
+        }, name);
+    }
+
     public static class TestTable extends BaseTable {
         private final TestTableOperations ops;
 

@@ -1,15 +1,14 @@
-name: MERGE PIPELINE (AWS shadow)
+name: MERGE PIPELINE (AWS)
 
-# The image promotion of the merge pipeline, on AWS, next to the real one (ci-merged.yml: its job thirdparty-update-image; the other jobs of that file
-# change the pull request, the issues and the labels, which a shadow must not do twice). The dev-env image of a merged pull request that changes thirdparty/
-# becomes <branch>-latest (main-latest) in ECR, as elastic-update-image.sh does on Aliyun, and the multi-arch build is started on the Jenkins of AWS
-# (StarRocks-Dev-Env-Image: main-YYYYMMDD and latest, the tags of the Aliyun job, pushed to ECR and not to Docker Hub).
+# The image promotion of the merge pipeline on AWS: the dev-env image of a merged pull request that changes thirdparty/ becomes main-latest in ECR,
+# as elastic-update-image.sh does on Aliyun, and the multi-arch build is started on the Jenkins of AWS (StarRocks-Dev-Env-Image: main-YYYYMMDD,
+# latest and main-latest, built from origin/main, pushed to ECR and not to Docker Hub). The other jobs of the merge pipeline are in ci-merged.yml;
+# its job thirdparty-update-image still renames the image in the Aliyun registry, for what reads it there.
 #
-# The image <branch>-<pr> exists because the shadow of the pull request (ci-pipeline-aws-shadow.yml, thirdparty-update) builds it: a thirdparty
-# pull request always runs that shadow. A merge whose image was not built stops at "not in ECR".
+# The image <branch>-<pr> exists because the pipeline of the pull request (ci-pipeline.yml, thirdparty-update) builds it. A merge whose image
+# was not built stops at "not in ECR".
 #
-# Only main: a push runs the file of the branch that was pushed, and the release branches have no copy of it. Off unless SHADOW_SR_ENABLED is true in
-# cloud/aws/conf/shadow.conf of ci-tool (read on the runner: nothing in the repository to switch).
+# Only main: a push runs the file of the branch that was pushed, and the release branches have no copy of it.
 on:
   push:
     branches:
@@ -29,7 +28,7 @@ permissions:
 
 # one promotion at a time per branch, in the order of the merges: the later merge must not be overwritten by an earlier one
 concurrency:
-  group: promote-shadow-${{ github.ref_name }}
+  group: promote-aws-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -107,16 +106,10 @@ jobs:
       PROMOTE_DRY_RUN: ${{ inputs.dry_run || 'false' }}
       PROMOTE_ROLE_ARN: arn:aws:iam::878250098076:role/qa-ci-image-promoter
     steps:
-      # whether the shadow of this repository is on: SHADOW_SR_ENABLED of cloud/aws/conf/shadow.conf in ci-tool, read on the runner
-      - name: Is the shadow on
-        id: switch
-        run: /var/lib/ci-tool/cloud/aws/lib/job.sh shadow-switch sr-main
-
       # the distros the PR built (the thirdparty-update matrix of the pipeline of that branch): promoting one that was not built
       # stops at "not in ECR". ubuntu always; rocky9 replaces centos7 from 4.2 onward (CentOS 7 EOL), as in ci-merged.yml.
       - name: Decide distros by version
         id: distro
-        if: steps.switch.outputs.enabled == 'true'
         run: |
           if [[ "${BRANCH}" == 'main' ]]; then
             echo "centos7=false" >> $GITHUB_OUTPUT; echo "rocky9=true" >> $GITHUB_OUTPUT
@@ -130,21 +123,19 @@ jobs:
           fi
 
       - name: update image - ubuntu
-        if: steps.switch.outputs.enabled == 'true'
         run: /var/lib/ci-tool/cloud/aws/lib/job.sh promote-image "$BRANCH" "$PR_NUMBER" ubuntu
 
       - name: update image - centos7
-        if: steps.switch.outputs.enabled == 'true' && steps.distro.outputs.centos7 == 'true'
+        if: steps.distro.outputs.centos7 == 'true'
         run: /var/lib/ci-tool/cloud/aws/lib/job.sh promote-image "$BRANCH" "$PR_NUMBER" centos7
 
       - name: update image - rocky9
-        if: steps.switch.outputs.enabled == 'true' && steps.distro.outputs.rocky9 == 'true'
+        if: steps.distro.outputs.rocky9 == 'true'
         run: /var/lib/ci-tool/cloud/aws/lib/job.sh promote-image "$BRANCH" "$PR_NUMBER" rocky9
 
       # The Aliyun chain (elastic-update-image.sh) starts the Jenkins job StarRocks-Dev-Env-Image too; here it is the one of AWS (jenkins-qa): it builds
       # amd64 and arm64 and pushes main-YYYYMMDD and latest to ECR. Started, not waited for; the token is read with the role of the promotion.
       - name: build the multi-arch image
-        if: steps.switch.outputs.enabled == 'true'
         env:
           TRIGGER_DRY_RUN: ${{ inputs.dry_run || 'false' }}
           OS_PLATFORM: ubuntu${{ steps.distro.outputs.centos7 == 'true' && ',centos7' || '' }}${{ steps.distro.outputs.rocky9 == 'true' && ',rocky9' || '' }}

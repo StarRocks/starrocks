@@ -52,6 +52,7 @@ set(EXPR_TEST_FILES
     hyperloglog_functions_test.cpp
     agg/aggregate_factory_extension_test.cpp
     agg/aggregate_traits_test.cpp
+    agg/maxmin_by_batch_update_test.cpp
     in_const_predicate_test.cpp
     in_predicate_test.cpp
     is_null_predicate_test.cpp
@@ -93,6 +94,7 @@ set(EXPR_TEST_FILES
     string_fn_concat_test.cpp
     string_fn_field.cpp
     string_fn_format_bytes_test.cpp
+    string_fn_group_concat_truncate_test.cpp
     string_fn_locate_test.cpp
     string_fn_money_format_decimal_test.cpp
     string_fn_ngram_test.cpp
@@ -117,6 +119,7 @@ set(EXPR_TEST_FILES
     table_function/subdivide_bitmap_core_test.cpp
     udf/python/env_test.cpp
     udf/udf_call_stub_test.cpp
+    udf/udf_strict_test.cpp
     unary_function_test.cpp
     unnest_core_test.cpp
     unnest_variant_test.cpp

@@ -25,6 +25,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -348,9 +349,12 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         LOG.info("[ExternalStats] table info | jobId={} catalog={} db={} table={} {}",
                 jobId, catalogName, db.getOriginName(), table.getName(), extendedInfo);
 
-        sessionVariable.setExternalStatsScanBytesCap(scanBytesCap);
-        sessionVariable.setExternalStatsScanFilesCap(scanFilesCap);
-        sessionVariable.setExternalStatsScanRowsCap(scanRowsCap);
+        // A capped read is scaled back to the whole partition by its total row count, which Hive does not provide: the
+        // sampled count would be stored as the total. Its histograms only use shares, so those scans stay capped.
+        boolean capScans = !(table instanceof HiveTable);
+        sessionVariable.setExternalStatsScanBytesCap(capScans ? scanBytesCap : 0);
+        sessionVariable.setExternalStatsScanFilesCap(capScans ? scanFilesCap : 0);
+        sessionVariable.setExternalStatsScanRowsCap(capScans ? scanRowsCap : 0);
         LOG.info("[ExternalStats] scan budget | jobId={} catalog={} db={} table={} bytesCap={} filesCap={} rowsCap={}",
                 jobId, catalogName, db.getOriginName(), table.getName(), scanBytesCap, scanFilesCap, scanRowsCap);
 
@@ -1869,12 +1873,14 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
 
             List<String> params = Lists.newArrayList();
             List<Expr> row = Lists.newArrayList();
-            // Only the key written is hashed: the job and its queries keep addressing the partition by its name.
+            // Only the keys written are hashed: the job and its queries keep addressing the partition and the
+            // column by their names.
             String keyPartitionName = StatisticUtils.toStoredPartitionName(data.getPartitionName());
+            String keyColumnName = StatisticUtils.toStoredExternalColumnName(data.getColumnName());
 
             params.add("'" + hashedTableUuid + "'");
             params.add("'" + StringEscapeUtils.escapeSql(keyPartitionName) + "'");
-            params.add("'" + StringEscapeUtils.escapeSql(data.getColumnName()) + "'");
+            params.add("'" + StringEscapeUtils.escapeSql(keyColumnName) + "'");
             params.add("'" + catalogName + "'");
             params.add("'" + db.getOriginName() + "'");
             params.add("'" + table.getName() + "'");
@@ -1888,7 +1894,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
             // int
             row.add(new StringLiteral(hashedTableUuid)); // table id, wait to byte
             row.add(new StringLiteral(keyPartitionName));
-            row.add(new StringLiteral(data.getColumnName())); // column name, 20 byte
+            row.add(new StringLiteral(keyColumnName)); // column name, 20 byte
             row.add(new StringLiteral(catalogName));
             row.add(new StringLiteral(db.getOriginName()));
             row.add(new StringLiteral(table.getName()));

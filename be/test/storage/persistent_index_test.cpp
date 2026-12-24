@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 
 #include "base/coding.h"
@@ -3667,7 +3668,15 @@ TEST_P(PersistentIndexTest, pindex_compaction_stop_is_idempotent) {
 }
 
 TEST_P(PersistentIndexTest, test_multi_l2_not_tmp_l1_update) {
-    int64_t old_config = config::max_allow_pindex_l2_num;
+    const auto old_limit = config::max_allow_pindex_l2_num;
+    const auto old_memory = config::l0_max_mem_usage;
+    const auto old_minor = config::enable_pindex_minor_compaction;
+    DeferOp restore_config([&] {
+        config::max_allow_pindex_l2_num = old_limit;
+        config::l0_max_mem_usage = old_memory;
+        config::enable_pindex_minor_compaction = old_minor;
+    });
+    config::enable_pindex_minor_compaction = true;
     config::max_allow_pindex_l2_num = 100;
     config::l0_max_mem_usage = 100 * 1024; // 100KB
     FileSystem* fs = FileSystem::Default();
@@ -3678,12 +3687,11 @@ TEST_P(PersistentIndexTest, test_multi_l2_not_tmp_l1_update) {
 
     using Key = std::string;
     PersistentIndexMetaPB index_meta;
-    // total size
-    const int N = 100000;
-    // upsert size
-    const int M = 1000;
-    // K means each step size
-    const int K = N / M;
+    constexpr int N = 100000;
+    constexpr int kUpdated = 98000;
+    // Set STARROCKS_L2_RELOAD_STRESS=1 to reload after each of the original 198 batches.
+    const char* stress = std::getenv("STARROCKS_L2_RELOAD_STRESS");
+    const int max_batch = stress != nullptr && std::string(stress) == "1" ? 1000 : 8000;
     int64_t cur_version = 0;
 
     {
@@ -3704,47 +3712,32 @@ TEST_P(PersistentIndexTest, test_multi_l2_not_tmp_l1_update) {
     PersistentIndex index(kPersistentIndexDir);
 
     {
-        // continue upsert key from 0 to N
-        vector<Key> keys(M);
-        vector<Slice> key_slices(M);
-        vector<IndexValue> values(M);
+        vector<Key> keys(max_batch);
+        vector<Slice> key_slices(max_batch);
+        vector<IndexValue> values(max_batch);
 
-        auto incre_key = [&](int step) {
-            for (int i = 0; i < M; i++) {
-                keys[i] = "test_varlen_" + std::to_string(i + step * M);
-                values[i] = i + step * M;
-                key_slices[i] = keys[i];
+        for (bool update : {false, true}) {
+            const int count = update ? kUpdated : N;
+            for (int start = 0; start < count;) {
+                // Reload snapshots for the short keys before growing the L2 files in larger batches.
+                // Keep the last 1000 updates in L0 so verification also finds mutable 17-byte keys.
+                const int remaining = count - start;
+                const int chunk = start < 20000 ? 1000 : max_batch;
+                const int batch = std::min(chunk, update && remaining > 1000 ? remaining - 1000 : remaining);
+                for (int i = 0; i < batch; ++i) {
+                    const int key = start + i;
+                    keys[i] = "test_varlen_" + std::to_string(key);
+                    key_slices[i] = keys[i];
+                    values[i] = update ? key + (key % 2 == 0 ? 111 : 222) : key;
+                }
+                std::vector<IndexValue> old_values(batch, IndexValue(NullIndexValue));
+                ASSERT_OK(index.load(index_meta));
+                ASSERT_OK(index.prepare(EditVersion(cur_version++, 0), batch));
+                ASSERT_OK(index.upsert(batch, key_slices.data(), values.data(), old_values.data()));
+                ASSERT_OK(index.commit(&index_meta));
+                ASSERT_OK(index.on_commited());
+                start += batch;
             }
-        };
-
-        auto update_key = [&](int step) {
-            for (int i = 0; i < M; i++) {
-                keys[i] = "test_varlen_" + std::to_string(i + step * M);
-                values[i] = i + step * M + ((i % 2 == 0) ? 111 : 222);
-                key_slices[i] = keys[i];
-            }
-        };
-
-        // 1. upsert
-        for (int i = 0; i < K; i++) {
-            incre_key(i);
-            std::vector<IndexValue> old_values(M, IndexValue(NullIndexValue));
-            ASSERT_OK(index.load(index_meta));
-            ASSERT_OK(index.prepare(EditVersion(cur_version++, 0), M));
-            ASSERT_OK(index.upsert(M, key_slices.data(), values.data(), old_values.data()));
-            ASSERT_OK(index.commit(&index_meta));
-            ASSERT_OK(index.on_commited());
-        }
-
-        // 2. update half key
-        for (int i = 0; i < K - 2; i++) {
-            update_key(i);
-            std::vector<IndexValue> old_values(M, IndexValue(NullIndexValue));
-            ASSERT_OK(index.load(index_meta));
-            ASSERT_OK(index.prepare(EditVersion(cur_version++, 0), M));
-            ASSERT_OK(index.upsert(M, key_slices.data(), values.data(), old_values.data()));
-            ASSERT_OK(index.commit(&index_meta));
-            ASSERT_OK(index.on_commited());
         }
     }
 
@@ -3755,7 +3748,7 @@ TEST_P(PersistentIndexTest, test_multi_l2_not_tmp_l1_update) {
         key_slices.reserve(N);
         for (int i = 0; i < N; i++) {
             keys[i] = "test_varlen_" + std::to_string(i);
-            if (i < N - M * 2) {
+            if (i < kUpdated) {
                 values.emplace_back(i + ((i % 2 == 0) ? 111 : 222));
             } else {
                 values.emplace_back(i);
@@ -3778,7 +3771,9 @@ TEST_P(PersistentIndexTest, test_multi_l2_not_tmp_l1_update) {
 
     {
         // 3. verify after l2 compaction
+        ASSERT_GT(index_meta.l2_versions_size(), 1);
         ASSERT_OK(index.TEST_major_compaction(index_meta));
+        ASSERT_EQ(1, index_meta.l2_versions_size());
         verify_fn(index);
     }
 
@@ -3790,7 +3785,6 @@ TEST_P(PersistentIndexTest, test_multi_l2_not_tmp_l1_update) {
     }
 
     ASSERT_TRUE(fs::remove_all(kPersistentIndexDir).ok());
-    config::max_allow_pindex_l2_num = old_config;
 }
 
 TEST_P(PersistentIndexTest, pindex_major_compact_meta) {

@@ -195,6 +195,16 @@ public class QueryDumpSerializer implements JsonSerializer<QueryDumpInfo> {
             }
             dumpJson.add("external_table_partition_names", namesData);
         }
+        // What the statistics sources answered for each external table scan (keyed db.table), so replay plans each
+        // scan from those answers. Not written on the desensitized path: predicates and values are raw.
+        if (!dumpInfo.getExternalScanStatisticsMap().isEmpty()) {
+            JsonObject scanStatisticsData = new JsonObject();
+            for (Map.Entry<String, List<ExternalScanStatsRecord>> entry :
+                    dumpInfo.getExternalScanStatisticsMap().entrySet()) {
+                scanStatisticsData.add(entry.getKey(), GsonUtils.GSON.toJsonTree(entry.getValue()));
+            }
+            dumpJson.add("external_scan_statistics", scanStatisticsData);
+        }
         // hive meta store table info
         if (!dumpInfo.getHmsTableMap().isEmpty()) {
             JsonObject externalTableInfoData = new JsonObject();

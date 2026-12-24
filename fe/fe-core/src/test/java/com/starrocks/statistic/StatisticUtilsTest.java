@@ -23,6 +23,7 @@ import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TStatisticData;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StructField;
@@ -447,6 +448,40 @@ class StatisticUtilsTest extends PlanTestBase {
         Assertions.assertTrue(StatisticUtils.toStoredPartitionName(multiByte).matches("[0-9a-f]{32}"));
     }
 
+    @Test
+    void testToStoredExternalColumnName() {
+        int max = StatisticUtils.EXTERNAL_COLUMN_NAME_PK_MAX_BYTES;
+        Assertions.assertEquals("c1", StatisticUtils.toStoredExternalColumnName("c1"));
+
+        // a name that fits beside the longest partition name stored as it is
+        String atLimit = "c".repeat(max);
+        Assertions.assertEquals(atLimit, StatisticUtils.toStoredExternalColumnName(atLimit));
+
+        String overLimit = "c".repeat(max + 1);
+        String hashed = StatisticUtils.toStoredExternalColumnName(overLimit);
+        Assertions.assertTrue(hashed.startsWith(StatisticUtils.EXTERNAL_HASHED_COLUMN_NAME_PREFIX), hashed);
+        // the hash fits beside the longest partition name stored as it is
+        Assertions.assertTrue(hashed.length() <= max, hashed);
+        Assertions.assertEquals(92, StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES + max);
+
+        // a short name that looks like a hash does not share the long name's row
+        Assertions.assertNotEquals(hashed, StatisticUtils.toStoredExternalColumnName(hashed));
+        Assertions.assertEquals(StatisticUtils.EXTERNAL_HASHED_COLUMN_NAME_PREFIX.length() + 32, hashed.length());
+        // a real name that only starts with the prefix is stored as it is
+        String prefixed = StatisticUtils.EXTERNAL_HASHED_COLUMN_NAME_PREFIX + "c1";
+        Assertions.assertEquals(prefixed, StatisticUtils.toStoredExternalColumnName(prefixed));
+
+        TStatisticData row = new TStatisticData();
+        row.setColumnName(hashed);
+        TStatisticData other = new TStatisticData();
+        other.setColumnName("c1");
+        StatisticUtils.restoreExternalColumnNames(List.of(row, other), List.of(overLimit, "c1"));
+        Assertions.assertEquals(overLimit, row.getColumnName());
+        Assertions.assertEquals("c1", other.getColumnName());
+        Assertions.assertEquals(List.of("c1", hashed),
+                StatisticUtils.toStoredExternalColumnNames(List.of("c1", overLimit, overLimit)));
+    }
+
     // A short name that looks like a stored hash must not share a row with the long name it was hashed from.
     @Test
     void testShortNameWithHashPrefixIsHashed() {
@@ -475,5 +510,40 @@ class StatisticUtilsTest extends PlanTestBase {
         Assertions.assertEquals(prefixed, StatisticUtils.toStoredColumnName(prefixed));
         String longPartition = "p=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
         Assertions.assertEquals(longPartition, StatisticUtils.toStoredPartitionName(longPartition));
+        Assertions.assertEquals(longName, StatisticUtils.toStoredExternalColumnName(longName));
+    }
+    @Test
+    public void testVariantPathStatisticsName() {
+        Table table = Mockito.mock(Table.class);
+        Column data = new Column("data", VariantType.VARIANT);
+        Mockito.when(table.getColumn("data")).thenReturn(data);
+        Mockito.when(table.getColumn("k")).thenReturn(new Column("k", IntegerType.INT));
+
+        Assertions.assertSame(data, StatisticUtils.variantPathBase(table, "data.a.b-c_1"));
+        Assertions.assertEquals(VarcharType.VARCHAR, StatisticUtils.resolveQueryStatisticsColumnType(table, "data.a"));
+        Assertions.assertEquals("get_variant_string(`data`, '$.a.b')", StatisticUtils.quoting(table, "data.a.b"));
+        // not a VARIANT column, a segment the path rewrite does not accept, an empty segment
+        Assertions.assertNull(StatisticUtils.variantPathBase(table, "k.a"));
+        Assertions.assertNull(StatisticUtils.variantPathBase(table, "data.a'b"));
+        Assertions.assertNull(StatisticUtils.variantPathBase(table, "data.a..b"));
+        Assertions.assertNull(StatisticUtils.resolveQueryStatisticsColumnType(table, "data.a'b"));
+    }
+
+    @Test
+    public void testStructPathBeforeVariantPath() {
+        Table table = Mockito.mock(Table.class);
+        Column variant = new Column("v", VariantType.VARIANT);
+        Column struct = new Column("v.a", new StructType(new ArrayList<>(List.of(new StructField("b", IntegerType.INT)))));
+        Mockito.when(table.getColumn("v")).thenReturn(variant);
+        Mockito.when(table.getColumn("v.a")).thenReturn(struct);
+
+        // a STRUCT column named with dots takes precedence over a VARIANT path of the same name
+        Assertions.assertEquals(IntegerType.INT, StatisticUtils.resolveQueryStatisticsColumnType(table, "v.a.b"));
+        Assertions.assertEquals("`v.a`.`b`", StatisticUtils.quoting(table, "v.a.b"));
+        // a path that is no struct path stays a VARIANT path, including a struct prefix with an unknown field
+        Assertions.assertEquals(VarcharType.VARCHAR, StatisticUtils.resolveQueryStatisticsColumnType(table, "v.x.y"));
+        Assertions.assertEquals("get_variant_string(`v`, '$.x.y')", StatisticUtils.quoting(table, "v.x.y"));
+        Assertions.assertEquals(VarcharType.VARCHAR, StatisticUtils.resolveQueryStatisticsColumnType(table, "v.a.x"));
+        Assertions.assertEquals("get_variant_string(`v`, '$.a.x')", StatisticUtils.quoting(table, "v.a.x"));
     }
 }

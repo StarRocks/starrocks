@@ -21,7 +21,6 @@ import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.iceberg.Partition;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
-import com.starrocks.sql.analyzer.FeNameFormat;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
@@ -58,7 +57,7 @@ class ExternalScanStatsDump {
             return;
         }
         List<ColumnRefOperator> refs = columns.keySet().stream()
-                .filter(ref -> !FeNameFormat.FORBIDDEN_COLUMN_NAMES.contains(ref.getName()))
+                .filter(MetadataScanStatsSources::canHaveAnalyzedStatistics)
                 .collect(Collectors.toList());
         List<String> columnNames = refs.stream().map(ref -> columns.get(ref).getName()).collect(Collectors.toList());
         List<ConnectorTableColumnStats> stats = GlobalStateMgr.getCurrentState().getStatisticStorage()

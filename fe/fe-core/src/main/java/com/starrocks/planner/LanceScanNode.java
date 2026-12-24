@@ -16,7 +16,6 @@ package com.starrocks.planner;
 
 import com.google.common.base.MoreObjects;
 import com.starrocks.catalog.LanceTable;
-import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.plan.HDFSScanNodePredicates;
 import com.starrocks.thrift.TConnectorScanNode;
@@ -42,13 +41,11 @@ public class LanceScanNode extends ScanNode {
     private final LanceTable lanceTable;
     private final HDFSScanNodePredicates scanNodePredicates = new HDFSScanNodePredicates();
     private final List<TScanRangeLocations> scanRangeLocationsList = new ArrayList<>();
-    private CloudConfiguration cloudConfiguration = null;
     private boolean incrementalRangeConsumed;
 
     public LanceScanNode(PlanNodeId id, TupleDescriptor desc, String planNodeName) {
         super(id, desc, planNodeName);
         this.lanceTable = (LanceTable) desc.getTable();
-        setupCloudCredential();
     }
 
     public LanceTable getLanceTable() {
@@ -57,11 +54,6 @@ public class LanceScanNode extends ScanNode {
 
     public HDFSScanNodePredicates getScanNodePredicates() {
         return scanNodePredicates;
-    }
-
-    private void setupCloudCredential() {
-        // Lance tables will use properties/credentials defined in catalog
-        // For Phase 1 & 2 mock catalog, we can safely allow empty config or resolve standard connectors if registered
     }
 
     @Override
@@ -101,8 +93,11 @@ public class LanceScanNode extends ScanNode {
         // The reader takes its dataset URI from TLanceTable; full_path identifies the range to the scheduler.
         // A single range scans the entire dataset, including every fragment.
         // Leave split_info unset until fragment enumeration and reader splitting are implemented.
-        hdfsScanRange.setFile_length(0);
-        hdfsScanRange.setLength(0);
+        // A nonzero sentinel makes pre-Lance BEs reach Hive's table-type validation
+        // and fail explicitly instead of treating this dataset as an empty file.
+        // The Lance reader does not use these byte lengths.
+        hdfsScanRange.setFile_length(1);
+        hdfsScanRange.setLength(1);
         hdfsScanRange.setFile_format(THdfsFileFormat.LANCE);
 
         TScanRange scanRange = new TScanRange();
@@ -184,7 +179,7 @@ public class LanceScanNode extends ScanNode {
         }
 
         HdfsScanNode.setScanOptimizeOptionToThrift(tHdfsScanNode, this);
-        HdfsScanNode.setCloudConfigurationToThrift(tHdfsScanNode, cloudConfiguration);
+        tHdfsScanNode.setCloud_configuration(lanceTable.getCloudConfiguration());
         // PlanNode.treeToThrift is the single source of scan predicates. Lance evaluates them
         // on decoded chunks and does not use Hive partition or min/max predicate channels.
 

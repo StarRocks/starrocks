@@ -17,6 +17,8 @@
 
 #include "platform/http/http_client.h"
 
+#include <utility>
+
 namespace starrocks {
 
 HttpClient::HttpClient() = default;
@@ -45,6 +47,10 @@ Status HttpClient::init(const std::string& url) {
     } else {
         curl_easy_reset(_curl);
     }
+
+    // curl_easy_reset() above already removed the progress callback from the handle
+    _cancel_checker = nullptr;
+    _cancelled_by_checker = false;
 
     _headers.clear();
     if (_header_list != nullptr) {
@@ -213,9 +219,34 @@ Status HttpClient::execute_delete_request(const std::string& payload, std::strin
     return execute(response);
 }
 
+void HttpClient::set_cancel_checker(std::function<bool()> checker) {
+    _cancel_checker = std::move(checker);
+    _cancelled_by_checker = false;
+    if (_cancel_checker) {
+        curl_easy_setopt(_curl, CURLOPT_XFERINFOFUNCTION, &HttpClient::_on_progress);
+        curl_easy_setopt(_curl, CURLOPT_XFERINFODATA, this);
+        curl_easy_setopt(_curl, CURLOPT_NOPROGRESS, 0L);
+    } else {
+        curl_easy_setopt(_curl, CURLOPT_NOPROGRESS, 1L);
+    }
+}
+
+int HttpClient::_on_progress(void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    auto* client = static_cast<HttpClient*>(context);
+    if (client->_cancel_checker && client->_cancel_checker()) {
+        client->_cancelled_by_checker = true;
+        return 1; // abort the transfer: curl_easy_perform() returns CURLE_ABORTED_BY_CALLBACK
+    }
+    return 0;
+}
+
 Status HttpClient::execute(const std::function<bool(const void* data, size_t length)>& callback) {
     _callback = &callback;
+    _cancelled_by_checker = false;
     auto code = curl_easy_perform(_curl);
+    if (_cancelled_by_checker) {
+        return Status::Cancelled("HTTP request cancelled");
+    }
     if (code != CURLE_OK) {
         LOG(WARNING) << "fail to execute HTTP client, errmsg=" << _to_errmsg(code);
         return Status::InternalError(_to_errmsg(code));

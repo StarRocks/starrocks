@@ -89,7 +89,7 @@ public class ConnectorHistogramTaskTest {
         savedInterval = Config.connector_query_trigger_histogram_interval;
         savedMaxPending = Config.connector_query_trigger_histogram_max_pending_task_num;
         Config.enable_connector_query_trigger_histogram = true;
-        // The fixture is a Hive table, which the feature leaves out (testHiveTableNotSupported); the rest of the
+        // The fixture is a Hive table, which the feature supports (testHiveTableSupported); the rest of the
         // logic does not depend on the table type.
         realTableSupport = false;
         new MockUp<ConnectorHistogramTask>() {
@@ -101,11 +101,11 @@ public class ConnectorHistogramTaskTest {
     }
 
     @Test
-    public void testHiveTableNotSupported() {
+    public void testHiveTableSupported() {
         realTableSupport = true;
-        Assertions.assertFalse(ConnectorHistogramTask.isSupportedTable(table));
-        Assertions.assertTrue(ConnectorHistogramTask.dueColumns("hive0", tableTriple.getMiddle(), table,
-                List.of("o_orderstatus")).isEmpty());
+        Assertions.assertTrue(ConnectorHistogramTask.isSupportedTable(table));
+        Assertions.assertEquals(Set.of("o_orderstatus"), ConnectorHistogramTask.dueColumns("hive0",
+                tableTriple.getMiddle(), table, List.of("o_orderstatus")));
     }
 
     @AfterEach

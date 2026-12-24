@@ -113,6 +113,15 @@ public class QueryDumpDeserializer implements JsonDeserializer<QueryDumpInfo> {
                 dumpInfo.addExternalTablePartitions(key, spec, names);
             }
         }
+        if (dumpJsonObject.has("external_scan_statistics")) {
+            JsonObject scanStatistics = dumpJsonObject.getAsJsonObject("external_scan_statistics");
+            for (Map.Entry<String, JsonElement> entry : scanStatistics.entrySet()) {
+                for (JsonElement record : entry.getValue().getAsJsonArray()) {
+                    dumpInfo.addExternalScanStatistics(entry.getKey(),
+                            GsonUtils.GSON.fromJson(record, ExternalScanStatsRecord.class));
+                }
+            }
+        }
         // hive meta store table info
         if (dumpJsonObject.has("hms_table")) {
             JsonObject externalTableMeta = dumpJsonObject.getAsJsonObject("hms_table");

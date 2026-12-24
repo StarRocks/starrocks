@@ -18,6 +18,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.hash.Hashing;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.connector.PartitionUtil;
@@ -164,6 +165,42 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
     private static AnalyzeStatus newAnalyzeStatus() {
         return new NativeAnalyzeStatus(1L, 1L, 1L, columns(), StatsConstants.AnalyzeType.FULL,
                 StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), LocalDateTime.now());
+    }
+
+    @Test
+    public void testHiveBasicStatisticsReadWithoutScanCaps() throws Exception {
+        Assertions.assertTrue(hiveTable instanceof HiveTable);
+        long originalFilesCap = Config.connector_table_analyze_scan_files_cap;
+        long originalRowsCap = Config.connector_table_analyze_scan_rows_cap;
+        long originalBytesCap = Config.connector_table_analyze_scan_bytes_cap;
+        long sessionRowsCap = connectContext.getSessionVariable().getExternalStatsScanRowsCap();
+        Config.connector_table_analyze_scan_files_cap = 10;
+        Config.connector_table_analyze_scan_rows_cap = 10;
+        Config.connector_table_analyze_scan_bytes_cap = 10;
+        Set<Long> capsSeen = new HashSet<>();
+        try {
+            RecordingJob job = new RecordingJob(partitions(3), columns(), columnTypes(), Set.of()) {
+                @Override
+                public void collectStatisticSync(String sql, ConnectContext context, AnalyzeStatus analyzeStatus)
+                        throws Exception {
+                    capsSeen.add(context.getSessionVariable().getExternalStatsScanFilesCap());
+                    capsSeen.add(context.getSessionVariable().getExternalStatsScanRowsCap());
+                    capsSeen.add(context.getSessionVariable().getExternalStatsScanBytesCap());
+                    super.collectStatisticSync(sql, context, analyzeStatus);
+                }
+            };
+
+            job.collect(connectContext, newAnalyzeStatus());
+
+            // a sampled row count could not be scaled back to the whole partition
+            Assertions.assertEquals(3, job.collectedCount);
+            Assertions.assertEquals(Set.of(0L), capsSeen);
+            Assertions.assertEquals(sessionRowsCap, connectContext.getSessionVariable().getExternalStatsScanRowsCap());
+        } finally {
+            Config.connector_table_analyze_scan_files_cap = originalFilesCap;
+            Config.connector_table_analyze_scan_rows_cap = originalRowsCap;
+            Config.connector_table_analyze_scan_bytes_cap = originalBytesCap;
+        }
     }
 
     @Test

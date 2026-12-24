@@ -11,6 +11,7 @@ set(EXEC_FILES
         ./connector_sink/iceberg_table_sink_test.cpp
         ./platform/fs_broker_test.cpp
         ./exec/pipeline/schedule/observer_test.cpp
+        ./exec/pipeline/aggregate_distinct_limit_test.cpp
         ./compute_env/spill/spill_observable_test.cpp
         ./exec/pipeline/spill_process_channel_test.cpp
         ./exec/hash_join_components_test.cpp
@@ -84,10 +85,12 @@ set(EXEC_FILES
         ./exprs/agg/data_sketch/ds_theta_test.cpp
         ./exprs/agg/json_each_test.cpp
         ./exprs/agg/aggregate_test.cpp
+        ./exprs/agg/covariance_test.cpp
         ./exprs/agg/window_test.cpp
         ./exprs/agg/agg_compressed_key_test.cpp
         ./exprs/agg/distinct_two_level_test.cpp
         ./exprs/agg/agg_state_functions_test.cpp
+        ./exprs/agg/percentile_approx_test.cpp
         ./exprs/decimal_cast_expr_float_test.cpp
         ./exprs/flat_json_functions_test.cpp
         ./exprs/time_functions_test.cpp
@@ -413,6 +416,7 @@ SET(DW_TEST_FILES
     ./storage/rowset/flat_json_column_rw_test.cpp
     ./storage/rowset/frame_of_reference_page_test.cpp
     ./storage/rowset/index_page_test.cpp
+    ./storage/rowset/inverted_index_evaluator_test.cpp
     ./storage/rowset/map_column_rw_test.cpp
     ./storage/rowset_merger_test.cpp
     ./storage/rowset/metadata_cache_test.cpp

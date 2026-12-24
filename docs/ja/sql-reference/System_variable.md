@@ -190,7 +190,7 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 * **スコープ**: Session、Global
 * **導入バージョン**: v4.2.0
 
-`SET`、`SET GLOBAL`、ステートメント単位の `SET_VAR` ヒントで設定でき、再起動は不要です。戦略の説明と例については、[AI 入力行数の削減](sql-functions/ai-functions/ai_functions.mdx#reducing-ai-input-rows) を参照してください。
+`SET`、`SET GLOBAL`、ステートメント単位の `SET_VAR` ヒントで設定でき、再起動は不要です。戦略の説明と例については、[AI 入力行数の削減](sql-functions/ai-functions/ai_functions.mdx#ai-入力行数の削減) を参照してください。
 
 ### ann_params
 
@@ -636,6 +636,13 @@ MySQL クライアント互換性のために使用されます。実際の用�
 * **説明**: キャッシュ共有を有効にするかどうか。これを `true` に設定すると、この機能が有効になります。キャッシュ共有は、ネットワークを介して他のノードからキャッシュデータにアクセスすることをサポートするために使用されます。これは、クラスタのスケーリング中にキャッシュが無効になることによって発生するパフォーマンスのジッタを軽減するのに役立ちます。この変数は FE パラメータ `enable_trace_historical_node` が `true` に設定されている場合にのみ有効になります。
 * **デフォルト**: true
 * **導入バージョン**: v3.5.1
+
+### enable_decimal_cast_precision_check
+
+* **説明**: `DECIMAL(p, s)` への明示的な `CAST` で精度 `p` をチェックするかどうか。有効な場合、桁数が `p` を超えるものの DECIMAL のストレージ型にはまだ収まる値は、ストレージ型の範囲を超える値と同様に NULL になります。SQL モード `ERROR_IF_OVERFLOW` では、代わりにオーバーフローエラーになります。明示的な CAST 内の ARRAY、MAP、STRUCT に含まれる DECIMAL 要素にも適用されます。たとえば `CAST('99999' AS DECIMAL(3, 0))` と `CAST(1234567.89 AS DECIMAL(5, 2))` はどちらも NULL を返します。INSERT やロードで値を列に合わせるための暗黙的な型変換は影響を受けません。桁数が多すぎる値は、引き続き列の範囲チェックで失敗します。`false` に設定すると、従来どおりストレージ型の範囲のみをチェックし、このような CAST は値をそのまま返します。
+* **デフォルト**: true
+* **データ型**: boolean
+* **導入バージョン**: -
 
 ### enable_delta_lake_function_predicate_pruning
 

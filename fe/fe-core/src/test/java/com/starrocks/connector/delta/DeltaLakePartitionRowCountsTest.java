@@ -20,9 +20,11 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
+import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.connector.hive.IHiveMetastore;
 import com.starrocks.connector.metastore.MetastoreTable;
+import com.starrocks.connector.statistics.ConnectorMetadataSummary;
 import com.starrocks.connector.statistics.IdentityPartitionCount;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
 import com.starrocks.sql.optimizer.Utils;
@@ -241,5 +243,27 @@ public class DeltaLakePartitionRowCountsTest {
         Assertions.assertThrows(IllegalStateException.class, () -> DeltaLakeMetadata.buildPartitionSummary(table, 0));
         // the key of its summary holds the id in its Delta log
         Assertions.assertTrue(DeltaLakeMetadata.partitionSummaryKey(table).endsWith("|test"));
+    }
+
+    // A build stops once it reads more add files than allowed, whatever its partitions
+    @Test
+    public void testIdentityPartitionSummaryBoundedByFiles() throws Exception {
+        String schema = "{\"type\":\"struct\",\"fields\":["
+                + "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},"
+                + "{\"name\":\"p\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}";
+        DeltaLakeTable table = table(temp.resolve("files"), schema, "[\"p\"]",
+                add("p=a/a1.parquet", "{\"p\":\"a\"}", 1000, "\"{\\\"numRecords\\\":1}\""),
+                add("p=a/a2.parquet", "{\"p\":\"a\"}", 1000, "\"{\\\"numRecords\\\":2}\""),
+                add("p=a/a3.parquet", "{\"p\":\"a\"}", 1000, "\"{\\\"numRecords\\\":3}\""));
+        long maxFiles = Config.connector_metadata_summary_max_data_files_per_build;
+        try {
+            Config.connector_metadata_summary_max_data_files_per_build = 2;
+            Assertions.assertTrue(Assertions.assertThrows(ConnectorMetadataSummary.TooLargeException.class,
+                    () -> DeltaLakeMetadata.buildPartitionSummary(table, 0)).overFileLimit());
+            Config.connector_metadata_summary_max_data_files_per_build = 3;
+            Assertions.assertEquals(6, DeltaLakeMetadata.buildPartitionSummary(table, 0).totalRows());
+        } finally {
+            Config.connector_metadata_summary_max_data_files_per_build = maxFiles;
+        }
     }
 }

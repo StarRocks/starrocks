@@ -37,16 +37,25 @@ This section describes privileges that are available on different objects.
 | OPERATE                 | Manages replicas, configuration items, variables, and transactions. |
 | CREATE GLOBAL FUNCTION  | Creates a global UDF.                                        |
 | CREATE STORAGE VOLUME   | Creates a storage volume for a remote storage system.        |
+| CREATE AI PROVIDER      | Creates an AI Provider.                                      |
 | SECURITY                | Creates or manages security integrations and group providers. |
 
-### AI FUNCTION / AI PROVIDER {/* #ai-function-privileges */}
+### AI FUNCTION
 
-| Object | Privilege | Purpose |
-| --- | --- | --- |
-| AI FUNCTION | USAGE | Use the specified AI function. |
-| AI PROVIDER | USAGE | Use the specified AI Provider. |
+| Privilege | Description                     |
+| --------- | ------------------------------- |
+| USAGE     | Uses the specified AI function. |
 
-> Note: Calling an AI function requires USAGE on both the function and the selected Provider, including the default Provider. Managing Providers requires SYSTEM OPERATE.
+### AI PROVIDER
+
+| Privilege | Description                                                                               |
+| --------- | ----------------------------------------------------------------------------------------- |
+| USAGE     | Uses the specified AI Provider and views its masked metadata.                             |
+| ALTER     | Alters the properties of the specified AI Provider.                                       |
+| DROP      | Drops the specified AI Provider.                                                          |
+| ALL       | Has all the above privileges (`USAGE`, `ALTER`, and `DROP`) on the specified AI Provider. |
+
+> Note: Calling an AI function requires `USAGE` on both the function and the selected Provider, including the default Provider. Creating a Provider requires `CREATE AI PROVIDER` on `SYSTEM`. Setting a cluster default Provider requires `OPERATE` on `SYSTEM`. Viewing a Provider via `SHOW AI PROVIDERS` or `DESC AI PROVIDER` requires any privilege (`USAGE`, `ALTER`, or `DROP`) on that Provider.
 
 
 ### RESOURCE GROUP

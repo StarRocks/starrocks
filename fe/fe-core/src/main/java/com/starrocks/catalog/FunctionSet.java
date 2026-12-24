@@ -242,6 +242,8 @@ public class FunctionSet {
     public static final String ENDS_WITH = "ends_with";
     public static final String FIND_IN_SET = "find_in_set";
     public static final String GROUP_CONCAT = "group_concat";
+    // internal: group_concat's result over a single row, see EliminateAggRule
+    public static final String GROUP_CONCAT_TRUNCATE = "__group_concat_truncate";
     public static final String STRING_AGG = "string_agg";
     public static final String FORMAT_BYTES = "format_bytes";
     public static final String INSTR = "instr";
@@ -607,6 +609,7 @@ public class FunctionSet {
     public static final String MAP_CONCAT = "map_concat";
 
     public static final String MAP_FROM_ARRAYS = "map_from_arrays";
+    public static final String MAP_FROM_ENTRIES = "map_from_entries";
     public static final String MAP_KEYS = "map_keys";
     public static final String MAP_ENTRIES = "map_entries";
     public static final String ARRAYS_ZIP = "arrays_zip";

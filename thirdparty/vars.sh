@@ -274,10 +274,10 @@ BITSHUFFLE_SOURCE=bitshuffle-0.5.1
 BITSHUFFLE_MD5SUM="b3bf6a9838927f7eb62214981c138e2f"
 
 # CROARINGBITMAP
-CROARINGBITMAP_DOWNLOAD="https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v4.2.1.tar.gz"
-CROARINGBITMAP_NAME=CRoaring-4.2.1.tar.gz
-CROARINGBITMAP_SOURCE=CRoaring-4.2.1
-CROARINGBITMAP_MD5SUM="00667266a60709978368cf867fb3a3aa"
+CROARINGBITMAP_DOWNLOAD="https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v5.7.1.tar.gz"
+CROARINGBITMAP_NAME=CRoaring-5.7.1.tar.gz
+CROARINGBITMAP_SOURCE=CRoaring-5.7.1
+CROARINGBITMAP_MD5SUM="ec38bb3b854a915a85194e4b2937816b"
 
 # jemalloc
 JEMALLOC_DOWNLOAD="https://github.com/jemalloc/jemalloc/releases/download/5.3.0/jemalloc-5.3.0.tar.bz2"
@@ -595,6 +595,18 @@ if [[ "$(uname -s)" == "Linux" ]]; then
             (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 17) )); then
         LANCE_SUPPORTED=1
         TP_ARCHIVES="${TP_ARCHIVES} LANCE"
+    fi
+fi
+
+# The official wasmtime C API packages (x86_64 and aarch64) need only the CentOS7 glibc floor:
+# the symbols newer than glibc 2.17 that they use (statx, getrandom) are weak, with fallbacks.
+WASMTIME_SUPPORTED=0
+if [[ "$(uname -s)" == "Linux" ]]; then
+    wasmtime_glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+    if [[ "${wasmtime_glibc_version}" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] && \
+            (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 17) )); then
+        WASMTIME_SUPPORTED=1
+        TP_ARCHIVES="${TP_ARCHIVES} WASMTIME"
     fi
 fi
 

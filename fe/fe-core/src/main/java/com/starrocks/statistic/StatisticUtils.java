@@ -71,6 +71,7 @@ import com.starrocks.type.ScalarType;
 import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
+import com.starrocks.type.VarcharType;
 import com.starrocks.warehouse.Warehouse;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -92,6 +93,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -602,6 +604,66 @@ public class StatisticUtils {
         return Hashing.murmur3_128().hashUnencodedChars(partitionName).toString();
     }
 
+    // external_column_statistics: partition_name and column_name share 92 bytes (see
+    // EXTERNAL_PARTITION_NAME_PK_MAX_BYTES), and a stored partition_name takes at most 48 of them, so a column name up
+    // to 44 bytes fits whatever the partition name. A longer one is stored as a hash. Rows written before the hashing
+    // under a 45 to 92 byte name (beside a short enough partition name) are not looked up any more: the column is
+    // collected again under the hash, and DROP STATS on the table removes them.
+    static final int EXTERNAL_COLUMN_NAME_PK_MAX_BYTES = 44;
+
+    // Marks a hashed column_name of external_column_statistics: the prefix and the 32-char hash (36 bytes) fit beside
+    // the longest partition_name stored as it is (EXTERNAL_PARTITION_NAME_PK_MAX_BYTES). A real name is hashed as
+    // well only when it reads exactly like a hash, so a real column that merely starts with the prefix keeps its rows.
+    static final String EXTERNAL_HASHED_COLUMN_NAME_PREFIX = "__h_";
+    private static final Pattern EXTERNAL_HASHED_COLUMN_NAME =
+            Pattern.compile(EXTERNAL_HASHED_COLUMN_NAME_PREFIX + "[0-9a-f]{32}");
+
+    // The column_name stored in external_column_statistics. Every comparison of a column's name with the stored
+    // column_name has to go through this, and rows read back go through restoreExternalColumnNames.
+    public static String toStoredExternalColumnName(String columnName) {
+        // Shared-data stats tables are UNIQUE_KEYS, without the key size limit (see toStoredColumnName).
+        if (RunMode.isSharedDataMode()) {
+            return columnName;
+        }
+        if (columnName.getBytes(StandardCharsets.UTF_8).length <= EXTERNAL_COLUMN_NAME_PK_MAX_BYTES
+                && !EXTERNAL_HASHED_COLUMN_NAME.matcher(columnName).matches()) {
+            return columnName;
+        }
+        return EXTERNAL_HASHED_COLUMN_NAME_PREFIX + Hashing.murmur3_128().hashUnencodedChars(columnName);
+    }
+
+    public static List<String> toStoredExternalColumnNames(Collection<String> columnNames) {
+        return columnNames.stream().map(StatisticUtils::toStoredExternalColumnName).distinct()
+                .collect(Collectors.toList());
+    }
+
+    // The stored external column_name of each requested column that differs from its real name, mapped to the real
+    // name; see restoreColumnNames.
+    public static Map<String, String> externalStoredToRealColumnNames(Collection<String> requestedNames) {
+        Map<String, String> storedToReal = new HashMap<>();
+        for (String name : requestedNames) {
+            String stored = toStoredExternalColumnName(name);
+            if (!stored.equals(name)) {
+                storedToReal.put(stored, name);
+            }
+        }
+        return storedToReal;
+    }
+
+    // restoreColumnNames for rows of external_column_statistics.
+    public static void restoreExternalColumnNames(List<TStatisticData> rows, Collection<String> requestedNames) {
+        Map<String, String> storedToReal = externalStoredToRealColumnNames(requestedNames);
+        if (storedToReal.isEmpty()) {
+            return;
+        }
+        for (TStatisticData row : rows) {
+            String real = storedToReal.get(row.getColumnName());
+            if (real != null) {
+                row.setColumnName(real);
+            }
+        }
+    }
+
     // Statistics rows come back with the stored column_name, which is a hash for long names. The statistics caches
     // match on the real name, and a hash cannot be reversed. We map the stored names of the requested columns back to
     // the real ones. histogram selects the limit of histogram_statistics instead of column_statistics.
@@ -743,6 +805,12 @@ public class StatisticUtils {
         if (c != null) {
             return quoting(columnName);
         }
+        // the same precedence as resolveQueryStatisticsColumnType: a VARIANT path only when no struct path resolves
+        Column variant = variantPathBase(table, columnName);
+        if (variant != null && resolveStructPath(table, columnName) == null) {
+            return "get_variant_string(" + quoting(variant.getName()) + ", '$."
+                    + columnName.substring(variant.getName().length() + 1) + "')";
+        }
 
         int start = 0;
         int end;
@@ -841,23 +909,67 @@ public class StatisticUtils {
     }
 
     public static Type getQueryStatisticsColumnType(Table table, String column) {
+        Type type = resolveQueryStatisticsColumnType(table, column);
+        if (type == null) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_BAD_FIELD_ERROR, column, table.getName());
+        }
+        return type;
+    }
+
+    private static final Pattern VARIANT_PATH_SEGMENT = Pattern.compile("^[a-zA-Z0-9_-]+$");
+
+    /**
+     * The VARIANT column a statistics name like {@code v.a.b} is a path of, or null when it is not one. A path's segments
+     * are restricted as the VARIANT path rewrite restricts them, which names its columns for paths the same way.
+     */
+    public static Column variantPathBase(Table table, String name) {
+        int dot = name.indexOf('.');
+        if (dot <= 0) {
+            return null;
+        }
+        Column base = table.getColumn(name.substring(0, dot));
+        if (base == null || !base.getType().isVariantType()) {
+            return null;
+        }
+        for (String segment : name.substring(dot + 1).split("\\.", -1)) {
+            if (!VARIANT_PATH_SEGMENT.matcher(segment).matches()) {
+                return null;
+            }
+        }
+        return base;
+    }
+
+    /** The type {@link #getQueryStatisticsColumnType} resolves {@code column} to, or null when it resolves to none. */
+    public static Type resolveQueryStatisticsColumnType(Table table, String column) {
         // Try the full column name first so that columns with dots in their
         // names (e.g. "customer.is_verified_email") resolve correctly.
         Column directMatch = table.getColumn(column);
         if (directMatch != null) {
             return directMatch.getType();
         }
+        // A struct path through existing columns takes precedence over a VARIANT path of the same name: a column
+        // named with dots (e.g. `v.a` in a table that also has VARIANT v) may otherwise shadow it.
+        Type structField = resolveStructPath(table, column);
+        if (structField != null) {
+            return structField;
+        }
+        // a VARIANT path is collected as a string: the type its values take can differ between files
+        if (variantPathBase(table, column) != null) {
+            return VarcharType.VARCHAR;
+        }
+        return null;
+    }
 
-        // Otherwise the name must be a base column followed by struct subfields.
-        // A base column name may itself contain dots, so we try the candidate
-        // base-column prefixes from the longest to the shortest. A prefix is only
-        // accepted when the remaining suffix fully resolves through struct fields,
-        // which both prefers the most specific base column when several prefixes
-        // exist (e.g. "customer" vs "customer.profile") and avoids returning a
-        // wrong type or NPE-ing when a subfield does not exist.
+    // The type of a base column followed by struct subfields, or null when the name is no such path.
+    // A base column name may itself contain dots, so we try the candidate
+    // base-column prefixes from the longest to the shortest. A prefix is only
+    // accepted when the remaining suffix fully resolves through struct fields,
+    // which both prefers the most specific base column when several prefixes
+    // exist (e.g. "customer" vs "customer.profile") and avoids returning a
+    // wrong type or NPE-ing when a subfield does not exist.
+    private static Type resolveStructPath(Table table, String column) {
         for (int end = column.lastIndexOf('.'); end > 0; end = column.lastIndexOf('.', end - 1)) {
-            String prefix = column.substring(0, end);
-            Column base = table.getColumn(prefix);
+            Column base = table.getColumn(column.substring(0, end));
             if (base == null) {
                 continue;
             }
@@ -867,7 +979,6 @@ public class StatisticUtils {
             }
         }
 
-        ErrorReport.reportSemanticException(ErrorCode.ERR_BAD_FIELD_ERROR, column, table.getName());
         return null;
     }
 
