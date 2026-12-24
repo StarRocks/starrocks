@@ -2593,6 +2593,11 @@ public class LowCardinalityTest2 extends PlanTestBase {
                     int localAggregate = plan.indexOf("AGGREGATE (update serialize)");
                     Assertions.assertTrue(localTopN > plan.indexOf("TOP-N"), plan);
                     Assertions.assertTrue(localTopN < localAggregate, plan);
+                    // The per-pipeline TopN without merge needs each group key once from the local agg, so its
+                    // forced pre-aggregation must not hand the hash table off when it grows over budget.
+                    String thriftPlan = getThriftPlan(sql);
+                    assertContains(thriftPlan, "bound_force_preaggregation:false");
+                    Assertions.assertFalse(thriftPlan.contains("bound_force_preaggregation:true"), thriftPlan);
                 } finally {
                     starRocksAssert.dropTable(tableName);
                 }

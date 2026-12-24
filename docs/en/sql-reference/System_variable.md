@@ -668,6 +668,13 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: true (v4.2.0 and earlier: false)
 * **Introduced in**: v2.5
 
+### enable_bounded_force_preaggregation
+
+* **Description**: Whether a `force_preaggregation` streaming pre-aggregation may send its partially aggregated results downstream and start a new hash table once the table exceeds 128 MB and reduces the data too little, or the BE is under memory pressure. When it is `false`, the hash table keeps growing until the pre-aggregation finishes, which can run the BE out of memory when the group keys are scattered.
+* **Default**: true
+* **Data type**: Boolean
+* **Introduced in**: -
+
 ### enable_bucket_aware_execution_on_lake
 
 * **Description**: Whether to enable bucket-aware execution for queries against data lakes (such as Iceberg tables). When this feature is enabled, the system optimizes query execution by leveraging bucketing information to reduce data shuffling and improve performance. This optimization is particularly effective for join operations and aggregations on bucketed tables.
@@ -2197,7 +2204,7 @@ The types of engines supported by StarRocks:
 Used to specify the preaggregation mode for the first phase of GROUP BY. If the preaggregation effect in the first phase is not satisfactory, you can use the streaming mode, which performs simple data serialization before streaming data to the destination. Valid values:
 
 * `auto`: The system first tries local preaggregation. If the effect is not satisfactory, it switches to the streaming mode. This is the default value.
-* `force_preaggregation`: The system directly performs local preaggregation.
+* `force_preaggregation`: The system directly performs local preaggregation. To limit memory usage, once the hash table of a preaggregation instance exceeds 128 MB, it keeps growing only while the preaggregation reduces the data well enough for `auto` mode to grow it. Otherwise, the instance sends the partially aggregated results downstream and starts a new hash table. The second phase merges these partial results, so query results are not affected.
 * `force_streaming`: The system directly performs streaming.
 
 ### struct_low_cardinality_optimize
