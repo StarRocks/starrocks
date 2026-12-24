@@ -617,7 +617,7 @@ public class PartitionPruneTest extends PlanTestBase {
     }
 
     /**
-     * The backend reads a stored CHAR up to its first NUL, so length(c) is 1 for the rows of p1; a VARCHAR is read whole.
+     * The backend reads a stored CHAR up to its first NUL, so 'a\\0b' of p1 reads as 'a'; a VARCHAR is read whole.
      */
     @Test
     public void testListPruneByExpressionKeepsCharValueWithNul() throws Exception {
@@ -626,8 +626,12 @@ public class PartitionPruneTest extends PlanTestBase {
                 + " PARTITION p2 VALUES IN (('abc', 'abc'))) DISTRIBUTED BY HASH(id) BUCKETS 1"
                 + " PROPERTIES('replication_num'='1')");
         try {
-            starRocksAssert.query("select id from t_list_char_nul where length(c) = 1").explainContains("partitions=1/2");
-            starRocksAssert.query("select id from t_list_char_nul where length(v) = 1").explainContains("partitions=0/2");
+            // p1 is kept: its CHAR value with a NUL is not bound. p2 does not match and is pruned.
+            starRocksAssert.query("select id from t_list_char_nul where substr(c, 2, 1) = 'a'")
+                    .explainContains("partitions=1/2");
+            // p1's VARCHAR value is read whole ('a\\0b'), so neither partition matches.
+            starRocksAssert.query("select id from t_list_char_nul where substr(v, 2, 1) = 'a'")
+                    .explainContains("partitions=0/2");
         } finally {
             starRocksAssert.dropTable("t_list_char_nul");
         }
