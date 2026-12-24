@@ -64,8 +64,7 @@ create database db_${uuid0};
 use db_${uuid0};
 
 -- Create a list-partitioned table with an FE-evaluable initial partition_retention_condition.
--- The condition dt != '99999999' is always true for our test partitions, ensuring no partitions
--- are removed by the TTL scheduler during the test. This preserves all partitions.
+-- Both conditions retain the partition. A single partition keeps SHOW CREATE output deterministic.
 CREATE TABLE list_partition_ttl_test (
     id BIGINT,
     name VARCHAR(100),
@@ -73,9 +72,7 @@ CREATE TABLE list_partition_ttl_test (
 )
 DUPLICATE KEY(id)
 PARTITION BY LIST (dt) (
-    PARTITION p20240101 VALUES IN ("20240101"),
-    PARTITION p20240102 VALUES IN ("20240102"),
-    PARTITION p20240103 VALUES IN ("20240103")
+    PARTITION p20240101 VALUES IN ("20240101")
 )
 DISTRIBUTED BY HASH(id) BUCKETS 1
 PROPERTIES (
