@@ -591,6 +591,13 @@ FROM test;
 * 默认值：true（v4.2.0 及更早版本：false）
 * 引入版本：v2.5
 
+### enable_bounded_force_preaggregation
+
+* 描述：`force_preaggregation` 模式下的流式预聚合，在哈希表超过 128 MB 且聚合效果差、或 BE 内存紧张时，是否可以把已经部分聚合的结果发往下游并重新建立哈希表。设为 `false` 时，哈希表会一直增长到预聚合结束，分组键分散时可能导致 BE 内存不足。
+* 默认值：true
+* 数据类型：Boolean
+* 引入版本：-
+
 ### enable_bucket_aware_execution_on_lake
 
 * 描述：是否针对数据湖（如 Iceberg 表）查询启用 Bucket-aware 执行。启用后，系统通过利用分桶信息来优化查询执行，减少数据 Shuffle 并提高性能。此优化对分桶表的 Join 和 Aggregation 特别有效。
@@ -1928,7 +1935,7 @@ set sql_mode = 'PIPES_AS_CONCAT,ERROR_IF_OVERFLOW,GROUP_CONCAT_LEGACY';
 用于设置多阶段聚合时，group-by 第一阶段的预聚合方式。如果第一阶段本地预聚合效果不好，则可以关闭预聚合，走流式方式，把数据简单序列化之后发出去。取值含义如下：
 
 * `auto`（默认值）：先探索本地预聚合，如果预聚合效果好，则进行本地预聚合；否则切换成流式。默认值，建议保留。
-* `force_preaggregation`: 不进行探索，直接进行本地预聚合。
+* `force_preaggregation`: 不进行探索，直接进行本地预聚合。为了限制内存使用，一个预聚合实例的哈希表超过 128 MB 后，只有在预聚合效果好到 `auto` 模式也会继续扩容时才继续扩容；否则该实例会把已经部分聚合的结果发往下游，然后重新建立哈希表。第二阶段会合并这些部分结果，因此不影响查询结果。
 * `force_streaming`: 不进行探索，直接做流式。
 
 ### struct_low_cardinality_optimize
