@@ -121,6 +121,11 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
+<<<<<<< HEAD
+=======
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+>>>>>>> 225be68935d... [BugFix][RB-225] Lock the dictionary tables of other databases while planning a Broker Load (#75246)
 import java.util.stream.Collectors;
 
 import static com.starrocks.catalog.DefaultExpr.isValidDefaultFunction;
@@ -268,6 +273,71 @@ public class Load {
         return connectContext;
     }
 
+<<<<<<< HEAD
+=======
+    /**
+     * READ-lock the tables planning a load into {@code table} reads; see {@link PlannerMetaLocker#forLoad}.
+     *
+     * @param timeoutMs bound on the wait for all the locks together, or negative for none
+     * @return the locker holding the locks, which the caller unlocks, or null when the wait timed out
+     */
+    public static PlannerMetaLocker lockTablesToPlan(Database db, OlapTable table, List<ImportColumnDesc> columnDescs,
+                                                     Expr whereExpr, long timeoutMs) throws StarRocksException {
+        List<Expr> exprs = Lists.newArrayList();
+        addExprs(exprs, columnDescs, whereExpr);
+        return lockToPlan(() -> PlannerMetaLocker.forLoad(createLoadConnectContext(db.getFullName()), db, table, exprs),
+                timeoutMs);
+    }
+
+    /**
+     * READ-lock {@code db} as a whole, and the dictionary tables of other databases that planning a Broker Load of
+     * {@code fileGroups} into {@code tables} of {@code db} reads; see
+     * {@link PlannerMetaLocker#forLoadUnderDatabaseLock}.
+     *
+     * @return the locker holding the locks, which the caller unlocks
+     */
+    public static PlannerMetaLocker lockDatabaseToPlan(Database db, List<OlapTable> tables,
+                                                       List<BrokerFileGroup> fileGroups) throws StarRocksException {
+        List<Expr> exprs = Lists.newArrayList();
+        for (BrokerFileGroup fileGroup : fileGroups) {
+            addExprs(exprs, fileGroup.getColumnExprList(), fileGroup.getWhereExpr());
+        }
+        return lockToPlan(() -> PlannerMetaLocker.forLoadUnderDatabaseLock(
+                createLoadConnectContext(db.getFullName()), db, tables, exprs), -1);
+    }
+
+    private static void addExprs(List<Expr> exprs, List<ImportColumnDesc> columnDescs, Expr whereExpr) {
+        if (columnDescs != null) {
+            columnDescs.stream().map(ImportColumnDesc::getExpr).filter(Objects::nonNull).forEach(exprs::add);
+        }
+        if (whereExpr != null) {
+            exprs.add(whereExpr);
+        }
+    }
+
+    private static PlannerMetaLocker lockToPlan(Supplier<PlannerMetaLocker> newLocker, long timeoutMs)
+            throws StarRocksException {
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        for (int attempt = 1; ; attempt++) {
+            PlannerMetaLocker locker = newLocker.get();
+            try {
+                if (timeoutMs < 0) {
+                    locker.lock();
+                } else if (!locker.tryLockUntil(deadlineNs)) {
+                    return null;
+                }
+                return locker;
+            } catch (StarRocksPlannerException e) {
+                // A dictionary table was dropped or recreated before it was locked: resolve the names again rather than
+                // fail the load, which would pause a routine load job.
+                if (attempt == 3) {
+                    throw new StarRocksException(e.getMessage(), e);
+                }
+            }
+        }
+    }
+
+>>>>>>> 225be68935d... [BugFix][RB-225] Lock the dictionary tables of other databases while planning a Broker Load (#75246)
     public static List<ImportColumnDesc> getMaterializedShadowColumnDesc(Table tbl, String dbName, boolean analyze) {
         List<ImportColumnDesc> shadowColumnDescs = Lists.newArrayList();
         for (Column column : tbl.getFullSchema()) {
