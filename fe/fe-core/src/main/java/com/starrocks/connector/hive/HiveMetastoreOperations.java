@@ -295,6 +295,37 @@ public class HiveMetastoreOperations {
         return metastore.getPartitionKeysByValue(dbName, tableName, partitionValues);
     }
 
+    public Optional<List<String>> getPartitionKeysByFilter(String dbName, String tableName, String filter,
+                                                           int maxPartitions) {
+        if (metastoreType != MetastoreType.HMS || maxPartitions == 0) {
+            return Optional.empty();
+        }
+        if (metastore.hasCachedAllPartitionKeys(dbName, tableName)) {
+            return Optional.empty();
+        }
+        try {
+            Table table = getTable(dbName, tableName);
+            if (!(table instanceof HiveTable) || partitionProjectionService.isEnabled(table)) {
+                return Optional.empty();
+            }
+            return metastore.getPartitionsByFilter(
+                    dbName, tableName, table.getPartitionColumnNames(), filter, maxPartitions)
+                    .map(partitions -> new ArrayList<>(partitions.keySet()));
+        } catch (Exception e) {
+            LOG.warn("Failed to get partitions by filter [{}] on [{}.{}.{}], falling back to listPartitionNames",
+                    abbreviateFilter(filter), catalogName, dbName, tableName, e);
+            return Optional.empty();
+        }
+    }
+
+    static String abbreviateFilter(String filter) {
+        final int maxLen = 256;
+        if (filter == null || filter.length() <= maxLen) {
+            return filter;
+        }
+        return filter.substring(0, maxLen) + "...(truncated, len=" + filter.length() + ")";
+    }
+
     public Partition getPartition(String dbName, String tableName, List<String> partitionValues) {
         return metastore.getPartition(dbName, tableName, partitionValues);
     }
