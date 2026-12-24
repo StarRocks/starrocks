@@ -2574,8 +2574,8 @@ TEST_F(VectorResidualPrefilterTest, delete_preapplied_short_circuit_bounds_topk)
     EXPECT_EQ(res.search_ns, 0) << "sparse-ratio gate should have short-circuited the search";
 }
 
-// Primary-key delete vector on a segment answered by its own index search: the delete vector goes into the
-// search filter instead of the scan range. vecs[i] = {i,0,0,0}, query [0,0,0,0] -> dist = i^2, k = 3.
+// Primary-key deletes narrow the scan range before vector evaluation, so ANN searches and exact scoring
+// both see only live candidates. vecs[i] = {i,0,0,0}, query [0,0,0,0] -> dist = i^2, k = 3.
 TEST_F(VectorResidualPrefilterTest, delete_vector_excluded_from_ann_topk) {
     // The two nearest rows are deleted: the top-3 is the three nearest live rows, not {0,1,2} minus deletes.
     ResidualCaseConfig cfg;
