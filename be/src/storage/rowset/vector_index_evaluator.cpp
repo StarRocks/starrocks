@@ -158,8 +158,8 @@ VectorIndexEvaluator::VectorIndexEvaluator(std::shared_ptr<const VectorSearchOpt
 VectorIndexEvaluator::~VectorIndexEvaluator() = default;
 
 Status VectorIndexEvaluator::_probe_index_file(const Segment& segment, FileInfo* vi_file,
-                                                    const std::shared_ptr<TabletIndex>& tablet_index_meta,
-                                                    OlapReaderStatistics* stats) {
+                                               const std::shared_ptr<TabletIndex>& tablet_index_meta,
+                                               OlapReaderStatistics* stats) {
 #ifdef WITH_TENANN
     auto* vector_index_cache = StorageEnv::GetInstance()->vector_index_cache();
     if (vector_index_cache == nullptr) {

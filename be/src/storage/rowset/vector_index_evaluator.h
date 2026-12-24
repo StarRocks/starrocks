@@ -122,7 +122,7 @@ public:
 
 private:
     Status _probe_index_file(const Segment& segment, FileInfo* vi_file,
-                                  const std::shared_ptr<TabletIndex>& tablet_index_meta, OlapReaderStatistics* stats);
+                             const std::shared_ptr<TabletIndex>& tablet_index_meta, OlapReaderStatistics* stats);
     // Reads the pending index, or returns false when loading cannot supply it.
     StatusOr<bool> _load_pending_index(OlapReaderStatistics* stats);
     StatusOr<FieldPtr> _setup_brute_force_fallback(const Segment& segment, const TabletIndex& index,
