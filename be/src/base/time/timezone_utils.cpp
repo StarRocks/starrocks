@@ -36,9 +36,7 @@
 #include "base/time/timezone_utils.h"
 
 #include <cctz/time_zone.h>
-#include <re2/re2.h>
 
-#include <charconv>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -46,7 +44,6 @@
 
 #include "base/logging.h"
 #include "base/phmap/phmap.h"
-#include "base/time/timezone_hsscan.h"
 
 namespace starrocks {
 
@@ -98,33 +95,49 @@ void TimezoneUtils::init_time_zones() {
     }
 }
 
-// _match_cctz_time_zone use regular expressions to match timezone.
+namespace {
+bool is_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+} // namespace
+
+// _match_cctz_time_zone parses a UTC offset: [GMT|UTC](+|-)H[H][:MM], such as +08:00, -8:00, GMT+08:00, UTC-5:30,
+// GMT+7 or UTC-12. The minutes can be left out only after the GMT or UTC prefix. GMT+7 is 7 hours ahead of UTC.
 bool TimezoneUtils::_match_cctz_time_zone(std::string_view timezone, cctz::time_zone& ctz) {
-    re2::StringPiece value;
-
-    // RE2 obj is thread safe
-    // +8:00
-    static RE2 reg1(R"(^[+-]{1}\d{2}\:\d{2}$)", re2::RE2::Quiet);
-    // GMT+8:00
-    static RE2 reg2(R"(^GMT[+-]{1}\d{2}\:\d{2}$)", re2::RE2::Quiet);
-
-    if (reg1.Match(re2::StringPiece(timezone.data(), timezone.size()), 0, timezone.size(), RE2::UNANCHORED, &value,
-                   1)) {
-        // Do nothing.
-    } else if (reg2.Match(re2::StringPiece(timezone.data(), timezone.size()), 0, timezone.size(), RE2::UNANCHORED,
-                          &value, 1)) {
-        // remove GMT header.
-        value = value.substr(3);
-    } else {
-        // all regular expressions return empty.
+    std::string_view value = timezone;
+    bool prefixed = false;
+    if (value.starts_with("GMT") || value.starts_with("UTC")) {
+        value.remove_prefix(3);
+        prefixed = true;
+    }
+    if (value.empty() || (value[0] != '+' && value[0] != '-')) {
         return false;
     }
+    bool positive = (value[0] == '+');
+    value.remove_prefix(1);
 
-    bool positive = (value[0] != '-');
+    // one or two digits of hours
+    size_t hour_digits = 0;
+    while (hour_digits < value.size() && hour_digits < 3 && is_digit(value[hour_digits])) {
+        ++hour_digits;
+    }
+    if (hour_digits == 0 || hour_digits > 2) {
+        return false;
+    }
+    int hour = hour_digits == 1 ? value[0] - '0' : (value[0] - '0') * 10 + (value[1] - '0');
+    value.remove_prefix(hour_digits);
 
-    //Regular expression guarantees hour and minute mush be int
-    int hour = std::stoi(std::string(value.substr(1, 2)));
-    int minute = std::stoi(std::string(value.substr(4, 2)));
+    // then :MM, which only GMT+H and UTC+H can leave out
+    int minute = 0;
+    if (value.empty()) {
+        if (!prefixed) {
+            return false;
+        }
+    } else if (value.size() == 3 && value[0] == ':' && is_digit(value[1]) && is_digit(value[2])) {
+        minute = (value[1] - '0') * 10 + (value[2] - '0');
+    } else {
+        return false;
+    }
 
     // timezone offsets around the world extended from -12:00 to +14:00
     if (!positive && hour > 12) {
@@ -139,7 +152,6 @@ bool TimezoneUtils::_match_cctz_time_zone(std::string_view timezone, cctz::time_
 }
 
 bool TimezoneUtils::find_cctz_time_zone(std::string_view timezone, cctz::time_zone& ctz) {
-    re2::StringPiece value;
     if (auto iter = _s_cached_timezone.find(timezone); iter != _s_cached_timezone.end()) {
         ctz = iter->second;
         return true;
@@ -160,55 +172,6 @@ bool TimezoneUtils::timezone_offsets(std::string_view src, std::string_view dst,
         return true;
     }
     return false;
-}
-
-bool TimezoneUtils::find_cctz_time_zone(const TimezoneHsScan& timezone_hsscan, std::string_view timezone,
-                                        cctz::time_zone& ctz) {
-    // find time_zone by cache
-    if (auto iter = _s_cached_timezone.find(timezone); iter != _s_cached_timezone.end()) {
-        ctz = iter->second;
-        return true;
-    }
-
-    bool v = false;
-    hs_scan(
-            timezone_hsscan.database, timezone.data(), timezone.size(), 0, timezone_hsscan.scratch,
-            [](unsigned int id, unsigned long long from, unsigned long long to, unsigned int flags, void* ctx) -> int {
-                *((bool*)ctx) = true;
-                return 1;
-            },
-            &v);
-
-    if (v) {
-        bool positive = (timezone.substr(0, 1) != "-");
-
-        //Regular expression guarantees hour and minute mush be int
-        int hour = 0;
-        std::string_view hour_str = timezone.substr(1, 2);
-        std::from_chars(hour_str.begin(), hour_str.end(), hour);
-        int minute = 0;
-        std::string_view minute_str = timezone.substr(4, 5);
-        std::from_chars(minute_str.begin(), minute_str.end(), minute);
-
-        // timezone offsets around the world extended from -12:00 to +14:00
-        if (!positive && hour > 12) {
-            return false;
-        } else if (positive && hour > 14) {
-            return false;
-        }
-        int offset = hour * 60 * 60 + minute * 60;
-        offset *= positive ? 1 : -1;
-        ctz = cctz::fixed_time_zone(cctz::seconds(offset));
-        return true;
-    }
-
-    if (timezone == "CST") {
-        // Supports offset and region timezone type, "CST" use here is compatibility purposes.
-        ctz = cctz::fixed_time_zone(cctz::seconds(8 * 60 * 60));
-        return true;
-    } else {
-        return cctz::load_time_zone(std::string(timezone), &ctz);
-    }
 }
 
 int64_t TimezoneUtils::to_utc_offset(const cctz::time_zone& ctz) {
