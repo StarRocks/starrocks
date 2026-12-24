@@ -19,12 +19,16 @@
 #include <gutil/strings/substitute.h>
 
 #include <cstring>
+#include <iterator>
+#include <limits>
 #include <memory>
+#include <random>
 #include <tuple>
 #include <vector>
 
 #include "base/utility/defer_op.h"
 #include "common/config_json_flat_fwd.h"
+#include "types/json_text.h"
 #include "velocypack/vpack.h"
 
 namespace starrocks {
@@ -149,6 +153,140 @@ TEST(JsonValueTest, ToString) {
 
     auto quoted = JsonValue::from_string("\"a\"");
     EXPECT_EQ(R"("\"a\"")", quoted.to_string().value());
+}
+
+// The JSON text velocypack's Dumper writes with the options to_string used to pass.
+static std::string dumper_json_text(const vpack::Slice& slice) {
+    vpack::Options options = vpack::Options::Defaults;
+    options.singleLinePrettyPrint = true;
+    std::string text;
+    return slice.toJson(text, &options);
+}
+
+static void random_vpack_value(std::mt19937_64& rng, vpack::Builder* builder, int depth) {
+    // Bytes that need escaping, multi-byte UTF-8, and broken UTF-8 the Dumper drops or rejects.
+    static const std::vector<std::string> pieces = {
+            "a",          "Z",    " ",        "\"",           "\\",   "/",    "\n",   "\t",
+            "\b",         "\f",   "\r",       "\x01",         "\x1f", "\x7f", "é",    "\u4e2d\u6587",
+            "\U0001F600", "\xc3", "\xe4\xb8", "\xf0\x9f\x98", "\x80", "\xbf", "\xff", "\xf8",
+            "hello world"};
+    auto random_string = [&]() {
+        std::string s;
+        for (int i = 0, n = rng() % 12; i < n; ++i) {
+            s += pieces[rng() % pieces.size()];
+        }
+        return s;
+    };
+    switch (rng() % (depth > 3 ? 7 : 9)) {
+    case 0:
+        builder->add(vpack::Value(vpack::ValueType::Null));
+        break;
+    case 1:
+        builder->add(vpack::Value(static_cast<bool>(rng() & 1)));
+        break;
+    case 2: {
+        int64_t v = static_cast<int64_t>(rng()) >> (rng() % 64);
+        builder->add(vpack::Value(rng() % 20 == 0 ? std::numeric_limits<int64_t>::min() : v));
+        break;
+    }
+    case 3: {
+        uint64_t v = rng() >> (rng() % 64);
+        builder->add(vpack::Value(rng() % 10 == 0 ? std::numeric_limits<uint64_t>::max() : v));
+        break;
+    }
+    case 4: {
+        static const double specials[] = {std::numeric_limits<double>::quiet_NaN(),
+                                          -std::numeric_limits<double>::infinity(), -1.2345678901234567e-300, -0.0,
+                                          1e21};
+        double v = rng() % 3 == 0 ? specials[rng() % std::size(specials)]
+                                  : static_cast<double>(static_cast<int64_t>(rng())) / (rng() % 1000000 + 1);
+        builder->add(vpack::Value(v));
+        break;
+    }
+    case 5:
+        builder->add(vpack::Value(static_cast<int>(rng() % 16) - 6));
+        break;
+    case 6:
+        builder->add(vpack::Value(random_string()));
+        break;
+    case 7:
+        builder->openArray();
+        for (int i = 0, n = rng() % 5; i < n; ++i) {
+            random_vpack_value(rng, builder, depth + 1);
+        }
+        builder->close();
+        break;
+    default:
+        builder->openObject();
+        for (int i = 0, n = rng() % 5; i < n; ++i) {
+            builder->add(vpack::Value(random_string()));
+            random_vpack_value(rng, builder, depth + 1);
+        }
+        builder->close();
+        break;
+    }
+}
+
+// to_string writes JSON text itself; it must match the Dumper byte for byte, and fail where it fails.
+TEST(JsonValueTest, ToStringMatchesDumper) {
+    std::mt19937_64 rng(20261224);
+    vpack::Options unindexed;
+    unindexed.buildUnindexedArrays = true;
+    unindexed.buildUnindexedObjects = true;
+    int failures = 0;
+    for (int i = 0; i < 20000; ++i) {
+        vpack::Builder builder(i % 4 == 0 ? &unindexed : &vpack::Options::Defaults);
+        random_vpack_value(rng, &builder, 0);
+        JsonValue json(builder.slice());
+        std::string expected;
+        bool expected_ok = true;
+        try {
+            expected = dumper_json_text(builder.slice());
+        } catch (const vpack::Exception&) {
+            expected_ok = false;
+        }
+        auto actual = json.to_string();
+        ASSERT_EQ(expected_ok, actual.ok()) << expected;
+        if (expected_ok) {
+            ASSERT_EQ(expected, actual.value());
+            std::string appended = "x";
+            append_vpack_json_text(builder.slice(), &appended);
+            ASSERT_EQ("x" + expected, appended);
+        } else {
+            ++failures;
+        }
+    }
+    // NaN, infinity and truncated UTF-8 make some values fail; make sure the error path ran.
+    EXPECT_GT(failures, 0);
+}
+
+TEST(JsonValueTest, ToStringOfValuesWithoutJsonText) {
+    vpack::Builder binary;
+    binary.openArray();
+    binary.add(vpack::Value(1));
+    binary.add(vpack::ValuePair(reinterpret_cast<const uint8_t*>("ab"), 2, vpack::ValueType::Binary));
+    binary.close();
+    EXPECT_FALSE(JsonValue(binary.slice()).to_string().ok());
+
+    vpack::Builder date;
+    date.openObject();
+    date.add("d", vpack::Value(int64_t{1700000000000}, vpack::ValueType::UTCDate));
+    date.close();
+    EXPECT_FALSE(JsonValue(date.slice()).to_string().ok());
+}
+
+TEST(JsonValueTest, AppendToStringKeepsPrefixOnError) {
+    auto json = JsonValue::parse(R"({"b": [1, 2.5, "x\ty"], "a": null})");
+    ASSERT_TRUE(json.ok());
+    std::string out = "prefix:";
+    ASSERT_TRUE(json->append_to_string(&out).ok());
+    EXPECT_EQ(R"(prefix:{"a": null, "b": [1, 2.5, "x\ty"]})", out);
+
+    vpack::Builder nan;
+    nan.add(vpack::Value(std::numeric_limits<double>::quiet_NaN()));
+    out = "prefix:";
+    EXPECT_FALSE(JsonValue(nan.slice()).append_to_string(&out).ok());
+    EXPECT_EQ("prefix:", out);
 }
 
 TEST(JsonValueTest, Build) {

@@ -21,6 +21,7 @@
 #include "common/compiler_util.h"
 #include "common/statusor.h"
 #include "types/decimalv3.h"
+#include "types/json_text.h"
 #include "types/json_value.h"
 #include "types/json_value_converter.h"
 #include "types/timestamp_value.h"
@@ -187,10 +188,8 @@ static Status cast_vpjson_to(const vpack::Slice& slice, ColumnBuilder<ResultType
                 const char* str = slice.getStringUnchecked(len);
                 result.append(Slice(str, len));
             } else {
-                vpack::Options options = vpack::Options::Defaults;
-                options.singleLinePrettyPrint = true;
-                std::string str = slice.toJson(&options);
-
+                std::string str;
+                append_vpack_json_text(slice, &str);
                 result.append(Slice(str));
             }
         }
