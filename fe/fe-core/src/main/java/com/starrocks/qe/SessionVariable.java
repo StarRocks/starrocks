@@ -3319,6 +3319,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.exprChildrenLimit = exprChildrenLimit;
     }
 
+    public long getGroupConcatMaxLen() {
+        return groupConcatMaxLen;
+    }
+
+    public void setGroupConcatMaxLen(long groupConcatMaxLen) {
+        this.groupConcatMaxLen = groupConcatMaxLen;
+    }
+
     public void setFullSortMaxBufferedRows(long v) {
         fullSortMaxBufferedRows = v;
     }

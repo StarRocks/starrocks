@@ -347,6 +347,8 @@ vectorized_functions = [
 
     [30250, 'concat', True, True, 'VARCHAR', ['VARCHAR', '...'], 'StringFunctions::concat',
      'StringFunctions::concat_prepare', 'StringFunctions::concat_close'],
+    [30251, '__group_concat_truncate', True, False, 'VARCHAR', ['BIGINT', 'VARCHAR', '...'],
+     'StringFunctions::group_concat_truncate'],
 
     [30260, 'concat_ws', True, True, 'VARCHAR', ['VARCHAR', 'VARCHAR', '...'], 'StringFunctions::concat_ws'],
     [30261, 'concat_ws', True, True, 'VARCHAR', ['VARCHAR', 'ARRAY_VARCHAR'], 'ArrayFunctions::array_concat_ws'],
