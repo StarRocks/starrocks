@@ -1,12 +1,7 @@
 -- name: test_transparent_mv_union_hive
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set new_planner_optimize_timeout=10000;
 -- result:
@@ -14,8 +9,9 @@ set new_planner_optimize_timeout=10000;
 set catalog mv_hive_${uuid0};
 -- result:
 -- !result
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 -- result:
+None
 -- !result
 use mv_hive_db_${uuid0};
 -- result:
@@ -468,18 +464,18 @@ SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 jo
 2020-06-21	14
 2020-06-24	18
 -- !result
-SELECT * FROM (SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 join mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 on t1.dt = t2.dt where t2.dt > '2020-06-20' GROUP BY t2.dt having sum(t2.num) > 10 UNION ALL SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 join mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 on t1.dt = t2.dt where t2.dt > '2020-06-20' GROUP BY t2.dt having sum(t2.num) > 10) t order by 1, 2 limit 3
+SELECT * FROM (SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 join mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 on t1.dt = t2.dt where t2.dt > '2020-06-20' GROUP BY t2.dt having sum(t2.num) > 10 UNION ALL SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 join mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 on t1.dt = t2.dt where t2.dt > '2020-06-20' GROUP BY t2.dt having sum(t2.num) > 10) t order by 1, 2 limit 3;
+-- result:
+2020-06-21	14
+2020-06-21	14
+2020-06-24	18
+-- !result
 
-DROP MATERIALIZED VIEW test_mv1;
--- result:
-E: (1064, "Getting syntax error at line 3, column 0. Detail message: Unexpected input 'DROP', the most similar input is {<EOF>, ';'}.")
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
--- result:
--- !result
-drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
--- result:
--- !result
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
+} END CLEANUP

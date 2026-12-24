@@ -55,6 +55,92 @@ http_port = 8034
 [replace]
 url = http://${mysql-client:host}:${mysql-client:http_port}
 ```
+
+#### Object storage backend
+
+Cases that need an object store use three template variables instead of
+hard-coding OSS:
+
+* `${storage_root}` - `oss://<bucket>`, `s3://<bucket>` or `file://<path>`
+* `${storage_cli}` - `bin/storage-cli` (on OSS it delegates to `ossutil64`)
+* `${storage_props}` - comma-separated `"aws.s3.*" = "..."` properties for an
+  inline SQL property list such as `files(...)`; `create_catalog` appends the
+  same fragment in Python. It is always non-empty; for `local` it is the inert
+  `"aws.s3.use_instance_profile" = "false"`. If it is embedded in a `function:`
+  argument, write the Python string with single quotes and the SQL with double
+  quotes.
+
+All catalogs are created through `create_catalog(name, properties)`, which
+takes the same properties a case would have written in `PROPERTIES (...)`
+and appends `${storage_props}` unless the case passes its own credentials
+(any `aws.*` or `fs.oss.*` key). A catalog that must not get the test
+backend's credentials, such as one using Glue's own credential chain, simply
+passes the properties it needs:
+
+```sql
+function: create_catalog("iceberg_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/db/warehouse/"})
+```
+
+For an Iceberg catalog on a Hive metastore (`iceberg.catalog.type = hive`) it
+also sets `"warehouse" = "${storage_root}/sqltest_warehouse/<catalog name>"`,
+unless the case passes a warehouse or its own credentials, or `[env.oss]` is not
+configured (the PR pipeline). A database created
+without a `location` then lands on the test backend, and tearDown removes the
+whole warehouse after CLEANUP. A Hive catalog has no such
+property, so create its databases with a helper that sets a `location` there:
+
+```sql
+function: create_hive_database("hive_cat_${uuid0}.db_${uuid0}")
+```
+
+Without a configured backend both helpers leave the data in the metastore's own
+default warehouse, so the case still runs. A case that names `${storage_root}`
+itself is skipped there.
+
+Select the backend under `[replace]` and keep the credentials in `[env.oss]`:
+
+```ini
+[replace]
+object_store_type = minio   # oss | s3 | minio | local
+#object_store_root = s3://my-bucket/prefix
+
+[env.oss]                   # S3-compatible credential block
+oss_bucket = my-bucket
+oss_ak = minioadmin
+oss_sk = minioadmin
+oss_region = us-east-1
+oss_endpoint = http://127.0.0.1:9000
+```
+
+`bin/storage-cli` implements the ossutil-style `cp/rm/mkdir/cat/ls` commands on top
+of `aws s3` (preferred) or `mc`, so the test statements work unchanged against
+MinIO or S3. CI keeps `object_store_type = oss`; the shim delegates to the real
+`ossutil64`. `mkdir` is best-effort: it creates the bucket/prefix and always
+returns 0, so a case can just write `mkdir <path> > /dev/null` without checking
+the exit code. Upload and `rm` output is silenced by the shim.
+
+Cases that exercise object-store-only behavior (a `:` in a path component,
+presigned URLs, or the storage-volume/auth properties themselves) stay OSS-only;
+they are not converted and are not expected to run against local/MinIO.
+
+For a plain directory (no object store at all), use `object_store_type = local`
+and point `object_store_root` at a path the test runner, FE and BE can all see
+at the same absolute path:
+
+```ini
+[replace]
+object_store_type = local
+object_store_root = file:///tmp/starrocks-sql-test/storage
+# object_store_root is optional; the default is the path above
+
+[env.oss]
+# left empty: local does not use credentials
+```
+
+Cases then use `file://...` paths, and `bin/storage-cli` maps the commands to
+`cp` / `rm` / `mkdir` / `cat`. A local copy creates the destination parent
+first, because unlike S3 a filesystem does not create the prefix implicitly.
+
 ### 5. Test Data
 To use the data `${DATA}` like ssb/tpcds/tpch, you need to download them to the dir: `common/data/[ssb|tpch|tpcds]`. Then you can load them in case like: `function: prepare_data("${DATA}", "${db[0]}")`
 
