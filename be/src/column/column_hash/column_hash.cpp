@@ -71,11 +71,14 @@ struct XXHash3 {
 
     // Compile-time width dispatch for fixed-length columns: calling the XXH_FORCE_INLINE helpers
     // directly ensures GCC inlines the fixed-width path (XXH3_64bits_withSeed is only `inline`,
-    // not `always_inline`) and lets both GCC and Clang auto-vectorize on x86_64 AVX2 while keeping
-    // variable-length keys on header-local XXH3_64bits_withSeed.
+    // not `always_inline`). For <= 8 byte keys, leaving x86_64 unguarded enables AVX2/AVX-512
+    // auto-vectorization once SelectorRange::for_each caches the loop bound; for > 8 byte keys,
+    // XXH_COMPILER_GUARD keeps 64x64->128-bit widening multiplies scalar so Clang does not emit
+    // slower emulated vector multiplies/gathers on Intel Xeon, while ARM64 guards <= 16 byte keys
+    // because ARMv8 NEON lacks native 64-bit integer multiply.
     template <int32_t Bytes>
     ALWAYS_INLINE static uint32_t hash_fixed(const void* data, uint32_t seed) {
-        if constexpr (Bytes <= 16) {
+        if constexpr (Bytes <= 8) {
             uint64_t h = XXH3_len_0to16_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(Bytes), XXH3_kSecret,
                                             seed);
 #if defined(__aarch64__)
@@ -84,11 +87,19 @@ struct XXHash3 {
             XXH_COMPILER_GUARD(h);
 #endif
             return static_cast<uint32_t>(h);
+        } else if constexpr (Bytes <= 16) {
+            uint64_t h = XXH3_len_9to16_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(Bytes), XXH3_kSecret,
+                                            seed);
+            // Keep 64x64->128-bit widening multiplies scalar across compilers and microarchitectures.
+            XXH_COMPILER_GUARD(h);
+            return static_cast<uint32_t>(h);
         } else {
             static_assert(Bytes <= 128);
-            return static_cast<uint32_t>(XXH3_len_17to128_64b(static_cast<const xxh_u8*>(data),
-                                                              static_cast<size_t>(Bytes), XXH3_kSecret,
-                                                              sizeof(XXH3_kSecret), seed));
+            uint64_t h = XXH3_len_17to128_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(Bytes),
+                                              XXH3_kSecret, sizeof(XXH3_kSecret), seed);
+            // Keep 64x64->128-bit widening multiplies scalar across compilers and microarchitectures.
+            XXH_COMPILER_GUARD(h);
+            return static_cast<uint32_t>(h);
         }
     }
 };
@@ -124,7 +135,10 @@ struct SelectorRange {
 
     template <class Fn>
     void for_each(Fn&& fn) {
-        for (uint32_t i = from; i < to; i++) {
+        // Cache `to` in a local so `uint32_t*` hash writes cannot alias `this->to` across
+        // the virtual visitor boundary, enabling loop auto-vectorization for fixed-width columns.
+        const uint32_t end = to;
+        for (uint32_t i = from; i < end; i++) {
             fn(i);
         }
     }
@@ -329,6 +343,13 @@ public:
                     for (uint32_t idx = cursor; idx < next; ++idx) {
                         if (!_selector.select(idx)) continue;
                         mix_null(idx);
+                    }
+                } else if (next == cursor + 1) {
+                    // Single-row non-null run: use SelectorSingle to avoid vectorized loop-prologue
+                    // overhead on columns with heavily scattered NULLs.
+                    if (_selector.select(cursor)) {
+                        ColumnHashVisitor<HashFunction, SelectorSingle> visitor(slot(cursor), SelectorSingle(cursor));
+                        (void)column.data_column()->accept(&visitor);
                     }
                 } else {
                     SelectorType new_selector = _selector;

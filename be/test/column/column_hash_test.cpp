@@ -801,6 +801,146 @@ void run_xxh3_and_crc32_chained_seed_and_binary_lengths_oracle_parity() {
     }
 }
 
+void run_vectorized_batch_and_scattered_null_oracle_parity() {
+    auto verify_batch_lengths = []<typename T>(const auto& build_col) {
+        constexpr uint32_t kMaxRows = 100;
+        std::vector<T> vals(kMaxRows);
+        auto* raw = reinterpret_cast<uint8_t*>(vals.data());
+        for (size_t i = 0; i < vals.size() * sizeof(T); ++i) {
+            raw[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xffu);
+        }
+        auto col = build_col(vals);
+        for (uint32_t len : {0u, 1u, 7u, 8u, 9u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 100u}) {
+            const uint32_t from = (len >= 5) ? 3u : 0u;
+            const uint32_t seed = 0x9E3779B1u;
+
+            std::vector<uint32_t> xxh3_out(kMaxRows, seed);
+            std::vector<uint32_t> fnv_out(kMaxRows, seed);
+            xxh3_64_column(*col, xxh3_out.data(), from, len);
+            fnv_hash_column(*col, fnv_out.data(), from, len);
+
+            for (uint32_t i = 0; i < kMaxRows; ++i) {
+                if (i >= from && i < len) {
+                    const uint32_t xxh3_exp = static_cast<uint32_t>(XXH3_64bits_withSeed(&vals[i], sizeof(T), seed));
+                    const uint32_t fnv_exp = HashUtil::fnv_hash(&vals[i], sizeof(T), seed);
+                    EXPECT_EQ(xxh3_out[i], xxh3_exp) << "XXH3 mismatch sizeof(T)=" << sizeof(T) << " i=" << i
+                                                     << " range=[" << from << "," << len << ")";
+                    EXPECT_EQ(fnv_out[i], fnv_exp) << "FNV mismatch sizeof(T)=" << sizeof(T) << " i=" << i << " range=["
+                                                   << from << "," << len << ")";
+                } else {
+                    EXPECT_EQ(xxh3_out[i], seed);
+                    EXPECT_EQ(fnv_out[i], seed);
+                }
+            }
+        }
+    };
+
+    verify_batch_lengths.template operator()<int8_t>([](const std::vector<int8_t>& v) {
+        auto c = Int8Column::create();
+        c->append_numbers(v.data(), v.size() * sizeof(int8_t));
+        return c;
+    });
+    verify_batch_lengths.template operator()<int16_t>([](const std::vector<int16_t>& v) {
+        auto c = Int16Column::create();
+        c->append_numbers(v.data(), v.size() * sizeof(int16_t));
+        return c;
+    });
+    verify_batch_lengths.template operator()<int32_t>([](const std::vector<int32_t>& v) {
+        auto c = Int32Column::create();
+        c->append_numbers(v.data(), v.size() * sizeof(int32_t));
+        return c;
+    });
+    verify_batch_lengths.template operator()<int64_t>([](const std::vector<int64_t>& v) {
+        auto c = Int64Column::create();
+        c->append_numbers(v.data(), v.size() * sizeof(int64_t));
+        return c;
+    });
+    verify_batch_lengths.template operator()<int128_t>([](const std::vector<int128_t>& v) {
+        auto c = Int128Column::create();
+        c->append_numbers(v.data(), v.size() * sizeof(int128_t));
+        return c;
+    });
+    verify_batch_lengths.template operator()<int256_t>([](const std::vector<int256_t>& v) {
+        auto c = Decimal256Column::create(76, 18);
+        for (const auto& elem : v) {
+            c->append(elem);
+        }
+        return c;
+    });
+
+    // Scattered NULLs: alternating NULL/non-NULL exercises NullableColumn's single-row SelectorSingle fast path
+    // across SelectorRange, SelectorRangeRebased, and SelectorSelection (both selected and unselected singletons).
+    constexpr uint32_t kRows = 64;
+    std::vector<int32_t> vals(kRows);
+    std::vector<uint8_t> nulls(kRows);
+    auto data_col = Int32Column::create();
+    auto null_col = NullColumn::create();
+    for (uint32_t i = 0; i < kRows; ++i) {
+        vals[i] = static_cast<int32_t>(i * 1009 - 5000);
+        nulls[i] = static_cast<uint8_t>(i & 1u);
+        data_col->append(vals[i]);
+        null_col->append(nulls[i]);
+    }
+    auto nullable_col = NullableColumn::create(data_col, null_col);
+
+    const uint32_t seed = 0x13579bdfu;
+    std::vector<uint32_t> xxh3_range(kRows, seed);
+    std::vector<uint32_t> fnv_range(kRows, seed);
+    xxh3_64_column(*nullable_col, xxh3_range.data(), 0, kRows);
+    fnv_hash_column(*nullable_col, fnv_range.data(), 0, kRows);
+
+    constexpr uint32_t kFrom = 5;
+    constexpr uint32_t kTo = 59;
+    std::vector<uint32_t> fnv_rebased(kTo - kFrom, seed);
+    fnv_hash_column_rebased(*nullable_col, fnv_rebased.data(), kFrom, kTo);
+
+    std::vector<uint8_t> selection(kRows, 0);
+    for (uint32_t i = 0; i < kRows; ++i) {
+        // Select every 4th row (even indices 0,4,8,... are non-NULL singletons; even indices 2,6,10,... are
+        // unselected non-NULL singletons).
+        selection[i] = static_cast<uint8_t>((i % 4) == 0 || (i % 4) == 1);
+    }
+    std::vector<uint32_t> xxh3_sel(kRows, seed);
+    xxh3_64_column_with_selection(*nullable_col, xxh3_sel.data(), selection.data(), 0, static_cast<uint16_t>(kRows));
+
+    for (uint32_t i = 0; i < kRows; ++i) {
+        const uint32_t null_mix = seed ^ (0x9e3779b9u + (seed << 6) + (seed >> 2));
+        const uint32_t xxh3_exp =
+                nulls[i] ? null_mix : static_cast<uint32_t>(XXH3_64bits_withSeed(&vals[i], sizeof(int32_t), seed));
+        const uint32_t fnv_exp = nulls[i] ? null_mix : HashUtil::fnv_hash(&vals[i], sizeof(int32_t), seed);
+
+        EXPECT_EQ(xxh3_range[i], xxh3_exp) << "Scattered NULL XXH3 mismatch row=" << i;
+        EXPECT_EQ(fnv_range[i], fnv_exp) << "Scattered NULL FNV mismatch row=" << i;
+        EXPECT_EQ(xxh3_sel[i], selection[i] ? xxh3_exp : seed) << "Scattered NULL XXH3 selection mismatch row=" << i;
+        if (i >= kFrom && i < kTo) {
+            EXPECT_EQ(fnv_rebased[i - kFrom], fnv_exp) << "Scattered NULL FNV rebased mismatch row=" << i;
+        }
+    }
+
+    // Sparse NULLs with multi-row non-NULL runs (next > cursor + 1) exercise the vectorized
+    // NullableColumn range path alongside the single-row fast path.
+    auto sparse_null_col = NullColumn::create();
+    std::vector<uint8_t> sparse_nulls(kRows, 0);
+    for (uint32_t i = 0; i < kRows; ++i) {
+        sparse_nulls[i] = static_cast<uint8_t>((i % 13) == 0);
+        sparse_null_col->append(sparse_nulls[i]);
+    }
+    auto sparse_nullable = NullableColumn::create(data_col, sparse_null_col);
+    std::vector<uint32_t> xxh3_sparse(kRows, seed);
+    std::vector<uint32_t> fnv_sparse(kRows, seed);
+    xxh3_64_column(*sparse_nullable, xxh3_sparse.data(), 0, kRows);
+    fnv_hash_column(*sparse_nullable, fnv_sparse.data(), 0, kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+        const uint32_t null_mix = seed ^ (0x9e3779b9u + (seed << 6) + (seed >> 2));
+        const uint32_t xxh3_exp =
+                sparse_nulls[i] ? null_mix
+                                : static_cast<uint32_t>(XXH3_64bits_withSeed(&vals[i], sizeof(int32_t), seed));
+        const uint32_t fnv_exp = sparse_nulls[i] ? null_mix : HashUtil::fnv_hash(&vals[i], sizeof(int32_t), seed);
+        EXPECT_EQ(xxh3_sparse[i], xxh3_exp) << "Sparse NULL XXH3 mismatch row=" << i;
+        EXPECT_EQ(fnv_sparse[i], fnv_exp) << "Sparse NULL FNV mismatch row=" << i;
+    }
+}
+
 } // namespace
 
 TEST(ColumnHashOracleTest, Xxh3FixedWidthAndFallbackOracleParity) {
@@ -809,6 +949,10 @@ TEST(ColumnHashOracleTest, Xxh3FixedWidthAndFallbackOracleParity) {
 
 TEST(ColumnHashOracleTest, Xxh3AndCrc32ChainedSeedAndBinaryLengthsOracleParity) {
     run_xxh3_and_crc32_chained_seed_and_binary_lengths_oracle_parity();
+}
+
+TEST(ColumnHashOracleTest, VectorizedBatchAndScatteredNullOracleParity) {
+    run_vectorized_batch_and_scattered_null_oracle_parity();
 }
 
 } // namespace starrocks
