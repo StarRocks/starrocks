@@ -122,6 +122,7 @@ public class SplitTabletJob extends TabletReshardJob {
         return reshardingPhysicalPartitions;
     }
 
+    @Override
     public long getTransactionId() {
         return transactionId;
     }
