@@ -173,13 +173,16 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
             if (checkPartitionPrune(scanOperator, table)) {
                 PartitionInfo info = table.getPartitionInfo();
                 boolean integerRange = isNonNullableIntegerRange(table);
+                boolean singleValueRange = checkRewriteSingleValueRangePartition(table, integerRange);
                 if (info.isListPartition()) {
                     result = optimizeWithListPartitionValues(aggregationOperator, table);
-                } else if (checkRewriteSingleValueRangePartition(table, integerRange)) {
-                    result = optimizeWithPartitionValues(aggregationOperator, table, integerRange);
+                } else if (singleValueRange) {
+                    result = optimizeWithPartitionValues(aggregationOperator, table);
                 }
                 if (result == null) {
-                    result = optimizeWithPartitionPrune(aggregationOperator, scanOperator, table, minMax, integerRange);
+                    // An unproven boundary cannot stop the scan after it prevented folding.
+                    result = optimizeWithPartitionPrune(aggregationOperator, scanOperator, table, minMax,
+                            integerRange || singleValueRange);
                 }
             }
             if (result == null && checkRewriteTopN(aggregationOperator, scanOperator, table, minMax)) {
@@ -308,8 +311,8 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
     }
 
     private OptExpression optimizeWithPartitionValues(LogicalAggregationOperator aggregationOperator,
-                                                      OlapTable table, boolean integerRange) {
-        PartitionInfo partitionInfo = table.getPartitionInfo();
+                                                      OlapTable table) {
+        RangePartitionInfo partitionInfo = (RangePartitionInfo) table.getPartitionInfo();
         Set<Long> candidates = table.getNonEmptyPartitions().stream().map(Partition::getId).collect(Collectors.toSet());
 
         List<ScalarOperator> valueRow = Lists.newArrayList();
@@ -321,7 +324,12 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
                 return null;
             }
             long extreme = sorted.get(0);
-            if (integerRange && !hasProvenRow(table, table.getPartition(extreme))) {
+            // A positive count in the lowest range can come entirely from NULL keys.
+            if (table.getPartitionColumns().get(0).isAllowNull()
+                    && partitionInfo.getRange(extreme).lowerEndpoint().isMinValue()) {
+                return null;
+            }
+            if (!hasProvenRow(table, table.getPartition(extreme))) {
                 return null;
             }
             valueRow.add(getRangePartitionValue(extreme, partitionInfo));
