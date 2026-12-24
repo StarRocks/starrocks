@@ -154,7 +154,6 @@ import mockit.Mocked;
 import mockit.Verifications;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.BaseTable;
-import org.apache.iceberg.BaseTransaction;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DataTableScan;
@@ -181,6 +180,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NotFoundException;
+import org.apache.iceberg.exceptions.RESTException;
 import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.iceberg.hive.HiveTableOperations;
 import org.apache.iceberg.io.CloseableIterable;
@@ -1545,670 +1545,6 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertEquals(111L, dataFile.valueCounts().get(1).longValue());
     }
 
-<<<<<<< HEAD
-=======
-    private static TSinkCommitInfo appendCommitInfo(org.apache.iceberg.Table nativeTable, String partition) {
-        TIcebergDataFile dataFile = new TIcebergDataFile();
-        dataFile.setPath(nativeTable.location() + "/data/" + partition + "/c.parquet");
-        dataFile.setFormat("parquet");
-        dataFile.setRecord_count(10);
-        dataFile.setSplit_offsets(Lists.newArrayList(4L));
-        dataFile.setPartition_path(nativeTable.location() + "/data/" + partition + "/");
-        dataFile.setFile_size_in_bytes(2000);
-        dataFile.setPartition_null_fingerprint("0");
-        TSinkCommitInfo commitInfo = new TSinkCommitInfo();
-        commitInfo.setIs_overwrite(false);
-        commitInfo.setIceberg_data_file(dataFile);
-        return commitInfo;
-    }
-
-    @Test
-    public void testFinishSinkInvalidatesOtherFesOnceCommitted() {
-        // A commit writes no edit log: the other FEs must drop the pre-commit table before the statement returns
-        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
-                Executors.newSingleThreadExecutor(), null);
-        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
-                "iceberg_table", "", Lists.newArrayList(), mockedNativeTableJ, Maps.newHashMap());
-        new Expectations(metadata) {
-            {
-                metadata.getTable((ConnectContext) any, anyString, anyString);
-                result = icebergTable;
-                minTimes = 0;
-            }
-        };
-        List<TableName> invalidated = new ArrayList<>();
-        List<Integer> timeouts = new ArrayList<>();
-        List<Boolean> committedWhenInvalidated = new ArrayList<>();
-        Snapshot before = mockedNativeTableJ.currentSnapshot();
-        new MockUp<GlobalStateMgr>() {
-            @Mock
-            public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
-                invalidated.add(tableName);
-                timeouts.add(timeoutMs);
-                mockedNativeTableJ.refresh();
-                Snapshot now = mockedNativeTableJ.currentSnapshot();
-                committedWhenInvalidated.add(now != null && (before == null || now.snapshotId() != before.snapshotId()));
-            }
-        };
-
-        metadata.finishSink("iceberg_db", "iceberg_table",
-                Lists.newArrayList(appendCommitInfo(mockedNativeTableJ, "ts_month=2022-01")), null);
-
-        Assertions.assertEquals(List.of(new TableName(CATALOG_NAME, "iceberg_db", "iceberg_table")), invalidated);
-        Assertions.assertEquals(List.of(Config.external_table_commit_invalidate_other_fe_timeout_ms), timeouts);
-        Assertions.assertEquals(List.of(true), committedWhenInvalidated);
-    }
-
-    @Test
-    public void testFinishSinkDoesNotInvalidateOtherFesWhenCommitIsRefused() {
-        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
-                Executors.newSingleThreadExecutor(), null);
-        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
-                "iceberg_table", "", Lists.newArrayList(), mockedNativeTableA, Maps.newHashMap());
-        new Expectations(metadata) {
-            {
-                metadata.getTable((ConnectContext) any, anyString, anyString);
-                result = icebergTable;
-                minTimes = 0;
-            }
-        };
-        AtomicInteger invalidations = new AtomicInteger();
-        new MockUp<GlobalStateMgr>() {
-            @Mock
-            public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
-                invalidations.incrementAndGet();
-            }
-        };
-        TSinkCommitInfo eqDelete = appendCommitInfo(mockedNativeTableA, "data_bucket=0");
-        eqDelete.getIceberg_data_file().setFile_content(TIcebergFileContent.EQUALITY_DELETES);
-
-        Assertions.assertThrows(StarRocksConnectorException.class,
-                () -> metadata.finishSink("iceberg_db", "iceberg_table", Lists.newArrayList(eqDelete), null));
-        Assertions.assertEquals(0, invalidations.get());
-    }
-
-    // What a statement tells the other FEs, in order: the background refresh and the drop it waits for
-    private static List<String> recordOtherFeNotifications() {
-        List<String> told = new ArrayList<>();
-        new MockUp<GlobalStateMgr>() {
-            @Mock
-            public Future<?> refreshOthersFeTableAsync(TableName tableName, List<String> partitions) {
-                told.add("refresh " + tableName.getCatalog() + "." + tableName.getDb() + "." + tableName.getTbl());
-                return CompletableFuture.completedFuture(null);
-            }
-
-            @Mock
-            public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
-                told.add("drop " + tableName.getCatalog() + "." + tableName.getDb() + "." + tableName.getTbl() + "@"
-                        + timeoutMs);
-            }
-        };
-        return told;
-    }
-
-    private static List<String> notificationsOf(String dbName, String tableName) {
-        return List.of("refresh " + CATALOG_NAME + "." + dbName + "." + tableName,
-                "drop " + CATALOG_NAME + "." + dbName + "." + tableName + "@"
-                        + Config.external_table_commit_invalidate_other_fe_timeout_ms);
-    }
-
-    @Test
-    public void testFinishSinkTellsOtherFesWhenCommitStateIsUnknown() {
-        // The commit may have landed although it reported an unknown state: tell the other FEs, as on success
-        TestTables.TestTable stateUnknownTable = TestTables.tableWithCommitSucceedButStateUnknown(tableDir, "tj");
-        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
-                Executors.newSingleThreadExecutor(), null);
-        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
-                "iceberg_table", "", Lists.newArrayList(), stateUnknownTable, Maps.newHashMap());
-        new Expectations(metadata) {
-            {
-                metadata.getTable((ConnectContext) any, anyString, anyString);
-                result = icebergTable;
-                minTimes = 0;
-            }
-        };
-        List<String> told = recordOtherFeNotifications();
-
-        StarRocksConnectorException exception = Assertions.assertThrows(StarRocksConnectorException.class,
-                () -> metadata.finishSink("iceberg_db", "iceberg_table",
-                        Lists.newArrayList(appendCommitInfo(stateUnknownTable, "ts_month=2022-01")), null));
-
-        stateUnknownTable.refresh();
-        Assertions.assertAll(
-                () -> Assertions.assertNotNull(stateUnknownTable.currentSnapshot(), "the commit landed"),
-                () -> Assertions.assertTrue(exception.getCause() instanceof CommitStateUnknownException,
-                        String.valueOf(exception.getCause())),
-                () -> Assertions.assertEquals(notificationsOf("iceberg_db", "iceberg_table"), told));
-    }
-
-    @Test
-    public void testFinishSinkTellsOtherFesWhenTheCommitQueueLosesTheCommit() {
-        // The queue reports an unknown state when it stops waiting (timeout, interrupt) while the commit may still land
-        IcebergCommitQueueManager queue = Mockito.mock(IcebergCommitQueueManager.class);
-        Mockito.when(queue.isEnabled()).thenReturn(true);
-        Mockito.doThrow(new CommitStateUnknownException(new RuntimeException("Commit timeout after 30 seconds")))
-                .when(queue).submitCommitAndRethrow(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
-        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
-                Executors.newSingleThreadExecutor(), null, new ConnectorProperties(ConnectorType.ICEBERG),
-                new IcebergProcedureRegistry(), queue);
-        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
-                "iceberg_table", "", Lists.newArrayList(), mockedNativeTableJ, Maps.newHashMap());
-        new Expectations(metadata) {
-            {
-                metadata.getTable((ConnectContext) any, anyString, anyString);
-                result = icebergTable;
-                minTimes = 0;
-            }
-        };
-        List<String> told = recordOtherFeNotifications();
-
-        Assertions.assertThrows(CommitStateUnknownException.class,
-                () -> metadata.finishSink("iceberg_db", "iceberg_table",
-                        Lists.newArrayList(appendCommitInfo(mockedNativeTableJ, "ts_month=2022-01")), null));
-
-        Assertions.assertEquals(notificationsOf("iceberg_db", "iceberg_table"), told);
-    }
-
-    @Test
-    public void testFinishSinkKeepsTheFilesOfACommitThatLandedButLostItsResponse() throws IOException {
-        // The catalog applied the commit, then the connection reset while the response was read: Iceberg reports a
-        // plain RESTException, not CommitStateUnknownException, and the new snapshot references the BE's file
-        TestTables.TestTable table = TestTables.tableWithCommitSucceedButThrowing(tableDir, "tj",
-                new RESTException("Failed to convert HTTP response body to string"));
-        TSinkCommitInfo commitInfo = appendCommitInfo(table, "ts_month=2022-01");
-        File written = writtenFile(commitInfo);
-        List<String> told = recordOtherFeNotifications();
-
-        StarRocksConnectorException exception = finishSinkFails(table, commitInfo);
-
-        table.refresh();
-        Assertions.assertAll(
-                () -> Assertions.assertNotNull(table.currentSnapshot(), "the commit landed"),
-                () -> Assertions.assertTrue(written.exists(), "a file of the committed snapshot was deleted"),
-                () -> Assertions.assertTrue(exception.getCause() instanceof CommitStateUnknownException,
-                        String.valueOf(exception.getCause())),
-                () -> Assertions.assertEquals(notificationsOf("iceberg_db", "iceberg_table"), told));
-    }
-
-    @Test
-    public void testFinishSinkDeletesTheFilesWhenTheCatalogRefusesTheCommit() throws IOException {
-        // Every attempt is refused with CommitFailedException: nothing landed, so the BE's file is not needed
-        TestTables.TestTable table = TestTables.load(tableDir, "tj");
-        ((TestTables.TestTableOperations) table.operations()).failCommits(Integer.MAX_VALUE);
-        TSinkCommitInfo commitInfo = appendCommitInfo(table, "ts_month=2022-01");
-        File written = writtenFile(commitInfo);
-
-        StarRocksConnectorException exception = finishSinkFails(table, commitInfo);
-
-        table.refresh();
-        Assertions.assertAll(
-                () -> Assertions.assertNull(table.currentSnapshot(), "nothing was committed"),
-                () -> Assertions.assertFalse(written.exists(), "the refused commit left its file behind"),
-                () -> Assertions.assertTrue(exception.getMessage().contains("Injected failure"), exception.getMessage()));
-    }
-
-    @Test
-    public void testFinishSinkDeletesTheFilesWhenAnUpgradeToV3DuringThePublishRefusesThem() throws Exception {
-        // Staged against format-version-2 metadata; another engine upgrades the table to v3 just before the publish.
-        // Replaying the staged RowDelta on the refreshed table, Iceberg refuses the Parquet position delete before
-        // anything reaches the catalog: a definite failure, so the file goes and the upgrade is explained.
-        String name = "ta_v2_upgraded_during_publish";
-        TestTables.TestTable table = create(SCHEMA_A, SPEC_A, name, 2);
-        table.newFastAppend().appendFile(FILE_A).commit();
-        long snapshotId = table.currentSnapshot().snapshotId();
-        File written = new File(table.location() + "/data/data_bucket=0/delete.parquet");
-        written.getParentFile().mkdirs();
-        Assertions.assertTrue(written.createNewFile());
-        new MockUp<BaseTransaction>() {
-            @Mock
-            public void commitTransaction(Invocation invocation) {
-                TestTables.load(tableDir, name).updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
-                invocation.proceed();
-            }
-        };
-
-        StarRocksConnectorException exception = Assertions.assertThrows(StarRocksConnectorException.class,
-                () -> commitPositionDeleteOfFileA(table, table.spec().specId(), "data_bucket=0/", "0"));
-
-        table.refresh();
-        Assertions.assertAll(
-                () -> Assertions.assertTrue(exception.getMessage().contains("was upgraded to a newer format version"),
-                        exception.getMessage()),
-                () -> Assertions.assertFalse(written.exists(), "the refused position delete file was left behind"),
-                () -> Assertions.assertEquals(snapshotId, table.currentSnapshot().snapshotId()));
-    }
-
-    // The file the BE wrote, on local disk at the path the commit info names
-    private static File writtenFile(TSinkCommitInfo commitInfo) throws IOException {
-        File file = new File(commitInfo.getIceberg_data_file().getPath());
-        file.getParentFile().mkdirs();
-        Assertions.assertTrue(file.createNewFile());
-        return file;
-    }
-
-    // finishSink on the table, without a commit queue; it must fail
-    private StarRocksConnectorException finishSinkFails(org.apache.iceberg.Table nativeTable, TSinkCommitInfo commitInfo) {
-        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
-                Executors.newSingleThreadExecutor(), null);
-        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
-                "iceberg_table", "", Lists.newArrayList(), nativeTable, Maps.newHashMap());
-        new Expectations(metadata) {
-            {
-                metadata.getTable((ConnectContext) any, anyString, anyString);
-                result = icebergTable;
-                minTimes = 0;
-            }
-        };
-        return Assertions.assertThrows(StarRocksConnectorException.class,
-                () -> metadata.finishSink("iceberg_db", "iceberg_table", Lists.newArrayList(commitInfo), null));
-    }
-
-    @Test
-    public void testInvalidateCachedTableDropsTheCachedTable() {
-        String dbName = "iceberg_db";
-        String tableName = "iceberg_table";
-        AtomicInteger catalogGetTableCalls = new AtomicInteger();
-        IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
-        Mockito.when(icebergCatalog.getTable(Mockito.any(), Mockito.eq(dbName), Mockito.eq(tableName)))
-                .thenAnswer(invocation -> {
-                    catalogGetTableCalls.incrementAndGet();
-                    return mockedNativeTableB;
-                });
-        Mockito.when(icebergCatalog.getDB(Mockito.any(), Mockito.eq(dbName))).thenReturn(new Database(1, dbName));
-        Mockito.when(icebergCatalog.getIcebergCatalogType()).thenReturn(IcebergCatalogType.HIVE_CATALOG);
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergCatalog,
-                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
-
-        metadata.getTable(connectContext, dbName, tableName);
-        metadata.getTable(connectContext, dbName, tableName);
-        Assertions.assertEquals(1, catalogGetTableCalls.get());
-
-        metadata.invalidateCachedTable(dbName, tableName);
-        Mockito.verify(icebergCatalog).invalidateTableCache(dbName, tableName);
-        metadata.getTable(connectContext, dbName, tableName);
-        Assertions.assertEquals(2, catalogGetTableCalls.get());
-    }
-
-    // What a statement asks the other FEs to drop, as catalog.db.table@timeoutMs; atCall runs inside the call
-    private static List<String> recordOtherFeInvalidations(Runnable atCall) {
-        List<String> invalidated = new ArrayList<>();
-        new MockUp<GlobalStateMgr>() {
-            @Mock
-            public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
-                invalidated.add(tableName.getCatalog() + "." + tableName.getDb() + "." + tableName.getTbl() + "@"
-                        + timeoutMs);
-                atCall.run();
-            }
-        };
-        return invalidated;
-    }
-
-    // What a statement asks the other FEs, in call order: the background refresh it dispatches to them, as
-    // refreshOf(db, table), and the drop it waits for, as invalidationOf(db, table)
-    private static List<String> recordOtherFeRequests() {
-        List<String> requests = new ArrayList<>();
-        new MockUp<GlobalStateMgr>() {
-            @Mock
-            public Future<?> refreshOthersFeTableAsync(TableName tableName, List<String> partitionNames) {
-                requests.add("refresh " + tableName.getCatalog() + "." + tableName.getDb() + "." + tableName.getTbl());
-                return CompletableFuture.completedFuture(null);
-            }
-
-            @Mock
-            public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
-                requests.add(tableName.getCatalog() + "." + tableName.getDb() + "." + tableName.getTbl() + "@"
-                        + timeoutMs);
-            }
-        };
-        return requests;
-    }
-
-    private static String refreshOf(String dbName, String tableName) {
-        return "refresh " + CATALOG_NAME + "." + dbName + "." + tableName;
-    }
-
-    // IcebergMetadata's own cache of the native tables it has loaded
-    @SuppressWarnings("unchecked")
-    private static Map<TableIdentifier, org.apache.iceberg.Table> cachedNativeTables(IcebergMetadata metadata)
-            throws ReflectiveOperationException {
-        java.lang.reflect.Field field = IcebergMetadata.class.getDeclaredField("tables");
-        field.setAccessible(true);
-        return (Map<TableIdentifier, org.apache.iceberg.Table>) field.get(metadata);
-    }
-
-    private static void mockCommitInfoFrontend() {
-        new MockUp<NodeMgr>() {
-            @Mock
-            public Frontend getMySelf() {
-                return new Frontend(FrontendNodeType.LEADER, "test-fe", "127.0.0.1", 9010);
-            }
-        };
-        new MockUp<Frontend>() {
-            @Mock
-            public String getFeVersion() {
-                return "test-version";
-            }
-        };
-    }
-
-    private static String invalidationOf(String dbName, String tableName) {
-        return CATALOG_NAME + "." + dbName + "." + tableName + "@" + Config.external_table_commit_invalidate_other_fe_timeout_ms;
-    }
-
-    @Test
-    public void testTruncateTableInvalidatesOtherFes() throws Exception {
-        // A TRUNCATE writes no edit log: the other FEs must drop the pre-truncate table before the statement returns
-        String dbName = "iceberg_db";
-        String tableName = "iceberg_table";
-        mockedNativeTableB.newFastAppend().appendFile(FILE_B_1).commit();
-        IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
-        Mockito.when(icebergCatalog.getTable(Mockito.any(), Mockito.eq(dbName), Mockito.eq(tableName)))
-                .thenReturn(mockedNativeTableB);
-        Mockito.when(icebergCatalog.getIcebergCatalogType()).thenReturn(IcebergCatalogType.HIVE_CATALOG);
-        mockCommitInfoFrontend();
-        List<Integer> filesLeftWhenInvalidated = new ArrayList<>();
-        List<String> invalidated = recordOtherFeInvalidations(() -> {
-            mockedNativeTableB.refresh();
-            filesLeftWhenInvalidated.add(Lists.newArrayList(mockedNativeTableB.newScan().planFiles()).size());
-        });
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergCatalog,
-                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
-
-        metadata.truncateTable(new TruncateTableStmt(createTableRef(new TableName(CATALOG_NAME, dbName, tableName))),
-                connectContext);
-
-        Assertions.assertEquals(List.of(invalidationOf(dbName, tableName)), invalidated);
-        Assertions.assertEquals(List.of(0), filesLeftWhenInvalidated);
-    }
-
-    @Test
-    public void testExecuteMetadataDeleteInvalidatesOtherFes() throws Exception {
-        mockedNativeTableB.newFastAppend().appendFile(FILE_B_1).appendFile(FILE_B_2).commit();
-        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
-                "iceberg_table", "", Lists.newArrayList(), mockedNativeTableB, Maps.newHashMap());
-        ScalarOperator predicate = new BinaryPredicateOperator(BinaryType.EQ,
-                new ColumnRefOperator(1, INT, "k2", true), ConstantOperator.createInt(2));
-        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
-                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
-        mockCommitInfoFrontend();
-        List<Integer> filesLeftWhenInvalidated = new ArrayList<>();
-        List<String> invalidated = recordOtherFeInvalidations(() -> {
-            mockedNativeTableB.refresh();
-            filesLeftWhenInvalidated.add(Lists.newArrayList(mockedNativeTableB.newScan().planFiles()).size());
-        });
-
-        metadata.executeMetadataDelete(icebergTable, predicate, connectContext);
-
-        Assertions.assertEquals(List.of(invalidationOf("iceberg_db", "iceberg_table")), invalidated);
-        Assertions.assertEquals(List.of(1), filesLeftWhenInvalidated);
-    }
-
-    @Test
-    public void testExecuteMetadataDeleteInvalidatesOtherFesWhenCommitStateIsUnknown() throws Exception {
-        // The delete may have been applied although the commit reported an unknown state, as in truncateTable
-        mockedNativeTableB.newFastAppend().appendFile(FILE_B_1).appendFile(FILE_B_2).commit();
-        TestTables.TestTable stateUnknownTable = TestTables.tableWithCommitSucceedButStateUnknown(tableDir, "tb");
-        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
-                "iceberg_table", "", Lists.newArrayList(), stateUnknownTable, Maps.newHashMap());
-        ScalarOperator predicate = new BinaryPredicateOperator(BinaryType.EQ,
-                new ColumnRefOperator(1, INT, "k2", true), ConstantOperator.createInt(2));
-        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
-                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
-        mockCommitInfoFrontend();
-        AtomicBoolean durationRecorded = new AtomicBoolean(false);
-        new MockUp<ConnectorMetricsMgr>() {
-            @Mock
-            public void increaseDeleteDurationMs(String connectorType, long durationMs, String deleteType) {
-                durationRecorded.set(true);
-            }
-        };
-        List<Integer> filesLeftWhenInvalidated = new ArrayList<>();
-        List<Boolean> durationRecordedWhenInvalidated = new ArrayList<>();
-        List<String> invalidated = recordOtherFeInvalidations(() -> {
-            mockedNativeTableB.refresh();
-            filesLeftWhenInvalidated.add(Lists.newArrayList(mockedNativeTableB.newScan().planFiles()).size());
-            durationRecordedWhenInvalidated.add(durationRecorded.get());
-        });
-
-        StarRocksConnectorException exception = Assertions.assertThrows(StarRocksConnectorException.class,
-                () -> metadata.executeMetadataDelete(icebergTable, predicate, connectContext));
-
-        Assertions.assertTrue(exception.getCause() instanceof CommitStateUnknownException);
-        Assertions.assertEquals(List.of(invalidationOf("iceberg_db", "iceberg_table")), invalidated);
-        Assertions.assertEquals(List.of(1), filesLeftWhenInvalidated);
-        // as on success, the delete duration does not include the wait for the other FEs
-        Assertions.assertEquals(List.of(true), durationRecordedWhenInvalidated);
-    }
-
-    @Test
-    public void testAlterTableDoesNotWaitTwiceForRewriteDataFiles(@Mocked IcebergHiveCatalog icebergHiveCatalog)
-            throws StarRocksException {
-        // rewrite_data_files commits through finishSink, which already waits for the other FEs
-        new MockUp<ConnectorAlterTableExecutor>() {
-            @Mock
-            public ShowResultSet execute() {
-                return null;
-            }
-        };
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
-                Executors.newSingleThreadExecutor(), null);
-        List<String> invalidated = recordOtherFeInvalidations(() -> {
-        });
-        TableName tableName = new TableName("db", "tbl");
-        AlterTableOperationClause rewrite = new AlterTableOperationClause(NodePosition.ZERO,
-                "rewrite_data_files", List.of(), null);
-        rewrite.setTableProcedure(RewriteDataFilesProcedure.getInstance());
-        AlterTableOperationClause rollback = new AlterTableOperationClause(NodePosition.ZERO,
-                "rollback_to_snapshot", List.of(), null);
-        rollback.setTableProcedure(RollbackToSnapshotProcedure.getInstance());
-
-        metadata.alterTable(new ConnectContext(), new AlterTableStmt(createTableRef(tableName),
-                Lists.newArrayList(rewrite)));
-        Assertions.assertEquals(List.of(), invalidated);
-
-        metadata.alterTable(new ConnectContext(), new AlterTableStmt(createTableRef(tableName),
-                Lists.newArrayList(rollback)));
-        Assertions.assertEquals(List.of(invalidationOf("db", "tbl")), invalidated);
-    }
-
-    @Test
-    public void testAlterTableInvalidatesOtherFesOnceApplied(@Mocked IcebergHiveCatalog icebergHiveCatalog)
-            throws StarRocksException {
-        // Schema changes, branches, tags and table procedures (rollback, expire snapshots, ...) go through here
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
-                Executors.newSingleThreadExecutor(), null);
-        List<String> invalidated = recordOtherFeInvalidations(() -> {
-        });
-        TableName tableName = new TableName("db", "tbl");
-
-        // a column that must be nullable is refused before anything is changed
-        ColumnDef notNull = new ColumnDef("c0", new TypeDef(TypeFactory.createType(PrimitiveType.INT)), false);
-        AlterTableStmt refused = new AlterTableStmt(createTableRef(tableName),
-                Lists.newArrayList(new AddColumnClause(notNull, null, null, new HashMap<>())));
-        Assertions.assertThrows(DdlException.class, () -> metadata.alterTable(new ConnectContext(), refused));
-        Assertions.assertEquals(List.of(), invalidated);
-
-        ColumnDef added = new ColumnDef("c1", new TypeDef(TypeFactory.createType(PrimitiveType.INT)), true);
-        metadata.alterTable(new ConnectContext(), new AlterTableStmt(createTableRef(tableName),
-                Lists.newArrayList(new AddColumnClause(added, null, null, new HashMap<>()))));
-        Assertions.assertEquals(List.of(invalidationOf("db", "tbl")), invalidated);
-    }
-
-    @Test
-    public void testAlterTableRenameInvalidatesBothNamesOnOtherFes(@Mocked IcebergHiveCatalog icebergHiveCatalog)
-            throws Exception {
-        // This FE or a peer may still cache a table that had the new name before, dropped by another engine. The
-        // peers get the background refresh of both names too, for when the wait misses them or is turned off.
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
-                Executors.newSingleThreadExecutor(), null);
-        Map<TableIdentifier, org.apache.iceberg.Table> cached = cachedNativeTables(metadata);
-        cached.put(TableIdentifier.of("db", "newTbl"), mockedNativeTableA);
-        List<String> requests = recordOtherFeRequests();
-
-        metadata.alterTable(new ConnectContext(), new AlterTableStmt(createTableRef(new TableName("db", "tbl")),
-                Lists.newArrayList(new TableRenameClause("newTbl"))));
-
-        Assertions.assertAll(
-                () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "newTbl"))),
-                () -> Assertions.assertEquals(List.of(refreshOf("db", "tbl"), invalidationOf("db", "tbl"),
-                        refreshOf("db", "newTbl"), invalidationOf("db", "newTbl")), requests));
-    }
-
-    @Test
-    public void testAlterTableRenameThatFailsDropsBothNames(@Mocked IcebergHiveCatalog icebergHiveCatalog)
-            throws Exception {
-        // The rename may have landed although the statement fails: what this FE or a peer caches under either name
-        // can be stale. A rename is no commit, so nothing reports that as an unknown state: a REST catalog that
-        // applied it and answered 5xx fails the call with a RESTException, wrapped as IcebergRESTCatalog does
-        AtomicReference<RuntimeException> failure = new AtomicReference<>();
-        new MockUp<ConnectorAlterTableExecutor>() {
-            @Mock
-            public ShowResultSet execute() {
-                throw failure.get();
-            }
-        };
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
-                Executors.newSingleThreadExecutor(), null);
-        Map<TableIdentifier, org.apache.iceberg.Table> cached = cachedNativeTables(metadata);
-        List<String> requests = recordOtherFeRequests();
-        AlterTableStmt rename = new AlterTableStmt(createTableRef(new TableName("db", "tbl")),
-                Lists.newArrayList(new TableRenameClause("newTbl")));
-
-        for (RuntimeException renameFailure : List.of(
-                new CommitStateUnknownException(new RuntimeException("503 from the catalog")),
-                new StarRocksConnectorException("Failed to rename table using REST Catalog",
-                        new RESTException("Server error: %s", "503 Service Unavailable")))) {
-            failure.set(renameFailure);
-            requests.clear();
-            cached.put(TableIdentifier.of("db", "tbl"), mockedNativeTableA);
-            cached.put(TableIdentifier.of("db", "newTbl"), mockedNativeTableA);
-
-            Assertions.assertSame(renameFailure, Assertions.assertThrows(RuntimeException.class,
-                    () -> metadata.alterTable(new ConnectContext(), rename)));
-
-            Assertions.assertAll(renameFailure.toString(),
-                    () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "tbl"))),
-                    () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "newTbl"))),
-                    () -> Assertions.assertEquals(List.of(refreshOf("db", "tbl"), invalidationOf("db", "tbl"),
-                            refreshOf("db", "newTbl"), invalidationOf("db", "newTbl")), requests));
-        }
-    }
-
-    @Test
-    public void testAlterTableLooksForAnUnknownCommitStateInTheCauseChain(
-            @Mocked IcebergHiveCatalog icebergHiveCatalog) throws Exception {
-        // A wrapped unknown state drops the cached table too, a failure known not to be applied does not. Either way
-        // the statement fails with the exception it got, also when that exception's causes form a loop.
-        AtomicReference<RuntimeException> failure = new AtomicReference<>();
-        new MockUp<ConnectorAlterTableExecutor>() {
-            @Mock
-            public ShowResultSet execute() {
-                throw failure.get();
-            }
-        };
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
-                Executors.newSingleThreadExecutor(), null);
-        Map<TableIdentifier, org.apache.iceberg.Table> cached = cachedNativeTables(metadata);
-        List<String> requests = recordOtherFeRequests();
-        ColumnDef added = new ColumnDef("c1", new TypeDef(TypeFactory.createType(PrimitiveType.INT)), true);
-        AlterTableStmt stmt = new AlterTableStmt(createTableRef(new TableName("db", "tbl")),
-                Lists.newArrayList(new AddColumnClause(added, null, null, new HashMap<>())));
-        RuntimeException first = new RuntimeException("first");
-        RuntimeException loop = new RuntimeException("second", first);
-        first.initCause(loop);
-
-        RuntimeException wrapped = new StarRocksConnectorException("Failed to alter table",
-                new CommitStateUnknownException(new RuntimeException("503 from the catalog")));
-        failure.set(wrapped);
-        cached.put(TableIdentifier.of("db", "tbl"), mockedNativeTableA);
-        Assertions.assertSame(wrapped, Assertions.assertThrows(RuntimeException.class,
-                () -> metadata.alterTable(new ConnectContext(), stmt)));
-        Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "tbl")));
-        Assertions.assertEquals(List.of(refreshOf("db", "tbl"), invalidationOf("db", "tbl")), requests);
-
-        for (RuntimeException otherFailure : List.of(new CommitFailedException("Commit conflict"), loop)) {
-            requests.clear();
-            failure.set(otherFailure);
-            cached.put(TableIdentifier.of("db", "tbl"), mockedNativeTableA);
-            Assertions.assertSame(otherFailure, Assertions.assertThrows(RuntimeException.class,
-                    () -> metadata.alterTable(new ConnectContext(), stmt)));
-            Assertions.assertTrue(cached.containsKey(TableIdentifier.of("db", "tbl")), otherFailure.toString());
-            Assertions.assertEquals(List.of(), requests, otherFailure.toString());
-        }
-    }
-
-    @Test
-    public void testAlterTableInvalidatesCachesWhenCommitStateIsUnknown() throws Exception {
-        // The ALTER may have been applied although its commit reported an unknown state, as in truncateTable
-        String dbName = "iceberg_db";
-        String tableName = "iceberg_table";
-        TestTables.TestTable stateUnknownTable = TestTables.tableWithCommitSucceedButStateUnknown(tableDir, "tb");
-        IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
-        Mockito.when(icebergCatalog.getTable(Mockito.any(), Mockito.eq(dbName), Mockito.eq(tableName)))
-                .thenReturn(stateUnknownTable);
-        Mockito.when(icebergCatalog.getIcebergCatalogType()).thenReturn(IcebergCatalogType.HIVE_CATALOG);
-        List<String> requests = recordOtherFeRequests();
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergCatalog,
-                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
-        Map<TableIdentifier, org.apache.iceberg.Table> cached = cachedNativeTables(metadata);
-        cached.put(TableIdentifier.of(dbName, tableName), stateUnknownTable);
-
-        ColumnDef added = new ColumnDef("c1", new TypeDef(TypeFactory.createType(PrimitiveType.INT)), true);
-        AlterTableStmt stmt = new AlterTableStmt(createTableRef(new TableName(CATALOG_NAME, dbName, tableName)),
-                Lists.newArrayList(new AddColumnClause(added, null, null, new HashMap<>())));
-        Exception exception = Assertions.assertThrows(Exception.class, () -> metadata.alterTable(connectContext, stmt));
-
-        stateUnknownTable.refresh();
-        Assertions.assertAll(
-                () -> Assertions.assertTrue(exception instanceof CommitStateUnknownException
-                        || exception.getCause() instanceof CommitStateUnknownException, exception.toString()),
-                () -> Assertions.assertNotNull(stateUnknownTable.schema().findField("c1"), "the ALTER was applied"),
-                () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of(dbName, tableName))),
-                () -> Mockito.verify(icebergCatalog).invalidateTableCache(dbName, tableName),
-                () -> Mockito.verify(icebergCatalog).invalidatePartitionCache(dbName, tableName),
-                () -> Assertions.assertEquals(List.of(refreshOf(dbName, tableName), invalidationOf(dbName, tableName)),
-                        requests));
-    }
-
-    @Test
-    public void testDropTableInvalidatesOtherFes() {
-        // Otherwise the other FEs keep serving the dropped table, also to a query of a table re-created under its name
-        String dbName = "iceberg_db";
-        String tableName = "iceberg_table";
-        IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
-        Mockito.when(icebergCatalog.getTable(Mockito.any(), Mockito.eq(dbName), Mockito.eq(tableName)))
-                .thenReturn(mockedNativeTableB);
-        Mockito.when(icebergCatalog.getDB(Mockito.any(), Mockito.eq(dbName))).thenReturn(new Database(1, dbName));
-        Mockito.when(icebergCatalog.getIcebergCatalogType()).thenReturn(IcebergCatalogType.HIVE_CATALOG);
-        new MockUp<StatisticUtils>() {
-            @Mock
-            public void dropStatisticsAfterDropTable(Table table) {
-            }
-        };
-        List<Long> dropsWhenInvalidated = new ArrayList<>();
-        List<String> invalidated = recordOtherFeInvalidations(() -> dropsWhenInvalidated.add(
-                Mockito.mockingDetails(icebergCatalog).getInvocations().stream()
-                        .filter(invocation -> invocation.getMethod().getName().equals("dropTable")).count()));
-        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergCatalog,
-                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
-
-        metadata.dropTable(connectContext, new DropTableStmt(false,
-                createTableRef(new TableName(CATALOG_NAME, dbName, tableName)), true));
-
-        Mockito.verify(icebergCatalog).dropTable(Mockito.any(), Mockito.eq(dbName), Mockito.eq(tableName),
-                Mockito.eq(true));
-        Assertions.assertEquals(List.of(invalidationOf(dbName, tableName)), invalidated);
-        Assertions.assertEquals(List.of(1L), dropsWhenInvalidated);
-    }
-
->>>>>>> 5498d57 ([BugFix] Keep Iceberg data files when a commit may have landed (#87997))
     // End-to-end regression for the decimal manifest bound encoding bug: BE reports raw, fixed-width
     // Parquet statistics (little-endian INT32/INT64 for decimal32/64, sign-extended 16-byte
     // FIXED_LEN_BYTE_ARRAY for decimal128) exactly as it does in production; this drives them through the
@@ -2632,6 +1968,81 @@ public class IcebergMetadataTest extends TableTestBase {
                 "commit failed",
                 () -> metadata.finishSink("iceberg_db", "iceberg_table", Lists.newArrayList(tSinkCommitInfo), null));
         Assertions.assertFalse(fakeFile.exists());
+    }
+
+    @Test
+    public void testFinishSinkKeepsTheFilesOfACommitThatLandedButLostItsResponse() throws IOException {
+        // The catalog applied the commit, then the connection reset while the response was read: Iceberg reports a
+        // plain RESTException, not CommitStateUnknownException, and the new snapshot references the BE's file
+        TestTables.TestTable table = TestTables.tableWithCommitSucceedButThrowing(tableDir, "tj",
+                new RESTException("Failed to convert HTTP response body to string"));
+        TSinkCommitInfo commitInfo = appendCommitInfo(table, "ts_month=2022-01");
+        File written = writtenFile(commitInfo);
+
+        StarRocksConnectorException exception = finishSinkFails(table, commitInfo);
+
+        table.refresh();
+        Assertions.assertNotNull(table.currentSnapshot(), "the commit landed");
+        Assertions.assertTrue(written.exists(), "a file of the committed snapshot was deleted");
+        Assertions.assertTrue(exception.getMessage().contains("Cannot determine whether the commit was successful"),
+                exception.getMessage());
+    }
+
+    @Test
+    public void testFinishSinkDeletesTheFilesWhenTheCatalogRefusesTheCommit() throws IOException {
+        // Every attempt is refused with CommitFailedException: nothing landed, so the BE's file is not needed
+        TestTables.TestTable table = TestTables.load(tableDir, "tj");
+        ((TestTables.TestTableOperations) table.operations()).failCommits(Integer.MAX_VALUE);
+        TSinkCommitInfo commitInfo = appendCommitInfo(table, "ts_month=2022-01");
+        File written = writtenFile(commitInfo);
+
+        StarRocksConnectorException exception = finishSinkFails(table, commitInfo);
+
+        table.refresh();
+        Assertions.assertNull(table.currentSnapshot(), "nothing was committed");
+        Assertions.assertFalse(written.exists(), "the refused commit left its file behind");
+        Assertions.assertTrue(exception.getMessage().contains("Injected failure"), exception.getMessage());
+    }
+
+    private static TSinkCommitInfo appendCommitInfo(org.apache.iceberg.Table nativeTable, String partition) {
+        TIcebergDataFile dataFile = new TIcebergDataFile();
+        dataFile.setPath(nativeTable.location() + "/data/" + partition + "/c.parquet");
+        dataFile.setFormat("parquet");
+        dataFile.setRecord_count(10);
+        dataFile.setSplit_offsets(Lists.newArrayList(4L));
+        dataFile.setPartition_path(nativeTable.location() + "/data/" + partition + "/");
+        dataFile.setFile_size_in_bytes(2000);
+        dataFile.setPartition_null_fingerprint("0");
+        TSinkCommitInfo commitInfo = new TSinkCommitInfo();
+        commitInfo.setIs_overwrite(false);
+        commitInfo.setIceberg_data_file(dataFile);
+        return commitInfo;
+    }
+
+    // The file the BE wrote, on local disk at the path the commit info names
+    private static File writtenFile(TSinkCommitInfo commitInfo) throws IOException {
+        File file = new File(commitInfo.getIceberg_data_file().getPath());
+        file.getParentFile().mkdirs();
+        Assertions.assertTrue(file.createNewFile());
+        return file;
+    }
+
+    // finishSink on the table, without a commit queue; it must fail
+    private StarRocksConnectorException finishSinkFails(org.apache.iceberg.Table nativeTable, TSinkCommitInfo commitInfo) {
+        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
+                Executors.newSingleThreadExecutor(), null);
+        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
+                "iceberg_table", "", Lists.newArrayList(), nativeTable, Maps.newHashMap());
+        new Expectations(metadata) {
+            {
+                metadata.getTable((ConnectContext) any, anyString, anyString);
+                result = icebergTable;
+                minTimes = 0;
+            }
+        };
+        return Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> metadata.finishSink("iceberg_db", "iceberg_table", Lists.newArrayList(commitInfo), null));
     }
 
     @Test
