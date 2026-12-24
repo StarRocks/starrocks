@@ -59,6 +59,7 @@ import com.starrocks.sql.ast.expression.ExprSubstitutionVisitor;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
+import com.starrocks.sql.ast.expression.MatchExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.common.PCell;
@@ -213,7 +214,10 @@ public class PartitionSelector {
                                                            Expr whereExpr,
                                                            boolean isDropPartitionCondition,
                                                            Map<Expr, Expr> partitionByExprMap) {
-        // Reuse the common analysis logic without performing backend queries
+        // The partitions_meta fallback replaces partition slots with JSON casts, but MATCH requires a slot.
+        if (olapTable.getPartitionInfo().isListPartition() && whereExpr.contains(MatchExpr.class)) {
+            throw new SemanticException("MATCH is not supported in list partition retention conditions");
+        }
         analyzePartitionRetentionCondition(context, olapTable, tableName, whereExpr, isDropPartitionCondition,
                 partitionByExprMap);
     }

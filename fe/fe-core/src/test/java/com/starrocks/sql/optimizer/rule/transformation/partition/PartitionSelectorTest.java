@@ -141,6 +141,8 @@ public class PartitionSelectorTest extends StarRocksTestBase {
         for (String condition : List.of(
                 "name = 'test'",
                 "1 = 1",
+                "dt MATCH '20240101'",
+                "dt = '20240102' OR (dt MATCH '20240101')",
                 "max(dt) > '20240101'",
                 "row_number() over (order by dt) > 0",
                 "nonexistent_function_87686(dt) > 0")) {
