@@ -19,7 +19,6 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.connector.PartitionInfo;
-import com.starrocks.connector.PartitionUtil;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergPartitionTransform;
@@ -125,7 +124,7 @@ class IcebergStatsCollectTraits extends ExternalStatsCollectTraits {
 
         Schema schema = spec.schema();
         List<PartitionField> partitionFields = spec.fields();
-        List<String> partitionValues = PartitionUtil.toPartitionValues(partitionName);
+        List<String> partitionValues = toIcebergPartitionValues(partitionName, partitionFields);
         if (partitionValues.size() != partitionFields.size()) {
             throw new StarRocksConnectorException("Partition values size %s not match spec fields size %s in %s",
                     partitionValues.size(), partitionFields.size(), partitionName);
@@ -146,6 +145,30 @@ class IcebergStatsCollectTraits extends ExternalStatsCollectTraits {
             }
         }
         return partitionPredicate;
+    }
+
+    // Iceberg partition names are built from unescaped human-readable values (e.g. host=https://a.com/dt=2024-01-01),
+    // so splitting on "/" is ambiguous. Use the spec field names as delimiters instead.
+    static List<String> toIcebergPartitionValues(String partitionName, List<PartitionField> partitionFields) {
+        List<String> partitionValues = Lists.newArrayList();
+        int start = 0;
+        for (int i = 0; i < partitionFields.size(); i++) {
+            String prefix = partitionFields.get(i).name() + "=";
+            if (!partitionName.startsWith(prefix, start)) {
+                break;
+            }
+            start += prefix.length();
+            int end = partitionName.length();
+            if (i + 1 < partitionFields.size()) {
+                end = partitionName.indexOf("/" + partitionFields.get(i + 1).name() + "=", start);
+                if (end == -1) {
+                    end = partitionName.length();
+                }
+            }
+            partitionValues.add(partitionName.substring(start, end));
+            start = end + 1;
+        }
+        return partitionValues;
     }
 
     // now only support identity/year/month/day/hour transform
