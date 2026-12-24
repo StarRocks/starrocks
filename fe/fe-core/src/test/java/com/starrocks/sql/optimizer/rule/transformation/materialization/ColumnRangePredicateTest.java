@@ -19,6 +19,7 @@ import com.google.common.collect.Range;
 import com.google.common.collect.TreeRangeSet;
 import com.starrocks.analysis.BinaryType;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.ScalarType;
 import com.starrocks.catalog.Type;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
@@ -26,13 +27,6 @@ import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-<<<<<<< HEAD
-=======
-import com.starrocks.type.CharType;
-import com.starrocks.type.DateType;
-import com.starrocks.type.IntegerType;
-import com.starrocks.type.VarcharType;
->>>>>>> e7cc4e7 ([BugFix] Keep MV range compensation for a filter on an expression of a column (#87951))
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -233,8 +227,8 @@ public class ColumnRangePredicateTest {
 
     @Test
     public void testRangeOnExpressionDiffersFromRangeOnItsColumn() {
-        ColumnRefOperator columnRef = new ColumnRefOperator(1, VarcharType.VARCHAR, "c", true);
-        CastOperator prefix = new CastOperator(new CharType(2), columnRef);
+        ColumnRefOperator columnRef = new ColumnRefOperator(1, Type.VARCHAR, "c", true);
+        CastOperator prefix = new CastOperator(ScalarType.createCharType(2), columnRef);
         TreeRangeSet<ConstantOperator> rangeSet = TreeRangeSet.create();
         rangeSet.add(Range.singleton(ConstantOperator.createVarchar("ab")));
 
