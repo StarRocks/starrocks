@@ -73,6 +73,7 @@ import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
 import com.starrocks.sql.analyzer.Field;
 import com.starrocks.sql.analyzer.IndexAnalyzer;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
 import com.starrocks.sql.analyzer.ResolvedAIFunctionDetector;
@@ -101,6 +102,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.thrift.TBrokerScanRangeParams;
 import com.starrocks.thrift.TFileFormatType;
@@ -119,13 +121,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-<<<<<<< HEAD
-=======
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
->>>>>>> 225be68935d... [BugFix][RB-225] Lock the dictionary tables of other databases while planning a Broker Load (#75246)
 import java.util.stream.Collectors;
 
 import static com.starrocks.catalog.DefaultExpr.isValidDefaultFunction;
@@ -273,8 +273,6 @@ public class Load {
         return connectContext;
     }
 
-<<<<<<< HEAD
-=======
     /**
      * READ-lock the tables planning a load into {@code table} reads; see {@link PlannerMetaLocker#forLoad}.
      *
@@ -337,7 +335,6 @@ public class Load {
         }
     }
 
->>>>>>> 225be68935d... [BugFix][RB-225] Lock the dictionary tables of other databases while planning a Broker Load (#75246)
     public static List<ImportColumnDesc> getMaterializedShadowColumnDesc(Table tbl, String dbName, boolean analyze) {
         List<ImportColumnDesc> shadowColumnDescs = Lists.newArrayList();
         for (Column column : tbl.getFullSchema()) {

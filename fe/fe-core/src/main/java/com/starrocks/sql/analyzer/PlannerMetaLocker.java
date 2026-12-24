@@ -106,6 +106,12 @@ public class PlannerMetaLocker implements AutoCloseable {
     private Map<Long, Set<Long>> tables = Maps.newTreeMap(Long::compareTo);
 
     /**
+     * The database to READ-lock as a whole, in its turn among {@link #tables}, instead of only its tables there; null
+     * for none. See {@link #forLoadUnderDatabaseLock}.
+     */
+    private Long wholeDbId = null;
+
+    /**
      * Stack of acquisitions still owed a matching {@code unlock()}. Each successful
      * {@link #lock()} / {@link #tryLock} pushes the list of {@code (dbId, tableIds)} entries it
      * acquired; each {@link #unlock()} pops the most recent frame and releases its entries in
@@ -123,12 +129,6 @@ public class PlannerMetaLocker implements AutoCloseable {
      * spurious "Attempt to unlock lock" when lock() failed partway and rolled itself back.
      */
     private final Deque<List<Map.Entry<Long, Set<Long>>>> heldStack = new ArrayDeque<>();
-
-    /**
-     * The database to READ-lock as a whole, in its turn among {@link #tables}, instead of only its tables there; null
-     * for none. See {@link #forLoadUnderDatabaseLock}.
-     */
-    private Long wholeDbId = null;
 
     /** A view whose body was walked for the lock set, as it was when walked. */
     private record WalkedView(TableName name, View view, String inlineViewDef, long sqlMode) {
@@ -175,9 +175,6 @@ public class PlannerMetaLocker implements AutoCloseable {
         return mayReachExternalTablePolicy;
     }
 
-<<<<<<< HEAD
-    private PlannerMetaLocker(UUID queryId, long acquireTimeoutMs) {
-=======
     /**
      * Locks what planning a load into {@code destTable} reads: the table itself, and the dictionary tables dict_mapping
      * names in {@code exprs} (the load's column mappings and filter) or in the table's generated columns. Unlike the
@@ -208,7 +205,7 @@ public class PlannerMetaLocker implements AutoCloseable {
 
     private PlannerMetaLocker(ConnectContext session, Database db, Collection<OlapTable> destTables,
                               Collection<Expr> exprs) {
-        TableCollector collector = new TableCollector(session, dbs, tables, false, false);
+        TableCollector collector = new TableCollector(session, dbs, tables);
         for (OlapTable destTable : destTables) {
             Pair<Database, Table> dest = new Pair<>(db, destTable);
             collector.put(dest);
@@ -222,33 +219,9 @@ public class PlannerMetaLocker implements AutoCloseable {
         this.walkedViews = collector.walkedViews;
         this.walkedSyncMVs = collector.walkedSyncMVs;
         this.walkedDicts = collector.walkedDicts;
-        this.resolveAgentBaseRelations = false;
     }
 
-    /**
-     * Locks tables strictly by captured IDs and never resolves a name: the caller checks under the lock that the IDs
-     * still denote the objects it analyzed. Such a locker resolves no {@link Database}, so it supports {@link #lock()}
-     * and {@link #unlock()} but not {@link #tryLock}.
-     *
-     * @param tableIdsByDatabaseId database ID to the IDs of the tables to READ-lock in that database
-     */
-    public static PlannerMetaLocker forCapturedTableIds(ConnectContext session, Map<Long, Set<Long>> tableIdsByDatabaseId) {
-        return new PlannerMetaLocker(session, tableIdsByDatabaseId);
-    }
-
-    private PlannerMetaLocker(ConnectContext session, Map<Long, Set<Long>> tableIdsByDatabaseId) {
-        tables.putAll(tableIdsByDatabaseId);
-        session.setCurrentSqlDbIds(new HashSet<>(tables.keySet()));
-        this.queryId = session.getQueryId();
-        this.session = session;
-        this.walkedViews = List.of();
-        this.walkedSyncMVs = List.of();
-        this.walkedDicts = List.of();
-        this.resolveAgentBaseRelations = false;
-    }
-
-    private PlannerMetaLocker(UUID queryId, long acquireTimeoutMs, boolean resolveAgentBaseRelations) {
->>>>>>> 225be68935d... [BugFix][RB-225] Lock the dictionary tables of other databases while planning a Broker Load (#75246)
+    private PlannerMetaLocker(UUID queryId, long acquireTimeoutMs) {
         this.queryId = queryId;
         this.acquireTimeoutMs = acquireTimeoutMs;
         this.session = null;
@@ -371,8 +344,6 @@ public class PlannerMetaLocker implements AutoCloseable {
      * Try to acquire the lock, return false if the lock cannot be obtained.
      */
     public boolean tryLock(long timeout, TimeUnit unit) {
-<<<<<<< HEAD
-=======
         return tryLock((locker, dbId, tableIds) ->
                 locker.tryLockTablesWithIntensiveDbLock(dbId, tableIds, LockType.READ, timeout, unit));
     }
@@ -392,7 +363,6 @@ public class PlannerMetaLocker implements AutoCloseable {
 
     private boolean tryLock(TablesAcquirer acquirer) {
         Preconditions.checkState(wholeDbId == null, "a whole database lock has no bounded wait");
->>>>>>> 225be68935d... [BugFix][RB-225] Lock the dictionary tables of other databases while planning a Broker Load (#75246)
         Locker locker = new Locker(queryId);
 
         boolean isLockSuccess = false;
@@ -400,8 +370,7 @@ public class PlannerMetaLocker implements AutoCloseable {
         try {
             for (Map.Entry<Long, Set<Long>> entry : tables.entrySet()) {
                 Database database = dbs.get(entry.getKey());
-                if (!locker.tryLockTablesWithIntensiveDbLock(database.getId(), new ArrayList<>(entry.getValue()),
-                        LockType.READ, timeout, unit)) {
+                if (!acquirer.tryLock(locker, database.getId(), new ArrayList<>(entry.getValue()))) {
                     return false;
                 }
                 lockedEntries.add(entry);
@@ -466,18 +435,12 @@ public class PlannerMetaLocker implements AutoCloseable {
         List<Map.Entry<Long, Set<Long>>> lockedEntries = new ArrayList<>(tables.size());
         try {
             for (Map.Entry<Long, Set<Long>> entry : tables.entrySet()) {
-<<<<<<< HEAD
-                Database database = dbs.get(entry.getKey());
-                List<Long> tableIds = new ArrayList<>(entry.getValue());
-                locker.lockTablesWithIntensiveDbLock(database.getId(), tableIds, LockType.READ);
-=======
                 if (entry.getKey().equals(wholeDbId)) {
                     locker.lockDatabase(wholeDbId, LockType.READ);
                 } else {
                     locker.lockTablesWithIntensiveDbLock(entry.getKey(), new ArrayList<>(entry.getValue()),
                             LockType.READ);
                 }
->>>>>>> 225be68935d... [BugFix][RB-225] Lock the dictionary tables of other databases while planning a Broker Load (#75246)
                 lockedEntries.add(entry);
             }
             // Record this acquisition so the matching unlock() releases exactly what it locked.
@@ -523,25 +486,16 @@ public class PlannerMetaLocker implements AutoCloseable {
         List<Map.Entry<Long, Set<Long>>> entriesToRelease = heldStack.pop();
         for (int i = entriesToRelease.size() - 1; i >= 0; i--) {
             Map.Entry<Long, Set<Long>> entry = entriesToRelease.get(i);
-<<<<<<< HEAD
-            Database database = dbs.get(entry.getKey());
-            List<Long> tableIds = new ArrayList<>(entry.getValue());
-            try {
-                locker.unLockTablesWithIntensiveDbLock(database.getId(), tableIds, LockType.READ);
-=======
             try {
                 release(locker, entry);
->>>>>>> 225be68935d... [BugFix][RB-225] Lock the dictionary tables of other databases while planning a Broker Load (#75246)
             } catch (Throwable t) {
                 // A fully-balanced lock state should never trigger this; if it does, log and
                 // continue so the remaining entries still get released.
-                LOG.warn("PlannerMetaLocker.unlock: db {} release failed, continuing", database.getId(), t);
+                LOG.warn("PlannerMetaLocker.unlock: db {} release failed, continuing", entry.getKey(), t);
             }
         }
     }
 
-<<<<<<< HEAD
-=======
     private void release(Locker locker, Map.Entry<Long, Set<Long>> entry) {
         if (entry.getKey().equals(wholeDbId)) {
             locker.unLockDatabase(wholeDbId, LockType.READ);
@@ -550,22 +504,6 @@ public class PlannerMetaLocker implements AutoCloseable {
         }
     }
 
-    private void pushHeld(List<Map.Entry<Long, Set<Long>>> lockedEntries) {
-        heldStack.push(lockedEntries);
-        if (!lockedEntries.isEmpty()) {
-            HELD_BY_THREAD.get()[0]++;
-        }
-    }
-
-    /**
-     * Whether the current thread holds a planner lock. A table function that runs a search must not be resolved then
-     * (see {@link AgentBaseRelations}).
-     */
-    public static boolean isHeldByCurrentThread() {
-        return HELD_BY_THREAD.get()[0] > 0;
-    }
-
->>>>>>> 225be68935d... [BugFix][RB-225] Lock the dictionary tables of other databases while planning a Broker Load (#75246)
     @Override
     public void close() {
         // AutoCloseable contract: release everything this instance still holds, regardless of
@@ -1177,10 +1115,14 @@ public class PlannerMetaLocker implements AutoCloseable {
             if (dbAndTable == null || !(dbAndTable.second instanceof OlapTable table) || !table.hasGeneratedColumn()) {
                 return;
             }
+            visitGeneratedColumns(table.getBaseSchema());
+        }
+
+        private void visitGeneratedColumns(List<Column> columns) {
             // Only the dictionary names, string literals, matter here: walk the stored expressions as they are. No lock
             // is held, and getGeneratedColumnExpr would write the current column names into the table's own copy. Do
             // not lock the table instead: this walk has no wait bound, and may run with other tables locked.
-            for (Column column : table.getBaseSchema()) {
+            for (Column column : columns) {
                 Expr expr = column.getStoredGeneratedColumnExpr();
                 if (expr != null) {
                     visitOutsideTheStatement(false, () -> visit(expr));
