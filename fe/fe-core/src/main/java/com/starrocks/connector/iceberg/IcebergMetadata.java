@@ -84,7 +84,6 @@ import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.share.iceberg.IcebergTablePayload;
 import com.starrocks.connector.share.iceberg.SerializableTable;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
-import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.metric.ConnectorMetricsMgr;
@@ -2989,16 +2988,10 @@ public class IcebergMetadata implements ConnectorMetadata {
                                          long limit,
                                          TvrVersionRange version) {
         // Statistics read manifests in the optimizer, before any scan plans: the I/O goes to the table.
-        Statistics statistics;
+        // Null when the metadata has no estimate: the scan statistics policy owns the default statistics.
         try (IcebergPlanningIoStats.Scope ignored = enterTableIo(table)) {
-            statistics = getTableStatisticsInternal(session, table, columns, partitionKeys, predicate, limit, version);
+            return getTableStatisticsInternal(session, table, columns, partitionKeys, predicate, limit, version);
         }
-        // The manifest-list count reports the conjuncts it accepted (getStatisticsFromManifest); any other estimate
-        // here (the default statistics) includes none.
-        if (statistics == null || statistics.hasReportedAppliedConjuncts()) {
-            return statistics;
-        }
-        return Statistics.buildFrom(statistics).setAppliedConjuncts(List.of()).build();
     }
 
     @Override
@@ -3026,7 +3019,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                                                   TvrVersionRange version) {
         IcebergTable icebergTable = (IcebergTable) table;
         if (version == null || version.isEmpty()) {
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+            return null;
         }
 
         boolean isIncrementalDelta = version instanceof TvrTableDelta &&
@@ -3041,7 +3034,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         //    defaults.
         if (isIncrementalDelta) {
             Tracers.record(EXTERNAL, "ICEBERG.manifestStats", "incremental read: not estimated from metadata");
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+            return null;
         }
         //
         // C. Whole-table snapshot (non-delta):
@@ -3051,7 +3044,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         //    pruning via filterManifests at manifest-granularity yields a safe over-estimate.
         //    Cost: O(manifests), ZERO data or delete manifest opens, ZERO DataFile enumeration.
         //    A matching manifest missing row-count metadata (v1 manifest list or pre-0.10 Iceberg) gives
-        //    the default statistics: counting its files would plan them without a bound.
+        //    no estimate: counting its files would plan them without a bound.
         return getStatisticsFromManifest(session, icebergTable, columns, predicate, limit, version);
     }
 
@@ -3065,7 +3058,7 @@ public class IcebergMetadata implements ConnectorMetadata {
     //
     // If any matching manifest has files but is missing both addedRowsCount and existingRowsCount
     // (e.g. older or upgraded Iceberg metadata with v1 manifest list), the manifest-pruned count
-    // would be incomplete: the default statistics are returned instead.
+    // would be incomplete: there is no estimate.
     private Statistics getStatisticsFromManifest(OptimizerContext session,
                                                   IcebergTable icebergTable,
                                                   Map<ColumnRefOperator, Column> columns,
@@ -3089,7 +3082,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                 // Manifest row-count metadata incomplete (v1 manifest lists): planning every file to count them would
                 // take planning time without bound, so leave the row count to ANALYZE or the defaults.
                 Tracers.record(EXTERNAL, "ICEBERG.manifestStats", "manifest row counts missing");
-                return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+                return null;
             }
             // The Puffin NDVs of the snapshot need only the table metadata: reported apart from the (unknown) column
             // statistics, for a policy that pairs this row count with an ANALYZE distribution.

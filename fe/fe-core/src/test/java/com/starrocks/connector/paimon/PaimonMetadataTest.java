@@ -1993,14 +1993,11 @@ public class PaimonMetadataTest {
             }
             // the snapshot before any analysis has no native statistics, though the latest one does
             TvrVersionRange old = TvrTableSnapshot.of(unanalyzed);
-            assertNotEquals(com.starrocks.sql.optimizer.statistics.Statistics.StatsSource.TABLE_METADATA,
-                    metadata.getTableStatistics(optimizer, table, columns, List.of(), null, -1, old).getStatsSource());
+            assertNull(metadata.getTableStatistics(optimizer, table, columns, List.of(), null, -1, old));
             assertEquals(1, splitStatistics(metadata, optimizer, table, columns, null, old).getOutputRowCount());
             // an incremental read: not the whole table's native statistics
-            com.starrocks.sql.optimizer.statistics.Statistics incremental = metadata.getTableStatistics(optimizer,
-                    table, columns, List.of(), null, -1, TvrTableDelta.of(Optional.of(first), Optional.of(second)));
-            assertNotEquals(com.starrocks.sql.optimizer.statistics.Statistics.StatsSource.TABLE_METADATA,
-                    incremental.getStatsSource());
+            assertNull(metadata.getTableStatistics(optimizer, table, columns, List.of(), null, -1,
+                    TvrTableDelta.of(Optional.of(first), Optional.of(second))));
         } finally {
             ConnectContext.remove();
             FileUtils.deleteDirectory(tmpDir.toFile());
