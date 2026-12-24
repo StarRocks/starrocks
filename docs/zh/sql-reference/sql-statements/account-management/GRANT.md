@@ -37,7 +37,7 @@ import UserPrivilegeCase from '../../../_assets/commonMarkdown/userPrivilegeCase
 
 ```SQL
 GRANT
-    { CREATE RESOURCE GROUP | CREATE RESOURCE | CREATE EXTERNAL CATALOG | REPOSITORY | BLACKLIST | FILE | OPERATE | CREATE STORAGE VOLUME | SECURITY } 
+    { CREATE RESOURCE GROUP | CREATE RESOURCE | CREATE EXTERNAL CATALOG | REPOSITORY | BLACKLIST | FILE | OPERATE | CREATE STORAGE VOLUME | CREATE AI PROVIDER | SECURITY } 
     ON SYSTEM
     TO { ROLE | USER } { <role_name> | <user_identity> } [ WITH GRANT OPTION ]
 ```
@@ -45,13 +45,16 @@ GRANT
 #### AI 函数与 Provider
 
 ```sql
-GRANT USAGE ON ALL AI FUNCTIONS TO {ROLE <role_name> | USER <user_identity>} [WITH GRANT OPTION];
-GRANT USAGE ON AI FUNCTION <function_name> TO {ROLE <role_name> | USER <user_identity>} [WITH GRANT OPTION];
-GRANT USAGE ON AI PROVIDER <provider_name> TO {ROLE <role_name> | USER <user_identity>} [WITH GRANT OPTION];
-GRANT USAGE ON ALL AI PROVIDERS TO {ROLE <role_name> | USER <user_identity>} [WITH GRANT OPTION];
+GRANT USAGE
+    ON { AI FUNCTION <function_name> [, <function_name>, ...] | ALL AI FUNCTIONS }
+    TO { ROLE <role_name> | USER <user_identity> } [ WITH GRANT OPTION ];
+
+GRANT { USAGE | ALTER | DROP | ALL [PRIVILEGES] }
+    ON { AI PROVIDER <provider_name> [, <provider_name>, ...] | ALL AI PROVIDERS }
+    TO { ROLE <role_name> | USER <user_identity> } [ WITH GRANT OPTION ];
 ```
 
-AI FUNCTION 使用不带数据库前缀、无参数签名的公开内建函数族名称。`USAGE ON ALL AI FUNCTIONS` 覆盖当前及未来的函数族，带有 `WITH GRANT OPTION` 时可以转授单个或全部函数族的使用权限，但不包含 Provider 使用权限。Provider 名称保持精确匹配。参见 [AI 权限](../../../administration/user_privs/authorization/privilege_item.md#ai-function-privileges)。
+AI FUNCTION 使用不带数据库前缀、无参数签名的公开内建函数族名称。`USAGE ON ALL AI FUNCTIONS` 覆盖当前及未来的函数族，带有 `WITH GRANT OPTION` 时可以转授单个或全部函数族的使用权限，但不包含 Provider 使用权限。Provider 名称保持精确匹配。参见 [AI 权限](../../../administration/user_privs/authorization/privilege_item.md#ai-function)。
 
 
 #### Resource group 相关

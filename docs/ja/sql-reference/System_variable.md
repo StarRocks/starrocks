@@ -190,7 +190,7 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 * **スコープ**: Session、Global
 * **導入バージョン**: v4.2.0
 
-`SET`、`SET GLOBAL`、ステートメント単位の `SET_VAR` ヒントで設定でき、再起動は不要です。戦略の説明と例については、[AI 入力行数の削減](sql-functions/ai-functions/ai_functions.mdx#reducing-ai-input-rows) を参照してください。
+`SET`、`SET GLOBAL`、ステートメント単位の `SET_VAR` ヒントで設定でき、再起動は不要です。戦略の説明と例については、[AI 入力行数の削減](sql-functions/ai-functions/ai_functions.mdx#ai-入力行数の削減) を参照してください。
 
 ### ann_params
 

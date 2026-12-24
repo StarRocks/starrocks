@@ -18,7 +18,7 @@ ai_complete(prompt, file[, provider[, model[, options]]])
 ## 引数
 
 - `prompt`: モデルに実行してほしいタスクを記述する VARCHAR 式。テキスト列も使用できます。
-- `file`: 画像または動画を 1 つ指定する FILE 式。[FILE 入力の対応範囲](ai_functions.mdx#file-input)を参照してください。
+- `file`: 画像または動画を 1 つ指定する FILE 式。[FILE 入力の対応範囲](ai_functions.mdx#file-入力の対応範囲)を参照してください。
 - `options`: オプションの定数 JSON オブジェクト。[JSON options](ai_functions.mdx#json-options) を参照してください。
 
 `provider` と `model` の型およびデフォルトの動作については、[共通の呼び出しルール](ai_functions.mdx#共通の呼び出しルール)を参照してください。
@@ -40,7 +40,7 @@ SELECT ai_complete(
 );
 ```
 
-画像を渡す方法は [OpenAI 互換 Chat の例](ai_functions.mdx#vision-chat)を参照してください。次のクエリは、[CREATE AI PROVIDER](../../sql-statements/cluster-management/ai_provider/CREATE_AI_PROVIDER.md) で作成したネイティブのマルチモーダル Provider `dashscope_chat` を使って動画の内容を説明します。
+画像を渡す方法は [OpenAI 互換 Chat の例](ai_functions.mdx#視覚モデルで画像を説明する)を参照してください。次のクエリは、[CREATE AI PROVIDER](../../sql-statements/cluster-management/ai_provider/CREATE_AI_PROVIDER.md) で作成したネイティブのマルチモーダル Provider `dashscope_chat` を使って動画の内容を説明します。
 
 ```sql
 SELECT ai_complete(
