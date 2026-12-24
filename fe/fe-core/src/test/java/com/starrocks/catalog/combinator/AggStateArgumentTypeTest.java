@@ -163,7 +163,7 @@ public class AggStateArgumentTypeTest {
             Load.initColumns(starRocksAssert.getTable("agg_state_arg", "t"),
                     SqlParser.parseImportColumns("COLUMNS (" + columns + ")", SqlModeHelper.MODE_DEFAULT).getColumns(),
                     null, Maps.newHashMap(), descriptorTable, descriptorTable.createTupleDescriptor(), slotDescByName,
-                    new TBrokerScanRangeParams(), true, true, Lists.newArrayList(), false);
+                    new TBrokerScanRangeParams(), true, true, Lists.newArrayList());
             Assertions.assertEquals(sourceType, slotDescByName.get("src").getType(), columns);
         }
     }

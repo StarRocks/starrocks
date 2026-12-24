@@ -309,9 +309,6 @@ TEST_F(VectorizedFunctionCallExprTest, prepare_close) {
     expr_context.close(&_runtime_state);
 }
 
-<<<<<<< HEAD
-// Test the ngram_bloom_filter pushdown path for legacy zero-gram metadata.
-=======
 // BE has no min that takes CHAR and returns VARCHAR, so open() must fail before any row reaches the missing function.
 TEST_F(VectorizedFunctionCallExprTest, openRejectsAggStateFunctionWithoutNestedFunction) {
     auto open_min_state_function = [&](const std::string& func_name, int num_args,
@@ -361,12 +358,7 @@ TEST_F(VectorizedFunctionCallExprTest, openRejectsAggStateFunctionWithoutNestedF
     }
 }
 
-// ---------------------------------------------------------------------------
-// ngram_bloom_filter pushdown helper: validates needle, lowers it via the
-// ICU/ASCII path matching the writer, and probes the bloom filter. These
-// tests cover the index-side reader path for ngram_bf with UTF-8 needles.
-// ---------------------------------------------------------------------------
->>>>>>> d425bbe ([BugFix] Fix agg_state _state and _combine functions whose argument needs an implicit cast (#88088))
+// Test the ngram_bloom_filter pushdown path for legacy zero-gram metadata.
 
 class NgramBloomFilterPushdownTest : public ::testing::Test {
 protected:
