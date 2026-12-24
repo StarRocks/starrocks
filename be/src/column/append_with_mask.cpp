@@ -85,7 +85,7 @@ Status AppendWithMaskVisitor<PositiveSelect>::do_visit(NullableColumn* column) {
     }
     bool is_view_src = (src_column != nullptr && src_column->data_column()->is_view());
 
-    if (selected == _count && !is_view_src) {
+    if (selected == _count && !is_view_src && !_src.is_constant()) {
         nullable_column->append(_src, 0, _count);
         return Status::OK();
     }
@@ -309,6 +309,14 @@ template <bool PositiveSelect>
 template <typename ColumnType>
 void AppendWithMaskVisitor<PositiveSelect>::append_fallback(ColumnType* column) {
     if (_mask == nullptr || _count == 0) {
+        return;
+    }
+    if (_src.is_constant()) {
+        const size_t selected = count_selected();
+        if (selected > 0) {
+            const auto* const_src = down_cast<const ConstColumn*>(&_src);
+            static_cast<Column*>(column)->append_value_multiple_times(*const_src->data_column(), 0, selected);
+        }
         return;
     }
     if (_src.is_view()) {
