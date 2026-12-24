@@ -86,8 +86,6 @@ TEST(OrcMappingTest, IcebergFieldIdMapping) {
     EXPECT_FALSE(OrcMappingFactory::iceberg_column_names(*no_ids, schema).has_value());
 }
 
-<<<<<<< HEAD
-=======
 // An ORC file without field ids (migrated from Hive, or added by add_files) is matched by name. A column renamed after
 // the file was written is stored under an older name that the table's name mapping keeps: it reads from there.
 TEST(OrcMappingTest, IcebergMappedNamesWithoutFieldIds) {
@@ -135,22 +133,6 @@ TEST(OrcMappingTest, IcebergMappedNamesWithoutFieldIds) {
     EXPECT_FALSE(OrcMappingFactory::iceberg_mapped_column_names(*root, plain, false).has_value());
 }
 
-// The stored v3 row lineage columns carry reserved field ids that are never in the table schema; they resolve to
-// their reserved names.
-TEST(OrcMappingTest, IcebergRowLineageFieldIds) {
-    std::unique_ptr<orc::Type> root = orc::Type::buildTypeFromString("struct<c1:int,a:bigint,b:bigint>");
-    const_cast<orc::Type*>(root->getSubtype(0))->setAttribute("iceberg.id", "1");
-    const_cast<orc::Type*>(root->getSubtype(1))->setAttribute("iceberg.id", "2147483540");
-    const_cast<orc::Type*>(root->getSubtype(2))->setAttribute("iceberg.id", "2147483539");
-    TIcebergSchema schema;
-    schema.__set_fields({make_iceberg_field(1, "c1")});
-
-    auto names = OrcMappingFactory::iceberg_column_names(*root, schema);
-    ASSERT_TRUE(names.has_value());
-    EXPECT_EQ((std::vector<std::string>{"c1", "_row_id", "_last_updated_sequence_number"}), *names);
-}
-
->>>>>>> d976a1bf558... [BugFix][RB-225] Correctness fixes: renamed Iceberg columns in ORC files without field ids, unlocked failover partition drop and dict_mapping table, partition expression exactness, CREATE TABLE LIKE in connectors (#74988)
 // A struct subfield added to an Iceberg table after the file was written is missing from the file: it maps to no
 // ORC type and carries its initial-default, instead of failing the scan.
 TEST(OrcMappingTest, IcebergMissingStructSubfield) {
