@@ -15,6 +15,12 @@
 package com.starrocks.sql.analyzer;
 
 import com.google.common.collect.ImmutableMap;
+<<<<<<< HEAD
+=======
+import com.starrocks.agentbase.AgentBase;
+import com.starrocks.agentbase.AgentBaseStatement;
+import com.starrocks.catalog.FunctionSet;
+>>>>>>> 366ad6b89cf... [BugFix][RB-1063][RB-1071] Keep LIKE, ORDER BY and LIMIT when a SHOW is answered by a SELECT (#74370)
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.system.information.InfoSchemaDb;
@@ -39,9 +45,12 @@ import com.starrocks.sql.ast.expression.CompoundPredicate;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprSubstitutionMap;
 import com.starrocks.sql.ast.expression.ExprSubstitutionVisitor;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.LikePredicate;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -141,8 +150,8 @@ public final class ShowStmtToSelectStmtConverter {
         aliasMap.put(new SlotRef(null, DB_COL), item.getExpr().clone());
         Expr rewrittenWhere = ExprSubstitutionVisitor.rewrite(where, aliasMap);
 
-        return new QueryStatement(new SelectRelation(selectList, new TableRelation(SHOW_DB_TABLE_NAME),
-                rewrittenWhere, null, null), stmt.getOrigStmt());
+        return buildQuery(stmt, selectList, SHOW_DB_TABLE_NAME, rewrittenWhere,
+                new SlotRef(SHOW_DB_TABLE_NAME, "SCHEMA_NAME"), stmt.getPattern(), true);
     }
 
     private static QueryStatement buildShowTableQuery(ShowTableStmt stmt) {
@@ -172,8 +181,8 @@ public final class ShowStmtToSelectStmtConverter {
                 CompoundPredicate.Operator.AND,
                 whereDbEQ,
                 rewrittenWhere);
-        return new QueryStatement(new SelectRelation(selectList, new TableRelation(SHOW_TABLES_TABLE_NAME),
-                finalWhere, null, null), stmt.getOrigStmt());
+        return buildQuery(stmt, selectList, SHOW_TABLES_TABLE_NAME, finalWhere,
+                new SlotRef(SHOW_TABLES_TABLE_NAME, "TABLE_NAME"), stmt.getPattern(), true);
     }
 
     private static QueryStatement buildShowColumnQuery(ShowColumnStmt stmt) throws AnalysisException {
@@ -232,8 +241,9 @@ public final class ShowStmtToSelectStmtConverter {
                                 new StringLiteral(tableRef.getTableName())),
                         new BinaryPredicate(BinaryType.EQ, new SlotRef(SHOW_COLUMNS_TABLE_NAME, "TABLE_SCHEMA"),
                                 new StringLiteral(tableRef.getDbName()))));
-        return new QueryStatement(new SelectRelation(selectList, new TableRelation(SHOW_COLUMNS_TABLE_NAME),
-                finalWhere, null, null), stmt.getOrigStmt());
+        // SHOW COLUMNS matches its LIKE pattern case-insensitively.
+        return buildQuery(stmt, selectList, SHOW_COLUMNS_TABLE_NAME, finalWhere,
+                new SlotRef(SHOW_COLUMNS_TABLE_NAME, "COLUMN_NAME"), stmt.getPattern(), false);
     }
 
     private static QueryStatement buildShowTableStatusQuery(ShowTableStatusStmt stmt) {
@@ -316,8 +326,8 @@ public final class ShowStmtToSelectStmtConverter {
 
         Expr rewrittenWhere = ExprSubstitutionVisitor.rewrite(where, aliasMap);
 
-        return new QueryStatement(new SelectRelation(selectList, new TableRelation(SHOW_TABLES_TABLE_NAME),
-                rewrittenWhere, null, null), stmt.getOrigStmt());
+        return buildQuery(stmt, selectList, SHOW_TABLES_TABLE_NAME, rewrittenWhere,
+                new SlotRef(SHOW_TABLES_TABLE_NAME, "TABLE_NAME"), stmt.getPattern(), true);
     }
 
     private static QueryStatement buildShowMaterializedViewsQuery(ShowMaterializedViewsStmt stmt) {
@@ -351,8 +361,8 @@ public final class ShowStmtToSelectStmtConverter {
                 CompoundPredicate.Operator.AND,
                 whereDbEQ,
                 rewrittenWhere);
-        return new QueryStatement(new SelectRelation(selectList, new TableRelation(SHOW_MATERIALIZED_VIEWS_TABLE_NAME),
-                finalWhere, null, null), stmt.getOrigStmt());
+        return buildQuery(stmt, selectList, SHOW_MATERIALIZED_VIEWS_TABLE_NAME, finalWhere,
+                new SlotRef(SHOW_MATERIALIZED_VIEWS_TABLE_NAME, "TABLE_NAME"), stmt.getPattern(), true);
     }
 
     private static QueryStatement buildShowVariablesQuery(ShowVariablesStmt stmt) {
@@ -396,7 +406,28 @@ public final class ShowStmtToSelectStmtConverter {
 
         Expr rewrittenWhere = ExprSubstitutionVisitor.rewrite(where, aliasMap);
 
-        return new QueryStatement(new SelectRelation(selectList, new TableRelation(tableName),
-                rewrittenWhere, null, null), stmt.getOrigStmt());
+        return buildQuery(stmt, selectList, tableName, rewrittenWhere,
+                new SlotRef(tableName, "VARIABLE_NAME"), stmt.getPattern(), true);
+    }
+
+    // The query replaces the SHOW outright, so it has to carry every clause of the SHOW, not just the WHERE: the
+    // LIKE pattern, which the SHOW executor would otherwise match against the name column (case-sensitively unless
+    // caseSensitive is false, as PatternMatcher does), and the ORDER BY and LIMIT.
+    private static QueryStatement buildQuery(ShowStmt stmt, SelectList selectList, TableName tableName, Expr where,
+                                             Expr nameColumn, String pattern, boolean caseSensitive) {
+        if (pattern != null) {
+            Expr name = caseSensitive ? nameColumn : new FunctionCallExpr(FunctionSet.LOWER, List.of(nameColumn));
+            Expr like = new LikePredicate(LikePredicate.Operator.LIKE, name,
+                    new StringLiteral(caseSensitive ? pattern : pattern.toLowerCase()));
+            where = new CompoundPredicate(CompoundPredicate.Operator.AND, where, like);
+        }
+        SelectRelation selectRelation = new SelectRelation(selectList, new TableRelation(tableName), where, null, null);
+        if (stmt.getOrderByElements() != null && !stmt.getOrderByElements().isEmpty()) {
+            selectRelation.setOrderBy(new ArrayList<>(stmt.getOrderByElements()));
+        }
+        if (stmt.getLimitElement() != null) {
+            selectRelation.setLimit(stmt.getLimitElement());
+        }
+        return new QueryStatement(selectRelation, stmt.getOrigStmt());
     }
 }
