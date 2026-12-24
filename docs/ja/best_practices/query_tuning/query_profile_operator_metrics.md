@@ -312,6 +312,7 @@ Exchange Operator がクエリのボトルネックになる可能性のある�
 | `GetResultsTime` | 集計結果を抽出するのにかかった時間。 |
 | `HashTableSize` | ハッシュテーブルのサイズ。 |
 | `HashTableMemoryUsage` | ハッシュテーブルのメモリサイズ。 |
+| `HashTableHandOffCount` | `force_preaggregation` モードで、128 MB を超え集計効果が低いハッシュテーブルが、拡張せずに部分的に集計された結果を下流に送った回数。 |
 | `InputRowCount` | 入力行数。 |
 | `PassThroughRowCount` | 自動モードで、低集計後にストリーミングモードに劣化した場合のストリーミングモードで処理されたデータ行数。 |
 | `ResultAggAppendTime` | 集計結果カラムを追加するのにかかった時間。 |

@@ -272,6 +272,7 @@ import com.starrocks.thrift.TLoadJobType;
 import com.starrocks.thrift.TQueryType;
 import com.starrocks.thrift.TResultBatch;
 import com.starrocks.thrift.TSinkCommitInfo;
+import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.thrift.TWorkGroup;
 import com.starrocks.transaction.GlobalTransactionMgr;
@@ -1161,6 +1162,13 @@ public class StmtExecutor {
                                                 context.getSessionVariable().getProfileTimeout() * 1000L);
                             } else {
                                 QeProcessorImpl.INSTANCE.unregisterQuery(context.getExecutionId());
+                            }
+                            // The record ties this query to the tuning guides it was planned with. A successful
+                            // run consumes it in analyzePlanWithExecStats. Settle it here in every other way the
+                            // query ends: a failure without a result batch, e.g. an instance that runs out of
+                            // memory before returning statistics, is only visible in the coordinator status.
+                            if (!needRetry) {
+                                handleTuningGuidesOfFailedQuery(coord != null ? coord.getExecStatus() : Status.OK);
                             }
                         }
                     }
@@ -2112,7 +2120,7 @@ public class StmtExecutor {
      * The query result batch will piggyback query statistics in it
      */
     @VisibleForTesting
-    void processQueryStatisticsFromResult(RowBatch batch, ExecPlan execPlan, boolean isOutfileQuery) {
+    public void processQueryStatisticsFromResult(RowBatch batch, ExecPlan execPlan, boolean isOutfileQuery) {
         if (batch != null && parsedStmt.getOrigStmt() != null && parsedStmt.getOrigStmt().getOrigStmt() != null) {
             statisticsForAuditLog = batch.getQueryStatistics();
             if (!isOutfileQuery) {
@@ -2121,11 +2129,21 @@ public class StmtExecutor {
                 context.getState().setOk(statisticsForAuditLog.returnedRows, 0, "");
             }
 
+            // A failed query may still deliver statistics for the audit log, but its elapsed time and exec
+            // stats must not feed the plan advisor.
+            Status execStatus = coord != null ? coord.getExecStatus() : Status.OK;
+            boolean queryFailed = execStatus != null && !execStatus.ok();
+            if (queryFailed) {
+                handleTuningGuidesOfFailedQuery(execStatus);
+            }
+
             if (null == statisticsForAuditLog) {
                 return;
             }
 
-            analyzePlanWithExecStats(execPlan);
+            if (!queryFailed) {
+                analyzePlanWithExecStats(execPlan);
+            }
             // Arrow Flight SQL and OUTFILE queries do not deliver result rows to the client through
             // the normal row batches (the responseRowBatch path in the result loop is skipped for
             // both), so context.returnRows is never accumulated from batch sizes for them. Take the
@@ -2158,6 +2176,31 @@ public class StmtExecutor {
                 entity.counterScanFinishedTotal.increase(1L);
             }
         }
+    }
+
+    // A query that failed while running with tuning guides must not count as an optimized run: its shorter
+    // elapsed time would make the guides look useful. When it ran out of memory the guides may be the cause,
+    // e.g. a forced pre-aggregation, so drop them instead of reusing them, and blacklist the pattern only when
+    // the session allows blacklisting (same setting as ApplyTuningGuideRule). Other failures, such as a cancel,
+    // a timeout or a lost node, say nothing about the guides, so the guides are kept.
+    private void handleTuningGuidesOfFailedQuery(Status status) {
+        OperatorTuningGuides usedTuningGuides =
+                PlanTuningAdvisor.getInstance().getOperatorTuningGuides(context.getQueryId());
+        if (usedTuningGuides == null) {
+            return;
+        }
+        PlanTuningAdvisor.getInstance().removeOptimizedQueryRecord(context.getQueryId());
+        if (status == null) {
+            return;
+        }
+        TStatusCode code = status.getErrorCode();
+        if (code != TStatusCode.MEM_LIMIT_EXCEEDED && code != TStatusCode.MEM_ALLOC_FAILED) {
+            return;
+        }
+        boolean blacklist = context.getSessionVariable().isEnablePlanAdvisorBlacklist();
+        PlanTuningAdvisor.getInstance().deleteTuningGuides(usedTuningGuides.getOriginalQueryId(), blacklist);
+        LOG.warn("Query {} ran out of memory with tuning guides of query {}, discard them (blacklist={})",
+                DebugUtil.printId(context.getQueryId()), usedTuningGuides.getOriginalQueryId(), blacklist);
     }
 
     private void analyzePlanWithExecStats(ExecPlan execPlan) {

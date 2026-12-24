@@ -312,6 +312,7 @@ Exchange Operator 负责在 BE 节点之间传输数据。可以有几种交换�
 | `GetResultsTime` | 提取聚合结果的时间。 |
 | `HashTableSize` | 哈希表的大小。 |
 | `HashTableMemoryUsage` | 哈希表的内存大小。 |
+| `HashTableHandOffCount` | 在 `force_preaggregation` 模式下，哈希表超过 128 MB 且聚合效果差、不再扩容而把部分聚合结果发往下游的次数。 |
 | `InputRowCount` | 输入行数。 |
 | `PassThroughRowCount` | 在自动模式下，低聚合导致降级为流模式后以流模式处理的数据行数。 |
 | `ResultAggAppendTime` | 追加聚合结果列所花费的时间。 |

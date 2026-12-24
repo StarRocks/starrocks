@@ -18,6 +18,10 @@ import com.google.common.base.Predicates;
 import com.google.common.collect.Maps;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
+import com.starrocks.common.StarRocksException;
+import com.starrocks.common.Status;
+import com.starrocks.qe.DefaultCoordinator;
+import com.starrocks.qe.StmtExecutor;
 import com.starrocks.qe.feedback.NodeExecStats;
 import com.starrocks.qe.feedback.OperatorTuningGuides;
 import com.starrocks.qe.feedback.PlanTuningAdvisor;
@@ -27,9 +31,15 @@ import com.starrocks.qe.feedback.guide.StreamingAggTuningGuide;
 import com.starrocks.qe.feedback.skeleton.ScanNode;
 import com.starrocks.qe.feedback.skeleton.SkeletonBuilder;
 import com.starrocks.qe.feedback.skeleton.SkeletonNode;
+import com.starrocks.qe.feedback.skeleton.StreamingAggNode;
+import com.starrocks.qe.scheduler.Coordinator.ScheduleOption;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.plan.DistributedEnvPlanTestBase;
 import com.starrocks.sql.plan.ExecPlan;
+import com.starrocks.thrift.TStatusCode;
+import com.starrocks.utframe.UtFrameUtils;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -38,6 +48,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 
 class PlanTuningAnalyzerTest extends DistributedEnvPlanTestBase {
@@ -64,6 +75,13 @@ class PlanTuningAnalyzerTest extends DistributedEnvPlanTestBase {
         OperatorTuningGuides tuningGuides = new OperatorTuningGuides(UUID.randomUUID(), 50);
         PlanTuningAnalyzer.getInstance().analyzePlan(execPlan.getPhysicalPlan(), pair.second, tuningGuides);
         Assertions.assertTrue(tuningGuides.getTuningGuides(2).get(0) instanceof StreamingAggTuningGuide);
+    }
+
+    private static void addStreamingAggGuide(Pair<SkeletonNode, Map<Integer, SkeletonNode>> pair,
+                                             OperatorTuningGuides tuningGuides) {
+        StreamingAggNode node = (StreamingAggNode) pair.second.values().stream()
+                .filter(n -> n instanceof StreamingAggNode).findFirst().orElseThrow();
+        tuningGuides.addTuningGuide(node.getNodeId(), node.getOperatorId(), new StreamingAggTuningGuide(node));
     }
 
     private OperatorTuningGuides analyzeAgg(String sql, NodeExecStats localAgg, NodeExecStats globalAgg)
@@ -107,6 +125,87 @@ class PlanTuningAnalyzerTest extends DistributedEnvPlanTestBase {
         NodeExecStats globalAgg = new NodeExecStats(3, 500000, 7, 3, 0, 0);
         Assertions.assertTrue(analyzeAgg(sql, localAgg, globalAgg)
                 .getTuningGuides(2).get(0) instanceof StreamingAggTuningGuide);
+    }
+
+    // An instance can run out of memory before it returns a batch with statistics. Then the coordinator throws and only
+    // its status tells why the query failed; the guides must be dropped all the same.
+    @Test
+    void testOutOfMemoryWithoutResultBatchDiscardsTuningGuides() throws Exception {
+        Pair<SkeletonNode, OperatorTuningGuides> advice =
+                runFailedTunedQueryWithoutBatch(TStatusCode.MEM_LIMIT_EXCEEDED, 0);
+
+        // A blacklisted pattern does not accept the same guides again.
+        String sql = "select count(*) from lineitem group by l_shipmode";
+        PlanTuningAdvisor.getInstance().putTuningGuides(sql, advice.first, advice.second);
+        Assertions.assertEquals(0, PlanTuningAdvisor.getInstance().getAdvisorSize());
+        PlanTuningAdvisor.getInstance().clearAllAdvisor();
+
+        runFailedTunedQueryWithoutBatch(TStatusCode.CANCELLED, 1);
+        PlanTuningAdvisor.getInstance().clearAllAdvisor();
+    }
+
+    // Without blacklisting the guides are still dropped, but a later execution may generate them again.
+    @Test
+    void testOutOfMemoryWithoutResultBatchDiscardsTuningGuidesWithoutBlacklist() throws Exception {
+        boolean old = connectContext.getSessionVariable().isEnablePlanAdvisorBlacklist();
+        connectContext.getSessionVariable().setEnablePlanAdvisorBlacklist(false);
+        try {
+            Pair<SkeletonNode, OperatorTuningGuides> advice =
+                    runFailedTunedQueryWithoutBatch(TStatusCode.MEM_LIMIT_EXCEEDED, 0);
+            String sql = "select count(*) from lineitem group by l_shipmode";
+            PlanTuningAdvisor.getInstance().putTuningGuides(sql, advice.first, advice.second);
+            Assertions.assertEquals(1, PlanTuningAdvisor.getInstance().getAdvisorSize());
+            PlanTuningAdvisor.getInstance().clearAllAdvisor();
+        } finally {
+            connectContext.getSessionVariable().setEnablePlanAdvisorBlacklist(old);
+        }
+    }
+
+    private Pair<SkeletonNode, OperatorTuningGuides> runFailedTunedQueryWithoutBatch(TStatusCode errorCode,
+                                                                                     int expectedAdvisorSize)
+            throws Exception {
+        PlanTuningAdvisor.getInstance().clearAllAdvisor();
+        String sql = "select count(*) from lineitem group by l_shipmode";
+        StmtExecutor executor = new StmtExecutor(connectContext, UtFrameUtils.parseStmtWithNewParser(sql, connectContext));
+        connectContext.setExecutor(executor);
+        Pair<SkeletonNode, OperatorTuningGuides> advice = putStreamingAggGuide(sql);
+        OperatorTuningGuides tuningGuides = advice.second;
+
+        AtomicReference<OperatorTuningGuides> usedTuningGuides = new AtomicReference<>();
+        new MockUp<DefaultCoordinator>() {
+            @Mock
+            public void startScheduling(ScheduleOption option) throws StarRocksException {
+                usedTuningGuides.set(PlanTuningAdvisor.getInstance().getOperatorTuningGuides(connectContext.getQueryId()));
+                throw new StarRocksException("query failed");
+            }
+
+            @Mock
+            public Status getExecStatus() {
+                return new Status(errorCode, "query failed");
+            }
+        };
+
+        executor.execute();
+
+        Assertions.assertTrue(connectContext.getState().isError());
+        Assertions.assertSame(tuningGuides, usedTuningGuides.get());
+        Assertions.assertNull(PlanTuningAdvisor.getInstance().getOperatorTuningGuides(connectContext.getQueryId()));
+        Assertions.assertEquals(expectedAdvisorSize, PlanTuningAdvisor.getInstance().getAdvisorSize());
+        connectContext.getState().reset();
+        return advice;
+    }
+
+    private Pair<SkeletonNode, OperatorTuningGuides> putStreamingAggGuide(String sql) throws Exception {
+        ExecPlan execPlan = getExecPlan(sql);
+        Map<Integer, NodeExecStats> execStats = Maps.newHashMap();
+        execStats.put(1, new NodeExecStats(1, 3000000000L, 2000000000L, 0, 0, 0));
+        execStats.put(3, new NodeExecStats(3, 500000, 7, 0, 0, 0));
+        Pair<SkeletonNode, Map<Integer, SkeletonNode>> pair =
+                new SkeletonBuilder(execStats).buildSkeleton(execPlan.getPhysicalPlan());
+        OperatorTuningGuides tuningGuides = new OperatorTuningGuides(UUID.randomUUID(), 50000);
+        addStreamingAggGuide(pair, tuningGuides);
+        PlanTuningAdvisor.getInstance().putTuningGuides(sql, pair.first, tuningGuides);
+        return Pair.create(pair.first, tuningGuides);
     }
 
     @Test
