@@ -106,7 +106,10 @@ protected:
         _page_cache->init_metrics(backend_metrics_registry_for_test());
     }
 
-    void TearDown() override {}
+    void TearDown() override {
+        _page_cache.reset();
+        _lru_cache.reset();
+    }
 
     std::shared_ptr<LRUCacheEngine> _lru_cache = nullptr;
     std::shared_ptr<StoragePageCache> _page_cache = nullptr;
@@ -452,6 +455,52 @@ TEST_F(BackendMetricsTest, PageCacheMetrics) {
     metrics->set_collect_hook_enabled(true);
     metrics->collect(&visitor);
     ASSERT_STREQ("1025", lookup_metric->to_string().c_str());
+    ASSERT_STREQ("1", hit_metric->to_string().c_str());
+    ASSERT_STREQ(std::to_string(_page_cache->get_capacity()).c_str(), capacity_metric->to_string().c_str());
+}
+
+TEST_F(BackendMetricsTest, PageCacheMetricsLifecycle) {
+    TestMetricsVisitor visitor;
+    auto metrics = backend_metrics_registry_for_test();
+    metrics->set_collect_hook_enabled(true);
+
+    auto lookup_metric = metrics->get_metric("page_cache_lookup_count");
+    ASSERT_TRUE(lookup_metric != nullptr);
+    auto hit_metric = metrics->get_metric("page_cache_hit_count");
+    ASSERT_TRUE(hit_metric != nullptr);
+    auto capacity_metric = metrics->get_metric("page_cache_capacity");
+    ASSERT_TRUE(capacity_metric != nullptr);
+
+    metrics->collect(&visitor);
+    ASSERT_STREQ(std::to_string(_page_cache->get_capacity()).c_str(), capacity_metric->to_string().c_str());
+
+    _page_cache.reset();
+    _lru_cache.reset();
+
+    metrics->collect(&visitor);
+    ASSERT_STREQ("0", capacity_metric->to_string().c_str());
+    ASSERT_STREQ("0", lookup_metric->to_string().c_str());
+    ASSERT_STREQ("0", hit_metric->to_string().c_str());
+
+    MemCacheOptions opts{.mem_space_size = 4 * 1024 * 1024};
+    _lru_cache = std::make_shared<LRUCacheEngine>();
+    ASSERT_OK(_lru_cache->init(opts));
+    _page_cache = std::make_shared<StoragePageCache>();
+    _page_cache->init(_lru_cache.get());
+    _page_cache->init_metrics(metrics);
+
+    {
+        std::string key("lifecycle_key");
+        PageCacheHandle handle;
+        auto data = std::make_unique<std::vector<uint8_t>>(1024);
+        MemCacheWriteOptions write_opts;
+        ASSERT_OK(_page_cache->insert(key, data.get(), write_opts, &handle));
+        data.release();
+        ASSERT_TRUE(_page_cache->lookup(key, &handle));
+    }
+
+    metrics->collect(&visitor);
+    ASSERT_STREQ("1", lookup_metric->to_string().c_str());
     ASSERT_STREQ("1", hit_metric->to_string().c_str());
     ASSERT_STREQ(std::to_string(_page_cache->get_capacity()).c_str(), capacity_metric->to_string().c_str());
 }
