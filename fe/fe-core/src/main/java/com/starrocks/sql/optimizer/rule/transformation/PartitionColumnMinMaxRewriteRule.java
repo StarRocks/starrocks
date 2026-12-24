@@ -72,7 +72,7 @@ import java.util.stream.Collectors;
 
 /**
  * Optimization rule for MIN/MAX PARTITION_COLUMN:
- * 1. Partition Prune: only choose the largest partition for MAX(col)
+ * 1. Partition Prune: retain candidate partitions from each requested extreme
  * 2. Partition Values: evaluate MIN/MAX for LIST and single-value RANGE partitions
  * 3. TopN: transform the MAX(col) into TopN query
  */
@@ -89,6 +89,7 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
         LogicalOlapScanOperator scanOperator = input.getInputs().get(0).getInputs().get(0).getOp().cast();
         Table table = scanOperator.getTable();
         return context.getSessionVariable().isEnableRewritePartitionColumnMinMax()
+                && scanOperator.getSample() == null && scanOperator.getGtid() == 0
                 && checkTableType(table)
                 && checkSpecifiedLocation(scanOperator)
                 && checkMinMaxAggregation(aggregationOperator, scanOperator, context);
@@ -169,20 +170,19 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
 
         try {
             OptExpression result = null;
-            // Each form declines (null) when it cannot prove its answer, and the next, cheaper-to-prove
-            // form is tried instead.
-            if (checkRewritePartitionValues(aggregationOperator, scanOperator, table)) {
-                result = optimizeWithListPartitionValues(aggregationOperator, table);
-            } else if (checkRewriteSingleValueRangePartition(aggregationOperator, scanOperator, table)) {
-                boolean integerRange = table.getPartitionColumns().get(0).getType().isIntegerType();
-                result = optimizeWithPartitionValues(aggregationOperator, table, integerRange);
-                if (integerRange && result == null) {
-                    // Pruning to the same unproven extreme could scan only an empty partition.
-                    return Lists.newArrayList();
+            if (checkPartitionPrune(scanOperator, table)) {
+                PartitionInfo info = table.getPartitionInfo();
+                // Even a wide integer range needs evidence of a row before pruning can stop.
+                boolean integerRange = info.getType() == PartitionType.RANGE && info.getPartitionColumnsSize() == 1
+                        && table.getPartitionColumns().get(0).getType().isIntegerType();
+                if (info.isListPartition()) {
+                    result = optimizeWithListPartitionValues(aggregationOperator, table);
+                } else if (checkRewriteSingleValueRangePartition(table, integerRange)) {
+                    result = optimizeWithPartitionValues(aggregationOperator, table, integerRange);
                 }
-            }
-            if (result == null && checkPartitionPrune(aggregationOperator, scanOperator, table)) {
-                result = optimizeWithPartitionPrune(input, aggregationOperator, scanOperator, table, minMax);
+                if (result == null) {
+                    result = optimizeWithPartitionPrune(aggregationOperator, scanOperator, table, minMax, integerRange);
+                }
             }
             if (result == null && checkRewriteTopN(aggregationOperator, scanOperator, table, minMax)) {
                 result = optimizeWithTopN(input, aggregationOperator, scanOperator, table, minMax);
@@ -220,9 +220,7 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
      * 3. no deletion happens
      * 4. no filter
      */
-    private boolean checkPartitionPrune(LogicalAggregationOperator aggregationOperator,
-                                        LogicalScanOperator scanOperator,
-                                        OlapTable table) {
+    private boolean checkPartitionPrune(LogicalOlapScanOperator scanOperator, OlapTable table) {
         if (table.getKeysType() != KeysType.DUP_KEYS) {
             return false;
         }
@@ -232,26 +230,17 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
         if (scanOperator.getLimit() != -1) {
             return false;
         }
-        if (scanOperator.getPredicate() != null) {
-            return false;
-        }
-        return true;
+        // An earlier pruning pass can remove the predicate and leave only its partition selection.
+        return scanOperator.getPredicate() == null && scanOperator.getSelectedPartitionId() == null;
     }
 
-    /**
-     * For DUPLICATE table:
-     * 1. choose MAX partition for max(ds) function
-     * 2. choose MIN partition for min(ds) function
-     */
-    private OptExpression optimizeWithPartitionPrune(OptExpression optExpression,
-                                                     LogicalAggregationOperator aggregationOperator,
+    private OptExpression optimizeWithPartitionPrune(LogicalAggregationOperator aggregationOperator,
                                                      LogicalOlapScanOperator scanOperator,
-                                                     OlapTable table,
-                                                     Pair<Boolean, Boolean> hasMinMax) {
+                                                     OlapTable table, Pair<Boolean, Boolean> hasMinMax,
+                                                     boolean requireProvenRow) {
         List<Partition> nonEmpty = table.getNonEmptyPartitions();
         Set<Long> nonEmptyPartitionIds = nonEmpty.stream().map(Partition::getId).collect(Collectors.toSet());
         PartitionInfo partitionInfo = table.getPartitionInfo();
-        Set<Long> nullPartitions = partitionInfo.getNullValuePartitions();
 
         Set<Long> prunedSet = new LinkedHashSet<>();
         if (partitionInfo.isListPartition()) {
@@ -260,33 +249,17 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
                     || (hasMinMax.second && !selectListPartitions(listInfo, nonEmptyPartitionIds, false, prunedSet))) {
                 return null;
             }
-        } else if (hasMinMax.first) {
-            List<Long> sorted = partitionInfo.getSortedPartitions(true);
-            sorted.retainAll(nonEmptyPartitionIds);
-            if (CollectionUtils.isEmpty(sorted)) {
+        } else {
+            Set<Long> nullPartitions = partitionInfo.getNullValuePartitions();
+            if (hasMinMax.first) {
+                selectRangePartitions(table, true, nonEmptyPartitionIds, nullPartitions, requireProvenRow, prunedSet);
+            }
+            if (hasMinMax.second) {
+                selectRangePartitions(table, false, nonEmptyPartitionIds, nullPartitions, requireProvenRow, prunedSet);
+            }
+            // If pruning saves nothing, leave the original scan available for the TopN rewrite.
+            if (prunedSet.isEmpty() || (requireProvenRow && prunedSet.size() == nonEmptyPartitionIds.size())) {
                 return null;
-            }
-            for (long partitionId : sorted) {
-                prunedSet.add(partitionId);
-                // at least reserve one non-null partition, null-partition might be useless
-                if (!nullPartitions.contains(partitionId)) {
-                    break;
-                }
-            }
-        }
-
-        if (!partitionInfo.isListPartition() && hasMinMax.second) {
-            List<Long> sorted = partitionInfo.getSortedPartitions(false);
-            sorted.retainAll(nonEmptyPartitionIds);
-            if (CollectionUtils.isEmpty(sorted)) {
-                return null;
-            }
-            for (long partitionId : sorted) {
-                prunedSet.add(partitionId);
-                // at least reserve one non-null partition, null-partition might be useless
-                if (!nullPartitions.contains(partitionId)) {
-                    break;
-                }
             }
         }
 
@@ -299,25 +272,18 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
         return OptExpression.create(aggregationOperator, OptExpression.create(scan));
     }
 
-    /**
-     * Apply this optimization if:
-     * 1. LIST-PARTITIONED table
-     * 2. DUPLICATED TABLE, no delete and no filter
-     */
-    private boolean checkRewritePartitionValues(LogicalAggregationOperator aggregationOperator,
-                                                LogicalScanOperator scanOperator,
-                                                OlapTable olapTable) {
-        if (!checkPartitionPrune(aggregationOperator, scanOperator, olapTable)) {
-            return false;
+    private void selectRangePartitions(OlapTable table, boolean ascending, Set<Long> candidates,
+                                       Set<Long> nullPartitions, boolean requireProvenRow, Set<Long> selected) {
+        for (long id : table.getPartitionInfo().getSortedPartitions(ascending)) {
+            if (!candidates.contains(id)) {
+                continue;
+            }
+            // Keep every uncertain partition. Only a proven row can rule out all ranges farther inward.
+            selected.add(id);
+            if (!nullPartitions.contains(id) && (!requireProvenRow || hasProvenRow(table, table.getPartition(id)))) {
+                break;
+            }
         }
-        if (!olapTable.getPartitionInfo().isListPartition()) {
-            return false;
-        }
-        ListPartitionInfo partitionInfo = (ListPartitionInfo) olapTable.getPartitionInfo();
-        if (partitionInfo.getPartitionColumnsSize() > 1) {
-            return false;
-        }
-        return true;
     }
 
     // An empty write can advance both versions. One positive base tablet at the query version
@@ -479,38 +445,18 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
         return SqlToScalarOperatorTranslator.translate(partitionValue);
     }
 
-    private boolean isRangePartitionValues(LogicalAggregationOperator aggregationOperator,
-                                           LogicalOlapScanOperator scanOperator,
-                                           OlapTable olapTable) {
-        if (!checkPartitionPrune(aggregationOperator, scanOperator, olapTable)) {
-            return false;
-        }
-        if (!olapTable.getPartitionInfo().isRangePartition()) {
-            return false;
-        }
-        RangePartitionInfo partitionInfo = (RangePartitionInfo) olapTable.getPartitionInfo();
-        if (partitionInfo.getPartitionColumnsSize() != 1) {
-            return false;
-        }
-        Column column = olapTable.getPartitionColumns().get(0);
-        if (column == null) {
-            return false;
-        }
-        if (column.getType().getPrimitiveType() == PrimitiveType.DATE) {
-            return true;
-        }
-        return partitionInfo.getType() == PartitionType.RANGE && column.getType().isIntegerType()
-                && !column.isAllowNull() && scanOperator.getSample() == null && scanOperator.getGtid() == 0;
-    }
-
     // A one-day DATE range or a unit-width integer range admits only its lower bound.
-    private boolean checkRewriteSingleValueRangePartition(LogicalAggregationOperator aggregationOperator,
-                                                          LogicalOlapScanOperator scanOperator,
-                                                          OlapTable olapTable) {
-        if (!isRangePartitionValues(aggregationOperator, scanOperator, olapTable)) {
+    private boolean checkRewriteSingleValueRangePartition(OlapTable olapTable, boolean integerRange) {
+        if (!(olapTable.getPartitionInfo() instanceof RangePartitionInfo partitionInfo)) {
             return false;
         }
-        RangePartitionInfo partitionInfo = (RangePartitionInfo) olapTable.getPartitionInfo();
+        if (integerRange) {
+            if (olapTable.getPartitionColumns().get(0).isAllowNull()) {
+                return false;
+            }
+        } else if (!partitionInfo.isPartitionedBy(olapTable, PrimitiveType.DATE)) {
+            return false;
+        }
         if (partitionInfo.getType() == PartitionType.RANGE) {
             return partitionInfo.getIdToRange(false).values().stream().allMatch(this::isSingleValueRange);
         }
