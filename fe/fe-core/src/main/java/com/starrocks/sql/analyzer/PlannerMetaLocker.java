@@ -50,7 +50,9 @@ import com.starrocks.sql.ast.TableRelation;
 import com.starrocks.sql.ast.UnionRelation;
 import com.starrocks.sql.ast.UpdateStmt;
 import com.starrocks.sql.ast.ViewRelation;
+import com.starrocks.sql.ast.expression.DictQueryExpr;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import org.apache.logging.log4j.LogManager;
@@ -954,6 +956,30 @@ public class PlannerMetaLocker implements AutoCloseable {
             }
         }
 
+        /**
+         * dict_mapping names its dictionary table in a string literal, which the analyzer resolves and reads (the
+         * versions of all its partitions) under the lock: lock it too. The analyzer always looks it up in the
+         * internal catalog, the database defaulting to the session's. It is a lock dependency only: the database
+         * the statement reads, used to classify it into a resource group, does not change.
+         */
+        @Override
+        public Void visitDictQueryExpr(DictQueryExpr node, Void context) {
+            List<Expr> params = node.getParams() == null ? List.of() : node.getParams().exprs();
+            if (!params.isEmpty() && params.get(0) instanceof StringLiteral literal) {
+                String[] parts = literal.getStringValue().split("\\.");
+                TableName name = null;
+                if (parts.length == 1) {
+                    name = new TableName(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, null, parts[0]);
+                } else if (parts.length == 2) {
+                    name = new TableName(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, parts[0], parts[1]);
+                }
+                if (name != null) {
+                    put(resolveTable(session, name), false);
+                }
+            }
+            return visitExpression(node, context);
+        }
+
         @Override
         public Void visitView(ViewRelation node, Void context) {
             Pair<Database, Table> dbAndTable = resolveTable(session, node.getName());
@@ -962,13 +988,17 @@ public class PlannerMetaLocker implements AutoCloseable {
         }
 
         private void put(Pair<Database, Table> dbAndTable) {
+            put(dbAndTable, true);
+        }
+
+        private void put(Pair<Database, Table> dbAndTable, boolean statementDb) {
             if (dbAndTable != null) {
                 Database database = dbAndTable.first;
                 Table table = dbAndTable.second;
 
                 dbs.putIfAbsent(database.getId(), database);
                 tables.computeIfAbsent(database.getId(), k -> new HashSet<>()).add(table.getId());
-                if (resolvedDepth == 0) {
+                if (statementDb && resolvedDepth == 0) {
                     statementDbIds.add(database.getId());
                 }
             }

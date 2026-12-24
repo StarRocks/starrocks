@@ -321,4 +321,36 @@ public class CopyUnsafeTablesCollectorTest extends ConnectorPlanTestBase {
     public void testExternalOlapTableIsNotALockTarget() {
         Assertions.assertFalse(new ExternalOlapTable().isMetaLockTarget());
     }
+
+    // dict_mapping names its dictionary table in a string literal; the analyzer reads its partitions under the lock,
+    // so the lock set must hold it, whether qualified or resolved against the current database.
+    @Test
+    public void testDictMappingTableIsLocked() throws Exception {
+        starRocksAssert.useDatabase("test").withTable("CREATE TABLE lock_dict_tbl (\n" +
+                "   k VARCHAR(32) NOT NULL,\n" +
+                "   v BIGINT NOT NULL AUTO_INCREMENT\n" +
+                ") PRIMARY KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1\n" +
+                "PROPERTIES ('replication_num' = '1')");
+        long dictId = tableId("test", "lock_dict_tbl");
+        long t0 = tableId("test", "t0");
+        Assertions.assertEquals(Set.of(t0, dictId),
+                lockedTableIds("select dict_mapping('test.lock_dict_tbl', cast(v1 as varchar)) from test.t0"));
+        Assertions.assertEquals(Set.of(t0, dictId),
+                lockedTableIds("select dict_mapping('lock_dict_tbl', cast(v1 as varchar)) from test.t0"));
+
+        // A dictionary in another database is locked, but does not count as a database the statement reads, which
+        // classifies it into a resource group.
+        starRocksAssert.withDatabase("lock_dict_db").useDatabase("lock_dict_db").withTable(
+                "CREATE TABLE lock_dict_tbl2 (\n" +
+                "   k VARCHAR(32) NOT NULL,\n" +
+                "   v BIGINT NOT NULL AUTO_INCREMENT\n" +
+                ") PRIMARY KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1\n" +
+                "PROPERTIES ('replication_num' = '1')");
+        starRocksAssert.useDatabase("test");
+        String sql = "select dict_mapping('lock_dict_db.lock_dict_tbl2', cast(v1 as varchar)) from test.t0";
+        Assertions.assertEquals(Set.of(t0, tableId("lock_dict_db", "lock_dict_tbl2")), lockedTableIds(sql));
+        new PlannerMetaLocker(connectContext, UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(sql, connectContext));
+        Assertions.assertEquals(Set.of(GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test").getId()),
+                connectContext.getCurrentSqlDbIds());
+    }
 }
