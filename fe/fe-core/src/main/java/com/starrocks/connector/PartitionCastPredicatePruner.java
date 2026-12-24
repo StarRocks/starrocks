@@ -62,7 +62,7 @@ import java.util.regex.Pattern;
 public class PartitionCastPredicatePruner {
     private static final Logger LOG = LogManager.getLogger(PartitionCastPredicatePruner.class);
 
-    // the partition value that stands for NULL, see bindValue
+    // the partition value that stands for NULL, see bind
     private static final String PARTITION_NULL_VALUE = "null";
 
     // a date or datetime without a time zone, which the FE applies and the backend ignores
@@ -96,23 +96,15 @@ public class PartitionCastPredicatePruner {
             boolean allBound = true;
             boolean bindNull = PartitionExpressionEvaluator.propagatesNull(conjunct);
             for (ColumnRefOperator ref : conjunct.getColumnRefs()) {
-<<<<<<< HEAD
-                String value = lowerValues.get(ref.getName().toLowerCase(Locale.ROOT));
-=======
                 String name = ref.getName().toLowerCase(Locale.ROOT);
                 String raw = lowerValues.get(name);
                 ConstantOperator value = raw == null && bindNull && lowerValues.containsKey(name)
                         && isBindableType(ref.getType()) ? ConstantOperator.createNull(ref.getType()) : bind(ref, raw);
->>>>>>> f22855b ([BugFix] Fix Iceberg metadata DELETE with an OR of casts and prune LIST partitions by expressions (#88184))
                 if (value == null) {
                     allBound = false;
                     break;
                 }
-<<<<<<< HEAD
-                replaceMap.put(ref, ConstantOperator.createVarchar(value));
-=======
                 binding.put(ref, value);
->>>>>>> f22855b ([BugFix] Fix Iceberg metadata DELETE with an OR of casts and prune LIST partitions by expressions (#88184))
             }
             // Cannot bind every reference to a partition value: be conservative and keep the file.
             if (allBound && Boolean.FALSE.equals(foldResidual(conjunct, binding))) {
@@ -170,6 +162,22 @@ public class PartitionCastPredicatePruner {
         int cachedTuples() {
             return results.size();
         }
+    }
+
+    /**
+     * Whether a partition column of {@code type} can be bound to its partition value: a string column to the value
+     * itself, an integer or DATE column to the value parsed in its canonical form ({@code 42}, {@code 2026-09-01}).
+     * Other types (e.g. TIMESTAMP, whose partition value depends on the writer's time zone) are not bound.
+     */
+    public static boolean isBindableType(Type type) {
+        return type.isStringType() || type.isTinyint() || type.isSmallint() || type.isInt() || type.isBigint()
+                || type.isDate();
+    }
+
+    // The constant a column reference stands for in a partition with raw value `value`, or null when it cannot be
+    // bound (no value, i.e. a NULL partition; an unsupported type; a value that does not parse), which keeps the file.
+    private static ConstantOperator bind(ColumnRefOperator ref, String value) {
+        return bindValue(ref.getType(), value);
     }
 
     /**
@@ -273,12 +281,12 @@ public class PartitionCastPredicatePruner {
         for (ScalarOperator conjunct : residualConjuncts) {
             Map<ColumnRefOperator, ConstantOperator> replaceMap = new HashMap<>();
             for (ColumnRefOperator ref : conjunct.getColumnRefs()) {
-                String value = lowerValues.get(ref.getName().toLowerCase(Locale.ROOT));
+                ConstantOperator value = bind(ref, lowerValues.get(ref.getName().toLowerCase(Locale.ROOT)));
                 if (value == null) {
                     // Cannot bind every reference to a partition value -> not a definite match -> do not delete.
                     return false;
                 }
-                replaceMap.put(ref, ConstantOperator.createVarchar(value));
+                replaceMap.put(ref, value);
             }
             Boolean result = foldResidual(conjunct, replaceMap);
             if (result == null || !result) {

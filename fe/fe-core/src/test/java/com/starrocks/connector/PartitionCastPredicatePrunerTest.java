@@ -15,22 +15,24 @@
 package com.starrocks.connector;
 
 import com.google.common.collect.Lists;
+import com.starrocks.catalog.Function;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
-<<<<<<< HEAD
-=======
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
->>>>>>> f22855b ([BugFix] Fix Iceberg metadata DELETE with an OR of casts and prune LIST partitions by expressions (#88184))
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates.PartitionResidual;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -400,8 +402,6 @@ public class PartitionCastPredicatePrunerTest {
                 new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, eqConj, eqConj)));
     }
 
-<<<<<<< HEAD
-=======
     @Test
     public void testTypedPartitionValueBinding() {
         ColumnRefOperator bigintCol = new ColumnRefOperator(5, IntegerType.BIGINT, "b", true);
@@ -489,7 +489,6 @@ public class PartitionCastPredicatePrunerTest {
         Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(concatIn), other));
     }
 
->>>>>>> f22855b ([BugFix] Fix Iceberg metadata DELETE with an OR of casts and prune LIST partitions by expressions (#88184))
     private Map<String, String> singletonMap(String k, String v) {
         Map<String, String> map = new HashMap<>();
         map.put(k, v);
