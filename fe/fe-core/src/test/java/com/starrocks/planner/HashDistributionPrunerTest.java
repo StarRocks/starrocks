@@ -38,7 +38,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
-import com.starrocks.catalog.Partition;
+import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.InPredicate;
@@ -199,9 +199,9 @@ public class HashDistributionPrunerTest extends PlanTestBase {
 
     @Test
     public void testPruneTablet() throws Exception {
-        new MockUp<Partition>() {
+        new MockUp<PhysicalPartition>() {
             @Mock
-            public boolean hasData() {
+            public boolean hasStorageData() {
                 return true;
             }
         };

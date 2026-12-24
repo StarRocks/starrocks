@@ -50,9 +50,19 @@ public class OptDistributionPruner {
         for (Long partitionId : selectedPartitionIds) {
             Partition partition = olapTable.getPartition(partitionId);
             for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
+<<<<<<< HEAD
                 MaterializedIndex table = physicalPartition.getLatestIndex(olapScanOperator.getSelectedIndexMetaId());
                 Collection<Long> tabletIds = distributionPrune(table, partition.getDistributionInfo(),
                         olapScanOperator, olapTable.getIdToColumn());
+=======
+                // A sub-partition that has never been loaded has no rows at any readable version.
+                if (!physicalPartition.hasStorageData()) {
+                    continue;
+                }
+                MaterializedIndex index = physicalPartition.getQueryableIndex(selectedIndexMetaId);
+                Collection<Long> tabletIds = distributionPrune(index, partition.getDistributionInfo(),
+                        scan, olapTable.getIdToColumn());
+>>>>>>> 60331f5 ([Enhancement] Skip never-loaded sub-partitions when selecting scan tablets (#88006))
                 result.addAll(tabletIds);
             }
         }
