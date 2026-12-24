@@ -81,9 +81,6 @@ public class OptOlapPartitionPruner {
      * carries an explicit PARTITION hint, or null when the scan supplies none. Returns the surviving
      * logical partition ids (never null).
      */
-<<<<<<< HEAD
-    private static List<Long> computeSelectedPartitionIds(LogicalScanOperator scan, PartitionNames partitionNames) {
-=======
     public static List<Long> computeSelectedPartitionIds(LogicalScanOperator scan, PartitionNames partitionNames) {
         return computeSelectedPartitionIds(scan, partitionNames, Lists.newArrayList());
     }
@@ -92,7 +89,6 @@ public class OptOlapPartitionPruner {
     // LogicalOlapScanOperator#getFullyAppliedPartitionConjuncts
     private static List<Long> computeSelectedPartitionIds(LogicalScanOperator scan, PartitionNames partitionNames,
                                                           List<ScalarOperator> fullyAppliedConjuncts) {
->>>>>>> 7f29cdca1b5... [BugFix][RB-1306] Fix Iceberg metadata DELETE with an OR of casts and prune LIST partitions by expressions (#75255)
         OlapTable table = (OlapTable) scan.getTable();
         PartitionInfo partitionInfo = table.getPartitionInfo();
 

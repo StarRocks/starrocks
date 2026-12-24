@@ -3685,23 +3685,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING)
     private boolean enablePaimonFunctionPredicatePruning = true;
 
-<<<<<<< HEAD
-=======
     // Prune the partitions of a native LIST partitioned table by any expression over partition columns.
     @VarAttr(name = ENABLE_LIST_PARTITION_EXPRESSION_PRUNING)
     private boolean enableListPartitionExpressionPruning = true;
 
-    // Salt buckets that spread one partition of an Iceberg V3 UPDATE / MERGE INTO over more sink drivers. All rows of
-    // one data file get the same salt. 1 means no salt.
-    @VarAttr(name = ICEBERG_ROW_DELTA_SALT_BUCKETS, flag = VariableMgr.INVISIBLE)
-    private int icebergRowDeltaSaltBuckets = 1;
-
-    // Spreads the rows an Iceberg V3 MERGE INTO inserts into one partition over all workers, as a plain INSERT does.
-    // Off: they go with the partition's salt-0 rows, which keeps one new file per partition.
-    @VarAttr(name = ENABLE_ICEBERG_MERGE_INSERT_SPREAD, flag = VariableMgr.INVISIBLE)
-    private boolean enableIcebergMergeInsertSpread = false;
-
->>>>>>> 7f29cdca1b5... [BugFix][RB-1306] Fix Iceberg metadata DELETE with an OR of casts and prune LIST partitions by expressions (#75255)
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
 

@@ -49,15 +49,9 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
     private List<Long> hintsReplicaIds;
 
     private List<ScalarOperator> prunedPartitionPredicates;
-<<<<<<< HEAD
-=======
     // The partition expression conjuncts (e.g. concat(y, m) = '202609') the LIST partition pruner applied exactly: the
     // selected partitions hold exactly their rows. They stay in the predicate; the row count estimate leaves them out.
     private List<ScalarOperator> fullyAppliedPartitionConjuncts = List.of();
-    // For EXPLAIN only: how the delta-based scan pruning of an incremental refresh pruned this scan. Like
-    // prunedPartitionPredicates, it is not part of equals and hashCode.
-    private Optional<IvmDeltaBasedPartitionPruning<ScalarOperator>> deltaBasedPartitionPruning = Optional.empty();
->>>>>>> 7f29cdca1b5... [BugFix][RB-1306] Fix Iceberg metadata DELETE with an OR of casts and prune LIST partitions by expressions (#75255)
     private boolean usePkIndex;
     private TableSampleClause sample;
 
@@ -189,17 +183,10 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
         return prunedPartitionPredicates;
     }
 
-<<<<<<< HEAD
-=======
     public List<ScalarOperator> getFullyAppliedPartitionConjuncts() {
         return fullyAppliedPartitionConjuncts;
     }
 
-    public Optional<IvmDeltaBasedPartitionPruning<ScalarOperator>> getDeltaBasedPartitionPruning() {
-        return deltaBasedPartitionPruning;
-    }
-
->>>>>>> 7f29cdca1b5... [BugFix][RB-1306] Fix Iceberg metadata DELETE with an OR of casts and prune LIST partitions by expressions (#75255)
     public boolean isFromSplitOR() {
         return fromSplitOR;
     }
@@ -289,11 +276,7 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
             builder.hintsTabletIds = scanOperator.hintsTabletIds;
             builder.hintsReplicaIds = scanOperator.hintsReplicaIds;
             builder.prunedPartitionPredicates = scanOperator.prunedPartitionPredicates;
-<<<<<<< HEAD
-=======
             builder.fullyAppliedPartitionConjuncts = scanOperator.fullyAppliedPartitionConjuncts;
-            builder.deltaBasedPartitionPruning = scanOperator.deltaBasedPartitionPruning;
->>>>>>> 7f29cdca1b5... [BugFix][RB-1306] Fix Iceberg metadata DELETE with an OR of casts and prune LIST partitions by expressions (#75255)
             builder.usePkIndex = scanOperator.usePkIndex;
             builder.fromSplitOR = scanOperator.fromSplitOR;
             builder.vectorSearchOptions = scanOperator.vectorSearchOptions;
@@ -345,19 +328,11 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
             return this;
         }
 
-<<<<<<< HEAD
-=======
         public Builder setFullyAppliedPartitionConjuncts(List<ScalarOperator> conjuncts) {
             builder.fullyAppliedPartitionConjuncts = ImmutableList.copyOf(conjuncts);
             return this;
         }
 
-        public Builder setDeltaBasedPartitionPruning(IvmDeltaBasedPartitionPruning<ScalarOperator> partitionPruning) {
-            builder.deltaBasedPartitionPruning = Optional.of(partitionPruning);
-            return this;
-        }
-
->>>>>>> 7f29cdca1b5... [BugFix][RB-1306] Fix Iceberg metadata DELETE with an OR of casts and prune LIST partitions by expressions (#75255)
         public Builder setDistributionSpec(DistributionSpec distributionSpec) {
             builder.distributionSpec = distributionSpec;
             return this;
