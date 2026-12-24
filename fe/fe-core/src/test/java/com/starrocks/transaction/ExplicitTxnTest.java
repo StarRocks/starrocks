@@ -63,6 +63,7 @@ import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.task.LoadEtlTask;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.thrift.TTabletCommitInfo;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Invocation;
@@ -1037,6 +1038,53 @@ public class ExplicitTxnTest {
     }
 
     @Test
+    public void testFailedCommitAbortsTransactionWithItsTablets() throws Exception {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        GlobalTransactionMgr txnMgr = globalStateMgr.getGlobalTransactionMgr();
+        long dbId = globalStateMgr.getLocalMetastore().getDb("db1").getId();
+        Map<Long, List<Long>> abortedTabletsByTxn = new HashMap<>();
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public VisibleStateWaiter retryCommitOnRateLimitExceeded(
+                    Database db, long txnId, List<TabletCommitInfo> commitInfos, List<TabletFailInfo> failInfos,
+                    TxnCommitAttachment attachment, long timeoutMs) throws StarRocksException {
+                throw new TabletQuorumFailedException("Commit failed. txn: " + txnId + " quorum: 0<1");
+            }
+
+            @Mock
+            public void abortTransaction(Invocation invocation, long dbId, long transactionId, String reason,
+                                         List<TabletCommitInfo> finishedTablets, List<TabletFailInfo> failedTablets,
+                                         TxnCommitAttachment txnCommitAttachment) throws StarRocksException {
+                abortedTabletsByTxn.put(transactionId,
+                        finishedTablets.stream().map(TabletCommitInfo::getTabletId).toList());
+                invocation.proceed(dbId, transactionId, reason, finishedTablets, failedTablets, txnCommitAttachment);
+            }
+        };
+        DefaultCoordinator coordinator = succeededLoadCoordinator();
+        when(coordinator.getCommitInfos()).thenReturn(List.of(new TTabletCommitInfo(10001L, 20001L)));
+        ConnectContext context = newLoadContext();
+        LoadJob job = beginWithLoad(context, "explicit-failed-commit", coordinator);
+        long txnId = context.getTxnId();
+        try {
+            context.getState().reset();
+            TransactionStmtExecutor.commitStmt(context, new CommitStmt(NodePosition.ZERO));
+
+            Assertions.assertTrue(context.getState().isError());
+            Assertions.assertEquals(0, context.getTxnId());
+            // The session has let go of the transaction: it is aborted as a ROLLBACK aborts it, with the tablets its
+            // statement wrote, instead of running on until the transaction timeout.
+            Assertions.assertEquals(TransactionStatus.ABORTED,
+                    txnMgr.getTransactionState(dbId, txnId).getTransactionStatus());
+            Assertions.assertEquals(List.of(10001L), abortedTabletsByTxn.get(txnId));
+            globalStateMgr.getLoadMgr().endResidualInsertJobs();
+            Assertions.assertEquals(JobState.CANCELLED, job.getState());
+        } finally {
+            cleanupExplicitState(txnMgr, txnMgr.getTransactionState(dbId, txnId));
+            context.setTxnId(0);
+        }
+    }
+
+    @Test
     public void testResidualCleanupWaitsForExplicitTransactionState() throws Exception {
         GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
         GlobalTransactionMgr txnMgr = globalStateMgr.getGlobalTransactionMgr();
@@ -1250,7 +1298,9 @@ public class ExplicitTxnTest {
         state.setDbId(12345L);
         new MockUp<GlobalTransactionMgr>() {
             @Mock
-            public void abortTransaction(long dbId, long transactionId, String reason) throws StarRocksException {
+            public void abortTransaction(long dbId, long transactionId, String reason,
+                                         List<TabletCommitInfo> finishedTablets, List<TabletFailInfo> failedTablets,
+                                         TxnCommitAttachment txnCommitAttachment) throws StarRocksException {
                 throw new StarRocksException("abort failed for test");
             }
         };
@@ -1308,7 +1358,9 @@ public class ExplicitTxnTest {
         state.setDbId(12345L);
         new MockUp<GlobalTransactionMgr>() {
             @Mock
-            public void abortTransaction(long dbId, long transactionId, String reason) throws StarRocksException {
+            public void abortTransaction(long dbId, long transactionId, String reason,
+                                         List<TabletCommitInfo> finishedTablets, List<TabletFailInfo> failedTablets,
+                                         TxnCommitAttachment txnCommitAttachment) throws StarRocksException {
                 throw new StarRocksException("abort failed for test");
             }
         };
@@ -1329,7 +1381,9 @@ public class ExplicitTxnTest {
         state.setDbId(12345L);
         new MockUp<GlobalTransactionMgr>() {
             @Mock
-            public void abortTransaction(long dbId, long transactionId, String reason) {
+            public void abortTransaction(long dbId, long transactionId, String reason,
+                                         List<TabletCommitInfo> finishedTablets, List<TabletFailInfo> failedTablets,
+                                         TxnCommitAttachment txnCommitAttachment) {
                 throw new IllegalStateException("unchecked abort failure for test");
             }
         };
