@@ -281,17 +281,6 @@ select k1, k2, v1 from mock_tbl where k1 >= '2021-07-29' and k1 < '2021-08-02' o
 -- result:
 2021-08-01	2	10
 -- !result
-<<<<<<< HEAD
-drop table mock_tbl;
--- result:
--- !result
-drop materialized view test_mv_with_one_to_many;
--- result:
--- !result
-drop database test_db_${uuid0};
--- result:
--- !result
-=======
 CLEANUP {
 set catalog default_catalog;
 drop database if exists default_catalog.test_db_${uuid0} force;
@@ -299,4 +288,3 @@ drop table if exists hive_catalog_${uuid0}.hive_db_${uuid0}.hive_tbl_${uuid0} fo
 drop database if exists hive_catalog_${uuid0}.hive_db_${uuid0} force;
 drop catalog if exists hive_catalog_${uuid0};
 } END CLEANUP
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))

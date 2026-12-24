@@ -1,15 +1,5 @@
 -- name: test_transparent_mv_union_hive2
-<<<<<<< HEAD
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
-=======
 function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 -- result:
 None
 -- !result
@@ -80,54 +70,7 @@ REFRESH MATERIALIZED VIEW test_mv1 WITH SYNC MODE;
 INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (1, "2024-11-15"), (1, "2024-11-18"), (1, "2024-11-23"), (4, "2024-12-25");
 -- result:
 -- !result
-<<<<<<< HEAD
 function: print_hit_materialized_view("SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt > '2024-12-01'  order by 1, 2 limit 3;", "test_mv1", "UNION")
-=======
-REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
--- result:
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
--- result:
-2024-11-15	3	4
-2024-11-18	3	6
-2024-11-21	2	7
-2024-11-23	1	1
-2024-11-24	2	9
-2024-12-02	2	3
-2024-12-05	2	5
-2024-12-08	2	7
-2024-12-11	2	9
-2024-12-16	1	1
-2024-12-19	1	2
-2024-12-22	1	3
-2024-12-25	2	8
--- !result
-function: check_no_hit_materialized_view("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;", "TABLE: test_mv1")
--- result:
-None
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
--- result:
-2024-11-15	3	4
-2024-11-18	3	6
-2024-11-21	2	7
-2024-11-23	1	1
-2024-11-24	2	9
-2024-12-02	2	3
-2024-12-05	2	5
-2024-12-08	2	7
-2024-12-11	2	9
-2024-12-16	1	1
-2024-12-19	1	2
-2024-12-22	1	3
-2024-12-25	2	8
--- !result
-function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;")
--- result:
-None
--- !result
-function: print_hit_materialized_view("SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt > '2024-12-01'  order by 1, 2 limit 3;", "test_mv1", "UNION", "TABLE: t1")
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 -- result:
 True
 -- !result
@@ -211,28 +154,6 @@ REFRESH MATERIALIZED VIEW test_mv1 WITH SYNC MODE;
 INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (1, "2024-11-15"), (1, "2024-11-18"), (1, "2024-11-23"), (4, "2024-12-25");
 -- result:
 -- !result
-<<<<<<< HEAD
-=======
-REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
--- result:
--- !result
-function: print_hit_materialized_view("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;", "test_mv1")
--- result:
-True
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
--- result:
-24	65
--- !result
-function: check_no_hit_materialized_view("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;", "TABLE: test_mv1")
--- result:
-None
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
--- result:
-28	72
--- !result
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 function: print_hit_materialized_view("SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt > '2024-12-01'  order by 1, 2 limit 3;", "test_mv1", "UNION")
 -- result:
 True
@@ -317,28 +238,6 @@ REFRESH MATERIALIZED VIEW test_mv1 WITH SYNC MODE;
 INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (1, "2024-11-15"), (1, "2024-11-18"), (1, "2024-11-23"), (4, "2024-12-25");
 -- result:
 -- !result
-<<<<<<< HEAD
-=======
-REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
--- result:
--- !result
-function: print_hit_materialized_view("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;", "test_mv1")
--- result:
-True
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
--- result:
-31	75
--- !result
-function: check_no_hit_materialized_view("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;", "TABLE: test_mv1")
--- result:
-None
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
--- result:
-32	79
--- !result
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 function: print_hit_materialized_view("SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt > '2024-12-01'  order by 1, 2 limit 3;", "test_mv1", "UNION")
 -- result:
 True
@@ -359,11 +258,7 @@ function: print_hit_materialized_view("SELECT * FROM mv_hive_${uuid0}.mv_hive_db
 -- result:
 True
 -- !result
-<<<<<<< HEAD
 function: print_hit_materialized_view("SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where num > 3 order by 1, 2 limit 3;", "test_mv1", "UNION")
-=======
-function: print_hit_materialized_view("SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where num > 3 order by 1, 2 limit 3;", "test_mv1", "UNION", expect_hit=False)
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 -- result:
 False
 -- !result
@@ -423,52 +318,6 @@ REFRESH MATERIALIZED VIEW test_mv1 WITH SYNC MODE;
 INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (1, "2024-11-15"), (4, "2024-12-25");
 -- result:
 -- !result
-<<<<<<< HEAD
-=======
-REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
--- result:
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
--- result:
-2024-11-15	6	7
-2024-11-18	5	8
-2024-11-21	2	7
-2024-11-23	3	3
-2024-11-24	2	9
-2024-12-02	2	3
-2024-12-05	2	5
-2024-12-08	2	7
-2024-12-11	2	9
-2024-12-16	1	1
-2024-12-19	1	2
-2024-12-22	1	3
-2024-12-25	5	20
--- !result
-function: check_no_hit_materialized_view("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;", "TABLE: test_mv1")
--- result:
-None
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
--- result:
-2024-11-15	6	7
-2024-11-18	5	8
-2024-11-21	2	7
-2024-11-23	3	3
-2024-11-24	2	9
-2024-12-02	2	3
-2024-12-05	2	5
-2024-12-08	2	7
-2024-12-11	2	9
-2024-12-16	1	1
-2024-12-19	1	2
-2024-12-22	1	3
-2024-12-25	5	20
--- !result
-function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;")
--- result:
-None
--- !result
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 function: print_hit_materialized_view("SELECT dt, sum(num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt > '2024-12-01'  GROUP BY dt order by 1, 2 limit 3;", "test_mv1", "UNION")
 -- result:
 True
@@ -546,86 +395,6 @@ REFRESH MATERIALIZED VIEW test_mv1 WITH SYNC MODE;
 INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (1, "2024-11-15"), (4, "2024-12-25");
 -- result:
 -- !result
-<<<<<<< HEAD
-=======
-REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
--- result:
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
--- result:
-2024-11-15	7	8
-2024-11-18	5	8
-2024-11-21	2	7
-2024-11-23	3	3
-2024-11-24	2	9
-2024-12-02	2	3
-2024-12-05	2	5
-2024-12-08	2	7
-2024-12-11	2	9
-2024-12-16	1	1
-2024-12-19	1	2
-2024-12-22	1	3
-2024-12-25	6	24
--- !result
-function: check_no_hit_materialized_view("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;", "TABLE: test_mv1")
--- result:
-None
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
--- result:
-2024-11-15	7	8
-2024-11-18	5	8
-2024-11-21	2	7
-2024-11-23	3	3
-2024-11-24	2	9
-2024-12-02	2	3
-2024-12-05	2	5
-2024-12-08	2	7
-2024-12-11	2	9
-2024-12-16	1	1
-2024-12-19	1	2
-2024-12-22	1	3
-2024-12-25	6	24
--- !result
-function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;")
--- result:
-None
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ t2.dt, count(*), sum(t2.num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 JOIN mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 ON t1.dt=t2.dt GROUP BY t2.dt ORDER BY t2.dt;
--- result:
-2024-11-15	14	21
-2024-11-18	10	25
-2024-11-21	4	14
-2024-11-24	4	18
-2024-12-02	4	6
-2024-12-05	4	10
-2024-12-08	4	14
-2024-12-11	4	18
-2024-12-16	1	1
-2024-12-19	1	2
-2024-12-22	1	3
-2024-12-25	6	24
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ t2.dt, count(*), sum(t2.num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 JOIN mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 ON t1.dt=t2.dt GROUP BY t2.dt ORDER BY t2.dt;
--- result:
-2024-11-15	14	21
-2024-11-18	10	25
-2024-11-21	4	14
-2024-11-24	4	18
-2024-12-02	4	6
-2024-12-05	4	10
-2024-12-08	4	14
-2024-12-11	4	18
-2024-12-16	1	1
-2024-12-19	1	2
-2024-12-22	1	3
-2024-12-25	6	24
--- !result
-function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ t2.dt, count(*), sum(t2.num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 JOIN mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 ON t1.dt=t2.dt GROUP BY t2.dt ORDER BY t2.dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ t2.dt, count(*), sum(t2.num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 JOIN mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 ON t1.dt=t2.dt GROUP BY t2.dt ORDER BY t2.dt;")
--- result:
-None
--- !result
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 function: print_hit_materialized_view("SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 join mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 on t1.dt = t2.dt where t2.dt > '2024-12-01' GROUP BY t2.dt order by 1, 2 limit 3;", "test_mv1")
 -- result:
 True
@@ -686,76 +455,11 @@ SELECT * FROM (SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db
 2024-11-21	14
 2024-11-24	18
 -- !result
-DROP MATERIALIZED VIEW test_mv1;
--- result:
--- !result
-<<<<<<< HEAD
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
--- result:
--- !result
-drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
--- result:
--- !result
-=======
-CREATE TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition (num int, dt date) PARTITION BY (dt);
--- result:
--- !result
-INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition VALUES (1, '2025-01-01');
--- result:
--- !result
-REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition;
--- result:
--- !result
-CREATE MATERIALIZED VIEW test_mv_loose_new_partition
-PARTITION BY dt
-REFRESH DEFERRED MANUAL
-PROPERTIES ("replication_num"="1", "query_rewrite_consistency"="loose")
-AS SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition;
--- result:
--- !result
-function: refresh_mv_manual("db_${uuid0}", "test_mv_loose_new_partition")
--- result:
-True
--- !result
-INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition VALUES (2, '2025-01-01'), (3, '2025-01-02');
--- result:
--- !result
-REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition;
--- result:
--- !result
-function: check_mv_to_refresh_contains("test_mv_loose_new_partition", "p20250102")
--- result:
-True
--- !result
-function: check_mv_to_refresh_not_contains("test_mv_loose_new_partition", "p20250101")
--- result:
-True
--- !result
-function: print_hit_materialized_view("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ num, dt FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition ORDER BY dt, num;", "test_mv_loose_new_partition", "UNION", "TABLE: loose_new_partition")
--- result:
-True
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ num, dt FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition ORDER BY dt, num;
--- result:
-1	2025-01-01
-3	2025-01-02
--- !result
-[ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ num, dt FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition ORDER BY dt, num;
--- result:
-1	2025-01-01
-2	2025-01-01
-3	2025-01-02
--- !result
 CLEANUP {
 set catalog default_catalog;
 drop database if exists default_catalog.db_${uuid0} force;
 drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
 drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
-drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition force;
 drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
 drop catalog if exists mv_hive_${uuid0};
 } END CLEANUP
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))

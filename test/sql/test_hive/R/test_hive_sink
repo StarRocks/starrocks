@@ -58,13 +58,8 @@ select /*+ set_var(enable_prune_complex_types = false) */ outputs[1].`index`, in
 -- !result
 CLEANUP {
 set catalog default_catalog;
-<<<<<<< HEAD
--- result:
--- !result
-=======
 drop table if exists hive_sink_test_${uuid0}.hive_db_${uuid0}.t1 force;
 drop table if exists hive_sink_test_${uuid0}.hive_db_${uuid0}.struct_index force;
 drop database if exists hive_sink_test_${uuid0}.hive_db_${uuid0} force;
 drop catalog if exists hive_sink_test_${uuid0};
 } END CLEANUP
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))

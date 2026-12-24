@@ -85,17 +85,6 @@ select * from test_mv1 order by dt;
 4	2020-07-03
 5	2020-07-04
 -- !result
-<<<<<<< HEAD
-drop database db_${uuid0} force;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.tbl_for_refresh;
--- result:
--- !result
-drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
--- result:
--- !result
-=======
 CLEANUP {
 set catalog default_catalog;
 drop database if exists default_catalog.db_${uuid0} force;
@@ -103,4 +92,3 @@ drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.tbl_for_refresh force;
 drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
 drop catalog if exists mv_hive_${uuid0};
 } END CLEANUP
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))

@@ -55,8 +55,6 @@ http_port = 8034
 [replace]
 url = http://${mysql-client:host}:${mysql-client:http_port}
 ```
-<<<<<<< HEAD
-=======
 
 #### Object storage backend
 
@@ -143,7 +141,6 @@ Cases then use `file://...` paths, and `bin/storage-cli` maps the commands to
 `cp` / `rm` / `mkdir` / `cat`. A local copy creates the destination parent
 first, because unlike S3 a filesystem does not create the prefix implicitly.
 
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 ### 5. Test Data
 To use the data `${DATA}` like ssb/tpcds/tpch, you need to download them to the dir: `common/data/[ssb|tpch|tpcds]`. Then you can load them in case like: `function: prepare_data("${DATA}", "${db[0]}")`
 

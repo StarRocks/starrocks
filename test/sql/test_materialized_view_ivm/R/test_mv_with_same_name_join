@@ -440,23 +440,6 @@ SELECT dt, k, v, w FROM test_mv1 ORDER BY dt, k;
 2023-12-02	2	20	200
 2023-12-03	3	30	300
 -- !result
-<<<<<<< HEAD
-DROP MATERIALIZED VIEW test_mv1;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_a_${uuid0}.tj force;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_b_${uuid0}.tj force;
--- result:
--- !result
-drop database mv_hive_${uuid0}.mv_hive_db_a_${uuid0};
--- result:
--- !result
-drop database mv_hive_${uuid0}.mv_hive_db_b_${uuid0};
--- result:
--- !result
-=======
 CLEANUP {
 set catalog default_catalog;
 drop database if exists default_catalog.db_${uuid0} force;
@@ -466,4 +449,3 @@ drop database if exists mv_hive_${uuid0}.mv_hive_db_a_${uuid0} force;
 drop database if exists mv_hive_${uuid0}.mv_hive_db_b_${uuid0} force;
 drop catalog if exists mv_hive_${uuid0};
 } END CLEANUP
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))

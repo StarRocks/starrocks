@@ -1,15 +1,5 @@
 -- name: test_mv_partition_compensate_hive @slow
-<<<<<<< HEAD
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
-=======
 function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 -- result:
 None
 -- !result
@@ -256,33 +246,13 @@ function: print_hit_materialized_view("SELECT dt,sum(num) FROM mv_hive_${uuid0}.
 -- result:
 False
 -- !result
-<<<<<<< HEAD
 function: print_hit_materialized_view("SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where date_trunc('day', dt) ='2020-06-15' GROUP BY dt;", "test_mv1")
-=======
-function: check_mv_to_refresh_contains("test_mv1", "p20200615")
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 -- result:
 False
 -- !result
 function: print_hit_materialized_view("SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt in ('2020-06-15', '2020-06-22', '2020-07-01') GROUP BY dt;", "test_mv1")
 -- result:
-<<<<<<< HEAD
 False
-=======
-True
--- !result
-function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt='2020-06-15' GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt='2020-06-15' GROUP BY dt ORDER BY dt;")
--- result:
-None
--- !result
-function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where date_trunc('day', dt) ='2020-06-15' GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where date_trunc('day', dt) ='2020-06-15' GROUP BY dt ORDER BY dt;")
--- result:
-None
--- !result
-function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt in ('2020-06-15', '2020-06-22', '2020-07-01') GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt in ('2020-06-15', '2020-06-22', '2020-07-01') GROUP BY dt ORDER BY dt;")
--- result:
-None
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 -- !result
 function: print_hit_materialized_view("SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where date_trunc('day', dt) ='2020-06-21' GROUP BY dt;", "test_mv1")
 -- result:
@@ -476,36 +446,6 @@ SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt orde
 2020-07-22	3
 2020-07-25	4
 -- !result
-<<<<<<< HEAD
-=======
-function: check_no_hit_materialized_view('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;', "TABLE: test_mv1", "TABLE: test_mv10", "TABLE: test_mv12")
--- result:
-None
--- !result
-function: assert_equal_result('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;', 'SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;')
--- result:
-None
--- !result
-SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
--- result:
-2020-06-15	6
-2020-06-18	5
-2020-06-21	7
-2020-06-24	9
-2020-07-02	3
-2020-07-05	5
-2020-07-08	7
-2020-07-11	9
-2020-07-16	1
-2020-07-19	2
-2020-07-22	3
-2020-07-25	4
--- !result
-function: print_hit_materialized_view('SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;', 'test_mv1', 'UNION', 'TABLE: t1')
--- result:
-True
--- !result
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 drop materialized view default_catalog.db_${uuid0}.test_mv1;
 -- result:
 -- !result
@@ -697,33 +637,13 @@ function: print_hit_materialized_view("SELECT dt,sum(num) FROM mv_hive_${uuid0}.
 -- result:
 False
 -- !result
-<<<<<<< HEAD
 function: print_hit_materialized_view("SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where date_trunc('day', dt) ='2020-06-15' GROUP BY dt;", "test_mv1")
-=======
-function: check_mv_to_refresh_contains("test_mv1", "p20200615_20200616")
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 -- result:
 False
 -- !result
 function: print_hit_materialized_view("SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt in ('2020-06-15', '2020-06-22', '2020-07-01') GROUP BY dt;", "test_mv1")
 -- result:
-<<<<<<< HEAD
 False
-=======
-True
--- !result
-function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt='2020-06-15' GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt='2020-06-15' GROUP BY dt ORDER BY dt;")
--- result:
-None
--- !result
-function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where date_trunc('day', dt) ='2020-06-15' GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where date_trunc('day', dt) ='2020-06-15' GROUP BY dt ORDER BY dt;")
--- result:
-None
--- !result
-function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt in ('2020-06-15', '2020-06-22', '2020-07-01') GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt in ('2020-06-15', '2020-06-22', '2020-07-01') GROUP BY dt ORDER BY dt;")
--- result:
-None
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 -- !result
 function: print_hit_materialized_view("SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where date_trunc('day', dt) ='2020-06-21' GROUP BY dt;", "test_mv1")
 -- result:
@@ -917,36 +837,6 @@ SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt orde
 2020-07-22	3
 2020-07-25	4
 -- !result
-<<<<<<< HEAD
-=======
-function: check_no_hit_materialized_view('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;', "TABLE: test_mv1", "TABLE: test_mv10", "TABLE: test_mv12")
--- result:
-None
--- !result
-function: assert_equal_result('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;', 'SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;')
--- result:
-None
--- !result
-SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
--- result:
-2020-06-15	9
-2020-06-18	5
-2020-06-21	7
-2020-06-24	9
-2020-07-02	3
-2020-07-05	5
-2020-07-08	7
-2020-07-11	9
-2020-07-16	1
-2020-07-19	2
-2020-07-22	3
-2020-07-25	4
--- !result
-function: print_hit_materialized_view('SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;', 'test_mv1', 'UNION', 'TABLE: t1')
--- result:
-True
--- !result
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 drop materialized view default_catalog.db_${uuid0}.test_mv1;
 -- result:
 -- !result
@@ -1136,22 +1026,7 @@ INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 VALUES (3, "2020-06-15");
 -- !result
 function: print_hit_materialized_view("SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 where dt='2020-06-15' GROUP BY dt;", "test_mv1")
 -- result:
-<<<<<<< HEAD
 False
-=======
--- !result
-function: check_mv_to_refresh_contains("test_mv1", "p20200615_20200616")
--- result:
-True
--- !result
-function: check_mv_to_refresh_not_contains("test_mv1", "p20200621_20200622")
--- result:
-True
--- !result
-function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 where dt='2020-06-15' GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 where dt='2020-06-15' GROUP BY dt ORDER BY dt;")
--- result:
-None
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 -- !result
 function: print_hit_materialized_view("SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 where date_trunc('day', dt) ='2020-06-15' GROUP BY dt;", "test_mv1")
 -- result:
@@ -1353,36 +1228,6 @@ SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt orde
 2020-07-22	3
 2020-07-25	4
 -- !result
-<<<<<<< HEAD
-=======
-function: check_no_hit_materialized_view('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', "TABLE: test_mv1", "TABLE: test_mv10", "TABLE: test_mv12")
--- result:
-None
--- !result
-function: assert_equal_result('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', 'SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;')
--- result:
-None
--- !result
-SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;
--- result:
-2020-06-15	6
-2020-06-18	5
-2020-06-21	7
-2020-06-24	9
-2020-07-02	3
-2020-07-05	5
-2020-07-08	7
-2020-07-11	9
-2020-07-16	1
-2020-07-19	2
-2020-07-22	3
-2020-07-25	4
--- !result
-function: print_hit_materialized_view('SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', 'test_mv1', 'UNION', 'TABLE: t2')
--- result:
-True
--- !result
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 drop materialized view default_catalog.db_${uuid0}.test_mv1;
 -- result:
 -- !result
@@ -1570,20 +1415,6 @@ SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt orde
 INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 VALUES (3, "2020-06-15");
 -- result:
 -- !result
-<<<<<<< HEAD
-=======
-REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2;
--- result:
--- !result
-function: check_mv_to_refresh_contains("test_mv1", "p20200615_20200616")
--- result:
-True
--- !result
-function: check_mv_to_refresh_not_contains("test_mv1", "p20200621_20200622")
--- result:
-True
--- !result
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
 function: print_hit_materialized_view("SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 where dt='2020-06-15' GROUP BY dt;", "test_mv1")
 -- result:
 True
@@ -1788,50 +1619,6 @@ SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt orde
 2020-07-22	3
 2020-07-25	4
 -- !result
-<<<<<<< HEAD
-drop materialized view default_catalog.db_${uuid0}.test_mv1;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
--- result:
--- !result
-drop database default_catalog.db_${uuid0} force;
--- result:
--- !result
-drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
--- result:
--- !result
-=======
-function: check_no_hit_materialized_view('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', "TABLE: test_mv1", "TABLE: test_mv10", "TABLE: test_mv12")
--- result:
-None
--- !result
-function: assert_equal_result('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', 'SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;')
--- result:
-None
--- !result
-SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;
--- result:
-2020-06-15	9
-2020-06-18	5
-2020-06-21	7
-2020-06-24	9
-2020-07-02	3
-2020-07-05	5
-2020-07-08	7
-2020-07-11	9
-2020-07-16	1
-2020-07-19	2
-2020-07-22	3
-2020-07-25	4
--- !result
-function: print_hit_materialized_view('SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', 'test_mv1', 'UNION', 'TABLE: t2')
--- result:
-True
--- !result
 CLEANUP {
 set catalog default_catalog;
 drop database if exists default_catalog.db_${uuid0} force;
@@ -1840,4 +1627,3 @@ drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
 drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
 drop catalog if exists mv_hive_${uuid0};
 } END CLEANUP
->>>>>>> 3610690 ([Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#88169))
