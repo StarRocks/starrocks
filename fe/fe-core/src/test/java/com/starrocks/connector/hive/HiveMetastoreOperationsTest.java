@@ -564,4 +564,66 @@ public class HiveMetastoreOperationsTest {
         createTableLikeStmt.setCreateTableStmt(stmt);
         Assertions.assertTrue(mockedHmsOps.createTableLike(createTableLikeStmt));
     }
+
+    @Test
+    public void testCreateTableLikeInheritedPartitionColumns() throws DdlException {
+        new MockUp<HiveUtils>() {
+            public void createDirectory(Path path, Configuration conf) {
+            }
+        };
+        List<org.apache.hadoop.hive.metastore.api.Table> created = new ArrayList<>();
+        HiveMetastoreTest.MockedHiveMetaClient capturingClient = new HiveMetastoreTest.MockedHiveMetaClient() {
+            @Override
+            public void createTable(org.apache.hadoop.hive.metastore.api.Table table) {
+                created.add(table);
+            }
+        };
+        ExecutorService capturingExecutor = Executors.newFixedThreadPool(1);
+        try {
+            CachingHiveMetastore capturingMetastore = new CachingHiveMetastore(
+                    new HiveMetastore(capturingClient, "hive_catalog", null), capturingExecutor, capturingExecutor,
+                    expireAfterWriteSec, refreshAfterWriteSec, 1000, false);
+            HiveMetastoreOperations ops = new HiveMetastoreOperations(capturingMetastore, true,
+                    new Configuration(), MetastoreType.HMS, "hive_catalog") {
+                @Override
+                public Path getDefaultLocation(String dbName, String tableName) {
+                    return new Path("mytable_location");
+                }
+            };
+
+            // The source table's partition columns arrive beside the CREATE TABLE, the statement names no
+            // PARTITION BY of its own. A legacy Hive mapping may list a partition column before a data column.
+            CreateTableStmt stmt = new CreateTableStmt(
+                    false, false,
+                    new TableRef(QualifiedName.of(Lists.newArrayList("hive_catalog", "hive_db", "hive_table_1")),
+                            null, NodePosition.ZERO),
+                    Lists.newArrayList(
+                            new ColumnDef("col1", new TypeDef(TypeFactory.createType(PrimitiveType.INT))),
+                            new ColumnDef("col2", new TypeDef(TypeFactory.createType(PrimitiveType.INT)))),
+                    "hive", null, null, null, new HashMap<>(), new HashMap<>(), "my table comment");
+            List<Column> columns = stmt.getColumnDefs().stream()
+                    .map(def -> ColumnBuilder.buildGeneratedColumn(null, def))
+                    .collect(Collectors.toList());
+            stmt.setColumns(columns);
+
+            CreateTableLikeStmt createTableLikeStmt = new CreateTableLikeStmt(
+                    false,
+                    new TableRef(QualifiedName.of(Lists.newArrayList("hive_catalog", "hive_db", "hive_table_1")),
+                            null, NodePosition.ZERO),
+                    new TableRef(QualifiedName.of(Lists.newArrayList("hive_catalog", "hive_db", "hive_table")),
+                            null, NodePosition.ZERO),
+                    null, null, new HashMap<>(), NodePosition.ZERO);
+            createTableLikeStmt.setCreateTableStmt(stmt);
+            createTableLikeStmt.setInheritedPartitionColumns(Lists.newArrayList(columns.get(0)));
+            Assertions.assertTrue(ops.createTableLike(createTableLikeStmt));
+
+            Assertions.assertEquals(1, created.size());
+            Assertions.assertEquals(1, created.get(0).getPartitionKeys().size());
+            Assertions.assertEquals("col1", created.get(0).getPartitionKeys().get(0).getName());
+            Assertions.assertEquals(1, created.get(0).getSd().getCols().size());
+            Assertions.assertEquals("col2", created.get(0).getSd().getCols().get(0).getName());
+        } finally {
+            capturingExecutor.shutdown();
+        }
+    }
 }
