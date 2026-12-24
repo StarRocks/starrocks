@@ -205,13 +205,16 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   close_msg:
-    # bin/upload_cov_after_merge.sh: on AWS only the notice of a new contributor (CelerData/ci-tool#6162); the coverage upload to codecov read
-    # the OSS of Aliyun, which the pipeline on AWS does not write
+    # off: bin/upload_cov_after_merge.sh did two things, both gone. The notice of a new contributor went to Feishu, which is no longer used
+    # (CelerData/ci-tool#6164 removes it); the coverage upload to codecov read the OSS of Aliyun, which the pipeline on AWS does not write
+    # (it uploaded the previous PR's report again on every merge; skipped on AWS since CelerData/ci-tool#6162).
     runs-on: [self-hosted, aws-quick]
     if: >
-      github.event.pull_request.merged == true && 
-      github.base_ref == 'main' &&
-      github.repository == 'StarRocks/starrocks'
+      false && (
+        github.event.pull_request.merged == true && 
+        github.base_ref == 'main' &&
+        github.repository == 'StarRocks/starrocks'
+      )
     env:
       PR_NUMBER: ${{ github.event.number }}
     steps:
