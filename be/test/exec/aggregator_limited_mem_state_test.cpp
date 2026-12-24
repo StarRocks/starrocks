@@ -18,9 +18,13 @@
 #include <optional>
 
 #include "base/testutil/assert.h"
+<<<<<<< HEAD
 #include "column/chunk.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
+=======
+#include "base/utility/defer_op.h"
+>>>>>>> ed3eb083155... [BugFix][RB-2645] Bound FORCE_PREAGGREGATION hash tables so scattered keys cannot OOM (#75086)
 #include "common/config_exec_flow_fwd.h"
 #include "exec/aggregator.h"
 #include "exec/pipeline/aggregate/aggregate_distinct_streaming_sink_operator.h"
@@ -275,6 +279,7 @@ TEST_F(StreamingAggSinkHandoffTest, distinct_sink_skips_hash_set_handed_to_sourc
     EXPECT_TRUE(aggregator->is_sink_complete());
 }
 
+<<<<<<< HEAD
 TEST_F(StreamingAggSinkExecuteModeTest,
        selective_preaggregation_reuses_precomputed_zero_count_and_dispatches_all_branches) {
     auto aggregator_factory = std::make_shared<AggregatorFactory>(_tnode);
@@ -389,6 +394,266 @@ TEST_F(StreamingAggSinkExecuteModeTest,
     ASSERT_TRUE(aggregator._build_group_by_columns(4, none_selector, out_cols).ok());
     EXPECT_EQ(2u, out_cols[0]->size());
     EXPECT_EQ(2u, out_cols[1]->size());
+=======
+// FORCE_PREAGGREGATION keeps every group, so the sink hands its table to the source (streaming_all_states), which
+// drains and rebuilds it, instead of growing it until the BE runs out of memory. These cases cover the hand-off under
+// memory pressure, when the driver has latched a budget.
+class ForcePreaggHandoffTest : public StreamingAggSinkExecuteModeTest {};
+
+TEST_F(ForcePreaggHandoffTest, streaming_sink_hands_off_over_budget_hash_map) {
+    auto aggregator_factory = std::make_shared<AggregatorFactory>(_tnode);
+    AggregateStreamingSinkOperatorFactory factory(1, 1, aggregator_factory, _no_runtime_filters);
+    auto op = factory.create(1, 0);
+    auto aggregator = aggregator_factory->get_or_create(0);
+    auto* sink = static_cast<AggregateStreamingSinkOperator*>(op.get());
+
+    aggregator->_streaming_preaggregation_mode = TStreamingPreaggregationMode::FORCE_PREAGGREGATION;
+    aggregator->_hash_map_variant.init(&_state, AggHashMapVariant::Type::phase1_int32, &_agg_stat);
+    // memory_usage() counts the hash map only when there are group-by exprs; the aggregator is never prepared here,
+    // so a placeholder stands in for them and is removed before the aggregator could close it.
+    aggregator->_group_by_expr_ctxs.push_back(nullptr);
+    DeferOp clear_group_by([&] { aggregator->_group_by_expr_ctxs.clear(); });
+    sink->_hash_table_hand_off_counter = ADD_COUNTER(sink->_unique_metrics, "HashTableHandOffCount", TUnit::UNIT);
+    ASSERT_GT(aggregator->memory_usage(), 0);
+
+    // Under budget: the sink keeps the table.
+    sink->_limited_mem_state.limited_memory_size = aggregator->memory_usage() + 1;
+    sink->_hand_off_hash_table_if_needed();
+    EXPECT_FALSE(aggregator->is_streaming_all_states());
+    EXPECT_EQ(0, sink->_hash_table_hand_off_counter->value());
+
+    // Over budget: the table goes to the source and the sink stops taking input until it is rebuilt.
+    sink->_limited_mem_state.limited_memory_size = aggregator->memory_usage();
+    const int64_t usage = aggregator->hash_map_memory_usage();
+    sink->_hand_off_hash_table_if_needed();
+    EXPECT_TRUE(aggregator->is_streaming_all_states());
+    EXPECT_FALSE(sink->need_input());
+    EXPECT_EQ(1, sink->_hash_table_hand_off_counter->value());
+    EXPECT_EQ(usage, sink->_handed_off_hash_table_memory_usage);
+    EXPECT_EQ(TStreamingPreaggregationMode::FORCE_PREAGGREGATION, aggregator->streaming_preaggregation_mode());
+}
+
+TEST_F(ForcePreaggHandoffTest, distinct_sink_hands_off_over_budget_hash_set) {
+    auto aggregator_factory = std::make_shared<AggregatorFactory>(_tnode);
+    AggregateDistinctStreamingSinkOperatorFactory factory(1, 1, aggregator_factory);
+    auto op = factory.create(1, 0);
+    auto aggregator = aggregator_factory->get_or_create(0);
+    auto* sink = static_cast<AggregateDistinctStreamingSinkOperator*>(op.get());
+
+    aggregator->_streaming_preaggregation_mode = TStreamingPreaggregationMode::FORCE_PREAGGREGATION;
+    aggregator->_is_only_group_by_columns = true;
+    aggregator->_hash_set_variant.init(&_state, AggHashSetVariant::Type::phase1_int32, &_agg_stat);
+    sink->_hash_table_hand_off_counter = ADD_COUNTER(sink->_unique_metrics, "HashTableHandOffCount", TUnit::UNIT);
+    ASSERT_GT(aggregator->memory_usage(), 0);
+
+    // No budget latched (e.g. a mode that is not bounded before any memory pressure): the set is kept.
+    sink->_limited_mem_state.limited_memory_size = 0;
+    sink->_hand_off_hash_table_if_needed();
+    EXPECT_FALSE(aggregator->is_streaming_all_states());
+
+    sink->_limited_mem_state.limited_memory_size = aggregator->memory_usage();
+    const int64_t usage = aggregator->hash_set_memory_usage();
+    sink->_hand_off_hash_table_if_needed();
+    EXPECT_TRUE(aggregator->is_streaming_all_states());
+    EXPECT_FALSE(sink->need_input());
+    EXPECT_EQ(1, sink->_hash_table_hand_off_counter->value());
+    EXPECT_EQ(usage, sink->_handed_off_hash_table_memory_usage);
+}
+
+// After a hand-off reset_state() restarts num_input_rows(), which the reduction test needs per table. The InputRowCount
+// counter in the profile must still cover the whole execution.
+TEST_F(ForcePreaggHandoffTest, distinct_sink_input_row_count_survives_hand_off) {
+    auto aggregator_factory = std::make_shared<AggregatorFactory>(_tnode);
+    AggregateDistinctStreamingSinkOperatorFactory factory(1, 1, aggregator_factory);
+    auto op = factory.create(1, 0);
+    auto aggregator = aggregator_factory->get_or_create(0);
+
+    aggregator->_agg_stat = &_agg_stat;
+    aggregator->_hash_set_variant.init(&_state, AggHashSetVariant::Type::phase1_int32, &_agg_stat);
+    // A reached limit makes push_chunk return right after it counted the rows.
+    aggregator->_limit = 0;
+
+    auto column = Int32Column::create();
+    for (int32_t i = 0; i < 10; ++i) {
+        column->append(i);
+    }
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(std::move(column), 0);
+
+    ASSERT_OK(op->push_chunk(&_state, chunk));
+    EXPECT_EQ(10, aggregator->num_input_rows());
+    aggregator->_num_input_rows = 0; // what reset_state() does for the next table
+    ASSERT_OK(op->push_chunk(&_state, chunk));
+    EXPECT_EQ(10, aggregator->num_input_rows());
+    EXPECT_EQ(20, aggregator->input_row_count()->value());
+}
+
+// Only the FORCE_PREAGGREGATION the FE marks as bounded, without a local limit, may hand its table off. The TopN local agg
+// (unmarked) and the limit-forced distinct mode keep the whole table, because their parents need each key once.
+class ForcePreaggBoundGateTest : public StreamingAggSinkExecuteModeTest {
+protected:
+    TPlanNode node_with_bound(bool bound) {
+        TPlanNode tnode = _tnode;
+        tnode.agg_node.__set_bound_force_preaggregation(bound);
+        return tnode;
+    }
+};
+
+TEST_F(ForcePreaggBoundGateTest, streaming_sink) {
+    struct Case {
+        bool fe_bound;
+        TStreamingPreaggregationMode::type mode;
+        int64_t limit;
+        bool expected;
+    };
+    const Case cases[] = {
+            {true, TStreamingPreaggregationMode::FORCE_PREAGGREGATION, -1, true},
+            {false, TStreamingPreaggregationMode::FORCE_PREAGGREGATION, -1, false},
+            {true, TStreamingPreaggregationMode::FORCE_PREAGGREGATION, 10, false},
+            {true, TStreamingPreaggregationMode::AUTO, -1, false},
+    };
+    for (const auto& c : cases) {
+        auto aggregator_factory = std::make_shared<AggregatorFactory>(node_with_bound(c.fe_bound));
+        AggregateStreamingSinkOperatorFactory factory(1, 1, aggregator_factory, _no_runtime_filters);
+        auto op = factory.create(1, 0);
+        auto aggregator = aggregator_factory->get_or_create(0);
+        auto* sink = static_cast<AggregateStreamingSinkOperator*>(op.get());
+        aggregator->_streaming_preaggregation_mode = c.mode;
+        aggregator->_limit = c.limit;
+
+        sink->_init_bound_force_preaggregation();
+
+        EXPECT_EQ(c.expected, sink->_bound_force_preaggregation) << c.fe_bound << " " << c.mode << " " << c.limit;
+        // No budget is latched up front: the table is bounded by AUTO's growth test, and by a budget only once the
+        // driver reports memory pressure.
+        EXPECT_EQ(0u, sink->_limited_mem_state.limited_memory_size);
+        EXPECT_EQ(c.expected, sink->_hash_table_hand_off_counter != nullptr);
+    }
+}
+
+TEST_F(ForcePreaggBoundGateTest, distinct_sink) {
+    struct Case {
+        bool fe_bound;
+        TStreamingPreaggregationMode::type mode;
+        int64_t limit;
+        bool expected;
+    };
+    const Case cases[] = {
+            {true, TStreamingPreaggregationMode::FORCE_PREAGGREGATION, -1, true},
+            {false, TStreamingPreaggregationMode::FORCE_PREAGGREGATION, -1, false},
+            // prepare_local_state forces pre-aggregation for a limit; that mode is never bounded.
+            {true, TStreamingPreaggregationMode::FORCE_PREAGGREGATION, 10, false},
+            {true, TStreamingPreaggregationMode::AUTO, -1, false},
+    };
+    for (const auto& c : cases) {
+        auto aggregator_factory = std::make_shared<AggregatorFactory>(node_with_bound(c.fe_bound));
+        AggregateDistinctStreamingSinkOperatorFactory factory(1, 1, aggregator_factory);
+        auto op = factory.create(1, 0);
+        auto aggregator = aggregator_factory->get_or_create(0);
+        auto* sink = static_cast<AggregateDistinctStreamingSinkOperator*>(op.get());
+        aggregator->_streaming_preaggregation_mode = c.mode;
+        aggregator->_limit = c.limit;
+
+        sink->_init_bound_force_preaggregation();
+
+        EXPECT_EQ(c.expected, sink->_bound_force_preaggregation) << c.fe_bound << " " << c.mode << " " << c.limit;
+        // No budget is latched up front: the table is bounded by AUTO's growth test, and by a budget only once the
+        // driver reports memory pressure.
+        EXPECT_EQ(0u, sink->_limited_mem_state.limited_memory_size);
+        EXPECT_EQ(c.expected, sink->_hash_table_hand_off_counter != nullptr);
+    }
+}
+
+// Without memory pressure a bounded FORCE_PREAGGREGATION grows its table freely up to the limited memory budget; beyond
+// it, the table is handed off only if AUTO's reduction test refuses to grow it, whether or not need_expand() holds.
+// The tables here are a few MB, so the budget is lowered to 1MB for the reduction cases.
+class ForcePreaggReductionHandoffTest : public StreamingAggSinkExecuteModeTest {
+protected:
+    void SetUp() override {
+        StreamingAggSinkExecuteModeTest::SetUp();
+        _saved_budget = config::streaming_agg_limited_memory_size;
+    }
+    void TearDown() override { config::streaming_agg_limited_memory_size = _saved_budget; }
+    int64_t _saved_budget = 0;
+};
+
+TEST_F(ForcePreaggReductionHandoffTest, streaming_sink_hands_off_only_on_poor_reduction) {
+    auto aggregator_factory = std::make_shared<AggregatorFactory>(_tnode);
+    AggregateStreamingSinkOperatorFactory factory(1, 1, aggregator_factory, _no_runtime_filters);
+    auto op = factory.create(1, 0);
+    auto aggregator = aggregator_factory->get_or_create(0);
+    auto* sink = static_cast<AggregateStreamingSinkOperator*>(op.get());
+    sink->_hash_table_hand_off_counter = ADD_COUNTER(sink->_unique_metrics, "HashTableHandOffCount", TUnit::UNIT);
+
+    aggregator->_streaming_preaggregation_mode = TStreamingPreaggregationMode::FORCE_PREAGGREGATION;
+    aggregator->_hash_map_variant.init(&_state, AggHashMapVariant::Type::phase1_int32, &_agg_stat);
+    auto& hash_map = std::get<std::unique_ptr<Int32AggHashMapWithOneNumberKey<PhmapSeed1>>>(
+                             aggregator->_hash_map_variant.hash_map_with_key)
+                             ->hash_map;
+    const size_t chunk_size = 4096;
+    // Fill the table past 2MB (the strictest reduction level), leaving room for the next chunk.
+    int32_t key = 0;
+    while (key < 4000000 && (hash_map.size() < 600000 || aggregator->hash_map_variant().need_expand(chunk_size))) {
+        hash_map.emplace(key++, nullptr);
+    }
+    ASSERT_FALSE(aggregator->hash_map_variant().need_expand(chunk_size));
+    const auto rows = static_cast<int64_t>(hash_map.size());
+
+    // Under the budget the table grows freely, even with poor reduction.
+    aggregator->_num_input_rows = rows;
+    config::streaming_agg_limited_memory_size = 1LL << 40;
+    EXPECT_FALSE(sink->_should_hand_off_hash_table());
+    config::streaming_agg_limited_memory_size = 1LL << 20;
+
+    // Good reduction (3 input rows per group): AUTO would grow the table, so the sink keeps it.
+    aggregator->_num_input_rows = rows * 3;
+    sink->_hand_off_hash_table_if_needed();
+    EXPECT_FALSE(aggregator->is_streaming_all_states());
+    EXPECT_EQ(0, sink->_hash_table_hand_off_counter->value());
+
+    // Poor reduction (1 input row per group): the bounded sink hands the table off without waiting for a rehash.
+    aggregator->_num_input_rows = rows;
+    sink->_hand_off_hash_table_if_needed();
+    EXPECT_TRUE(aggregator->is_streaming_all_states());
+    EXPECT_EQ(1, sink->_hash_table_hand_off_counter->value());
+}
+
+TEST_F(ForcePreaggReductionHandoffTest, distinct_sink_hands_off_only_on_poor_reduction) {
+    auto aggregator_factory = std::make_shared<AggregatorFactory>(_tnode);
+    AggregateDistinctStreamingSinkOperatorFactory factory(1, 1, aggregator_factory);
+    auto op = factory.create(1, 0);
+    auto aggregator = aggregator_factory->get_or_create(0);
+    auto* sink = static_cast<AggregateDistinctStreamingSinkOperator*>(op.get());
+    sink->_hash_table_hand_off_counter = ADD_COUNTER(sink->_unique_metrics, "HashTableHandOffCount", TUnit::UNIT);
+
+    aggregator->_streaming_preaggregation_mode = TStreamingPreaggregationMode::FORCE_PREAGGREGATION;
+    aggregator->_is_only_group_by_columns = true;
+    aggregator->_hash_set_variant.init(&_state, AggHashSetVariant::Type::phase1_int32, &_agg_stat);
+    auto& hash_set = std::get<std::unique_ptr<Int32AggHashSetOfOneNumberKey<PhmapSeed1>>>(
+                             aggregator->_hash_set_variant.hash_set_with_key)
+                             ->hash_set;
+    const size_t chunk_size = 4096;
+    int32_t key = 0;
+    while (key < 4000000 && (hash_set.size() < 600000 || aggregator->hash_set_variant().need_expand(chunk_size))) {
+        hash_set.emplace(key++);
+    }
+    ASSERT_FALSE(aggregator->hash_set_variant().need_expand(chunk_size));
+    const auto rows = static_cast<int64_t>(hash_set.size());
+
+    aggregator->_num_input_rows = rows;
+    config::streaming_agg_limited_memory_size = 1LL << 40;
+    EXPECT_FALSE(sink->_should_hand_off_hash_table());
+    config::streaming_agg_limited_memory_size = 1LL << 20;
+
+    aggregator->_num_input_rows = rows * 3;
+    sink->_hand_off_hash_table_if_needed();
+    EXPECT_FALSE(aggregator->is_streaming_all_states());
+
+    aggregator->_num_input_rows = rows;
+    sink->_hand_off_hash_table_if_needed();
+    EXPECT_TRUE(aggregator->is_streaming_all_states());
+    EXPECT_EQ(1, sink->_hash_table_hand_off_counter->value());
+>>>>>>> ed3eb083155... [BugFix][RB-2645] Bound FORCE_PREAGGREGATION hash tables so scattered keys cannot OOM (#75086)
 }
 
 } // namespace starrocks::pipeline

@@ -184,6 +184,8 @@ AggregatorParamsPtr convert_to_aggregator_params(const TPlanNode& tnode) {
     case TPlanNodeType::AGGREGATION_NODE: {
         params->needs_finalize = tnode.agg_node.need_finalize;
         params->streaming_preaggregation_mode = tnode.agg_node.streaming_preaggregation_mode;
+        params->bound_force_preaggregation =
+                tnode.agg_node.__isset.bound_force_preaggregation && tnode.agg_node.bound_force_preaggregation;
         params->intermediate_tuple_id = tnode.agg_node.intermediate_tuple_id;
         params->output_tuple_id = tnode.agg_node.output_tuple_id;
         params->sql_grouping_keys = tnode.agg_node.__isset.sql_grouping_keys ? tnode.agg_node.sql_grouping_keys : "";
