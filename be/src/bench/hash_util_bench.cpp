@@ -21,6 +21,11 @@
 
 #include "base/hash/hash_util.hpp"
 #include "base/hash/xxh3.h"
+#include "column/binary_column.h"
+#include "column/column_hash/column_hash.h"
+#include "column/decimalv3_column.h"
+#include "column/fixed_length_column.h"
+#include "column/nullable_column.h"
 
 namespace starrocks {
 
@@ -130,36 +135,29 @@ static void BM_HashUtil_ZlibCrcHash(benchmark::State& state) {
     state.SetBytesProcessed(int64_t(state.iterations()) * int64_t(len));
 }
 
-template <int32_t Bytes>
-ALWAYS_INLINE static inline uint32_t xxh3_hash_fixed(const void* data, uint32_t seed) {
-    if constexpr (Bytes <= 16) {
-        uint64_t h =
-                XXH3_len_0to16_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(Bytes), XXH3_kSecret, seed);
-#if defined(__aarch64__)
-        XXH_COMPILER_GUARD(h);
-#endif
-        return static_cast<uint32_t>(h);
-    } else {
-        static_assert(Bytes <= 128);
-        return static_cast<uint32_t>(XXH3_len_17to128_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(Bytes),
-                                                          XXH3_kSecret, sizeof(XXH3_kSecret), seed));
-    }
-}
-
-ALWAYS_INLINE static inline uint32_t xxh3_hash_inlined(const void* data, int32_t bytes, uint32_t seed) {
-    return static_cast<uint32_t>(XXH3_64bits_withSeed(data, static_cast<size_t>(bytes), seed));
-}
-
-struct alignas(16) BenchInt256 {
-    uint64_t v[4];
-};
-
 template <typename T>
 static void init_fixed_bench_data(std::vector<T>& data) {
     auto* raw = reinterpret_cast<uint8_t*>(data.data());
     const size_t total_bytes = data.size() * sizeof(T);
     for (size_t i = 0; i < total_bytes; ++i) {
         raw[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xffu);
+    }
+}
+
+template <typename T>
+static ColumnPtr make_fixed_bench_column(size_t num_rows) {
+    std::vector<T> data(num_rows);
+    init_fixed_bench_data(data);
+    if constexpr (std::is_same_v<T, int256_t>) {
+        auto col = Decimal256Column::create(76, 18);
+        for (const auto& v : data) {
+            col->append(v);
+        }
+        return col;
+    } else {
+        auto col = FixedLengthColumn<T>::create();
+        col->append_numbers(data.data(), data.size() * sizeof(T));
+        return col;
     }
 }
 
@@ -181,15 +179,12 @@ static void BM_ColumnHash_XXH3_Baseline(benchmark::State& state) {
 }
 
 template <typename T>
-static void BM_ColumnHash_XXH3_Inlined(benchmark::State& state) {
-    constexpr size_t kChunkSize = 4096;
-    std::vector<T> data(kChunkSize);
-    init_fixed_bench_data(data);
+static void BM_ColumnHash_XXH3_Column(benchmark::State& state) {
+    constexpr uint32_t kChunkSize = 4096;
+    auto col = make_fixed_bench_column<T>(kChunkSize);
     std::vector<uint32_t> hashes(kChunkSize, HashUtil::XXH3_SEED_32);
     for (auto _ : state) {
-        for (size_t i = 0; i < kChunkSize; ++i) {
-            hashes[i] = xxh3_hash_fixed<sizeof(T)>(&data[i], hashes[i]);
-        }
+        xxh3_64_column(*col, hashes.data(), 0, kChunkSize);
         benchmark::DoNotOptimize(hashes.data());
         benchmark::ClobberMemory();
     }
@@ -197,46 +192,51 @@ static void BM_ColumnHash_XXH3_Inlined(benchmark::State& state) {
     state.SetItemsProcessed(int64_t(state.iterations()) * int64_t(kChunkSize));
 }
 
-static void BM_ColumnHash_XXH3_String_Baseline(benchmark::State& state) {
-    constexpr size_t kChunkSize = 4096;
-    const uint32_t len = static_cast<uint32_t>(state.range(0));
-    std::vector<uint8_t> buf(kChunkSize * len, 0x3c);
-    std::vector<uint32_t> offsets(kChunkSize + 1);
-    for (size_t i = 0; i <= kChunkSize; ++i) {
-        offsets[i] = static_cast<uint32_t>(i * len);
+template <typename T>
+static void BM_ColumnHash_XXH3_NullableScattered(benchmark::State& state) {
+    constexpr uint32_t kChunkSize = 4096;
+    auto data_col = make_fixed_bench_column<T>(kChunkSize);
+    auto null_col = NullColumn::create();
+    null_col->reserve(kChunkSize);
+    for (uint32_t i = 0; i < kChunkSize; ++i) {
+        null_col->append(static_cast<uint8_t>(i & 1u));
     }
+    auto nullable_col = NullableColumn::create(std::move(data_col), std::move(null_col));
     std::vector<uint32_t> hashes(kChunkSize, HashUtil::XXH3_SEED_32);
     for (auto _ : state) {
-        for (size_t i = 0; i < kChunkSize; ++i) {
-            uint32_t row_len = offsets[i + 1] - offsets[i];
-            if (row_len > 0) {
-                hashes[i] = static_cast<uint32_t>(
-                        XXH3_64bits_withSeed(buf.data() + offsets[i], static_cast<int32_t>(row_len), hashes[i]));
-            }
-        }
+        xxh3_64_column(*nullable_col, hashes.data(), 0, kChunkSize);
         benchmark::DoNotOptimize(hashes.data());
         benchmark::ClobberMemory();
     }
-    state.SetBytesProcessed(int64_t(state.iterations()) * int64_t(kChunkSize * len));
+    state.SetBytesProcessed(int64_t(state.iterations()) * int64_t(kChunkSize * sizeof(T)));
     state.SetItemsProcessed(int64_t(state.iterations()) * int64_t(kChunkSize));
 }
 
-static void BM_ColumnHash_XXH3_String_Inlined(benchmark::State& state) {
-    constexpr size_t kChunkSize = 4096;
+template <typename T>
+static void BM_ColumnHash_FNV_Column(benchmark::State& state) {
+    constexpr uint32_t kChunkSize = 4096;
+    auto col = make_fixed_bench_column<T>(kChunkSize);
+    std::vector<uint32_t> hashes(kChunkSize, HashUtil::FNV_SEED);
+    for (auto _ : state) {
+        fnv_hash_column(*col, hashes.data(), 0, kChunkSize);
+        benchmark::DoNotOptimize(hashes.data());
+        benchmark::ClobberMemory();
+    }
+    state.SetBytesProcessed(int64_t(state.iterations()) * int64_t(kChunkSize * sizeof(T)));
+    state.SetItemsProcessed(int64_t(state.iterations()) * int64_t(kChunkSize));
+}
+
+static void BM_ColumnHash_XXH3_String_Column(benchmark::State& state) {
+    constexpr uint32_t kChunkSize = 4096;
     const uint32_t len = static_cast<uint32_t>(state.range(0));
-    std::vector<uint8_t> buf(kChunkSize * len, 0x3c);
-    std::vector<uint32_t> offsets(kChunkSize + 1);
-    for (size_t i = 0; i <= kChunkSize; ++i) {
-        offsets[i] = static_cast<uint32_t>(i * len);
+    auto col = BinaryColumn::create();
+    std::string payload(len, '\x3c');
+    for (uint32_t i = 0; i < kChunkSize; ++i) {
+        col->append(Slice(payload));
     }
     std::vector<uint32_t> hashes(kChunkSize, HashUtil::XXH3_SEED_32);
     for (auto _ : state) {
-        for (size_t i = 0; i < kChunkSize; ++i) {
-            uint32_t row_len = offsets[i + 1] - offsets[i];
-            if (row_len > 0) {
-                hashes[i] = xxh3_hash_inlined(buf.data() + offsets[i], static_cast<int32_t>(row_len), hashes[i]);
-            }
-        }
+        xxh3_64_column(*col, hashes.data(), 0, kChunkSize);
         benchmark::DoNotOptimize(hashes.data());
         benchmark::ClobberMemory();
     }
@@ -252,19 +252,25 @@ BENCHMARK(BM_HashUtil_RowsetIdHash64);
 BENCHMARK(BM_HashUtil_ZlibSoftwareCrc32)->Arg(4)->Arg(8)->Arg(16)->Arg(32)->Arg(128)->Arg(1024);
 BENCHMARK(BM_HashUtil_ZlibCrcHash)->Arg(4)->Arg(8)->Arg(16)->Arg(32)->Arg(128)->Arg(1024);
 BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Baseline, int8_t);
-BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Inlined, int8_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Column, int8_t);
 BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Baseline, int16_t);
-BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Inlined, int16_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Column, int16_t);
 BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Baseline, int32_t);
-BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Inlined, int32_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Column, int32_t);
 BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Baseline, int64_t);
-BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Inlined, int64_t);
-BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Baseline, __int128);
-BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Inlined, __int128);
-BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Baseline, BenchInt256);
-BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Inlined, BenchInt256);
-BENCHMARK(BM_ColumnHash_XXH3_String_Baseline)->Arg(8)->Arg(24)->Arg(50)->Arg(100);
-BENCHMARK(BM_ColumnHash_XXH3_String_Inlined)->Arg(8)->Arg(24)->Arg(50)->Arg(100);
+BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Column, int64_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Baseline, int128_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Column, int128_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Baseline, int256_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_Column, int256_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_NullableScattered, int8_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_NullableScattered, int32_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_XXH3_NullableScattered, int64_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_FNV_Column, int8_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_FNV_Column, int16_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_FNV_Column, int32_t);
+BENCHMARK_TEMPLATE(BM_ColumnHash_FNV_Column, int64_t);
+BENCHMARK(BM_ColumnHash_XXH3_String_Column)->Arg(8)->Arg(24)->Arg(50)->Arg(100);
 
 } // namespace starrocks
 
