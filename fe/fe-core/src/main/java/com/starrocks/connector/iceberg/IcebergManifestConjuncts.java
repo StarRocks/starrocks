@@ -108,15 +108,9 @@ public final class IcebergManifestConjuncts {
                 .filter(conjunct -> isAcceptedShape(conjunct) || IcebergStringDateConjunct.of(conjunct) != null)
                 .filter(conjunct -> {
                     IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
-<<<<<<< HEAD
                             IcebergPartitionPredicates.classify(conjunct, table, identityInEverySpec,
                                     partitionSourceColumns);
-                    return partitionConjunct.name() != null && partitionConjunct.bareColumn()
-                            && partitionConjunct.identityInEverySpec();
-=======
-                            IcebergPartitionPredicates.classify(conjunct, table, everySpec, partitionSourceColumns);
                     return partitionConjunct.name() != null && partitionConjunct.identityInEverySpec();
->>>>>>> 89199ef ([BugFix] Fix external statistics estimates, bound Hive statistics scans and summary build accounting (#88096))
                 })
                 .filter(conjunct -> IcebergStringDateConjunct.of(conjunct) != null
                         || converter.convertStrict(List.of(conjunct), context) != null)
