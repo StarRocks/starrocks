@@ -118,6 +118,7 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
@@ -1721,7 +1722,7 @@ public class IcebergMetadata implements ConnectorMetadata {
 
         try {
             batchWrite.commit();
-            transaction.commitTransaction();
+            publishStagedTransaction(transaction);
             asyncRefreshOthersFeMetadataCache(dbName, tableName);
         } catch (Exception e) {
             if (!(e instanceof CommitStateUnknownException)) {
@@ -1736,6 +1737,21 @@ public class IcebergMetadata implements ConnectorMetadata {
             // Invalidate this FE's cached table after commit so a read-after-write sees the new snapshot.
             tables.remove(TableIdentifier.of(dbName, tableName));
             icebergCatalog.invalidateCache(dbName, tableName);
+        }
+    }
+
+    private void publishStagedTransaction(Transaction transaction) {
+        try {
+            transaction.commitTransaction();
+        } catch (CommitStateUnknownException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            // Only a refusal proves nothing landed. Anything else, e.g. a lost REST response or a failed post-commit
+            // cleanup, can follow a commit the catalog applied, and finishSink must then keep the files.
+            if (e instanceof CleanableFailure) {
+                throw e;
+            }
+            throw new CommitStateUnknownException(e);
         }
     }
 
