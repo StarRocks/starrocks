@@ -1,0 +1,19 @@
+-- name: test_unified_create_table_like
+-- CREATE TABLE LIKE in a unified catalog creates the table, routed to the Hive metadata like CREATE TABLE ENGINE = hive.
+
+function: create_catalog("unified_ctl_${uuid0}", {"type": "unified", "unified.metastore.type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+
+create database unified_ctl_${uuid0}.ctl_db_${uuid0} properties ("location" = "${storage_root}/test_unified_create_table_like/${uuid0}/ctl_db_${uuid0}");
+
+create table unified_ctl_${uuid0}.ctl_db_${uuid0}.t1 (id int, dt string) engine = hive partition by (dt);
+create table unified_ctl_${uuid0}.ctl_db_${uuid0}.t2 like unified_ctl_${uuid0}.ctl_db_${uuid0}.t1;
+show tables from unified_ctl_${uuid0}.ctl_db_${uuid0};
+select * from unified_ctl_${uuid0}.ctl_db_${uuid0}.t2;
+
+CLEANUP {
+drop table if exists unified_ctl_${uuid0}.ctl_db_${uuid0}.t2 force;
+drop table if exists unified_ctl_${uuid0}.ctl_db_${uuid0}.t1 force;
+drop database if exists unified_ctl_${uuid0}.ctl_db_${uuid0} force;
+drop catalog if exists unified_ctl_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_unified_create_table_like/${uuid0}/ > /dev/null
+} END CLEANUP

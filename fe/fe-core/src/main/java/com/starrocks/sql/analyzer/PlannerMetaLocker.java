@@ -50,7 +50,9 @@ import com.starrocks.sql.ast.TableRelation;
 import com.starrocks.sql.ast.UnionRelation;
 import com.starrocks.sql.ast.UpdateStmt;
 import com.starrocks.sql.ast.ViewRelation;
+import com.starrocks.sql.ast.expression.DictQueryExpr;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import org.apache.logging.log4j.LogManager;
@@ -954,6 +956,142 @@ public class PlannerMetaLocker implements AutoCloseable {
             }
         }
 
+<<<<<<< HEAD
+=======
+        /**
+         * The body the analyzer will expand this reference from: the calls resolved while walking it must be the ones
+         * it meets, or it resolves them again, under the lock. So the body is filed under the reference, with a copy of
+         * the definition it was parsed from -- the view is read without its lock, and ALTER VIEW rewrites the
+         * definition in place -- and the unlocked pre-pass and the analyzer take it (see
+         * {@link PreResolvedState#parsedViewBody}). The definition is parsed once, and walking the statement again
+         * walks the same body.
+         *
+         * @return null for a definition that will not parse, which is the analyzer's to report
+         */
+        private QueryStatement parseViewBody(TableRelation reference, View view) {
+            PreResolvedState state = PreResolvedState.of(session);
+            QueryStatement body = state == null ? null : state.parsedViewBody(reference, view);
+            if (body != null) {
+                return body;
+            }
+            View parsed = new View(view.getId(), view.getName(), view.getFullSchema());
+            parsed.setInlineViewDefWithSqlMode(view.getInlineViewDef(), view.getSqlMode());
+            try {
+                body = parsed.getQueryStatement();
+            } catch (StarRocksPlannerException e) {
+                return null;
+            }
+            if (state != null) {
+                state.putParsedViewBody(reference, parsed, body);
+            }
+            return body;
+        }
+
+        @Override
+        public Void visitTableFunction(TableFunctionRelation node, Void context) {
+            if (externalPoliciesOnly) {
+                return null;
+            }
+            if (!visitResolved(node)) {
+                // An ordinary table function: what its arguments read, a subquery included.
+                super.visitTableFunction(node, context);
+            }
+            return null;
+        }
+
+        @Override
+        public Void visitNormalizedTableFunction(NormalizedTableFunctionRelation node, Void context) {
+            // The call on the right, or once analyzed the relation it became; the left side is the dual row.
+            return visit(node.getRight(), context);
+        }
+
+        /**
+         * Resolve an AgentBase relation here, before the lock is taken (see {@link AgentBaseRelations}), and
+         * collect the tables it reads.
+         *
+         * <p>Inside a view body too: the analyzer expands the view from the body walked here (see
+         * {@link #parseViewBody}), so it finds the call answered and does not run it again under the lock.
+         *
+         * @return whether {@code node} was one
+         */
+        private boolean visitResolved(Relation node) {
+            return resolveAgentBaseRelations && visitResolution(
+                    AgentBaseRelations.resolve(session, node, authorizeStatementCalls && isSessionCall()));
+        }
+
+        /**
+         * Collects the tables that {@code resolved}, the relation an AgentBase relation resolved to, reads, as tables
+         * the statement does not name.
+         *
+         * @return false when {@code resolved} is null: the relation was not an AgentBase one
+         */
+        private boolean visitResolution(Relation resolved) {
+            if (resolved == null) {
+                return false;
+            }
+            resolvedDepth++;
+            try {
+                visit(resolved);
+            } finally {
+                resolvedDepth--;
+            }
+            return true;
+        }
+
+        /**
+         * Whether a call met here is one the statement's authorization checks as the session: every level that
+         * encloses it is the body of a SECURITY INVOKER view, or there is none.
+         */
+        private boolean isSessionCall() {
+            return resolvedDepth == invokerViewDepth;
+        }
+
+        /**
+         * CREATE VIEW's body is the statement's own query: it is analyzed with the statement, and authorized as the
+         * session that creates the view (AuthorizerStmtVisitor checks it), so it is walked like a query.
+         */
+        @Override
+        public Void visitCreateViewStatement(CreateViewStmt statement, Void context) {
+            if (statement.getQueryStatement() != null) {
+                visit(statement.getQueryStatement(), context);
+            }
+            return null;
+        }
+
+        /** The new body of an ALTER VIEW, which is analyzed and authorized like CREATE VIEW's. */
+        @Override
+        public Void visitAlterViewClause(AlterViewClause clause, Void context) {
+            if (clause.getQueryStatement() != null) {
+                visit(clause.getQueryStatement(), context);
+            }
+            return null;
+        }
+
+        /**
+         * dict_mapping names its dictionary table in a string literal, which the analyzer resolves and reads (the
+         * versions of all its partitions) under the lock: lock it too. The analyzer always looks it up in the
+         * internal catalog, the database defaulting to the session's. It is a lock dependency only: the database
+         * the statement reads, used to classify it into a resource group, does not change.
+         */
+        @Override
+        public Void visitDictQueryExpr(DictQueryExpr node, Void context) {
+            List<Expr> params = node.getParams() == null ? List.of() : node.getParams().exprs();
+            if (!params.isEmpty() && params.get(0) instanceof StringLiteral literal) {
+                String[] parts = literal.getStringValue().split("\\.");
+                TableName name = null;
+                if (parts.length == 1) {
+                    name = new TableName(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, null, parts[0]);
+                } else if (parts.length == 2) {
+                    name = new TableName(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, parts[0], parts[1]);
+                }
+                if (name != null) {
+                    put(resolveTable(session, name), false);
+                }
+            }
+            return visitExpression(node, context);
+        }
+
+>>>>>>> d976a1bf558... [BugFix][RB-225] Correctness fixes: renamed Iceberg columns in ORC files without field ids, unlocked failover partition drop and dict_mapping table, partition expression exactness, CREATE TABLE LIKE in connectors (#74988)
         @Override
         public Void visitView(ViewRelation node, Void context) {
             Pair<Database, Table> dbAndTable = resolveTable(session, node.getName());
@@ -962,13 +1100,17 @@ public class PlannerMetaLocker implements AutoCloseable {
         }
 
         private void put(Pair<Database, Table> dbAndTable) {
+            put(dbAndTable, true);
+        }
+
+        private void put(Pair<Database, Table> dbAndTable, boolean statementDb) {
             if (dbAndTable != null) {
                 Database database = dbAndTable.first;
                 Table table = dbAndTable.second;
 
                 dbs.putIfAbsent(database.getId(), database);
                 tables.computeIfAbsent(database.getId(), k -> new HashSet<>()).add(table.getId());
-                if (resolvedDepth == 0) {
+                if (statementDb && resolvedDepth == 0) {
                     statementDbIds.add(database.getId());
                 }
             }
