@@ -298,6 +298,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：是否为 Ordinal index 开启 Memory Cache。Ordinal index 是行号到数据 page position 的映射，可以加速 Scan。
 - 引入版本：-
 
+### enable_roaring_container_walk
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：将 Roaring Bitmap 转换为行区间时，是否直接读取 CRoaring 的 container。扫描时应用主键表的删除向量，以及读取 Bitmap 索引、倒排索引、向量索引命中的行时，都会做这一转换。开启时按 container（run、数组或 bitset）转换，不逐行解码，可以降低扫描含删除行的 Segment 的 CPU 开销。设为 `false` 时改用 CRoaring 的公开迭代器逐行解码，结果相同。仅在怀疑转换结果有误（例如升级 CRoaring 之后）时设为 `false`。
+- 引入版本：-
+
 ### enable_spill_sort_events
 
 - 默认值：false

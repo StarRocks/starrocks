@@ -19,6 +19,7 @@
 #include <cmath>
 #include <limits>
 #include <queue>
+#include <utility>
 
 #include "column/array_column.h"
 #include "column/chunk.h"
@@ -327,9 +328,28 @@ StatusOr<roaring::Roaring> VectorIndexEvaluator::_narrow_scan_range_by_residual(
     return matched;
 }
 
+bool VectorIndexEvaluator::take_delete_vector(const roaring::Roaring* deleted) {
+#ifdef WITH_TENANN
+    // Only a search of this segment's own index replaces scan_range with its result; brute force and refine
+    // without an index read every row of scan_range.
+    if (!_use_vector_index || _use_brute_force || _ann_reader == nullptr) {
+        return false;
+    }
+    _deferred_deletes = deleted;
+    return true;
+#else
+    return false;
+#endif
+}
+
 Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& scan_range, PredicateTree& pred_tree,
                                       bool scan_range_filtered, const ResidualEvaluator& residual,
                                       const ColumnIteratorSupplier& column_supplier, OlapReaderStatistics* stats) {
+    // The delete vector SegmentIterator handed over instead of applying it to scan_range. The search filter and
+    // the candidates drop its rows; scan_range keeps them until the search result replaces it.
+    // Taken here so no early return leaves it behind for a later scan.
+    const roaring::Roaring* deleted = std::exchange(_deferred_deletes, nullptr);
+    DCHECK(deleted == nullptr || (_use_vector_index && !_use_brute_force));
     // Brute pre-narrowing: resolve the residual into an exact bitmap first, so the read loop only
     // touches surviving rows (the embedding column is wide). Outside the TenANN guard: the brute
     // fallback exists in non-TenANN builds too.
@@ -350,7 +370,25 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
     roaring::Roaring matched;
     uint64_t matched_cardinality = 0;
     bool pre_narrowed = false;
-    if (!pred_tree.empty()) {
+    if (deleted != nullptr) {
+        // The live rows: scan_range, a few ranges not cut up by the deletes, minus the delete vector, container by
+        // container. A residual runs over them only, as when the delete vector narrowed scan_range first.
+        matched = range2roaring(scan_range);
+        matched -= *deleted;
+        const uint64_t live_rows = matched.cardinality();
+        stats->rows_del_vec_filtered += scan_range.span_size() - live_rows;
+        if (!pred_tree.empty()) {
+            ASSIGN_OR_RETURN(matched, residual(matched));
+            pred_tree = PredicateTree();
+        }
+        matched_cardinality = matched.cardinality();
+        stats->rows_vector_index_filtered += live_rows - matched_cardinality;
+        if (matched_cardinality == 0) {
+            scan_range = SparseRange<>();
+            return Status::OK();
+        }
+        pre_narrowed = true;
+    } else if (!pred_tree.empty()) {
         ASSIGN_OR_RETURN(auto matched_tmp, _narrow_scan_range_by_residual(scan_range, pred_tree, residual, stats));
         matched = std::move(matched_tmp);
         matched_cardinality = matched.cardinality();
@@ -364,6 +402,10 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
         matched = range2roaring(scan_range);
         matched_cardinality = matched.cardinality();
         pre_narrowed = true;
+    } else {
+        // Only the search filter below needs the candidates; the gates stay off.
+        matched = range2roaring(scan_range);
+        matched_cardinality = matched.cardinality();
     }
 
     // Short-circuit (PRE only): score candidates exactly when the search cannot pay for itself --
@@ -384,7 +426,8 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
     std::vector<int64_t> result_ids;
     std::vector<float> result_distances;
     std::vector<int64_t> filtered_result_ids;
-    DelIdFilter del_id_filter(scan_range);
+    // Probes the candidates in place: the residual's result, or the live rows of scan_range.
+    DelIdFilter del_id_filter(&matched);
     const tenann::PrimitiveSeqView query_view{.data = reinterpret_cast<const uint8_t*>(_option->query_vector.data()),
                                               .size = static_cast<uint32_t>(_option->query_vector.size()),
                                               .elem_type = tenann::PrimitiveType::kFloatType};
@@ -426,9 +469,9 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
     SparseRange r;
     RETURN_IF_ERROR(get_row_ranges_by_row_ids(&result_ids, &r));
 
-    size_t prev_size = scan_range.span_size();
+    // Count against the candidates: with a deferred delete vector scan_range still holds the deleted rows.
     scan_range = scan_range.intersection(r);
-    stats->rows_vector_index_filtered += (prev_size - scan_range.span_size());
+    stats->rows_vector_index_filtered += matched_cardinality - scan_range.span_size();
 
     SparseRangeIterator range_iter = scan_range.new_iterator();
     size_t to_read = scan_range.span_size();

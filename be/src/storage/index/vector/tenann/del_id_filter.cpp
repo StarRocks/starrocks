@@ -42,10 +42,10 @@
 
 namespace starrocks {
 
-DelIdFilter::DelIdFilter(const SparseRange<>& scan_range) : _row_bitmap(range2roaring(scan_range)) {}
+DelIdFilter::DelIdFilter(const Roaring* rows) : _row_bitmap(rows) {}
 
 bool DelIdFilter::IsMember(tenann::idx_t id) const {
-    return _row_bitmap.contains(id);
+    return _row_bitmap->contains(id);
 }
 
 } // namespace starrocks

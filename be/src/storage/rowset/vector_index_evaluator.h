@@ -96,8 +96,17 @@ public:
     // rows outside the vector range and the embedding column the read added.
     Status append_distance_column(Chunk* chunk, const Chunk* dict_chunk, std::vector<rowid_t>* rowids);
 
+    // When this segment is answered by its own index search, takes the delete vector instead of the caller applying
+    // it to the scan range: the search filter and the candidates drop its rows, and the search result replaces the
+    // scan range, so the live rows never become ranges. Returns false when the caller must apply it (brute force or
+    // no usable index). |deleted| must outlive evaluate().
+    bool take_delete_vector(const roaring::Roaring* deleted);
+
     // Forgets the distances of the previous scan before a reused iterator scans again.
-    void reset_for_reuse() { _id2distance_map.clear(); }
+    void reset_for_reuse() {
+        _id2distance_map.clear();
+        _deferred_deletes = nullptr;
+    }
 
     // Whether the read loop must capture each row's rowid to look up its distance.
     bool need_rowids() const { return _use_vector_index && !_refine_distance; }
@@ -146,6 +155,8 @@ private:
     bool _added_vector_data_column = false; // true if init() asked the read to add the embedding column
 
     std::shared_ptr<VectorIndexReader> _ann_reader;
+    // The delete vector take_delete_vector() handed over, consumed by the next evaluate().
+    const roaring::Roaring* _deferred_deletes = nullptr;
 };
 
 } // namespace starrocks
