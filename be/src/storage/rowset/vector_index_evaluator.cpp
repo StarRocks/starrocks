@@ -374,7 +374,7 @@ bool VectorIndexEvaluator::take_delete_vector(const roaring::Roaring* deleted) {
 #ifdef WITH_TENANN
     // Only a search of this segment's own index replaces scan_range with its result; brute force and refine
     // without an index read every row of scan_range.
-    if (!_use_vector_index || _use_brute_force || _ann_reader == nullptr) {
+    if (!_use_vector_index || _use_brute_force || (_ann_reader == nullptr && _pending_load == nullptr)) {
         return false;
     }
     _deferred_deletes = deleted;
@@ -469,7 +469,7 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
         }
         if (!loaded) {
             // The .vi is incomplete or marks a segment without an index, or the wait for another query reading it
-            // timed out: score the candidates exactly, as brute force would. Deletes already narrowed scan_range.
+            // timed out: score the candidates exactly, as brute force would. The candidates exclude deleted rows.
             if (!pre_narrowed) {
                 matched = range2roaring(scan_range);
             }

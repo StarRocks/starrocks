@@ -2574,8 +2574,8 @@ TEST_F(VectorResidualPrefilterTest, delete_preapplied_short_circuit_bounds_topk)
     EXPECT_EQ(res.search_ns, 0) << "sparse-ratio gate should have short-circuited the search";
 }
 
-// Primary-key deletes narrow the scan range before vector evaluation, so ANN searches and exact scoring
-// both see only live candidates. vecs[i] = {i,0,0,0}, query [0,0,0,0] -> dist = i^2, k = 3.
+// Primary-key deletes are excluded from the vector candidates before ANN searches or exact scoring.
+// vecs[i] = {i,0,0,0}, query [0,0,0,0] -> dist = i^2, k = 3.
 TEST_F(VectorResidualPrefilterTest, delete_vector_excluded_from_ann_topk) {
     // The two nearest rows are deleted: the top-3 is the three nearest live rows, not {0,1,2} minus deletes.
     ResidualCaseConfig cfg;
@@ -2612,7 +2612,10 @@ TEST_F(VectorResidualPrefilterTest, delete_vector_removes_every_residual_match) 
 }
 
 TEST_F(VectorResidualPrefilterTest, delete_vector_with_k_live_rows) {
-    // Deleting five rows leaves exactly k live rows {5,6,7}; all three must be returned.
+    // A probed index must still accept deferred deletes. The k live rows are scored without loading the .vi.
+    const bool saved_defer_deletes = config::apply_del_vec_after_all_index_filter;
+    config::apply_del_vec_after_all_index_filter = true;
+    DeferOp restore([&] { config::apply_del_vec_after_all_index_filter = saved_defer_deletes; });
     ResidualCaseConfig cfg;
     cfg.min_filter_col = 0;
     cfg.deleted_rowids = {0, 1, 2, 3, 4};
@@ -2620,6 +2623,9 @@ TEST_F(VectorResidualPrefilterTest, delete_vector_with_k_live_rows) {
     run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
     EXPECT_EQ(res.ids, (std::vector<int64_t>{5, 6, 7}));
     EXPECT_EQ(res.del_vec_filtered, 5);
+    EXPECT_EQ(res.search_ns, 0);
+    EXPECT_EQ(res.cache_miss, 0);
+    EXPECT_EQ(res.index_read_ns, 0);
 }
 
 TEST_F(VectorResidualPrefilterTest, delete_vector_range_search) {
