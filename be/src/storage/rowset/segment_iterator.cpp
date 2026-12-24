@@ -1384,7 +1384,7 @@ Status SegmentIterator::_init_ann_reader() {
             _opts.enable_join_runtime_filter_pushdown &&
             (!_opts.runtime_filter_preds.empty() || _opts.runtime_range_pruner.has_runtime_filters());
     ASSIGN_OR_RETURN(FieldPtr vector_data_field,
-                     _vector_index_evaluator->init(*_segment, _opts, _schema,
+                     _vector_index_evaluator->init(*_segment, _opts, _dcgs, _schema,
                                                    _opts.has_predicate_above_iterator || has_runtime_filter));
     if (vector_data_field != nullptr) {
         // Pruned by the FE, but brute force needs the embedding column.

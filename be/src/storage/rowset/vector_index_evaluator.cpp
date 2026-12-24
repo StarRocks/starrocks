@@ -228,7 +228,8 @@ StatusOr<FieldPtr> VectorIndexEvaluator::_setup_brute_force_fallback(const Segme
 // fallback (refine recomputes above the scan). Runs before the read schema's column iterators are
 // created so any column the fallback adds to it is read in the same pass.
 StatusOr<FieldPtr> VectorIndexEvaluator::init(const Segment& segment, const SegmentReadOptions& opts,
-                                              const Schema& read_schema, bool post_iterator_filtering) {
+                                              const DeltaColumnGroupList& dcgs, const Schema& read_schema,
+                                              bool post_iterator_filtering) {
     _segment_file_name = segment.file_name();
     if (!_use_vector_index) {
         return FieldPtr();
@@ -248,8 +249,13 @@ StatusOr<FieldPtr> VectorIndexEvaluator::init(const Segment& segment, const Segm
                 fmt::format("vector index is missing from the schema of segment {}", segment.file_name()));
     }
 
-    if (segment.skip_vector_index()) {
-        // Footer marks no .vi for this segment.
+    // A column-mode partial update moves the vector column into a .cols file, which this segment's .vi does
+    // not index: searching the .vi would rank rows by their old vectors.
+    const ColumnUID vector_col_uid = tablet_index_meta->col_unique_ids()[0];
+    const bool vector_column_in_dcg = std::any_of(
+            dcgs.begin(), dcgs.end(), [&](const auto& dcg) { return dcg->get_column_idx(vector_col_uid).first >= 0; });
+    if (segment.skip_vector_index() || vector_column_in_dcg) {
+        // Footer marks no .vi for this segment, or the .vi is stale.
         _use_vector_index = false;
     } else {
 #ifdef WITH_TENANN
