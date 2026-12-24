@@ -13,7 +13,8 @@ run-name: >-
 # by the steps of cloud/aws/lib/report.sh of ci-tool, which is what CelerData/celerdata-enterprise runs as ci-report-aws.yml. It is a
 # workflow_run workflow for the same reason ci-report.yml is: the run of a PR from a fork has a read-only token. It replaces ci-report.yml for
 # those runs (its INFO job skips CI PIPELINE and the PRs to those branches), which reads what the Aliyun side wrote. A report job runs only
-# when its job ran in the parent run (report.sh gate): the branch pipeline has no SQL-Tester / ADMIT TEST, so those reports are not made.
+# when its job ran in the parent run (report.sh gate): the branch pipeline has no SQL-Tester / ADMIT TEST, so those reports are not made. A run
+# of a three-digit branch (still on Aliyun, reported by ci-report.yml) wrote nothing to S3: its report jobs find no file and publish nothing.
 on:
   workflow_run:
     workflows: ["CI PIPELINE", "CI PIPELINE - BRANCH"]
@@ -86,14 +87,6 @@ jobs:
           fi
           pr_info=$(gh pr view "${pr}" -R "${REPO}" --json baseRefName,state,title,labels)
           base_ref=$(jq -r .baseRefName <<<"${pr_info}")
-          # the branches whose pipeline runs on AWS (the list of ci-report.yml, which reports the others: the three-digit branches)
-          case " main branch-4.2 branch-4.1 branch-4.0 " in
-            *" ${base_ref} "*) ;;
-            *)
-              echo "::notice::${base_ref}: its pipeline runs on Aliyun, reported by ci-report.yml"
-              exit 0
-              ;;
-          esac
           title=$(jq -r .title <<<"${pr_info}")
           synced=$(jq -r '[.labels[].name] | (index("PAI-contributed") != null or index("MS-contributed") != null)' <<<"${pr_info}")
           skip_cov=false
