@@ -952,6 +952,11 @@ public class IcebergTable extends Table {
                         ExternalScanPredicates.Connector.ICEBERG, conjuncts, resolver));
     }
 
+    @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
     // its statistics scans honor the connector_table_analyze_scan_* caps
     @Override
     public boolean capsStatisticsScans() {

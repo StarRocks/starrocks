@@ -35,6 +35,7 @@ import org.apache.logging.log4j.Logger;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 
 // Iceberg: partitions come from partition transforms of possibly several specs, the hidden file-path column names
 // a row's data file, and small partitions of one spec can be collected by one query.
@@ -106,6 +107,23 @@ class IcebergStatsCollectTraits extends ExternalStatsCollectTraits {
             keyColumns = columns;
         }
         return keyColumns;
+    }
+
+    @Override
+    Map<String, Long> exactPartitionRowCounts(List<String> partitionNames) {
+        return ((IcebergPartitionTraits) IcebergPartitionTraits.build(icebergTable))
+                .getExactPartitionRowCounts(partitionNames);
+    }
+
+    // The identity fields of the read spec hold their source column's value as it is.
+    @Override
+    List<String> partitionValueColumns() {
+        PartitionSpec spec = icebergTable.getReadSpec();
+        List<String> columns = new ArrayList<>();
+        for (PartitionField field : spec.fields()) {
+            columns.add(field.transform().isIdentity() ? spec.schema().findColumnName(field.sourceId()) : null);
+        }
+        return columns;
     }
 
     // Built from the partition's own spec and transforms; Iceberg marks a null partition value itself, so the
