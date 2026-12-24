@@ -125,7 +125,12 @@ Status SelectOperatorFactory::prepare(RuntimeState* state) {
 }
 
 void SelectOperatorFactory::close(RuntimeState* state) {
+<<<<<<< HEAD
     Expr::close(_conjunct_ctxs, state);
+=======
+    ExprExecutor::close(_conjunct_ctxs, state);
+    ExprExecutor::close(_common_exprs, state);
+>>>>>>> e67c854 ([BugFix] Fix use-after-free in ArrayMapExpr::close at query teardown (#84436))
     OperatorFactory::close(state);
 }
 
