@@ -50,8 +50,15 @@ final class PaimonPartitionSummaries {
 
     /** Builds the summary of {@code snapshotId} from {@code pinned}, the table with that snapshot pinned. */
     static ConnectorMetadataSummaryStore.Builder builder(FileStoreTable pinned, long snapshotId) {
-        // a summary of a later snapshot, built meanwhile, is kept
-        return previous -> previous != null && previous.version() > snapshotId ? null : build(pinned, snapshotId);
+        return previous -> previous != null && previous.version() > snapshotId
+                && !rolledBackBefore(pinned, previous.version()) ? null : build(pinned, snapshotId);
+    }
+
+    // A summary of a later snapshot, built meanwhile, is kept, unless the table was rolled back to before it: that
+    // snapshot is gone, and its id is given again to another one.
+    private static boolean rolledBackBefore(FileStoreTable pinned, long snapshotId) {
+        Long latest = pinned.snapshotManager().latestSnapshotId();
+        return latest != null && latest < snapshotId;
     }
 
     static IdentityPartitionSummary build(FileStoreTable pinned, long snapshotId) {
