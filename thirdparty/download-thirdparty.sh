@@ -666,6 +666,7 @@ if [[ $CROARINGBITMAP_SOURCE == "CRoaring-4.2.1" && -d "$TP_SOURCE_DIR/$CROARING
         touch "$PATCHED_MARK.run_decode"
     fi
     cd -
+    echo "Finished patching $CROARINGBITMAP_SOURCE"
 fi
 
 # patch streamvbyte
