@@ -604,6 +604,10 @@ public class SelectAnalyzer {
         Expr predicate = pushNegationToOperands(whereClause);
         analyzeExpression(predicate, analyzeState, scope);
 
+        analyzeState.setPredicate(validateWherePredicate(predicate, session));
+    }
+
+    public static Expr validateWherePredicate(Expr predicate, ConnectContext session) {
         AnalyzerUtils.verifyNoAggregateFunctions(predicate, "WHERE");
         AnalyzerUtils.verifyNoWindowFunctions(predicate, "WHERE");
         AnalyzerUtils.verifyNoGroupingFunctions(predicate, "WHERE");
@@ -617,7 +621,7 @@ public class SelectAnalyzer {
             throw new SemanticException("WHERE clause %s can not be converted to boolean type", ExprToSql.toSql(predicate));
         }
 
-        analyzeState.setPredicate(predicate);
+        return predicate;
     }
 
     private void analyzeGroupingOperations(AnalyzeState analyzeState, GroupByClause groupByClause,

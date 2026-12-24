@@ -359,10 +359,7 @@ PROPERTIES (
 );
 -- !result
 
--- CLEANUP: Drop the test table and database
-DROP TABLE list_partition_ttl_test;
--- result:
--- !result
-DROP DATABASE db_${uuid0};
--- result:
--- !result
+CLEANUP {
+    DROP TABLE IF EXISTS default_catalog.db_${uuid0}.list_partition_ttl_test FORCE;
+    DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
+} END CLEANUP

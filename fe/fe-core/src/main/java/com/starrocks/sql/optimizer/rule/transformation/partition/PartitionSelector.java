@@ -51,6 +51,7 @@ import com.starrocks.sql.analyzer.MaterializedViewAnalyzer;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
 import com.starrocks.sql.analyzer.Scope;
+import com.starrocks.sql.analyzer.SelectAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprSubstitutionMap;
@@ -260,6 +261,7 @@ public class PartitionSelector {
                         .map(col -> new Field(col.getName(), col.getType(), tableName, null))
                         .collect(Collectors.toList())));
         ExpressionAnalyzer.analyzeExpression(whereExpr, new AnalyzeState(), scope, context);
+        whereExpr = SelectAnalyzer.validateWherePredicate(whereExpr, context);
 
         // replace partitionByExpr with partition slotRef if partitionByExprMap is not empty.
         if (olapTable.isMaterializedView() && CollectionUtils.sizeIsEmpty(partitionByExprMap)) {

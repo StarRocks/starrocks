@@ -92,6 +92,7 @@ ALTER TABLE list_partition_ttl_test SET ("partition_retention_condition" = "leng
 
 show create table list_partition_ttl_test;
 
--- CLEANUP: Drop the test table and database
-DROP TABLE list_partition_ttl_test;
-DROP DATABASE db_${uuid0};
+CLEANUP {
+    DROP TABLE IF EXISTS default_catalog.db_${uuid0}.list_partition_ttl_test FORCE;
+    DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
+} END CLEANUP
