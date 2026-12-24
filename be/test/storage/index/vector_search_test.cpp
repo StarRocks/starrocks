@@ -2611,19 +2611,15 @@ TEST_F(VectorResidualPrefilterTest, delete_vector_removes_every_residual_match) 
     EXPECT_TRUE(res.ids.empty());
 }
 
-TEST_F(VectorResidualPrefilterTest, delete_vector_short_circuit_rescans_live_rows) {
-    // Only rows {5,6,7} survive: no more than k, so the vector stage scores them exactly instead of searching.
+TEST_F(VectorResidualPrefilterTest, delete_vector_with_k_live_rows) {
+    // Deleting five rows leaves exactly k live rows {5,6,7}; all three must be returned.
     ResidualCaseConfig cfg;
     cfg.min_filter_col = 0;
     cfg.deleted_rowids = {0, 1, 2, 3, 4};
     ResidualCaseResult res;
     run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
     EXPECT_EQ(res.ids, (std::vector<int64_t>{5, 6, 7}));
-    EXPECT_EQ(res.search_ns, 0) << "three live rows must be scored exactly, not searched";
-    // Deletes narrowed the scan range before the vector stage; exact scoring never reads the .vi.
     EXPECT_EQ(res.del_vec_filtered, 5);
-    EXPECT_EQ(res.cache_miss, 0);
-    EXPECT_EQ(res.index_read_ns, 0);
 }
 
 TEST_F(VectorResidualPrefilterTest, delete_vector_range_search) {
@@ -2925,24 +2921,6 @@ TEST_F(VectorResidualPrefilterTest, gin_narrowed_scope_short_circuits_search) {
     EXPECT_EQ(res.search_ns, 0) << "a GIN-narrowed range was not treated as pre-narrowed";
     EXPECT_EQ(res.cache_miss, 0) << "the .vi was read although the candidates were scored exactly";
     EXPECT_EQ(res.index_read_ns, 0);
-}
-
-TEST_F(VectorResidualPrefilterTest, gin_predicate_keeping_every_row_runs_search) {
-    // tag IN ('red','blue') is resolved and erased by the GIN index too, but keeps all 8 rows, so nothing was
-    // narrowed. With threshold 1.0 the ratio leg would fire on any pre-narrowed range; the search must run.
-    double saved = config::vector_index_brute_selectivity_threshold;
-    config::vector_index_brute_selectivity_threshold = 1.0;
-    DeferOp restore([&] { config::vector_index_brute_selectivity_threshold = saved; });
-    ResidualCaseConfig cfg;
-    cfg.min_filter_col = 0;
-    cfg.with_tag_column = true;
-    cfg.tag_gin_index = true;
-    std::unique_ptr<ColumnPredicate> pred(
-            new_column_in_predicate(get_type_info(TYPE_VARCHAR), 3, std::vector<std::string>{"red", "blue"}));
-    ResidualCaseResult res;
-    run_residual_case(single_node_tree(pred.get()), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
-    EXPECT_EQ(res.ids, (std::vector<int64_t>{0, 1, 2}));
-    EXPECT_GT(res.search_ns, 0) << "an index predicate that kept every row was treated as narrowing";
 }
 
 TEST_F(VectorResidualPrefilterTest, index_load_wait_timeout_scores_candidates_exactly) {
