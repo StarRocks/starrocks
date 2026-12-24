@@ -218,10 +218,6 @@ INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (1, "2024-11-15"), (1
 REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
 -- result:
 -- !result
-<<<<<<< HEAD
--- Loose keeps existing partition snapshots: MV 24 rows, current Hive 28 rows.
-=======
->>>>>>> f7b44ec1874... [Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#75249)
 function: print_hit_materialized_view("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;", "test_mv1")
 -- result:
 True
@@ -368,11 +364,7 @@ function: print_hit_materialized_view("SELECT * FROM mv_hive_${uuid0}.mv_hive_db
 -- result:
 False
 -- !result
-<<<<<<< HEAD
 function: print_hit_materialized_view("SELECT * FROM (SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where num > 3 UNION ALL SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where num > 3) t order by 1, 2 limit 3;", "test_mv1", "UNION")
-=======
-function: print_hit_materialized_view("SELECT /*+ SET_VAR(materialized_view_union_rewrite_mode=1) */ * FROM (SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where num > 3 UNION ALL SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where num > 3) t order by 1, 2 limit 3;", "test_mv1", "UNION")
->>>>>>> f7b44ec1874... [Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#75249)
 -- result:
 True
 -- !result

@@ -255,15 +255,3 @@ drop database mv_iceberg_${uuid0}.mv_ice_db_${uuid0} force;
 drop database db_${uuid0} force;
 -- result:
 -- !result
-<<<<<<< HEAD
-=======
-
-CLEANUP {
-    SET CATALOG default_catalog;
-    DROP MATERIALIZED VIEW IF EXISTS default_catalog.db_${uuid0}.test_mv1;
-    DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
-    DROP TABLE IF EXISTS mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t1 FORCE;
-    DROP DATABASE IF EXISTS mv_iceberg_${uuid0}.mv_ice_db_${uuid0} FORCE;
-    DROP CATALOG IF EXISTS mv_iceberg_${uuid0};
-} END CLEANUP
->>>>>>> f7b44ec1874... [Tool] Keep Hive and Iceberg sql-test data on the configured storage backend (#75249)
