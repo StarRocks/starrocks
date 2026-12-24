@@ -104,6 +104,9 @@ public class CreateFunctionAnalyzer {
             } else {
                 ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR, "unknown lang type");
             }
+            if (isStrict(stmt)) {
+                stmt.getFunction().setStrict(true);
+            }
         }
     }
 
@@ -204,6 +207,22 @@ public class CreateFunctionAnalyzer {
         }
 
         return checksum;
+    }
+
+    private static boolean isStrict(CreateFunctionStmt stmt) {
+        String value = stmt.getProperties().get(CreateFunctionStmt.STRICT_KEY);
+        if (value == null || value.equalsIgnoreCase("false")) {
+            return false;
+        }
+        if (!value.equalsIgnoreCase("true")) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "'" + CreateFunctionStmt.STRICT_KEY + "' must be 'true' or 'false', but was '" + value + "'");
+        }
+        if (!stmt.isScalar()) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "'" + CreateFunctionStmt.STRICT_KEY + "' = 'true' is only supported for scalar functions");
+        }
+        return true;
     }
 
     private void analyzeJavaUDFClass(CreateFunctionStmt stmt, String checksum, ConnectContext context) {
