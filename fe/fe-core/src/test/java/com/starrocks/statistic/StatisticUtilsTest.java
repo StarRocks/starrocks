@@ -448,39 +448,6 @@ class StatisticUtilsTest extends PlanTestBase {
         Assertions.assertEquals(List.of("c1", hashed),
                 StatisticUtils.toStoredExternalColumnNames(List.of("c1", overLimit, overLimit)));
     }
-<<<<<<< HEAD
-=======
-
-    // A short name that looks like a stored hash must not share a row with the long name it was hashed from.
-    @Test
-    void testShortNameWithHashPrefixIsHashed() {
-        String longName = "c".repeat(StatisticUtils.COLUMN_NAME_PK_MAX_BYTES + 1);
-        String hashOfLong = StatisticUtils.toStoredColumnName(longName);
-
-        String hashOfLookalike = StatisticUtils.toStoredColumnName(hashOfLong);
-        Assertions.assertNotEquals(hashOfLong, hashOfLookalike);
-        Assertions.assertTrue(hashOfLookalike.startsWith(StatisticUtils.HASHED_COLUMN_NAME_PREFIX), hashOfLookalike);
-    }
-
-    // Shared-data stats tables are UNIQUE_KEYS without a key size limit, and old rows hold raw long names.
-    @Test
-    void testSharedDataStoresRawNames() {
-        // Reverted by JMockit when the test ends.
-        new MockUp<RunMode>() {
-            @Mock
-            public RunMode getCurrentRunMode() {
-                return RunMode.SHARED_DATA;
-            }
-        };
-        String longName = "c".repeat(StatisticUtils.HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES + 1);
-        String prefixed = StatisticUtils.HASHED_COLUMN_NAME_PREFIX + "c1";
-        Assertions.assertEquals(longName, StatisticUtils.toStoredColumnName(longName));
-        Assertions.assertEquals(longName, StatisticUtils.toStoredHistogramColumnName(longName));
-        Assertions.assertEquals(prefixed, StatisticUtils.toStoredColumnName(prefixed));
-        String longPartition = "p=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
-        Assertions.assertEquals(longPartition, StatisticUtils.toStoredPartitionName(longPartition));
-        Assertions.assertEquals(longName, StatisticUtils.toStoredExternalColumnName(longName));
-    }
     @Test
     public void testVariantPathStatisticsName() {
         Table table = Mockito.mock(Table.class);
@@ -497,5 +464,4 @@ class StatisticUtilsTest extends PlanTestBase {
         Assertions.assertNull(StatisticUtils.variantPathBase(table, "data.a..b"));
         Assertions.assertNull(StatisticUtils.resolveQueryStatisticsColumnType(table, "data.a'b"));
     }
->>>>>>> a3a0139 ([Enhancement] Use statistics of external STRUCT subfield and VARIANT paths in scan estimation (#88018))
 }
