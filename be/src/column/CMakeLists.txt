@@ -47,6 +47,7 @@ ADD_BE_LIB(ColumnCore
         adaptive_nullable_column.cpp
         append_with_mask.cpp
         column_helper.cpp
+        row_selection.cpp
         column_helper_time.cpp
         arrow/arrow_to_starrocks_converter.cpp
         arrow/arrow_to_json_converter.cpp

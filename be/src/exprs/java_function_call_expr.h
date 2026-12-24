@@ -17,6 +17,7 @@
 
 #include "common/object_pool.h"
 #include "exprs/expr.h"
+#include "exprs/udf/udf_strict.h"
 #include "runtime/runtime_fwd.h"
 
 namespace starrocks {
@@ -42,8 +43,8 @@ private:
     RuntimeState* _runtime_state = nullptr;
     std::shared_ptr<JavaUDFContext> _func_desc;
     std::shared_ptr<UDFFunctionCallHelper> _call_helper;
-    // Created with "strict" = "true": rows with a NULL argument are not passed to the UDF.
-    bool _strict = false;
+    // Set in open(), with the parameters of evaluate().
+    UdfNullPolicy _null_policy;
     bool _is_returning_random_value = false;
 };
 } // namespace starrocks

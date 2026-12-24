@@ -25,7 +25,6 @@
 #include "exprs/function_context.h"
 #include "exprs/udf/java/jni_arrow_func_call_stub.h"
 #include "exprs/udf/python/callstub.h"
-#include "exprs/udf/udf_strict.h"
 #include "gen_cpp/Types_types.h"
 #include "platform/user_function_cache.h"
 #include "runtime/current_thread.h"
@@ -38,7 +37,7 @@ struct ArrowCallStubCtx {
 };
 
 ArrowFunctionCallExpr::ArrowFunctionCallExpr(const TExprNode& node)
-        : Expr(node), _strict(_fn.__isset.strict && _fn.strict) {}
+        : Expr(node), _null_policy(_fn.__isset.strict && _fn.strict) {}
 
 StatusOr<ColumnPtr> ArrowFunctionCallExpr::evaluate_checked(ExprContext* context, Chunk* chunk) {
     Columns columns(children().size());
@@ -54,10 +53,8 @@ StatusOr<ColumnPtr> ArrowFunctionCallExpr::evaluate_checked(ExprContext* context
         return _call_stub_ctx->stubs.evaluate(
                 driver_id, [&](int32_t id) { return _build_stub(id, function_context); }, args, rows);
     };
-    if (_strict) {
-        return call_strict_udf(_type, columns, num_rows, call);
-    }
-    return call(columns, num_rows);
+    ASSIGN_OR_RETURN(auto rows, _null_policy.select_rows(columns, num_rows));
+    return call_scalar_udf(rows, _type, columns, call);
 }
 
 Status ArrowFunctionCallExpr::prepare(RuntimeState* state, ExprContext* context) {
