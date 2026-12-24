@@ -48,9 +48,9 @@ import java.util.stream.Collectors;
  * proves each of them true or false for every row of the manifest, which is counted whole or not at all.
  * <p>
  * Accepted: a comparison (=, <, <=, >, >=) of a column with a constant, an IN list of constants, or IS [NOT] NULL, on
- * a column identity-partitioned in every partition spec, which the Iceberg converter takes strictly. Left to the
- * optimizer for now: an OR, a cast (of a string partition column), a range on a transformed column (interpolated
- * before), a NOT IN, a function.
+ * a column identity-partitioned in every partition spec, which the Iceberg converter takes strictly; and a comparison of
+ * such a STRING column cast to DATE or DATETIME ({@link IcebergStringDateConjunct}). Left to the optimizer for now: an
+ * OR, any other cast, a range on a transformed column (interpolated before), a NOT IN, a function.
  * <p>
  * A manifest is decided when the conjunct cannot match it (the inclusive manifest evaluator), or its summary of the
  * column holds one value (with or without NULLs the conjunct treats alike), or a range whose both ends a range
@@ -70,15 +70,19 @@ public final class IcebergManifestConjuncts {
     private final List<Boolean> convex;
     // whether the conjunct keeps a NULL: only IS NULL does (a comparison or IN with NULL is not true)
     private final List<Boolean> keepsNull;
+    // the comparisons of a STRING column cast to a date, whose expression is null; null for the others
+    private final List<IcebergStringDateConjunct> stringDates;
 
     private IcebergManifestConjuncts(org.apache.iceberg.Table nativeTable, List<Expression> expressions,
-                                     List<String> columns, List<Boolean> convex, List<Boolean> keepsNull) {
+                                     List<String> columns, List<Boolean> convex, List<Boolean> keepsNull,
+                                     List<IcebergStringDateConjunct> stringDates) {
         this.nativeTable = nativeTable;
         this.schema = nativeTable.schema();
         this.expressions = expressions;
         this.columns = columns;
         this.convex = convex;
         this.keepsNull = keepsNull;
+        this.stringDates = stringDates;
     }
 
     /** The conjuncts a manifest-list count of the table accepts. */
@@ -101,15 +105,15 @@ public final class IcebergManifestConjuncts {
                 new ScalarOperatorToIcebergExpr.IcebergContext(nativeTable.schema().asStruct());
         ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
         return conjuncts.stream()
-                .filter(IcebergManifestConjuncts::isAcceptedShape)
+                .filter(conjunct -> isAcceptedShape(conjunct) || IcebergStringDateConjunct.of(conjunct) != null)
                 .filter(conjunct -> {
                     IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
                             IcebergPartitionPredicates.classify(conjunct, table, identityInEverySpec,
                                     partitionSourceColumns);
-                    return partitionConjunct.name() != null && partitionConjunct.bareColumn()
-                            && partitionConjunct.identityInEverySpec();
+                    return partitionConjunct.name() != null && partitionConjunct.identityInEverySpec();
                 })
-                .filter(conjunct -> converter.convertStrict(List.of(conjunct), context) != null)
+                .filter(conjunct -> IcebergStringDateConjunct.of(conjunct) != null
+                        || converter.convertStrict(List.of(conjunct), context) != null)
                 .collect(Collectors.toList());
     }
 
@@ -142,13 +146,16 @@ public final class IcebergManifestConjuncts {
         List<String> columns = new ArrayList<>();
         List<Boolean> convex = new ArrayList<>();
         List<Boolean> keepsNull = new ArrayList<>();
+        List<IcebergStringDateConjunct> stringDates = new ArrayList<>();
         for (ScalarOperator conjunct : accepted) {
-            expressions.add(converter.convertStrict(List.of(conjunct), context));
-            columns.add(((ColumnRefOperator) conjunct.getChild(0)).getName());
+            IcebergStringDateConjunct stringDate = IcebergStringDateConjunct.of(conjunct);
+            stringDates.add(stringDate);
+            expressions.add(stringDate != null ? null : converter.convertStrict(List.of(conjunct), context));
+            columns.add((stringDate != null ? stringDate.column() : (ColumnRefOperator) conjunct.getChild(0)).getName());
             convex.add(isConvex(conjunct));
             keepsNull.add(conjunct instanceof IsNullPredicateOperator isNull && !isNull.isNotNull());
         }
-        return new IcebergManifestConjuncts(nativeTable, expressions, columns, convex, keepsNull);
+        return new IcebergManifestConjuncts(nativeTable, expressions, columns, convex, keepsNull, stringDates);
     }
 
     // `column op constant`, `column IN (constants)`, `column IS [NOT] NULL`
@@ -196,7 +203,8 @@ public final class IcebergManifestConjuncts {
             return Truth.UNKNOWN;
         }
         Expression expression = expressions.get(conjunct);
-        if (!ManifestEvaluator.forRowFilter(expression, spec, false).eval(manifest)) {
+        IcebergStringDateConjunct stringDate = stringDates.get(conjunct);
+        if (stringDate == null && !ManifestEvaluator.forRowFilter(expression, spec, false).eval(manifest)) {
             return Truth.FALSE;
         }
         int position = identityPosition(spec, columns.get(conjunct));
@@ -208,6 +216,9 @@ public final class IcebergManifestConjuncts {
         Boolean containsNull = summary.containsNull();
         if (containsNull == null || Boolean.TRUE.equals(summary.containsNaN())) {
             return Truth.UNKNOWN;
+        }
+        if (stringDate != null) {
+            return truth(stringDate, spec.partitionType().fields().get(position).type(), summary);
         }
         Types.StructType partitionType = spec.partitionType();
         Evaluator evaluator = new Evaluator(partitionType, Projections.inclusive(spec, false).project(expression),
@@ -237,6 +248,32 @@ public final class IcebergManifestConjuncts {
             return Truth.TRUE;
         }
         return Truth.UNKNOWN;
+    }
+
+    // As above for a STRING column cast to a date. The bounds are in string order, which is the order of the dates when
+    // the values have one format; bounds of different lengths show they do not.
+    private static Truth truth(IcebergStringDateConjunct conjunct, Type type, ManifestFile.PartitionFieldSummary summary) {
+        ByteBuffer lower = summary.lowerBound();
+        ByteBuffer upper = summary.upperBound();
+        if (lower == null && upper == null) {
+            // no non-NULL value: only NULLs, or no row
+            return summary.containsNull() ? Truth.FALSE : Truth.TRUE;
+        }
+        if (lower == null || upper == null) {
+            return Truth.UNKNOWN;
+        }
+        Integer low = conjunct.compare(Conversions.fromByteBuffer(type, lower));
+        Integer high = conjunct.compare(Conversions.fromByteBuffer(type, upper));
+        if (low == null || high == null || lower.remaining() != upper.remaining()) {
+            return Truth.UNKNOWN;
+        }
+        boolean oneValue = lower.equals(upper);
+        if (!conjunct.keeps(low) && !conjunct.keeps(high)
+                && (oneValue || conjunct.op().isRange() || low > 0 || high < 0)) {
+            return Truth.FALSE;
+        }
+        return conjunct.keeps(low) && conjunct.keeps(high) && (oneValue || conjunct.op().isRange())
+                && !summary.containsNull() ? Truth.TRUE : Truth.UNKNOWN;
     }
 
     // The position in the spec's partition tuple of the identity field of the column; -1 when there is none.

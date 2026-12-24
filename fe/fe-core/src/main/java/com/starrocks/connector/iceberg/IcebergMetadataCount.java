@@ -116,8 +116,12 @@ final class IcebergMetadataCount {
                  long units, long keptUnits) {
     }
 
-    /** A partition conjunct the count may own, with its Iceberg expression (NULLs dropped) and its key. */
-    record Candidate(ScalarOperator conjunct, Expression expression, String key, boolean range, int fieldId) {
+    /**
+     * A partition conjunct the count may own, with its Iceberg expression (NULLs dropped) and its key; or the comparison
+     * of a STRING column cast to a date, which has no Iceberg expression (always true here).
+     */
+    record Candidate(ScalarOperator conjunct, Expression expression, String key, boolean range, int fieldId,
+                     IcebergStringDateConjunct stringDate) {
     }
 
     private IcebergMetadataCount() {
@@ -285,7 +289,8 @@ final class IcebergMetadataCount {
     }
 
     // The partition conjuncts the count may own: those on partition source columns that partition values resolve and
-    // the Iceberg converter takes strictly. A read on a historical schema owns none.
+    // the Iceberg converter takes strictly, and the comparisons of a STRING one cast to a date. A read on a historical
+    // schema owns none.
     static List<Candidate> candidates(ScanStatsRequest request, IcebergTable table) {
         if (request.predicate() == null) {
             return List.of();
@@ -305,6 +310,15 @@ final class IcebergMetadataCount {
         for (ScalarOperator conjunct : Utils.extractConjuncts(request.predicate())) {
             IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
                     IcebergPartitionPredicates.classify(conjunct, table, null, partitionColumns);
+            IcebergStringDateConjunct stringDate = IcebergStringDateConjunct.of(conjunct);
+            if (stringDate != null && partitionConjunct.onSourceColumns()) {
+                Types.NestedField source = schema.caseInsensitiveFindField(stringDate.column().getName());
+                if (source != null && keys.add(stringDate.key())) {
+                    candidates.add(new Candidate(conjunct, org.apache.iceberg.expressions.Expressions.alwaysTrue(),
+                            stringDate.key(), false, source.fieldId(), stringDate));
+                }
+                continue;
+            }
             if (!partitionConjunct.onSourceColumns() || !partitionConjunct.resolvedByPartitionValues()) {
                 continue;
             }
@@ -333,7 +347,7 @@ final class IcebergMetadataCount {
             Types.NestedField field = conjunct.getChildren().isEmpty()
                     || !(conjunct.getChild(0) instanceof ColumnRefOperator column)
                     ? null : schema.caseInsensitiveFindField(column.getName());
-            candidates.add(new Candidate(conjunct, converted, key, range, field == null ? -1 : field.fieldId()));
+            candidates.add(new Candidate(conjunct, converted, key, range, field == null ? -1 : field.fieldId(), null));
         }
         return candidates;
     }
@@ -408,6 +422,11 @@ final class IcebergMetadataCount {
         // whether a partly kept partition can be interpolated: a range on a column the spec has the range of
         final boolean[] interpolable;
         final List<Integer> sources;
+        // the comparisons of a STRING column cast to a date (null for the others), the position of the column's identity
+        // field (-1 without one), and the shares by value: a value repeats over the other partition fields
+        final IcebergStringDateConjunct[] stringDates;
+        final int[] stringDatePositions;
+        final List<Map<Object, Double>> stringDateShares = new ArrayList<>();
 
         SpecEvaluators(PartitionSpec spec, List<Candidate> candidates) {
             this.spec = spec;
@@ -417,7 +436,12 @@ final class IcebergMetadataCount {
             residuals = new ResidualEvaluator[n];
             interpolable = new boolean[n];
             sources = IcebergPartitionSummary.rangeSources(spec);
+            stringDates = new IcebergStringDateConjunct[n];
+            stringDatePositions = new int[n];
             for (int i = 0; i < n; i++) {
+                stringDates[i] = candidates.get(i).stringDate();
+                stringDatePositions[i] = identityPosition(spec, candidates.get(i).fieldId());
+                stringDateShares.add(new HashMap<>());
                 Expression expression = candidates.get(i).expression();
                 inclusive[i] = new Evaluator(spec.partitionType(),
                         Projections.inclusive(spec, true).project(expression), true);
@@ -431,6 +455,9 @@ final class IcebergMetadataCount {
         // of the partition's range otherwise, NaN when it cannot be interpolated.
         double fraction(int i, StructLike partition, IcebergPartitionSummary.Counts counts, Expression expression,
                         Set<Integer> interpolatedFieldIds) {
+            if (stringDates[i] != null) {
+                return stringDateShare(i, partition);
+            }
             if (!inclusive[i].eval(partition)) {
                 return 0;
             }
@@ -445,6 +472,31 @@ final class IcebergMetadataCount {
             }
             return IcebergRangeFraction.of(residuals[i].residualFor(partition),
                     partitionFile(spec, sources, partition, counts), spec, interpolatedFieldIds);
+        }
+
+        // 0 or 1 by the partition's value of the column, NaN when the spec or the value does not tell.
+        private double stringDateShare(int i, StructLike partition) {
+            if (stringDatePositions[i] < 0) {
+                return Double.NaN;
+            }
+            Object value = partition.get(stringDatePositions[i], Object.class);
+            if (value == null) {
+                return 0;
+            }
+            return stringDateShares.get(i).computeIfAbsent(value, v -> {
+                Integer compared = stringDates[i].compare(v);
+                return compared == null ? Double.NaN : stringDates[i].keeps(compared) ? 1.0 : 0.0;
+            });
+        }
+
+        private static int identityPosition(PartitionSpec spec, int fieldId) {
+            List<PartitionField> fields = spec.fields();
+            for (int p = 0; p < fields.size(); p++) {
+                if (fields.get(p).sourceId() == fieldId && fields.get(p).transform().isIdentity()) {
+                    return p;
+                }
+            }
+            return -1;
         }
 
         // The share of the partition's rows several ranges on one column keep together, each keeping it in part.

@@ -35,15 +35,15 @@ set enable_query_trigger_analyze = false;
 drop stats t_card;
 -- result:
 -- !result
-function: assert_explain_costs_cardinality_between("select * from t_card where c2 = cast('2020-06-15' as date) - interval 1 day", 15, 45)
+function: assert_explain_costs_contains("select * from t_card where c2 = cast('2020-06-15' as date) - interval 1 day", "cardinality=17")
 -- result:
 None
 -- !result
-function: assert_explain_costs_cardinality_between("select * from t_card where c2 = cast('2020-06-21' as date) + interval 1 day", 15, 45)
+function: assert_explain_costs_contains("select * from t_card where c2 = cast('2020-06-21' as date) + interval 1 day", "cardinality=23")
 -- result:
 None
 -- !result
-function: assert_explain_costs_cardinality_between("select * from t_card where c2 = date_sub(cast('2020-06-15' as date), interval 1 day)", 15, 45)
+function: assert_explain_costs_contains("select * from t_card where c2 = date_sub(cast('2020-06-15' as date), interval 1 day)", "cardinality=17")
 -- result:
 None
 -- !result

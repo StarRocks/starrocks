@@ -292,14 +292,29 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             predicate = ScanStatisticsPredicates.estimated(scanTable, predicate);
         }
         Statistics inputStatistics = context.getStatistics();
+        double inputRowCount = inputStatistics == null ? Double.NaN : inputStatistics.getOutputRowCount();
+        ScalarOperator predicateForEstimate = predicate;
+        List<ColumnRefOperator> subfieldRefs = List.of();
         if (scanTable != null && inputStatistics != null) {
-            inputStatistics = withPredicateSubfieldStatistics(node, scanTable, predicate, inputStatistics);
+            SubfieldPredicate subfieldPredicate =
+                    withPredicateSubfieldStatistics(node, scanTable, predicate, inputStatistics);
+            predicateForEstimate = subfieldPredicate.predicate();
+            inputStatistics = subfieldPredicate.statistics();
+            subfieldRefs = subfieldPredicate.refs();
         }
         // a scan's statistics may already include some conjuncts of its predicate (ScanPredicateStatistics)
-        Statistics statistics = scanPredicateStatistics().estimate(predicate, node, inputStatistics,
+        Statistics statistics = scanPredicateStatistics().estimate(predicateForEstimate, node, inputStatistics,
                 predicateEstimated);
+        if (!subfieldRefs.isEmpty()) {
+            Statistics.Builder stripped = Statistics.buildFrom(statistics);
+            subfieldRefs.forEach(stripped::removeColumnStatistic);
+            statistics = stripped.build();
+        }
 
         Statistics.Builder statisticsBuilder = Statistics.buildFrom(statistics);
+        if (scanTable != null) {
+            statisticsBuilder.setOutputRowCountBeforePredicate(inputRowCount);
+        }
         if (limit != Operator.DEFAULT_LIMIT && limit < statistics.getOutputRowCount()) {
             statisticsBuilder.setOutputRowCount(limit);
         }
@@ -374,12 +389,14 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     }
 
     // A scan predicate on a subfield path of an external table (s.a = 1) is estimated with the statistics collected
-    // for the path, read the same way as for a path the scan projects (addSubFiledStatistics). Paths without
-    // statistics stay unknown.
-    private Statistics withPredicateSubfieldStatistics(Operator scan, Table table, ScalarOperator predicate,
-                                                       Statistics statistics) {
+    // for the path, read the same way as for a path the scan projects (addSubFiledStatistics). Each path with
+    // statistics is bound to a temporary column ref for the estimate, so conjuncts on the path refine its statistic
+    // one after another as they do for a table column, and IS NULL / IN lists use it too. Paths without statistics
+    // stay unknown. The temporary refs are removed from the estimated statistics afterwards.
+    private SubfieldPredicate withPredicateSubfieldStatistics(Operator scan, Table table, ScalarOperator predicate,
+                                                               Statistics statistics) {
         if (predicate == null || table.isNativeTableOrMaterializedView()) {
-            return statistics;
+            return new SubfieldPredicate(predicate, statistics, List.of());
         }
         Map<SubfieldOperator, String> paths = Maps.newLinkedHashMap();
         for (SubfieldOperator subfield : Utils.collect(predicate, SubfieldOperator.class)) {
@@ -390,22 +407,47 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         }
         // ask the connector only about a scan that filters on a path: most scans do not
         if (paths.isEmpty() || !analyzedStatisticsDescribeScan(scan, table)) {
-            return statistics;
+            return new SubfieldPredicate(predicate, statistics, List.of());
         }
         List<SubfieldOperator> subfields = new ArrayList<>(paths.keySet());
         // without auto collection, a path's statistics are read only if an explicit ANALYZE collected them
         List<ColumnStatistic> pathStatistics = loadSubfieldStatistics(table, new ArrayList<>(paths.values()),
                 Config.enable_external_subfield_statistics_auto_collection, statistics.getOutputRowCount());
         Map<SubfieldOperator, ColumnStatistic> known = Maps.newHashMap();
+        Map<SubfieldOperator, ColumnRefOperator> refs = Maps.newHashMap();
+        Statistics.Builder withPaths = Statistics.buildFrom(statistics);
         for (int i = 0; i < subfields.size(); i++) {
-            if (!pathStatistics.get(i).isUnknown()) {
-                known.put(subfields.get(i), pathStatistics.get(i));
+            ColumnStatistic pathStatistic = pathStatistics.get(i);
+            if (pathStatistic.isUnknown()) {
+                continue;
             }
+            SubfieldOperator subfield = subfields.get(i);
+            ColumnRefOperator ref = new ColumnRefOperator(SUBFIELD_STATISTICS_REF_ID_BASE + refs.size(),
+                    subfield.getType(), paths.get(subfield), subfield.isNullable());
+            known.put(subfield, pathStatistic);
+            refs.put(subfield, ref);
+            withPaths.addColumnStatistic(ref, pathStatistic);
         }
-        if (known.isEmpty()) {
-            return statistics;
+        if (refs.isEmpty()) {
+            return new SubfieldPredicate(predicate, statistics, List.of());
         }
-        return Statistics.buildFrom(statistics).setSubfieldStatistics(known).build();
+        ScalarOperator rewritten = predicate.accept(new BaseScalarOperatorShuttle() {
+            @Override
+            public ScalarOperator visitSubfield(SubfieldOperator operator, Void context) {
+                ColumnRefOperator ref = refs.get(operator);
+                return ref != null ? ref : super.visitSubfield(operator, context);
+            }
+        }, null);
+        return new SubfieldPredicate(rewritten, withPaths.setSubfieldStatistics(known).build(),
+                new ArrayList<>(refs.values()));
+    }
+
+    // Column ref ids of the temporary refs a subfield path's statistic is bound to during a scan predicate estimate;
+    // well above any id a query's column refs take.
+    private static final int SUBFIELD_STATISTICS_REF_ID_BASE = 1 << 30;
+
+    private record SubfieldPredicate(ScalarOperator predicate, Statistics statistics,
+                                     List<ColumnRefOperator> refs) {
     }
 
     // A path the scan both filters on and projects (select s.a ... where s.a > 10) leaves the scan with the path's
@@ -445,6 +487,13 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             ColumnStatistic narrowed = PredicateStatisticsCalculator
                     .statisticsCalculate(Utils.compoundAnd(onPath), alone).getColumnStatistic(ref);
             if (narrowed != null) {
+                double finalRows = statisticsBuilder.getOutputRowCount();
+                if (!Double.isNaN(finalRows) && !Double.isNaN(narrowed.getDistinctValuesCount())) {
+                    // other conjuncts or a LIMIT may leave fewer rows than the path's own predicate would keep
+                    narrowed = ColumnStatistic.buildFrom(narrowed)
+                            .setDistinctValuesCount(Math.min(narrowed.getDistinctValuesCount(),
+                                    Math.max(1, finalRows))).build();
+                }
                 statisticsBuilder.addColumnStatistic(ref, narrowed);
             }
         }
@@ -1418,8 +1467,10 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                     Map<ColumnRefOperator, SubfieldOperator> path = ImmutableMap.of(requiredColumnRefOperator,
                             subfieldOperator);
                     double rows = inputStatistics.getOutputRowCount();
+                    double beforePredicateRows = inputStatistics.getOutputRowCountBeforePredicate();
                     addSubFiledStatistics(child, path, Double.NaN, builder);
-                    narrowProjectedSubfieldStatistics(child.getPredicate(), path, rows, builder);
+                    narrowProjectedSubfieldStatistics(child.getPredicate(), path,
+                            Double.isNaN(beforePredicateRows) ? rows : beforePredicateRows, builder);
                     ColumnStatistic projected = builder.build().getColumnStatistic(requiredColumnRefOperator);
                     if (projected != null && projected.getHistogram() != null
                             && !(child instanceof LogicalScanOperator logicalScan ? logicalScan.getTable()
