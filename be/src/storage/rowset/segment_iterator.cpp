@@ -4311,6 +4311,13 @@ Status SegmentIterator::_apply_del_vector() {
     SCOPED_RAW_TIMER(&_opts.stats->del_vector_apply_ns);
     RETURN_IF(_scan_range.empty(), Status::OK());
     if (_opts.is_primary_keys && _opts.version > 0 && _del_vec && !_del_vec->empty()) {
+        // A segment answered by its own vector index search folds the delete vector into the search filter; only
+        // the rows the search returns are read, so the live rows never become ranges. Not when the delete vector
+        // goes before the index filters, which would then see the deleted rows.
+        if (config::apply_del_vec_after_all_index_filter && _vector_index_evaluator != nullptr &&
+            _vector_index_evaluator->take_delete_vector(_del_vec->roaring())) {
+            return Status::OK();
+        }
         Roaring row_bitmap = range2roaring(_scan_range);
         size_t input_rows = row_bitmap.cardinality();
         row_bitmap -= *(_del_vec->roaring());

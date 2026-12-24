@@ -301,6 +301,15 @@ This topic introduces the following types of BE configurations:
 - Description: Whether to enable memory cache for ordinal index. Ordinal index is a mapping from row IDs to data page positions, and it can be used to accelerate scans.
 - Introduced in: -
 
+### enable_roaring_container_walk
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to convert a Roaring Bitmap to row ranges by reading the CRoaring containers directly. Scans perform this conversion when they apply the delete vector of a Primary Key table and when they read the rows matched by a bitmap, inverted, or vector index. When enabled, the conversion reads each container (runs, arrays, or bitset words) instead of decoding every row, which reduces the CPU cost of scanning segments that have deleted rows. When set to `false`, the conversion falls back to the public iterator of CRoaring, which returns the same rows but decodes them one by one. Set this item to `false` only if the container walk is suspected to return wrong rows, for example after CRoaring is upgraded.
+- Introduced in: -
+
 ### enable_spill_sort_events
 
 - Default: false
