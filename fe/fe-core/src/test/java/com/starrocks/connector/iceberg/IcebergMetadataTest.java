@@ -3152,8 +3152,8 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertEquals(3.0, manifestPrunedRowCount(metadata, icebergTable, table, k2Eq("2020-06-14")), 0.001);
         // A value outside every partition -> both manifests pruned -> floor of 1.
         Assertions.assertEquals(1.0, manifestPrunedRowCount(metadata, icebergTable, table, k2Eq("2019-01-01")), 0.001);
-        // A cast of the string partition column is not accepted: the count is the whole table.
-        Assertions.assertEquals(7.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2020, 6, 14)), 0.001);
+        // A cast of the string partition column to a date is decided on the partition values.
+        Assertions.assertEquals(3.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2020, 6, 14)), 0.001);
     }
 
     @Test

@@ -21,6 +21,7 @@ import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.EsTable;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.KuduTable;
 import com.starrocks.catalog.OlapTable;
@@ -34,6 +35,7 @@ import com.starrocks.connector.CatalogConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.hive.HiveMetadata;
+import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.connector.iceberg.IcebergManifestConjuncts;
 import com.starrocks.connector.informationschema.InformationSchemaMetadata;
 import com.starrocks.connector.metadata.MetadataTable;
@@ -90,6 +92,7 @@ import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
+import com.starrocks.sql.optimizer.rewrite.OptOlapPartitionPruner;
 import com.starrocks.sql.optimizer.rule.transformation.DeriveRangeJoinPredicateRule;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.statistic.StatisticUtils;
@@ -592,6 +595,189 @@ public class StatisticsCalculatorTest {
         }
     }
 
+    private static HiveTable hiveStructTable() {
+        List<Column> columns = new ArrayList<>();
+        columns.add(new Column("s", new StructType(new ArrayList<>(List.of(new StructField("n", IntegerType.BIGINT)))),
+                true));
+        columns.add(new Column("id", IntegerType.INT, true));
+        List<String> dataColumnNames = columns.stream().map(Column::getName).collect(Collectors.toList());
+        return new HiveTable(91001L, "subfield_stats_t", columns, "test_resource", "subfield_stats_catalog",
+                "test_db", "subfield_stats_t", "hdfs://path", "", 0L, new ArrayList<>(), dataColumnNames,
+                new HashMap<>(), new HashMap<>(), HiveStorageFormat.PARQUET, HiveTable.HiveTableType.EXTERNAL_TABLE);
+    }
+
+    private static StatisticStorage installHiveStructStatsMock(ColumnStatistic pathStatistic) {
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
+                                                 Map<ColumnRefOperator, Column> columns,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate,
+                                                 long limit, TvrVersionRange version) {
+                Statistics.Builder builder = Statistics.builder().setOutputRowCount(1_000_000)
+                        .setStatsSource(Statistics.StatsSource.ANALYZE);
+                columns.forEach((ref, column) -> builder.addColumnStatistic(ref,
+                        column.getName().equals("s")
+                                ? new ColumnStatistic(0, 1_000_000, 0.5, 8, 1000)
+                                : new ColumnStatistic(0, 1_000_000, 0.0, 4, 1_000_000)));
+                return builder.build();
+            }
+        };
+        GlobalStateMgr globalStateMgr = connectContext.getGlobalStateMgr();
+        StatisticStorage originalStorage = globalStateMgr.getStatisticStorage();
+        globalStateMgr.setStatisticStorage(new EmptyStatisticStorage() {
+            @Override
+            public List<ConnectorTableColumnStats> getConnectorTableStatistics(Table table, List<String> columns,
+                                                                               boolean queryTriggerAnalyzeEnabled) {
+                return columns.stream().map(column -> new ConnectorTableColumnStats(
+                                "s.n".equals(column) ? pathStatistic : ColumnStatistic.unknown(), 1_000_000L, "t"))
+                        .collect(Collectors.toList());
+            }
+        });
+        return originalStorage;
+    }
+
+    private static LogicalHiveScanOperator hiveStructScan(HiveTable table, ColumnRefOperator structRef,
+                                                          ScalarOperator predicate) {
+        Map<ColumnRefOperator, Column> refToColumn = Maps.newHashMap();
+        Map<Column, ColumnRefOperator> columnToRef = Maps.newHashMap();
+        Column structColumn = table.getColumn("s");
+        Column idColumn = table.getColumn("id");
+        ColumnRefOperator idRef = new ColumnRefOperator(2, idColumn.getType(), "id", true);
+        refToColumn.put(structRef, structColumn);
+        refToColumn.put(idRef, idColumn);
+        columnToRef.put(structColumn, structRef);
+        columnToRef.put(idColumn, idRef);
+        return new LogicalHiveScanOperator(table, refToColumn, columnToRef, -1, predicate);
+    }
+
+    private static Statistics estimateHiveStructScan(HiveTable table, ScalarOperator predicate,
+                                                     ColumnStatistic pathStatistic) {
+        ColumnRefOperator structRef = new ColumnRefOperator(1, table.getColumn("s").getType(), "s", true);
+        LogicalHiveScanOperator scan = hiveStructScan(table, structRef, predicate);
+        StatisticStorage originalStorage = installHiveStructStatsMock(pathStatistic);
+        try {
+            GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+            groupExpression.setGroup(new Group(0));
+            ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+            new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+            return expressionContext.getStatistics();
+        } finally {
+            connectContext.getGlobalStateMgr().setStatisticStorage(originalStorage);
+        }
+    }
+
+    @Test
+    public void testExternalSubfieldRangeConjunctsRefineEachOther() {
+        HiveTable table = hiveStructTable();
+        ColumnRefOperator structRef = new ColumnRefOperator(1, table.getColumn("s").getType(), "s", true);
+        SubfieldOperator n = new SubfieldOperator(structRef, IntegerType.BIGINT, List.of("n"));
+        ScalarOperator predicate = Utils.compoundAnd(
+                new BinaryPredicateOperator(BinaryType.GT, n, ConstantOperator.createBigint(499_000)),
+                new BinaryPredicateOperator(BinaryType.LT, n, ConstantOperator.createBigint(501_000)));
+        Statistics statistics = estimateHiveStructScan(table, predicate,
+                new ColumnStatistic(0, 1_000_000, 0.0, 8, 1_000_000));
+
+        Assertions.assertEquals(2_000, statistics.getOutputRowCount(), 2.0);
+        Assertions.assertEquals(Set.of(1, 2),
+                statistics.getColumnStatistics().keySet().stream().map(ColumnRefOperator::getId)
+                        .collect(Collectors.toSet()));
+    }
+
+    @Test
+    public void testExternalSubfieldIsNullUsesPathNullFraction() {
+        HiveTable table = hiveStructTable();
+        ColumnRefOperator structRef = new ColumnRefOperator(1, table.getColumn("s").getType(), "s", true);
+        SubfieldOperator n = new SubfieldOperator(structRef, IntegerType.BIGINT, List.of("n"));
+        Statistics statistics = estimateHiveStructScan(table, new IsNullPredicateOperator(false, n),
+                new ColumnStatistic(0, 1_000_000, 0.1, 8, 100));
+
+        Assertions.assertEquals(100_000, statistics.getOutputRowCount(), 1.0);
+    }
+
+    @Test
+    public void testExternalSubfieldInListUsesPathNdv() {
+        HiveTable table = hiveStructTable();
+        ColumnRefOperator structRef = new ColumnRefOperator(1, table.getColumn("s").getType(), "s", true);
+        SubfieldOperator n = new SubfieldOperator(structRef, IntegerType.BIGINT, List.of("n"));
+        ScalarOperator predicate = new InPredicateOperator(false, n, ConstantOperator.createBigint(10),
+                ConstantOperator.createBigint(20));
+        Statistics statistics = estimateHiveStructScan(table, predicate,
+                new ColumnStatistic(0, 1000, 0.0, 8, 100));
+
+        Assertions.assertEquals(20_000, statistics.getOutputRowCount(), 1.0);
+    }
+
+    @Test
+    public void testProjectedSubfieldNdvCappedAtFinalRows() {
+        HiveTable table = hiveStructTable();
+        ColumnRefOperator structRef = new ColumnRefOperator(1, table.getColumn("s").getType(), "s", true);
+        ColumnRefOperator idRef = new ColumnRefOperator(2, table.getColumn("id").getType(), "id", true);
+        SubfieldOperator n = new SubfieldOperator(structRef, IntegerType.BIGINT, List.of("n"));
+        // the path predicate alone keeps half the table, the id filter leaves only about 500 rows
+        ScalarOperator predicate = Utils.compoundAnd(
+                new BinaryPredicateOperator(BinaryType.GT, n, ConstantOperator.createBigint(500_000)),
+                new BinaryPredicateOperator(BinaryType.LT, idRef, ConstantOperator.createInt(1000)));
+        LogicalHiveScanOperator scan = hiveStructScan(table, structRef, predicate);
+        ColumnRefOperator outputRef = new ColumnRefOperator(3, IntegerType.BIGINT, "n", true);
+        OptExpression scanExpression = OptExpression.create(scan);
+        OptExpression projectExpression = OptExpression.create(
+                new LogicalProjectOperator(ImmutableMap.of(outputRef, n)), scanExpression);
+
+        StatisticStorage originalStorage = installHiveStructStatsMock(
+                new ColumnStatistic(0, 1_000_000, 0.0, 8, 1_000_000));
+        try {
+            GroupExpression scanGroup = new GroupExpression(scan, Lists.newArrayList());
+            scanGroup.setGroup(new Group(0));
+            ExpressionContext scanContext = new ExpressionContext(scanGroup);
+            new StatisticsCalculator(scanContext, columnRefFactory, optimizerContext).estimatorStats();
+            double scanRows = scanContext.getStatistics().getOutputRowCount();
+            Assertions.assertEquals(500, scanRows, 1.0);
+            scanExpression.setStatistics(scanContext.getStatistics());
+
+            ExpressionContext projectContext = new ExpressionContext(projectExpression);
+            new StatisticsCalculator(projectContext, columnRefFactory, optimizerContext).estimatorStats();
+            ColumnStatistic projected = projectContext.getStatistics().getColumnStatistic(outputRef);
+            Assertions.assertTrue(projected.getDistinctValuesCount() <= scanRows,
+                    "ndv " + projected.getDistinctValuesCount() + " over rows " + scanRows);
+            Assertions.assertEquals(500, projected.getDistinctValuesCount(), 1.0);
+        } finally {
+            connectContext.getGlobalStateMgr().setStatisticStorage(originalStorage);
+        }
+    }
+
+    @Test
+    public void testProjectedSubfieldNarrowedWithPreFilterRows() {
+        HiveTable table = hiveStructTable();
+        ColumnRefOperator structRef = new ColumnRefOperator(1, table.getColumn("s").getType(), "s", true);
+        SubfieldOperator n = new SubfieldOperator(structRef, IntegerType.BIGINT, List.of("n"));
+        ScalarOperator predicate = new BinaryPredicateOperator(BinaryType.GT, n,
+                ConstantOperator.createBigint(500_000));
+        LogicalHiveScanOperator scan = hiveStructScan(table, structRef, predicate);
+        ColumnRefOperator outputRef = new ColumnRefOperator(3, IntegerType.BIGINT, "n", true);
+        OptExpression scanExpression = OptExpression.create(scan);
+        OptExpression projectExpression = OptExpression.create(
+                new LogicalProjectOperator(ImmutableMap.of(outputRef, n)), scanExpression);
+
+        StatisticStorage originalStorage = installHiveStructStatsMock(
+                new ColumnStatistic(0, 1_000_000, 0.0, 8, 1_000_000));
+        try {
+            GroupExpression scanGroup = new GroupExpression(scan, Lists.newArrayList());
+            scanGroup.setGroup(new Group(0));
+            ExpressionContext scanContext = new ExpressionContext(scanGroup);
+            new StatisticsCalculator(scanContext, columnRefFactory, optimizerContext).estimatorStats();
+            Assertions.assertEquals(500_000, scanContext.getStatistics().getOutputRowCount(), 1.0);
+            scanExpression.setStatistics(scanContext.getStatistics());
+
+            ExpressionContext projectContext = new ExpressionContext(projectExpression);
+            new StatisticsCalculator(projectContext, columnRefFactory, optimizerContext).estimatorStats();
+            Statistics statistics = projectContext.getStatistics();
+            Assertions.assertEquals(500_000, statistics.getOutputRowCount(), 1.0);
+            Assertions.assertEquals(500_000, statistics.getColumnStatistic(outputRef).getDistinctValuesCount(), 1.0);
+        } finally {
+            connectContext.getGlobalStateMgr().setStatisticStorage(originalStorage);
+        }
+    }
+
     @Test
     public void testLogicalIcebergTableScan() {
         GlobalStateMgr globalStateMgr = connectContext.getGlobalStateMgr();
@@ -927,6 +1113,70 @@ public class StatisticsCalculatorTest {
     }
 
     @Test
+    public void testListPartitionCompoundPredicateIsNotAppliedTwice() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE `test_list_partition_or` (\n" +
+                "  `k1` int NOT NULL,\n" +
+                "  `v1` int NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k1`)\n" +
+                "PARTITION BY LIST (k1) (\n" +
+                "PARTITION p1 VALUES IN (\"1\"),\n" +
+                "PARTITION p2 VALUES IN (\"2\"),\n" +
+                "PARTITION p3 VALUES IN (\"3\"),\n" +
+                "PARTITION p4 VALUES IN (\"4\")\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        OlapTable table = (OlapTable) connectContext.getGlobalStateMgr().getLocalMetastore()
+                .getDb("statistics_test").getTable("test_list_partition_or");
+        table.getPartitions().forEach(partition -> {
+            partition.getDefaultPhysicalPartition().getLatestBaseIndex().setRowCount(1000);
+            // has data
+            partition.getDefaultPhysicalPartition().setVisibleVersion(2, System.currentTimeMillis());
+            partition.getDefaultPhysicalPartition().setDataVersion(2);
+        });
+        ColumnRefOperator k1 = columnRefFactory.create("k1", IntegerType.INT, false);
+        ColumnRefOperator v1 = columnRefFactory.create("v1", IntegerType.INT, true);
+        ScalarOperator ends = Utils.compoundOr(
+                new BinaryPredicateOperator(BinaryType.LT, k1, ConstantOperator.createInt(2)),
+                new BinaryPredicateOperator(BinaryType.GT, k1, ConstantOperator.createInt(3)));
+        ScalarOperator mixed = Utils.compoundOr(
+                new BinaryPredicateOperator(BinaryType.LT, k1, ConstantOperator.createInt(2)),
+                new BinaryPredicateOperator(BinaryType.GT, v1, ConstantOperator.createInt(3)));
+        LogicalOlapScanOperator olapScan = new LogicalOlapScanOperator(table,
+                ImmutableMap.of(k1, table.getColumn("k1"), v1, table.getColumn("v1")),
+                ImmutableMap.of(table.getColumn("k1"), k1, table.getColumn("v1"), v1), null, -1, ends,
+                table.getBaseIndexMetaId(), null, null, false, Lists.newArrayList(),
+                Lists.newArrayList(), Lists.newArrayList(), false);
+        LogicalOlapScanOperator pruned = OptOlapPartitionPruner.prunePartitions(olapScan);
+        Assertions.assertEquals(Set.of(table.getPartition("p1").getId(), table.getPartition("p4").getId()),
+                Set.copyOf(pruned.getSelectedPartitionId()));
+
+        GroupExpression groupExpression = new GroupExpression(pruned, Lists.newArrayList());
+        groupExpression.setGroup(new Group(0));
+        ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+        StatisticStorage originalStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
+        connectContext.getGlobalStateMgr().setStatisticStorage(new EmptyStatisticStorage() {
+            @Override
+            public List<ColumnStatistic> getColumnStatistics(Table table, List<String> columns) {
+                return columns.stream().map(column -> new ColumnStatistic(1, 4, 0, 4, 4)).collect(Collectors.toList());
+            }
+        });
+        try {
+            new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+        } finally {
+            connectContext.getGlobalStateMgr().setStatisticStorage(originalStorage);
+        }
+        // the two selected partitions hold exactly the rows of the OR
+        Assertions.assertEquals(2000, expressionContext.getStatistics().getOutputRowCount(), 0.001);
+
+        // an OR with a branch on another column prunes nothing and stays in the estimate
+        StatisticsCalculator calculator = new StatisticsCalculator();
+        Assertions.assertEquals(ConstantOperator.TRUE, calculator.removePartitionPredicate(ends, pruned, null));
+        Assertions.assertEquals(mixed, calculator.removePartitionPredicate(mixed, pruned, null));
+    }
+
+    @Test
     public void testAnalyzedPartitionRowsAlreadyDropNulls() {
         LogicalIcebergScanOperator scan = icebergScan("partitioned_db", "t1");
         ColumnRefOperator date = icebergColumn(scan, "date");
@@ -974,18 +1224,18 @@ public class StatisticsCalculatorTest {
                 calculator.removePartitionPredicate(dateEq, identity, icebergCounted(identity, dateEq)));
         // ... but not with statistics that do not come from the planned files
         Assertions.assertEquals(dateEq, calculator.removePartitionPredicate(dateEq, identity, null));
-        // a string-to-temporal cast of it is not accepted by the manifest count, so it stays
+        // so is a comparison of it cast to a date, decided on the partition values
         ScalarOperator castEq = new BinaryPredicateOperator(BinaryType.EQ,
                 new CastOperator(DateType.DATETIME, icebergColumn(identity, "date")),
                 ConstantOperator.createDatetime(LocalDateTime.of(2020, 1, 1, 0, 0)));
-        Assertions.assertEquals(castEq,
+        Assertions.assertEquals(ConstantOperator.TRUE,
                 calculator.removePartitionPredicate(castEq, identity, icebergCounted(identity, castEq)));
-        // shapes the manifest range check cannot prune with (a DATE cast, !=) keep every manifest, so they stay
         ScalarOperator castDateEq = new BinaryPredicateOperator(BinaryType.EQ,
                 new CastOperator(DateType.DATE, icebergColumn(identity, "date")),
                 ConstantOperator.createDate(LocalDateTime.of(2020, 1, 1, 0, 0)));
-        Assertions.assertEquals(castDateEq,
+        Assertions.assertEquals(ConstantOperator.TRUE,
                 calculator.removePartitionPredicate(castDateEq, identity, icebergCounted(identity, castDateEq)));
+        // a shape the count does not decide (!=) keeps every manifest, so it stays
         ScalarOperator castNe = new BinaryPredicateOperator(BinaryType.NE,
                 new CastOperator(DateType.DATETIME, icebergColumn(identity, "date")),
                 ConstantOperator.createDatetime(LocalDateTime.of(2020, 1, 1, 0, 0)));

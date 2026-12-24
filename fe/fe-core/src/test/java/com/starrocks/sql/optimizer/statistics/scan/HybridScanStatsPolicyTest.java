@@ -24,6 +24,7 @@ import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
@@ -252,6 +253,30 @@ public class HybridScanStatsPolicyTest {
         // a count it cannot give: the analyze policy
         sources.count = null;
         assertNotEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testPartitionCountLeavingConjunctFallsBackToPartitionRows() {
+        // A Delta TIMESTAMP partition value that does not bind (UNBOUND) leaves the partition conjunct unapplied in a
+        // PARTITION-granular count, which then counted every partition. The per-partition ANALYZE rows estimate it.
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(3));
+        FakeSources sources = new FakeSources(metadata(true, List.of()));
+        sources.count = Statistics.buildFrom(metadata(true, List.of())).setOutputRowCount(5000).build();
+        sources.partitionRows = 120;
+        ScanStatsResult result = estimate(request(true, eq), sources);
+        assertEquals(120, result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(Statistics.StatsSource.ANALYZE_PARTITIONS, result.scanStatistics().getStatsSource());
+
+        // a count that applied another conjunct is kept with the residual left to the optimizer
+        ScalarOperator day = new BinaryPredicateOperator(BinaryType.GE, TS, ConstantOperator.createInt(3));
+        sources.count = Statistics.buildFrom(metadata(true, List.of(day))).setOutputRowCount(700).build();
+        assertEquals(700, estimate(request(true, Utils.compoundAnd(day, eq)), sources)
+                .scanStatistics().getOutputRowCount(), 0.001);
+        // so is one that is left only an expression over the partition column
+        ScalarOperator expression = new BinaryPredicateOperator(BinaryType.EQ,
+                new CallOperator("abs", IntegerType.INT, List.of(TS)), ConstantOperator.createInt(3));
+        sources.count = Statistics.buildFrom(metadata(true, List.of())).setOutputRowCount(5000).build();
+        assertEquals(5000, estimate(request(true, expression), sources).scanStatistics().getOutputRowCount(), 0.001);
     }
 
     @Test

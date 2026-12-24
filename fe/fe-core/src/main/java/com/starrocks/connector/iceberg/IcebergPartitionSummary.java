@@ -401,7 +401,7 @@ final class IcebergPartitionSummary implements ConnectorMetadataSummary {
                 if (sources.isEmpty() || counts.boundsMissing || fileDeleted >= file.recordCount()) {
                     continue;
                 }
-                addBounds(file, counts, sources, types, comparators);
+                addBounds(file, counts, sources, types, comparators, bytes, maxBytes);
             }
         } catch (IOException e) {
             throw new UncheckedIOException("failed to read manifest " + manifest.path(), e);
@@ -417,12 +417,13 @@ final class IcebergPartitionSummary implements ConnectorMetadataSummary {
             if (value == null) {
                 continue;
             }
-            if (value instanceof CharSequence chars) {
-                total += VARIABLE_VALUE_BYTES + 2L * chars.length();
-            } else if (value instanceof ByteBuffer buffer) {
-                total += VARIABLE_VALUE_BYTES + buffer.remaining();
-            } else if (value instanceof byte[] array) {
-                total += VARIABLE_VALUE_BYTES + array.length;
+            long variable = variableBytes(value);
+            if (variable > 0) {
+                total += variable;
+            } else if (value instanceof Number || value instanceof Character || value instanceof Boolean) {
+                // boxed values: a cached box is a shared singleton with no heap of its own, an allocated one holds a
+                // shell; the first key's value cannot stand for the others
+                total += Estimator.estimate(value);
             } else {
                 if (fixedValueBytes[i] < 0) {
                     fixedValueBytes[i] = Estimator.estimate(value);
@@ -433,6 +434,21 @@ final class IcebergPartitionSummary implements ConnectorMetadataSummary {
         return total;
     }
 
+    // The heap of a variable-length partition value or range bound: the object around its bytes and the bytes; 0
+    // for a fixed-size value.
+    private static long variableBytes(Object value) {
+        if (value instanceof CharSequence chars) {
+            return VARIABLE_VALUE_BYTES + 2L * chars.length();
+        }
+        if (value instanceof ByteBuffer buffer) {
+            return VARIABLE_VALUE_BYTES + buffer.remaining();
+        }
+        if (value instanceof byte[] array) {
+            return VARIABLE_VALUE_BYTES + array.length;
+        }
+        return 0;
+    }
+
     private static void charge(long[] bytes, long more, long maxBytes) {
         bytes[0] += more;
         if (bytes[0] > maxBytes) {
@@ -441,7 +457,7 @@ final class IcebergPartitionSummary implements ConnectorMetadataSummary {
     }
 
     private static void addBounds(DataFile file, Counts counts, List<Integer> sources, List<Type.PrimitiveType> types,
-                                  List<Comparator<Object>> comparators) {
+                                  List<Comparator<Object>> comparators, long[] bytes, long maxBytes) {
         Map<Integer, ByteBuffer> lower = file.lowerBounds();
         Map<Integer, ByteBuffer> upper = file.upperBounds();
         Map<Integer, Long> nulls = file.nullValueCounts();
@@ -464,9 +480,11 @@ final class IcebergPartitionSummary implements ConnectorMetadataSummary {
             Object loValue = Conversions.fromByteBuffer(types.get(i), lo);
             Object hiValue = Conversions.fromByteBuffer(types.get(i), hi);
             if (counts.lo[i] == null || comparators.get(i).compare(loValue, counts.lo[i]) < 0) {
+                charge(bytes, variableBytes(loValue) - variableBytes(counts.lo[i]), maxBytes);
                 counts.lo[i] = loValue;
             }
             if (counts.hi[i] == null || comparators.get(i).compare(hiValue, counts.hi[i]) > 0) {
+                charge(bytes, variableBytes(hiValue) - variableBytes(counts.hi[i]), maxBytes);
                 counts.hi[i] = hiValue;
             }
         }
