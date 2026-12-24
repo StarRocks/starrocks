@@ -1,0 +1,31 @@
+-- name: test_mv_expr_range_predicate_rewrite
+-- description: An MV filtered on an expression of a column (substr / CAST AS CHAR(N)) must not
+--              answer a query filtered on the column itself with the same constant: the answer
+--              is identical with the MV rewrite on and off.
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE t (id INT, c VARCHAR(20)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, 'ab'), (2, 'abc'), (3, 'abd'), (4, 'xy');
+
+CREATE MATERIALIZED VIEW mv_substr DISTRIBUTED BY HASH(id) BUCKETS 1 REFRESH MANUAL PROPERTIES ("replication_num" = "1")
+AS SELECT id, c FROM t WHERE substr(c, 1, 2) = 'ab';
+REFRESH MATERIALIZED VIEW mv_substr WITH SYNC MODE;
+SET enable_materialized_view_rewrite = false;
+SELECT id, c FROM t WHERE c = 'ab' ORDER BY id;
+SELECT id, c FROM t WHERE substr(c, 1, 2) = 'ab' ORDER BY id;
+SET enable_materialized_view_rewrite = true;
+SELECT id, c FROM t WHERE c = 'ab' ORDER BY id;
+SELECT id, c FROM t WHERE substr(c, 1, 2) = 'ab' ORDER BY id;
+DROP MATERIALIZED VIEW mv_substr;
+
+CREATE MATERIALIZED VIEW mv_char DISTRIBUTED BY HASH(id) BUCKETS 1 REFRESH MANUAL PROPERTIES ("replication_num" = "1")
+AS SELECT id, c FROM t WHERE CAST(c AS CHAR(2)) = 'ab';
+REFRESH MATERIALIZED VIEW mv_char WITH SYNC MODE;
+SET enable_materialized_view_rewrite = false;
+SELECT count(*) FROM t WHERE c = 'ab';
+SELECT count(*) FROM t WHERE CAST(c AS CHAR(2)) = 'ab';
+SET enable_materialized_view_rewrite = true;
+SELECT count(*) FROM t WHERE c = 'ab';
+SELECT count(*) FROM t WHERE CAST(c AS CHAR(2)) = 'ab';
+DROP MATERIALIZED VIEW mv_char;
+DROP DATABASE db_${uuid0};
