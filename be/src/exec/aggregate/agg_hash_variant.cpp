@@ -358,9 +358,10 @@ size_t AggHashMapVariant::reserved_memory_usage(const MemPool* pool) const {
 
 size_t AggHashMapVariant::allocated_memory_usage(const MemPool* pool) const {
     return visit([pool](const auto& hash_map_with_key) {
+        const size_t pool_bytes = (pool != nullptr) ? pool->total_allocated_bytes() : 0;
         return sizeof(typename decltype(hash_map_with_key->hash_map)::key_type) *
                        hash_map_with_key->hash_map.capacity() +
-               pool->total_allocated_bytes();
+               pool_bytes;
     });
 }
 
@@ -447,9 +448,10 @@ size_t AggHashSetVariant::reserved_memory_usage(const MemPool* pool) const {
 
 size_t AggHashSetVariant::allocated_memory_usage(const MemPool* pool) const {
     return visit([&](auto& hash_set_with_key) {
+        const size_t pool_bytes = (pool != nullptr) ? pool->total_allocated_bytes() : 0;
         return sizeof(typename decltype(hash_set_with_key->hash_set)::key_type) *
                        hash_set_with_key->hash_set.capacity() +
-               pool->total_allocated_bytes();
+               pool_bytes;
     });
 }
 
