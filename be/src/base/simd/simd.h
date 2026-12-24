@@ -54,8 +54,8 @@ inline size_t count_zero(const T* data, size_t size) {
             const __m256i zero256 = _mm256_setzero_si256();
             const uint32_t m0 = static_cast<uint32_t>(_mm256_movemask_epi8(
                     _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data)), zero256)));
-            const uint32_t m1 = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(
-                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + size - 32)), zero256)));
+            const uint32_t m1 = static_cast<uint32_t>(_mm256_movemask_epi8(
+                    _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(end - 32)), zero256)));
             const uint64_t hi = (static_cast<uint64_t>(m1) >> (64 - size)) << 32u;
             return static_cast<size_t>(__builtin_popcountll(static_cast<uint64_t>(m0) | hi));
         }
@@ -64,7 +64,7 @@ inline size_t count_zero(const T* data, size_t size) {
             const uint32_t m0 = static_cast<uint32_t>(
                     _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data)), zero16)));
             const uint32_t m1 = static_cast<uint32_t>(_mm_movemask_epi8(
-                    _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + size - 16)), zero16)));
+                    _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(end - 16)), zero16)));
             const uint32_t hi = (m1 >> (32 - size)) << 16u;
             return static_cast<size_t>(__builtin_popcount(m0 | hi));
         }
@@ -84,12 +84,12 @@ inline size_t count_zero(const T* data, size_t size) {
     }
 
     const __m256i zero256 = _mm256_setzero_si256();
+    size_t rem = size;
     if (size >= 256) {
         // 2-accumulator deferred SAD: steps 64 B (one cache line) per iteration so compilers keep
         // strictly sequential cache-line accesses (preventing cold-DRAM prefetcher stalls on Intel Xeon),
         // accumulating up to 255 iterations (16,320 B) per uint8 lane before each horizontal reduction.
         __m256i total_sad = _mm256_setzero_si256();
-        size_t rem = size;
         while (rem >= 64) {
             const size_t iters = std::min<size_t>(rem >> 6u, 255);
             __m256i acc0 = _mm256_setzero_si256();
@@ -108,34 +108,19 @@ inline size_t count_zero(const T* data, size_t size) {
         }
         const __m128i sad128 = _mm_add_epi64(_mm256_castsi256_si128(total_sad), _mm256_extracti128_si256(total_sad, 1));
         count += static_cast<size_t>(_mm_cvtsi128_si64(sad128) + _mm_extract_epi64(sad128, 1));
-        if (rem == 0) {
-            return count;
-        }
-        if (rem >= 32) {
-            const uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(
+    } else {
+        // 65..255 bytes: 64-byte movemask + popcnt64 (avoids SAD epilogue overhead on medium sizes).
+        const T* end64 = data + (size & ~size_t(63));
+        for (; data < end64; data += 64) {
+            const uint32_t m0 = static_cast<uint32_t>(_mm256_movemask_epi8(
                     _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data)), zero256)));
-            count += static_cast<size_t>(__builtin_popcount(m));
-            rem -= 32;
+            const uint32_t m1 = static_cast<uint32_t>(_mm256_movemask_epi8(
+                    _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + 32)), zero256)));
+            count += static_cast<size_t>(
+                    __builtin_popcountll(static_cast<uint64_t>(m0) | (static_cast<uint64_t>(m1) << 32u)));
         }
-        if (rem > 0) {
-            const uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(
-                    _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(end - 32)), zero256)));
-            count += static_cast<size_t>(__builtin_popcount(m >> (32 - rem)));
-        }
-        return count;
+        rem &= size_t(63);
     }
-
-    // 65..255 bytes: 64-byte movemask + popcnt64 (avoids SAD epilogue overhead on medium sizes).
-    const T* end64 = data + (size & ~size_t(63));
-    for (; data < end64; data += 64) {
-        const uint32_t m0 = static_cast<uint32_t>(_mm256_movemask_epi8(
-                _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data)), zero256)));
-        const uint32_t m1 = static_cast<uint32_t>(_mm256_movemask_epi8(
-                _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + 32)), zero256)));
-        count += static_cast<size_t>(
-                __builtin_popcountll(static_cast<uint64_t>(m0) | (static_cast<uint64_t>(m1) << 32u)));
-    }
-    size_t rem = size & size_t(63);
     if (rem == 0) {
         return count;
     }
@@ -270,8 +255,8 @@ inline size_t count_zero(const T* data, size_t size) {
             const __m256i zero256 = _mm256_setzero_si256();
             const uint32_t m0 = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(
                     _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data)), zero256))));
-            const uint32_t m1 = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
-                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + size - 8)), zero256))));
+            const uint32_t m1 = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(
+                    _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(end - 8)), zero256))));
             return static_cast<size_t>(__builtin_popcount(m0 | ((m1 >> (16 - size)) << 8u)));
         }
         if (size >= 4) {
@@ -279,7 +264,7 @@ inline size_t count_zero(const T* data, size_t size) {
             const uint32_t m0 = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(
                     _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data)), zero16))));
             const uint32_t m1 = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(
-                    _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + size - 4)), zero16))));
+                    _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(end - 4)), zero16))));
             return static_cast<size_t>(__builtin_popcount(m0 | ((m1 >> (8 - size)) << 4u)));
         }
         for (size_t i = 0; i < size; ++i) {
@@ -289,10 +274,10 @@ inline size_t count_zero(const T* data, size_t size) {
     }
 
     const __m256i zero256 = _mm256_setzero_si256();
+    size_t rem = size;
     if (size >= 64) {
         // 4-accumulator vpsubd loop avoids Intel port-0 vmovmskps contention and Clang pack/shuffle
         // lowering; outer chunking at <= 2^30 iterations guarantees each uint32 lane never overflows.
-        size_t rem = size;
         while (rem >= 32) {
             const size_t iters = std::min<size_t>(rem >> 5u, size_t(1) << 30u);
             __m256i acc0 = _mm256_setzero_si256();
@@ -324,42 +309,18 @@ inline size_t count_zero(const T* data, size_t size) {
             count += static_cast<size_t>(_mm_cvtsi128_si64(w128) + _mm_extract_epi64(w128, 1));
             rem -= (iters << 5u);
         }
-        if (rem == 0) {
-            return count;
-        }
-        if (rem >= 16) {
-            const uint32_t m0 = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(
-                    _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data)), zero256))));
-            const uint32_t m1 = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(
-                    _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + 8)), zero256))));
-            count += static_cast<size_t>(__builtin_popcount(m0 | (m1 << 8u)));
-            data += 16;
-            rem -= 16;
-        }
-        if (rem >= 8) {
-            const uint32_t m = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(
-                    _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data)), zero256))));
-            count += static_cast<size_t>(__builtin_popcount(m));
-            rem -= 8;
-        }
-        if (rem > 0) {
-            const uint32_t m = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(
-                    _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(end - 8)), zero256))));
-            count += static_cast<size_t>(__builtin_popcount(m >> (8 - rem)));
-        }
-        return count;
     }
 
-    // 17..63 elements: 16-element AVX2 steps + single overlap tail.
-    const T* end16 = data + (size & ~size_t(15));
-    for (; data < end16; data += 16) {
+    // 17..63 elements and 16..31 remainder after the 32-element loop.
+    while (rem >= 16) {
         const uint32_t m0 = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(
                 _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data)), zero256))));
         const uint32_t m1 = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(
                 _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + 8)), zero256))));
         count += static_cast<size_t>(__builtin_popcount(m0 | (m1 << 8u)));
+        data += 16;
+        rem -= 16;
     }
-    size_t rem = size & size_t(15);
     if (rem == 0) {
         return count;
     }
