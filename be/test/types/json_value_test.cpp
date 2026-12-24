@@ -289,6 +289,19 @@ TEST(JsonValueTest, AppendToStringKeepsPrefixOnError) {
     EXPECT_EQ("prefix:", out);
 }
 
+TEST(JsonValueTest, AppendJsonTextLeavesOnlyWrittenTextOnThrow) {
+    // The writer grows the string ahead of what it writes; a throw must not leave those bytes behind.
+    vpack::Builder builder;
+    builder.openArray();
+    builder.add(vpack::Value(1));
+    builder.add(vpack::Value(std::string(1000, 'a')));
+    builder.add(vpack::Value(std::numeric_limits<double>::quiet_NaN()));
+    builder.close();
+    std::string out = "x";
+    EXPECT_THROW(append_vpack_json_text(builder.slice(), &out), vpack::Exception);
+    EXPECT_EQ("x[1, \"" + std::string(1000, 'a') + "\", ", out);
+}
+
 TEST(JsonValueTest, Build) {
     JsonValue null_json = JsonValue::from_null();
     ASSERT_EQ(0, null_json.compare(JsonValue::from_null()));

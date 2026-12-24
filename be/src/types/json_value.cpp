@@ -294,15 +294,14 @@ constexpr JsonTextByteTables kJsonTextBytes{};
 class JsonTextWriter {
 public:
     explicit JsonTextWriter(std::string* out) : _out(out), _len(out->size()) {}
+    // _reserve grows the string past the bytes written; cut it back, also when a write throws.
+    ~JsonTextWriter() { _out->resize(_len); }
 
     void write(const vpack::Slice& slice) {
         // The text is usually a little longer than the velocypack bytes; the Dumper reserves those too.
         _reserve(slice.byteSize() + slice.byteSize() / 4 + 16);
         _write_value(slice);
     }
-
-    // Shrinks the string to the bytes written.
-    void finish() { _out->resize(_len); }
 
 private:
     void _write_value(const vpack::Slice& slice) {
@@ -359,21 +358,15 @@ private:
             _append(buf, n);
             break;
         }
-        case vpack::ValueType::UInt: {
-            fmt::format_int f(slice.getUIntUnchecked());
-            _append(f.data(), f.size());
+        case vpack::ValueType::UInt:
+            _write_int(slice.getUIntUnchecked());
             break;
-        }
-        case vpack::ValueType::Int: {
-            fmt::format_int f(slice.getIntUnchecked());
-            _append(f.data(), f.size());
+        case vpack::ValueType::Int:
+            _write_int(slice.getIntUnchecked());
             break;
-        }
-        case vpack::ValueType::SmallInt: {
-            fmt::format_int f(slice.getSmallIntUnchecked());
-            _append(f.data(), f.size());
+        case vpack::ValueType::SmallInt:
+            _write_int(slice.getSmallIntUnchecked());
             break;
-        }
         case vpack::ValueType::String: {
             vpack::ValueLength len;
             const char* str = slice.getString(len);
@@ -386,11 +379,14 @@ private:
         }
     }
 
+    template <typename T>
+    void _write_int(T v) {
+        fmt::format_int f(v);
+        _append(f.data(), f.size());
+    }
+
     void _write_string(const uint8_t* p, size_t len) {
-        // An escaped byte takes at most 6 bytes (\u00XX), plus the two quotes.
-        _reserve(len * 6 + 2);
-        char* d = _out->data() + _len;
-        *d++ = '"';
+        _push('"');
         const uint8_t* e = p + len;
         while (p < e) {
             const uint8_t* run = p;
@@ -398,8 +394,7 @@ private:
                 ++p;
             }
             if (p != run) {
-                memcpy(d, run, p - run);
-                d += p - run;
+                _append(reinterpret_cast<const char*>(run), p - run);
                 if (p == e) {
                     break;
                 }
@@ -407,6 +402,9 @@ private:
             uint8_t c = *p;
             switch (kJsonTextBytes.kind[c]) {
             case kEscape: {
+                // At most 6 bytes: \u00XX.
+                _reserve(6);
+                char* d = _out->data() + _len;
                 char esc = kJsonTextBytes.escape[c];
                 *d++ = '\\';
                 *d++ = esc;
@@ -417,6 +415,7 @@ private:
                     *d++ = kHex[c >> 4];
                     *d++ = kHex[c & 0xf];
                 }
+                _len = d - _out->data();
                 ++p;
                 break;
             }
@@ -427,8 +426,7 @@ private:
                 if (static_cast<size_t>(e - p) < n) {
                     throw vpack::Exception(vpack::Exception::InvalidUtf8Sequence);
                 }
-                memcpy(d, p, n);
-                d += n;
+                _append(reinterpret_cast<const char*>(p), n);
                 p += n;
                 break;
             }
@@ -437,8 +435,7 @@ private:
                 break;
             }
         }
-        *d++ = '"';
-        _len = d - _out->data();
+        _push('"');
     }
 
     void _write_with_dumper(const vpack::Slice& slice) {
@@ -474,7 +471,6 @@ private:
 
 } // namespace
 
-// NOTE: JsonValue must be a valid JSON, which means to_string should not fail
 StatusOr<std::string> JsonValue::to_string() const {
     std::string result;
     RETURN_IF_ERROR(append_to_string(&result));
@@ -484,7 +480,6 @@ StatusOr<std::string> JsonValue::to_string() const {
 void append_vpack_json_text(const vpack::Slice& slice, std::string* out) {
     JsonTextWriter writer(out);
     writer.write(slice);
-    writer.finish();
 }
 
 Status JsonValue::append_to_string(std::string* out) const {
