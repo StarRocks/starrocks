@@ -1944,4 +1944,181 @@ public class TaskManagerTest {
             Config.task_runs_dispatch_interval_ms = original;
         }
     }
+
+    @Test
+    public void testFilterTasksByTaskName() {
+        TaskManager taskManager = new TaskManager();
+        Task t1 = makeTask(taskManager, "task_filter_1", 2001L);
+        t1.setDbName("db1");
+        Task t2 = makeTask(taskManager, "task_filter_2", 2002L);
+        t2.setDbName("db2");
+
+        TGetTasksParams params = new TGetTasksParams();
+        params.setTask_name("task_filter_1");
+        List<Task> res = taskManager.filterTasks(params);
+        assertEquals(1, res.size());
+        assertEquals("task_filter_1", res.get(0).getName());
+        res.clear();
+
+        params.setDb("db1");
+        assertEquals(1, taskManager.filterTasks(params).size());
+
+        params.setDb("db2");
+        assertEquals(0, taskManager.filterTasks(params).size());
+
+        TGetTasksParams missing = new TGetTasksParams();
+        missing.setTask_name("task_missing");
+        assertEquals(0, taskManager.filterTasks(missing).size());
+    }
+
+    @Test
+    public void testGetMatchedTaskRunStatusByTaskNameAcrossStates() {
+        TaskManager taskManager = new TaskManager();
+        Task taskA = makeTask(taskManager, "task_matched_a", 2003L);
+        taskA.setDbName("db1");
+        Task taskB = makeTask(taskManager, "task_matched_b", 2004L);
+        taskB.setDbName("db1");
+
+        taskManager.getTaskRunScheduler().addPendingTaskRun(makeRun(taskManager, taskA, "q_a_pending"));
+        TaskRun runningA = makeRun(taskManager, taskA, "q_a_running");
+        runningA.getStatus().setState(Constants.TaskRunState.RUNNING);
+        taskManager.getTaskRunScheduler().addRunningTaskRun(runningA);
+        addToHistory(taskManager, taskA, "q_a_hist_1");
+        addToHistory(taskManager, taskA, "q_a_hist_2");
+
+        taskManager.getTaskRunScheduler().addPendingTaskRun(makeRun(taskManager, taskB, "q_b_pending"));
+        addToHistory(taskManager, taskB, "q_b_hist");
+
+        TGetTasksParams byTaskA = new TGetTasksParams();
+        byTaskA.setTask_name("task_matched_a");
+        List<TaskRunStatus> resA = taskManager.getMatchedTaskRunStatus(byTaskA);
+        assertEquals(4, resA.size());
+        Assertions.assertTrue(resA.stream().allMatch(s -> "task_matched_a".equals(s.getTaskName())));
+
+        byTaskA.setState("RUNNING");
+        List<TaskRunStatus> runningOnly = taskManager.getMatchedTaskRunStatus(byTaskA);
+        assertEquals(1, runningOnly.size());
+        assertEquals("q_a_running", runningOnly.get(0).getQueryId());
+
+        // History for a dropped task (not in nameToTaskMap) is still returned.
+        Task dropped = new Task("task_dropped");
+        dropped.setId(2005L);
+        addToHistory(taskManager, dropped, "q_dropped_hist");
+        TGetTasksParams byDropped = new TGetTasksParams();
+        byDropped.setTask_name("task_dropped");
+        List<TaskRunStatus> droppedRes = taskManager.getMatchedTaskRunStatus(byDropped);
+        assertEquals(1, droppedRes.size());
+        assertEquals("q_dropped_hist", droppedRes.get(0).getQueryId());
+    }
+
+    @Test
+    public void testFilterTasksMixedCaseTaskName() {
+        TaskManager taskManager = new TaskManager();
+        Task daily = makeTask(taskManager, "DailyLoad", 2010L);
+        daily.setDbName("db1");
+
+        TGetTasksParams upper = new TGetTasksParams();
+        upper.setTask_name("DAILYLOAD");
+        List<Task> res = taskManager.filterTasks(upper);
+        assertEquals(1, res.size());
+        assertEquals("DailyLoad", res.get(0).getName());
+
+        upper.setDb("db1");
+        assertEquals(1, taskManager.filterTasks(upper).size());
+
+        upper.setDb("db2");
+        assertEquals(0, taskManager.filterTasks(upper).size());
+    }
+
+    @Test
+    public void testGetMatchedTaskRunStatusMixedCaseTaskName() {
+        TaskManager taskManager = new TaskManager();
+        Task daily = makeTask(taskManager, "DailyLoad", 2011L);
+        daily.setDbName("db1");
+
+        taskManager.getTaskRunScheduler().addPendingTaskRun(makeRun(taskManager, daily, "q_daily_pending"));
+        TaskRun running = makeRun(taskManager, daily, "q_daily_running");
+        running.getStatus().setState(Constants.TaskRunState.RUNNING);
+        taskManager.getTaskRunScheduler().addRunningTaskRun(running);
+        addToHistory(taskManager, daily, "q_daily_hist");
+
+        TGetTasksParams upper = new TGetTasksParams();
+        upper.setTask_name("DAILYLOAD");
+        List<TaskRunStatus> allRes = taskManager.getMatchedTaskRunStatus(upper);
+        assertEquals(3, allRes.size());
+        Assertions.assertTrue(allRes.stream().allMatch(s -> "DailyLoad".equals(s.getTaskName())));
+
+        TGetTasksParams lowerRunning = new TGetTasksParams();
+        lowerRunning.setTask_name("dailyload");
+        lowerRunning.setState("RUNNING");
+        List<TaskRunStatus> runningRes = taskManager.getMatchedTaskRunStatus(lowerRunning);
+        assertEquals(1, runningRes.size());
+        assertEquals("q_daily_running", runningRes.get(0).getQueryId());
+    }
+
+    @Test
+    public void testCoexistingCaseOnlyDifferingTasks() {
+        TaskManager taskManager = new TaskManager();
+        Task upper = makeTask(taskManager, "DailyLoad", 2020L);
+        upper.setDbName("db1");
+        Task lower = makeTask(taskManager, "dailyload", 2021L);
+        lower.setDbName("db1");
+
+        TGetTasksParams query = new TGetTasksParams();
+        query.setTask_name("DAILYLOAD");
+        List<Task> tasks = taskManager.filterTasks(query);
+        assertEquals(2, tasks.size());
+        Assertions.assertTrue(tasks.stream().anyMatch(t -> "DailyLoad".equals(t.getName())));
+        Assertions.assertTrue(tasks.stream().anyMatch(t -> "dailyload".equals(t.getName())));
+
+        taskManager.getTaskRunScheduler().addPendingTaskRun(makeRun(taskManager, upper, "q_upper_pending"));
+        TaskRun runningLower = makeRun(taskManager, lower, "q_lower_running");
+        runningLower.getStatus().setState(Constants.TaskRunState.RUNNING);
+        taskManager.getTaskRunScheduler().addRunningTaskRun(runningLower);
+        addToHistory(taskManager, upper, "q_upper_hist");
+        addToHistory(taskManager, lower, "q_lower_hist");
+
+        List<TaskRunStatus> statuses = taskManager.getMatchedTaskRunStatus(query);
+        assertEquals(4, statuses.size());
+        Assertions.assertTrue(statuses.stream().anyMatch(s -> "q_upper_pending".equals(s.getQueryId())));
+        Assertions.assertTrue(statuses.stream().anyMatch(s -> "q_lower_running".equals(s.getQueryId())));
+        Assertions.assertTrue(statuses.stream().anyMatch(s -> "q_upper_hist".equals(s.getQueryId())));
+        Assertions.assertTrue(statuses.stream().anyMatch(s -> "q_lower_hist".equals(s.getQueryId())));
+    }
+
+    @Test
+    public void testAddTaskOverwriteNoDuplicateInLowerIndex() {
+        TaskManager taskManager = new TaskManager();
+        makeTask(taskManager, "DailyLoad", 2025L);
+        Task replacement = new Task("DailyLoad");
+        replacement.setId(2025L);
+        taskManager.replayCreateTask(replacement);
+
+        TGetTasksParams query = new TGetTasksParams();
+        query.setTask_name("dailyload");
+        List<Task> tasks = taskManager.filterTasks(query);
+        assertEquals(1, tasks.size());
+        Assertions.assertSame(replacement, tasks.get(0));
+    }
+
+    @Test
+    public void testDropOneOfCaseOnlyDifferingTasks() {
+        TaskManager taskManager = new TaskManager();
+        Task upper = makeTask(taskManager, "DailyLoad", 2022L);
+        Task lower = makeTask(taskManager, "dailyload", 2023L);
+        taskManager.getTaskRunScheduler().addPendingTaskRun(makeRun(taskManager, upper, "q_upper_pending"));
+        taskManager.getTaskRunScheduler().addPendingTaskRun(makeRun(taskManager, lower, "q_lower_pending"));
+
+        taskManager.replayDropTasks(List.of(upper.getId()));
+
+        TGetTasksParams query = new TGetTasksParams();
+        query.setTask_name("DAILYLOAD");
+        List<Task> tasks = taskManager.filterTasks(query);
+        assertEquals(1, tasks.size());
+        Assertions.assertSame(lower, tasks.get(0));
+
+        List<TaskRunStatus> statuses = taskManager.getMatchedTaskRunStatus(query);
+        assertEquals(1, statuses.size());
+        assertEquals("q_lower_pending", statuses.get(0).getQueryId());
+    }
 }

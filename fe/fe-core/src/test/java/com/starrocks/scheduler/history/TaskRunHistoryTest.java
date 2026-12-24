@@ -16,6 +16,7 @@ package com.starrocks.scheduler.history;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
 import com.starrocks.common.Config;
@@ -26,6 +27,7 @@ import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.TaskRun;
+import com.starrocks.scheduler.persist.ArchiveTaskRunsLog;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
 import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.sql.common.PListCell;
@@ -52,11 +54,21 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class TaskRunHistoryTest {
 
@@ -663,5 +675,490 @@ public class TaskRunHistoryTest {
         run.setDefinition(definition);
         history.addHistory(run);
         history.vacuum(true);
+    }
+
+    private static TaskRunStatus makeStatus(String queryId, String taskName, String dbName,
+                                            Constants.TaskRunState state) {
+        TaskRunStatus status = new TaskRunStatus();
+        status.setQueryId(queryId);
+        status.setTaskName(taskName);
+        status.setDbName(dbName);
+        status.setState(state);
+        status.setExpireTime(System.currentTimeMillis() + 60_000L);
+        return status;
+    }
+
+    @Test
+    public void testLookupHistoryByQueryId() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        Config.enable_task_history_archive = false;
+        try {
+            TaskRunHistory history = new TaskRunHistory();
+            history.addHistory(makeStatus("q1", "task_a", "db1", Constants.TaskRunState.SUCCESS));
+            history.addHistory(makeStatus("q2", "task_a", "db1", Constants.TaskRunState.FAILED));
+            history.addHistory(makeStatus("q3", "task_b", "db2", Constants.TaskRunState.SUCCESS));
+
+            TGetTasksParams params = new TGetTasksParams();
+            params.setQuery_id("q2");
+            List<TaskRunStatus> res = history.lookupHistory(params);
+            assertEquals(1, res.size());
+            assertEquals("q2", res.get(0).getQueryId());
+
+            params.setDb("db2");
+            assertTrue(history.lookupHistory(params).isEmpty());
+
+            TGetTasksParams unknown = new TGetTasksParams();
+            unknown.setQuery_id("q_missing");
+            assertTrue(history.lookupHistory(unknown).isEmpty());
+        } finally {
+            Config.enable_task_history_archive = oldArchive;
+        }
+    }
+
+    @Test
+    public void testLookupHistoryByTaskNameOrdering() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        Config.enable_task_history_archive = false;
+        try {
+            TaskRunHistory history = new TaskRunHistory();
+            history.addHistory(makeStatus("q1", "task_a", "db1", Constants.TaskRunState.SUCCESS));
+            history.addHistory(makeStatus("q2", "task_b", "db1", Constants.TaskRunState.SUCCESS));
+            history.addHistory(makeStatus("q3", "task_a", "db1", Constants.TaskRunState.FAILED));
+            history.addHistory(makeStatus("q4", "task_a", "db1", Constants.TaskRunState.SUCCESS));
+
+            TGetTasksParams params = new TGetTasksParams();
+            params.setTask_name("task_a");
+            List<TaskRunStatus> res = history.lookupHistory(params);
+            assertEquals(3, res.size());
+            assertEquals("q4", res.get(0).getQueryId());
+            assertEquals("q3", res.get(1).getQueryId());
+            assertEquals("q1", res.get(2).getQueryId());
+
+            params.setState("FAILED");
+            List<TaskRunStatus> failed = history.lookupHistory(params);
+            assertEquals(1, failed.size());
+            assertEquals("q3", failed.get(0).getQueryId());
+
+            TGetTasksParams unknown = new TGetTasksParams();
+            unknown.setTask_name("task_missing");
+            assertTrue(history.lookupHistory(unknown).isEmpty());
+        } finally {
+            Config.enable_task_history_archive = oldArchive;
+        }
+    }
+
+    @Test
+    public void testLookupHistoryByTaskNamesAndLastJob() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        Config.enable_task_history_archive = false;
+        try {
+            TaskRunHistory history = new TaskRunHistory();
+            history.addHistory(makeStatus("q1", "task_a", "db1", Constants.TaskRunState.SUCCESS));
+            history.addHistory(makeStatus("q2", "task_b", "db1", Constants.TaskRunState.SUCCESS));
+            history.addHistory(makeStatus("q3", "task_a", "db1", Constants.TaskRunState.FAILED));
+            history.addHistory(makeStatus("q4", "task_a", "db2", Constants.TaskRunState.SUCCESS));
+
+            Set<String> taskNames = Sets.newHashSet("task_a");
+            List<TaskRunStatus> byNames = history.lookupHistoryByTaskNames("db1", taskNames);
+            assertEquals(2, byNames.size());
+            assertEquals("q3", byNames.get(0).getQueryId());
+            assertEquals("q1", byNames.get(1).getQueryId());
+
+            List<TaskRunStatus> lastJob = history.lookupLastJobOfTasks("db1", taskNames);
+            assertEquals(2, lastJob.size());
+            assertEquals("q3", lastJob.get(0).getQueryId());
+            assertEquals("q1", lastJob.get(1).getQueryId());
+
+            List<TaskRunStatus> all = history.lookupHistoryByTaskNames(null, Collections.emptySet());
+            assertEquals(4, all.size());
+            assertEquals("q4", all.get(0).getQueryId());
+        } finally {
+            Config.enable_task_history_archive = oldArchive;
+        }
+    }
+
+    @Test
+    public void testRemoveTaskByQueryIdUpdatesSecondaryIndex() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        Config.enable_task_history_archive = false;
+        try {
+            TaskRunHistory history = new TaskRunHistory();
+            history.addHistory(makeStatus("q1", "task_a", "db1", Constants.TaskRunState.SUCCESS));
+            history.addHistory(makeStatus("q2", "task_a", "db1", Constants.TaskRunState.FAILED));
+            history.addHistory(makeStatus("q3", "task_b", "db1", Constants.TaskRunState.SUCCESS));
+
+            history.removeTaskByQueryId("q1");
+            assertEquals(2, history.getTaskRunCount());
+            assertEquals("q2", history.getTaskByName("task_a").getQueryId());
+
+            TGetTasksParams params = new TGetTasksParams();
+            params.setTask_name("task_a");
+            List<TaskRunStatus> remaining = history.lookupHistory(params);
+            assertEquals(1, remaining.size());
+            assertEquals("q2", remaining.get(0).getQueryId());
+
+            history.removeTaskByQueryId("q2");
+            assertEquals(1, history.getTaskRunCount());
+            assertNull(history.getTaskByName("task_a"));
+            assertTrue(history.lookupHistory(params).isEmpty());
+
+            history.removeTaskByQueryId(null);
+            history.removeTaskByQueryId("missing");
+            assertEquals(1, history.getTaskRunCount());
+        } finally {
+            Config.enable_task_history_archive = oldArchive;
+        }
+    }
+
+    @Test
+    public void testForceGCUpdatesIndexes() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        int originalMax = Config.task_runs_max_history_number;
+        TaskRunHistory history = new TaskRunHistory();
+        try {
+            Config.enable_task_history_archive = false;
+            for (int i = 0; i < 10; i++) {
+                history.addHistory(makeStatus("q" + i, "task_" + (i % 3), "db1", Constants.TaskRunState.SUCCESS));
+            }
+            Config.task_runs_max_history_number = 4;
+            history.forceGC();
+
+            assertEquals(4, history.getTaskRunCount());
+            List<TaskRunStatus> inMemory = history.getInMemoryHistory();
+            assertEquals(4, inMemory.size());
+            assertEquals("q9", inMemory.get(0).getQueryId());
+            assertEquals("q8", inMemory.get(1).getQueryId());
+            assertEquals("q7", inMemory.get(2).getQueryId());
+            assertEquals("q6", inMemory.get(3).getQueryId());
+
+            TGetTasksParams params = new TGetTasksParams();
+            params.setTask_name("task_0");
+            List<TaskRunStatus> task0Runs = history.lookupHistory(params);
+            assertEquals(2, task0Runs.size());
+            assertEquals("q9", task0Runs.get(0).getQueryId());
+            assertEquals("q6", task0Runs.get(1).getQueryId());
+        } finally {
+            Config.task_runs_max_history_number = originalMax;
+            Config.enable_task_history_archive = oldArchive;
+        }
+    }
+
+    @Test
+    public void testConcurrentReadersAndWriters() throws Exception {
+        boolean oldArchive = Config.enable_task_history_archive;
+        int oldMaxHistory = Config.task_runs_max_history_number;
+        Config.enable_task_history_archive = false;
+        Config.task_runs_max_history_number = 150;
+        ExecutorService executor = Executors.newFixedThreadPool(7);
+        try {
+            TaskRunHistory history = new TaskRunHistory();
+            for (int i = 0; i < 200; i++) {
+                history.addHistory(makeStatus("init_" + i, "task_" + (i % 10), "db1", Constants.TaskRunState.SUCCESS));
+            }
+
+            int numReaders = 4;
+            int numWriters = 2;
+            AtomicBoolean stop = new AtomicBoolean(false);
+            AtomicInteger nonEmptyLookups = new AtomicInteger(0);
+            CountDownLatch startLatch = new CountDownLatch(1);
+            List<Future<?>> futures = Lists.newArrayList();
+
+            for (int r = 0; r < numReaders; r++) {
+                final int readerId = r;
+                futures.add(executor.submit(() -> {
+                    startLatch.await();
+                    for (int i = 0; i < 500 && !stop.get(); i++) {
+                        String taskName = "task_" + ((readerId + i) % 10);
+                        TGetTasksParams byName = new TGetTasksParams();
+                        byName.setTask_name(taskName);
+                        if (!history.lookupHistory(byName).isEmpty()) {
+                            nonEmptyLookups.incrementAndGet();
+                        }
+
+                        TGetTasksParams byQid = new TGetTasksParams();
+                        byQid.setQuery_id("init_" + (i % 200));
+                        history.lookupHistory(byQid);
+
+                        if (!history.lookupHistoryByTaskNames("db1", Sets.newHashSet(taskName)).isEmpty()) {
+                            nonEmptyLookups.incrementAndGet();
+                        }
+                        history.getTaskRunCount();
+                    }
+                    return null;
+                }));
+            }
+
+            for (int w = 0; w < numWriters; w++) {
+                final int writerId = w;
+                futures.add(executor.submit(() -> {
+                    startLatch.await();
+                    for (int i = 0; i < 300 && !stop.get(); i++) {
+                        String qid = "w_" + writerId + "_" + i;
+                        history.addHistory(makeStatus(qid, "task_" + (i % 10), "db1", Constants.TaskRunState.SUCCESS));
+                        if (i % 5 == 0) {
+                            history.removeTaskByQueryId("w_" + writerId + "_" + (i - 1));
+                        }
+                    }
+                    return null;
+                }));
+            }
+
+            futures.add(executor.submit(() -> {
+                startLatch.await();
+                for (int i = 0; i < 20 && !stop.get(); i++) {
+                    history.vacuum(false);
+                    history.forceGC();
+                }
+                return null;
+            }));
+
+            startLatch.countDown();
+            for (Future<?> f : futures) {
+                f.get(30, TimeUnit.SECONDS);
+            }
+            stop.set(true);
+
+            assertTrue(nonEmptyLookups.get() > 0);
+            List<TaskRunStatus> inMemory = history.getInMemoryHistory();
+            assertFalse(inMemory.isEmpty());
+            assertEquals(inMemory.size(), history.getTaskRunCount());
+
+            Map<String, Integer> expectedCountByLowerName = new HashMap<>();
+            for (TaskRunStatus status : inMemory) {
+                String lowerName = status.getTaskName().toLowerCase(Locale.ROOT);
+                expectedCountByLowerName.merge(lowerName, 1, Integer::sum);
+
+                TGetTasksParams byQid = new TGetTasksParams();
+                byQid.setQuery_id(status.getQueryId());
+                List<TaskRunStatus> qidRes = history.lookupHistory(byQid);
+                assertEquals(1, qidRes.size());
+                assertEquals(status.getQueryId(), qidRes.get(0).getQueryId());
+                Assertions.assertNotNull(history.getTaskByName(status.getTaskName()));
+            }
+            for (Map.Entry<String, Integer> entry : expectedCountByLowerName.entrySet()) {
+                TGetTasksParams byName = new TGetTasksParams();
+                byName.setTask_name(entry.getKey());
+                assertEquals(entry.getValue().intValue(), history.lookupHistory(byName).size());
+            }
+        } finally {
+            executor.shutdownNow();
+            Config.enable_task_history_archive = oldArchive;
+            Config.task_runs_max_history_number = oldMaxHistory;
+        }
+    }
+
+    @Test
+    public void testMixedCaseLookup() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        Config.enable_task_history_archive = false;
+        try {
+            TaskRunHistory history = new TaskRunHistory();
+            String qid = "550e8400-e29b-41d4-a716-446655440000";
+            history.addHistory(makeStatus(qid, "DailyLoad", "db1", Constants.TaskRunState.SUCCESS));
+
+            TGetTasksParams byUpperQid = new TGetTasksParams();
+            byUpperQid.setQuery_id("550E8400-E29B-41D4-A716-446655440000");
+            List<TaskRunStatus> qidRes = history.lookupHistory(byUpperQid);
+            assertEquals(1, qidRes.size());
+            assertEquals(qid, qidRes.get(0).getQueryId());
+
+            TGetTasksParams byUpperTask = new TGetTasksParams();
+            byUpperTask.setTask_name("DAILYLOAD");
+            List<TaskRunStatus> taskRes = history.lookupHistory(byUpperTask);
+            assertEquals(1, taskRes.size());
+            assertEquals("DailyLoad", taskRes.get(0).getTaskName());
+
+            TGetTasksParams byLowerTask = new TGetTasksParams();
+            byLowerTask.setTask_name("dailyload");
+            assertEquals(1, history.lookupHistory(byLowerTask).size());
+
+            assertEquals(1, history.lookupHistoryByTaskNames("db1", Sets.newHashSet("DailyLoad")).size());
+            assertEquals(0, history.lookupHistoryByTaskNames("db1", Sets.newHashSet("DAILYLOAD")).size());
+
+            history.removeTaskByQueryId(qid);
+            assertTrue(history.lookupHistory(byUpperQid).isEmpty());
+            assertTrue(history.lookupHistory(byUpperTask).isEmpty());
+        } finally {
+            Config.enable_task_history_archive = oldArchive;
+        }
+    }
+
+    @Test
+    public void testBatchRemovalLinearTimeAndConsistency() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        int originalMax = Config.task_runs_max_history_number;
+        Config.enable_task_history_archive = false;
+        try {
+            TaskRunHistory history = new TaskRunHistory();
+            int total = 10_000;
+            for (int i = 0; i < total; i++) {
+                history.addHistory(makeStatus("q_" + i, "hot_task", "db1", Constants.TaskRunState.SUCCESS));
+            }
+            history.addHistory(makeStatus("q_other", "other_task", "db1", Constants.TaskRunState.SUCCESS));
+
+            Config.task_runs_max_history_number = 100;
+            long startNs = System.nanoTime();
+            history.forceGC();
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+
+            assertTrue(elapsedMs < 5_000, "forceGC on 10,000 runs took too long: " + elapsedMs + "ms");
+            assertEquals(100, history.getTaskRunCount());
+            assertEquals("q_9999", history.getTaskByName("hot_task").getQueryId());
+            assertEquals("q_other", history.getTaskByName("other_task").getQueryId());
+
+            List<String> remainingHot = Lists.newArrayList();
+            for (int i = total - 99; i < total; i++) {
+                remainingHot.add("q_" + i);
+            }
+            history.replay(new ArchiveTaskRunsLog(remainingHot));
+            assertEquals(1, history.getTaskRunCount());
+            assertNull(history.getTaskByName("hot_task"));
+            assertEquals("q_other", history.getTaskByName("other_task").getQueryId());
+        } finally {
+            Config.task_runs_max_history_number = originalMax;
+            Config.enable_task_history_archive = oldArchive;
+        }
+    }
+
+    @Test
+    public void testAddHistoryOverwriteExistingQueryId() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        Config.enable_task_history_archive = false;
+        try {
+            TaskRunHistory history = new TaskRunHistory();
+
+            // Overwrite with a different taskName: old taskName index must be cleaned up.
+            history.addHistory(makeStatus("q1", "task_old", "db1", Constants.TaskRunState.SUCCESS));
+            history.addHistory(makeStatus("q1", "task_new", "db1", Constants.TaskRunState.FAILED));
+            assertEquals(1, history.getTaskRunCount());
+            assertNull(history.getTaskByName("task_old"));
+            assertEquals("q1", history.getTaskByName("task_new").getQueryId());
+            assertEquals(Constants.TaskRunState.FAILED, history.getTask("q1").getState());
+
+            TGetTasksParams oldParams = new TGetTasksParams();
+            oldParams.setTask_name("task_old");
+            assertTrue(history.lookupHistory(oldParams).isEmpty());
+
+            TGetTasksParams newParams = new TGetTasksParams();
+            newParams.setTask_name("task_new");
+            List<TaskRunStatus> newRes = history.lookupHistory(newParams);
+            assertEquals(1, newRes.size());
+            assertEquals(Constants.TaskRunState.FAILED, newRes.get(0).getState());
+
+            // Overwrite with the same taskName: latest status is updated without leaving stale entries.
+            history.addHistory(makeStatus("q1", "task_new", "db1", Constants.TaskRunState.SUCCESS));
+            assertEquals(1, history.getTaskRunCount());
+            assertEquals(Constants.TaskRunState.SUCCESS, history.getTaskByName("task_new").getState());
+            assertEquals(1, history.lookupHistory(newParams).size());
+            assertEquals(Constants.TaskRunState.SUCCESS, history.lookupHistory(newParams).get(0).getState());
+        } finally {
+            Config.enable_task_history_archive = oldArchive;
+        }
+    }
+
+    @Test
+    public void testCaseOnlyDifferingTaskNamesInBucket() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        Config.enable_task_history_archive = false;
+        try {
+            TaskRunHistory history = new TaskRunHistory();
+            history.addHistory(makeStatus("q_upper", "DailyLoad", "db1", Constants.TaskRunState.SUCCESS));
+            history.addHistory(makeStatus("q_lower", "dailyload", "db1", Constants.TaskRunState.FAILED));
+
+            assertEquals("q_upper", history.getTaskByName("DailyLoad").getQueryId());
+            assertEquals("q_lower", history.getTaskByName("dailyload").getQueryId());
+
+            TGetTasksParams params = new TGetTasksParams();
+            params.setTask_name("DAILYLOAD");
+            List<TaskRunStatus> both = history.lookupHistory(params);
+            assertEquals(2, both.size());
+
+            history.removeTaskByQueryId("q_upper");
+            assertNull(history.getTaskByName("DailyLoad"));
+            assertEquals("q_lower", history.getTaskByName("dailyload").getQueryId());
+
+            List<TaskRunStatus> afterDelete = history.lookupHistory(params);
+            assertEquals(1, afterDelete.size());
+            assertEquals("q_lower", afterDelete.get(0).getQueryId());
+        } finally {
+            Config.enable_task_history_archive = oldArchive;
+        }
+    }
+
+    @Test
+    public void testRemoveExpiredRunsViaVacuum() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        Config.enable_task_history_archive = false;
+        try {
+            TaskRunHistory history = new TaskRunHistory();
+            long now = System.currentTimeMillis();
+
+            TaskRunStatus expired = makeStatus("q_expired", "task_exp", "db1", Constants.TaskRunState.SUCCESS);
+            expired.setExpireTime(now - 10_000L);
+            history.addHistory(expired);
+
+            TaskRunStatus active = makeStatus("q_active", "task_act", "db1", Constants.TaskRunState.SUCCESS);
+            active.setExpireTime(now + 60_000L);
+            history.addHistory(active);
+
+            history.vacuum(false);
+
+            assertEquals(1, history.getTaskRunCount());
+            assertNull(history.getTask("q_expired"));
+            assertNull(history.getTaskByName("task_exp"));
+            assertEquals("q_active", history.getTask("q_active").getQueryId());
+            assertEquals("q_active", history.getTaskByName("task_act").getQueryId());
+        } finally {
+            Config.enable_task_history_archive = oldArchive;
+        }
+    }
+
+    @Test
+    public void testAddHistoryNullQueryIdOverwriteAndGC() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        int oldMaxHistory = Config.task_runs_max_history_number;
+        Config.enable_task_history_archive = false;
+        try {
+            TaskRunHistory history = new TaskRunHistory();
+
+            TaskRunStatus first = makeStatus(null, "task_null_1", "db1", Constants.TaskRunState.FAILED);
+            history.addHistory(first);
+
+            assertEquals(1, history.getTaskRunCount());
+            assertEquals(first, history.getTaskByName("task_null_1"));
+            TGetTasksParams p1 = new TGetTasksParams();
+            p1.setTask_name("task_null_1");
+            List<TaskRunStatus> r1 = history.lookupHistory(p1);
+            assertEquals(1, r1.size());
+            assertEquals(Constants.TaskRunState.FAILED, r1.get(0).getState());
+
+            // Overwrite null queryId with a different task_name; old task_name must not leak.
+            TaskRunStatus second = makeStatus(null, "task_null_2", "db1", Constants.TaskRunState.SUCCESS);
+            history.addHistory(second);
+
+            assertEquals(1, history.getTaskRunCount());
+            assertNull(history.getTaskByName("task_null_1"));
+            assertTrue(history.lookupHistory(p1).isEmpty());
+            assertEquals(second, history.getTaskByName("task_null_2"));
+            TGetTasksParams p2 = new TGetTasksParams();
+            p2.setTask_name("task_null_2");
+            List<TaskRunStatus> r2 = history.lookupHistory(p2);
+            assertEquals(1, r2.size());
+            assertEquals(Constants.TaskRunState.SUCCESS, r2.get(0).getState());
+
+            // Add a newer non-null entry and forceGC() down to 1 so the null-keyed entry is evicted.
+            TaskRunStatus newer = makeStatus("q_newer", "task_newer", "db1", Constants.TaskRunState.SUCCESS);
+            history.addHistory(newer);
+            Config.task_runs_max_history_number = 1;
+            history.forceGC();
+
+            assertEquals(1, history.getTaskRunCount());
+            assertNull(history.getTaskByName("task_null_2"));
+            assertTrue(history.lookupHistory(p2).isEmpty());
+            assertEquals(newer, history.getTaskByName("task_newer"));
+        } finally {
+            Config.task_runs_max_history_number = oldMaxHistory;
+            Config.enable_task_history_archive = oldArchive;
+        }
     }
 }
