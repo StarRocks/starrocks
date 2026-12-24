@@ -24,6 +24,7 @@
 #endif
 
 #include <utility>
+#include <vector>
 
 #include "base/simd/simd.h"
 #include "column/chunk.h"
@@ -1097,6 +1098,10 @@ public:
                                                                  this->data(state).mutable_nest_state());
                 return;
             }
+            if (chunk_size >= kMinRowsToSkipNull) {
+                update_batch_single_state_skipping_null(ctx, chunk_size, columns, state);
+                return;
+            }
         }
         for (size_t i = 0; i < chunk_size; ++i) {
             update(ctx, columns, state, i);
@@ -1199,6 +1204,48 @@ private:
                                       : columns[i];
         }
         return true;
+    }
+
+    // Below this, allocating the compacted columns costs more than the per-row updates save.
+    static constexpr size_t kMinRowsToSkipNull = 64;
+
+    void update_batch_single_state_skipping_null(FunctionContext* ctx, size_t chunk_size, const Column** columns,
+                                                 AggDataPtr __restrict state) const {
+        const size_t num_args = ctx->get_num_args();
+        Filter keep(chunk_size, 1);
+        for (size_t i = 0; i < num_args; i++) {
+            if (columns[i]->only_null()) {
+                return;
+            }
+            if (columns[i]->is_nullable()) {
+                const auto null_data = down_cast<const NullableColumn*>(columns[i])->immutable_null_column_data();
+                for (size_t row = 0; row < chunk_size; ++row) {
+                    keep[row] &= !null_data[row];
+                }
+            }
+        }
+        const size_t num_rows = SIMD::count_nonzero(keep);
+        if (num_rows == 0) {
+            return;
+        }
+
+        const Column* data_columns[num_args];
+        std::vector<MutableColumnPtr> compacted_columns(num_args);
+        for (size_t i = 0; i < num_args; i++) {
+            if (columns[i]->is_constant()) {
+                data_columns[i] = columns[i];
+                continue;
+            }
+            const Column& data_column = columns[i]->is_nullable()
+                                                ? down_cast<const NullableColumn*>(columns[i])->data_column_ref()
+                                                : *columns[i];
+            compacted_columns[i] = data_column.clone();
+            compacted_columns[i]->filter(keep, chunk_size);
+            data_columns[i] = compacted_columns[i].get();
+        }
+        this->data(state).is_null = false;
+        this->nested_function->update_batch_single_state(ctx, num_rows, data_columns,
+                                                         this->data(state).mutable_nest_state());
     }
 };
 
