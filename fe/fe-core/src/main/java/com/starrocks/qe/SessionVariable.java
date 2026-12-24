@@ -4041,6 +4041,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return maxArrayLength;
     }
 
+    public long getGroupConcatMaxLen() {
+        return groupConcatMaxLen;
+    }
+
+    public void setGroupConcatMaxLen(long groupConcatMaxLen) {
+        this.groupConcatMaxLen = groupConcatMaxLen;
+    }
+
     public void setMaxArrayLength(long maxArrayLength) {
         this.maxArrayLength = maxArrayLength;
     }
