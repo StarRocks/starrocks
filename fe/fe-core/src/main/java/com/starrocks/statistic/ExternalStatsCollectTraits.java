@@ -22,15 +22,17 @@ import com.starrocks.connector.PartitionUtil;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 
 /**
  * How ExternalFullStatisticsCollectJob collects one table format: the parts of the collection that depend on the
- * connector (snapshot pinning, the file unit of the sampled distinct-count estimate, partition batching, partition
- * predicates). The job keeps the SQL templates, the scan budget and the job flow, and asks this object for the rest.
+ * connector (snapshot pinning, whether a read may be capped, the file unit of the sampled distinct-count estimate,
+ * partition batching, partition predicates, partition row counts from metadata). The job keeps the SQL templates, the
+ * scan budget and the job flow, and asks this object for the rest.
  *
- * This class is the default, which fits a table whose partitions are plain column values (Hive, Hudi, Paimon...);
- * {@link IcebergStatsCollectTraits} and {@link DeltaLakeStatsCollectTraits} override what their format does
- * differently.
+ * This class is the default, which fits a table whose partitions are plain column values (Hudi, Paimon...);
+ * {@link HiveStatsCollectTraits}, {@link IcebergStatsCollectTraits} and {@link DeltaLakeStatsCollectTraits} override
+ * what their format does differently. {@link #build} is the only place that maps a table to its traits.
  */
 class ExternalStatsCollectTraits {
     protected final Table table;
@@ -46,7 +48,22 @@ class ExternalStatsCollectTraits {
         if (table.isDeltalakeTable()) {
             return new DeltaLakeStatsCollectTraits(table);
         }
+        if (table.isHiveTable()) {
+            return new HiveStatsCollectTraits(table);
+        }
         return new ExternalStatsCollectTraits(table);
+    }
+
+    // The table object a job should hold after its metadata was refreshed: this one unless the connector's table
+    // object is bound to the snapshot it was loaded with.
+    Table reloadAfterRefresh(String catalogName, String dbName) {
+        return table;
+    }
+
+    // Whether the collection queries may read a capped sample of a partition: its counts are then scaled back to the
+    // whole partition by the partition's total row count, which the connector must provide.
+    boolean canCapCollectionScans() {
+        return true;
     }
 
     // The snapshot version the job's partition row counts were read from, or null when the connector does not
@@ -82,6 +99,18 @@ class ExternalStatsCollectTraits {
     // columns (the batched query then groups by them), else null.
     List<String> identityKeyColumns(List<String> batchPartitions) {
         return null;
+    }
+
+    // The exact live row count of each of the partitions, from metadata alone; a partition it is not known for is left
+    // out. Null when the connector does not provide such counts at all.
+    Map<String, Long> exactPartitionRowCounts(List<String> partitionNames) {
+        return null;
+    }
+
+    // For each value in a partition name, in order, the column whose value it is in every row of the partition; null
+    // for a value that is derived from a column (a partition transform).
+    List<String> partitionValueColumns() {
+        return table.getPartitionColumnNames();
     }
 
     // Predicates selecting the rows of one partition, ANDed by the caller.
