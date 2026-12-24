@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
+
 #include "base/string/slice.h"
 #include "column/array_column.h"
 #include "column/column_builder.h"
@@ -37,12 +39,31 @@ inline bool is_quote(char c) {
     return c == '\'' || c == '"';
 }
 
+// Whether |c| can change the state of the scans below: quotes, brackets and the delimiter. The scans skip the other
+// characters, which leave their state unchanged.
+static const std::array<bool, 256> kArraySyntaxChars = [] {
+    std::array<bool, 256> chars{};
+    for (char c : {'\'', '"', '[', ']', *kArrayDelimeter}) {
+        chars[static_cast<uint8_t>(c)] = true;
+    }
+    return chars;
+}();
+
+// The first position at or after |i| holding a character of kArraySyntaxChars, or |length|.
+static inline size_t next_syntax_char(const char* data, size_t i, size_t length) {
+    while (i < length && !kArraySyntaxChars[static_cast<uint8_t>(data[i])]) {
+        ++i;
+    }
+    return i;
+}
+
 bool is_valid_array(const Slice& src, std::vector<char>& container) {
     size_t length = src.get_size();
+    const char* data = src.get_data();
     bool has_bracket = false;
     container.clear();
 
-    for (size_t i = 0; i < length; ++i) {
+    for (size_t i = next_syntax_char(data, 0, length); i < length; i = next_syntax_char(data, i + 1, length)) {
         // process string literal
         if (!container.empty() && is_quote(container.back())) {
             if (container.back() != src[i]) {
@@ -81,7 +102,9 @@ Slice strip_array_wrapper(const Slice& src) {
 
     size_t stack_size = src[0] == '[';
 
-    for (size_t i = 1; i < length - 1; ++i) {
+    // Position 1 is checked even if it holds no bracket: the count may already be 0.
+    const char* data = src.get_data();
+    for (size_t i = 1; i < length - 1; i = next_syntax_char(data, i + 1, length - 1)) {
         stack_size += src[i] == '[';
         stack_size -= src[i] == ']';
 
@@ -102,7 +125,7 @@ void array_delimeter_split(const Slice& src, std::vector<Slice>& res, std::vecto
     const char* raw_data = src.get_data();
     size_t stack_size = 0;
 
-    for (size_t i = 0; i < length; ++i) {
+    for (size_t i = next_syntax_char(raw_data, 0, length); i < length; i = next_syntax_char(raw_data, i + 1, length)) {
         if (is_quote(src[i])) {
             if (!stack.empty() && src[i] == stack.back()) {
                 stack.pop_back();
@@ -160,6 +183,7 @@ StatusOr<ColumnPtr> CastStringToArray::evaluate_checked(ExprContext* context, Ch
     NullColumn::MutablePtr null_column = NullColumn::create();
 
     std::vector<char> stack;
+    std::vector<Slice> splited_slice;
 
     // 1. Split string with ',' delimiter
     uint32_t offset = 0;
@@ -191,7 +215,7 @@ StatusOr<ColumnPtr> CastStringToArray::evaluate_checked(ExprContext* context, Ch
         auto slice = strip_array_wrapper(trimed);
 
         if (!slice.empty()) {
-            std::vector<Slice> splited_slice;
+            splited_slice.clear();
             array_delimeter_split(slice, splited_slice, stack);
 
             // Unquote slice for string type
