@@ -165,53 +165,18 @@ Status ScanOperator::prepare(RuntimeState* state) {
     return Status::OK();
 }
 
-// Wakes the operator for its chunk sources whose input became readable, from whatever thread made it readable. The
-// operator detaches it when it closes, and from then on a wake-up only clears the waiting flag.
-class ScanOperator::InputReadyWaker {
-public:
-    explicit InputReadyWaker(ScanOperator* op) : _op(op) {}
-
-    void wake(std::atomic<bool>* waiting) {
-        std::lock_guard guard(_lock);
-        waiting->store(false, std::memory_order_release);
-        if (_op != nullptr) {
-            // notifies when it goes out of scope, before the lock is released: the operator stays open meanwhile
-            auto notify = scan_defer_notify(_op);
-        }
-    }
-
-    void detach() {
-        std::lock_guard guard(_lock);
-        _op = nullptr;
-    }
-
-private:
-    std::mutex _lock;
-    ScanOperator* _op;
-};
-
 std::function<void()> ScanOperator::input_ready_callback(std::shared_ptr<std::atomic<bool>> waiting) {
-    std::shared_ptr<InputReadyWaker> waker;
-    {
-        std::lock_guard guard(_input_ready_waker_lock);
-        if (_input_ready_waker == nullptr) {
-            _input_ready_waker = std::make_shared<InputReadyWaker>(_input_ready_waker_detached ? nullptr : this);
+    // Like an IO task, the callback reaches the operator only while it keeps the query alive: the query owns the
+    // fragment, which owns the operator.
+    return [weak_query = _query_ctx, this, waiting = std::move(waiting)]() {
+        waiting->store(false, std::memory_order_release);
+        if (auto query = weak_query.lock()) {
+            auto notify = scan_defer_notify(this);
         }
-        waker = _input_ready_waker;
-    }
-    return [waker = std::move(waker), waiting = std::move(waiting)]() { waker->wake(waiting.get()); };
+    };
 }
 
 void ScanOperator::close(RuntimeState* state) {
-    {
-        // An input that becomes readable from now on must not touch the operator. Not under _task_mutex: a wake-up
-        // holds the waker's lock while has_output() takes _task_mutex.
-        std::lock_guard guard(_input_ready_waker_lock);
-        _input_ready_waker_detached = true;
-        if (_input_ready_waker != nullptr) {
-            _input_ready_waker->detach();
-        }
-    }
     // For the running io task, we close its chunk sources in ~ScanOperator not in ScanOperator::close.
     for (size_t i = 0; i < _chunk_sources.size(); i++) {
         std::lock_guard guard(_task_mutex);
