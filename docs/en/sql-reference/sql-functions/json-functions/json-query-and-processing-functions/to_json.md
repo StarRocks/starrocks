@@ -1,6 +1,6 @@
 ---
 displayed_sidebar: docs
-description: "Converts a Map, Array, or Struct value into a JSON string."
+description: "Converts an Array, Map, or Struct value into a JSON value."
 products: [oss, enterprise, cloud, anywhere]
 ---
 

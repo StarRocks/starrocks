@@ -1,6 +1,6 @@
 ---
 displayed_sidebar: docs
-description: "将 Map、Array 或 Struct 值转换为 JSON 字符串。"
+description: "将 Array、Map 或 Struct 值转换为 JSON 值。"
 products: [oss, enterprise, cloud, anywhere]
 
 ---

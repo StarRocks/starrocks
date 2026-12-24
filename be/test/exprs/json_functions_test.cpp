@@ -1735,7 +1735,8 @@ TEST_F(JsonFunctionsTest, const_array_to_json_respects_allow_throw_exception) {
     auto map_keys = NullableColumn::create(Int32Column::create(), NullColumn::create());
     auto map_values = NullableColumn::create(Int32Column::create(), NullColumn::create());
     auto map_elements = MapColumn::create(std::move(map_keys), std::move(map_values), UInt32Column::create());
-    auto arrays = ArrayColumn::create(std::move(map_elements), UInt32Column::create());
+    auto arrays = ArrayColumn::create(NullableColumn::create(std::move(map_elements), NullColumn::create()),
+                                      UInt32Column::create());
 
     DatumMap invalid_map;
     invalid_map[std::monostate{}] = int32_t(1);
