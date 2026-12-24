@@ -7,10 +7,8 @@
 -- manifests by DATETIME-domain partition range, so a matching partition's manifest is counted in
 -- full instead of collapsing to 1.
 --
--- The manifest row count does not accept a cast of a string partition column (the accept protocol): it counts the
--- whole table and leaves the cast to the optimizer, whose estimate depends on the column statistics. The cast forms
--- are therefore asserted within bounds (no collapse below the matching rows, no more than the table); the exact
--- count is covered by IcebergMetadataTest. The bare literal is accepted and stays exact.
+-- The metadata row count now decides the comparison on the partition value itself, cast to a date, over the
+-- manifests as over the partition summary: the count is exact for both forms.
 --
 -- NOTE: single-table queries are short-circuited to default statistics by
 -- disable_table_stats_from_metadata_for_single_table (default true, #64443), so the connector
@@ -44,13 +42,11 @@ set enable_query_trigger_analyze = false;
 -- FE config in a shared SQLTester run — it would leak into concurrent cases.
 drop stats t_card;
 
--- cast/interval forms: pre-PR2 these collapsed to cardinality=1. The estimate must not collapse and stay within the
--- table (45). Once the background partition summary is built, the partition NDV of c2 (3) is known and the optimizer
--- estimates the cast equality uniformly over it (45 / 3 = 15), below the matching partition's rows (17 for 2020-06-14,
--- 23 for 2020-06-22); before that it uses the default selectivity. The lower bound covers both.
-function: assert_explain_costs_cardinality_between("select * from t_card where c2 = cast('2020-06-15' as date) - interval 1 day", 15, 45)
-function: assert_explain_costs_cardinality_between("select * from t_card where c2 = cast('2020-06-21' as date) + interval 1 day", 15, 45)
-function: assert_explain_costs_cardinality_between("select * from t_card where c2 = date_sub(cast('2020-06-15' as date), interval 1 day)", 15, 45)
+-- cast/interval forms: pre-PR2 these collapsed to cardinality=1. Exact now, whether or not the background partition
+-- summary is built.
+function: assert_explain_costs_contains("select * from t_card where c2 = cast('2020-06-15' as date) - interval 1 day", "cardinality=17")
+function: assert_explain_costs_contains("select * from t_card where c2 = cast('2020-06-21' as date) + interval 1 day", "cardinality=23")
+function: assert_explain_costs_contains("select * from t_card where c2 = date_sub(cast('2020-06-15' as date), interval 1 day)", "cardinality=17")
 -- control: a bare 'yyyy-MM-dd' literal is accepted by the manifest row count: exact.
 function: assert_explain_costs_contains("select * from t_card where c2 = '2020-06-14'", "cardinality=17")
 -- the cast forms read the right partition

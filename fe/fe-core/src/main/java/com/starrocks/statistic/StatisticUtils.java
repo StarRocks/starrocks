@@ -805,8 +805,9 @@ public class StatisticUtils {
         if (c != null) {
             return quoting(columnName);
         }
+        // the same precedence as resolveQueryStatisticsColumnType: a VARIANT path only when no struct path resolves
         Column variant = variantPathBase(table, columnName);
-        if (variant != null) {
+        if (variant != null && resolveStructPath(table, columnName) == null) {
             return "get_variant_string(" + quoting(variant.getName()) + ", '$."
                     + columnName.substring(variant.getName().length() + 1) + "')";
         }
@@ -946,21 +947,29 @@ public class StatisticUtils {
         if (directMatch != null) {
             return directMatch.getType();
         }
+        // A struct path through existing columns takes precedence over a VARIANT path of the same name: a column
+        // named with dots (e.g. `v.a` in a table that also has VARIANT v) may otherwise shadow it.
+        Type structField = resolveStructPath(table, column);
+        if (structField != null) {
+            return structField;
+        }
         // a VARIANT path is collected as a string: the type its values take can differ between files
         if (variantPathBase(table, column) != null) {
             return VarcharType.VARCHAR;
         }
+        return null;
+    }
 
-        // Otherwise the name must be a base column followed by struct subfields.
-        // A base column name may itself contain dots, so we try the candidate
-        // base-column prefixes from the longest to the shortest. A prefix is only
-        // accepted when the remaining suffix fully resolves through struct fields,
-        // which both prefers the most specific base column when several prefixes
-        // exist (e.g. "customer" vs "customer.profile") and avoids returning a
-        // wrong type or NPE-ing when a subfield does not exist.
+    // The type of a base column followed by struct subfields, or null when the name is no such path.
+    // A base column name may itself contain dots, so we try the candidate
+    // base-column prefixes from the longest to the shortest. A prefix is only
+    // accepted when the remaining suffix fully resolves through struct fields,
+    // which both prefers the most specific base column when several prefixes
+    // exist (e.g. "customer" vs "customer.profile") and avoids returning a
+    // wrong type or NPE-ing when a subfield does not exist.
+    private static Type resolveStructPath(Table table, String column) {
         for (int end = column.lastIndexOf('.'); end > 0; end = column.lastIndexOf('.', end - 1)) {
-            String prefix = column.substring(0, end);
-            Column base = table.getColumn(prefix);
+            Column base = table.getColumn(column.substring(0, end));
             if (base == null) {
                 continue;
             }

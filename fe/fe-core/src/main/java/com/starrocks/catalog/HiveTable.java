@@ -586,6 +586,12 @@ public class HiveTable extends Table {
         return true;
     }
 
+    // its statistics scans honor the connector_table_analyze_scan_* caps
+    @Override
+    public boolean capsStatisticsScans() {
+        return true;
+    }
+
     // every partition carries the value of a partition column as it is
     @Override
     public boolean isIdentityPartitionColumn(String columnName) {
