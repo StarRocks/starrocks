@@ -109,6 +109,7 @@ public:
 
     Datum get(size_t row) const override { return Datum(get_wkb(row)); }
     std::string get_name() const override { return "geo"; }
+    // The WKB of the row in lowercase hex, without the CRS or the edge algorithm.
     std::string debug_item(size_t row) const override;
     size_t container_memory_usage() const override;
     size_t reference_memory_usage(size_t from, size_t count) const override { return 0; }
