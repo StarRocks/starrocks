@@ -782,15 +782,6 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The planning time one Delta Lake scan may spend counting its rows over the partition summary of its version, which the FE builds in the background from the add-files of the latest version read, and, while there is none, reading the add-files of its snapshot for its statistics (row count and, with the session variable `enable_delta_lake_column_statistics`, the aggregated column statistics) when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is kept, not the file list. A collection running past the budget by half again gives up and the scan is planned with the default statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log file that is not yet in the metadata cache is read in full first, so a single slow read can exceed the budget. A negative value such as `-1` sets no limit; `0` turns these statistics off.
 - Introduced in: -
 
-### `external_scan_stats_planning_budget_ms`
-
-- Default: 500
-- Type: Long
-- Unit: Milliseconds
-- Is mutable: Yes
-- Description: Deprecated and has no effect: use `iceberg_scan_stats_planning_budget_ms`. The parameter is kept so that existing configurations that set it still succeed.
-- Introduced in: -
-
 ### `iceberg_scan_stats_planning_budget_ms`
 
 - Default: 500

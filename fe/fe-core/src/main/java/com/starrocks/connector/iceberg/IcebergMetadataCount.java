@@ -277,8 +277,12 @@ final class IcebergMetadataCount {
         };
     }
 
+<<<<<<< HEAD
     // iceberg_scan_stats_planning_budget_ms, the planning budget of the count; the deprecated
     // external_scan_stats_planning_budget_ms still applies while it is at its default
+=======
+    // the planning budget of the count
+>>>>>>> 8652e82fbb1... [Refactor] Move the remaining connector checks of external statistics collection into table capabilities (#75219)
     static long planningBudgetMs() {
         return ScanStatsSwitches.configuredIcebergPlanningBudgetMs();
     }
