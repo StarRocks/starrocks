@@ -37,6 +37,7 @@ import com.starrocks.sql.optimizer.operator.scalar.MatchExprOperator;
 import com.starrocks.sql.optimizer.operator.scalar.PredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
+import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorFunctions;
 import com.starrocks.sql.spm.SPMFunctions;
 import com.starrocks.type.BooleanType;
@@ -115,6 +116,12 @@ public class ExpressionStatisticCalculator {
 
         private static boolean isBooleanPredicate(ScalarOperator operator) {
             return operator instanceof PredicateOperator || operator instanceof MatchExprOperator;
+        }
+
+        @Override
+        public ColumnStatistic visitSubfield(SubfieldOperator operator, Void context) {
+            ColumnStatistic statistic = inputStatistics == null ? null : inputStatistics.getSubfieldStatistic(operator);
+            return statistic != null ? statistic : visit(operator, context);
         }
 
         @Override

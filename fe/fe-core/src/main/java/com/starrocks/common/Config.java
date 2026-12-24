@@ -3026,6 +3026,19 @@ public class Config extends ConfigBase {
             "If disabled, external table predicate columns will not be recorded during query optimization")
     public static boolean enable_external_predicate_columns_collection = true;
 
+    @ConfField(mutable = true, comment = "Collect statistics of the STRUCT subfield paths (s.a) of external tables " +
+            "automatically: record the paths that queries filter or join on as predicate columns, collect them in " +
+            "ANALYZE ... PREDICATE COLUMNS, and let a query trigger the collection of the paths its scans filter on " +
+            "or project. VARIANT paths are collected this way only when enable_external_variant_path_statistics is " +
+            "also on. Statistics collected by an explicit ANALYZE TABLE t (s.a) are used either way")
+    public static boolean enable_external_subfield_statistics_auto_collection = false;
+
+    @ConfField(mutable = true, comment = "Allow statistics of the VARIANT paths (v.a) of external tables: an explicit " +
+            "ANALYZE TABLE t (v.a) collects them, and scans that read a path use them. With " +
+            "enable_external_subfield_statistics_auto_collection also on, a query may trigger their collection. " +
+            "Off by default: collecting a VARIANT path decodes the whole VARIANT value of every row")
+    public static boolean enable_external_variant_path_statistics = false;
+
     @ConfField(mutable = true, comment = "The TTL of external table predicate columns in hours; entries older " +
             "than this are removed by vacuum. A negative value (e.g. -1) disables vacuum. Defaults to a week " +
             "since external table ANALYZE runs far less frequently than internal tables, so a short TTL " +
