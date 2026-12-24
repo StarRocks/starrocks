@@ -238,6 +238,11 @@ public class JsonTypeTest extends PlanTestBase {
         plan = getFragmentPlan(sql);
         assertContains(plan, "array_join(14: flat_json_meta, ', ')");
 
+        sql = "select flat_json_meta(v_json) from tjson_test[_META_] having array_length(flat_json_meta(v_json)) > 100";
+        plan = getFragmentPlan(sql);
+        assertContains(plan, "having: array_length(");
+        assertContains(plan, ") > 100");
+
         Assertions.assertThrows(SemanticException.class, () -> getFragmentPlan(
                 "select flat_json_meta(12) from tjson_test[_META_]"));
 
