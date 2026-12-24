@@ -329,7 +329,7 @@ public class PartitionSelector {
         // validate scalar operator
         validateRetentionConditionPredicate(olapTable, scalarOperator);
 
-        LOG.debug("Validate partition retention condition: {}", scalarOperator.toString());
+        LOG.debug("Validate partition retention condition: {}", scalarOperator);
 
         // Deduce a predicate on a generated partition column from one on its source column. The
         // deduction only widens: c1 < '2024-01-02 00:00:00' deduces c2 <= '2024-01-02' for
@@ -347,7 +347,7 @@ public class PartitionSelector {
             LOG.debug("Failed to deduce generated column expr to partition slotRef: " + e.getMessage());
         }
 
-        LOG.debug("Validate partition retention condition after deduce: {}", scalarOperator.toString());
+        LOG.debug("Validate partition retention condition after deduce: {}", scalarOperator);
 
         List<ColumnRefOperator> usedPartitionColumnRefs = Lists.newArrayList();
         scalarOperator.getColumnRefs(usedPartitionColumnRefs);
@@ -591,9 +591,6 @@ public class PartitionSelector {
         Map<Long, String> inputCellIdToNameMap = Maps.newHashMap();
         List<Long> retentionPartitionIds = getPartitionsByRetentionCondition(db, olapTable, ttlCondition, inputCells,
                 inputCellIdToNameMap, isMockPartitionIds);
-        if (retentionPartitionIds == null) {
-            return null;
-        }
         Set<Long> retentionPartitionSet = Sets.newHashSet(retentionPartitionIds);
         List<String> result = olapTable.getVisiblePartitions().stream()
                 .filter(p -> pred.apply(Pair.create(retentionPartitionSet, p.getId())))

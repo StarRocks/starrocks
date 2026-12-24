@@ -47,7 +47,7 @@ public class PartitionSelectorTest extends StarRocksTestBase {
     private static ConnectContext connectContext;
 
     @BeforeAll
-    public static void beforeClass() throws Exception {
+    static void beforeClass() throws Exception {
         UtFrameUtils.createMinStarRocksCluster();
         connectContext = UtFrameUtils.createDefaultCtx();
         starRocksAssert = new StarRocksAssert(connectContext);
@@ -55,7 +55,7 @@ public class PartitionSelectorTest extends StarRocksTestBase {
     }
 
     @AfterAll
-    public static void afterClass() throws Exception {
+    static void afterClass() throws Exception {
         starRocksAssert.dropDatabase(DB_NAME);
     }
 
@@ -79,7 +79,7 @@ public class PartitionSelectorTest extends StarRocksTestBase {
     }
 
     @Test
-    public void testAlterRetentionConditionDoesNotQueryPartitionsMeta() throws Exception {
+    void testAlterRetentionConditionDoesNotQueryPartitionsMeta() throws Exception {
         String tableName = "test_alter_retention";
         OlapTable table = createListTable(tableName);
 
@@ -132,7 +132,7 @@ public class PartitionSelectorTest extends StarRocksTestBase {
     }
 
     @Test
-    public void testInvalidRetentionConditionsDoNotModifyProperty() throws Exception {
+    void testInvalidRetentionConditionsDoNotModifyProperty() throws Exception {
         String tableName = "test_invalid_retention";
         OlapTable table = createListTable(tableName);
 
