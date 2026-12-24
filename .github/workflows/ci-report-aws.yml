@@ -6,15 +6,18 @@ run-name: >-
       || github.event.workflow_run.head_branch }}
   (parent #${{ github.event.workflow_run.id }})
 
-# The report of a finished "CI PIPELINE" run (it runs on AWS): the test results as check runs and the incremental coverage of the PR (a
-# comment, and the statuses "Fe Cover Checker" / "Be Cover Checker", which are required checks of main), read from the S3 directories the
-# pipeline wrote (reports/<repo>/pr/<pr>/<run>-<attempt>/, runs/<repo>/<run>-<attempt>/coverage/) by the steps of cloud/aws/lib/report.sh of
-# ci-tool, which is what CelerData/celerdata-enterprise runs as ci-report-aws.yml. It is a workflow_run workflow for the same reason
-# ci-report.yml is: the run of a PR from a fork has a read-only token. It replaces ci-report.yml (off: its INFO job is `if: false`), which
-# reads what the Aliyun side wrote.
+# The report of a finished "CI PIPELINE" run (main) or "CI PIPELINE - BRANCH" run (the release branches whose pipeline runs on AWS: branch-4.2,
+# 4.1, 4.0), both on AWS: the test results as check runs and, for a PR to main only, the incremental coverage of the PR (a comment, and the
+# statuses "Fe Cover Checker" / "Be Cover Checker", which are required checks of main; no check of this report is required on a release
+# branch), read from the S3 directories the pipeline wrote (reports/<repo>/pr/<pr>/<run>-<attempt>/, runs/<repo>/<run>-<attempt>/coverage/)
+# by the steps of cloud/aws/lib/report.sh of ci-tool, which is what CelerData/celerdata-enterprise runs as ci-report-aws.yml. It is a
+# workflow_run workflow for the same reason ci-report.yml is: the run of a PR from a fork has a read-only token. It replaces ci-report.yml for
+# those runs (its INFO job skips CI PIPELINE and the PRs to those branches), which reads what the Aliyun side wrote. A report job runs only
+# when its job ran in the parent run (report.sh gate): the branch pipeline has no SQL-Tester / ADMIT TEST, so those reports are not made. A run
+# of a three-digit branch (still on Aliyun, reported by ci-report.yml) wrote nothing to S3: its report jobs find no file and publish nothing.
 on:
   workflow_run:
-    workflows: ["CI PIPELINE"]
+    workflows: ["CI PIPELINE", "CI PIPELINE - BRANCH"]
     types:
       - completed
 
