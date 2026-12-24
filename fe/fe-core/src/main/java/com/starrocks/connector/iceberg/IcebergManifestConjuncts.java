@@ -30,7 +30,6 @@ import org.apache.iceberg.StructLike;
 import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.ManifestEvaluator;
-import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
@@ -221,9 +220,11 @@ public final class IcebergManifestConjuncts {
             return truth(stringDate, spec.partitionType().fields().get(position).type(), summary);
         }
         Types.StructType partitionType = spec.partitionType();
-        Evaluator evaluator = new Evaluator(partitionType, Projections.inclusive(spec, false).project(expression),
-                false);
-        int size = partitionType.fields().size();
+        // The identity value is the column's value: evaluate the conjunct on the column alone. A projection onto
+        // the whole spec would also test the other fields of the column (a bucket, a truncate), which the one-value
+        // row leaves NULL, and drop a manifest that keeps every row.
+        Types.NestedField source = schema.caseInsensitiveFindField(columns.get(conjunct));
+        Evaluator evaluator = new Evaluator(Types.StructType.of(source), expression, false);
         boolean nullKept = keepsNull.get(conjunct);
         ByteBuffer lower = summary.lowerBound();
         ByteBuffer upper = summary.upperBound();
@@ -235,7 +236,7 @@ public final class IcebergManifestConjuncts {
             return Truth.UNKNOWN;
         }
         Type type = partitionType.fields().get(position).type();
-        boolean lowerKept = evaluator.eval(row(size, position, Conversions.fromByteBuffer(type, lower)));
+        boolean lowerKept = evaluator.eval(row(Conversions.fromByteBuffer(type, lower)));
         if (lower.equals(upper)) {
             // one value, and maybe NULLs
             if (containsNull && lowerKept != nullKept) {
@@ -243,7 +244,7 @@ public final class IcebergManifestConjuncts {
             }
             return lowerKept ? Truth.TRUE : Truth.FALSE;
         }
-        boolean upperKept = evaluator.eval(row(size, position, Conversions.fromByteBuffer(type, upper)));
+        boolean upperKept = evaluator.eval(row(Conversions.fromByteBuffer(type, upper)));
         if (convex.get(conjunct) && lowerKept && upperKept && (!containsNull || nullKept)) {
             return Truth.TRUE;
         }
@@ -291,17 +292,17 @@ public final class IcebergManifestConjuncts {
         return -1;
     }
 
-    // A partition tuple holding `value` at `position` only.
-    private static StructLike row(int size, int position, Object value) {
+    // A one-field row holding the column's value.
+    private static StructLike row(Object value) {
         return new StructLike() {
             @Override
             public int size() {
-                return size;
+                return 1;
             }
 
             @Override
             public <T> T get(int pos, Class<T> javaClass) {
-                return pos == position && value != null ? javaClass.cast(value) : null;
+                return value != null ? javaClass.cast(value) : null;
             }
 
             @Override

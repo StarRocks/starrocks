@@ -209,7 +209,8 @@ public class HiveMetastoreOperations {
                 .setPartitionColumnNames(partitionColNames)
                 .setDataColumnNames(stmt.getColumns().stream()
                         .map(Column::getName)
-                        .collect(Collectors.toList()).subList(0, stmt.getColumns().size() - partitionColNames.size()))
+                        .filter(name -> partitionColNames.stream().noneMatch(name::equalsIgnoreCase))
+                        .collect(Collectors.toList()))
                 .setFullSchema(stmt.getColumns())
                 .setTableLocation(tablePath == null ? null : tablePath.toString())
                 .setProperties(stmt.getProperties())
@@ -255,10 +256,9 @@ public class HiveMetastoreOperations {
     }
 
     public boolean createTableLike(CreateTableLikeStmt stmt) throws DdlException {
-        String existedDbName = stmt.getExistedDbName();
-        String existedTableName = stmt.getExistedTableName();
-        Table likeTable = getTable(existedDbName, existedTableName);
-        return createTable(stmt.getCreateTableStmt(), likeTable.getPartitionColumns());
+        // The analyzer put the partition columns of the source table aside, or a user-written PARTITION BY on the
+        // CREATE TABLE it built; the former is passed directly, as `createTable` takes it.
+        return createTable(stmt.getCreateTableStmt(), stmt.getInheritedPartitionColumns());
     }
 
     public void dropTable(String dbName, String tableName) {
