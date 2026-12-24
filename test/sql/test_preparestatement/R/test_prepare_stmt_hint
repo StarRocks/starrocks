@@ -55,6 +55,45 @@ execute p_mode_quoted;
 -- result:
 1	1
 -- !result
+prepare p_variable_text from select /*+ SET_USER_VARIABLE(@p = 0.5) */ cast(percentile_approx(generate_series, @p) as int) from table(generate_series(1, 5));
+-- result:
+-- !result
+execute p_variable_text;
+-- result:
+3
+-- !result
+execute p_variable_text;
+-- result:
+3
+-- !result
+prepare p_variable_quoted from 'select /*+ SET_USER_VARIABLE(@p = 0.5) */ cast(percentile_approx(generate_series, @p) as int) from table(generate_series(1, 5))';
+-- result:
+-- !result
+execute p_variable_quoted;
+-- result:
+3
+-- !result
+prepare p_lead from select /*+ SET_USER_VARIABLE(@p = 1 + 1) */ generate_series, lead(generate_series, @p) over (order by generate_series) from table(generate_series(1, 4)) order by 1;
+-- result:
+-- !result
+execute p_lead;
+-- result:
+1	3
+2	4
+3	None
+4	None
+-- !result
+prepare p_array from select /*+ SET_USER_VARIABLE(@p = 1) */ [@p, 2];
+-- result:
+-- !result
+execute p_array;
+-- result:
+[1,2]
+-- !result
+select @p;
+-- result:
+None
+-- !result
 CLEANUP {
     deallocate prepare p_text;
     deallocate prepare p_quoted;
@@ -62,4 +101,8 @@ CLEANUP {
     deallocate prepare p_no_hint;
     deallocate prepare p_mode_text;
     deallocate prepare p_mode_quoted;
+    deallocate prepare p_variable_text;
+    deallocate prepare p_variable_quoted;
+    deallocate prepare p_lead;
+    deallocate prepare p_array;
 } END CLEANUP

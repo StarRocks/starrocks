@@ -15,23 +15,32 @@
 package com.starrocks.analysis;
 
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.PrepareStmtContext;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.StmtExecutor;
+import com.starrocks.server.RunMode;
+import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.PrepareStmtPlanner;
+import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.UserVariable;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.UserVariableHint;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import com.starrocks.warehouse.cngroup.ComputeResource;
+import com.starrocks.warehouse.cngroup.WarehouseComputeResource;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
@@ -41,6 +50,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -227,6 +237,95 @@ public class PreparedStmtTest{
             }
             Assertions.assertEquals(List.of("7 true", "7 true"), PLANNED_WITH, prepare);
         }
+    }
+
+    @Test
+    public void testPrepareAnalyzesWithUserVariableHints() throws Exception {
+        ctx.setThreadLocalInfo();
+        List<String> outputTypes = new ArrayList<>();
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                StatementPlanner.plan(stmt, session).getOutputExprs().forEach(e -> outputTypes.add(e.getType().toSql()));
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
+
+        // The analyzer needs the value of the variable for the first two, and its type for the third.
+        Map<String, String> typeByQuery = Map.of(
+                "select /*+ SET_USER_VARIABLE(@v = 0.3 + 0.2) */ percentile_approx(c1, @v) from demo.prepare_stmt", "double",
+                "select /*+ SET_USER_VARIABLE(@v = 1 + 1) */ lead(length(c0), @v) over (order by c0) "
+                        + "from demo.prepare_stmt", "int(11)",
+                "select /*+ SET_USER_VARIABLE(@v = 0 + 1) */ [@v, 2] from demo.prepare_stmt", "array<smallint(6)>");
+        for (Map.Entry<String, String> entry : typeByQuery.entrySet()) {
+            for (String prepare : List.of(entry.getKey(), "'" + entry.getKey() + "'")) {
+                outputTypes.clear();
+                run("PREPARE stmt_variable FROM " + prepare);
+                Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
+                Assertions.assertFalse(ctx.getUserVariables().containsKey("v"), prepare);
+
+                run("EXECUTE stmt_variable");
+                run("EXECUTE stmt_variable");
+                Assertions.assertEquals(List.of(entry.getValue(), entry.getValue()), outputTypes, prepare);
+
+                // Every EXECUTE computes the value again, so none may be left in the hint they share.
+                UserVariable hinted = ((UserVariableHint) ctx.getPreparedStmt("stmt_variable").getStmt().getInnerStmt()
+                        .getAllQueryScopeHints().get(0)).getUserVariables().get("v");
+                Assertions.assertNull(hinted.getEvaluatedExpression(), prepare);
+            }
+        }
+    }
+
+    @Test
+    public void testHintedWarehouseOfPreparedStatement() throws Exception {
+        ctx.setThreadLocalInfo();
+        new MockUp<RunMode>() {
+            @Mock
+            boolean isSharedDataMode() {
+                return true;
+            }
+        };
+        new MockUp<ConnectContext>() {
+            @Mock
+            public void applyWarehouseSessionVariable(String warehouse, SessionVariable sv) {
+                sv.setWarehouseName(warehouse);
+                ctx.resetComputeResource();
+            }
+        };
+        List<String> plannedWith = new ArrayList<>();
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                plannedWith.add(session.getCurrentWarehouseName());
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
+
+        String sessionWarehouse = ctx.getCurrentWarehouseName();
+        ComputeResource sessionResource = WarehouseComputeResource.of(WarehouseManager.DEFAULT_WAREHOUSE_ID);
+        boolean collectQueryDetail = Config.enable_collect_query_detail_info;
+        Config.enable_collect_query_detail_info = true;
+        try {
+            for (String sql : List.of(
+                    "PREPARE stmt_wh FROM select /*+ SET_VAR(warehouse='hinted_wh') */ c0 from demo.prepare_stmt",
+                    "EXECUTE stmt_wh")) {
+                ctx.setCurrentComputeResource(sessionResource);
+                StatementBase stmt = SqlParser.parse(sql, ctx.getSessionVariable()).get(0);
+                new StmtExecutor(ctx, stmt).addRunningQueryDetail(stmt);
+                Assertions.assertEquals("hinted_wh", ctx.getQueryDetail().getWarehouse(), sql);
+
+                run(sql);
+                Assertions.assertEquals("hinted_wh", ctx.getAuditEventBuilder().build().warehouse, sql);
+                Assertions.assertEquals(sessionWarehouse, ctx.getCurrentWarehouseName(), sql);
+                Assertions.assertEquals(sessionResource, ctx.getCurrentComputeResourceNoAcquire(), sql);
+            }
+        } finally {
+            Config.enable_collect_query_detail_info = collectQueryDetail;
+            ctx.resetComputeResource();
+        }
+        Assertions.assertEquals(List.of("hinted_wh"), plannedWith);
     }
 
     @Test

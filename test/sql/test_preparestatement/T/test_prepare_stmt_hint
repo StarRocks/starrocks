@@ -16,6 +16,18 @@ prepare p_mode_text from select /*+ SET_VAR(sql_mode=0) */ generate_series, coun
 execute p_mode_text;
 prepare p_mode_quoted from 'select /*+ SET_VAR(sql_mode=0) */ generate_series, count(*) from table(generate_series(1, 1))';
 execute p_mode_quoted;
+-- the same for a user variable: the analyzer needs its value for the first two queries, and its type for the last one
+prepare p_variable_text from select /*+ SET_USER_VARIABLE(@p = 0.5) */ cast(percentile_approx(generate_series, @p) as int) from table(generate_series(1, 5));
+execute p_variable_text;
+execute p_variable_text;
+prepare p_variable_quoted from 'select /*+ SET_USER_VARIABLE(@p = 0.5) */ cast(percentile_approx(generate_series, @p) as int) from table(generate_series(1, 5))';
+execute p_variable_quoted;
+prepare p_lead from select /*+ SET_USER_VARIABLE(@p = 1 + 1) */ generate_series, lead(generate_series, @p) over (order by generate_series) from table(generate_series(1, 4)) order by 1;
+execute p_lead;
+prepare p_array from select /*+ SET_USER_VARIABLE(@p = 1) */ [@p, 2];
+execute p_array;
+-- and the variable ends with the statement it belongs to
+select @p;
 CLEANUP {
     deallocate prepare p_text;
     deallocate prepare p_quoted;
@@ -23,4 +35,8 @@ CLEANUP {
     deallocate prepare p_no_hint;
     deallocate prepare p_mode_text;
     deallocate prepare p_mode_quoted;
+    deallocate prepare p_variable_text;
+    deallocate prepare p_variable_quoted;
+    deallocate prepare p_lead;
+    deallocate prepare p_array;
 } END CLEANUP

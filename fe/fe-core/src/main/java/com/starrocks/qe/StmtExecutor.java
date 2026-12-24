@@ -900,10 +900,6 @@ public class StmtExecutor {
                     parsedStmt = prepareStmt.assignValues(executeStmt.getParamsExpr());
                     parsedStmt.setOrigStmt(originStmt);
 
-                    if (prepareStmt.getInnerStmt().isExistQueryScopeHint()) {
-                        processQueryScopeHint();
-                    }
-
                     try {
                         execPlan = PrepareStmtPlanner.plan(executeStmt, parsedStmt, context);
                     } catch (SemanticException e) {
@@ -1052,11 +1048,8 @@ public class StmtExecutor {
         RecursiveCTEExecutor cteExecutor = null;
         try {
             context.getState().setIsQuery(context.isQueryStmt(parsedStmt));
-            if (parsedStmt.isExistQueryScopeHint()) {
+            if (!getQueryScopeHints(parsedStmt).isEmpty()) {
                 processQueryScopeHint();
-            } else if (parsedStmt instanceof PrepareStmt) {
-                // The user variables of the hints are left to EXECUTE, which computes them when the statement runs.
-                processQueryScopeSetVarHint();
             }
 
             // set warehouse for auditLog
@@ -1467,7 +1460,7 @@ public class StmtExecutor {
                 coord.clearExternalResources();
             }
 
-            if (parsedStmt != null && parsedStmt.isExistQueryScopeHint()) {
+            if (!getQueryScopeHints(parsedStmt).isEmpty()) {
                 clearQueryScopeHintContext();
             }
 
@@ -1543,17 +1536,20 @@ public class StmtExecutor {
         }
     }
 
+    // PREPARE analyzes and EXECUTE runs the prepared statement, and the hints belong to that one.
+    private List<HintNode> getQueryScopeHints(StatementBase stmt) {
+        if (stmt instanceof PrepareStmt) {
+            stmt = ((PrepareStmt) stmt).getInnerStmt();
+        } else if (stmt instanceof ExecuteStmt) {
+            PrepareStmtContext prepared = context.getPreparedStmt(((ExecuteStmt) stmt).getStmtName());
+            stmt = prepared == null ? null : prepared.getStmt().getInnerStmt();
+        }
+        return stmt != null && stmt.isExistQueryScopeHint() ? stmt.getAllQueryScopeHints() : List.of();
+    }
+
     private Map<String, String> collectQueryScopeSetVarHints(StatementBase stmt) {
         Map<String, String> hintSvs = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        if (stmt instanceof PrepareStmt) {
-            // PREPARE analyzes the statement it prepares, so it needs the session variables that one will run with.
-            stmt = ((PrepareStmt) stmt).getInnerStmt();
-        }
-        if (stmt == null || !stmt.isExistQueryScopeHint()) {
-            return hintSvs;
-        }
-
-        for (HintNode hint : stmt.getAllQueryScopeHints()) {
+        for (HintNode hint : getQueryScopeHints(stmt)) {
             if (!(hint instanceof SetVarHint)) {
                 continue;
             }
@@ -1590,15 +1586,15 @@ public class StmtExecutor {
         final TUniqueId executionId = context.getExecutionId();
 
         Map<String, UserVariable> clonedUserVars = new ConcurrentHashMap<>(context.getUserVariables());
-        boolean hasUserVariableHint = parsedStmt.getAllQueryScopeHints()
-                .stream().anyMatch(hint -> hint instanceof UserVariableHint);
+        List<HintNode> hints = getQueryScopeHints(parsedStmt);
+        boolean hasUserVariableHint = hints.stream().anyMatch(hint -> hint instanceof UserVariableHint);
         if (hasUserVariableHint) {
             context.modifyUserVariablesCopyInWrite(clonedUserVars);
         }
 
         boolean executeSuccess = true;
         try {
-            for (HintNode hint : parsedStmt.getAllQueryScopeHints()) {
+            for (HintNode hint : hints) {
                 if (hint instanceof SetVarHint) {
                     if (clonedSessionVariable == null) {
                         clonedSessionVariable = context.sessionVariable.clone();
@@ -1619,14 +1615,18 @@ public class StmtExecutor {
                             throw new SemanticException(PARSER_ERROR_MSG.invalidUserVariableHint(entry.getKey(),
                                     "the user variable name in the hint must not match any existing variable names"));
                         }
-                        SetStmtAnalyzer.analyzeUserVariable(entry.getValue());
-                        SetStmtAnalyzer.calcuteUserVariable(entry.getValue());
-                        if (entry.getValue().getEvaluatedExpression() == null) {
+                        // Every EXECUTE of a prepared statement shares this hint, so compute the value in a copy.
+                        UserVariable hinted = entry.getValue();
+                        UserVariable userVariable = new UserVariable(hinted.getVariable(),
+                                hinted.getUnevaluatedExpression(), hinted.isFromHint(), hinted.getPos());
+                        SetStmtAnalyzer.analyzeUserVariable(userVariable);
+                        SetStmtAnalyzer.calcuteUserVariable(userVariable);
+                        if (userVariable.getEvaluatedExpression() == null) {
                             try {
                                 final UUID uuid = UUIDUtil.genUUID();
                                 context.setQueryId(uuid);
                                 context.setExecutionId(UUIDUtil.toTUniqueId(uuid));
-                                entry.getValue().deriveUserVariableExpressionResult(context);
+                                userVariable.deriveUserVariableExpressionResult(context);
                             } finally {
                                 context.setQueryId(queryId);
                                 context.setExecutionId(executionId);
@@ -1634,7 +1634,7 @@ public class StmtExecutor {
                                 context.getState().reset();
                             }
                         }
-                        clonedUserVars.put(entry.getKey(), entry.getValue());
+                        clonedUserVars.put(entry.getKey(), userVariable);
                     }
                 }
             }
