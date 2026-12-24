@@ -124,6 +124,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static com.starrocks.catalog.DefaultExpr.isValidDefaultFunction;
@@ -280,16 +281,42 @@ public class Load {
     public static PlannerMetaLocker lockTablesToPlan(Database db, OlapTable table, List<ImportColumnDesc> columnDescs,
                                                      Expr whereExpr, long timeoutMs) throws StarRocksException {
         List<Expr> exprs = Lists.newArrayList();
+        addExprs(exprs, columnDescs, whereExpr);
+        return lockToPlan(() -> PlannerMetaLocker.forLoad(createLoadConnectContext(db.getFullName()), db, table, exprs),
+                timeoutMs);
+    }
+
+    /**
+     * READ-lock {@code db} as a whole, and the dictionary tables of other databases that planning a Broker Load of
+     * {@code fileGroups} into {@code tables} of {@code db} reads; see
+     * {@link PlannerMetaLocker#forLoadUnderDatabaseLock}.
+     *
+     * @return the locker holding the locks, which the caller unlocks
+     */
+    public static PlannerMetaLocker lockDatabaseToPlan(Database db, List<OlapTable> tables,
+                                                       List<BrokerFileGroup> fileGroups) throws StarRocksException {
+        List<Expr> exprs = Lists.newArrayList();
+        for (BrokerFileGroup fileGroup : fileGroups) {
+            addExprs(exprs, fileGroup.getColumnExprList(), fileGroup.getWhereExpr());
+        }
+        return lockToPlan(() -> PlannerMetaLocker.forLoadUnderDatabaseLock(
+                createLoadConnectContext(db.getFullName()), db, tables, exprs), -1);
+    }
+
+    private static void addExprs(List<Expr> exprs, List<ImportColumnDesc> columnDescs, Expr whereExpr) {
         if (columnDescs != null) {
             columnDescs.stream().map(ImportColumnDesc::getExpr).filter(Objects::nonNull).forEach(exprs::add);
         }
         if (whereExpr != null) {
             exprs.add(whereExpr);
         }
+    }
+
+    private static PlannerMetaLocker lockToPlan(Supplier<PlannerMetaLocker> newLocker, long timeoutMs)
+            throws StarRocksException {
         long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         for (int attempt = 1; ; attempt++) {
-            PlannerMetaLocker locker =
-                    PlannerMetaLocker.forLoad(createLoadConnectContext(db.getFullName()), db, table, exprs);
+            PlannerMetaLocker locker = newLocker.get();
             try {
                 if (timeoutMs < 0) {
                     locker.lock();
