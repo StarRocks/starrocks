@@ -9,5 +9,16 @@
     "reason": "Reviewed compatibility exception after a multi-release deprecation window.",
     "owner": "engprod"
   },
-  "waivers": []
+  "waivers": [
+    {
+      "path": "gensrc/thrift/Types.thrift",
+      "container_or_method": "TFunction",
+      "field_number": 39,
+      "field_name": "strict",
+      "rule": "field_renumbered",
+      "base_signature": "39: optional bool strict",
+      "reason": "Renumber unreleased TFunction.strict (added on main in #87891, never shipped in any release) from 39 to 40 so field 39 remains reserved for a separately allocated extension flag (#88012). Remove this waiver once main has the new numbering.",
+      "owner": "gengjun-git"
+    }
+  ]
 }
