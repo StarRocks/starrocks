@@ -6,13 +6,13 @@ function: create_catalog("reader_${uuid0}", {"type": "iceberg", "iceberg.catalog
 create database writer_${uuid0}.db_${uuid0};
 create table writer_${uuid0}.db_${uuid0}.t (k int);
 insert into writer_${uuid0}.db_${uuid0}.t values (1);
-other_fe: sync;
-other_fe: select count(*) from reader_${uuid0}.db_${uuid0}.t;
+observer: sync;
+observer: select count(*) from reader_${uuid0}.db_${uuid0}.t;
 insert into writer_${uuid0}.db_${uuid0}.t values (2);
-other_fe: select count(*) from reader_${uuid0}.db_${uuid0}.t;
+observer: select count(*) from reader_${uuid0}.db_${uuid0}.t;
 alter system add observer "192.0.2.123:9010";
 refresh external table reader_${uuid0}.db_${uuid0}.t;
-other_fe: select count(*) from reader_${uuid0}.db_${uuid0}.t;
+observer: select count(*) from reader_${uuid0}.db_${uuid0}.t;
 CLEANUP {
 alter system drop observer "192.0.2.123:9010";
 drop table if exists writer_${uuid0}.db_${uuid0}.t force;
