@@ -1,14 +1,14 @@
 -- name: test_native_geo_not_null_multi_fe @multi_fe
 CREATE DATABASE geo_not_null_observer_${uuid0};
-other_fe: sync;
-other_fe: CREATE TABLE default_catalog.geo_not_null_observer_${uuid0}.places
+observer: sync;
+observer: CREATE TABLE default_catalog.geo_not_null_observer_${uuid0}.places
     (id INT NOT NULL, g GEOGRAPHY NOT NULL, p GEOMETRY('LOCAL:CITY') NOT NULL, optional GEOGRAPHY)
 DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
-other_fe: [ORDER]SELECT column_name, column_type, is_nullable FROM information_schema.columns
+observer: [ORDER]SELECT column_name, column_type, is_nullable FROM information_schema.columns
     WHERE table_schema='geo_not_null_observer_${uuid0}' AND table_name='places' ORDER BY ordinal_position;
-other_fe: INSERT INTO default_catalog.geo_not_null_observer_${uuid0}.places
+observer: INSERT INTO default_catalog.geo_not_null_observer_${uuid0}.places
 VALUES (1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('LINESTRING EMPTY', 'LOCAL:CITY'), NULL);
-other_fe: SELECT HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p), optional IS NULL FROM default_catalog.geo_not_null_observer_${uuid0}.places;
+observer: SELECT HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p), optional IS NULL FROM default_catalog.geo_not_null_observer_${uuid0}.places;
 CLEANUP {
     DROP DATABASE IF EXISTS default_catalog.geo_not_null_observer_${uuid0} FORCE;
 } END CLEANUP
