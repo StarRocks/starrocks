@@ -534,10 +534,10 @@ public class SchemaChangeHandler extends AlterHandler {
         } else {
             for (int i = columns.size() - 1; i >= 0; --i) {
                 Column column = columns.get(i);
-                addColumnInternal(olapTable, column, alterClause.getGeneratedColumnPos(),
+                // Ordinary columns are placed before the generated columns. The placement alone needs no
+                // data rewrite, so keep whatever addColumnInternal decides for the column itself.
+                ligthSchemaChange &= addColumnInternal(olapTable, column, alterClause.getGeneratedColumnPos(),
                         targetIndexMetaId, baseIndexMetaId, indexMetaIdToSchema, newColNameSet, isRoutedRangeRewrite);
-                // add a generated column need to rewrite data, can not use light schema change
-                ligthSchemaChange = false;
             }
         }
         return ligthSchemaChange;
