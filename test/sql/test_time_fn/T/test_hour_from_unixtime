@@ -1,0 +1,19 @@
+-- name: test_hour_of_shifted_unixtime
+set time_zone = 'UTC';
+select hour(convert_tz(from_unixtime(x), 'UTC', 'Asia/Seoul')) from (select cast(generate_series as bigint) as x from table(generate_series(cast(1798153173 as bigint), cast(1798153173 as bigint)))) t;
+CREATE TABLE IF NOT EXISTS `hour_unixtime_test`(
+  `id` INT,
+  `ts` BIGINT
+)
+DISTRIBUTED BY HASH(`id`)
+PROPERTIES(
+  "replication_num" = "1"
+);
+
+INSERT INTO `hour_unixtime_test`(id, ts) VALUES (1, 1798153173), (2, 0), (3, NULL);
+
+select id, hour(from_unixtime(ts)), hour(to_datetime(ts)) from hour_unixtime_test order by id;
+select id, hour(convert_tz(from_unixtime(ts), 'UTC', 'Asia/Seoul')), hour(date_add(from_unixtime(ts), interval 9 hour)) from hour_unixtime_test order by id;
+select id, hour(convert_tz(to_datetime(ts), 'UTC', 'Asia/Seoul')), hour(date_add(to_datetime(ts * 1000, 3), interval 9 hour)) from hour_unixtime_test order by id;
+select id, hour(cast(from_unixtime(ts) as date)), hour(date_trunc('day', from_unixtime(ts))) from hour_unixtime_test order by id;
+select id from (select id, convert_tz(from_unixtime(ts), 'UTC', 'Asia/Seoul') as kst from hour_unixtime_test) t where hour(kst) = 7;

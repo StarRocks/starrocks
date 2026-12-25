@@ -191,6 +191,32 @@ public class SimplifiedPredicateRuleTest extends PlanTestBase {
                 .explainWithout("hour_from_unixtime");
     }
 
+    @Test
+    public void hourKeepsFunctionsAroundUnixTime() throws Exception {
+        // 1798153173 is 2026-12-24 22:59:33 UTC, 07 o'clock in Seoul. Dropping convert_tz would return 22.
+        String shifted = "SELECT hour(convert_tz(from_unixtime(x), 'UTC', 'Asia/Seoul')) FROM " +
+                "(SELECT cast(generate_series AS BIGINT) AS x FROM TABLE(generate_series(" +
+                "cast(1798153173 AS BIGINT), cast(1798153173 AS BIGINT)))) t";
+        starRocksAssert.query(shifted).explainContains("hour(convert_tz(", "from_unixtime(");
+        starRocksAssert.query(shifted).explainWithout("hour_from_unixtime");
+
+        for (String unixTime : new String[] {"from_unixtime(ts)", "to_datetime(ts)", "to_datetime(ts, 3)"}) {
+            for (String arg : new String[] {
+                    "convert_tz(%s, 'UTC', 'Asia/Seoul')",
+                    "date_add(%s, INTERVAL 9 HOUR)",
+                    "date_trunc('day', %s)",
+                    "cast(%s AS DATE)",
+                    "if(id > 0, %s, '2024-01-01 00:00:00')"}) {
+                starRocksAssert.query("SELECT hour(" + String.format(arg, unixTime) + ") FROM test_timestamp")
+                        .explainWithout("hour_from_unixtime");
+            }
+        }
+
+        // the direct to_datetime is rewritten with its own argument, not with the one of the nested from_unixtime
+        starRocksAssert.query("SELECT hour(to_datetime(unix_timestamp(from_unixtime(ts)))) FROM test_timestamp")
+                .explainContains("hour_from_unixtime(unix_timestamp(");
+    }
+
     private static CallOperator timeFn(String name, ScalarOperator datetime, int amount) {
         Function fn = ExprUtils.getBuiltinFunction(name, new Type[] {DateType.DATETIME, IntegerType.INT},
                 Function.CompareMode.IS_IDENTICAL);

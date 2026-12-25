@@ -1,0 +1,49 @@
+-- name: test_hour_of_shifted_unixtime
+set time_zone = 'UTC';
+-- result:
+-- !result
+select hour(convert_tz(from_unixtime(x), 'UTC', 'Asia/Seoul')) from (select cast(generate_series as bigint) as x from table(generate_series(cast(1798153173 as bigint), cast(1798153173 as bigint)))) t;
+-- result:
+7
+-- !result
+CREATE TABLE IF NOT EXISTS `hour_unixtime_test`(
+  `id` INT,
+  `ts` BIGINT
+)
+DISTRIBUTED BY HASH(`id`)
+PROPERTIES(
+  "replication_num" = "1"
+);
+-- result:
+-- !result
+INSERT INTO `hour_unixtime_test`(id, ts) VALUES (1, 1798153173), (2, 0), (3, NULL);
+-- result:
+-- !result
+select id, hour(from_unixtime(ts)), hour(to_datetime(ts)) from hour_unixtime_test order by id;
+-- result:
+1	22	22
+2	0	0
+3	None	None
+-- !result
+select id, hour(convert_tz(from_unixtime(ts), 'UTC', 'Asia/Seoul')), hour(date_add(from_unixtime(ts), interval 9 hour)) from hour_unixtime_test order by id;
+-- result:
+1	7	7
+2	9	9
+3	None	None
+-- !result
+select id, hour(convert_tz(to_datetime(ts), 'UTC', 'Asia/Seoul')), hour(date_add(to_datetime(ts * 1000, 3), interval 9 hour)) from hour_unixtime_test order by id;
+-- result:
+1	7	7
+2	9	9
+3	None	None
+-- !result
+select id, hour(cast(from_unixtime(ts) as date)), hour(date_trunc('day', from_unixtime(ts))) from hour_unixtime_test order by id;
+-- result:
+1	0	0
+2	0	0
+3	None	None
+-- !result
+select id from (select id, convert_tz(from_unixtime(ts), 'UTC', 'Asia/Seoul') as kst from hour_unixtime_test) t where hour(kst) = 7;
+-- result:
+1
+-- !result
