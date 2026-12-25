@@ -126,6 +126,7 @@ Status SelectOperatorFactory::prepare(RuntimeState* state) {
 
 void SelectOperatorFactory::close(RuntimeState* state) {
     Expr::close(_conjunct_ctxs, state);
+    Expr::close(_common_exprs, state);
     OperatorFactory::close(state);
 }
 
