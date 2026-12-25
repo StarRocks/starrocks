@@ -761,6 +761,12 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## `metadata_mem_bytes (Deprecated)`
 
+## `mv_external_staleness_check_latency_us`
+
+- 单位：微秒
+- 类型：汇总
+- 描述：检查物化视图的外部 Delta Lake 基表自物化视图构建以来列 Schema 是否发生变化所花费的时间。该检查在查询改写期间对每个候选物化视图执行，可能会访问外部 Catalog。仅当 `enable_mv_inactive_by_external_base_table_change` 为 `true` 时执行。
+
 ## `mv_sync_inactive_count`
 
 - 单位：计数

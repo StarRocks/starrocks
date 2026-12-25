@@ -43,6 +43,7 @@ import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.RandomDistributionInfo;
 import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.mv.ExternalBaseTableChangeDetector;
 import com.starrocks.catalog.mv.MVPlanValidationResult;
 import com.starrocks.catalog.mv.MVTimelinessArbiter;
 import com.starrocks.common.AnalysisException;
@@ -547,6 +548,12 @@ public class MvRewritePreprocessor {
                 CachingMvPlanContextBuilder.getInstance().getPlanContextIfLoaded(mv));
         if (cachedPlanResult != null) {
             return cachedPlanResult;
+        }
+        // After the fast paths, since it can issue remote metadata calls for external catalogs. The leader inactivates
+        // such an mv in the background; until then no FE may rewrite a query with it.
+        if (ExternalBaseTableChangeDetector.hasStaleExternalBase(mv)) {
+            OptimizerTraceUtil.logMVRewriteFailReason(mv.getName(), "external base table changed");
+            return MVPlanValidationResult.invalid(MVPlanValidationResult.Reason.STALE, "external base table changed");
         }
         // if mv is a subset of query tables, it can be used for rewrite.
         if (CollectionUtils.isNotEmpty(queryTables) &&

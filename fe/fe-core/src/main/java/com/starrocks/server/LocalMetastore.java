@@ -101,6 +101,7 @@ import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.catalog.TabletMeta;
 import com.starrocks.catalog.TabletRange;
 import com.starrocks.catalog.View;
+import com.starrocks.catalog.mv.ExternalBaseTableChangeDetector;
 import com.starrocks.catalog.system.information.InfoSchemaDb;
 import com.starrocks.catalog.system.sys.SysDb;
 import com.starrocks.cluster.ClusterNamespace;
@@ -3809,6 +3810,12 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             if (materializedView.isCloudNativeMaterializedView()) {
                 storageVolumeId = GlobalStateMgr.getCurrentState().getStorageVolumeMgr()
                         .getStorageVolumeIdOfTable(materializedView.getId());
+            }
+            // Before onCreate journals the mv, which carries the baselines to the followers. No lock is held here.
+            try {
+                ExternalBaseTableChangeDetector.captureBaselines(materializedView, materializedView.getBaseTableInfos());
+            } catch (Exception e) {
+                LOG.warn("Failed to capture external base table baselines for materialized view {}", mvName, e);
             }
             onCreate(db, materializedView, storageVolumeId, stmt.isIfNotExists());
         } catch (DdlException e) {

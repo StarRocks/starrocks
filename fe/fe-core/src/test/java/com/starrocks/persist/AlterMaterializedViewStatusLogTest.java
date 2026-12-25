@@ -15,9 +15,12 @@
 package com.starrocks.persist;
 
 import com.google.gson.JsonObject;
+import com.starrocks.catalog.mv.ExternalBaseSnapshot;
 import com.starrocks.persist.gson.GsonUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import java.util.Map;
 
 public class AlterMaterializedViewStatusLogTest {
 
@@ -60,5 +63,23 @@ public class AlterMaterializedViewStatusLogTest {
         old.remove("keepTaskScheduled");
         read = GsonUtils.GSON.fromJson(old, AlterMaterializedViewStatusLog.class);
         Assertions.assertFalse(read.isKeepTaskScheduled());
+    }
+
+    @Test
+    public void testExternalBaselinesOfCurrentAndOldEntries() {
+        ExternalBaseSnapshot baseline = GsonUtils.GSON.fromJson("{\"metadataVersion\":7,\"fingerprint\":\"abc\"}",
+                ExternalBaseSnapshot.class);
+        AlterMaterializedViewStatusLog log = new AlterMaterializedViewStatusLog(1L, 2L, "ACTIVE", "");
+        log.setExternalBaselines(Map.of("t:uuid", baseline));
+        AlterMaterializedViewStatusLog read = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(log),
+                AlterMaterializedViewStatusLog.class);
+        Assertions.assertEquals(7L, read.getExternalBaselines().get("t:uuid").getMetadataVersion());
+        Assertions.assertEquals("abc", read.getExternalBaselines().get("t:uuid").getFingerprint());
+
+        // An entry that carries none leaves the MV's baselines to replay as they are.
+        JsonObject old = GsonUtils.GSON.toJsonTree(log).getAsJsonObject();
+        old.remove("baseTableFingerprints");
+        read = GsonUtils.GSON.fromJson(old, AlterMaterializedViewStatusLog.class);
+        Assertions.assertNull(read.getExternalBaselines());
     }
 }

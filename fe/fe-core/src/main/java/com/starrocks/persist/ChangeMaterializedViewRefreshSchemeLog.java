@@ -17,6 +17,7 @@ package com.starrocks.persist;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MaterializedViewRefreshType;
+import com.starrocks.catalog.mv.ExternalBaseSnapshot;
 import com.starrocks.common.Config;
 import com.starrocks.common.io.Text;
 import com.starrocks.common.io.Writable;
@@ -24,6 +25,7 @@ import com.starrocks.persist.gson.GsonUtils;
 
 import java.io.DataInput;
 import java.io.IOException;
+import java.util.Map;
 
 public class ChangeMaterializedViewRefreshSchemeLog implements Writable {
     @SerializedName(value = "id")
@@ -45,6 +47,12 @@ public class ChangeMaterializedViewRefreshSchemeLog implements Writable {
     // Boxed: null = the log predates this field (replay keeps the in-memory value); 0 = a real leader value.
     @SerializedName(value = "lastRefreshTime")
     private Long lastRefreshTime;
+
+    // The external base table baselines a refresh changed, see ExternalBaseTableChangeDetector#baselinesAfterRefresh.
+    // Replay restores them instead of computing them from the external catalog. Null when the entry does not change
+    // them, which includes every entry written by older versions: replay then keeps the MV's current ones.
+    @SerializedName(value = "baseTableFingerprints")
+    private Map<String, ExternalBaseSnapshot> externalBaselines;
 
     public ChangeMaterializedViewRefreshSchemeLog(MaterializedView materializedView) {
         this(materializedView, materializedView.getRefreshScheme());
@@ -85,6 +93,14 @@ public class ChangeMaterializedViewRefreshSchemeLog implements Writable {
 
     public Long getLastRefreshTime() {
         return lastRefreshTime;
+    }
+
+    public Map<String, ExternalBaseSnapshot> getExternalBaselines() {
+        return externalBaselines;
+    }
+
+    public void setExternalBaselines(Map<String, ExternalBaseSnapshot> externalBaselines) {
+        this.externalBaselines = externalBaselines;
     }
 
     public static ChangeMaterializedViewRefreshSchemeLog read(DataInput in) throws IOException {

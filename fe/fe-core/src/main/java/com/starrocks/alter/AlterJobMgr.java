@@ -583,6 +583,10 @@ public class AlterJobMgr {
         // To be compatible with the old version, if the reason is empty, use the default reason
         String reason = Strings.isEmpty(log.getReason()) ? MANUAL_INACTIVE_MV_REASON : log.getReason();
         try {
+            // Before the activation below publishes the MV as active, as on the leader.
+            if (log.getExternalBaselines() != null) {
+                mv.setExternalBaselines(log.getExternalBaselines());
+            }
             if (AlterMaterializedViewStatusClause.ACTIVE.equalsIgnoreCase(log.getStatus())
                     && log.getBaseTableInfos() != null) {
                 // Adopt the base tables the leader activated with instead of re-analyzing the define query,
@@ -721,6 +725,9 @@ public class AlterJobMgr {
             newMvRefreshScheme.setLastFreshnessConfirmedAt(log.getLastFreshnessConfirmedAt());
 
             oldMaterializedView.setRefreshScheme(newMvRefreshScheme);
+            if (log.getExternalBaselines() != null) {
+                oldMaterializedView.setExternalBaselines(log.getExternalBaselines());
+            }
             LOG.info(
                     "Replay materialized view [{}]'s refresh type to {}, start time to {}, " +
                             "interval step to {}, timeunit to {}, id: {}, lastRefreshTime:{}",

@@ -615,6 +615,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 当此项设置为 `true` 时，StarRocks 将尝试在基外部表被删除并重新创建或其表标识符更改时自动修复物化视图基表元数据。修复流程可以更新物化视图的基表信息，收集外部表分区的分区级修复信息，并推动异步自动刷新物化视图的分区刷新决策，同时遵守 `autoRefreshPartitionsLimit`。目前自动修复支持 Hive 外部表；不支持的表类型将导致物化视图设置为非活动状态并引发修复异常。分区信息收集是非阻塞的，失败将被记录。
 - 引入版本: v3.3.19, v3.4.8, v3.5.6
 
+### `enable_mv_inactive_by_external_base_table_change`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 当异步物化视图读取的外部 Delta Lake 基表的列 Schema 发生变化（新增、删除、重命名列，或列的类型或列映射发生变化），或该基表被删除后重建时，是否将该物化视图设置为 Inactive。在 Leader FE 将该物化视图设置为 Inactive 之前，所有 FE 都不会使用它改写查询。因该原因被设置为 Inactive 的物化视图不会被自动重新激活，需通过 `ALTER MATERIALIZED VIEW ... ACTIVE` 手动激活。仅当 `enable_mv_automatic_inactive_by_base_table_changes` 也为 `true` 时生效。
+- 引入版本: -
+
 ### `enable_predicate_columns_collection`
 
 - 默认值: true
@@ -1086,6 +1095,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: 当后台 `active_checker` 线程启用时，系统会定期检测并自动重新激活因其基表（或视图）的 schema 变更或重建而变为 Inactive 的物化视图。此参数以秒为单位控制检查器线程的调度间隔。默认值由系统定义。
 - 引入版本: v3.1.6
+
+### `mv_external_base_table_fingerprint_cache_max_size`
+
+- 默认值: 10000
+- 类型: Long
+- 单位: -
+- 是否可变: No
+- 描述: 每个 FE 为 `enable_mv_inactive_by_external_base_table_change` 所控制的检查缓存的外部 Delta Lake 基表 Schema 指纹的最大数量。修改后需重启 FE 才能生效。
+- 引入版本: -
 
 ### `mv_rewrite_consider_data_layout_mode`
 

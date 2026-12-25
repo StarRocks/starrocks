@@ -371,6 +371,11 @@ public final class MetricRepo {
     public static final Histogram HISTO_SLOW_LOCK_WAIT_TIME_MS =
             METRIC_REGISTER.histogram(MetricRegistry.name("slow_lock_wait_time_ms"),
                     SlideWindowHistogramCreator.INSTANCE);
+    // Time, in microseconds, of the external base table staleness check on the materialized view rewrite path, see
+    // ExternalBaseTableChangeDetector#hasStaleExternalBase. It can call the external catalog for every candidate mv.
+    public static final Histogram HISTO_MV_EXTERNAL_STALENESS_CHECK_LATENCY_US =
+            METRIC_REGISTER.histogram(MetricRegistry.name("mv_external_staleness_check_latency_us"),
+                    SlideWindowHistogramCreator.INSTANCE);
 
     public static LongCounterMetric COUNTER_SQL_BLOCK_HIT_COUNT;
 

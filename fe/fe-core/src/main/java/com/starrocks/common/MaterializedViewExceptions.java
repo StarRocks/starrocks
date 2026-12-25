@@ -32,6 +32,8 @@ public class MaterializedViewExceptions {
     // reason for base table optimized, base table's partition is optimized which mv cannot be actived again.
     public static final String INACTIVE_REASON_FOR_BASE_TABLE_OPTIMIZED = "base-table optimized:";
 
+    public static final String INACTIVE_REASON_FOR_EXTERNAL_BASE_TABLE_CHANGED = "external base table changed:";
+
     public static final String INACTIVE_REASON_FOR_BASE_TABLE_REORDER_COLUMNS = "base-table reordered columns:";
 
     public static final String INACTIVE_REASON_FOR_METADATA_TABLE_RESTORE_CORRUPTED = "metadata backup/restore mv corrupted:";
@@ -47,6 +49,10 @@ public class MaterializedViewExceptions {
     /**
      * Create the inactive reason when base table not exists
      */
+    public static String inactiveReasonForExternalBaseTableChanged(String tableName) {
+        return INACTIVE_REASON_FOR_EXTERNAL_BASE_TABLE_CHANGED + " " + tableName;
+    }
+
     public static String inactiveReasonForBaseTableNotExists(String tableName) {
         return "base-table dropped: " + tableName;
     }

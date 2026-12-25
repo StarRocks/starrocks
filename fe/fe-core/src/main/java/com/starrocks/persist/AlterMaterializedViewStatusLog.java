@@ -19,9 +19,11 @@ package com.starrocks.persist;
 
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.BaseTableInfo;
+import com.starrocks.catalog.mv.ExternalBaseSnapshot;
 import com.starrocks.common.io.Writable;
 
 import java.util.List;
+import java.util.Map;
 
 public class AlterMaterializedViewStatusLog implements Writable {
 
@@ -47,6 +49,11 @@ public class AlterMaterializedViewStatusLog implements Writable {
     // refresh can activate the MV again. Replay must not suspend the task either. Null in older entries.
     @SerializedName(value = "keepTaskScheduled")
     private Boolean keepTaskScheduled;
+    // ACTIVE only: the external base table baselines the leader captured when activating the MV, see
+    // ExternalBaseTableChangeDetector. Replay restores them instead of resolving the tables through the connector.
+    // Null in entries that carry none.
+    @SerializedName(value = "baseTableFingerprints")
+    private Map<String, ExternalBaseSnapshot> externalBaselines;
 
     public AlterMaterializedViewStatusLog(long dbId, long tableId, String status, String reason) {
         this.dbId = dbId;
@@ -103,6 +110,14 @@ public class AlterMaterializedViewStatusLog implements Writable {
 
     public void setClearVersionMap(boolean clearVersionMap) {
         this.clearVersionMap = clearVersionMap;
+    }
+
+    public Map<String, ExternalBaseSnapshot> getExternalBaselines() {
+        return externalBaselines;
+    }
+
+    public void setExternalBaselines(Map<String, ExternalBaseSnapshot> externalBaselines) {
+        this.externalBaselines = externalBaselines;
     }
 
     public boolean isKeepTaskScheduled() {
