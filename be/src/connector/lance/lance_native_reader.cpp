@@ -333,7 +333,8 @@ LanceNativeReader::~LanceNativeReader() {
 }
 
 Status LanceNativeReader::open(RuntimeState* state, const TupleDescriptor* tuple, const std::string& uri,
-                               const TCloudConfiguration& cloud, std::optional<uint64_t> fragment_id) {
+                               const TCloudConfiguration& cloud, std::optional<uint64_t> fragment_id,
+                               const LanceAnnSearch* ann) {
     close();
     RETURN_IF_CANCELLED(state);
     _tuple = tuple;
@@ -342,7 +343,7 @@ Status LanceNativeReader::open(RuntimeState* state, const TupleDescriptor* tuple
     _max_chunk_size = state->chunk_size();
     _init_read_fields();
     if (_field_names.empty()) return Status::NotSupported("Lance scan requires a materialized slot");
-    return _open_reader(uri, cloud, fragment_id);
+    return _open_reader(uri, cloud, fragment_id, ann);
 }
 
 void LanceNativeReader::_init_read_fields() {
@@ -352,7 +353,7 @@ void LanceNativeReader::_init_read_fields() {
 }
 
 Status LanceNativeReader::_open_reader(const std::string& dataset_uri, const TCloudConfiguration& cloud,
-                                       std::optional<uint64_t> fragment_id) {
+                                       std::optional<uint64_t> fragment_id, const LanceAnnSearch* ann) {
     std::vector<SrLanceString> fields;
     fields.reserve(_field_names.size());
     for (const auto& name : _field_names) fields.emplace_back(to_lance_string(name));
@@ -365,7 +366,38 @@ Status LanceNativeReader::_open_reader(const std::string& dataset_uri, const TCl
     const int64_t version = table == nullptr ? 0 : table->lance_dataset_version();
     if (version < 0) return Status::InvalidArgument("Invalid Lance dataset version");
     int result;
-    if (fragment_id.has_value()) {
+    if (ann != nullptr) {
+#ifdef SR_LANCE_HAS_SCAN_OPTIONS
+        if (version == 0 || fragment_id.has_value()) {
+            return Status::InvalidArgument("Lance ANN requires a pinned index segment range");
+        }
+        SrLanceString segment = to_lance_string(ann->segment);
+        SrLanceVectorQuery query{};
+        query.column = to_lance_string(ann->column);
+        query.values = ann->values.data();
+        query.dimension = ann->values.size();
+        query.k = ann->k;
+        query.segments = &segment;
+        query.segment_count = 1;
+        if (ann->metric == "L2") {
+            query.metric = SR_LANCE_L2;
+        } else if (ann->metric == "COSINE") {
+            query.metric = SR_LANCE_COSINE;
+        } else if (ann->metric == "DOT") {
+            query.metric = SR_LANCE_DOT;
+        } else {
+            return Status::InvalidArgument("Unknown Lance ANN metric");
+        }
+        SrLanceScanOptions options{};
+        options.struct_size = sizeof(options);
+        options.vector_query = &query;
+        result = sr_lance_reader_open_with_options(to_lance_string(dataset_uri), version, &options, fields.data(),
+                                                   fields.size(), _max_chunk_size, cloud.cloud_type, properties.data(),
+                                                   properties.size(), {is_cancelled, _state}, &_reader, &error);
+#else
+        return Status::NotSupported("Lance ANN requires a native reader with vector search support");
+#endif
+    } else if (fragment_id.has_value()) {
 #ifdef SR_LANCE_HAS_FRAGMENT_SCAN
         result = sr_lance_reader_open_fragments(to_lance_string(dataset_uri), version, &*fragment_id, 1, fields.data(),
                                                 fields.size(), _max_chunk_size, cloud.cloud_type, properties.data(),

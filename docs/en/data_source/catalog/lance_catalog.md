@@ -82,6 +82,22 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 
 A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. Later queries discover fresh versions.
 
+## Search a vector index
+
+Use a single approximate score as the sort key and specify a limit. This example uses an existing L2 index on a non-nullable `ARRAY<FLOAT>` column with two dimensions.
+
+```sql
+SELECT id, approx_l2_distance(embedding, [1.0, 2.0]) AS score
+FROM lance_data.datasets.vectors
+ORDER BY score ASC LIMIT 10;
+```
+
+Use `approx_cosine_similarity` or `approx_inner_product` with descending order for cosine or dot-product indexes. The query vector must be constant and have the same dimension as the indexed vectors.
+
+When `EXPLAIN` shows `Lance ANN`, each scan range searches one index segment for up to `LIMIT + OFFSET` candidates. StarRocks recalculates the score on these candidates and applies the final sort, offset and limit. Results are approximate. Parallelism depends on the number of index segments.
+
+The optimization requires exactly one matching index whose segments cover every fragment in the selected version without overlap. Filters, additional sort keys, nullable vector columns and incomplete index coverage use a regular scan. Upgrade all workers to a native reader with vector search support before upgrading the FE.
+
 ## Deployment
 
 When upgrading, update the native reader on all BEs and CNs before upgrading the FE. Older readers reject fragment ranges. An older FE can still send a whole-dataset scan to a newer reader.

@@ -187,8 +187,10 @@ public class LanceMetadata implements ConnectorMetadata {
                 fragmentIds.add(readLong(id, "fragment ID"));
             }
         }
+        String uri = description.get("location").getAsString();
         return new LanceTable(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalogName, rootDatabase, name,
-                columns, description.get("location").getAsString(), version, cloudConfiguration, fragmentIds);
+                columns, uri, version, cloudConfiguration, fragmentIds,
+                () -> directory.listIndexes(uri, storageOptions, version));
     }
 
     private static long readLong(JsonElement value, String field) {

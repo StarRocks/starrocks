@@ -18,6 +18,7 @@ import com.google.common.base.Preconditions;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.LanceTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.connector.lance.LanceAnnQuery;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.OperatorVisitor;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
@@ -25,9 +26,10 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 
 import java.util.Map;
+import java.util.Objects;
 
 public class LogicalLanceScanOperator extends LogicalScanOperator {
-    // Lance scans whole datasets; empty partition selections do not imply empty output.
+    private LanceAnnQuery annQuery;
     private ScanOperatorPredicates predicates = new ScanOperatorPredicates();
 
     public LogicalLanceScanOperator(Table table,
@@ -58,6 +60,20 @@ public class LogicalLanceScanOperator extends LogicalScanOperator {
         this.predicates = predicates;
     }
 
+    public LanceAnnQuery getAnnQuery() {
+        return annQuery;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        return super.equals(other) && Objects.equals(annQuery, ((LogicalLanceScanOperator) other).annQuery);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(super.hashCode(), annQuery);
+    }
+
     public static class Builder
             extends LogicalScanOperator.Builder<LogicalLanceScanOperator, LogicalLanceScanOperator.Builder> {
 
@@ -70,6 +86,12 @@ public class LogicalLanceScanOperator extends LogicalScanOperator {
         public LogicalLanceScanOperator.Builder withOperator(LogicalLanceScanOperator scanOperator) {
             super.withOperator(scanOperator);
             builder.predicates = scanOperator.predicates.clone();
+            builder.annQuery = scanOperator.annQuery;
+            return this;
+        }
+
+        public Builder setAnnQuery(LanceAnnQuery query) {
+            builder.annQuery = query;
             return this;
         }
     }

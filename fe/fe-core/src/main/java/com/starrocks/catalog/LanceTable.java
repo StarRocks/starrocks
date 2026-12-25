@@ -14,7 +14,9 @@
 
 package com.starrocks.catalog;
 
+import com.google.common.base.Suppliers;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.lance.LanceIndex;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
 import com.starrocks.thrift.TCloudConfiguration;
@@ -25,6 +27,7 @@ import com.starrocks.thrift.TTableType;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Supplier;
 
 public class LanceTable extends Table {
 
@@ -40,6 +43,7 @@ public class LanceTable extends Table {
     private final String dbName;
 
     private final TCloudConfiguration cloudConfiguration;
+    private final transient Supplier<List<LanceIndex>> indexes;
 
     public LanceTable(long id, String name, List<Column> schema, String uri) {
         this(id, null, name, schema, uri);
@@ -65,7 +69,14 @@ public class LanceTable extends Table {
 
     public LanceTable(long id, String catalogName, String dbName, String name, List<Column> schema, String uri,
                       long datasetVersion, CloudConfiguration cloudConfiguration, List<Long> fragmentIds) {
+        this(id, catalogName, dbName, name, schema, uri, datasetVersion, cloudConfiguration, fragmentIds, List::of);
+    }
+
+    public LanceTable(long id, String catalogName, String dbName, String name, List<Column> schema, String uri,
+                      long datasetVersion, CloudConfiguration cloudConfiguration, List<Long> fragmentIds,
+                      Supplier<List<LanceIndex>> indexLoader) {
         super(id, name, TableType.LANCE, schema);
+        this.indexes = Suppliers.memoize(() -> List.copyOf(indexLoader.get()));
         if (fragmentIds != null) {
             if (datasetVersion <= 0) {
                 throw new StarRocksConnectorException("Lance fragments require a pinned dataset version");
@@ -115,6 +126,10 @@ public class LanceTable extends Table {
 
     public boolean hasFragmentMetadata() {
         return fragmentIds != null;
+    }
+
+    public List<LanceIndex> getLanceIndexes() {
+        return indexes.get();
     }
 
     public List<Long> getFragmentIds() {

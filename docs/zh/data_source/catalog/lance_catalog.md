@@ -82,6 +82,22 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 
 同一查询中对同一个表的所有引用（包括自连接）使用一致的数据集版本。如果该版本已不可用，查询会失败。后续查询会发现新的版本。
 
+## 查询向量索引
+
+使用单个近似评分函数作为排序键并指定返回行数。以下示例使用已有的 L2 索引，向量列为非空的 `ARRAY<FLOAT>` 类型，维度为 2。
+
+```sql
+SELECT id, approx_l2_distance(embedding, [1.0, 2.0]) AS score
+FROM lance_data.datasets.vectors
+ORDER BY score ASC LIMIT 10;
+```
+
+余弦或内积索引分别使用 `approx_cosine_similarity` 或 `approx_inner_product` 并按降序排列。查询向量必须为常量，且维度与索引向量一致。
+
+当 `EXPLAIN` 显示 `Lance ANN` 时，每个 Scan Range 在一个索引分段中检索至多 `LIMIT + OFFSET` 个候选行。StarRocks 对候选行重新计算评分，再执行全局排序、偏移和行数限制。结果为近似值，并行度取决于索引分段数。
+
+该优化要求只有一个匹配的索引，且各分段无重叠地覆盖所选版本的所有 Fragment。如果查询包含过滤条件、多个排序键，向量列允许空值，或索引覆盖不完整，则执行普通扫描。升级 FE 前，请先将所有计算节点的原生读取器升级到支持向量检索的版本。
+
 ## 部署
 
 升级时，请先更新所有 BE 和 CN 的原生读取器，再升级 FE。旧版读取器会拒绝按 Fragment 拆分的 Scan Range。新版读取器仍可处理旧版 FE 下发的整表扫描。

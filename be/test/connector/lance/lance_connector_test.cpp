@@ -37,11 +37,16 @@ class StubLanceScanner final : public LanceNativeReader {
 public:
     explicit StubLanceScanner(int* close_count) : _close_count(close_count) {}
     Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri, const TCloudConfiguration& cloud,
-                std::optional<uint64_t> fragment_id) override {
+                std::optional<uint64_t> fragment_id, const LanceAnnSearch* ann) override {
         this->tuple = tuple;
         this->uri = uri;
         this->cloud = cloud;
         this->fragment_id = fragment_id;
+        if (ann != nullptr) {
+            segment = ann->segment;
+            query = ann->values;
+            k = ann->k;
+        }
         return open_status;
     }
     Status get_next(RuntimeState*, ChunkPtr* chunk) override {
@@ -57,6 +62,9 @@ public:
     std::string uri;
     TCloudConfiguration cloud;
     std::optional<uint64_t> fragment_id;
+    std::string segment;
+    std::vector<float> query;
+    int32_t k = 0;
     Status open_status;
     Status read_status;
 
@@ -237,6 +245,33 @@ TEST_F(LanceConnectorTest, RejectsUnpinnedSplitBeforeOpeningReader) {
         EXPECT_EQ(nullptr, _scanner);
         source->close(_state.get());
     }
+}
+
+TEST_F(LanceConnectorTest, SearchesOneSegmentAtPinnedVersion) {
+    set_lance_table(LANCE_TEST_DATASET, 1);
+    TLanceAnnQuery query;
+    query.__set_vector_column("embedding");
+    query.__set_metric("L2");
+    query.__set_query_vector({1.0, -2.0});
+    query.__set_candidate_k(7);
+    _plan.hdfs_scan_node.__set_lance_ann_query(query);
+    LanceDataSourceProvider provider(nullptr, _plan);
+    for (const auto& split : {std::string(), std::string(8, '\0')}) {
+        _range.hdfs_scan_range.__set_lance_split_info(split);
+        auto source = provider.create_data_source(_range);
+        EXPECT_TRUE(source->open(_state.get()).is_invalid_argument());
+        EXPECT_EQ(nullptr, _scanner);
+        source->close(_state.get());
+    }
+    const std::string segment = "eecaa7bf-27d7-42ca-bcb4-b15b6951cacc";
+    _range.hdfs_scan_range.__set_lance_split_info(segment);
+    auto source = provider.create_data_source(_range);
+    ASSERT_OK(source->open(_state.get()));
+    EXPECT_FALSE(_scanner->fragment_id.has_value());
+    EXPECT_EQ(segment, _scanner->segment);
+    EXPECT_EQ(7, _scanner->k);
+    EXPECT_EQ((std::vector<float>{1, -2}), _scanner->query);
+    source->close(_state.get());
 }
 
 TEST_F(LanceConnectorTest, RejectsMissingTuple) {
