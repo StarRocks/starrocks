@@ -24,6 +24,7 @@ import com.google.gson.annotations.SerializedName;
 import com.starrocks.alter.AlterMVJobExecutor;
 import com.starrocks.alter.OptimizeTask;
 import com.starrocks.authentication.AuthenticationMgr;
+import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
 import com.starrocks.authorization.PrivilegeException;
 import com.starrocks.catalog.Database;
@@ -41,6 +42,7 @@ import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.load.loadv2.InsertLoadJob;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.ExecuteAsExecutor;
 import com.starrocks.qe.QueryState;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.StmtExecutor;
@@ -54,6 +56,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.NotNull;
 
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -370,25 +373,6 @@ public class TaskRun implements Comparable<TaskRun> {
             context.setQualifiedUser(AuthenticationMgr.ROOT_USER);
             context.setCurrentUserIdentity(UserIdentity.ROOT);
             context.setCurrentRoleIds(Sets.newHashSet(PrivilegeBuiltinConstants.ROOT_ROLE_ID));
-<<<<<<< HEAD
-        } else {
-            context.setQualifiedUser(status.getUser());
-            if (status.getUserIdentity() != null) {
-                context.setCurrentUserIdentity(status.getUserIdentity());
-            } else {
-                context.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(status.getUser(), "%"));
-            }
-            // For internal task runs (e.g., MV refresh), always activate all roles of the task user
-            // to avoid relying on session default roles which may be empty (causing privilege errors).
-            try {
-                context.setCurrentRoleIds(GlobalStateMgr.getCurrentState().getAuthorizationMgr()
-                        .getRoleIdsByUser(context.getCurrentUserIdentity()));
-            } catch (PrivilegeException e) {
-                LOG.warn("TaskRun {} set role failed", taskRunId, e);
-                // Fallback to previous behavior if fetching roles fails
-                context.setCurrentRoleIds(context.getCurrentUserIdentity());
-            }
-=======
             return;
         }
         context.setQualifiedUser(user);
@@ -420,7 +404,6 @@ public class TaskRun implements Comparable<TaskRun> {
             LOG.warn("{} failed to resolve the groups of {}, running without them",
                     owner, context.getCurrentUserIdentity(), e);
             return Set.of();
->>>>>>> f7b9737 ([BugFix] Set maintenance user when building MV plan cache to fix global UDF NPE (#76826))
         }
     }
 
