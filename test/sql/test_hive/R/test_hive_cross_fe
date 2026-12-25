@@ -275,10 +275,10 @@ create database hive_xfe_db_${uuid0}.db_${uuid0} properties (
 set catalog hive_xfe_db_${uuid0};
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: show create database db_${uuid0};
+observer: show create database db_${uuid0};
 -- result:
 [REGEX]/before"
 -- !result
@@ -290,14 +290,14 @@ create database db_${uuid0} properties (
 );
 -- result:
 -- !result
-other_fe: show create database db_${uuid0};
+observer: show create database db_${uuid0};
 -- result:
 [REGEX]/after"
 -- !result
 drop database db_${uuid0};
 -- result:
 -- !result
-other_fe: show create database db_${uuid0};
+observer: show create database db_${uuid0};
 -- result:
 [REGEX]^E: .*Unknown database
 -- !result

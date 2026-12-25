@@ -130,16 +130,16 @@ create database iceberg_xfe_db_${uuid0}.db_${uuid0} properties (
     "location" = "${storage_root}/iceberg_xfe_db_${uuid0}/before"
 );
 set catalog iceberg_xfe_db_${uuid0};
-other_fe: sync;
-other_fe: show create database db_${uuid0};
+observer: sync;
+observer: show create database db_${uuid0};
 drop database db_${uuid0};
 create database db_${uuid0} properties (
     "location" = "${storage_root}/iceberg_xfe_db_${uuid0}/after"
 );
 -- the new database, not the dropped one
-other_fe: show create database db_${uuid0};
+observer: show create database db_${uuid0};
 drop database db_${uuid0};
-other_fe: show create database db_${uuid0};
+observer: show create database db_${uuid0};
 CLEANUP {
   set catalog default_catalog;
   drop database if exists iceberg_xfe_db_${uuid0}.db_${uuid0} force;
