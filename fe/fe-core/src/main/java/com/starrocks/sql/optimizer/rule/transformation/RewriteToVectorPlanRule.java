@@ -58,6 +58,12 @@ import static com.starrocks.sql.ast.expression.BinaryType.GE;
 import static com.starrocks.sql.ast.expression.BinaryType.LE;
 
 public class RewriteToVectorPlanRule extends TransformationRule {
+    /**
+     * Prefix of the synthetic ANN distance column this rule appends to a vector scan's output. The column is
+     * produced by the vector index at runtime and never exists in storage, so anything that resolves scan output
+     * names against the physical schema has to recognise it. Shared so the two sides cannot drift apart.
+     */
+    public static final String SYNTHETIC_DISTANCE_COLUMN_PREFIX = "__vector_";
 
     public RewriteToVectorPlanRule() {
         super(RuleType.TF_VECTOR_REWRITE_RULE,
@@ -123,7 +129,7 @@ public class RewriteToVectorPlanRule extends TransformationRule {
         // The TopN above still skips OFFSET rows, so each segment has to return LIMIT + OFFSET candidates.
         opts.setLimitK(topNOp.getLimit() + Math.max(0L, topNOp.getOffset()));
         opts.setResultOrder(info.isAscending);
-        opts.setDistanceColumnName("__vector_" + info.outColumnRef.getName());
+        opts.setDistanceColumnName(SYNTHETIC_DISTANCE_COLUMN_PREFIX + info.outColumnRef.getName());
         opts.setQueryVector(info.vectorQuery);
 
         if (opts.isUseIVFPQ()) {
