@@ -406,6 +406,25 @@ public class JobSpecTest extends SchedulerTestBase {
         Assertions.assertFalse(coordinator.isEnableLoadProfile());
     }
 
+    // A cancelled sync stream load clears its external resources on a cleanup thread. With null scan nodes that threw
+    // an NPE, which killed the thread and, the cleanup being marked done already, left the resources uncleared.
+    @Test
+    public void testSyncStreamLoadClearsExternalResources(@Mocked StreamLoadPlanner planner) throws Exception {
+        new Expectations(planner) {
+            {
+                planner.getExecPlanFragmentParams();
+                result = new TExecPlanFragmentParams().setParams(
+                        new TPlanFragmentExecParams().setFragment_instance_id(new TUniqueId(2, 3)));
+                planner.getConnectContext();
+                result = new ConnectContext();
+            }
+        };
+
+        DefaultCoordinator coordinator = COORDINATOR_FACTORY.createSyncStreamLoadScheduler(planner, new TNetworkAddress());
+        coordinator.clearExternalResources();
+        Assertions.assertTrue(coordinator.getJobSpec().getScanNodes().isEmpty());
+    }
+
     @Test
     public void testFromSyncStreamLoadSpecEnableProfile(@Mocked StreamLoadPlanner planner) throws Exception {
         TUniqueId queryId = new TUniqueId(2, 3);

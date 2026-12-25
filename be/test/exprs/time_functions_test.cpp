@@ -2835,6 +2835,69 @@ TEST_F(TimeFunctionsTest, convertTzConstTest) {
                     .ok());
 }
 
+// An offset written as a time zone converts the same whether the zone is a constant or comes from a column.
+TEST_F(TimeFunctionsTest, convertTzOffsetZonesConstAndPerRow) {
+    // the zone and the time 2024-01-01 00:00:00 UTC shows in it, or no time when the zone is not valid
+    const std::vector<std::pair<std::string, std::optional<TimestampValue>>> cases{
+            {"+08:00", TimestampValue::create(2024, 1, 1, 8, 0, 0)},
+            {"+8:00", TimestampValue::create(2024, 1, 1, 8, 0, 0)},
+            {"-5:30", TimestampValue::create(2023, 12, 31, 18, 30, 0)},
+            {"GMT+08:00", TimestampValue::create(2024, 1, 1, 8, 0, 0)},
+            {"GMT+7", TimestampValue::create(2024, 1, 1, 7, 0, 0)},
+            {"UTC-12", TimestampValue::create(2023, 12, 31, 12, 0, 0)},
+            {"UTC+14", TimestampValue::create(2024, 1, 1, 14, 0, 0)},
+            {"UTC+5:45", TimestampValue::create(2024, 1, 1, 5, 45, 0)},
+            {"GMT+15", std::nullopt},
+            {"UTC-13", std::nullopt},
+            {"GMT+8:0", std::nullopt},
+    };
+    auto run = [](const std::string& zone, bool const_zones) {
+        auto tc = TimestampColumn::create();
+        tc->append(TimestampValue::create(2024, 1, 1, 0, 0, 0));
+        ColumnPtr from = ColumnHelper::create_const_column<TYPE_VARCHAR>("UTC", 1);
+        ColumnPtr to;
+        if (const_zones) {
+            to = ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(zone), 1);
+        } else {
+            auto from_col = BinaryColumn::create();
+            from_col->append(Slice("UTC"));
+            from = std::move(from_col);
+            auto to_col = BinaryColumn::create();
+            to_col->append(Slice(zone));
+            to = std::move(to_col);
+        }
+        Columns columns{std::move(tc), from, to};
+        FunctionUtils utils;
+        utils.get_fn_ctx()->set_constant_columns(columns);
+        if (const_zones) {
+            utils.get_fn_ctx()->_arg_types.emplace_back(TYPE_DATETIME);
+            utils.get_fn_ctx()->_arg_types.emplace_back(TYPE_VARCHAR);
+            utils.get_fn_ctx()->_arg_types.emplace_back(TYPE_VARCHAR);
+        }
+        EXPECT_TRUE(TimeFunctions::convert_tz_prepare(utils.get_fn_ctx(),
+                                                      FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                            .ok());
+        ColumnPtr result = TimeFunctions::convert_tz(utils.get_fn_ctx(), columns).value();
+        EXPECT_TRUE(
+                TimeFunctions::convert_tz_close(utils.get_fn_ctx(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
+        return result;
+    };
+    for (const auto& [zone, expected] : cases) {
+        for (bool const_zones : {true, false}) {
+            ColumnPtr result = run(zone, const_zones);
+            ASSERT_EQ(1, result->size()) << zone;
+            if (!expected.has_value()) {
+                EXPECT_TRUE(result->is_null(0)) << zone << " const=" << const_zones;
+                continue;
+            }
+            ASSERT_FALSE(result->is_null(0)) << zone << " const=" << const_zones;
+            auto datum = result->get(0);
+            EXPECT_EQ(*expected, datum.get_timestamp()) << zone << " const=" << const_zones;
+        }
+    }
+}
+
 // A conversion that leaves the DATETIME range (0000..9999) returns NULL instead of an invalid value.
 TEST_F(TimeFunctionsTest, convertTzOutOfRangeReturnsNull) {
     auto run = [](const Columns& columns, bool const_zones) {
@@ -5494,6 +5557,125 @@ TEST_F(TimeFunctionsTest, currentTimezoneTest) {
     ASSERT_TRUE(result->is_constant());
     auto v = ColumnHelper::get_const_value<TYPE_VARCHAR>(result);
     ASSERT_EQ("America/Los_Angeles", v);
+}
+
+TEST_F(TimeFunctionsTest, unixtimeToDatetimeConstScaleMatchesPerRowScale) {
+    std::mt19937_64 rng(20261216);
+    const int64_t min_civil_second = -62135596800LL;
+    const int64_t max_civil_second = 253402300799LL;
+    // 2024-03-10 10:00 UTC and 2024-11-03 09:00 UTC: Los Angeles daylight saving changes.
+    const std::vector<int64_t> pivot_seconds = {
+            0, 1700000000, 1710064800, 1730624400, min_civil_second, max_civil_second, -2208988800LL, 4102444800LL};
+
+    for (const char* zone : {"America/Los_Angeles", "Asia/Shanghai", "UTC"}) {
+        TQueryGlobals globals;
+        globals.__set_now_string("2019-08-06 01:38:57");
+        globals.__set_timestamp_ms(1565080737805);
+        globals.__set_time_zone(zone);
+        auto state = std::make_shared<RuntimeState>(globals);
+
+        for (bool timezone_aware : {true, false}) {
+            for (int scale : {0, 3, 6}) {
+                const int64_t factor = scale == 0 ? 1 : (scale == 3 ? 1000 : 1000000);
+                for (bool nullable : {false, true}) {
+                    auto data = Int64Column::create();
+                    for (int64_t v : {int64_t(0), int64_t(1), int64_t(-1), std::numeric_limits<int64_t>::min(),
+                                      std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min() / factor,
+                                      std::numeric_limits<int64_t>::max() / factor}) {
+                        data->append(v);
+                    }
+                    for (int64_t second : pivot_seconds) {
+                        for (int64_t delta_seconds : {int64_t(-2 * 86400 - 1), int64_t(-3601), int64_t(-1), int64_t(0),
+                                                      int64_t(1), int64_t(3601), int64_t(2 * 86400 + 1)}) {
+                            const int64_t base = (second + delta_seconds) * factor;
+                            for (int64_t sub : {int64_t(0), int64_t(1), factor - 1, int64_t(-1), 1 - factor}) {
+                                data->append(base + sub);
+                            }
+                        }
+                    }
+                    std::uniform_int_distribution<int64_t> civil(min_civil_second - 10 * 86400,
+                                                                 max_civil_second + 10 * 86400);
+                    std::uniform_int_distribution<int64_t> sub_second(-factor + 1, factor - 1);
+                    std::uniform_int_distribution<int64_t> any(std::numeric_limits<int64_t>::min(),
+                                                               std::numeric_limits<int64_t>::max());
+                    for (int i = 0; i < 3000; i++) {
+                        data->append(i % 10 == 0 ? any(rng) : civil(rng) * factor + sub_second(rng));
+                    }
+                    const size_t size = data->size();
+
+                    ColumnPtr timestamps;
+                    if (nullable) {
+                        auto nulls = NullColumn::create();
+                        std::bernoulli_distribution is_null(0.15);
+                        for (size_t i = 0; i < size; i++) {
+                            nulls->append(is_null(rng));
+                        }
+                        timestamps = NullableColumn::create(std::move(data), std::move(nulls));
+                    } else {
+                        timestamps = std::move(data);
+                    }
+
+                    auto run = [&](const Columns& columns) {
+                        FunctionContext::TypeDesc return_type;
+                        return_type.type = TYPE_DATETIME;
+                        FunctionContext::TypeDesc bigint_type;
+                        bigint_type.type = TYPE_BIGINT;
+                        FunctionContext::TypeDesc int_type;
+                        int_type.type = TYPE_INT;
+                        std::vector<FunctionContext::TypeDesc> arg_types{bigint_type};
+                        if (columns.size() == 2) {
+                            arg_types.push_back(int_type);
+                        }
+                        std::unique_ptr<FunctionContext> fn_ctx(
+                                FunctionContext::create_context(state.get(), nullptr, return_type, arg_types));
+                        fn_ctx->set_constant_columns(columns);
+                        const auto scope = FunctionContext::FunctionStateScope::FRAGMENT_LOCAL;
+                        ColumnPtr result;
+                        if (timezone_aware) {
+                            EXPECT_OK(TimeFunctions::unixtime_to_datetime_prepare(fn_ctx.get(), scope));
+                            result = TimeFunctions::unixtime_to_datetime(fn_ctx.get(), columns).value();
+                            EXPECT_OK(TimeFunctions::unixtime_to_datetime_close(fn_ctx.get(), scope));
+                        } else {
+                            EXPECT_OK(TimeFunctions::unixtime_to_datetime_ntz_prepare(fn_ctx.get(), scope));
+                            result = TimeFunctions::unixtime_to_datetime_ntz(fn_ctx.get(), columns).value();
+                            EXPECT_OK(TimeFunctions::unixtime_to_datetime_ntz_close(fn_ctx.get(), scope));
+                        }
+                        return result;
+                    };
+
+                    auto per_row_scale = Int32Column::create();
+                    for (size_t i = 0; i < size; i++) {
+                        per_row_scale->append(scale);
+                    }
+                    ColumnPtr expected = run({timestamps, std::move(per_row_scale)});
+
+                    std::vector<ColumnPtr> actuals;
+                    actuals.push_back(run({timestamps, ColumnHelper::create_const_column<TYPE_INT>(scale, size)}));
+                    if (scale == 0) {
+                        actuals.push_back(run({timestamps}));
+                    }
+
+                    for (const ColumnPtr& actual : actuals) {
+                        ASSERT_EQ(expected->size(), actual->size());
+                        ASSERT_EQ(expected->is_nullable(), actual->is_nullable())
+                                << zone << " tz_aware=" << timezone_aware << " scale=" << scale;
+                        const auto& expected_values =
+                                ColumnHelper::cast_to_raw<TYPE_DATETIME>(ColumnHelper::get_data_column(expected.get()))
+                                        ->immutable_data();
+                        const auto& actual_values =
+                                ColumnHelper::cast_to_raw<TYPE_DATETIME>(ColumnHelper::get_data_column(actual.get()))
+                                        ->immutable_data();
+                        for (size_t i = 0; i < size; i++) {
+                            ASSERT_EQ(expected->is_null(i), actual->is_null(i))
+                                    << zone << " tz_aware=" << timezone_aware << " scale=" << scale << " row=" << i;
+                            ASSERT_EQ(expected_values[i], actual_values[i])
+                                    << zone << " tz_aware=" << timezone_aware << " scale=" << scale << " row=" << i;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace starrocks

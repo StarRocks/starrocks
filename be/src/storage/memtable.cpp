@@ -218,22 +218,47 @@ StatusOr<bool> MemTable::insert(const Chunk& chunk, const uint32_t* indexes, uin
             auto row_encoder = RowStoreEncoderFactory::instance()->get_or_create_encoder(SIMPLE);
             (void)row_encoder->encode_chunk_to_full_row_column(*schema_without_full_row_column, chunk,
                                                                full_row_col.get());
-        } else {
+        } else if (_flexible_columns == nullptr) {
             // when doing schema change, the chunk has shadow columns,
             // so the columns in the chunk will be more than the fields in the schema.
             DCHECK_GE(chunk.num_columns(), _vectorized_schema->num_fields());
         }
     }
 
+    // Flexible partial update: the sender leaves out of a chunk every column that none of its rows declares
+    // (PTabletWriterAddChunkRequest.flexible_column_subset), while this memtable holds the columns that the rows
+    // inserted so far declare. The rows of the chunk take a placeholder in such a column, which neither the merge
+    // nor the publish reads, as in the columns widen() adds. A key column, "__cset__" and "__op" are in every
+    // chunk; checked before any column grows, so that a failed insert leaves the memtable as it was.
+    if (_flexible_columns != nullptr && _slot_descs != nullptr) {
+        for (int i = 0; i < _slot_descs->size(); ++i) {
+            const SlotDescriptor* slot = (*_slot_descs)[i];
+            if (!chunk.is_slot_exist(slot->id()) &&
+                (i < _vectorized_schema->num_key_fields() || slot->col_name() == LOAD_CSET_COLUMN ||
+                 slot->col_name() == LOAD_OP_COLUMN)) {
+                return Status::InternalError(
+                        fmt::format("flexible partial update: the load chunk for tablet {} lacks column '{}'",
+                                    _tablet_id, slot->col_name()));
+            }
+        }
+    }
+
     size_t cur_row_count = _chunk->num_rows();
+    // The bytes of the placeholders, which the memory of `chunk` below does not count.
+    size_t placeholder_bytes = 0;
     if (_slot_descs != nullptr) {
         // For schema change, FE will construct a shadow column.
         // The shadow column is not exist in _vectorized_schema
         // So the chunk can only be accessed by the subscript
         // instead of the column name.
         for (int i = 0; i < _slot_descs->size(); ++i) {
-            const ColumnPtr& src = chunk.get_column_by_slot_id((*_slot_descs)[i]->id());
             auto* dest = _chunk->get_column_raw_ptr_by_index(i);
+            if (_flexible_columns != nullptr && !chunk.is_slot_exist((*_slot_descs)[i]->id())) {
+                dest->append_default(size);
+                placeholder_bytes += dest->byte_size(cur_row_count, size);
+                continue;
+            }
+            const ColumnPtr& src = chunk.get_column_by_slot_id((*_slot_descs)[i]->id());
             dest->append_selective(*src, indexes, from, size);
         }
         if (is_column_with_row) {
@@ -264,7 +289,7 @@ StatusOr<bool> MemTable::insert(const Chunk& chunk, const uint32_t* indexes, uin
 
     // `chunk` is shared by every tablet the load writes to; only `size` of its rows are in this memtable.
     if (chunk.has_rows()) {
-        _chunk_memory_usage += chunk.memory_usage() * size / chunk.num_rows();
+        _chunk_memory_usage += chunk.memory_usage() * size / chunk.num_rows() + placeholder_bytes;
         _chunk_bytes_usage += _chunk->bytes_usage(cur_row_count, size);
         _total_rows += size;
     }
@@ -295,6 +320,61 @@ StatusOr<bool> MemTable::insert(const Chunk& chunk, const uint32_t* indexes, uin
     }
 
     return suggest_flush;
+}
+
+Status MemTable::widen(std::shared_ptr<const FlexibleColumns> wider) {
+    // The rows of a flexible memtable merge only in finalize() (see insert()), so no aggregator state refers to
+    // the columns yet.
+    if (_flexible_row_merger == nullptr || _flexible_columns == nullptr || _merge_count > 0 ||
+        _result_chunk != nullptr) {
+        return Status::InternalError(fmt::format("memtable of tablet {} cannot widen", _tablet_id));
+    }
+    const Schema* schema = wider->schema.get();
+    const std::vector<SlotDescriptor*>* slot_descs = &wider->slots;
+    const std::vector<uint32_t>* fields = &wider->fields;
+    const std::vector<uint32_t>* held = &_flexible_columns->fields;
+    if (fields->size() != schema->num_fields() || slot_descs->size() != schema->num_fields()) {
+        return Status::InternalError(
+                fmt::format("memtable of tablet {}: the widened schema has {} fields, {} slots "
+                            "and {} mapped fields",
+                            _tablet_id, schema->num_fields(), slot_descs->size(), fields->size()));
+    }
+    if (_chunk != nullptr) {
+        const size_t num_rows = _chunk->num_rows();
+        // Every column is made first and the chunk once: a debug build checks on each update of a chunk's column that
+        // every column holds the chunk's rows (Chunk::check_or_die()), which a chunk filled one column at a time does
+        // not.
+        Columns columns;
+        columns.reserve(fields->size());
+        size_t kept = 0;
+        size_t added_bytes = 0;
+        size_t added_memory = 0;
+        for (size_t c = 0; c < fields->size(); ++c) {
+            if (kept < held->size() && (*held)[kept] == (*fields)[c]) {
+                columns.emplace_back(_chunk->get_column_by_index(kept));
+                ++kept;
+            } else {
+                auto column = ChunkFactory::column_from_field(*schema->field(c));
+                column->append_default(num_rows);
+                added_bytes += column->byte_size();
+                added_memory += column->memory_usage();
+                columns.emplace_back(std::move(column));
+            }
+        }
+        if (kept != held->size()) {
+            return Status::InternalError(
+                    fmt::format("memtable of tablet {}: the widened schema drops a column it holds", _tablet_id));
+        }
+        _chunk = std::make_shared<Chunk>(std::move(columns), std::make_shared<Schema>(*schema));
+        _chunk_bytes_usage += added_bytes;
+        _chunk_memory_usage += added_memory;
+    }
+    _vectorized_schema = schema;
+    _slot_descs = slot_descs;
+    // Frees the columns the memtable held, unless a memtable that is still flushing holds them too.
+    _flexible_columns = std::move(wider);
+    ASSIGN_OR_RETURN(_aggregator, ChunkAggregator::create(_vectorized_schema, 0, INT_MAX, 0));
+    return Status::OK();
 }
 
 Status MemTable::finalize() {
@@ -414,6 +494,9 @@ Status MemTable::flush(SegmentPB* seg_info, bool eos, int64_t* flush_data_size, 
     int64_t duration_ns = 0;
     {
         SCOPED_RAW_TIMER(&duration_ns);
+        if (_flexible_columns != nullptr && _flexible_columns->segment_schema != nullptr) {
+            RETURN_IF_ERROR(_sink->set_segment_schema(_flexible_columns->segment_schema));
+        }
         // Pass slot_idx to sink for ordering in parallel flush scenarios
         if (_deletes) {
             RETURN_IF_ERROR(_sink->flush_chunk_with_deletes(*_result_chunk, *_deletes, seg_info, eos, flush_data_size,
@@ -472,7 +555,8 @@ Status MemTable::_aggregate(bool is_final) {
         // insert() skips the early merges, so this is the only aggregation and the keys the aggregator sees
         // are unique.
         DCHECK_EQ(0, _merge_count);
-        RETURN_IF_ERROR(_flexible_row_merger->merge(&_result_chunk));
+        RETURN_IF_ERROR(_flexible_row_merger->merge(
+                &_result_chunk, _flexible_columns != nullptr ? &_flexible_columns->fields : nullptr));
     }
 
     _aggregator->update_source(_result_chunk);

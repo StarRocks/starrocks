@@ -101,15 +101,16 @@ ALTER TABLE t DROP index idx;
 
 #### インデックス列がトークン化されている場合にサポートされるクエリ
 
-全文転置インデックス列がトークン化（`parser`=`standard`|`english`|`chinese`）で有効になっている場合、`MATCH`、`MATCH_ANY`、または`MATCH_ALL`述語のみがフィルタリングにサポートされます。サポートされる形式は次のとおりです。
+全文転置インデックス列がトークン化（`parser`=`standard`|`english`|`chinese`）で有効になっている場合、`MATCH`、`MATCH_ANY`、`MATCH_ALL`、または`MATCH_PHRASE`述語のみがフィルタリングにサポートされます。サポートされる形式は次のとおりです。
 
 - `<col_name> (NOT) MATCH '%keyword%'`
 - `<col_name> (NOT) MATCH_ANY 'keyword1, keyword2'`
 - `<col_name> (NOT) MATCH_ALL 'keyword1, keyword2'`
+- `<col_name> (NOT) MATCH_PHRASE 'keyword1 keyword2'`
 
 ここで、キーワードは文字列リテラルである必要があります。式はサポートされていません。
 
-NULL を許可するインデックス列では、値が `NULL` の行は `NOT MATCH`、`NOT MATCH_ANY`、`NOT MATCH_ALL` の結果に含まれません。
+NULL を許可するインデックス列では、値が `NULL` の行は `NOT MATCH`、`NOT MATCH_ANY`、`NOT MATCH_ALL`、`NOT MATCH_PHRASE` の結果に含まれません。
 
 1. テーブルを作成し、テストデータを数行挿入します。
 
@@ -163,6 +164,16 @@ NULL を許可するインデックス列では、値が `NULL` の行は `NOT M
   MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH_ALL "database data";
   ```
 
+5. 「`MATCH_PHRASE`」述語を使用してクエリを実行します。
+
+- 「`value`」列にキーワード「`data`」と「`warehouse`」がこの順序で隣接して含まれているデータ行をクエリします。キーワードはインデックスのパーサーで分割されるため、クエリ内の句読点や大文字・小文字は結果に影響しません。
+
+  ```SQL
+  MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH_PHRASE "Data, Warehouse";
+  ```
+
+  転置インデックスはキーワードの位置を保持しません。インデックスですべてのキーワードを含む行に絞り込み、StarRocks がそれらの行でキーワードの順序を確認します。`parser` が `none` のインデックスでは `MATCH_PHRASE` はサポートされません。フレーズのスロップ（末尾の `~N`、例えば `'data warehouse ~1'`）はまだサポートされておらず、そのようなクエリはエラーになります。
+
 **注記:**
 
 - クエリ中、キーワードは「`%`」を使用してあいまい一致させることができます。形式は「`%keyword%`」です。ただし、キーワードは単語の一部を含んでいる必要があります。例えば、キーワードが「`starrocks `」の場合、スペースが含まれているため、単語「`starrocks`」とは一致しません。
@@ -180,6 +191,8 @@ NULL を許可するインデックス列では、値が `NULL` の行は `NOT M
   MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "starrocks ";
   Empty set (0.02 sec)
   ```
+
+- 組み込み実装（`imp_lib` = `builtin`）で `parser` が `english` の転置インデックスでは、`MATCH` キーワード中の「`_`」は任意の 1 文字に一致します。英語パーサーで分割された単語は英字と数字だけで構成され、「`_`」を含みません。例えば、`MATCH "c_che"` は単語 `cache` と `c4che` に一致します。その他のパーサーでは、「`_`」は文字「`_`」そのものにのみ一致します。
 
 - 全文転置インデックスの構築に英語または多言語のトークン化が使用されている場合、全文転置インデックスが実際に保存される際には、大文字の英単語は小文字に変換されます。したがって、クエリ時には、全文転置インデックスを利用してデータ行を特定するために、キーワードは大文字ではなく小文字にする必要があります。
 
@@ -208,42 +221,7 @@ NULL を許可するインデックス列では、値が `NULL` の行は `NOT M
   1 row in set (0.01 sec)
   ```
 
-- クエリ条件の「`MATCH`」、「`MATCH_ANY`」、または「`MATCH_ALL`」述語はプッシュダウン述語として使用する必要があるため、WHERE句にあり、インデックス付き列に対して実行される必要があります。
-
-  以下のテーブルとテストデータを例にとります。
-
-  ```SQL
-  CREATE TABLE `t_match` (
-      `id1` bigint(20) NOT NULL COMMENT "",
-      `value` varchar(255) NOT NULL COMMENT "",
-      `value_test` varchar(255) NOT NULL COMMENT "",
-      INDEX gin_english (`value`) USING GIN("parser" = "english") COMMENT 'english index'
-  )
-  ENGINE=OLAP 
-  DUPLICATE KEY(`id1`)
-  DISTRIBUTED BY HASH (`id1`) BUCKETS 1 
-  PROPERTIES (
-  "replicated_storage" = "false"
-  );
-
-  INSERT INTO t_match VALUES (1, "test", "test");
-  ```
-
-  以下のクエリステートメントは要件を満たしていません。
-
-  - クエリステートメントの「`MATCH`」、「`MATCH_ANY`」、または「`MATCH_ALL`」述語がWHERE句にないため、プッシュダウンできず、クエリエラーが発生します。
-
-    ```SQL
-    MySQL [test]> SELECT value MATCH "test" FROM t_match;
-    ERROR 1064 (HY000): Match can only be used as a pushdown predicate on a column with GIN in a single query.
-    ```
-
-  - クエリステートメントの「`value_test`」、「`MATCH`」、「`MATCH_ANY`」、または「`MATCH_ALL`」述語が実行されるのがインデックス付き列ではないため、クエリは失敗します。
-
-    ```SQL
-    MySQL [test]> SELECT * FROM t_match WHERE value_test match "test";
-    ERROR 1064 (HY000): Match can only be used as a pushdown predicate on a column with GIN in a single query.
-    ```
+- 「`MATCH`」、「`MATCH_ANY`」、「`MATCH_ALL`」、または「`MATCH_PHRASE`」述語は全文転置インデックスを持つ列に対して実行する必要があります。そうでない場合、クエリは `MATCH requires a GIN index on column '<col_name>'` というエラーで拒否されます。述語をインデックスで処理できない場合（例えば SELECT リスト内、`CASE` 式内、JOIN の上、または `enable_gin_filter` が `false` の場合）、StarRocks はインデックスのトークナイザーを使用して各行で述語を評価し、インデックスと同じ行を返します。これはインデックスによるフィルタリングより低速です。
 
 #### インデックス付き列がトークン化されていない場合のサポートされるクエリ
 

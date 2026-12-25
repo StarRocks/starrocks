@@ -161,7 +161,7 @@ public class TrinoFunctionTransformTest extends TrinoTestBase {
         assertPlanContains(sql, "array_agg_distinct(1: v1)");
 
         sql = "select array_agg(distinct v1 order by v2) from t0";
-        assertPlanContains(sql, "array_agg(1: v1, 2: v2)");
+        assertPlanContains(sql, "array_agg(DISTINCT 1: v1, 2: v2)");
     }
 
     @Test
@@ -299,6 +299,27 @@ public class TrinoFunctionTransformTest extends TrinoTestBase {
 
         sql = "select from_iso8601_timestamp('2025-02-02')";
         assertPlanContains(sql, "'2025-02-02 00:00:00'");
+    }
+
+    @Test
+    public void testFromIso8601FnTransform() throws Exception {
+        String sql = "select from_iso8601_date('2020-05-11')";
+        assertPlanContains(sql, "<slot 2> : '2020-05-11'");
+
+        sql = "select from_iso8601_date(cast(v1 as varchar)) from t0";
+        assertPlanContains(sql, "to_date(CAST(CAST(1: v1 AS VARCHAR) AS DATETIME))");
+
+        sql = "select v1 from t0 where cast(v1 as date) >= from_iso8601_date('2026-09-01')";
+        assertPlanContains(sql, "CAST(1: v1 AS DATE) >= '2026-09-01'");
+
+        sql = "select cast(date_add('day', 1, from_iso8601_date('2026-11-30')) as timestamp)";
+        assertPlanContains(sql, "'2026-12-01 00:00:00'");
+
+        sql = "select from_iso8601_timestamp('2020-05-11T11:15:05')";
+        assertPlanContains(sql, "'2020-05-11 11:15:05'");
+
+        sql = "select from_iso8601_timestamp('2020-05-11T11:15:05.055')";
+        assertPlanContains(sql, "'2020-05-11 11:15:05.055000'");
     }
 
     @Test

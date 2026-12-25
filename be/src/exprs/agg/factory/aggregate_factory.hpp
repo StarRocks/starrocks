@@ -99,6 +99,9 @@ public:
     template <LogicalType LT>
     static AggregateFunctionPtr MakeIntersectCountAggregateFunction();
 
+    template <LogicalType LT, BitmapIntersectResult Result>
+    static AggregateFunctionPtr MakeKeyedBitmapIntersectAggregateFunction();
+
     template <bool IsWindowFunc>
     static AggregateFunctionPtr MakeCountAggregateFunction();
 
@@ -192,7 +195,7 @@ public:
     static AggregateFunctionPtr MakeHllUnionCountAggregateFunction();
 
     template <LogicalType T>
-    static AggregateFunctionPtr MakeHllNdvAggregateFunction();
+    static auto MakeHllNdvAggregateFunction();
 
     template <LogicalType T>
     static AggregateFunctionPtr MakeHllSketchAggregateFunction();
@@ -274,7 +277,7 @@ public:
     }
 
     template <LogicalType LT>
-    static AggregateFunctionPtr MakeHistogramHllNdvAggregationFunction() {
+    static auto MakeHistogramHllNdvAggregationFunction() {
         return new HistogramHllNdvAggregateFunction<LT>();
     }
 
@@ -291,6 +294,11 @@ public:
 template <LogicalType LT>
 AggregateFunctionPtr AggregateFactory::MakeIntersectCountAggregateFunction() {
     return new IntersectCountAggregateFunction<LT>();
+}
+
+template <LogicalType LT, BitmapIntersectResult Result>
+AggregateFunctionPtr AggregateFactory::MakeKeyedBitmapIntersectAggregateFunction() {
+    return new KeyedBitmapIntersectAggregateFunction<LT, Result>();
 }
 
 template <bool IsWindowFunc>
@@ -419,7 +427,7 @@ auto AggregateFactory::MakeFusedMultiDistinctAggregateFunction() {
 }
 
 template <LogicalType LT>
-AggregateFunctionPtr AggregateFactory::MakeHllNdvAggregateFunction() {
+auto AggregateFactory::MakeHllNdvAggregateFunction() {
     return new HllNdvAggregateFunction<LT, false>();
 }
 

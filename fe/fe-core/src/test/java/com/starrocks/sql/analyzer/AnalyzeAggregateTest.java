@@ -439,6 +439,41 @@ public class AnalyzeAggregateTest {
     }
 
     @Test
+    public void testPercentileDiscOnlyForTypesTheBackendRegisters() {
+        // percentile_disc_lc has no string implementation.
+        analyzeFail("select percentile_disc_lc(ta, 0.5) from tall",
+                "No matching function with signature: percentile_disc_lc(varchar");
+        analyzeFail("select percentile_disc_lc(cast(ta as char(10)), 0.5) from tall",
+                "No matching function with signature: percentile_disc_lc(char(10)");
+
+        analyzeSuccess("select percentile_disc(cast(tb as decimal(50, 2)), 0.5) from tall");
+        analyzeSuccess("select percentile_disc_lc(cast(tb as decimal(76, 0)), 0.5) from tall");
+
+        analyzeSuccess("select percentile_disc(ta, 0.5) from tall");
+        analyzeSuccess("select percentile_disc(cast(tb as decimal(38, 2)), 0.5) from tall");
+        analyzeSuccess("select percentile_disc_lc(tb, 0.5), percentile_disc_lc(td, 0.5) from tall");
+        analyzeSuccess("select percentile_disc_lc(cast(tb as decimal(38, 2)), 0.5) from tall");
+        analyzeSuccess("select percentile_disc_lc(cast(tb as decimalv2(10, 2)), 0.5) from tall");
+    }
+
+    @Test
+    public void testFusedMultiDistinctIsNotCallable() {
+        for (String fn : List.of("fused_multi_distinct_count", "fused_multi_distinct_count_sum",
+                "fused_multi_distinct_count_avg", "fused_multi_distinct_count_sum_avg")) {
+            analyzeFail("select v2, " + fn + "(v1) from t0 group by v2",
+                    fn + " is an internal function and cannot be called directly");
+            analyzeFail("select " + fn + "(v1) over (partition by v2) from t0",
+                    fn + " is an internal function and cannot be called directly");
+            analyzeFail("select " + fn + "(cast(v1 as decimal(20, 2))) over (partition by v2) from t0",
+                    fn + " is an internal function and cannot be called directly");
+            analyzeFail("select " + fn + "_if(v1, v2 > 0) from t0", fn);
+            analyzeFail("select " + fn + "_state(v1) from t0", fn);
+        }
+        analyzeSuccess("select count(distinct v1) over (partition by v2), sum(distinct v1) over (partition by v2), " +
+                "avg(distinct v1) over (partition by v2) from t0");
+    }
+
+    @Test
     public void testPercentileApproxWeightedFunction() {
         // Test parameter count validation
         analyzeFail("select percentile_approx_weighted(1, 2) from tall group by tb");
@@ -645,13 +680,9 @@ public class AnalyzeAggregateTest {
         // group by all with where clause
         analyzeSuccess("select v1, sum(v2) from t0 where v3 > 0 group by all");
 
-        // window function in select — window expr should NOT be a group by key
-        analyzeFail("select v1, sum(v2) over(), sum(v3) from t0 group by all",
-                "GROUP BY clause cannot contain window function");
-
-        // group by all should reject window functions as group by keys
-        analyzeFail("select v1, sum(v2) over() from t0 group by all",
-                "GROUP BY clause cannot contain window function");
+        // window function in select — window expr should NOT be a group by key; what it reads (v2) is
+        analyzeSuccess("select v1, sum(v2) over(), sum(v3) from t0 group by all");
+        analyzeSuccess("select v1, sum(v2) over() from t0 group by all");
 
         // group by all with star projection should be supported
         analyzeSuccess("select *, sum(v1) from t0 group by all");
@@ -685,6 +716,50 @@ public class AnalyzeAggregateTest {
         // count(distinct bitmap) / count(distinct hll) stay supported -- only PERCENTILE is rejected.
         analyzeSuccess("select count(distinct b1) from test_object");
         analyzeSuccess("select count(distinct h1) from test_object");
+    }
+
+    @Test
+    public void testArrayAggDistinctRejectsMetricValues() {
+        for (String value : List.of("to_bitmap(v1)", "hll_hash(cast(v1 as varchar))",
+                "percentile_hash(cast(v1 as double))")) {
+            String error = "DISTINCT ARRAY_AGG is not supported for";
+            analyzeFail("select array_agg(distinct " + value + ") from t0", error);
+            analyzeFail("select array_agg(distinct " + value + " order by v2) from t0", error);
+            analyzeFail("select array_agg(distinct " + value + "), array_agg(distinct " +
+                    value + " order by v2) from t0", error);
+            analyzeFail("select array_agg(distinct " + value + ") over (partition by v2) from t0", error);
+            analyzeSuccess("select array_agg(" + value + ") from t0");
+        }
+        // These different singleton bitmaps collide in the native DISTINCT hash. They must never reach its
+        // unsupported equality implementation, which would report one value in release builds or assert in debug.
+        analyzeFail("select /*+set_var(new_planner_agg_stage=1) */ array_agg(distinct to_bitmap(x)) " +
+                        "from (values (878205294), (325291348)) t(x)",
+                "DISTINCT ARRAY_AGG is not supported for BITMAP type");
+    }
+
+    @Test
+    public void testArrayAggDistinctRejectsNestedMetricValues() {
+        for (String value : List.of("to_bitmap(v1)", "hll_hash(cast(v1 as varchar))",
+                "percentile_hash(cast(v1 as double))")) {
+            for (String nested : List.of("[" + value + "]", "named_struct('x', " + value + ")",
+                    "map(1, " + value + ")", "named_struct('x', [map(1, " + value + ")])")) {
+                String error = "DISTINCT ARRAY_AGG is not supported for";
+                analyzeFail("select array_agg(distinct " + nested + ") from t0", error);
+                analyzeFail("select array_agg(distinct " + nested + ") over (partition by v2) from t0", error);
+                analyzeSuccess("select array_agg(" + nested + ") from t0");
+            }
+        }
+    }
+
+    @Test
+    public void testMetricArrayCheckPreservesOtherDistinctPaths() {
+        analyzeSuccess("select count(distinct b1), count(distinct h1) from test_object");
+        analyzeSuccess("select count(distinct cast(v1 as variant)) from t0");
+        analyzeSuccess("select group_concat(distinct cast(v1 as variant)) from t0");
+        analyzeSuccess("select array_agg(distinct cast(v1 as variant)) from t0");
+        analyzeSuccess("select array_agg(distinct cast(v1 as variant) order by v2) from t0");
+        analyzeSuccess("select array_agg(distinct to_binary(cast(v1 as varchar))) from t0");
+        analyzeSuccess("select array_agg(distinct curtime()) from t0");
     }
 
     @Test

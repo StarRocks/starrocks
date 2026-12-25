@@ -44,6 +44,7 @@
 #include "storage/lake/tablet_reshard_helper.h"
 #include "storage/lake/tablet_write_log_manager.h"
 #include "storage/lake/vacuum.h"
+#include "storage/storage_metrics.h"
 #include "storage/tablet_schema.h"
 
 namespace starrocks::lake {
@@ -476,14 +477,16 @@ bool TxnLogApplier::drop_compaction_with_replaced_inputs(const Tablet& tablet, c
 class PrimaryKeyTxnLogApplier : public TxnLogApplier {
 public:
     PrimaryKeyTxnLogApplier(const Tablet& tablet, MutableTabletMetadataPtr metadata, int64_t new_version,
-                            bool rebuild_pindex, bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata)
+                            bool rebuild_pindex, bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata,
+                            bool enable_tablet_write_log)
             : _tablet(tablet),
               _metadata(std::move(metadata)),
               _base_metadata(std::move(base_metadata)),
               _base_version(_metadata->version()),
               _new_version(new_version),
               _builder(_tablet, _metadata),
-              _rebuild_pindex(rebuild_pindex) {
+              _rebuild_pindex(rebuild_pindex),
+              _enable_tablet_write_log(enable_tablet_write_log) {
         // The index rebuild and the delete vector lookups would ignore any other metadata and read the base
         // version back from storage.
         DCHECK(_base_metadata == nullptr ||
@@ -674,7 +677,7 @@ public:
                                                          /*wait_inflight_flushes=*/_index_rebuilt));
             _tablet.primary_key_mgr()->update_index_cache_size(_index_entry);
             // Record publish-phase SST flush stats
-            if (config::enable_tablet_write_log) {
+            if (config::enable_tablet_write_log || _enable_tablet_write_log) {
                 int32_t sst_count = _index_entry->value().publish_sst_flush_count();
                 int64_t sst_bytes = _index_entry->value().publish_sst_flush_bytes();
                 if (sst_count > 0) {
@@ -806,21 +809,62 @@ private:
     Status apply_compaction_log(const TxnLogPB_OpCompaction& op_compaction, int64_t txn_id) {
         if (op_compaction.input_rowsets().empty()) {
             DCHECK(!op_compaction.has_output_rowset() || op_compaction.output_rowset().num_rows() == 0);
-            // Apply the compaction operation to the cloud native pk index.
-            // This ensures that the pk index is updated with the compaction changes.
-            _builder.remove_compacted_sst(op_compaction);
             if (op_compaction.input_sstables().empty()) {
                 return Status::OK();
             }
             RETURN_IF_ERROR(prepare_primary_index());
-            RETURN_IF_ERROR(_index_entry->value().apply_opcompaction(_metadata, op_compaction));
-            return Status::OK();
+            return apply_sstable_compaction(op_compaction, txn_id);
         }
         RETURN_IF_ERROR(prepare_primary_index());
 
         // Single output compaction
         return _tablet.primary_key_mgr()->publish_primary_compaction(op_compaction, txn_id, _metadata, _tablet,
                                                                      _index_entry, &_builder, _base_version);
+    }
+
+    // Applies the sstables of an index compaction to the primary index. A full replication from a shared-nothing
+    // cluster, or the index rebuild of this publish, replaces every sstable of the tablet, so an index compaction
+    // planned before it finds none of its input sstables in the index and can never apply. It is dropped then, and
+    // its output sstables, which only it wrote, go to orphan_files: vacuum deletes them after this metadata is
+    // written. Deleting them right away is not safe: a retry that rebuilds the index replays the logs of versions
+    // whose metadata may already be written and reference them. For the same reason they are stamped with the base
+    // version of this publish, so that vacuum keeps them while a version from the base version up to, but not
+    // including, the new version is retained, as it keeps the sstables the index rebuild hands to it.
+    Status apply_sstable_compaction(const TxnLogPB_OpCompaction& op, int64_t txn_id) {
+        bool applied = true;
+        RETURN_IF_ERROR(_index_entry->value().apply_opcompaction(_metadata, op, &applied));
+        if (applied) {
+            _builder.remove_compacted_sst(op);
+            return Status::OK();
+        }
+        std::unordered_set<std::string> inputs;
+        for (const auto& sstable : op.input_sstables()) {
+            inputs.insert(sstable.filename());
+        }
+        std::vector<std::string> orphans;
+        auto add_orphan = [&](const PersistentIndexSstablePB& sstable) {
+            // The parallel compaction's move path lists an input file as an output too.
+            if (inputs.contains(sstable.filename())) {
+                return;
+            }
+            auto* file = _metadata->add_orphan_files();
+            file->set_name(sstable.filename());
+            file->set_size(sstable.filesize());
+            file->set_shared(sstable.shared());
+            file->set_version(_base_version);
+            orphans.push_back(sstable.filename());
+        };
+        if (op.has_output_sstable()) {
+            add_orphan(op.output_sstable());
+        }
+        for (const auto& sstable : op.output_sstables()) {
+            add_orphan(sstable);
+        }
+        StorageMetrics::instance()->lake_pk_index_compaction_dropped_total.increment(1);
+        LOG(WARNING) << "Drop index compaction whose input sstables were all replaced, tablet=" << _tablet.id()
+                     << " txn=" << txn_id << ", orphan " << orphans.size() << " output sstable(s): ["
+                     << JoinStrings(orphans, ", ") << "]";
+        return Status::OK();
     }
 
     // Apply parallel compaction log: process multiple subtask compactions
@@ -870,8 +914,7 @@ private:
             for (const auto& output_sst : op_parallel.output_sstables()) {
                 sst_op.add_output_sstables()->CopyFrom(output_sst);
             }
-            RETURN_IF_ERROR(_index_entry->value().apply_opcompaction(_metadata, sst_op));
-            _builder.remove_compacted_sst(sst_op);
+            RETURN_IF_ERROR(apply_sstable_compaction(sst_op, txn_id));
         }
 
         // Cleanup orphan lcrm files from merged large rowset split subtasks
@@ -1146,6 +1189,9 @@ private:
     // Table/partition IDs extracted from txn_logs during apply (for publish SST logging)
     int64_t _table_id{0};
     int64_t _partition_id{0};
+    // The table's enable_tablet_write_log property from the publish request: record the publish SST flush
+    // even when config::enable_tablet_write_log is off.
+    bool _enable_tablet_write_log = false;
 };
 
 class NonPrimaryKeyTxnLogApplier : public TxnLogApplier {
@@ -1516,6 +1562,12 @@ private:
 
             if (has_output_rowset) {
                 (*_metadata->mutable_rowset_to_schema())[output_rowset_id] = output_rowset_schema_id;
+                // Input rowsets without a mapping use the current schema, which the cleanup below may have dropped in
+                // an earlier compaction.
+                if (_metadata->historical_schemas().count(output_rowset_schema_id) <= 0) {
+                    DCHECK_EQ(_metadata->schema().id(), output_rowset_schema_id);
+                    (*_metadata->mutable_historical_schemas())[output_rowset_schema_id].CopyFrom(_metadata->schema());
+                }
             }
 
             std::unordered_set<int64_t> schema_id;
@@ -1710,10 +1762,12 @@ private:
 
 std::unique_ptr<TxnLogApplier> new_txn_log_applier(const Tablet& tablet, MutableTabletMetadataPtr metadata,
                                                    int64_t new_version, bool rebuild_pindex,
-                                                   bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata) {
+                                                   bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata,
+                                                   bool enable_tablet_write_log) {
     if (metadata->schema().keys_type() == PRIMARY_KEYS) {
         return std::make_unique<PrimaryKeyTxnLogApplier>(tablet, std::move(metadata), new_version, rebuild_pindex,
-                                                         skip_write_tablet_metadata, std::move(base_metadata));
+                                                         skip_write_tablet_metadata, std::move(base_metadata),
+                                                         enable_tablet_write_log);
     }
     return std::make_unique<NonPrimaryKeyTxnLogApplier>(tablet, std::move(metadata), new_version,
                                                         skip_write_tablet_metadata);

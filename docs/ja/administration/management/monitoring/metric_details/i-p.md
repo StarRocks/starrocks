@@ -434,6 +434,12 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - タイプ: 瞬時値
 - 説明: 共有データモード専用。この BE でキャッシュされている主キーインデックスの MemTable（書き込み中のものとフラッシュ中のものの両方）が使用するメモリ。`lake_pk_index_cache_index_block_bytes`、`lake_pk_index_cache_filter_bytes` とこの指標の合計が、主キーインデックスキャッシュに計上されるメモリです。`information_schema.be_tablets` の `INDEX_MEM` は、このメモリを tablet ごとに示します。
 
+## `lake_pk_index_compaction_dropped_total`
+
+- 単位: 件数
+- タイプ: 累積
+- 説明: 共有データモード専用。Publish 時に適用されずに破棄された主キーインデックスの Compaction 結果（並列 Compaction の SST 部分を含む）の数。Compaction の入力となった SST ファイルのグループが、tablet の主キーインデックスに 1 つも見つからなくなっていた場合に破棄されます。想定される原因は、Compaction タスクの開始後に起きた次のいずれかです。クロスクラスターデータ移行ツールが共有なしクラスターから tablet を全量コピーした、主キーインデックスが再構築された（`DROP PERSISTENT INDEX` による再構築など）、またはそれより前の Compaction が同じ SST ファイルをすでに置き換えたか、グループを組み替えていた。破棄された結果のために書き出された SST ファイルは Vacuum による削除の対象になります。破棄された結果 1 つにつき 1 回数えられ、1 回の Publish で複数の結果が破棄されることもあります。Publish が再試行されると、再生中に破棄された結果はすべてもう一度数えられます。以前の試行ですでに数えられた結果も含みます。これらの原因で説明できない増加は調査が必要です。主キーインデックスが SST ファイルを失っている可能性があります。BE ログで対応する WARNING `Drop index compaction whose input sstables were all replaced` を探すと、tablet とトランザクションがわかります。
+
 ## `lake_pk_index_load_duration_us`
 
 - 単位: us
@@ -755,6 +761,12 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 ## `metadata_mem_bytes (Deprecated)`
 
+## `mv_sync_inactive_count`
+
+- 単位: カウント
+- タイプ: Gauge
+- 説明: クラスター内の非アクティブな同期マテリアライズドビュー（SHOW MATERIALIZED VIEWS で `is_active` が `false` になるもの）の現在の数。ラベルは `state` で、`definition_changed`（マテリアライズドビューを削除して作成し直す必要がある）または `unresolvable`（マテリアライズドビューを削除するまでベーステーブルへのロードが失敗する）です。両方の値が常に出力され、その状態のマテリアライズドビューがない場合の値は `0` です。詳細は [CREATE MATERIALIZED VIEW](../../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md) を参照してください。
+
 ## `network_receive_bytes`
 
 - 単位: バイト
@@ -929,6 +941,25 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 説明: このプロセスが使用するメモリ。
 
 このメトリクスには、`passthrough_mem_bytes` が追跡するローカル pass-through バッファのメモリが含まれます。pass-through メトリクスはプロセス合計の一部であり、追加のメモリではありません。合計使用量を計算する際に両者を加算しないでください。このメモリ計上値はコンテナの RSS とは異なります。
+
+## `process_memory_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- 説明: FE プロセスの常駐メモリ（RSS）。`/proc/self/status` の `VmRSS` の値です。Java ヒープのうち使用されたことのある部分と、direct buffer、Metaspace、スレッドスタックなどヒープ外のすべてのメモリを含みます。
+  - FE の Prometheus 出力でのメトリクス名は `starrocks_fe_process_memory_bytes`、`information_schema.fe_metrics` での名前は `process_memory_bytes` です。
+  - RSS を読み取れない場合（Linux 以外のオペレーティングシステムなど）、値は `-1` です。
+
+## `process_memory_ratio`
+
+- 単位: パーセント
+- タイプ: 瞬時値
+- 説明: FE プロセスのメモリ上限に対する `process_memory_bytes` の割合。値の範囲は 0～100 で、小数点以下 2 桁に丸められます。FE プロセスの cgroup にメモリ上限（コンテナのメモリ制限など）が設定されており、かつその上限がマシンの物理メモリより小さい場合は、その cgroup の上限をメモリ上限とします。それ以外の場合は、マシンの物理メモリをメモリ上限とします。
+  - FE の Prometheus 出力でのメトリクス名は `starrocks_fe_process_memory_ratio`、`information_schema.fe_metrics` での名前は `process_memory_ratio` です。
+  - `heap_memory_ratio` と異なり、このメトリクスは Java ヒープ外のメモリも反映します。ただし、ヒープ全体が一度使用された後は、ヒープ内の使用状況は反映しません。
+  - メモリ上限は FE の起動時に一度だけ読み取られます。FE の実行中にメモリ上限を変更した場合、このメトリクスに反映されるのは FE の再起動後です。
+  - FE プロセス自身の cgroup ではなく、その親 cgroup にのみ設定されたメモリ上限は検出されません。
+  - RSS またはメモリ上限を読み取れない場合（Linux 以外のオペレーティングシステムなど）、値は `-1` です。
 
 ## `process_thread_num`
 

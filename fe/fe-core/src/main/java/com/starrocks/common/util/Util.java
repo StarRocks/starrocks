@@ -38,6 +38,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
 import com.starrocks.common.TimeoutException;
 import com.starrocks.http.WebUtils;
 import com.starrocks.qe.ConnectContext;
@@ -46,6 +47,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.GrantRevokePrivilegeObjects;
 import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -269,6 +271,9 @@ public class Util {
                             TYPE_STRING_MAP.get(primitiveType), 
                             ((ScalarType) type).getScalarPrecision(),
                             ((ScalarType) type).getScalarScale());
+                case GEOMETRY:
+                case GEOGRAPHY:
+                    return type.toSql();
                 default:
                     return TYPE_STRING_MAP.get(primitiveType);
             }
@@ -350,7 +355,7 @@ public class Util {
     public static boolean checkColumnSupported(List<Column> columns) {
         for (Column column : columns) {
             Type type = column.getType();
-            if (!checkTypeSupported(type)) {
+            if (!(Config.enable_experimental_geo_table && type instanceof GeoType) && !checkTypeSupported(type)) {
                 throw new SemanticException("Type:%s of column:%s does not support",
                         column.getType().toString(), column.getName());
             }

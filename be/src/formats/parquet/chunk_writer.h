@@ -55,6 +55,8 @@ class StatusOr;
 
 namespace starrocks::parquet {
 
+class LevelBuilder;
+
 // Wraps parquet::RowGroupWriter.
 // Write chunks into buffer. Flush on closing.
 class ChunkWriter {
@@ -64,6 +66,8 @@ public:
                 std::function<StatusOr<ColumnPtr>(Chunk*, size_t)> eval_func, std::string timezone,
                 bool use_legacy_decimal_encoding = false, bool use_int96_timestamp_encoding = false);
 
+    ~ChunkWriter();
+
     Status write(Chunk* chunk);
 
     void close();
@@ -71,6 +75,8 @@ public:
     int64_t estimated_buffered_bytes() const;
 
 private:
+    Status _ensure_initialized();
+
     ::parquet::RowGroupWriter* _rg_writer;
     std::vector<TypeDescriptor> _type_descs;
     std::shared_ptr<::parquet::schema::GroupNode> _schema;
@@ -79,6 +85,11 @@ private:
     std::string _timezone;
     bool _use_legacy_decimal_encoding = false;
     bool _use_int96_timestamp_encoding = false;
+
+    bool _initialized = false;
+    bool _has_required_fields = false;
+    std::vector<std::unique_ptr<LevelBuilder>> _level_builders;
+    std::vector<ColumnPtr> _required_columns;
 };
 
 } // namespace starrocks::parquet

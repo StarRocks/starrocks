@@ -224,6 +224,7 @@ enum TSchemaTableType {
     SCH_BE_TABLET_WRITE_LOG = 76,
 
     SCH_MATERIALIZED_VIEW_REFRESH_JOBS = 77
+    // Value 78 is reserved (allocated separately for extensions). Next value must start at 79.
 }
 
 enum THdfsCompression {
@@ -380,6 +381,12 @@ struct TFlatJsonConfig {
     3: optional double flat_json_sparsity_factor;
     4: optional i64 flat_json_column_max;
     5: optional i64 version;
+
+    // Enterprise-only fields start at 50, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // flat_json.zero.null.slots: write zeros into the value slots of the NULL rows of flat JSON sub-columns
+    // wherever they hold anything else. Unset means false.
+    50: optional bool zero_null_slots;
 }
 
 struct TOlapTableIndexSchema {
@@ -807,6 +814,8 @@ struct TJDBCTable {
 
 struct TLanceTable {
   1: optional string lance_dataset_uri
+  // Dataset snapshot used for both schema discovery and every scan in the query.
+  2: optional i64 lance_dataset_version
 }
 
 // "Union" of all table types.

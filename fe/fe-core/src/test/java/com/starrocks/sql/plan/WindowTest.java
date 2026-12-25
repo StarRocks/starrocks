@@ -57,6 +57,26 @@ public class WindowTest extends PlanTestBase {
                 ");");
     }
 
+    // StarRocks/starrocks#84288: LAG / LEAD on VARBINARY or TIME failed with a NullPointerException ("No assignment
+    // from VARBINARY(32) to BITMAP") while the lookup tried the BITMAP signature. There is no such signature and
+    // LAG / LEAD never cast their first argument, so the lookup has to end in "No matching function".
+    @Test
+    public void testLeadLagOnVarbinaryOrTime() throws Exception {
+        starRocksAssert.withTable("create table t84288 (k int, b varbinary(32)) duplicate key(k) " +
+                "distributed by hash(k) buckets 1 properties ('replication_num' = '1')");
+        String time = "timediff('2020-01-01 00:00:10', '2020-01-01 00:00:00')";
+        for (String fn : List.of("lag(b)", "lag(b, 1)", "lag(b, 1, NULL)", "lag(b, 1, x'00')",
+                "lead(b)", "lead(b, 1)", "lead(b, 1, NULL)", "lead(b, 1, x'00')",
+                "lag(" + time + ")", "lead(" + time + ", 1, NULL)")) {
+            String sql = "select k, " + fn + " over (order by k) from t84288";
+            SemanticException e = assertThrows(SemanticException.class, () -> getVerboseExplain(sql), sql);
+            assertContains(e.getMessage(), "No matching function with signature: " + fn.substring(0, 4));
+        }
+        // FIRST_VALUE casts its argument and keeps working
+        assertContains(getVerboseExplain("select k, first_value(b) over (order by k) from t84288"), "result: VARCHAR");
+        starRocksAssert.dropTable("t84288");
+    }
+
     @Test
     public void testLagWindowFunction() throws Exception {
         String sql = "select lag(id_datetime, 1, '2020-01-01') over(partition by t1c) from test_all_type;";
@@ -2245,5 +2265,37 @@ public class WindowTest extends PlanTestBase {
                 "  |  functions: [, row_number(), ]\n" +
                 "  |  order by: 1: v1 ASC\n" +
                 "  |  window: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
+    }
+
+    @Test
+    public void testArrayAggDistinctWindowMarksNonRewrittenTypesDistinct() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_aad (k INT, g INT, dt DATE, ts DATETIME, j JSON, a ARRAY<INT>, " +
+                "v BIGINT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES (\"replication_num\" = \"1\")");
+        try {
+            // array_agg_distinct only covers boolean, numeric, string and date arguments. Other types keep the
+            // generic array_agg window function, which removes duplicates only when the function is marked distinct.
+            for (String col : List.of("cast(ts as time)", "j", "a")) {
+                String plan =
+                        getThriftPlan("select k, array_agg(distinct " + col + ") over (partition by g) from t_aad");
+                assertNotContains(plan, "array_agg_distinct");
+                assertContains(plan, "function_name:array_agg)");
+                assertContains(plan, "is_distinct:true");
+            }
+            String plan = getThriftPlan("select k, array_agg(distinct j) over (partition by g order by k) from t_aad");
+            assertContains(plan, "is_distinct:true");
+            // numeric and date arguments are rewritten to array_agg_distinct
+            for (String col : List.of("v", "dt", "ts")) {
+                plan = getThriftPlan("select k, array_agg(distinct " + col + ") over (partition by g) from t_aad");
+                assertContains(plan, "array_agg_distinct");
+                plan = getThriftPlan(
+                        "select k, array_agg(distinct " + col + ") over (partition by g order by k) from t_aad");
+                assertContains(plan, "array_agg_distinct");
+            }
+            // without DISTINCT nothing is marked
+            plan = getThriftPlan("select k, array_agg(dt) over (partition by g) from t_aad");
+            assertNotContains(plan, "is_distinct:true");
+        } finally {
+            starRocksAssert.dropTable("t_aad");
+        }
     }
 }

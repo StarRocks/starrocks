@@ -226,6 +226,35 @@ public class ScalarOperatorRewriterTest {
     }
 
     @Test
+    public void testRangeExtractSingleValueRange() {
+        ColumnRefOperator v = new ColumnRefOperator(1, IntegerType.INT, "v", false);
+        ColumnRefOperator w = new ColumnRefOperator(2, IntegerType.INT, "w", false);
+        ScalarRangePredicateExtractor rangeExtractor = new ScalarRangePredicateExtractor();
+
+        // [2, 2] holds one value
+        ScalarOperator point = Utils.compoundAnd(
+                new BinaryPredicateOperator(BinaryType.GE, v, ConstantOperator.createInt(2)),
+                new BinaryPredicateOperator(BinaryType.LE, v, ConstantOperator.createInt(2)));
+        Assertions.assertEquals("1: v = 2", rangeExtractor.rewriteOnlyColumn(point).toString());
+
+        // with a conjunct on another column the equality is added next to the range
+        ScalarOperator pointAndOther = Utils.compoundAnd(point,
+                new BinaryPredicateOperator(BinaryType.GT, w, ConstantOperator.createInt(0)));
+        Assertions.assertTrue(Utils.extractConjuncts(rangeExtractor.rewriteOnlyColumn(pointAndOther))
+                .contains(new BinaryPredicateOperator(BinaryType.EQ, v, ConstantOperator.createInt(2))));
+
+        // [2, 3] and (2, 3] stay ranges
+        ScalarOperator range = Utils.compoundAnd(
+                new BinaryPredicateOperator(BinaryType.GE, v, ConstantOperator.createInt(2)),
+                new BinaryPredicateOperator(BinaryType.LE, v, ConstantOperator.createInt(3)));
+        Assertions.assertEquals("1: v >= 2 AND 1: v <= 3", rangeExtractor.rewriteOnlyColumn(range).toString());
+        ScalarOperator open = Utils.compoundAnd(
+                new BinaryPredicateOperator(BinaryType.GT, v, ConstantOperator.createInt(2)),
+                new BinaryPredicateOperator(BinaryType.LE, v, ConstantOperator.createInt(3)));
+        Assertions.assertEquals("1: v > 2 AND 1: v <= 3", rangeExtractor.rewriteOnlyColumn(open).toString());
+    }
+
+    @Test
     public void testDictMappingBothSidesInfiniteLoop() {
         ColumnRefOperator dictColumn1 = new ColumnRefOperator(21, IntegerType.INT, "FIO_MANAGER_DICT", false);
         ColumnRefOperator dictColumn2 = new ColumnRefOperator(24, IntegerType.INT, "MANAGER_DRBP_DICT", false);

@@ -36,7 +36,6 @@ package com.starrocks.catalog;
 
 import com.google.common.base.Function;
 import com.google.common.base.Strings;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -48,11 +47,21 @@ import com.starrocks.catalog.system.SystemTable;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.MaterializedViewExceptions;
 import com.starrocks.common.io.Writable;
+import com.starrocks.connector.hive.HiveMetaClient;
+import com.starrocks.lake.LakeMaterializedView;
+import com.starrocks.lake.LakeTable;
 import com.starrocks.memory.estimate.IgnoreMemoryTrack;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoKinds;
+import com.starrocks.persist.proto.ColumnPB;
+import com.starrocks.persist.proto.MvIdPB;
+import com.starrocks.persist.proto.TableCorePB;
+import com.starrocks.persist.proto.TablePB;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPreimages;
 import com.starrocks.thrift.TTableDescriptor;
 import org.apache.commons.lang.NotImplementedException;
 import org.apache.logging.log4j.LogManager;
@@ -68,6 +77,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
@@ -165,16 +175,6 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         }
     }
 
-    public static final ImmutableSet<TableType> IS_ANALYZABLE_EXTERNAL_TABLE =
-            new ImmutableSet.Builder<TableType>()
-                    .add(TableType.HIVE)
-                    .add(TableType.ICEBERG)
-                    .add(TableType.HUDI)
-                    .add(TableType.ODPS)
-                    .add(TableType.DELTALAKE)
-                    .add(TableType.PAIMON)
-                    .build();
-
     @SerializedName(value = "id")
     protected long id;
     @SerializedName(value = "name")
@@ -250,6 +250,188 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         updateSchemaIndex();
         this.createTime = Instant.now().getEpochSecond();
         this.relatedMaterializedViews = Sets.newConcurrentHashSet();
+    }
+
+    /**
+     * Image v3 form: the Table fields go into the core message and the concrete class fills its variant. The kind
+     * mirrors the TableType, which only restates the concrete class, so {@code type} is not written separately;
+     * only the classes GSON can persist are accepted.
+     */
+    public TablePB toProto() throws IOException {
+        TablePB.Builder builder = TablePB.newBuilder()
+                .setKind(ProtoEnums.toProto(type, TablePB.Kind.class))
+                .setCore(toTableCoreProto());
+        fillProtoVariant(builder);
+        return builder.build();
+    }
+
+    /** Sets the variant message of the concrete class. Only the persistable subclasses override it. */
+    protected void fillProtoVariant(TablePB.Builder builder) throws IOException {
+        throw new IllegalStateException("table class " + getClass().getName() + " cannot be persisted");
+    }
+
+    /**
+     * Whether the full schema is written. The OlapTable family rebuilds it from the index metas on load, exactly
+     * as the GSON load does, so it does not persist the copy.
+     */
+    protected boolean persistsFullSchema() {
+        return true;
+    }
+
+    public static Table fromProto(TablePB pb) throws IOException {
+        ProtoKinds.checkKnown(pb.getKind(), pb.getKindValue());
+        Table table;
+        switch (pb.getKind()) {
+            case OLAP: {
+                OlapTable olapTable = new OlapTable();
+                olapTable.fillFromVariantProto(pb.getOlap());
+                table = olapTable;
+                break;
+            }
+            case CLOUD_NATIVE: {
+                LakeTable lakeTable = new LakeTable();
+                lakeTable.fillFromVariantProto(pb.getLake());
+                table = lakeTable;
+                break;
+            }
+            case MATERIALIZED_VIEW: {
+                MaterializedView materializedView = new MaterializedView();
+                materializedView.fillFromVariantProto(pb.getMaterializedView());
+                table = materializedView;
+                break;
+            }
+            case CLOUD_NATIVE_MATERIALIZED_VIEW: {
+                LakeMaterializedView materializedView = new LakeMaterializedView();
+                materializedView.fillFromVariantProto(pb.getLakeMaterializedView());
+                table = materializedView;
+                break;
+            }
+            case OLAP_EXTERNAL: {
+                ExternalOlapTable externalOlapTable = new ExternalOlapTable();
+                externalOlapTable.fillFromVariantProto(pb.getExternalOlap());
+                table = externalOlapTable;
+                break;
+            }
+            case VIEW: {
+                View view = new View();
+                view.fillFromVariantProto(pb.getView());
+                table = view;
+                break;
+            }
+            case ELASTICSEARCH: {
+                EsTable esTable = new EsTable();
+                esTable.fillFromVariantProto(pb.getEs());
+                table = esTable;
+                break;
+            }
+            case MYSQL: {
+                MysqlTable mysqlTable = new MysqlTable();
+                mysqlTable.fillFromVariantProto(pb.getMysql());
+                table = mysqlTable;
+                break;
+            }
+            case HIVE: {
+                HiveTable hiveTable = new HiveTable();
+                hiveTable.fillFromVariantProto(pb.getHive());
+                table = hiveTable;
+                break;
+            }
+            case HUDI: {
+                HudiTable hudiTable = new HudiTable();
+                hudiTable.fillFromVariantProto(pb.getHudi());
+                table = hudiTable;
+                break;
+            }
+            case ICEBERG: {
+                IcebergTable icebergTable = new IcebergTable();
+                icebergTable.fillFromVariantProto(pb.getIceberg());
+                table = icebergTable;
+                break;
+            }
+            case JDBC: {
+                JDBCTable jdbcTable = new JDBCTable();
+                jdbcTable.fillFromVariantProto(pb.getJdbc());
+                table = jdbcTable;
+                break;
+            }
+            case FILE: {
+                FileTable fileTable = new FileTable();
+                fileTable.fillFromVariantProto(pb.getFile());
+                table = fileTable;
+                break;
+            }
+            default:
+                throw ProtoKinds.unknown(pb.getKind(), pb.getKindValue());
+        }
+        table.type = TableType.valueOf(pb.getKind().name());
+        table.fillFromTableCoreProto(pb.getCore());
+        table.rebuildTransientState();
+        return table;
+    }
+
+    /** The fields declared by this class, shared by every table kind. */
+    protected TableCorePB toTableCoreProto() {
+        TableCorePB.Builder builder = TableCorePB.newBuilder()
+                .setMeta(toMetaObjectProto())
+                .setId(id)
+                .setCreateTime(createTime);
+        if (name != null) {
+            builder.setName(name);
+        }
+        if (persistsFullSchema() && fullSchema != null) {
+            for (Column column : fullSchema) {
+                builder.addFullSchema(column.toProto());
+            }
+        }
+        if (comment != null) {
+            builder.setComment(comment);
+        }
+        if (relatedMaterializedViews != null) {
+            for (MvId mvId : relatedMaterializedViews) {
+                if (mvId != null) {
+                    builder.addRelatedMaterializedViews(mvId.toProto());
+                }
+            }
+        }
+        return builder.build();
+    }
+
+    protected void fillFromTableCoreProto(TableCorePB pb) {
+        if (pb.hasMeta()) {
+            fillFromMetaObjectProto(pb.getMeta());
+        }
+        id = pb.getId();
+        if (pb.hasName()) {
+            name = pb.getName();
+        }
+        if (pb.hasCreateTime()) {
+            createTime = pb.getCreateTime();
+        }
+        fullSchema = Lists.newArrayList();
+        for (ColumnPB column : pb.getFullSchemaList()) {
+            fullSchema.add(Column.fromProto(column));
+        }
+        if (pb.hasComment()) {
+            comment = pb.getComment();
+        }
+        // An insertion-ordered set, as GSON delivers it.
+        relatedMaterializedViews = Sets.newLinkedHashSet();
+        for (MvIdPB mvId : pb.getRelatedMaterializedViewsList()) {
+            relatedMaterializedViews.add(MvId.fromProto(mvId));
+        }
+    }
+
+    /**
+     * Rebuilds the in-memory state that is not persisted, the way the GSON post-process hooks do. Subclasses
+     * extend or, like OlapTable, replace it; the image v3 load calls it once the whole table is filled.
+     */
+    protected void rebuildTransientState() {
+        rebuildTableTransientState();
+    }
+
+    private void rebuildTableTransientState() {
+        updateSchemaIndex();
+        relatedMaterializedViews = Sets.newConcurrentHashSet();
     }
 
     public long getId() {
@@ -408,8 +590,99 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return type == TableType.METADATA;
     }
 
+    /** Whether ANALYZE can collect the statistics of this external table; false for a native table. */
     public boolean isAnalyzableExternalTable() {
-        return IS_ANALYZABLE_EXTERNAL_TABLE.contains(type);
+        return false;
+    }
+
+    /**
+     * Whether the statistics scans of this table honor the {@code connector_table_analyze_scan_*} caps, so a query may
+     * trigger a histogram of its columns in the background (ConnectorHistogramTask) without an uncapped scan.
+     */
+    public boolean capsStatisticsScans() {
+        return false;
+    }
+
+    /**
+     * Whether the statistics source of a scan of this table reports the conjuncts it counted with (the accept
+     * protocol), so a range the optimizer derived only to prune is left out of the statistics predicate
+     * (ScanStatisticsPredicates#estimated).
+     */
+    public boolean reportsCountedConjuncts() {
+        return false;
+    }
+
+    /**
+     * Whether the partition pruner of this table's scans applies a function conjunct on partition columns through its
+     * preimage and records which pieces it applied exactly, so the scan statistics can tell the conjuncts the kept
+     * partitions stand for (ScanAppliedConjuncts).
+     */
+    public boolean recordsPartitionPreimagePieces() {
+        return false;
+    }
+
+    /**
+     * The preimages the connector of this table prunes with, as the statistics of its scans take them
+     * (ScanStatisticsPredicates); null when the statistics take the scan predicate as it is. May throw when the
+     * table's schema cannot be read.
+     */
+    public ScanStatisticsPreimages statisticsPreimages() {
+        return null;
+    }
+
+    /**
+     * Whether the statistics of this table keep its partition names as the connector lists them (a value with an
+     * apostrophe is a valid name), instead of the normalized name in which null values are spelled out.
+     */
+    public boolean keepsListedPartitionNames() {
+        return false;
+    }
+
+    /** The spellings of a null value in the partition names of this table. */
+    public Collection<String> partitionNullValues() {
+        return Collections.singleton(HiveMetaClient.PARTITION_NULL_VALUE);
+    }
+
+    /**
+     * Whether every partition of this table shares one value of {@code columnName} that its partition name carries
+     * as it is, so the statistics of the column can be taken from the partition names instead of a scan.
+     */
+    public boolean isIdentityPartitionColumn(String columnName) {
+        return false;
+    }
+
+    /**
+     * Whether independently resolved references to this table in one statistics query read the same snapshot, so
+     * an ANALYZE query may split its columns over several scan branches.
+     */
+    public boolean pinsSnapshotAcrossScans() {
+        return false;
+    }
+
+    /**
+     * Whether a capped statistics scan of this table can pick a size-aware weighted sample of its files, whose rows
+     * the queries weight (ExternalHistogramStatisticsCollectJob#isWeightedSample).
+     */
+    public boolean supportsWeightedStatisticsSample() {
+        return false;
+    }
+
+    /** Whether ANALYZE ... UPDATE HISTOGRAM can collect a histogram on this external table. */
+    public boolean supportsHistogramStatistics() {
+        return false;
+    }
+
+    /** Whether a scheduled analyze job may collect a histogram of this table, not only a manual ANALYZE. */
+    public boolean supportsScheduledHistogramJob() {
+        return true;
+    }
+
+    /**
+     * The row count to size a statistics sample on, as the table's metadata gives it without listing partitions:
+     * empty to estimate it from the partitions, 0 when the table cannot tell (the configured ratio is kept).
+     */
+    public OptionalDouble metadataRowCountForSampling() {
+        return OptionalDouble.empty();
     }
 
     public boolean isView() {
@@ -630,8 +903,7 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
 
     @Override
     public void gsonPostProcess() throws IOException {
-        updateSchemaIndex();
-        relatedMaterializedViews = Sets.newConcurrentHashSet();
+        rebuildTableTransientState();
     }
 
     @Override
@@ -1003,6 +1275,19 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return getPartitionSourceColumnNames();
     }
 
+    /**
+     * The partition columns whose per-partition ANALYZE statistics can be merged per value of the column when the
+     * table has more analyzed partitions than the FE keeps one by one (see
+     * {@link com.starrocks.connector.statistics.ConnectorPartitionSummaryLoader#maxPartitions}). A merged entry holds
+     * all the partitions of one value of the column, not one partition, so a column qualifies when its values are the
+     * partition values (an identity partition column) and the table can tell what was written since ANALYZE without
+     * the names of the analyzed partitions. None by default: such a table keeps the higher limit and, over it, plans
+     * from the whole-table statistics.
+     */
+    public Set<String> getPartitionSummaryMergeableColumnNames() {
+        return Set.of();
+    }
+
     public List<String> getPartitionColumnNames() {
         return Lists.newArrayList();
     }
@@ -1013,6 +1298,14 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
 
     public boolean supportInsert() {
         return false;
+    }
+
+    /**
+     * How INSERT planning and execution treat this table. A table class that INSERT treats specially overrides it;
+     * empty by default.
+     */
+    public Set<TableWriteTrait> getWriteTraits() {
+        return Collections.emptySet();
     }
 
     public boolean isTemporal() {

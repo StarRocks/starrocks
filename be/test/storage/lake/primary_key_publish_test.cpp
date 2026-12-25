@@ -23,6 +23,7 @@
 #include <set>
 
 #include "base/debug/trace.h"
+#include "base/failpoint/fail_point.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
 #include "base/utility/defer_op.h"
@@ -66,6 +67,7 @@
 #include "storage/lake/scoped_local_disk_cache.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reader.h"
+#include "storage/lake/tablet_write_log_manager.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/test_util.h"
 #include "storage/query/split_scan_morsel.h"
@@ -477,6 +479,225 @@ public:
             }
         }
         return oracle;
+    }
+
+    static std::vector<int32_t> key_range(int32_t first, int32_t count) {
+        std::vector<int32_t> keys(count);
+        std::iota(keys.begin(), keys.end(), first);
+        return keys;
+    }
+
+    // A load of |keys| in this order, each upserted with value key * 3, or deleted when |upsert| is false.
+    ChunkPtr keys_chunk(const std::vector<int32_t>& keys, bool upsert = true) {
+        auto c0 = Int32Column::create();
+        auto c1 = Int32Column::create();
+        auto ops = Int8Column::create();
+        for (int32_t key : keys) {
+            c0->append(key);
+            c1->append(key * 3);
+            ops->append(upsert ? TOpType::UPSERT : TOpType::DELETE);
+        }
+        return std::make_shared<Chunk>(Columns{std::move(c0), std::move(c1), std::move(ops)}, _slot_cid_map);
+    }
+
+    // Writes |chunk|, of columns c0, c1 and __op, as a load and returns its txn id.
+    int64_t write_load(int64_t tablet_id, const ChunkPtr& chunk) {
+        std::vector<uint32_t> indexes(chunk->num_rows());
+        std::iota(indexes.begin(), indexes.end(), 0);
+        const int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto writer, DeltaWriterBuilder()
+                                             .set_tablet_manager(_tablet_mgr.get())
+                                             .set_tablet_id(tablet_id)
+                                             .set_txn_id(txn_id)
+                                             .set_partition_id(_partition_id)
+                                             .set_mem_tracker(_mem_tracker.get())
+                                             .set_schema_id(_tablet_schema->id())
+                                             .set_slot_descriptors(&_slot_pointers)
+                                             .set_profile(&_dummy_runtime_profile)
+                                             .build());
+        CHECK_OK(writer->open());
+        CHECK_OK(writer->write(*chunk, indexes.data(), indexes.size()));
+        CHECK_OK(writer->finish_with_txnlog());
+        writer->close();
+        return txn_id;
+    }
+
+    // Plans a merge of the primary key index sstables at |version|, as CloudNativeIndexCompactionTask does, and
+    // stores its txn log without publishing it.
+    std::shared_ptr<TxnLogPB> plan_index_compaction(int64_t tablet_id, int64_t version) {
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        auto log = std::make_shared<TxnLogPB>();
+        log->set_tablet_id(tablet_id);
+        log->set_txn_id(next_id());
+        CHECK_OK(LakePersistentIndex::parallel_major_compact(StorageEnv::GetInstance()->parallel_compact_mgr(),
+                                                             _tablet_mgr.get(), metadata, log.get()));
+        CHECK_GT(log->op_compaction().input_sstables_size(), 0);
+        CHECK_OK(_tablet_mgr->put_txn_log(log));
+        return log;
+    }
+
+    // Plans what the parallel compaction's move path makes of the fileset |fileset_id| at |version|: its sstables,
+    // kept as they are under a new fileset id. With |delvec_page|, every moved sstable carries that delete vector page,
+    // as a moved sstable keeps its input's.
+    std::shared_ptr<TxnLogPB> plan_move(int64_t tablet_id, int64_t version, const UniqueId& fileset_id,
+                                        const DelvecPagePB* delvec_page = nullptr) {
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        auto log = std::make_shared<TxnLogPB>();
+        log->set_tablet_id(tablet_id);
+        log->set_txn_id(next_id());
+        auto* op = log->mutable_op_compaction();
+        const auto new_fileset_id = UniqueId::gen_uid().to_proto();
+        for (const auto& sstable : metadata->sstable_meta().sstables()) {
+            if (UniqueId(sstable.fileset_id()) != fileset_id) {
+                continue;
+            }
+            CHECK(sstable.has_range());
+            auto* input = op->add_input_sstables();
+            input->CopyFrom(sstable);
+            auto* output = op->add_output_sstables();
+            output->CopyFrom(sstable);
+            output->mutable_fileset_id()->CopyFrom(new_fileset_id);
+            if (delvec_page != nullptr) {
+                input->mutable_delvec()->CopyFrom(*delvec_page);
+                output->mutable_delvec()->CopyFrom(*delvec_page);
+            }
+        }
+        CHECK_GT(op->input_sstables_size(), 0);
+        CHECK_OK(_tablet_mgr->put_txn_log(log));
+        return log;
+    }
+
+    static std::vector<std::string> input_sstables(const TxnLogPB_OpCompaction& op) {
+        std::vector<std::string> inputs;
+        for (const auto& sstable : op.input_sstables()) {
+            inputs.push_back(sstable.filename());
+        }
+        return inputs;
+    }
+
+    // The output sstables of |op| that are new files: the move path also lists input files as outputs.
+    static std::vector<std::string> new_output_sstables(const TxnLogPB_OpCompaction& op) {
+        const auto inputs = input_sstables(op);
+        std::vector<std::string> outputs;
+        for (const auto& sstable : op.output_sstables()) {
+            if (std::find(inputs.begin(), inputs.end(), sstable.filename()) == inputs.end()) {
+                outputs.push_back(sstable.filename());
+            }
+        }
+        return outputs;
+    }
+
+    // Publishes four loads, each flushed to an sstable of a fileset of its own, and returns their keys. The loads go
+    // in descending key order: an sstable whose keys all follow those of the last fileset would join it, and the last
+    // fileset is never picked for compaction.
+    std::vector<int32_t> write_index_filesets(int64_t tablet_id, int64_t* version) {
+        ConfigResetGuard<int64_t> mem_guard(&config::l0_max_mem_usage, 1);
+        ConfigResetGuard<int32_t> memtable_guard(&config::pk_index_memtable_max_count, 1);
+        std::vector<int32_t> keys;
+        for (int i = 3; i >= 0; i--) {
+            auto load_keys = key_range(i * kChunkSize, kChunkSize);
+            CHECK_OK(publish_single_version(tablet_id, *version + 1, write_load(tablet_id, keys_chunk(load_keys)))
+                             .status());
+            ++*version;
+            keys.insert(keys.end(), load_keys.begin(), load_keys.end());
+        }
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, *version));
+        std::set<std::string> fileset_ids;
+        for (const auto& sstable : metadata->sstable_meta().sstables()) {
+            CHECK(sstable.has_fileset_id());
+            fileset_ids.insert(UniqueId(sstable.fileset_id()).to_string());
+        }
+        CHECK_GE(fileset_ids.size(), 3);
+        return keys;
+    }
+
+    // Publishes, as the next version, a full replication from a shared-nothing cluster: it replaces every rowset of
+    // the tablet with one that holds |keys|.
+    void publish_full_replication(int64_t tablet_id, int64_t* version, const std::vector<int32_t>& keys) {
+        const int64_t txn_id = next_id();
+        auto txn_log = std::make_shared<TxnLog>();
+        txn_log->set_tablet_id(tablet_id);
+        txn_log->set_txn_id(txn_id);
+        auto* op_replication = txn_log->mutable_op_replication();
+        auto* txn_meta = op_replication->mutable_txn_meta();
+        txn_meta->set_txn_id(txn_id);
+        txn_meta->set_txn_state(ReplicationTxnStatePB::TXN_REPLICATED);
+        txn_meta->set_tablet_id(tablet_id);
+        txn_meta->set_visible_version(*version);
+        txn_meta->set_snapshot_version(*version + 1);
+        txn_meta->set_incremental_snapshot(false);
+        auto* rowset = op_replication->add_op_writes()->mutable_rowset();
+        rowset->set_overlapped(false);
+        rowset->set_num_rows(keys.size());
+        rowset->set_id(1000); // the source cluster's rowset id
+        // c0 and c1 only: a replicated segment has no __op column.
+        auto chunk = keys_chunk(keys);
+        auto data =
+                std::make_shared<Chunk>(Columns{chunk->get_column_by_index(0), chunk->get_column_by_index(1)}, _schema);
+        const auto segment_name = gen_segment_filename(txn_id);
+        WritableFileOptions fopts{.sync_on_close = true, .mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
+        ASSIGN_OR_ABORT(auto wfile,
+                        fs::new_writable_file(fopts, _tablet_mgr->segment_location(tablet_id, segment_name)));
+        SegmentWriter writer(std::move(wfile), 0, _tablet_schema, SegmentWriterOptions{});
+        CHECK_OK(writer.init());
+        CHECK_OK(writer.append_chunk(*data));
+        uint64_t segment_size = 0, index_size = 0, footer_position = 0;
+        CHECK_OK(writer.finalize(&segment_size, &index_size, &footer_position));
+        rowset->set_data_size(segment_size);
+        auto* segment = rowset->add_segment_metas();
+        segment->set_filename(segment_name);
+        segment->set_size(segment_size);
+        CHECK_OK(_tablet_mgr->put_txn_log(txn_log));
+        CHECK_OK(publish_single_version(tablet_id, *version + 1, txn_id).status());
+        ++*version;
+    }
+
+    static std::map<int32_t, int32_t> rows_of(const std::vector<int32_t>& keys) {
+        std::map<int32_t, int32_t> rows;
+        for (int32_t key : keys) {
+            rows[key] = key * 3; // the value keys_chunk() writes
+        }
+        return rows;
+    }
+
+    // The rows of |version| that no delete vector holds, as key -> value.
+    std::map<int32_t, int32_t> key_values(int64_t tablet_id, int64_t version) {
+        ASSIGN_OR_ABORT(auto chunk, read(tablet_id, version));
+        std::map<int32_t, int32_t> rows;
+        for (size_t row = 0; row < chunk->num_rows(); ++row) {
+            rows[chunk->get(row)[0].get_int32()] = chunk->get(row)[1].get_int32();
+        }
+        return rows;
+    }
+
+    static const PersistentIndexSstablePB* find_sstable(const TabletMetadataPB& metadata, const std::string& filename) {
+        for (const auto& sstable : metadata.sstable_meta().sstables()) {
+            if (sstable.filename() == filename) {
+                return &sstable;
+            }
+        }
+        return nullptr;
+    }
+
+    static const FileMetaPB* find_orphan(const TabletMetadataPB& metadata, const std::string& name) {
+        for (const auto& file : metadata.orphan_files()) {
+            if (file.name() == name) {
+                return &file;
+            }
+        }
+        return nullptr;
+    }
+
+    static bool has_orphan(const TabletMetadataPB& metadata, const std::string& name) {
+        return find_orphan(metadata, name) != nullptr;
+    }
+
+    // Checks that |metadata| lists every file of |names| as an orphan, and none as an sstable of the index.
+    static void expect_orphaned(const TabletMetadataPB& metadata, const std::vector<std::string>& names) {
+        for (const auto& name : names) {
+            EXPECT_EQ(nullptr, find_sstable(metadata, name)) << name;
+            EXPECT_TRUE(has_orphan(metadata, name)) << name;
+        }
     }
 
 protected:
@@ -2353,6 +2574,60 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_largedata) {
     config::l0_max_mem_usage = old_config;
 }
 
+// The table's enable_tablet_write_log property, carried by the publish request, makes a publish that flushes primary
+// key index sstables record them in be_tablet_write_log while config::enable_tablet_write_log is off. A publish
+// without it records nothing.
+TEST_P(LakePrimaryKeyPublishTest, test_publish_tablet_write_log_enabled_by_request) {
+    ConfigResetGuard<bool> write_log_guard(&config::enable_tablet_write_log, false);
+    // Every publish fills the index memtable, and flushes it at once rather than on the flush thread pool, so that the
+    // sstable is counted by the time the publish records it.
+    ConfigResetGuard<int64_t> mem_usage_guard(&config::l0_max_mem_usage, 10);
+    ConfigResetGuard<int32_t> max_count_guard(&config::pk_index_memtable_max_count, 1);
+    auto version = 1;
+    auto tablet_id = _tablet_metadata->id();
+    for (bool enable : {false, true}) {
+        auto [chunk0, indexes] = gen_data_and_index(kChunkSize, version, true, true);
+        int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(*chunk0, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+
+        auto txns = std::vector<TxnInfoPB>{TEST_txn_info(txn_id, time(nullptr), false)};
+        ASSERT_OK(publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), version, version + 1, txns, false, 0,
+                                  InitialMetadataOrder::kPerTabletFirst, /*is_retry_publish=*/false,
+                                  /*enable_tablet_write_log=*/enable)
+                          .status());
+        version++;
+
+        std::vector<TabletWriteLogEntry> records;
+        const auto publish_type = static_cast<int64_t>(LogType::PUBLISH);
+        auto publish_logs = TabletWriteLogManager::instance()->get_logs(-1, -1, tablet_id, publish_type);
+        for (auto& entry : publish_logs) {
+            if (entry.txn_id == txn_id) {
+                records.push_back(std::move(entry));
+            }
+        }
+        if (!enable) {
+            EXPECT_TRUE(records.empty());
+            continue;
+        }
+        ASSERT_EQ(1, records.size());
+        EXPECT_EQ(_partition_id, records[0].partition_id);
+        EXPECT_GT(records[0].sst_output_files, 0);
+        EXPECT_GT(records[0].sst_output_bytes, 0);
+    }
+}
+
 TEST_P(LakePrimaryKeyPublishTest, test_recover) {
     config::enable_primary_key_recover = true;
     auto [chunk0, indexes] = gen_data_and_index(kChunkSize, 0, true, true);
@@ -2644,6 +2919,39 @@ TEST_P(LakePrimaryKeyPublishTest, test_recover_with_dels_v2_encoding) {
     }
 }
 
+TEST_P(LakePrimaryKeyPublishTest, test_recover_from_delvec_failpoint) {
+    constexpr int32_t kKey = 5;
+    constexpr int32_t kOldValue = 50;
+    constexpr int32_t kNewValue = 500;
+    ConfigResetGuard<bool> recover_guard(&config::enable_primary_key_recover, true);
+    const auto tablet_id = _tablet_metadata->id();
+    ASSERT_OK(publish_single_version(tablet_id, 2, write_single_upsert_txn(tablet_id, kKey, kOldValue)).status());
+    const int64_t txn_id = write_single_upsert_txn(tablet_id, kKey, kNewValue);
+
+    auto* fp = failpoint::FailPointRegistry::GetInstance()->get("lake_pk_apply_delvec_inconsistent");
+    ASSERT_NE(nullptr, fp);
+    PFailPointTriggerMode mode;
+    mode.set_mode(FailPointTriggerModeType::ENABLE_N_TIMES);
+    mode.set_n_times(1);
+    fp->setMode(mode);
+    DeferOp disarm([&] {
+        mode.set_mode(FailPointTriggerModeType::DISABLE);
+        fp->setMode(mode);
+    });
+    const auto trigger_count = fp->to_pb().trigger_count();
+
+    ASSIGN_OR_ABORT(auto published, publish_single_version(tablet_id, 3, txn_id));
+    EXPECT_EQ(trigger_count + 1, fp->to_pb().trigger_count());
+    ASSERT_EQ(2, published->rowsets_size());
+    const IndexValue new_row(uint64_t{published->rowsets(1).id()} << 32);
+    auto visible = visible_oracle(tablet_id, 3, kKey);
+    EXPECT_EQ(1, visible.row_count);
+    EXPECT_EQ(std::optional<int32_t>(kNewValue), visible.target_value);
+    EXPECT_EQ(new_row, cached_point_get(tablet_id, kKey));
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+    EXPECT_EQ(new_row, prepare_and_point_get(published, 3, kKey));
+}
+
 // A publish that asks for recovery has already written to the cached index: the delete vector check fails
 // after the upsert of kKey. Recovery cannot remove the index from the cache while another holder still
 // references the entry, so it fails. Neither that holder nor the retry may then see the failed attempt's upsert.
@@ -2739,6 +3047,132 @@ TEST_P(LakePrimaryKeyPublishTest, test_index_load_failure) {
     ASSIGN_OR_ABORT(auto new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
     EXPECT_EQ(new_tablet_metadata->rowsets_size(), 6);
     ASSERT_EQ(kChunkSize, read_rows(tablet_id, version));
+}
+
+// A load written before a tablet split is cross published to every child with the parent's segments, so each
+// child's rowset holds its siblings' rows too. When the table's ORDER BY differs from its primary key, the tablet
+// range maps to no rowid interval of a segment, and the delete vector of a child never covers a sibling's row, so
+// a cold index load meets every sibling key once per cross published load. It must index the owned rows only: a
+// sibling key that two such loads carry is otherwise a duplicate, which fails the load and every publish with it.
+TEST_P(LakePrimaryKeyPublishTest, test_cold_index_load_after_split_skips_sibling_rows_with_separate_sort_key) {
+    const int n = kChunkSize;
+    const int kSplitKey = n / 3;
+    // Keep the index in memory, so that a cold load rebuilds it from every rowset.
+    ConfigResetGuard<int64_t> l0_guard(&config::l0_max_mem_usage, std::numeric_limits<int64_t>::max());
+
+    auto* schema_pb = _tablet_metadata->mutable_schema();
+    schema_pb->clear_sort_key_idxes();
+    schema_pb->add_sort_key_idxes(1);
+    schema_pb->set_primary_key_encoding_type(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    _tablet_schema = TabletSchema::create(_tablet_metadata->schema());
+    _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+    ASSERT_TRUE(_tablet_schema->has_separate_sort_key());
+
+    const auto parent_id = _tablet_metadata->id();
+    std::vector<uint32_t> indexes(n);
+    std::iota(indexes.begin(), indexes.end(), 0);
+    auto write_to_parent = [&](int (*value_of)(int)) {
+        const int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(parent_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_slot_descriptors(&_slot_pointers)
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        CHECK_OK(delta_writer->open());
+        CHECK_OK(delta_writer->write(*make_upsert_chunk(n, value_of, _slot_cid_map), indexes.data(), indexes.size()));
+        CHECK_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        return txn_id;
+    };
+    // Every load writes every key, with values that lay the segment out in descending key order.
+    const std::vector<int64_t> txn_ids = {write_to_parent([](int key) { return 1000 - key; }),
+                                          write_to_parent([](int key) { return 2000 - key; }),
+                                          write_to_parent([](int key) { return 3000 - key; })};
+
+    int parallel_loads = 0;
+    int serial_loads = 0;
+    SyncPoint::GetInstance()->SetCallBack("LakePersistentIndex::load_from_lake_tablet:parallel",
+                                          [&](void*) { ++parallel_loads; });
+    SyncPoint::GetInstance()->SetCallBack("LakePersistentIndex::load_from_lake_tablet:serial",
+                                          [&](void*) { ++serial_loads; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_callbacks([]() {
+        SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::load_from_lake_tablet:parallel");
+        SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::load_from_lake_tablet:serial");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    for (bool parallel : {false, true}) {
+        for (int child = 0; child < 2; child++) {
+            SCOPED_TRACE(fmt::format("{} load of child {}", parallel ? "parallel" : "serial", child));
+            const int owned_lower = child == 0 ? 0 : kSplitKey;
+            const int owned_upper = child == 0 ? kSplitKey : n;
+            auto child_metadata = std::make_shared<TabletMetadata>(*_tablet_metadata);
+            const auto child_id = next_id();
+            child_metadata->set_id(child_id);
+            set_int_tablet_range(child_metadata.get(), owned_lower, owned_upper);
+            ASSERT_OK(_tablet_mgr->put_tablet_metadata(*child_metadata));
+
+            auto cross_publish = [&](int64_t version, int64_t txn_id) -> Status {
+                ASSIGN_OR_RETURN(auto parent_log, _tablet_mgr->get_txn_log(parent_id, txn_id));
+                ASSIGN_OR_RETURN(auto base, _tablet_mgr->get_tablet_metadata(child_id, version - 1));
+                PublishTabletInfo info(PublishTabletInfo::SPLITTING_TABLET, parent_id, child_id, 2, child);
+                ASSIGN_OR_RETURN(auto child_log, convert_txn_log(parent_log, base, info));
+                RETURN_IF_ERROR(_tablet_mgr->put_txn_log(child_log));
+                return publish_single_version(child_id, version, txn_id).status();
+            };
+            ASSERT_OK(cross_publish(2, txn_ids[0]));
+            ASSERT_OK(cross_publish(3, txn_ids[1]));
+            ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(child_id, 3));
+            ASSERT_EQ(2, metadata->rowsets_size());
+            ASSERT_EQ(0, metadata->sstable_meta().sstables_size());
+            ASSERT_EQ(owned_upper - owned_lower, metadata->rowsets(0).num_dels());
+
+            // Drop the index, as its cache entry expiring does, and publish the next load on a cold one.
+            ASSERT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(child_id));
+            {
+                std::optional<RebuildMemPressureGuard> serial_guard;
+                std::optional<ConfigResetGuard<int32_t>> ratio_guard;
+                if (parallel) {
+                    ratio_guard.emplace(&config::pk_index_parallel_rebuild_mem_ratio, 100);
+                } else {
+                    serial_guard.emplace();
+                }
+                parallel_loads = 0;
+                serial_loads = 0;
+                ASSERT_OK(cross_publish(4, txn_ids[2]));
+                EXPECT_EQ(parallel ? 1 : 0, parallel_loads);
+                EXPECT_EQ(parallel ? 0 : 1, serial_loads);
+            }
+
+            // The cold index located every owned row, at its real rowid: this load displaced exactly those.
+            ASSIGN_OR_ABORT(metadata, _tablet_mgr->get_tablet_metadata(child_id, 4));
+            ASSERT_EQ(3, metadata->rowsets_size());
+            EXPECT_EQ(owned_upper - owned_lower, metadata->rowsets(1).num_dels());
+            // Until compaction drops them, the child still reads its siblings' rows out of the shared segments,
+            // from every load; the owned keys must each read once, at the last value.
+            ASSIGN_OR_ABORT(auto chunk, read(child_id, 4));
+            std::map<int, std::vector<int>> owned_rows;
+            for (size_t i = 0; i < chunk->num_rows(); i++) {
+                const auto row = chunk->get(i);
+                const int key = row[0].get_int32();
+                if (key >= owned_lower && key < owned_upper) {
+                    owned_rows[key].push_back(row[1].get_int32());
+                }
+            }
+            EXPECT_EQ(static_cast<size_t>(owned_upper - owned_lower), owned_rows.size());
+            for (const auto& [key, values] : owned_rows) {
+                EXPECT_EQ(std::vector<int>{3000 - key}, values) << "key " << key;
+            }
+            EXPECT_TRUE(_primary_key_mgr->TEST_check_primary_index_cache_ref(child_id, 1));
+        }
+    }
 }
 
 TEST_P(LakePrimaryKeyPublishTest, test_write_rebuild_persistent_index) {
@@ -5358,6 +5792,208 @@ TEST_P(LakePrimaryKeyPublishTest, test_full_replication_clears_delvec_and_dcg_me
     EXPECT_TRUE(found_delvec_file) << "Expected delvec file to be in orphan_files";
     EXPECT_TRUE(found_dcg_file1) << "Expected dcg file 1 to be in orphan_files";
     EXPECT_TRUE(found_dcg_file2) << "Expected dcg file 2 to be in orphan_files";
+}
+
+// A full replication from a shared-nothing cluster replaces every sstable of the primary key index. An index
+// compaction planned before it finds none of its input sstables when it publishes, and can never apply: it is dropped,
+// and its output sstables go to vacuum.
+TEST_P(LakePrimaryKeyPublishTest, test_index_compaction_after_full_replication) {
+    if (GetParam().persistent_index_type != PersistentIndexTypePB::CLOUD_NATIVE ||
+        !GetParam().enable_persistent_index) {
+        GTEST_SKIP() << "This test only applies to cloud native persistent index";
+    }
+    const auto tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    write_index_filesets(tablet_id, &version);
+    auto merge = plan_index_compaction(tablet_id, version);
+    ASSERT_TRUE(merge->op_compaction().input_rowsets().empty());
+    const auto outputs = new_output_sstables(merge->op_compaction());
+    ASSERT_FALSE(outputs.empty());
+    // A move whose sstables carry a delete vector page that no delete vector file of the tablet holds, so opening a
+    // moved output fails: the drop has to be decided before the outputs are opened. (A real moved sstable keeps its
+    // input's page, whose file a full replication drops.)
+    DelvecPagePB page;
+    page.set_version(version);
+    page.set_offset(0);
+    page.set_size(8);
+    auto move = plan_move(tablet_id, version, UniqueId(merge->op_compaction().input_sstables(0).fileset_id()), &page);
+    const auto replicated_keys = key_range(1000, kChunkSize);
+    publish_full_replication(tablet_id, &version, replicated_keys);
+    auto& dropped = StorageMetrics::instance()->lake_pk_index_compaction_dropped_total;
+    const int64_t dropped_before = dropped.value();
+
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, merge->txn_id()).status());
+    version++;
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    expect_orphaned(*metadata, outputs);
+    EXPECT_EQ(version, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+    EXPECT_EQ(dropped_before + 1, dropped.value());
+
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, move->txn_id()).status());
+    version++;
+    EXPECT_EQ(dropped_before + 2, dropped.value());
+    ASSIGN_OR_ABORT(metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    // The moved files are input files, which the replication already handed to vacuum.
+    for (const auto& name : input_sstables(move->op_compaction())) {
+        EXPECT_EQ(nullptr, find_sstable(*metadata, name)) << name;
+        EXPECT_FALSE(has_orphan(*metadata, name)) << name;
+    }
+    EXPECT_EQ(rows_of(replicated_keys), key_values(tablet_id, version));
+    // The index maps the replicated keys: upserting them again replaces their rows instead of adding rows.
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(replicated_keys)))
+                      .status());
+    version++;
+    EXPECT_EQ(static_cast<int64_t>(replicated_keys.size()), read_rows(tablet_id, version));
+    EXPECT_EQ(rows_of(replicated_keys), key_values(tablet_id, version));
+}
+
+// An index rebuild requested for the publish clears every sstable before the logs apply, so a pending index compaction
+// finds none of its input sstables either.
+TEST_P(LakePrimaryKeyPublishTest, test_index_compaction_after_index_rebuild) {
+    if (GetParam().persistent_index_type != PersistentIndexTypePB::CLOUD_NATIVE ||
+        !GetParam().enable_persistent_index) {
+        GTEST_SKIP() << "This test only applies to cloud native persistent index";
+    }
+    const auto tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    const auto keys = write_index_filesets(tablet_id, &version);
+    auto merge = plan_index_compaction(tablet_id, version);
+    const auto outputs = new_output_sstables(merge->op_compaction());
+    ASSERT_FALSE(outputs.empty());
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, merge->txn_id(), /*rebuild_pindex=*/true).status());
+    version++;
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    expect_orphaned(*metadata, outputs);
+    for (const auto& name : input_sstables(merge->op_compaction())) {
+        EXPECT_EQ(nullptr, find_sstable(*metadata, name)) << name;
+    }
+    EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
+    // Upserting the keys again replaces their rows: the rebuilt index maps them.
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(keys))).status());
+    version++;
+    EXPECT_EQ(static_cast<int64_t>(keys.size()), read_rows(tablet_id, version));
+}
+
+// Two index compactions on the same inputs in one batch publish. FE does not schedule a second compaction of a
+// partition while the first is unpublished, so this is the defensive case: the first consumes the input sstables of
+// the second in the index, while the metadata the batch started from still lists them.
+TEST_P(LakePrimaryKeyPublishTest, test_index_compactions_on_same_inputs_in_one_batch) {
+    if (GetParam().persistent_index_type != PersistentIndexTypePB::CLOUD_NATIVE ||
+        !GetParam().enable_persistent_index) {
+        GTEST_SKIP() << "This test only applies to cloud native persistent index";
+    }
+    const auto tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    const auto keys = write_index_filesets(tablet_id, &version);
+    auto first = plan_index_compaction(tablet_id, version);
+    auto second = plan_index_compaction(tablet_id, version);
+    ASSERT_EQ(input_sstables(first->op_compaction()), input_sstables(second->op_compaction()));
+    const auto first_outputs = new_output_sstables(first->op_compaction());
+    const auto second_outputs = new_output_sstables(second->op_compaction());
+    ASSERT_FALSE(first_outputs.empty());
+    ASSERT_FALSE(second_outputs.empty());
+    for (const auto& name : second_outputs) {
+        ASSERT_EQ(first_outputs.end(), std::find(first_outputs.begin(), first_outputs.end(), name)) << name;
+    }
+    std::vector<int64_t> txn_ids{first->txn_id(), second->txn_id()};
+    const int64_t base_version = version;
+    ASSERT_OK(batch_publish(tablet_id, base_version, base_version + 2, txn_ids).status());
+    version += 2;
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    for (const auto& name : first_outputs) {
+        EXPECT_NE(nullptr, find_sstable(*metadata, name)) << name;
+    }
+    // Stamped with the base version of the batch, so that vacuum keeps them while a version from the base version up
+    // to, but not including, the new version is retained.
+    for (const auto& name : second_outputs) {
+        EXPECT_EQ(nullptr, find_sstable(*metadata, name)) << name;
+        const auto* orphan = find_orphan(*metadata, name);
+        ASSERT_NE(nullptr, orphan) << name;
+        EXPECT_EQ(base_version, orphan->version()) << name;
+    }
+    EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
+}
+
+// The move path keeps the files of a fileset under a new fileset id. A compaction planned before the moves names the
+// old ids: none of its inputs is in the index, although its files still are. It is dropped, and the files, live under
+// the new ids, stay out of orphan_files, while the new files of a dropped merge go there.
+TEST_P(LakePrimaryKeyPublishTest, test_index_compaction_after_move_of_its_inputs) {
+    if (GetParam().persistent_index_type != PersistentIndexTypePB::CLOUD_NATIVE ||
+        !GetParam().enable_persistent_index) {
+        GTEST_SKIP() << "This test only applies to cloud native persistent index";
+    }
+    const auto tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    const auto keys = write_index_filesets(tablet_id, &version);
+    auto merge = plan_index_compaction(tablet_id, version);
+    const auto merge_outputs = new_output_sstables(merge->op_compaction());
+    ASSERT_FALSE(merge_outputs.empty());
+    // Moves every input fileset of the merge, each planned on the same version as the merge.
+    std::vector<std::shared_ptr<TxnLogPB>> moves;
+    std::set<std::string> moved_fileset_ids;
+    for (const auto& input : merge->op_compaction().input_sstables()) {
+        if (moved_fileset_ids.insert(UniqueId(input.fileset_id()).to_string()).second) {
+            moves.push_back(plan_move(tablet_id, version, UniqueId(input.fileset_id())));
+        }
+    }
+    // A second move of the first fileset, planned on that version too.
+    auto stale_move = plan_move(tablet_id, version, UniqueId(merge->op_compaction().input_sstables(0).fileset_id()));
+    auto& dropped = StorageMetrics::instance()->lake_pk_index_compaction_dropped_total;
+    const int64_t dropped_before = dropped.value();
+    for (const auto& move : moves) {
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, move->txn_id()).status());
+        version++;
+    }
+    EXPECT_EQ(dropped_before, dropped.value());
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, stale_move->txn_id()).status());
+    version++;
+    EXPECT_EQ(dropped_before + 1, dropped.value());
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, merge->txn_id()).status());
+    version++;
+    EXPECT_EQ(dropped_before + 2, dropped.value());
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    for (const auto& move : moves) {
+        for (const auto& moved : move->op_compaction().output_sstables()) {
+            const auto* sstable = find_sstable(*metadata, moved.filename());
+            ASSERT_NE(nullptr, sstable) << moved.filename();
+            EXPECT_EQ(UniqueId(moved.fileset_id()), UniqueId(sstable->fileset_id())) << moved.filename();
+            EXPECT_FALSE(has_orphan(*metadata, moved.filename())) << moved.filename();
+        }
+    }
+    expect_orphaned(*metadata, merge_outputs);
+    EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
+}
+
+// The sstable part of a parallel compaction is dropped the same way.
+TEST_P(LakePrimaryKeyPublishTest, test_parallel_compaction_sstables_after_full_replication) {
+    if (GetParam().persistent_index_type != PersistentIndexTypePB::CLOUD_NATIVE ||
+        !GetParam().enable_persistent_index) {
+        GTEST_SKIP() << "This test only applies to cloud native persistent index";
+    }
+    const auto tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    write_index_filesets(tablet_id, &version);
+    auto planned = plan_index_compaction(tablet_id, version);
+    const auto outputs = new_output_sstables(planned->op_compaction());
+    ASSERT_FALSE(outputs.empty());
+    auto log = std::make_shared<TxnLogPB>();
+    log->set_tablet_id(tablet_id);
+    log->set_txn_id(next_id());
+    auto* op_parallel = log->mutable_op_parallel_compaction();
+    op_parallel->mutable_input_sstables()->CopyFrom(planned->op_compaction().input_sstables());
+    op_parallel->mutable_output_sstables()->CopyFrom(planned->op_compaction().output_sstables());
+    ASSERT_OK(_tablet_mgr->put_txn_log(log));
+    const auto replicated_keys = key_range(1000, kChunkSize);
+    publish_full_replication(tablet_id, &version, replicated_keys);
+    auto& dropped = StorageMetrics::instance()->lake_pk_index_compaction_dropped_total;
+    const int64_t dropped_before = dropped.value();
+
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, log->txn_id()).status());
+    version++;
+    EXPECT_EQ(dropped_before + 1, dropped.value());
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    expect_orphaned(*metadata, outputs);
+    EXPECT_EQ(rows_of(replicated_keys), key_values(tablet_id, version));
 }
 
 // Test that persistent index rebuild skips rows already covered by SSTables.

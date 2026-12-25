@@ -122,7 +122,8 @@ public class HashDistributionPruner implements DistributionPruner {
         }
 
         InPredicate inPredicate = filter.getInPredicate();
-        if (null != inPredicate && !(inPredicate.getChild(0) instanceof SlotRef)) {
+        if ((null != inPredicate && !(inPredicate.getChild(0) instanceof SlotRef))
+                || filter.isInPredicateFromFunctionCall()) {
             // return all SubPartition
             return tabletIdsInOrder;
         }
@@ -143,6 +144,19 @@ public class HashDistributionPruner implements DistributionPruner {
     }
 
     public Collection<Long> prune() {
+        // Tables whose distribution key mixes VARBINARY with CHAR/VARCHAR keep the pruning they had before VARBINARY
+        // filters existed: the load path hashes CHAR values before cutting them at NUL, and CHAR/VARCHAR comparison treats
+        // a value and the same value followed by NUL bytes as equal, so a VARBINARY value filter reads every bucket.
+        boolean hasStringKey = false;
+        boolean hasVarBinaryValue = false;
+        for (Column column : distributionColumns) {
+            PartitionColumnFilter filter = distributionColumnFilters.get(column.getName());
+            hasStringKey |= column.getType().isStringType();
+            hasVarBinaryValue |= column.getType().isBinaryType() && filter != null && filter.hasVarBinaryLiteral();
+        }
+        if (hasStringKey && hasVarBinaryValue) {
+            return tabletIdsInOrder;
+        }
         HashDistributionKey hashKey = new HashDistributionKey();
         return prune(0, hashKey, 1);
     }

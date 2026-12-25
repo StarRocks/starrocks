@@ -14,13 +14,81 @@
 
 package com.starrocks.common.util;
 
+import com.starrocks.catalog.Column;
+import com.starrocks.common.Config;
+import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.Type;
+import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class UtilTest {
+
+    @Test
+    void schemaHashPreservesExistingEncoding() {
+        Column id = new Column("id", IntegerType.BIGINT);
+        id.setIsKey(true);
+        List<Column> columns = List.of(id, new Column("name", TypeFactory.createVarcharType(16)));
+        assertEquals(100529038, Util.schemaHash(7, columns, Set.of("name"), 0.01));
+    }
+
+    @Test
+    void geoSchemaHashUsesCanonicalCrsWithEitherGateSetting() {
+        boolean previousGate = Config.enable_experimental_geo_table;
+        try {
+            Config.enable_experimental_geo_table = true;
+            int geography = geoHash(GeoType.createGeographyType("OGC:CRS84"));
+            int epsg = geoHash(GeoType.createGeometryType("EPSG:3857"));
+            int custom = geoHash(GeoType.createGeometryType("Local:City"));
+            assertEquals(epsg, geoHash(GeoType.createGeometryType("epsg:3857")));
+            assertNotEquals(epsg, geoHash(GeoType.createGeometryType("EPSG:03857")));
+            assertEquals(custom, geoHash(GeoType.createGeometryType("LOCAL:CITY")));
+            assertNotEquals(custom, geoHash(GeoType.createGeometryType("LOCAL:TOWN")));
+
+            Config.enable_experimental_geo_table = false;
+            assertEquals(geography, geoHash(GeoType.createGeographyType("OGC:CRS84")));
+            assertEquals(epsg, geoHash(GeoType.createGeometryType("EPSG:3857")));
+            assertEquals(custom, geoHash(GeoType.createGeometryType("LOCAL:CITY")));
+        } finally {
+            Config.enable_experimental_geo_table = previousGate;
+        }
+    }
+
+    @Test
+    void geoColumnGateRejectsNestedGeo() {
+        Type geo = GeoType.createGeographyType("OGC:CRS84");
+        Type nested = new ArrayType(geo);
+        List<Column> geoColumns = List.of(new Column("g", geo));
+        boolean previousGate = Config.enable_experimental_geo_table;
+        try {
+            Config.enable_experimental_geo_table = true;
+            assertTrue(Util.checkColumnSupported(geoColumns));
+            assertFalse(Util.checkTypeSupported(geo));
+            assertFalse(Util.checkTypeSupported(nested));
+            assertThrows(SemanticException.class, () -> Util.checkColumnSupported(List.of(new Column("g", nested))));
+
+            Config.enable_experimental_geo_table = false;
+            assertThrows(SemanticException.class, () -> Util.checkColumnSupported(geoColumns));
+        } finally {
+            Config.enable_experimental_geo_table = previousGate;
+        }
+    }
+
+    private static int geoHash(Type type) {
+        return Util.schemaHash(0, List.of(new Column("g", type)), null, 0);
+    }
 
     @Test
     public void testGetResultForUrl() {

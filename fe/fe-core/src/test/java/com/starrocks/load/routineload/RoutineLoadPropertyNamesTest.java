@@ -16,6 +16,8 @@ package com.starrocks.load.routineload;
 
 import com.google.common.collect.Maps;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
+import com.starrocks.common.DdlException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.sql.ast.AlterRoutineLoadStmt;
@@ -128,6 +130,18 @@ public class RoutineLoadPropertyNamesTest {
                 RoutineLoadPropertyNames.LOAD_INTERVAL, 10));
         Assertions.assertNull(RoutineLoadPropertyNames.matchingDescriptiveValue(jobProperties,
                 RoutineLoadPropertyNames.MAX_CONCURRENCY, 3));
+
+        // for a job that runs in the classic mode, a load_interval must meet the classic minimum as well
+        long classicMinMs = RoutineLoadExecutionMode.CLASSIC.getMinLoadIntervalMs();
+        Assertions.assertEquals("6500ms", RoutineLoadPropertyNames.matchingDescriptiveValue(jobProperties,
+                RoutineLoadPropertyNames.LOAD_INTERVAL, 7, classicMinMs));
+        Map<String, String> shortInterval = Map.of(RoutineLoadPropertyNames.LOAD_INTERVAL, "4500ms");
+        Assertions.assertEquals("4500ms", RoutineLoadPropertyNames.matchingDescriptiveValue(shortInterval,
+                RoutineLoadPropertyNames.LOAD_INTERVAL, 5));
+        Assertions.assertNull(RoutineLoadPropertyNames.matchingDescriptiveValue(shortInterval,
+                RoutineLoadPropertyNames.LOAD_INTERVAL, 5, classicMinMs));
+        Assertions.assertEquals("4500ms", RoutineLoadPropertyNames.matchingDescriptiveValue(shortInterval,
+                RoutineLoadPropertyNames.LOAD_INTERVAL, 5, RoutineLoadExecutionMode.COORDINATED.getMinLoadIntervalMs()));
     }
 
     @Test
@@ -203,6 +217,34 @@ public class RoutineLoadPropertyNamesTest {
         Assertions.assertFalse(propertiesSql.contains(RoutineLoadPropertyNames.LOAD_INTERVAL), propertiesSql);
     }
 
+    // A coordinated job switched to the classic mode keeps its interval, which the classic mode runs at its own minimum:
+    // SHOW CREATE and SHOW give that minimum, so that the statement creates a classic job again.
+    @Test
+    public void testAJobSwitchedToClassicShowsTheIntervalItRunsAt() throws StarRocksException {
+        // the default interval of a coordinated job, a sub-second one, and one that rounds up to the classic minimum,
+        // each with the whole seconds stored for it
+        List<Map.Entry<Map<String, String>, Long>> intervals = List.of(Map.entry(Map.<String, String>of(), 1L),
+                Map.entry(Map.of(RoutineLoadPropertyNames.LOAD_INTERVAL, "500ms"), 1L),
+                Map.entry(Map.of(RoutineLoadPropertyNames.LOAD_INTERVAL, "4500ms"), 5L));
+        for (Map.Entry<Map<String, String>, Long> interval : intervals) {
+            KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "testJob", 10L, 20L, "127.0.0.1:9092", "topic1");
+            // the concurrency CREATE gave the job, which the statement carries too
+            Deencapsulation.setField(job, "desireTaskConcurrentNum", 1);
+            Deencapsulation.setField(job, "taskSchedIntervalS", interval.getValue());
+            Map<String, String> jobProperties = Deencapsulation.getField(job, "jobProperties");
+            jobProperties.putAll(interval.getKey());
+            // ALTER ROUTINE LOAD switched the paused job and left its interval
+            jobProperties.put(RoutineLoadExecutionMode.PROPERTY, "classic");
+
+            String propertiesSql = job.jobPropertiesToSql();
+            Assertions.assertTrue(propertiesSql.contains("\"max_batch_interval\"=\"5\""), propertiesSql);
+            Assertions.assertFalse(propertiesSql.contains(RoutineLoadPropertyNames.LOAD_INTERVAL), propertiesSql);
+            Assertions.assertEquals(5L, analyzedCreate(propertiesSql).getMaxBatchIntervalS(), propertiesSql);
+            String json = Deencapsulation.invoke(job, "jobPropertiesToJsonString");
+            Assertions.assertTrue(json.contains("\"maxBatchIntervalS\":\"5\""), json);
+        }
+    }
+
     @Test
     public void testShowReportsTheSettingsInEffect() {
         KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "testJob", 10L, 20L, "127.0.0.1:9092", "topic1");
@@ -232,6 +274,12 @@ public class RoutineLoadPropertyNamesTest {
         for (String name : RoutineLoadPropertyNames.LEGACY_NAMES.keySet()) {
             Assertions.assertFalse(json.contains("\"" + name + "\""), json);
         }
+
+        // a coordinated job runs the milliseconds
+        jobProperties.put(RoutineLoadExecutionMode.PROPERTY, "coordinated");
+        json = Deencapsulation.invoke(job, "jobPropertiesToJsonString");
+        Assertions.assertTrue(json.contains("\"loadInterval\":\"6500ms\""), json);
+        Assertions.assertTrue(json.contains("\"maxConsumeDuration\":\"1500ms\""), json);
     }
 
     @Test
@@ -253,6 +301,12 @@ public class RoutineLoadPropertyNamesTest {
         for (String key : descriptiveKeys) {
             Assertions.assertTrue(json.contains("\"" + key + "\""), json);
         }
+
+        // a coordinated job reports them without any
+        jobProperties.remove(RoutineLoadPropertyNames.MAX_CONCURRENCY);
+        jobProperties.put(RoutineLoadExecutionMode.PROPERTY, "coordinated");
+        json = Deencapsulation.invoke(job, "jobPropertiesToJsonString");
+        Assertions.assertTrue(json.contains("\"loadInterval\":\"7s\""), json);
     }
 
     @Test
@@ -318,6 +372,98 @@ public class RoutineLoadPropertyNamesTest {
                 Maps.newHashMap(properties), new RoutineLoadDataSourceProperties());
         stmt.checkJobProperties();
         return Maps.newHashMap(stmt.getAnalyzedJobProperties());
+    }
+
+    @Test
+    public void testTheCoordinatedModeAllowsSubSecondIntervals() throws AnalysisException {
+        Map<String, String> resolved = RoutineLoadPropertyNames.resolve(
+                Map.of(RoutineLoadPropertyNames.LOAD_INTERVAL, "200ms"), RoutineLoadExecutionMode.COORDINATED);
+        Assertions.assertEquals("1", resolved.get(CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY));
+        Assertions.assertEquals("200ms", resolved.get(RoutineLoadPropertyNames.LOAD_INTERVAL));
+        AnalysisException e = Assertions.assertThrows(AnalysisException.class,
+                () -> RoutineLoadPropertyNames.resolve(Map.of(RoutineLoadPropertyNames.LOAD_INTERVAL, "199ms"),
+                        RoutineLoadExecutionMode.COORDINATED));
+        Assertions.assertTrue(e.getMessage().contains("at least 200ms"), e.getMessage());
+    }
+
+    @Test
+    public void testCheckLoadIntervalAgainstTheExecutionMode() throws AnalysisException {
+        RoutineLoadPropertyNames.checkLoadInterval(Map.of(RoutineLoadPropertyNames.LOAD_INTERVAL, "500ms",
+                CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY, "1"), RoutineLoadExecutionMode.COORDINATED);
+        RoutineLoadPropertyNames.checkLoadInterval(Map.of(), RoutineLoadExecutionMode.CLASSIC);
+
+        // 4500ms rounds up to the legacy 5, but is below the classic minimum
+        AnalysisException e = Assertions.assertThrows(AnalysisException.class,
+                () -> RoutineLoadPropertyNames.checkLoadInterval(Map.of(RoutineLoadPropertyNames.LOAD_INTERVAL,
+                        "4500ms", CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY, "5"),
+                        RoutineLoadExecutionMode.CLASSIC));
+        Assertions.assertTrue(e.getMessage().contains("classic execution mode"), e.getMessage());
+        e = Assertions.assertThrows(AnalysisException.class,
+                () -> RoutineLoadPropertyNames.checkLoadInterval(
+                        Map.of(CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY, "2"),
+                        RoutineLoadExecutionMode.CLASSIC));
+        Assertions.assertTrue(e.getMessage().startsWith("max_batch_interval should be at least 5"), e.getMessage());
+    }
+
+    @Test
+    public void testDurationMs() {
+        Map<String, String> jobProperties = Map.of(RoutineLoadPropertyNames.LOAD_INTERVAL, "500ms");
+        Assertions.assertEquals(500, RoutineLoadPropertyNames.durationMs(jobProperties,
+                RoutineLoadPropertyNames.LOAD_INTERVAL, 1));
+        // the stored value no longer matches the legacy seconds
+        Assertions.assertEquals(2000, RoutineLoadPropertyNames.durationMs(jobProperties,
+                RoutineLoadPropertyNames.LOAD_INTERVAL, 2));
+        Assertions.assertEquals(15000, RoutineLoadPropertyNames.durationMs(Map.of(),
+                RoutineLoadPropertyNames.MAX_CONSUME_DURATION, 15));
+    }
+
+    @Test
+    public void testAlterIsCheckedAgainstTheModeTheJobHasAfterIt() {
+        KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "testJob", 10L, 20L, "127.0.0.1:9092", "topic1");
+        DdlException e = Assertions.assertThrows(DdlException.class, () -> Deencapsulation.invoke(job,
+                "checkAgainstExecutionMode",
+                Maps.newHashMap(Map.of(CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY, "1"))));
+        Assertions.assertTrue(e.getMessage().contains("classic execution mode"), e.getMessage());
+        // the same change switches the job to the coordinated mode
+        Deencapsulation.invoke(job, "checkAgainstExecutionMode", Maps.newHashMap(Map.of(
+                CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY, "1",
+                RoutineLoadExecutionMode.PROPERTY, "coordinated")));
+
+        PulsarRoutineLoadJob pulsarJob = new PulsarRoutineLoadJob(2L, "pulsarJob", 10L, 20L,
+                "pulsar://127.0.0.1:6650", "topic1", "sub1");
+        e = Assertions.assertThrows(DdlException.class, () -> Deencapsulation.invoke(pulsarJob,
+                "checkAgainstExecutionMode",
+                Maps.newHashMap(Map.of(RoutineLoadExecutionMode.PROPERTY, "coordinated"))));
+        Assertions.assertTrue(e.getMessage().contains("supports only Kafka"), e.getMessage());
+    }
+
+    @Test
+    public void testShowCreateEmitsTheExecutionModeOfANewJob() {
+        KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "testJob", 10L, 20L, "127.0.0.1:9092", "topic1");
+        Assertions.assertFalse(job.jobPropertiesToSql().contains(RoutineLoadExecutionMode.PROPERTY));
+        Map<String, String> jobProperties = Deencapsulation.getField(job, "jobProperties");
+        jobProperties.put(RoutineLoadExecutionMode.PROPERTY, "coordinated");
+        Assertions.assertTrue(job.jobPropertiesToSql().contains("\"execution_mode\"=\"coordinated\""));
+    }
+
+    // A Kafka job created before execution modes existed runs classic, and its statement leaves the mode out, unless a
+    // new Kafka job that sets no mode would get another one on this FE: the statement then gives classic, so that the
+    // job it creates runs as this one does. A Pulsar job has no other mode.
+    @Test
+    public void testShowCreateGivesTheClassicModeOfAnOldJobWhenNewJobsDefaultToAnother() {
+        KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "testJob", 10L, 20L, "127.0.0.1:9092", "topic1");
+        PulsarRoutineLoadJob pulsarJob = new PulsarRoutineLoadJob(2L, "pulsarJob", 10L, 20L,
+                "pulsar://127.0.0.1:6650", "topic1", "sub1");
+        String savedDefault = Config.routine_load_default_execution_mode;
+        Config.routine_load_default_execution_mode = "coordinated";
+        try {
+            String propertiesSql = job.jobPropertiesToSql();
+            Assertions.assertTrue(propertiesSql.contains("\"execution_mode\"=\"classic\""), propertiesSql);
+            Assertions.assertFalse(pulsarJob.jobPropertiesToSql().contains(RoutineLoadExecutionMode.PROPERTY));
+        } finally {
+            Config.routine_load_default_execution_mode = savedDefault;
+        }
+        Assertions.assertFalse(job.jobPropertiesToSql().contains(RoutineLoadExecutionMode.PROPERTY));
     }
 
     // the bounds of the classic execution mode, the mode of every job created before execution modes existed

@@ -1,0 +1,41 @@
+-- name: test_iceberg_partition_residual_evolution
+-- A cast on a string identity partition column is pruned against each file's own partition values, also once the
+-- table's spec evolved through a transform: files of other days are skipped, before and after the evolution.
+function: create_catalog("ice_res_evo_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
+
+create database ice_res_evo_${uuid0}.db_${uuid0} properties (
+    "location" = "${storage_root}/test_iceberg_partition_residual_evolution/${uuid0}/db_${uuid0}"
+);
+set catalog ice_res_evo_${uuid0};
+use db_${uuid0};
+
+create table t1_${uuid0} (
+    id bigint,
+    v int,
+    dt string
+) partition by dt;
+
+insert into t1_${uuid0} values (1, 10, '2024-01-01'), (2, 20, '2024-01-02'), (3, 30, '2024-01-03');
+
+-- before the evolution: only the 2024-01-02 file is read
+select id, v, dt from t1_${uuid0} where cast(dt as date) = '2024-01-02' order by id;
+function: assert_explain_verbose_contains("select * from t1_${uuid0} where cast(dt as date) = '2024-01-02'", "partitions=1/3")
+
+-- evolve through a transform, then write files under the new spec
+alter table t1_${uuid0} add partition column bucket(id, 2);
+insert into t1_${uuid0} values (4, 40, '2024-01-02'), (5, 50, '2024-01-03'), (6, 60, '2024-01-04');
+
+-- files of both specs are pruned: the 2024-01-02 file of the old spec and the one of the new spec are read
+select id, v, dt from t1_${uuid0} where cast(dt as date) = '2024-01-02' order by id;
+function: assert_explain_verbose_contains("select * from t1_${uuid0} where cast(dt as date) = '2024-01-02'", "partitions=2/6")
+
+select id, v, dt from t1_${uuid0} where cast(dt as date) >= '2024-01-03' order by id;
+function: assert_explain_verbose_contains("select * from t1_${uuid0} where cast(dt as date) >= '2024-01-03'", "partitions=3/6")
+
+CLEANUP {
+    set catalog default_catalog;
+    drop table if exists ice_res_evo_${uuid0}.db_${uuid0}.t1_${uuid0} force;
+    drop database if exists ice_res_evo_${uuid0}.db_${uuid0} force;
+    drop catalog if exists ice_res_evo_${uuid0};
+    shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_partition_residual_evolution/${uuid0}/ > /dev/null
+} END CLEANUP

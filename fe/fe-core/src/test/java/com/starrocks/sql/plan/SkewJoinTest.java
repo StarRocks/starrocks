@@ -325,6 +325,31 @@ public class SkewJoinTest extends PlanTestBase {
     }
 
     @Test
+    public void testSkewJoinWithStatsRespectsBroadcastHint() throws Exception {
+        // Without a hint, statistics make the rule salt this join (see testSkewJoinWithStats). The rewrite replaces
+        // the join hint with SKEW, which makes a shuffle join. A BROADCAST hint must stay a broadcast join.
+        String sql = "select * from test.customer join [broadcast] test.part on c_mktsegment = p_name";
+        String sqlPlan = getFragmentPlan(sql);
+        assertNotContains(sqlPlan, "rand_col");
+        assertCContains(sqlPlan, "join op: INNER JOIN (BROADCAST)");
+        assertCContains(sqlPlan, "equal join conjunct: 7: C_MKTSEGMENT = 11: P_NAME");
+
+        sql = "select * from test.customer left join [broadcast] test.part on c_mktsegment = p_name";
+        sqlPlan = getFragmentPlan(sql);
+        assertNotContains(sqlPlan, "rand_col");
+        assertCContains(sqlPlan, "join op: LEFT OUTER JOIN (BROADCAST)");
+    }
+
+    @Test
+    public void testSkewJoinWithStatsAndShuffleHintStillRewritten() throws Exception {
+        // The rewritten join is still a shuffle join, so a SHUFFLE hint does not stop the rewrite.
+        String sql = "select * from test.customer join [shuffle] test.part on c_mktsegment = p_name";
+        String sqlPlan = getFragmentPlan(sql);
+        assertCContains(sqlPlan, "equal join conjunct: 20: rand_col = 27: rand_col\n" +
+                "  |  equal join conjunct: 7: C_MKTSEGMENT = 11: P_NAME");
+    }
+
+    @Test
     public void testSkewJoinWithStats2() throws Exception {
         // test hive partitioned table
         String sql = "select l_returnflag, t3.c3 from hive0.partitioned_db.lineitem_par join hive0.partitioned_db.t3" +

@@ -120,7 +120,7 @@ private:
     // _discontinuous_acked_seqs[x] stored the received discontinuous acks
     void _process_send_window(const TUniqueId& instance_id, const int64_t sequence);
 
-    // Try to send rpc if buffer is not empty and channel is not busy
+    // Send the destination's queued requests until the queue is empty or in-flight RPCs reach pipeline_sink_brpc_dop
     // And we need to put this function and other extra works(pre_works) together as an atomic operation
     Status _try_to_send_rpc(const TUniqueId& instance_id, const std::function<void()>& pre_works);
 

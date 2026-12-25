@@ -368,8 +368,12 @@ StatusOr<ChunkPtr> SpillablePartitionWiseDistinctSourceOperator::_pull_spilled_c
             auto maybe_chunk = _curr_partition_reader->restore(
                     state, TRACKER_WITH_SPILLER_RES_GUARD(state, spiller, std::weak_ptr(_curr_partition_reader)));
             if (maybe_chunk.ok() && maybe_chunk.value() && !maybe_chunk.value()->is_empty()) {
-                DCHECK(_pw_distinct->need_input() && !_pw_distinct->is_finished());
-                RETURN_IF_ERROR(_pw_distinct->push_chunk(state, maybe_chunk.value()));
+                // A DISTINCT ... LIMIT sink stops taking input once the chunk that fills the LIMIT is in. Its keys
+                // are final then (no aggregate functions), so the rest of this partition adds nothing: drop it.
+                if (_pw_distinct->need_input()) {
+                    DCHECK(!_pw_distinct->is_finished());
+                    RETURN_IF_ERROR(_pw_distinct->push_chunk(state, maybe_chunk.value()));
+                }
             } else if (maybe_chunk.status().is_end_of_file()) {
                 _curr_partition_eos = true;
                 RETURN_IF_ERROR(_pw_distinct->set_finishing(state));

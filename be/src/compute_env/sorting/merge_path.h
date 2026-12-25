@@ -113,6 +113,16 @@ void _eval_diagonal_intersection(const SortDescs& descs, const InputSegment& lef
                                  size_t* l_start, size_t* r_start);
 
 /**
+ * Find the point where the merge path crosses the diagonal of the given index, which is the number of merged rows
+ * before it: diag rows of left and right together, from left.start and right.start.
+ *
+ * @param l_start Output param, index in left of the point.
+ * @param r_start Output param, index in right of the point.
+ */
+void _find_diagonal_intersection(const SortDescs& descs, const InputSegment& left, const InputSegment& right,
+                                 const size_t diag, size_t* l_start, size_t* r_start);
+
+/**
  * Check if the point (left[li], right[ri]) is intersection point.
  * Assuming M matrix is a matrix comprising of only boolean value
  *      if left[i] > right[j], then M[i, j] = true
@@ -140,13 +150,14 @@ void _is_intersection(const SortDescs& descs, const InputSegment& left, const si
                       const size_t ri, bool& has_true, bool& has_false);
 
 /**
- * Do merge along the merge path.
+ * Do merge along the merge path: merge the rows of left and right on this parallelism's part of the path, which
+ * starts at (li, ri) and ends where the next parallelism's part starts, column by column.
  *
  * @param desc Ordering description.
  * @param left Left side input.
- * @param li Current index in left.
+ * @param li Current index in left, moved to the end of this part.
  * @param right Right side input.
- * @param ri Current index in right.
+ * @param ri Current index in right, moved to the end of this part.
  * @param dest Output used to store the merged data for this parallelism.
  * @param start_di Start index of the whole merge result, NOT only the above dest.
  * @param length The step for this parallelism can forward along merge path.

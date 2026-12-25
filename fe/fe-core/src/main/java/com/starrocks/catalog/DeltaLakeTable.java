@@ -19,13 +19,16 @@ import com.google.common.base.Objects;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.starrocks.connector.delta.DeltaLakePreimagePredicates;
 import com.starrocks.connector.delta.DeltaUtils;
 import com.starrocks.connector.metastore.MetastoreTable;
+import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPreimages;
 import com.starrocks.thrift.TColumn;
 import com.starrocks.thrift.TDeltaLakeTable;
 import com.starrocks.thrift.THdfsPartition;
@@ -41,6 +44,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -54,6 +58,8 @@ public class DeltaLakeTable extends Table {
     private MetastoreTable metastoreTable;
 
     public static final String PARTITION_NULL_VALUE = "null";
+    // Hidden meta column carrying the scanned file's path, filled per scan range as an extended column.
+    public static final String FILE_PATH = "_file";
 
     public DeltaLakeTable() {
         super(TableType.DELTALAKE);
@@ -75,6 +81,59 @@ public class DeltaLakeTable extends Table {
 
     @Override
     public boolean isSupported() {
+        return true;
+    }
+
+    // its statistics source reports the conjuncts it counted with
+    @Override
+    public boolean reportsCountedConjuncts() {
+        return true;
+    }
+
+    @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsHistogramStatistics() {
+        return true;
+    }
+
+    // a scheduled external job runs every non-FULL type as a SAMPLE column statistics job: a Delta Lake histogram is
+    // collected by a manual ANALYZE only
+    @Override
+    public boolean supportsScheduledHistogramJob() {
+        return false;
+    }
+
+    // Delta has no snapshot summary row count: the configured ratio is kept instead of listing the transaction log
+    @Override
+    public OptionalDouble metadataRowCountForSampling() {
+        return OptionalDouble.of(0);
+    }
+
+    // every partition carries the value of a partition column as it is
+    @Override
+    public boolean isIdentityPartitionColumn(String columnName) {
+        return getPartitionColumnNames().contains(columnName);
+    }
+
+    // the preimages Delta Lake file skipping prunes with
+    @Override
+    public ScanStatisticsPreimages statisticsPreimages() {
+        Metadata metadata = getDeltaMetadata();
+        if (metadata == null) {
+            return null;
+        }
+        return ScanStatisticsPreimages.of(
+                conjuncts -> DeltaLakePreimagePredicates.forFileSkipping(conjuncts, metadata.getSchema()),
+                conjuncts -> DeltaLakePreimagePredicates.jointForFileSkipping(conjuncts, metadata.getSchema()));
+    }
+
+    // its statistics scans honor the connector_table_analyze_scan_* caps
+    @Override
+    public boolean capsStatisticsScans() {
         return true;
     }
 
@@ -113,7 +172,12 @@ public class DeltaLakeTable extends Table {
     @Override
     public String getUUID() {
         if (CatalogMgr.isExternalCatalog(catalogName)) {
-            return String.join(".", catalogName, dbName, tableName, Long.toString(createTime));
+            if (metastoreTable.hasTableIdentifier()) {
+                // Directory names can contain dots, e.g. Spark's <db>.db layout, so they are encoded.
+                return StatisticsUtils.buildEncodedTableUUID(catalogName, dbName, tableName,
+                        metastoreTable.getTableIdentifier());
+            }
+            return String.join(".", catalogName, dbName, tableName, metastoreTable.getTableIdentifier());
         } else {
             return Long.toString(id);
         }
@@ -152,6 +216,19 @@ public class DeltaLakeTable extends Table {
         return partColumnNames.isEmpty();
     }
 
+    // User-visible schema: synthetic hidden meta columns (such as _file) stay in getFullSchema() for internal
+    // statistics SQL and scan planning, but do not appear in SHOW COLUMNS or the MySQL field list.
+    @Override
+    public List<Column> getBaseSchema() {
+        return getFullVisibleSchema();
+    }
+
+    // Bytes per row for an add-file without numRecords, over the visible columns.
+    public long getRowSizeForEstimation() {
+        return fullSchema.stream().filter(column -> !column.isHidden())
+                .mapToInt(column -> column.getType().getTypeSize()).sum();
+    }
+
     public THdfsPartition toHdfsPartition(DescriptorTable.ReferencedPartitionInfo info) {
         Metadata deltaMetadata = getDeltaMetadata();
         PartitionKey key = info.getKey();
@@ -186,7 +263,7 @@ public class DeltaLakeTable extends Table {
             partitionColumnNames.add(column.getName());
         }
 
-        for (Column column : getBaseSchema()) {
+        for (Column column : getFullSchema()) {
             if (partitionColumnNames.contains(column.getName())) {
                 continue;
             }

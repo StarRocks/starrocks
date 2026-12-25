@@ -14,8 +14,10 @@
 
 package com.starrocks.sql.optimizer.statistics.scan;
 
+import com.starrocks.common.Config;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -35,11 +37,15 @@ public class ScanStatsSwitchesTest {
     }
 
     @Test
-    public void testMetadataAllowed() {
-        assertTrue(switches(false, false, false, false).metadataAllowed());
-        assertFalse(switches(false, true, false, false).metadataAllowed());
-        assertFalse(switches(false, false, true, false).metadataAllowed());
-        // incremental reads and limits do not gate the table-format metadata
-        assertTrue(switches(true, false, false, true).metadataAllowed());
+    public void testIcebergBudget() {
+        long iceberg = Config.iceberg_scan_stats_planning_budget_ms;
+        try {
+            Config.iceberg_scan_stats_planning_budget_ms = 250;
+            assertEquals(250, ScanStatsSwitches.configuredIcebergPlanningBudgetMs());
+            Config.iceberg_scan_stats_planning_budget_ms = 500;
+            assertEquals(500, ScanStatsSwitches.configuredIcebergPlanningBudgetMs());
+        } finally {
+            Config.iceberg_scan_stats_planning_budget_ms = iceberg;
+        }
     }
 }

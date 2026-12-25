@@ -1,13 +1,7 @@
 -- name: test_ivm_with_iceberg_same_name_join
 -- Regression: an incremental MV joining two base tables that share the same unqualified name
 -- across databases used to fail every incremental refresh with a "Duplicate key" error.
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set catalog mv_iceberg_${uuid0};
 
 create database mv_ice_db_a_${uuid0};
@@ -64,13 +58,7 @@ drop database mv_iceberg_${uuid0}.mv_ice_db_b_${uuid0} force;
 -- Regression: a partitioned, NON-incremental (PCT) MV joining two base tables that share the same
 -- unqualified name across databases used to fail refresh with a "Duplicate key" error in the PCT
 -- refresh-scope calculator. Mirrors the IVM case but exercises the pure PCT refresh path.
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set catalog mv_iceberg_${uuid0};
 
 create database mv_ice_db_a_${uuid0};
@@ -123,13 +111,7 @@ drop database mv_iceberg_${uuid0}.mv_ice_db_b_${uuid0} force;
 -- Guards self-join after the same-name-join fix re-keyed relations by table identifier: the two
 -- aliases of a self-join share one identifier, so they must still be treated as one base table
 -- (one refresh-scope entry / a self-join), not mistaken for two distinct tables.
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set catalog mv_iceberg_${uuid0};
 
 create database mv_ice_db_${uuid0};
@@ -224,17 +206,11 @@ drop database mv_olap_db_b_${uuid0} force;
 -- Regression: a partitioned MV joining two Hive external base tables that share an unqualified name
 -- across databases. Hive tables are keyed by (catalog, db, name:createTime), so each is tracked
 -- independently and PCT refresh no longer collides on the duplicate name.
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 set catalog mv_hive_${uuid0};
 
-create database mv_hive_db_a_${uuid0};
-create database mv_hive_db_b_${uuid0};
+function: create_hive_database("mv_hive_db_a_${uuid0}")
+function: create_hive_database("mv_hive_db_b_${uuid0}")
 
 create table mv_hive_db_a_${uuid0}.tj (
   k int,
@@ -275,8 +251,12 @@ REFRESH MATERIALIZED VIEW test_mv1 WITH SYNC MODE;
 SELECT COUNT(*) FROM test_mv1;
 SELECT dt, k, v, w FROM test_mv1 ORDER BY dt, k;
 
-DROP MATERIALIZED VIEW test_mv1;
-drop table mv_hive_${uuid0}.mv_hive_db_a_${uuid0}.tj force;
-drop table mv_hive_${uuid0}.mv_hive_db_b_${uuid0}.tj force;
-drop database mv_hive_${uuid0}.mv_hive_db_a_${uuid0};
-drop database mv_hive_${uuid0}.mv_hive_db_b_${uuid0};
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_a_${uuid0}.tj force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_b_${uuid0}.tj force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_a_${uuid0} force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_b_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
+} END CLEANUP

@@ -96,6 +96,89 @@ TEST(VariantValueTest, ObjectFieldAtIndexRejectsInvalidInput) {
     }
 }
 
+TEST(VariantValueTest, BuildLookupIndexRejectsTruncatedMetadata) {
+    // The offset table needs dict_size + 2 entries of one byte each, but the metadata ends right after the count.
+    const char truncated_table[] = {0x11, 5, 0, 1, 2};
+    VariantMetadata table_metadata(std::string_view(truncated_table, sizeof(truncated_table)));
+    EXPECT_FALSE(table_metadata.ensure_lookup_index().ok());
+
+    // A four-byte offset size does not even leave room for the dictionary count: no read may go past the end.
+    const char truncated_header[] = {static_cast<char>(0xC1), 0, 0};
+    VariantMetadata header_metadata(std::string_view(truncated_header, sizeof(truncated_header)));
+    EXPECT_FALSE(header_metadata.ensure_lookup_index().ok());
+}
+
+TEST(VariantValueTest, ObjectFieldValuesMatchPerKeyLookup) {
+    // Dictionary ["a","b","c","d"]; the object carries b and d only, in field order [b, d].
+    const char metadata_bytes[] = {0x11, 4, 0, 1, 2, 3, 4, 'a', 'b', 'c', 'd'};
+    const char value_bytes[] = {2, 2, 1, 3, 0, 2, 4, 5, 's', 5, 't'};
+    VariantRowValue row(std::string_view(metadata_bytes, sizeof(metadata_bytes)),
+                        std::string_view(value_bytes, sizeof(value_bytes)));
+    const VariantMetadata& metadata = row.get_metadata();
+    const std::vector<std::string_view> keys = {"d", "a", "b", "c"};
+    std::vector<VariantValue> values;
+    ASSERT_TRUE(row.get_value().get_object_field_values(metadata, keys, &values));
+    ASSERT_EQ(keys.size(), values.size());
+
+    const char s_value[] = {5, 's'};
+    const char t_value[] = {5, 't'};
+    EXPECT_EQ(std::string_view(t_value, 2), values[0].raw());
+    EXPECT_EQ(VariantValue::kEmptyValue, values[1].raw());
+    EXPECT_EQ(std::string_view(s_value, 2), values[2].raw());
+    EXPECT_EQ(VariantValue::kEmptyValue, values[3].raw());
+
+    // Every key must resolve exactly like the per-key lookup.
+    for (size_t i = 0; i < keys.size(); i++) {
+        SCOPED_TRACE(std::string(keys[i]));
+        auto expected = row.get_value().get_object_by_key(metadata, keys[i]);
+        ASSERT_TRUE(expected.ok()) << expected.status();
+        EXPECT_EQ(expected->raw(), values[i].raw());
+    }
+}
+
+TEST(VariantValueTest, ObjectFieldValuesRetryDuplicateDictionaryKeys) {
+    // Dictionary ["a","b","b"] is not sorted-unique: "b" has two indexes and the object only carries the second
+    // one, so the batched lookup has to retry from the next index the way get_object_by_key does.
+    const char metadata_bytes[] = {0x01, 3, 0, 1, 2, 3, 'a', 'b', 'b'};
+    // Fields: id 2 ("x"), id 0 ("y").
+    const char value_bytes[] = {2, 2, 2, 0, 0, 2, 4, 5, 'x', 5, 'y'};
+    VariantRowValue row(std::string_view(metadata_bytes, sizeof(metadata_bytes)),
+                        std::string_view(value_bytes, sizeof(value_bytes)));
+    const VariantMetadata& metadata = row.get_metadata();
+    const std::vector<std::string_view> keys = {"a", "b", "missing"};
+    std::vector<VariantValue> values;
+    ASSERT_TRUE(row.get_value().get_object_field_values(metadata, keys, &values));
+
+    const char y_value[] = {5, 'y'};
+    const char x_value[] = {5, 'x'};
+    EXPECT_EQ(std::string_view(y_value, 2), values[0].raw());
+    EXPECT_EQ(std::string_view(x_value, 2), values[1].raw());
+    EXPECT_EQ(VariantValue::kEmptyValue, values[2].raw());
+    for (size_t i = 0; i < keys.size(); i++) {
+        SCOPED_TRACE(std::string(keys[i]));
+        auto expected = row.get_value().get_object_by_key(metadata, keys[i]);
+        ASSERT_TRUE(expected.ok()) << expected.status();
+        EXPECT_EQ(expected->raw(), values[i].raw());
+    }
+}
+
+TEST(VariantValueTest, ObjectFieldValuesRejectNonObjectAndHandleEmptyObject) {
+    const char metadata_bytes[] = {0x11, 1, 0, 1, 'a'};
+    const char string_value[] = {5, 'x'};
+    VariantRowValue scalar(std::string_view(metadata_bytes, sizeof(metadata_bytes)),
+                           std::string_view(string_value, sizeof(string_value)));
+    std::vector<VariantValue> values;
+    EXPECT_FALSE(scalar.get_value().get_object_field_values(scalar.get_metadata(), {"a"}, &values));
+
+    // An empty object has no field ids; every key is absent but the lookup still succeeds.
+    const char empty_object[] = {2, 0, 0};
+    VariantRowValue empty(std::string_view(metadata_bytes, sizeof(metadata_bytes)),
+                          std::string_view(empty_object, sizeof(empty_object)));
+    ASSERT_TRUE(empty.get_value().get_object_field_values(empty.get_metadata(), {"a"}, &values));
+    ASSERT_EQ(1, values.size());
+    EXPECT_EQ(VariantValue::kEmptyValue, values[0].raw());
+}
+
 TEST(VariantRowValueTest, CreateFromNullMetadataReturnsNullVariant) {
     auto row = VariantRowValue::create("", "");
     ASSERT_TRUE(row.ok());
@@ -356,6 +439,24 @@ TEST(VariantMetadataTest, GetKeyRejectsTruncatedOffsetTable) {
     auto key = valid_metadata.get_key(0);
     ASSERT_TRUE(key.ok()) << key.status();
     EXPECT_EQ("extra", key.value());
+}
+
+TEST(VariantRowValueTest, ToJsonTime) {
+    const auto to_json = [](int64_t micros) -> StatusOr<std::string> {
+        std::string bytes(1 + sizeof(int64_t), '\0');
+        bytes[0] = static_cast<char>(static_cast<uint8_t>(VariantType::TIME_NTZ) << 2);
+        micros = arrow::bit_util::ToLittleEndian(micros);
+        memcpy(bytes.data() + 1, &micros, sizeof(micros));
+        VariantRowValue row(VariantMetadata::kEmptyMetadata, bytes);
+        return row.to_json(cctz::utc_time_zone());
+    };
+    constexpr int64_t kHour = 3600LL * 1000000;
+    EXPECT_EQ(R"("00:00:00")", to_json(0).value_or(""));
+    EXPECT_EQ(R"("12:34:56")", to_json(12 * kHour + 34 * 60 * 1000000LL + 56 * 1000000LL).value_or(""));
+    EXPECT_EQ(R"("01:02:03.5")", to_json(kHour + 2 * 60 * 1000000LL + 3 * 1000000LL + 500000).value_or(""));
+    EXPECT_EQ(R"("23:59:59.999999")", to_json(24 * kHour - 1).value_or(""));
+    EXPECT_FALSE(to_json(-1).ok());
+    EXPECT_FALSE(to_json(24 * kHour).ok());
 }
 
 TEST(VariantRowValueTest, CompareFallbackToRawWhenToJsonFails) {

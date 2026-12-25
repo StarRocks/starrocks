@@ -52,6 +52,7 @@ import com.starrocks.credential.CloudType;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.sql.ast.AlterTableStmt;
+import com.starrocks.sql.ast.CreateTableLikeStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.TableRef;
@@ -64,6 +65,8 @@ import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
 import mockit.Mocked;
 import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -77,6 +80,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.starrocks.catalog.Table.TableType.DELTALAKE;
 import static com.starrocks.catalog.Table.TableType.HIVE;
@@ -387,6 +391,41 @@ public class UnifiedMetadataTest {
         unifiedMetadata.finishSink("test_db", "test_tbl", ImmutableList.of(), null);
         createTableStmt.setEngineName("hive");
         assertTrue(unifiedMetadata.createTable(connectContext, createTableStmt));
+    }
+
+    @Test
+    public void testAbortSinkRoutesToTableConnector() {
+        // Without the route the default no-op would leave the files of a failed write behind
+        HiveMetadata hive = Mockito.mock(HiveMetadata.class);
+        ConnectorMetadata paimon = Mockito.mock(ConnectorMetadata.class);
+        UnifiedMetadata unified = new UnifiedMetadata(ImmutableMap.of(HIVE, hive, PAIMON, paimon));
+        Mockito.when(hive.getTable(Mockito.any(), Mockito.eq("test_db"), Mockito.eq("hive_tbl"))).thenReturn(null);
+        HiveTable paimonTable = Mockito.mock(HiveTable.class);
+        Mockito.when(paimonTable.getProperties()).thenReturn(
+                ImmutableMap.of(UnifiedMetadata.PAIMON_STORAGE_HANDLER_KEY, UnifiedMetadata.PAIMON_STORAGE_HANDLER_VALUE));
+        Mockito.when(hive.getTable(Mockito.any(), Mockito.eq("test_db"), Mockito.eq("paimon_tbl")))
+                .thenReturn(paimonTable);
+
+        unified.abortSink("test_db", "hive_tbl", ImmutableList.of());
+        Mockito.verify(hive).abortSink("test_db", "hive_tbl", ImmutableList.of());
+
+        Object extra = new Object();
+        unified.abortSink("test_db", "paimon_tbl", ImmutableList.of(), extra, null);
+        Mockito.verify(paimon).abortSink("test_db", "paimon_tbl", ImmutableList.of(), extra, null);
+    }
+
+    @Test
+    public void testAbortSinkWithTableRoutesByItsTypeWithoutLookup() {
+        // The written table decides the connector: the name may no longer resolve, or resolve to another format
+        HiveMetadata hive = Mockito.mock(HiveMetadata.class);
+        ConnectorMetadata iceberg = Mockito.mock(ConnectorMetadata.class);
+        UnifiedMetadata unified = new UnifiedMetadata(ImmutableMap.of(HIVE, hive, ICEBERG, iceberg));
+        Table table = new IcebergTable();
+
+        unified.abortSink(table, "test_db", "test_tbl", ImmutableList.of());
+
+        Mockito.verify(iceberg).abortSink(table, "test_db", "test_tbl", ImmutableList.of());
+        Mockito.verify(hive, Mockito.never()).getTable(Mockito.any(), Mockito.anyString(), Mockito.anyString());
     }
 
     @Test
@@ -926,5 +965,64 @@ public class UnifiedMetadataTest {
         };
 
         assertEquals(expected, unifiedMetadata.getVersionCommitTimeMillis("test_db", icebergTable, 42L));
+    }
+
+    @Test
+    public void testGetDeleteFilesRoutesToIcebergConnector(@Mocked IcebergTable icebergTable,
+                                                          @Mocked DeleteFile deleteFile) {
+        Set<DeleteFile> expected = Set.of(deleteFile);
+        new Expectations() {
+            {
+                icebergTable.getType();
+                result = ICEBERG;
+                minTimes = 1;
+            }
+            {
+                icebergMetadata.getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES);
+                result = expected;
+                times = 1;
+            }
+        };
+
+        // Through the catalog wrapper, as MetadataMgr reaches it when planning equality deletes.
+        assertSame(expected, unifiedCatalog().getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES));
+    }
+
+    private static CreateTableLikeStmt createTableLikeStmt(String engine) {
+        CreateTableLikeStmt stmt = new CreateTableLikeStmt(false,
+                new TableRef(QualifiedName.of(Lists.newArrayList("unified", "test_db", "t2")), null, NodePosition.ZERO),
+                new TableRef(QualifiedName.of(Lists.newArrayList("unified", "test_db", "t1")), null, NodePosition.ZERO),
+                null, null, new HashMap<>(), NodePosition.ZERO);
+        CreateTableStmt createTableStmt = new CreateTableStmt(false, true,
+                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "t2")), null, NodePosition.ZERO),
+                ImmutableList.of(), engine, null, null, null, null, null, null);
+        stmt.setCreateTableStmt(createTableStmt);
+        return stmt;
+    }
+
+    // CREATE TABLE LIKE is routed by the engine of the replayed DDL, as CREATE TABLE is, instead of reaching the
+    // no-op default and reporting success without creating the table.
+    @Test
+    public void testCreateTableLikeRoutesByEngine() throws Exception {
+        CreateTableLikeStmt hiveLike = createTableLikeStmt("hive");
+        new Expectations() {
+            {
+                hiveMetadata.createTableLike(hiveLike);
+                times = 1;
+            }
+        };
+        unifiedCatalog().createTableLike(hiveLike);
+
+        assertThrows(StarRocksConnectorException.class,
+                () -> unifiedCatalog().createTableLike(createTableLikeStmt("olap")));
+    }
+
+    @Test
+    public void testCreateTableLikeDefaultIsUnsupported() {
+        ConnectorMetadata metadata = new ConnectorMetadata() {
+        };
+        StarRocksConnectorException e = assertThrows(StarRocksConnectorException.class,
+                () -> metadata.createTableLike(createTableLikeStmt("hive")));
+        assertTrue(e.getMessage().contains("doesn't support create table like"));
     }
 }

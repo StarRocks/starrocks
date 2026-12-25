@@ -11,6 +11,10 @@ products: [oss, enterprise, cloud, anywhere]
 当前作为其类型默认值的 provider 不能被删除——请先为该类型设置另一个默认 provider（见
 [`SET DEFAULT AI PROVIDER`](./SET_DEFAULT_AI_PROVIDER.md)）。
 
+## 权限
+
+需要目标 `AI PROVIDER`（或 `ALL AI PROVIDERS`）上的 `DROP` 权限。
+
 ## 语法
 
 ```SQL

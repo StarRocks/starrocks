@@ -439,6 +439,10 @@ struct TFunction {
   // For Python UDFs: user-provided Arrow Flight worker service URL. When set, the BE connects
   // to this external worker instead of spawning a local one (see CREATE FUNCTION "service_url").
   38: optional string service_url
+  // Field 39 is reserved (allocated separately for extensions). Next field after `strict` must start at 41.
+  // A UDF created with "strict" = "true" (RETURNS NULL ON NULL INPUT in the SQL standard): return NULL for a row with a
+  // NULL argument, without calling the function for that row. Unset or false: pass NULL arguments to the function.
+  40: optional bool strict
 }
 
 enum TLoadJobState {
@@ -494,6 +498,7 @@ enum TTableType {
     ICEBERG_PROPERTIES_TABLE = 35,
     LANCE_TABLE = 36,
     FLUSS_TABLE = 37
+    // Value 38 is reserved (allocated separately for extensions). Next value must start at 39.
 }
 
 enum TKeysType {

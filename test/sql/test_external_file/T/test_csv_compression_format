@@ -15,11 +15,11 @@
 ------------------------------------
 -- name: testCSVSnappyFormat
 
-[UC]shell: snappy_prefix=echo "oss://${oss_bucket}/test_csv_compression/${uuid0}/snappy_format/"
-shell: ossutil64 mkdir ${snappy_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
-shell: ossutil64 cp --force ../be/test/exec/test_data/csv_scanner/decompress_test0.csv.snappy ${snappy_prefix[1]} | grep -Pv "(average|elapsed)"
-shell: ossutil64 cp --force ../be/test/exec/test_data/csv_scanner/decompress_test1.csv.snappy ${snappy_prefix[1]} | grep -Pv "(average|elapsed)"
-shell: ossutil64 cp --force ../be/test/exec/test_data/csv_scanner/decompress_test_empty.csv.snappy ${snappy_prefix[1]} | grep -Pv "(average|elapsed)"
+[UC]shell: snappy_prefix=echo "${storage_root}/test_csv_compression/${uuid0}/snappy_format/"
+shell: ${storage_cli} mkdir ${snappy_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/csv_scanner/decompress_test0.csv.snappy ${snappy_prefix[1]} > /dev/null
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/csv_scanner/decompress_test1.csv.snappy ${snappy_prefix[1]} > /dev/null
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/csv_scanner/decompress_test_empty.csv.snappy ${snappy_prefix[1]} > /dev/null
 
 
 CREATE EXTERNAL TABLE test_csv_snappy_format
@@ -32,7 +32,8 @@ PROPERTIES
 (
     "path" = "${snappy_prefix[1]}",
     "format" = "text",
-    "column_separator" = ","
+    "column_separator" = ",",
+    ${storage_props}
 );
 
 
@@ -47,17 +48,17 @@ set enable_rewrite_simple_agg_to_hdfs_scan = false;
 select count(*) from test_csv_snappy_format;
 
 
-shell: ossutil64 rm -rf ${snappy_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${snappy_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
 
 ------------------------------------
 ------------------------------------
 ------------------------------------
 -- name: testCSVLZOFormat
 
-[UC]shell: lzo_prefix=echo "oss://${oss_bucket}/test_csv_compression/${uuid0}/lzo_format/"
-shell: ossutil64 mkdir ${lzo_prefix[1]} /dev/null || echo "exit 0" >/dev/null
-shell: ossutil64 cp --force ../be/test/exec/test_data/csv_scanner/decompress_test0.csv.lzo ${lzo_prefix[1]} | grep -Pv "(average|elapsed)"
-shell: ossutil64 cp --force ../be/test/exec/test_data/csv_scanner/decompress_test1.csv.lzo ${lzo_prefix[1]} | grep -Pv "(average|elapsed)"
+[UC]shell: lzo_prefix=echo "${storage_root}/test_csv_compression/${uuid0}/lzo_format/"
+shell: ${storage_cli} mkdir ${lzo_prefix[1]} /dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/csv_scanner/decompress_test0.csv.lzo ${lzo_prefix[1]} > /dev/null
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/csv_scanner/decompress_test1.csv.lzo ${lzo_prefix[1]} > /dev/null
 
 CREATE EXTERNAL TABLE test_csv_lzo_format
 (
@@ -69,7 +70,8 @@ PROPERTIES
 (
     "path" = "${lzo_prefix[1]}",
     "format" = "text",
-    "column_separator" = ","
+    "column_separator" = ",",
+    ${storage_props}
 );
 
 
@@ -84,4 +86,4 @@ set enable_rewrite_simple_agg_to_hdfs_scan = false;
 select count(*) from test_csv_lzo_format;
 
 
-shell: ossutil64 rm -rf ${lzo_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${lzo_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null

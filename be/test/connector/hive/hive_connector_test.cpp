@@ -63,6 +63,20 @@ TEST_F(HiveConnectorTest, test_open_no_data) {
     EXPECT_TRUE(status.ok());
 }
 
+#if !WITH_CONNECTOR_KUDU
+TEST_F(HiveConnectorTest, test_kudu_not_included) {
+    THdfsScanNode scan_node;
+    HiveDataSourceProvider provider(0, scan_node);
+    THdfsScanRange scan_range;
+    scan_range.__set_use_kudu_jni_reader(true);
+    HiveDataSource data_source(&provider, scan_range);
+
+    auto status = data_source.open(nullptr);
+    EXPECT_TRUE(status.is_not_supported());
+    EXPECT_NE(status.message().find("Kudu is not included in this build"), std::string::npos);
+}
+#endif
+
 // Test bucket properties constructor
 TEST_F(HiveConnectorTest, test_bucket_properties) {
     THdfsScanNode hdfs_scan_node;

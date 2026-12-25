@@ -79,6 +79,21 @@ SELECT * FROM FILES
 
 该示例以基于 IAM User 的认证鉴权方式为例，并假设 Parquet 源文件与 StarRocks 目标表的结构相同。有关认证方式和语句详情，参见[配置 AWS 认证信息](../../../../integrations/csp_auth/authenticate_to_aws_resources.md) [FILES](../../../sql-functions/table-functions/files.md)。
 
+SELECT 列表和 WHERE 子句可以使用数组、映射或结构体中的 `GEOGRAPHY` 或 `GEOMETRY` 值。SELECT 列表返回的值必须与目标列的类型兼容。以下示例从 Parquet 文件读取 `id` 和 `wkt`，将整数 ID 和 WKT 文本写入 `geo_text(id, txt)`。
+
+```sql
+CREATE PIPE geo_pipe AS
+INSERT INTO geo_text
+SELECT id, ST_AsText([ST_GeomFromText(wkt, 'EPSG:3857')][1])
+FROM FILES(
+    'path' = 's3://example-bucket/geo/*.parquet',
+    'format' = 'parquet',
+    'aws.s3.region' = 'us-east-1',
+    'aws.s3.access_key' = '<access_key>',
+    'aws.s3.secret_key' = '<secret_key>'
+);
+```
+
 ## 相关文档
 
 - [ALTER PIPE](ALTER_PIPE.md)

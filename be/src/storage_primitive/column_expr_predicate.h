@@ -47,6 +47,8 @@ public:
     Status evaluate_or(const Column* column, uint8_t* sel, uint16_t from, uint16_t to) const override;
 
     bool is_match_expr() const;
+    // False when an expression of it is not monotonic: then its zone_map_filter never drops a page.
+    bool is_monotonic() const { return _monotonic; }
     bool zone_map_filter(const ZoneMapDetail& detail) const override;
     bool support_original_bloom_filter() const override { return false; }
     bool support_ngram_bloom_filter() const override { return _expr_ctxs[0]->support_ngram_bloom_filter(); }
@@ -66,10 +68,20 @@ public:
     // otherwise, it will contain one or more predicates which form the conjunction normal form
     Status try_to_rewrite_for_zone_map_filter(starrocks::ObjectPool* pool,
                                               std::vector<const ColumnExprPredicate*>* output) const;
-    Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
-                               roaring::Roaring* row_bitmap) const override;
+    // Whether try_to_rewrite_for_zone_map_filter() produces predicates, checked without building them.
+    bool has_zone_map_rewrite() const;
+    // kCandidates for a MATCH_PHRASE: the index keeps no term positions and yields the rows holding every term of
+    // the phrase.
+    InvertedIndexAnswer inverted_index_answer(const InvertedIndexIterator* iterator) const override;
 
     const std::vector<ExprContext*>& get_expr_ctxs() const { return _expr_ctxs; }
+
+protected:
+    // Narrows row_bitmap to the rows the predicate is TRUE on, by the index of `iterator`. When the index cannot
+    // answer the predicate exactly (inverted_index_answer() is kCandidates), it only removes rows the predicate
+    // cannot be TRUE on, and the predicate must still be evaluated on the rows left.
+    Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
+                               roaring::Roaring* row_bitmap) const override;
 
 private:
     ColumnExprPredicate(TypeInfoPtr type_info, ColumnId column_id, RuntimeState* state,

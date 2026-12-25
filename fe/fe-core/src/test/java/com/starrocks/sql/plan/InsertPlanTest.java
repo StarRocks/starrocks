@@ -18,6 +18,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.Function;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
@@ -47,7 +48,14 @@ import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.txn.BeginStmt;
 import com.starrocks.sql.ast.txn.RollbackStmt;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
+import com.starrocks.sql.optimizer.operator.Projection;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalProjectOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalValuesOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TDataSink;
@@ -57,6 +65,8 @@ import com.starrocks.transaction.TransactionStmtExecutor;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StringType;
+import com.starrocks.type.Type;
+import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
@@ -71,11 +81,14 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -461,17 +474,81 @@ public class InsertPlanTest extends PlanTestBase {
         sql = "insert into duplicate_table_with_default values " +
                 "('2020-06-25', '2020-06-25 00:16:23', 'beijing', 'haidian', default, 87, -31785, " +
                 "default, default, -18446744073709550633, default, default, -2.18);";
-        try {
-            getInsertExecPlan(sql);
-        } catch (SemanticException e) {
-            Assertions.assertTrue(e.getMessage().equals("Getting analyzing error. Detail message: " +
-                    "Column has no default value, column=k5."), e.getMessage());
-        }
+        explainString = getInsertExecPlan(sql);
+        assertContains(explainString, "constant exprs: \n" +
+                "         '2020-06-25' | '2020-06-25 00:16:23' | 'beijing' | 'haidian' | NULL | " +
+                "87 | -31785 | 0 | 0 | -18446744073709550633 | -1.0 | 0.0 | -2.18");
 
         sql = "insert into duplicate_table_with_default(K1,k2,k3) " +
                 "values('2020-06-25', '2020-06-25 00:16:23', 'beijing')";
         explainString = getInsertExecPlan(sql);
         Assertions.assertTrue(explainString.contains("<slot 1> : 1: column_0"));
+    }
+
+    @Test
+    public void testInsertNullableDefaults() throws Exception {
+        starRocksAssert.withTable("""
+                CREATE TABLE insert_nullable_defaults (
+                    id INT NOT NULL, a INT NULL DEFAULT NULL, b VARCHAR(100) NULL,
+                    c BOOLEAN NULL, d DATE NULL, e DECIMAL(10,2) NULL,
+                    f INT NULL DEFAULT '100', g INT NOT NULL DEFAULT '200'
+                ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1")
+                """);
+        String sql = "insert into insert_nullable_defaults values (1, default, default, default, default, default, " +
+                "default, default)";
+        InsertStmt stmt = (InsertStmt) SqlParser.parse(sql, connectContext.getSessionVariable().getSqlMode()).get(0);
+        ExecPlan plan = getInsertExecPlanObject(stmt, sql);
+        assertContains(plan.getExplainString(TExplainLevel.NORMAL),
+                "1 | NULL | NULL | NULL | NULL | NULL | 100 | 200");
+
+        PhysicalValuesOperator values =
+                Assertions.assertInstanceOf(PhysicalValuesOperator.class, plan.getPhysicalPlan().getOp());
+        List<ScalarOperator> row = values.getRows().get(0);
+        List<Column> columns = stmt.getTargetTable().getBaseSchema();
+        for (int i = 1; i <= 5; i++) {
+            Assertions.assertTrue(row.get(i).isConstantNull(), columns.get(i).getName());
+            Assertions.assertEquals(columns.get(i).getType(), row.get(i).getType());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testInsertMixedArrayDefault(boolean defaultFirst) throws Exception {
+        starRocksAssert.withTable("""
+                CREATE TABLE insert_mixed_array_default (
+                    id INT NOT NULL, v ARRAY<INT> NULL DEFAULT NULL
+                ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1")
+                """);
+        try {
+            String sql = "INSERT INTO insert_mixed_array_default VALUES " +
+                    (defaultFirst ? "(1, DEFAULT), (2, [7, 8])" : "(2, [7, 8]), (1, DEFAULT)");
+            InsertStmt stmt = (InsertStmt) SqlParser.parse(sql, connectContext.getSessionVariable().getSqlMode()).get(0);
+            ExecPlan plan = getInsertExecPlanObject(stmt, sql);
+            PhysicalValuesOperator values =
+                    Assertions.assertInstanceOf(PhysicalValuesOperator.class, plan.getPhysicalPlan().getOp());
+            Type targetType = stmt.getTargetTable().getBaseSchema().get(1).getType();
+            Assertions.assertEquals(targetType, values.getRows().get(0).get(1).getType());
+            Assertions.assertEquals(targetType, values.getRows().get(1).get(1).getType());
+            Assertions.assertTrue(values.getRows().get(defaultFirst ? 0 : 1).get(1).isConstantNull());
+            assertContains(plan.getExplainString(TExplainLevel.NORMAL), "2 | [7,8]");
+        } finally {
+            starRocksAssert.dropTable("insert_mixed_array_default");
+        }
+    }
+
+    @Test
+    public void testInsertNotNullWithoutDefault() throws Exception {
+        starRocksAssert.withTable("""
+                CREATE TABLE insert_not_null_without_default (id INT NOT NULL, required_v INT NOT NULL)
+                DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1")
+                """);
+        SemanticException error = Assertions.assertThrows(SemanticException.class,
+                () -> getInsertExecPlan("insert into insert_not_null_without_default values (1, default)"));
+        Assertions.assertEquals("Getting analyzing error. Detail message: " +
+                "Column has no default value, column=required_v.", error.getMessage());
     }
 
     public static DataSink getDataSink(String originStmt) throws Exception {
@@ -2197,6 +2274,12 @@ public class InsertPlanTest extends PlanTestBase {
         Assertions.assertFalse(plan.isPlainInsertOnEmptyPartitions());
         Assertions.assertNotEquals(TPartialUpdateMode.UNKNOWN_MODE,
                 ((OlapTableSink) plan.getFragments().get(0).getSink()).getPartialUpdateMode());
+        assertContains(getInsertExecPlan("insert into tpk_autoinc values (1, default, 2)"), "1 | NULL | 2");
+        SemanticException nullError = Assertions.assertThrows(SemanticException.class,
+                () -> getInsertExecPlan("insert into tpk_autoinc values (1, null, 2)"));
+        assertContains(nullError.getMessage(),
+                " `NULL` value is not supported for an AUTO_INCREMENT column: id You can use `default` for an" +
+                        " AUTO INCREMENT column");
 
         // An automatic-partition table with no partition yet: nothing has ever been committed to it, the
         // partitions this load creates start at the initial version and the commit check covers them.
@@ -2231,6 +2314,88 @@ public class InsertPlanTest extends PlanTestBase {
             Assertions.assertTrue(plan.getFragments().stream().noneMatch(PlanFragment::isUseRuntimeAdaptiveDop));
         } finally {
             connectContext.setSessionVariable(original);
+        }
+    }
+
+    @Test
+    public void testInsertTranslatesInDefinitionContext() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE insert_sync_mv_decimal (k INT, d DECIMAL(18,4)) DUPLICATE KEY(k) "
+                + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW insert_sync_mv_decimal_mv AS "
+                + "SELECT k, d * d * d * d AS x FROM insert_sync_mv_decimal WHERE d * d * d * d > 1");
+        SessionVariable variables = connectContext.getSessionVariable();
+        boolean decimalOverflowToDouble = variables.isDecimalOverflowToDouble();
+        try {
+            variables.setDecimalOverflowToDouble(true);
+            ExecPlan plan = UtFrameUtils.getPlanAndFragment(connectContext,
+                    "INSERT INTO insert_sync_mv_decimal SELECT k, d FROM insert_sync_mv_decimal").second;
+            List<ScalarOperator> multiplies = new ArrayList<>();
+            for (ScalarOperator operator : projectedOperators(plan.getPhysicalPlan())) {
+                collectOperators(operator, call -> call instanceof CallOperator
+                        && ((CallOperator) call).getFnName().equalsIgnoreCase("multiply"), multiplies);
+            }
+            Assertions.assertFalse(multiplies.isEmpty());
+            for (ScalarOperator operator : multiplies) {
+                Function fn = ((CallOperator) operator).getFunction();
+                String signature = Arrays.toString(fn.getArgs()) + " -> " + fn.getReturnType();
+                Assertions.assertTrue(fn.getReturnType().isDecimalV3(), signature);
+                Assertions.assertTrue(Arrays.stream(fn.getArgs()).allMatch(Type::isDecimalV3), signature);
+            }
+        } finally {
+            variables.setDecimalOverflowToDouble(decimalOverflowToDouble);
+            starRocksAssert.dropTable("insert_sync_mv_decimal");
+        }
+    }
+
+    @Test
+    public void testInsertComputesStructProjection() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE insert_sync_mv_struct (k INT, st STRUCT<a INT, b VARCHAR(10)>) "
+                + "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW insert_sync_mv_struct_mv AS "
+                + "SELECT k, st.a AS sa FROM insert_sync_mv_struct");
+        try {
+            ExecPlan plan = UtFrameUtils.getPlanAndFragment(connectContext,
+                    "INSERT INTO insert_sync_mv_struct SELECT k, st FROM insert_sync_mv_struct").second;
+            List<ScalarOperator> subfields = new ArrayList<>();
+            for (ScalarOperator operator : projectedOperators(plan.getPhysicalPlan())) {
+                collectOperators(operator, SubfieldOperator.class::isInstance, subfields);
+            }
+            Assertions.assertEquals(1, subfields.size(), subfields.toString());
+            Assertions.assertEquals(List.of("a"), ((SubfieldOperator) subfields.get(0)).getFieldNames());
+            // Queries on the base table still read the field by its name.
+            for (String query : List.of("SELECT st.a FROM insert_sync_mv_struct",
+                    "SELECT k FROM insert_sync_mv_struct WHERE st.a > 0",
+                    "SELECT st.a, count(*) FROM insert_sync_mv_struct GROUP BY st.a")) {
+                Assertions.assertFalse(UtFrameUtils.getFragmentPlan(connectContext, query).isEmpty(), query);
+            }
+        } finally {
+            starRocksAssert.dropTable("insert_sync_mv_struct");
+        }
+    }
+
+    // Every scalar operator that a projection of the plan computes.
+    private static List<ScalarOperator> projectedOperators(OptExpression expression) {
+        List<ScalarOperator> operators = new ArrayList<>();
+        Projection projection = expression.getOp().getProjection();
+        if (projection != null) {
+            operators.addAll(projection.getColumnRefMap().values());
+        }
+        if (expression.getOp() instanceof PhysicalProjectOperator project) {
+            operators.addAll(project.getColumnRefMap().values());
+        }
+        for (OptExpression input : expression.getInputs()) {
+            operators.addAll(projectedOperators(input));
+        }
+        return operators;
+    }
+
+    private static void collectOperators(ScalarOperator operator, Predicate<ScalarOperator> matcher,
+                                         List<ScalarOperator> found) {
+        if (matcher.test(operator)) {
+            found.add(operator);
+        }
+        for (ScalarOperator child : operator.getChildren()) {
+            collectOperators(child, matcher, found);
         }
     }
 }

@@ -15,6 +15,7 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.google.common.collect.ImmutableList;
+import com.starrocks.common.Pair;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
@@ -25,11 +26,17 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.statistic.StatisticUtils;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
@@ -82,9 +89,141 @@ public final class ScanPredicateStatistics {
             return estimator.apply(ImmutableList.of(selectivityPredicate),
                     narrowRemovedPredicateColumns(predicate, selectivityPredicate, statistics));
         }
-        Statistics estimated = estimator.apply(ImmutableList.of(selectivityPredicate), statistics);
-        return selectivityPredicate == predicate ? estimated
-                : keepRemovedPredicateColumnStatistics(predicate, selectivityPredicate, statistics, estimated);
+        if (selectivityPredicate == predicate) {
+            return estimator.apply(ImmutableList.of(selectivityPredicate), statistics);
+        }
+        Statistics estimated = estimator.apply(ImmutableList.of(selectivityPredicate),
+                withHistogramsInRemovedRanges(predicate, selectivityPredicate, statistics));
+        ScalarOperator refinePredicate = withoutFullyAppliedExpressions(predicate, selectivityPredicate, operator);
+        return refinePredicate == null ? estimated
+                : keepRemovedPredicateColumnStatistics(refinePredicate, selectivityPredicate, statistics, estimated);
+    }
+
+    // The scan statistics with each column that both a removed range (column op constant) and a kept conjunct fall on
+    // narrowed to that range, its histogram clipped to it: the row count holds the rows of the range only, so a kept
+    // conjunct (e.g. ts NOT IN (...) next to an applied ts >= ...) takes its share of those, not of the whole table's.
+    // The range dropped the NULLs of the column too. Row count and NDV stay.
+    private static Statistics withHistogramsInRemovedRanges(ScalarOperator predicate, ScalarOperator kept,
+                                                            Statistics scanStatistics) {
+        List<ScalarOperator> keptConjuncts = Utils.extractConjuncts(kept);
+        ColumnRefSet keptColumns = kept.getUsedColumns();
+        Map<ColumnRefOperator, Pair<Double, Double>> ranges = new HashMap<>();
+        for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
+            if (keptConjuncts.contains(conjunct) || !isRange(conjunct)
+                    || !(conjunct.getChild(0) instanceof ColumnRefOperator column) || !keptColumns.contains(column)
+                    || !(conjunct.getChild(1) instanceof ConstantOperator constant)) {
+                continue;
+            }
+            Optional<Double> value =
+                    StatisticUtils.convertStatisticsToDouble(constant.getType(), constant.toString());
+            if (value.isEmpty()) {
+                continue;
+            }
+            // an open end is the closest value inside it, so the rows of the constant itself are clipped
+            Pair<Double, Double> range = switch (((BinaryPredicateOperator) conjunct).getBinaryType()) {
+                case GE -> Pair.create(value.get(), Double.POSITIVE_INFINITY);
+                case GT -> Pair.create(Math.nextUp(value.get()), Double.POSITIVE_INFINITY);
+                case LE -> Pair.create(Double.NEGATIVE_INFINITY, value.get());
+                default -> Pair.create(Double.NEGATIVE_INFINITY, Math.nextDown(value.get()));
+            };
+            ranges.merge(column, range,
+                    (a, b) -> Pair.create(Math.max(a.first, b.first), Math.min(a.second, b.second)));
+        }
+        Statistics.Builder builder = null;
+        for (Map.Entry<ColumnRefOperator, Pair<Double, Double>> entry : ranges.entrySet()) {
+            ColumnRefOperator column = entry.getKey();
+            ColumnStatistic statistic = scanStatistics.getColumnStatistics().get(column);
+            if (statistic == null || statistic.getHistogram() == null) {
+                continue;
+            }
+            double min = Math.max(statistic.getMinValue(), entry.getValue().first);
+            double max = Math.min(statistic.getMaxValue(), entry.getValue().second);
+            if (column.getType().isFixedPointType()) {
+                // the ends an integer column can take: id < 100 ends at 99
+                min = Math.ceil(min);
+                max = Math.floor(max);
+            }
+            if (!(min <= max)) {
+                continue;
+            }
+            Histogram clipped = ScanStatsCombiner.clipHistogram(statistic.getHistogram(), min, max, column.getType());
+            if (builder == null) {
+                builder = Statistics.buildFrom(scanStatistics);
+            }
+            builder.addColumnStatistic(column, ColumnStatistic.buildFrom(statistic).setNullsFraction(0)
+                    .setMinValue(min).setMaxValue(max)
+                    .setHistogram(ScanStatsCombiner.histogramForRows(clipped, scanStatistics.getOutputRowCount(), 0))
+                    .build());
+        }
+        return builder == null ? scanStatistics : builder.build();
+    }
+
+    // The removed conjuncts whose refinement of their columns the estimator can derive, null when none is left:
+    // - a partition expression conjunct the pruner applied exactly (e.g. p * 2 IN (2, 4)) implies no refinement the
+    //   estimator can derive: estimating it only applies a default selectivity again and caps their NDV with it, so it
+    //   is left out;
+    // - a function conjunct with a preimage on the partition columns of a Hive or Hudi scan (e.g. year(p) = 2024) is
+    //   replaced by the range of its preimage (p >= 2024-01-01, p < 2025-01-01), which narrows the column's min/max
+    //   as the function cannot. A preimage that is an OR of ranges (an IN list) is left out like the above: the
+    //   estimator fits the OR to the column's whole min/max and caps its NDV with that, though the gaps between the
+    //   ranges hold no partition the row count counted;
+    // - the function conjuncts a preimage comes from together, removed as a group (year(p) = 2024 and
+    //   quarter(p) = 1), are replaced by that preimage alone (the first quarter's range), like a single one: a member
+    //   of the group has no range of its own that holds what the group keeps.
+    private static ScalarOperator withoutFullyAppliedExpressions(ScalarOperator predicate, ScalarOperator kept,
+                                                                 Operator operator) {
+        List<ScalarOperator> fullyApplied = ScanAppliedConjuncts.fullyAppliedPartitionConjuncts(operator);
+        if (fullyApplied.isEmpty() && !ScanAppliedConjuncts.hasPreimagePieces(operator)) {
+            return predicate;
+        }
+        List<ScalarOperator> keptConjuncts = Utils.extractConjuncts(kept);
+        List<ScalarOperator> predicateConjuncts = Utils.extractConjuncts(predicate);
+        Map<ScalarOperator, ExternalScanPredicates.JointPreimage> groups = new HashMap<>();
+        for (ExternalScanPredicates.JointPreimage joint :
+                ScanAppliedConjuncts.jointPreimagePieces(operator, predicateConjuncts)) {
+            if (joint.inputs().stream().noneMatch(input -> keptConjuncts.contains(input) || groups.containsKey(input))
+                    && predicateConjuncts.containsAll(joint.inputs())) {
+                joint.inputs().forEach(input -> groups.put(input, joint));
+            }
+        }
+        List<ScalarOperator> conjuncts = new ArrayList<>();
+        boolean changed = false;
+        for (ScalarOperator conjunct : predicateConjuncts) {
+            if (keptConjuncts.contains(conjunct)) {
+                conjuncts.add(conjunct);
+                continue;
+            }
+            ExternalScanPredicates.JointPreimage joint = groups.get(conjunct);
+            if (joint != null) {
+                if (joint.pieces().stream().allMatch(ScanPredicateStatistics::isRange)) {
+                    joint.pieces().stream().filter(piece -> !conjuncts.contains(piece)).forEach(conjuncts::add);
+                }
+                changed = true;
+                continue;
+            }
+            List<ScalarOperator> pieces = ScanAppliedConjuncts.preimagePieces(operator, conjunct);
+            if (!pieces.isEmpty()) {
+                if (pieces.stream().allMatch(ScanPredicateStatistics::isRange)) {
+                    pieces.stream().filter(piece -> !conjuncts.contains(piece)).forEach(conjuncts::add);
+                }
+                changed = true;
+            } else if (fullyApplied.contains(conjunct)) {
+                changed = true;
+            } else {
+                conjuncts.add(conjunct);
+            }
+        }
+        if (!changed) {
+            return predicate;
+        }
+        if (conjuncts.stream().allMatch(keptConjuncts::contains)) {
+            return null;
+        }
+        return Utils.compoundAnd(conjuncts);
+    }
+
+    private static boolean isRange(ScalarOperator conjunct) {
+        return conjunct instanceof BinaryPredicateOperator binary && binary.getBinaryType().isRange();
     }
 
     /**

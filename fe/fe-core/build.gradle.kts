@@ -22,6 +22,11 @@ plugins {
     id("com.baidu.jprotobuf") version "1.2.1"
 }
 
+val kuduDependencyScope = providers.gradleProperty("kudu.dependency.scope").orElse("compile").get()
+require(kuduDependencyScope in setOf("compile", "provided")) {
+    "kudu.dependency.scope must be compile or provided"
+}
+
 java {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
@@ -227,9 +232,6 @@ dependencies {
     // Registers Parquet with Iceberg's InternalData: format-version 4 manifests are Parquet files.
     implementation("org.apache.iceberg:iceberg-parquet")
     implementation("org.apache.ivy:ivy")
-    implementation("org.apache.kudu:kudu-client") {
-        exclude(group = "io.netty", module = "netty-handler")
-    }
     implementation("org.apache.logging.log4j:log4j-1.2-api")
     implementation("org.apache.logging.log4j:log4j-api")
     implementation("org.apache.logging.log4j:log4j-core")
@@ -306,10 +308,12 @@ dependencies {
     // for HangingTestWatchdog, a TestExecutionListener
     testImplementation("org.junit.platform:junit-platform-launcher")
     implementation("org.mariadb.jdbc:mariadb-java-client")
-    testImplementation("org.mockito:mockito-inline:4.11.0")
-    // Force ByteBuddy 1.14.9+ for Java 21 class file format support
-    testImplementation("net.bytebuddy:byte-buddy:1.14.9")
-    testImplementation("net.bytebuddy:byte-buddy-agent:1.14.9")
+    // Keep in step with mockito.version and bytebuddy.version in fe/pom.xml. Mockito 5 makes the inline mock maker
+    // the default, so mockito-inline is no longer needed, and its jar can be loaded as a -javaagent (see jvmArgs below).
+    testImplementation("org.mockito:mockito-core:5.23.0")
+    // Mockito 5's Byte Buddy reads Java 21 class files; pin both artifacts to the version mockito-core declares
+    testImplementation("net.bytebuddy:byte-buddy:1.17.7")
+    testImplementation("net.bytebuddy:byte-buddy-agent:1.17.7")
     testImplementation("org.openjdk.jmh:jmh-core:1.37")
     testImplementation("org.openjdk.jmh:jmh-generator-annprocess:1.37")
     implementation("org.owasp.encoder:encoder")
@@ -337,6 +341,20 @@ dependencies {
     implementation("com.github.vertical-blank:sql-formatter:2.0.4")
     implementation("at.yawk.lz4:lz4-java")
     // dependency sync end
+
+    // Keep this outside the sync block so the optional runtime dependency is preserved.
+    val kuduClient = "org.apache.kudu:kudu-client:${project.ext["kudu.version"]}"
+    compileOnly(kuduClient) {
+        exclude(group = "io.netty", module = "netty-handler")
+    }
+    testImplementation(kuduClient) {
+        exclude(group = "io.netty", module = "netty-handler")
+    }
+    if (kuduDependencyScope == "compile") {
+        runtimeOnly(kuduClient) {
+            exclude(group = "io.netty", module = "netty-handler")
+        }
+    }
 
     // extra dependencies pom.xml does not have
     implementation("com.starrocks:jprotobuf-starrocks:${project.ext["jprotobuf-starrocks.version"]}")
@@ -560,6 +578,8 @@ tasks.named<ProcessResources>("processTestResources") {
 // Configure test task
 tasks.test {
     useJUnitPlatform()
+    // Isolated-classloader tests need the application classpath, not the Gradle worker JAR.
+    systemProperty("starrocks.test.class.path", classpath.asPath)
     maxParallelForks = (project.findProperty("fe_ut_parallel") as String? ?: "16").toInt()
 
     // Don't reuse JVM processes for tests
@@ -612,12 +632,14 @@ tasks.test {
         .orNull
         ?.let { systemProperty("starrocks.ut.exit.dump.dir", it) }
 
-    // Add JMockit Java agent to JVM arguments
+    // Add the JMockit and Mockito Java agents to JVM arguments, as the Maven surefire argLine does
     val jmockitPath = configurations.testCompileClasspath.get().find { it.name.contains("jmockit") }?.absolutePath
+    val mockitoPath = configurations.testCompileClasspath.get().find { it.name.startsWith("mockito-core") }?.absolutePath
     jvmArgs(
         "-Djdk.attach.allowAttachSelf",
         "-Duser.timezone=Asia/Shanghai",
         "-javaagent:${jmockitPath}",
+        "-javaagent:${mockitoPath}",
         // JIT tuning to match Maven surefire config
         "-XX:TieredStopAtLevel=1",
         "-XX:CICompilerCount=1",

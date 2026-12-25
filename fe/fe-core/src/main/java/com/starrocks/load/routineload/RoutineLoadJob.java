@@ -90,6 +90,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.LoadPlanner;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.ast.ColumnSeparator;
 import com.starrocks.sql.ast.CreateRoutineLoadStmt;
 import com.starrocks.sql.ast.ImportColumnDesc;
@@ -1087,11 +1088,11 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         StreamLoadMgr streamLoadManager = GlobalStateMgr.getCurrentState().getStreamLoadMgr();
         TExecPlanFragmentParams planParams = null;
         StreamLoadTask streamLoadTask;
-        Locker locker = new Locker();
-        locker.lockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ);
+        StreamLoadInfo info = StreamLoadInfo.fromRoutineLoadJob(this);
+        info.setTxnId(txnId);
+        PlannerMetaLocker locker = Load.lockTablesToPlan(db, (OlapTable) table, info.getColumnExprDescs(),
+                info.getWhereExpr(), -1);
         try {
-            StreamLoadInfo info = StreamLoadInfo.fromRoutineLoadJob(this);
-            info.setTxnId(txnId);
 
             Coordinator coord = null;
             if (Config.enable_pipeline_routine_load && beId != RoutineLoadTaskInfo.INVALID_BE_ID) {
@@ -1159,6 +1160,16 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
 
             planParams.query_options.setLoad_job_type(TLoadJobType.ROUTINE_LOAD);
 
+            // Look up the txn before registering anything for the task: nothing unregisters what a failed plan
+            // registered, so a query registered before this check would keep its coordinator in QeProcessorImpl until
+            // the FE restarts. OlapTableSink found the txn while planning, but it can be gone by now: aborted, e.g. by
+            // its timeout while plan waited for the table lock, then removed by LoadLabelCleaner.
+            TransactionState txnState =
+                    GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getTransactionState(db.getId(), txnId);
+            if (txnState == null) {
+                throw new StarRocksException("txn does not exist: " + txnId);
+            }
+
             // Register the task only after planning succeeded, so a plan failure (schema change in
             // flight, no available replica, pinned BE unavailable, ...) does not leave an orphan
             // StreamLoadTask registered in StreamLoadMgr.
@@ -1172,17 +1183,11 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
 
             QeProcessorImpl.INSTANCE.registerQuery(loadId, coord);
 
-            TransactionState txnState =
-                    GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getTransactionState(db.getId(), txnId);
-            if (txnState == null) {
-                throw new StarRocksException("txn does not exist: " + txnId);
-            }
-
             planParams.setImport_label(txnState.getLabel());
             planParams.setDb_name(db.getFullName());
             planParams.setLoad_job_id(txnId);
         } finally {
-            locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ);
+            locker.unlock();
         }
 
         // Register the task after releasing the table lock. addLoadTask waits for the StreamLoadMgr write lock, whose

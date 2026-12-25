@@ -1,0 +1,136 @@
+-- name: test_iceberg_sink_filtered_rows_cleanup
+shell: ${storage_cli} mkdir ${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/src > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/invalid_int.csv ${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/src/ > /dev/null
+-- result:
+0
+
+-- !result
+function: create_catalog("ice_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database ice_${uuid0}.db_${uuid0} properties ("location" = "${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/db_${uuid0}");
+-- result:
+-- !result
+create table ice_${uuid0}.db_${uuid0}.t1_${uuid0} (k1 int);
+-- result:
+-- !result
+insert into ice_${uuid0}.db_${uuid0}.t1_${uuid0} properties ("strict_mode" = "true", "max_filter_ratio" = "0")
+select $2 from files(
+    "path" = "${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/src/*",
+    "format" = "csv",
+    "auto_detect_sample_rows" = "1",
+    "csv.column_separator" = "\\x01",
+    "csv.row_delimiter" = "\n",
+    ${storage_props}
+    );
+-- result:
+[REGEX].*Insert has filtered data.*
+-- !result
+shell: ${storage_cli} ls ${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/db_${uuid0}/t1_${uuid0}/data/ 2>/dev/null | grep -c 'parquet$' || true
+-- result:
+0
+0
+-- !result
+insert into ice_${uuid0}.db_${uuid0}.t1_${uuid0} properties ("strict_mode" = "true", "max_filter_ratio" = "0.7")
+select $2 from files(
+    "path" = "${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/src/*",
+    "format" = "csv",
+    "auto_detect_sample_rows" = "1",
+    "csv.column_separator" = "\\x01",
+    "csv.row_delimiter" = "\n",
+    ${storage_props}
+    );
+-- result:
+-- !result
+shell: ${storage_cli} ls ${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/db_${uuid0}/t1_${uuid0}/data/ 2>/dev/null | grep -c 'parquet$' || true
+-- result:
+0
+1
+-- !result
+select * from ice_${uuid0}.db_${uuid0}.t1_${uuid0};
+-- result:
+2
+None
+-- !result
+CLEANUP {
+drop table if exists ice_${uuid0}.db_${uuid0}.t1_${uuid0} force;
+drop database if exists ice_${uuid0}.db_${uuid0} force;
+drop catalog if exists ice_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_external_sink_filtered_cleanup/${uuid0} > /dev/null || true
+} END CLEANUP
+
+-- name: test_hive_sink_filtered_rows_cleanup
+shell: ${storage_cli} mkdir ${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/src > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/invalid_int.csv ${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/src/ > /dev/null
+-- result:
+0
+
+-- !result
+function: create_catalog("hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database hive_${uuid0}.db_${uuid0} properties ("location" = "${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/db_${uuid0}.db");
+-- result:
+-- !result
+create table hive_${uuid0}.db_${uuid0}.t1_${uuid0} (k1 int);
+-- result:
+-- !result
+insert into hive_${uuid0}.db_${uuid0}.t1_${uuid0} properties ("strict_mode" = "true", "max_filter_ratio" = "0")
+select $2 from files(
+    "path" = "${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/src/*",
+    "format" = "csv",
+    "auto_detect_sample_rows" = "1",
+    "csv.column_separator" = "\\x01",
+    "csv.row_delimiter" = "\n",
+    ${storage_props}
+    );
+-- result:
+[REGEX].*Insert has filtered data.*
+-- !result
+refresh external table hive_${uuid0}.db_${uuid0}.t1_${uuid0};
+-- result:
+-- !result
+select count(*) from hive_${uuid0}.db_${uuid0}.t1_${uuid0};
+-- result:
+0
+-- !result
+shell: ${storage_cli} ls ${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/db_${uuid0}.db/ 2>/dev/null | grep -v '/$' | wc -l
+-- result:
+0
+0
+-- !result
+insert into hive_${uuid0}.db_${uuid0}.t1_${uuid0} properties ("strict_mode" = "true", "max_filter_ratio" = "0.7")
+select $2 from files(
+    "path" = "${storage_root}/test_external_sink_filtered_cleanup/${uuid0}/src/*",
+    "format" = "csv",
+    "auto_detect_sample_rows" = "1",
+    "csv.column_separator" = "\\x01",
+    "csv.row_delimiter" = "\n",
+    ${storage_props}
+    );
+-- result:
+-- !result
+refresh external table hive_${uuid0}.db_${uuid0}.t1_${uuid0};
+-- result:
+-- !result
+select * from hive_${uuid0}.db_${uuid0}.t1_${uuid0};
+-- result:
+2
+None
+-- !result
+CLEANUP {
+drop table if exists hive_${uuid0}.db_${uuid0}.t1_${uuid0} force;
+drop database if exists hive_${uuid0}.db_${uuid0} force;
+drop catalog if exists hive_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_external_sink_filtered_cleanup/${uuid0} > /dev/null || true
+} END CLEANUP

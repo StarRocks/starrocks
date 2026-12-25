@@ -205,7 +205,7 @@ TEST_F(InvertedIndexFallbackPredicateTest, inherits_wrapped_attributes) {
     EXPECT_EQ(7u, pred.column_id());
 }
 
-// Calling seek_inverted_index on a fallback wrapper is a programming error:
+// Reading the index for a fallback wrapper is a programming error:
 // fallback predicates already carry their pre-loaded segment bitmap.
 TEST_F(InvertedIndexFallbackPredicateTest, seek_inverted_index_is_rejected) {
     std::unique_ptr<ColumnExprPredicate> wrapped(make_wrapped());
@@ -214,7 +214,7 @@ TEST_F(InvertedIndexFallbackPredicateTest, seek_inverted_index_is_rejected) {
     InvertedIndexFallbackPredicate pred(wrapped.get(), std::move(bitmap), &rowids);
 
     roaring::Roaring out;
-    auto st = pred.seek_inverted_index("c0", /*iterator=*/nullptr, &out);
+    auto st = pred.narrow_by_inverted_index("c0", /*iterator=*/nullptr, &out).status();
     EXPECT_FALSE(st.ok());
     EXPECT_TRUE(st.is_internal_error());
 }
@@ -255,7 +255,7 @@ TEST_F(InvertedIndexFallbackPredicateTest, evaluate_treats_bitmap_as_true_set) {
 // significantly heavier than the surface it would cover. End-to-end coverage of
 // that path -- including that a negated MATCH inside an OR excludes NULL rows --
 // plus the SegmentIterator::do_get_next() branches that flip on
-// _inverted_index_ctx->has_fallback_predicates, comes from the SQL-tester
+// InvertedIndexEvaluator::fallback_rowids(), comes from the SQL-tester
 // integration suite under test/sql/test_inverted_index.
 
 class OrMatchFallbackVisitorTest : public ::testing::Test {
@@ -358,8 +358,23 @@ TEST(ChooseInvertedIndexQueryTypeTest, all_branches) {
     EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "中_文").has_value());
     EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "a_b%c").has_value());
 
+    // LIKE's escape character: '\%' is a literal '%', which the index would read as a wildcard
+    EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "%50\\%%").has_value());
+    EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "back\\\\slash").has_value());
+    EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "a\\b").has_value());
+    // MATCH has no escape character: a backslash is literal there
+    EXPECT_EQ(QT::MATCH_WILDCARD_QUERY,
+              choose_inverted_index_query_type(false, true, TExprOpcode::MATCH, "%50\\%%").value());
+
     EXPECT_EQ(QT::MATCH_WILDCARD_QUERY, choose_inverted_index_query_type(true, false, IGN, "foo%bar").value());
     EXPECT_EQ(QT::EQUAL_QUERY, choose_inverted_index_query_type(true, false, IGN, "foobar").value());
+
+    // A MATCH pattern with '_' goes to the wildcard lookup; MATCH_ANY / MATCH_ALL keep their own.
+    EXPECT_EQ(QT::MATCH_WILDCARD_QUERY,
+              choose_inverted_index_query_type(false, true, TExprOpcode::MATCH, "c_che").value());
+    EXPECT_EQ(QT::EQUAL_QUERY, choose_inverted_index_query_type(false, true, TExprOpcode::MATCH, "cache").value());
+    EXPECT_EQ(QT::MATCH_ANY_QUERY,
+              choose_inverted_index_query_type(false, true, TExprOpcode::MATCH_ANY, "c_che").value());
 }
 
 namespace {

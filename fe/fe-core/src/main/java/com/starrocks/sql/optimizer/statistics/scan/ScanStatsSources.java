@@ -15,15 +15,17 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.common.Pair;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 
 import java.util.Map;
 import java.util.function.Supplier;
 
 /**
- * The places the statistics of an external table scan can come from (layer 2). Each method reads one source and
- * answers only what that source knows; it decides nothing about which source to use (that is the
- * {@link ScanStatsPolicy}) and does not combine sources (that is {@link ScanStatsCombiner}).
+ * The places the statistics of an external table scan can come from (layer 2). Each method reads one source, or
+ * derives one estimate from a source (the per-partition ANALYZE rows), and answers only what that source knows; it
+ * decides nothing about which source to use (that is the {@link ScanStatsPolicy}) and does not combine sources
+ * (that is {@link ScanStatsCombiner}).
  */
 public interface ScanStatsSources {
     /**
@@ -31,6 +33,14 @@ public interface ScanStatsSources {
      * when the statistics storage is not available.
      */
     Statistics analyzed(ScanStatsRequest request);
+
+    /**
+     * When the whole-table ANALYZE statistics of each requested column were collected (epoch millis), from the same
+     * cached statistics {@link #analyzed} reads; a column whose time is not known is left out.
+     */
+    default Map<ColumnRefOperator, Long> analyzedAtMillis(ScanStatsRequest request) {
+        return Map.of();
+    }
 
     /**
      * Statistics the table format computes from its own metadata for the scan (files, manifests, partitions,
@@ -44,6 +54,22 @@ public interface ScanStatsSources {
      */
     default ScanStatsPlan fileMetadata(ScanStatsRequest request) {
         return null;
+    }
+
+    /**
+     * The row count of the scan from the format's table-level metadata only (a partition summary or the manifest
+     * list), with the partition conjuncts it applies; null when the format has none or it cannot answer this scan.
+     */
+    default Statistics metadataCount(ScanStatsRequest request) {
+        return null;
+    }
+
+    /**
+     * The planning budget of the scan's file-level metadata source in milliseconds: 0 turns the source off, a
+     * negative value sets no limit. A format with a file-level source overrides this with its own configuration.
+     */
+    default long fileSourceBudgetMs(ScanStatsRequest request) {
+        return 0;
     }
 
 
@@ -62,9 +88,4 @@ public interface ScanStatsSources {
      */
     PartitionRowsEstimate analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
                                  Supplier<Map<String, Pair<Double, Double>>> partitionSourceColumnRanges);
-
-    /**
-     * Whether the table's statistics must come from ANALYZE only (the statistics blacklist).
-     */
-    boolean isMetadataStatisticsBlocked(ScanStatsRequest request);
 }

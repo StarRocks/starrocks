@@ -152,7 +152,8 @@ Status HorizontalCompactionTask::execute(CancelFunc cancel_func, ThreadPool* flu
 
     // Built once: only the encode-and-compare depends on the chunk.
     std::optional<PrimaryKeyRangeFilter> pk_range_filter;
-    if (_context->is_unshare && _tablet_schema->has_separate_sort_key()) {
+    if (_context->is_unshare && _tablet_schema->keys_type() == KeysType::PRIMARY_KEYS &&
+        _tablet_schema->has_separate_sort_key()) {
         ASSIGN_OR_RETURN(pk_range_filter, PrimaryKeyRangeFilter::create(_tablet.metadata()->range(), _tablet_schema));
     }
 
@@ -269,7 +270,7 @@ Status HorizontalCompactionTask::execute(CancelFunc cancel_func, ThreadPool* flu
         SCOPED_RAW_TIMER(&_context->stats->txn_log_write_ns);
         RETURN_IF_ERROR(_tablet.tablet_manager()->put_txn_log(txn_log));
     }
-    if (config::enable_tablet_write_log) {
+    if (config::enable_tablet_write_log || _context->enable_tablet_write_log) {
         SCOPED_RAW_TIMER(&_context->stats->tablet_write_log_ns);
         int64_t begin_time = _context->start_time.load(std::memory_order_relaxed) * 1000; // Convert to ms
         int64_t finish_time = UnixMillis();
@@ -302,7 +303,6 @@ StatusOr<int32_t> HorizontalCompactionTask::calculate_chunk_size() {
     int64_t total_mem_footprint = 0;
     int64_t held_segments_bytes = 0;
     for (auto& rowset : _input_rowsets) {
-        total_num_rows += rowset->num_rows();
         // This pass only touches segment footers and column indexes, never column data, so the
         // data cache stays off. With hold_segments the read pass in execute() reuses the Segment
         // objects held on the Rowset instance, so the shared metadata cache is not filled — that
@@ -318,6 +318,7 @@ StatusOr<int32_t> HorizontalCompactionTask::calculate_chunk_size() {
                                    .hold_segments = _hold_input_segments,
                                    .remote_read = remote_read_context()};
         ASSIGN_OR_RETURN(auto segments, rowset->segments(lake_io_opts));
+        total_num_rows += num_rows_for_chunk_size(*rowset, segments);
         // Ask the rowset what it actually pins rather than re-measuring the vector: a rowset that
         // could not hold (segment-range / partial compaction) or that has given holding up reports
         // zero, and one whose held set is still pinned by the get_segments_checked() memo after a
@@ -332,9 +333,11 @@ StatusOr<int32_t> HorizontalCompactionTask::calculate_chunk_size() {
                              << _tablet.id() << ", rowset: " << rowset->id();
                 continue;
             }
-            for (size_t i = 0; i < segment->num_columns(); ++i) {
-                auto uid = _tablet_schema->column(i).unique_id();
-                const auto* column_reader = segment->column_with_uid(uid);
+            // Walk the output schema and look each column's reader up by unique id. The segment's readers
+            // follow its rowset's own schema, so after a fast DROP COLUMN an older segment has more readers
+            // than the output schema has columns.
+            for (const auto& column : _tablet_schema->columns()) {
+                const auto* column_reader = segment->column_with_uid(column.unique_id());
                 if (column_reader == nullptr) {
                     continue;
                 }

@@ -1,0 +1,136 @@
+-- name: test_native_geo_insert_values
+CREATE DATABASE native_geo_insert_values_${uuid0};
+-- result:
+-- !result
+USE native_geo_insert_values_${uuid0};
+-- result:
+-- !result
+CREATE TABLE locations_${uuid0} (
+    id BIGINT NOT NULL, location GEOGRAPHY NULL DEFAULT NULL, shape GEOMETRY('EPSG:03857') NULL,
+    location_implicit GEOGRAPHY NULL, shape_default GEOMETRY('EPSG:03857') NULL DEFAULT NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+-- result:
+-- !result
+INSERT INTO locations_${uuid0} VALUES
+    (1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (1000 2000)', 'EPSG:03857'), NULL, NULL);
+-- result:
+-- !result
+INSERT INTO locations_${uuid0} (id, location, shape) VALUES
+    (2, NULL, ST_GeomFromText('LINESTRING (1 2, 3 4)', 'EPSG:03857')),
+    (3, ST_GeogFromText('LINESTRING (1 2, 3 4)'), NULL),
+    (4, ST_GeogFromText('POLYGON ((0 0, 4 0, 4 4, 0 0))'), ST_GeomFromText('POLYGON ((0 0, 4 0, 4 4, 0 0))', 'EPSG:03857')),
+    (6, ST_GeogFromText('MULTIPOINT ((1 2), (3 4))'), ST_GeomFromText('MULTIPOINT ((1 2), (3 4))', 'EPSG:03857')),
+    (7, ST_GeogFromText('MULTILINESTRING ((1 2, 3 4))'), ST_GeomFromText('MULTILINESTRING ((1 2, 3 4))', 'EPSG:03857')),
+    (8, ST_GeogFromText('MULTIPOLYGON (((0 0, 4 0, 4 4, 0 0)))'),
+        ST_GeomFromText('MULTIPOLYGON (((0 0, 4 0, 4 4, 0 0)))', 'EPSG:03857')),
+    (9, ST_GeogFromText('GEOMETRYCOLLECTION (POINT EMPTY, POINT (1 2))'),
+        ST_GeomFromText('GEOMETRYCOLLECTION (POINT EMPTY, POINT (1 2))', 'EPSG:03857')),
+    (10, ST_GeogFromText('POINT EMPTY'), ST_GeomFromText('LINESTRING EMPTY', 'EPSG:03857'));
+-- result:
+-- !result
+INSERT INTO locations_${uuid0} VALUES (11, DEFAULT, DEFAULT, DEFAULT, DEFAULT), (12, NULL, NULL, NULL, NULL);
+-- result:
+-- !result
+INSERT INTO locations_${uuid0} (shape_default, id, shape, location_implicit, location) VALUES
+    (ST_GeomFromText('POINT (3 4)', 'EPSG:03857'), 13, DEFAULT, ST_GeogFromText('POINT (3 4)'), NULL),
+    (NULL, 17, NULL, NULL, DEFAULT);
+-- result:
+-- !result
+INSERT INTO locations_${uuid0} (id) VALUES (14);
+-- result:
+-- !result
+INSERT INTO locations_${uuid0} (id, location, shape) VALUES
+    (15, ST_GeogFromWKB(X'00000000013FF00000000000004000000000000000'),
+        ST_GeomFromWKB(X'01010000000000000000408F400000000000409F40', 'EPSG:03857')),
+    (16, ST_GeogFromText('bad WKT'), ST_GeomFromWKB(X'00', 'EPSG:03857'));
+-- result:
+-- !result
+INSERT INTO locations_${uuid0} VALUES
+    (18, DEFAULT, DEFAULT, DEFAULT, DEFAULT),
+    (19, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (1000 2000)', 'EpSg:03857'),
+        ST_GeogFromText('POINT (3 4)'), ST_GeomFromText('POINT (3 4)', 'EpSg:03857'));
+-- result:
+-- !result
+INSERT INTO locations_${uuid0} VALUES
+    (20, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (1000 2000)', 'EpSg:03857'),
+        ST_GeogFromText('POINT (3 4)'), ST_GeomFromText('POINT (3 4)', 'EpSg:03857')),
+    (21, DEFAULT, DEFAULT, DEFAULT, DEFAULT);
+-- result:
+-- !result
+function: assert_query_error_contains("INSERT INTO locations_${uuid0} (id, shape) VALUES (23, ST_GeomFromText('POINT (1 2)', 'epsg:3857'))", "from GEOMETRY('EPSG:3857') to GEOMETRY('EPSG:03857')")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("INSERT INTO locations_${uuid0} (id, location, shape) VALUES (31, ST_GeogFromText('POINT (1 2)'), DEFAULT), (32, ST_GeogFromText(CONCAT('POINT (', ST_X(ST_GeogFromText('LINESTRING (1 2, 3 4)')), ' 2)')), DEFAULT)", "ST_X requires a non-empty POINT GEOGRAPHY backend")
+-- result:
+None
+-- !result
+[ORDER]SELECT id, ST_AsText(location), ST_AsText(shape), ST_AsText(location_implicit), ST_AsText(shape_default)
+    FROM locations_${uuid0} ORDER BY id;
+-- result:
+1	POINT (1 2)	POINT (1000 2000)	None	None
+2	None	LINESTRING (1 2, 3 4)	None	None
+3	LINESTRING (1 2, 3 4)	None	None	None
+4	POLYGON ((0 0, 4 0, 4 4, 0 0))	POLYGON ((0 0, 4 0, 4 4, 0 0))	None	None
+6	MULTIPOINT ((1 2), (3 4))	MULTIPOINT ((1 2), (3 4))	None	None
+7	MULTILINESTRING ((1 2, 3 4))	MULTILINESTRING ((1 2, 3 4))	None	None
+8	MULTIPOLYGON (((0 0, 4 0, 4 4, 0 0)))	MULTIPOLYGON (((0 0, 4 0, 4 4, 0 0)))	None	None
+9	GEOMETRYCOLLECTION (POINT EMPTY, POINT (1 2))	GEOMETRYCOLLECTION (POINT EMPTY, POINT (1 2))	None	None
+10	POINT EMPTY	LINESTRING EMPTY	None	None
+11	None	None	None	None
+12	None	None	None	None
+13	None	None	POINT (3 4)	POINT (3 4)
+14	None	None	None	None
+15	POINT (1 2)	POINT (1000 2000)	None	None
+16	None	None	None	None
+17	None	None	None	None
+18	None	None	None	None
+19	POINT (1 2)	POINT (1000 2000)	POINT (3 4)	POINT (3 4)
+20	POINT (1 2)	POINT (1000 2000)	POINT (3 4)	POINT (3 4)
+21	None	None	None	None
+-- !result
+[ORDER]SELECT id, location IS NULL, shape IS NULL, location_implicit IS NULL, shape_default IS NULL,
+    HEX(ST_AsBinary(location)), HEX(ST_AsBinary(shape)), HEX(ST_AsBinary(location_implicit)),
+    HEX(ST_AsBinary(shape_default)), ST_SRID(shape), ST_SRID(shape_default)
+    FROM locations_${uuid0} WHERE id IN (1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21) ORDER BY id;
+-- result:
+1	0	0	1	1	0101000000000000000000F03F0000000000000040	01010000000000000000408F400000000000409F40	None	None	3857	None
+10	0	0	1	1	0101000000000000000000F87F000000000000F87F	010200000000000000	None	None	3857	None
+11	1	1	1	1	None	None	None	None	None	None
+12	1	1	1	1	None	None	None	None	None	None
+13	1	1	0	0	None	None	010100000000000000000008400000000000001040	010100000000000000000008400000000000001040	None	3857
+14	1	1	1	1	None	None	None	None	None	None
+15	0	0	1	1	0101000000000000000000F03F0000000000000040	01010000000000000000408F400000000000409F40	None	None	3857	None
+16	1	1	1	1	None	None	None	None	None	None
+17	1	1	1	1	None	None	None	None	None	None
+18	1	1	1	1	None	None	None	None	None	None
+19	0	0	0	0	0101000000000000000000F03F0000000000000040	01010000000000000000408F400000000000409F40	010100000000000000000008400000000000001040	010100000000000000000008400000000000001040	3857	3857
+20	0	0	0	0	0101000000000000000000F03F0000000000000040	01010000000000000000408F400000000000409F40	010100000000000000000008400000000000001040	010100000000000000000008400000000000001040	3857	3857
+21	1	1	1	1	None	None	None	None	None	None
+-- !result
+CREATE TABLE geo_crs_${uuid0} (
+    id BIGINT NOT NULL, projected GEOMETRY('EPSG:3857') NULL,
+    padded GEOMETRY('EpSg:03857') NULL, local_shape GEOMETRY('Local:City') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+-- result:
+-- !result
+INSERT INTO geo_crs_${uuid0} VALUES
+    (1, ST_GeomFromText('POINT (1000 2000)', 'EPSG:3857'),
+        ST_GeomFromWKB(X'01010000000000000000408F400000000000409F40', 'EPSG:03857'),
+        ST_GeomFromText('POINT (3 4)', 'LOCAL:CITY')),
+    (2, ST_GeomFromText('POINT (1000 2000)', 'epsg:3857'),
+        ST_GeomFromWKB(X'01010000000000000000408F400000000000409F40', 'EpSg:03857'),
+        ST_GeomFromText('POINT (3 4)', 'local:city'));
+-- result:
+-- !result
+[ORDER]SELECT id, ST_AsText(projected), ST_AsText(padded), ST_AsText(local_shape),
+    HEX(ST_AsBinary(projected)), HEX(ST_AsBinary(padded)), HEX(ST_AsBinary(local_shape)),
+    ST_SRID(projected), ST_SRID(padded), ST_SRID(local_shape)
+    FROM geo_crs_${uuid0} ORDER BY id;
+-- result:
+1	POINT (1000 2000)	POINT (1000 2000)	POINT (3 4)	01010000000000000000408F400000000000409F40	01010000000000000000408F400000000000409F40	010100000000000000000008400000000000001040	3857	3857	None
+2	POINT (1000 2000)	POINT (1000 2000)	POINT (3 4)	01010000000000000000408F400000000000409F40	01010000000000000000408F400000000000409F40	010100000000000000000008400000000000001040	3857	3857	None
+-- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.native_geo_insert_values_${uuid0} FORCE;
+} END CLEANUP

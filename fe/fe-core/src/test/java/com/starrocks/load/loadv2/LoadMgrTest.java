@@ -39,6 +39,9 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.metric.LongCounterMetric;
+import com.starrocks.metric.Metric.MetricUnit;
+import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
@@ -47,6 +50,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.BrokerDesc;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Expectations;
 import mockit.Injectable;
 import mockit.Mocked;
 import org.junit.jupiter.api.AfterEach;
@@ -317,6 +321,121 @@ public class LoadMgrTest {
             Deencapsulation.invoke(loadMgr, "addLoadJob", job);
         }
         return loadMgr;
+    }
+
+    // One expired job cannot be removed. The round goes on with the other jobs and counts the failure once. The job
+    // that failed has left idToLoadJob and keeps its label entry, as it did when its failure ended the round.
+    @Test
+    public void testRemoveOldLoadJobGoesOnAfterOneJobFails(@Mocked GlobalStateMgr globalStateMgr,
+                                                           @Mocked WarehouseManager warehouseMgr) throws Exception {
+        int origLabelKeepMaxSecond = Config.label_keep_max_second;
+        boolean savedHasInit = MetricRepo.hasInit;
+        LongCounterMetric savedCounter = MetricRepo.COUNTER_LOAD_CLEANUP_FAILED;
+        MetricRepo.COUNTER_LOAD_CLEANUP_FAILED = new LongCounterMetric("cleanup_failed_total", MetricUnit.OPERATIONS, "test");
+        MetricRepo.hasInit = true;
+        // every finished job is expired
+        Config.label_keep_max_second = -1;
+        try {
+            loadManager = newLoadMgrWithFinishedJobs(System.currentTimeMillis(), 4);
+            Map<Long, LoadJob> idToLoadJob = Deencapsulation.getField(loadManager, "idToLoadJob");
+            LoadJob failing = idToLoadJob.get(2L);
+            failRemovalOf(loadManager, failing);
+
+            loadManager.removeOldLoadJob();
+
+            Assertions.assertTrue(idToLoadJob.isEmpty());
+            Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToLoadJobs =
+                    Deencapsulation.getField(loadManager, "dbIdToLabelToLoadJobs");
+            Map<String, List<LoadJob>> labelToLoadJobs = dbIdToLabelToLoadJobs.get(1L);
+            Assertions.assertEquals(Set.of("lh_job2"), labelToLoadJobs.keySet());
+            Assertions.assertEquals(List.of(failing), labelToLoadJobs.get("lh_job2"));
+            Assertions.assertEquals(1L, MetricRepo.COUNTER_LOAD_CLEANUP_FAILED.getValue().longValue());
+        } finally {
+            Config.label_keep_max_second = origLabelKeepMaxSecond;
+            MetricRepo.hasInit = savedHasInit;
+            MetricRepo.COUNTER_LOAD_CLEANUP_FAILED = savedCounter;
+        }
+    }
+
+    // A job whose removal fails has left idToLoadJob all the same, so it uses up its share of the jobs to remove by
+    // count. Otherwise every failure would remove one more job that label_keep_max_num allows to stay.
+    @Test
+    public void testFailedLoadJobCountsAgainstRemovalQuota(@Mocked GlobalStateMgr globalStateMgr,
+                                                           @Mocked WarehouseManager warehouseMgr) throws Exception {
+        int origLabelKeepMaxSecond = Config.label_keep_max_second;
+        int origLabelKeepMaxNum = Config.label_keep_max_num;
+        boolean savedHasInit = MetricRepo.hasInit;
+        LongCounterMetric savedCounter = MetricRepo.COUNTER_LOAD_CLEANUP_FAILED;
+        MetricRepo.COUNTER_LOAD_CLEANUP_FAILED = new LongCounterMetric("cleanup_failed_total", MetricUnit.OPERATIONS, "test");
+        MetricRepo.hasInit = true;
+        // none of the jobs is old enough, and the count allows for two fewer than there are
+        Config.label_keep_max_second = 3600;
+        Config.label_keep_max_num = 4;
+        try {
+            // six finished jobs, the oldest finished 6 s ago: the two to remove are jobs 1 and 2
+            loadManager = newLoadMgrWithFinishedJobs(System.currentTimeMillis(), 6);
+            Map<Long, LoadJob> idToLoadJob = Deencapsulation.getField(loadManager, "idToLoadJob");
+            failRemovalOf(loadManager, idToLoadJob.get(1L));
+
+            loadManager.removeOldLoadJob();
+
+            // exactly two have left idToLoadJob: the one that failed and the one after it
+            Assertions.assertEquals(Set.of(3L, 4L, 5L, 6L), idToLoadJob.keySet());
+            Assertions.assertEquals(1L, MetricRepo.COUNTER_LOAD_CLEANUP_FAILED.getValue().longValue());
+        } finally {
+            Config.label_keep_max_second = origLabelKeepMaxSecond;
+            Config.label_keep_max_num = origLabelKeepMaxNum;
+            MetricRepo.hasInit = savedHasInit;
+            MetricRepo.COUNTER_LOAD_CLEANUP_FAILED = savedCounter;
+        }
+    }
+
+    // The checkpoint worker removes the old jobs of a throwaway copy of the state. A failure there is not reported:
+    // the serving LoadMgr still holds the jobs and counts its own failures.
+    @Test
+    public void testLoadCleanupFailureOnCheckpointThreadIsNotCounted(@Mocked GlobalStateMgr globalStateMgr,
+                                                                     @Mocked WarehouseManager warehouseMgr)
+            throws Exception {
+        int origLabelKeepMaxSecond = Config.label_keep_max_second;
+        boolean savedHasInit = MetricRepo.hasInit;
+        LongCounterMetric savedCounter = MetricRepo.COUNTER_LOAD_CLEANUP_FAILED;
+        MetricRepo.COUNTER_LOAD_CLEANUP_FAILED = new LongCounterMetric("cleanup_failed_total", MetricUnit.OPERATIONS, "test");
+        MetricRepo.hasInit = true;
+        Config.label_keep_max_second = -1;
+        try {
+            new Expectations() {
+                {
+                    GlobalStateMgr.isCheckpointThread();
+                    minTimes = 0;
+                    result = true;
+                }
+            };
+            loadManager = newLoadMgrWithFinishedJobs(System.currentTimeMillis(), 2);
+            Map<Long, LoadJob> idToLoadJob = Deencapsulation.getField(loadManager, "idToLoadJob");
+            failRemovalOf(loadManager, idToLoadJob.get(1L));
+
+            loadManager.removeOldLoadJob();
+
+            Assertions.assertTrue(idToLoadJob.isEmpty());
+            Assertions.assertEquals(0L, MetricRepo.COUNTER_LOAD_CLEANUP_FAILED.getValue().longValue());
+        } finally {
+            Config.label_keep_max_second = origLabelKeepMaxSecond;
+            MetricRepo.hasInit = savedHasInit;
+            MetricRepo.COUNTER_LOAD_CLEANUP_FAILED = savedCounter;
+        }
+    }
+
+    // Makes the removal of this job fail after the job has left idToLoadJob, by breaking the list of its label.
+    private static void failRemovalOf(LoadMgr loadMgr, LoadJob job) {
+        List<LoadJob> brokenList = new CopyOnWriteArrayList<LoadJob>(List.of(job)) {
+            @Override
+            public boolean remove(Object o) {
+                throw new IllegalStateException("injected failure");
+            }
+        };
+        Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToLoadJobs =
+                Deencapsulation.getField(loadMgr, "dbIdToLabelToLoadJobs");
+        dbIdToLabelToLoadJobs.get(job.getDbId()).put(job.getLabel(), brokenList);
     }
 
     @Test
@@ -812,7 +931,7 @@ public class LoadMgrTest {
     private static void removeLoadJob(LoadMgr loadMgr, LoadJob job) {
         Deencapsulation.invoke(loadMgr, "writeLock");
         try {
-            Deencapsulation.invoke(loadMgr, "unprotectedRemoveJobReleatedMeta", job);
+            Deencapsulation.invoke(loadMgr, "unprotectedRemoveJobRelatedMeta", job);
         } finally {
             Deencapsulation.invoke(loadMgr, "writeUnlock");
         }

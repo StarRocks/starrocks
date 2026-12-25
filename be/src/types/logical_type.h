@@ -17,8 +17,10 @@
 #include <fmt/format.h>
 
 #include <ostream>
+#include <type_traits>
 #include <utility>
 
+#include "base/utility/enum_set.h"
 #include "base/utility/guard.h"
 #include "gen_cpp/Opcodes_types.h"
 #include "gen_cpp/Types_types.h"
@@ -83,13 +85,37 @@ enum LogicalType {
     TYPE_MAX_VALUE = 57
 };
 
+// A set of logical types, usable at compile time and at run time. A category defined as one
+// LogicalTypeSet yields both its runtime predicate and, through LT_SET_GUARD, its compile-time
+// predicate and guard, so the two cannot drift apart.
+using LogicalTypeSet = EnumSet<LogicalType, TYPE_MAX_VALUE>;
+
+// Same entities as VALUE_GUARD (pred_name##_struct, pred_name<v>, guard_name<v>), taken from a
+// LogicalTypeSet instead of an argument list.
+#define LT_SET_GUARD(guard_name, pred_name, set)             \
+    template <LogicalType v>                                 \
+    struct pred_name##_struct {                              \
+        static constexpr bool value = (set).contains(v);     \
+    };                                                       \
+    template <LogicalType v>                                 \
+    constexpr bool pred_name = pred_name##_struct<v>::value; \
+    template <LogicalType v>                                 \
+    using guard_name = std::enable_if_t<(set).contains(v), guard::Guard>;
+
+// GEOGRAPHY and GEOMETRY, both backed by GeoColumn. Compile-time counterpart: lt_is_geo.
+inline constexpr LogicalTypeSet kGeoTypes{TYPE_GEOGRAPHY, TYPE_GEOMETRY};
+
+constexpr bool is_geo_type(LogicalType type) {
+    return kGeoTypes.contains(type);
+}
+
 // TODO(lism): support varbinary for zone map.
 // VARIANT is excluded for the same reason as JSON: its on-disk bytes depend on how the value was
 // shredded, so a min/max over them orders nothing meaningful and only bloats the segment footer.
 inline bool is_zone_map_key_type(LogicalType type) {
     return type != TYPE_CHAR && type != TYPE_VARCHAR && type != TYPE_JSON && type != TYPE_VARIANT &&
            type != TYPE_VARBINARY && type != TYPE_OBJECT && type != TYPE_HLL && type != TYPE_PERCENTILE &&
-           type != TYPE_GEOGRAPHY && type != TYPE_GEOMETRY;
+           !is_geo_type(type);
 }
 
 // The approximation of FLOAT/DOUBLE in a certain precision range, the binary of byte is not
@@ -99,8 +125,7 @@ inline bool is_zone_map_key_type(LogicalType type) {
 // serialize to different bytes and a checksum mismatch would not mean the replicas diverged.
 inline bool is_support_checksum_type(LogicalType type) {
     return type != TYPE_FLOAT && type != TYPE_DOUBLE && type != TYPE_HLL && type != TYPE_OBJECT &&
-           type != TYPE_PERCENTILE && type != TYPE_JSON && type != TYPE_VARIANT && type != TYPE_GEOGRAPHY &&
-           type != TYPE_GEOMETRY;
+           type != TYPE_PERCENTILE && type != TYPE_JSON && type != TYPE_VARIANT && !is_geo_type(type);
 }
 
 template <LogicalType TYPE>
@@ -329,6 +354,8 @@ constexpr size_t type_estimated_overhead_bytes(LogicalType ltype) {
 //   (flat scalar)          everything not listed below  value stored inline in the column buffer
 //   lt_is_string           CHAR, VARCHAR                Slice into a shared byte buffer
 //   lt_is_binary           BINARY, VARBINARY            ditto
+//   lt_is_geo              GEOGRAPHY, GEOMETRY          ditto (WKB bytes in GeoColumn); RunTimeCppType
+//                                                       is Slice, so byte equality is not geo equality
 //   lt_is_object_family    HLL, OBJECT (= BITMAP),      value lives in ObjectColumn<T>::_pool;
 //                          PERCENTILE, JSON, VARIANT    RunTimeCppType is `T*`, never memcpy-able
 //   lt_is_collection       ARRAY, MAP, STRUCT           values live in child columns, so building a
@@ -376,6 +403,8 @@ VALUE_GUARD(LogicalType, HllLTGuard, lt_is_hll, TYPE_HLL)
 VALUE_GUARD(LogicalType, ObjectLTGuard, lt_is_object, TYPE_OBJECT)
 VALUE_GUARD(LogicalType, StringLTGuard, lt_is_string, TYPE_CHAR, TYPE_VARCHAR)
 VALUE_GUARD(LogicalType, BinaryLTGuard, lt_is_binary, TYPE_BINARY, TYPE_VARBINARY)
+// Axis 1. Runtime counterpart: is_geo_type(); both come from kGeoTypes.
+LT_SET_GUARD(GeoLTGuard, lt_is_geo, kGeoTypes)
 VALUE_GUARD(LogicalType, JsonGuard, lt_is_json, TYPE_JSON)
 VALUE_GUARD(LogicalType, VariantGuard, lt_is_variant, TYPE_VARIANT)
 VALUE_GUARD(LogicalType, FunctionGuard, lt_is_function, TYPE_FUNCTION)

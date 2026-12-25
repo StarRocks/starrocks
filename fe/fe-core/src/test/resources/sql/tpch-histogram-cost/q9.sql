@@ -5,107 +5,95 @@ PARTITION: UNPARTITIONED
 
 RESULT SINK
 
-27:MERGING-EXCHANGE
+26:MERGING-EXCHANGE
 
 PLAN FRAGMENT 1
 OUTPUT EXPRS:
 PARTITION: HASH_PARTITIONED: 53: N_NAME, 57: year
 
 STREAM DATA SINK
-EXCHANGE ID: 27
+EXCHANGE ID: 26
 UNPARTITIONED
 
-26:SORT
+25:SORT
 |  order by: <slot 53> 53: N_NAME ASC, <slot 57> 57: year DESC
 |  offset: 0
 |
-25:AGGREGATE (merge finalize)
+24:AGGREGATE (merge finalize)
 |  output: sum(59: sum)
 |  group by: 53: N_NAME, 57: year
 |
-24:EXCHANGE
+23:EXCHANGE
 
 PLAN FRAGMENT 2
 OUTPUT EXPRS:
-PARTITION: HASH_PARTITIONED: 21: L_SUPPKEY
+PARTITION: RANDOM
 
 STREAM DATA SINK
-EXCHANGE ID: 24
+EXCHANGE ID: 23
 HASH_PARTITIONED: 53: N_NAME, 57: year
 
-23:AGGREGATE (update serialize)
+22:AGGREGATE (update serialize)
 |  STREAMING
 |  output: sum(58: expr)
 |  group by: 53: N_NAME, 57: year
 |
-22:Project
+21:Project
 |  <slot 53> : 53: N_NAME
 |  <slot 57> : year(46: O_ORDERDATE)
-|  <slot 58> : 24: L_EXTENDEDPRICE * 1.0 - 25: L_DISCOUNT - 39: PS_SUPPLYCOST * 23: L_QUANTITY
+|  <slot 58> : (24: L_EXTENDEDPRICE * (1.0 - 25: L_DISCOUNT)) - (39: PS_SUPPLYCOST * 23: L_QUANTITY)
 |
-21:HASH JOIN
-|  join op: INNER JOIN (BUCKET_SHUFFLE(S))
+20:HASH JOIN
+|  join op: INNER JOIN (BROADCAST)
 |  colocate: false, reason:
-|  equal join conjunct: 21: L_SUPPKEY = 37: PS_SUPPKEY
-|  equal join conjunct: 20: L_PARTKEY = 36: PS_PARTKEY
+|  equal join conjunct: 21: L_SUPPKEY = 11: S_SUPPKEY
 |
-|----20:EXCHANGE
+|----19:EXCHANGE
 |
-18:Project
-|  <slot 20> : 20: L_PARTKEY
+13:Project
 |  <slot 21> : 21: L_SUPPKEY
 |  <slot 23> : 23: L_QUANTITY
 |  <slot 24> : 24: L_EXTENDEDPRICE
 |  <slot 25> : 25: L_DISCOUNT
+|  <slot 39> : 39: PS_SUPPLYCOST
 |  <slot 46> : 46: O_ORDERDATE
-|  <slot 53> : 53: N_NAME
 |
-17:HASH JOIN
-|  join op: INNER JOIN (PARTITIONED)
+12:HASH JOIN
+|  join op: INNER JOIN (BUCKET_SHUFFLE)
 |  colocate: false, reason:
-|  equal join conjunct: 21: L_SUPPKEY = 11: S_SUPPKEY
+|  equal join conjunct: 42: O_ORDERKEY = 19: L_ORDERKEY
 |
-|----16:EXCHANGE
+|----11:EXCHANGE
 |
-10:EXCHANGE
+0:OlapScanNode
+TABLE: orders
+PREAGGREGATION: ON
+partitions=1/1
+rollup: orders
+tabletRatio=10/10
+cardinality=150000000
+avgRowSize=12.0
 
 PLAN FRAGMENT 3
 OUTPUT EXPRS:
 PARTITION: RANDOM
 
 STREAM DATA SINK
-EXCHANGE ID: 20
-HASH_PARTITIONED: 37: PS_SUPPKEY
+EXCHANGE ID: 19
+UNPARTITIONED
 
-19:OlapScanNode
-TABLE: partsupp
-PREAGGREGATION: ON
-partitions=1/1
-rollup: partsupp
-tabletRatio=10/10
-cardinality=80000000
-avgRowSize=24.0
-
-PLAN FRAGMENT 4
-OUTPUT EXPRS:
-PARTITION: RANDOM
-
-STREAM DATA SINK
-EXCHANGE ID: 16
-HASH_PARTITIONED: 11: S_SUPPKEY
-
-15:Project
+18:Project
 |  <slot 11> : 11: S_SUPPKEY
 |  <slot 53> : 53: N_NAME
 |
-14:HASH JOIN
+17:HASH JOIN
 |  join op: INNER JOIN (BROADCAST)
 |  colocate: false, reason:
 |  equal join conjunct: 14: S_NATIONKEY = 52: N_NATIONKEY
 |
-|----13:EXCHANGE
+|----16:EXCHANGE
 |
-11:OlapScanNode
+14:OlapScanNode
 TABLE: supplier
 PREAGGREGATION: ON
 partitions=1/1
@@ -114,15 +102,15 @@ tabletRatio=1/1
 cardinality=1000000
 avgRowSize=8.0
 
-PLAN FRAGMENT 5
+PLAN FRAGMENT 4
 OUTPUT EXPRS:
 PARTITION: RANDOM
 
 STREAM DATA SINK
-EXCHANGE ID: 13
+EXCHANGE ID: 16
 UNPARTITIONED
 
-12:OlapScanNode
+15:OlapScanNode
 TABLE: nation
 PREAGGREGATION: ON
 partitions=1/1
@@ -131,30 +119,48 @@ tabletRatio=1/1
 cardinality=25
 avgRowSize=29.0
 
+PLAN FRAGMENT 5
+OUTPUT EXPRS:
+PARTITION: RANDOM
+
+STREAM DATA SINK
+EXCHANGE ID: 11
+BUCKET_SHUFFLE_HASH_PARTITIONED: 19: L_ORDERKEY
+
+10:Project
+|  <slot 19> : 19: L_ORDERKEY
+|  <slot 21> : 21: L_SUPPKEY
+|  <slot 23> : 23: L_QUANTITY
+|  <slot 24> : 24: L_EXTENDEDPRICE
+|  <slot 25> : 25: L_DISCOUNT
+|  <slot 39> : 39: PS_SUPPLYCOST
+|
+9:HASH JOIN
+|  join op: INNER JOIN (BUCKET_SHUFFLE)
+|  colocate: false, reason:
+|  equal join conjunct: 37: PS_SUPPKEY = 21: L_SUPPKEY
+|  equal join conjunct: 36: PS_PARTKEY = 20: L_PARTKEY
+|
+|----8:EXCHANGE
+|
+1:OlapScanNode
+TABLE: partsupp
+PREAGGREGATION: ON
+partitions=1/1
+rollup: partsupp
+tabletRatio=10/10
+cardinality=80000000
+avgRowSize=24.0
+
 PLAN FRAGMENT 6
 OUTPUT EXPRS:
 PARTITION: RANDOM
 
 STREAM DATA SINK
-EXCHANGE ID: 10
-HASH_PARTITIONED: 21: L_SUPPKEY
+EXCHANGE ID: 08
+BUCKET_SHUFFLE_HASH_PARTITIONED: 20: L_PARTKEY
 
-9:Project
-|  <slot 20> : 20: L_PARTKEY
-|  <slot 21> : 21: L_SUPPKEY
-|  <slot 23> : 23: L_QUANTITY
-|  <slot 24> : 24: L_EXTENDEDPRICE
-|  <slot 25> : 25: L_DISCOUNT
-|  <slot 46> : 46: O_ORDERDATE
-|
-8:HASH JOIN
-|  join op: INNER JOIN (BUCKET_SHUFFLE)
-|  colocate: false, reason:
-|  equal join conjunct: 19: L_ORDERKEY = 42: O_ORDERKEY
-|
-|----7:EXCHANGE
-|
-5:Project
+7:Project
 |  <slot 19> : 19: L_ORDERKEY
 |  <slot 20> : 20: L_PARTKEY
 |  <slot 21> : 21: L_SUPPKEY
@@ -162,14 +168,14 @@ HASH_PARTITIONED: 21: L_SUPPKEY
 |  <slot 24> : 24: L_EXTENDEDPRICE
 |  <slot 25> : 25: L_DISCOUNT
 |
-4:HASH JOIN
+6:HASH JOIN
 |  join op: INNER JOIN (BROADCAST)
 |  colocate: false, reason:
 |  equal join conjunct: 20: L_PARTKEY = 1: P_PARTKEY
 |
-|----3:EXCHANGE
+|----5:EXCHANGE
 |
-0:OlapScanNode
+2:OlapScanNode
 TABLE: lineitem
 PREAGGREGATION: ON
 partitions=1/1
@@ -183,30 +189,13 @@ OUTPUT EXPRS:
 PARTITION: RANDOM
 
 STREAM DATA SINK
-EXCHANGE ID: 07
-BUCKET_SHUFFLE_HASH_PARTITIONED: 42: O_ORDERKEY
-
-6:OlapScanNode
-TABLE: orders
-PREAGGREGATION: ON
-partitions=1/1
-rollup: orders
-tabletRatio=10/10
-cardinality=150000000
-avgRowSize=12.0
-
-PLAN FRAGMENT 8
-OUTPUT EXPRS:
-PARTITION: RANDOM
-
-STREAM DATA SINK
-EXCHANGE ID: 03
+EXCHANGE ID: 05
 UNPARTITIONED
 
-2:Project
+4:Project
 |  <slot 1> : 1: P_PARTKEY
 |
-1:OlapScanNode
+3:OlapScanNode
 TABLE: part
 PREAGGREGATION: ON
 PREDICATES: 2: P_NAME LIKE '%peru%'

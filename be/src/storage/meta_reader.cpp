@@ -187,6 +187,7 @@ Status SegmentMetaCollecter::init(const SegmentMetaCollecterParams* params, cons
     _params = params;
     _tablet_id = options.tablet_id;
     _rss_id = options.rss_id;
+    _owned_num_rows = options.owned_num_rows;
     if (options.dcg_loader != nullptr) {
         if (options.is_primary_keys) {
             TabletSegmentId tsid;
@@ -622,7 +623,7 @@ Status SegmentMetaCollecter::__collect_max_or_min(ColumnId cid, Column* column, 
 }
 
 Status SegmentMetaCollecter::_collect_rows(Column* column, LogicalType type) {
-    uint32_t num_rows = _segment->num_rows();
+    uint32_t num_rows = _owned_num_rows.value_or(_segment->num_rows());
     column->append_datum(int64_t(num_rows));
     return Status::OK();
 }

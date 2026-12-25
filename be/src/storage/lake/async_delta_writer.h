@@ -256,6 +256,12 @@ public:
         return *this;
     }
 
+    // See DeltaWriterBuilder::set_enable_tablet_write_log.
+    AsyncDeltaWriterBuilder& set_enable_tablet_write_log(bool enable_tablet_write_log) {
+        _enable_tablet_write_log = enable_tablet_write_log;
+        return *this;
+    }
+
     StatusOr<AsyncDeltaWriterPtr> build();
 
 private:
@@ -281,6 +287,7 @@ private:
     bool _is_multi_statements_txn = false;
     bool _multi_node_write = false;
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
+    bool _enable_tablet_write_log = false;
 };
 
 } // namespace starrocks::lake

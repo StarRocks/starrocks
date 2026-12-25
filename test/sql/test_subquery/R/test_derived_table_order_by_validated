@@ -1,0 +1,35 @@
+-- name: test_derived_table_order_by_validated
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t1 (k INT, v INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 VALUES (1,10),(2,20),(3,30);
+-- result:
+-- !result
+SELECT * FROM (SELECT k FROM t1 ORDER BY no_such_col) sub ORDER BY k;
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Column 'no_such_col' cannot be resolved.")
+-- !result
+SELECT * FROM ((SELECT k FROM t1) ORDER BY no_such_col) sub ORDER BY k;
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Column 'no_such_col' cannot be resolved.")
+-- !result
+SELECT * FROM (SELECT k FROM t1 ORDER BY v DESC) sub ORDER BY k;
+-- result:
+1
+2
+3
+-- !result
+SELECT * FROM (SELECT k FROM t1 ORDER BY v DESC LIMIT 2) sub ORDER BY k;
+-- result:
+2
+3
+-- !result
+drop database db_${uuid0};
+-- result:
+-- !result
