@@ -7183,10 +7183,9 @@ protected:
         txn_info.set_txn_id(txn_id);
         txn_info.set_txn_type(TXN_NORMAL);
         txn_info.set_commit_time(1);
-        ASSIGN_OR_ABORT(*published,
-                        lake::publish_version(_tablet_manager.get(), lake::PublishTabletInfo(tablet->id()),
-                                              tablet->version(), tablet->version() + 1,
-                                              std::span<const TxnInfoPB>(&txn_info, 1), false));
+        ASSIGN_OR_ABORT(*published, lake::publish_version(_tablet_manager.get(), lake::PublishTabletInfo(tablet->id()),
+                                                          tablet->version(), tablet->version() + 1,
+                                                          std::span<const TxnInfoPB>(&txn_info, 1), false));
         EXPECT_FALSE(lake::tablet_reshard_helper::has_shared_files(**published));
     }
 
