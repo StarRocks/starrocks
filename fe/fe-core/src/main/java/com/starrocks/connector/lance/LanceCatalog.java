@@ -14,6 +14,8 @@
 
 package com.starrocks.connector.lance;
 
+import com.google.gson.Gson;
+import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import org.apache.hadoop.conf.Configuration;
 
@@ -24,6 +26,7 @@ import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -77,6 +80,13 @@ abstract class LanceCatalog {
     abstract String listTables(String location, String options);
 
     abstract String describeTable(String location, String options, String table);
+
+    List<LanceIndex> listIndexes(String uri, String options, long version) {
+        try (var ignored = Tracers.watchScope(Tracers.Module.EXTERNAL, "Lance.listIndexes")) {
+            String result = invoke(false, "listIndexes", uri, options, Long.toString(version));
+            return List.of(new Gson().fromJson(result, LanceIndex[].class));
+        }
+    }
 
     String invoke(boolean rest, String method, String... args) {
         ClassLoader previous = Thread.currentThread().getContextClassLoader();

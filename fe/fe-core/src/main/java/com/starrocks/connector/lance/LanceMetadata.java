@@ -205,8 +205,10 @@ public class LanceMetadata implements ConnectorMetadata {
         if (!description.has("version") || description.get("version").getAsLong() <= 0) {
             throw new StarRocksConnectorException("Lance metadata must include a positive dataset version");
         }
+        String uri = description.get("location").getAsString();
+        long version = description.get("version").getAsLong();
         return new LanceTable(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalogName, namespace.database(), name,
-                columns, description.get("location").getAsString(), description.get("version").getAsLong(), cloudConfiguration);
+                columns, uri, version, cloudConfiguration, () -> catalog.listIndexes(uri, storageOptions, version));
     }
 
     @Override

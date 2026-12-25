@@ -14,6 +14,8 @@
 
 package com.starrocks.catalog;
 
+import com.google.common.base.Suppliers;
+import com.starrocks.connector.lance.LanceIndex;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
 import com.starrocks.thrift.TCloudConfiguration;
@@ -22,6 +24,7 @@ import com.starrocks.thrift.TTableDescriptor;
 import com.starrocks.thrift.TTableType;
 
 import java.util.List;
+import java.util.function.Supplier;
 
 public class LanceTable extends Table {
 
@@ -34,6 +37,7 @@ public class LanceTable extends Table {
     private final String dbName;
 
     private final TCloudConfiguration cloudConfiguration;
+    private final transient Supplier<List<LanceIndex>> indexes;
 
     public LanceTable(long id, String name, List<Column> schema, String uri) {
         this(id, null, name, schema, uri);
@@ -54,7 +58,13 @@ public class LanceTable extends Table {
 
     public LanceTable(long id, String catalogName, String dbName, String name, List<Column> schema, String uri,
                       long datasetVersion, CloudConfiguration cloudConfiguration) {
+        this(id, catalogName, dbName, name, schema, uri, datasetVersion, cloudConfiguration, List::of);
+    }
+
+    public LanceTable(long id, String catalogName, String dbName, String name, List<Column> schema, String uri,
+                      long datasetVersion, CloudConfiguration cloudConfiguration, Supplier<List<LanceIndex>> indexLoader) {
         super(id, name, TableType.LANCE, schema);
+        this.indexes = Suppliers.memoize(() -> List.copyOf(indexLoader.get()));
         this.cloudConfiguration = new TCloudConfiguration();
         cloudConfiguration.toThrift(this.cloudConfiguration);
         this.datasetVersion = datasetVersion;
@@ -88,6 +98,10 @@ public class LanceTable extends Table {
 
     public long getDatasetVersion() {
         return datasetVersion;
+    }
+
+    public List<LanceIndex> getLanceIndexes() {
+        return indexes.get();
     }
 
     @Override
