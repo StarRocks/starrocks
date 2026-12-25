@@ -312,3 +312,14 @@ enable_query_cost_prediction = false  // デフォルトでは無効
 
 #### 設定
 - `load_error_log_reserve_hours`: エラーログファイルが保持される期間。デフォルトは 48 時間で、ログファイルは作成されてから 48 時間後に削除されます。
+
+### `jni.INFO.log`
+
+このログは、BE/CN ノードが JNI 経由で外部データソースにアクセスしたり Java UDF を実行したりする際に、組み込み JVM によって生成される実行時ログを記録します。`${STARROCKS_HOME}/conf/log4j2.properties` で設定します（変更を反映するには BE/CN の再起動が必要です）。
+
+#### 設定
+
+- `appender.rolling.fileName`: アクティブなログファイルのパス。デフォルトは `${env:STARROCKS_HOME:-/tmp}/log/jni.INFO.log` です。
+- `appender.rolling.filePattern`: ローテーションされたログファイルのパターン。デフォルトは `${env:STARROCKS_HOME:-/tmp}/log/jni.INFO.log.%d{yyyyMMdd}`（日次ローテーション）です。
+- `rootLogger`: ログレベル。デフォルトは `INFO` です。
+- `appender.rolling.strategy.delete.*`: ログローテーション（rollover）時に実行されるクリーンアップポリシー。デフォルトでは、次回のローテーション時に 7 日より古い（`ifLastModified.age = 7d`）または最新の 7 ファイルを超える（`ifAccumulatedFileCount.exceeds = 7`）`jni.INFO.log.*` アーカイブファイルが自動的に削除されます。
