@@ -89,10 +89,10 @@ Usage: $0 <options>
 
   Suite grouping (starrocks_test and starrocks_dw_test):
     CI uses one group per worker from GTEST_PARALLEL_OPTIONS by default.
-    Set STARROCKS_TEST_LANES=off or STARROCKS_DW_TEST_LANES=off to disable
-    grouping for the corresponding binary. Each setting accepts auto, off or a positive count.
-    Local runs keep the original behavior unless grouping is requested:
-    STARROCKS_TEST_LANES=auto GTEST_PARALLEL_OPTIONS='-w 18' $0 --module starrocks_test
+    Local runs execute the binary directly unless GTEST_PARALLEL_OPTIONS is nonempty
+    or grouping is requested with STARROCKS_TEST_LANES or STARROCKS_DW_TEST_LANES.
+    Use auto or a positive group count, or off to run that binary directly even in CI.
+    GTEST_PARALLEL_OPTIONS='-w 18' $0 --module starrocks_test
     Use a fixed lane count to reproduce the same grouping with fewer workers.
     STARROCKS_DW_TEST_LANES=18 GTEST_PARALLEL_OPTIONS='-w 1 --lane 3' $0 --module starrocks_dw_test
     Use the same build and filter when replaying a lane. Lane numbers start at 1.
@@ -543,9 +543,7 @@ cp -r ${STARROCKS_HOME}/be/test/util/test_data ${STARROCKS_TEST_BINARY_DIR}/util
 echo "[INFO] gtest_filter: $TEST_NAME"
 
 run_test_module() {
-    TARGET=$1
-    # run cases in gunit test in parallel if has gtest-parallel script.
-    # reference: https://github.com/google/gtest-parallel
+    local TARGET=$1
     if [[ $TEST_MODULE == '.*'  || $TEST_MODULE == $TARGET ]]; then
         echo "Run test: ${STARROCKS_TEST_BINARY_DIR}/$TARGET"
         if [ ${DRY_RUN} -eq 0 ]; then
@@ -556,7 +554,8 @@ run_test_module() {
                 *) lanes=off ;;
             esac
             # The elastic BE UT container exports its report path even when CI is not forwarded.
-            if [[ -z $lanes && ( ${CI:-} == true || ${CI:-} == 1 || -n ${OSS_UT_REPORT_PATH:-} ) ]]; then
+            if [[ -z $lanes && ( ${CI:-} == true || ${CI:-} == 1 || -n ${OSS_UT_REPORT_PATH:-} ||
+                    -n ${GTEST_PARALLEL_OPTIONS:-} ) ]]; then
                 lanes=auto
             fi
             if [[ -n $lanes && $lanes != off ]]; then
@@ -588,12 +587,8 @@ run_test_module() {
                 python3 "${STARROCKS_HOME}/build-support/run_dw_lanes.py" \
                     "${STARROCKS_TEST_BINARY_DIR}/$TARGET" "--gtest_filter=$TEST_NAME" \
                     --lanes "$lanes" "${lane_options[@]}"
-            elif [ -x "${GTEST_PARALLEL}" ]; then
-                ${GTEST_PARALLEL} ${STARROCKS_TEST_BINARY_DIR}/$TARGET \
-                    --gtest_filter=${TEST_NAME} \
-                    --serialize_test_cases ${GTEST_PARALLEL_OPTIONS}
             else
-                ${STARROCKS_TEST_BINARY_DIR}/$TARGET $GTEST_OPTIONS --gtest_filter=${TEST_NAME}
+                "${STARROCKS_TEST_BINARY_DIR}/$TARGET" $GTEST_OPTIONS "--gtest_filter=$TEST_NAME"
             fi
         fi
     fi
