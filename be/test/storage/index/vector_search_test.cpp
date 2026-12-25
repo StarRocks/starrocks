@@ -2204,6 +2204,7 @@ protected:
         std::string metric = "l2_distance";
         std::vector<std::vector<float>> vecs; // empty -> default {i, 0, 0, 0}
         std::vector<float> query = {0.f, 0.f, 0.f, 0.f};
+<<<<<<< HEAD
         double vector_range = -1.0;       // >= 0 makes it a range query (l2: keep dist <= range)
         int result_order = 0;             // 0 = ascending (l2), 1 = descending (cosine)
         int min_filter_col = 4;           // every returned row must satisfy filter_col >= this
@@ -2215,6 +2216,23 @@ protected:
                                           // rewrites a delete predicate on tag into a global-dict-code predicate
         bool with_runtime_filter = false; // register an (unarrived) pushdown RF -> must route to BRUTE
         bool tag_gin_index = false;       // build a builtin GIN on tag and enable GIN filtering
+=======
+        double vector_range = -1.0;           // >= 0 makes it a range query (l2: keep dist <= range)
+        int result_order = 0;                 // 0 = ascending (l2), 1 = descending (cosine)
+        int min_filter_col = 4;               // every returned row must satisfy filter_col >= this
+        double k_factor = 1.0;                // multiplies k; fractional values can truncate k to 0 (must clamp to 1)
+        bool build_vi = true;                 // false: leave the .vi missing -> runtime brute-force fallback
+        bool shared_data = false;             // use the cloud-native .vi path and Segment FileSystem
+        bool with_tag_column = false;         // include the dict-encoded VARCHAR tag column in the read schema
+        bool tag_global_dict = false;         // activate a global dictionary on tag (cid 3) so _rewrite_predicates
+                                              // rewrites a delete predicate on tag into a global-dict-code predicate
+        bool with_runtime_filter = false;     // register an (unarrived) pushdown RF -> must route to BRUTE
+        bool tag_gin_index = false;           // build a builtin GIN on tag and enable GIN filtering for the scan
+        bool topk_underfill_rescan = false;   // the per-query count-gate switch (TVectorSearchOptions)
+        bool refine_distance = false;         // refine path: the TopN above the scan recomputes the distance
+        bool filter_col_bitmap_index = false; // build a bitmap index on filter_col
+        SparseRangePtr rowid_range; // when set, the scan reads only these rowids (seg_opts.rowid_range_option)
+>>>>>>> e2b7b8cefed... [BugFix][RB-2745] Keep the exact vector paths for selective filters when refine is on (#75022)
         // Storage delete predicates (DELETE ... WHERE on a DUP table). When set, they must be pre-applied
         // before the ANN top-k narrowing, so the search ranks live rows only. Empty -> no delete.
         DisjunctivePredicates delete_predicates;
@@ -2373,7 +2391,12 @@ protected:
         vs->vector_distance_column_name = "__vector_approx_l2_distance";
         vs->vector_column_id = rschema->num_columns();
         vs->vector_slot_id = 100;
+<<<<<<< HEAD
         vs->refine_distance = false;
+=======
+        vs->refine_distance = cfg.refine_distance;
+        vs->topk_underfill_rescan = cfg.topk_underfill_rescan;
+>>>>>>> e2b7b8cefed... [BugFix][RB-2745] Keep the exact vector paths for selective filters when refine is on (#75022)
         vs->vector_range = cfg.vector_range;
         vs->result_order = cfg.result_order;
         vs->pq_refine_factor = 1.0;
@@ -2856,6 +2879,58 @@ TEST_F(VectorResidualPrefilterTest, cardinality_below_k_short_circuits_search) {
     EXPECT_EQ(res.cache_hit, 0);
     EXPECT_EQ(res.cache_miss, 0) << "the .vi was read although the candidates were scored exactly";
     EXPECT_EQ(res.index_read_ns, 0);
+}
+
+TEST_F(VectorResidualPrefilterTest, refine_scores_candidates_below_k_exactly) {
+    // RB-2745: same 2 candidates {6,7}, with refine on. A filtered search over them can return fewer (truncated
+    // to none here) and refine only re-ranks what the scan returns, so they must be scored exactly as without
+    // refine. The underfill rescan is off so that it cannot hide the miss.
+    config::enable_vector_index_topk_underfill_fallback = false;
+    TruncateAnnResult truncate(0);
+    ResidualCaseConfig cfg;
+    cfg.refine_distance = true;
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseResult res;
+    run_residual_case(make_ge_tree(pred, "6"), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{6, 7}));
+    EXPECT_EQ(res.search_ns, 0) << "refine ran the filtered search over fewer candidates than k";
+    EXPECT_TRUE(res.distances.empty()) << "refine must not append the BE distance column";
+}
+
+TEST_F(VectorResidualPrefilterTest, refine_above_predicate_reads_without_index_when_fallback_enabled) {
+    // A predicate above the iterator can drop the per-segment top-k {0,1,2}. With the underfill fallback on, refine
+    // must read every row without the index and leave the top-k to the TopN above, which recomputes the distance
+    // after that predicate.
+    ResidualCaseConfig cfg;
+    cfg.refine_distance = true;
+    cfg.min_filter_col = 0;
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/true, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7}));
+    EXPECT_EQ(res.search_ns, 0) << "refine searched the index although rows are dropped above the iterator";
+}
+
+TEST_F(VectorResidualPrefilterTest, refine_above_predicate_with_residual_reads_matching_rows_without_index) {
+    // Same, with a residual on the iterator: the read still applies it, and returns every matching row instead of
+    // the filtered top-k {4,5,6}.
+    ResidualCaseConfig cfg;
+    cfg.refine_distance = true;
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseResult res;
+    run_residual_case(make_ge4_tree(pred), /*above_predicate=*/true, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{4, 5, 6, 7}));
+    EXPECT_EQ(res.search_ns, 0);
+}
+
+TEST_F(VectorResidualPrefilterTest, refine_above_predicate_keeps_ann_when_fallback_disabled) {
+    config::enable_vector_index_topk_underfill_fallback = false;
+    ResidualCaseConfig cfg;
+    cfg.refine_distance = true;
+    cfg.min_filter_col = 0;
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/true, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{0, 1, 2}));
+    EXPECT_GT(res.search_ns, 0);
 }
 
 TEST_F(VectorResidualPrefilterTest, exact_rescan_uses_contiguous_array_read) {
