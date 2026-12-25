@@ -234,13 +234,6 @@ static bool unshare_picks(const TabletMetadataPB& metadata, const RowsetMetadata
     return separate_sort_key ? carries_shared_segment(rowset) : holds_shared_file(metadata, rowset);
 }
 
-<<<<<<< HEAD
-=======
-bool awaits_unshare(const TabletMetadataPB& metadata) {
-    return metadata.has_range() && TabletSchema::create(metadata.schema())->has_separate_sort_key() &&
-           std::any_of(metadata.rowsets().begin(), metadata.rowsets().end(), carries_shared_segment);
-}
-
 // Outside primary-key tablets the order of the rowsets decides which value of a key wins and which rows a delete predicate
 // covers, so a compaction replaces adjacent rowsets by one: here, those from the first to the last holding a shared file.
 //
@@ -276,7 +269,6 @@ std::vector<RowsetPtr> UnshareCompactionPolicy::pick_adjacent_rowsets() {
     return input_rowsets;
 }
 
->>>>>>> f99a1dcc41d... [BugFix][RB-2987] Unshare split tablets of all range tables with ALTER TABLE COMPACT (#75030)
 StatusOr<std::vector<RowsetPtr>> UnshareCompactionPolicy::pick_rowsets() {
     if (_tablet_metadata->schema().keys_type() != PRIMARY_KEYS) {
         return pick_adjacent_rowsets();

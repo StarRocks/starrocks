@@ -7186,7 +7186,7 @@ protected:
         ASSIGN_OR_ABORT(*published,
                         lake::publish_version(_tablet_manager.get(), lake::PublishTabletInfo(tablet->id()),
                                               tablet->version(), tablet->version() + 1,
-                                              std::span<const TxnInfoPB>(&txn_info, 1), false, std::nullopt));
+                                              std::span<const TxnInfoPB>(&txn_info, 1), false));
         EXPECT_FALSE(lake::tablet_reshard_helper::has_shared_files(**published));
     }
 
