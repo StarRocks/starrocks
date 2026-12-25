@@ -349,7 +349,6 @@ import com.starrocks.thrift.TObjectDependencyRes;
 import com.starrocks.thrift.TOlapTableIndexTablets;
 import com.starrocks.thrift.TOlapTablePartition;
 import com.starrocks.thrift.TOlapTablePartitionParam;
-import com.starrocks.thrift.TOlapTableTablet;
 import com.starrocks.thrift.TPartitionMeta;
 import com.starrocks.thrift.TPartitionMetaRequest;
 import com.starrocks.thrift.TPartitionMetaResponse;
@@ -2269,18 +2268,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         List<Long> indexIds = Lists.newArrayList();
         for (MaterializedIndex index : physicalPartition.getLatestMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
-            // Because multiple versions of a materialized index cannot be loaded simultaneously,
-            // the `TOlapTableIndexTablets.index_id` is set to the `index meta id`.
-            TOlapTableIndexTablets tIndex = new TOlapTableIndexTablets(index.getMetaId(), index.getTabletIdsInOrder());
-            tIndex.setTablets(index.getTablets().stream().map(tablet -> {
-                TOlapTableTablet tTablet = new TOlapTableTablet();
-                tTablet.setId(tablet.getId());
-                if (tablet.getRange() != null) {
-                    tTablet.setRange(tablet.getRange().toThrift());
-                }
-                return tTablet;
-            }).collect(Collectors.toList()));
-            tPartition.addToIndexes(tIndex);
+            tPartition.addToIndexes(OlapTableSink.createIndexTablets(index, olapTable.isRangeDistribution()));
             indexIds.add(index.getId());
         }
         partitions.add(tPartition);
@@ -2739,18 +2727,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<Long> indexIds = Lists.newArrayList();
         PhysicalPartition physicalPartition = partition.getDefaultPhysicalPartition();
         for (MaterializedIndex index : physicalPartition.getLatestMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
-            // Because multiple versions of a materialized index cannot be loaded simultaneously,
-            // the `TOlapTableIndexTablets.index_id` is set to the `index meta id`.
-            TOlapTableIndexTablets tIndex = new TOlapTableIndexTablets(index.getMetaId(), index.getTabletIdsInOrder());
-            tIndex.setTablets(index.getTablets().stream().map(tablet -> {
-                TOlapTableTablet tTablet = new TOlapTableTablet();
-                tTablet.setId(tablet.getId());
-                if (tablet.getRange() != null) {
-                    tTablet.setRange(tablet.getRange().toThrift());
-                }
-                return tTablet;
-            }).collect(Collectors.toList()));
-            tPartition.addToIndexes(tIndex);
+            tPartition.addToIndexes(OlapTableSink.createIndexTablets(index, olapTable.isRangeDistribution()));
             indexIds.add(index.getId());
         }
         partitions.add(tPartition);

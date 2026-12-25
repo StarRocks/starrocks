@@ -44,6 +44,7 @@ import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.TableProperty;
 import com.starrocks.catalog.TabletMeta;
+import com.starrocks.catalog.TabletRange;
 import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.Status;
@@ -93,6 +94,7 @@ import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.MockedWarehouseManager;
 import com.starrocks.utframe.UtFrameUtils;
+import com.starrocks.warehouse.cngroup.ComputeResource;
 import mockit.Expectations;
 import mockit.Injectable;
 import mockit.Mock;
@@ -120,6 +122,28 @@ public class OlapTableSinkTest {
 
     @Injectable
     public OlapTable dstTable;
+
+    @Test
+    public void testOnlyRangeDistributionIncludesTabletDetails() {
+        MaterializedIndex index = new MaterializedIndex(100, 200, MaterializedIndex.IndexState.NORMAL, 1L);
+        LakeTablet first = new LakeTablet(99L);
+        first.setRange(new TabletRange());
+        index.addTablet(first, null, false);
+        index.addTablet(new LakeTablet(11L), null, false);
+
+        TOlapTableIndexTablets byId = OlapTableSink.createIndexTablets(index, false);
+        Assertions.assertEquals(200, byId.getIndex_id());
+        Assertions.assertEquals(List.of(99L, 11L), byId.getTablet_ids());
+        Assertions.assertFalse(byId.isSetTablets());
+
+        TOlapTableIndexTablets byRange = OlapTableSink.createIndexTablets(index, true);
+        Assertions.assertEquals(byId.getTablet_ids(), byRange.getTablet_ids());
+        Assertions.assertEquals(2, byRange.getTabletsSize());
+        Assertions.assertEquals(99L, byRange.getTablets().get(0).getId());
+        Assertions.assertEquals(first.getRange().toThrift(), byRange.getTablets().get(0).getRange());
+        Assertions.assertEquals(11L, byRange.getTablets().get(1).getId());
+        Assertions.assertFalse(byRange.getTablets().get(1).isSetRange());
+    }
 
     private TupleDescriptor getTuple() {
         DescriptorTable descTable = new DescriptorTable();
@@ -1343,6 +1367,180 @@ public class OlapTableSinkTest {
         Assertions.assertEquals(decommissioned.getId(), onlyDecommissionedList.get(lowUsageIndex2).getId());
     }
 
+    private static final List<List<Long>> EXPECTED_LAKE_BATCHES =
+            List.of(List.of(100L, 101L, 102L), List.of(103L, 104L, 105L), List.of(106L));
+
+    private static class RecordingWarehouseManager extends MockedWarehouseManager {
+        final List<List<Long>> batches = new ArrayList<>();
+        final List<Long> fallbacks = new ArrayList<>();
+        int failBatch;
+
+        @Override
+        public Map<Long, List<Long>> getAllComputeNodeIdsAssignToTablets(ComputeResource resource, List<Long> ids) {
+            batches.add(List.copyOf(ids));
+            if (batches.size() == failBatch) {
+                return null;
+            }
+            Map<Long, List<Long>> routes = super.getAllComputeNodeIdsAssignToTablets(resource, ids);
+            // A missing tablet and a dead owner in an otherwise successful batch.
+            routes.remove(101L);
+            routes.replace(104L, List.of(999L));
+            return routes;
+        }
+
+        @Override
+        public ComputeNode getComputeNodeAssignedToTablet(ComputeResource resource, long tabletId) {
+            fallbacks.add(tabletId);
+            return super.getComputeNodeAssignedToTablet(resource, tabletId);
+        }
+    }
+
+    // At batch size three, the first batch straddles both partitions and the last has just one tablet.
+    private List<TTabletLocation> buildLakeLocations(GlobalStateMgr state, RecordingWarehouseManager warehouse,
+                                                      int batchSize) throws Exception {
+        return buildLakeLocations(state, warehouse, batchSize, 100L);
+    }
+
+    private List<TTabletLocation> buildLakeLocations(GlobalStateMgr state, RecordingWarehouseManager warehouse,
+                                                      int batchSize, long firstTabletId) throws Exception {
+        SystemInfoService info = new SystemInfoService();
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = state;
+                state.getNodeMgr().getClusterInfo();
+                result = info;
+                state.getWarehouseMgr();
+                result = warehouse;
+            }
+        };
+        List<ComputeNode> nodes = new ArrayList<>();
+        for (int i = 0; i < 2; ++i) {
+            ComputeNode node = new ComputeNode(10001L + i, "127.0.0.1", 9071 + i);
+            node.updateOnce(1, 2, 3);
+            info.addComputeNode(node);
+            nodes.add(node);
+        }
+        warehouse.setAllComputeNodeIds(List.of(10001L, 10002L));
+        warehouse.setAliveComputeNodes(nodes);
+        warehouse.setComputeNodeIdsAssignToTablet(Set.of(10001L));
+        warehouse.setComputeNodesAssignedToTablet(Set.of(nodes.get(1)));
+
+        Column key = new Column("k", IntegerType.BIGINT);
+        PartitionInfo partitions = new ListPartitionInfo(PartitionType.LIST, List.of(key));
+        HashDistributionInfo distribution = new HashDistributionInfo(2, List.of(key));
+        LakeTable table = new LakeTable(1L, "t", List.of(key), KeysType.PRIMARY_KEYS, partitions, distribution);
+        TOlapTablePartitionParam param = new TOlapTablePartitionParam();
+        long tabletId = firstTabletId;
+        for (int count : List.of(2, 5)) {
+            long partitionId = 10L + count;
+            long physicalId = 20L + count;
+            partitions.setReplicationNum(partitionId, (short) 1);
+            MaterializedIndex index = new MaterializedIndex(30L + count, MaterializedIndex.IndexState.NORMAL);
+            for (int i = 0; i < count; ++i) {
+                index.addTablet(new LakeTablet(tabletId++), null, false);
+            }
+            table.addPartition(new Partition(partitionId, physicalId, "p" + count, index, distribution));
+            param.addToPartitions(new TOlapTablePartition().setId(physicalId));
+        }
+        int saved = Config.star_client_get_shard_info_batch_size;
+        try {
+            Config.star_client_get_shard_info_batch_size = batchSize;
+            return OlapTableSink.createLocation(table, param, false, null).getTablets();
+        } finally {
+            Config.star_client_get_shard_info_batch_size = saved;
+        }
+    }
+
+    @Test
+    public void testLakeLocationBatches(@Mocked GlobalStateMgr state) throws Exception {
+        RecordingWarehouseManager warehouse = new RecordingWarehouseManager();
+        List<TTabletLocation> locations = buildLakeLocations(state, warehouse, 3);
+        Assertions.assertEquals(EXPECTED_LAKE_BATCHES, warehouse.batches);
+        Assertions.assertEquals(List.of(101L, 104L), warehouse.fallbacks);
+        Assertions.assertEquals(7, locations.size());
+        for (int i = 0; i < locations.size(); ++i) {
+            Assertions.assertEquals(100L + i, locations.get(i).getTablet_id());
+        }
+        List<Long> owner = locations.get(0).getNode_ids();
+        Assertions.assertEquals(List.of(10001L), owner);
+        Assertions.assertEquals(List.of(10002L), locations.get(1).getNode_ids());
+        Assertions.assertSame(locations.get(1).getNode_ids(), locations.get(4).getNode_ids());
+        Assertions.assertSame(owner, locations.get(2).getNode_ids());
+        Assertions.assertSame(owner, locations.get(3).getNode_ids());
+        Assertions.assertSame(owner, locations.get(5).getNode_ids());
+        Assertions.assertSame(owner, locations.get(6).getNode_ids());
+        assertThrows(UnsupportedOperationException.class, () -> owner.set(0, 10003L));
+    }
+
+    @Test
+    public void testLakeLocationBuildsKeepFullAndPartialBatchesSeparate(@Mocked GlobalStateMgr state) throws Exception {
+        RecordingWarehouseManager warehouse = new RecordingWarehouseManager();
+        List<Long> firstIds = List.of(100L, 101L, 102L, 103L, 104L, 105L, 106L);
+        List<Long> secondIds = List.of(200L, 201L, 202L, 203L, 204L, 205L, 206L);
+
+        // The first build ends on a batch boundary. The second has only a pending batch.
+        List<TTabletLocation> first = buildLakeLocations(state, warehouse, 7, 100L);
+        Assertions.assertEquals(List.of(firstIds), warehouse.batches);
+        List<TTabletLocation> second = buildLakeLocations(state, warehouse, 8, 200L);
+        Assertions.assertEquals(List.of(firstIds, secondIds), warehouse.batches);
+        Assertions.assertEquals(firstIds, first.stream().map(TTabletLocation::getTablet_id).toList());
+        Assertions.assertEquals(secondIds, second.stream().map(TTabletLocation::getTablet_id).toList());
+    }
+
+    @Test
+    public void testLakeLocationBuildFallsBackForFinalPartialBatch(@Mocked GlobalStateMgr state) throws Exception {
+        RecordingWarehouseManager warehouse = new RecordingWarehouseManager();
+        warehouse.failBatch = 3;
+        List<TTabletLocation> locations = buildLakeLocations(state, warehouse, 3);
+        Assertions.assertEquals(EXPECTED_LAKE_BATCHES, warehouse.batches);
+        // The final batch contains only tablet 106. The first two batches have one missing or dead owner each.
+        Assertions.assertEquals(List.of(101L, 104L, 106L), warehouse.fallbacks);
+        Assertions.assertEquals(7, locations.size());
+        Assertions.assertEquals(106L, locations.get(6).getTablet_id());
+        Assertions.assertEquals(List.of(10002L), locations.get(6).getNode_ids());
+    }
+
+    @Test
+    public void testLakeLocationResumesBatchingAfterMiddleBatchFailure(@Mocked GlobalStateMgr state) throws Exception {
+        RecordingWarehouseManager warehouse = new RecordingWarehouseManager();
+        warehouse.failBatch = 2;
+        List<TTabletLocation> locations = buildLakeLocations(state, warehouse, 3);
+        Assertions.assertEquals(EXPECTED_LAKE_BATCHES, warehouse.batches);
+        // Tablet 101 is missing from the first response. Only the second batch needs a full fallback.
+        Assertions.assertEquals(List.of(101L, 103L, 104L, 105L), warehouse.fallbacks);
+        Assertions.assertEquals(7, locations.size());
+        Assertions.assertEquals(List.of(10001L), locations.get(2).getNode_ids());
+        Assertions.assertEquals(List.of(10002L), locations.get(3).getNode_ids());
+        Assertions.assertSame(locations.get(2).getNode_ids(), locations.get(6).getNode_ids());
+    }
+
+    @Test
+    public void testLakeLocationResumesBatchingAfterFirstBatchFailure(@Mocked GlobalStateMgr state) throws Exception {
+        RecordingWarehouseManager warehouse = new RecordingWarehouseManager();
+        warehouse.failBatch = 1;
+        List<TTabletLocation> locations = buildLakeLocations(state, warehouse, 3);
+        Assertions.assertEquals(EXPECTED_LAKE_BATCHES, warehouse.batches);
+        // The second batch succeeds, but tablet 104 still needs a fallback because its owner is down.
+        Assertions.assertEquals(List.of(100L, 101L, 102L, 104L), warehouse.fallbacks);
+        Assertions.assertEquals(7, locations.size());
+        Assertions.assertEquals(List.of(10002L), locations.get(2).getNode_ids());
+        Assertions.assertEquals(List.of(10001L), locations.get(3).getNode_ids());
+        Assertions.assertSame(locations.get(3).getNode_ids(), locations.get(6).getNode_ids());
+    }
+
+    @Test
+    public void testLakeLocationMinimumBatchSize(@Mocked GlobalStateMgr state) throws Exception {
+        RecordingWarehouseManager warehouse = new RecordingWarehouseManager();
+        List<TTabletLocation> locations = buildLakeLocations(state, warehouse, 0);
+        Assertions.assertEquals(7, warehouse.batches.size());
+        for (int i = 0; i < warehouse.batches.size(); ++i) {
+            Assertions.assertEquals(List.of(100L + i), warehouse.batches.get(i));
+        }
+        Assertions.assertEquals(List.of(101L, 104L), warehouse.fallbacks);
+        Assertions.assertEquals(7, locations.size());
+    }
+
     @Test
     public void testCreateLocationWithSharedDataMode(@Mocked GlobalStateMgr globalStateMgr) throws Exception {
         SystemInfoService sysInfoService = new SystemInfoService();
@@ -1534,10 +1732,10 @@ public class OlapTableSinkTest {
         tabletHashNodes.values().forEach(tabletHashBackups::addAll);
         Assertions.assertEquals(aliveNodes.keySet(), tabletHashBackups);
 
-        Set<Long> defaultBackups = new HashSet<>();
-        OlapTableSink.createLocation(table, partitionParam, false, null).getTablets()
-                .forEach(location -> defaultBackups.addAll(location.getNode_ids()));
-        Assertions.assertEquals(Set.of(10002L), defaultBackups);
+        List<TTabletLocation> circular = OlapTableSink.createLocation(table, partitionParam, false, null).getTablets();
+        Assertions.assertEquals(numTablets, circular.size());
+        Assertions.assertEquals(List.of(10002L), circular.get(0).getNode_ids());
+        circular.forEach(location -> Assertions.assertSame(circular.get(0).getNode_ids(), location.getNode_ids()));
     }
 
     /**
@@ -1694,6 +1892,7 @@ public class OlapTableSinkTest {
         TransactionState txn = new TransactionState();
         TOlapTablePartitionParam first = OlapTableSink.createPartition(
                 dbId, table, null, false, 0, List.of(partitionId), txn, null);
+        Assertions.assertFalse(first.getPartitions().get(0).getIndexes().get(0).isSetTablets());
         Assertions.assertEquals(oldTabletId,
                 first.getPartitions().get(0).getIndexes().get(0).getTablet_ids().get(0));
 
