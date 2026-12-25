@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer.rule.tree.lazymaterialize;
 
 import com.google.common.collect.Maps;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalIcebergScanOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalLanceScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 
@@ -26,6 +27,7 @@ public class LazyMaterializationRegistry {
 
     static {
         HANDLERS.put(PhysicalIcebergScanOperator.class, new IcebergV3LazyMaterializationSupport());
+        HANDLERS.put(PhysicalLanceScanOperator.class, new LanceScanLazyMaterializationSupport());
         HANDLERS.put(PhysicalOlapScanOperator.class, new OlapScanLazyMaterializationSupport());
     }
 

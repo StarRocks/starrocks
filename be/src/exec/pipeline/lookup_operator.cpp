@@ -109,6 +109,8 @@ StatusOr<LookUpTaskPtr> LookUpProcessor::_create_task(const LookUpTaskContextPtr
     auto row_pos_desc = _parent->_row_pos_descs.at(tuple_id);
     auto row_pos_type = row_pos_desc->type();
     switch (row_pos_type) {
+    case RowPositionDescriptor::Type::LANCE_SCAN:
+        return std::make_shared<LanceLookUpTask>(ctx);
     case RowPositionDescriptor::Type::ICEBERG_V3:
         return std::make_shared<IcebergV3LookUpTask>(ctx);
     case RowPositionDescriptor::Type::LAKE_SCAN:

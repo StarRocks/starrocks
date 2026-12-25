@@ -35,8 +35,8 @@ namespace starrocks::connector {
 class StubLanceScanner final : public LanceNativeReader {
 public:
     explicit StubLanceScanner(int* close_count) : _close_count(close_count) {}
-    Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri,
-                const TCloudConfiguration& cloud) override {
+    Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri, const TCloudConfiguration& cloud,
+                std::optional<int32_t>) override {
         this->tuple = tuple;
         this->uri = uri;
         this->cloud = cloud;
@@ -800,6 +800,71 @@ TEST_F(LanceConnectorTest, NativeReaderUsesDescriptorVersionWithoutLatestFallbac
         }
     }
 }
+
+TEST_F(LanceConnectorTest, LookupRequiresPinnedSnapshotAndReaderSupport) {
+    _plan.hdfs_scan_node.__set_enable_global_late_materialization(true);
+    LanceDataSourceProvider provider(nullptr, _plan);
+    auto source = provider.create_data_source(_range);
+    EXPECT_FALSE(source->open(_state.get()).ok());
+    EXPECT_EQ(nullptr, _scanner);
+}
+
+#ifdef SR_LANCE_HAS_TAKE_ROWS
+TEST_F(LanceConnectorTest, LookupPreservesDuplicateRowsAcrossFragmentsAfterScanCloses) {
+    TDescriptorTableBuilder builder;
+    TTupleDescriptorBuilder input;
+    TSlotDescriptorBuilder source;
+    TSlotDescriptorBuilder row_id;
+    input.add_slot(source.type(TYPE_INT).nullable(true).column_name("_row_source_id").build());
+    input.add_slot(row_id.type(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 20, 0))
+                           .nullable(true)
+                           .column_name("_rowid")
+                           .build());
+    input.build(&builder);
+    DescriptorTbl* descriptors = nullptr;
+    ASSERT_OK(DescriptorTbl::create(_state.get(), _state->obj_pool(), builder.desc_tbl(), &descriptors, 4096));
+    auto* tuple = descriptors->get_tuple_descriptor(0);
+    TTableDescriptor table;
+    table.__set_id(7);
+    table.__set_tableType(TTableType::LANCE_TABLE);
+    TLanceTable lance;
+    lance.__set_lance_dataset_uri(LANCE_TEST_DATASET);
+    lance.__set_lance_dataset_version(1);
+    table.__set_lanceTable(lance);
+    tuple->set_table_desc(_state->obj_pool()->add(new LanceTableDescriptor(table)));
+    TCloudConfiguration cloud;
+    cloud.__set_cloud_type(TCloudType::DEFAULT);
+    LanceNativeReader reader;
+    ASSERT_OK(reader.open(_state.get(), tuple, LANCE_TEST_DATASET, cloud, 17));
+    std::vector<uint64_t> row_ids;
+    for (;;) {
+        ChunkPtr chunk;
+        auto status = reader.get_next(_state.get(), &chunk);
+        if (status.is_end_of_file()) break;
+        ASSERT_OK(status);
+        for (size_t i = 0; i < chunk->num_rows(); ++i) {
+            EXPECT_EQ(17, chunk->get_column_by_slot_id(tuple->slots()[0]->id())->get(i).get_int32());
+            row_ids.emplace_back(chunk->get_column_by_slot_id(tuple->slots()[1]->id())->get(i).get_int128());
+        }
+    }
+    reader.close();
+    ASSERT_EQ(7, row_ids.size());
+    std::sort(row_ids.begin(), row_ids.end());
+    const std::vector<uint64_t> requested{row_ids.back(), row_ids.front(), row_ids.back()};
+    auto result = LanceNativeReader::take_rows(_state.get(), LANCE_TEST_DATASET, 1, cloud, requested, _tuple->slots());
+    ASSERT_OK(result.status());
+    const auto& column = result.value()->get_column_by_slot_id(_tuple->slots().front()->id());
+    ASSERT_EQ(3, column->size());
+    EXPECT_EQ(6, column->get(0).get_int32());
+    EXPECT_EQ(0, column->get(1).get_int32());
+    EXPECT_EQ(6, column->get(2).get_int32());
+    EXPECT_FALSE(
+            LanceNativeReader::take_rows(_state.get(), LANCE_TEST_DATASET, 0, cloud, requested, _tuple->slots()).ok());
+    EXPECT_FALSE(
+            LanceNativeReader::take_rows(_state.get(), LANCE_TEST_DATASET, 999999, cloud, requested, _tuple->slots())
+                    .ok());
+}
+#endif
 
 TEST_F(LanceConnectorTest, ReopenResetsProjectionAndBufferedBatch) {
     TCloudConfiguration cloud;

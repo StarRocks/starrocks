@@ -76,8 +76,40 @@ public class LancePlanTest extends PlanTestBase {
         metadata.addTable("db1", table);
         metadata.addTable("db1", new LanceTable(20002, catalogName, "db1", "events",
                 columns, "s3://bucket/events", 0, metadata.getCloudConfiguration()));
+        metadata.addTable("db1", new LanceTable(20004, catalogName, "db1", "reserved_name",
+                List.of(new Column("id", INT), columns.get(1), new Column("_rowid", INT)),
+                "s3://bucket/reserved_name", 7, metadata.getCloudConfiguration()));
 
         metadataMgr.registerMockedMetadata(catalogName, metadata);
+    }
+
+    @Test
+    public void testLanceLookupRequiresOptInAndPinnedVersion() throws Exception {
+        var session = connectContext.getSessionVariable();
+        boolean oldGlobal = session.isEnableGlobalLateMaterialization();
+        boolean oldLance = session.isEnableLanceLateMaterialization();
+        String query = "SELECT embedding FROM lance_catalog.db1.%s WHERE id > 0 ORDER BY id LIMIT 3";
+        try {
+            session.setEnableGlobalLateMaterialization(true);
+            session.setEnableLanceLateMaterialization(false);
+            Assertions.assertFalse(getFragmentPlan(query.formatted("vectors_table")).contains("Lance row ID lookup"));
+            session.setEnableLanceLateMaterialization(true);
+            Assertions.assertFalse(getFragmentPlan(query.formatted("events")).contains("Lance row ID lookup"));
+            Assertions.assertFalse(getFragmentPlan(query.formatted("reserved_name")).contains("Lance row ID lookup"));
+            String sql = query.formatted("vectors_table");
+            assertContains(getFragmentPlan(sql), "Lance row ID lookup", ":FETCH", "embedding");
+            ExecPlan plan = getExecPlan(sql);
+            LanceScanNode scan = (LanceScanNode) plan.getScanNodes().get(0);
+            Assertions.assertTrue(scan.treeToThrift().getNodes().get(0).getHdfs_scan_node()
+                    .isEnable_global_late_materialization());
+            var names = scan.getDesc().getSlots().stream().map(slot -> slot.getColumn().getName()).toList();
+            Assertions.assertEquals(List.of("_row_source_id", "_rowid", "id"), names.stream().sorted().toList());
+            session.setEnableGlobalLateMaterialization(false);
+            Assertions.assertFalse(getFragmentPlan(sql).contains("Lance row ID lookup"));
+        } finally {
+            session.setEnableGlobalLateMaterialization(oldGlobal);
+            session.setEnableLanceLateMaterialization(oldLance);
+        }
     }
 
     @Test

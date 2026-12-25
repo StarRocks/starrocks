@@ -1324,6 +1324,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String ENABLE_MULTI_CAST_LIMIT_PUSH_DOWN = "enable_multi_cast_limit_push_down";
     public static final String ENABLE_GLOBAL_LATE_MATERIALIZATION = "enable_global_late_materialization";
+    public static final String ENABLE_LANCE_LATE_MATERIALIZATION = "enable_lance_late_materialization";
     public static final String GLOBAL_LATE_MATERIALIZE_MAX_FETCH_OPS = "global_late_materialization_max_fetch_ops";
     public static final String GLOBAL_LATE_MATERIALIZE_MAX_LIMIT = "global_late_materialization_max_limit";
     public static final String ENABLE_GLOBAL_LATE_MATERIALIZATION_COST_BASED =
@@ -2680,6 +2681,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     private boolean enableMultiCastLimitPushDown = true;
     @VarAttr(name = ENABLE_GLOBAL_LATE_MATERIALIZATION)
     private boolean enableGlobalLateMaterialization = true;
+    // Enable only after all workers support Lance row-ID lookups.
+    @VarAttr(name = ENABLE_LANCE_LATE_MATERIALIZATION)
+    private boolean enableLanceLateMaterialization = false;
 
     @VarAttr(name = GLOBAL_LATE_MATERIALIZE_MAX_FETCH_OPS)
     private int globalLateMaterializeMaxFetchOps = 4;
@@ -7175,6 +7179,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     }
     public boolean isEnableGlobalLateMaterialization() {
         return this.enableGlobalLateMaterialization;
+    }
+
+    public boolean isEnableLanceLateMaterialization() {
+        return enableLanceLateMaterialization;
+    }
+
+    public void setEnableLanceLateMaterialization(boolean enable) {
+        enableLanceLateMaterialization = enable;
     }
 
     public boolean isEnableGlobalLateMaterializationCostBased() {

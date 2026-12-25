@@ -27,6 +27,7 @@ import com.starrocks.catalog.ColumnAccessPath;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.JDBCTable;
+import com.starrocks.catalog.LanceTable;
 import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedIndexMeta;
@@ -2039,6 +2040,7 @@ public class PlanFragmentBuilder {
             LanceScanNode lanceScanNode =
                     new LanceScanNode(context.getNextNodeId(), tupleDescriptor, "LanceScanNode");
             lanceScanNode.setScanOptimizeOption(node.getScanOptimizeOption());
+            lanceScanNode.setEnableGlobalLateMaterialization(node.isEnableGlobalLateMaterialization());
             lanceScanNode.computeStatistics(optExpression.getStatistics());
             currentExecGroup.add(lanceScanNode, true);
             try {
@@ -5254,7 +5256,10 @@ public class PlanFragmentBuilder {
                                                                  SlotId sourceNodeSlot,
                                                                  List<SlotId> fetchRefSlots,
                                                                  List<SlotId> lookupRefSlots) {
-            if (table instanceof IcebergTable) {
+            if (table instanceof LanceTable) {
+                return new RowPositionDescriptor(
+                        RowPositionDescriptor.Type.LANCE_SCAN, scanNodeId, sourceNodeSlot, fetchRefSlots, lookupRefSlots);
+            } else if (table instanceof IcebergTable) {
                 return new RowPositionDescriptor(
                         RowPositionDescriptor.Type.ICEBERG_V3, scanNodeId, sourceNodeSlot, fetchRefSlots, lookupRefSlots);
             } else if (table.isOlapTableOrMaterializedView()) {

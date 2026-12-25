@@ -25,6 +25,10 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalLanceScanOperator;
 public class PhysicalLanceScanOperator extends PhysicalScanOperator {
     private ScanOperatorPredicates predicates;
 
+    private PhysicalLanceScanOperator() {
+        super(OperatorType.PHYSICAL_LANCE_SCAN);
+    }
+
     public PhysicalLanceScanOperator(LogicalLanceScanOperator scan) {
         super(OperatorType.PHYSICAL_LANCE_SCAN, scan);
         // Keep mutable predicate collections independent from the logical plan and other alternatives.
@@ -59,5 +63,20 @@ public class PhysicalLanceScanOperator extends PhysicalScanOperator {
         predicates.getMinMaxConjuncts().forEach(d -> refs.union(d.getUsedColumns()));
         predicates.getMinMaxColumnRefMap().keySet().forEach(refs::union);
         return refs;
+    }
+
+    public static class Builder extends PhysicalScanOperator.Builder<PhysicalLanceScanOperator, Builder> {
+        @Override
+        protected PhysicalLanceScanOperator newInstance() {
+            return new PhysicalLanceScanOperator();
+        }
+
+        @Override
+        public Builder withOperator(PhysicalLanceScanOperator operator) {
+            super.withOperator(operator);
+            builder.predicates = operator.predicates.clone();
+            builder.dataCacheOptions = operator.dataCacheOptions;
+            return this;
+        }
     }
 }

@@ -407,5 +407,5 @@ if (WITH_CONNECTOR_LANCE)
             StarRocksGen
     )
     target_link_libraries(ConnectorLance PUBLIC lance_rust)
-    target_link_libraries(ConnectorLance PRIVATE arrow)
+    target_link_libraries(ConnectorLance PRIVATE arrow ComputeEnv)
 endif()

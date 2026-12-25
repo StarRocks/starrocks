@@ -956,6 +956,10 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Data Type**: boolean
 * **Introduced in**: v3.3.6, v3.4.0, v3.5.0
 
+### enable_lance_late_materialization
+
+This Boolean variable defaults to `false`. Set it to `true` to let the global late materialization optimizer defer columns of version-pinned Lance directory tables. Requires `enable_global_late_materialization` and StarRocksLance 0.1.5 on every worker. See [Lance catalog](../data_source/catalog/lance_catalog.md).
+
 ### enable_large_in_predicate
 
 * **Scope**: Session
