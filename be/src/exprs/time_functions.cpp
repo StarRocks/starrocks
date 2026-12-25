@@ -19,9 +19,11 @@
 #include <libdivide.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "column/column_helper.h"
 #include "column/column_viewer.h"
@@ -1786,6 +1788,203 @@ std::string TimeFunctions::convert_format(const Slice& format) {
 }
 
 // regex method
+namespace {
+// A constant date_format or from_unixtime pattern of literal characters and numeric fields (%Y %m %d %H %i %s ...), formatted from the
+// fields of each value without building a DateTimeValue and parsing the pattern again for every row. It writes what
+// DateTimeValue::to_format_string writes for these patterns.
+class NumericDateFormat {
+public:
+    // Returns false when |fmt| holds another specifier (names, weeks, day of year), a NUL (to_format_string's output
+    // ends at the first one), or when its output could reach the 127-byte limit of to_format_string.
+    bool compile(const std::string& fmt) {
+        constexpr size_t kBufferSize = 127;
+        _ops.clear();
+        size_t max_len = 0;
+        const char* ptr = fmt.data();
+        const char* end = ptr + fmt.size();
+        while (ptr < end) {
+            if (max_len >= kBufferSize || *ptr == '\0') {
+                return false;
+            }
+            if (*ptr != '%' || ptr + 1 == end) {
+                _ops.push_back({0, *ptr++});
+                ++max_len;
+                continue;
+            }
+            const char spec = ptr[1];
+            ptr += 2;
+            size_t width;
+            switch (spec) {
+            case 'Y':
+                width = 4;
+                break;
+            case 'y':
+            case 'm':
+            case 'c':
+            case 'd':
+            case 'e':
+            case 'H':
+            case 'k':
+            case 'h':
+            case 'I':
+            case 'l':
+            case 'i':
+            case 's':
+            case 'S':
+            case 'p':
+                width = 2;
+                break;
+            case 'f':
+                width = 6;
+                break;
+            case 'T':
+                width = 8;
+                break;
+            case 'a':
+            case 'b':
+            case 'D':
+            case 'j':
+            case 'M':
+            case 'r':
+            case 'u':
+            case 'U':
+            case 'v':
+            case 'V':
+            case 'w':
+            case 'W':
+            case 'x':
+            case 'X':
+            case '\0':
+                return false;
+            default:
+                // An unknown specifier writes its character.
+                if (max_len + 1 >= kBufferSize) {
+                    return false;
+                }
+                _ops.push_back({0, spec});
+                ++max_len;
+                continue;
+            }
+            if (max_len + width >= kBufferSize) {
+                return false;
+            }
+            _ops.push_back({spec, 0});
+            max_len += width;
+        }
+        return true;
+    }
+
+    // Writes |value| formatted to |to| and returns the length written, at most 127.
+    size_t format(const TimestampValue& value, char* to) const {
+        int year, month, day, hour, minute, second, microsecond;
+        value.to_timestamp(&year, &month, &day, &hour, &minute, &second, &microsecond);
+        return format(year, month, day, hour, minute, second, microsecond, to);
+    }
+
+    size_t format(const DateTimeValue& value, char* to) const {
+        return format(value.year(), value.month(), value.day(), value.hour(), value.minute(), value.second(),
+                      value.microsecond(), to);
+    }
+
+private:
+    size_t format(int year, int month, int day, int hour, int minute, int second, int microsecond, char* to) const {
+        char* pos = to;
+        for (const auto& op : _ops) {
+            switch (op.spec) {
+            case 0:
+                *pos++ = op.literal;
+                break;
+            case 'Y':
+                pos = append_padded(pos, year, 4);
+                break;
+            case 'y':
+                pos = append_padded(pos, year % 100, 2);
+                break;
+            case 'm':
+                pos = append_padded(pos, month, 2);
+                break;
+            case 'c':
+                pos = append_padded(pos, month, 1);
+                break;
+            case 'd':
+                pos = append_padded(pos, day, 2);
+                break;
+            case 'e':
+                pos = append_padded(pos, day, 1);
+                break;
+            case 'H':
+                pos = append_padded(pos, hour, 2);
+                break;
+            case 'k':
+                pos = append_padded(pos, hour, 1);
+                break;
+            case 'h':
+            case 'I':
+                pos = append_padded(pos, (hour % 24 + 11) % 12 + 1, 2);
+                break;
+            case 'l':
+                pos = append_padded(pos, (hour % 24 + 11) % 12 + 1, 1);
+                break;
+            case 'i':
+                pos = append_padded(pos, minute, 2);
+                break;
+            case 's':
+            case 'S':
+                pos = append_padded(pos, second, 2);
+                break;
+            case 'f':
+                pos = append_padded(pos, microsecond, 6);
+                break;
+            case 'p':
+                *pos++ = hour % 24 >= 12 ? 'P' : 'A';
+                *pos++ = 'M';
+                break;
+            case 'T':
+                pos = append_padded(pos, hour % 24, 2);
+                *pos++ = ':';
+                pos = append_padded(pos, minute, 2);
+                *pos++ = ':';
+                pos = append_padded(pos, second, 2);
+                break;
+            default:
+                DCHECK(false) << "unexpected specifier " << op.spec;
+                break;
+            }
+        }
+        return pos - to;
+    }
+
+    // |value| in decimal, padded with zeros to |width| digits.
+    static char* append_padded(char* to, uint32_t value, int width) {
+        if (value < 100 && width <= 2) {
+            if (value >= 10 || width == 2) {
+                *to++ = static_cast<char>('0' + value / 10);
+            }
+            *to++ = static_cast<char>('0' + value % 10);
+            return to;
+        }
+        char digits[10];
+        char* begin = digits + sizeof(digits);
+        do {
+            *--begin = static_cast<char>('0' + value % 10);
+            value /= 10;
+        } while (value != 0);
+        const int length = digits + sizeof(digits) - begin;
+        for (int i = length; i < width; ++i) {
+            *to++ = '0';
+        }
+        memcpy(to, begin, length);
+        return to + length;
+    }
+
+    struct Op {
+        char spec; // 0 for a literal character
+        char literal;
+    };
+    std::vector<Op> _ops;
+};
+} // namespace
+
 Status TimeFunctions::from_unix_prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
     if (scope != FunctionContext::FRAGMENT_LOCAL) {
         return Status::OK();
@@ -1915,6 +2114,8 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_with_format_const(std::string& f
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_VARCHAR> result(size);
+    NumericDateFormat numeric_format;
+    const bool numeric = numeric_format.compile(format_content);
     TzOffsetCache& offset_cache = _thread_offset_cache(context, context->state()->timezone_obj());
     for (int row = 0; row < size; ++row) {
         if (data_column.is_null(row) || format_content.empty()) {
@@ -1932,6 +2133,10 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_with_format_const(std::string& f
         dtv.from_unixtime_with_offset(date, 0, offset_cache.offset_in_bound_zone(date));
 
         char buf[128];
+        if (numeric) {
+            result.append(Slice(buf, numeric_format.format(dtv, buf)));
+            continue;
+        }
         if (!dtv.to_format_string((const char*)format_content.c_str(), format_content.size(), buf)) {
             result.append_null();
             continue;
@@ -2010,6 +2215,8 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_with_format_timezone_const(const
     ColumnBuilder<TYPE_VARCHAR> result(size);
     cctz::time_zone timezone_obj;
     TimezoneUtils::find_cctz_time_zone(timezone_content, timezone_obj);
+    NumericDateFormat numeric_format;
+    const bool numeric = numeric_format.compile(format_content);
     TzOffsetCache& offset_cache = _thread_offset_cache(context, timezone_obj);
     for (int row = 0; row < size; ++row) {
         if (data_column.is_null(row) || format_content.empty() || timezone_content.empty()) {
@@ -2027,6 +2234,10 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_with_format_timezone_const(const
         dtv.from_unixtime_with_offset(date, 0, offset_cache.offset_in_bound_zone(date));
 
         char buf[128];
+        if (numeric) {
+            result.append(Slice(buf, numeric_format.format(dtv, buf)));
+            continue;
+        }
         if (!dtv.to_format_string((const char*)format_content.c_str(), format_content.size(), buf)) {
             result.append_null();
             continue;
@@ -2825,10 +3036,6 @@ std::string format_for_yyyyMMddHHmmssImpl(const TimestampValue& date_value) {
     return date_value.to_string(true);
 }
 
-DEFINE_STRING_UNARY_FN_WITH_IMPL(yyyyMMddHHmmssImpl, v) {
-    return format_for_yyyyMMddHHmmssImpl((TimestampValue)v);
-}
-
 std::string format_for_yyyy_MMImpl(const DateValue& date_value) {
     int y, m, d, t;
     date_value.to_date(&y, &m, &d);
@@ -2914,6 +3121,18 @@ StatusOr<ColumnPtr> standard_format(const std::string& fmt, int len, const starr
     ColumnBuilder<TYPE_VARCHAR> result(size);
 
     char buf[len];
+    NumericDateFormat numeric_format;
+    if (numeric_format.compile(fmt)) {
+        for (size_t i = 0; i < size; ++i) {
+            if (ts_viewer.is_null(i)) {
+                result.append_null();
+            } else {
+                auto ts = (TimestampValue)ts_viewer.value(i);
+                result.append(Slice(buf, numeric_format.format(ts, buf)));
+            }
+        }
+        return result.build(ColumnHelper::is_all_const(columns));
+    }
     for (size_t i = 0; i < size; ++i) {
         if (ts_viewer.is_null(i)) {
             result.append_null();
@@ -2929,6 +3148,27 @@ StatusOr<ColumnPtr> standard_format(const std::string& fmt, int len, const starr
     return result.build(ColumnHelper::is_all_const(columns));
 }
 
+// '%Y-%m-%d %H:%i:%s': written into a buffer, as the 19 characters do not fit in a std::string without a heap
+// allocation.
+template <LogicalType Type>
+ColumnPtr datetime_seconds_format(const Columns& cols) {
+    ColumnViewer<Type> viewer(cols[0]);
+    const size_t num_rows = viewer.size();
+    ColumnBuilder<TYPE_VARCHAR> builder(num_rows);
+    builder.data_column_raw_ptr()->reserve(num_rows, num_rows * 19);
+    char buf[19];
+    for (size_t i = 0; i < num_rows; ++i) {
+        if (viewer.is_null(i)) {
+            builder.append_null();
+            continue;
+        }
+        auto ts = (TimestampValue)viewer.value(i);
+        const int len = timestamp::to_string<false, true>(ts.timestamp(), buf, sizeof(buf));
+        builder.append(Slice(buf, len));
+    }
+    return builder.build(ColumnHelper::is_all_const(cols));
+}
+
 template <LogicalType Type>
 StatusOr<ColumnPtr> do_format(const TimeFunctions::FormatCtx* ctx, const Columns& cols) {
     if (ctx->fmt_type == TimeFunctions::yyyyMMdd) {
@@ -2936,7 +3176,7 @@ StatusOr<ColumnPtr> do_format(const TimeFunctions::FormatCtx* ctx, const Columns
     } else if (ctx->fmt_type == TimeFunctions::yyyy_MM_dd) {
         return date_format_func<yyyy_MM_dd_Impl, Type>(cols, 10);
     } else if (ctx->fmt_type == TimeFunctions::yyyy_MM_dd_HH_mm_ss) {
-        return date_format_func<yyyyMMddHHmmssImpl, Type>(cols, 28);
+        return datetime_seconds_format<Type>(cols);
     } else if (ctx->fmt_type == TimeFunctions::yyyy_MM) {
         return date_format_func<yyyy_MMImpl, Type>(cols, 7);
     } else if (ctx->fmt_type == TimeFunctions::yyyyMM) {
@@ -3135,7 +3375,7 @@ StatusOr<ColumnPtr> joda_format(const TimeFunctions::FormatCtx* ctx, const Colum
     } else if (ctx->fmt_type == TimeFunctions::yyyy_MM_dd) {
         return date_format_func<yyyy_MM_dd_Impl, Type>(cols, 10);
     } else if (ctx->fmt_type == TimeFunctions::yyyy_MM_dd_HH_mm_ss) {
-        return date_format_func<yyyyMMddHHmmssImpl, Type>(cols, 28);
+        return datetime_seconds_format<Type>(cols);
     } else if (ctx->fmt_type == TimeFunctions::yyyy_MM) {
         return date_format_func<yyyy_MMImpl, Type>(cols, 7);
     } else if (ctx->fmt_type == TimeFunctions::yyyyMM) {
