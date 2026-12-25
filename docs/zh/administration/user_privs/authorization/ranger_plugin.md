@@ -122,6 +122,29 @@ StarRocks 集成 Apache Ranger 后可以实现以下权限控制方式：
 
    如需通过 Ranger 授予视图和物化视图的 SELECT 权限，.json 文件中 `view` 和 `materialized_view` 两个资源的 `accessTypeRestrictions` 必须包含 `"select"`。如果没有，请先添加，再在下一步中添加或更新 service definition。
 
+   如需通过 `accessed-from-cluster` 条件将策略项限定在特定的 StarRocks 集群，请将该条件添加到 .json 文件的 `policyConditions` 中。该文件只注册了 `ip-range`，而 Ranger 会忽略未注册的条件，因此如果没有该条目，限定某个集群的策略项会匹配来自所有集群的请求。之后再次更新 service definition（例如升级 StarRocks 后）时请保留该条目。只有在 FE 节点上启用后，请求才会携带 `starrocks` 以外的集群名称，详见下文“在 FE 节点上启用 Ranger”。
+
+   ```JSON
+   "policyConditions": [
+     {
+       "itemId": 100,
+       "name": "ip-range",
+       "evaluator": "org.apache.ranger.plugin.conditionevaluator.RangerIpMatcher",
+       "evaluatorOptions": {},
+       "label": "IP Address Range",
+       "description": "IP Address Range"
+     },
+     {
+       "itemId": 101,
+       "name": "accessed-from-cluster",
+       "evaluator": "org.apache.ranger.plugin.conditionevaluator.RangerAccessedFromClusterCondition",
+       "evaluatorOptions": {},
+       "label": "Accessed From Cluster",
+       "description": "Accessed From Cluster"
+     }
+   ],
+   ```
+
 2. 使用 Ranger 的管理员账户运行以下命令，添加 StarRocks Service。
 
    ```Bash
@@ -172,31 +195,6 @@ StarRocks 集成 Apache Ranger 后可以实现以下权限控制方式：
 
    如需修改其他配置也可根据 Ranger 官方文档进行对应修改。比如可以修改 `ranger.plugin.starrocks.policy.pollIntervalMs` 来更改拉取权限变更的时间。
 
-   如需区分共用同一个 StarRocks Service 的多个 StarRocks 集群，可将 `ranger.plugin.starrocks.access.cluster.name` 设置为当前集群的名称，并将 FE 配置项 `ranger_plugin_cluster_name_enabled` 设置为 `true`。此后访问请求会携带该名称，Ranger 审计日志会显示它。如需在策略条件中匹配该名称，请按下文注册 `accessed-from-cluster` 条件。任意一项未设置时，请求携带 `starrocks`。对于复用 Hive Service 的 External Catalog，需要在 `ranger-hive-security.xml` 中设置同名属性 `ranger.plugin.hive.access.cluster.name`。如果集群此前已经设置了该属性，请在启用该配置项前先更新条件匹配 `starrocks` 的策略，因为请求携带配置的名称后这些策略将不再匹配。所有 FE 上该配置项应保持一致。
-
-   StarRocks 的 service definition 只注册了 `ip-range` 条件，而 Ranger 会忽略未注册的条件：限定某个集群的策略项会匹配来自所有集群的请求。在创建使用 `accessed-from-cluster` 的策略之前，请将该条件添加到 `ranger-servicedef-starrocks.json` 的 `policyConditions` 中，并使用在 Ranger Admin 上配置 StarRocks Service 步骤中的 `PUT` 命令更新 Ranger Admin 中的 service definition。之后再次更新 service definition（例如升级 StarRocks 后）时请保留该条目。对于 External Catalog 复用的 Hive Service，需要在 Hive 的 service definition 中注册同样的条件。
-
-   ```JSON
-   "policyConditions": [
-     {
-       "itemId": 100,
-       "name": "ip-range",
-       "evaluator": "org.apache.ranger.plugin.conditionevaluator.RangerIpMatcher",
-       "evaluatorOptions": {},
-       "label": "IP Address Range",
-       "description": "IP Address Range"
-     },
-     {
-       "itemId": 101,
-       "name": "accessed-from-cluster",
-       "evaluator": "org.apache.ranger.plugin.conditionevaluator.RangerAccessedFromClusterCondition",
-       "evaluatorOptions": {},
-       "label": "Accessed From Cluster",
-       "description": "Accessed From Cluster"
-     }
-   ],
-   ```
-
    ```SQL
    vim ranger-starrocks-security.xml
 
@@ -221,6 +219,8 @@ StarRocks 集成 Apache Ranger 后可以实现以下权限控制方式：
        </property>   
    ...
    ```
+
+   如需区分共用同一个 StarRocks Service 的多个 StarRocks 集群，可将 `ranger.plugin.starrocks.access.cluster.name` 设置为当前集群的名称，并在所有 FE 上将 FE 配置项 `ranger_plugin_cluster_name_enabled` 设置为 `true`。此后访问请求会携带该名称，Ranger 审计日志会显示它。任意一项未设置时，请求携带 `starrocks`。如需在策略中通过 `accessed-from-cluster` 条件匹配该名称，请先按上文“在 Ranger Admin 上配置 StarRocks Service”中的说明在 service definition 中注册该条件。对于复用 Hive Service 的 External Catalog，需要在 `ranger-hive-security.xml` 中设置 `ranger.plugin.hive.access.cluster.name`，并在 Hive 的 service definition 中注册同样的条件。如果集群此前已经设置了该属性，请在启用该配置项前先更新条件匹配 `starrocks` 的策略，因为请求携带配置的名称后这些策略将不再匹配。
 
 2. （可选）如果您希望使用 Ranger 的 Audit Log 功能，则需要在 StarRocks 集群每一台 FE 机器的 `fe/conf` 文件夹内创建 [ranger-starrocks-audit.xml](https://github.com/StarRocks/starrocks/blob/main/conf/ranger/ranger-starrocks-audit.xml)。将内容拷贝，**修改 `xasecure.audit.solr.solr_url` 中的 `solr_url` 为自己的 `solr_url`**，并保存文件。
 
