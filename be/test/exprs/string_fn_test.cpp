@@ -19,6 +19,7 @@
 #include <memory>
 #include <random>
 
+#include "base/string/utf8.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/parallel_test.h"
 #include "base/types/int128.h"
@@ -1341,6 +1342,45 @@ PARALLEL_TEST(VecStringFunctionsTest, lengthChineseTest) {
             ASSERT_EQ(8, v->get_data()[k]);
         }
     }
+}
+
+// char_length over all-ASCII columns, which take the byte lengths, and columns with multi-byte or invalid UTF-8,
+// which count each string, with NULLs and constants: every row must be the per-string count.
+PARALLEL_TEST(VecStringFunctionsTest, utf8_length_matches_per_string_count) {
+    std::mt19937_64 rng(20261225);
+    static const char* ascii_pieces[] = {"a", "bc", " ", "0123456789", "", "~"};
+    static const char* other_pieces[] = {"中", "é", "\xff", "\x80", "\xe4\xb8", "😀"};
+    for (bool ascii_only : {true, false}) {
+        auto strings = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        std::vector<std::string> texts;
+        for (int i = 0; i < 2000; ++i) {
+            std::string text;
+            const int n = rng() % 12;
+            for (int j = 0; j < n; ++j) {
+                text += !ascii_only && rng() % 4 == 0 ? other_pieces[rng() % std::size(other_pieces)]
+                                                      : ascii_pieces[rng() % std::size(ascii_pieces)];
+            }
+            texts.push_back(text);
+            strings->append_datum(Datum(Slice(texts.back())));
+            if (i % 7 == 0) strings->append_nulls(1);
+        }
+        std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+        ColumnPtr result = StringFunctions::utf8_length(ctx.get(), {strings}).value();
+        ASSERT_EQ(strings->size(), result->size());
+        for (size_t i = 0; i < strings->size(); ++i) {
+            if (strings->is_null(i)) {
+                ASSERT_TRUE(result->is_null(i));
+                continue;
+            }
+            const Slice str = strings->data_column()->get(i).get_slice();
+            ASSERT_EQ(std::to_string(utf8_len(str.data, str.data + str.size)), result->debug_item(i)) << ascii_only;
+        }
+    }
+    ColumnPtr constant = ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice("中文ab"), 3);
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    ColumnPtr result = StringFunctions::utf8_length(ctx.get(), {constant}).value();
+    ASSERT_TRUE(result->is_constant());
+    ASSERT_EQ(4, ColumnHelper::get_const_value<TYPE_INT>(result));
 }
 
 PARALLEL_TEST(VecStringFunctionsTest, utf8LengthTest) {
