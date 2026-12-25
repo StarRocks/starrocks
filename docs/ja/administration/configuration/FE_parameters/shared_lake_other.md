@@ -601,7 +601,7 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - タイプ：Long
 - 単位：-
 - 変更可能：Yes
-- 説明：共有データクラスターでデータ取り込みの減速をトリガーするコンパクションスコアのしきい値。この設定は `lake_enable_ingest_slowdown` が `true` に設定されている場合にのみ有効になります。
+- 説明：共有データクラスターでデータ取り込みの減速をトリガーするコンパクションスコアのしきい値。データ取り込みの減速は `lake_enable_ingest_slowdown` が `true` に設定されている場合にのみ有効になります。このしきい値は、`lake_enable_ingest_slowdown` の設定にかかわらずタブレットの分割でも使用されます。パーティション内の一部のタブレットのみが分割され、かつパーティションのコンパクションスコアがこのしきい値を超える場合、そのパーティションで実行中のコンパクションはすぐにはキャンセルされず、完了を待ちます。分割の待機対象がそのコンパクションだけになってから 10 分経過しても完了しない場合は、キャンセルされます。
 - 導入時期：v3.2.0
 
 ### `publish_version_max_threads`
@@ -1304,6 +1304,15 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 説明：外部カタログ（Hive、Iceberg、JDBC など）内のテーブルを解決する際に、`information_schema.tables` が外部メタデータサービスにアクセスすることを許可するかどうかを制御します。`false`（デフォルト）に設定すると、外部テーブルの `TABLE_COMMENT` などの列は空になる場合がありますが、クエリは高速でリモート呼び出しを回避します。`true` に設定すると、FE は対応する外部メタデータサービスに問い合わせ、`TABLE_COMMENT` などのフィールドを埋めることができますが、テーブルごとに追加のレイテンシとリモート呼び出しが発生します。
 - 導入時期：-
 
+### `enable_hms_partition_filter_pushdown`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：サポートされている Hive `STRING` パーティション述語（`CHAR(n)` / 長さ指定 `VARCHAR(n)` 列および Hive パーティションパスエスケープ文字を含むリテラルを除き、`=`、`IN`、`AND`、および全体が変換可能な `OR` からなる非派生のトップレベル `AND` 連言項に限定）を `get_partitions_by_filter` 経由でネイティブ Hive Metastore（HMS）にプッシュダウンするかどうか。全パーティション名がまだキャッシュされていないネイティブ HMS バックエンドの Hive カタログにのみ有効です。フィルタプッシュダウン経路では全パーティション名キャッシュ（`enable_cache_list_names`）は充填されないため、主に `enable_cache_list_names = false` の場合やパーティション名が頻繁に更新される環境で効果を発揮します。Hive カタログの `PROPERTIES` で `"enable_hms_partition_filter_pushdown"` が設定されている場合は、カタログ側の設定が優先されます。HMS がエラーを返した場合や一致したパーティション数が `hms_partition_filter_pushdown_max_partitions` を超えた場合、FE は `listPartitionNames` にフォールバックします。
+- 導入時期：-
+
 ### `enable_materialized_view_concurrent_prepare`
 
 - デフォルト：true
@@ -1447,6 +1456,15 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 変更可能：Yes
 - 説明：パーティション列統計情報リクエストのバッチが転送エラー（読み取りタイムアウトなど）で失敗した後、そのバッチを半分に分割して再試行する最大回数。再試行されるのは失敗したバッチのみです。それでも失敗した場合、StarRocks はそのリクエストの残りのバッチを取得せず、取得できなかったパーティションには列統計情報がありません。バックグラウンド更新では、それらのパーティションのキャッシュ済み列統計情報が保持されます。パーティション名によるパーティション（パーティションメタデータ）の取得リクエストも同じ方法で分割・再試行されますが、すべてのパーティションを返す必要があるため、少なくとも単一パーティションまで分割されます。`0` を指定すると両方のリクエストで再試行しません。
 - 導入時期：v4.2.1
+
+### `hms_partition_filter_pushdown_max_partitions`
+
+- デフォルト：1000
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：`listPartitionNames` にフォールバックするまでに HMS `get_partitions_by_filter` で取得を許可する最大パーティション数。正の整数 `N`（上限 `32766`）を指定すると最大 `N + 1` 個のパーティションを要求し、一致数が `N` を超えた場合は `listPartitionNames` にフォールバックして、広いフィルタ条件で大量の `Partition` Thrift オブジェクトが返されるのを防ぎます。`0` は HMS パーティションフィルタプッシュダウンを無効にします。`-1` は無制限（`max_parts = -1`）で要求します。HMS で `max_parts` 適用後に個々のパーティションを除外するカスタムサーバーサイド `MetaStoreFilterHook` を使用している場合は、`-1` に設定するか `enable_hms_partition_filter_pushdown` を無効にしてください。Hive カタログの `PROPERTIES` で `"hms_partition_filter_pushdown_max_partitions"` が設定されている場合は、カタログ側の設定が優先されます。
+- 導入時期：-
 
 ### `jdbc_connection_idle_timeout_ms`
 
@@ -1763,6 +1781,15 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 変更可能：Yes
 - 説明：マテリアライズドビューの更新が、基底テーブル/マテリアライズドビューの DB ロックを試行するデフォルトの試行ロックタイムアウト。
 - 導入時期：v3.3.0
+
+### `mv_use_creator_based_authorization`
+
+- デフォルト：true
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：マテリアライズドビューのバックグラウンド操作を認可する際に使用するユーザー ID を制御します。これには、更新タスクとクエリリライトに使用されるプランキャッシュの構築の両方が含まれます。`true`（デフォルト、作成者ベースの認可）に設定すると、これらの操作はマテリアライズドビューの作成者として認可され、作成者のすべてのロールが有効化されます。`false`（root ベースの認可）に設定すると、`'root'@'%'` として認可されます。つまり、マテリアライズドビューのプランは ROOT 権限で構築されます。LDAP 認証クラスターとの互換性のために `false` に設定します。
+- 導入時期：v3.5.5
 
 ### `oauth2_auth_server_url`
 

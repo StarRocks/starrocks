@@ -62,6 +62,7 @@ import mockit.MockUp;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.awaitility.Awaitility;
+import org.awaitility.core.ConditionFactory;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -143,13 +144,19 @@ public class LakePublishBatchTest {
         }
     }
 
+    private static ConditionFactory publishAwait() {
+        // The first poll drives publication, so only retries need to wait for the daemon interval.
+        return Awaitility.await().atMost(60, TimeUnit.SECONDS)
+                .pollDelay(0, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS);
+    }
+
     /**
      * Simulates the real PublishVersionDaemon's periodic behavior by retrying runAfterLeaseValid()
      * until all waiters are satisfied. This prevents flakiness caused by transient RPC failures or
      * thread pool scheduling delays under CI load.
      */
     private void awaitPublish(PublishVersionDaemon daemon, VisibleStateWaiter... waiters) {
-        Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until(() -> {
+        publishAwait().until(() -> {
             daemon.runAfterLeaseValid();
             for (VisibleStateWaiter waiter : waiters) {
                 if (!waiter.await(500, TimeUnit.MILLISECONDS)) {
@@ -1396,7 +1403,7 @@ public class LakePublishBatchTest {
         List<List<Long>> publishedBatches = new CopyOnWriteArrayList<>();
         failPublishRequests(failPublish, failedRequests, publishedBatches);
         PublishVersionDaemon daemon = new PublishVersionDaemon();
-        Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until(() -> {
+        publishAwait().until(() -> {
             daemon.runAfterLeaseValid();
             return failedRequests.get() > 0;
         });
@@ -1443,7 +1450,7 @@ public class LakePublishBatchTest {
             List<List<Long>> publishedBatches = new CopyOnWriteArrayList<>();
             failPublishRequests(failPublish, failedRequests, publishedBatches);
             PublishVersionDaemon daemon = new PublishVersionDaemon();
-            Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until(() -> {
+            publishAwait().until(() -> {
                 daemon.runAfterLeaseValid();
                 return failedRequests.get() > 0;
             });
@@ -1505,7 +1512,7 @@ public class LakePublishBatchTest {
             };
             PublishVersionDaemon daemon = new PublishVersionDaemon();
             // Wait for a request that actually failed, not just for the txn to be picked up.
-            Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until(() -> {
+            publishAwait().until(() -> {
                 daemon.runAfterLeaseValid();
                 return injectedFailures.get() > 0;
             });
@@ -1583,7 +1590,7 @@ public class LakePublishBatchTest {
             }
         };
         PublishVersionDaemon daemon = new PublishVersionDaemon();
-        Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until(() -> {
+        publishAwait().until(() -> {
             daemon.runAfterLeaseValid();
             return injectedFailures.get() > 0 && !succeedingFlags.isEmpty();
         });
@@ -1645,7 +1652,7 @@ public class LakePublishBatchTest {
             };
             PublishVersionDaemon daemon = new PublishVersionDaemon();
             // The first txn is held in its request, so the second one can only wait for its version.
-            Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until(() -> {
+            publishAwait().until(() -> {
                 daemon.runAfterLeaseValid();
                 return secondCommitInfo.getLastPublishFailureTime() > 0;
             });
@@ -1699,7 +1706,7 @@ public class LakePublishBatchTest {
             };
             PublishVersionDaemon daemon = new PublishVersionDaemon();
             // The first txn is held in its request, so the second one can only wait for its version.
-            Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until(() -> {
+            publishAwait().until(() -> {
                 daemon.runAfterLeaseValid();
                 return secondCommitInfo.getLastPublishFailureTime() > 0;
             });
@@ -1750,7 +1757,7 @@ public class LakePublishBatchTest {
         };
         try {
             PublishVersionDaemon daemon = new PublishVersionDaemon();
-            Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until(() -> {
+            publishAwait().until(() -> {
                 daemon.runAfterLeaseValid();
                 return first.getPublishRequestSentTime() > 0;
             });

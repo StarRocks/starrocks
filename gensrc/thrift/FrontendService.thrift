@@ -574,6 +574,7 @@ struct TTaskInfo {
     7: optional string properties
     8: optional string catalog
     9: optional string creator
+    // Field 10 is reserved (allocated separately for extensions). Next field must start at 11.
 }
 
 struct TGetTaskInfoResult {
@@ -1002,6 +1003,7 @@ struct TMasterOpRequest {
     39: optional bool is_arrow_flight_sql;
 
     40: optional list<string> user_groups;
+    // Field 41 is reserved (allocated separately for extensions). Next field must start at 42.
 
     101: optional i64 warehouse_id    // begin from 101, in case of conflict with other's change
 }
@@ -1056,6 +1058,7 @@ struct TMasterOpResult {
     // Followers that forward the statement never analyze it locally, so they cannot resolve
     // CTE aliases or qualify names; they reuse this list for the audit log instead.
     12:optional list<string> queried_relations;
+    // Field 13 is reserved (allocated separately for extensions). Do not reuse.
     // ScanStats audit JSON built by the executing FE; a follower that forwarded the statement has no plan of its own.
     14:optional string audit_scan_stats;
 }
@@ -2316,6 +2319,8 @@ struct TStartCheckpointRequest {
     1: optional i64 epoch;
     2: optional i64 journal_id;
     3: optional bool is_global_state_mgr;
+    // Field 4 is free; field 5 is reserved (allocated separately for extensions).
+    // Next field after 4 must skip 5 and continue at 6.
 }
 
 struct TStartCheckpointResponse {
@@ -2328,6 +2333,7 @@ struct TFinishCheckpointRequest {
     3: optional bool is_success;
     4: optional string message;
     5: optional bool is_global_state_mgr;
+    // Field 6 is reserved (allocated separately for extensions). Next field must start at 7.
 }
 
 struct TFinishCheckpointResponse {

@@ -85,8 +85,8 @@ public class ConnectorPartitionSummaryTest {
         assertTrue(grouped.stringMin(0) == grouped.stringMax(0));
         assertEquals("", grouped.stringMax(1));
         assertNull(grouped.stringMax(2));
-        // 16 + 3 entries * 24 + 3 * 80 + the 120 chars once (2 bytes each)
-        assertEquals(16 + 3 * 24 + 3 * 80 + 240, grouped.estimatedBytes());
+        // 16 + 3 entries * 24 + 3 * 80 + the 120 chars once (2 bytes each) + the point index of the two values
+        assertEquals(16 + 3 * 24 + 3 * 80 + 240 + 2 * 64, grouped.estimatedBytes());
         // one partition per row, the min and max are each kept (and the partition name hashes)
         assertEquals(16 + 3 * 32 + 3 * 80 + 2 * 240, perPartition.estimatedBytes());
     }

@@ -38,6 +38,7 @@ from parameterized import parameterized
 from cup import log
 
 from lib import sr_sql_lib
+from lib import case_timing
 from lib import choose_cases
 from lib import random_settings
 from lib import sql_annotation
@@ -120,9 +121,11 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         self.create_starrocks_conn_pool()
         self.check_cluster_status()
         cleanup = getattr(self.case_info, "cleanup", None) or []
-        if sr_sql_lib.statements_use_other_fe(list(self.case_info.sql) + list(cleanup)):
-            # Before the case changes anything: a cluster whose other FEs are all dead fails it here.
-            self.connect_other_fe()
+        statements = list(self.case_info.sql) + list(cleanup)
+        sr_sql_lib.check_renamed_flag(self.case_info.name, statements)
+        if sr_sql_lib.statements_use_observer(statements):
+            # Before the case changes anything: a cluster whose observers are all dead fails it here.
+            self.connect_observer()
         self._init_global_configs()
         self._init_global_session_variables()
         self._apply_random_settings()
@@ -206,6 +209,8 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         for each_resource in self.resource:
             self.drop_resource(each_resource)
 
+        self.remove_default_warehouses()
+
         res = None
         if record_mode:
             # save case result into db
@@ -221,7 +226,7 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         self.close_trino()
         self.close_spark()
         self.close_hive()
-        self.close_other_fe()
+        self.close_observer()
 
         if record_mode:
             tools.assert_true(res, "Save %s.%s result error" % (self.case_info.file, self.case_info.name))
@@ -473,6 +478,10 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
     @parameterized.expand([[case_info] for case_info in case_list], doc_func=doc_func, name_func=name_func)
     @sql_annotation.timeout(case_time)
     @note_random_settings
+    # One [CASE-TIME] stdout line per attempt. Boundary: the body below (banner, _set_up
+    # connection, _init_data, statements and checks); setUp/tearDown/CLEANUP are outside.
+    # Validate mode only: record mode (generating R files) prints no timing line.
+    @case_timing.timed_attempt(enabled=lambda: not record_mode)
     def test_sql_basic(self, case_info: choose_cases.ChooseCase.CaseTR):
         """
         sql tester

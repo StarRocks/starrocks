@@ -116,17 +116,27 @@ inline std::string gen_segment_filename(int64_t txn_id) {
     return fmt::format("{:016x}_{}.dat", txn_id, generate_uuid_string());
 }
 
+// The vector index uid of a segment written before SegmentMetadataPB.segment_vector_index_uid
+// existed. Such a segment's .vi files were named without a uid ("<segment_base>_<index_id>.vi"),
+// so naming them by any uid points at a file that was never written. Tablet ids are never
+// negative, so this value cannot collide with a recorded uid.
+inline constexpr int64_t kLegacyVectorIndexUid = -1;
+
 // Generate vector index filename from segment filename. The tablet_id disambiguates
 // segments that share a physical file across tablets (file bundling), where the recorded
 // segment filename is the shared bundle name and the offset alone is not on the read path;
 // without it those tablets would collide on the same .vi path and overwrite each other.
 // Non-bundled segments carry it too (redundant but keeps naming uniform, no special-casing).
 // e.g. "0123_abcd.dat" + tablet 9 + index 123 -> "0123_abcd_9_123.vi"
+// kLegacyVectorIndexUid yields the pre-uid name of a legacy segment:
+// e.g. "0123_abcd.dat" + kLegacyVectorIndexUid + index 123 -> "0123_abcd_123.vi"
 inline std::string gen_vector_index_filename(std::string_view segment_filename, int64_t tablet_id, int64_t index_id) {
-    if (segment_filename.ends_with(".dat")) {
-        return fmt::format("{}_{}_{}.vi", segment_filename.substr(0, segment_filename.size() - 4), tablet_id, index_id);
+    std::string_view base = segment_filename.ends_with(".dat") ? segment_filename.substr(0, segment_filename.size() - 4)
+                                                               : segment_filename;
+    if (tablet_id == kLegacyVectorIndexUid) {
+        return fmt::format("{}_{}.vi", base, index_id);
     }
-    return fmt::format("{}_{}_{}.vi", segment_filename, tablet_id, index_id);
+    return fmt::format("{}_{}_{}.vi", base, tablet_id, index_id);
 }
 
 // Compute the vector-index file path that sits next to a segment file in shared-data
@@ -156,13 +166,14 @@ inline std::string gen_vector_index_path_from_segment_path(std::string_view segm
 // The per-segment unique id embedded in a persisted segment's .vi filenames
 // (segment_vector_index_uid): its value is the id of the tablet that WROTE the segment, used purely
 // as a unique key and carried verbatim across tablet split so every reader resolves the same .vi.
-// Every segment that records vector_index_ids also records this uid (stamped at write time by the
-// tablet writers / segment rewrite), so callers must only ask for it on a vector-indexed segment;
-// the DCHECK guards that invariant.
+// The tablet writers and segment rewrite stamp it on every segment that records vector_index_ids.
+// A segment written before the field existed has vector_index_ids but no uid, and its .vi files
+// carry the pre-uid name; it resolves to kLegacyVectorIndexUid so every reader, rewrite, build and
+// vacuum names those files as they were written. Rewriting the segment (compaction, partial update)
+// moves it onto the uid naming.
 inline int64_t resolve_segment_vector_index_uid(const SegmentMetadataPB& segment_meta) {
-    DCHECK(segment_meta.has_segment_vector_index_uid())
-            << "vector-indexed segment missing its recorded vector index uid: " << segment_meta.filename();
-    return segment_meta.segment_vector_index_uid();
+    return segment_meta.has_segment_vector_index_uid() ? segment_meta.segment_vector_index_uid()
+                                                       : kLegacyVectorIndexUid;
 }
 
 // .vi filename for one index of a persisted (vector-indexed) segment, named by its recorded uid.

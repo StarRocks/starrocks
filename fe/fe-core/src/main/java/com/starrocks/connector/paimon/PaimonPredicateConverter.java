@@ -18,7 +18,7 @@ package com.starrocks.connector.paimon;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
-import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
@@ -134,6 +134,9 @@ public class PaimonPredicateConverter extends ScalarOperatorVisitor<Predicate, P
             return null;
         }
         int idx = fieldNames.indexOf(columnName);
+        if (idx < 0) {
+            return null;
+        }
         if (operator.isNotNull()) {
             return builder.isNotNull(idx);
         } else {
@@ -143,19 +146,30 @@ public class PaimonPredicateConverter extends ScalarOperatorVisitor<Predicate, P
 
     @Override
     public Predicate visitBinaryPredicate(BinaryPredicateOperator operator, PaimonPredicateContext context) {
-        String columnName = getColumnName(operator.getChild(0));
+        ScalarOperator left = operator.getChild(0);
+        ScalarOperator right = operator.getChild(1);
+        var binaryType = operator.getBinaryType();
+        String columnName = getColumnName(left);
         if (columnName == null) {
-            return null;
+            columnName = getColumnName(right);
+            if (columnName == null) {
+                return null;
+            }
+            right = left;
+            binaryType = binaryType.commutative();
         }
         int idx = fieldNames.indexOf(columnName);
-        Object literal = getLiteral(operator.getChild(1), fieldTypes.get(idx));
+        if (idx < 0) {
+            return null;
+        }
+        Object literal = getLiteral(right, fieldTypes.get(idx));
         if (literal == null) {
             return null;
         }
         if (fieldTypes.get(idx) instanceof BooleanType) {
             literal = convertBoolLiteralValue(literal);
         }
-        switch (operator.getBinaryType()) {
+        switch (binaryType) {
             case LT:
                 return builder.lessThan(idx, literal);
             case LE:
@@ -175,7 +189,8 @@ public class PaimonPredicateConverter extends ScalarOperatorVisitor<Predicate, P
 
     @Override
     public Predicate visitLargeInPredicate(LargeInPredicateOperator operator, PaimonPredicateContext context) {
-        throw new UnsupportedOperationException("not support large in predicate in the PaimonPredicateConverter");
+        // The constants are not represented by the normal IN children. Leave evaluation to StarRocks.
+        return null;
     }
 
     @Override
@@ -185,6 +200,9 @@ public class PaimonPredicateConverter extends ScalarOperatorVisitor<Predicate, P
             return null;
         }
         int idx = fieldNames.indexOf(columnName);
+        if (idx < 0) {
+            return null;
+        }
         List<ScalarOperator> valuesOperatorList = operator.getListChildren();
         List<Object> literalValues = new ArrayList<>(valuesOperatorList.size());
         for (ScalarOperator valueOperator : valuesOperatorList) {
@@ -213,13 +231,16 @@ public class PaimonPredicateConverter extends ScalarOperatorVisitor<Predicate, P
         }
 
         int idx = fieldNames.indexOf(columnName);
+        if (idx < 0) {
+            return null;
+        }
         if (operator.getLikeType() == LikePredicateOperator.LikeType.LIKE) {
             if (operator.getChild(1).getType().isStringType()) {
                 Object objectLiteral = getLiteral(operator.getChild(1), fieldTypes.get(idx));
-                if (objectLiteral == null) {
+                if (!(objectLiteral instanceof BinaryString prefix)) {
                     return null;
                 }
-                String literal = ((BinaryString) objectLiteral).toString();
+                String literal = prefix.toString();
                 // startsWith compares the prefix against the file statistics as a plain string, so a pattern
                 // still holding SQL wildcards prunes data files that do hold matching rows: '_' matches any
                 // single character, and '\' escapes the character behind it, including a trailing '%' that is
@@ -231,6 +252,29 @@ public class PaimonPredicateConverter extends ScalarOperatorVisitor<Predicate, P
             }
         }
         return null;
+    }
+
+    @Override
+    public Predicate visitCall(CallOperator operator, PaimonPredicateContext context) {
+        if (!"starts_with".equalsIgnoreCase(operator.getFnName()) || operator.getChildren().size() != 2) {
+            return null;
+        }
+        String columnName = getColumnName(operator.getChild(0));
+        if (columnName == null) {
+            return null;
+        }
+        int idx = fieldNames.indexOf(columnName);
+        if (idx < 0 || !(fieldTypes.get(idx) instanceof VarCharType)) {
+            return null;
+        }
+        if (!operator.getChild(1).getType().isStringType()) {
+            return null;
+        }
+        Object objectLiteral = getLiteral(operator.getChild(1), fieldTypes.get(idx));
+        if (!(objectLiteral instanceof BinaryString)) {
+            return null;
+        }
+        return builder.startsWith(idx, objectLiteral);
     }
 
     private Object getLiteral(ScalarOperator operator, DataType dataType) {
@@ -249,10 +293,13 @@ public class PaimonPredicateConverter extends ScalarOperatorVisitor<Predicate, P
 
         @Override
         public Object visitConstant(ConstantOperator operator, DataType dataType) {
+            if (operator.isNull()) {
+                return null;
+            }
             if (needCast(operator.getType().getPrimitiveType(), dataType)) {
                 operator = tryCastToResultType(operator, dataType);
             }
-            if (operator == null) {
+            if (operator == null || operator.isNull()) {
                 return null;
             }
             switch (operator.getType().getPrimitiveType()) {
@@ -298,11 +345,6 @@ public class PaimonPredicateConverter extends ScalarOperatorVisitor<Predicate, P
                 default:
                     return null;
             }
-        }
-
-        @Override
-        public Object visitCastOperator(CastOperator operator, DataType dataType) {
-            return operator.getChild(0).accept(this, dataType);
         }
 
         private boolean needCast(PrimitiveType sourceType, DataType dataType) {
@@ -352,7 +394,8 @@ public class PaimonPredicateConverter extends ScalarOperatorVisitor<Predicate, P
             } else if (dataType instanceof DecimalType) {
                 res = operator.castTo(com.starrocks.type.DecimalType.DEFAULT_DECIMAL128);
             }
-            return res.orElse(operator);
+            // Never compare a partition value with a literal of the source type after a failed cast.
+            return res.orElse(null);
         }
     }
 

@@ -151,9 +151,14 @@ public class CompactionHandlerTest {
      */
     private PartitionStatistics.CompactionPriority compactTable(String name, String clauses, boolean firstShared)
             throws Exception {
+        return compactTable(name, "(k1 int, v1 int)", clauses, "", firstShared);
+    }
+
+    private PartitionStatistics.CompactionPriority compactTable(String name, String columns, String clauses,
+                                                                String properties, boolean firstShared) throws Exception {
         Config.enable_range_distribution = true;
-        starRocksAssert.withTable("CREATE TABLE " + name + " (k1 int, v1 int) " + clauses
-                + " PROPERTIES('replication_num' = '1')");
+        starRocksAssert.withTable("CREATE TABLE " + name + " " + columns + " " + clauses
+                + " PROPERTIES('replication_num' = '1'" + properties + ")");
         OlapTable table =
                 (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), name);
         try {
@@ -200,8 +205,21 @@ public class CompactionHandlerTest {
     }
 
     @Test
-    public void testRangeDuplicateKeyTableWithSharedTabletKeepsManualCompact() throws Exception {
-        Assertions.assertEquals(PartitionStatistics.CompactionPriority.MANUAL_COMPACT,
+    public void testRangeTablesOfOtherKeyTypesRouteToUnshare() throws Exception {
+        Assertions.assertEquals(PartitionStatistics.CompactionPriority.UNSHARE,
                 compactTable("range_dup", "ORDER BY(k1)", true));
+        Assertions.assertEquals(PartitionStatistics.CompactionPriority.UNSHARE,
+                compactTable("range_dup_sk", "DUPLICATE KEY(k1) ORDER BY(v1)", true));
+        Assertions.assertEquals(PartitionStatistics.CompactionPriority.UNSHARE,
+                compactTable("range_unique", "UNIQUE KEY(k1) ORDER BY(k1)", true));
+        Assertions.assertEquals(PartitionStatistics.CompactionPriority.UNSHARE,
+                compactTable("range_agg", "(k1 int, v1 int sum)", "AGGREGATE KEY(k1) ORDER BY(k1)", "", true));
+    }
+
+    @Test
+    public void testRangeTableWithoutFileBundlingKeepsManualCompact() throws Exception {
+        Assertions.assertEquals(PartitionStatistics.CompactionPriority.MANUAL_COMPACT,
+                compactTable("range_dup_unbundled", "(k1 int, v1 int)", "ORDER BY(k1)",
+                        ", 'file_bundling' = 'false'", true));
     }
 }

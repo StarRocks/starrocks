@@ -194,7 +194,7 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 * **作用域**：Session、Global
 * **引入版本**：v4.2.0
 
-支持通过 `SET`、`SET GLOBAL` 或语句级 `SET_VAR` Hint 设置，无需重启。策略说明和示例参见 [减少 AI 输入行数](sql-functions/ai-functions/ai_functions.mdx#reducing-ai-input-rows)。
+支持通过 `SET`、`SET GLOBAL` 或语句级 `SET_VAR` Hint 设置，无需重启。策略说明和示例参见 [减少 AI 输入行数](sql-functions/ai-functions/ai_functions.mdx#减少-ai-输入行数)。
 
 ### ann_params
 
@@ -591,6 +591,13 @@ FROM test;
 * 默认值：true（v4.2.0 及更早版本：false）
 * 引入版本：v2.5
 
+### enable_bounded_force_preaggregation
+
+* 描述：`force_preaggregation` 模式下的流式预聚合，在哈希表超过 128 MB 且聚合效果差、或 BE 内存紧张时，是否可以把已经部分聚合的结果发往下游并重新建立哈希表。设为 `false` 时，哈希表会一直增长到预聚合结束，分组键分散时可能导致 BE 内存不足。
+* 默认值：true
+* 数据类型：Boolean
+* 引入版本：-
+
 ### enable_bucket_aware_execution_on_lake
 
 * 描述：是否针对数据湖（如 Iceberg 表）查询启用 Bucket-aware 执行。启用后，系统通过利用分桶信息来优化查询执行，减少数据 Shuffle 并提高性能。此优化对分桶表的 Join 和 Aggregation 特别有效。
@@ -651,6 +658,13 @@ FROM test;
 - 描述：是否启用 Cache Sharing。设置为 `true` 可启用该功能。Cache Sharing 能够在本地缓存未命中时通过网络访问其他节点上的缓存数据，这有助于减少集群扩展过程中缓存失效造成的性能抖动。只有当 FE 参数 `enable_trace_historical_node` 设置为 `true` 时，此变量才会生效。
 - 默认值：true
 - 引入版本：v3.5.1
+
+### enable_decimal_cast_precision_check
+
+* 描述：显式 `CAST` 为 `DECIMAL(p, s)` 时是否检查精度 `p`。启用时，位数超过 `p`、但 DECIMAL 的存储类型仍能容纳的值会转换为 NULL，与超出存储类型范围的值相同；在 SQL 模式 `ERROR_IF_OVERFLOW` 下则报溢出错误。显式 CAST 中 ARRAY、MAP 或 STRUCT 内的 DECIMAL 元素同样适用。例如 `CAST('99999' AS DECIMAL(3, 0))` 和 `CAST(1234567.89 AS DECIMAL(5, 2))` 都返回 NULL。INSERT 或导入时为匹配目标列而加入的隐式转换不受影响：位数过多的值仍然无法通过该列的范围检查。设置为 `false` 时与以前一样只检查存储类型的范围，此时这类 CAST 原样返回该值。
+* 默认值：true
+* 类型：Boolean
+* 引入版本：-
 
 ### enable_delta_lake_function_predicate_pruning
 
@@ -848,6 +862,12 @@ FROM test;
 * 默认值：true
 * 类型：Boolean
 * 引入版本：v3.3.0
+
+### enable_list_partition_expression_pruning
+
+* 描述：对使用 List 分区的 StarRocks 内表，分区列表达式上的谓词是否用于裁剪分区。只引用分区列的确定性谓词，例如 `concat(y, m) = '202609'` 或 `p % 2 = 0`，会代入每个分区的值求值，只有确定不满足时才跳过该分区。如果分区在所引用的列上包含多个值，则不会跳过该分区。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 默认值：true
+* 引入版本：v26.3
 
 ### enable_load_profile
 
@@ -1925,7 +1945,7 @@ set sql_mode = 'PIPES_AS_CONCAT,ERROR_IF_OVERFLOW,GROUP_CONCAT_LEGACY';
 用于设置多阶段聚合时，group-by 第一阶段的预聚合方式。如果第一阶段本地预聚合效果不好，则可以关闭预聚合，走流式方式，把数据简单序列化之后发出去。取值含义如下：
 
 * `auto`（默认值）：先探索本地预聚合，如果预聚合效果好，则进行本地预聚合；否则切换成流式。默认值，建议保留。
-* `force_preaggregation`: 不进行探索，直接进行本地预聚合。
+* `force_preaggregation`: 不进行探索，直接进行本地预聚合。为了限制内存使用，一个预聚合实例的哈希表超过 128 MB 后，只有在预聚合效果好到 `auto` 模式也会继续扩容时才继续扩容；否则该实例会把已经部分聚合的结果发往下游，然后重新建立哈希表。第二阶段会合并这些部分结果，因此不影响查询结果。
 * `force_streaming`: 不进行探索，直接做流式。
 
 ### struct_low_cardinality_optimize

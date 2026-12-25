@@ -14,6 +14,8 @@
 
 #include "exec/pipeline/scan/olap_scan_operator.h"
 
+#include <atomic>
+#include <thread>
 #include <unordered_set>
 
 #include "base/testutil/assert.h"
@@ -75,6 +77,18 @@ void expect_sample_counter(RuntimeProfile* profile, const char* name, TUnit::typ
     EXPECT_EQ(it->second.first->type(), unit) << name;
     EXPECT_EQ(it->second.first->value(), value) << name;
 }
+
+class CountingObserver final : public PipelineObserver {
+public:
+    void source_trigger() override { ++source_triggers; }
+    void sink_trigger() override {}
+    void cancel_trigger() override {}
+    void all_trigger() override {}
+    void runtime_filter_timeout_trigger() override {}
+    std::string debug_string() const override { return "CountingObserver"; }
+
+    int source_triggers = 0;
+};
 
 } // namespace
 
@@ -413,6 +427,56 @@ TEST_F(OlapScanOperatorTest, distance_only_output_keeps_a_row_carrier) {
     EXPECT_EQ(std::unordered_set<uint32_t>({v1}), init_scanner_columns({k2, v1}));
     EXPECT_EQ(std::unordered_set<uint32_t>({k2}), init_scanner_columns({k2}));
 
+    scan_node.close(&_runtime_state);
+}
+
+// A chunk source whose input became readable wakes its operator through the callback, from the thread that made the
+// input readable.
+TEST_F(OlapScanOperatorTest, input_ready_callback_wakes_the_operator) {
+    OlapScanNode scan_node(&_object_pool, _tnode, *_tbl);
+    auto scan_ctx_factory =
+            std::make_shared<OlapScanContextFactory>(&scan_node, 1, false, false, std::move(_chunk_buffer_limiter));
+    OlapScanOperatorFactory scan_operator_factory(1, &scan_node, scan_ctx_factory);
+    auto scan_operator = std::make_shared<OlapScanOperator>(&scan_operator_factory, 1, 0, 1, &scan_node,
+                                                            scan_ctx_factory->get_or_create(0));
+    auto query_ctx = std::make_shared<QueryContext>();
+    scan_operator->set_query_ctx(query_ctx);
+    _runtime_state.set_enable_event_scheduler(true);
+    CountingObserver observer;
+    scan_operator->_observable.add_observer(&_runtime_state, &observer);
+
+    auto waiting = std::make_shared<std::atomic<bool>>(true);
+    auto callback = scan_operator->input_ready_callback(waiting);
+    std::thread([&callback] { callback(); }).join();
+
+    EXPECT_FALSE(waiting->load());
+    EXPECT_EQ(observer.source_triggers, 1);
+    scan_node.close(&_runtime_state);
+}
+
+// The callback may run after the query, which owns the operator, is gone: it only clears the flag then, and does not
+// touch the operator.
+TEST_F(OlapScanOperatorTest, input_ready_callback_after_the_query_released_only_clears_the_flag) {
+    OlapScanNode scan_node(&_object_pool, _tnode, *_tbl);
+    auto scan_ctx_factory =
+            std::make_shared<OlapScanContextFactory>(&scan_node, 1, false, false, std::move(_chunk_buffer_limiter));
+    OlapScanOperatorFactory scan_operator_factory(1, &scan_node, scan_ctx_factory);
+    auto scan_operator = std::make_shared<OlapScanOperator>(&scan_operator_factory, 1, 0, 1, &scan_node,
+                                                            scan_ctx_factory->get_or_create(0));
+    auto query_ctx = std::make_shared<QueryContext>();
+    scan_operator->set_query_ctx(query_ctx);
+    _runtime_state.set_enable_event_scheduler(true);
+    CountingObserver observer;
+    scan_operator->_observable.add_observer(&_runtime_state, &observer);
+
+    auto waiting = std::make_shared<std::atomic<bool>>(true);
+    auto callback = scan_operator->input_ready_callback(waiting);
+    query_ctx.reset();
+    scan_operator.reset();
+    std::thread([&callback] { callback(); }).join();
+
+    EXPECT_FALSE(waiting->load());
+    EXPECT_EQ(observer.source_triggers, 0);
     scan_node.close(&_runtime_state);
 }
 

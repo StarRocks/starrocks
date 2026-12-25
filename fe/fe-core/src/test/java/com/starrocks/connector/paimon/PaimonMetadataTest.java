@@ -84,6 +84,7 @@ import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.operator.logical.LogicalPaimonScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
@@ -1141,6 +1142,35 @@ public class PaimonMetadataTest {
         assertEquals(6, ((PaimonRemoteFileDesc) result.get(0).getFiles().get(0))
                 .getPaimonSplitsInfo().getPaimonSplits().size());
 
+        // A supported prefix filter can prune by LIMIT. Compare against the unlimited plan over the
+        // same real table so this exercises the SDK's withLimit behavior, not just converter output.
+        ScalarOperator startsWith = new CallOperator("starts_with", com.starrocks.type.BooleanType.BOOLEAN,
+                List.of(createDateColumn, ConstantOperator.createVarchar(dateFormatter.format(now).substring(0, 2))));
+        for (long limit : List.of(1L, -1L)) {
+            metadata = new PaimonMetadata("paimon", environment, catalog, properties);
+            params = GetRemoteFilesParams.newBuilder().setFieldNames(fieldNames).setPredicate(startsWith)
+                    .setLimit(limit).setTableVersionRange(TvrTableSnapshot.of(Optional.of(1L))).build();
+            result = metadata.getRemoteFiles(metadata.getTable(connectContext, "test_db", "test_table"), params);
+            PaimonSplitsInfo info = ((PaimonRemoteFileDesc) result.get(0).getFiles().get(0)).getPaimonSplitsInfo();
+            assertEquals(limit == 1 ? 1 : 6, info.getPaimonSplits().size());
+            assertEquals(1, info.getPredicate().size());
+        }
+
+        // An unresolved literal CAST must remain residual. Pushing LIMIT before evaluating it could select
+        // only a nonmatching partition. The residual evaluator can still prune to the two matching splits.
+        ScalarOperator castLiteralPredicate = new BinaryPredicateOperator(BinaryType.EQ, createDateColumn,
+                new CastOperator(VarcharType.VARCHAR, ConstantOperator.createVarchar(dateFormatter.format(now))));
+        metadata = new PaimonMetadata("paimon", environment, catalog, properties);
+        params = GetRemoteFilesParams.newBuilder().setFieldNames(fieldNames).setPredicate(castLiteralPredicate)
+                .setLimit(1).setTableVersionRange(TvrTableSnapshot.of(Optional.of(1L))).build();
+        result = metadata.getRemoteFiles(metadata.getTable(connectContext, "test_db", "test_table"), params);
+        PaimonSplitsInfo castSplits = ((PaimonRemoteFileDesc) result.get(0).getFiles().get(0)).getPaimonSplitsInfo();
+        assertTrue(castSplits.getPredicate().isEmpty());
+        assertEquals(2, castSplits.getPaimonSplits().size());
+        for (org.apache.paimon.table.source.Split split : castSplits.getPaimonSplits()) {
+            assertEquals(dateFormatter.format(now), ((DataSplit) split).partition().getString(0).toString());
+        }
+
         catalog.dropTable(identifier, true);
         catalog.dropDatabase("test_db", true, true);
         Files.delete(tmpDir);
@@ -1384,7 +1414,7 @@ public class PaimonMetadataTest {
     private static Stream<Arguments> globalIndexPlanningCases() {
         return Stream.concat(
                 Stream.of("auto", "distributed").flatMap(mode ->
-                        Stream.of("collection", "attachment", "planning", "fallback", "empty", "success",
+                        Stream.of("prepare", "collection", "attachment", "planning", "fallback", "empty", "success",
                                 "timeout", "cancelled", "unsupported", "success timeout", "success cancelled")
                                 .map(scenario -> Arguments.of(mode, scenario))),
                 Stream.of("retry timeout", "retry cancelled").map(scenario -> Arguments.of("auto", scenario)));
@@ -1422,6 +1452,9 @@ public class PaimonMetadataTest {
             @Mock
             public void prepare(ConnectContext caller) {
                 assertSame(context, caller);
+                if (failure.equals("prepare")) {
+                    throw indexFailure;
+                }
             }
 
             @Mock
@@ -1542,7 +1575,7 @@ public class PaimonMetadataTest {
                     case "success", "empty" -> new PaimonGlobalIndexPlanInfo(
                             requested, Result.APPLIED, null, mockCollectedIndex(failure.equals("empty")).details());
                     case "unsupported" -> new PaimonGlobalIndexPlanInfo(requested, Result.SKIPPED, Reason.NO_INDEX_REQUEST, null);
-                    case "collection" -> new PaimonGlobalIndexPlanInfo(
+                    case "prepare", "collection" -> new PaimonGlobalIndexPlanInfo(
                             requested, Result.FALLBACK, Reason.INDEX_EVALUATION_FAILED, null);
                     case "attachment", "planning" -> new PaimonGlobalIndexPlanInfo(
                             requested, Result.FALLBACK, Reason.INDEXED_SPLIT_PLANNING_FAILED, null);
@@ -1571,13 +1604,15 @@ public class PaimonMetadataTest {
                             readIds((FileStoreTable) planned.getNativeTable(), planned));
                 }
             }
-            assertEquals(failure.equals("unsupported") ? 0 : 1, collections.get(), mode + ": " + failure);
+            boolean skippedCollection = failure.equals("unsupported") || failure.equals("prepare");
+            assertEquals(skippedCollection ? 0 : 1, collections.get(), mode + ": " + failure);
             Map<String, Object> trace = new HashMap<>();
             Tracers.getAllVars().forEach(var -> trace.put(var.getName(), var.getValue()));
             boolean applied = failure.equals("success") || failure.equals("empty") || stopsAfterIndexedPlanning;
             assertEquals(applied, "applied".equals(trace.get("PaimonGlobalIndex.Result")));
             boolean fellBack = mode.equals("auto") &&
-                    (stopsDuringRetry || List.of("collection", "attachment", "planning", "fallback").contains(failure));
+                    (stopsDuringRetry ||
+                            List.of("prepare", "collection", "attachment", "planning", "fallback").contains(failure));
             assertEquals(fellBack ? indexFailure.getMessage() : null, trace.get("PaimonGlobalIndex.Fallback"));
         } finally {
             Tracers.close();
@@ -2011,14 +2046,11 @@ public class PaimonMetadataTest {
             }
             // the snapshot before any analysis has no native statistics, though the latest one does
             TvrVersionRange old = TvrTableSnapshot.of(unanalyzed);
-            assertNotEquals(com.starrocks.sql.optimizer.statistics.Statistics.StatsSource.TABLE_METADATA,
-                    metadata.getTableStatistics(optimizer, table, columns, List.of(), null, -1, old).getStatsSource());
+            assertNull(metadata.getTableStatistics(optimizer, table, columns, List.of(), null, -1, old));
             assertEquals(1, splitStatistics(metadata, optimizer, table, columns, null, old).getOutputRowCount());
             // an incremental read: not the whole table's native statistics
-            com.starrocks.sql.optimizer.statistics.Statistics incremental = metadata.getTableStatistics(optimizer,
-                    table, columns, List.of(), null, -1, TvrTableDelta.of(Optional.of(first), Optional.of(second)));
-            assertNotEquals(com.starrocks.sql.optimizer.statistics.Statistics.StatsSource.TABLE_METADATA,
-                    incremental.getStatsSource());
+            assertNull(metadata.getTableStatistics(optimizer, table, columns, List.of(), null, -1,
+                    TvrTableDelta.of(Optional.of(first), Optional.of(second))));
         } finally {
             ConnectContext.remove();
             FileUtils.deleteDirectory(tmpDir.toFile());

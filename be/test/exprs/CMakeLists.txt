@@ -41,6 +41,7 @@ set(EXPR_TEST_FILES
     binary_function_test.cpp
     binary_functions_test.cpp
     binary_predicate_test.cpp
+    bit_functions_test.cpp
     bitmap_functions_test.cpp
     geo_functions_test.cpp
     geo_input_test.cpp
@@ -52,6 +53,7 @@ set(EXPR_TEST_FILES
     hyperloglog_functions_test.cpp
     agg/aggregate_factory_extension_test.cpp
     agg/aggregate_traits_test.cpp
+    agg/maxmin_by_batch_update_test.cpp
     in_const_predicate_test.cpp
     in_predicate_test.cpp
     is_null_predicate_test.cpp
@@ -118,6 +120,7 @@ set(EXPR_TEST_FILES
     table_function/subdivide_bitmap_core_test.cpp
     udf/python/env_test.cpp
     udf/udf_call_stub_test.cpp
+    udf/udf_strict_test.cpp
     unary_function_test.cpp
     unnest_core_test.cpp
     unnest_variant_test.cpp

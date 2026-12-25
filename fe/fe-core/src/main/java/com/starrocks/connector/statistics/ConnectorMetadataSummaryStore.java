@@ -80,11 +80,13 @@ public final class ConnectorMetadataSummaryStore implements MemoryTrackable {
     private final Map<String, Entry> summaries = new ConcurrentHashMap<>();
     private final Set<String> building = ConcurrentHashMap.newKeySet();
     // a table not built again before a time, after a failure or for its size; dropped once that time passes, or for a
-    // table too large, once the per-table limit is raised above the one it ran past (-1 after a failure)
-    private record Backoff(long untilMillis, String reason, long tooLargeAt) {
+    // table too large, once the limit it ran past is raised above the one it ran under: the per-table partition limit
+    // (tooLargeAt) or the files a build may read (tooManyFilesAt); -1 when not that limit
+    private record Backoff(long untilMillis, String reason, long tooLargeAt, long tooManyFilesAt) {
         boolean expired() {
             return System.currentTimeMillis() >= untilMillis
-                    || (tooLargeAt >= 0 && Config.connector_metadata_summary_max_partitions_per_table > tooLargeAt);
+                    || (tooLargeAt >= 0 && Config.connector_metadata_summary_max_partitions_per_table > tooLargeAt)
+                    || (tooManyFilesAt >= 0 && maxFilesToRead() > tooManyFilesAt);
         }
     }
 
@@ -249,17 +251,19 @@ public final class ConnectorMetadataSummaryStore implements MemoryTrackable {
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
         } catch (ConnectorMetadataSummary.TooLargeException e) {
             summaries.remove(tableKey);
-            fail(tableKey, "too large: " + e.getMessage(), RETRY_AFTER_TOO_LARGE_MS, limit);
+            fail(tableKey, "too large: " + e.getMessage(), RETRY_AFTER_TOO_LARGE_MS,
+                    e.overFileLimit() ? -1 : limit, e.fileLimit());
         } catch (Throwable e) {
             LOG.warn("Failed to build the metadata summary of {}", name, e);
-            fail(tableKey, "failed: " + e.getMessage(), RETRY_AFTER_FAILURE_MS, -1);
+            fail(tableKey, "failed: " + e.getMessage(), RETRY_AFTER_FAILURE_MS, -1, -1);
         } finally {
             building.remove(tableKey);
         }
     }
 
-    private void fail(String tableKey, String reason, long retryMillis, long tooLargeAt) {
-        backoffs.put(tableKey, new Backoff(System.currentTimeMillis() + retryMillis, reason, tooLargeAt));
+    private void fail(String tableKey, String reason, long retryMillis, long tooLargeAt, long tooManyFilesAt) {
+        backoffs.put(tableKey,
+                new Backoff(System.currentTimeMillis() + retryMillis, reason, tooLargeAt, tooManyFilesAt));
     }
 
     // a summary costs at least a byte, so summaries of empty tables are dropped too
@@ -269,6 +273,20 @@ public final class ConnectorMetadataSummaryStore implements MemoryTrackable {
 
     private static long cost(ConnectorMetadataSummary summary) {
         return Math.max(1, summary.estimatedBytes());
+    }
+
+    /** The most file entries a build may read; Long.MAX_VALUE when not limited. */
+    public static long maxFilesToRead() {
+        long max = Config.connector_metadata_summary_max_data_files_per_build;
+        return max > 0 ? max : Long.MAX_VALUE;
+    }
+
+    /** Throws {@link ConnectorMetadataSummary.TooLargeException} when a build would read more file entries than allowed. */
+    public static void checkFilesToRead(long files) {
+        long max = maxFilesToRead();
+        if (files > max) {
+            throw new ConnectorMetadataSummary.TooLargeException(files + " files to read, more than " + max, max);
+        }
     }
 
     private static long memoryLimit() {

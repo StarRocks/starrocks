@@ -18,6 +18,7 @@ import com.google.common.base.Preconditions;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.common.Pair;
 import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.common.TypeManager;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
@@ -33,10 +34,13 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
 import com.starrocks.sql.spm.SPMFunctions;
 import com.starrocks.type.BooleanType;
+import com.starrocks.type.ScalarType;
+import com.starrocks.type.Type;
 import org.apache.commons.math3.util.Precision;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -144,6 +148,11 @@ public class PredicateStatisticsCalculator {
                     return statistics;
                 }
             }
+            Statistics estimated = estimateInPredicate(predicate);
+            return predicate.isNotIn() ? estimated : keepInputStatsUnderLossyCast(predicate.getChild(0), estimated);
+        }
+
+        private Statistics estimateInPredicate(InPredicateOperator predicate) {
             double selectivity;
 
             ScalarOperator firstChild = getChildForCastOperator(predicate.getChild(0));
@@ -342,8 +351,17 @@ public class PredicateStatisticsCalculator {
                     Statistics binaryStats =
                             BinaryPredicateStatisticCalculator.estimateColumnToConstantComparison(leftChildOpt,
                                     leftColumnStatistic, predicate, constantOperator, statistics);
-                    return StatisticsEstimateUtils.adjustStatisticsByRowCount(binaryStats,
+                    Statistics estimated = StatisticsEstimateUtils.adjustStatisticsByRowCount(binaryStats,
                             binaryStats.getOutputRowCount());
+                    // `<=> NULL` keeps only the NULL rows, whatever the cast does to the other values
+                    if (predicate.getBinaryType() == BinaryType.EQ_FOR_NULL && ((ConstantOperator) rightChild).isNull()) {
+                        return estimated;
+                    }
+                    // a comparison through a lossy cast keeps every source value that maps into the kept range
+                    boolean pointPredicate = predicate.getBinaryType() == BinaryType.EQ
+                            || predicate.getBinaryType() == BinaryType.EQ_FOR_NULL;
+                    return pointPredicate ? keepInputStatsUnderLossyCast(predicate.getChild(0), estimated)
+                            : keepInputDistinctValuesUnderLossyCast(predicate.getChild(0), estimated);
                 } else {
                     Statistics binaryStats = BinaryPredicateStatisticCalculator.estimateColumnToColumnComparison(
                             leftChild, leftColumnStatistic,
@@ -417,6 +435,10 @@ public class PredicateStatisticsCalculator {
                 double originalNdv = statistics.getColumnStatistic(columnRefOperator).getDistinctValuesCount();
                 double accumulatedNdv = columnStatistic.getDistinctValuesCount() + rightColumnStatistic.getDistinctValuesCount();
                 columnBuilder.setDistinctValuesCount(Math.min(originalNdv, accumulatedNdv));
+                // an arm that narrowed the histogram (`col = const` keeps that value only) describes that arm only
+                if (!Objects.equals(columnStatistic.getHistogram(), rightColumnStatistic.getHistogram())) {
+                    columnBuilder.setHistogram(null);
+                }
                 double origNulls =
                         statistics.getColumnStatistic(columnRefOperator).getNullsFraction() * statistics.getOutputRowCount();
                 double leftNulls = cumulativeStatistics.getOutputRowCount() * columnStatistic.getNullsFraction();
@@ -499,6 +521,97 @@ public class PredicateStatisticsCalculator {
             return operator;
         }
 
+        /**
+         * `CAST(c AS t) = const` (or `<=> const`) and `CAST(c AS t) IN (...)` are estimated from the statistics of
+         * c. When the cast maps distinct values of c to one value (a string or DATETIME to an INT, a DOUBLE to an
+         * INT, ...), the values it keeps are not those the estimate narrows c to: `CAST(c AS INT) = 1` keeps '1', '01' and '1.0'.
+         * c then keeps its input NDV, capped by the estimated rows, and its input range. It loses its histogram,
+         * which describes the unfiltered values, and keeps the null fraction the estimate gave it.
+         */
+        private Statistics keepInputStatsUnderLossyCast(ScalarOperator operand, Statistics estimated) {
+            ColumnRefOperator column = lossyCastSourceColumn(operand);
+            if (column == null) {
+                return estimated;
+            }
+            ColumnStatistic input = statistics.getColumnStatistic(column);
+            ColumnStatistic kept = ColumnStatistic.buildFrom(input)
+                    .setDistinctValuesCount(keptDistinctValues(input, estimated))
+                    .setNullsFraction(estimated.getColumnStatistics().containsKey(column)
+                            ? estimated.getColumnStatistic(column).getNullsFraction() : input.getNullsFraction())
+                    .setHistogram(null)
+                    .build();
+            return Statistics.buildFrom(estimated).addColumnStatistic(column, kept).build();
+        }
+
+        // Other comparisons through a lossy cast keep the estimate, but not an NDV narrowed by the range of the
+        // target type: `CAST(d AS INT) <= 1` keeps every d in [1, 2).
+        private Statistics keepInputDistinctValuesUnderLossyCast(ScalarOperator operand, Statistics estimated) {
+            ColumnRefOperator column = lossyCastSourceColumn(operand);
+            if (column == null || !estimated.getColumnStatistics().containsKey(column)) {
+                return estimated;
+            }
+            ColumnStatistic kept = ColumnStatistic.buildFrom(estimated.getColumnStatistic(column))
+                    .setDistinctValuesCount(keptDistinctValues(statistics.getColumnStatistic(column), estimated))
+                    .build();
+            return Statistics.buildFrom(estimated).addColumnStatistic(column, kept).build();
+        }
+
+        // the column under a cast that maps distinct values to one, if its statistics are known
+        private ColumnRefOperator lossyCastSourceColumn(ScalarOperator operand) {
+            ScalarOperator column = getChildForCastOperator(operand);
+            if (!column.isColumnRef() || keepsDistinctValues(operand)
+                    || !statistics.getColumnStatistics().containsKey((ColumnRefOperator) column)) {
+                return null;
+            }
+            return (ColumnRefOperator) column;
+        }
+
+        // the input NDV, capped by the estimated rows
+        private static double keptDistinctValues(ColumnStatistic input, Statistics estimated) {
+            double distinctValues = input.getDistinctValuesCount();
+            double rows = estimated.getOutputRowCount();
+            if (Double.isFinite(distinctValues) && Double.isFinite(rows)) {
+                distinctValues = Math.min(distinctValues, Math.max(1, rows));
+            }
+            return distinctValues;
+        }
+
+        // whether every cast down to the column keeps distinct values apart
+        private static boolean keepsDistinctValues(ScalarOperator operator) {
+            while (operator instanceof CastOperator cast) {
+                if (!castKeepsDistinctValues(cast)) {
+                    return false;
+                }
+                operator = cast.getChild(0);
+            }
+            return true;
+        }
+
+        private static boolean castKeepsDistinctValues(CastOperator cast) {
+            Type from = cast.fromType();
+            Type to = cast.getType();
+            if (from.isStringType() && to.isStringType()) {
+                return !cast.isTruncatingCharCast();
+            }
+            if (from.equals(to) || (from.isBoolean() && to.isNumericType())) {
+                return true;
+            }
+            if ((from.isDate() && to.isDatetime()) || (from.isFloat() && to.isDouble())) {
+                return true;
+            }
+            int fromBits = from.isFixedPointType() ? (from.getPrimitiveType().getSlotSize() << 3) - 1 : -1;
+            if (fromBits > 0 && to.isFixedPointType()) {
+                return to.getPrimitiveType().getSlotSize() >= from.getPrimitiveType().getSlotSize();
+            }
+            if (fromBits > 0 && to.isFloatingPointType()) {
+                return fromBits <= (to.isFloat() ? 24 : 53);
+            }
+            if ((fromBits > 0 || from.isDecimalV3()) && to.isDecimalV3()) {
+                return TypeManager.isAssignable2Decimal((ScalarType) to, (ScalarType) from);
+            }
+            return false;
+        }
+
         private ColumnStatistic getExpressionStatistic(ScalarOperator operator) {
             return ExpressionStatisticCalculator.calculate(operator, statistics);
         }
@@ -572,6 +685,9 @@ public class PredicateStatisticsCalculator {
                         (columnStatistic.getNullsFraction() + rightColumnStatistic.getNullsFraction()) / 2);
                 columnBuilder.setDistinctValuesCount(distinct);
                 columnBuilder.setNullsFraction(nulls);
+                if (!Objects.equals(columnStatistic.getHistogram(), rightColumnStatistic.getHistogram())) {
+                    columnBuilder.setHistogram(null);
+                }
                 builder.addColumnStatistic(columnRefOperator, columnBuilder.build());
             });
             return builder.build();

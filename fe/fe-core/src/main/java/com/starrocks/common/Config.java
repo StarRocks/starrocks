@@ -3040,6 +3040,19 @@ public class Config extends ConfigBase {
             "If disabled, external table predicate columns will not be recorded during query optimization")
     public static boolean enable_external_predicate_columns_collection = true;
 
+    @ConfField(mutable = true, comment = "Collect statistics of the STRUCT subfield paths (s.a) of external tables " +
+            "automatically: record the paths that queries filter or join on as predicate columns, collect them in " +
+            "ANALYZE ... PREDICATE COLUMNS, and let a query trigger the collection of the paths its scans filter on " +
+            "or project. VARIANT paths are collected this way only when enable_external_variant_path_statistics is " +
+            "also on. Statistics collected by an explicit ANALYZE TABLE t (s.a) are used either way")
+    public static boolean enable_external_subfield_statistics_auto_collection = false;
+
+    @ConfField(mutable = true, comment = "Allow statistics of the VARIANT paths (v.a) of external tables: an explicit " +
+            "ANALYZE TABLE t (v.a) collects them, and scans that read a path use them. With " +
+            "enable_external_subfield_statistics_auto_collection also on, a query may trigger their collection. " +
+            "Off by default: collecting a VARIANT path decodes the whole VARIANT value of every row")
+    public static boolean enable_external_variant_path_statistics = false;
+
     @ConfField(mutable = true, comment = "The TTL of external table predicate columns in hours; entries older " +
             "than this are removed by vacuum. A negative value (e.g. -1) disables vacuum. Defaults to a week " +
             "since external table ANALYZE runs far less frequently than internal tables, so a short TTL " +
@@ -3418,9 +3431,10 @@ public class Config extends ConfigBase {
     public static long connector_table_analyze_sample_enumeration_ratio = 100;
 
     // Small partitions are collected several to one query (grouped by partition) instead of one query each,
-    // as long as their metadata row counts fit the rows cap together. Iceberg only; 1 turns it off.
-    @ConfField(mutable = true, comment = "Max partitions collected by one external-table analyze query; " +
-            "1 means one query per partition.")
+    // as long as their metadata row counts fit the rows cap together. Iceberg only; 1 turns it off, and with it the
+    // queries that take several partitions to use statistic_collect_parallel, which this value does not bound.
+    @ConfField(mutable = true, comment = "Max small partitions collected by one scan of an external-table " +
+            "analyze query; 1 means one query per partition.")
     public static int connector_table_analyze_partitions_per_query = 16;
 
     // The most analyzed partitions of an external table column whose per-partition statistics the FE keeps one by
@@ -3439,22 +3453,23 @@ public class Config extends ConfigBase {
             "partition column above it (Iceberg identity partition columns).")
     public static long connector_partition_summary_mergeable_max_partitions = 20000;
 
+    // The per-partition statistics are read from the statistics table by queries of their own, on the threads that load
+    // the column statistics cache for every table. Without a ceiling of their own they inherit
+    // statistic_collect_query_timeout (an hour by default), so a stuck one would hold a loader thread, and the loads of
+    // other tables waiting on it, that long. They return in well under a second; a column whose read times out keeps
+    // its other statistics, as one over the partition limit does.
+    @ConfField(mutable = true, comment = "Timeout in seconds of the queries that read the per-partition statistics of " +
+            "an external table column into the statistics cache; <= 0 uses statistic_collect_query_timeout.")
+    public static long connector_partition_summary_load_timeout_second = 60;
+
     // "cte": one scan shared by one aggregation per column; "agg": one aggregation for all columns, unpivoted.
     @ConfField(mutable = true, comment = "SQL shape of external-table analyze collection queries: cte or agg.")
     public static String connector_table_analyze_collect_sql_shape = "agg";
 
-    // With the agg SQL shape on a single unbounded Iceberg partition (all scan caps disabled),
-    // statistic_collect_parallel may split the columns into parallel UNION ALL scan branches instead of
-    // scanning all columns in one aggregation. 0 derives the branch width from the parallelism
-    // (ceil(columns / statistic_collect_parallel)); a positive value is a lower bound on the number of columns
-    // per branch, capping the number of parallel branches.
-    @ConfField(mutable = true, comment = "Minimum number of columns per aggregation branch for external-table " +
-            "analyze with the agg SQL shape; 0 derives the width from statistic_collect_parallel.")
-    public static int connector_table_analyze_columns_per_branch = 0;
-
-    // Upper bound for pipeline_dop on a statistics query split into independent column scan branches. Split
-    // tasks get min(this, max(1, statistic_collect_parallel / branchCount)); single-scan tasks keep the
-    // configured parallelism. Values below 1 are treated as 1.
+    // Upper bound for pipeline_dop on a statistics query of several scan branches, whether they split the columns
+    // of one task or read several partitions. Such a query gets
+    // min(this, max(1, statistic_collect_parallel / branchCount)); a query of a single scan keeps the configured
+    // parallelism. Values below 1 are treated as 1.
     @ConfField(mutable = true, comment = "Maximum pipeline_dop for an external-table analyze query split into " +
             "column scan branches; the effective value is min(this, max(1, statistic_collect_parallel / branches)).")
     public static int connector_table_analyze_branch_pipeline_dop_limit = 4;
@@ -3641,6 +3656,16 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static int max_hive_partitions_per_rpc = 5000;
 
+    @ConfField(mutable = true, comment = "Enable pushing down Hive STRING partition filters (=, IN, AND, OR) " +
+            "to HMS via get_partitions_by_filter.")
+    public static boolean enable_hms_partition_filter_pushdown = false;
+
+    @ConfField(mutable = true, comment = "Maximum number of partitions that may be fetched via HMS " +
+            "get_partitions_by_filter before falling back to listPartitionNames (checked by requesting N + 1 " +
+            "partitions, clamped to 32766). Set to 0 to disable filter pushdown, or -1 to pass unlimited (-1) " +
+            "to HMS in environments using a server-side MetaStoreFilterHook that trims partitions after max_parts.")
+    public static int hms_partition_filter_pushdown_max_partitions = 1000;
+
     /**
      * The interval of lazy refreshing remote file's metadata cache
      */
@@ -3822,6 +3847,17 @@ public class Config extends ConfigBase {
     public static long connector_metadata_summary_max_partitions_per_table = 200_000L;
 
     /**
+     * The most file entries one build of the metadata summary of an external table may read: from Iceberg and Paimon
+     * manifests (data and delete files, and those the manifests list as removed), counted from the manifest list before
+     * any manifest is read, and as the entries are read when it does not count them (Iceberg v1); the add files of a
+     * Delta Lake version, counted as they are read. A table with more is not
+     * summarized for an hour, or until this limit is raised: a build reads every entry, and one over millions of files
+     * would hold a build thread for minutes. 0 or less sets no limit.
+     */
+    @ConfField(mutable = true)
+    public static long connector_metadata_summary_max_data_files_per_build = 10_000_000L;
+
+    /**
      * Share of the FE heap the metadata summaries of all external tables of this FE may take together, by their
      * estimated size; the least recently used summaries are dropped past it.
      */
@@ -3838,13 +3874,6 @@ public class Config extends ConfigBase {
     /** The metadata summary builds that may wait for a thread; a request past it is dropped. */
     @ConfField
     public static int connector_metadata_summary_build_queue_size = 256;
-
-    /**
-     * Deprecated and ignored: use {@link #iceberg_scan_stats_planning_budget_ms}. Kept so that an existing fe.conf or
-     * ADMIN SET FRONTEND CONFIG naming it still succeeds.
-     */
-    @ConfField(mutable = true)
-    public static long external_scan_stats_planning_budget_ms = 500L;
 
     /**
      * The planning time, in milliseconds, one Delta Lake scan may spend counting its rows over the partition summary of

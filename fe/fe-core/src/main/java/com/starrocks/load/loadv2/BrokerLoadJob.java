@@ -64,6 +64,7 @@ import com.starrocks.load.BrokerFileGroup;
 import com.starrocks.load.BrokerFileGroupAggInfo.FileGroupAggKey;
 import com.starrocks.load.EtlJobType;
 import com.starrocks.load.FailMsg;
+import com.starrocks.load.Load;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.metric.TableMetricsEntity;
 import com.starrocks.metric.TableMetricsRegistry;
@@ -76,6 +77,7 @@ import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LeaderLease;
 import com.starrocks.service.FrontendOptions;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.ast.AlterLoadStmt;
 import com.starrocks.sql.ast.BrokerDesc;
 import com.starrocks.sql.ast.LoadStmt;
@@ -542,6 +544,9 @@ public class BrokerLoadJob extends BulkLoadJob {
      * if the table was dropped or replaced by DROP/CREATE under the same id,
      * fail the load cleanly rather than planning against the wrong object.
      *
+     * <p>dict_mapping may read dictionary tables of other databases, which the
+     * DB lock does not cover: they are locked along with it.
+     *
      * <p>The tasks are built for {@code attemptTxnId} and returned, not
      * registered: {@link #registerLoadingTasks} registers them as one step.
      */
@@ -550,8 +555,9 @@ public class BrokerLoadJob extends BulkLoadJob {
             PreSplitProfile currentPreSplitProfile, long attemptTxnId) throws StarRocksException {
         TPartialUpdateMode partialUpdateThriftMode = resolvePartialUpdateThriftMode(partialUpdateMode);
         List<LoadLoadingTask> tasks = Lists.newArrayList();
-        Locker locker = new Locker();
-        locker.lockDatabase(db.getId(), LockType.READ);
+        PlannerMetaLocker locker = Load.lockDatabaseToPlan(db,
+                perTableInputs.stream().map(PreSplitHookInput::targetTable).toList(),
+                perTableInputs.stream().flatMap(input -> input.fileGroups().stream()).toList());
         try {
             for (PreSplitHookInput input : perTableInputs) {
                 OlapTable snapshotTable = input.targetTable();
@@ -598,7 +604,7 @@ public class BrokerLoadJob extends BulkLoadJob {
                 tasks.add(task);
             }
         } finally {
-            locker.unLockDatabase(db.getId(), LockType.READ);
+            locker.unlock();
         }
         return tasks;
     }

@@ -8495,6 +8495,19 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             return new FunctionCallExpr(functionName, ImmutableList.of(e0, e1, e2), pos);
         }
 
+        // regexp_instr(str, pattern[, start_pos[, occurrence]]) is regexp_position that gives the MySQL result 0, not
+        // -1, when there is no match: greatest(regexp_position(...), 0). A db-qualified name or a window call stays a
+        // function call.
+        if (functionName.equals(FunctionSet.REGEXP_INSTR) && !fullFunctionName.contains(".") && context.over() == null) {
+            List<Expr> params = visit(context.expression(), Expr.class);
+            if (params.size() < 2 || params.size() > 4) {
+                throw new ParsingException(PARSER_ERROR_MSG.wrongNumOfArgs(functionName), pos);
+            }
+            FunctionCallExpr position =
+                    new FunctionCallExpr(FunctionSet.REGEXP_POSITION, Lists.newArrayList(params), pos);
+            return new FunctionCallExpr(FunctionSet.GREATEST, Lists.newArrayList(position, new IntLiteral(0)), pos);
+        }
+
         if (functionName.equalsIgnoreCase(FunctionSet.CONNECTION_ID)) {
             return new InformationFunction(FunctionSet.CONNECTION_ID.toUpperCase());
         }

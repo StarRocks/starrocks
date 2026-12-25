@@ -14,6 +14,8 @@
 
 #include "formats/orc/orc_mapping.h"
 
+#include <unordered_set>
+
 #include "common/statusor.h"
 #include "gutil/strings/numbers.h"
 
@@ -164,6 +166,52 @@ std::optional<std::vector<std::string>> OrcMappingFactory::iceberg_column_names(
         }
     }
     if (!has_ids) {
+        return std::nullopt;
+    }
+    return names;
+}
+
+std::optional<std::vector<std::string>> OrcMappingFactory::iceberg_mapped_column_names(const orc::Type& root_orc_type,
+                                                                                       const TIcebergSchema& schema,
+                                                                                       bool case_sensitive) {
+    const size_t num_columns = root_orc_type.getSubtypeCount();
+    std::vector<std::string> names(num_columns);
+    std::unordered_set<std::string> file_names;
+    for (size_t i = 0; i < num_columns; i++) {
+        names[i] = root_orc_type.getFieldName(i);
+        file_names.emplace(Utils::format_name(names[i], case_sensitive));
+    }
+    std::unordered_set<std::string> current_names;
+    for (const auto& field : schema.fields) {
+        current_names.emplace(Utils::format_name(field.name, case_sensitive));
+    }
+    std::vector<bool> renamed(num_columns, false);
+    bool changed = false;
+    for (const auto& field : schema.fields) {
+        // the file has the column under its current name
+        if (!field.__isset.mapped_names || file_names.contains(Utils::format_name(field.name, case_sensitive))) {
+            continue;
+        }
+        bool found = false;
+        for (const auto& mapped_name : field.mapped_names) {
+            // a name that is now another column's belongs to that column
+            if (current_names.contains(Utils::format_name(mapped_name, case_sensitive))) {
+                continue;
+            }
+            // the mapping tells fields apart by the exact name: `a` and `A` may be older names of two columns
+            for (size_t i = 0; i < num_columns; i++) {
+                if (!renamed[i] && root_orc_type.getFieldName(i) == mapped_name) {
+                    names[i] = field.name;
+                    renamed[i] = true;
+                    changed = true;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+    }
+    if (!changed) {
         return std::nullopt;
     }
     return names;

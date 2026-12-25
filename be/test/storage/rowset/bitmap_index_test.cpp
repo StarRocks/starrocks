@@ -220,6 +220,29 @@ protected:
         (*stream)->events.clear();
     }
 
+    // The cap and opt-out checks only need a multi-page index. Spread adjacent keys across the writer's
+    // hash buckets while keeping 41-bit deltas. Keep the lookup tests' original page layout separate.
+    static int64_t policy_value(int64_t row) { return row * ((int64_t{1} << 40) + 129); }
+    void open_policy_index(const std::string& name, ColumnIndexMetaPB* meta,
+                           std::unique_ptr<RecordingBitmapInputStream>* stream, BitmapIndexReader* reader) {
+        std::vector<int64_t> values(kPrefetchRows);
+        for (int row = 0; row < kPrefetchRows; row++) {
+            values[row] = policy_value(row);
+        }
+        std::string filename = kTestDir + "/" + name;
+        write_index_file<TYPE_BIGINT>(filename, values.data(), values.size(), 1, meta);
+        ASSERT_FALSE(meta->bitmap_index().dict_column().value_index_meta().is_root_data_page());
+        ASSERT_FALSE(meta->bitmap_index().bitmap_column().ordinal_index_meta().is_root_data_page());
+        ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(filename));
+        *stream = std::make_unique<RecordingBitmapInputStream>(rfile->stream());
+        _opts.read_file = stream->get();
+        _opts.use_page_cache = false;
+        _opts.prefetch_bitmap_index_pages = true;
+        ASSIGN_OR_ABORT(auto first_load, reader->load(_opts, meta->bitmap_index()));
+        ASSERT_TRUE(first_load);
+        (*stream)->events.clear();
+    }
+
     static bool reader_bitmap_pages(const BitmapIndexReader& reader, ordinal_t from, ordinal_t to,
                                     std::vector<PagePointer>* pages) {
         return reader._bitmap_column_reader->data_pages_of_ordinals(from, to, std::numeric_limits<size_t>::max(),
@@ -1122,7 +1145,7 @@ TEST_F(BitmapIndexTest, prefetch_caps_the_bitmap_pages_of_a_long_range) {
     ColumnIndexMetaPB meta;
     std::unique_ptr<RecordingBitmapInputStream> stream;
     BitmapIndexReader reader;
-    open_prefetch_index("prefetch_long_range", &meta, &stream, &reader);
+    open_policy_index("prefetch_long_range", &meta, &stream, &reader);
     SegmentBitmapIndexIterator* raw = nullptr;
     ASSERT_OK(reader.new_iterator(_opts, &raw));
     std::unique_ptr<SegmentBitmapIndexIterator> iter(raw);
@@ -1174,12 +1197,12 @@ TEST_F(BitmapIndexTest, prefetch_is_off_unless_the_options_allow_it) {
     ColumnIndexMetaPB meta;
     std::unique_ptr<RecordingBitmapInputStream> stream;
     BitmapIndexReader reader;
-    open_prefetch_index("prefetch_off", &meta, &stream, &reader);
+    open_policy_index("prefetch_off", &meta, &stream, &reader);
     _opts.prefetch_bitmap_index_pages = false;
     SegmentBitmapIndexIterator* raw = nullptr;
     ASSERT_OK(reader.new_iterator(_opts, &raw));
     std::unique_ptr<SegmentBitmapIndexIterator> iter(raw);
-    int64_t value = prefetch_value(3);
+    int64_t value = policy_value(3);
     iter->prefetch_dictionary_page(&value);
     iter->prefetch_bitmap_pages(SparseRange<>(3, 4));
     EXPECT_EQ(0, stream->count('w'));

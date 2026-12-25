@@ -1,15 +1,7 @@
 -- name: test_transparent_mv_union_hive2
--- Test Point: Checked uses current Hive data; loose preserves existing snapshots and compensates missing coverage.
--- Method: Assert refresh success, snapshot/current result differences and genuine new-partition UNION results.
--- Scope: Hive transparent union rewrite mode 0; checked and loose consistency.
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set new_planner_optimize_timeout=10000;
 -- result:
@@ -17,8 +9,9 @@ set new_planner_optimize_timeout=10000;
 set catalog mv_hive_${uuid0};
 -- result:
 -- !result
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 -- result:
+None
 -- !result
 use mv_hive_db_${uuid0};
 -- result:
@@ -95,7 +88,6 @@ INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (1, "2024-11-15"), (1
 REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
 -- result:
 -- !result
--- Full partition results include the appended tail partition; the Hive oracle disables rewrite.
 [ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
 -- result:
 2024-11-15	3	4
@@ -226,7 +218,6 @@ INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (1, "2024-11-15"), (1
 REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
 -- result:
 -- !result
--- Loose keeps existing partition snapshots: MV 24 rows, current Hive 28 rows.
 function: print_hit_materialized_view("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;", "test_mv1")
 -- result:
 True
@@ -333,7 +324,6 @@ INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (1, "2024-11-15"), (1
 REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
 -- result:
 -- !result
--- The filtered loose MV supplies December snapshots; November is current Hive compensation.
 function: print_hit_materialized_view("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;", "test_mv1")
 -- result:
 True
@@ -370,7 +360,6 @@ function: print_hit_materialized_view("SELECT * FROM mv_hive_${uuid0}.mv_hive_db
 -- result:
 True
 -- !result
--- The original negative contract excludes this combined MV+UNION shape, not either marker alone.
 function: print_hit_materialized_view("SELECT * FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where num > 3 order by 1, 2 limit 3;", "test_mv1", "UNION", expect_hit=False)
 -- result:
 False
@@ -437,7 +426,6 @@ INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (1, "2024-11-15"), (4
 REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
 -- result:
 -- !result
--- Full partition results include the appended tail partition; the Hive oracle disables rewrite.
 [ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
 -- result:
 2024-11-15	6	7
@@ -561,7 +549,6 @@ INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (1, "2024-11-15"), (4
 REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
 -- result:
 -- !result
--- Full partition results include the appended tail partition; the Hive oracle disables rewrite.
 [ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt, count(*), sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
 -- result:
 2024-11-15	7	8
@@ -602,7 +589,6 @@ function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewri
 -- result:
 None
 -- !result
--- Join multiplicity must include the latest t1 insert and the unchanged t2 rows.
 [ORDER]SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ t2.dt, count(*), sum(t2.num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 JOIN mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 ON t1.dt=t2.dt GROUP BY t2.dt ORDER BY t2.dt;
 -- result:
 2024-11-15	14	21
@@ -700,8 +686,6 @@ SELECT * FROM (SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db
 DROP MATERIALIZED VIEW test_mv1;
 -- result:
 -- !result
-
--- Loose permits an old partition snapshot, but a genuinely new partition must be compensated.
 CREATE TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition (num int, dt date) PARTITION BY (dt);
 -- result:
 -- !result
@@ -751,42 +735,12 @@ True
 2	2025-01-01
 3	2025-01-02
 -- !result
-DROP MATERIALIZED VIEW test_mv_loose_new_partition;
--- result:
--- !result
-DROP TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition FORCE;
--- result:
--- !result
-
-drop database db_${uuid0};
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
--- result:
--- !result
-drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
--- result:
--- !result
-drop catalog mv_hive_${uuid0};
--- result:
--- !result
-
 CLEANUP {
-  set catalog default_catalog;
-  create database if not exists db_${uuid0};
-  drop materialized view if exists db_${uuid0}.test_mv1;
-  drop materialized view if exists db_${uuid0}.test_mv_loose_new_partition;
-  drop database if exists db_${uuid0} force;
-  -- Recreate only the invocation-owned handle so external cleanup also works after normal catalog removal.
-  create external catalog if not exists mv_hive_${uuid0}
-  properties ("type"="hive", "hive.catalog.type"="hive", "hive.metastore.uris"="${hive_metastore_uris}");
-  create database if not exists mv_hive_${uuid0}.mv_hive_db_${uuid0};
-  drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
-  drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
-  drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition force;
-  drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
-  drop catalog if exists mv_hive_${uuid0};
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.loose_new_partition force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
 } END CLEANUP

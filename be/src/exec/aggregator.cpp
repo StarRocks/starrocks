@@ -184,6 +184,8 @@ AggregatorParamsPtr convert_to_aggregator_params(const TPlanNode& tnode) {
     case TPlanNodeType::AGGREGATION_NODE: {
         params->needs_finalize = tnode.agg_node.need_finalize;
         params->streaming_preaggregation_mode = tnode.agg_node.streaming_preaggregation_mode;
+        params->bound_force_preaggregation =
+                tnode.agg_node.__isset.bound_force_preaggregation && tnode.agg_node.bound_force_preaggregation;
         params->intermediate_tuple_id = tnode.agg_node.intermediate_tuple_id;
         params->output_tuple_id = tnode.agg_node.output_tuple_id;
         params->sql_grouping_keys = tnode.agg_node.__isset.sql_grouping_keys ? tnode.agg_node.sql_grouping_keys : "";
@@ -1845,7 +1847,7 @@ void Aggregator::build_hash_map_with_topn_runtime_filter(size_t chunk_size) {
     // if _streaming_selection is not all 0, means there are new group by keys,
     // we need to build the topn runtime filter
     if (_topn_runtime_filter_builder != nullptr &&
-        SIMD::count_zero(_streaming_selection.data(), chunk_size) != chunk_size) {
+        SIMD::contains_nonzero_bit(_streaming_selection.data(), chunk_size)) {
         _topn_runtime_filter_builder->update(_group_by_columns, _streaming_selection);
     }
 }

@@ -52,6 +52,7 @@ import com.starrocks.credential.CloudType;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.sql.ast.AlterTableStmt;
+import com.starrocks.sql.ast.CreateTableLikeStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.TableRef;
@@ -994,5 +995,43 @@ public class UnifiedMetadataTest {
 
         // Through the catalog wrapper, as MetadataMgr reaches it when planning equality deletes.
         assertSame(expected, unifiedCatalog().getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES));
+    }
+
+    private static CreateTableLikeStmt createTableLikeStmt(String engine) {
+        CreateTableLikeStmt stmt = new CreateTableLikeStmt(false,
+                new TableRef(QualifiedName.of(Lists.newArrayList("unified", "test_db", "t2")), null, NodePosition.ZERO),
+                new TableRef(QualifiedName.of(Lists.newArrayList("unified", "test_db", "t1")), null, NodePosition.ZERO),
+                null, null, new HashMap<>(), NodePosition.ZERO);
+        CreateTableStmt createTableStmt = new CreateTableStmt(false, true,
+                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "t2")), null, NodePosition.ZERO),
+                ImmutableList.of(), engine, null, null, null, null, null, null);
+        stmt.setCreateTableStmt(createTableStmt);
+        return stmt;
+    }
+
+    // CREATE TABLE LIKE is routed by the engine of the replayed DDL, as CREATE TABLE is, instead of reaching the
+    // no-op default and reporting success without creating the table.
+    @Test
+    public void testCreateTableLikeRoutesByEngine() throws Exception {
+        CreateTableLikeStmt hiveLike = createTableLikeStmt("hive");
+        new Expectations() {
+            {
+                hiveMetadata.createTableLike(hiveLike);
+                times = 1;
+            }
+        };
+        unifiedCatalog().createTableLike(hiveLike);
+
+        assertThrows(StarRocksConnectorException.class,
+                () -> unifiedCatalog().createTableLike(createTableLikeStmt("olap")));
+    }
+
+    @Test
+    public void testCreateTableLikeDefaultIsUnsupported() {
+        ConnectorMetadata metadata = new ConnectorMetadata() {
+        };
+        StarRocksConnectorException e = assertThrows(StarRocksConnectorException.class,
+                () -> metadata.createTableLike(createTableLikeStmt("hive")));
+        assertTrue(e.getMessage().contains("doesn't support create table like"));
     }
 }

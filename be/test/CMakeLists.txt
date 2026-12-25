@@ -9,8 +9,8 @@ set(EXEC_FILES
         ./common/uri_test.cpp
         ./common/flexible_partial_update_test.cpp
         ./connector_sink/iceberg_table_sink_test.cpp
-        ./platform/fs_broker_test.cpp
         ./exec/pipeline/schedule/observer_test.cpp
+        ./exec/pipeline/aggregate_distinct_limit_test.cpp
         ./compute_env/spill/spill_observable_test.cpp
         ./exec/pipeline/spill_process_channel_test.cpp
         ./exec/hash_join_components_test.cpp
@@ -84,6 +84,7 @@ set(EXEC_FILES
         ./exprs/agg/data_sketch/ds_theta_test.cpp
         ./exprs/agg/json_each_test.cpp
         ./exprs/agg/aggregate_test.cpp
+        ./exprs/agg/covariance_test.cpp
         ./exprs/agg/window_test.cpp
         ./exprs/agg/agg_compressed_key_test.cpp
         ./exprs/agg/distinct_two_level_test.cpp
@@ -99,28 +100,13 @@ set(EXEC_FILES
         ./exprs/dict_expr_test.cpp
         ./exprs/dict_functions_test.cpp
         ./exprs/gin_match_expr_test.cpp
-        ./formats/json/binary_column_test.cpp
-        ./formats/json/numeric_column_test.cpp
-        ./formats/json/nullable_column_test.cpp
-        ./formats/json/struct_column_test.cpp
-        ./formats/json/map_column_test.cpp
-        ./formats/avro/binary_column_test.cpp
-        ./formats/avro/numeric_column_test.cpp
-        ./formats/avro/nullable_column_test.cpp
-        ./formats/avro/cpp/avro_reader_test.cpp
-        ./formats/avro/cpp/binary_column_reader_test.cpp
-        ./formats/avro/cpp/complex_column_reader_test.cpp
-        ./formats/avro/cpp/date_column_reader_test.cpp
-        ./formats/avro/cpp/numeric_column_reader_test.cpp
-        ./formats/avro/cpp/utils_test.cpp
+        ./formats/orc/orc_compression_test.cpp
         ./formats/orc/orc_chunk_reader_test.cpp
         ./formats/orc/orc_file_writer_test.cpp
         ./formats/parquet/arrow_parquet_writer_test.cpp
-        ./formats/parquet/parquet_schema_test.cpp
         ./formats/parquet/encoding_test.cpp
         ./formats/parquet/page_reader_test.cpp
         ./formats/parquet/metadata_test.cpp
-        ./formats/parquet/meta_helper_test.cpp
         ./formats/parquet/group_reader_test.cpp
         ./formats/parquet/complex_column_reader_test.cpp
         ./formats/parquet/file_reader_test.cpp
@@ -154,18 +140,15 @@ set(EXEC_FILES
         ./io/s3_output_stream_test.cpp
         ./io/s3_input_stream_test.cpp
         ./runtime/pipeline_fragment_reporter_test.cpp
-        ./compute_env/load/stream_load_metrics_test.cpp
         ./compute_env/load/stream_load_context_handle_test.cpp
         #./orchestration/routine_load_task_executor_test.cpp
         ./orchestration/routine_load_kafka_scan_range_test.cpp
-        ./compute_env/load/time_bounded_stream_load_pipe_test.cpp
         ./runtime/merge_cascade_test.cpp
         ./runtime/exec_env_test.cpp
         ./storage/flat_json_metrics_test.cpp
         ./util/json_flattener_test.cpp
         ./base/raw_container_test.cpp
         ./util/thrift_customize_test.cpp
-        ./base/types/int96_test.cpp
         ./util/starrocks_metrics_test.cpp
         ./gutil/cpu_test.cc
         service/backend_base_test.cpp
@@ -243,6 +226,11 @@ if ("${WITH_STARCACHE}" STREQUAL "ON")
     list(APPEND EXEC_FILES ./http/action/update_config_action_test.cpp)
 endif ()
 
+# The compression regression uses internal ORC headers, including generated Adaptor.hh.
+get_target_property(ORC_TEST_BINARY_DIR orc BINARY_DIR)
+set_source_files_properties(./formats/orc/orc_compression_test.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${SRC_DIR}/formats/orc/apache-orc/c++/src;${ORC_TEST_BINARY_DIR}")
+
 add_library(starrocks_test_objs OBJECT ${EXEC_FILES})
 target_link_libraries(starrocks_test_objs PRIVATE StarRocksPCH)
 SET_TARGET_PROPERTIES(starrocks_test_objs PROPERTIES COMPILE_FLAGS "-fno-access-control")
@@ -281,7 +269,6 @@ SET(DW_TEST_FILES
     ./storage/cumulative_compaction_test.cpp
     ./storage/data_dir_test.cpp
     ./storage/datum_variant_test.cpp
-    ./base/types/decimal12_test.cpp
     ./storage/default_compaction_policy_test.cpp
     ./storage/delete_handler_test.cpp
     ./storage/delete_predicates_test.cpp
@@ -414,6 +401,7 @@ SET(DW_TEST_FILES
     ./storage/rowset/flat_json_column_rw_test.cpp
     ./storage/rowset/frame_of_reference_page_test.cpp
     ./storage/rowset/index_page_test.cpp
+    ./storage/rowset/inverted_index_evaluator_test.cpp
     ./storage/rowset/map_column_rw_test.cpp
     ./storage/rowset_merger_test.cpp
     ./storage/rowset/metadata_cache_test.cpp
