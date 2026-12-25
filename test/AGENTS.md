@@ -228,6 +228,29 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_my_feature/${uuid0}/ >
 
 Backend selection and `bin/storage-cli`: `test/README.md`, "Object storage backend".
 
+### Shared External Services (MUST)
+
+The services in the `[env]` section of `sr.conf` (MySQL, Hive metastore, Kafka and so on) are shared: the CI jobs of all pull requests and branches use the same ones at the same time, while each job has a StarRocks cluster of its own.
+
+- MUST put `${uuid0}`, or another id that is new in every run, in the name of whatever a case creates there: database, table, topic. This includes names inside a `shell: mysql ...` command.
+- MUST NOT create, change or drop anything there under a fixed name. Reading preloaded data under its fixed name is fine.
+- `drop database if exists <fixed name>` at the start of a case does not make a fixed name safe. It is what deletes the tables of another job that runs the same case at that moment, which then fails with `Unknown database`, `Unknown table` or `doesn't exist` right after it created them. `@sequential` does not help either: it orders the cases of one job.
+- A plan that prints the name is no reason for a fixed one. Check the lines that matter with `function: assert_explain_contains(...)`; the tester replaces `${uuid0}` in its arguments too.
+- End the `shell:` command that creates the database with the `create database` statement, and create the tables in the next one. The tester takes the last word of that line for the database name and stops with `Duplicate DBs` when two cases end it alike.
+
+```sql
+-- name: test_jdbc_my_feature
+shell: mysql -h${external_mysql_ip} -P${external_mysql_port} -u${external_mysql_user} -p${external_mysql_password} -e 'create database db_my_feature_${uuid0};'
+shell: mysql -h${external_mysql_ip} -P${external_mysql_port} -u${external_mysql_user} -p${external_mysql_password} -e 'create table db_my_feature_${uuid0}.orders (id int);'
+create external catalog jdbc_cat_${uuid0} properties ("type"="jdbc", "user"="${external_mysql_user}", "password"="${external_mysql_password}", "jdbc_uri"="jdbc:mysql://${external_mysql_ip}:${external_mysql_port}", "driver_url"="${udf_url}/starrocks-jdbc%2Fmysql-connector-java-5.1.37.jar", "driver_class"="com.mysql.jdbc.Driver");
+function: assert_explain_contains("select id from jdbc_cat_${uuid0}.db_my_feature_${uuid0}.orders where id > 1", "`id` > 1")
+
+CLEANUP {
+drop catalog if exists jdbc_cat_${uuid0};
+shell: mysql -h${external_mysql_ip} -P${external_mysql_port} -u${external_mysql_user} -p${external_mysql_password} -e 'drop database if exists db_my_feature_${uuid0};'
+} END CLEANUP
+```
+
 ### Cluster Mode Tags
 
 ```sql
@@ -283,7 +306,7 @@ Backend selection and `bin/storage-cli`: `test/README.md`, "Object storage backe
 
 ## Best Practices
 
-1. **Use unique names**: Always use `${uuid0}` for database/table names
+1. **Use unique names**: Always use `${uuid0}` for database/table names, above all in a service that other CI jobs share (see "Shared External Services")
 2. **Clean up in CLEANUP**: The final drops and storage removal go in the `CLEANUP` block, not at the end of the case body (see "Cleanup")
 3. **No hard-coded storage**: Use `${storage_root}`, `${storage_cli}`, `create_catalog` and `${storage_props}`; never `oss://`, `ossutil64` or credentials (see "External Storage and Catalogs")
 4. **Order results**: Use `[ORDER]` tag when order matters
