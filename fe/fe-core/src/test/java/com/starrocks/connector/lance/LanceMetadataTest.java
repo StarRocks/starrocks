@@ -285,6 +285,38 @@ public class LanceMetadataTest {
         }
     }
 
+    @Test
+    public void testBranchHeadIsPinnedSeparatelyFromBranchVersionAndTag() {
+        LanceDirectoryCatalog directory = org.mockito.Mockito.mock(LanceDirectoryCatalog.class);
+        var properties = java.util.Map.of("lance.catalog.warehouse", "/tmp/warehouse");
+        org.mockito.Mockito.when(directory.listTables("/tmp/warehouse", "{}")).thenReturn("[\"Users\"]");
+        org.mockito.Mockito.when(directory.describeBranch("/tmp/warehouse", "{}", "Users", "Team/Dev", null))
+                .thenReturn(description(7), description(8));
+        org.mockito.Mockito.when(directory.describeBranch("/tmp/warehouse", "{}", "Users", "Team/Dev", "3"))
+                .thenReturn(description(3));
+        org.mockito.Mockito.when(directory.describeTable("/tmp/warehouse", "{}", "Users", null, "Dev"))
+                .thenReturn(description(7));
+        var head = ref("branch:Team/Dev");
+        LanceMetadata query = new LanceMetadata("catalog", properties, directory);
+        LanceTable first = (LanceTable) query.getTableAtVersion(null, "default", "Users", head);
+        Assertions.assertEquals(7, first.getDatasetVersion());
+        Assertions.assertSame(first, query.getTableAtVersion(null, "default", "users", head));
+        LanceTable pinned = (LanceTable) query.getTableAtVersion(null, "default", "users", ref("branch:Team/Dev@3"));
+        Assertions.assertEquals(3, pinned.getDatasetVersion());
+        Assertions.assertNotEquals(first.getId(), query.getTableAtVersion(null, "default", "users", ref("Dev")).getId());
+        LanceMetadata next = new LanceMetadata("catalog", properties, directory);
+        Assertions.assertEquals(8, ((LanceTable) next.getTableAtVersion(null, "default", "users", head)).getDatasetVersion());
+        for (String invalid : List.of("", "../dev", "a//b", "a/./b", "/dev", "a/", "a..b", "dev.lock", "dev@",
+                "dev@-1", "dev@0", "dev@1@2", "dev@9223372036854775808", "dev@tag", "a:b")) {
+            Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> query.getTableAtVersion(null, "default", "users", ref("branch:" + invalid)), invalid);
+        }
+    }
+
+    private static ConnectorTableVersion ref(String name) {
+        return new ConnectorTableVersion(PointerType.VERSION, ConstantOperator.createVarchar(name));
+    }
+
     private static final String SCHEMA = """
             {"fields":[
               {"name":"ID","nullable":false,"type":{"name":"int","bitWidth":64,"isSigned":true},"children":[]},

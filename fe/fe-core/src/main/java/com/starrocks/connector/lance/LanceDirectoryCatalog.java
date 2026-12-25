@@ -124,4 +124,9 @@ class LanceDirectoryCatalog extends LanceCatalog {
     String describeTable(String warehouse, String options, String table, String version, String tag) {
         return invoke(false, "describeTable", warehouse, options, table, version, tag);
     }
+
+    @Override
+    String describeBranch(String warehouse, String options, String table, String branch, String version) {
+        return invoke(false, "describeBranch", warehouse, options, table, branch, version);
+    }
 }

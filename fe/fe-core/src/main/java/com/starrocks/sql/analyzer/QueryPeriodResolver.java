@@ -62,7 +62,7 @@ public class QueryPeriodResolver {
         }
         if (period.getPeriodType() != QueryPeriod.PeriodType.VERSION || period.getStart().isPresent()
                 || period.getEnd().isEmpty()) {
-            throw new SemanticException("Lance supports FOR VERSION AS OF with a version number or tag");
+            throw new SemanticException("Lance supports FOR VERSION AS OF with a version number, tag or branch");
         }
         ConnectorTableVersion selector = resolve(period.getEnd(), period.getPeriodType(), session).orElseThrow();
         Table table = metadata.getTable(session, catalog, database, name, selector);

@@ -48,6 +48,8 @@ public class LanceTimeTravelPlanTest extends PlanTestBase {
             when(directory.describeTable("/warehouse", "{}", "events")).thenReturn(description(2, "new_name"));
             when(directory.describeTable("/warehouse", "{}", "events", "1", null)).thenReturn(description(1, "old_name"));
             when(directory.describeTable("/warehouse", "{}", "events", null, "release")).thenReturn(description(2, "new_name"));
+            when(directory.describeBranch("/warehouse", "{}", "events", "dev", "2"))
+                    .thenReturn(description(2, "dev_name").replace("events.lance", "events.lance/tree/dev"));
             MockedMetadataMgr metadata = new MockedMetadataMgr(state.getLocalMetastore(), state.getConnectorMgr());
             metadata.registerMockedMetadata(catalog, new LanceMetadata(catalog, properties, directory));
             state.setMetadataMgr(metadata);
@@ -62,6 +64,15 @@ public class LanceTimeTravelPlanTest extends PlanTestBase {
                 versions.add(descriptor.getLanceTable().getLance_dataset_version());
             }
             Assertions.assertEquals(Set.of(1L, 2L), versions);
+            String branchSql = "SELECT a.new_name, b.dev_name FROM " + table + " a JOIN "
+                    + table + " FOR VERSION AS OF 'branch:dev@2' b ON a.new_name = b.dev_name";
+            Set<String> locations = new HashSet<>();
+            for (var descriptor : planQuery(branchSql).getDescTbl().toThrift().getTableDescriptors()) {
+                Assertions.assertEquals("events", descriptor.getTableName());
+                Assertions.assertEquals(2, descriptor.getLanceTable().getLance_dataset_version());
+                locations.add(descriptor.getLanceTable().getLance_dataset_uri());
+            }
+            Assertions.assertEquals(Set.of("/warehouse/events.lance", "/warehouse/events.lance/tree/dev"), locations);
             Assertions.assertThrows(SemanticException.class, () -> planQuery("SELECT new_name FROM " + table
                     + " FOR VERSION AS OF 1"));
             Assertions.assertThrows(SemanticException.class, () -> planQuery("SELECT * FROM " + table

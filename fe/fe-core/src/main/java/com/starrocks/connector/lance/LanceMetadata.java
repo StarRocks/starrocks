@@ -46,6 +46,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static com.starrocks.connector.ConnectorTableId.CONNECTOR_ID_GENERATOR;
@@ -221,29 +223,56 @@ public class LanceMetadata implements ConnectorMetadata {
     }
 
     // Keep numeric versions distinct from numeric-looking tags and preserve tag case.
-    private record SnapshotKey(String database, String table, String version, String tag) {
+    private record SnapshotKey(String database, String table, String version, String tag, String branch) {
+        // Lance tags cannot contain ':', and branch names cannot contain '@'.
+        private static final Pattern BRANCH_REF = Pattern.compile("branch:([\\p{L}\\p{N}._/-]+)(?:@([0-9]+))?");
+
+        static SnapshotKey branch(String database, String table, String ref) {
+            Matcher matcher = BRANCH_REF.matcher(ref);
+            if (!matcher.matches()) {
+                throw new StarRocksConnectorException("Expected branch:<name> or branch:<name>@<version>");
+            }
+            String name = matcher.group(1);
+            if (name.contains("..") || name.endsWith(".lock")) {
+                throw new StarRocksConnectorException("Invalid Lance branch name");
+            }
+            for (String part : name.split("/", -1)) {
+                if (part.isEmpty() || part.equals(".")) {
+                    throw new StarRocksConnectorException("Invalid Lance branch name");
+                }
+            }
+            String version = matcher.group(2);
+            return new SnapshotKey(database, table, version == null ? null : positiveVersion(version), null, name);
+        }
+    }
+
+    private static String positiveVersion(String value) {
+        try {
+            long version = Long.parseLong(value);
+            if (version > 0) {
+                return Long.toString(version);
+            }
+        } catch (NumberFormatException ignored) {
+            // The native reader takes a positive signed 64-bit version.
+        }
+        throw new StarRocksConnectorException("Expected a positive Lance version");
     }
 
     private static SnapshotKey snapshotKey(String database, String name, ConnectorTableVersion selector) {
         if (selector == null) {
-            return new SnapshotKey(database, name, null, null);
+            return new SnapshotKey(database, name, null, null, null);
         }
         ConstantOperator value = selector.getConstantOperator();
         if (selector.getPointerType() == PointerType.VERSION && !value.isNull()) {
             if (value.getType().isIntegerType()) {
-                try {
-                    long version = Long.parseLong(value.getValue().toString());
-                    if (version > 0) {
-                        return new SnapshotKey(database, name, Long.toString(version), null);
-                    }
-                } catch (NumberFormatException ignored) {
-                    // The native reader takes a positive signed 64-bit version.
-                }
+                return new SnapshotKey(database, name, positiveVersion(value.getValue().toString()), null, null);
             } else if (value.getType().isStringType() && !value.getVarchar().isEmpty()) {
-                return new SnapshotKey(database, name, null, value.getVarchar());
+                String ref = value.getVarchar();
+                return ref.startsWith("branch:") ? SnapshotKey.branch(database, name, ref)
+                        : new SnapshotKey(database, name, null, ref, null);
             }
         }
-        throw new StarRocksConnectorException("Expected a positive Lance version or a non-empty tag");
+        throw new StarRocksConnectorException("Expected a positive Lance version, tag or branch reference");
     }
 
     String loadSnapshot(String name) {
@@ -266,7 +295,9 @@ public class LanceMetadata implements ConnectorMetadata {
     private LanceTable loadTable(LanceNamespaces.Namespace namespace, SnapshotKey key) {
         String name = key.table();
         String raw;
-        if (key.version() != null || key.tag() != null) {
+        if (key.branch() != null) {
+            raw = catalog.describeBranch(namespace.location(), storageOptions, name, key.branch(), key.version());
+        } else if (key.version() != null || key.tag() != null) {
             raw = catalog.describeTable(namespace.location(), storageOptions, name, key.version(), key.tag());
         } else if (snapshots != null && rootDatabase.equals(namespace.database())) {
             raw = snapshots.get(name);
@@ -305,7 +336,8 @@ public class LanceMetadata implements ConnectorMetadata {
     public void invalidateTableForRead(String dbName, Table table) {
         invalidateCachedTable(dbName, table.getName());
         discoveredTables.keySet().removeIf(key -> key.database().equalsIgnoreCase(dbName)
-                && key.table().equalsIgnoreCase(table.getName()) && key.version() == null && key.tag() == null);
+                && key.table().equalsIgnoreCase(table.getName()) && key.version() == null && key.tag() == null
+                && key.branch() == null);
     }
 
     @Override
