@@ -44,6 +44,7 @@ import adbc_driver_flightsql.dbapi as flight_sql
 import mysql.connector
 import os
 import re
+import shlex
 import subprocess
 
 import ast
@@ -249,6 +250,8 @@ class StarrocksSQLApiLib(object):
         self.data_path = common_data_path
         self.db = list()
         self.resource = list()
+        # The warehouses create_catalog and create_hive_database assigned to this case, removed in tearDown.
+        self.default_warehouses = list()
         # The case's CLEANUP statements with this run's uuids, set by _init_data; empty until then.
         self.case_cleanup = list()
         self.arrow_sql_lib = ArrowSqlLib()
@@ -985,8 +988,17 @@ class StarrocksSQLApiLib(object):
         case passes its own credentials (any ``aws.*`` or ``fs.oss.*`` key), so
         a catalog that does not want the test backend's credentials must pass
         the properties it needs itself.
+
+        An Iceberg catalog on a Hive metastore also gets a ``warehouse`` under
+        ``${storage_root}``, so a database created without a ``location`` lands
+        on the test backend instead of the metastore's own default warehouse.
+        tearDown removes that warehouse. Without a configured backend, as in the PR
+        pipeline, the metastore's default is kept: the case does not name
+        ``${storage_root}``, so it is still selected.
         """
         merged = dict(properties)
+        if self._storage_configured():
+            merged = storage_config.with_default_warehouse(catalog_name, properties, self.storage_root)
         body = ",\n  ".join('"%s" = "%s"' % (key, value) for key, value in merged.items())
         has_credentials = any(key.lower().startswith(("aws.", "fs.oss.")) for key in merged)
         if not has_credentials:
@@ -994,6 +1006,44 @@ class StarrocksSQLApiLib(object):
         sql = "create external catalog %s properties (\n  %s\n)" % (catalog_name, body)
         res = self.execute_sql(sql)
         tools.assert_true(res["status"], "create catalog failed: %s" % res.get("msg"))
+        # Only once the catalog exists: a failed create may have hit another case's catalog of the same name.
+        if "warehouse" in merged and "warehouse" not in properties:
+            self.default_warehouses.append(merged["warehouse"])
+
+    def _storage_configured(self):
+        """Whether ``${storage_root}`` names a real place: the PR pipeline leaves [env.oss] empty."""
+        return self.object_store_type != "oss" or bool(self.component_status.get("oss", {}).get("status"))
+
+    def create_hive_database(self, database_name):
+        """Create a database in a Hive catalog, on the test backend when there is one.
+
+        A Hive catalog has no ``warehouse`` property, so the database gets a
+        ``location`` under ``${storage_root}``, which tearDown removes. Without a
+        configured backend it lands in the metastore's default warehouse; a case that
+        wrote the location itself would be skipped there. The name must contain a
+        uuid, because it names the location.
+        """
+        sql = "create database %s" % database_name
+        location = None
+        if self._storage_configured():
+            location = "%s/sqltest_warehouse/%s" % (self.storage_root, database_name.replace("`", "").split(".")[-1])
+            sql += ' properties ("location" = "%s")' % location
+        res = self.execute_sql(sql)
+        tools.assert_true(res["status"], "create database failed: %s" % res.get("msg"))
+        if location:
+            self.default_warehouses.append(location)
+
+    def remove_default_warehouses(self):
+        """Remove what the case left in the warehouses assigned to it; a failure is only logged."""
+        while self.default_warehouses:
+            # The trailing slash keeps a catalog whose name merely starts with this one out of the prefix.
+            target = shlex.quote(self.default_warehouses.pop() + "/")
+            try:
+                code, output = self.execute_shell("%s rm -rf %s" % (self.storage_cli, target))
+                if code != 0:
+                    log.warning("remove warehouse %s error: %s" % (target, output))
+            except Exception as e:
+                log.warning("remove warehouse %s error: %s" % (target, e))
 
     def require_object_storage_fixture(self, *locations):
         """Skip a case whose preloaded fixture lives on an unconfigured store.
@@ -4027,6 +4077,35 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
             timeout -= 1
         else:
             tools.assert_true(False, "wait compaction timeout")
+
+    def wait_no_running_compaction(self, table_name: str, timeout: int = 60):
+        """Wait until the FE no longer tracks a compaction job of table_name as running.
+
+        A compaction becomes visible before CompactionScheduler drops its job on the next 1s loop, and
+        until then every loop resets the partition's priority. An ALTER TABLE ... COMPACT sent in that
+        window is wiped and never runs, so call this before compacting a table again. A running job has
+        no FinishTime in SHOW PROC '/compactions'.
+        """
+        res = self.execute_sql("SELECT DATABASE()", True)
+        tools.assert_true(res["status"], f'Fail to read current database, error=[{res["msg"]}]')
+        tools.assert_true(res["result"] and res["result"][0][0], "No current database selected")
+        partition_prefix = f"{res['result'][0][0]}.{table_name}."
+        empty_values = (None, "", "NULL", "None")
+        deadline = time.monotonic() + timeout
+        while True:
+            res = self.execute_sql("SHOW PROC '/compactions'", True)
+            tools.assert_true(res["status"], f'Fail to read compactions, error=[{res["msg"]}]')
+            columns = [col[0] for col in res["desc"]]
+            rows = [dict(zip(columns, values)) for values in res["result"]]
+            running = [
+                row for row in rows if row["Partition"].startswith(partition_prefix) and row["FinishTime"] in empty_values
+            ]
+            if not running:
+                return
+            tools.assert_true(
+                time.monotonic() < deadline, f"Compaction of {table_name} still running after {timeout}s: {running}"
+            )
+            time.sleep(0.5)
 
     def wait_compaction_committed(self, table_name: str, version_before, timeout: int = 60):
         """Block until a compaction of `table_name` commits, i.e. until the tablet's visible

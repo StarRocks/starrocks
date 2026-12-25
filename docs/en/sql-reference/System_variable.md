@@ -668,6 +668,13 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: true (v4.2.0 and earlier: false)
 * **Introduced in**: v2.5
 
+### enable_bounded_force_preaggregation
+
+* **Description**: Whether a `force_preaggregation` streaming pre-aggregation may send its partially aggregated results downstream and start a new hash table once the table exceeds 128 MB and reduces the data too little, or the BE is under memory pressure. When it is `false`, the hash table keeps growing until the pre-aggregation finishes, which can run the BE out of memory when the group keys are scattered.
+* **Default**: true
+* **Data type**: Boolean
+* **Introduced in**: -
+
 ### enable_bucket_aware_execution_on_lake
 
 * **Description**: Whether to enable bucket-aware execution for queries against data lakes (such as Iceberg tables). When this feature is enabled, the system optimizes query execution by leveraging bucketing information to reduce data shuffling and improve performance. This optimization is particularly effective for join operations and aggregations on bucketed tables.
@@ -736,6 +743,13 @@ Used for MySQL client compatibility. No practical usage.
 * **Description**: Whether to enable Cache Sharing. Setting this to `true` enables the feature. Cache Sharing is used to support accessing cache data from other nodes through the network, which can help to reduce performance jitter caused by cache invalidation during cluster scaling. This variable takes effect only when the FE parameter `enable_trace_historical_node` is set to `true`.
 * **Default**: true
 * **Introduced in**: v3.5.1
+
+### enable_decimal_cast_precision_check
+
+* **Description**: Whether an explicit `CAST` to `DECIMAL(p, s)` checks the precision `p`. When enabled, a value with more than `p` digits, which the storage type of the DECIMAL could still hold, becomes NULL, as a value past the range of the storage type does. With the SQL mode `ERROR_IF_OVERFLOW`, the cast raises an overflow error instead. This also applies to the DECIMAL elements of an ARRAY, MAP or STRUCT in an explicit cast. For example, `CAST('99999' AS DECIMAL(3, 0))` returns NULL, and `CAST(1234567.89 AS DECIMAL(5, 2))` returns NULL. The implicit cast that adapts a value to its column in INSERT or a load is not affected: a value with too many digits still fails the column's range check. Set it to `false` to check only the range of the storage type, as before, in which case such a cast returns the value unchanged.
+* **Default**: true
+* **Data Type**: boolean
+* **Introduced in**: -
 
 ### enable_delta_lake_function_predicate_pruning
 
@@ -871,6 +885,14 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Default**: true
 * **Introduced in**: v4.2.1
 
+### enable_iceberg_metadata_count
+
+* **Scope**: Session
+* **Description**: Deprecated and has no effect. The variable is kept so that existing `SET` statements still succeed. An Iceberg scan always counts its rows from table-level metadata only, without reading the manifest entries of the snapshot while the query is planned. The count uses a partition summary of the latest snapshot that the FE builds in the background (see the FE parameters `connector_metadata_summary_*`); until it is ready, the count uses the manifest list of the snapshot. Each partition predicate is either applied by the count, when every partition (or manifest) is kept whole, dropped, or, for a range on a partition source column, kept in part and estimated over its range, or not used by the count at all and estimated by the optimizer. The deletion vectors of live data files are subtracted over the partition summary; position and equality delete files are not. The value distribution of the columns comes from ANALYZE statistics; without them, only the NDVs the table version records (identity partition values, Puffin NDVs) are used. Incremental reads and scans with LIMIT do not use the count; they, and a scan the count cannot answer, are planned from ANALYZE statistics, else from the row count of the manifest list.
+* **Default**: `true`
+* **Data Type**: boolean
+* **Introduced in**: -
+
 ### enable_iceberg_parallel_scan_planning
 
 * **Scope**: Session
@@ -962,6 +984,12 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Default**: true
 * **Data Type**: Boolean
 * **Introduced in**: v3.5.16, v4.0.9
+
+### enable_list_partition_expression_pruning
+
+* **Description**: Whether a predicate on an expression over the partition columns of a StarRocks table that uses list partitioning can prune partitions. A deterministic predicate that references only partition columns, for example `concat(y, m) = '202609'` or `p % 2 = 0`, is evaluated against each partition's values, and a partition is skipped only when the predicate is definitely false for it. A partition with several values for a referenced column is not skipped. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
+* **Default**: true
+* **Introduced in**: v26.3
 
 ### enable_load_profile
 
@@ -1251,6 +1279,13 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Description**: Whether to enable short circuiting for queries. Default: `false`. If it is set to `true`, when the query meets the criteria (to evaluate whether the query is a point query): the conditional columns in the WHERE clause include all primary key columns, and the operators in the WHERE clause are `=` or `IN`, the query takes the short circuit.
 * **Default**: false
 * **Introduced in**: v3.2.3
+
+### enable_sleep_function
+
+* **Scope**: Session, Global
+* **Description**: Whether `sleep()` actually sleeps. When set to `false`, `sleep(n)` returns its usual result (`true`, or `NULL` for a `NULL` argument) at once without sleeping. A `sleep()` in a `WHERE` clause runs once per row and holds a scan thread for the whole query. To stop SQL injected through an application from stalling the scan threads of every BE, an administrator can run `SET GLOBAL enable_sleep_function = false`. Like other global variables, the new value applies only to the current session and new sessions. Run [REFRESH CONNECTIONS](sql-statements/cluster-management/config_vars/REFRESH_CONNECTIONS.md) to apply it to existing connections, such as those in an application's connection pool. Statements that are already running are not affected.
+* **Default**: `true`
+* **Data Type**: boolean
 
 ### enable_sort_aggregate
 
@@ -1858,7 +1893,7 @@ Used for compatibility with MySQL JDBC versions 8.0.16 and above. No practical u
 
 #### enable_iceberg_column_statistics
 
-* **Description**: Whether to obtain column statistics, such as `min`, `max`, `null count`, `row size`, and `ndv` (if a puffin file exists). When this item is set to `false`, only the row count information will be collected.
+* **Description**: Deprecated and has no effect. The statistics of an Iceberg scan no longer depend on it: the column value distribution comes from ANALYZE statistics and the NDVs the table version records (see [`enable_iceberg_metadata_count`](#enable_iceberg_metadata_count)). The variable is kept so that existing `SET` statements still succeed.
 * **Default**: false
 * **Introduced in**: v3.4
 
@@ -2179,7 +2214,7 @@ The types of engines supported by StarRocks:
 Used to specify the preaggregation mode for the first phase of GROUP BY. If the preaggregation effect in the first phase is not satisfactory, you can use the streaming mode, which performs simple data serialization before streaming data to the destination. Valid values:
 
 * `auto`: The system first tries local preaggregation. If the effect is not satisfactory, it switches to the streaming mode. This is the default value.
-* `force_preaggregation`: The system directly performs local preaggregation.
+* `force_preaggregation`: The system directly performs local preaggregation. To limit memory usage, once the hash table of a preaggregation instance exceeds 128 MB, it keeps growing only while the preaggregation reduces the data well enough for `auto` mode to grow it. Otherwise, the instance sends the partially aggregated results downstream and starts a new hash table. The second phase merges these partial results, so query results are not affected.
 * `force_streaming`: The system directly performs streaming.
 
 ### struct_low_cardinality_optimize

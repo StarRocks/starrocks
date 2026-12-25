@@ -225,6 +225,8 @@ struct AggregatorParams {
     int64_t limit;
     bool enable_pipeline_share_limit;
     TStreamingPreaggregationMode::type streaming_preaggregation_mode;
+    // Whether FORCE_PREAGGREGATION may hand an over-budget hash table to the source (see TAggregationNode).
+    bool bound_force_preaggregation = false;
     TupleId intermediate_tuple_id;
     TupleId output_tuple_id;
     std::string sql_grouping_keys;
@@ -319,6 +321,7 @@ public:
 
     TStreamingPreaggregationMode::type& streaming_preaggregation_mode() { return _streaming_preaggregation_mode; }
     TStreamingPreaggregationMode::type streaming_preaggregation_mode() const { return _streaming_preaggregation_mode; }
+    bool bound_force_preaggregation() const { return _params->bound_force_preaggregation; }
     const AggHashMapVariant& hash_map_variant() { return _hash_map_variant; }
     const AggHashSetVariant& hash_set_variant() { return _hash_set_variant; }
     std::any& it_hash() { return _it_hash; }
@@ -715,12 +718,18 @@ public:
 
     std::atomic<int64_t>& get_shared_limit_countdown() { return _shared_limit_countdown; }
 
+    // The sinks that share _shared_limit_countdown. When one of them uses the countdown up, the others have to
+    // finish too, but a sink that gets no more input never runs push_chunk to notice, and with the event scheduler
+    // its driver sleeps until something notifies it. See AggregateDistinctBlockingSinkOperator.
+    pipeline::Observable& shared_limit_observable() { return _shared_limit_observable; }
+
 private:
     const TPlanNode& _tnode;
     AggregatorParamsPtr _aggregator_param;
     std::unordered_map<size_t, Ptr> _aggregators;
     AggrMode _aggr_mode = AggrMode::AM_DEFAULT;
     std::atomic<int64_t> _shared_limit_countdown;
+    pipeline::Observable _shared_limit_observable;
 };
 
 } // namespace starrocks

@@ -72,7 +72,8 @@ select k, label,
        cast(variant_query(cast(j as variant), '$.v') as decimal(20,0)) as as_decimal_20_0
   from t1_${uuid0} order by k;
 -- A target that cannot hold the value stays NULL rather than erroring, at both the integer and the
--- fractional end, and this change does not move that.
+-- fractional end, and this change does not move that. DECIMAL(18,0) holds 18 digits, so k=1, 2 and 11, which
+-- have 19, are NULL too, although the storage type of the column could keep them.
 select k, label,
        cast(variant_query(cast(j as variant), '$.v') as decimal(18,0)) as as_decimal_18_0,
        cast(variant_query(cast(j as variant), '$.v') as decimal(38,20)) as as_decimal_38_20,

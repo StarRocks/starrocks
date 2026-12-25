@@ -37,6 +37,7 @@ import java.util.Objects;
 public final class PaimonSinkExtra {
     public static final int WRITER_PROTOCOL_VERSION = 1;
     public static final int DELETE_WRITER_PROTOCOL_VERSION = 2;
+    public static final int UPDATE_WRITER_PROTOCOL_VERSION = 3;
 
     public enum PublicationState {
         WRITING, PREPARED, PUBLISHING, COMMITTED, ABORTED, UNKNOWN
@@ -127,6 +128,8 @@ public final class PaimonSinkExtra {
                             "Paimon DELETE is not supported when table option 'ignore-delete' is true");
                 }
                 PaimonWriteCapabilities.validateRowLevelDelete(nativeTable);
+            } else if (dmlType == TPaimonDmlType.UPDATE) {
+                PaimonWriteCapabilities.validateRowLevelUpdate(nativeTable);
             }
         }
         if (!nativeTable.partitionKeys().containsAll(partition.keySet())) {
@@ -264,7 +267,11 @@ public final class PaimonSinkExtra {
     }
 
     public int getWriterProtocolVersion() {
-        return dmlType == TPaimonDmlType.INSERT ? WRITER_PROTOCOL_VERSION : DELETE_WRITER_PROTOCOL_VERSION;
+        return switch (dmlType) {
+            case INSERT -> WRITER_PROTOCOL_VERSION;
+            case DELETE -> DELETE_WRITER_PROTOCOL_VERSION;
+            case UPDATE -> UPDATE_WRITER_PROTOCOL_VERSION;
+        };
     }
 
     public Map<String, String> getStaticPartition() {

@@ -85,6 +85,7 @@ import com.starrocks.qe.scheduler.WorkerProvider;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import com.starrocks.sql.analyzer.Field;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
@@ -125,11 +126,13 @@ import com.starrocks.thrift.TWriteQuorumType;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.warehouse.cngroup.ComputeResource;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -773,6 +776,7 @@ public class OlapTableSink extends DataSink {
             }
             tSink.setNum_replicas(numReplicas);
             tSink.setNeed_gen_rollup(dstTable.shouldLoadToNewRollup());
+            dstTable.checkSyncMvsWritable();
             tSink.setSchema(createSchema(tSink.getDb_id(), dstTable, tupleDescriptor, targetWriteIndexId, true,
                     flexiblePartialUpdate));
             if (flexiblePartialUpdate) {
@@ -982,10 +986,7 @@ public class OlapTableSink extends DataSink {
                     descMap.put(slot.getColumn().getName(), slot);
                 }
 
-                Expr whereClause = indexMeta.getWhereClause().clone();
-                if (indexMeta.getSyncMvDefinition() != null) {
-                    whereClause = ExprUtils.rewriteStructFieldSlotRefs(whereClause);
-                }
+                Expr whereClause = ExprUtils.rewriteStructFieldSlotRefs(indexMeta.getWhereClause().clone());
                 List<SlotRef> slots = Lists.newArrayList();
                 whereClause.collect(SlotRef.class, slots);
 
@@ -1010,7 +1011,8 @@ public class OlapTableSink extends DataSink {
                     slotRef.setColumnName(col.getName());
                     outputExprs.add(slotRef);
                 }
-                ConnectContext connectContext = new ConnectContext();
+                // Analyzed and folded in the fixed context of the view, as the writing user.
+                ConnectContext connectContext = CreateSyncMVStmtAnalyzer.buildDefinitionContext(indexMeta, ConnectContext.get());
                 Scope sourceScope = new Scope(RelationId.anonymous(),
                         new RelationFields(table.getBaseSchema().stream().map(col ->
                                         new Field(col.getName(), col.getType(), null, null))
@@ -1023,8 +1025,10 @@ public class OlapTableSink extends DataSink {
                         new SelectAnalyzer.RewriteAliasVisitor(sourceScope, outputScope,
                                 outputExprs, connectContext);
 
-                whereClause = whereClause.accept(visitor, null);
-                whereClause = ExprUtils.analyzeAndCastFold(whereClause);
+                try (var guard = connectContext.bindScope()) {
+                    whereClause = whereClause.accept(visitor, null);
+                    whereClause = ExprUtils.analyzeAndCastFold(whereClause);
+                }
 
                 indexSchema.setWhere_clause(ExprToThrift.treeToThrift(whereClause));
                 if (LOG.isDebugEnabled()) {
@@ -1204,7 +1208,7 @@ public class OlapTableSink extends DataSink {
                         setRangeKeys(rangePartitionInfo, partition, tPartition);
                         List<MaterializedIndex> indexes = selectWriteIndexes(
                                 table, physicalPartition, txnState, targetWriteIndexId);
-                        setMaterializedIndexes(tPartition, indexes);
+                        setMaterializedIndexes(tPartition, indexes, table.isRangeDistribution());
                         partitionParam.addToPartitions(tPartition);
                         if (txnState != null) {
                             txnState.addPartitionLoadedIndexes(table.getId(), physicalPartition.getId(),
@@ -1260,7 +1264,7 @@ public class OlapTableSink extends DataSink {
                         setListPartitionValues(listPartitionInfo, partition, tPartition);
                         List<MaterializedIndex> indexes = selectWriteIndexes(
                                 table, physicalPartition, txnState, targetWriteIndexId);
-                        setMaterializedIndexes(tPartition, indexes);
+                        setMaterializedIndexes(tPartition, indexes, table.isRangeDistribution());
                         partitionParam.addToPartitions(tPartition);
                         if (txnState != null) {
                             txnState.addPartitionLoadedIndexes(table.getId(), physicalPartition.getId(),
@@ -1304,7 +1308,7 @@ public class OlapTableSink extends DataSink {
                     // No lowerBound and upperBound for this range
                     List<MaterializedIndex> indexes = selectWriteIndexes(
                             table, physicalPartition, txnState, targetWriteIndexId);
-                    setMaterializedIndexes(tPartition, indexes);
+                    setMaterializedIndexes(tPartition, indexes, table.isRangeDistribution());
                     partitionParam.addToPartitions(tPartition);
                     if (txnState != null) {
                         txnState.addPartitionLoadedIndexes(table.getId(), physicalPartition.getId(),
@@ -1383,11 +1387,18 @@ public class OlapTableSink extends DataSink {
         }
     }
 
-    private static void setMaterializedIndexes(TOlapTablePartition tPartition, List<MaterializedIndex> indexes) {
+    private static void setMaterializedIndexes(TOlapTablePartition tPartition, List<MaterializedIndex> indexes,
+                                               boolean rangeDistribution) {
         for (MaterializedIndex index : indexes) {
-            // Because multiple versions of a materialized index cannot be loaded simultaneously,
-            // the `TOlapTableIndexTablets.index_id` is set to the `index meta id`.
-            TOlapTableIndexTablets tIndex = new TOlapTableIndexTablets(index.getMetaId(), index.getTabletIdsInOrder());
+            tPartition.addToIndexes(createIndexTablets(index, rangeDistribution));
+        }
+    }
+
+    public static TOlapTableIndexTablets createIndexTablets(MaterializedIndex index, boolean rangeDistribution) {
+        // The sink schema uses the index meta id because a load writes only one version of each index.
+        TOlapTableIndexTablets tIndex = new TOlapTableIndexTablets(index.getMetaId(), index.getTabletIdsInOrder());
+        // Only RangeTabletSinkSender needs per-tablet bounds. Hash and random routing use the ordered ids.
+        if (rangeDistribution) {
             tIndex.setTablets(index.getTablets().stream().map(tablet -> {
                 TOlapTableTablet tTablet = new TOlapTableTablet();
                 tTablet.setId(tablet.getId());
@@ -1396,8 +1407,8 @@ public class OlapTableSink extends DataSink {
                 }
                 return tTablet;
             }).collect(Collectors.toList()));
-            tPartition.addToIndexes(tIndex);
         }
+        return tIndex;
     }
 
     private static DistributionInfo setDistributedColumns(TOlapTablePartitionParam partitionParam,
@@ -1502,6 +1513,85 @@ public class OlapTableSink extends DataSink {
         return -1L;
     }
 
+    // Batch across index and partition boundaries, as StarOS does. Consume each batch before fetching
+    // the next so the sink retains only its final locations, not a second map covering every tablet.
+    private static final class LakeTabletLocations {
+        // Provides candidate writers and resolves tablet owners in batches or individually.
+        private final WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+        // Scopes writer selection and tablet lookups to the compute resource chosen for this load.
+        private final ComputeResource computeResource;
+        // Checks whether a prefetched owner is alive before we use it.
+        private final SystemInfoService infoService;
+        // Sorted node IDs for choosing additional writers. Empty when multi-node writes are disabled or unavailable.
+        private final List<Long> writerCandidates;
+        // Maximum writers per eligible tablet, including the owner. Zero disables multi-node writes.
+        private final int writerWidth;
+        // Buffer at most one StarOS shard lookup batch before flushing pending locations.
+        private final int batchSize = Math.max(1, Config.star_client_get_shard_info_batch_size);
+        // All batches append to this result. Only build() exposes it after flushing the last batch.
+        private final TOlapTableLocationParam locationParam = new TOlapTableLocationParam();
+        // Pending tablet IDs in sink order, possibly spanning multiple indexes and partitions.
+        private final List<Long> tabletIds = new ArrayList<>();
+        // Bit i marks tabletIds.get(i) for multi-node writes. Both buffers reset after each flush.
+        private final BitSet multiNodeWrites = new BitSet();
+        // One immutable singleton list per writer node, shared across batches and backup replacements in this sink.
+        private final Long2ObjectOpenHashMap<List<Long>> singleWriterLists = new Long2ObjectOpenHashMap<>();
+
+        private LakeTabletLocations(ComputeResource computeResource, SystemInfoService infoService,
+                                    int writerNodeCount) {
+            this.computeResource = computeResource;
+            this.infoService = infoService;
+            writerCandidates = writerNodeCount > 1
+                    ? resolveWriterCandidates(warehouseManager, computeResource) : Collections.emptyList();
+            writerWidth = Math.min(writerNodeCount, writerCandidates.size());
+        }
+
+        private List<Long> singleWriter(long nodeId) {
+            return singleWriterLists.computeIfAbsent(nodeId, Collections::singletonList);
+        }
+
+        private void add(long tabletId, boolean multiNodeWrite) throws StarRocksException {
+            if (multiNodeWrite) {
+                multiNodeWrites.set(tabletIds.size());
+            }
+            tabletIds.add(tabletId);
+            if (tabletIds.size() == batchSize) {
+                flush();
+            }
+        }
+
+        private TOlapTableLocationParam build() throws StarRocksException {
+            flush();
+            return locationParam;
+        }
+
+        private void flush() throws StarRocksException {
+            if (tabletIds.isEmpty()) {
+                return;
+            }
+            Map<Long, List<Long>> locations =
+                    warehouseManager.getAllComputeNodeIdsAssignToTablets(computeResource, tabletIds);
+            if (locations == null) {
+                // Fall back only for this batch so a transient failure does not force single lookups for later batches.
+                locations = Collections.emptyMap();
+            }
+            for (int i = 0; i < tabletIds.size(); ++i) {
+                Long tabletId = tabletIds.get(i);
+                long computeNodeId = pickAliveComputeNodeId(locations.get(tabletId), infoService);
+                if (computeNodeId == -1L) {
+                    // The per-tablet lookup preserves ERR_NO_NODES_IN_WAREHOUSE on failure.
+                    computeNodeId = warehouseManager.getComputeNodeAssignedToTablet(computeResource, tabletId).getId();
+                }
+                List<Long> nodeIds = multiNodeWrites.get(i)
+                        ? buildWriterNodeIds(computeNodeId, writerCandidates, writerWidth, tabletId)
+                        : singleWriter(computeNodeId);
+                locationParam.addToTablets(new TTabletLocation(tabletId, nodeIds));
+            }
+            tabletIds.clear();
+            multiNodeWrites.clear();
+        }
+    }
+
     public static TOlapTableLocationParam createLocation(OlapTable table, TOlapTablePartitionParam partitionParam,
                                                          boolean enableReplicatedStorage,
                                                          TransactionState txnState) throws StarRocksException {
@@ -1524,51 +1614,18 @@ public class OlapTableSink extends DataSink {
                                                          ComputeResource computeResource,
                                                          TransactionState txnState,
                                                          int writerNodeCount) throws StarRocksException {
-        TOlapTableLocationParam locationParam = new TOlapTableLocationParam();
+        TOlapTableLocationParam localLocations = new TOlapTableLocationParam();
         // replica -> path hash
         Multimap<Long, Long> allBePathsMap = HashMultimap.create();
         Map<Long, Long> bePrimaryMap = new HashMap<>();
         SystemInfoService infoService = getSystemInfoService(table);
         if (partitionParam.getPartitions() == null) {
-            return locationParam;
+            return localLocations;
         }
-        final WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
-        // Batch retrieve all tablets' location info in shared-data mode so we make one StarOS RPC per statement
-        // instead of N (one per tablet) while holding db-IS + table-READ in the planner critical section.
-        // Matches the pattern in OlapScanNode.getScanRangeLocations / MetaScanNode.computeRangeLocations.
-        Map<Long, List<Long>> prefetchedTabletLocations = Collections.emptyMap();
-        if (table.isCloudNativeTableOrMaterializedView()) {
-            List<Long> allTabletIds = new ArrayList<>();
-            for (TOlapTablePartition tPhysicalPartition : partitionParam.getPartitions()) {
-                PhysicalPartition physicalPartition = table.getPhysicalPartition(tPhysicalPartition.getId());
-                List<MaterializedIndex> indexes = selectWriteIndexes(
-                        table, physicalPartition, txnState, null);
-                for (MaterializedIndex index : indexes) {
-                    for (Tablet tablet : index.getTablets()) {
-                        allTabletIds.add(tablet.getId());
-                    }
-                }
-            }
-            if (!allTabletIds.isEmpty()) {
-                // partial results are ok and can be handled by the per-tablet fallback below.
-                Map<Long, List<Long>> locations =
-                        warehouseManager.getAllComputeNodeIdsAssignToTablets(computeResource, allTabletIds);
-                if (locations != null) {
-                    prefetchedTabletLocations = locations;
-                }
-            }
-        }
-        // Multi-node write: the candidate compute nodes one tablet's rows may be spread over. Resolved once
-        // per statement (not per tablet) and left empty when the feature is off or the warehouse has a
-        // single node, in which case every tablet keeps exactly one node in its location.
-        List<Long> writerCandidates = Collections.emptyList();
-        if (writerNodeCount > 1 && table.isCloudNativeTableOrMaterializedView()) {
-            writerCandidates = resolveWriterCandidates(warehouseManager, computeResource);
-        }
-        // How many nodes one tablet actually ends up on: what the load asked for, clamped to what the
-        // warehouse has. buildWriterNodeIds applies the same clamp, so this is the real width and not an
-        // upper bound on it.
-        int writerWidth = Math.min(writerNodeCount, writerCandidates.size());
+        Optional<LakeTabletLocations> lakeLocations = table.isCloudNativeTableOrMaterializedView()
+                ? Optional.of(new LakeTabletLocations(computeResource, infoService, writerNodeCount))
+                : Optional.empty();
+        int writerWidth = lakeLocations.map(locations -> locations.writerWidth).orElse(0);
         // Hand the resolved width to the create-partition path, which has to make this same decision for
         // a partition that does not exist yet, and to the immutable-partition path, which makes it for a
         // sub-partition that automatic bucketing adds during the load. Only for a load that can reach one
@@ -1599,20 +1656,8 @@ public class OlapTableSink extends DataSink {
                 boolean multiNodeWriteIndex = spreadsIndex(index.getTablets().size(), writerWidth);
                 for (int idx = 0; idx < index.getTablets().size(); ++idx) {
                     Tablet tablet = index.getTablets().get(idx);
-                    if (table.isCloudNativeTableOrMaterializedView()) {
-                        long computeNodeId = pickAliveComputeNodeId(
-                                prefetchedTabletLocations.get(tablet.getId()), infoService);
-                        if (computeNodeId == -1L) {
-                            // Batch missed this tablet or had no alive candidate. Fall back to the per-tablet
-                            // lookup, which preserves the ERR_NO_NODES_IN_WAREHOUSE semantics on failure.
-                            computeNodeId = warehouseManager
-                                    .getComputeNodeAssignedToTablet(computeResource, tablet.getId()).getId();
-                        }
-                        List<Long> nodeIds = multiNodeWriteIndex
-                                ? buildWriterNodeIds(computeNodeId, writerCandidates, writerNodeCount,
-                                        tablet.getId())
-                                : Lists.newArrayList(computeNodeId);
-                        locationParam.addToTablets(new TTabletLocation(tablet.getId(), nodeIds));
+                    if (lakeLocations.isPresent()) {
+                        lakeLocations.get().add(tablet.getId(), multiNodeWriteIndex);
                     } else {
                         // we should ensure the replica backend is alive
                         // otherwise, there will be a 'unknown node id, id=xxx' error for stream load
@@ -1643,7 +1688,7 @@ public class OlapTableSink extends DataSink {
                                 LOG.warn("Tablet {} replicas {} all has write fail flag", tablet.getId(), replicas);
                             }
                         }
-                        locationParam
+                        localLocations
                                 .addToTablets(new TTabletLocation(tablet.getId(), replicas.stream().map(Replica::getBackendId)
                                         .collect(Collectors.toList())));
                         for (Map.Entry<Replica, Long> entry : bePathsMap.entries()) {
@@ -1653,6 +1698,8 @@ public class OlapTableSink extends DataSink {
                 }
             }
         }
+
+        TOlapTableLocationParam locationParam = lakeLocations.isPresent() ? lakeLocations.get().build() : localLocations;
 
         // Double-check the tablet location backend alive info
         if (RunMode.isSharedDataMode()) {
@@ -1672,7 +1719,7 @@ public class OlapTableSink extends DataSink {
                     SessionVariableConstants.ComputationFragmentSchedulingPolicy.ALL_NODES, computeResource);
             if (workerProvider.allowUsingBackupNode()) {
                 for (TTabletLocation location : locationParam.getTablets()) {
-                    Map<Long, Long> replacePair = new HashMap<>();
+                    Map<Long, Long> replacePair = Collections.emptyMap();
                     List<Long> nodeIds = location.getNode_ids();
                     for (long id : nodeIds) {
                         if (!workerProvider.isDataNodeAvailable(id)) {
@@ -1681,6 +1728,14 @@ public class OlapTableSink extends DataSink {
                             if (backupId == -1) {
                                 // error out
                                 workerProvider.reportWorkerNotFoundException();
+                            }
+                            if (nodeIds.size() == 1 && lakeLocations.isPresent()) {
+                                // Backups depend on the tablet. Never mutate another tablet's shared list.
+                                location.setNode_ids(lakeLocations.get().singleWriter(backupId));
+                                break;
+                            }
+                            if (replacePair.isEmpty()) {
+                                replacePair = new HashMap<>();
                             }
                             replacePair.put(id, backupId);
                         }

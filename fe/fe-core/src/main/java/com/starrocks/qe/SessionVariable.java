@@ -582,6 +582,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_MAX_REORDER_NODE_USE_GREEDY = "cbo_max_reorder_node_use_greedy";
     public static final String CBO_ENABLE_REPLICATED_JOIN = "cbo_enable_replicated_join";
     public static final String CBO_USE_CORRELATED_JOIN_ESTIMATE = "cbo_use_correlated_join_estimate";
+    public static final String CBO_USE_COMPOSITE_NDV_JOIN_ESTIMATE = "cbo_use_composite_ndv_join_estimate";
     public static final String CBO_USE_CORRELATED_PREDICATE_ESTIMATE = "cbo_use_correlated_predicate_estimate";
     public static final String ALWAYS_COLLECT_LOW_CARD_DICT = "always_collect_low_card_dict";
     public static final String ALWAYS_COLLECT_LOW_CARD_DICT_ON_LAKE = "always_collect_low_card_dict_on_lake";
@@ -620,6 +621,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_JSON_V2_REWRITE = "cbo_json_v2_rewrite";
     public static final String CBO_JSON_V2_DICT_OPT = "cbo_json_v2_dict_opt";
     public static final String CBO_VARIANT_PATH_REWRITE = "cbo_variant_path_rewrite";
+    // An explicit cast to DECIMAL(p, s) gives NULL (or the overflow error with ERROR_IF_OVERFLOW) for a value with
+    // more than p digits. Off keeps the former behavior, which checks only the range of the storage type.
+    public static final String ENABLE_DECIMAL_CAST_PRECISION_CHECK = "enable_decimal_cast_precision_check";
 
     public static final String CBO_DISABLED_RULES = "cbo_disabled_rules";
 
@@ -712,6 +716,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_EXCHANGE_PERF = "enable_exchange_perf";
     public static final String ENABLE_EXCHANGE_SINK_BUFFER_FLUSH =
             "enable_exchange_sink_buffer_flush";
+    public static final String ENABLE_SLEEP_FUNCTION = "enable_sleep_function";
 
     public static final String SINGLE_NODE_EXEC_PLAN = "single_node_exec_plan";
 
@@ -726,6 +731,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_READ_ICEBERG_PUFFIN_NDV = "enable_read_iceberg_puffin_ndv";
 
     public static final String ENABLE_ICEBERG_COLUMN_STATISTICS = "enable_iceberg_column_statistics";
+    public static final String ENABLE_ICEBERG_METADATA_COUNT = "enable_iceberg_metadata_count";
     public static final String ENABLE_READ_ICEBERG_EQUALITY_DELETE_WITH_PARTITION_EVOLUTION =
             "enable_read_iceberg_equality_delete_with_partition_evolution";
     public static final String ENABLE_ICEBERG_EQ_DELETE_RUNTIME_FILTER_PRUNING =
@@ -738,6 +744,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING = "enable_hive_function_predicate_pruning";
     public static final String ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING = "enable_fluss_function_predicate_pruning";
     public static final String ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING = "enable_paimon_function_predicate_pruning";
+    public static final String ENABLE_LIST_PARTITION_EXPRESSION_PRUNING = "enable_list_partition_expression_pruning";
 
     public static final String DISABLE_TABLE_STATS_FROM_METADATA_FOR_SINGLE_TABLE =
             "disable_table_stats_from_metadata_for_single_table";
@@ -818,6 +825,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String EXTERNAL_STATS_SCAN_BYTES_CAP = "external_stats_scan_bytes_cap";
     public static final String EXTERNAL_STATS_SCAN_FILES_CAP = "external_stats_scan_files_cap";
     public static final String EXTERNAL_STATS_SCAN_ROWS_CAP = "external_stats_scan_rows_cap";
+    public static final String EXTERNAL_STATS_SCAN_WEIGHTED = "external_stats_scan_weighted";
 
     public static final String ENABLE_ANALYZE_PHASE_PRUNE_COLUMNS = "enable_analyze_phase_prune_columns";
 
@@ -1261,6 +1269,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String ENABLE_PLAN_ADVISOR = "enable_plan_advisor";
     public static final String ENABLE_PLAN_ADVISOR_BLACKLIST = "enable_plan_advisor_blacklist";
+    public static final String ENABLE_BOUNDED_FORCE_PREAGGREGATION = "enable_bounded_force_preaggregation";
 
     public static final String DISABLE_GENERATED_COLUMN_REWRITE = "disable_generated_column_rewrite";
 
@@ -1710,6 +1719,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = CBO_USE_CORRELATED_JOIN_ESTIMATE, flag = VariableMgr.INVISIBLE)
     private boolean useCorrelatedJoinEstimate = true;
 
+    // Cap the correlated estimate of a multi-key equi join with the NDV of all its keys taken as one composite key.
+    // Only takes effect when cbo_use_correlated_join_estimate is on.
+    @VariableMgr.VarAttr(name = CBO_USE_COMPOSITE_NDV_JOIN_ESTIMATE, flag = VariableMgr.INVISIBLE)
+    private boolean useCompositeNdvJoinEstimate = true;
+
     @VariableMgr.VarAttr(name = CBO_USE_CORRELATED_PREDICATE_ESTIMATE)
     private boolean useCorrelatedPredicateEstimate = true;
 
@@ -1770,6 +1784,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = CBO_VARIANT_PATH_REWRITE)
     private boolean cboVariantPathRewrite = false;
+
+    @VarAttr(name = ENABLE_DECIMAL_CAST_PRECISION_CHECK)
+    private boolean enableDecimalCastPrecisionCheck = true;
 
     @VarAttr(name = ENABLE_SPLIT_TOPN_AGG)
     private boolean enableSplitTopNAgg = true;
@@ -2269,6 +2286,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_EXCHANGE_SINK_BUFFER_FLUSH)
     private boolean enableExchangeSinkBufferFlush = true;
 
+    // When false, sleep() returns at once without sleeping. Lets an admin (SET GLOBAL) take away a function that a
+    // per-row predicate can use to hold every scan thread of a BE.
+    @VariableMgr.VarAttr(name = ENABLE_SLEEP_FUNCTION)
+    private boolean enableSleepFunction = true;
+
     @VariableMgr.VarAttr(name = ENABLE_EXCHANGE_PERF, flag = VariableMgr.INVISIBLE)
     private boolean enableExchangePerf = false;
 
@@ -2339,6 +2361,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = EXTERNAL_STATS_SCAN_ROWS_CAP, flag = VariableMgr.INVISIBLE)
     private long externalStatsScanRowsCap = -1;
+
+    // Under a scan cap, pick a size-aware weighted sample (the external histogram job; see
+    // IcebergMetadata#pickWeightedSampleTasks). Honored only on a statistics connection.
+    @VarAttr(name = EXTERNAL_STATS_SCAN_WEIGHTED, flag = VariableMgr.INVISIBLE)
+    private boolean externalStatsScanWeighted = false;
 
     @VarAttr(name = STATISTIC_META_COLLECT_PARALLEL, flag = VariableMgr.INVISIBLE)
     private int statisticMetaCollectParallelism = 10;
@@ -2515,6 +2542,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = ENABLE_PLAN_ADVISOR_BLACKLIST)
     private boolean enablePlanAdvisorBlacklist = true;
+
+    // Lets a forced streaming pre-aggregation hand a large, poorly reducing hash table downstream and start a new
+    // one instead of growing it until the BE runs out of memory. False keeps the whole table, as before.
+    @VarAttr(name = ENABLE_BOUNDED_FORCE_PREAGGREGATION)
+    private boolean enableBoundedForcePreaggregation = true;
 
     @VarAttr(name = COUNT_DISTINCT_IMPLEMENTATION)
     private String countDistinctImplementation = "default";
@@ -3625,8 +3657,15 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_READ_ICEBERG_PUFFIN_NDV)
     private boolean enableReadIcebergPuffinNdv = true;
 
-    @VarAttr(name = ENABLE_ICEBERG_COLUMN_STATISTICS)
+    // Deprecated: the statistics of an Iceberg scan no longer depend on it. Kept, and ignored, so that `SET` of it
+    // still succeeds.
+    @VarAttr(name = ENABLE_ICEBERG_COLUMN_STATISTICS, flag = VariableMgr.INVISIBLE)
     private boolean enableIcebergColumnStatistics = false;
+
+    // Deprecated: an Iceberg scan always counts its rows from table-level metadata first. Kept, and ignored, so that
+    // `SET` of it still succeeds.
+    @VarAttr(name = ENABLE_ICEBERG_METADATA_COUNT, flag = VariableMgr.INVISIBLE)
+    private boolean enableIcebergMetadataCount = true;
 
     @VarAttr(name = ENABLE_READ_ICEBERG_EQUALITY_DELETE_WITH_PARTITION_EVOLUTION)
     private boolean enableReadIcebergEqDeleteWithPartitionEvolution = true;
@@ -3657,6 +3696,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // by any expression over partition columns.
     @VarAttr(name = ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING)
     private boolean enablePaimonFunctionPredicatePruning = true;
+
+    // Prune the partitions of a native LIST partitioned table by any expression over partition columns.
+    @VarAttr(name = ENABLE_LIST_PARTITION_EXPRESSION_PRUNING)
+    private boolean enableListPartitionExpressionPruning = true;
 
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
@@ -3820,10 +3863,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.disableTableStatsFromMetadataForSingleTable = value;
     }
 
-    public boolean enableIcebergColumnStatistics() {
-        return enableIcebergColumnStatistics;
-    }
-
     public boolean enableReadIcebergEqDeleteWithPartitionEvolution() {
         return enableReadIcebergEqDeleteWithPartitionEvolution;
     }
@@ -3864,6 +3903,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.enableHiveFunctionPredicatePruning = enableHiveFunctionPredicatePruning;
     }
 
+    public boolean isEnableListPartitionExpressionPruning() {
+        return enableListPartitionExpressionPruning;
+    }
+
+    public void setEnableListPartitionExpressionPruning(boolean enableListPartitionExpressionPruning) {
+        this.enableListPartitionExpressionPruning = enableListPartitionExpressionPruning;
+    }
+
     public boolean isEnableFlussFunctionPredicatePruning() {
         return enableFlussFunctionPredicatePruning;
     }
@@ -3886,10 +3933,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableDeltaLakeColumnStatistics(boolean enableDeltaLakeColumnStatistics) {
         this.enableDeltaLakeColumnStatistics = enableDeltaLakeColumnStatistics;
-    }
-
-    public void setEnableIcebergColumnStatistics(boolean enableIcebergColumnStatistics) {
-        this.enableIcebergColumnStatistics = enableIcebergColumnStatistics;
     }
 
     public boolean isEnableQueryTriggerAnalyze() {
@@ -4044,6 +4087,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public long getMaxArrayLength() {
         return maxArrayLength;
+    }
+
+    public long getGroupConcatMaxLen() {
+        return groupConcatMaxLen;
+    }
+
+    public void setGroupConcatMaxLen(long groupConcatMaxLen) {
+        this.groupConcatMaxLen = groupConcatMaxLen;
     }
 
     public void setMaxArrayLength(long maxArrayLength) {
@@ -4371,6 +4422,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.externalStatsScanRowsCap = externalStatsScanRowsCap;
     }
 
+    public boolean isExternalStatsScanWeighted() {
+        return externalStatsScanWeighted;
+    }
+
+    public void setExternalStatsScanWeighted(boolean externalStatsScanWeighted) {
+        this.externalStatsScanWeighted = externalStatsScanWeighted;
+    }
+
     public int getStatisticMetaCollectParallelism() {
         return statisticMetaCollectParallelism;
     }
@@ -4519,6 +4578,20 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         maxExecMemByte = caller.maxExecMemByte;
         resourceGroup = caller.resourceGroup;
         resourceGroupId = caller.resourceGroupId;
+    }
+
+    public void copyDataCachePolicyFrom(SessionVariable caller) {
+        enableScanDataCache = caller.enableScanDataCache;
+        enablePopulateDataCache = caller.enablePopulateDataCache;
+        dataCachePopulateMode = caller.dataCachePopulateMode;
+        enableDataCacheAsyncPopulateMode = caller.enableDataCacheAsyncPopulateMode;
+        enableDataCacheIOAdaptor = caller.enableDataCacheIOAdaptor;
+        datacacheEvictProbability = caller.datacacheEvictProbability;
+        datacachePriority = caller.datacachePriority;
+        datacacheTTLSeconds = caller.datacacheTTLSeconds;
+        enableDataCacheSharing = caller.enableDataCacheSharing;
+        datacacheSharingWorkPeriod = caller.datacacheSharingWorkPeriod;
+        hdfsBackendSelectorCacheReplicaNum = caller.hdfsBackendSelectorCacheReplicaNum;
     }
 
     public int getQueryTimeoutS() {
@@ -5597,6 +5670,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.useCorrelatedJoinEstimate = useCorrelatedJoinEstimate;
     }
 
+    public boolean isUseCompositeNdvJoinEstimate() {
+        return useCompositeNdvJoinEstimate;
+    }
+
+    public void setUseCompositeNdvJoinEstimate(boolean useCompositeNdvJoinEstimate) {
+        this.useCompositeNdvJoinEstimate = useCompositeNdvJoinEstimate;
+    }
+
     public boolean isUseCorrelatedPredicateEstimate() {
         return useCorrelatedPredicateEstimate;
     }
@@ -5709,6 +5790,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableExchangeSinkBufferFlush(boolean enable) {
         this.enableExchangeSinkBufferFlush = enable;
+    }
+
+    public boolean isEnableSleepFunction() {
+        return enableSleepFunction;
+    }
+
+    public void setEnableSleepFunction(boolean enable) {
+        this.enableSleepFunction = enable;
     }
 
     public boolean isEnableExchangePerf() {
@@ -6821,6 +6910,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.enablePlanAdvisorBlacklist = enablePlanAdvisorBlacklist;
     }
 
+    public boolean isEnableBoundedForcePreaggregation() {
+        return enableBoundedForcePreaggregation;
+    }
+
+    public void setEnableBoundedForcePreaggregation(boolean enableBoundedForcePreaggregation) {
+        this.enableBoundedForcePreaggregation = enableBoundedForcePreaggregation;
+    }
+
     public void setCountDistinctImplementation(String countDistinctImplementation) {
         this.countDistinctImplementation = countDistinctImplementation;
     }
@@ -7122,6 +7219,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.cboVariantPathRewrite = enableVariantPathRewrite;
     }
 
+    public boolean isEnableDecimalCastPrecisionCheck() {
+        return enableDecimalCastPrecisionCheck;
+    }
+
+    public void setEnableDecimalCastPrecisionCheck(boolean enableDecimalCastPrecisionCheck) {
+        this.enableDecimalCastPrecisionCheck = enableDecimalCastPrecisionCheck;
+    }
+
     public boolean isEnableDropTableCheckMvDependency() {
         return enableDropTableCheckMvDependency;
     }
@@ -7371,6 +7476,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         tResult.setEnable_collect_table_level_scan_stats(enableCollectTableLevelScanStats);
         tResult.setEnable_pipeline_level_shuffle(enablePipelineLevelShuffle);
         tResult.setEnable_exchange_sink_buffer_flush(enableExchangeSinkBufferFlush);
+        tResult.setEnable_sleep_function(enableSleepFunction);
         tResult.setExchange_hash_function_version(exchangeHashFunctionVersion);
         tResult.setEnable_hyperscan_vec(enableHyperscanVec);
         tResult.setJit_level(jitLevel);

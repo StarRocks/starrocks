@@ -257,6 +257,11 @@ public class GlobalLateMaterializationRewriter {
                 // Push projection into child and replace this PROJECT node with the child.
                 childOp.setProjection(new Projection(
                         projectOp.getColumnRefMap(), projectOp.getCommonSubOperatorMap()));
+                if (childOp instanceof PhysicalScanOperator scanOp) {
+                    // The scan's output columns were taken before it had a projection, so they still hold the
+                    // predicate-only columns; without this the BE keeps reading them as scan outputs.
+                    scanOp.updateOutputColumns();
+                }
                 // Carry the project's logical property forward so callers see the correct
                 // output column set (the projected columns, not the raw child columns).
                 childExpr.setLogicalProperty(optExpression.getLogicalProperty());

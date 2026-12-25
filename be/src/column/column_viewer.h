@@ -49,6 +49,9 @@ public:
 
     size_t size() const { return _column->size(); }
 
+    // True when every row reads row 0: a ConstColumn input, or an only-null input.
+    bool is_constant() const { return _not_const_mask == 0; }
+
     const NullColumnPtr& null_column() const { return _null_column; };
 
     typename RunTimeColumnType<Type>::Ptr column() const { return _column; };

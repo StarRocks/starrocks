@@ -85,8 +85,8 @@ public class ConnectorPartitionSummaryTest {
         assertTrue(grouped.stringMin(0) == grouped.stringMax(0));
         assertEquals("", grouped.stringMax(1));
         assertNull(grouped.stringMax(2));
-        // 16 + 3 entries * 24 + 3 * 80 + the 120 chars once (2 bytes each)
-        assertEquals(16 + 3 * 24 + 3 * 80 + 240, grouped.estimatedBytes());
+        // 16 + 3 entries * 24 + 3 * 80 + the 120 chars once (2 bytes each) + the point index of the two values
+        assertEquals(16 + 3 * 24 + 3 * 80 + 240 + 2 * 64, grouped.estimatedBytes());
         // one partition per row, the min and max are each kept (and the partition name hashes)
         assertEquals(16 + 3 * 32 + 3 * 80 + 2 * 240, perPartition.estimatedBytes());
     }
@@ -111,6 +111,28 @@ public class ConnectorPartitionSummaryTest {
         stats.put("unknown", stats(300000));
         assertEquals(List.of("z_tenant", "a_wide", "b_wide", "unknown"), ConnectorColumnStatsCacheLoader
                 .fewestValuesFirst(List.of("unknown", "b_wide", "a_wide", "z_tenant"), stats));
+    }
+
+    // A column left out of the per-partition load for its row budget alone is retried merged too, but after the
+    // columns over the limit, which have no other way: the one with a single value must not take the budget the
+    // two wide ones need, as it would sorted among them by values.
+    @Test
+    public void testBudgetLeftOutRetriedAfterOverLimit() {
+        Map<String, ConnectorTableColumnStats> stats = new HashMap<>();
+        for (Map.Entry<String, Integer> entry : Map.of("a_wide", 100, "b_wide", 100, "tenant", 1, "region", 3,
+                "loaded", 1, "other", 1).entrySet()) {
+            stats.put(entry.getKey(), new ConnectorTableColumnStats(
+                    ColumnStatistic.builder().setDistinctValuesCount(entry.getValue()).build(), 100, "", 100, 0));
+        }
+        java.util.Set<String> mergeable = java.util.Set.of("a_wide", "b_wide", "tenant", "region", "loaded");
+        // "loaded" got a summary after all, "other" cannot be merged, "b_wide" is listed in both
+        List<String> overBudget = List.of("region", "loaded", "other", "b_wide", "tenant");
+        assertEquals(List.of("a_wide", "b_wide", "tenant", "region"), ConnectorColumnStatsCacheLoader
+                .groupedCandidates(List.of("b_wide", "a_wide"), overBudget, java.util.Set.of("loaded"), mergeable,
+                        stats, 100));
+        // nothing left out: the columns over the limit as before
+        assertEquals(List.of("a_wide", "b_wide"), ConnectorColumnStatsCacheLoader.groupedCandidates(
+                List.of("b_wide", "a_wide"), List.of(), java.util.Set.of(), mergeable, stats, 100));
     }
 
     // A column whose partition count the backend did not report was loaded as if under the limit: when no summary
@@ -212,7 +234,7 @@ public class ConnectorPartitionSummaryTest {
         Config.connector_partition_summary_max_partitions = 7;
         try {
             Map<String, ConnectorPartitionSummary> result = ConnectorPartitionSummaryLoader.load(null,
-                    new Table(Table.TableType.ICEBERG), "uuid", List.of("bad", "good"));
+                    new Table(Table.TableType.ICEBERG), "uuid", List.of("bad", "good"), new ArrayList<>());
             assertEquals(Map.of("good", summary), result);
             assertEquals(2, queries.size());
             assertTrue(queries.get(1).endsWith("LIMIT 8"), queries.get(1));
@@ -253,13 +275,23 @@ public class ConnectorPartitionSummaryTest {
         long saved = Config.connector_partition_summary_max_partitions;
         Config.connector_partition_summary_max_partitions = 7;
         try {
+            List<String> overBudget = new ArrayList<>();
             ConnectorPartitionSummaryLoader.load(null, new Table(Table.TableType.ICEBERG), "uuid",
-                    List.of("a", "b", "c"), 10);
+                    List.of("a", "b", "c"), 10, overBudget);
             // a reads up to 7 and gets 6 rows, b reads up to the 4 left, c is not read at all
             assertEquals(2, queries.size());
             assertTrue(queries.get(0).endsWith("LIMIT 8"), queries.get(0));
             assertTrue(queries.get(1).endsWith("LIMIT 5"), queries.get(1));
             assertEquals(List.of(7L, 4L), limits);
+            // b and c fit the partition limit and are left out for the budget alone: the caller retries them
+            assertEquals(List.of("b", "c"), overBudget);
+
+            // a column over the partition limit itself is not left out for the budget
+            Config.connector_partition_summary_max_partitions = 5;
+            overBudget.clear();
+            ConnectorPartitionSummaryLoader.load(null, new Table(Table.TableType.ICEBERG), "uuid",
+                    List.of("a"), 100, overBudget);
+            assertTrue(overBudget.isEmpty());
         } finally {
             Config.connector_partition_summary_max_partitions = saved;
         }

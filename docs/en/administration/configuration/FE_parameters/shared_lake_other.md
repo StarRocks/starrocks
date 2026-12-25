@@ -600,7 +600,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Type: Long
 - Unit: -
 - Is mutable: Yes
-- Description: The Compaction Score threshold that triggers Data Ingestion Slowdown in a shared-data cluster. This configuration only takes effect when `lake_enable_ingest_slowdown` is set to `true`.
+- Description: The Compaction Score threshold that triggers Data Ingestion Slowdown in a shared-data cluster. Data Ingestion Slowdown only takes effect when `lake_enable_ingest_slowdown` is set to `true`. This threshold is also used by tablet splitting, regardless of `lake_enable_ingest_slowdown`: when only some of the tablets in a partition are split and the Compaction Score of the partition exceeds this threshold, the running Compaction of the partition is not cancelled right away. It is cancelled only if it is still running 10 minutes after it becomes the only thing the split waits for.
 - Introduced in: v3.2.0
 
 ### `publish_version_max_threads`
@@ -1264,6 +1264,15 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Description: Controls whether `information_schema.tables` is allowed to access external metadata services when resolving tables in external catalogs (such as Hive, Iceberg, JDBC). When set to `false` (default), columns like `TABLE_COMMENT` may be empty for external tables but the query is fast and avoids remote calls. When set to `true`, the FE contacts the corresponding external metadata service and can populate fields like `TABLE_COMMENT` at the cost of additional latency and remote calls per table.
 - Introduced in: -
 
+### `enable_hms_partition_filter_pushdown`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to push down supported Hive `STRING` partition predicates (excluding `CHAR(n)` / bounded `VARCHAR(n)` columns and literals containing Hive partition-path escape characters, restricted to non-derived top-level `AND` conjuncts built from `=`, `IN`, `AND`, and `OR` where each pushed conjunct converts wholly) to native Hive Metastore (HMS) via `get_partitions_by_filter`. Only effective for native HMS-backed Hive catalogs when full partition names are not already cached. Because the filter pushdown path does not populate the full partition-name list cache (`enable_cache_list_names`), pushdown is mainly effective when `enable_cache_list_names = false` or when partition names change or refresh frequently. A Hive catalog that sets `"enable_hms_partition_filter_pushdown"` in `PROPERTIES` overrides this global setting. If HMS returns an error or the matched partition count exceeds `hms_partition_filter_pushdown_max_partitions`, FE falls back to `listPartitionNames`.
+- Introduced in: -
+
 ### `enable_materialized_view_concurrent_prepare`
 
 - Default: true
@@ -1407,6 +1416,15 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Is mutable: Yes
 - Description: The number of times a batch of the partition column statistics request is split in half and retried after it fails with a transport error, such as a read timeout. Only the failed batch is retried. If the batch still fails, StarRocks stops fetching the remaining batches of the request, and the partitions that were not fetched have no column statistics; a background refresh keeps their cached column statistics. A request that fetches partitions by names (partition metadata) is split and retried the same way, but always at least down to single partitions, because it must return every partition. `0` disables the retry for both requests.
 - Introduced in: v4.2.1
+
+### `hms_partition_filter_pushdown_max_partitions`
+
+- Default: 1000
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: Maximum number of partitions allowed to be fetched via HMS `get_partitions_by_filter` before falling back to `listPartitionNames`. A positive value `N` (clamped to `32766`) requests up to `N + 1` partitions and falls back to `listPartitionNames` when more than `N` partitions match, preventing large full `Partition` Thrift payloads on wide filters. `0` disables HMS partition filter pushdown. `-1` requests unlimited matching partitions (`max_parts = -1`); set `-1` (or disable `enable_hms_partition_filter_pushdown`) if HMS uses a custom server-side `MetaStoreFilterHook` that filters out individual partitions after `max_parts` is applied. A Hive catalog that sets `"hms_partition_filter_pushdown_max_partitions"` in `PROPERTIES` overrides this global setting.
+- Introduced in: -
 
 ### `jdbc_connection_idle_timeout_ms`
 
@@ -1758,6 +1776,15 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Is mutable: Yes
 - Description: The default try lock timeout for materialized view refresh to try the DB lock of its base table/materialized view.
 - Introduced in: v3.3.0
+
+### `mv_use_creator_based_authorization`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Controls the user identity used to authorize a materialized view's background operations. This covers both refresh tasks and building the plan cache used for query rewrite. When set to `true` (the default, creator-based authorization), these operations are authorized as the materialized view's creator, with all of the creator's roles activated. When set to `false` (root-based authorization), they are authorized as `'root'@'%'`, meaning the materialized view's plans are built with ROOT privileges. Set it to `false` for compatibility with LDAP-authenticated clusters.
+- Introduced in: v3.5.5
 
 ### `oauth2_auth_server_url`
 

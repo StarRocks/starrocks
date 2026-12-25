@@ -445,6 +445,7 @@ public class LakeTableHelper {
      * 1. Database-level minimum active transaction ID from the global transaction manager
      * 2. Active schema change jobs' transaction IDs
      * 3. Active rollup (materialized view) jobs' transaction IDs
+     * 4. Unfinished tablet split and merge jobs' transaction IDs
      *
      * The minimum across all these sources is returned to ensure vacuum does not delete
      * data still needed by any active operation.
@@ -460,7 +461,9 @@ public class LakeTableHelper {
                 .getActiveTxnIdOfTable(tableId);
         Optional<Long> rollupMinTxnId = GlobalStateMgr.getCurrentState().getRollupHandler()
                 .getActiveTxnIdOfTable(tableId);
+        Optional<Long> reshardMinTxnId = GlobalStateMgr.getCurrentState().getTabletReshardJobMgr()
+                .getActiveTxnIdOfTable(tableId);
         return Math.min(Math.min(dbMinTxnId, schemaChangeMinTxnId.orElse(Long.MAX_VALUE)),
-                rollupMinTxnId.orElse(Long.MAX_VALUE));
+                Math.min(rollupMinTxnId.orElse(Long.MAX_VALUE), reshardMinTxnId.orElse(Long.MAX_VALUE)));
     }
 }

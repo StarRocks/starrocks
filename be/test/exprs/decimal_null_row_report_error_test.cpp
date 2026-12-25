@@ -29,10 +29,13 @@
 #include "column/const_column.h"
 #include "column/nullable_column.h"
 #include "column/runtime_type_traits.h"
+#include "column/variant_column.h"
+#include "column/variant_encoder.h"
 #include "exprs/arithmetic_operation.h"
 #include "exprs/decimal_binary_function.h"
 #include "exprs/decimal_cast_expr.h"
 #include "types/date_value.h"
+#include "types/json_value.h"
 #include "types/timestamp_value.h"
 
 namespace starrocks {
@@ -432,6 +435,99 @@ TEST_F(DecimalNullRowReportErrorTest, const_operand_scale_up_overflow) {
     } catch (const std::overflow_error& e) {
         EXPECT_STREQ(e.what(), "The 'add' operation involving decimal values overflows");
     }
+}
+
+// ---------------------------------------------------------------- explicit cast past the precision
+// An explicit cast (DecimalFromCheckingPrecision, DecimalToDecimalCheckingPrecision) also raises the error for a
+// value with more digits than the precision of the target, which its storage type could hold. A null row is still
+// not looked at.
+
+namespace {
+
+template <LogicalType From, LogicalType To, typename... Args>
+ColumnPtr cast_from_checking_precision(const ColumnPtr& column, Args... args) {
+    return VectorizedDecimalCastFunction<DecimalFromCheckingPrecision, REPORT>::evaluate<From, To>(column, args...);
+}
+
+template <LogicalType From, LogicalType To>
+ColumnPtr cast_decimal_checking_precision(const ColumnPtr& column, int precision, int scale) {
+    return VectorizedDecimalCastFunction<DecimalToDecimalCheckingPrecision, REPORT>::evaluate<From, To>(
+            column, precision, scale);
+}
+
+ColumnPtr make_variants(const std::vector<std::string>& json_values, const std::vector<uint8_t>& is_null) {
+    auto data = VariantColumn::create();
+    for (const auto& json_text : json_values) {
+        auto json = JsonValue::parse(json_text);
+        CHECK(json.ok()) << json.status().to_string();
+        auto encoded = VariantEncoder::encode_json_to_variant(json.value());
+        CHECK(encoded.ok()) << encoded.status().to_string();
+        data->append(encoded.value());
+    }
+    if (is_null.empty()) {
+        return data;
+    }
+    return make_nullable<VariantColumn>(std::move(data), is_null);
+}
+
+} // namespace
+
+TEST_F(DecimalNullRowReportErrorTest, string_past_precision_raises_unless_null) {
+    // 1000.00 has six digits, DECIMAL(5, 2) five, where the DECIMAL32 that stores it holds ten
+    EXPECT_THROW((cast_from_checking_precision<TYPE_VARCHAR, TYPE_DECIMAL32>(make_strings({"1000.00"}, {}), 5, 2)),
+                 std::overflow_error);
+    ColumnPtr result;
+    ASSERT_NO_THROW(result = (cast_from_checking_precision<TYPE_VARCHAR, TYPE_DECIMAL32>(
+                            make_strings({"1000.00", "999.99"}, {1, 0}), 5, 2)));
+    expect_nulls(result, {true, false});
+    EXPECT_EQ(value_at<TYPE_DECIMAL32>(result, 1), 99999);
+    // The implicit cast keeps checking the storage type only
+    ASSERT_NO_THROW(result = (cast_from<TYPE_VARCHAR, TYPE_DECIMAL32>(make_strings({"1000.00"}, {}), 5, 2)));
+    EXPECT_EQ(value_at<TYPE_DECIMAL32>(result, 0), 100000);
+}
+
+TEST_F(DecimalNullRowReportErrorTest, int_past_precision_raises_unless_null) {
+    EXPECT_THROW((cast_from_checking_precision<TYPE_INT, TYPE_DECIMAL32>(make_values<TYPE_INT>({100003}, {0}), 5, 2)),
+                 std::overflow_error);
+    ColumnPtr result;
+    ASSERT_NO_THROW(result = (cast_from_checking_precision<TYPE_INT, TYPE_DECIMAL32>(
+                            make_values<TYPE_INT>({100003, 999}, {1, 0}), 5, 2)));
+    expect_nulls(result, {true, false});
+    EXPECT_EQ(value_at<TYPE_DECIMAL32>(result, 1), 99900);
+}
+
+// Same storage type and scale: the cast used to relabel the column without looking at the values
+TEST_F(DecimalNullRowReportErrorTest, decimal_to_lower_precision_raises_unless_null) {
+    EXPECT_THROW((cast_decimal_checking_precision<TYPE_DECIMAL32, TYPE_DECIMAL32>(
+                         make_decimals<TYPE_DECIMAL32>(9, 2, {123456789}, {}), 5, 2)),
+                 std::overflow_error);
+    ColumnPtr result;
+    ASSERT_NO_THROW(result = (cast_decimal_checking_precision<TYPE_DECIMAL32, TYPE_DECIMAL32>(
+                            make_decimals<TYPE_DECIMAL32>(9, 2, {123456789, 99999}, {1, 0}), 5, 2)));
+    expect_nulls(result, {true, false});
+    EXPECT_EQ(value_at<TYPE_DECIMAL32>(result, 1), 99999);
+    // Every value fits: no error
+    ASSERT_NO_THROW(result = (cast_decimal_checking_precision<TYPE_DECIMAL32, TYPE_DECIMAL32>(
+                            make_decimals<TYPE_DECIMAL32>(9, 2, {99999, -99999}, {}), 5, 2)));
+    EXPECT_EQ(value_at<TYPE_DECIMAL32>(result, 0), 99999);
+    EXPECT_EQ(value_at<TYPE_DECIMAL32>(result, 1), -99999);
+}
+
+// 999.995 rounds to 1000.00, which has a digit more than DECIMAL(5, 2) holds
+TEST_F(DecimalNullRowReportErrorTest, decimal_rounded_past_precision_raises) {
+    EXPECT_THROW((cast_decimal_checking_precision<TYPE_DECIMAL64, TYPE_DECIMAL32>(
+                         make_decimals<TYPE_DECIMAL64>(6, 3, {999995}, {}), 5, 2)),
+                 std::overflow_error);
+}
+
+TEST_F(DecimalNullRowReportErrorTest, variant_past_precision_raises_unless_null) {
+    EXPECT_THROW((cast_from_checking_precision<TYPE_VARIANT, TYPE_DECIMAL32>(make_variants({"9999"}, {}), 3, 0)),
+                 std::overflow_error);
+    ColumnPtr result;
+    ASSERT_NO_THROW(result = (cast_from_checking_precision<TYPE_VARIANT, TYPE_DECIMAL32>(
+                            make_variants({"9999", "999"}, {1, 0}), 3, 0)));
+    expect_nulls(result, {true, false});
+    EXPECT_EQ(value_at<TYPE_DECIMAL32>(result, 1), 999);
 }
 
 } // namespace starrocks

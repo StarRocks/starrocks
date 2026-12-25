@@ -30,11 +30,16 @@ std::optional<InvertedIndexQueryType> choose_inverted_index_query_type(bool vali
     if (valid_match && op == TExprOpcode::MATCH_ALL) {
         return InvertedIndexQueryType::MATCH_ALL_QUERY;
     }
+    if (valid_match && op == TExprOpcode::MATCH_PHRASE) {
+        return InvertedIndexQueryType::MATCH_PHRASE_QUERY;
+    }
     // TODO: push LIKE patterns containing '_' down to the inverted index. For now we
     // fall back to the canonical LIKE engine (correct, just not accelerated): the
     // builtin index could match '_' with a custom matcher, but CLucene WildcardQuery
     // has no escape and can't faithfully handle a literal '?'/'*'.
-    if (valid_like && pattern.find('_') != std::string_view::npos) {
+    // Neither index implements LIKE's escape character either: '\%' is a literal '%' for LIKE, but the index reads
+    // a literal backslash and a wildcard, so a pattern with a backslash falls back as well.
+    if (valid_like && pattern.find_first_of("_\\") != std::string_view::npos) {
         return std::nullopt;
     }
     // A MATCH pattern with '_' goes to the wildcard lookup, which reads '_' as one character on an english index
@@ -185,6 +190,17 @@ bool ColumnExprPredicate::is_match_expr() const {
         root = root->get_child(0);
     }
     return root->node_type() == TExprNodeType::MATCH_EXPR;
+}
+
+InvertedIndexAnswer ColumnExprPredicate::inverted_index_answer(const InvertedIndexIterator* iterator) const {
+    if (!is_match_expr()) {
+        return InvertedIndexAnswer::kExact;
+    }
+    Expr* root = _expr_ctxs[0]->root();
+    if (root->node_type() == TExprNodeType::COMPOUND_PRED && root->op() == TExprOpcode::COMPOUND_NOT) {
+        root = root->get_child(0);
+    }
+    return root->op() == TExprOpcode::MATCH_PHRASE ? InvertedIndexAnswer::kCandidates : InvertedIndexAnswer::kExact;
 }
 
 bool ColumnExprPredicate::zone_map_filter(const ZoneMapDetail& detail) const {
@@ -380,11 +396,20 @@ StatusOr<std::optional<roaring::Roaring>> ColumnExprPredicate::read_inverted_ind
 
     auto query_type_opt = choose_inverted_index_query_type(valid_like, valid_match, expr->op(), str_v);
     if (!query_type_opt) {
-        // A LIKE pattern containing '_' is not pushed down (see
+        // A LIKE pattern containing '_' or a backslash is not pushed down (see
         // choose_inverted_index_query_type); fall back to the canonical LIKE engine.
         return Status::NotSupported("LIKE pattern is not pushed down to the inverted index");
     }
     InvertedIndexQueryType query_type = *query_type_opt;
+    if (query_type == InvertedIndexQueryType::MATCH_PHRASE_QUERY) {
+        if (iterator->is_untokenized()) {
+            return Status::NotSupported("MATCH_PHRASE needs a tokenized GIN index");
+        }
+        // No GIN index keeps term positions (the CLucene writer writes no .prx file), so the index can only tell
+        // which rows hold every term of the phrase: a superset of the rows that match, which the caller checks
+        // row by row (inverted_index_answer).
+        query_type = InvertedIndexQueryType::MATCH_ALL_QUERY;
+    }
 
     roaring::Roaring roaring;
     RETURN_IF_ERROR(iterator->read_from_inverted_index(column_name, &padded_value, query_type, &roaring));
@@ -400,6 +425,10 @@ Status ColumnExprPredicate::seek_inverted_index(const std::string& column_name, 
     bool with_not = _expr_ctxs[0]->root()->node_type() == TExprNodeType::COMPOUND_PRED &&
                     _expr_ctxs[0]->root()->op() == TExprOpcode::COMPOUND_NOT;
 
+    if (with_not && inverted_index_answer(iterator) != InvertedIndexAnswer::kExact) {
+        // Removing a superset of the matching rows would also remove rows the negation keeps.
+        return Status::OK();
+    }
     ASSIGN_OR_RETURN(auto roaring_opt, read_inverted_index(column_name, iterator));
 
     // nullopt means an empty match string, which matches no rows. Fall through

@@ -24,7 +24,6 @@ import com.google.common.hash.Hashing;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
@@ -72,9 +71,9 @@ import com.starrocks.type.ScalarType;
 import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
+import com.starrocks.type.VarcharType;
 import com.starrocks.warehouse.Warehouse;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.iceberg.PartitionField;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -94,6 +93,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -102,6 +102,32 @@ import static com.starrocks.sql.optimizer.Utils.getLongFromDateTime;
 
 public class StatisticUtils {
     private static final Logger LOG = LogManager.getLogger(StatisticUtils.class);
+
+    // How many names a log line shows from a partition list. A table can have tens of thousands of partitions,
+    // and a whole list on one line makes it megabytes long; the full list is logged at DEBUG instead.
+    static final int LOG_NAMES_LIMIT = 10;
+
+    // Renders a name list for a log line as its size and its first LOG_NAMES_LIMIT names, e.g.
+    // "3 [p1, p2, p3]" or "5000 [p1, ..., p10, ...]". "null" stands for "no list" (e.g. the whole table).
+    public static String summarizeNamesForLog(Collection<String> names) {
+        if (names == null) {
+            return "null";
+        }
+        StringBuilder sb = new StringBuilder().append(names.size()).append(" [");
+        int i = 0;
+        for (String name : names) {
+            if (i == LOG_NAMES_LIMIT) {
+                sb.append(", ...");
+                break;
+            }
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(name);
+            i++;
+        }
+        return sb.append(']').toString();
+    }
 
     private static final List<String> COLLECT_DATABASES_BLACKLIST = ImmutableList.<String>builder()
             .add(StatsConstants.STATISTICS_DB_NAME)
@@ -398,33 +424,10 @@ public class StatisticUtils {
     // ExternalSampleStatisticsCollectJob#buildCollectSQLList, which routes exactly these columns through
     // every partition instead of the sampled ones, and StatisticExecutor, which then records the column's
     // AnalyzeType as FULL so read-side estimation does not apply sample extrapolation to it.
-    //
-    // - Hive/Hudi/Delta: every partition column qualifies unconditionally - these formats only support
-    //   explicit-value partitioning, there's no transform concept to worry about.
-    // - Iceberg: only a column used as an IDENTITY-transform partition field qualifies. A composite spec
-    //   (e.g. identity(region), identity(dt)) is fine - every row in a partition still shares the same
-    //   value for each individual identity field, we just parse out the specific field for this column
-    //   rather than requiring the whole spec to be exactly one field. Non-identity transforms
-    //   (year/month/day/hour/bucket/truncate) do NOT qualify: the partition value is a function of the
-    //   raw value, not the raw value itself, so many distinct raw values can share one partition value.
-    //   Spec-evolved tables are excluded: partitions written under a different historical spec may not
-    //   carry this column as an identity field at all.
+    // Which columns qualify is up to the table (Table#isIdentityPartitionColumn): every partition column of
+    // Hive/Hudi/Delta, and an Iceberg column used as an IDENTITY-transform partition field.
     static boolean isDirectValuePartitionColumn(Table table, String columnName) {
-        if (table == null) {
-            return false;
-        }
-        if (table.isHiveTable() || table.isHudiTable() || table.isDeltalakeTable()) {
-            return table.getPartitionColumnNames().contains(columnName);
-        }
-        if (!(table instanceof IcebergTable)) {
-            return false;
-        }
-        IcebergTable icebergTable = (IcebergTable) table;
-        if (icebergTable.isUnPartitioned() || icebergTable.hasPartitionTransformedEvolution()) {
-            return false;
-        }
-        PartitionField field = icebergTable.getPartitionField(columnName);
-        return field != null && field.transform().isIdentity();
+        return table != null && table.isIdentityPartitionColumn(columnName);
     }
 
     public static List<ColumnDef> buildStatsColumnDef(String tableName) {
@@ -577,6 +580,90 @@ public class StatisticUtils {
         return HASHED_COLUMN_NAME_PREFIX + Hashing.murmur3_128().hashUnencodedChars(columnName);
     }
 
+    // external_column_statistics PK is (table_uuid, partition_name, column_name). The BE counts a VARCHAR key that is
+    // not the last one as its length plus 2, so with table_uuid hashed to 32 chars the default primary_key_limit_size
+    // (128B) leaves 128 - (32 + 2) - 2 = 92 bytes for partition_name and column_name together. A partition name up to
+    // 48 bytes is kept as it is, so most names stay readable, and any column name up to 44 bytes fits; a longer one is
+    // stored as its 32-char hash, which leaves 60 bytes for the column name.
+    static final int EXTERNAL_PARTITION_NAME_PK_MAX_BYTES = 48;
+
+    // The partition_name stored in external_column_statistics: the name, or a deterministic, fixed-length (32 hex
+    // chars) hash if it exceeds EXTERNAL_PARTITION_NAME_PK_MAX_BYTES. Every comparison of a partition's name with the
+    // stored partition_name has to go through this. Like table_uuid (hashTableUuidForPkStorage), the hash carries no
+    // prefix: it is never turned back into the name, only compared with the hash of a name. A partition name has the
+    // form col=value and so is never 32 hex chars itself; an unpartitioned table has one partition only.
+    //
+    // Rows written before the hashing under a long name are not looked up any more: the name is no live partition's
+    // key, so the dropped-partition cleanup removes them and the partition is collected again under the hash.
+    public static String toStoredPartitionName(String partitionName) {
+        // Shared-data stats tables are UNIQUE_KEYS, without the key size limit (see toStoredColumnName).
+        if (RunMode.isSharedDataMode()
+                || partitionName.getBytes(StandardCharsets.UTF_8).length <= EXTERNAL_PARTITION_NAME_PK_MAX_BYTES) {
+            return partitionName;
+        }
+        return Hashing.murmur3_128().hashUnencodedChars(partitionName).toString();
+    }
+
+    // external_column_statistics: partition_name and column_name share 92 bytes (see
+    // EXTERNAL_PARTITION_NAME_PK_MAX_BYTES), and a stored partition_name takes at most 48 of them, so a column name up
+    // to 44 bytes fits whatever the partition name. A longer one is stored as a hash. Rows written before the hashing
+    // under a 45 to 92 byte name (beside a short enough partition name) are not looked up any more: the column is
+    // collected again under the hash, and DROP STATS on the table removes them.
+    static final int EXTERNAL_COLUMN_NAME_PK_MAX_BYTES = 44;
+
+    // Marks a hashed column_name of external_column_statistics: the prefix and the 32-char hash (36 bytes) fit beside
+    // the longest partition_name stored as it is (EXTERNAL_PARTITION_NAME_PK_MAX_BYTES). A real name is hashed as
+    // well only when it reads exactly like a hash, so a real column that merely starts with the prefix keeps its rows.
+    static final String EXTERNAL_HASHED_COLUMN_NAME_PREFIX = "__h_";
+    private static final Pattern EXTERNAL_HASHED_COLUMN_NAME =
+            Pattern.compile(EXTERNAL_HASHED_COLUMN_NAME_PREFIX + "[0-9a-f]{32}");
+
+    // The column_name stored in external_column_statistics. Every comparison of a column's name with the stored
+    // column_name has to go through this, and rows read back go through restoreExternalColumnNames.
+    public static String toStoredExternalColumnName(String columnName) {
+        // Shared-data stats tables are UNIQUE_KEYS, without the key size limit (see toStoredColumnName).
+        if (RunMode.isSharedDataMode()) {
+            return columnName;
+        }
+        if (columnName.getBytes(StandardCharsets.UTF_8).length <= EXTERNAL_COLUMN_NAME_PK_MAX_BYTES
+                && !EXTERNAL_HASHED_COLUMN_NAME.matcher(columnName).matches()) {
+            return columnName;
+        }
+        return EXTERNAL_HASHED_COLUMN_NAME_PREFIX + Hashing.murmur3_128().hashUnencodedChars(columnName);
+    }
+
+    public static List<String> toStoredExternalColumnNames(Collection<String> columnNames) {
+        return columnNames.stream().map(StatisticUtils::toStoredExternalColumnName).distinct()
+                .collect(Collectors.toList());
+    }
+
+    // The stored external column_name of each requested column that differs from its real name, mapped to the real
+    // name; see restoreColumnNames.
+    public static Map<String, String> externalStoredToRealColumnNames(Collection<String> requestedNames) {
+        Map<String, String> storedToReal = new HashMap<>();
+        for (String name : requestedNames) {
+            String stored = toStoredExternalColumnName(name);
+            if (!stored.equals(name)) {
+                storedToReal.put(stored, name);
+            }
+        }
+        return storedToReal;
+    }
+
+    // restoreColumnNames for rows of external_column_statistics.
+    public static void restoreExternalColumnNames(List<TStatisticData> rows, Collection<String> requestedNames) {
+        Map<String, String> storedToReal = externalStoredToRealColumnNames(requestedNames);
+        if (storedToReal.isEmpty()) {
+            return;
+        }
+        for (TStatisticData row : rows) {
+            String real = storedToReal.get(row.getColumnName());
+            if (real != null) {
+                row.setColumnName(real);
+            }
+        }
+    }
+
     // Statistics rows come back with the stored column_name, which is a hash for long names. The statistics caches
     // match on the real name, and a hash cannot be reversed. We map the stored names of the requested columns back to
     // the real ones. histogram selects the limit of histogram_statistics instead of column_statistics.
@@ -718,6 +805,12 @@ public class StatisticUtils {
         if (c != null) {
             return quoting(columnName);
         }
+        // the same precedence as resolveQueryStatisticsColumnType: a VARIANT path only when no struct path resolves
+        Column variant = variantPathBase(table, columnName);
+        if (variant != null && resolveStructPath(table, columnName) == null) {
+            return "get_variant_string(" + quoting(variant.getName()) + ", '$."
+                    + columnName.substring(variant.getName().length() + 1) + "')";
+        }
 
         int start = 0;
         int end;
@@ -755,25 +848,15 @@ public class StatisticUtils {
         return sb.toString();
     }
 
+    // Called by the connectors whose tables keep external basic statistics meta and analyze jobs (Hive, Hudi,
+    // Iceberg): they decide whether a dropped table's statistics are cleaned.
     public static void dropStatisticsAfterDropTable(Table table) {
         GlobalStateMgr.getCurrentState().getAnalyzeMgr().dropExternalAnalyzeStatus(table.getUUID());
         GlobalStateMgr.getCurrentState().getAnalyzeMgr().dropExternalBasicStatsData(table.getUUID());
-
-        if (table.isHiveTable() || table.isHudiTable()) {
-            GlobalStateMgr.getCurrentState().getAnalyzeMgr().removeExternalBasicStatsMeta(table.getCatalogName(),
-                    table.getCatalogDBName(), table.getCatalogTableName());
-            GlobalStateMgr.getCurrentState().getAnalyzeMgr().dropAnalyzeJob(table.getCatalogName(),
-                    table.getCatalogDBName(), table.getCatalogTableName());
-        } else if (table.isIcebergTable()) {
-            IcebergTable icebergTable = (IcebergTable) table;
-            GlobalStateMgr.getCurrentState().getAnalyzeMgr().removeExternalBasicStatsMeta(icebergTable.getCatalogName(),
-                    icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName());
-            GlobalStateMgr.getCurrentState().getAnalyzeMgr().dropAnalyzeJob(icebergTable.getCatalogName(),
-                    icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName());
-        } else {
-            LOG.warn("drop statistics after drop table, table type is not supported, table type: {}",
-                    table.getType().name());
-        }
+        GlobalStateMgr.getCurrentState().getAnalyzeMgr().removeExternalBasicStatsMeta(table.getCatalogName(),
+                table.getCatalogDBName(), table.getCatalogTableName());
+        GlobalStateMgr.getCurrentState().getAnalyzeMgr().dropAnalyzeJob(table.getCatalogName(),
+                table.getCatalogDBName(), table.getCatalogTableName());
 
         List<String> columns = table.getBaseSchema().stream().map(Column::getName).collect(Collectors.toList());
         GlobalStateMgr.getCurrentState().getStatisticStorage().expireConnectorTableColumnStatistics(table, columns);
@@ -826,23 +909,67 @@ public class StatisticUtils {
     }
 
     public static Type getQueryStatisticsColumnType(Table table, String column) {
+        Type type = resolveQueryStatisticsColumnType(table, column);
+        if (type == null) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_BAD_FIELD_ERROR, column, table.getName());
+        }
+        return type;
+    }
+
+    private static final Pattern VARIANT_PATH_SEGMENT = Pattern.compile("^[a-zA-Z0-9_-]+$");
+
+    /**
+     * The VARIANT column a statistics name like {@code v.a.b} is a path of, or null when it is not one. A path's segments
+     * are restricted as the VARIANT path rewrite restricts them, which names its columns for paths the same way.
+     */
+    public static Column variantPathBase(Table table, String name) {
+        int dot = name.indexOf('.');
+        if (dot <= 0) {
+            return null;
+        }
+        Column base = table.getColumn(name.substring(0, dot));
+        if (base == null || !base.getType().isVariantType()) {
+            return null;
+        }
+        for (String segment : name.substring(dot + 1).split("\\.", -1)) {
+            if (!VARIANT_PATH_SEGMENT.matcher(segment).matches()) {
+                return null;
+            }
+        }
+        return base;
+    }
+
+    /** The type {@link #getQueryStatisticsColumnType} resolves {@code column} to, or null when it resolves to none. */
+    public static Type resolveQueryStatisticsColumnType(Table table, String column) {
         // Try the full column name first so that columns with dots in their
         // names (e.g. "customer.is_verified_email") resolve correctly.
         Column directMatch = table.getColumn(column);
         if (directMatch != null) {
             return directMatch.getType();
         }
+        // A struct path through existing columns takes precedence over a VARIANT path of the same name: a column
+        // named with dots (e.g. `v.a` in a table that also has VARIANT v) may otherwise shadow it.
+        Type structField = resolveStructPath(table, column);
+        if (structField != null) {
+            return structField;
+        }
+        // a VARIANT path is collected as a string: the type its values take can differ between files
+        if (variantPathBase(table, column) != null) {
+            return VarcharType.VARCHAR;
+        }
+        return null;
+    }
 
-        // Otherwise the name must be a base column followed by struct subfields.
-        // A base column name may itself contain dots, so we try the candidate
-        // base-column prefixes from the longest to the shortest. A prefix is only
-        // accepted when the remaining suffix fully resolves through struct fields,
-        // which both prefers the most specific base column when several prefixes
-        // exist (e.g. "customer" vs "customer.profile") and avoids returning a
-        // wrong type or NPE-ing when a subfield does not exist.
+    // The type of a base column followed by struct subfields, or null when the name is no such path.
+    // A base column name may itself contain dots, so we try the candidate
+    // base-column prefixes from the longest to the shortest. A prefix is only
+    // accepted when the remaining suffix fully resolves through struct fields,
+    // which both prefers the most specific base column when several prefixes
+    // exist (e.g. "customer" vs "customer.profile") and avoids returning a
+    // wrong type or NPE-ing when a subfield does not exist.
+    private static Type resolveStructPath(Table table, String column) {
         for (int end = column.lastIndexOf('.'); end > 0; end = column.lastIndexOf('.', end - 1)) {
-            String prefix = column.substring(0, end);
-            Column base = table.getColumn(prefix);
+            Column base = table.getColumn(column.substring(0, end));
             if (base == null) {
                 continue;
             }
@@ -852,7 +979,6 @@ public class StatisticUtils {
             }
         }
 
-        ErrorReport.reportSemanticException(ErrorCode.ERR_BAD_FIELD_ERROR, column, table.getName());
         return null;
     }
 

@@ -41,6 +41,10 @@ import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TUniqueId;
+import io.grpc.ManagedChannel;
+import io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.NettyChannelBuilder;
+import io.netty.handler.ssl.SslContextBuilder;
 import org.apache.arrow.flight.Action;
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.CloseSessionRequest;
@@ -50,6 +54,7 @@ import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.FlightConstants;
 import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
+import org.apache.arrow.flight.FlightGrpcUtils;
 import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.Location;
@@ -76,20 +81,25 @@ import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import javax.net.ssl.SSLException;
 
 public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseable {
     private static final Logger LOG = LogManager.getLogger(ArrowFlightSqlServiceImpl.class);
@@ -653,7 +663,8 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         }
     }
 
-    private FlightClient getOrCreateClient(String host, int port, boolean peerIsFe) throws Exception {
+    @VisibleForTesting
+    FlightClient getOrCreateClient(String host, int port, boolean peerIsFe) throws Exception {
         return clientCache.get(clientKey(host, port, peerIsFe), () -> createClient(host, port, peerIsFe));
     }
 
@@ -670,7 +681,7 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
     }
 
     @VisibleForTesting
-    FlightClient createClient(String host, int port, boolean peerIsFe) {
+    FlightClient createClient(String host, int port, boolean peerIsFe) throws SSLException {
         return newClient(rootAllocator, host, port, usesTls(peerIsFe) ? tlsConfig : null);
     }
 
@@ -679,18 +690,35 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
      * Over TLS, the server's certificate is verified against the CA certificates, or the default trust store of the JVM
      * if there are none, and if client authentication is required this FE presents its own certificate.
      */
-    static FlightClient newClient(BufferAllocator allocator, String host, int port, ArrowFlightSqlTlsConfig tls) {
+    static FlightClient newClient(BufferAllocator allocator, String host, int port, ArrowFlightSqlTlsConfig tls)
+            throws SSLException {
+        // FlightClient.Builder resolves the host once and pins the channel to that IP, so a node that came back
+        // on a new IP stayed unreachable through its cached client. A channel built from the host name lets gRPC
+        // resolve it again when it reconnects. Message limits match what FlightClient.Builder sets.
+        NettyChannelBuilder channelBuilder = NettyChannelBuilder.forAddress(host, port)
+                .maxInboundMessageSize(Integer.MAX_VALUE)
+                .maxInboundMetadataSize(Integer.MAX_VALUE);
         if (tls == null) {
-            return FlightClient.builder().allocator(allocator).location(Location.forGrpcInsecure(host, port)).build();
+            channelBuilder.usePlaintext();
+        } else {
+            channelBuilder.useTransportSecurity();
+            SslContextBuilder sslBuilder = GrpcSslContexts.forClient();
+            if (tls.getCaCertPem() != null) {
+                sslBuilder.trustManager(new ByteArrayInputStream(tls.getCaCertPem()));
+            }
+            if (tls.isRequireClientAuth()) {
+                sslBuilder.keyManager(new ByteArrayInputStream(tls.getCertPem()),
+                        new ByteArrayInputStream(tls.getKeyPem()));
+            }
+            channelBuilder.sslContext(sslBuilder.build());
         }
-        FlightClient.Builder builder = FlightClient.builder().allocator(allocator).location(Location.forGrpcTls(host, port));
-        if (tls.getCaCertPem() != null) {
-            builder.trustedCertificates(new ByteArrayInputStream(tls.getCaCertPem()));
+        ManagedChannel channel = channelBuilder.build();
+        try {
+            return FlightGrpcUtils.createFlightClient(allocator, channel);
+        } catch (RuntimeException | Error e) {
+            channel.shutdownNow();
+            throw e;
         }
-        if (tls.isRequireClientAuth()) {
-            builder.clientCertificate(new ByteArrayInputStream(tls.getCertPem()), new ByteArrayInputStream(tls.getKeyPem()));
-        }
-        return builder.build();
     }
 
     private FlightStream getStreamWithRetry(FlightClient client, Ticket ticket, String host, int port,
@@ -704,7 +732,7 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         } catch (Exception e) {
             LOG.warn("[ARROW] Failed to get stream from {}:{}, retrying with new client", host, port, e);
 
-            clientCache.invalidate(clientKey(host, port, peerIsFe));
+            removeFailedClient(clientKey(host, port, peerIsFe), client);
             FlightClient freshClient = getOrCreateClient(host, port, peerIsFe);
             if (bearerToken != null) {
                 CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(bearerToken));
@@ -712,6 +740,44 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
             }
             return freshClient.getStream(ticket);
         }
+    }
+
+    /**
+     * Run a call on the cached client of a remote FE. If no connection to the FE could be established, replace the
+     * cached client and run the call once more. The channel of the cached client connects again by itself, but only
+     * after a backoff, and calls on it fail until then. A new client connects at once.
+     *
+     * <p>Only connection failures are retried. The request never reached the FE then, so the retry cannot execute a
+     * statement twice.
+     */
+    private <T> T callRemoteFEWithRetry(String feHost, int fePort, Function<FlightClient, T> call) throws Exception {
+        String nodeKey = clientKey(feHost, fePort, true);
+        FlightClient client = getOrCreateClient(feHost, fePort, true);
+        try {
+            return call.apply(client);
+        } catch (Exception e) {
+            if (!isConnectFailure(e)) {
+                throw e;
+            }
+            LOG.warn("[ARROW] Failed to connect to remote FE {}:{}, retrying with new client", feHost, fePort, e);
+
+            removeFailedClient(nodeKey, client);
+            return call.apply(getOrCreateClient(feHost, fePort, true));
+        }
+    }
+
+    /**
+     * Remove a client from the cache after a call on it failed. The entry is removed only while it still holds that
+     * client, so that concurrent callers share one replacement instead of closing each other's.
+     */
+    private void removeFailedClient(String key, FlightClient client) {
+        clientCache.asMap().remove(key, client);
+    }
+
+    private static boolean isConnectFailure(Throwable e) {
+        return ExceptionUtils.getThrowableList(e).stream().anyMatch(t -> t instanceof ConnectException
+                || t instanceof NoRouteToHostException
+                || t instanceof UnknownHostException);
     }
 
     private void getStreamResultFromFE(String token, String queryId, ServerStreamListener listener) {
@@ -746,11 +812,10 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
 
         int fePort = Config.arrow_flight_port;
         try {
-            FlightClient client = getOrCreateClient(feHost, fePort, true);
             FlightDescriptor descriptor = FlightDescriptor.command(Any.pack(command).toByteArray());
             CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(token));
 
-            FlightInfo remoteInfo = client.getInfo(descriptor, authOption);
+            FlightInfo remoteInfo = callRemoteFEWithRetry(feHost, fePort, client -> client.getInfo(descriptor, authOption));
             LOG.info("[ARROW] Forwarded getFlightInfo to remote FE {}:{}", feHost, fePort);
             return remoteInfo;
 
@@ -787,14 +852,16 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
 
         int fePort = Config.arrow_flight_port;
         try {
-            FlightClient client = getOrCreateClient(feHost, fePort, true);
             CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(token));
 
             Action action = new Action(actionType, Any.pack(request).toByteArray());
 
-            Iterator<Result> results = client.doAction(action, authOption);
-            while (results.hasNext()) {
-                listener.onNext(results.next());
+            // doAction() reports a connection failure when its iterator is read, not when it is called, so read the
+            // results inside the retried call.
+            List<Result> results = callRemoteFEWithRetry(feHost, fePort,
+                    client -> Lists.newArrayList(client.doAction(action, authOption)));
+            for (Result result : results) {
+                listener.onNext(result);
             }
             listener.onCompleted();
 
@@ -824,10 +891,10 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
 
         int fePort = Config.arrow_flight_port;
         try {
-            FlightClient client = getOrCreateClient(feHost, fePort, true);
             CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(token));
 
-            SetSessionOptionsResult result = client.setSessionOptions(request, authOption);
+            SetSessionOptionsResult result = callRemoteFEWithRetry(feHost, fePort,
+                    client -> client.setSessionOptions(request, authOption));
             listener.onNext(result);
             listener.onCompleted();
 
@@ -856,10 +923,10 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
 
         int fePort = Config.arrow_flight_port;
         try {
-            FlightClient client = getOrCreateClient(feHost, fePort, true);
             CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(token));
 
-            CloseSessionResult result = client.closeSession(new CloseSessionRequest(), authOption);
+            CloseSessionResult result = callRemoteFEWithRetry(feHost, fePort,
+                    client -> client.closeSession(new CloseSessionRequest(), authOption));
             listener.onNext(result);
             listener.onCompleted();
 

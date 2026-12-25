@@ -34,7 +34,7 @@ jobs:
       (github.event.issue.pull_request &&
        contains(github.event.comment.body, 'I have confirmed the files this backport leaves out of its source PR.') &&
        !contains(github.event.comment.body, '<!-- backport-completeness'))
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}

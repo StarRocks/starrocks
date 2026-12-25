@@ -17,8 +17,11 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstring>
 #include <limits>
+#include <optional>
+#include <vector>
 
 #include "base/string/slice.h"
 #include "base/types/int128.h"
@@ -38,6 +41,7 @@
 #include "column/vectorized_fwd.h"
 #include "common/object_pool.h"
 #include "exprs/column_ref.h"
+#include "exprs/expr_context.h"
 #include "exprs/exprs_test_helper.h"
 #include "exprs/mock_vectorized_expr.h"
 #include "gen_cpp/Exprs_types.h"
@@ -2044,6 +2048,62 @@ TEST_F(VectorizedCastExprTest, bigintToTime) {
     }
 }
 
+// Casts each value to TIME, one by one: the seconds, or nullopt for NULL.
+template <LogicalType FromType>
+static std::vector<std::optional<double>> cast_to_time(TExprNode expr_node, TPrimitiveType::type from_type,
+                                                       const std::vector<RunTimeCppType<FromType>>& values) {
+    expr_node.child_type = from_type;
+    expr_node.type = gen_type_desc(TPrimitiveType::TIME);
+    std::vector<std::optional<double>> result;
+    for (const auto& value : values) {
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+        MockVectorizedExpr<FromType> col(expr_node, 1, value);
+        expr->_children.push_back(&col);
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+        ColumnViewer<TYPE_TIME> viewer(ptr);
+        if (viewer.is_null(0)) {
+            result.emplace_back(std::nullopt);
+        } else {
+            result.emplace_back(viewer.value(0));
+        }
+        expr->_children.clear();
+    }
+    return result;
+}
+
+TEST_F(VectorizedCastExprTest, negativeBigintToTime) {
+    // -21:21:02, -00:00:10, and -00:00:60, whose seconds are not valid
+    auto result = cast_to_time<TYPE_BIGINT>(expr_node, TPrimitiveType::BIGINT, {-212102, -10, -60});
+    std::vector<std::optional<double>> expected{-76862, -10, std::nullopt};
+    ASSERT_EQ(expected, result);
+}
+
+TEST_F(VectorizedCastExprTest, doubleToTime) {
+    // A fraction of a second is dropped. A NaN, an infinity or a number out of the range of int64_t is not a time.
+    auto result = cast_to_time<TYPE_DOUBLE>(
+            expr_node, TPrimitiveType::DOUBLE,
+            {212102.9, -212102.9, std::nan(""), std::numeric_limits<double>::infinity(), 1e30, -1e30});
+    std::vector<std::optional<double>> expected{76862, -76862, std::nullopt, std::nullopt, std::nullopt, std::nullopt};
+    ASSERT_EQ(expected, result);
+}
+
+TEST_F(VectorizedCastExprTest, largeintToTime) {
+    // Out of the range of int64_t: not a time
+    auto result = cast_to_time<TYPE_LARGEINT>(expr_node, TPrimitiveType::LARGEINT,
+                                              {int128_t(-212102), int128_t(1) << 100, -(int128_t(1) << 100)});
+    std::vector<std::optional<double>> expected{-76862, std::nullopt, std::nullopt};
+    ASSERT_EQ(expected, result);
+}
+
+TEST_F(VectorizedCastExprTest, negativeTimeRoundTrip) {
+    // TIME -> BIGINT -> TIME keeps a negative time
+    for (double time : {-76862.0, -10.0, -3020399.0}) {
+        auto literal = timestamp::time_to_literal(time);
+        auto result = cast_to_time<TYPE_BIGINT>(expr_node, TPrimitiveType::BIGINT, {static_cast<int64_t>(literal)});
+        ASSERT_EQ(std::optional<double>(time), result[0]) << time;
+    }
+}
+
 TEST_F(VectorizedCastExprTest, dateToTime) {
     expr_node.child_type = TPrimitiveType::DATE;
     expr_node.type = gen_type_desc(TPrimitiveType::TIME);
@@ -2105,6 +2165,28 @@ TEST_F(VectorizedCastExprTest, timeToInt) {
 
         ASSERT_EQ(212102, d->immutable_data()[0]);
         ASSERT_EQ(212102, d->immutable_data()[1]);
+    }
+}
+
+TEST_F(VectorizedCastExprTest, negativeTimeToInt) {
+    expr_node.child_type = TPrimitiveType::TIME;
+    expr_node.type = gen_type_desc(TPrimitiveType::INT);
+
+    std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+    expr_node.type = gen_type_desc(expr_node.child_type);
+    // -21:21:02
+    MockVectorizedExpr<TYPE_TIME> col1(expr_node, 2, -76862);
+    expr->_children.push_back(&col1);
+
+    {
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+
+        // right cast
+        auto d = ColumnHelper::cast_to<TYPE_INT>(ptr);
+        ASSERT_EQ(2, d->size());
+
+        ASSERT_EQ(-212102, d->immutable_data()[0]);
+        ASSERT_EQ(-212102, d->immutable_data()[1]);
     }
 }
 
@@ -2436,6 +2518,22 @@ static ColumnPtr cast_string_to_array_ptr(TExprNode& cast_expr, LogicalType elem
     std::unique_ptr<starrocks::Expr> child_expr = std::make_unique<MockExpr>(cast_expr, src);
     expr->_children.push_back(child_expr.get());
     return expr->evaluate(nullptr, nullptr);
+}
+
+// An explicit cast checks the DECIMAL elements it parses from a string against their precision
+TEST_F(VectorizedCastExprTest, string_to_decimal_array_past_precision) {
+    TExprNode cast_expr;
+    cast_expr.opcode = TExprOpcode::CAST;
+    cast_expr.node_type = TExprNodeType::CAST_EXPR;
+    cast_expr.num_children = 2;
+    cast_expr.__isset.opcode = true;
+    cast_expr.__isset.child_type = true;
+    TTypeDesc type_desc =
+            TypeDescriptor::create_array_type(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0)).to_thrift();
+
+    EXPECT_EQ("[9999,999]", cast_string_to_array(cast_expr, type_desc, "[9999,999]"));
+    cast_expr.__set_cast_decimal_check_precision(true);
+    EXPECT_EQ("[NULL,999]", cast_string_to_array(cast_expr, type_desc, "[9999,999]"));
 }
 
 TEST_F(VectorizedCastExprTest, string_to_array) {
@@ -2871,7 +2969,7 @@ static ColumnPtr cast_to_variant(const TypeDescriptor& from_type, const ColumnPt
 }
 
 static ColumnPtr cast_from_variant(const TTypeDesc& to_type_desc, const ColumnPtr& column,
-                                   bool allow_throw_exception = false) {
+                                   bool allow_throw_exception = false, bool check_decimal_precision = false) {
     TExprNode cast_expr;
     cast_expr.opcode = TExprOpcode::CAST;
     cast_expr.node_type = TExprNodeType::CAST_EXPR;
@@ -2881,6 +2979,9 @@ static ColumnPtr cast_from_variant(const TTypeDesc& to_type_desc, const ColumnPt
     cast_expr.child_type = to_thrift(TYPE_VARIANT);
     cast_expr.type = to_type_desc;
     cast_expr.__set_child_type_desc(TypeDescriptor(TYPE_VARIANT).to_thrift());
+    if (check_decimal_precision) {
+        cast_expr.__set_cast_decimal_check_precision(true);
+    }
 
     ObjectPool pool;
     std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, cast_expr, allow_throw_exception));
@@ -3232,6 +3333,100 @@ TEST_F(VectorizedCastExprTest, struct_to_struct_same_order) {
     EXPECT_EQ(indices[1], 1);
 }
 
+// Evaluates a cast under sql_mode ERROR_IF_OVERFLOW
+static StatusOr<ColumnPtr> evaluate_with_error_if_overflow(Expr* expr) {
+    TQueryOptions query_options;
+    query_options.__set_overflow_mode(TOverflowMode::REPORT_ERROR);
+    RuntimeState state(TUniqueId(), query_options, TQueryGlobals(), nullptr);
+    ExprContext context(expr);
+    RETURN_IF_ERROR(context.prepare(&state));
+    CHECK(context.error_if_overflow());
+    return expr->evaluate_checked(&context, nullptr);
+}
+
+static ColumnPtr make_nullable_column(MutableColumnPtr data, const std::vector<uint8_t>& is_null) {
+    auto nulls = NullColumn::create();
+    for (auto n : is_null) {
+        nulls->get_data().push_back(n);
+    }
+    auto column = NullableColumn::create(std::move(data), std::move(nulls));
+    column->update_has_null();
+    return column;
+}
+
+// An explicit cast raises the overflow error for a value past the precision under ERROR_IF_OVERFLOW, not for one
+// under a NULL row
+TEST_F(VectorizedCastExprTest, explicit_decimal_cast_past_precision_under_error_if_overflow) {
+    TypeDescriptor decimal3 = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0);
+    auto make_expr = [&](ObjectPool* pool, MockExpr* child) {
+        auto expr = VectorizedCastExprFactory::create_cast_expr(pool, TYPE_INT_DESC, decimal3, false,
+                                                                /*cast_by_name=*/false,
+                                                                /*check_decimal_precision=*/true);
+        CHECK(expr.ok()) << expr.status();
+        pool->add(expr.value());
+        expr.value()->add_child(child);
+        return expr.value();
+    };
+    {
+        auto data = Int32Column::create();
+        data->append(9999);
+        MockExpr child(TYPE_INT_DESC, std::move(data));
+        ObjectPool pool;
+        EXPECT_THROW((void)evaluate_with_error_if_overflow(make_expr(&pool, &child)), std::overflow_error);
+    }
+    {
+        auto data = Int32Column::create();
+        data->append(9999);
+        data->append(999);
+        MockExpr child(TYPE_INT_DESC, make_nullable_column(std::move(data), {1, 0}));
+        ObjectPool pool;
+        StatusOr<ColumnPtr> result;
+        ASSERT_NO_THROW(result = evaluate_with_error_if_overflow(make_expr(&pool, &child)));
+        ASSERT_TRUE(result.ok()) << result.status();
+        EXPECT_TRUE(result.value()->is_null(0));
+        EXPECT_EQ(999, result.value()->get(1).get_int32());
+    }
+}
+
+// The field of a NULL struct row holds a value the field cast would reject: it is not part of the result, so it
+// raises no error
+TEST_F(VectorizedCastExprTest, struct_field_cast_ignores_null_struct_rows_under_error_if_overflow) {
+    TypeDescriptor from_type = TypeDescriptor::create_struct_type({"a"}, {TYPE_INT_DESC});
+    TypeDescriptor to_type =
+            TypeDescriptor::create_struct_type({"a"}, {TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0)});
+    auto make_input = [&](const std::vector<uint8_t>& is_null) {
+        auto data = ColumnHelper::create_column(from_type, false);
+        data->append_datum(Datum(DatumStruct{Datum(int32_t(9999))}));
+        data->append_datum(Datum(DatumStruct{Datum(int32_t(999))}));
+        return make_nullable_column(std::move(data), is_null);
+    };
+    auto make_expr = [&](ObjectPool* pool, MockExpr* child) {
+        auto expr = VectorizedCastExprFactory::create_cast_expr(pool, from_type, to_type, false,
+                                                                /*cast_by_name=*/false,
+                                                                /*check_decimal_precision=*/true);
+        CHECK(expr.ok()) << expr.status();
+        pool->add(expr.value());
+        expr.value()->add_child(child);
+        return expr.value();
+    };
+    {
+        MockExpr child(from_type, make_input({1, 0}));
+        ObjectPool pool;
+        StatusOr<ColumnPtr> result;
+        ASSERT_NO_THROW(result = evaluate_with_error_if_overflow(make_expr(&pool, &child)));
+        ASSERT_TRUE(result.ok()) << result.status();
+        EXPECT_TRUE(result.value()->is_null(0));
+        const auto fields = result.value()->get(1).get_struct();
+        ASSERT_EQ(1, fields.size());
+        EXPECT_EQ(999, fields[0].get_int32());
+    }
+    {
+        MockExpr child(from_type, make_input({0, 0}));
+        ObjectPool pool;
+        EXPECT_THROW((void)evaluate_with_error_if_overflow(make_expr(&pool, &child)), std::overflow_error);
+    }
+}
+
 TEST_F(VectorizedCastExprTest, const_struct_to_struct_keeps_row_count) {
     constexpr size_t kInputSize = 3;
     TypeDescriptor from_type =
@@ -3422,6 +3617,16 @@ TEST_F(VectorizedCastExprTest, variant_string_cast_constants_and_nullable_rows) 
     auto variants = cast_to_variant(TYPE_VARCHAR_DESC, NullableColumn::create(std::move(strings), std::move(nulls)));
     auto result = cast_from_variant(gen_type_desc(TPrimitiveType::TINYINT), variants);
     ASSERT_EQ("[35, NULL, NULL, NULL, 0]", result->debug_string());
+}
+
+// An explicit cast checks the DECIMAL elements it reads from a VARIANT against their precision
+TEST_F(VectorizedCastExprTest, variant_to_decimal_array_past_precision) {
+    constexpr size_t kInputSize = 2;
+    TTypeDesc type_desc =
+            TypeDescriptor::create_array_type(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0)).to_thrift();
+    auto variants = make_const_variant_column_from_json(R"([9999,999])", kInputSize);
+    assert_const_or_expanded_result(cast_from_variant(type_desc, variants), kInputSize, "[9999,999]");
+    assert_const_or_expanded_result(cast_from_variant(type_desc, variants, false, true), kInputSize, "[NULL,999]");
 }
 
 TEST_F(VectorizedCastExprTest, variant_string_cast_in_array) {

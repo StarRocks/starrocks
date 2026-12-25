@@ -1,0 +1,162 @@
+-- name: test_varbinary_tablet_prune
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t1 (vb varbinary, id int) duplicate key(vb) distributed by hash(vb) buckets 8 properties ("replication_num" = "1");
+-- result:
+-- !result
+create table t2 (id int, vb varbinary, v int) duplicate key(id) distributed by hash(id, vb) buckets 8 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t1 values (X'', 1), (X'00', 2), (X'80', 3), (X'FF', 4), (X'616263', 5), (X'DEADBEEF', 6), (X'FF00', 7), (NULL, 8);
+-- result:
+-- !result
+insert into t1 select to_binary(md5(cast(g as varchar)), 'hex'), 100 + g from table(generate_series(1, 200)) as s(g);
+-- result:
+-- !result
+insert into t2 values (3, X'', 30), (3, X'00', 31), (4, NULL, 40), (5, X'616263', 50), (5, X'DEADBEEF', 51);
+-- result:
+-- !result
+insert into t2 select 100 + g, to_binary(md5(cast(g as varchar)), 'hex'), g from table(generate_series(1, 100)) as s(g);
+-- result:
+-- !result
+select id from t1 where vb = X'';
+-- result:
+1
+-- !result
+select id from t1 where vb = X'00';
+-- result:
+2
+-- !result
+select id from t1 where vb = X'80';
+-- result:
+3
+-- !result
+select id from t1 where vb = X'FF';
+-- result:
+4
+-- !result
+select id from t1 where vb = X'616263';
+-- result:
+5
+-- !result
+select id from t1 where vb = X'DEADBEEF';
+-- result:
+6
+-- !result
+select id from t1 where vb = X'FF00';
+-- result:
+7
+-- !result
+select id from t1 where vb is null;
+-- result:
+8
+-- !result
+select id from t1 where vb in (X'00', X'FF', X'DEADBEEF') order by id;
+-- result:
+2
+4
+6
+-- !result
+select count(*) from t1 where vb = to_binary(md5('17'), 'hex');
+-- result:
+1
+-- !result
+select id, v from t2 where id = 3 and vb = X'';
+-- result:
+3	30
+-- !result
+select id, v from t2 where id = 3 and vb = X'00';
+-- result:
+3	31
+-- !result
+select id, v from t2 where id = 4 and vb is null;
+-- result:
+4	40
+-- !result
+select id, v from t2 where id = 5 and vb in (X'616263', X'DEADBEEF') order by v;
+-- result:
+5	50
+5	51
+-- !result
+function: assert_explain_contains("select id from t1 where vb = X'DEADBEEF'", "tabletRatio=1/8")
+-- result:
+None
+-- !result
+function: assert_explain_contains("select id, v from t2 where id = 3 and vb = X''", "tabletRatio=1/8")
+-- result:
+None
+-- !result
+function: assert_explain_contains("select id, v from t2 where id = 5 and vb in (X'616263', X'DEADBEEF')", "tabletRatio=2/8")
+-- result:
+None
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+-- name: test_varbinary_range_tablet_prune @cloud
+create database db_${uuid0}_r;
+-- result:
+-- !result
+use db_${uuid0}_r;
+-- result:
+-- !result
+SET enable_range_distribution = true;
+-- result:
+-- !result
+CREATE TABLE t3 (k VARBINARY NOT NULL, id BIGINT NOT NULL) DUPLICATE KEY(k, id) PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO t3 SELECT to_binary(md5(CAST(generate_series AS VARCHAR)), 'hex'), generate_series FROM TABLE(generate_series(1, 50000));
+-- result:
+-- !result
+SELECT count(*) FROM t3;
+-- result:
+50000
+-- !result
+function: set_first_tablet_id("t3")
+-- result:
+None
+-- !result
+ALTER TABLE t3 SPLIT TABLET (${tablet_id}) PROPERTIES ('tablet_reshard_target_size' = '-4');
+-- result:
+-- !result
+function: wait_reshard_job_finish("t3", "SPLIT_TABLET", 1)
+-- result:
+None
+-- !result
+SELECT count(*) FROM t3;
+-- result:
+50000
+-- !result
+SELECT id FROM t3 WHERE k = X'827CCB0EEA8A706C4C34A16891F84E7B';
+-- result:
+12345
+-- !result
+function: assert_explain_contains("SELECT id FROM t3 WHERE k = X'827CCB0EEA8A706C4C34A16891F84E7B'", "tabletRatio=1/4")
+-- result:
+None
+-- !result
+SELECT id FROM t3 WHERE k IN (X'202CB962AC59075B964B07152D234B70', X'E00DA03B685A0DD18FB6A08AF0923DE0') ORDER BY id;
+-- result:
+123
+139
+-- !result
+function: assert_explain_contains("SELECT id FROM t3 WHERE k IN (X'202CB962AC59075B964B07152D234B70', X'E00DA03B685A0DD18FB6A08AF0923DE0') ORDER BY id", "tabletRatio=2/4")
+-- result:
+None
+-- !result
+SELECT count(*) FROM t3 WHERE k >= X'80' AND k < X'C0';
+-- result:
+12567
+-- !result
+SELECT count(*) FROM t3 WHERE hex(k) >= '80' AND hex(k) < 'C0';
+-- result:
+12567
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0}_r force;
+} END CLEANUP

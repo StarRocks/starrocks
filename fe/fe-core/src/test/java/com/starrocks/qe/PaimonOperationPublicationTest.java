@@ -18,6 +18,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.Status;
 import com.starrocks.common.jmockit.Deencapsulation;
@@ -66,6 +67,7 @@ import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableRef;
+import com.starrocks.sql.ast.UpdateStmt;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
@@ -101,6 +103,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -513,6 +516,7 @@ public class PaimonOperationPublicationTest {
     public void testRowLevelDeleteReusesCapturedPaimonTargetAndPublishes() throws Exception {
         PaimonTable capturedTarget = mock(PaimonTable.class);
         when(capturedTarget.isPaimonTable()).thenReturn(true);
+        when(capturedTarget.getWriteTraits()).thenReturn(PaimonTable.WRITE_TRAITS);
         TableRef ref = new TableRef(QualifiedName.of(List.of("p", "db", "t")), null, NodePosition.ZERO);
         DeleteStmt deleteStmt = new DeleteStmt(ref, null, null);
         deleteStmt.setTable(capturedTarget);
@@ -537,6 +541,40 @@ public class PaimonOperationPublicationTest {
                     fixture.operation, fixture.context);
             assertEquals(QueryState.MysqlStateType.OK, fixture.queryState.getStateType());
             verifyNoInteractions(fixture.transactions, fixture.loads);
+        }
+    }
+
+    @Test
+    public void testRowLevelUpdateReusesCapturedPaimonTargetAndPublishes() throws Exception {
+        for (long loadedRows : List.of(1L, 0L)) {
+            PaimonTable capturedTarget = mock(PaimonTable.class);
+            when(capturedTarget.isPaimonTable()).thenReturn(true);
+            when(capturedTarget.getWriteTraits()).thenReturn(PaimonTable.WRITE_TRAITS);
+            UpdateStmt updateStmt = (UpdateStmt) SqlParser.parseSingleStatement(
+                    "update p.db.t set v = 10 where id = 1", 0);
+            updateStmt.setTable(capturedTarget);
+            updateStmt.setOrigStmt(new OriginStatement("update p.db.t set v = 10 where id = 1", 0));
+
+            try (Fixture fixture = new Fixture(APPEND, loadedRows, 0)) {
+                doAnswer(invocation -> {
+                    fixture.operation.transition(PaimonSinkExtra.PublicationState.WRITING,
+                            PaimonSinkExtra.PublicationState.PREPARED);
+                    fixture.operation.transition(PaimonSinkExtra.PublicationState.PREPARED,
+                            PaimonSinkExtra.PublicationState.COMMITTED);
+                    return null;
+                }).when(fixture.metadata).finishSink(eq("p"), eq("db"), eq("t"), anyList(), isNull(),
+                        eq(fixture.operation), eq(fixture.context));
+
+                StmtExecutor dmlExecutor = new StmtExecutor(fixture.context, updateStmt);
+                dmlExecutor.handleDMLStmt(fixture.plan, updateStmt);
+
+                verify(fixture.metadata, never()).getTable(any(ConnectContext.class), anyString(), anyString(),
+                        anyString());
+                verify(fixture.metadata).finishSink("p", "db", "t", fixture.profile.getSinkCommitInfos(), null,
+                        fixture.operation, fixture.context);
+                assertEquals(QueryState.MysqlStateType.OK, fixture.queryState.getStateType());
+                verifyNoInteractions(fixture.transactions, fixture.loads);
+            }
         }
     }
 
@@ -654,7 +692,7 @@ public class PaimonOperationPublicationTest {
             statement = new InsertStmt(target, null, null, null, mock(QueryStatement.class), mode != APPEND,
                     Map.of(), NodePosition.ZERO);
             assertEquals(operation.isOverwrite(), statement.isOverwrite());
-            statement.setTargetTable(new Table(Table.TableType.PAIMON));
+            statement.setTargetTable(tableWithTraits(Table.TableType.PAIMON, PaimonTable.WRITE_TRAITS));
             statement.setOrigStmt(new OriginStatement("insert into p.db.t select 1", 0));
             PlanFragment fragment = mock(PlanFragment.class);
             PaimonTableSink sink = mock(PaimonTableSink.class);
@@ -690,5 +728,15 @@ public class PaimonOperationPublicationTest {
             global.close();
             ConnectContext.remove();
         }
+    }
+
+    // A bare table of the given type that INSERT treats like the table class whose write traits it carries.
+    private static Table tableWithTraits(Table.TableType type, Set<TableWriteTrait> traits) {
+        return new Table(type) {
+            @Override
+            public Set<TableWriteTrait> getWriteTraits() {
+                return traits;
+            }
+        };
     }
 }

@@ -143,8 +143,33 @@ struct CastFn {
     };
 // clang-format on
 
+// Converts a number [-]HHMMSS to int64_t. Returns false for a NaN, an infinity or a number out of the range of int64_t,
+// whose conversion to an integer would be undefined.
+template <typename Type>
+static inline bool time_literal_to_int64(const Type& value, int64_t* result) {
+    if constexpr (std::is_floating_point_v<Type>) {
+        // -2^63 and 2^63 are exact in a double, so every value strictly between them fits in int64_t.
+        if (!(value > -9223372036854775808.0 && value < 9223372036854775808.0)) {
+            return false;
+        }
+    } else if constexpr (std::is_same_v<Type, int128_t>) {
+        if (value < std::numeric_limits<int64_t>::min() || value > std::numeric_limits<int64_t>::max()) {
+            return false;
+        }
+    }
+    *result = static_cast<int64_t>(value);
+    return true;
+}
+
+// True if the number [-]HHMMSS is not a time: its minutes or seconds are above 59, or it doesn't fit in int64_t.
 DEFINE_UNARY_FN_WITH_IMPL(TimeCheck, value) {
-    return ((uint64_t)value % 100 > 59 || (uint64_t)value % 10000 > 5959);
+    int64_t literal;
+    if (!time_literal_to_int64(value, &literal)) {
+        return true;
+    }
+    // The absolute value, in unsigned arithmetic: -INT64_MIN does not fit in int64_t.
+    const uint64_t abs = literal < 0 ? 0 - static_cast<uint64_t>(literal) : literal;
+    return abs % 100 > 59 || abs % 10000 > 5959;
 }
 
 // boolean cast implements
@@ -1105,11 +1130,18 @@ DEFINE_UNARY_FN_WITH_IMPL(DateToTime, value) {
     return 0;
 }
 
+// The number [-]HHMMSS as a TIME in seconds: 4000 is 00:40:00 and -10 is -00:00:10.
 DEFINE_UNARY_FN_WITH_IMPL(NumberToTime, value) {
-    uint64_t data = value;
-    uint64_t hour = data / 10000;
-    uint64_t min = (data / 100) % 100;
-    uint64_t sec = data % 100;
+    int64_t literal;
+    if (!time_literal_to_int64(value, &literal)) {
+        // TimeCheck makes such a number NULL
+        return 0;
+    }
+    // Integer division and % truncate toward zero, so the hours, minutes and seconds all carry the sign of the number.
+    // |literal| < 2^63, so |hour| < 2^63 / 10000 and the seconds can't overflow.
+    const int64_t hour = literal / 10000;
+    const int64_t min = literal / 100 % 100;
+    const int64_t sec = literal % 100;
     return (hour * 60 + min) * 60 + sec;
 }
 
@@ -1235,7 +1267,13 @@ class VectorizedCastExpr final : public Expr
 #endif
 {
 public:
-    DEFINE_CAST_CONSTRUCT(VectorizedCastExpr);
+    explicit VectorizedCastExpr(const TExprNode& node)
+            : Expr(node),
+              _check_decimal_precision(node.__isset.cast_decimal_check_precision && node.cast_decimal_check_precision) {
+    }
+    Expr* clone(ObjectPool* pool) const override { return pool->add(new VectorizedCastExpr(*this)); }
+    bool checks_decimal_precision() const override { return _check_decimal_precision; }
+
     StatusOr<ColumnPtr> evaluate_checked(ExprContext* context, Chunk* ptr) override {
         ASSIGN_OR_RETURN(ColumnPtr column, _children[0]->evaluate_checked(context, ptr));
 
@@ -1243,7 +1281,6 @@ public:
         if (col_size != 0 && ColumnHelper::count_nulls(column) == col_size) {
             return ColumnHelper::create_const_null_column(col_size);
         }
-        const TypeDescriptor& to_type = this->type();
 
         ColumnPtr result_column;
         // NOTE
@@ -1267,13 +1304,7 @@ public:
             }
         } else if constexpr (FromType == TYPE_VARIANT || ToType == TYPE_VARIANT) {
             if constexpr (lt_is_decimal<ToType>) {
-                if (context != nullptr && context->error_if_overflow()) {
-                    return VectorizedUnaryFunction<DecimalFrom<OverflowMode::REPORT_ERROR>>::evaluate<FromType, ToType>(
-                            column, to_type.precision, to_type.scale);
-                } else {
-                    return VectorizedUnaryFunction<DecimalFrom<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
-                            column, to_type.precision, to_type.scale);
-                }
+                return _cast_to_decimal(context, column);
             } else if constexpr (FromType == TYPE_VARIANT) {
                 result_column =
                         cast_from_variant_fn<FromType, ToType, AllowThrowException>(column, session_zone(context))
@@ -1283,14 +1314,7 @@ public:
                         CastFn<FromType, ToType, AllowThrowException>::cast_fn(std::move(column))->as_mutable_ptr();
             }
         } else if constexpr (lt_is_decimal<FromType> && lt_is_decimal<ToType>) {
-            if (context != nullptr && context->error_if_overflow()) {
-                return VectorizedDecimalCastFunction<DecimalToDecimal, OverflowMode::REPORT_ERROR>::evaluate<FromType,
-                                                                                                             ToType>(
-                        column, to_type.precision, to_type.scale);
-            } else {
-                return VectorizedUnaryFunction<DecimalToDecimal<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
-                        column, to_type.precision, to_type.scale);
-            }
+            return _cast_to_decimal(context, column);
         } else if constexpr (lt_is_decimal<FromType>) {
             if (context != nullptr && context->error_if_overflow()) {
                 return VectorizedDecimalCastFunction<DecimalTo, OverflowMode::REPORT_ERROR>::evaluate<FromType, ToType>(
@@ -1300,14 +1324,7 @@ public:
                         column);
             }
         } else if constexpr (lt_is_decimal<ToType>) {
-            if (context != nullptr && context->error_if_overflow()) {
-                return VectorizedDecimalCastFunction<DecimalFrom, OverflowMode::REPORT_ERROR>::evaluate<FromType,
-                                                                                                        ToType>(
-                        column, to_type.precision, to_type.scale);
-            } else {
-                return VectorizedUnaryFunction<DecimalFrom<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
-                        column, to_type.precision, to_type.scale);
-            }
+            return _cast_to_decimal(context, column);
         } else if constexpr (lt_is_string<FromType> && lt_is_binary<ToType>) {
             result_column = Column::mutate(std::move(column));
         } else {
@@ -1411,6 +1428,44 @@ public:
         out << "VectorizedCastExpr ("
             << "from=" << _children[0]->type().debug_string() << ", to expr=" << expr_debug_string << ")";
         return out.str();
+    }
+
+private:
+    // Set by the FE on an explicit cast that may give NULL: a value with more digits than the precision of the
+    // target DECIMAL is NULL, or an error. Otherwise only one past the range of its storage type is.
+    const bool _check_decimal_precision;
+
+    ColumnPtr _cast_to_decimal(ExprContext* context, const ColumnPtr& column) const {
+        if (context != nullptr && context->error_if_overflow()) {
+            return _check_decimal_precision ? _cast_to_decimal<OverflowMode::REPORT_ERROR, true>(column)
+                                            : _cast_to_decimal<OverflowMode::REPORT_ERROR, false>(column);
+        } else {
+            return _check_decimal_precision ? _cast_to_decimal<OverflowMode::OUTPUT_NULL, true>(column)
+                                            : _cast_to_decimal<OverflowMode::OUTPUT_NULL, false>(column);
+        }
+    }
+
+    template <OverflowMode overflow_mode, bool check_precision>
+    ColumnPtr _cast_to_decimal(const ColumnPtr& column) const {
+        const TypeDescriptor& to_type = this->type();
+        if constexpr (lt_is_decimal<FromType>) {
+            if constexpr (check_precision) {
+                return VectorizedDecimalCastFunction<DecimalToDecimalCheckingPrecision, overflow_mode>::
+                        template evaluate<FromType, ToType>(column, to_type.precision, to_type.scale);
+            } else {
+                return VectorizedDecimalCastFunction<DecimalToDecimal, overflow_mode>::template evaluate<FromType,
+                                                                                                         ToType>(
+                        column, to_type.precision, to_type.scale);
+            }
+        } else {
+            if constexpr (check_precision) {
+                return VectorizedDecimalCastFunction<DecimalFromCheckingPrecision, overflow_mode>::template evaluate<
+                        FromType, ToType>(column, to_type.precision, to_type.scale);
+            } else {
+                return VectorizedDecimalCastFunction<DecimalFrom, overflow_mode>::template evaluate<FromType, ToType>(
+                        column, to_type.precision, to_type.scale);
+            }
+        }
     }
 };
 

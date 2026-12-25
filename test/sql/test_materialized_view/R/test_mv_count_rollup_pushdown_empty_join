@@ -1,0 +1,90 @@
+-- name: test_mv_count_rollup_pushdown_empty_join
+create table cntnull_sales (sale_id int not null, product_id int null, quantity int null, price decimal(12,2) null) duplicate key(sale_id) distributed by hash(sale_id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+create table cntnull_products (product_id int not null, name varchar(20) null) duplicate key(product_id) distributed by hash(product_id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into cntnull_sales values (1, 10, 5, 99.90), (2, 20, 7, 12.50), (3, 20, 7, 1.00);
+-- result:
+-- !result
+insert into cntnull_products values (10, 'a'), (30, 'c');
+-- result:
+-- !result
+create materialized view cntnull_sales_agg_mv distributed by hash(product_id) buckets 1 refresh manual properties ("replication_num" = "1") as select product_id, count(quantity) as cnt_quantity, sum(quantity) as sum_quantity, array_agg_distinct(quantity) as dst_quantity, count(price) as cnt_price, sum(price) as sum_price from cntnull_sales group by product_id;
+-- result:
+-- !result
+refresh materialized view cntnull_sales_agg_mv with sync mode;
+set enable_materialized_view_agg_pushdown_rewrite = true;
+-- result:
+-- !result
+function: check_hit_materialized_view("select count(s.quantity) from cntnull_sales s join cntnull_products p on s.product_id = p.product_id where p.name = 'none'", "cntnull_sales_agg_mv")
+-- result:
+None
+-- !result
+select count(s.quantity) from cntnull_sales s join cntnull_products p on s.product_id = p.product_id where p.name = 'none';
+-- result:
+0
+-- !result
+select count(s.quantity), count(*), sum(s.quantity) from cntnull_sales s join cntnull_products p on s.product_id = p.product_id where p.name = 'none';
+-- result:
+0	0	None
+-- !result
+function: check_hit_materialized_view("select count(distinct s.quantity) from cntnull_sales s join cntnull_products p on s.product_id = p.product_id where p.name = 'none'", "cntnull_sales_agg_mv")
+-- result:
+None
+-- !result
+select count(distinct s.quantity) from cntnull_sales s join cntnull_products p on s.product_id = p.product_id where p.name = 'none';
+-- result:
+0
+-- !result
+select avg(s.quantity), avg(s.price) from cntnull_sales s join cntnull_products p on s.product_id = p.product_id where p.name = 'none';
+-- result:
+None	None
+-- !result
+select p.name, count(s.quantity) from cntnull_sales s join cntnull_products p on s.product_id = p.product_id where p.name = 'none' group by p.name;
+-- result:
+-- !result
+select count(s.quantity), count(distinct s.quantity), avg(s.quantity), avg(s.price) from cntnull_sales s join cntnull_products p on s.product_id = p.product_id;
+-- result:
+1	1	5.0	99.90000000
+-- !result
+function: check_hit_materialized_view("select count(distinct quantity) from cntnull_sales where product_id = 99", "cntnull_sales_agg_mv")
+-- result:
+None
+-- !result
+select count(quantity), count(distinct quantity) from cntnull_sales where product_id = 99;
+-- result:
+0	0
+-- !result
+select count(quantity), count(distinct quantity) from cntnull_sales where product_id = 20;
+-- result:
+2	1
+-- !result
+select product_id, count(distinct quantity) + 1, count(distinct quantity) * 10 from cntnull_sales group by product_id order by product_id;
+-- result:
+10	2	10
+20	2	10
+-- !result
+select count(distinct quantity) + 1, count(distinct quantity) * 10 from cntnull_sales;
+-- result:
+3	20
+-- !result
+select count(distinct s.quantity) + 1, count(distinct s.quantity) * 10 from cntnull_sales s join cntnull_products p on s.product_id = p.product_id;
+-- result:
+2	10
+-- !result
+set enable_materialized_view_rewrite = false;
+-- result:
+-- !result
+select count(s.quantity), count(*), count(distinct s.quantity), avg(s.quantity), avg(s.price) from cntnull_sales s join cntnull_products p on s.product_id = p.product_id where p.name = 'none';
+-- result:
+0	0	0	None	None
+-- !result
+select count(quantity), count(distinct quantity) from cntnull_sales where product_id = 99;
+-- result:
+0	0
+-- !result
+set enable_materialized_view_rewrite = true;
+-- result:
+-- !result

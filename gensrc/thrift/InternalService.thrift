@@ -120,6 +120,7 @@ enum TSpillableOperatorType {
   SORT = 3;
   NL_JOIN = 4;
   MULTI_CAST_LOCAL_EXCHANGE = 5;
+  // Value 6 is reserved (allocated separately for extensions). Next value must start at 7.
 }
 
 enum TTabletInternalParallelMode {
@@ -431,6 +432,9 @@ struct TQueryOptions {
   // Whether an exchange sink bounds the memory of the partial chunks it buffers while shuffling
   // (BE config exchange_sink_buffer_flush_threshold_bytes is the threshold).
   227: optional bool enable_exchange_sink_buffer_flush = true;
+
+  // When false, sleep() returns at once without sleeping (session variable enable_sleep_function).
+  228: optional bool enable_sleep_function = true;
 }
 
 // A scan range plus the parameters needed to execute that scan.

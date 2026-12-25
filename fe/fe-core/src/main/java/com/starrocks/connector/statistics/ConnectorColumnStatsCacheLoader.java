@@ -46,6 +46,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static com.starrocks.connector.statistics.StatisticsUtils.getTableByUUID;
@@ -165,11 +166,19 @@ public class ConnectorColumnStatsCacheLoader implements
     // away; it lives and expires with the column's entry. The aggregate is the plan without it.
     private void attachPartitionSummaries(ConnectContext context, String tableUUID,
                                           Map<String, ConnectorTableColumnStats> stats) {
+        // the summary queries run on the cache's loader threads: a ceiling of their own, not the collection timeout
+        int queryTimeout = context.getSessionVariable().getQueryTimeoutS();
+        if (Config.connector_partition_summary_load_timeout_second > 0) {
+            context.getSessionVariable().setQueryTimeoutS((int) Math.min(queryTimeout,
+                    Config.connector_partition_summary_load_timeout_second));
+        }
         try {
             doAttachPartitionSummaries(context, tableUUID, stats);
         } catch (Exception e) {
             // never costs the column its statistics
             LOG.warn("Failed to attach the per-partition statistics of {}", tableUUID, e);
+        } finally {
+            context.getSessionVariable().setQueryTimeoutS(queryTimeout);
         }
     }
 
@@ -204,20 +213,19 @@ public class ConnectorColumnStatsCacheLoader implements
             (isWithinPartitionLimit(entry.getValue(), maxPartitions) ? columns : overLimit).add(entry.getKey());
         }
         Map<String, ConnectorPartitionSummary> summaries = new HashMap<>();
+        List<String> overBudget = new ArrayList<>();
         if (!columns.isEmpty()) {
-            summaries.putAll(ConnectorPartitionSummaryLoader.load(context, table, tableUUID, columns));
+            summaries.putAll(ConnectorPartitionSummaryLoader.load(context, table, tableUUID, columns, overBudget));
             overLimit.addAll(unreportedOverLimit(columns, stats, summaries));
         }
         // A mergeable partition column over the limit (a tenant next to a date) keeps one entry per value instead,
         // which answers a predicate on that column alone. A column it cannot bring under the limit falls back to the
         // other statistics, as one over the limit always did.
-        Set<String> mergeable = overLimit.isEmpty() ? Set.of() : ConnectorPartitionSummaryLoader.mergeableColumns(table);
+        Set<String> mergeable = overLimit.isEmpty() && overBudget.isEmpty() ? Set.of()
+                : ConnectorPartitionSummaryLoader.mergeableColumns(table);
         if (!mergeable.isEmpty()) {
-            List<String> grouped = overLimit.stream()
-                    .filter(column -> mergeable.contains(column.toLowerCase(Locale.ROOT)))
-                    .filter(column -> mayFitWhenGrouped(stats.get(column), maxPartitions))
-                    .collect(Collectors.toList());
-            grouped = fewestValuesFirst(grouped, stats);
+            List<String> grouped = groupedCandidates(overLimit, overBudget, summaries.keySet(), mergeable, stats,
+                    maxPartitions);
             if (!grouped.isEmpty()) {
                 summaries.putAll(ConnectorPartitionSummaryLoader.loadGrouped(context, table, tableUUID, grouped));
             }
@@ -249,6 +257,25 @@ public class ConnectorColumnStatsCacheLoader implements
         return loaded.stream()
                 .filter(column -> stats.get(column).getCollectedPartitionCount() <= 0 && !summaries.containsKey(column))
                 .collect(Collectors.toList());
+    }
+
+    // The columns to read merged per value, in order: those over the limit first, the fewest values first, then those
+    // the per-partition load left out for its row budget alone, though within the limit (same order among them). They
+    // share one read budget, and a column only cut by the budget must not crowd out one that has no other way.
+    @VisibleForTesting
+    static List<String> groupedCandidates(List<String> overLimit, List<String> overBudget, Set<String> loaded,
+                                          Set<String> mergeable, Map<String, ConnectorTableColumnStats> stats,
+                                          long maxPartitions) {
+        Predicate<String> mayMerge = column -> mergeable.contains(column.toLowerCase(Locale.ROOT))
+                && mayFitWhenGrouped(stats.get(column), maxPartitions);
+        List<String> first = overLimit.stream().filter(mayMerge).collect(Collectors.toList());
+        List<String> then = overBudget.stream()
+                .filter(column -> !loaded.contains(column) && !overLimit.contains(column))
+                .filter(mayMerge)
+                .collect(Collectors.toList());
+        List<String> result = new ArrayList<>(fewestValuesFirst(first, stats));
+        result.addAll(fewestValuesFirst(then, stats));
+        return result;
     }
 
     // Merged per value, a column keeps one entry per distinct value: one whose table-wide NDV is well over the limit

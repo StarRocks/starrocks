@@ -29,7 +29,6 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
-import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
@@ -52,6 +51,7 @@ import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.common.StarRocksPlannerException;
+import com.starrocks.sql.optimizer.rule.transformation.RewriteToVectorPlanRule;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.SubfieldAccessPathNormalizer;
 import com.starrocks.sql.optimizer.statistics.CacheDictManager;
 import com.starrocks.sql.parser.SqlParser;
@@ -130,10 +130,10 @@ public class StatisticExecutor {
             String sql = StatisticSQLBuilder.buildQueryExternalFullStatisticsSQL(tableUUID, columnNames,
                     columnTypes, version);
             if (last) {
-                return executeStatisticDQL(context, sql);
+                return restoreExternalColumnNames(executeStatisticDQL(context, sql), columnNames);
             }
             try {
-                return executeStatisticDQL(context, sql);
+                return restoreExternalColumnNames(executeStatisticDQL(context, sql), columnNames);
             } catch (UnsupportedStatisticsVersionException e) {
                 if (EXTERNAL_QUERY_SHAPE_UNSUPPORTED_AT.get(version).getAndSet(System.currentTimeMillis()) == 0) {
                     LOG.warn("A backend cannot serialize external statistics result version {}, falling back to " +
@@ -142,6 +142,12 @@ public class StatisticExecutor {
                 }
             }
         }
+    }
+
+    private static List<TStatisticData> restoreExternalColumnNames(List<TStatisticData> rows,
+                                                                  List<String> columnNames) {
+        StatisticUtils.restoreExternalColumnNames(rows, columnNames);
+        return rows;
     }
 
     @VisibleForTesting
@@ -190,6 +196,9 @@ public class StatisticExecutor {
         Map<String, ColumnStatsMeta> analyzedColumns = meta != null ? meta.getAnalyzedColumns() : Maps.newHashMap();
         List<ColumnStatsMeta> columnStatsMetaList = Lists.newArrayList();
         for (String name : columnNames) {
+            if (isSyntheticVectorColumn(table, name)) {
+                continue;
+            }
             if (meta == null || !analyzedColumns.containsKey(name)) {
                 columnStatsMetaList.add(
                         new ColumnStatsMeta(name, StatsConstants.AnalyzeType.SAMPLE, LocalDateTime.MIN));
@@ -199,6 +208,23 @@ public class StatisticExecutor {
         }
 
         return queryColumnStats(context, dbId, tableId, columnStatsMetaList, table);
+    }
+
+    /**
+     * Whether {@code name} is the synthetic distance column the vector ANN rewrite (RewriteToVectorPlanRule) appends to
+     * a vector scan's output. The vector index produces it at runtime and storage never holds it, so a statistics
+     * query naming it fails analysis with "Unknown column" and takes the rest of its batch down with it; the caller
+     * defaults it to ColumnStatistic.unknown() instead.
+     *
+     * <p>The name alone does not decide it: {@code __vector_} is not a reserved prefix, so a real column, or a STRUCT
+     * subfield path such as {@code __vector_payload.city}, may carry it and resolves to a type. Any other name the
+     * table cannot resolve, such as a column just dropped while the statistics cache still names it, keeps failing
+     * loudly rather than silently returning partial statistics.
+     */
+    @VisibleForTesting
+    static boolean isSyntheticVectorColumn(Table table, String name) {
+        return name.startsWith(RewriteToVectorPlanRule.SYNTHETIC_DISTANCE_COLUMN_PREFIX)
+                && StatisticUtils.resolveQueryStatisticsColumnType(table, name) == null;
     }
 
     public List<TStatisticData> queryMultiColumnCombinedStats(ConnectContext context, List<Long> tableIds) {
@@ -557,8 +583,7 @@ public class StatisticExecutor {
                     table.getName());
         }
 
-        long version = table.getPartitions().stream().flatMap(p -> p.getSubPartitions().stream()).map(
-                PhysicalPartition::getVisibleVersionTime).max(Long::compareTo).orElse(0L);
+        long version = ((OlapTable) table).getGlobalDictVersionTime();
         List<String> pieces = SubfieldAccessPathNormalizer.parseSimpleJsonPath(columnId.getId());
         if (pieces.size() == 1) {
             String columnName = MetaUtils.getColumnNameByColumnId(dbId, tableId, columnId);
@@ -820,10 +845,11 @@ public class StatisticExecutor {
                                 new ColumnStatsMeta(column, statsJob.getAnalyzeType(), analyzeStatus.getEndTime());
                         basicStatsMeta.addColumnStatsMeta(meta);
                     }
-                    analyzeMgr.addBasicStatsMeta(basicStatsMeta);
+                    List<Long> partitions = statsJob.getFirstLoadRowCountPartitions();
+                    analyzeMgr.addBasicStatsMeta(basicStatsMeta, partitions);
                     analyzeMgr.refreshBasicStatisticsCache(
                             basicStatsMeta.getDbId(), basicStatsMeta.getTableId(), basicStatsMeta.getColumns(),
-                            refreshAsync);
+                            refreshAsync, partitions);
                 }
             } else {
                 commitExternalStatistics(db, table, statsJob, analyzeStatus, refreshAsync, false);
@@ -927,7 +953,7 @@ public class StatisticExecutor {
                 }
 
                 commitExternalColumnStatsMeta(db, table, statsJob.getCatalogName(), statsJob.getColumnNames(),
-                        columnsToCommit, commitAnalyzeType, updateTimeOf(analyzeStatus),
+                        columnsToCommit, commitAnalyzeType, updateTimeOf(statsJob, analyzeStatus),
                         statsJob.getProperties(), sampledPartitions, fullCoveragePartitions, allPartitionSize,
                         collectedPartitionsByColumn, requestedPartitionCountByColumn, partialFullCommit,
                         statsJob instanceof ExternalFullStatisticsCollectJob estimatingJob
@@ -937,9 +963,15 @@ public class StatisticExecutor {
         }
     }
 
-    // A failed job never got an end time; its metadata is still stamped with when the attempt ended.
-    private static LocalDateTime updateTimeOf(AnalyzeStatus analyzeStatus) {
-        return analyzeStatus.getEndTime() == null ? LocalDateTime.now() : analyzeStatus.getEndTime();
+    // The time the committed statistics are current as of. It must not be later than when the job read its
+    // partition list: the next incremental run collects only partitions modified after this time, so a partition
+    // committed while the job was queued or running, absent from its list, would otherwise never be collected.
+    // Stamping earlier only makes the next run re-collect partitions changed in that window.
+    static LocalDateTime updateTimeOf(StatisticsCollectJob statsJob, AnalyzeStatus analyzeStatus) {
+        if (statsJob instanceof ExternalFullStatisticsCollectJob externalJob) {
+            return externalJob.getCreateTime();
+        }
+        return analyzeStatus.getStartTime() == null ? LocalDateTime.now() : analyzeStatus.getStartTime();
     }
 
     // Durably records ColumnStatsMeta for `columnNamesToCommit` and refreshes the connector stats cache.

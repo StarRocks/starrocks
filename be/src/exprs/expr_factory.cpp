@@ -17,6 +17,7 @@
 #include <thrift/protocol/TDebugProtocol.h>
 
 #include <algorithm>
+#include <unordered_map>
 #include <vector>
 
 #include "base/failpoint/fail_point.h"
@@ -70,6 +71,23 @@ ExprFactory::ExprCreateHook& non_core_create_post_hook() {
 ExprFactory::MatchExprCreator& match_expr_creator() {
     static ExprFactory::MatchExprCreator creator = nullptr;
     return creator;
+}
+
+std::unordered_map<int, ExprFactory::ExprCreateHook>& ext_expr_creators() {
+    static std::unordered_map<int, ExprFactory::ExprCreateHook> creators;
+    return creators;
+}
+
+Status create_ext_expr(ObjectPool* pool, const TExprNode& texpr_node, Expr** expr, RuntimeState* state) {
+    if (!texpr_node.__isset.ext_type) {
+        return Status::InternalError("Extension expression type not set in thrift node");
+    }
+    const int type = texpr_node.ext_type;
+    auto it = ext_expr_creators().find(type);
+    if (it == ext_expr_creators().end()) {
+        return Status::InternalError(fmt::format("Extension expression is not supported, type: {}", type));
+    }
+    return it->second(pool, texpr_node, expr, state);
 }
 
 bool has_ai_function(const TExprNode& node) {
@@ -261,6 +279,9 @@ Status create_vectorized_expr(ObjectPool* pool, const TExprNode& texpr_node, Exp
             *expr = pool->add(new MatchExpr(texpr_node));
         }
         break;
+    case TExprNodeType::EXT_EXPR:
+        RETURN_IF_ERROR(create_ext_expr(pool, texpr_node, expr, state));
+        break;
     case TExprNodeType::ARRAY_SLICE_EXPR:
     case TExprNodeType::AGG_EXPR:
     case TExprNodeType::TABLE_FUNCTION_EXPR:
@@ -338,6 +359,15 @@ void ExprFactory::set_non_core_create_post_hook(ExprCreateHook hook) {
 
 void ExprFactory::set_match_expr_creator(MatchExprCreator creator) {
     match_expr_creator() = creator;
+}
+
+void ExprFactory::set_ext_expr_creator(TExprEnumExt::type type, ExprCreateHook creator) {
+    if (creator == nullptr) {
+        ext_expr_creators().erase(type);
+        return;
+    }
+    const bool inserted = ext_expr_creators().emplace(type, creator).second;
+    CHECK(inserted) << "Duplicate creator for extension expression type " << static_cast<int>(type);
 }
 
 Status ExprFactory::create_expr_tree(ObjectPool* pool, const TExpr& texpr, Expr** root_expr, RuntimeState* state,
