@@ -14,15 +14,27 @@
 
 package com.starrocks.connector.lance;
 
+import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.RemoteIterator;
 
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.Supplier;
 
 /** Loads Lance's native runtime with its own Arrow dependencies, exchanging only JSON and strings. */
 class LanceDirectoryCatalog {
@@ -64,6 +76,82 @@ class LanceDirectoryCatalog {
                 failure.addSuppressed(closeFailure);
             }
             throw failure;
+        }
+    }
+
+    // With manifests disabled the Lance SDK can only list tables at its root. Discover physical
+    // subdirectories read-only, then use the SDK with each selected directory as its own root.
+    // An absent result denotes a dataset without a .lance suffix, not an empty namespace.
+    Optional<Map<String, String>> listNamespaces(String location, Supplier<Configuration> hadoopConf, int remaining) {
+        try (var ignored = Tracers.watchScope(Tracers.Module.EXTERNAL, "Lance.listNamespaces")) {
+            URI uri = URI.create(location);
+            if (uri.getScheme() == null || "file".equalsIgnoreCase(uri.getScheme())) {
+                Path parent = uri.getScheme() == null ? Path.of(location) : Path.of(uri);
+                return listLocalNamespaces(parent, remaining);
+            }
+            Configuration conf = hadoopConf.get();
+            FileSystem fs = FileSystem.get(uri, conf);
+            // A client created with caching disabled belongs to this listing.
+            try (FileSystem owned = conf.getBoolean("fs." + uri.getScheme() + ".impl.disable.cache", false) ? fs : null) {
+                return listRemoteNamespaces(uri, fs, remaining);
+            }
+        } catch (StarRocksConnectorException e) {
+            throw e;
+        } catch (Exception e) {
+            // Storage exceptions can contain signed URLs or credentials.
+            throw new StarRocksConnectorException("Failed to list Lance namespaces; check warehouse access (%s)",
+                    e.getClass().getSimpleName());
+        }
+    }
+
+    private static Optional<Map<String, String>> listLocalNamespaces(Path parent, int remaining) throws IOException {
+        Map<String, String> children = new HashMap<>();
+        if (Files.exists(parent.resolve("_versions"), LinkOption.NOFOLLOW_LINKS)) {
+            return Optional.empty();
+        }
+        try (var entries = Files.newDirectoryStream(parent)) {
+            for (Path path : entries) {
+                String name = path.getFileName().toString();
+                if (isNamespace(name) && Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                    addNamespace(children, name, path.toUri().toASCIIString(), remaining);
+                }
+            }
+        }
+        return Optional.of(children);
+    }
+
+    static Optional<Map<String, String>> listRemoteNamespaces(URI uri, FileSystem fs, int remaining)
+            throws IOException, URISyntaxException {
+        Map<String, String> children = new HashMap<>();
+        String prefix = uri.getPath().endsWith("/") ? uri.getPath() : uri.getPath() + "/";
+        RemoteIterator<FileStatus> entries = fs.listStatusIterator(new org.apache.hadoop.fs.Path(uri));
+        while (entries.hasNext()) {
+            FileStatus entry = entries.next();
+            String name = entry.getPath().getName();
+            // Identify a dataset from the listing itself. Probing every sibling for _versions
+            // would add a HEAD and a LIST per directory even for a single table lookup.
+            if (entry.isDirectory() && name.equals("_versions")) {
+                return Optional.empty();
+            }
+            if (entry.isDirectory() && !entry.isSymlink() && isNamespace(name)) {
+                // Preserve the catalog scheme and authority even if Hadoop qualifies s3 as s3a.
+                URI child = new URI(uri.getScheme(), uri.getAuthority(), prefix + name, null, null);
+                addNamespace(children, name, child.toASCIIString(), remaining);
+            }
+        }
+        return Optional.of(children);
+    }
+
+    private static boolean isNamespace(String name) {
+        return !name.isEmpty() && !name.equals(".") && !name.equals("..") && !name.equals("_versions")
+                && !name.equals("__manifest") && !name.endsWith(".lance")
+                && name.chars().noneMatch(c -> c == '/' || c == '\\' || Character.isISOControl(c));
+    }
+
+    private static void addNamespace(Map<String, String> children, String name, String location, int remaining) {
+        children.put(name, location);
+        if (children.size() > remaining) {
+            throw new StarRocksConnectorException("Lance namespace count exceeds lance.namespace.max_count");
         }
     }
 
