@@ -72,11 +72,12 @@ public final class LanceDirectoryNamespace {
                 // getLanceSchema does not allocate Arrow C Data buffers in the FE.
                 // Read IDs from the same manifest as the schema, without opening fragment files.
                 // The SDK exposes unsigned fragment IDs in a Java int array.
-                long[] fragmentIds = Arrays.stream(dataset.getFragmentStatistics().getIds())
+                var fragments = dataset.getFragmentStatistics();
+                long[] fragmentIds = Arrays.stream(fragments.getIds())
                         .mapToLong(Integer::toUnsignedLong).toArray();
                 return JSON.writeValueAsString(Map.of("location", response.getLocation(), "version", dataset.version(),
                         "schema", JSON.readTree(dataset.getLanceSchema().asArrowSchema().toJson()),
-                        "fragmentIds", fragmentIds));
+                        "fragmentIds", fragmentIds, "fragmentRowCounts", fragments.getRowCounts()));
             }
         }
     }

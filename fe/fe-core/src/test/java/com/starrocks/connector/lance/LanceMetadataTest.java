@@ -16,7 +16,11 @@ package com.starrocks.connector.lance;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.connector.ConnectorPartitionTraits;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.credential.CloudConfiguration;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
@@ -24,6 +28,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 
 import static com.starrocks.type.BooleanType.BOOLEAN;
 import static com.starrocks.type.DateType.DATETIME;
@@ -151,6 +156,52 @@ public class LanceMetadataTest {
         Assertions.assertEquals(8, latest.getDatasetVersion());
         Assertions.assertEquals(List.of(0L, 4294967295L, 9L), latest.getFragmentIds());
         org.mockito.Mockito.verify(directory, org.mockito.Mockito.times(2)).listTables("/tmp/warehouse", "{}");
+    }
+
+    @Test
+    public void testRowCountsAreBoundToManifestAndNotLimited() {
+        LanceDirectoryCatalog directory = org.mockito.Mockito.mock(LanceDirectoryCatalog.class);
+        org.mockito.Mockito.when(directory.listTables("/tmp/warehouse", "{}")).thenReturn("[\"Users\"]");
+        org.mockito.Mockito.when(directory.describeTable("/tmp/warehouse", "{}", "Users"))
+                .thenReturn(description(7, "[0,4]").replace("\"schema\"", "\"fragmentRowCounts\":[0,37],\"schema\""));
+        LanceMetadata metadata = new LanceMetadata("lance", Map.of("lance.catalog.warehouse", "/tmp/warehouse"), directory);
+        LanceTable table = (LanceTable) metadata.getTable(null, "default", "Users");
+        Assertions.assertEquals(List.of(0L, 37L), table.getFragmentRowCounts());
+        Assertions.assertEquals(37L, table.getLiveRows().orElseThrow());
+        ColumnRefOperator id = new ColumnRefOperator(1, INT, "id", true);
+        Statistics stats = metadata.getTableStatistics(null, table, Map.of(id, new Column("id", INT)),
+                null, null, 5, null);
+        Assertions.assertEquals(37, stats.getOutputRowCount());
+        Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, stats.getStatsSource());
+        Assertions.assertTrue(stats.getColumnStatistics().get(id).isUnknown());
+    }
+
+    @Test
+    public void testUnknownAndInvalidFragmentRowCounts() {
+        LanceTable legacy = table(1, 7, List.of(3L, 9L), null);
+        Assertions.assertTrue(legacy.getLiveRows().isEmpty());
+        Assertions.assertTrue(table(1, 7, List.of(3L, 9L), List.of(-1L, 12L)).getLiveRows().isEmpty());
+        Assertions.assertTrue(table(1, 7, List.of(3L, 9L), List.of(Long.MAX_VALUE, 1L)).getLiveRows().isEmpty());
+        Assertions.assertThrows(StarRocksConnectorException.class, () -> table(1, 7, List.of(3L), List.of()));
+        Assertions.assertEquals(0, table(1, 7, List.of(), List.of()).getLiveRows().orElseThrow());
+    }
+
+    @Test
+    public void testAnalyzeUsesStableTableIdentityAndOneLogicalPartition() {
+        LanceTable before = table(1, 7, List.of(3L), List.of(5L));
+        LanceTable after = table(2, 8, List.of(3L, 9L), List.of(5L, 7L));
+        Assertions.assertTrue(before.isAnalyzableExternalTable());
+        Assertions.assertTrue(before.getPartitionColumns().isEmpty());
+        Assertions.assertTrue(before.getPartitionColumnNames().isEmpty());
+        Assertions.assertEquals(before.getUUID(), after.getUUID());
+        Assertions.assertEquals(4, before.getUUID().split("\\.").length);
+        Assertions.assertFalse(before.getUUID().contains("warehouse"));
+        Assertions.assertEquals(List.of("events.1"), ConnectorPartitionTraits.build(after).getPartitionNames());
+    }
+
+    private LanceTable table(long id, long version, List<Long> fragments, List<Long> counts) {
+        return new LanceTable(id, "lance", "db", "events.1", List.of(new Column("id", INT)),
+                "file:///warehouse/events.1.lance", version, new CloudConfiguration(), fragments, counts);
     }
 
     @Test

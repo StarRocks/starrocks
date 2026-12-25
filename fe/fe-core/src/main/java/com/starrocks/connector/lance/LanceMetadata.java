@@ -25,17 +25,17 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.LanceTable;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.StatisticsCalcUtils;
 
 import java.net.URI;
 import java.util.ArrayList;
@@ -176,19 +176,24 @@ public class LanceMetadata implements ConnectorMetadata {
         if (version <= 0) {
             throw new StarRocksConnectorException("Lance metadata must include a positive dataset version");
         }
-        List<Long> fragmentIds = null;
-        if (description.has("fragmentIds")) {
-            JsonElement ids = description.get("fragmentIds");
-            if (!ids.isJsonArray()) {
-                throw new StarRocksConnectorException("Invalid Lance fragment list");
-            }
-            fragmentIds = new ArrayList<>(ids.getAsJsonArray().size());
-            for (JsonElement id : ids.getAsJsonArray()) {
-                fragmentIds.add(readLong(id, "fragment ID"));
-            }
-        }
         return new LanceTable(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalogName, rootDatabase, name,
-                columns, description.get("location").getAsString(), version, cloudConfiguration, fragmentIds);
+                columns, description.get("location").getAsString(), version, cloudConfiguration,
+                readLongList(description.get("fragmentIds"), "fragment ID"),
+                readLongList(description.get("fragmentRowCounts"), "fragment row count"));
+    }
+
+    private static List<Long> readLongList(JsonElement values, String field) {
+        if (values == null) {
+            return null;
+        }
+        if (!values.isJsonArray()) {
+            throw new StarRocksConnectorException("Invalid Lance %s list", field);
+        }
+        List<Long> result = new ArrayList<>(values.getAsJsonArray().size());
+        for (JsonElement value : values.getAsJsonArray()) {
+            result.add(readLong(value, field));
+        }
+        return result;
     }
 
     private static long readLong(JsonElement value, String field) {
@@ -211,10 +216,16 @@ public class LanceMetadata implements ConnectorMetadata {
                                          ScalarOperator predicate,
                                          long limit,
                                          TvrVersionRange versionRange) {
-        // Dataset statistics are not available yet. Leave predicate and LIMIT evaluation to the optimizer.
-        return StatisticsCalcUtils.estimateScanColumns(table, columns, session)
-                .setOutputRowCount(Config.default_statistics_output_row_count)
-                .build();
+        // MetadataMgr combines ANALYZE with connector statistics. Do not query the internal table-ID cache
+        // or apply filters and LIMIT a second time here.
+        var liveRows = ((LanceTable) table).getLiveRows();
+        if (liveRows.isEmpty()) {
+            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+        }
+        Statistics.Builder builder = Statistics.builder().setOutputRowCount(liveRows.getAsLong())
+                .setStatsSource(Statistics.StatsSource.TABLE_METADATA);
+        columns.keySet().forEach(ref -> builder.addColumnStatistic(ref, ColumnStatistic.unknown()));
+        return builder.build();
     }
 
     // In-memory registrations used by planner test fixtures; production metadata comes from the directory.

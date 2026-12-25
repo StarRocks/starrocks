@@ -23,8 +23,10 @@ import com.starrocks.connector.lance.LanceApiConverter;
 import com.starrocks.connector.lance.LanceMetadata;
 import com.starrocks.planner.LanceScanNode;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.AnalyzeStmt;
 import com.starrocks.thrift.TCloudType;
 import com.starrocks.thrift.TPlanNode;
+import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -79,6 +81,13 @@ public class LancePlanTest extends PlanTestBase {
                 columns, "s3://bucket/events", 0, metadata.getCloudConfiguration()));
 
         metadataMgr.registerMockedMetadata(catalogName, metadata);
+    }
+
+    @Test
+    public void testAnalyzeJoinColumn() throws Exception {
+        AnalyzeStmt statement = (AnalyzeStmt) UtFrameUtils.parseStmtWithNewParser(
+                "ANALYZE TABLE lance_catalog.db1.vectors_table(id)", connectContext);
+        Assertions.assertEquals(List.of("id"), statement.getColumnNames());
     }
 
     @Test

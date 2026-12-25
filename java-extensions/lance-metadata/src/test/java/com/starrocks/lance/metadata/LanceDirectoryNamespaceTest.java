@@ -102,6 +102,7 @@ class LanceDirectoryNamespaceTest {
                 JsonNode before = json.readTree(LanceDirectoryNamespace.describeTable(warehouse.toString(), "{}", "events"));
                 assertEquals(appended.version(), before.get("version").asLong());
                 assertEquals(json.readTree("[0,1,2]"), before.get("fragmentIds"));
+                assertEquals(json.readTree("[2,2,2]"), before.get("fragmentRowCounts"));
 
                 // Delete all of the middle fragment and only part of the first.
                 appended.delete("id = 0 OR id IN (2, 3)");
@@ -109,6 +110,7 @@ class LanceDirectoryNamespaceTest {
                 assertEquals(appended.version(), after.get("version").asLong());
                 assertTrue(after.get("version").asLong() > before.get("version").asLong());
                 assertEquals(json.readTree("[0,2]"), after.get("fragmentIds"));
+                assertEquals(json.readTree("[1,2]"), after.get("fragmentRowCounts"));
             }
         }
     }

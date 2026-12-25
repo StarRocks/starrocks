@@ -82,6 +82,16 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 
 A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. Later queries discover fresh versions.
 
+### Collect table statistics
+
+StarRocks treats a Lance table as one unpartitioned table for statistics collection. To collect statistics for a join column, run the following statement.
+
+```sql
+ANALYZE TABLE lance_data.datasets.vectors(id);
+```
+
+The optimizer can use collected column statistics when estimating joins. When it needs a row count from metadata, it sums the live rows in the pinned dataset's fragments, excluding deleted rows. If the counts are unavailable, it uses a default estimate. Run `ANALYZE TABLE` again after large changes because column statistics are shared across versions of the same table.
+
 ## Deployment
 
 When upgrading, update the native reader on all BEs and CNs before upgrading the FE. Older readers reject fragment ranges. An older FE can still send a whole-dataset scan to a newer reader.
