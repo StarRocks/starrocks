@@ -71,16 +71,21 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 ## 查询行为和限制
 
 - 在 Warehouse 中放置多个 Lance 数据集，即可执行 Join、聚合、过滤和投影。Schema 在解析表时读取，不需要在 Catalog 参数中维护。
-- 每次表扫描使用一个覆盖数据集全部 Fragment 的 Scan Range。尚未实现 Fragment 级并行扫描或向 Lance 下推谓词。StarRocks 在解码后的行上计算 SQL 谓词。
+- 默认情况下，FE 为选定数据集版本中的每个 Fragment 生成一个 Scan Range。StarRocks 将这些 Scan Range 分配给可用的 BE 或 CN。空数据集不生成 Scan Range。
+- 如果数据集包含大量小 Fragment，可设置会话变量 `lance_scan_range_max_fragments` 以减少打开 Reader 的开销。该变量取正整数，默认为 `1`。例如，执行 `SET lance_scan_range_max_fragments = 4;` 后，10 个 Fragment 会分成 3 个 Scan Range，分别包含 4、4 和 2 个 Fragment。旧版本 Reader 会拒绝包含多个 Fragment 的 Scan Range，请在所有参与查询的 BE 和 CN 都支持分组后再将此值调大。
+- 可对比 `EXPLAIN` 中的 `Lance fragments` 和 `Lance scan ranges`，再通过 Query Profile 确认实际读取数据的节点。每个 Scan Range 由一个节点扫描，增大分组可能降低并行度。
+- StarRocks 在解码后的行上计算 SQL 谓词，暂不支持向 Lance 下推谓词。
 - 列裁剪会读取投影列和谓词所需的列。`COUNT(*)` 在存在标量列时保留一个标量列。
 - 支持 Arrow Large String 和 Large Binary，其类型从数据集 Schema 推断。无符号整数通过扩宽类型避免溢出：`uint8` → `SMALLINT`、`uint16` → `INT`、`uint32` → `BIGINT`、`uint64` → `DECIMAL(20,0)`。
 - 当 `enable_decimal_v3=false` 时，Decimal Schema 必须符合 DecimalV2 的范围：最多 18 位整数和 9 位小数。超出范围的 Schema（包括 `uint64`）会在扫描前被拒绝；请使用 DecimalV3 保留其完整取值范围。
 - 读取器支持标量值、日期、时间戳和列表。日期和时间戳保留 UTC 语义，包括 Unix Epoch 之前的小数时间值。不支持的 Schema 转换会导致查询失败，不会丢弃行。
-- Catalog 为只读。本地文件 URI 必须在 FE 和执行扫描的 BE 上以相同路径可访问。
+- Catalog 为只读。使用本地文件 URI 时，FE 和所有可参与扫描的 BE 或 CN 都必须能够通过相同路径访问同一份文件。
 
 同一查询中对同一个表的所有引用（包括自连接）使用一致的数据集版本。如果该版本已不可用，查询会失败。后续查询会发现新的版本。
 
 ## 部署
+
+升级时，请先更新所有 BE 和 CN 的原生读取器，再升级 FE。旧版读取器会拒绝按 Fragment 拆分的 Scan Range。新版读取器仍可处理旧版 FE 下发的整表扫描。
 
 Lance **默认关闭**。请在受支持的 Linux 主机上构建并部署启用了 Lance 的 FE 和 BE/CN 安装包：
 

@@ -17,6 +17,7 @@ package com.starrocks.connector.lance;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.starrocks.catalog.Column;
@@ -171,11 +172,35 @@ public class LanceMetadata implements ConnectorMetadata {
         JsonObject description = JsonParser.parseString(directory.describeTable(warehouse, storageOptions, name))
                 .getAsJsonObject();
         List<Column> columns = LanceApiConverter.fromSchema(description.getAsJsonObject("schema"));
-        if (!description.has("version") || description.get("version").getAsLong() <= 0) {
+        long version = readLong(description.get("version"), "dataset version");
+        if (version <= 0) {
             throw new StarRocksConnectorException("Lance metadata must include a positive dataset version");
         }
+        List<Long> fragmentIds = null;
+        if (description.has("fragmentIds")) {
+            JsonElement ids = description.get("fragmentIds");
+            if (!ids.isJsonArray()) {
+                throw new StarRocksConnectorException("Invalid Lance fragment list");
+            }
+            fragmentIds = new ArrayList<>(ids.getAsJsonArray().size());
+            for (JsonElement id : ids.getAsJsonArray()) {
+                fragmentIds.add(readLong(id, "fragment ID"));
+            }
+        }
         return new LanceTable(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalogName, rootDatabase, name,
-                columns, description.get("location").getAsString(), description.get("version").getAsLong(), cloudConfiguration);
+                columns, description.get("location").getAsString(), version, cloudConfiguration, fragmentIds);
+    }
+
+    private static long readLong(JsonElement value, String field) {
+        if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()) {
+            try {
+                // Gson's getAsLong can silently truncate a fractional or out-of-range ID.
+                return Long.parseLong(value.getAsString());
+            } catch (NumberFormatException ignored) {
+                // Do not include raw metadata in connector errors.
+            }
+        }
+        throw new StarRocksConnectorException("Invalid Lance %s", field);
     }
 
     @Override
