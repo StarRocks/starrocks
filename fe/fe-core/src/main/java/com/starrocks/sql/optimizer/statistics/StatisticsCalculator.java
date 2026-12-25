@@ -790,33 +790,31 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     private Void computeIcebergScanNode(Operator node, ExpressionContext context, Table table,
                                         Map<ColumnRefOperator, Column> colRefToColumnMetaMap) {
-        if (context.getStatistics() == null) {
-            String catalogName = table.getCatalogName();
-            TvrVersionRange version;
-            IcebergMORParams icebergMORParams;
-            if (node.isLogical()) {
-                version = ((LogicalIcebergScanOperator) node).getTvrVersionRange();
-                icebergMORParams = ((LogicalIcebergScanOperator) node).getMORParam();
-            } else {
-                version = ((PhysicalIcebergScanOperator) node).getTvrVersionRange();
-                icebergMORParams = ((PhysicalIcebergScanOperator) node).getMORParams();
-            }
+        String catalogName = table.getCatalogName();
+        TvrVersionRange version;
+        IcebergMORParams icebergMORParams;
+        if (node.isLogical()) {
+            version = ((LogicalIcebergScanOperator) node).getTvrVersionRange();
+            icebergMORParams = ((LogicalIcebergScanOperator) node).getMORParam();
+        } else {
+            version = ((PhysicalIcebergScanOperator) node).getTvrVersionRange();
+            icebergMORParams = ((PhysicalIcebergScanOperator) node).getMORParams();
+        }
 
-            Statistics statistics;
-            if (icebergMORParams == IcebergMORParams.EMPTY || icebergMORParams == IcebergMORParams.DATA_FILE_WITHOUT_EQ_DELETE) {
-                statistics = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                        optimizerContext, catalogName, table, colRefToColumnMetaMap, null,
-                        ScanStatisticsPredicates.estimated(table, node.getPredicate()), node.getLimit(), version);
-            } else {
-                statistics = StatisticsUtils.buildDefaultStatistics(colRefToColumnMetaMap.keySet());
-            }
+        Statistics statistics;
+        if (icebergMORParams == IcebergMORParams.EMPTY || icebergMORParams == IcebergMORParams.DATA_FILE_WITHOUT_EQ_DELETE) {
+            statistics = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
+                    optimizerContext, catalogName, table, colRefToColumnMetaMap, null,
+                    ScanStatisticsPredicates.estimated(table, node.getPredicate()), node.getLimit(), version);
+        } else {
+            statistics = StatisticsUtils.buildDefaultStatistics(colRefToColumnMetaMap.keySet());
+        }
 
-            context.setStatistics(statistics);
-            if (node.isLogical()) {
-                boolean hasUnknownColumns = statistics.getColumnStatistics().values().stream()
-                        .anyMatch(ColumnStatistic::isUnknown);
-                ((LogicalIcebergScanOperator) node).setHasUnknownColumn(hasUnknownColumns);
-            }
+        context.setStatistics(statistics);
+        if (node.isLogical()) {
+            boolean hasUnknownColumns = statistics.getColumnStatistics().values().stream()
+                    .anyMatch(ColumnStatistic::isUnknown);
+            ((LogicalIcebergScanOperator) node).setHasUnknownColumn(hasUnknownColumns);
         }
 
         return visitOperator(node, context);
@@ -834,19 +832,17 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     private Void computeDeltaLakeScanNode(Operator node, ExpressionContext context, Table table,
                                           Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
-        if (context.getStatistics() == null) {
-            String catalogName = table.getCatalogName();
-            Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                    optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
-                    ScanStatisticsPredicates.estimated(table, node.getPredicate()), node.getLimit(),
-                    TvrTableSnapshot.empty());
-            context.setStatistics(stats);
+        String catalogName = table.getCatalogName();
+        Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
+                optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
+                ScanStatisticsPredicates.estimated(table, node.getPredicate()), node.getLimit(),
+                TvrTableSnapshot.empty());
+        context.setStatistics(stats);
 
-            if (node.isLogical()) {
-                boolean hasUnknownColumns = stats.getColumnStatistics().values().stream()
-                        .anyMatch(ColumnStatistic::isUnknown);
-                ((LogicalDeltaLakeScanOperator) node).setHasUnknownColumn(hasUnknownColumns);
-            }
+        if (node.isLogical()) {
+            boolean hasUnknownColumns = stats.getColumnStatistics().values().stream()
+                    .anyMatch(ColumnStatistic::isUnknown);
+            ((LogicalDeltaLakeScanOperator) node).setHasUnknownColumn(hasUnknownColumns);
         }
 
         return visitOperator(node, context);
@@ -967,19 +963,17 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     private Void computePaimonScanNode(Operator node, ExpressionContext context, Table table,
                                        Map<ColumnRefOperator, Column> columnRefOperatorColumnMap,
                                        TvrVersionRange tvrVersionRange) {
-        if (context.getStatistics() == null) {
-            String catalogName = table.getCatalogName();
-            // the statistics predicate (function predicates replaced by their preimages), the one the estimate of
-            // the remaining conjuncts uses too
-            Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                    optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
-                    ScanStatisticsPredicates.estimated(table, node.getPredicate()), node.getLimit(), tvrVersionRange);
-            context.setStatistics(stats);
-            if (node.isLogical()) {
-                boolean hasUnknownColumns = stats.getColumnStatistics().values().stream()
-                        .anyMatch(ColumnStatistic::isUnknown);
-                ((LogicalPaimonScanOperator) node).setHasUnknownColumn(hasUnknownColumns);
-            }
+        String catalogName = table.getCatalogName();
+        // the statistics predicate (function predicates replaced by their preimages), the one the estimate of
+        // the remaining conjuncts uses too
+        Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
+                optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
+                ScanStatisticsPredicates.estimated(table, node.getPredicate()), node.getLimit(), tvrVersionRange);
+        context.setStatistics(stats);
+        if (node.isLogical()) {
+            boolean hasUnknownColumns = stats.getColumnStatistics().values().stream()
+                    .anyMatch(ColumnStatistic::isUnknown);
+            ((LogicalPaimonScanOperator) node).setHasUnknownColumn(hasUnknownColumns);
         }
 
         return visitOperator(node, context);
@@ -997,12 +991,10 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     private Void computeOdpsScanNode(Operator node, ExpressionContext context, Table table,
                                      Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
-        if (context.getStatistics() == null) {
-            String catalogName = table.getCatalogName();
-            Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                    optimizerContext, catalogName, table, columnRefOperatorColumnMap, null, node.getPredicate());
-            context.setStatistics(stats);
-        }
+        String catalogName = table.getCatalogName();
+        Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
+                optimizerContext, catalogName, table, columnRefOperatorColumnMap, null, node.getPredicate());
+        context.setStatistics(stats);
         return visitOperator(node, context);
     }
 
@@ -1046,12 +1038,10 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     private Void computeLanceScanNode(Operator node, ExpressionContext context, Table table,
                                       Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
-        if (context.getStatistics() == null) {
-            Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                    optimizerContext, table.getCatalogName(), table, columnRefOperatorColumnMap, null,
-                    node.getPredicate(), -1, TvrTableSnapshot.empty());
-            context.setStatistics(stats);
-        }
+        Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
+                optimizerContext, table.getCatalogName(), table, columnRefOperatorColumnMap, null,
+                node.getPredicate(), -1, TvrTableSnapshot.empty());
+        context.setStatistics(stats);
 
         return visitOperator(node, context);
     }
@@ -1068,17 +1058,15 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     private Void computeFlussScanNode(Operator node, ExpressionContext context, Table table,
                                       Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
-        if (context.getStatistics() == null) {
-            String catalogName = table.getCatalogName();
-            Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                    optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
-                    node.getPredicate(), node.getLimit(), TvrTableSnapshot.empty());
-            context.setStatistics(stats);
-            if (node.isLogical()) {
-                boolean hasUnknownColumns = stats.getColumnStatistics().values().stream()
-                        .anyMatch(ColumnStatistic::isUnknown);
-                ((LogicalFlussScanOperator) node).setHasUnknownColumn(hasUnknownColumns);
-            }
+        String catalogName = table.getCatalogName();
+        Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
+                optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
+                node.getPredicate(), node.getLimit(), TvrTableSnapshot.empty());
+        context.setStatistics(stats);
+        if (node.isLogical()) {
+            boolean hasUnknownColumns = stats.getColumnStatistics().values().stream()
+                    .anyMatch(ColumnStatistic::isUnknown);
+            ((LogicalFlussScanOperator) node).setHasUnknownColumn(hasUnknownColumns);
         }
 
         return visitOperator(node, context);

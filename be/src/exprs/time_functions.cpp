@@ -34,7 +34,6 @@
 typedef unsigned long ulong;
 #endif
 #endif
-#include "base/time/timezone_hsscan.h"
 #include "exprs/binary_function.h"
 #include "exprs/unary_function.h"
 #include "runtime/runtime_state.h"
@@ -295,8 +294,6 @@ StatusOr<ColumnPtr> TimeFunctions::convert_tz_general(FunctionContext* context, 
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_DATETIME> result(size);
-    TimezoneHsScan timezone_hsscan;
-    RETURN_IF_ERROR(timezone_hsscan.compile());
     for (int row = 0; row < size; ++row) {
         if (time_viewer.is_null(row) || from_str.is_null(row) || to_str.is_null(row)) {
             result.append_null();
@@ -321,14 +318,13 @@ StatusOr<ColumnPtr> TimeFunctions::convert_tz_general(FunctionContext* context, 
             continue;
         }
 
-        if (!ts_value.from_cctz_timezone(timezone_hsscan, from_format, ctz) ||
-            !ts_value.unix_timestamp(&timestamp, ctz)) {
+        if (!TimezoneUtils::find_cctz_time_zone(from_format, ctz) || !ts_value.unix_timestamp(&timestamp, ctz)) {
             result.append_null();
             continue;
         }
 
         DateTimeValue ts_value2;
-        if (!ts_value2.from_cctz_timezone(timezone_hsscan, to_format, ctz) ||
+        if (!TimezoneUtils::find_cctz_time_zone(to_format, ctz) ||
             !ts_value2.from_unixtime(timestamp, ts_value.microsecond(), ctz)) {
             result.append_null();
             continue;

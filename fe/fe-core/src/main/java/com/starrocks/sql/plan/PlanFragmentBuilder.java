@@ -3152,6 +3152,11 @@ public class PlanFragmentBuilder {
             }
             aggregationNode.setLocalLimit(node.getLocalLimit());
             aggregationNode.setStreamingPreaggregationMode(node.getNeededPreaggregationMode());
+            // A per-pipeline TopN without merge above the TopN local agg needs each group key once, so its forced
+            // pre-aggregation must keep the whole hash table. Every other forced pre-aggregation is merged by the
+            // parent aggregation and may be bounded in memory, unless the session turns the bound off.
+            aggregationNode.setBoundForcePreaggregation(!node.isTopNLocalAgg()
+                    && context.getConnectContext().getSessionVariable().isEnableBoundedForcePreaggregation());
             aggregationNode.setHasNullableGenerateChild();
             aggregationNode.computeStatistics(optExpr.getStatistics());
             aggregationNode.setGroupByMinMaxStats(node.getGroupByMinMaxStatistic());

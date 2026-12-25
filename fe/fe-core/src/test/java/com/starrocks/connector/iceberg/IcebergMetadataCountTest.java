@@ -477,6 +477,29 @@ public class IcebergMetadataCountTest {
     }
 
     @Test
+    public void testManifestOfAColumnAlsoBucketedIsDecidedByItsIdentityField() {
+        // identity and bucket fields on the same column: the conjunct is decided by the identity value alone, not
+        // by a projection onto the bucket field the one-value row leaves unset
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").bucket("tenant", 4).build();
+        org.apache.iceberg.Table table = create("identity_bucket", spec);
+        table.newFastAppend().appendFile(file(spec, tenantAndBucket(1), 7)).commit();
+        table.newFastAppend().appendFile(file(spec, tenantAndBucket(2), 9000)).commit();
+        IcebergTable icebergTable = icebergTable(table, "identity_bucket", Set.of("tenant"));
+        ScalarOperator predicate = tenant(BinaryType.EQ, 1);
+        Statistics statistics = count(icebergTable, predicate);
+        assertEquals(7, statistics.getOutputRowCount());
+        assertEquals(List.of(predicate), statistics.getAppliedConjuncts());
+        ScalarOperator in = new InPredicateOperator(false, TENANT, ConstantOperator.createInt(1),
+                ConstantOperator.createInt(2));
+        assertEquals(9007, count(icebergTable, in).getOutputRowCount());
+    }
+
+    private static String tenantAndBucket(int tenant) {
+        int bucket = org.apache.iceberg.transforms.Transforms.bucket(4).bind(Types.IntegerType.get()).apply(tenant);
+        return "tenant=" + tenant + "/tenant_bucket=" + bucket;
+    }
+
+    @Test
     public void testConjunctSomePartitionCannotDecideIsLeftWhole() {
         // files written before the table was partitioned have no tenant value: `tenant = 1` cannot be decided there
         PartitionSpec unpartitioned = PartitionSpec.unpartitioned();

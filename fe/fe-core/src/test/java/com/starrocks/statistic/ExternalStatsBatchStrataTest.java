@@ -142,6 +142,35 @@ public class ExternalStatsBatchStrataTest extends PlanTestNoneDBBase {
         Assertions.assertEquals("'a''b'", ExternalFullStatisticsCollectJob.partitionNameLiteral(t1, "a'b", Set.of()));
     }
 
+    // The name a query returns is the key its rows are stored under: it must parse back to the partition's name.
+    @Test
+    public void testPartitionNameWithBackslashAndApostrophe() {
+        Table t1 = table("partitioned_db", "t1");
+        List<String> names = List.of("date=C:\\tmp\\O'Brien", "date=x");
+        String literal = "'date=C:\\\\tmp\\\\O''Brien'";
+        String saved = Config.connector_table_analyze_collect_sql_shape;
+        try {
+            mockSizes(100, 100);
+            for (String shape : List.of("agg", "cte")) {
+                Config.connector_table_analyze_collect_sql_shape = shape;
+                // One partition per query, then both in one.
+                for (List<String> partitions : List.of(names.subList(0, 1), names)) {
+                    ExternalFullStatisticsCollectJob job =
+                            (ExternalFullStatisticsCollectJob) StatisticsCollectJobFactory
+                                    .buildExternalStatisticsCollectJob(CATALOG, db("partitioned_db"), t1, partitions,
+                                            columnsOf(t1), StatsConstants.AnalyzeType.FULL,
+                                            StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+                    job.prepareScanBudget(0, 0, 1_000_000, 1);
+                    List<ExternalFullStatisticsCollectJob.CollectTask> tasks = job.buildCollectSQLList(1);
+                    Assertions.assertEquals(partitions, tasks.get(0).getPartitionNames());
+                    assertContains(tasks.get(0).getSql(), literal, "`date` = 'C:\\\\tmp\\\\O''Brien'");
+                }
+            }
+        } finally {
+            Config.connector_table_analyze_collect_sql_shape = saved;
+        }
+    }
+
     @Test
     public void testBatchedIdentityPartitions() {
         for (String shape : List.of("agg", "cte")) {

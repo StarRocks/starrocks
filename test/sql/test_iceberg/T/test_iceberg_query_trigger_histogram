@@ -1,0 +1,57 @@
+-- name: test_iceberg_query_trigger_histogram @multi_fe @sequential
+-- With enable_connector_query_trigger_histogram on, a query that finds a predicate column without a histogram has one
+-- collected in the background. Only the leader collects: a query on another FE sends the column to the leader, and the
+-- histogram collected there is seen from every FE. k is skewed (90% of the rows are 7), u is nearly unique (no
+-- histogram: its most common values say nothing), n is never filtered on.
+function: create_catalog("ice_qth_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+create database ice_qth_${uuid0}.db_${uuid0} properties ("location" = "${storage_root}/test_iceberg_query_trigger_histogram/${uuid0}");
+create table ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} (k int, u int, n int);
+insert into ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} select if(i % 10 < 9, 7, i % 1000), i, i % 5 from table(generate_series(1, 20000)) s(i);
+
+-- The predicate columns are written to their storage in the background: wait for those of the query on the other FE.
+other_fe: sync;
+other_fe: select count(*) from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7 and u > 0;
+LOOP {
+  PROPERTY: {"timeout": 240, "interval": 3}
+  result=select count(distinct column_name) from _statistics_.external_predicate_columns where catalog_name = 'ice_qth_${uuid0}' and column_name in ('k', 'u');
+  CHECK: int(to_array(${result})[0][0]) >= 2
+} END LOOP
+
+-- off: no histogram
+analyze full table ice_qth_${uuid0}.db_${uuid0}.t_${uuid0};
+select count(*) from _statistics_.external_histogram_statistics where catalog_name = 'ice_qth_${uuid0}';
+
+-- on: the query on the other FE triggers it, after the ANALYZE dropped the cached statistics of every FE
+admin set frontend config ("enable_connector_query_trigger_histogram" = "true");
+analyze full table ice_qth_${uuid0}.db_${uuid0}.t_${uuid0};
+other_fe: select count(*) from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7 and u > 0;
+-- That FE may not have loaded the new column statistics yet, and a query without them asks for no histogram: query again.
+LOOP {
+  PROPERTY: {"timeout": 240, "interval": 3}
+  other_fe: select count(*) from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7 and u > 0;
+  result=select count(*) from _statistics_.external_histogram_statistics where catalog_name = 'ice_qth_${uuid0}';
+  CHECK: int(to_array(${result})[0][0]) >= 1
+} END LOOP
+select column_name from _statistics_.external_histogram_statistics where catalog_name = 'ice_qth_${uuid0}' order by column_name;
+
+-- The estimate of the skewed value follows its share of the rows (18000), not the uniform one (about 200), on both FEs:
+-- the other FE had cached that k has no histogram. An FE loads a histogram in the background, and the plan that starts
+-- the load does not have it yet, so wait for a plan that does.
+LOOP {
+  PROPERTY: {"timeout": 60, "interval": 2}
+  result=explain costs select * from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7;
+  CHECK: re.search("cardinality: 1[78][0-9][0-9][0-9]( |$|[^0-9])", str(${result})) != None
+} END LOOP
+LOOP {
+  PROPERTY: {"timeout": 60, "interval": 2}
+  other_fe: result=explain costs select * from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7;
+  CHECK: re.search("cardinality: 1[78][0-9][0-9][0-9]( |$|[^0-9])", str(${result})) != None
+} END LOOP
+
+CLEANUP {
+admin set frontend config ("enable_connector_query_trigger_histogram" = "false");
+drop table if exists ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} force;
+drop database if exists ice_qth_${uuid0}.db_${uuid0};
+drop catalog if exists ice_qth_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_query_trigger_histogram/${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+} END CLEANUP

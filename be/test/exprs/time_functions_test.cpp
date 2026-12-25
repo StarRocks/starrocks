@@ -2835,6 +2835,69 @@ TEST_F(TimeFunctionsTest, convertTzConstTest) {
                     .ok());
 }
 
+// An offset written as a time zone converts the same whether the zone is a constant or comes from a column.
+TEST_F(TimeFunctionsTest, convertTzOffsetZonesConstAndPerRow) {
+    // the zone and the time 2024-01-01 00:00:00 UTC shows in it, or no time when the zone is not valid
+    const std::vector<std::pair<std::string, std::optional<TimestampValue>>> cases{
+            {"+08:00", TimestampValue::create(2024, 1, 1, 8, 0, 0)},
+            {"+8:00", TimestampValue::create(2024, 1, 1, 8, 0, 0)},
+            {"-5:30", TimestampValue::create(2023, 12, 31, 18, 30, 0)},
+            {"GMT+08:00", TimestampValue::create(2024, 1, 1, 8, 0, 0)},
+            {"GMT+7", TimestampValue::create(2024, 1, 1, 7, 0, 0)},
+            {"UTC-12", TimestampValue::create(2023, 12, 31, 12, 0, 0)},
+            {"UTC+14", TimestampValue::create(2024, 1, 1, 14, 0, 0)},
+            {"UTC+5:45", TimestampValue::create(2024, 1, 1, 5, 45, 0)},
+            {"GMT+15", std::nullopt},
+            {"UTC-13", std::nullopt},
+            {"GMT+8:0", std::nullopt},
+    };
+    auto run = [](const std::string& zone, bool const_zones) {
+        auto tc = TimestampColumn::create();
+        tc->append(TimestampValue::create(2024, 1, 1, 0, 0, 0));
+        ColumnPtr from = ColumnHelper::create_const_column<TYPE_VARCHAR>("UTC", 1);
+        ColumnPtr to;
+        if (const_zones) {
+            to = ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(zone), 1);
+        } else {
+            auto from_col = BinaryColumn::create();
+            from_col->append(Slice("UTC"));
+            from = std::move(from_col);
+            auto to_col = BinaryColumn::create();
+            to_col->append(Slice(zone));
+            to = std::move(to_col);
+        }
+        Columns columns{std::move(tc), from, to};
+        FunctionUtils utils;
+        utils.get_fn_ctx()->set_constant_columns(columns);
+        if (const_zones) {
+            utils.get_fn_ctx()->_arg_types.emplace_back(TYPE_DATETIME);
+            utils.get_fn_ctx()->_arg_types.emplace_back(TYPE_VARCHAR);
+            utils.get_fn_ctx()->_arg_types.emplace_back(TYPE_VARCHAR);
+        }
+        EXPECT_TRUE(TimeFunctions::convert_tz_prepare(utils.get_fn_ctx(),
+                                                      FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                            .ok());
+        ColumnPtr result = TimeFunctions::convert_tz(utils.get_fn_ctx(), columns).value();
+        EXPECT_TRUE(
+                TimeFunctions::convert_tz_close(utils.get_fn_ctx(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
+        return result;
+    };
+    for (const auto& [zone, expected] : cases) {
+        for (bool const_zones : {true, false}) {
+            ColumnPtr result = run(zone, const_zones);
+            ASSERT_EQ(1, result->size()) << zone;
+            if (!expected.has_value()) {
+                EXPECT_TRUE(result->is_null(0)) << zone << " const=" << const_zones;
+                continue;
+            }
+            ASSERT_FALSE(result->is_null(0)) << zone << " const=" << const_zones;
+            auto datum = result->get(0);
+            EXPECT_EQ(*expected, datum.get_timestamp()) << zone << " const=" << const_zones;
+        }
+    }
+}
+
 // A conversion that leaves the DATETIME range (0000..9999) returns NULL instead of an invalid value.
 TEST_F(TimeFunctionsTest, convertTzOutOfRangeReturnsNull) {
     auto run = [](const Columns& columns, bool const_zones) {

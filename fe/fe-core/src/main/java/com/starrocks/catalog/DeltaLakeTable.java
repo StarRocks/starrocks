@@ -91,6 +91,11 @@ public class DeltaLakeTable extends Table {
     }
 
     @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    @Override
     public boolean supportsHistogramStatistics() {
         return true;
     }

@@ -25,7 +25,6 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import com.starrocks.catalog.Database;
-import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -113,7 +112,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
 
     private final String catalogName;
     // How this table's format is collected: snapshot pinning, file units, partition batching and predicates.
-    private final ExternalStatsCollectTraits collectTraits;
+    protected final ExternalStatsCollectTraits collectTraits;
     protected List<String> partitionNames;
     // Full partition list for the table, independent of which partitions this job actually scans data
     // for (`partitionNames`, which for a SAMPLE job is only the sampled subset). Defaults to
@@ -150,7 +149,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     protected Map<String, Double> sampleNdvEstimates = Collections.emptyMap();
     // Skip collecting statistics for default partition in iceberg table,
     // because we can not generate partition predicates for it.
-    private static final Set<String> DO_NOT_COLLECT_PARTITIONS = Set.of(ICEBERG_DEFAULT_PARTITION);
+    protected static final Set<String> DO_NOT_COLLECT_PARTITIONS = Set.of(ICEBERG_DEFAULT_PARTITION);
 
     // Conservative mirror of BE's primary_key_limit_size default (be/src/common/config.h) and its
     // per-field VARCHAR encoding overhead, used only to decide whether to log a warning below -
@@ -349,9 +348,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         LOG.info("[ExternalStats] table info | jobId={} catalog={} db={} table={} {}",
                 jobId, catalogName, db.getOriginName(), table.getName(), extendedInfo);
 
-        // A capped read is scaled back to the whole partition by its total row count, which Hive does not provide: the
-        // sampled count would be stored as the total. Its histograms only use shares, so those scans stay capped.
-        boolean capScans = !(table instanceof HiveTable);
+        boolean capScans = collectTraits.canCapCollectionScans();
         sessionVariable.setExternalStatsScanBytesCap(capScans ? scanBytesCap : 0);
         sessionVariable.setExternalStatsScanFilesCap(capScans ? scanFilesCap : 0);
         sessionVariable.setExternalStatsScanRowsCap(capScans ? scanRowsCap : 0);
@@ -1359,7 +1356,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
                     resolveNullValues(table))) + ")";
             predicates.add(predicate);
             caseExpr.append(" WHEN ").append(predicate).append(" THEN '")
-                    .append(StringEscapeUtils.escapeSql(partitionName)).append("'");
+                    .append(SqlUtils.escapeSqlString(partitionName)).append("'");
         }
         caseExpr.append(" END");
 
@@ -1512,7 +1509,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     // A partition name as a SQL string literal.
     @VisibleForTesting
     static String partitionNameLiteral(Table table, String partitionName, Collection<String> nullValues) {
-        return "'" + StringEscapeUtils.escapeSql(storedPartitionName(table, partitionName, nullValues)) + "'";
+        return "'" + SqlUtils.escapeSqlString(storedPartitionName(table, partitionName, nullValues)) + "'";
     }
 
     // Number of columns in one branch when a single partition is split into parallel aggregation branches.
@@ -1617,7 +1614,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
                         generatePartitionPredicates(partitionName, nullValues)) + ")";
                 predicates.add(predicate);
                 caseExpr.append(" WHEN ").append(predicate).append(" THEN '")
-                        .append(StringEscapeUtils.escapeSql(partitionName)).append("'");
+                        .append(SqlUtils.escapeSqlString(partitionName)).append("'");
             }
             caseExpr.append(" END");
             String where = " WHERE " + Joiner.on(" OR ").join(predicates);

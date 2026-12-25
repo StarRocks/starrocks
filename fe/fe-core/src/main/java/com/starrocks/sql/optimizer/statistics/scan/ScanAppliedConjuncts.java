@@ -21,8 +21,6 @@ import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
-import com.starrocks.sql.optimizer.operator.logical.LogicalHiveScanOperator;
-import com.starrocks.sql.optimizer.operator.logical.LogicalHudiScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
@@ -92,9 +90,10 @@ public final class ScanAppliedConjuncts {
                 && ((OlapTable) olapScan.getTable()).getPartitionInfo().isListPartition()) {
             Set<String> partitionColumns = partitionColumnNames(olapScan);
             return conjuncts.stream()
-                    .filter(conjunct -> ListPartitionPruner.canPruneWithConjunct(conjunct)
+                    .filter(conjunct -> olapScan.getFullyAppliedPartitionConjuncts().contains(conjunct)
+                            || (ListPartitionPruner.canPruneWithConjunct(conjunct)
                             && (isPartitionColumn(conjunct.getChild(0), partitionColumns)
-                            || isCompoundOnPartitionColumns(conjunct, olapScan.getTable().getPartitionColumnNames())))
+                            || isCompoundOnPartitionColumns(conjunct, olapScan.getTable().getPartitionColumnNames()))))
                     .toList();
         }
         return List.of();
@@ -266,23 +265,20 @@ public final class ScanAppliedConjuncts {
         return partitionColumns;
     }
 
-    // Whether operator is a scan whose conjuncts may be applied through their preimages: a Hive or Hudi logical scan.
+    // Whether operator is a logical scan whose conjuncts may be applied through their preimages.
     static boolean hasPreimagePieces(Operator operator) {
-        return operator instanceof LogicalHiveScanOperator || operator instanceof LogicalHudiScanOperator;
+        return operator instanceof LogicalScanOperator scan && scan.getTable().recordsPartitionPreimagePieces();
     }
 
     // The partition expression conjuncts (e.g. p * 2 IN (2, 4)) the scan's pruner applied exactly; they are not in the
     // column-op-constant shape the check above accepts, but the kept partitions hold exactly their rows all the same.
     static List<ScalarOperator> fullyAppliedPartitionConjuncts(Operator operator) {
-        if (!(operator instanceof LogicalScanOperator scan) || scan instanceof LogicalOlapScanOperator) {
-            return List.of();
-        }
-        return fullyAppliedPartitionConjuncts(scan);
+        return operator instanceof LogicalScanOperator scan ? fullyAppliedPartitionConjuncts(scan) : List.of();
     }
 
     private static List<ScalarOperator> fullyAppliedPartitionConjuncts(LogicalScanOperator scan) {
-        if (scan instanceof LogicalOlapScanOperator) {
-            return List.of();
+        if (scan instanceof LogicalOlapScanOperator olapScan) {
+            return olapScan.getFullyAppliedPartitionConjuncts();
         }
         try {
             ScanOperatorPredicates predicates = scan.getScanOperatorPredicates();

@@ -1233,6 +1233,10 @@ struct TAggregationNode {
 
   31: optional list<Exprs.TExpr> group_by_min_max
 
+  // FORCE_PREAGGREGATION may hand an over-budget hash table to the source and start a new one, so a group key can
+  // reach the parent more than once. False when the parent needs each key once (a per-pipeline TopN without merge).
+  32: optional bool bound_force_preaggregation = false
+
 }
 
 struct TRepeatNode {

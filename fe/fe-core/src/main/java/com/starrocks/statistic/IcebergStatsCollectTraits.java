@@ -35,6 +35,7 @@ import org.apache.logging.log4j.Logger;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 
 // Iceberg: partitions come from partition transforms of possibly several specs, the hidden file-path column names
 // a row's data file, and small partitions of one spec can be collected by one query.
@@ -108,6 +109,23 @@ class IcebergStatsCollectTraits extends ExternalStatsCollectTraits {
         return keyColumns;
     }
 
+    @Override
+    Map<String, Long> exactPartitionRowCounts(List<String> partitionNames) {
+        return ((IcebergPartitionTraits) IcebergPartitionTraits.build(icebergTable))
+                .getExactPartitionRowCounts(partitionNames);
+    }
+
+    // The identity fields of the read spec hold their source column's value as it is.
+    @Override
+    List<String> partitionValueColumns() {
+        PartitionSpec spec = icebergTable.getReadSpec();
+        List<String> columns = new ArrayList<>();
+        for (PartitionField field : spec.fields()) {
+            columns.add(field.transform().isIdentity() ? spec.schema().findColumnName(field.sourceId()) : null);
+        }
+        return columns;
+    }
+
     // Built from the partition's own spec and transforms; Iceberg marks a null partition value itself, so the
     // table's null values are not consulted.
     @Override
@@ -124,7 +142,10 @@ class IcebergStatsCollectTraits extends ExternalStatsCollectTraits {
         }
 
         Schema schema = spec.schema();
-        List<PartitionField> partitionFields = spec.fields();
+        // A format v1 table keeps a dropped partition field in the spec as a void one, and a partition name leaves it out
+        // (see PartitionUtil#convertIcebergPartitionToPartitionName).
+        List<PartitionField> partitionFields = spec.fields().stream()
+                .filter(field -> !field.transform().isVoid()).toList();
         List<String> partitionValues = PartitionUtil.toPartitionValues(partitionName);
         if (partitionValues.size() != partitionFields.size()) {
             throw new StarRocksConnectorException("Partition values size %s not match spec fields size %s in %s",
