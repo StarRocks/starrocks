@@ -185,6 +185,9 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
 
     private final List<Integer> scanStringColumns = Lists.newArrayList();
 
+    // renamed column -> source column, for projections of the form `key := ColumnRef(source)`
+    private final Map<Integer, Integer> projectionRenameSources = Maps.newHashMap();
+
     // For these columns we need to disable the associated rewrites.
     private final ColumnRefSet disableRewriteStringColumns = new ColumnRefSet();
 
@@ -609,6 +612,18 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         expressionStringRefCounter.put(col.getId(), counter);
     }
 
+    // A projection that only renames a string column (`22 := 81`, e.g. what an MV rewrite leaves above the scan)
+    // adds no work of its own: the uses of the new name are uses of the source column, so count them there too.
+    // Otherwise the source column looks unused, initContext drops it, and the renamed column goes with it.
+    private void increaseStringRefCounter(int id) {
+        Set<Integer> visited = Sets.newHashSet();
+        Integer cid = id;
+        while (cid != null && visited.add(cid) && expressionStringRefCounter.containsKey(cid)) {
+            expressionStringRefCounter.put(cid, expressionStringRefCounter.get(cid) + 1);
+            cid = projectionRenameSources.get(cid);
+        }
+    }
+
     private DecodeInfo collectImpl(OptExpression optExpression, OptExpression parent) {
         DecodeInfo context;
         if (optExpression.arity() == 1) {
@@ -645,11 +660,7 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
             List<Integer> columns = structManager.contains(c)
                     ? structManager.getFieldStringRefMap(c).values().stream().map(ColumnRefOperator::getId).toList()
                     : List.of(c);
-            columns.forEach(id -> {
-                if (expressionStringRefCounter.containsKey(id)) {
-                    expressionStringRefCounter.put(id, expressionStringRefCounter.get(id) + 1);
-                }
-            });
+            columns.forEach(this::increaseStringRefCounter);
         });
         allOperatorDecodeInfo.put(optExpression.getOp(), info);
         collectPredicate(optExpression.getOp(), info);
@@ -1652,6 +1663,9 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                         && supportLowCardinality(key.getType())) {
                     setDefineExpr(key, value, 0);
                     info.outputStringColumns.union(key.getId());
+                    if (value.isColumnRef() && ((ColumnRefOperator) value).getId() != key.getId()) {
+                        projectionRenameSources.put(key.getId(), ((ColumnRefOperator) value).getId());
+                    }
                 }
                 info.usedStringColumns.union(c);
             });
