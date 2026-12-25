@@ -16,7 +16,6 @@ package com.starrocks.load;
 
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
-import com.starrocks.catalog.PartitionNames;
 import com.starrocks.common.LoadException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.jmockit.Deencapsulation;
@@ -35,6 +34,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.LoadPlanner;
+import com.starrocks.sql.ast.PartitionNames;
 import com.starrocks.thrift.TFileFormatType;
 import com.starrocks.thrift.TFileType;
 import com.starrocks.thrift.TOlapTableIndexSchema;
@@ -89,7 +89,7 @@ public class LoadPlannerSchemaChangeTest {
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB_NAME);
         OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
                 .getTable(db.getFullName(), "t");
-        long schemaIdBefore = table.getIndexMetaByMetaId(table.getBaseIndexMetaId()).getSchemaId();
+        long schemaIdBefore = table.getIndexMetaByIndexId(table.getBaseIndexId()).getSchemaId();
 
         // Pause the planner after it built the load's slots, before it plans the scan and the sink.
         AtomicReference<Thread> plannerThread = new AtomicReference<>();
