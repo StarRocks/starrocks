@@ -78,7 +78,15 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 - Scalar values, dates, timestamps, and lists are supported by the reader. Dates and timestamps retain UTC semantics, including fractional values before the Unix epoch. Unsupported schema conversions fail the query instead of dropping rows.
 - The catalog is read-only. Local file URIs must be accessible at the same path on the FE and the BE selected for the scan.
 
-A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. Later queries discover fresh versions.
+A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. By default, later queries discover fresh versions.
+
+### Reuse directory snapshots on the FE
+
+Set the catalog property `lance.fe.snapshot_cache.enabled` to `true` to reuse a dataset's schema, location and version across queries. This is disabled by default. Table listings are still resolved per query. Each FE keeps its own cache for each catalog.
+
+After `lance.fe.snapshot_cache.refresh_interval_sec` (default 60), a read can return the cached version while triggering an asynchronous refresh. After `lance.fe.snapshot_cache.ttl_sec` (default 600), a read must load a new snapshot. Set the TTL above the refresh interval and below the version retention period. The estimated cache size is bounded by `lance.fe.snapshot_cache.max_bytes` (default 268435456).
+
+Use `REFRESH EXTERNAL TABLE lance_data.datasets.vectors` to refresh a whole table for subsequent queries. An existing query keeps its original version. Avoid replacing a dataset in place while an older version is cached.
 
 ## Deployment
 
