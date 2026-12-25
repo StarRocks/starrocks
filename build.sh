@@ -157,7 +157,8 @@ Usage: $0 <options>
                         build Frontend and Backend without Kudu support
      --without-connector-mysql
                         build Backend without the MySQL connector
-     --with-connector-lance   enable the Lance connector (requires the Lance thirdparty package)
+     --with-connector-lance
+                        enable the Lance connector (requires the Lance thirdparty package)
      --without-connector-lance
                         build Backend without the Lance connector
      --with-dynamic     build Backend with dynamic linking of individual StarRocks modules (developer option)
@@ -723,7 +724,7 @@ if [ ${BUILD_BE} -eq 1 ] || [ ${BUILD_FORMAT_LIB} -eq 1 ] ; then
         echo "Build Java Extensions"
         cd ${STARROCKS_HOME}/java-extensions
         if [ ${CLEAN} -eq 1 ]; then
-            ${MVN_CMD} $addon_mvn_opts "${java_ext_mvn_opts[@]}" clean
+            ${MVN_CMD} clean
         fi
         ${MVN_CMD} $addon_mvn_opts "${java_ext_mvn_opts[@]}" package -DskipTests -T ${PARALLEL}
         cd ${STARROCKS_HOME}
