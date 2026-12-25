@@ -15,6 +15,7 @@
 package com.starrocks.planner;
 
 import com.google.common.base.MoreObjects;
+import com.google.common.primitives.Longs;
 import com.starrocks.catalog.LanceTable;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.plan.HDFSScanNodePredicates;
@@ -84,15 +85,25 @@ public class LanceScanNode extends ScanNode {
     public void setupScanRangeLocations() {
         incrementalRangeConsumed = false;
         scanRangeLocationsList.clear();
-        // Worker discovery belongs to scheduling, after query queue admission.
+        // Only a legacy metadata extension can omit the fragment list. A known empty snapshot
+        // has no ranges. All ranges share the version and URI in the table descriptor.
+        if (!lanceTable.hasFragmentMetadata()) {
+            addScanRange(null);
+            return;
+        }
+        for (long fragmentId : lanceTable.getFragmentIds()) {
+            addScanRange(fragmentId);
+        }
+    }
 
+    private void addScanRange(Long fragmentId) {
         TScanRangeLocations scanRangeLocations = new TScanRangeLocations();
-
         THdfsScanRange hdfsScanRange = new THdfsScanRange();
         hdfsScanRange.setFull_path(lanceTable.getUri());
-        // The reader takes its dataset URI from TLanceTable; full_path identifies the range to the scheduler.
-        // A single range scans the entire dataset, including every fragment.
-        // Leave split_info unset until fragment enumeration and reader splitting are implemented.
+        if (fragmentId != null) {
+            // Older Lance readers reject nonempty split metadata instead of reading the whole table.
+            hdfsScanRange.setLance_split_info(Longs.toByteArray(fragmentId));
+        }
         // A nonzero sentinel makes pre-Lance BEs reach Hive's table-type validation
         // and fail explicitly instead of treating this dataset as an empty file.
         // The Lance reader does not use these byte lengths.
@@ -115,6 +126,9 @@ public class LanceScanNode extends ScanNode {
         StringBuilder output = new StringBuilder();
 
         output.append(prefix).append("TABLE: ").append(lanceTable.getName()).append("\n");
+        if (lanceTable.hasFragmentMetadata()) {
+            output.append(prefix).append("Lance fragments: ").append(lanceTable.getFragmentIds().size()).append("\n");
+        }
 
         if (null != sortColumn) {
             output.append(prefix).append("SORT COLUMN: ").append(sortColumn).append("\n");

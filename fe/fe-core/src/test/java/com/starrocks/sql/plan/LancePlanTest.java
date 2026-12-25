@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -72,7 +73,7 @@ public class LancePlanTest extends PlanTestBase {
                 new Column("embedding", LanceApiConverter.parseType("fixed_size_list<float32, 128>"))
         );
         LanceTable table = new LanceTable(20001, catalogName, "db1", "vectors_table",
-                columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration());
+                columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration(), List.of(0L, 2L, 9L));
         metadata.addTable("db1", table);
         metadata.addTable("db1", new LanceTable(20002, catalogName, "db1", "events",
                 columns, "s3://bucket/events", 0, metadata.getCloudConfiguration()));
@@ -114,15 +115,13 @@ public class LancePlanTest extends PlanTestBase {
         assertContains(plan, "LanceScanNode");
         assertContains(plan, "TABLE: vectors_table");
 
-        // A single whole-dataset range reads every fragment; the dataset URI is in the table descriptor.
-        com.starrocks.common.Pair<String, com.starrocks.qe.DefaultCoordinator> pair =
-                com.starrocks.utframe.UtFrameUtils.getPlanAndStartScheduling(connectContext, sql);
-        java.util.List<com.starrocks.thrift.TScanRangeParams> tScanRangeLocationsList =
-                collectAllScanRangeParams(pair.second);
-        org.junit.jupiter.api.Assertions.assertFalse(tScanRangeLocationsList.isEmpty());
-        com.starrocks.thrift.THdfsScanRange hdfsScanRange = tScanRangeLocationsList.get(0).scan_range.hdfs_scan_range;
-        org.junit.jupiter.api.Assertions.assertFalse(hdfsScanRange.isSetDeprecated_use_lance_jni_reader());
-        org.junit.jupiter.api.Assertions.assertFalse(hdfsScanRange.isSetLance_split_info());
+        assertContains(plan, "Lance fragments: 3");
+        var pair = com.starrocks.utframe.UtFrameUtils.getPlanAndStartScheduling(connectContext, sql);
+        List<Long> ids = collectAllScanRangeParams(pair.second).stream()
+                .map(params -> params.scan_range.hdfs_scan_range)
+                .map(range -> ByteBuffer.wrap(range.getLance_split_info()).getLong())
+                .sorted().toList();
+        Assertions.assertEquals(List.of(0L, 2L, 9L), ids);
     }
 
     @Test
@@ -160,6 +159,7 @@ public class LancePlanTest extends PlanTestBase {
         for (com.starrocks.planner.ScanNode scan : plan.getScanNodes()) {
             LanceTable table = (LanceTable) scan.getDesc().getTable();
             Assertions.assertEquals(7, table.getDatasetVersion());
+            Assertions.assertEquals(3, scan.getScanRangeLocations(0).size());
         }
         List<com.starrocks.thrift.TTableDescriptor> tables = plan.getDescTbl().toThrift().getTableDescriptors();
         Assertions.assertEquals(1, tables.size());
