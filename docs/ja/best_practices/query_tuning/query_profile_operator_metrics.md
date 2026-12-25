@@ -297,19 +297,19 @@ OLAP_SCANオペレーターに似ていますが、Iceberg/Hive/Hudi/Deltaなど
 | ChannelNum | チャネル数。通常、チャネル数は受信者数と同じです。 |
 | DestFragments | 宛先FragmentInstanceIDのリスト。 |
 | DestID | 宛先ノードID。 |
-| PartType | データ分散モード。UNPARTITIONED、RANDOM、HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED、および CONNECTOR_SINK_SKEW_HASH_PARTITIONED が含まれます。 |
+| PartType | データ分散モード。UNPARTITIONED、RANDOM、HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED、および ADAPTIVE_HASH_PARTITIONED が含まれます。 |
 | SerializeChunkTime | チャンクのシリアライズにかかった時間。 |
 | SerializedBytes | シリアライズされたデータのサイズ。 |
-| ShuffleChunkAppendCounter | PartType が HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED、または CONNECTOR_SINK_SKEW_HASH_PARTITIONED の場合のチャンクアペンド操作の回数。 |
-| ShuffleChunkAppendTime | PartType が HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED、または CONNECTOR_SINK_SKEW_HASH_PARTITIONED の場合のチャンクアペンド操作にかかった時間。 |
-| ShuffleHashTime | PartType が HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED、または CONNECTOR_SINK_SKEW_HASH_PARTITIONED の場合のハッシュ計算にかかった時間。 |
+| ShuffleChunkAppendCounter | PartType が HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED、または ADAPTIVE_HASH_PARTITIONED の場合のチャンクアペンド操作の回数。 |
+| ShuffleChunkAppendTime | PartType が HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED、または ADAPTIVE_HASH_PARTITIONED の場合のチャンクアペンド操作にかかった時間。 |
+| ShuffleHashTime | PartType が HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED、または ADAPTIVE_HASH_PARTITIONED の場合のハッシュ計算にかかった時間。 |
 | RequestSent | 送信されたデータパケット数。 |
 | RequestUnsent | 未送信のデータパケット数。ショートサーキットロジックがある場合にゼロ以外になります。それ以外はゼロです。 |
 | BytesSent | 送信されたデータのサイズ。 |
 | BytesUnsent | 未送信データのサイズ。ショートサーキットロジックがある場合にゼロ以外になります。それ以外はゼロです。 |
 | BytesPassThrough | 宛先ノードが現在のノードである場合、データはネットワーク経由で転送されません。これをパススルーデータと呼びます。このメトリックはそのパススルーデータのサイズを示します。パススルーは`enable_exchange_pass_through`によって制御されます。 |
 | PassThroughBufferPeakMemoryUsage | パススルーバッファのピークメモリ使用量。 |
-| ShuffleChunkBufferNum | PartType が HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED、または CONNECTOR_SINK_SKEW_HASH_PARTITIONED の場合に、Sink が宛先の Pipeline Driver ごとにデータをバッファリングするために割り当てた Partial Chunk の数。Partial Chunk が解放されて再割り当てされると、宛先 Driver の数を超えます。 |
+| ShuffleChunkBufferNum | PartType が HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED、または ADAPTIVE_HASH_PARTITIONED の場合に、Sink が宛先の Pipeline Driver ごとにデータをバッファリングするために割り当てた Partial Chunk の数。Partial Chunk が解放されて再割り当てされると、宛先 Driver の数を超えます。 |
 | ShuffleChunkBufferPeakMemoryUsage | これらの Partial Chunk が保持するメモリのピーク値。Partial Chunk はいっぱいになってから送信されるため、宛先が多く、DOP が高く、行が広い場合は Sink の入力全体に近づくことがあります。BE 設定項目 `exchange_sink_buffer_flush_threshold_bytes` によって制限されます。 |
 | ShuffleBufferFlushCount | Partial Chunk のメモリが `exchange_sink_buffer_flush_threshold_bytes` を超え、いっぱいになる前に送信された回数。 |
 | ShuffleBufferFlushRows | この早期送信で送信された行数。 |
@@ -334,11 +334,11 @@ OLAP_SCANオペレーターに似ていますが、Iceberg/Hive/Hudi/Deltaなど
 | OverallTime | 転送プロセス全体の合計時間。つまり、最初のデータパケットの送信から最後のデータパケットの正常受信確認までの時間。 |
 | RpcAvgTime | RPCの平均時間。 |
 | RpcCount | RPCの総数。 |
-| SkewRebalancePassCount | スキューパーティションリバランサーが `connector_sink_skew_rebalance_min_data_processed` を超えた後に実際に実行したリバランスパスの回数。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
-| SkewRebalanceSpreadEvents | リバランサーがホットな論理パーティションに追加のダウンストリームタスクを割り当てた回数。均一なワークロードでは 0 のままになります。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
-| SkewRebalanceMaxAssignedTasks | 単一の論理パーティションに割り当てられたダウンストリームタスクの最大数。分散が発生していない場合は 1 です。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
-| SkewRebalanceSpreadPartitionCount | 複数のダウンストリームタスクに分散された一意の論理パーティション数。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
-| SkewRebalanceDataProcessed | BE 内で共有されるリバランサーがすべてのローカルシンクドライバから観測した累積データ量（バイト単位）。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
+| SkewRebalancePassCount | スキューパーティションリバランサーが `connector_sink_skew_rebalance_min_data_processed` を超えた後に実際に実行したリバランスパスの回数。PartType が ADAPTIVE_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
+| SkewRebalanceSpreadEvents | リバランサーがホットな論理パーティションに追加のダウンストリームタスクを割り当てた回数。均一なワークロードでは 0 のままになります。PartType が ADAPTIVE_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
+| SkewRebalanceMaxAssignedTasks | 単一の論理パーティションに割り当てられたダウンストリームタスクの最大数。分散が発生していない場合は 1 です。PartType が ADAPTIVE_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
+| SkewRebalanceSpreadPartitionCount | 複数のダウンストリームタスクに分散された一意の論理パーティション数。PartType が ADAPTIVE_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
+| SkewRebalanceDataProcessed | BE 内で共有されるリバランサーがすべてのローカルシンクドライバから観測した累積データ量（バイト単位）。PartType が ADAPTIVE_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
 
 #### エクスチェンジソースオペレーター
 

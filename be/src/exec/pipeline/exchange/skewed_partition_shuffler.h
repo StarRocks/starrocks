@@ -56,11 +56,6 @@ public:
     SharedSkewedPartitionRebalancer(int32_t task_count, int64_t min_partition_rebalance_bytes,
                                     int64_t min_global_rebalance_bytes, CanScaleTaskFn can_scale_task_fn = nullptr);
 
-    // Builds a shared rebalancer from the current mutable BE configs, clamping
-    // non-positive values to at least 1 byte.
-    static std::shared_ptr<SharedSkewedPartitionRebalancer> create_from_config(
-            int32_t task_count, CanScaleTaskFn can_scale_task_fn = nullptr);
-
     int32_t task_count() const { return _task_count; }
     int64_t min_global_rebalance_bytes() const { return _rebalancer.min_global_rebalance_bytes(); }
 

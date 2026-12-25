@@ -332,4 +332,53 @@ TEST(SkewedPartitionShufflerTest, MultiPartitionChunkSparseScratchReset) {
     EXPECT_EQ(shuffler.shared_rebalancer()->metrics().spread_partition_count, 1);
 }
 
+TEST(SkewedPartitionShufflerTest, SmallPartitionSharingLogicalBucketWithHotPartition) {
+    // Two distinct raw 32-bit hashes colliding in the lower 12 bits (logical bucket 5 -> initial channel 1):
+    // correctness is unaffected, and because rebalancing operates at logical-bucket granularity,
+    // the colliding small partition also spreads across the bucket's expanded channels while a
+    // non-colliding cold partition (bucket 6 -> channel 2) stays pinned to a single channel.
+    constexpr uint32_t kHotHash = 0x00001005U;
+    constexpr uint32_t kCollidingColdHash = 0x12345005U;
+    constexpr uint32_t kOtherColdHash = 0x00000006U;
+    static_assert((kHotHash & 4095U) == 5U && (kCollidingColdHash & 4095U) == 5U);
+    static_assert((kOtherColdHash & 4095U) == 6U);
+
+    SkewedPartitionShuffler shuffler(4, 120 * kMB, 200 * kMB);
+    constexpr size_t kHotRows = 980;
+    constexpr size_t kCollidingColdRows = 10;
+    constexpr size_t kOtherColdRows = 10;
+    constexpr size_t kTotalRows = kHotRows + kCollidingColdRows + kOtherColdRows;
+
+    std::vector<uint32_t> hashes;
+    hashes.reserve(kTotalRows);
+    hashes.insert(hashes.end(), kHotRows, kHotHash);
+    hashes.insert(hashes.end(), kCollidingColdRows, kCollidingColdHash);
+    hashes.insert(hashes.end(), kOtherColdRows, kOtherColdHash);
+    std::vector<uint32_t> channel_ids(kTotalRows, 0);
+
+    // Chunk 1 crosses 200 MB -> logical bucket 5 spreads from [1] to [1, 2]; bucket 6 stays [2].
+    shuffler.exchange_shuffle(channel_ids, hashes, kTotalRows, 200 * kMB);
+    for (size_t i = 0; i < kHotRows + kCollidingColdRows; ++i) {
+        EXPECT_EQ(channel_ids[i], 1U);
+    }
+    for (size_t i = kHotRows + kCollidingColdRows; i < kTotalRows; ++i) {
+        EXPECT_EQ(channel_ids[i], 2U);
+    }
+
+    // Subsequent chunks containing only the colliding small partition and the non-colliding cold partition:
+    // the colliding small partition rotates across bucket 5's 2 channels, while bucket 6 remains pinned.
+    std::vector<uint32_t> small_only_hashes = {kCollidingColdHash, kCollidingColdHash, kOtherColdHash};
+    std::vector<uint32_t> small_only_channels(small_only_hashes.size(), 0);
+    std::set<uint32_t> colliding_cold_channels;
+    for (int c = 0; c < 4; ++c) {
+        shuffler.exchange_shuffle(small_only_channels, small_only_hashes, small_only_hashes.size(), 1 * kMB);
+        EXPECT_LT(small_only_channels[0], 4U);
+        EXPECT_EQ(small_only_channels[0], small_only_channels[1]);
+        colliding_cold_channels.insert(small_only_channels[0]);
+        EXPECT_EQ(small_only_channels[2], 2U);
+    }
+    EXPECT_EQ(colliding_cold_channels.size(), 2U);
+    EXPECT_EQ(shuffler.shared_rebalancer()->metrics().spread_partition_count, 1);
+}
+
 } // namespace starrocks::pipeline

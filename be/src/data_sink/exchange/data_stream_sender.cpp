@@ -384,7 +384,7 @@ DataStreamSender::DataStreamSender(RuntimeState* state, int sender_id, const TDa
            sink.output_partition.type == TPartitionType::RANDOM ||
            sink.output_partition.type == TPartitionType::RANGE_PARTITIONED ||
            sink.output_partition.type == TPartitionType::BUCKET_SHUFFLE_HASH_PARTITIONED ||
-           sink.output_partition.type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED);
+           sink.output_partition.type == TPartitionType::ADAPTIVE_HASH_PARTITIONED);
     // TODO: use something like google3's linked_ptr here (std::unique_ptr isn't copyable
 
     std::map<int64_t, int64_t> fragment_id_to_channel_index;
@@ -412,7 +412,7 @@ Status DataStreamSender::init(const TDataSink& tsink, RuntimeState* state) {
     const TDataStreamSink& t_stream_sink = tsink.stream_sink;
     if (_part_type == TPartitionType::HASH_PARTITIONED ||
         _part_type == TPartitionType::BUCKET_SHUFFLE_HASH_PARTITIONED ||
-        _part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED) {
+        _part_type == TPartitionType::ADAPTIVE_HASH_PARTITIONED) {
         RETURN_IF_ERROR(ExprFactory::create_expr_trees(_pool, t_stream_sink.output_partition.partition_exprs,
                                                        &_partition_expr_ctxs, state));
     } else if (_part_type == TPartitionType::RANGE_PARTITIONED) {
@@ -457,7 +457,7 @@ Status DataStreamSender::prepare(RuntimeState* state) {
 
     if (_part_type == TPartitionType::HASH_PARTITIONED ||
         _part_type == TPartitionType::BUCKET_SHUFFLE_HASH_PARTITIONED ||
-        _part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED) {
+        _part_type == TPartitionType::ADAPTIVE_HASH_PARTITIONED) {
         RETURN_IF_ERROR(ExprExecutor::prepare(_partition_expr_ctxs, state));
     }
 
@@ -541,8 +541,8 @@ Status DataStreamSender::send_chunk(RuntimeState* state, Chunk* chunk) {
         if (real_sent) {
             _current_channel_idx = (_current_channel_idx + 1) % _channels.size();
         }
-    } else if (_part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED) {
-        return Status::NotSupported("CONNECTOR_SINK_SKEW_HASH_PARTITIONED is only supported in the pipeline engine");
+    } else if (_part_type == TPartitionType::ADAPTIVE_HASH_PARTITIONED) {
+        return Status::NotSupported("ADAPTIVE_HASH_PARTITIONED is only supported in the pipeline engine");
     } else if (_part_type == TPartitionType::HASH_PARTITIONED ||
                _part_type == TPartitionType::BUCKET_SHUFFLE_HASH_PARTITIONED) {
         SCOPED_TIMER(_shuffle_dispatch_timer);

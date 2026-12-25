@@ -281,4 +281,51 @@ TEST(SkewedPartitionRebalancerTest, CyclicTieBreakSpreadsDistinctPartitionsAcros
     EXPECT_EQ(non_tied.partition_assignments()[0], (std::vector<int32_t>{0, 2}));
 }
 
+TEST(SkewedPartitionRebalancerTest, PartitionClusteredSourceBaselineAndBackpressureGate) {
+    // Model a partition-clustered source (e.g., scanning partitioned source files one partition
+    // after another) across 8 independent senders and 8 targets where every partition is uniform (1 GB).
+    constexpr int32_t kTasks = 8;
+    constexpr int32_t kSenders = 8;
+    constexpr int32_t kPartitionsPerSender = 2;
+    constexpr int32_t kChunksPerPartition = 5; // 5 * 200 MB = 1 GB per partition
+
+    // 1) Baseline without a backpressure callback (CanScaleTaskFn == nullptr):
+    // Within each 200 MB window a single sender sees only the partition it is currently scanning,
+    // so local skewness is 100% and each 1 GB partition spreads across multiple targets.
+    int64_t ungated_total_spreads = 0;
+    for (int32_t s = 0; s < kSenders; ++s) {
+        SkewedPartitionRebalancer sender(kTasks, 120 * kMB, 200 * kMB);
+        for (int32_t local_p = 0; local_p < kPartitionsPerSender; ++local_p) {
+            const uint32_t partition_id = static_cast<uint32_t>(s + local_p * kSenders);
+            for (int32_t c = 0; c < kChunksPerPartition; ++c) {
+                sender.add_partition_bytes(partition_id, 200 * kMB);
+                sender.add_data_processed(200 * kMB);
+                sender.rebalance();
+            }
+            // Each 1 GB clustered partition spreads past its initial single task.
+            EXPECT_GT(sender.partition_assignments()[partition_id].size(), 1U);
+        }
+        ungated_total_spreads += sender.spread_events_count();
+    }
+    EXPECT_GT(ungated_total_spreads, 0);
+
+    // 2) With a backpressure predicate indicating targets are not congested (returns false):
+    // Even under partition-clustered input, zero unnecessary spreads occur and every partition
+    // remains pinned to its initial single target.
+    for (int32_t s = 0; s < kSenders; ++s) {
+        SkewedPartitionRebalancer sender(kTasks, 120 * kMB, 200 * kMB);
+        for (int32_t local_p = 0; local_p < kPartitionsPerSender; ++local_p) {
+            const uint32_t partition_id = static_cast<uint32_t>(s + local_p * kSenders);
+            for (int32_t c = 0; c < kChunksPerPartition; ++c) {
+                sender.add_partition_bytes(partition_id, 200 * kMB);
+                sender.add_data_processed(200 * kMB);
+                EXPECT_FALSE(sender.rebalance([](int32_t /*task_id*/) { return false; }));
+            }
+            EXPECT_EQ(sender.partition_assignments()[partition_id].size(), 1U);
+        }
+        EXPECT_EQ(sender.spread_events_count(), 0);
+        EXPECT_EQ(sender.max_assigned_tasks(), 1);
+    }
+}
+
 } // namespace starrocks::pipeline

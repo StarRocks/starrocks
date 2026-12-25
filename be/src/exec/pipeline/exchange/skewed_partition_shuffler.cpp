@@ -20,7 +20,6 @@
 #include <limits>
 #include <utility>
 
-#include "common/config_connector_sink_fwd.h"
 #include "common/runtime_profile.h"
 
 namespace starrocks::pipeline {
@@ -45,14 +44,6 @@ SharedSkewedPartitionRebalancer::SharedSkewedPartitionRebalancer(int32_t task_co
           _can_scale_task_fn(std::move(can_scale_task_fn)),
           _rebalancer(_task_count, min_partition_rebalance_bytes, min_global_rebalance_bytes),
           _snapshot(_build_snapshot_locked()) {}
-
-std::shared_ptr<SharedSkewedPartitionRebalancer> SharedSkewedPartitionRebalancer::create_from_config(
-        int32_t task_count, CanScaleTaskFn can_scale_task_fn) {
-    return std::make_shared<SharedSkewedPartitionRebalancer>(
-            task_count, std::max<int64_t>(1, config::connector_sink_skew_rebalance_min_partition_data_processed),
-            std::max<int64_t>(1, config::connector_sink_skew_rebalance_min_data_processed),
-            std::move(can_scale_task_fn));
-}
 
 std::shared_ptr<const SharedSkewedPartitionRebalancer::AssignmentSnapshot>
 SharedSkewedPartitionRebalancer::_build_snapshot_locked() const {

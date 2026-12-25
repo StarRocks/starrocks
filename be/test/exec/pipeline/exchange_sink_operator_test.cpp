@@ -1151,7 +1151,7 @@ TEST_F(ExchangeSinkOperatorTest, connector_sink_skew_hash_rebalance_shared_acros
     DeferOp cleanup([&] { _fragment_context->destroy_pass_through_chunk_buffer(); });
 
     auto factory = std::make_shared<ExchangeSinkOperatorFactory>(
-            0, 0, sink_buffer, TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED, dests,
+            0, 0, sink_buffer, TPartitionType::ADAPTIVE_HASH_PARTITIONED, dests,
             /*is_pipeline_level_shuffle*/ false, /*num_shuffles_per_channel*/ 1,
             /*sender_id*/ 0, /*dest_node_id*/ 0, partition_exprs,
             /*enable_exchange_pass_through*/ false, /*enable_exchange_perf*/ false, _fragment_context.get(),
@@ -1262,7 +1262,7 @@ TEST_F(ExchangeSinkOperatorTest, connector_sink_skew_hash_single_destination_ski
     DeferOp cleanup([&] { _fragment_context->destroy_pass_through_chunk_buffer(); });
 
     auto factory = std::make_shared<ExchangeSinkOperatorFactory>(
-            0, 0, sink_buffer, TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED, dests,
+            0, 0, sink_buffer, TPartitionType::ADAPTIVE_HASH_PARTITIONED, dests,
             /*is_pipeline_level_shuffle*/ false, /*num_shuffles_per_channel*/ 1,
             /*sender_id*/ 0, /*dest_node_id*/ 0, partition_exprs,
             /*enable_exchange_pass_through*/ false, /*enable_exchange_perf*/ true, _fragment_context.get(),
@@ -1323,7 +1323,7 @@ TEST_F(ExchangeSinkOperatorTest, connector_sink_skew_hash_early_driver0_close_pr
     DeferOp cleanup([&] { _fragment_context->destroy_pass_through_chunk_buffer(); });
 
     auto factory = std::make_shared<ExchangeSinkOperatorFactory>(
-            0, 0, sink_buffer, TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED, dests,
+            0, 0, sink_buffer, TPartitionType::ADAPTIVE_HASH_PARTITIONED, dests,
             /*is_pipeline_level_shuffle*/ false, /*num_shuffles_per_channel*/ 1,
             /*sender_id*/ 0, /*dest_node_id*/ 0, partition_exprs,
             /*enable_exchange_pass_through*/ false, /*enable_exchange_perf*/ false, _fragment_context.get(),

@@ -963,8 +963,8 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Int64
 - 単位: バイト
 - 変更可能: はい
-- 説明: コネクタシンクのスキューパーティションリバランサー（SkewedPartitionRebalancer）におけるリバランスパス間のグローバルバイト閾値。前回のリバランスパス以降、BE 上で累積処理されたデータ量がこの閾値（実行時の実効値は `connector_sink_skew_rebalance_min_partition_data_processed` 以上）に達した場合にのみ次のリバランスチェックを実行します。この閾値を超えるとチェックがトリガーされますが、個別パーティションを拡張するかどうかは `connector_sink_skew_rebalance_min_partition_data_processed` およびタスク間のスキュー度によって決定されます。デフォルトは 200 MB です。FE プランが `CONNECTOR_SINK_SKEW_HASH_PARTITIONED` を指定した場合にのみ有効になります。
-- 導入バージョン: v4.2.1
+- 説明: コネクタシンクのスキューパーティションリバランサー（SkewedPartitionRebalancer）におけるリバランスパス間のグローバルバイト閾値。前回のリバランスパス以降、BE 上で累積処理されたデータ量がこの閾値（実行時の実効値は `connector_sink_skew_rebalance_min_partition_data_processed` 以上）に達した場合にのみ次のリバランスチェックを実行します。この閾値を超えるとチェックがトリガーされますが、個別パーティションを拡張するかどうかは `connector_sink_skew_rebalance_min_partition_data_processed` およびタスク間のスキュー度によって決定されます。デフォルトは 200 MB です。FE プランが `ADAPTIVE_HASH_PARTITIONED` を指定した場合にのみ有効になります。
+- 導入バージョン: -
 
 ### connector_sink_skew_rebalance_min_partition_data_processed
 
@@ -972,8 +972,8 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Int64
 - 単位: バイト
 - 変更可能: はい
-- 説明: コネクタシンクのスキューパーティションリバランサーにおけるパーティション単位のバイト閾値。論理パーティションの推定累積データサイズが、この閾値に現在そのパーティションへ割り当てられているタスク数を掛けた値以上に達した場合にのみ、追加のアイドルタスクを割り当てます。デフォルトは 120 MB です。FE プランが `CONNECTOR_SINK_SKEW_HASH_PARTITIONED` を指定した場合にのみ有効になります。
-- 導入バージョン: v4.2.1
+- 説明: コネクタシンクのスキューパーティションリバランサーにおけるパーティション単位のバイト閾値。論理パーティションの推定累積データサイズが、この閾値に現在そのパーティションへ割り当てられているタスク数を掛けた値以上に達した場合にのみ、追加のアイドルタスクを割り当てます。デフォルトは 120 MB です。FE プランが `ADAPTIVE_HASH_PARTITIONED` を指定した場合にのみ有効になります。
+- 導入バージョン: -
 
 ### enable_connector_sink_spill
 

@@ -59,10 +59,14 @@ enum TPartitionType {
   // Part of the data is hashed, and the other part is broadcast or randomly sent
   HYBRID_HASH_PARTITIONED,
 
-  // Connector sink hash shuffle with dynamic skew rebalancing.
-  // Routes rows via SkewedPartitionRebalancer so small partitions stay pinned
-  // to a single downstream task while hot partitions spread across idle tasks.
-  CONNECTOR_SINK_SKEW_HASH_PARTITIONED
+  // Adaptive hash shuffle with dynamic skew rebalancing.
+  // Key co-location is a preference rather than a strict invariant: hot keys
+  // may be dynamically split across multiple downstream instances by each
+  // sender independently. Valid only when the downstream operator remains
+  // correct if rows sharing a partition key are routed to multiple instances
+  // (e.g., partitioned file writers, or potentially pre-aggregation).
+  // Must NOT be used for shuffle joins, final aggregation, or window functions.
+  ADAPTIVE_HASH_PARTITIONED
 }
 
 enum TDistributionType {
