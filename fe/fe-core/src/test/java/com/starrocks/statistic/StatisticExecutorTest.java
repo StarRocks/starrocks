@@ -20,6 +20,7 @@ import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
 import com.starrocks.common.Pair;
@@ -170,20 +171,26 @@ public class StatisticExecutorTest extends PlanTestBase {
      */
     @Test
     public void testSyntheticVectorDistanceColumnDoesNotFailTheBatch() throws Exception {
-        starRocksAssert.withTable("CREATE TABLE stats_ann (id bigint NOT NULL, v array<float> NOT NULL, "
-                + "INDEX idx_v (v) USING VECTOR ('metric_type' = 'l2_distance', 'is_vector_normed' = 'false', "
-                + "'M' = '16', 'index_type' = 'hnsw', 'dim' = '4')) DUPLICATE KEY(id) "
-                + "DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ('replication_num' = '1')");
-        String synthetic = RewriteToVectorPlanRule.SYNTHETIC_DISTANCE_COLUMN_PREFIX + "approx_l2_distance";
-        String plan = getVerboseExplain("select id from stats_ann order by approx_l2_distance([1,2,3,4], v) limit 5");
-        Assertions.assertTrue(plan.contains(synthetic), plan);
+        boolean enableVector = Config.enable_experimental_vector;
+        Config.enable_experimental_vector = true;
+        try {
+            starRocksAssert.withTable("CREATE TABLE stats_ann (id bigint NOT NULL, v array<float> NOT NULL, "
+                    + "INDEX idx_v (v) USING VECTOR ('metric_type' = 'l2_distance', 'is_vector_normed' = 'false', "
+                    + "'M' = '16', 'index_type' = 'hnsw', 'dim' = '4')) DUPLICATE KEY(id) "
+                    + "DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ('replication_num' = '1')");
+            String synthetic = RewriteToVectorPlanRule.SYNTHETIC_DISTANCE_COLUMN_PREFIX + "approx_l2_distance";
+            String plan = getVerboseExplain("select id from stats_ann order by approx_l2_distance([1,2,3,4], v) limit 5");
+            Assertions.assertTrue(plan.contains(synthetic), plan);
 
-        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
-        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("test", "stats_ann");
-        // The name the plan gives the distance column is the one the loader skips.
-        Assertions.assertTrue(StatisticExecutor.isSyntheticVectorColumn(table, synthetic));
-        Assertions.assertDoesNotThrow(() -> new StatisticExecutor().queryStatisticSync(
-                connectContext, db.getId(), table.getId(), List.of("id", synthetic)));
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+            OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("test", "stats_ann");
+            // The name the plan gives the distance column is the one the loader skips.
+            Assertions.assertTrue(StatisticExecutor.isSyntheticVectorColumn(table, synthetic));
+            Assertions.assertDoesNotThrow(() -> new StatisticExecutor().queryStatisticSync(
+                    connectContext, db.getId(), table.getId(), List.of("id", synthetic)));
+        } finally {
+            Config.enable_experimental_vector = enableVector;
+        }
     }
 
     /** Only the synthetic column is skipped: a column the table really lacks, such as one just dropped, still fails. */
