@@ -226,6 +226,7 @@ set(EXEC_FILES
         ./exprs/expr_test.cpp
         ./exprs/table_function/test_list_rowsets.cpp
         ./exprs/dict_expr_test.cpp
+<<<<<<< HEAD
         ./formats/csv/array_converter_test.cpp
         ./formats/csv/boolean_converter_test.cpp
         ./formats/csv/csv_file_writer_test.cpp
@@ -256,6 +257,11 @@ set(EXEC_FILES
         ./formats/avro/cpp/date_column_reader_test.cpp
         ./formats/avro/cpp/numeric_column_reader_test.cpp
         ./formats/avro/cpp/utils_test.cpp
+=======
+        ./exprs/dict_functions_test.cpp
+        ./exprs/gin_match_expr_test.cpp
+        ./formats/orc/orc_compression_test.cpp
+>>>>>>> e9e01be ([BugFix] Reset ORC compression state when suppressing PRESENT streams (#86498))
         ./formats/orc/orc_chunk_reader_test.cpp
         ./formats/orc/orc_column_reader_test.cpp
         ./formats/orc/orc_file_writer_test.cpp
@@ -679,6 +685,11 @@ endif ()
 if (USE_AVX2)
     set(EXEC_FILES ${EXEC_FILES} ./column/avx_numeric_column_test.cpp)
 endif ()
+
+# The compression regression uses internal ORC headers, including generated Adaptor.hh.
+get_target_property(ORC_TEST_BINARY_DIR orc BINARY_DIR)
+set_source_files_properties(./formats/orc/orc_compression_test.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${SRC_DIR}/formats/orc/apache-orc/c++/src;${ORC_TEST_BINARY_DIR}")
 
 add_library(starrocks_test_objs OBJECT ${EXEC_FILES})
 SET_TARGET_PROPERTIES(starrocks_test_objs PROPERTIES COMPILE_FLAGS "-fno-access-control")
