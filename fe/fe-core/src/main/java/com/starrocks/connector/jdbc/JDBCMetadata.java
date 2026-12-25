@@ -273,17 +273,12 @@ public class JDBCMetadata implements ConnectorMetadata {
 
     @Override
     public Database getDb(ConnectContext context, String name) {
-        // NOTE: We use manual cache control (getIfPresent + put) instead of the lambda-based approach
-        // for the following reason:
-        //
-        // The lambda in getTable() can return null when the table doesn't exist, but JDBCMetaCache.get()
-        // uses Objects.requireNonNull() which throws NullPointerException when the lambda returns null.
-        //
-        // For getDb(), we need to return null for non-existent databases (a valid result, not an error),
-        // so we manually control the cache to avoid the NPE issue:
-        // 1. Use getIfPresent() to check cache without triggering the lambda
-        // 2. On cache miss, query directly and only cache successful (non-null) results
-        // 3. Return null for non-existent databases or SQLException without caching
+        // NOTE: Keep manual cache control (getIfPresent + put) instead of dbCache.get(name, loader).
+        // Caffeine serializes concurrent loads for the same key; when the loader returns null
+        // (for example, on pool exhaustion timeout or non-existent database), nothing is cached,
+        // so N concurrent callers would serialize and stack up to N * jdbc_connection_timeout_ms.
+        // Checking getIfPresent() and caching only non-null results keeps concurrent misses failing
+        // fast in parallel without caching null.
 
         // Check cache first
         Database cached = dbCache.getIfPresent(name);
