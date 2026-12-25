@@ -21,6 +21,10 @@ public class InsertTxnCommitAttachment extends TxnCommitAttachment {
     @SerializedName("loadedRows")
     private long loadedRows;
 
+    // Persist SQL UPDATE origin for statistics accounting during journal replay.
+    @SerializedName("isUpdate")
+    private boolean isUpdate;
+
     @SerializedName("isVersionOverwrite")
     private boolean isVersionOverwrite = false;
 
@@ -59,6 +63,15 @@ public class InsertTxnCommitAttachment extends TxnCommitAttachment {
         this(loadedRows);
         this.isVersionOverwrite = true;
         this.partitionVersion = partitionVersion;
+    }
+
+    public InsertTxnCommitAttachment(long loadedRows, boolean isUpdate) {
+        this(loadedRows);
+        this.isUpdate = isUpdate;
+    }
+
+    public boolean isUpdate() {
+        return isUpdate;
     }
 
     public long getLoadedRows() {

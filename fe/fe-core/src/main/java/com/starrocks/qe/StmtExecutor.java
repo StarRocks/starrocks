@@ -4237,7 +4237,7 @@ public class StmtExecutor {
                         attachment.setRequireEmptyPartitions(true);
                     }
                 } else {
-                    attachment = new InsertTxnCommitAttachment(loadedRows);
+                    attachment = new InsertTxnCommitAttachment(loadedRows, stmt instanceof UpdateStmt);
                 }
                 VisibleStateWaiter visibleWaiter = transactionMgr.retryCommitOnRateLimitExceeded(
                         database,
