@@ -120,7 +120,7 @@ public class ColumnTypeConverter {
     protected static final List<String> HIVE_UNSUPPORTED_TYPES = Arrays.asList("UNIONTYPE");
 
     public static Type fromHiveType(String hiveType) {
-        String typeUpperCase = getTypeKeyword(hiveType).toUpperCase();
+        String typeUpperCase = getTypeKeyword(hiveType).toUpperCase(Locale.ROOT);
         PrimitiveType primitiveType;
         switch (typeUpperCase) {
             case "TINYINT":
