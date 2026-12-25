@@ -2700,15 +2700,37 @@ StatusOr<ColumnPtr> StringFunctions::rtrim_string(FunctionContext* context, cons
     return substr_trim_impl<TRIM_RIGHT>(context, columns);
 }
 
-DEFINE_STRING_UNARY_FN_WITH_IMPL(hex_intImpl, v) {
-    // TODO: this is probably unreasonably slow
-    std::stringstream ss;
-    ss << std::hex << std::uppercase << v;
-    return ss.str();
-}
+// hex() of a BIGINT: its two's complement bits in uppercase hexadecimal without leading zeros, as a std::hex stream
+// printed it, written straight into the result column.
+struct HexIntToColumn {
+    template <LogicalType Type, LogicalType ResultType>
+    static ColumnPtr evaluate(const ColumnPtr& column) {
+        static_assert(Type == TYPE_BIGINT && ResultType == TYPE_VARCHAR);
+        const auto& values = ColumnHelper::cast_to_raw<TYPE_BIGINT>(column)->immutable_data();
+        const size_t size = column->size();
+        auto result = BinaryColumn::create();
+        auto& bytes = result->get_bytes();
+        auto& offsets = result->get_offset();
+        bytes.reserve(size * 16);
+        offsets.reserve(size + 1);
+        char buf[16];
+        for (size_t i = 0; i < size; ++i) {
+            auto value = static_cast<uint64_t>(values[i]);
+            char* begin = buf + sizeof(buf);
+            do {
+                *--begin = "0123456789ABCDEF"[value & 15];
+                value >>= 4;
+            } while (value != 0);
+            bytes.insert(bytes.end(), reinterpret_cast<uint8_t*>(begin), reinterpret_cast<uint8_t*>(buf + sizeof(buf)));
+            offsets.emplace_back(bytes.size());
+        }
+        return result;
+    }
+};
 
 StatusOr<ColumnPtr> StringFunctions::hex_int(FunctionContext* context, const starrocks::Columns& columns) {
-    return VectorizedStringStrictUnaryFunction<hex_intImpl>::evaluate<TYPE_BIGINT, TYPE_VARCHAR>(columns[0]);
+    using HexInt = DealNullableColumnUnaryFunction<UnpackConstColumnUnaryFunction<HexIntToColumn>>;
+    return HexInt::evaluate<TYPE_BIGINT, TYPE_VARCHAR>(columns[0]);
 }
 
 static constexpr char const* alphabet = "0123456789ABCDEF";
