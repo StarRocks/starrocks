@@ -23,7 +23,7 @@ jobs:
     # starrocks-assign-pr-reviewer skill installed) instead of the shared build pool
     # + the claude-cli docker sandbox. Isolates this pull_request_target job away from
     # the general build fleet (defense-in-depth) and drops the container dependency.
-    runs-on: [self-hosted, ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["self-hosted","ubuntu","ai"]') }}
     continue-on-error: true
     permissions:
       contents: read
@@ -67,7 +67,7 @@ jobs:
 
   assign-reviewer:
     needs: recommend-reviewer
-    runs-on: [self-hosted, ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["self-hosted","ubuntu","ai"]') }}
     continue-on-error: true
     permissions:
       contents: read
