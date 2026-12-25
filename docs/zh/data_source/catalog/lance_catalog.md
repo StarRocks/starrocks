@@ -71,8 +71,9 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 ## 查询行为和限制
 
 - 在 Warehouse 中放置多个 Lance 数据集，即可执行 Join、聚合、过滤和投影。Schema 在解析表时读取，不需要在 Catalog 参数中维护。
-- FE 为选定数据集版本中的每个 Fragment 生成一个 Scan Range。StarRocks 将这些 Scan Range 分配给可用的 BE 或 CN。只有一个 Fragment 时由单个节点扫描，空数据集不生成 Scan Range。
-- 可通过 `EXPLAIN` 中的 `Lance fragments` 查看 Fragment 数量，再通过 Query Profile 确认实际读取数据的节点。单次表扫描使用的节点数不会超过 Fragment 数量。
+- 默认情况下，FE 为选定数据集版本中的每个 Fragment 生成一个 Scan Range。StarRocks 将这些 Scan Range 分配给可用的 BE 或 CN。空数据集不生成 Scan Range。
+- 如果数据集包含大量小 Fragment，可设置会话变量 `lance_scan_range_max_fragments` 以减少打开 Reader 的开销。该变量取正整数，默认为 `1`。例如，执行 `SET lance_scan_range_max_fragments = 4;` 后，10 个 Fragment 会分成 3 个 Scan Range，分别包含 4、4 和 2 个 Fragment。旧版本 Reader 会拒绝包含多个 Fragment 的 Scan Range，请在所有参与查询的 BE 和 CN 都支持分组后再将此值调大。
+- 可对比 `EXPLAIN` 中的 `Lance fragments` 和 `Lance scan ranges`，再通过 Query Profile 确认实际读取数据的节点。每个 Scan Range 由一个节点扫描，增大分组可能降低并行度。
 - StarRocks 在解码后的行上计算 SQL 谓词，暂不支持向 Lance 下推谓词。
 - 列裁剪会读取投影列和谓词所需的列。`COUNT(*)` 在存在标量列时保留一个标量列。
 - 支持 Arrow Large String 和 Large Binary，其类型从数据集 Schema 推断。无符号整数通过扩宽类型避免溢出：`uint8` → `SMALLINT`、`uint16` → `INT`、`uint32` → `BIGINT`、`uint64` → `DECIMAL(20,0)`。

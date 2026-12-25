@@ -15,7 +15,6 @@
 package com.starrocks.planner;
 
 import com.google.common.base.MoreObjects;
-import com.google.common.primitives.Longs;
 import com.starrocks.catalog.LanceTable;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.plan.HDFSScanNodePredicates;
@@ -34,6 +33,7 @@ import com.starrocks.type.Type;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -83,26 +83,38 @@ public class LanceScanNode extends ScanNode {
     }
 
     public void setupScanRangeLocations() {
+        setupScanRangeLocations(1);
+    }
+
+    public void setupScanRangeLocations(int maxFragments) {
+        if (maxFragments < 1) {
+            throw new IllegalArgumentException("Lance scan range must allow at least one fragment");
+        }
         incrementalRangeConsumed = false;
         scanRangeLocationsList.clear();
         // Only a legacy metadata extension can omit the fragment list. A known empty snapshot
         // has no ranges. All ranges share the version and URI in the table descriptor.
         if (!lanceTable.hasFragmentMetadata()) {
-            addScanRange(null);
+            addScanRange(List.of());
             return;
         }
-        for (long fragmentId : lanceTable.getFragmentIds()) {
-            addScanRange(fragmentId);
+        List<Long> ids = lanceTable.getFragmentIds();
+        for (int start = 0; start < ids.size();) {
+            int end = start + Math.min(maxFragments, ids.size() - start);
+            addScanRange(ids.subList(start, end));
+            start = end;
         }
     }
 
-    private void addScanRange(Long fragmentId) {
+    private void addScanRange(List<Long> fragmentIds) {
         TScanRangeLocations scanRangeLocations = new TScanRangeLocations();
         THdfsScanRange hdfsScanRange = new THdfsScanRange();
         hdfsScanRange.setFull_path(lanceTable.getUri());
-        if (fragmentId != null) {
-            // Older Lance readers reject nonempty split metadata instead of reading the whole table.
-            hdfsScanRange.setLance_split_info(Longs.toByteArray(fragmentId));
+        if (!fragmentIds.isEmpty()) {
+            // Retain the single-fragment wire format. Older readers reject longer splits.
+            ByteBuffer split = ByteBuffer.allocate(Math.multiplyExact(fragmentIds.size(), Long.BYTES));
+            fragmentIds.forEach(split::putLong);
+            hdfsScanRange.setLance_split_info(split.array());
         }
         // A nonzero sentinel makes pre-Lance BEs reach Hive's table-type validation
         // and fail explicitly instead of treating this dataset as an empty file.
@@ -128,6 +140,7 @@ public class LanceScanNode extends ScanNode {
         output.append(prefix).append("TABLE: ").append(lanceTable.getName()).append("\n");
         if (lanceTable.hasFragmentMetadata()) {
             output.append(prefix).append("Lance fragments: ").append(lanceTable.getFragmentIds().size()).append("\n");
+            output.append(prefix).append("Lance scan ranges: ").append(scanRangeLocationsList.size()).append("\n");
         }
 
         if (null != sortColumn) {

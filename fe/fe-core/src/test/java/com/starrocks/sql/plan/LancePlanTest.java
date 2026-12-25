@@ -18,10 +18,13 @@ import com.google.common.collect.ImmutableList;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.common.DdlException;
 import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.lance.LanceApiConverter;
 import com.starrocks.connector.lance.LanceMetadata;
 import com.starrocks.planner.LanceScanNode;
+import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.VariableVarConverters;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.TCloudType;
 import com.starrocks.thrift.TPlanNode;
@@ -122,6 +125,24 @@ public class LancePlanTest extends PlanTestBase {
                 .map(range -> ByteBuffer.wrap(range.getLance_split_info()).getLong())
                 .sorted().toList();
         Assertions.assertEquals(List.of(0L, 2L, 9L), ids);
+    }
+
+    @Test
+    public void testGroupedFragmentScanRanges() throws Exception {
+        String sql = "SELECT /*+ SET_VAR(lance_scan_range_max_fragments=2) */ id FROM lance_catalog.db1.vectors_table";
+        assertContains(getFragmentPlan(sql), "Lance fragments: 3", "Lance scan ranges: 2");
+        var scan = getExecPlan(sql).getScanNodes().get(0);
+        var ranges = scan.getScanRangeLocations(0);
+        Assertions.assertEquals(2, ranges.size());
+        Assertions.assertArrayEquals(ByteBuffer.allocate(16).putLong(0).putLong(2).array(),
+                ranges.get(0).scan_range.hdfs_scan_range.getLance_split_info());
+        Assertions.assertArrayEquals(ByteBuffer.allocate(8).putLong(9).array(),
+                ranges.get(1).scan_range.hdfs_scan_range.getLance_split_info());
+        Assertions.assertEquals(1, connectContext.getSessionVariable().getLanceScanRangeMaxFragments());
+        for (String value : List.of("0", "-1", "2147483648", "bad")) {
+            Assertions.assertThrows(DdlException.class, () ->
+                    VariableVarConverters.convert(SessionVariable.LANCE_SCAN_RANGE_MAX_FRAGMENTS, value));
+        }
     }
 
     @Test

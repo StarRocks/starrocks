@@ -65,10 +65,28 @@ public class LanceScanNodeTest {
     }
 
     @Test
+    public void testGroupedFragmentsPreserveIdsAndRetry() {
+        LanceScanNode scan = newScan(new LanceTable(1, "catalog", "db", "vectors", List.of(),
+                "s3://bucket/vectors.lance", 42, new CloudConfiguration(), List.of(0L, 7L, Long.MAX_VALUE)));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> scan.setupScanRangeLocations(0));
+        scan.setupScanRangeLocations(Integer.MAX_VALUE);
+        var ranges = scan.getScanRangeLocations(1);
+        Assertions.assertEquals(1, ranges.size());
+        byte[] split = ranges.get(0).scan_range.hdfs_scan_range.getLance_split_info();
+        Assertions.assertArrayEquals(java.nio.ByteBuffer.allocate(24).putLong(0).putLong(7).putLong(Long.MAX_VALUE).array(),
+                split);
+        Assertions.assertTrue(scan.getScanRangeLocations(1).isEmpty());
+        scan.prepareRetry();
+        Assertions.assertEquals(ranges, scan.getScanRangeLocations(1));
+        scan.setupScanRangeLocations();
+        Assertions.assertEquals(3, scan.getScanRangeLocations(0).size());
+    }
+
+    @Test
     public void testKnownEmptySnapshotHasNoWholeDatasetRange() {
         LanceScanNode scan = newScan(new LanceTable(1, "catalog", "db", "empty", List.of(),
                 "s3://bucket/empty.lance", 1, new CloudConfiguration(), List.of()));
-        scan.setupScanRangeLocations();
+        scan.setupScanRangeLocations(3);
         Assertions.assertTrue(scan.getScanRangeLocations(0).isEmpty());
         Assertions.assertTrue(scan.getScanRangeLocations(1).isEmpty());
         Assertions.assertFalse(scan.hasMoreScanRanges());
@@ -79,7 +97,7 @@ public class LanceScanNodeTest {
     public void testWholeDatasetRangeIsIdempotent() {
         LanceScanNode scan = newScan();
         scan.setupScanRangeLocations();
-        scan.setupScanRangeLocations();
+        scan.setupScanRangeLocations(3);
         Assertions.assertEquals(1, scan.getScanRangeLocations(0).size());
         THdfsScanRange range = scan.getScanRangeLocations(0).get(0).scan_range.hdfs_scan_range;
         // Old Hive workers must reach table-type validation, not the empty-file shortcut.

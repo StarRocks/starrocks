@@ -71,8 +71,9 @@ SAS トークンと一時的な S3 認証情報は静的な Catalog 構成です
 ## クエリの動作と制限
 
 - Warehouse に複数の Lance データセットを配置すると、結合、集計、フィルター、射影を使用してクエリできます。スキーマはテーブルの解決時に読み取られるため、Catalog のプロパティで管理する必要はありません。
-- FE は、選択したデータセットバージョンの Fragment ごとに 1 つの Scan Range を作成します。StarRocks はこれらを利用可能な BE または CN に分散します。Fragment が 1 つの場合は 1 ノードでスキャンし、空のデータセットでは Scan Range を作成しません。
-- `EXPLAIN` の `Lance fragments` で Fragment 数を確認し、クエリプロファイルで実際にデータを読み取ったノードを確認できます。テーブルスキャンに使用するノード数の上限は Fragment 数です。
+- デフォルトでは、FE は選択したデータセットバージョンの Fragment ごとに 1 つの Scan Range を作成します。StarRocks はこれらを利用可能な BE または CN に分散します。空のデータセットでは Scan Range を作成しません。
+- 小さな Fragment が多い場合は、セッション変数 `lance_scan_range_max_fragments` に正の整数を設定して Reader の起動コストを抑えることができます。デフォルトは `1` です。たとえば `SET lance_scan_range_max_fragments = 4;` を実行すると、10 個の Fragment は 4 個、4 個、2 個の 3 つの Scan Range に分かれます。古い Reader は複数の Fragment を含む Scan Range を拒否します。すべての対象 BE と CN がグループ化をサポートしてから値を増やしてください。
+- `EXPLAIN` の `Lance fragments` と `Lance scan ranges` の値を比較し、クエリプロファイルで実際にデータを読み取ったノードを確認できます。各 Scan Range は 1 つのノードで実行されるため、グループを大きくすると並列度が下がる場合があります。
 - StarRocks はデコード後の行に対して SQL 述語を評価します。Lance への述語プッシュダウンはサポートされていません。
 - 列プルーニングでは、射影列と述語に必要な列を読み取ります。`COUNT(*)` は、スカラー列がある場合にそのうちの 1 列を保持します。
 - Arrow の Large String と Large Binary がサポートされ、型はデータセットのスキーマから推論されます。符号なし整数はオーバーフローしないように拡張されます。対応は `uint8` → `SMALLINT`、`uint16` → `INT`、`uint32` → `BIGINT`、`uint64` → `DECIMAL(20,0)` です。

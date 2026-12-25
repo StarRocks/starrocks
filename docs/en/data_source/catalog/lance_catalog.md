@@ -71,8 +71,9 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 ## Query behavior and limits
 
 - Place multiple Lance datasets in the warehouse to query them with joins, aggregations, filters, and projections. Schemas are read when resolving tables, rather than maintained in catalog properties.
-- The FE creates one scan range per fragment in the selected dataset version. StarRocks distributes these ranges across eligible BEs or CNs. A single fragment runs on one worker. An empty dataset produces no ranges.
-- To check parallelism, compare the `Lance fragments` count in `EXPLAIN` with the workers that read rows in the query profile. The fragment count is an upper bound on the number of workers for that scan.
+- By default, the FE creates one scan range per fragment in the selected dataset version. StarRocks distributes the ranges across eligible BEs or CNs. An empty dataset produces no ranges.
+- To reduce reader startup costs for many small fragments, set the positive integer session variable `lance_scan_range_max_fragments`. The default is `1`. For example, `SET lance_scan_range_max_fragments = 4;` groups ten fragments into three ranges of four, four, and two. Use a value greater than `1` only after all eligible BEs and CNs support grouped ranges. Older readers reject multi-fragment ranges.
+- Compare `Lance fragments` and `Lance scan ranges` in `EXPLAIN` with the workers that read rows in the query profile. Each range runs on one worker, so larger groups can reduce parallelism.
 - StarRocks evaluates SQL predicates on decoded rows. Predicate pushdown into Lance is not supported.
 - Column pruning reads the projected columns and columns required by predicates. `COUNT(*)` retains a scalar column when available.
 - Arrow large strings and large binary values are supported. Their types are inferred from the dataset schema. Unsigned integers widen without overflow: `uint8` → `SMALLINT`, `uint16` → `INT`, `uint32` → `BIGINT`, and `uint64` → `DECIMAL(20,0)`.

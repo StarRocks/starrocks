@@ -37,11 +37,11 @@ class StubLanceScanner final : public LanceNativeReader {
 public:
     explicit StubLanceScanner(int* close_count) : _close_count(close_count) {}
     Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri, const TCloudConfiguration& cloud,
-                std::optional<uint64_t> fragment_id) override {
+                const std::vector<uint64_t>& fragment_ids) override {
         this->tuple = tuple;
         this->uri = uri;
         this->cloud = cloud;
-        this->fragment_id = fragment_id;
+        this->fragment_ids = fragment_ids;
         return open_status;
     }
     Status get_next(RuntimeState*, ChunkPtr* chunk) override {
@@ -56,7 +56,7 @@ public:
     const TupleDescriptor* tuple = nullptr;
     std::string uri;
     TCloudConfiguration cloud;
-    std::optional<uint64_t> fragment_id;
+    std::vector<uint64_t> fragment_ids;
     Status open_status;
     Status read_status;
 
@@ -154,7 +154,7 @@ TEST_F(LanceConnectorTest, ProviderAndFullDatasetScan) {
     ASSERT_OK(source->open(_state.get()));
     EXPECT_EQ("abfss://data@account.dfs.core.windows.net/rows.lance", _scanner->uri);
     EXPECT_EQ(TCloudType::DEFAULT, _scanner->cloud.cloud_type);
-    EXPECT_FALSE(_scanner->fragment_id.has_value());
+    EXPECT_TRUE(_scanner->fragment_ids.empty());
     EXPECT_EQ(_tuple, _scanner->tuple);
     EXPECT_EQ(0, source->num_rows_read());
     EXPECT_EQ(0, source->num_bytes_read());
@@ -210,15 +210,15 @@ TEST_F(LanceConnectorTest, ForwardsBigEndianFragmentIdWithoutTruncation) {
     LanceDataSourceProvider provider(nullptr, _plan);
     auto source = provider.create_data_source(_range);
     ASSERT_OK(source->open(_state.get()));
-    ASSERT_TRUE(_scanner->fragment_id.has_value());
-    EXPECT_EQ(0x0102030405060708ULL, *_scanner->fragment_id);
+    EXPECT_EQ((std::vector<uint64_t>{0x0102030405060708ULL}), _scanner->fragment_ids);
     source->close(_state.get());
 }
 
 TEST_F(LanceConnectorTest, RejectsMalformedSplitBeforeOpeningReader) {
     set_lance_table(LANCE_TEST_DATASET, 1);
     LanceDataSourceProvider provider(nullptr, _plan);
-    for (const auto& split : {std::string(), std::string(7, '\0'), std::string(9, '\0'), std::string(8, '\xff')}) {
+    for (const auto& split : {std::string(), std::string(7, '\0'), std::string(9, '\0'), std::string(8, '\xff'),
+                              std::string(8, '\0') + std::string(8, '\xff')}) {
         _range.hdfs_scan_range.__set_lance_split_info(split);
         auto source = provider.create_data_source(_range);
         EXPECT_TRUE(source->open(_state.get()).is_invalid_argument());
@@ -824,6 +824,29 @@ TEST_F(LanceConnectorTest, NativeFragmentRangesNeverFallBackToFullScan) {
     EXPECT_TRUE(source->open(_state.get()).is_not_supported());
 #endif
     source->close(_state.get());
+}
+
+TEST_F(LanceConnectorTest, GroupedFragmentRangesPreserveGapsAndRejectInvalidIds) {
+    SyncPoint::GetInstance()->DisableProcessing();
+    set_lance_table(LANCE_TEST_DATASET, 1);
+    auto encode = [](char id) { return std::string(7, '\0') + id; };
+    _range.hdfs_scan_range.__set_lance_split_info(encode(0) + encode(2));
+    LanceDataSourceProvider provider(nullptr, _plan);
+#ifdef SR_LANCE_HAS_FRAGMENT_SCAN
+    check_native_range({0, 1, 4, 5});
+    _range.hdfs_scan_range.__set_lance_split_info(encode(1) + encode(3));
+    check_native_range({2, 3, 6});
+    for (char id : {0, 4}) {
+        _range.hdfs_scan_range.__set_lance_split_info(encode(0) + encode(id));
+        auto source = provider.create_data_source(_range);
+        EXPECT_FALSE(source->open(_state.get()).ok());
+        source->close(_state.get());
+    }
+#else
+    auto source = provider.create_data_source(_range);
+    EXPECT_TRUE(source->open(_state.get()).is_not_supported());
+    source->close(_state.get());
+#endif
 }
 
 TEST_F(LanceConnectorTest, NativeReaderUsesDescriptorVersionWithoutLatestFallback) {
