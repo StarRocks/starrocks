@@ -787,6 +787,13 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 - Unit: Count
 - Description: Total number of packets sent through the network.
 
+## `object_count`
+
+- Unit: Count
+- Type: Instantaneous (Gauge)
+- Labels: `module`, `className`, `objectName`
+- Description: The number of objects tracked by the FE, grouped by module, class, and object type. The FE memory tracker samples the counts every 60 seconds by default. To change the interval, set [`memory_tracker_interval_seconds`](../../../configuration/FE_parameters/log_server_meta.md#memory_tracker_interval_seconds). The FE exports this metric to Prometheus as `starrocks_fe_object_count`.
+
 ## `object_storage_dns_lookup_total`
 
 - Unit: Count

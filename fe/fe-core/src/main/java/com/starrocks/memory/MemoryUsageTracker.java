@@ -34,6 +34,8 @@ import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -41,6 +43,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class MemoryUsageTracker extends FrontendDaemon {
 
     private static final Logger LOG = LogManager.getLogger(MemoryUsageTracker.class);
+    private static final String CONNECTOR_MODULE = "Connector";
 
     // Used to save references to metadata submodules which need to be tracked memory on.
     // If the object needs to be counted, it first needs to be added to this collection.
@@ -48,6 +51,11 @@ public class MemoryUsageTracker extends FrontendDaemon {
             new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER);
 
     public static final Map<String, Map<String, MemoryStat>> MEMORY_USAGE = Maps.newConcurrentMap();
+
+    public record ObjectCount(String moduleName, String className, String objectName, long count) {
+    }
+
+    private static volatile List<ObjectCount> objectCounts = List.of();
 
     private static final long COLLECT_INTERVAL_MS = 10_000;
 
@@ -118,26 +126,28 @@ public class MemoryUsageTracker extends FrontendDaemon {
 
     // Periodic call - only collects counts, no estimateSize()
     public static void trackMemory() {
-        trackCount(REFERENCE);
-        trackCount(ImmutableMap.of("Connector",
-                GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers()));
+        List<ObjectCount> counts = new ArrayList<>();
+        trackCount(REFERENCE, counts);
+        try {
+            trackCount(ImmutableMap.of(CONNECTOR_MODULE,
+                    GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers()), counts);
+        } finally {
+            // Keep internal counts fresh even if connector discovery or sampling fails.
+            objectCounts = List.copyOf(counts);
+        }
 
         LOG.info("jvm: {}", getJVMMemory());
+    }
+
+    public static List<ObjectCount> getObjectCounts() {
+        return objectCounts;
     }
 
     /**
      * Return the memory stats, refreshing them first if the snapshot has expired.
      *
-     * MEMORY_USAGE has three readers and two of them come through here: the /api/memory_usage
-     * endpoint and sys.fe_memory_usage. The periodic task deliberately does not call
-     * estimateSize(), so neither of those can read the map and expect to find anything in it.
-     *
-     * The third, MetricRepo#updateMemoryUsageMetrics, still reads the map directly, and still
-     * finds it empty except when one of the two above has just filled it. Its gauges are therefore
-     * not refreshed on any schedule of their own, whatever memory_tracker_enable suggests. That is
-     * a second consumer of the same regression and is left for its own change, along with the
-     * count-equality guard in that method, which returns early once the gauge list and the map
-     * agree on size and so pins the gauges to the values of the first collection.
+     * Only /api/memory_usage and sys.fe_memory_usage request full estimates. MetricRepo reads
+     * cached bytes from MEMORY_USAGE and gets counts from the periodic snapshot separately.
      *
      * A collection runs synchronously on the calling thread -- a query waits for it -- and what it
      * costs is decided by the registered trackers, not here. Each one implements estimateSize() as
@@ -171,7 +181,7 @@ public class MemoryUsageTracker extends FrontendDaemon {
                 return MEMORY_USAGE;
             }
             collectFullMemory(REFERENCE);
-            collectFullMemory(ImmutableMap.of("Connector",
+            collectFullMemory(ImmutableMap.of(CONNECTOR_MODULE,
                     GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers()));
             LAST_COLLECT_TIME.set(System.currentTimeMillis());
         }
@@ -218,7 +228,7 @@ public class MemoryUsageTracker extends FrontendDaemon {
         return jvmMap;
     }
 
-    private static void trackCount(Map<String, Map<String, MemoryTrackable>> trackers) {
+    private static void trackCount(Map<String, Map<String, MemoryTrackable>> trackers, List<ObjectCount> counts) {
         for (Map.Entry<String, Map<String, MemoryTrackable>> entry : trackers.entrySet()) {
             String moduleName = entry.getKey();
             Map<String, MemoryTrackable> statMap = entry.getValue();
@@ -230,6 +240,7 @@ public class MemoryUsageTracker extends FrontendDaemon {
 
                 StringBuilder sb = new StringBuilder();
                 for (Map.Entry<String, Long> subEntry : counterMap.entrySet()) {
+                    counts.add(new ObjectCount(moduleName, className, subEntry.getKey(), subEntry.getValue()));
                     sb.append(subEntry.getKey()).append(" with ").append(subEntry.getValue())
                             .append(" object(s). ");
                 }
@@ -242,6 +253,12 @@ public class MemoryUsageTracker extends FrontendDaemon {
         for (Map.Entry<String, Map<String, MemoryTrackable>> entry : trackers.entrySet()) {
             String moduleName = entry.getKey();
             Map<String, MemoryTrackable> statMap = entry.getValue();
+            // Connector keys include case-sensitive catalog names. Replace the module only after
+            // a successful pass so dropped catalogs disappear and failed estimates keep the last snapshot.
+            boolean isConnector = CONNECTOR_MODULE.equals(moduleName);
+            Map<String, MemoryStat> previous = MEMORY_USAGE.getOrDefault(moduleName, Map.of());
+            Map<String, MemoryStat> usageMap = isConnector ? new ConcurrentSkipListMap<>() :
+                    MEMORY_USAGE.computeIfAbsent(moduleName, k -> new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER));
 
             for (Map.Entry<String, MemoryTrackable> statEntry : statMap.entrySet()) {
                 String className = statEntry.getKey();
@@ -257,10 +274,8 @@ public class MemoryUsageTracker extends FrontendDaemon {
                             .append(" object(s). ");
                 }
                 MemoryStat memoryStat = new MemoryStat();
-                MEMORY_USAGE.computeIfAbsent(moduleName, k -> new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER));
                 memoryStat.setCurrentConsumption(currentEstimateSize);
-                Map<String, MemoryStat> usageMap = MEMORY_USAGE.get(moduleName);
-                MemoryStat oldMemoryStat = usageMap.get(className);
+                MemoryStat oldMemoryStat = previous.get(className);
                 if (oldMemoryStat != null) {
                     memoryStat.setPeakConsumption(Math.max(oldMemoryStat.getPeakConsumption(), currentEstimateSize));
                 } else {
@@ -277,6 +292,13 @@ public class MemoryUsageTracker extends FrontendDaemon {
                 } else {
                     LOG.info("({}ms) Module {} - {}. Contains {}",
                             endTime - startTime, moduleName, className, sb.toString());
+                }
+            }
+            if (isConnector) {
+                if (usageMap.isEmpty()) {
+                    MEMORY_USAGE.remove(moduleName);
+                } else {
+                    MEMORY_USAGE.put(moduleName, usageMap);
                 }
             }
         }

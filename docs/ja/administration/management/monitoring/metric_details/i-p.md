@@ -787,6 +787,13 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: カウント
 - 説明: ネットワーク経由で送信されたパケットの合計数。
 
+## `object_count`
+
+- 単位: カウント
+- タイプ: 瞬時値（Gauge）
+- ラベル: `module`、`className`、`objectName`
+- 説明: FE が追跡するオブジェクト数をモジュール別、クラス別、オブジェクトの種類別に示します。FE のメモリトラッカーが定期的にサンプリングします。サンプリング間隔は [`memory_tracker_interval_seconds`](../../../configuration/FE_parameters/log_server_meta.md#memory_tracker_interval_seconds) で設定し、デフォルトは 60 秒です。Prometheus でのメトリクス名は `starrocks_fe_object_count` です。
+
 ## `object_storage_dns_lookup_total`
 
 - 単位: カウント
