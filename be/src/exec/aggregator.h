@@ -530,7 +530,8 @@ protected:
     bool _is_passthrough = false;
     bool _is_pending_reset_state = false;
     Filter _streaming_selection;
-    // row indexes selected by _streaming_selection, see _filter_columns_by_streaming_selection()
+    // scratch buffer for the row indexes selected by _streaming_selection, only valid inside
+    // _filter_columns_by_streaming_selection()
     std::vector<uint32_t> _streaming_selection_indexes;
 
     // Agg functions whose state keeps only the first value it sees (AggregateFunction::is_first_value_only, e.g.

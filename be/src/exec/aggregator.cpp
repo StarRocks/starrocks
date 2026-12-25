@@ -1283,13 +1283,14 @@ Status Aggregator::convert_to_spill_format(Chunk* input_chunk, ChunkPtr* chunk) 
 
 void Aggregator::_filter_columns_by_streaming_selection(size_t num_input_rows) {
     DCHECK_EQ(_streaming_selection.size(), num_input_rows);
-    _streaming_selection_indexes.clear();
+    // Branch-free, because the selection is hard to predict when only part of the rows hit the hash table. Only the
+    // first `num_selected` indexes are valid.
+    _streaming_selection_indexes.resize(num_input_rows);
+    uint32_t num_selected = 0;
     for (uint32_t row = 0; row < num_input_rows; row++) {
-        if (_streaming_selection[row]) {
-            _streaming_selection_indexes.push_back(row);
-        }
+        _streaming_selection_indexes[num_selected] = row;
+        num_selected += _streaming_selection[row] != 0;
     }
-    const auto num_selected = static_cast<uint32_t>(_streaming_selection_indexes.size());
     // `_new_group_selection` is indexed by input row, so it no longer matches the columns once they are filtered.
     _new_group_selection_ready = false;
 
