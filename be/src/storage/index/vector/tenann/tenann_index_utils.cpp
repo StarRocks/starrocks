@@ -109,9 +109,9 @@ StatusOr<tenann::IndexMeta> get_vector_meta(const std::shared_ptr<TabletIndex>& 
 
     // support dynamic setting of query parameters
     for (const auto& entry : query_params) {
-        // tenann reads HNSW's ef as "efSearch", but ann_params spells it "efsearch" (as the index property does), and
-        // the reader factory already treats any casing as the user setting ef. Store it under tenann's key: a raw
-        // "efsearch" entry is never read, so the search would silently keep the index default.
+        // tenann reads HNSW's ef as "efSearch", but ann_params spells it "efsearch" (as the index property does). Store
+        // it under tenann's key: a raw "efsearch" entry is never read, so the search would silently keep the index
+        // default.
         const std::string& key = boost::iequals(entry.first, starrocks::index::vector::EF_SEARCH)
                                          ? starrocks::index::vector::EF_SEARCH
                                          : entry.first;
