@@ -99,9 +99,6 @@ StatusOr<VectorIndexReaderProbeResult> VectorIndexReaderFactory::probe(
                 }
                 ASSIGN_OR_RETURN(index_file, fs::new_random_access_file(index_path));
             }
-<<<<<<< HEAD
-            ASSIGN_OR_RETURN(file_size, index_file->get_size());
-=======
             // Object stores open lazily, so an async .vi that is not built yet surfaces as NotFound here.
             auto size_or = index_file->get_size();
             if (!size_or.ok()) {
@@ -111,7 +108,6 @@ StatusOr<VectorIndexReaderProbeResult> VectorIndexReaderFactory::probe(
                 return size_or.status();
             }
             file_size = size_or.value();
->>>>>>> 236ea6d ([Enhancement] Read the vector index only when the filtered candidates need the ANN search (#88004))
         }
         vi_file.size = file_size;
         // Checking the footer reads the .vi, so it is left to load(): a query whose candidates do not need the
