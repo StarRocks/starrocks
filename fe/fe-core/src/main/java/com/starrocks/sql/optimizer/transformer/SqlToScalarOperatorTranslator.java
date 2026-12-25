@@ -817,8 +817,8 @@ public final class SqlToScalarOperatorTranslator {
 
         /**
          * Returns the properties of the GIN index on the base column a MATCH reads (MatchGinProperties.resolve).
-         * Returns null when the operand is not traced to a base column (e.g. a CTE or UNION output); a MATCH
-         * pushed down to a scan gets them there (MatchGinProperties.bindToScan).
+         * Returns null when the operand is not traced to a base column (e.g. a CTE or UNION output); the optimized
+         * plan traces it to the scans then (BindMatchGinPropertiesRule).
          */
         private Map<String, String> resolveMatchGinProperties(MatchExpr.MatchOperator matchOperator,
                                                               ScalarOperator left) {
