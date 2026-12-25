@@ -18,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <sstream>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/parallel_test.h"
@@ -2873,6 +2874,45 @@ PARALLEL_TEST(VecStringFunctionsTest, hex_intTest) {
     for (int j = 0; j < sizeof(values) / sizeof(values[0]); ++j) {
         ASSERT_EQ(strs[j], v->get_slice(j).to_string());
     }
+}
+
+// hex() of BIGINT values, NULLs and constants gives what a std::hex stream prints: the two's complement bits in
+// uppercase without leading zeros.
+PARALLEL_TEST(VecStringFunctionsTest, hex_int_matches_hex_stream) {
+    std::mt19937_64 rng(20261225);
+    std::vector<int64_t> values = {
+            0, 1, -1, 15, 16, 255, 256, std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min()};
+    for (int shift = 0; shift < 64; ++shift) {
+        values.push_back(static_cast<int64_t>(uint64_t(1) << shift));
+        values.push_back(static_cast<int64_t>((uint64_t(1) << shift) - 1));
+    }
+    for (int i = 0; i < 1000; ++i) {
+        values.push_back(static_cast<int64_t>(rng() >> (rng() % 64)));
+    }
+    auto expected = [](int64_t v) {
+        std::stringstream ss;
+        ss << std::hex << std::uppercase << v;
+        return ss.str();
+    };
+
+    auto ints = NullableColumn::create(Int64Column::create(), NullColumn::create());
+    for (int64_t v : values) {
+        ints->append_datum(Datum(v));
+        ints->append_nulls(1);
+    }
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    ColumnPtr result = StringFunctions::hex_int(ctx.get(), {std::move(ints)}).value();
+    ASSERT_EQ(values.size() * 2, result->size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        ASSERT_EQ("'" + expected(values[i]) + "'", result->debug_item(2 * i)) << values[i];
+        ASSERT_TRUE(result->is_null(2 * i + 1));
+    }
+
+    ColumnPtr constant = ColumnHelper::create_const_column<TYPE_BIGINT>(-255, 3);
+    result = StringFunctions::hex_int(ctx.get(), {constant}).value();
+    ASSERT_TRUE(result->is_constant());
+    ASSERT_EQ(3, result->size());
+    ASSERT_EQ(expected(-255), ColumnHelper::get_const_value<TYPE_VARCHAR>(result).to_string());
 }
 
 PARALLEL_TEST(VecStringFunctionsTest, hex_stringTest) {
