@@ -215,7 +215,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: -
 - 是否可变: Yes
-- 描述: 一条外部表（Iceberg）统计信息收集查询最多收集的分区数。只要若干小分区在元数据中的行数、文件数和数据大小合计不超过扫描上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`），就会在一条查询中按分区分组一起收集，从而减少分区多且小的表的收集查询数量。取值 `1` 表示每个分区一条查询。
+- 描述: 外部表（Iceberg）统计信息收集查询的一次扫描最多收集的小分区数。只要若干小分区在元数据中的行数、文件数和数据大小合计不超过扫描上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`），就会在一条查询中按分区分组一起收集，从而减少分区多且小的表的收集查询数量。一条查询仍可能合并多个这样的扫描，以用满 `statistic_collect_parallel`。取值 `1` 表示每个分区一条查询。
 - 引入版本: -
 
 ### `connector_table_analyze_collect_sql_shape`
@@ -227,22 +227,13 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 外部表统计信息收集查询的 SQL 形式。`agg` 在一次聚合中计算所有列的统计信息，再把结果转换为每列一行，BE CPU 开销更低；`cte` 扫描一次数据，在共享的扫描上为每列各执行一次聚合。有效值：`agg` 和 `cte`。
 - 引入版本: -
 
-### `connector_table_analyze_columns_per_branch`
-
-- 默认值: 0
-- 类型: Int
-- 单位: -
-- 是否可变: Yes
-- 描述: 当使用 `agg` SQL 形式、`statistic_collect_parallel` 大于 1，且对关闭了所有扫描上限的 Iceberg 表收集单个分区时，每个扫描分支包含的最小列数。使用 `agg` 形式时，列会被拆分为多个独立的扫描分支，并在一条查询中通过 `UNION ALL` 合并。分支列宽为 `max(该值, ceil(列数 / statistic_collect_parallel))`；取值 `0` 或更小时使用 `ceil(列数 / statistic_collect_parallel)`。因此分支数最多为 `statistic_collect_parallel`。当任一扫描上限为正，或 connector 不是 Iceberg 时，查询保持单扫描形态。
-- 引入版本: -
-
 ### `connector_table_analyze_branch_pipeline_dop_limit`
 
 - 默认值: 4
 - 类型: Int
 - 单位: -
 - 是否可变: Yes
-- 描述: 外部表统计信息收集查询被拆成独立列扫描分支时，单条分支查询允许的最大 `pipeline_dop`。拆分 task 的分支管道并行度为 `min(该值, max(1, statistic_collect_parallel / branch_count))`；单扫描查询仍使用原配置的并行度。该上限避免分支数较少时每个分支拿到过大的 `pipeline_dop`，同时在分支较少时仍能适当提高并行。取值小于 `1` 时按 `1` 处理。
+- 描述: 外部表统计信息收集查询包含多个扫描分支时（同一任务按列拆分，或一条查询合并多个分区），该查询允许的最大 `pipeline_dop`。此类查询的 `pipeline_dop` 为 `min(该值, max(1, statistic_collect_parallel / branch_count))`；单扫描查询仍使用原配置的并行度。该上限避免分支数较少时每个分支拿到过大的 `pipeline_dop`，同时在分支较少时仍能适当提高并行。取值小于 `1` 时按 `1` 处理。
 - 引入版本: -
 
 ### `connector_table_analyze_sample_enumeration_ratio`
