@@ -1612,7 +1612,7 @@ static void expect_seek_keeps_evaluated_rows(const ColumnPredicate& pred, const 
     }
     roaring::Roaring got;
     got.addRange(0, num_rows);
-    ASSERT_OK(pred.seek_inverted_index("c0", iter, &got));
+    ASSERT_OK(pred.narrow_by_inverted_index("c0", iter, &got).status());
     EXPECT_EQ(expected, got) << "expected " << expected.toString() << ", got " << got.toString();
 }
 

@@ -224,6 +224,7 @@ enum TSchemaTableType {
     SCH_BE_TABLET_WRITE_LOG = 76,
 
     SCH_MATERIALIZED_VIEW_REFRESH_JOBS = 77
+    // Value 78 is reserved (allocated separately for extensions). Next value must start at 79.
 }
 
 enum THdfsCompression {

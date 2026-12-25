@@ -70,17 +70,18 @@ public:
                                               std::vector<const ColumnExprPredicate*>* output) const;
     // Whether try_to_rewrite_for_zone_map_filter() produces predicates, checked without building them.
     bool has_zone_map_rewrite() const;
-    // Narrows row_bitmap to the rows the predicate is TRUE on, by the index of `iterator`. When the index cannot
-    // answer the predicate exactly (is_answered_exactly_by_inverted_index() is false), it only removes rows the
-    // predicate cannot be TRUE on, and the predicate must still be evaluated on the rows left.
-    Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
-                               roaring::Roaring* row_bitmap) const override;
-
-    // Whether seek_inverted_index() yields exactly the rows the predicate is TRUE on. False for a MATCH_PHRASE:
-    // the index keeps no term positions and yields the rows holding every term of the phrase.
-    bool is_answered_exactly_by_inverted_index() const;
+    // kCandidates for a MATCH_PHRASE: the index keeps no term positions and yields the rows holding every term of
+    // the phrase.
+    InvertedIndexAnswer inverted_index_answer(const InvertedIndexIterator* iterator) const override;
 
     const std::vector<ExprContext*>& get_expr_ctxs() const { return _expr_ctxs; }
+
+protected:
+    // Narrows row_bitmap to the rows the predicate is TRUE on, by the index of `iterator`. When the index cannot
+    // answer the predicate exactly (inverted_index_answer() is kCandidates), it only removes rows the predicate
+    // cannot be TRUE on, and the predicate must still be evaluated on the rows left.
+    Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
+                               roaring::Roaring* row_bitmap) const override;
 
 private:
     ColumnExprPredicate(TypeInfoPtr type_info, ColumnId column_id, RuntimeState* state,

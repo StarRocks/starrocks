@@ -69,6 +69,8 @@ Usage: $0 <options>
      --without-connector-kudu       build without Kudu support
      --without-connector-mysql
                                     build without the MySQL connector
+     --with-connector-lance         build the Lance Rust connector (disabled by default)
+     --without-connector-lance      build without the Lance Rust connector
      --excluding-test-suit          don't run cases of specific suit
      --module                       module to run uts (exact binary for a matching --build-target)
      --build-target TARGET          only build the specified target (e.g. base_test)
@@ -142,6 +144,8 @@ OPTS=$(${GETOPT_BIN} \
   -l 'with-connector-kudu' \
   -l 'without-connector-kudu' \
   -l 'without-connector-mysql' \
+  -l 'with-connector-lance' \
+  -l 'without-connector-lance' \
   -l 'excluding-test-suit:' \
   -l 'use-staros' \
   -l 'enable-shared-data' \
@@ -264,6 +268,8 @@ while true; do
         --with-connector-kudu) WITH_CONNECTOR_KUDU=ON; shift ;;
         --without-connector-kudu) WITH_CONNECTOR_KUDU=OFF; shift ;;
         --without-connector-mysql) WITH_CONNECTOR_MYSQL=OFF; shift ;;
+        --with-connector-lance) WITH_CONNECTOR_LANCE=ON; shift ;;
+        --without-connector-lance) WITH_CONNECTOR_LANCE=OFF; shift ;;
         --without-starcache) WITH_STARCACHE=OFF; shift ;;
         --excluding-test-suit) EXCLUDING_TEST_SUIT=$2; shift 2;;
         --enable-shared-data|--use-staros) USE_STAROS=ON; shift ;;

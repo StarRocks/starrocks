@@ -50,7 +50,7 @@ jobs:
   # ─── Info / gate ─────────────────────────────────────────────────────────
   prepare:
     name: PREPARE
-    runs-on: [self-hosted, ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["self-hosted","ubuntu","ai"]') }}
     outputs:
       BRANCH:          ${{ steps.info.outputs.BRANCH }}
       COMMIT_SHA:      ${{ steps.info.outputs.COMMIT_SHA }}
@@ -88,7 +88,7 @@ jobs:
     name: FE-UT REVIEW
     needs: prepare
     if: ${{ needs.prepare.outputs.RUN_FE_UT == 'true' }}
-    runs-on: [self-hosted, ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["self-hosted","ubuntu","ai"]') }}
     env:
       BRANCH:      ${{ needs.prepare.outputs.BRANCH }}
       COMMIT_SHA:  ${{ needs.prepare.outputs.COMMIT_SHA }}
@@ -130,7 +130,7 @@ jobs:
     name: BE-UT REVIEW
     needs: prepare
     if: ${{ needs.prepare.outputs.RUN_BE_UT == 'true' }}
-    runs-on: [self-hosted, ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["self-hosted","ubuntu","ai"]') }}
     env:
       BRANCH:      ${{ needs.prepare.outputs.BRANCH }}
       COMMIT_SHA:  ${{ needs.prepare.outputs.COMMIT_SHA }}
@@ -168,7 +168,7 @@ jobs:
     name: SQL-TESTER REVIEW
     needs: prepare
     if: ${{ needs.prepare.outputs.RUN_SQL_TESTER == 'true' }}
-    runs-on: [self-hosted, ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["self-hosted","ubuntu","ai"]') }}
     env:
       BRANCH:        ${{ needs.prepare.outputs.BRANCH }}
       PR_NUMBER:     ${{ needs.prepare.outputs.COMMIT_SHA }}
@@ -264,7 +264,7 @@ jobs:
     name: REPORT
     needs: [prepare, fe-ut-review, be-ut-review, sql-tester-review]
     if: always() && needs.prepare.result == 'success'
-    runs-on: [self-hosted, ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["self-hosted","ubuntu","ai"]') }}
     env:
       BRANCH:              ${{ needs.prepare.outputs.BRANCH }}
       COMMIT_SHA:          ${{ needs.prepare.outputs.COMMIT_SHA }}
