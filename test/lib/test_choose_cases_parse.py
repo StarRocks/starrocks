@@ -131,7 +131,7 @@ def _load_parser():
 choose_cases = _load_parser()
 
 
-def parse(content, case_regex=None):
+def parse(content, case_regex=None, record_mode=True):
     """The (name, statements, results) read_t_r_file takes from this file content.
 
     `attr` is read from the environment and split unconditionally, so it has to be set
@@ -148,7 +148,7 @@ def parse(content, case_regex=None):
         case = object.__new__(choose_cases.ChooseCase)
         case.case_list = []
         case.t, case.r = [], []
-        case.read_t_r_file(path, case_regex, True)
+        case.read_t_r_file(path, case_regex, record_mode)
         return [(each.name, each.sql, each.result) for each in case.case_list]
     finally:
         if saved_attr is _MISSING:
@@ -303,9 +303,16 @@ class MultiFeTagTest(unittest.TestCase):
             "-- name: test_old_name_untagged\n"
             "other_fe: select 1;\n"
             "-- name: test_one_fe\n"
-            "select 2;\n"
+            "select 2;\n",
+            record_mode=False,
         )
         self.assertEqual([name for name, _, _ in parsed], ["test_old_name", "test_old_name_untagged", "test_one_fe"])
+
+    def test_the_old_name_of_the_prefix_is_not_recorded(self):
+        # Such a case fails in its set-up, and recording would save that as an empty R section.
+        with self.assertRaisesRegex(AssertionError, "test_old_name: `other_fe:` was renamed to `observer:`"):
+            parse("-- name: test_one_fe\nselect 2;\n-- name: test_old_name @multi_fe\nother_fe: select 1;\n",
+                  record_mode=True)
 
     def test_observer_inside_another_statement_is_not_observer(self):
         parsed = parse(

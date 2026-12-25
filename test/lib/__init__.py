@@ -114,7 +114,7 @@ def check_renamed_flag(name, statements):
                              % name)
 
 
-def check_multi_fe_case(file, name, tags, statements):
+def check_multi_fe_case(file, name, tags, statements, record_mode=False):
     """Fail a case that runs observer: statements without the @multi_fe tag, or carries the tag without
     them, or sets follower_query_forward_mode in one.
 
@@ -122,10 +122,13 @@ def check_multi_fe_case(file, name, tags, statements):
     passes for a cross-FE check. The variable keeps the other FE's reads on it: set to anything else, the
     FE may forward them to the leader and the case passes without reading on the other FE.
 
-    An error here stops the whole run, so a case with the old name of the prefix is let through: it fails alone
-    when it runs (check_renamed_flag).
+    An error here stops the whole run. In validate mode a case with the old name of the prefix is therefore let
+    through: it fails alone when it runs (check_renamed_flag). In record mode it stops the run: the case would
+    fail in its set-up and an empty result would replace what its R file has.
     """
     if any(True for _ in _statements_with_flag(statements, RENAMED_OBSERVER_FLAG)):
+        if record_mode:
+            check_renamed_flag(name, statements)
         return
     on_observer = list(observer_statements(statements))
     tagged = MULTI_FE_TAG in (tags or [])

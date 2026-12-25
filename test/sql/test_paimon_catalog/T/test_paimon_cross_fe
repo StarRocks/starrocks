@@ -59,14 +59,14 @@ create table t (id bigint not null, p varchar(32) not null, value varchar(64)) p
 insert into t values (1, 'a', 'one'), (2, 'a', 'two'), (3, 'b', 'three'), (4, 'c', 'four');
 observer: sync;
 observer: select count(*) from t;
--- row-level delete on leader is visible immediately on other_fe without manual refresh
+-- row-level delete on leader is visible immediately on the observer without manual refresh
 delete from t where p = 'a' and id = 2;
 observer: [ORDER]select id, p, value from t order by id;
--- partition metadata delete forwarded from other_fe invalidates both FEs' caches
+-- partition metadata delete forwarded from the observer invalidates both FEs' caches
 observer: delete from t where p = 'b';
 [ORDER]select id, p, value from t order by id;
 observer: [ORDER]select id, p, value from t order by id;
--- whole-table metadata delete forwarded from other_fe
+-- whole-table metadata delete forwarded from the observer
 observer: delete from t;
 select count(*) from t;
 observer: select count(*) from t;
@@ -90,10 +90,10 @@ create table t (id bigint not null, p varchar(32) not null, value varchar(64)) p
 insert into t values (1, 'a', 'one'), (2, 'a', 'two'), (3, 'b', 'three');
 observer: sync;
 observer: [ORDER]select id, p, value from t order by id;
--- row-level update on leader is visible immediately on other_fe without manual refresh
+-- row-level update on leader is visible immediately on the observer without manual refresh
 update t set value = 'one_v2' where p = 'a' and id = 1;
 observer: [ORDER]select id, p, value from t order by id;
--- row-level update forwarded from other_fe is visible immediately on both FEs
+-- row-level update forwarded from the observer is visible immediately on both FEs
 observer: update t set value = 'three_v2' where p = 'b' and id = 3;
 [ORDER]select id, p, value from t order by id;
 observer: [ORDER]select id, p, value from t order by id;

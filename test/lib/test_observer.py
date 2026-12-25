@@ -268,6 +268,15 @@ class PickObserverTest(unittest.TestCase):
             self.connect(lib)
         self.assertIsNone(lib.observer_lib)
 
+    def test_a_dead_observer_is_passed_over_for_an_alive_one(self):
+        lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER", alive=False), fe("10.0.0.3", "OBSERVER")])
+        self.assertEqual("10.0.0.3", self.connect(lib)["host"])
+
+    def test_case_on_a_follower_of_a_cluster_without_observers_runs_there(self):
+        lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "FOLLOWER")], host="10.0.0.2")
+        self.assertEqual("10.0.0.2", self.connect(lib)["host"])
+        self.assertIn("none: the cluster has no observer", self.printed)
+
     def test_session_variables_are_set_on_the_new_connection(self):
         lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER")])
         self.connect(lib)
