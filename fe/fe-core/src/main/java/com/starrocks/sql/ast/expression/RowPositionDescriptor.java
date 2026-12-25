@@ -36,7 +36,8 @@ public class RowPositionDescriptor {
     public enum Type {
         ICEBERG_V3,
         OLAP_SCAN,
-        LAKE_SCAN
+        LAKE_SCAN,
+        LANCE_SCAN
     }
 
     // Type of row position format, determines how row positions are encoded and interpreted.
@@ -104,6 +105,9 @@ public class RowPositionDescriptor {
                 break;
             case LAKE_SCAN:
                 msg.setRow_position_type(TRowPositionType.LAKE_ROW_POSITION);
+                break;
+            case LANCE_SCAN:
+                msg.setRow_position_type(TRowPositionType.LANCE_ROW_POSITION);
                 break;
             default:
                 throw new IllegalStateException("Unexpected value: " + type);

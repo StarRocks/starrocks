@@ -32,6 +32,8 @@ public:
 // Manage all global late materialization contexts for different data sources.
 class GlobalLateMaterilizationContextMgr {
 public:
+    // Remote lookup requests can refer to a scan that was never registered on this worker.
+    GlobalLateMaterilizationContext* find_ctx(int64_t scan_node_id) const;
     GlobalLateMaterilizationContext* get_ctx(int64_t scan_node_id) const;
     GlobalLateMaterilizationContext* get_or_create_ctx(
             int64_t scan_node_id, const std::function<GlobalLateMaterilizationContext*()>& ctor_func);

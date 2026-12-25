@@ -80,6 +80,21 @@ SAS トークンと一時的な S3 認証情報は静的な Catalog 構成です
 
 自己結合を含め、同一クエリ内で同じテーブルを参照する場合は一貫したデータセットのバージョンを使用します。そのバージョンが利用できなくなると、クエリは失敗します。後続のクエリでは新しいバージョンを検出します。
 
+## Top-N の後でサイズの大きい列を読み取る
+
+バージョンを固定した Directory テーブルでは、StarRocks はまずソートと絞り込みに使う列を読み取り、選択した行の残りの列を後から取得できます。大きなベクトルを含むクエリの I/O を削減できます。
+
+すべての BE と CN を StarRocksLance 0.1.5 対応版にアップグレードしてから有効にしてください。セッション変数 `enable_lance_late_materialization` のデフォルトは `false` です。クエリはグローバル遅延マテリアライゼーションの適用条件も満たす必要があります。
+
+```sql
+SET enable_global_late_materialization = true;
+SET enable_lance_late_materialization = true;
+EXPLAIN SELECT embedding FROM lance_data.datasets.vectors
+WHERE id > 10 ORDER BY id LIMIT 5;
+```
+
+実行計画に `Lance row ID lookup` と `FETCH` が表示されます。元のワーカーが同じバージョンから行 ID を使って残りの列を取得します。そのバージョンが利用できない場合、クエリは失敗します。`_rowid` または `_row_source_id` という列を持つテーブルでは通常のスキャンを使用します。
+
 ## デプロイ
 
 Lance は**デフォルトで無効**です。サポート対象の Linux ホストで、Lance を有効にした FE と BE/CN パッケージをビルドしてデプロイしてください。

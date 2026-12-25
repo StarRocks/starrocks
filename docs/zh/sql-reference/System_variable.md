@@ -863,6 +863,10 @@ FROM test;
 * 类型：Boolean
 * 引入版本：v3.3.0
 
+### enable_lance_late_materialization
+
+此布尔变量默认为 `false`。设为 `true` 后，全局延迟物化优化器可以延迟读取已固定版本的 Lance Directory 表中的列。需要开启 `enable_global_late_materialization`，并在所有 BE 和 CN 上使用 StarRocksLance 0.1.5。参见 [Lance Catalog](../data_source/catalog/lance_catalog.md)。
+
 ### enable_list_partition_expression_pruning
 
 * 描述：对使用 List 分区的 StarRocks 内表，分区列表达式上的谓词是否用于裁剪分区。只引用分区列的确定性谓词，例如 `concat(y, m) = '202609'` 或 `p % 2 = 0`，会代入每个分区的值求值，只有确定不满足时才跳过该分区。如果分区在所引用的列上包含多个值，则不会跳过该分区。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。

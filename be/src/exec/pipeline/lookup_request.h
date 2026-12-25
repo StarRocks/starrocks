@@ -101,6 +101,12 @@ protected:
     LookUpTaskContextPtr _ctx;
 };
 
+class LanceLookUpTask final : public LookUpTask {
+public:
+    using LookUpTask::LookUpTask;
+    Status process(RuntimeState* state, const ChunkPtr& request_chunk) override;
+};
+
 // Handles lookup batches against Iceberg v3 tables. The task expands the
 // incoming position metadata into row-id ranges, reads the matching rows from
 // storage, reorders them to the original request order, and forwards the data

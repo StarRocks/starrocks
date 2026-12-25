@@ -14,7 +14,13 @@
 
 #include "connector/lance/lance_connector.h"
 
+#include <limits>
+#include <optional>
+
 #include "base/testutil/sync_point.h"
+#include "common/system/master_info.h"
+#include "compute_env/query/query_runtime_state.h"
+#include "connector/lance/lance_lookup_context.h"
 #include "connector/lance/lance_native_reader.h"
 #include "exprs/chunk_predicate_evaluator.h"
 #include "runtime/descriptors_ext.h"
@@ -28,7 +34,7 @@ DataSourceProviderPtr LanceConnector::create_data_source_provider(ConnectorScanN
 }
 
 LanceDataSourceProvider::LanceDataSourceProvider(ConnectorScanNode* scan_node, const TPlanNode& plan_node)
-        : _scan_node(scan_node), _hdfs_scan_node(plan_node.hdfs_scan_node) {}
+        : _scan_node(scan_node), _plan_node_id(plan_node.node_id), _hdfs_scan_node(plan_node.hdfs_scan_node) {}
 
 DataSourcePtr LanceDataSourceProvider::create_data_source(const TScanRange& scan_range) {
     return std::make_unique<LanceDataSource>(this, scan_range);
@@ -71,9 +77,36 @@ Status LanceDataSource::open(RuntimeState* state) {
         cloud.cloud_type != TCloudType::AZURE) {
         return Status::NotSupported("Unsupported Lance catalog cloud configuration");
     }
+    std::optional<int32_t> source;
+    if (hdfs_scan_node.__isset.enable_global_late_materialization &&
+        hdfs_scan_node.enable_global_late_materialization) {
+#ifdef SR_LANCE_HAS_TAKE_ROWS
+        const auto version = lance_table->lance_dataset_version();
+        const auto backend = get_backend_id();
+        if (version <= 0 || !backend || *backend < 0 || *backend > std::numeric_limits<int32_t>::max()) {
+            return Status::InvalidArgument("Lance lookup requires a pinned version and a valid source worker");
+        }
+        auto* query = state->query_runtime_state();
+        if (!query || !query->global_late_materialization_ctx_mgr() || !query->object_pool()) {
+            return Status::InternalError("Missing query state for Lance lookup");
+        }
+        source = static_cast<int32_t>(*backend);
+        // The lookup fragment may outlive the scan. Capture values, never the scanner or its descriptor.
+        query->global_late_materialization_ctx_mgr()->get_or_create_ctx(_provider->_plan_node_id, [&]() {
+            auto take = [uri = std::string(lance_table->lance_dataset_uri()), version, cloud](
+                                RuntimeState* lookup, const std::vector<uint64_t>& ids,
+                                const std::vector<SlotDescriptor*>& slots) {
+                return LanceNativeReader::take_rows(lookup, uri, version, cloud, ids, slots);
+            };
+            return query->object_pool()->add(new LanceLookupContext(std::move(take)));
+        });
+#else
+        return Status::NotSupported("Lance row ID lookup requires a native reader with take_rows");
+#endif
+    }
     _scanner = std::make_unique<LanceNativeReader>();
     TEST_SYNC_POINT_CALLBACK("LanceDataSource::open:scanner", &_scanner);
-    RETURN_IF_ERROR(_scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud));
+    RETURN_IF_ERROR(_scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud, source));
     return Status::OK();
 }
 

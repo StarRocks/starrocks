@@ -849,6 +849,10 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **データ型**: Boolean
 * **導入バージョン**: v3.3.0
 
+### enable_lance_late_materialization
+
+このブール変数のデフォルトは `false` です。`true` にすると、バージョンが固定された Lance Directory テーブルでグローバル遅延マテリアライゼーションを使用できます。`enable_global_late_materialization` を有効にし、すべての BE と CN で StarRocksLance 0.1.5 を使用する必要があります。[Lance カタログ](../data_source/catalog/lance_catalog.md)をご覧ください。
+
 ### enable_list_partition_expression_pruning
 
 * **説明**: リストパーティションを使用する StarRocks テーブルで、パーティション列の式に対する述語をパーティションのプルーニングに使用するかどうか。パーティション列のみを参照する決定的な述語、たとえば `concat(y, m) = '202609'` や `p % 2 = 0` は、各パーティションの値に対して評価され、確実に偽となる場合にのみそのパーティションをスキップします。参照する列に複数の値を持つパーティションはスキップされません。元の述語は引き続き各行に対して評価されます。`false` に設定すると、このようなクエリを従来どおりにプランします。たとえば結果を比較する場合に使用します。

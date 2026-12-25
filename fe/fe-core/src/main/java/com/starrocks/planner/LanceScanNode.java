@@ -42,6 +42,11 @@ public class LanceScanNode extends ScanNode {
     private final HDFSScanNodePredicates scanNodePredicates = new HDFSScanNodePredicates();
     private final List<TScanRangeLocations> scanRangeLocationsList = new ArrayList<>();
     private boolean incrementalRangeConsumed;
+    private boolean enableGlobalLateMaterialization;
+
+    public void setEnableGlobalLateMaterialization(boolean enabled) {
+        enableGlobalLateMaterialization = enabled;
+    }
 
     public LanceScanNode(PlanNodeId id, TupleDescriptor desc, String planNodeName) {
         super(id, desc, planNodeName);
@@ -115,6 +120,9 @@ public class LanceScanNode extends ScanNode {
         StringBuilder output = new StringBuilder();
 
         output.append(prefix).append("TABLE: ").append(lanceTable.getName()).append("\n");
+        if (enableGlobalLateMaterialization) {
+            output.append(prefix).append("Lance row ID lookup\n");
+        }
 
         if (null != sortColumn) {
             output.append(prefix).append("SORT COLUMN: ").append(sortColumn).append("\n");
@@ -165,6 +173,9 @@ public class LanceScanNode extends ScanNode {
         msg.node_type = TPlanNodeType.HDFS_SCAN_NODE;
         THdfsScanNode tHdfsScanNode = new THdfsScanNode();
         tHdfsScanNode.setTuple_id(desc.getId().asInt());
+        if (enableGlobalLateMaterialization) {
+            tHdfsScanNode.setEnable_global_late_materialization(true);
+        }
         msg.hdfs_scan_node = tHdfsScanNode;
 
         TConnectorScanNode connectorScanNode = new TConnectorScanNode();

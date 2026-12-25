@@ -16,6 +16,7 @@
 
 #include <brpc/controller.h>
 
+#include <limits>
 #include <memory>
 
 #include "base/container/raw_container.h"
@@ -32,6 +33,7 @@
 #include "common/runtime_profile.h"
 #include "connector/hive/hive_connector.h"
 #include "connector/hive/iceberg_global_late_materialization_context.h"
+#include "connector/lance/lance_lookup_context.h"
 #include "exec/pipeline/lookup_operator.h"
 #include "exec/pipeline/query_context.h"
 #include "exprs/expr_executor.h"
@@ -645,6 +647,60 @@ Status IcebergV3LookUpTask::process(RuntimeState* state, const ChunkPtr& request
         }
     }
 
+    return Status::OK();
+}
+
+Status LanceLookUpTask::process(RuntimeState* state, const ChunkPtr& request_chunk) {
+    if (_ctx->fetch_ref_slot_ids.size() != 1 || _ctx->lookup_ref_slot_ids.size() != 1) {
+        return Status::InvalidArgument("Lance lookup requires one row ID column");
+    }
+    const auto row_slot = _ctx->fetch_ref_slot_ids.front();
+    const auto* desc = state->desc_tbl().get_slot_descriptor(row_slot);
+    if (!request_chunk || !request_chunk->is_slot_exist(row_slot)) {
+        return Status::InvalidArgument("Missing Lance row ID column");
+    }
+    const auto& column = request_chunk->get_column_by_slot_id(row_slot);
+    if (!desc || desc->type().type != TYPE_DECIMAL128 || column->has_null()) {
+        return Status::InvalidArgument("Invalid Lance row ID column");
+    }
+    std::vector<uint64_t> ids;
+    ids.reserve(column->size());
+    for (size_t i = 0; i < column->size(); ++i) {
+        const auto id = column->get(i).get_int128();
+        if (id < 0 || id > std::numeric_limits<uint64_t>::max()) {
+            return Status::InvalidArgument("Lance row ID out of range");
+        }
+        ids.emplace_back(static_cast<uint64_t>(id));
+    }
+    auto* query = state->query_runtime_state();
+    auto* manager = query ? query->global_late_materialization_ctx_mgr() : nullptr;
+    const auto* lookup = manager ? dynamic_cast<const LanceLookupContext*>(manager->find_ctx(_ctx->scan_id)) : nullptr;
+    if (!lookup) {
+        return Status::InternalError("Missing Lance lookup context");
+    }
+    std::vector<SlotDescriptor*> slots;
+    const auto* tuple = state->desc_tbl().get_tuple_descriptor(_ctx->request_tuple_id);
+    if (!tuple) {
+        return Status::InvalidArgument("Missing Lance lookup tuple");
+    }
+    for (auto* slot : tuple->slots()) {
+        if (slot->id() != _ctx->lookup_ref_slot_ids.front()) slots.emplace_back(slot);
+    }
+    // take_rows preserves order and duplicate IDs, including those introduced by joins.
+    ChunkPtr result;
+    {
+        SCOPED_TIMER(_ctx->parent->_get_data_from_storage_timer);
+        ASSIGN_OR_RETURN(result, lookup->take(state, ids, slots));
+    }
+    if (!result || result->num_rows() != ids.size()) {
+        return Status::InternalError("Unexpected number of rows from Lance lookup");
+    }
+    SCOPED_TIMER(_ctx->parent->_fill_response_timer);
+    size_t offset = 0;
+    for (const auto& request : _ctx->request_ctxs) {
+        ASSIGN_OR_RETURN(auto rows, request->fill_response(result, slots, offset));
+        offset += rows;
+    }
     return Status::OK();
 }
 

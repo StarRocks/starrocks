@@ -22,6 +22,7 @@
 
 #include <algorithm>
 
+#include "base/utility/defer_op.h"
 #include "column/arrow/arrow_to_starrocks_converter.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
@@ -333,22 +334,47 @@ LanceNativeReader::~LanceNativeReader() {
 }
 
 Status LanceNativeReader::open(RuntimeState* state, const TupleDescriptor* tuple, const std::string& uri,
-                               const TCloudConfiguration& cloud) {
+                               const TCloudConfiguration& cloud, std::optional<int32_t> row_source) {
     close();
     RETURN_IF_CANCELLED(state);
     _tuple = tuple;
     _mem_tracker = state->instance_mem_tracker_ptr();
     _state = state;
     _max_chunk_size = state->chunk_size();
-    _init_read_fields();
+    _row_source = row_source;
+    RETURN_IF_ERROR(_init_read_fields());
     if (_field_names.empty()) return Status::NotSupported("Lance scan requires a materialized slot");
     return _open_reader(uri, cloud);
 }
 
-void LanceNativeReader::_init_read_fields() {
+Status LanceNativeReader::_init_read_fields() {
     _field_names.clear();
+    _read_slots.clear();
+    _source_slot = nullptr;
     _field_names.reserve(_tuple->slots().size());
-    for (const auto* slot : _tuple->slots()) _field_names.emplace_back(slot->col_name());
+    bool has_row_id = false;
+    for (auto* slot : _tuple->slots()) {
+        if (_row_source && slot->col_name() == "_row_source_id") {
+            if (_source_slot || slot->type().type != TYPE_INT) {
+                return Status::InvalidArgument("Invalid Lance lookup source slot");
+            }
+            _source_slot = slot;
+            continue;
+        }
+        if (_row_source && slot->col_name() == "_rowid") {
+            if (has_row_id || slot->type().type != TYPE_DECIMAL128 || slot->type().scale != 0 ||
+                slot->type().precision != 20) {
+                return Status::InvalidArgument("Invalid Lance lookup row ID slot");
+            }
+            has_row_id = true;
+        }
+        _read_slots.emplace_back(slot);
+        _field_names.emplace_back(slot->col_name());
+    }
+    if (_row_source && (!_source_slot || !has_row_id)) {
+        return Status::InvalidArgument("Missing Lance lookup locator");
+    }
+    return Status::OK();
 }
 
 Status LanceNativeReader::_open_reader(const std::string& dataset_uri, const TCloudConfiguration& cloud) {
@@ -422,13 +448,23 @@ Status LanceNativeReader::_append_batch_to_read_chunk(ChunkPtr* chunk) {
     const auto remaining_batch = _arrow_batch->num_rows() - _batch_start_idx;
     const auto num_elements = std::min<int64_t>(remaining_batch, _max_chunk_size);
     SCOPED_RAW_TIMER(&_convert_time_ns);
-    RETURN_IF_ERROR(convert_batch(_state, _tuple, _arrow_batch->Slice(_batch_start_idx, num_elements), chunk));
+    RETURN_IF_ERROR(_convert_slots(_state, _read_slots, _arrow_batch->Slice(_batch_start_idx, num_elements), chunk));
+    if (_source_slot != nullptr) {
+        auto source = ColumnHelper::create_column(_source_slot->type(), _source_slot->is_nullable());
+        source->append_value_multiple_times(&*_row_source, num_elements);
+        (*chunk)->append_column(std::move(source), _source_slot->id());
+    }
     _batch_start_idx += num_elements;
     return Status::OK();
 }
 
 Status LanceNativeReader::convert_batch(RuntimeState* state, const TupleDescriptor* tuple,
                                         const std::shared_ptr<arrow::RecordBatch>& batch, ChunkPtr* chunk) {
+    return _convert_slots(state, tuple->slots(), batch, chunk);
+}
+
+Status LanceNativeReader::_convert_slots(RuntimeState* state, const std::vector<SlotDescriptor*>& slots,
+                                         const std::shared_ptr<arrow::RecordBatch>& batch, ChunkPtr* chunk) {
     auto read_chunk = std::make_shared<Chunk>();
     auto dst = std::make_shared<Chunk>();
     ObjectPool pool;
@@ -438,7 +474,7 @@ Status LanceNativeReader::convert_batch(RuntimeState* state, const TupleDescript
     bool conversion_error = false;
     conv_ctx.report_error_message = [&](const std::string&, const std::string&, int64_t) { conversion_error = true; };
     std::vector<Expr*> cast_exprs;
-    for (const auto* slot_desc : tuple->slots()) {
+    for (const auto* slot_desc : slots) {
         auto array = batch->GetColumnByName(std::string(slot_desc->col_name()));
         if (array == nullptr)
             return Status::InternalError("Missing projected Lance column: " + std::string(slot_desc->col_name()));
@@ -463,7 +499,7 @@ Status LanceNativeReader::convert_batch(RuntimeState* state, const TupleDescript
         cast_exprs.push_back(cast_expr);
     }
     for (size_t i = 0; i < cast_exprs.size(); ++i) {
-        const auto* slot_desc = tuple->slots()[i];
+        const auto* slot_desc = slots[i];
         ASSIGN_OR_RETURN(auto column, cast_exprs[i]->evaluate_checked(nullptr, read_chunk.get()));
         column = ColumnHelper::unfold_const_column(slot_desc->type(), batch->num_rows(), column);
         dst->append_column(std::move(column), slot_desc->id());
@@ -471,6 +507,50 @@ Status LanceNativeReader::convert_batch(RuntimeState* state, const TupleDescript
     *chunk = std::move(dst);
     return Status::OK();
 }
+
+#ifdef SR_LANCE_HAS_TAKE_ROWS
+StatusOr<ChunkPtr> LanceNativeReader::take_rows(RuntimeState* state, const std::string& uri, uint64_t version,
+                                                const TCloudConfiguration& cloud, const std::vector<uint64_t>& ids,
+                                                const std::vector<SlotDescriptor*>& slots) {
+    RETURN_IF_CANCELLED(state);
+    if (version == 0 || ids.empty() || slots.empty()) {
+        return Status::InvalidArgument("Lance lookup requires a pinned version, row IDs and columns");
+    }
+    std::vector<SrLanceString> fields;
+    for (const auto* slot : slots) fields.emplace_back(to_lance_string(slot->col_name()));
+    std::vector<SrLanceStringPair> properties;
+    for (const auto& [key, value] : cloud.cloud_properties) {
+        properties.push_back({to_lance_string(key), to_lance_string(value)});
+    }
+    ArrowOutput output;
+    char* error = nullptr;
+    const int result = sr_lance_take_rows(to_lance_string(uri), version, ids.data(), ids.size(), fields.data(),
+                                          fields.size(), cloud.cloud_type, properties.data(), properties.size(),
+                                          {is_cancelled, state}, &output.array, &output.schema, &error);
+    if (state->is_cancelled()) {
+        sr_lance_free_error(error);
+        return Status::Cancelled("Lance lookup cancelled");
+    }
+    if (result != SR_LANCE_NEXT_BATCH) return lance_error_status(error);
+    auto imported = arrow::ImportRecordBatch(&output.array, &output.schema);
+    if (!imported.ok()) return Status::InternalError("Cannot import Lance lookup batch");
+    auto batch = std::move(imported).ValueOrDie();
+    if (batch->num_rows() != static_cast<int64_t>(ids.size())) {
+        return Status::InternalError("Lance lookup returned an incomplete batch");
+    }
+    const int64_t bytes = arrow::util::TotalBufferSize(*batch);
+    auto tracker = state->instance_mem_tracker_ptr();
+    if (tracker && tracker->try_consume(bytes) != nullptr) {
+        return Status::MemoryLimitExceeded("Lance lookup batch exceeds query memory limit");
+    }
+    DeferOp release([&]() {
+        if (tracker) tracker->release(bytes);
+    });
+    ChunkPtr chunk;
+    RETURN_IF_ERROR(_convert_slots(state, slots, batch, &chunk));
+    return chunk;
+}
+#endif
 
 void LanceNativeReader::_release_batch() {
     _arrow_batch.reset();
