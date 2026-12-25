@@ -356,7 +356,8 @@ public class JDBCMetadataConnectionPoolTest {
                 null,
                 0);
 
-        try (HikariDataSource pool = createRealHikariPool(stubDs, 1, 1000L)) {
+        // Use a 2-connection pool so an unfixed nested borrow cannot mask the partition query via timeout.
+        try (HikariDataSource pool = createRealHikariPool(stubDs, 2, 1000L)) {
             JDBCMetadata metadata = new JDBCMetadata(buildMysqlProperties(false), "jdbc_catalog", pool);
             Assertions.assertTrue(metadata.schemaResolver.isSupportPartitionInformation());
 
