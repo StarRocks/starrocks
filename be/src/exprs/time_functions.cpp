@@ -1478,6 +1478,10 @@ StatusOr<ColumnPtr> TimeFunctions::_t_to_unix_from_datetime(FunctionContext* con
 
     auto size = columns[0]->size();
     ColumnBuilder<TIMESTAMP_TYPE> result(size);
+    const cctz::time_zone& timezone = context->state()->timezone_obj();
+    // The offset in force is cached across rows, as in convert_tz; it resolves skipped and repeated local times as
+    // cctz::convert does.
+    TzOffsetCache& offset_cache = _thread_offset_cache(context, timezone);
     for (int row = 0; row < size; ++row) {
         if (date_viewer.is_null(row)) {
             result.append_null();
@@ -1488,16 +1492,11 @@ StatusOr<ColumnPtr> TimeFunctions::_t_to_unix_from_datetime(FunctionContext* con
 
         int year, month, day, hour, minute, second, usec;
         date.to_timestamp(&year, &month, &day, &hour, &minute, &second, &usec);
-        DateTimeValue tv(TIME_DATETIME, year, month, day, hour, minute, second, usec);
-
-        int64_t timestamp;
-        if (!tv.unix_timestamp(&timestamp, context->state()->timezone_obj())) {
-            result.append_null();
-        } else {
-            timestamp = timestamp < 0 ? 0 : timestamp;
-            timestamp = timestamp > MAX_UNIX_TIMESTAMP ? 0 : timestamp;
-            result.append(timestamp);
-        }
+        int64_t timestamp =
+                offset_cache.unix_for_civil(date.to_unix_second(), year, month, day, hour, minute, second, timezone);
+        timestamp = timestamp < 0 ? 0 : timestamp;
+        timestamp = timestamp > MAX_UNIX_TIMESTAMP ? 0 : timestamp;
+        result.append(timestamp);
     }
 
     return result.build(ColumnHelper::is_all_const(columns));
@@ -1522,6 +1521,8 @@ StatusOr<ColumnPtr> TimeFunctions::_t_to_unix_from_date(FunctionContext* context
 
     auto size = columns[0]->size();
     ColumnBuilder<TIMESTAMP_TYPE> result(size);
+    const cctz::time_zone& timezone = context->state()->timezone_obj();
+    TzOffsetCache& offset_cache = _thread_offset_cache(context, timezone);
     for (int row = 0; row < size; ++row) {
         if (date_viewer.is_null(row)) {
             result.append_null();
@@ -1532,16 +1533,11 @@ StatusOr<ColumnPtr> TimeFunctions::_t_to_unix_from_date(FunctionContext* context
 
         int year, month, day;
         date.to_date(&year, &month, &day);
-        DateTimeValue tv(TIME_DATE, year, month, day, 0, 0, 0, 0);
-
-        int64_t timestamp;
-        if (!tv.unix_timestamp(&timestamp, context->state()->timezone_obj())) {
-            result.append_null();
-        } else {
-            timestamp = timestamp < 0 ? 0 : timestamp;
-            timestamp = timestamp > MAX_UNIX_TIMESTAMP ? 0 : timestamp;
-            result.append(timestamp);
-        }
+        int64_t timestamp = offset_cache.unix_for_civil(((TimestampValue)date).to_unix_second(), year, month, day, 0, 0,
+                                                        0, timezone);
+        timestamp = timestamp < 0 ? 0 : timestamp;
+        timestamp = timestamp > MAX_UNIX_TIMESTAMP ? 0 : timestamp;
+        result.append(timestamp);
     }
 
     return result.build(ColumnHelper::is_all_const(columns));
