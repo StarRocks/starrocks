@@ -1751,6 +1751,224 @@ TEST_F(AggregateTest, test_histogram_none) {
             result_column->debug_string());
 }
 
+TEST_F(AggregateTest, test_histogram_unsupported_aggregation_stage) {
+    const AggregateFunction* histogram_function = get_aggregate_function("histogram", TYPE_BIGINT, TYPE_VARCHAR, true);
+    auto state = ManagedAggrState::create(ctx, histogram_function);
+
+    auto data_column = gen_histogram_column<int64_t>();
+    auto const1 = ColumnHelper::create_const_column<TYPE_INT>(10, data_column->size());
+    auto const2 = ColumnHelper::create_const_column<TYPE_DOUBLE>(1, data_column->size());
+    std::vector<const Column*> raw_columns{data_column.get(), const1.get(), const2.get()};
+
+    auto create_ctx = []() {
+        std::vector<TypeDescriptor> arg_types = {TYPE_BIGINT_DESC, TYPE_INT_DESC, TYPE_DOUBLE_DESC};
+        return std::unique_ptr<FunctionContext>(
+                FunctionContext::create_test_context(std::move(arg_types), TYPE_VARCHAR_DESC));
+    };
+
+    // The partial stage of a multi-stage aggregation used to abort the backend in serialize_to_column().
+    {
+        std::unique_ptr<FunctionContext> local_ctx = create_ctx();
+        auto serialized = BinaryColumn::create();
+        histogram_function->serialize_to_column(local_ctx.get(), state->state(), serialized.get());
+        ASSERT_TRUE(local_ctx->has_error());
+        ASSERT_NE(std::string::npos, std::string(local_ctx->error_msg()).find("histogram()"));
+        ASSERT_EQ(0, serialized->size());
+    }
+
+    // The final stage of a multi-stage aggregation used to abort the backend in merge().
+    {
+        std::unique_ptr<FunctionContext> local_ctx = create_ctx();
+        histogram_function->merge(local_ctx.get(), data_column.get(), state->state(), 0);
+        ASSERT_TRUE(local_ctx->has_error());
+    }
+
+    // A window frame is not supported either.
+    {
+        std::unique_ptr<FunctionContext> local_ctx = create_ctx();
+        histogram_function->update_batch_single_state_with_frame(local_ctx.get(), state->state(), raw_columns.data(), 0,
+                                                                 0, 0, 0);
+        ASSERT_TRUE(local_ctx->has_error());
+    }
+}
+
+TEST_F(AggregateTest, test_histogram_group_by_update) {
+    std::vector<TypeDescriptor> arg_types = {TYPE_BIGINT_DESC, TYPE_INT_DESC, TYPE_DOUBLE_DESC};
+    std::unique_ptr<FunctionContext> local_ctx(
+            FunctionContext::create_test_context(std::move(arg_types), TYPE_VARCHAR_DESC));
+
+    const AggregateFunction* histogram_function = get_aggregate_function("histogram", TYPE_BIGINT, TYPE_VARCHAR, true);
+    auto state = ManagedAggrState::create(ctx, histogram_function);
+
+    auto data_column = gen_histogram_column<int64_t>();
+    auto const1 = ColumnHelper::create_const_column<TYPE_INT>(10, data_column->size());
+    auto const2 = ColumnHelper::create_const_column<TYPE_DOUBLE>(1, data_column->size());
+
+    Columns const_columns;
+    const_columns.emplace_back(data_column);
+    const_columns.emplace_back(const1);
+    const_columns.emplace_back(const2);
+    local_ctx->set_constant_columns(const_columns);
+
+    std::vector<const Column*> raw_columns;
+    raw_columns.resize(3);
+    raw_columns[0] = data_column.get();
+    raw_columns[1] = const1.get();
+    raw_columns[2] = const2.get();
+
+    // GROUP BY aggregation feeds one row of one group at a time.
+    for (size_t i = 0; i < 3; i++) {
+        histogram_function->update(local_ctx.get(), raw_columns.data(), state->state(), i);
+    }
+    ASSERT_FALSE(local_ctx->has_error());
+
+    auto result_column = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    histogram_function->finalize_to_column(local_ctx.get(), state->state(), result_column.get());
+    ASSERT_EQ(1, result_column->size());
+    ASSERT_FALSE(result_column->is_null(0));
+}
+
+TEST_F(AggregateTest, test_histogram_group_by_update_out_of_order) {
+    std::vector<TypeDescriptor> arg_types = {TYPE_BIGINT_DESC, TYPE_INT_DESC, TYPE_DOUBLE_DESC};
+    std::unique_ptr<FunctionContext> local_ctx(
+            FunctionContext::create_test_context(std::move(arg_types), TYPE_VARCHAR_DESC));
+
+    const AggregateFunction* histogram_function = get_aggregate_function("histogram", TYPE_BIGINT, TYPE_VARCHAR, true);
+    auto state = ManagedAggrState::create(ctx, histogram_function);
+
+    auto data_column = gen_histogram_column<int64_t>();
+    auto const1 = ColumnHelper::create_const_column<TYPE_INT>(10, data_column->size());
+    auto const2 = ColumnHelper::create_const_column<TYPE_DOUBLE>(1, data_column->size());
+
+    Columns const_columns;
+    const_columns.emplace_back(data_column);
+    const_columns.emplace_back(const1);
+    const_columns.emplace_back(const2);
+    local_ctx->set_constant_columns(const_columns);
+
+    std::vector<const Column*> raw_columns;
+    raw_columns.resize(3);
+    raw_columns[0] = data_column.get();
+    raw_columns[1] = const1.get();
+    raw_columns[2] = const2.get();
+
+    // A group of a single-stage GROUP BY aggregation receives its rows in an arbitrary order, so the buckets
+    // have to be built from the values in ascending order regardless of the arrival order.
+    for (size_t i = data_column->size(); i > 0; i--) {
+        histogram_function->update(local_ctx.get(), raw_columns.data(), state->state(), i - 1);
+    }
+    ASSERT_FALSE(local_ctx->has_error());
+
+    auto result_column = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    histogram_function->finalize_to_column(local_ctx.get(), state->state(), result_column.get());
+    ASSERT_EQ(
+            "['[[\"0\",\"100\",\"102\",\"2\"],[\"101\",\"201\",\"204\",\"1\"],[\"202\",\"303\",\"306\",\"1\"],[\"304\","
+            "\"405\",\"408\",\"1\"],[\"406\",\"507\",\"510\",\"1\"],[\"508\",\"609\",\"612\",\"1\"],[\"610\",\"711\","
+            "\"714\",\"1\"],[\"712\",\"813\",\"816\",\"1\"],[\"814\",\"915\",\"918\",\"1\"],[\"916\",\"1017\",\"1020\","
+            "\"1\"],[\"1018\",\"1023\",\"1026\",\"1\"]]']",
+            result_column->debug_string());
+}
+
+TEST_F(AggregateTest, test_histogram_invalid_constant_args) {
+    auto data_column = gen_histogram_column<int64_t>();
+    auto bucket_column = ColumnHelper::create_const_column<TYPE_INT>(10, data_column->size());
+    auto ratio_column = ColumnHelper::create_const_column<TYPE_DOUBLE>(1, data_column->size());
+    ColumnPtr null_column = ColumnHelper::create_const_null_column(data_column->size());
+
+    const AggregateFunction* histogram_function = get_aggregate_function("histogram", TYPE_BIGINT, TYPE_VARCHAR, true);
+    auto state = ManagedAggrState::create(ctx, histogram_function);
+    auto result_column = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+
+    auto create_ctx = [](size_t num_args) {
+        std::vector<TypeDescriptor> arg_types = {TYPE_BIGINT_DESC, TYPE_INT_DESC, TYPE_DOUBLE_DESC, TYPE_VARCHAR_DESC};
+        arg_types.resize(num_args);
+        return std::unique_ptr<FunctionContext>(
+                FunctionContext::create_test_context(std::move(arg_types), TYPE_VARCHAR_DESC));
+    };
+
+    // A non-constant sample_ratio leaves the constant column unbound in the function context.
+    {
+        std::unique_ptr<FunctionContext> local_ctx = create_ctx(3);
+        Columns const_columns;
+        const_columns.emplace_back(data_column);
+        const_columns.emplace_back(bucket_column);
+        const_columns.emplace_back(nullptr);
+        local_ctx->set_constant_columns(const_columns);
+
+        histogram_function->finalize_to_column(local_ctx.get(), state->state(), result_column.get());
+        ASSERT_TRUE(local_ctx->has_error());
+        ASSERT_NE(std::string::npos, std::string(local_ctx->error_msg()).find("sample_ratio"));
+    }
+
+    // A NULL sample_ratio constant is not a DOUBLE column.
+    {
+        std::unique_ptr<FunctionContext> local_ctx = create_ctx(3);
+        Columns const_columns;
+        const_columns.emplace_back(data_column);
+        const_columns.emplace_back(bucket_column);
+        const_columns.emplace_back(null_column);
+        local_ctx->set_constant_columns(const_columns);
+
+        histogram_function->finalize_to_column(local_ctx.get(), state->state(), result_column.get());
+        ASSERT_TRUE(local_ctx->has_error());
+    }
+
+    // A zero sample_ratio would scale every count by inf, which is UB for the int64_t conversion.
+    {
+        std::unique_ptr<FunctionContext> local_ctx = create_ctx(3);
+        Columns const_columns;
+        const_columns.emplace_back(data_column);
+        const_columns.emplace_back(bucket_column);
+        const_columns.emplace_back(ColumnHelper::create_const_column<TYPE_DOUBLE>(0, data_column->size()));
+        local_ctx->set_constant_columns(const_columns);
+
+        histogram_function->finalize_to_column(local_ctx.get(), state->state(), result_column.get());
+        ASSERT_TRUE(local_ctx->has_error());
+        ASSERT_NE(std::string::npos, std::string(local_ctx->error_msg()).find("positive"));
+    }
+
+    // A NULL ndv estimator is only reachable through the four argument form.
+    {
+        std::unique_ptr<FunctionContext> local_ctx = create_ctx(4);
+        Columns const_columns;
+        const_columns.emplace_back(data_column);
+        const_columns.emplace_back(bucket_column);
+        const_columns.emplace_back(ratio_column);
+        const_columns.emplace_back(null_column);
+        local_ctx->set_constant_columns(const_columns);
+
+        histogram_function->finalize_to_column(local_ctx.get(), state->state(), result_column.get());
+        ASSERT_TRUE(local_ctx->has_error());
+        ASSERT_NE(std::string::npos, std::string(local_ctx->error_msg()).find("ndv_estimator"));
+    }
+}
+
+TEST_F(AggregateTest, test_histogram_hll_ndv_invalid_bucket_spec) {
+    auto data_column = gen_histogram_column<int64_t>();
+    ColumnPtr null_column = ColumnHelper::create_const_null_column(data_column->size());
+
+    const AggregateFunction* hll_ndv_function =
+            get_aggregate_function("histogram_hll_ndv", TYPE_BIGINT, TYPE_VARCHAR, true);
+    ASSERT_NE(nullptr, hll_ndv_function);
+    auto state = ManagedAggrState::create(ctx, hll_ndv_function);
+
+    std::vector<TypeDescriptor> arg_types = {TYPE_BIGINT_DESC, TYPE_VARCHAR_DESC};
+    std::unique_ptr<FunctionContext> local_ctx(
+            FunctionContext::create_test_context(std::move(arg_types), TYPE_VARCHAR_DESC));
+    Columns const_columns;
+    const_columns.emplace_back(data_column);
+    const_columns.emplace_back(null_column);
+    local_ctx->set_constant_columns(const_columns);
+
+    std::vector<const Column*> raw_columns;
+    raw_columns.resize(2);
+    raw_columns[0] = data_column.get();
+    raw_columns[1] = null_column.get();
+
+    hll_ndv_function->update_batch_single_state(local_ctx.get(), 1, raw_columns.data(), state->state());
+    ASSERT_TRUE(local_ctx->has_error());
+}
+
 TEST_F(AggregateTest, test_histogram_sample) {
     std::vector<std::string> estimators = {"DUJ1", "LINEAR", "POLYNOMIAL", "GEE"};
     for (const std::string& estimator : estimators) {
