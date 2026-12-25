@@ -34,6 +34,9 @@
 
 #pragma once
 
+#include <limits>
+#include <vector>
+
 #include "column/fixed_length_column.h"
 #include "storage/range.h"
 #include "storage/rowset/column_iterator.h"
@@ -198,6 +201,12 @@ private:
     int64_t _element_ordinal = 0;
 
     UInt32Column _array_size;
+
+    // For an array/map size column: entry i is the number of elements before row i of page `_offsets_page`, known up
+    // to the furthest row of the page sought into so far.
+    static constexpr uint32_t kNoPage = std::numeric_limits<uint32_t>::max();
+    uint32_t _offsets_page = kNoPage;
+    std::vector<uint64_t> _page_element_offsets;
 };
 
 } // namespace starrocks
