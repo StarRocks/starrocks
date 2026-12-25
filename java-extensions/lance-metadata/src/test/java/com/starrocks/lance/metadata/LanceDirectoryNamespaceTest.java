@@ -88,6 +88,35 @@ class LanceDirectoryNamespaceTest {
     }
 
     @Test
+    void branchHeadAndVersionReopenTheSelectedSchema() throws Exception {
+        Schema schema = new Schema(List.of(Field.notNullable("id", new ArrowType.Int(32, true)),
+                Field.nullable("main_only", ArrowType.Utf8.INSTANCE), Field.nullable("dev_only", ArrowType.Utf8.INSTANCE)));
+        String root = warehouse.toString();
+        String uri = warehouse.resolve("events.lance").toString();
+        try (RootAllocator allocator = new RootAllocator();
+                Dataset main = Dataset.create(allocator, uri, schema, new WriteParams.Builder().build());
+                Dataset dev = main.createBranch("dev", Ref.ofMain(1))) {
+            main.dropColumns(List.of("dev_only"));
+            dev.dropColumns(List.of("main_only"));
+            assertEquals(main.version(), dev.version());
+            ObjectMapper json = new ObjectMapper();
+            JsonNode head = json.readTree(LanceDirectoryNamespace.describeBranch(root, "{}", "events", "dev", null));
+            assertEquals(dev.uri(), head.get("location").asText());
+            assertEquals(dev.version(), head.get("version").asLong());
+            assertEquals("dev_only", head.at("/schema/fields/1/name").asText());
+            JsonNode old = json.readTree(LanceDirectoryNamespace.describeBranch(root, "{}", "events", "dev", "1"));
+            assertEquals(1, old.get("version").asLong());
+            assertEquals(3, old.at("/schema/fields").size());
+            try (Dataset reopened = Dataset.open(head.get("location").asText(),
+                    new ReadOptions.Builder().setVersion(head.get("version").asLong()).build())) {
+                assertEquals(dev.getLanceSchema().asArrowSchema(), reopened.getLanceSchema().asArrowSchema());
+            }
+        }
+        assertThrows(Exception.class, () -> LanceDirectoryNamespace.describeBranch(root, "{}", "events", "dev", "99"));
+        assertThrows(Exception.class, () -> LanceDirectoryNamespace.describeBranch(root, "{}", "events", "missing", null));
+    }
+
+    @Test
     void discoverDatasetsAndReadSchemaWithoutRegistration() throws Exception {
         Schema schema = new Schema(List.of(
                 new Field("ID", FieldType.notNullable(new ArrowType.Int(64, true)), null),

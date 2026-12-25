@@ -45,6 +45,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static com.starrocks.connector.ConnectorTableId.CONNECTOR_ID_GENERATOR;
@@ -179,35 +181,67 @@ public class LanceMetadata implements ConnectorMetadata {
     }
 
     // Keep numeric versions distinct from numeric-looking tags and preserve tag case.
-    private record SnapshotKey(String table, String version, String tag) {
+    private record SnapshotKey(String table, String version, String tag, String branch) {
+        // Lance tags cannot contain ':', and branch names cannot contain '@'.
+        private static final Pattern BRANCH_REF = Pattern.compile("branch:([\\p{L}\\p{N}._/-]+)(?:@([0-9]+))?");
+
+        static SnapshotKey branch(String table, String ref) {
+            Matcher matcher = BRANCH_REF.matcher(ref);
+            if (!matcher.matches()) {
+                throw new StarRocksConnectorException("Expected branch:<name> or branch:<name>@<version>");
+            }
+            String name = matcher.group(1);
+            if (name.contains("..") || name.endsWith(".lock")) {
+                throw new StarRocksConnectorException("Invalid Lance branch name");
+            }
+            for (String part : name.split("/", -1)) {
+                if (part.isEmpty() || part.equals(".")) {
+                    throw new StarRocksConnectorException("Invalid Lance branch name");
+                }
+            }
+            String version = matcher.group(2);
+            return new SnapshotKey(table, version == null ? null : positiveVersion(version), null, name);
+        }
+    }
+
+    private static String positiveVersion(String value) {
+        try {
+            long version = Long.parseLong(value);
+            if (version > 0) {
+                return Long.toString(version);
+            }
+        } catch (NumberFormatException ignored) {
+            // The native reader takes a positive signed 64-bit version.
+        }
+        throw new StarRocksConnectorException("Expected a positive Lance version");
     }
 
     private static SnapshotKey snapshotKey(String name, ConnectorTableVersion selector) {
         if (selector == null) {
-            return new SnapshotKey(name, null, null);
+            return new SnapshotKey(name, null, null, null);
         }
         ConstantOperator value = selector.getConstantOperator();
         if (selector.getPointerType() == PointerType.VERSION && !value.isNull()) {
             if (value.getType().isIntegerType()) {
-                try {
-                    long version = Long.parseLong(value.getValue().toString());
-                    if (version > 0) {
-                        return new SnapshotKey(name, Long.toString(version), null);
-                    }
-                } catch (NumberFormatException ignored) {
-                    // The native reader takes a positive signed 64-bit version.
-                }
+                return new SnapshotKey(name, positiveVersion(value.getValue().toString()), null, null);
             } else if (value.getType().isStringType() && !value.getVarchar().isEmpty()) {
-                return new SnapshotKey(name, null, value.getVarchar());
+                String ref = value.getVarchar();
+                return ref.startsWith("branch:") ? SnapshotKey.branch(name, ref) : new SnapshotKey(name, null, ref, null);
             }
         }
-        throw new StarRocksConnectorException("Expected a positive Lance version or a non-empty tag");
+        throw new StarRocksConnectorException("Expected a positive Lance version, tag or branch reference");
     }
 
     private LanceTable loadTable(SnapshotKey key) {
         String name = key.table();
-        String json = key.version() == null && key.tag() == null ? directory.describeTable(warehouse, storageOptions, name)
-                : directory.describeTable(warehouse, storageOptions, name, key.version(), key.tag());
+        String json;
+        if (key.branch() != null) {
+            json = directory.describeBranch(warehouse, storageOptions, name, key.branch(), key.version());
+        } else if (key.version() != null || key.tag() != null) {
+            json = directory.describeTable(warehouse, storageOptions, name, key.version(), key.tag());
+        } else {
+            json = directory.describeTable(warehouse, storageOptions, name);
+        }
         JsonObject description = JsonParser.parseString(json).getAsJsonObject();
         List<Column> columns = LanceApiConverter.fromSchema(description.getAsJsonObject("schema"));
         if (!description.has("version") || description.get("version").getAsLong() <= 0) {

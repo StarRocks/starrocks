@@ -89,6 +89,17 @@ SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'stable';
 
 Each query pins the latest version once per table and resolves each requested tag once. You can join different versions of the same table in one query. A missing tag or version fails the query. Timestamp and version range queries are unsupported.
 
+### Read a named branch
+
+Use `FOR VERSION AS OF 'branch:dev'` to read the latest snapshot on the `dev` branch. Append `@3` to select version 3 on that branch. The table name and its access controls stay the same.
+
+```sql
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'branch:dev';
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'branch:dev@3';
+```
+
+Branch names are case-sensitive. Lance tag names cannot contain `:`, and branch names cannot contain `@`. A missing branch or version fails the query. Each branch has its own version history, so the same version number can refer to different data on two branches.
+
 ## Deployment
 
 Lance is **disabled by default**. Build and deploy Lance-enabled FE and BE/CN packages on supported Linux hosts:

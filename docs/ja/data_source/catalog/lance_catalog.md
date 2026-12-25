@@ -89,6 +89,17 @@ SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'stable';
 
 同一クエリ内でバージョンを指定せずに同じテーブルを参照すると、同じ最新スナップショットを使用します。各タグはクエリごとに 1 回だけ解決されます。同じテーブルの異なるバージョンを結合できます。タグやバージョンが存在しない場合、クエリは失敗します。タイムスタンプやバージョン範囲の指定はサポートされていません。
 
+### 名前付きブランチの読み取り
+
+`FOR VERSION AS OF 'branch:dev'` を使用すると、`dev` ブランチの最新スナップショットを読み取れます。`@3` を追加すると、そのブランチのバージョン 3 を読み取れます。テーブル名とアクセス権限は変わりません。
+
+```sql
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'branch:dev';
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'branch:dev@3';
+```
+
+ブランチ名は大文字と小文字を区別します。Lance のタグ名に `:` は使用できず、ブランチ名に `@` は使用できません。ブランチやバージョンが存在しない場合、クエリは失敗します。ブランチごとにバージョン履歴が独立しているため、異なるブランチの同じバージョン番号が異なるデータを指すことがあります。
+
 ## デプロイ
 
 Lance は**デフォルトで無効**です。サポート対象の Linux ホストで、Lance を有効にした FE と BE/CN パッケージをビルドしてデプロイしてください。

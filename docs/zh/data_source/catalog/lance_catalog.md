@@ -89,6 +89,17 @@ SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'stable';
 
 同一条查询中，未指定版本的同一张表使用相同的最新快照，每个标签也只解析一次。您可以在同一条查询中关联同一张表的不同版本。标签或版本不存在时，查询会失败。暂不支持按时间戳或版本范围查询。
 
+### 查询指定分支
+
+使用 `FOR VERSION AS OF 'branch:dev'` 读取 `dev` 分支的最新快照。追加 `@3` 可读取该分支的版本 3。表名及其访问权限保持不变。
+
+```sql
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'branch:dev';
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'branch:dev@3';
+```
+
+分支名区分大小写。Lance 标签名不能包含 `:`，分支名不能包含 `@`。分支或版本不存在时，查询会失败。每个分支有独立的版本历史，因此不同分支上的同一版本号可能对应不同的数据。
+
 ## 部署
 
 Lance **默认关闭**。请在受支持的 Linux 主机上构建并部署启用了 Lance 的 FE 和 BE/CN 安装包：
