@@ -3502,6 +3502,37 @@ TEST_F(ArrayFunctionsTest, array_join_only_null) {
     ASSERT_TRUE(dest_column->get(2).is_null());
 }
 
+// A separator and a null replacement per row, NULL in some rows, over arrays with empty and all-NULL rows.
+TEST_F(ArrayFunctionsTest, array_join_per_row_separator) {
+    auto src_column = ColumnTestHelper::build_array_column<Slice>(
+            TYPE_ARRAY_VARCHAR_DESC, true,
+            {{"a", std::nullopt, "b"}, {}, {std::nullopt}, {"c", "d"}, {"e"}, NullArrayRow{}, {std::nullopt, "f"}});
+    auto sep_column =
+            ColumnTestHelper::build_nullable_column<Slice>({"-", "+", "*", "", "=", "/", ", "}, {0, 0, 0, 0, 1, 0, 0});
+    auto null_column = ColumnTestHelper::build_nullable_column<Slice>({"N", "M", "", "x", "y", "z", "null"},
+                                                                      {0, 0, 0, 1, 0, 0, 0});
+
+    auto dest_column = ArrayJoin::process(nullptr, {src_column, sep_column});
+    ASSERT_EQ("['a-b', '', '', 'cd', NULL, NULL, 'f']", dest_column->debug_string());
+
+    dest_column = ArrayJoin::process(nullptr, {src_column, sep_column, null_column});
+    ASSERT_EQ("['a-N-b', '', '', NULL, NULL, NULL, 'null, f']", dest_column->debug_string());
+
+    // An array column without NULL rows or NULL elements, and a constant array.
+    auto plain_column =
+            ColumnTestHelper::build_array_column<Slice>(TYPE_ARRAY_VARCHAR_DESC, false, {{"1", "22"}, {}, {"333"}});
+    auto const_sep = ColumnHelper::create_const_column<LogicalType::TYPE_VARCHAR>(Slice("|"), 3);
+    dest_column = ArrayJoin::process(nullptr, {plain_column, const_sep});
+    ASSERT_EQ("['1|22', '', '333']", dest_column->debug_string());
+
+    auto const_array = ConstColumn::create(
+            ColumnTestHelper::build_array_column<Slice>(TYPE_ARRAY_VARCHAR_DESC, true, {{"p", std::nullopt, "q"}}), 3);
+    auto sep3 = ColumnTestHelper::build_nullable_column<Slice>({"1", "2", "3"}, {0, 1, 0});
+    auto null3 = ColumnHelper::create_const_column<LogicalType::TYPE_VARCHAR>(Slice("?"), 3);
+    dest_column = ArrayJoin::process(nullptr, {const_array, sep3, null3});
+    ASSERT_EQ("['p1?1q', NULL, 'p3?3q']", dest_column->debug_string());
+}
+
 TEST_F(ArrayFunctionsTest, array_concat_ws_only_null) {
     auto src_column = ColumnHelper::create_const_null_column(3);
 
