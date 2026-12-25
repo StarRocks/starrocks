@@ -48,7 +48,11 @@ from starrocks.alembic.compare import compare_starrocks_table
 from starrocks.common.params import AlterTableEnablement, TableInfoKeyWithPrefix
 from starrocks.common.types import PartitionType, SystemRunMode
 from starrocks.engine.interfaces import ReflectedPartitionInfo
-from test.util import STATISTIC_COLLECT_PROPERTY_MISSING, normalize_sql
+from test.util import (
+    STATISTIC_AUTO_COLLECT_PROPERTY_NEEDS_4_0,
+    STATISTIC_COLLECT_PROPERTY_MISSING,
+    normalize_sql,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -946,3 +950,53 @@ class EnableStatisticCollectOnFirstLoadIntegrationTest(fixtures.TestBase):
         prop_ops = [o for o in ops if isinstance(o, AlterTablePropertiesOp)]
         assert len(prop_ops) == 1
         assert prop_ops[0].properties.get(self.PROP) == "true"
+
+
+class EnableStatisticAutoCollectIntegrationTest(fixtures.TestBase):
+    """End-to-end tests for the `enable_statistic_auto_collect` property (StarRocks 4.0+).
+
+    StarRocks only reports it when it is false (OlapTable.getProperties), so a table that has
+    it true, set or by default, reflects without it. That must compare as true.
+    """
+
+    PROP = "enable_statistic_auto_collect"
+
+    __backend__ = True
+    __only_on__ = "starrocks"
+    __requires__ = ("sqlalchemy_2",)
+
+    @classmethod
+    def setup_test_class(cls):
+        """Tables are named with the worker's database, so parallel workers stay apart."""
+        cls.test_schema = config.db.url.database
+
+    _setup_autogen_context = EnableStatisticCollectOnFirstLoadIntegrationTest._setup_autogen_context
+    _ops_for = EnableStatisticCollectOnFirstLoadIntegrationTest._ops_for
+
+    @STATISTIC_AUTO_COLLECT_PROPERTY_NEEDS_4_0
+    @testing.combinations(
+        ("set_true", "true", "true", None),
+        ("default_true", None, "true", None),
+        ("both_false", "false", "false", None),
+        ("unmanaged_false", "false", None, None),
+        ("false_to_true", "false", "true", "true"),
+        ("default_to_false", None, "false", "false"),
+        argnames="db_value, meta_value, expected_value",
+        id_="iaaa",
+    )
+    def test_unreported_true_compared_as_true(self, connection, db_value, meta_value, expected_value):
+        """Only a model value that differs from the table's, read as true when unreported, gives an ALTER.
+
+        Unannotated: on SQLAlchemy 1.4 the skip decorator rebuilds the signature and cannot
+        parse annotations.
+        """
+        from starrocks.alembic.ops import AlterTablePropertiesOp
+
+        meta_props = {self.PROP: meta_value} if meta_value is not None else {}
+        ops = self._ops_for(connection, "stat_auto_collect", db_value=db_value, meta_props=meta_props)
+        if expected_value is None:
+            assert ops == [], f"Unexpected diff: {[getattr(o, 'properties', o) for o in ops]}"
+            return
+        assert len(ops) == 1
+        assert isinstance(ops[0], AlterTablePropertiesOp)
+        assert ops[0].properties == {self.PROP: expected_value}

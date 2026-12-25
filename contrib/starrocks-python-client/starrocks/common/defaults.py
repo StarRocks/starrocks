@@ -63,6 +63,7 @@ class ReflectionTableDefaults(ReflectionDefaults):
         'write_quorum': 'MAJORITY',
         'compaction_strategy': 'DEFAULT',  # 4.0+
         'enable_load_profile': 'false',
+        'enable_statistic_auto_collect': 'true',  # 4.0+
         'mutable_bucket_num': '0',
         'primary_index_cache_expire_sec': '0',
         'storage_type': 'column',

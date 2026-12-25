@@ -1706,6 +1706,8 @@ class PropertiesNotReportedByDatabaseTest(fixtures.TestBase):
         ("write_quorum", "majority"),
         ("compaction_strategy", "default"),
         ("enable_load_profile", "false"),
+        ("enable_statistic_auto_collect", "true"),
+        ("enable_statistic_auto_collect", "TRUE"),
         ("mutable_bucket_num", "0"),
         ("primary_index_cache_expire_sec", "0"),
         ("storage_type", "COLUMN"),
@@ -1725,12 +1727,23 @@ class PropertiesNotReportedByDatabaseTest(fixtures.TestBase):
         ("write_quorum", "ONE"),
         ("compaction_strategy", "REAL_TIME"),
         ("enable_load_profile", "true"),
+        ("enable_statistic_auto_collect", "false"),
         ("enable_statistic_collect_on_first_load", "false"),
         argnames="prop_key, value",
     )
     def test_non_default_value_not_reported_generates_op(self, prop_key, value):
         """The database does not report it because it holds the default, so this is a real change."""
         assert self._run({}, {prop_key: value}) == {prop_key: value}
+
+    def test_non_default_value_not_reported_downgrades_to_default(self):
+        from starrocks.alembic.compare import _compare_table_properties_impl
+
+        _, to_reverse = _compare_table_properties_impl(
+            "test_db", "test_table",
+            {TableInfoKey.PROPERTIES: {}}, {TableInfoKey.PROPERTIES: {"enable_statistic_auto_collect": "false"}},
+            SystemRunMode.SHARED_NOTHING,
+        )
+        assert to_reverse == {"enable_statistic_auto_collect": "true"}
 
     @testing.combinations(
         ("storage_format", "V2"),
