@@ -52,7 +52,7 @@ public class LanceMetadata implements ConnectorMetadata {
     private final CloudConfiguration cloudConfiguration;
     private final LanceNamespaces namespaces;
     private final String storageOptions;
-    private final LanceDirectoryCatalog directory;
+    private final LanceCatalog catalog;
     // This metadata instance belongs to one query, including all aliases in a self-join.
     private record TableKey(String database, String table) {
     }
@@ -63,14 +63,16 @@ public class LanceMetadata implements ConnectorMetadata {
     private final Map<String, List<Table>> tables = new ConcurrentHashMap<>();
 
     public LanceMetadata(String catalogName, Map<String, String> properties) {
-        this(catalogName, properties, new LanceDirectoryCatalog());
+        this(catalogName, properties, "rest".equalsIgnoreCase(properties.get("lance.catalog.type"))
+                ? new LanceRestCatalog(properties) : new LanceDirectoryCatalog());
     }
 
-    LanceMetadata(String catalogName, Map<String, String> properties, LanceDirectoryCatalog directory) {
+    LanceMetadata(String catalogName, Map<String, String> properties, LanceCatalog catalog) {
         this.catalogName = catalogName;
         String type = properties.getOrDefault("lance.catalog.type", "directory");
-        if (!"directory".equalsIgnoreCase(type)) {
-            throw new StarRocksConnectorException("Only lance.catalog.type=directory is supported; REST is not yet supported");
+        boolean rest = "rest".equalsIgnoreCase(type);
+        if (!rest && !"directory".equalsIgnoreCase(type)) {
+            throw new StarRocksConnectorException("lance.catalog.type must be directory or rest");
         }
         if (properties.containsKey("database") || properties.keySet().stream().anyMatch(key -> key.startsWith("table."))) {
             throw new StarRocksConnectorException("Use lance.catalog.warehouse and lance.namespace.root_database; "
@@ -97,10 +99,15 @@ public class LanceMetadata implements ConnectorMetadata {
         if (rootDatabase.isEmpty()) {
             throw new StarRocksConnectorException("lance.namespace.root_database must not be empty");
         }
-        this.directory = directory;
-        this.cloudConfiguration = LanceStorageOptions.buildCloudConfiguration(properties);
+        this.catalog = catalog;
+        // Service authentication belongs only on the FE. Never send it to the dataset reader or workers.
+        var storage = new HashMap<>(properties);
+        storage.remove("lance.rest.token");
+        storage.remove("lance.rest.uri");
+        this.cloudConfiguration = LanceStorageOptions.buildCloudConfiguration(storage);
         this.storageOptions = new Gson().toJson(LanceStorageOptions.from(warehouse, cloudConfiguration));
-        this.namespaces = new LanceNamespaces(rootDatabase, warehouse, properties, directory, cloudConfiguration);
+        String root = rest ? LanceRestCatalog.rootId(properties) : warehouse;
+        this.namespaces = new LanceNamespaces(rootDatabase, root, properties, catalog, cloudConfiguration);
         addDatabase(new Database(CONNECTOR_ID_GENERATOR.getNextId().asLong(), rootDatabase));
     }
 
@@ -135,7 +142,7 @@ public class LanceMetadata implements ConnectorMetadata {
     private Map<String, List<String>> getTableNameIndex(LanceNamespaces.Namespace namespace) {
         return tableNames.computeIfAbsent(namespace, key -> {
             Map<String, List<String>> index = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-            JsonParser.parseString(directory.listTables(key.location(), storageOptions)).getAsJsonArray().forEach(value -> {
+            JsonParser.parseString(catalog.listTables(key.location(), storageOptions)).getAsJsonArray().forEach(value -> {
                 String name = value.getAsString();
                 List<String> matches = index.computeIfAbsent(name, ignored -> new ArrayList<>());
                 if (!matches.contains(name)) {
@@ -192,7 +199,7 @@ public class LanceMetadata implements ConnectorMetadata {
     }
 
     private LanceTable loadTable(LanceNamespaces.Namespace namespace, String name) {
-        JsonObject description = JsonParser.parseString(directory.describeTable(namespace.location(), storageOptions, name))
+        JsonObject description = JsonParser.parseString(catalog.describeTable(namespace.location(), storageOptions, name))
                 .getAsJsonObject();
         List<Column> columns = LanceApiConverter.fromSchema(description.getAsJsonObject("schema"));
         if (!description.has("version") || description.get("version").getAsLong() <= 0) {
@@ -216,7 +223,7 @@ public class LanceMetadata implements ConnectorMetadata {
                 .build();
     }
 
-    // In-memory registrations used by planner test fixtures; production metadata comes from the directory.
+    // In-memory registrations used by planner test fixtures; production metadata comes from the catalog.
     public void addDatabase(Database db) {
         databases.put(db.getFullName(), db);
     }

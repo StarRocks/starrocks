@@ -63,15 +63,24 @@ public final class LanceDirectoryNamespace {
             if (response.getLocation() == null) {
                 throw new IllegalStateException("Lance directory returned incomplete table metadata");
             }
-            // Do not return credentials or SDK-specific objects to the FE class loader.
-            Map<String, String> storage = JSON.readValue(options, new TypeReference<Map<String, String>>() {});
-            try (Dataset dataset = Dataset.open().uri(response.getLocation())
-                    .readOptions(new ReadOptions.Builder().setStorageOptions(storage).build()).build()) {
-                // Namespace JSON types omit details such as decimal precision. Read the persisted schema instead.
-                // getLanceSchema does not allocate Arrow C Data buffers in the FE.
-                return JSON.writeValueAsString(Map.of("location", response.getLocation(), "version", dataset.version(), "schema",
-                        JSON.readTree(dataset.getLanceSchema().asArrowSchema().toJson())));
+            return readDataset(response.getLocation(), options, null);
+        }
+    }
+
+    static String readDataset(String location, String options, Long version) throws Exception {
+        Map<String, String> storage = JSON.readValue(options, new TypeReference<Map<String, String>>() {});
+        ReadOptions.Builder read = new ReadOptions.Builder().setStorageOptions(storage);
+        if (version != null) {
+            if (version <= 0) {
+                throw new IllegalArgumentException("Invalid Lance dataset version");
             }
+            read.setVersion(version);
+        }
+        try (Dataset dataset = Dataset.open().uri(location).readOptions(read.build()).build()) {
+            // Read the persisted schema because Namespace JSON can omit decimal precision.
+            // Return neither credentials nor SDK-specific objects to the FE class loader.
+            return JSON.writeValueAsString(Map.of("location", location, "version", dataset.version(), "schema",
+                    JSON.readTree(dataset.getLanceSchema().asArrowSchema().toJson())));
         }
     }
 

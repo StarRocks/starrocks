@@ -34,7 +34,7 @@ SELECT id FROM lance_data.datasets.vectors WHERE id > 10 LIMIT 20;
 
 | 参数 | 说明 |
 | --- | --- |
-| `lance.catalog.type` | Catalog 实现，默认为 `directory`。`rest` 预留用于后续支持，目前会被拒绝。 |
+| `lance.catalog.type` | Catalog 实现，默认为 `directory`。如需使用 Lance Namespace REST 服务，请设置为 `rest`。 |
 | `lance.catalog.warehouse` | 必填，包含 Lance 数据集的本地绝对路径或对象存储 URI。 |
 | `lance.namespace.root_database` | Warehouse 根目录下的数据集所属的 SQL 数据库别名，默认为 `default`。 |
 | `lance.namespace.max_depth` | Namespace 相对于 Warehouse 根目录的最大深度。默认值为 `32`，取值范围为 `1`–`128`。 |
@@ -59,6 +59,31 @@ SELECT * FROM lance_data.`team$project`.events LIMIT 10;
 StarRocks 对各级目录名分别进行 UTF-8 百分号编码，保留 ASCII 字母、数字和 `-._~`。因此，名为 `team$project` 的单级目录对应的数据库名为 `team%24project`。请使用 `SHOW DATABASES` 返回的名称。
 
 发现 Namespace 时，Connector 会跳过目录符号链接，遇到 `.lance` 数据集时停止向下遍历。编码后的数据库名最长为 256 个字符。如果超出上述限制、两个 Namespace 的名称仅大小写不同，或名称与根数据库别名冲突，Connector 会报错。
+
+## 使用 Lance Namespace REST Catalog
+
+将 `lance.rest.uri` 设置为可信 Lance Namespace 服务的 HTTP 或 HTTPS 基础 URI。可选参数 `lance.rest.token` 用于指定 Bearer 令牌，不含 `Bearer ` 前缀。使用令牌时必须启用 HTTPS。FE 仅在请求 Namespace 服务时使用该令牌。请为 FE 和计算节点单独配置存储访问权限。
+
+```sql
+CREATE EXTERNAL CATALOG lance_rest
+PROPERTIES (
+    "type" = "lance",
+    "lance.catalog.type" = "rest",
+    "lance.rest.uri" = "https://namespace.example.org",
+    "lance.rest.token" = "<bearer-token>",
+    "lance.namespace.root" = "tenant",
+    "lance.catalog.warehouse" = "s3://example-bucket/datasets/",
+    "aws.s3.use_aws_sdk_default_behavior" = "true"
+);
+
+SHOW DATABASES FROM lance_rest;
+SHOW TABLES FROM lance_rest.`team$project`;
+SELECT * FROM lance_rest.`team$project`.events LIMIT 10;
+```
+
+使用 `lance.namespace.root` 选择起始 Namespace，各级名称之间用 `$` 分隔。省略该参数时从服务根目录开始发现。上例中，`tenant/team/project` 对应 SQL 数据库 `team$project`。根数据库别名和发现上限均以所选 Namespace 为基准。不支持名称本身包含 REST 分隔符 `$` 的 Namespace 和表。
+
+服务必须支持列出 Namespace、列出表和获取表描述。数据集必须位于 `lance.catalog.warehouse` 下。StarRocks 会拒绝仅声明但未创建的表、由服务管理版本的表及包含存储选项的响应。查询使用服务返回的版本。如果服务未返回版本，则在读取 Schema 时固定数据集版本。
 
 ## Azure Data Lake Storage Gen2
 
