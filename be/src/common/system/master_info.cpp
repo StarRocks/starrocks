@@ -14,6 +14,7 @@
 
 #include "common/system/master_info.h"
 
+#include "base/uid_util.h"
 #include "gen_cpp/HeartbeatService_constants.h"
 
 namespace starrocks {
@@ -75,6 +76,11 @@ std::optional<int64_t> get_backend_id() {
         return ptr->backend_id;
     }
     return {};
+}
+
+const TUniqueId& get_process_uid() {
+    static const TUniqueId process_uid = UniqueId::gen_uid().to_thrift();
+    return process_uid;
 }
 
 std::optional<TRunMode::type> get_master_run_mode() {

@@ -44,12 +44,13 @@ Status validate_native_iceberg_geo(const ParquetField& field, const TypeDescript
                 strings::Substitute("Native Iceberg $0 requires GEO metadata: $1", type_name, field.name));
     }
     const auto& source = lake_field.geo_metadata;
+    const std::string source_crs = canonicalize_geo_crs(source.crs);
     const auto& planned = *col_type.geo_type;
     const auto kind = geography ? TIcebergGeoKind::GEOGRAPHY : TIcebergGeoKind::GEOMETRY;
     const auto logical_type = geography ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY;
     constexpr std::string_view edge_prefix = "GEO_EDGE_ALGORITHM_";
     const std::string edge = GeoEdgeAlgorithmPB_Name(planned.edge_algorithm);
-    if (source.kind != kind || planned.logical_type != logical_type || source.crs != planned.crs ||
+    if (source.kind != kind || planned.logical_type != logical_type || source_crs != planned.crs ||
         edge.compare(0, edge_prefix.size(), edge_prefix) != 0 ||
         source.edge_algorithm != edge.substr(edge_prefix.size())) {
         return Status::InvalidArgument("Iceberg/plan geo schema mismatch: " + field.name);
@@ -74,16 +75,16 @@ Status validate_native_iceberg_geo(const ParquetField& field, const TypeDescript
         }
         if (!geography) {
             const auto& geometry = logical.GEOMETRY;
-            const std::string_view crs = geometry.__isset.crs ? geometry.crs : std::string_view("OGC:CRS84");
-            return crs == source.crs ? Status::OK()
+            const std::string crs = geometry.__isset.crs ? canonicalize_geo_crs(geometry.crs) : "OGC:CRS84";
+            return crs == source_crs ? Status::OK()
                                      : Status::InvalidArgument("Iceberg/Parquet geo schema mismatch: " + field.name);
         }
         const auto& annotation = logical.GEOGRAPHY;
-        const std::string_view crs = annotation.__isset.crs ? annotation.crs : std::string_view("OGC:CRS84");
+        const std::string crs = annotation.__isset.crs ? canonicalize_geo_crs(annotation.crs) : "OGC:CRS84";
         const auto algorithm =
                 annotation.__isset.algorithm ? annotation.algorithm : tparquet::EdgeInterpolationAlgorithm::SPHERICAL;
         const auto algorithm_name = tparquet::_EdgeInterpolationAlgorithm_VALUES_TO_NAMES.find(algorithm);
-        if (crs != source.crs || algorithm_name == tparquet::_EdgeInterpolationAlgorithm_VALUES_TO_NAMES.end() ||
+        if (crs != source_crs || algorithm_name == tparquet::_EdgeInterpolationAlgorithm_VALUES_TO_NAMES.end() ||
             algorithm_name->second != source.edge_algorithm) {
             return Status::InvalidArgument("Iceberg/Parquet geo schema mismatch: " + field.name);
         }
@@ -848,10 +849,10 @@ StatusOr<ColumnReaderPtr> ColumnReaderFactory::create_variant_column_reader(cons
             root_unsupported_reason = shredded_typed_value_unsupported_reason(*typed_value_field);
         }
     }
-    auto reader =
-            std::make_unique<VariantColumnReader>(variant_field, std::move(_metadata_reader), std::move(_value_reader),
-                                                  std::move(shredded_fields), std::move(hints.parsed_shredded_paths),
-                                                  std::move(root_typed_value_reader), std::move(root_typed_value_type));
+    auto reader = std::make_unique<VariantColumnReader>(
+            variant_field, std::move(_metadata_reader), std::move(_value_reader), std::move(shredded_fields),
+            std::move(hints.parsed_shredded_paths), std::move(root_typed_value_reader),
+            std::move(root_typed_value_type), opts.stats);
     reader->set_root_presence(std::move(root_presence));
     reader->set_root_unsupported_reason(std::move(root_unsupported_reason));
     reader->set_root_raw_encoding(root_raw_encoding);

@@ -331,6 +331,28 @@ This topic introduces the following types of BE configurations:
 - Description: The expire time of bRPC stub cache. The default value is 60 minutes.
 - Introduced in: -
 
+### brpc_stub_selection_policy
+
+- Default: round_robin
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: How an exchange sends each RPC to a remote BE when it holds more than one bRPC connection to it (see `brpc_max_connections_per_server`). Valid values:
+  - `round_robin`: sends every RPC of an exchange channel on the connection the channel got when it was created. Channels get connections in round-robin order.
+  - `least_loaded`: sends each RPC on the connection to the remote BE with the fewest RPCs and bytes in flight, and opens another connection while all of them are busy, up to `brpc_max_connections_per_server`. It takes effect only when `brpc_connection_type` is `single` and `brpc_max_connections_per_server` is greater than 1. Otherwise, `round_robin` is used. Note that with `least_loaded` an exchange channel is not tied to one connection, and `brpc_max_stubs_per_exchange_channel` limits how many connections it uses. If the number of concurrent large queries multiplied by that limit reaches `brpc_max_connections_per_server`, the large queries can keep every connection busy, and a small query finds no lightly loaded connection and may be slower than with `round_robin`.
+
+  A change applies to queries that start after it.
+- Introduced in: -
+
+### brpc_max_stubs_per_exchange_channel
+
+- Default: 2
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of bRPC connections to a remote BE that one exchange channel sends its RPCs on when `brpc_stub_selection_policy` is `least_loaded` and takes effect. A channel sends on an idle connection of its own first, takes another connection to the remote BE only while all of its own are busy, and once it uses this many, sends on the least-loaded one of its own. This keeps a large exchange on a few connections, so that the other connections stay available for small queries. `0` means no limit: each RPC is sent on the least-loaded connection to the remote BE, which spreads a large exchange over all connections. A change applies to queries that start after it.
+- Introduced in: -
+
 ### compress_rowbatches
 
 - Default: true

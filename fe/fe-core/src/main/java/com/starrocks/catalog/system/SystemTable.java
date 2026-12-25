@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.catalog.system.information.BeConfigsSystemTable;
 import com.starrocks.catalog.system.information.BeTabletsSystemTable;
 import com.starrocks.catalog.system.information.FeTabletSchedulesSystemTable;
@@ -59,6 +60,8 @@ import org.apache.commons.lang3.NotImplementedException;
 import org.apache.thrift.protocol.TType;
 
 import java.time.ZoneId;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 
@@ -68,6 +71,9 @@ import static com.starrocks.catalog.InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAM
  * representation of MySQL information schema table metadata,
  */
 public class SystemTable extends Table {
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.NO_LOAD_TRANSACTION));
+
     public static final int FN_REFLEN = 512;
     public static final int NAME_CHAR_LEN = 2048;
     public static final int MAX_FIELD_VARCHAR_LENGTH = 65535;
@@ -287,5 +293,10 @@ public class SystemTable extends Table {
 
     public static ScalarType createNameType() {
         return TypeFactory.createVarcharType(NAME_CHAR_LEN);
+    }
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 }

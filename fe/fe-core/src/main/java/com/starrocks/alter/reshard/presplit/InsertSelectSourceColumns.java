@@ -368,6 +368,16 @@ final class InsertSelectSourceColumns {
             }
         }
 
+        // The sampler cannot spell this source name (only SELECT * can bring one), so the target counts as a
+        // projection it cannot reproduce.
+        targetToSource.entrySet().removeIf(mapping -> {
+            if (!SamplingPredicateGate.readsBackAsAnotherName(mapping.getValue())) {
+                return false;
+            }
+            unsupportedProjectionTargets.add(mapping.getKey());
+            return true;
+        });
+
         // The executors derive every projection from these maps at sample time (see projections),
         // so only the presence gates matter here.
         Map<String, Type> targetToSourceType = new HashMap<>();

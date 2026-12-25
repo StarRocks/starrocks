@@ -111,6 +111,12 @@ public:
         return _writer->flush(segment);
     }
 
+    // Serial flush: every flush writes and closes its own segment right after setting its schema.
+    Status set_segment_schema(std::shared_ptr<const TabletSchema> schema) override {
+        _writer->set_segment_schema(std::move(schema));
+        return Status::OK();
+    }
+
     int64_t txn_id() override { return _writer->txn_id(); }
     int64_t tablet_id() override { return _writer->tablet_id(); }
 
@@ -132,7 +138,7 @@ public:
                              BundleWritableFileContext* bundle_writable_file_context,
                              GlobalDictByNameMaps* global_dicts, bool is_multi_statements_txn, bool multi_node_write,
                              std::shared_ptr<const TabletSchema> tablet_schema, bool force_build_vector_index_inline,
-                             std::shared_ptr<FlatJsonConfig> flat_json_config)
+                             std::shared_ptr<FlatJsonConfig> flat_json_config, bool enable_tablet_write_log)
             : _tablet_manager(tablet_manager),
               _tablet_id(tablet_id),
               _txn_id(txn_id),
@@ -157,7 +163,8 @@ public:
               _is_multi_statements_txn(is_multi_statements_txn),
               _multi_node_write(multi_node_write),
               _force_build_vector_index_inline(force_build_vector_index_inline),
-              _flat_json_config(std::move(flat_json_config)) {}
+              _flat_json_config(std::move(flat_json_config)),
+              _enable_tablet_write_log(enable_tablet_write_log) {}
 
     ~DeltaWriterImpl() = default;
 
@@ -275,6 +282,21 @@ private:
     // Flexible partial update: record the load's per-row column-set dictionary in the txn meta.
     Status fold_column_set_dict(TxnLogPB_OpWrite* op_write) const;
 
+    // Flexible partial update: the columns a memtable holds. A flexible row declares a few of the columns the
+    // load plans, the whole table, and carries a placeholder in the others, which the publish replaces with the
+    // current value. So a memtable holds only the value columns that some row written to this writer declares,
+    // besides the key columns, "__cset__" and "__op", and so does every segment it flushes; holding every column
+    // would make a wide table's load copy, sort, merge, write and read a placeholder in every column of every
+    // row, and open a column writer for every column of every tablet. The columns only grow: when a row declares
+    // one more, the current memtable widens (MemTable::widen()) and the next ones start from the wider set.
+    // Returns the columns for the fields in _flexible_declared, fields of _write_schema_for_mem_table; their segment
+    // schema has the columns of _write_schema among them ("__op" is not one).
+    StatusOr<std::shared_ptr<const MemTable::FlexibleColumns>> flexible_columns();
+
+    // Flexible partial update: widens the current memtable when a row of `chunk` declares a column it does not
+    // hold yet.
+    Status widen_flexible_memtable(const Chunk& chunk, const uint32_t* indexes, uint32_t indexes_size);
+
     Status merge_blocks_to_segments();
 
     bool should_enable_load_spill() const;
@@ -351,6 +373,12 @@ private:
     // Flexible partial update: merges the rows of a repeated key in every memtable, and owns the column-set
     // dictionary of this writer that the written "__cset__" ids refer to.
     std::unique_ptr<FlexibleRowMerger> _flexible_row_merger;
+    // Flexible partial update: the columns of the latest memtable, which the next one starts from. Every memtable
+    // keeps the columns it holds until it is destroyed, after its flush, so the writer keeps no others.
+    std::shared_ptr<const MemTable::FlexibleColumns> _flexible_columns;
+    // Flexible partial update: one entry per field of _write_schema_for_mem_table, set for the key columns,
+    // "__cset__", "__op" and the columns that the rows written so far declare.
+    std::vector<uint8_t> _flexible_declared;
     // Flexible partial update: the slots of "__cset__" and of "__op" (-1 when the load has none).
     SlotId _cset_slot_id = -1;
     SlotId _op_slot_id = -1;
@@ -389,6 +417,9 @@ private:
     bool _force_build_vector_index_inline = false;
     // Table flat_json.* settings from the load request; forwarded to the tablet writer when set.
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
+    // The table's enable_tablet_write_log property from the load request: record this write in
+    // be_tablet_write_log even when config::enable_tablet_write_log is off.
+    bool _enable_tablet_write_log = false;
 
     // Record the time when DeltaWriter is opened
     int64_t _begin_time_ms = 0;
@@ -602,6 +633,16 @@ void DeltaWriterImpl::init_memtable_schema() {
         // MemTable::insert() fills memtable column i from slot i.
         _cset_slot_id = (*_slots)[cset_column]->id();
         _op_slot_id = op_column >= 0 ? (*_slots)[op_column]->id() : -1;
+        // A memtable always holds the key columns, "__cset__" and "__op"; the value columns join it as rows
+        // declare them (see flexible_columns()).
+        _flexible_declared.assign(_write_schema_for_mem_table.num_fields(), 0);
+        for (size_t f = 0; f < _write_schema_for_mem_table.num_key_fields(); ++f) {
+            _flexible_declared[f] = 1;
+        }
+        _flexible_declared[cset_column] = 1;
+        if (op_column >= 0) {
+            _flexible_declared[op_column] = 1;
+        }
     }
 
     // A flexible partial update appends a synthetic "__cset__" column to _write_schema that maps to
@@ -633,13 +674,68 @@ void DeltaWriterImpl::init_partial_update_buffer_limit() {
     }
 }
 
+StatusOr<std::shared_ptr<const MemTable::FlexibleColumns>> DeltaWriterImpl::flexible_columns() {
+    const size_t num_declared = std::count(_flexible_declared.begin(), _flexible_declared.end(), 1);
+    // The declared fields only grow, so the same count means the same set.
+    if (_flexible_columns != nullptr && _flexible_columns->fields.size() == num_declared) {
+        return _flexible_columns;
+    }
+    // The memtable fills field i from slot i (MemTable::insert()); MemTable::prepare() reports a mismatch.
+    if (_slots->size() != _write_schema_for_mem_table.num_fields()) {
+        return Status::InternalError(fmt::format(
+                "flexible partial update: tablet {} has {} memtable columns but the load carries {} columns, so the "
+                "load was planned against another version of the table schema. Retry the load",
+                _tablet_id, _write_schema_for_mem_table.num_fields(), _slots->size()));
+    }
+    auto columns = std::make_shared<MemTable::FlexibleColumns>();
+    std::vector<int32_t> segment_columns;
+    for (uint32_t f = 0; f < _flexible_declared.size(); ++f) {
+        if (!_flexible_declared[f]) {
+            continue;
+        }
+        columns->fields.push_back(f);
+        columns->slots.push_back((*_slots)[f]);
+        // "__op" is the one memtable field past the columns of _write_schema.
+        if (f < _write_schema->num_columns()) {
+            segment_columns.push_back(static_cast<int32_t>(f));
+        }
+    }
+    columns->schema = std::make_unique<Schema>(&_write_schema_for_mem_table, columns->fields);
+    if (segment_columns.size() == _write_schema->num_columns()) {
+        columns->segment_schema = _write_schema;
+    } else {
+        columns->segment_schema = TabletSchema::create(_write_schema, segment_columns);
+    }
+    _flexible_columns = std::move(columns);
+    return _flexible_columns;
+}
+
+Status DeltaWriterImpl::widen_flexible_memtable(const Chunk& chunk, const uint32_t* indexes, uint32_t indexes_size) {
+    if (_cset_slot_id < 0 || !chunk.is_slot_exist(_cset_slot_id)) {
+        return Status::InternalError(
+                fmt::format("flexible partial update: the load chunk has no \"{}\" column", LOAD_CSET_COLUMN));
+    }
+    ASSIGN_OR_RETURN(bool grew, _flexible_row_merger->mark_declared(*chunk.get_column_by_slot_id(_cset_slot_id),
+                                                                    indexes, indexes_size, &_flexible_declared));
+    if (!grew) {
+        return Status::OK();
+    }
+    ASSIGN_OR_RETURN(auto columns, flexible_columns());
+    return _mem_table->widen(std::move(columns));
+}
+
 inline Status DeltaWriterImpl::reset_memtable() {
     RETURN_IF_ERROR(build_schema_and_writer());
     // Install the memtable only once prepare() accepts it. write() skips this function while _mem_table is set, so a
     // memtable left behind by a failed prepare() -- e.g. slots that do not match the write schema -- would take the
     // next write as is, from another sink instance or a later batch of this writer's queue.
     std::unique_ptr<MemTable> mem_table;
-    if (_slots != nullptr || !_merge_condition.empty()) {
+    std::shared_ptr<const MemTable::FlexibleColumns> memtable_columns;
+    if (_flexible_row_merger != nullptr) {
+        ASSIGN_OR_RETURN(memtable_columns, flexible_columns());
+        mem_table = std::make_unique<MemTable>(_tablet_id, memtable_columns->schema.get(), &memtable_columns->slots,
+                                               _mem_table_sink.get(), _merge_condition, _mem_tracker);
+    } else if (_slots != nullptr || !_merge_condition.empty()) {
         mem_table = std::make_unique<MemTable>(_tablet_id, &_write_schema_for_mem_table, _slots, _mem_table_sink.get(),
                                                _merge_condition, _mem_tracker);
     } else {
@@ -647,8 +743,8 @@ inline Status DeltaWriterImpl::reset_memtable() {
                                                _max_buffer_size, _mem_tracker);
     }
 
-    if (_flexible_row_merger != nullptr) {
-        mem_table->set_flexible_row_merger(_flexible_row_merger.get());
+    if (memtable_columns != nullptr) {
+        mem_table->set_flexible_row_merger(_flexible_row_merger.get(), std::move(memtable_columns));
     }
 
     PrimaryKeyEncodingType pk_encoding_type = PrimaryKeyEncodingType::PK_ENCODING_TYPE_NONE;
@@ -896,6 +992,9 @@ Status DeltaWriterImpl::write(const Chunk& chunk, const uint32_t* indexes, uint3
                     "`load_process_max_memory_hard_limit_ratio` or add more BE nodes");
         }
         RETURN_IF_ERROR(reset_memtable());
+    }
+    if (_flexible_row_merger != nullptr) {
+        RETURN_IF_ERROR(widen_flexible_memtable(chunk, indexes, indexes_size));
     }
     RETURN_IF_ERROR(check_partial_update_with_sort_key(chunk));
     RETURN_IF_ERROR(check_flexible_rows_with_sort_key(chunk, indexes, indexes_size));
@@ -1316,7 +1415,7 @@ StatusOr<TxnLogPtr> DeltaWriterImpl::finish_with_txnlog(DeltaWriterFinishMode mo
                                                                               NANOSECS_PER_USEC);
     VLOG(2) << "txn_log: " << txn_log->DebugString();
 
-    if (config::enable_tablet_write_log) {
+    if (config::enable_tablet_write_log || _enable_tablet_write_log) {
         int64_t finish_time = UnixMillis();
         int32_t sst_output_files = static_cast<int32_t>(_tablet_writer->ssts().size());
         int64_t sst_output_bytes = 0;
@@ -1671,7 +1770,7 @@ StatusOr<DeltaWriterBuilder::DeltaWriterPtr> DeltaWriterBuilder::build() {
             _db_id, _table_id, _immutable_tablet_size, _mem_tracker, _max_buffer_size, _schema_id, _partial_update_mode,
             _flexible_partial_update, _column_to_expr_value, _load_id, _profile, _bundle_writable_file_context,
             _global_dicts, _is_multi_statements_txn, _multi_node_write, _tablet_schema,
-            _force_build_vector_index_inline, _flat_json_config);
+            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log);
     return std::make_unique<DeltaWriter>(impl);
 }
 

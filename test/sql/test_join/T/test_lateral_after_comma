@@ -1,0 +1,39 @@
+-- name: test_lateral_after_comma
+-- LATERAL after a comma means the same as JOIN LATERAL: only a table function may follow it. A plain
+-- table or a derived table after ", LATERAL" is rejected like after "JOIN LATERAL", instead of the
+-- keyword being dropped and the relation running as a cross join. Table functions keep working.
+CREATE TABLE t_lat_a (id INT NOT NULL, v INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+CREATE TABLE t_lat_b (id INT NOT NULL, w INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+CREATE TABLE t_lat_arr (id INT NOT NULL, arr ARRAY<INT>) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+CREATE TABLE t_lat_pk (id INT NOT NULL, v INT) PRIMARY KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+INSERT INTO t_lat_a VALUES (1, 10), (2, 20), (3, 30);
+INSERT INTO t_lat_b VALUES (1, 100), (2, 200);
+INSERT INTO t_lat_arr VALUES (1, [3, 4]);
+INSERT INTO t_lat_pk VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5);
+
+-- SELECT: the same as JOIN LATERAL
+SELECT a.id, b.id FROM t_lat_a a, LATERAL t_lat_b b ORDER BY 1, 2;
+SELECT a.id, x.id FROM t_lat_a a, LATERAL (SELECT id FROM t_lat_b WHERE t_lat_b.id = a.id) x ORDER BY 1, 2;
+SELECT a.id, b.id FROM (t_lat_a a, LATERAL t_lat_b b) ORDER BY 1, 2;
+SELECT a.id, b.id FROM t_lat_a a JOIN LATERAL t_lat_b b ORDER BY 1, 2;
+SELECT a.id, u FROM t_lat_a a, LATERAL unnest([1, 2]) AS t(u) ORDER BY 1, 2;
+SELECT a.id, u FROM (t_lat_a a, LATERAL unnest([1, 2]) AS t(u)) ORDER BY 1, 2;
+SELECT a.id, b.id FROM t_lat_a a, t_lat_b b ORDER BY 1, 2;
+
+-- UPDATE ... FROM
+UPDATE t_lat_pk SET v = b.w FROM t_lat_a a, LATERAL t_lat_b b WHERE t_lat_pk.id = b.id;
+SELECT * FROM t_lat_pk ORDER BY id;
+UPDATE t_lat_pk SET v = b.w FROM t_lat_a a, t_lat_b b WHERE t_lat_pk.id = b.id AND a.id = 1;
+SELECT * FROM t_lat_pk ORDER BY id;
+
+-- DELETE ... USING
+DELETE FROM t_lat_pk USING t_lat_a a, LATERAL t_lat_b b WHERE t_lat_pk.id = b.id;
+SELECT * FROM t_lat_pk ORDER BY id;
+DELETE FROM t_lat_pk USING t_lat_arr r, LATERAL unnest(r.arr) AS t(u) WHERE t_lat_pk.id = t.u;
+SELECT * FROM t_lat_pk ORDER BY id;
+DELETE FROM t_lat_pk USING t_lat_a a, t_lat_b b WHERE t_lat_pk.id = b.id AND a.id = 1;
+SELECT * FROM t_lat_pk ORDER BY id;

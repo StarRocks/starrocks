@@ -28,6 +28,8 @@ ADD_BE_BENCH(${SRC_DIR}/bench/persistent_index_bench)
 # ADD_BE_BENCH(${SRC_DIR}/bench/orc_column_reader_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/hash_functions_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/hash_util_bench)
+ADD_BE_BENCH(${SRC_DIR}/bench/string_replace_bench)
+ADD_BE_BENCH(${SRC_DIR}/bench/cast_to_string_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/agg_prefetch_dist_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/binary_column_copy_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/selective_copy_bench)
@@ -67,3 +69,4 @@ target_sources(flat_json_vertical_compaction_mem_bench PRIVATE ${SRC_DIR}/servic
 ADD_BE_BENCH(${SRC_DIR}/bench/tdigest_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/spinlock_bench)
 
+ADD_BE_BENCH(${SRC_DIR}/bench/maxmin_by_bench)

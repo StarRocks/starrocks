@@ -25,6 +25,7 @@ import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.DataProperty;
+import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DistributionInfo;
 import com.starrocks.catalog.ExternalOlapTable;
 import com.starrocks.catalog.FlatJsonConfig;
@@ -54,16 +55,19 @@ import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.qe.scheduler.DefaultSharedDataWorkerProvider;
 import com.starrocks.load.Load;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.SessionVariableConstants;
 import com.starrocks.qe.SimpleScheduler;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.PartitionValue;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.system.Backend;
 import com.starrocks.system.BackendHbResponse;
 import com.starrocks.system.ComputeNode;
@@ -91,8 +95,10 @@ import com.starrocks.thrift.TWriteQuorumType;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.StringType;
 import com.starrocks.type.TypeFactory;
+import com.starrocks.type.TypeSerializer;
 import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.MockedWarehouseManager;
 import com.starrocks.utframe.UtFrameUtils;
@@ -863,6 +869,90 @@ public class OlapTableSinkTest {
         sink.complete();
 
         Assertions.assertFalse(sink.toThrift().getOlap_table_sink().isSetFlat_json_config());
+    }
+
+    /**
+     * The CN writers record their writes in be_tablet_write_log when the table set enable_tablet_write_log, whatever
+     * the CN's enable_tablet_write_log config says, so the property travels on the sink.
+     */
+    @Test
+    public void testCloudNativeSinkCarriesEnableTabletWriteLog(@Mocked GlobalStateMgr globalStateMgr,
+            @Mocked GlobalTransactionMgr globalTransactionMgr) throws StarRocksException {
+        TupleDescriptor tuple = getTuple();
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                minTimes = 0;
+                globalStateMgr.getGlobalTransactionMgr();
+                result = globalTransactionMgr;
+                minTimes = 0;
+                globalTransactionMgr.reserveExplicitTransactionLayout(anyLong, anyLong, anyLong);
+                result = null;
+                minTimes = 0;
+                globalTransactionMgr.getTransactionState(anyLong, anyLong);
+                result = new TransactionState();
+                minTimes = 0;
+                globalStateMgr.getNodeMgr().getClusterInfo();
+                result = new SystemInfoService();
+                minTimes = 0;
+                dstTable.isCloudNativeTableOrMaterializedView();
+                result = true;
+                minTimes = 0;
+                dstTable.enableTabletWriteLog();
+                result = true;
+                minTimes = 0;
+            }
+        };
+
+        OlapTableSink sink = buildSinkForReplicaCountTest(tuple, (short) 3);
+        sink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        sink.complete();
+
+        TOlapTableSink tSink = sink.toThrift().getOlap_table_sink();
+        Assertions.assertTrue(tSink.isSetEnable_tablet_write_log());
+        Assertions.assertTrue(tSink.isEnable_tablet_write_log());
+    }
+
+    /**
+     * A table that did not set enable_tablet_write_log sends nothing, leaving the CN to its own config.
+     */
+    @Test
+    public void testCloudNativeSinkWithoutEnableTabletWriteLogSendsNone(@Mocked GlobalStateMgr globalStateMgr,
+            @Mocked GlobalTransactionMgr globalTransactionMgr) throws StarRocksException {
+        TupleDescriptor tuple = getTuple();
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                minTimes = 0;
+                globalStateMgr.getGlobalTransactionMgr();
+                result = globalTransactionMgr;
+                minTimes = 0;
+                globalTransactionMgr.reserveExplicitTransactionLayout(anyLong, anyLong, anyLong);
+                result = null;
+                minTimes = 0;
+                globalTransactionMgr.getTransactionState(anyLong, anyLong);
+                result = new TransactionState();
+                minTimes = 0;
+                globalStateMgr.getNodeMgr().getClusterInfo();
+                result = new SystemInfoService();
+                minTimes = 0;
+                dstTable.isCloudNativeTableOrMaterializedView();
+                result = true;
+                minTimes = 0;
+                dstTable.enableTabletWriteLog();
+                result = false;
+                minTimes = 0;
+            }
+        };
+
+        OlapTableSink sink = buildSinkForReplicaCountTest(tuple, (short) 3);
+        sink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        sink.complete();
+
+        TOlapTableSink tSink = sink.toThrift().getOlap_table_sink();
+        Assertions.assertFalse(tSink.isSetEnable_tablet_write_log());
     }
 
     /**
@@ -2332,6 +2422,7 @@ public class OlapTableSinkTest {
     private static final long TARGET_BASE_INDEX_ID = 10L;
     private static final long TARGET_ROLLUP_INDEX_ID = 20L;
     private static final long TARGET_TABLE_ID = 1L;
+    private static final long TARGET_DB_ID = 1000L;
     private static final long TARGET_PHYSICAL_PARTITION_ID = 1100L;
 
     private List<Column> targetIndexSchema() {
@@ -2799,6 +2890,72 @@ public class OlapTableSinkTest {
         int flexibleWidth = Deencapsulation.invoke(sink, "writerNodeCount", new TOlapTableSink(), txnState);
         Assertions.assertEquals(OlapTableSink.NO_MULTI_NODE_WRITE, flexibleWidth,
                 "a flexible partial update must stay on one node per tablet whatever the mode says");
+    }
+
+    @Test
+    public void testWhereFoldedInDefinitionContext() {
+        List<Column> schema = Lists.newArrayList(
+                new Column("k", IntegerType.INT, true, null, false, null, ""),
+                new Column("d", TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL64, 18, 4), false, null, true,
+                        null, ""));
+        MaterializedIndexMeta baseMeta = rangeIndexMeta(TARGET_BASE_INDEX_ID, schema);
+        MaterializedIndexMeta mvMeta = rangeIndexMeta(TARGET_ROLLUP_INDEX_ID, schema);
+        mvMeta.setDbId(TARGET_DB_ID);
+        mvMeta.setWhereClause(SqlParser.parseSqlToExpr("d * d * d * d > 1", SqlModeHelper.MODE_DEFAULT));
+        Map<Long, MaterializedIndexMeta> indexMetaIdToMeta = Maps.newLinkedHashMap();
+        indexMetaIdToMeta.put(TARGET_BASE_INDEX_ID, baseMeta);
+        indexMetaIdToMeta.put(TARGET_ROLLUP_INDEX_ID, mvMeta);
+        Database db = new Database(TARGET_DB_ID, "sink_where_db");
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public Database getDb(long dbId) {
+                return dbId == TARGET_DB_ID ? db : null;
+            }
+        };
+        new Expectations() {
+            {
+                dstTable.getId();
+                result = TARGET_TABLE_ID;
+                minTimes = 0;
+                dstTable.getName();
+                result = "sink_where";
+                minTimes = 0;
+                dstTable.getBaseIndexMetaId();
+                result = TARGET_BASE_INDEX_ID;
+                minTimes = 0;
+                dstTable.getIndexMetaByMetaId(TARGET_BASE_INDEX_ID);
+                result = baseMeta;
+                minTimes = 0;
+                dstTable.getIndexMetaIdToMeta();
+                result = indexMetaIdToMeta;
+                dstTable.getBaseSchema();
+                result = schema;
+                minTimes = 0;
+                dstTable.getKeysType();
+                result = KeysType.DUP_KEYS;
+                dstTable.getIndexes();
+                result = Lists.newArrayList();
+                dstTable.getBfColumnIds();
+                result = Sets.newHashSet();
+                dstTable.isRangeDistribution();
+                result = false;
+                minTimes = 0;
+            }
+        };
+
+        ConnectContext session = new ConnectContext();
+        session.getSessionVariable().setDecimalOverflowToDouble(true);
+        TOlapTableSchemaParam schemaParam;
+        try (var guard = session.bindScope()) {
+            schemaParam = OlapTableSink.createSchema(TARGET_DB_ID, dstTable, buildOutputTuple(schema), null);
+        }
+
+        TOlapTableIndexSchema mvSchema = schemaParam.getIndexes().stream()
+                .filter(index -> index.getId() == TARGET_ROLLUP_INDEX_ID).findFirst().orElseThrow();
+        // The comparison's left operand, d * d * d * d, as the definition context types it.
+        Assertions.assertEquals(TypeSerializer.toThrift(
+                        TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL128, 38, 16)),
+                mvSchema.getWhere_clause().getNodes().get(1).getType());
     }
 
 }

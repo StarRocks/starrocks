@@ -151,6 +151,10 @@ Usage: $0 <options>
                         build Backend without the Elasticsearch connector
      --without-connector-jdbc
                         build Backend without the JDBC connector
+     --with-connector-kudu
+                        build Frontend and Backend with Kudu support (default)
+     --without-connector-kudu
+                        build Frontend and Backend without Kudu support
      --without-connector-mysql
                         build Backend without the MySQL connector
      --with-dynamic     build Backend with dynamic linking of individual StarRocks modules (developer option)
@@ -228,6 +232,8 @@ OPTS=$(${GETOPT_BIN} \
   -l 'without-connector-benchmark' \
   -l 'without-connector-elasticsearch' \
   -l 'without-connector-jdbc' \
+  -l 'with-connector-kudu' \
+  -l 'without-connector-kudu' \
   -l 'without-connector-mysql' \
   -l 'with-dynamic' \
   -l 'module' \
@@ -275,7 +281,9 @@ WITH_BENCH=OFF
 WITH_CONNECTOR_BENCHMARK=ON
 WITH_CONNECTOR_ELASTICSEARCH=ON
 WITH_CONNECTOR_JDBC=ON
+WITH_CONNECTOR_KUDU=ON
 WITH_CONNECTOR_MYSQL=ON
+WITH_CONNECTOR_LANCE=${WITH_CONNECTOR_LANCE:-OFF}
 WITH_CLANG_TIDY=OFF
 WITH_GLIBC_COMPAT=OFF
 WITH_COMPRESS=ON
@@ -409,6 +417,8 @@ else
             --without-connector-benchmark) WITH_CONNECTOR_BENCHMARK=OFF; shift ;;
             --without-connector-elasticsearch) WITH_CONNECTOR_ELASTICSEARCH=OFF; shift ;;
             --without-connector-jdbc) WITH_CONNECTOR_JDBC=OFF; shift ;;
+            --with-connector-kudu) WITH_CONNECTOR_KUDU=ON; shift ;;
+            --without-connector-kudu) WITH_CONNECTOR_KUDU=OFF; shift ;;
             --without-connector-mysql) WITH_CONNECTOR_MYSQL=OFF; shift ;;
             --with-dynamic) ENABLE_MULTI_DYNAMIC_LIBS=ON; shift ;;
             --module) BUILD_BE_MODULE=$2; shift 2 ;;
@@ -446,9 +456,10 @@ if [[ "${BUILD_TYPE}" == "ASAN" && "${WITH_GCOV}" == "ON" ]]; then
     exit 1
 fi
 
-# paimon-cpp is not supported on macOS
+# paimon-cpp and Lance are not supported on macOS
 if starrocks_is_darwin; then
     WITH_PAIMON_CPP=OFF
+    WITH_CONNECTOR_LANCE=OFF
 fi
 
 if [[ ${HELP} -eq 1 ]]; then
@@ -487,6 +498,7 @@ echo "Get params:
     WITH_CONNECTOR_BENCHMARK    -- $WITH_CONNECTOR_BENCHMARK
     WITH_CONNECTOR_ELASTICSEARCH -- $WITH_CONNECTOR_ELASTICSEARCH
     WITH_CONNECTOR_JDBC         -- $WITH_CONNECTOR_JDBC
+    WITH_CONNECTOR_KUDU         -- $WITH_CONNECTOR_KUDU
     WITH_CONNECTOR_MYSQL        -- $WITH_CONNECTOR_MYSQL
     WITH_CLANG_TIDY             -- $WITH_CLANG_TIDY
     WITH_GLIBC_COMPAT           -- $WITH_GLIBC_COMPAT
@@ -571,6 +583,12 @@ if [ "x$DISABLE_JAVA_CHECK_STYLE" = "xON" ] ; then
     addon_mvn_opts="${addon_mvn_opts} -Dcheckstyle.skip=true"
 fi
 
+java_ext_mvn_opts=()
+if [ "${WITH_CONNECTOR_KUDU}" = "OFF" ]; then
+    addon_mvn_opts="${addon_mvn_opts} -Dkudu.dependency.scope=provided"
+    java_ext_mvn_opts=(-pl '!kudu-reader')
+fi
+
 # Clean and build Backend
 if [ ${BUILD_BE} -eq 1 ] || [ ${BUILD_FORMAT_LIB} -eq 1 ] ; then
     if ! ${CMAKE_CMD} --version; then
@@ -645,7 +663,9 @@ if [ ${BUILD_BE} -eq 1 ] || [ ${BUILD_FORMAT_LIB} -eq 1 ] ; then
                   -DWITH_CONNECTOR_BENCHMARK=${WITH_CONNECTOR_BENCHMARK} \
                   -DWITH_CONNECTOR_ELASTICSEARCH=${WITH_CONNECTOR_ELASTICSEARCH} \
                   -DWITH_CONNECTOR_JDBC=${WITH_CONNECTOR_JDBC}            \
+                  -DWITH_CONNECTOR_KUDU=${WITH_CONNECTOR_KUDU}            \
                   -DWITH_CONNECTOR_MYSQL=${WITH_CONNECTOR_MYSQL}          \
+                  -DWITH_CONNECTOR_LANCE=${WITH_CONNECTOR_LANCE}          \
                   -DENABLE_MULTI_DYNAMIC_LIBS=${ENABLE_MULTI_DYNAMIC_LIBS}\
                   -DWITH_CLANG_TIDY=${WITH_CLANG_TIDY}                  \
                   -DWITH_GLIBC_COMPAT=${WITH_GLIBC_COMPAT}              \
@@ -697,7 +717,7 @@ if [ ${BUILD_BE} -eq 1 ] || [ ${BUILD_FORMAT_LIB} -eq 1 ] ; then
         if [ ${CLEAN} -eq 1 ]; then
             ${MVN_CMD} clean
         fi
-        ${MVN_CMD} $addon_mvn_opts package -DskipTests -T ${PARALLEL}
+        ${MVN_CMD} $addon_mvn_opts "${java_ext_mvn_opts[@]}" package -DskipTests -T ${PARALLEL}
         cd ${STARROCKS_HOME}
     else
         echo "Skip Building Java Extensions"
@@ -731,6 +751,9 @@ if [ ${FE_MODULES}x != ""x ]; then
     ${MVN_CMD} $addon_mvn_opts package -am -pl ${FE_MODULES} -DskipTests -Dmaven.clean.skip=true -T ${PARALLEL}
     cd ${STARROCKS_HOME}/java-extensions
     ${MVN_CMD} $addon_mvn_opts package -am -pl hadoop-ext -DskipTests -T ${PARALLEL}
+    if [ "${WITH_CONNECTOR_LANCE}" = "ON" ] && [ ${BUILD_FE} -eq 1 ]; then
+        ${MVN_CMD} $addon_mvn_opts -f lance-metadata/pom.xml clean package -DskipTests
+    fi
     cd ${STARROCKS_HOME}
 fi
 
@@ -761,6 +784,12 @@ if [ ${BUILD_FE} -eq 1 -o ${BUILD_SPARK_DPP} -eq 1 ]; then
         cp -r -p ${STARROCKS_HOME}/fe/fe-server/target/lib/* ${STARROCKS_OUTPUT}/fe/lib/
         cp -r -p ${STARROCKS_HOME}/fe/fe-server/target/starrocks-fe.jar ${STARROCKS_OUTPUT}/fe/lib/
         cp -r -p ${STARROCKS_HOME}/java-extensions/hadoop-ext/target/starrocks-hadoop-ext.jar ${STARROCKS_OUTPUT}/fe/lib/
+        if [ "${WITH_CONNECTOR_LANCE}" = "ON" ]; then
+            install -d "${STARROCKS_OUTPUT}/fe/lib/lance-metadata-lib"
+            cp -p ${STARROCKS_HOME}/java-extensions/lance-metadata/target/lib/*.jar \
+                  ${STARROCKS_HOME}/java-extensions/lance-metadata/target/starrocks-lance-metadata.jar \
+                  "${STARROCKS_OUTPUT}/fe/lib/lance-metadata-lib/"
+        fi
         cp -r -p ${STARROCKS_HOME}/webroot/* ${STARROCKS_OUTPUT}/fe/webroot/
         cp -r -p ${STARROCKS_HOME}/fe/plugin/spark-dpp/target/spark-dpp-*-jar-with-dependencies.jar ${STARROCKS_OUTPUT}/fe/spark-dpp/
         cp -r -p ${STARROCKS_HOME}/fe/plugin/hive-udf/target/hive-udf-*.jar ${STARROCKS_OUTPUT}/fe/hive-udf/
@@ -836,12 +865,15 @@ if [ ${BUILD_BE} -eq 1 ]; then
     fi
     if [ "${WITH_PAIMON_CPP}" == "ON" ]; then
         # All paimon-cpp libraries live in be/lib/paimon-cpp-lib
-        paimon_cpp_libs=(${STARROCKS_THIRDPARTY}/installed/paimon-cpp/lib/libpaimon*.so*)
-        if (( ${#paimon_cpp_libs[@]} == 0 )); then
-            echo "Error: WITH_PAIMON_CPP=ON but no libpaimon shared libraries found under ${STARROCKS_THIRDPARTY}/installed/paimon-cpp, run thirdparty/build-thirdparty.sh paimon_cpp first"
-            exit 1
-        fi
-        mkdir -p ${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib
+        paimon_cpp_dir="${STARROCKS_THIRDPARTY}/installed/paimon-cpp"
+        for library in libpaimon.so libpaimon_lumina_index.so liblumina.so; do
+            if [[ ! -f "${paimon_cpp_dir}/lib/${library}" ]]; then
+                echo "Error: WITH_PAIMON_CPP=ON but ${library} is missing under ${paimon_cpp_dir}/lib, run thirdparty/build-thirdparty.sh paimon_cpp first" >&2
+                exit 1
+            fi
+        done
+        paimon_cpp_libs=("${paimon_cpp_dir}"/lib/libpaimon*.so* "${paimon_cpp_dir}"/lib/liblumina.so*)
+        mkdir -p "${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib"
         cp -r -p ${STARROCKS_HOME}/be/output/lib/paimon-cpp-lib/. ${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib/
         cp -r -p "${paimon_cpp_libs[@]}" ${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib/
     fi
@@ -889,8 +921,8 @@ if [ ${BUILD_BE} -eq 1 ]; then
         objcopy --only-keep-debug $BE_BIN $BE_BIN_DEBUGINFO
         strip --strip-debug $BE_BIN
         objcopy --add-gnu-debuglink=$BE_BIN_DEBUGINFO $BE_BIN
-        # The thirdparty libpaimon*.so ship with debug info (>1 GB unstripped); strip them in place.
-        for so in paimon-cpp-lib/libpaimon*.so; do
+        # The thirdparty libpaimon*.so and liblumina.so ship with debug info (>1 GB unstripped); strip them in place.
+        for so in paimon-cpp-lib/libpaimon*.so paimon-cpp-lib/liblumina.so; do
             [[ -f ${so} ]] || continue
             echo "Strip $so debug symbol ..."
             strip --strip-debug $so
@@ -935,9 +967,11 @@ if [ ${BUILD_BE} -eq 1 ]; then
         cp -r -p ${STARROCKS_HOME}/java-extensions/fluss-reader/target/fluss-reader-lib ${STARROCKS_OUTPUT}/be/lib/
         cp -r -p ${STARROCKS_HOME}/java-extensions/fluss-reader/target/starrocks-fluss-reader.jar ${STARROCKS_OUTPUT}/be/lib/jni-packages
         cp -r -p ${STARROCKS_HOME}/java-extensions/fluss-reader/target/starrocks-fluss-reader.jar ${STARROCKS_OUTPUT}/be/lib/fluss-reader-lib
-        cp -r -p ${STARROCKS_HOME}/java-extensions/kudu-reader/target/kudu-reader-lib ${STARROCKS_OUTPUT}/be/lib/
-        cp -r -p ${STARROCKS_HOME}/java-extensions/kudu-reader/target/starrocks-kudu-reader.jar ${STARROCKS_OUTPUT}/be/lib/jni-packages
-        cp -r -p ${STARROCKS_HOME}/java-extensions/kudu-reader/target/starrocks-kudu-reader.jar ${STARROCKS_OUTPUT}/be/lib/kudu-reader-lib
+        if [ "${WITH_CONNECTOR_KUDU}" = "ON" ]; then
+            cp -r -p ${STARROCKS_HOME}/java-extensions/kudu-reader/target/kudu-reader-lib ${STARROCKS_OUTPUT}/be/lib/
+            cp -r -p ${STARROCKS_HOME}/java-extensions/kudu-reader/target/starrocks-kudu-reader.jar ${STARROCKS_OUTPUT}/be/lib/jni-packages
+            cp -r -p ${STARROCKS_HOME}/java-extensions/kudu-reader/target/starrocks-kudu-reader.jar ${STARROCKS_OUTPUT}/be/lib/kudu-reader-lib
+        fi
         cp -r -p ${STARROCKS_HOME}/java-extensions/hadoop-ext/target/starrocks-hadoop-ext.jar ${STARROCKS_OUTPUT}/be/lib/jni-packages
         cp -r -p ${STARROCKS_HOME}/java-extensions/hive-reader/target/hive-reader-lib ${STARROCKS_OUTPUT}/be/lib/
         cp -r -p ${STARROCKS_HOME}/java-extensions/hive-reader/target/starrocks-hive-reader.jar ${STARROCKS_OUTPUT}/be/lib/jni-packages

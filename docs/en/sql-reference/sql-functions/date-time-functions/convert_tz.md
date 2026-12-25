@@ -22,7 +22,7 @@ DATETIME CONVERT_TZ(DATETIME|DATE dt, VARCHAR from_tz, VARCHAR to_tz)
 
 - `dt`: the DATE or DATETIME value to convert.
 
-- `from_tz`: the source time zone. VARCHAR is supported. The time zone can be represented in two formats: one is Time Zone Database (for example, Asia/Shanghai) and the other is UTC offset (for example, +08:00).
+- `from_tz`: the source time zone. VARCHAR is supported. The time zone can be represented in two formats: one is Time Zone Database (for example, Asia/Shanghai) and the other is UTC offset. A UTC offset can be written as `+08:00` or `+8:00`, optionally prefixed with `GMT` or `UTC` (for example, `GMT+08:00` or `UTC-5:30`). With the `GMT` or `UTC` prefix, the minutes can be omitted (for example, `GMT+7` or `UTC-12`). `GMT+7` means 7 hours ahead of UTC. The hours of the offset must be from -12 to +14.
 
 - `to_tz`: the destination time zone. VARCHAR is supported. Its format is the same as `from_tz`.
 

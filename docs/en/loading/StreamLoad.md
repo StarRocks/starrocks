@@ -336,6 +336,26 @@ Stream Load does not allow you to query the result of a load job by using the SH
 
 Stream Load does not allow you to cancel a load job. If a load job times out or encounters errors, StarRocks automatically cancels the job.
 
+### Load native GEO values (experimental)
+
+On an isolated test cluster, set `enable_experimental_geo_table=true` in `fe.conf` before starting each FE. In a test database named `geo_demo`, create nullable scalar GEO value columns in a Duplicate Key table. Use the `columns` header to read `raw_g` and `raw_p` as text and construct both GEO values explicitly. The CSV example uses WKT. The JSON example uses hex-encoded WKB.
+
+```sql
+CREATE TABLE geo_demo.places (id INT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('EPSG:3857') NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+```
+
+```bash
+curl --location-trusted -u root: -X PUT -H 'Expect: 100-continue' -H 'format: csv' -H 'column_separator: |' \
+  -H "columns: id,raw_g,raw_p,g=ST_GeogFromText(raw_g),p=ST_GeomFromText(raw_p,'EPSG:3857')" \
+  --data-binary '1|POINT (1 2)|POINT (1 2)' http://127.0.0.1:8030/api/geo_demo/places/_stream_load
+curl --location-trusted -u root: -X PUT -H 'Expect: 100-continue' -H 'format: json' \
+  -H "columns: id,raw_g,raw_p,g=ST_GeogFromWKB(to_binary(raw_g,'hex'),4326),p=ST_GeomFromWKB(to_binary(raw_p,'hex'),'EPSG:3857')" \
+  --data-binary '{"id":2,"raw_g":"0101000000000000000000f03f0000000000000040","raw_p":"0101000000000000000000f03f0000000000000040"}' http://127.0.0.1:8030/api/geo_demo/places/_stream_load
+```
+
+A CSV `\N` or JSON `null` yields SQL `NULL`. `POINT EMPTY` is a non-NULL geometry. These constructors also return SQL `NULL` for malformed WKT or decoded WKB. The mapped `NULL` can be written to a nullable GEO column with `strict_mode: true`. `max_filter_ratio` counts rows filtered by the load, so `max_filter_ratio: 0` still allows this result.
+
 ### Parameter configurations
 
 This section describes some system parameters that you need to configure if you choose the loading method Stream Load. These parameter configurations take effect on all Stream Load jobs.

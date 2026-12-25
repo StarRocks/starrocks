@@ -173,6 +173,11 @@ std::string HiveDataSource::name() const {
 }
 
 Status HiveDataSource::open(RuntimeState* state) {
+#if !WITH_CONNECTOR_KUDU
+    if (_scan_range.__isset.use_kudu_jni_reader && _scan_range.use_kudu_jni_reader) {
+        return Status::NotSupported("Kudu is not included in this build; rebuild with --with-connector-kudu");
+    }
+#endif
     const auto& hdfs_scan_node = _provider->_hdfs_scan_node;
     if (_split_context != nullptr) {
         auto split_context = down_cast<FileScanSplitContext*>(_split_context);
@@ -615,6 +620,15 @@ void HiveDataSource::_init_tuples_and_slots(RuntimeState* state) {
     if (!_scan_range.delete_files.empty()) {
         _scanner_ctx.format_scan_context.options.use_min_max_opt = false;
     }
+
+    // The count and min/max short circuits answer from file metadata without running the scanner, so only the
+    // conjuncts applied per scan range in _init_partition_values()/_init_extended_values() take effect. A conjunct
+    // left for the scanner (e.g. one over two Iceberg identity partition columns, p1 + p2 = 3) would be dropped
+    // and every kept file counted whole, so read the rows instead.
+    if (!_scanner_ctx.format_scan_context.conjuncts.scanner_ctxs.empty()) {
+        _scanner_ctx.format_scan_context.options.use_count_opt = false;
+        _scanner_ctx.format_scan_context.options.use_min_max_opt = false;
+    }
 }
 
 Status HiveDataSource::_decompose_conjunct_ctxs(RuntimeState* state) {
@@ -660,7 +674,10 @@ Status HiveDataSource::_decompose_conjunct_ctxs(RuntimeState* state) {
                 }
             }
         }
-        if (!single_slot || slot_ids.empty() || !single_field) {
+        // A conjunct calling rand() and the like stays with the scanner, which evaluates it per row: one by slot on a
+        // partition or extended column, constant within a scan range, would be evaluated once and keep or drop the
+        // whole range (e.g. a row sample rand() <= 0.1 * $sample_weight).
+        if (!single_slot || slot_ids.empty() || !single_field || root_expr->contains_random_value()) {
             _scanner_ctx.format_scan_context.conjuncts.scanner_ctxs.emplace_back(ctx);
             for (SlotId slot_id : slot_ids) {
                 _scanner_ctx.format_scan_context.conjuncts.slots_of_multi_field.insert(slot_id);
@@ -705,6 +722,15 @@ void HiveDataSource::_init_counter(RuntimeState* state) {
     // triggered on-demand (suggests active/lazy classification misprediction).
     _scanner_ctx.profile.parquet_lazy_full_trigger_count_counter =
             ADD_COUNTER(_runtime_profile, "ParquetLazyFullTriggerCount", TUnit::UNIT);
+
+    // Row counts of VARIANT columns by read path: the typed-only fast path, a fast path that found fallback values, and
+    // reads that include the metadata and the base payload.
+    _scanner_ctx.profile.parquet_variant_typed_only_rows_counter =
+            ADD_COUNTER(_runtime_profile, "ParquetVariantTypedOnlyRows", TUnit::UNIT);
+    _scanner_ctx.profile.parquet_variant_fast_path_fallback_rows_counter =
+            ADD_COUNTER(_runtime_profile, "ParquetVariantFastPathFallbackRows", TUnit::UNIT);
+    _scanner_ctx.profile.parquet_variant_base_payload_rows_counter =
+            ADD_COUNTER(_runtime_profile, "ParquetVariantBasePayloadRows", TUnit::UNIT);
     _scanner_ctx.profile.scan_ranges_counter = ADD_COUNTER(_runtime_profile, "ScanRanges", TUnit::UNIT);
     _scanner_ctx.profile.scan_ranges_size = ADD_COUNTER(_runtime_profile, "ScanRangesSize", TUnit::BYTES);
     _scan_ranges_pruned_by_partition_value_counter =
@@ -1021,6 +1047,9 @@ Status HiveDataSource::_init_scanner(RuntimeState* state) {
     } else if (scan_range.__isset.paimon_global_index_scan_range) {
         // The virtual index table uses the Paimon descriptor for cloud credentials and
         // table metadata, but has its own result-producing scanner.
+        if (hdfs_scan_node.__isset.paimon_global_index_request) {
+            _scanner_ctx.table_specific.paimon_global_index_request = &hdfs_scan_node.paimon_global_index_request;
+        }
         ASSIGN_OR_RETURN(scanner, create_paimon_global_index_scanner());
     } else if (use_paimon_native_reader) {
         // Loads the paimon-cpp shim on first use; fails the query with an

@@ -231,7 +231,8 @@ public class PartitionUtil {
                 return datetime;
             } else {
                 // 2007-01-01 10:35:00.123000 => 2007-01-01 10:35:00.123
-                return String.format("%04d-%02d-%02d %02d:%02d:%02d.%6d", dateLiteral.getYear(), dateLiteral.getMonth(),
+                // 2007-01-01 10:35:00.012000 => 2007-01-01 10:35:00.012
+                return String.format("%04d-%02d-%02d %02d:%02d:%02d.%06d", dateLiteral.getYear(), dateLiteral.getMonth(),
                         dateLiteral.getDay(), dateLiteral.getHour(), dateLiteral.getMinute(), dateLiteral.getSecond(),
                         dateLiteral.getMicrosecond()).replaceFirst("0{1,6}$", "");
             }
@@ -675,6 +676,12 @@ public class PartitionUtil {
                     hiveScanOperator);
 
             ScanOperatorPredicates scanOperatorPredicates = hiveScanOperator.getScanOperatorPredicates();
+            if (scanOperatorPredicates.getNonPartitionConjuncts().isEmpty()
+                    && scanOperatorPredicates.isPartitionNamesPreFiltered()
+                    && scanOperatorPredicates.getIdToPartitionKey().isEmpty()) {
+                LOG.info("Partition pruning selected 0 partitions after metastore pre-filtering");
+                return Lists.newArrayList();
+            }
             if (!scanOperatorPredicates.getNonPartitionConjuncts().isEmpty() ||
                     !scanOperatorPredicates.getNoEvalPartitionConjuncts().isEmpty()) {
                 LOG.warn("Partition filter contains non-partition predicates or can not eval predicates, " +

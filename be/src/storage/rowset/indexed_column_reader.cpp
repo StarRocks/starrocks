@@ -107,7 +107,8 @@ bool IndexedColumnReader::data_page_at_or_after(const void* key, PagePointer* pa
     if (!support_value_seek() || _num_values == 0) {
         return false;
     }
-    // The same choice IndexedColumnIterator::seek_at_or_after() makes.
+    // The page IndexedColumnIterator::seek_at_or_after() reads first. When |key| is greater than every value of that
+    // page, the iterator goes on to the next page, which is not returned here.
     if (!_has_index_page) {
         *page = _sole_data_page;
         return true;
@@ -273,8 +274,24 @@ Status IndexedColumnIterator::seek_at_or_after(const void* key, bool* exact_matc
         RETURN_IF_ERROR(_read_data_page(data_page_pp));
     }
 
-    // seek inside data page
-    RETURN_IF_ERROR(_data_page->data_decoder()->seek_at_or_after_value(key, exact_match));
+    // The value index stores each page's first key. If the key falls in the gap
+    // between pages, the lower bound is the first entry of the next page.
+    auto st = _data_page->data_decoder()->seek_at_or_after_value(key, exact_match);
+    if (st.is_not_found() && _reader->_has_index_page && _value_iter.move_next()) {
+        st = _read_data_page(_value_iter.current_page_pointer());
+        *exact_match = false;
+    }
+    if (!st.ok()) {
+        // A failed seek leaves the decoder where the search stopped, not at the page's position. NotFound (|key| is
+        // past the last value) is a normal miss, after which an IN list goes on with its next value: put the decoder
+        // back at the page's position and keep the page, instead of reading it again for the next seek. The pages of
+        // an indexed column have no null map, so that position is the decoder's. Any other failure drops the page.
+        if (!st.is_not_found() || !_data_page->data_decoder()->seek_to_position_in_page(_data_page->offset()).ok()) {
+            _data_page.reset();
+        }
+        _seeked = false;
+        return st;
+    }
     RETURN_IF_ERROR(_data_page->seek(_data_page->data_decoder()->current_index()));
     _current_ordinal = _data_page->first_ordinal() + _data_page->offset();
     DCHECK(_data_page->contains(_current_ordinal));

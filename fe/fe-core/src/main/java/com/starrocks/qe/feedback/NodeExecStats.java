@@ -102,7 +102,7 @@ public class NodeExecStats {
         }
 
         public static Builder buildFrom(NodeExecStats execStats) {
-            return new Builder(execStats.getNodeId(), execStats.getPullRows(), execStats.getPullRows(),
+            return new Builder(execStats.getNodeId(), execStats.getPushRows(), execStats.getPullRows(),
                     execStats.getPredFilterRows(), execStats.getIndexFilterRows(), execStats.getRfFilterRows());
         }
 

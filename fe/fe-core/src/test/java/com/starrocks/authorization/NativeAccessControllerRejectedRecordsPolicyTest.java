@@ -134,6 +134,19 @@ public class NativeAccessControllerRejectedRecordsPolicyTest {
     }
 
     @Test
+    public void testMatchesIgnoresTheCaseOfTheInternalCatalogName() {
+        // The catalog and privilege lookups take default_catalog in any case, so a query naming DEFAULT_CATALOG
+        // reads the system table and must get its policy.
+        for (String catalog : new String[] {"DEFAULT_CATALOG", "Default_Catalog"}) {
+            TableName tableName = new TableName(catalog, RejectedRecordsTable.DATABASE_NAME, RejectedRecordsTable.TABLE_NAME);
+            Assertions.assertTrue(RejectedRecordsRowAccessPolicy.matches(tableName), catalog);
+            Expr policy = new NativeAccessController().getRowAccessPolicy(new ConnectContext(), tableName);
+            Assertions.assertInstanceOf(BoolLiteral.class, policy, catalog);
+            Assertions.assertFalse(((BoolLiteral) policy).getValue(), catalog);
+        }
+    }
+
+    @Test
     public void testMatchesRejectsUnrelatedTables() {
         Assertions.assertFalse(RejectedRecordsRowAccessPolicy.matches(null));
         Assertions.assertFalse(RejectedRecordsRowAccessPolicy.matches(

@@ -77,6 +77,13 @@ message PublishVersionRequest {
     // and returns it if it is already written. Absent from an older FE (a first attempt); an older BE
     // ignores it and re-applies, as before.
     optional bool is_retry_publish = 13;
+
+    // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // The table's enable_tablet_write_log property: the publish records the primary key index
+    // sstables it flushes in be_tablet_write_log even when the CN's enable_tablet_write_log config
+    // is off. Absent from an older FE, which leaves the decision to that config alone.
+    optional bool enable_tablet_write_log = 300;
 }
 
 // Per-tablet stats returned by the lake publish RPC. The FE also reuses this as a plain in-process
@@ -222,6 +229,13 @@ message CompactRequest {
     // The FE evaluates the table's forbidden time ranges before dispatch.
     // Explicit manual compaction may still request base compaction.
     optional bool allow_base_compaction = 52 [default = true];
+
+    // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // The table's enable_tablet_write_log property: every task of this request, parallel subtasks
+    // included, records its compaction in be_tablet_write_log even when the CN's
+    // enable_tablet_write_log config is off.
+    optional bool enable_tablet_write_log = 300;
 }
 
 message AggregateCompactRequest {

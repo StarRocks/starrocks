@@ -169,6 +169,23 @@ $.users[0].name        -- Nested array access
 $.config["key"]        -- Map-style access
 ```
 
+## シュレッドされたVARIANT
+
+v4.2以降、StarRocksはParquet形式のIcebergテーブルからシュレッドされたVARIANT列を読み取ることができます。シュレッドされた列では、値の一部のフィールドがバイナリの`value`列とは別に、型付きのParquet列（`typed_value`）として格納されます。詳細については、[Parquet Variant Shredding仕様](https://github.com/apache/parquet-format/blob/master/VariantShredding.md)を参照してください。
+
+- **サブフィールドのプルーニング**：クエリが定数パスを使用するVARIANT関数（例：`get_variant_int(v, '$.a.b')`）のみを通じてVARIANT列を読み取る場合、StarRocksはそれらのパスを格納するParquet列のみを読み取ります。これはセッション変数`cbo_prune_subfield`によって制御されます（デフォルト：`true`）。
+- **述語プッシュダウン**：セッション変数[`cbo_variant_path_rewrite`](../../System_variable.md#cbo_variant_path_rewrite)が`true`に設定されている場合（デフォルト：`false`）、オプティマイザは、オブジェクトのフィールド名のみで構成される定数パスを使用する型付きゲッター関数（`get_variant_bool`、`get_variant_int`、`get_variant_double`、`get_variant_string`、`get_variant_date`、`get_variant_datetime`、`get_variant_time`）を、サブフィールドの直接読み取りに書き換えます。これらのサブフィールドに対する述語は、シュレッドされたParquet列の統計情報を使用して、行グループとページをスキップできます。
+
+例：
+
+```SQL
+SET cbo_variant_path_rewrite = true;
+
+SELECT id
+FROM iceberg_catalog.db.table_with_variants
+WHERE get_variant_int(variant_col, '$.user.age') >= 18;
+```
+
 ## データ型変換
 
 バリアントエンコーディングを使用したParquetファイルからデータを読み取る場合、以下の型変換がサポートされています:
@@ -188,9 +205,10 @@ $.config["key"]        -- Map-style access
 
 ## 制限事項と注意点
 
-- VARIANTは、バリアントエンコーディングを使用したParquet形式のIcebergテーブルからのデータ読み取り、およびStarRocksファイルライター（非シュレッドバリアントエンコーディング）を使用したParquetファイルへの書き込みに対応しています。
+- VARIANTは、バリアントエンコーディングを使用したParquet形式のIcebergテーブルからのデータ読み取り、およびStarRocksファイルライターを使用したParquetファイルへの書き込みに対応しています。
 - VARIANTは、Paimonテーブルからのデータ読み取りにも対応しています（Paimonではvariant列はParquet形式での格納が必須です）が、ネイティブリーダーで読み取られるsplit（Append-Onlyテーブル、およびPrimary KeyテーブルのCompaction済みデータ）でのみサポートされています。Compaction前のPrimary KeyデータからVARIANTを読み取るにはJNIリーダーが必要であり、現時点ではまだサポートされていません。該当するクエリはプランニング時にエラーとして拒否されます。
 - VARIANT値のサイズは16 MBに制限されています。
-- 現在、読み取りと書き込みの両方において、非シュレッドバリアント値のみがサポートされています。
+- StarRocksはシュレッドされたVARIANT値と非シュレッドのVARIANT値の両方を読み取れますが、書き込み時は常に非シュレッド形式（`metadata`フィールドと`value`フィールドのみ）を使用します。
+- `typed_value`が符号なし整数、またはDECIMALでもUUIDでもないFIXED_LEN_BYTE_ARRAYであるシュレッドされたフィールドの読み取りはサポートされておらず、エラーが返されます。
 - VARIANTは、JSON値またはサポートされているSQLタイプ（ARRAY、MAP、STRUCTを含む）からのキャストによって作成できます。
 - ネスト構造の最大深度は、基となるParquetファイルの構造に依存します。

@@ -307,11 +307,6 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
                 // "in" means "ignore nulls", we use first_value_in/last_value_in instead of first_value/last_value
                 // to find right AggregateFunction to support ignore nulls.
                 real_fn_name += "_in";
-                // All supported IGNORE NULLS functions can stream, subject to frame-level requirements.
-                // Keep the config-controlled materializing fallback.
-                if (!config::pipeline_analytic_enable_ignore_nulls_streaming) {
-                    _need_partition_materializing = true;
-                }
             }
             auto real_arg_type = arg_type.type;
             if (fname == "max_by" || fname == "min_by" || fname == "max_by_v2" || fname == "min_by_v2") {
@@ -1545,8 +1540,7 @@ void Analytor::_init_window_result_columns() {
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_ARRAY ||
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_MAP ||
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_STRUCT ||
-                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_GEOMETRY ||
-                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_GEOGRAPHY) {
+                   is_geo_type(_agg_fn_types[i].result_type.type)) {
             _result_window_columns[i]->reserve(chunk_size);
         } else {
             _result_window_columns[i]->resize(chunk_size);

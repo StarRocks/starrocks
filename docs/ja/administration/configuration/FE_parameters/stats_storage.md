@@ -145,6 +145,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：クエリ最適化時に外部（非ネイティブ）テーブルの述語列使用状況（WHERE/JOIN/GROUP BY で使用される列）を記録するかどうかを指定します。StarRocks はこの使用状況情報を利用して、幅の広い外部テーブルで ANALYZE が統計情報を収集する列の範囲を絞り込みます。無効にすると外部テーブルの述語列は記録されなくなり、ANALYZE はすべての列の統計情報を収集するようフォールバックします。
 - 導入時期：v4.1.4
 
+### `enable_external_subfield_statistics_auto_collection`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：外部テーブルの STRUCT サブフィールドパス（例：`s.a`）の統計情報を自動的に収集するかどうかを指定します。有効にすると、クエリでフィルターや JOIN に使用されるパスが述語列として記録され、`ANALYZE TABLE ... PREDICATE COLUMNS` はテーブルごとに最大 16 個のパスを収集し、クエリはスキャンがフィルターまたは射影するパスの収集をトリガーできます。VARIANT パスは `enable_external_variant_path_statistics` も有効な場合にのみこの方法で収集されます。この項目の設定にかかわらず、明示的な `ANALYZE TABLE t (s.a)` で収集した統計情報はオプティマイザーで使用されます。
+- 導入時期：-
+
+### `enable_external_variant_path_statistics`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：外部テーブルの VARIANT パス（例：`v.a`）の統計情報を許可するかどうかを指定します。有効にすると、明示的な `ANALYZE TABLE t (v.a)` がそのパスの統計情報を収集し、オプティマイザーはそのパスを読むスキャンでそれを使用します。`enable_external_subfield_statistics_auto_collection` も有効な場合、クエリがその収集をトリガーできます。VARIANT パスの収集では読み込む各行の VARIANT 値全体をデコードするため、通常の列や STRUCT サブフィールドの収集よりはるかにコストがかかります。
+- 導入時期：-
+
 ### `statistic_external_predicate_columns_ttl_hours`
 
 - デフォルト：168
@@ -162,14 +180,6 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 変更可能：Yes
 - 説明：外部テーブルの述語列クエリ (自動 ANALYZE の列選択時など) に応答するためのインメモリキャッシュの TTL です。値を小さくすると新しく記録された使用状況がより早く反映されますが、基盤となるストレージテーブルへのクエリ負荷が増加します。値を大きくするとその負荷は減りますが、データが古くなります。
 - 導入時期：v4.1.4
-
-### `external_analyzed_partition_stats_max_partitions`
-
-- デフォルト：100000
-- タイプ：Long
-- 変更可能：Yes
-- 説明：外部テーブルの列統計と並べて FE が保持する、ANALYZE で収集したパーティション単位の行数と値の範囲の対象となる最大パーティション数です。パーティション列の述語が選択する行数を推定するために使用されます。現在は Iceberg テーブルで有効です。分析済みのパーティション数がこの値を超えるテーブルや、SAMPLE で分析した列は、テーブル全体の統計情報でプランニングされます。`0` に設定すると、パーティション単位の推定を無効にします。
-- 導入時期：-
 
 ### `enable_temporary_table_statistic_collect`
 
@@ -327,6 +337,14 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 変更可能：Yes
 - 説明：ハイブリッド行指向・列指向ストレージ機能を有効にするかどうか。
 - 導入時期：v3.2.3
+
+### `enable_experimental_geo_table`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：No
+- 説明：分離された shared-nothing と shared-data のテストクラスターで、ネイティブ GEO 列を含むテーブルの実験的な作成を有効にします。各 FE の起動前に `fe.conf` で設定します。無効化すると新規作成は拒否されますが、再起動時には既存の GEO メタデータを復元できます。GEOMETRY の CRS 識別子は ASCII の大文字で保存されます（例：`EpSg:03857` は `EPSG:03857`、`Local:City` は `LOCAL:CITY`）。混在バージョンでの運用とダウングレードの互換性は未確認です。
 
 ### `enable_fast_schema_evolution`
 
@@ -805,7 +823,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Long
 - 単位：Seconds
 - 変更可能：Yes
-- 説明：サンプリングベースのタブレット事前分割のコーディネーターが、受理済み reshard ジョブの `FINISHED` を待機する最長時間。INSERT-from-FILES と Broker Load のどちらも同期的に待機し、タイムアウト時は **中止せずに継続実行** します — 取り込みはその時点で可視のタブレットレイアウトに対してプランされます（デーモンがまだ遷移していなければ元の単一タブレットレイアウト、待機放棄後にデーモンがレースで完了した場合は部分的／完全に分割後のレイアウトとなり得ます）。`tablet_pre_split_post_submit_hard_cap` カウンタがタイムアウトを記録します。テスト用の厳格な `runPreSplit` ラッパーはタイムアウト時に `PreSplitPostSubmitTimeoutException` を送出して呼び出し元の取り込みを中止します。Broker Load では、待機は broker pending task がファイル一覧を解決した後、`beginTxn` が `T_load` を開く前に行われます — 1 テーブルあたり最大この秒数だけ `pending_load_task_scheduler` のスレッドを占有しますので、事前分割可能なテーブルを対象とする Broker Load が並行して多数走る環境では `max_broker_load_job_concurrency` を適切に設定してください。**運用上の注意：** 待機中も Broker Load は `SHOW LOAD` 上 `PENDING` として報告され、Load 自身の `timeoutSecond` の対象となります — 通常運用における最小の Broker Load タイムアウトより十分小さい値に設定してください。
+- 説明：サンプリングベースのタブレット事前分割のコーディネーターが、受理済み reshard ジョブを待機する最長時間。Broker Load と動的上書きとして実行される `INSERT OVERWRITE` はジョブの新しいタブレットレイアウトが導入されるまでのみ待機し、その他の取り込みはジョブが `FINISHED` に到達するまで待機します。いずれも同期的に待機し、タイムアウト時は **中止せずに継続実行** します — 取り込みはその時点で可視のタブレットレイアウトに対してプランされます（デーモンがまだ遷移していなければ元の単一タブレットレイアウト、待機放棄後にデーモンがレースで完了した場合は部分的／完全に分割後のレイアウトとなり得ます）。`tablet_pre_split_post_submit_hard_cap` カウンタがタイムアウトを記録します。テスト用の厳格な `runPreSplit` ラッパーはタイムアウト時に `PreSplitPostSubmitTimeoutException` を送出して呼び出し元の取り込みを中止します。Broker Load では、待機は broker pending task がファイル一覧を解決した後、`beginTxn` が `T_load` を開く前に行われます — 1 テーブルあたり最大この秒数だけ `pending_load_task_scheduler` のスレッドを占有しますので、事前分割可能なテーブルを対象とする Broker Load が並行して多数走る環境では `max_broker_load_job_concurrency` を適切に設定してください。**運用上の注意：** 待機中も Broker Load は `SHOW LOAD` 上 `PENDING` として報告され、Load 自身の `timeoutSecond` の対象となります — 通常運用における最小の Broker Load タイムアウトより十分小さい値に設定してください。
 - 導入時期：v4.1.0
 
 ### `tablet_pre_split_sample_byte_limit`
@@ -874,7 +892,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Long
 - 単位：Bytes
 - 変更可能：Yes
-- 説明：サンプリングベースのタブレット事前分割が取り込みの分割数を決める際に基準とするタブレットサイズ。既定値 `0` は `tablet_reshard_target_size` を継承します。FE 設定 `tablet_reshard_target_size` が正の値の場合、同じ名前のテーブルプロパティを設定した Range 分散テーブルは、そのプロパティを基準に事前分割されます。優先順位は、テーブルプロパティ `tablet_reshard_target_size`、この値（`0` より大きい場合）、FE 設定 `tablet_reshard_target_size` の順です。この値を小さくすると、クラスタ内の他のタブレットを小さくすることなく、その取り込みの書き込み並列度だけを上げられます。バックグラウンドのタブレット分割／マージデーモンは引き続き `tablet_reshard_target_size` を基準に判定するため、取り込み完了後に細かくなったタブレットをまとめ直します。これは新規の Range 分散パーティション（たとえば `INSERT OVERWRITE` の置き換えパーティション）に書き込む取り込みで特に重要です。そうしたパーティションは全域をカバーする単一タブレットから始まるため、そのままでは 1 つの BE ノードだけが書き込むことになります。
+- 説明：サンプリングベースのタブレット事前分割が取り込みの分割数を決める際に基準とするタブレットサイズ。既定値 `0` は `tablet_reshard_target_size` を継承します。FE 設定 `tablet_reshard_target_size` が正の値の場合、同じ名前のテーブルプロパティを設定した Range 分散テーブルは、そのプロパティを基準に事前分割されます。優先順位は、テーブルプロパティ `tablet_reshard_target_size`、この値（`0` より大きい場合）、FE 設定 `tablet_reshard_target_size` の順です。この値を小さくすると、クラスタ内の他のタブレットを小さくすることなく、その取り込みの書き込み並列度だけを上げられます。バックグラウンドのタブレット分割／マージデーモンは引き続き `tablet_reshard_target_size` を基準に判定するため、取り込み完了後に細かくなったタブレットをまとめ直します。これは新規の Range 分散パーティション（たとえば `INSERT OVERWRITE` の置き換えパーティション）に書き込む取り込みで特に重要です。そうしたパーティションは全域をカバーする単一タブレットから始まるため、そのままでは 1 つの BE ノードだけが書き込むことになります。推定データ量が、有効な目標タブレットサイズと `tablet_reshard_min_split_size` のうち小さい方の 2 倍というしきい値を下回る場合、サンプリングによる事前分割は行われず、取り込みはそのまま続行されます。まず取り込み全体で判定し、続いて非パーティションテーブルでは data tier のサンプリング後にベースインデックスの推定データ量で、パーティションテーブルでは対象パーティションごとの推定データ量で判定します。推定データ量 0 はサイズ不明を意味し、スキップの理由にはなりません。`INSERT INTO ... SELECT` が読み取る内部テーブルのサイズ統計に最新の取り込みがまだ反映されていない場合も、しきい値は適用されません。
 
 #### サンプリングベースのタブレット事前分割のロールバック
 

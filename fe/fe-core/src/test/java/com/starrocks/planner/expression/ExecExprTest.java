@@ -343,6 +343,19 @@ public class ExecExprTest {
     }
 
     @Test
+    public void testExecCastChecksDecimalPrecisionOnlyWhenExplicit() {
+        DecimalType decimal52 = new DecimalType(com.starrocks.type.PrimitiveType.DECIMAL32, 5, 2);
+        ExecSlotRef bigint = makeSlotRef(1, 0, IntegerType.BIGINT, true);
+        TExprNode explicit = new TExprNode();
+        new ExecCast(decimal52, bigint, false).toThrift(explicit);
+        assertTrue(explicit.isCast_decimal_check_precision());
+
+        TExprNode implicit = new TExprNode();
+        new ExecCast(decimal52, bigint, true).toThrift(implicit);
+        assertFalse(implicit.isSetCast_decimal_check_precision());
+    }
+
+    @Test
     public void testExecCastIsSelfMonotonic() {
         // Cast is NOT self-monotonic: narrowing casts can overflow to NULL, breaking order
         ExecLiteral child = makeIntLiteral(1);
@@ -872,6 +885,32 @@ public class ExecExprTest {
     }
 
     @Test
+    public void testExplainArithmeticKeepsGrouping() {
+        ExecSlotRef a = makeSlotRef(1, 0, IntegerType.INT, false);
+        ExecSlotRef b = makeSlotRef(2, 0, IntegerType.INT, false);
+
+        assertEquals("(<slot 1> + 1) * 2", ExecExprExplain.explain(
+                arithmetic(ArithmeticExpr.Operator.MULTIPLY,
+                        arithmetic(ArithmeticExpr.Operator.ADD, a, makeIntLiteral(1)), makeIntLiteral(2))));
+        assertEquals("(<slot 1> * 2) + 1", ExecExprExplain.explain(
+                arithmetic(ArithmeticExpr.Operator.ADD,
+                        arithmetic(ArithmeticExpr.Operator.MULTIPLY, a, makeIntLiteral(2)), makeIntLiteral(1))));
+        assertEquals("<slot 1> - (<slot 2> - 1)", ExecExprExplain.explain(
+                arithmetic(ArithmeticExpr.Operator.SUBTRACT, a,
+                        arithmetic(ArithmeticExpr.Operator.SUBTRACT, b, makeIntLiteral(1)))));
+        assertEquals("(<slot 1> - <slot 2>) - 1", ExecExprExplain.explain(
+                arithmetic(ArithmeticExpr.Operator.SUBTRACT,
+                        arithmetic(ArithmeticExpr.Operator.SUBTRACT, a, b), makeIntLiteral(1))));
+        assertEquals("<slot 1> & (<slot 2> | 1)", ExecExprExplain.explain(
+                arithmetic(ArithmeticExpr.Operator.BITAND, a,
+                        arithmetic(ArithmeticExpr.Operator.BITOR, b, makeIntLiteral(1)))));
+    }
+
+    private static ExecArithmetic arithmetic(ArithmeticExpr.Operator op, ExecExpr left, ExecExpr right) {
+        return new ExecArithmetic(IntegerType.INT, op, new ArrayList<>(List.of(left, right)));
+    }
+
+    @Test
     public void testExplainIntLiteral() {
         ExecLiteral literal = makeIntLiteral(42);
         String explain = ExecExprExplain.explain(literal);
@@ -1268,6 +1307,9 @@ public class ExecExprTest {
         assertEquals(TExprOpcode.MATCH_ALL,
                 ExprOpcodeRegistry.getMatchOpcode(
                         com.starrocks.sql.ast.expression.MatchExpr.MatchOperator.MATCH_ALL));
+        assertEquals(TExprOpcode.MATCH_PHRASE,
+                ExprOpcodeRegistry.getMatchOpcode(
+                        com.starrocks.sql.ast.expression.MatchExpr.MatchOperator.MATCH_PHRASE));
     }
 
     // ======================================================================
@@ -1707,6 +1749,19 @@ public class ExecExprTest {
         TExprNode node = new TExprNode();
         expr.toThrift(node);
         assertEquals(TExprOpcode.MATCH_ALL, node.opcode);
+    }
+
+    @Test
+    public void testExecMatchExprToThriftMatchPhrase() {
+        ExecSlotRef col = makeSlotRef(1, 0, VarcharType.VARCHAR, false);
+        ExecLiteral pattern = makeVarcharLiteral("quick fox");
+        ExecMatchExpr expr = new ExecMatchExpr(MatchExpr.MatchOperator.MATCH_PHRASE,
+                new ArrayList<>(List.of(col, pattern)));
+
+        TExprNode node = new TExprNode();
+        expr.toThrift(node);
+        assertEquals(TExprOpcode.MATCH_PHRASE, node.opcode);
+        assertTrue(ExecExprExplain.explain(expr).contains("MATCH_PHRASE 'quick fox'"), ExecExprExplain.explain(expr));
     }
 
     @Test
@@ -4115,6 +4170,8 @@ public class ExecExprTest {
         assertEquals(TExprOpcode.MATCH, ExprOpcodeRegistry.getMatchOpcode(MatchExpr.MatchOperator.MATCH));
         assertEquals(TExprOpcode.MATCH_ANY, ExprOpcodeRegistry.getMatchOpcode(MatchExpr.MatchOperator.MATCH_ANY));
         assertEquals(TExprOpcode.MATCH_ALL, ExprOpcodeRegistry.getMatchOpcode(MatchExpr.MatchOperator.MATCH_ALL));
+        assertEquals(TExprOpcode.MATCH_PHRASE,
+                ExprOpcodeRegistry.getMatchOpcode(MatchExpr.MatchOperator.MATCH_PHRASE));
     }
 
     // ======================================================================

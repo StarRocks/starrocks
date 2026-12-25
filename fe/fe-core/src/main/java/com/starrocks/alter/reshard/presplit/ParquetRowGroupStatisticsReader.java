@@ -404,10 +404,16 @@ public final class ParquetRowGroupStatisticsReader {
             return Variant.of(location.starRocksColumn.getType(),
                     Long.toString(Integer.toUnsignedLong((Integer) parquetValue)));
         }
+        if (location.parquetTypeName == PrimitiveTypeName.BINARY
+                && location.logicalAnnotation instanceof StringLogicalTypeAnnotation
+                && location.starRocksColumn.getType().getPrimitiveType().isCharFamily()) {
+            // A UTF8-annotated BINARY may hold bytes that are not valid UTF-8; decoding to text would
+            // replace them. CHAR / VARCHAR keep the exact footer bytes (CHAR is cut at the first NUL).
+            return Variant.of(location.starRocksColumn.getType(), ((Binary) parquetValue).getBytes());
+        }
         String rendered = location.parquetTypeName == PrimitiveTypeName.BINARY
                 ? ((Binary) parquetValue).toStringUsingUTF8()
                 : parquetValue.toString();
-        // A CHAR value is NUL-canonicalized in the StringVariant constructor; VARCHAR keeps raw bytes.
         // A UTF8 string backing a DATE / DATETIME sort key is parsed here by Variant.of -- the same
         // coercion the data tier applies to a projected string value; an unparseable or out-of-range
         // datetime throws IllegalArgumentException, which convertBlock turns into a data-tier fallback.

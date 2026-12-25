@@ -19,6 +19,8 @@ import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.expression.AnalyticExpr;
+import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.SlotRef;
@@ -26,6 +28,7 @@ import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
+import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
@@ -114,7 +117,7 @@ public class AnalyzeFunctionTest {
     @Test
     public void testScalarGeoOperations() {
         for (String constructor : List.of("ST_GeogFromText(%s)", "ST_GeomFromText(%s, 'EPSG:3857')")) {
-            String type = constructor.contains("Geog") ? "GEOGRAPHY" : "GEOMETRY";
+            String type = constructor.contains("Geog") ? "GEOGRAPHY" : "GEOMETRY('EPSG:3857')";
             for (String wkt : List.of("'POINT (1 2)'", "'POINT EMPTY'", "NULL", "if(v1 IS NULL, NULL, 'POINT (1 2)')")) {
                 String source = " from (select " + String.format(constructor, wkt) + " g, v1 id from t0) t";
                 for (String operator : List.of("=", "<=>", "<", "!=", ">", "<=", ">=")) {
@@ -842,6 +845,25 @@ public class AnalyzeFunctionTest {
         Assertions.assertTrue(queryStatement.getQueryRelation().getOutputExpression().get(0) instanceof StringLiteral);
         StringLiteral stringLiteral = (StringLiteral) queryStatement.getQueryRelation().getOutputExpression().get(0);
         Assertions.assertEquals("*0B5CED987A45262765BB7DEE0EB00483E4AD82D0", stringLiteral.getValue());
+    }
+
+    @Test
+    public void testRegexpInstr() {
+        // regexp_instr is regexp_position that gives 0, not -1, when there is no match
+        String[][] cases = {
+                {"select regexp_instr(ta, 'b') from tall", "greatest(regexp_position(`ta`, 'b', 1, 1), 0)"},
+                {"select regexp_instr(ta, 'b', 2) from tall", "greatest(regexp_position(`ta`, 'b', 2, 1), 0)"},
+                {"select regexp_instr(ta, 'b', 2, 3) from tall", "greatest(regexp_position(`ta`, 'b', 2, 3), 0)"},
+                {"select REGEXP_INSTR(ta, 'b') from tall", "greatest(regexp_position(`ta`, 'b', 1, 1), 0)"},
+        };
+        for (String[] c : cases) {
+            QueryStatement stmt = (QueryStatement) analyzeSuccess(c[0]);
+            Expr output = stmt.getQueryRelation().getOutputExpression().get(0);
+            Assertions.assertEquals(c[1], ExprToSql.toSqlWithoutTbl(output), c[0]);
+            Assertions.assertEquals(IntegerType.INT, output.getType(), c[0]);
+        }
+        analyzeFail("select regexp_instr(ta) from tall", "Incorrect number of arguments in expr 'regexp_instr'");
+        analyzeFail("select regexp_instr(ta, 'b', 1, 1, 0) from tall", "Incorrect number of arguments in expr 'regexp_instr'");
     }
 
     @Test

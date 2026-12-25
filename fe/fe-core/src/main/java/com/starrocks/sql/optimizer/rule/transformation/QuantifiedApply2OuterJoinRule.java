@@ -105,7 +105,22 @@ public class QuantifiedApply2OuterJoinRule extends TransformationRule {
         // IN/NOT IN
         InPredicateOperator inPredicate = (InPredicateOperator) apply.getSubqueryOperator();
         if (inPredicate.getChild(0).getUsedColumns().isEmpty()) {
-            throw new SemanticException(SubqueryUtils.CONST_QUANTIFIED_COMPARISON);
+            // A constant on the left, e.g. 'a' IN (SELECT c FROM t): the rewrite below joins the outer input with the
+            // subquery on the left side, so project the constant as a column of the outer input first.
+            ScalarOperator constant = inPredicate.getChild(0);
+            ColumnRefOperator constantRef =
+                    context.getColumnRefFactory().create(constant, constant.getType(), constant.isNullable());
+            Map<ColumnRefOperator, ScalarOperator> projection = Maps.newHashMap();
+            input.inputAt(0).getOutputColumns().getStream().map(context.getColumnRefFactory()::getColumnRef)
+                    .forEach(ref -> projection.put(ref, ref));
+            projection.put(constantRef, constant);
+            OptExpression outer = OptExpression.create(new LogicalProjectOperator(projection), input.inputAt(0));
+            outer.deriveLogicalPropertyItself();
+
+            inPredicate = new InPredicateOperator(inPredicate.isNotIn(), constantRef, inPredicate.getChild(1));
+            apply = LogicalApplyOperator.builder().withOperator(apply).setSubqueryOperator(inPredicate).build();
+            input = OptExpression.create(apply, outer, input.inputAt(1));
+            input.deriveLogicalPropertyItself();
         }
 
         joinOnPredicate.add(

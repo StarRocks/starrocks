@@ -234,6 +234,7 @@ public class PulsarRoutineLoadJobTest {
         when(stmt.getPulsarServiceUrl()).thenReturn("http://pulsar-service");
         when(stmt.getPulsarTopic()).thenReturn("topic1");
         when(stmt.getPulsarSubscription()).thenReturn("sub1");
+        when(stmt.getExecutionMode()).thenReturn(RoutineLoadExecutionMode.CLASSIC);
 
         Table table = Mockito.mock(OlapTable.class);
         when(table.getName()).thenReturn("test_table");

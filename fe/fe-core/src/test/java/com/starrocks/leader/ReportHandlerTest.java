@@ -15,8 +15,10 @@
 package com.starrocks.leader;
 
 import com.google.common.collect.ArrayListMultimap;
+import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Table;
 import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.catalog.ColocateTableIndex;
 import com.starrocks.catalog.Database;
@@ -47,8 +49,10 @@ import com.starrocks.system.Backend.BackendStatus;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.task.AgentBatchTask;
+import com.starrocks.task.AgentTask;
 import com.starrocks.task.AgentTaskExecutor;
 import com.starrocks.task.AgentTaskQueue;
+import com.starrocks.task.CreateReplicaTask;
 import com.starrocks.thrift.TBackend;
 import com.starrocks.thrift.TMasterResult;
 import com.starrocks.thrift.TReportRequest;
@@ -74,8 +78,10 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -916,5 +922,130 @@ public class ReportHandlerTest {
         LocalTablet tablet = new LocalTablet(1005L, Lists.newArrayList(holed, caughtUpSource));
         // Colocate tables are excluded even when every other condition for recovery holds (baseline primed).
         Assertions.assertFalse(invokeNeedRecoverVersionMiss(dupTable, tablet, holed, versionMissInfo(50L)));
+    }
+
+    @Test
+    public void testDeleteFromMetaRecoverWithEmptyTablet() {
+        long backendId = 10001L;
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "properties_change_test");
+        Partition partition = table.getPartition("properties_change_test");
+        PhysicalPartition physicalPartition = partition.getDefaultPhysicalPartition();
+        MaterializedIndex baseIndex = physicalPartition.getLatestBaseIndex();
+        List<Long> tabletIds = getTableTabletIds(table);
+        Assertions.assertFalse(tabletIds.isEmpty());
+
+        Table<Long, Long, List<Long>> tabletDeleteFromMeta = HashBasedTable.create();
+        tabletDeleteFromMeta.put(db.getId(), table.getId(), new ArrayList<>(tabletIds));
+
+        long reportVersion = GlobalStateMgr.getCurrentState().getNodeMgr()
+                .getClusterInfo().getBackendReportVersion(backendId);
+        List<AgentBatchTask> submitted = mockSubmitCapture();
+
+        boolean origRecoverWithEmptyTablet = Config.recover_with_empty_tablet;
+        for (Long tabletId : tabletIds) {
+            AgentTaskQueue.removeTask(backendId, TTaskType.CREATE, tabletId);
+        }
+        try {
+            Config.recover_with_empty_tablet = true;
+            ReportHandler.deleteFromMeta(tabletDeleteFromMeta, backendId, reportVersion);
+
+            Assertions.assertEquals(1, submitted.size());
+            AgentBatchTask batchTask = submitted.get(0);
+            Assertions.assertEquals(tabletIds.size(), batchTask.getTaskNum());
+
+            Map<Long, CreateReplicaTask> taskByTabletId = new HashMap<>();
+            for (AgentTask agentTask : batchTask.getAllTasks()) {
+                Assertions.assertInstanceOf(CreateReplicaTask.class, agentTask);
+                CreateReplicaTask createTask = (CreateReplicaTask) agentTask;
+                Assertions.assertNotEquals(CreateReplicaTask.Builder.INVALID_ID, createTask.getTabletId());
+                Assertions.assertEquals(backendId, createTask.getBackendId());
+                Assertions.assertEquals(db.getId(), createTask.getDbId());
+                Assertions.assertEquals(table.getId(), createTask.getTableId());
+                Assertions.assertEquals(physicalPartition.getId(), createTask.getPartitionId());
+                Assertions.assertEquals(baseIndex.getId(), createTask.getIndexId());
+                Assertions.assertEquals(CreateReplicaTask.RecoverySource.REPORT, createTask.getRecoverySource());
+                Assertions.assertEquals(createTask.getTabletId(), createTask.toThrift().getTablet_id());
+                Assertions.assertEquals(physicalPartition.getVisibleVersion(), createTask.toThrift().getVersion());
+                Assertions.assertSame(createTask,
+                        AgentTaskQueue.getTask(backendId, TTaskType.CREATE, createTask.getTabletId()));
+                taskByTabletId.put(createTask.getTabletId(), createTask);
+            }
+            Assertions.assertEquals(new HashSet<>(tabletIds), taskByTabletId.keySet());
+
+            for (Long tabletId : tabletIds) {
+                LocalTablet localTablet = (LocalTablet) baseIndex.getTablet(tabletId);
+                Replica replica = localTablet.getReplicaByBackendId(backendId);
+                Assertions.assertNotNull(replica);
+                Assertions.assertFalse(replica.isBad());
+            }
+        } finally {
+            Config.recover_with_empty_tablet = origRecoverWithEmptyTablet;
+            for (Long tabletId : tabletIds) {
+                AgentTaskQueue.removeTask(backendId, TTaskType.CREATE, tabletId);
+            }
+        }
+    }
+
+    @Test
+    public void testTabletReportRecoverWithEmptyTabletUpdatesLastSuccessTime() throws Exception {
+        long backendId = 10001L;
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "properties_change_test");
+        List<Long> expectedTabletIds = getTableTabletIds(table);
+        Assertions.assertFalse(expectedTabletIds.isEmpty());
+
+        SystemInfoService clusterInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        Backend backend = clusterInfo.getBackend(backendId);
+        Assertions.assertNotNull(backend);
+        BackendStatus backendStatus = backend.getBackendStatus();
+        long reportVersion = clusterInfo.getBackendReportVersion(backendId);
+
+        List<AgentBatchTask> submitted = mockSubmitCapture();
+        List<Long> allBackendTabletIds = GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                .getTabletIdsByBackendId(backendId);
+        for (Long tabletId : allBackendTabletIds) {
+            AgentTaskQueue.removeTask(backendId, TTaskType.CREATE, tabletId);
+        }
+
+        boolean origRecoverWithEmptyTablet = Config.recover_with_empty_tablet;
+        long origLastSuccessTime = backendStatus.lastSuccessReportTabletsTimeMs;
+        List<CreateReplicaTask> createdTasks = new ArrayList<>();
+        try {
+            Config.recover_with_empty_tablet = true;
+            backendStatus.lastSuccessReportTabletsTimeMs = 0L;
+
+            Method tabletReportMethod = ReportHandler.class.getDeclaredMethod(
+                    "tabletReport", long.class, Map.class, long.class);
+            tabletReportMethod.setAccessible(true);
+            tabletReportMethod.invoke(null, backendId, new HashMap<Long, TTablet>(), reportVersion);
+
+            Assertions.assertTrue(backendStatus.lastSuccessReportTabletsTimeMs > 0L,
+                    "lastSuccessReportTabletsTimeMs must be updated when empty-tablet recovery succeeds");
+
+            Set<Long> recoveredTabletIds = new HashSet<>();
+            for (AgentBatchTask batchTask : submitted) {
+                for (AgentTask agentTask : batchTask.getAllTasks()) {
+                    if (agentTask instanceof CreateReplicaTask) {
+                        CreateReplicaTask createTask = (CreateReplicaTask) agentTask;
+                        Assertions.assertNotEquals(CreateReplicaTask.Builder.INVALID_ID, createTask.getTabletId());
+                        Assertions.assertEquals(CreateReplicaTask.RecoverySource.REPORT,
+                                createTask.getRecoverySource());
+                        createdTasks.add(createTask);
+                        recoveredTabletIds.add(createTask.getTabletId());
+                    }
+                }
+            }
+            Assertions.assertTrue(recoveredTabletIds.containsAll(expectedTabletIds),
+                    "expected CreateReplicaTask for all missing single-replica tablets");
+        } finally {
+            Config.recover_with_empty_tablet = origRecoverWithEmptyTablet;
+            backendStatus.lastSuccessReportTabletsTimeMs = origLastSuccessTime;
+            for (CreateReplicaTask task : createdTasks) {
+                AgentTaskQueue.removeTask(backendId, TTaskType.CREATE, task.getTabletId());
+            }
+        }
     }
 }

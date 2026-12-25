@@ -1,14 +1,7 @@
 -- name: test_paimon_compatibility_json
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -54,16 +47,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_per_level
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -107,16 +93,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_aggregate_product
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -132,14 +111,27 @@ set paimon_reader_mode = 'auto';
 1	6
 2	2
 -- !result
-function: assert_paimon_readers("select id,v from paimon_boundaries_${uuid0}.paimon_test.reader_aggregate_product_v1 order by id", "reader_aggregate_product_v1", "jni", "MERGE_FUNCTION")
+function: assert_paimon_readers("select id,v from paimon_boundaries_${uuid0}.paimon_test.reader_aggregate_product_v1 order by id", "reader_aggregate_product_v1", "native", "NATIVE_SUPPORTED")
+-- result:
+None
+-- !result
+function: assert_paimon_native_profile("select id,v from paimon_boundaries_${uuid0}.paimon_test.reader_aggregate_product_v1 order by id")
 -- result:
 None
 -- !result
 set paimon_reader_mode = 'native';
 -- result:
 -- !result
-function: assert_query_error_contains("select id,v from paimon_boundaries_${uuid0}.paimon_test.reader_aggregate_product_v1 order by id", "MERGE_FUNCTION")
+[ORDER]select id,v from paimon_boundaries_${uuid0}.paimon_test.reader_aggregate_product_v1 order by id;
+-- result:
+1	6
+2	2
+-- !result
+function: assert_paimon_readers("select id,v from paimon_boundaries_${uuid0}.paimon_test.reader_aggregate_product_v1 order by id", "reader_aggregate_product_v1", "native", "NATIVE_SUPPORTED")
+-- result:
+None
+-- !result
+function: assert_paimon_native_profile("select id,v from paimon_boundaries_${uuid0}.paimon_test.reader_aggregate_product_v1 order by id")
 -- result:
 None
 -- !result
@@ -162,16 +154,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_timestamp9
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -219,16 +204,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_orc_legacy
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -276,16 +254,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_nullable_map_orc
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -339,16 +310,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_nullable_map_avro
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -402,16 +366,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_schema_cast
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -457,16 +414,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_bitmap64
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -481,14 +431,14 @@ set paimon_reader_mode = 'auto';
 -- result:
 99	99	51470
 -- !result
-function: assert_paimon_readers("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "reader_bitmap64_dv_v1", "jni", "DELETION_VECTOR")
+function: assert_paimon_readers("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "reader_bitmap64_dv_v1", "jni", "SCHEMA_EVOLUTION")
 -- result:
 None
 -- !result
 set paimon_reader_mode = 'native';
 -- result:
 -- !result
-function: assert_query_error_contains("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "DELETION_VECTOR")
+function: assert_query_error_contains("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "SCHEMA_EVOLUTION")
 -- result:
 None
 -- !result

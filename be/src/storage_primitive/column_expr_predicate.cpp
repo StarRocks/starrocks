@@ -30,14 +30,22 @@ std::optional<InvertedIndexQueryType> choose_inverted_index_query_type(bool vali
     if (valid_match && op == TExprOpcode::MATCH_ALL) {
         return InvertedIndexQueryType::MATCH_ALL_QUERY;
     }
+    if (valid_match && op == TExprOpcode::MATCH_PHRASE) {
+        return InvertedIndexQueryType::MATCH_PHRASE_QUERY;
+    }
     // TODO: push LIKE patterns containing '_' down to the inverted index. For now we
     // fall back to the canonical LIKE engine (correct, just not accelerated): the
     // builtin index could match '_' with a custom matcher, but CLucene WildcardQuery
     // has no escape and can't faithfully handle a literal '?'/'*'.
-    if (valid_like && pattern.find('_') != std::string_view::npos) {
+    // Neither index implements LIKE's escape character either: '\%' is a literal '%' for LIKE, but the index reads
+    // a literal backslash and a wildcard, so a pattern with a backslash falls back as well.
+    if (valid_like && pattern.find_first_of("_\\") != std::string_view::npos) {
         return std::nullopt;
     }
-    bool has_wildcard = pattern.find('%') != std::string_view::npos;
+    // A MATCH pattern with '_' goes to the wildcard lookup, which reads '_' as one character on an english index
+    // (whose tokens never hold '_') and as itself on the others.
+    bool has_wildcard =
+            pattern.find('%') != std::string_view::npos || (valid_match && pattern.find('_') != std::string_view::npos);
     return has_wildcard ? InvertedIndexQueryType::MATCH_WILDCARD_QUERY : InvertedIndexQueryType::EQUAL_QUERY;
 }
 
@@ -184,6 +192,17 @@ bool ColumnExprPredicate::is_match_expr() const {
     return root->node_type() == TExprNodeType::MATCH_EXPR;
 }
 
+bool ColumnExprPredicate::is_answered_exactly_by_inverted_index() const {
+    if (!is_match_expr()) {
+        return true;
+    }
+    Expr* root = _expr_ctxs[0]->root();
+    if (root->node_type() == TExprNodeType::COMPOUND_PRED && root->op() == TExprOpcode::COMPOUND_NOT) {
+        root = root->get_child(0);
+    }
+    return root->op() != TExprOpcode::MATCH_PHRASE;
+}
+
 bool ColumnExprPredicate::zone_map_filter(const ZoneMapDetail& detail) const {
     // if expr does not satisfy monotonicity, we can not apply zone map.
     if (!_monotonic) return true;
@@ -253,6 +272,22 @@ std::string ColumnExprPredicate::debug_string() const {
     return ss.str();
 }
 
+bool ColumnExprPredicate::has_zone_map_rewrite() const {
+    if (_expr_ctxs.empty()) {
+        return false;
+    }
+    Expr* root = _expr_ctxs[0]->root();
+    if (root->op() != TExprOpcode::EQ) {
+        return false;
+    }
+    if (root->get_num_children() != 2) {
+        DCHECK(false) << "unexpected number of children in equal binary predicate, expected is 2, actual is "
+                      << root->get_num_children();
+        return false;
+    }
+    return root->get_child(0)->is_monotonic() && root->get_child(1)->is_monotonic();
+}
+
 Status ColumnExprPredicate::try_to_rewrite_for_zone_map_filter(starrocks::ObjectPool* pool,
                                                                std::vector<const ColumnExprPredicate*>* output) const {
     DCHECK(pool != nullptr);
@@ -262,36 +297,29 @@ Status ColumnExprPredicate::try_to_rewrite_for_zone_map_filter(starrocks::Object
 
     std::vector<Expr*> exprs_after_rewrite;
 
-    if (root->op() == TExprOpcode::EQ) {
-        if (root->get_num_children() != 2) {
-            DCHECK(false) << "unexpected number of children in equal binary predicate, expected is 2, actual is "
-                          << root->get_num_children();
-            return Status::OK();
-        }
-        if (root->get_child(0)->is_monotonic() && root->get_child(1)->is_monotonic()) {
-            // rewrite = to >= and <=
-            auto build_binary_predicate_func = [pool, root](TExprOpcode::type new_op) {
-                TExprNode node;
-                node.node_type = TExprNodeType::BINARY_PRED;
-                node.type = root->type().to_thrift();
-                node.child_type = to_thrift(root->get_child(0)->type().type);
-                node.__set_opcode(new_op);
+    if (has_zone_map_rewrite()) {
+        // rewrite = to >= and <=
+        auto build_binary_predicate_func = [pool, root](TExprOpcode::type new_op) {
+            TExprNode node;
+            node.node_type = TExprNodeType::BINARY_PRED;
+            node.type = root->type().to_thrift();
+            node.child_type = to_thrift(root->get_child(0)->type().type);
+            node.__set_opcode(new_op);
 
-                Expr* new_root = VectorizedBinaryPredicateFactory::from_thrift(node);
-                DCHECK(new_root != nullptr);
-                new_root->add_child(Expr::copy(pool, root->get_child(0)));
-                new_root->add_child(Expr::copy(pool, root->get_child(1)));
-                new_root->set_monotonic(true);
-                return new_root;
-            };
+            Expr* new_root = VectorizedBinaryPredicateFactory::from_thrift(node);
+            DCHECK(new_root != nullptr);
+            new_root->add_child(Expr::copy(pool, root->get_child(0)));
+            new_root->add_child(Expr::copy(pool, root->get_child(1)));
+            new_root->set_monotonic(true);
+            return new_root;
+        };
 
-            Expr* le = build_binary_predicate_func(TExprOpcode::LE);
-            Expr* ge = build_binary_predicate_func(TExprOpcode::GE);
-            pool->add(le);
-            pool->add(ge);
-            exprs_after_rewrite.emplace_back(le);
-            exprs_after_rewrite.emplace_back(ge);
-        }
+        Expr* le = build_binary_predicate_func(TExprOpcode::LE);
+        Expr* ge = build_binary_predicate_func(TExprOpcode::GE);
+        pool->add(le);
+        pool->add(ge);
+        exprs_after_rewrite.emplace_back(le);
+        exprs_after_rewrite.emplace_back(ge);
     }
 
     if (exprs_after_rewrite.empty()) {
@@ -368,11 +396,20 @@ StatusOr<std::optional<roaring::Roaring>> ColumnExprPredicate::read_inverted_ind
 
     auto query_type_opt = choose_inverted_index_query_type(valid_like, valid_match, expr->op(), str_v);
     if (!query_type_opt) {
-        // A LIKE pattern containing '_' is not pushed down (see
+        // A LIKE pattern containing '_' or a backslash is not pushed down (see
         // choose_inverted_index_query_type); fall back to the canonical LIKE engine.
         return Status::NotSupported("LIKE pattern is not pushed down to the inverted index");
     }
     InvertedIndexQueryType query_type = *query_type_opt;
+    if (query_type == InvertedIndexQueryType::MATCH_PHRASE_QUERY) {
+        if (iterator->is_untokenized()) {
+            return Status::NotSupported("MATCH_PHRASE needs a tokenized GIN index");
+        }
+        // No GIN index keeps term positions (the CLucene writer writes no .prx file), so the index can only tell
+        // which rows hold every term of the phrase: a superset of the rows that match, which the caller checks
+        // row by row (is_answered_exactly_by_inverted_index).
+        query_type = InvertedIndexQueryType::MATCH_ALL_QUERY;
+    }
 
     roaring::Roaring roaring;
     RETURN_IF_ERROR(iterator->read_from_inverted_index(column_name, &padded_value, query_type, &roaring));
@@ -388,6 +425,10 @@ Status ColumnExprPredicate::seek_inverted_index(const std::string& column_name, 
     bool with_not = _expr_ctxs[0]->root()->node_type() == TExprNodeType::COMPOUND_PRED &&
                     _expr_ctxs[0]->root()->op() == TExprOpcode::COMPOUND_NOT;
 
+    if (with_not && !is_answered_exactly_by_inverted_index()) {
+        // Removing a superset of the matching rows would also remove rows the negation keeps.
+        return Status::OK();
+    }
     ASSIGN_OR_RETURN(auto roaring_opt, read_inverted_index(column_name, iterator));
 
     // nullopt means an empty match string, which matches no rows. Fall through

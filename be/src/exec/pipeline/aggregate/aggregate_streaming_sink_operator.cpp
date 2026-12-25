@@ -35,8 +35,21 @@ Status AggregateStreamingSinkOperator::prepare_local_state(RuntimeState* state) 
     if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::LIMITED_MEM) {
         _limited_mem_state.limited_memory_size = config::streaming_agg_limited_memory_size;
     }
+    _init_bound_force_preaggregation();
     RETURN_IF_ERROR(_aggregator->open(state));
     return Status::OK();
+}
+
+void AggregateStreamingSinkOperator::_init_bound_force_preaggregation() {
+    // Bound only the FORCE_PREAGGREGATION the FE allows. A local limit keeps the first groups it sees, so a group
+    // sent twice could take the place of another one; keep the whole table then.
+    _bound_force_preaggregation =
+            _aggregator->limit() == -1 &&
+            _aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::FORCE_PREAGGREGATION &&
+            _aggregator->bound_force_preaggregation();
+    if (_bound_force_preaggregation) {
+        _hash_table_hand_off_counter = ADD_COUNTER(_unique_metrics, "HashTableHandOffCount", TUnit::UNIT);
+    }
 }
 
 void AggregateStreamingSinkOperator::close(RuntimeState* state) {
@@ -91,13 +104,17 @@ Status AggregateStreamingSinkOperator::push_chunk(RuntimeState* state, const Chu
     DeferOp update_revocable_bytes{[this]() { _update_revocable_mem_bytes(); }};
     size_t chunk_size = chunk->num_rows();
     _aggregator->update_num_input_rows(chunk_size);
-    COUNTER_SET(_aggregator->input_row_count(), _aggregator->num_input_rows());
+    COUNTER_UPDATE(_aggregator->input_row_count(), chunk_size);
 
     RETURN_IF_ERROR(_aggregator->evaluate_groupby_exprs(chunk.get()));
     if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::FORCE_STREAMING) {
         RETURN_IF_ERROR(_push_chunk_by_force_streaming(chunk));
     } else if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::FORCE_PREAGGREGATION) {
-        RETURN_IF_ERROR(_push_chunk_by_force_preaggregation(state, chunk, chunk_size));
+        if (_bound_force_preaggregation) {
+            RETURN_IF_ERROR(_push_chunk_by_bounded_preaggregation(state, chunk, chunk_size));
+        } else {
+            RETURN_IF_ERROR(_push_chunk_by_force_preaggregation(state, chunk, chunk_size));
+        }
     } else if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::LIMITED_MEM) {
         RETURN_IF_ERROR(_push_chunk_by_limited_memory(state, chunk, chunk_size));
     } else {
@@ -178,24 +195,72 @@ Status AggregateStreamingSinkOperator::_push_chunk_by_force_preaggregation(Runti
     return Status::OK();
 }
 
-Status AggregateStreamingSinkOperator::_push_chunk_by_selective_preaggregation(const ChunkPtr& chunk,
-                                                                               const size_t chunk_size,
-                                                                               bool need_build) {
+// FORCE_PREAGGREGATION keeps every group it sees. When the groups are spread across instances, every instance builds a
+// hash table of nearly all groups, which can run the BE out of memory. Bound it: up to the limited memory budget the
+// table grows freely; beyond it, it grows only while AUTO's reduction test would grow it, and otherwise is handed to
+// the source and started anew (where AUTO would pass the rows through). A table that reduces the input well grows as
+// under AUTO. Under memory pressure (set_execute_mode) it is also handed off once it exceeds the latched budget. The
+// downstream merge combines the partial results, so the result is unchanged. The FE turns this off when the parent
+// needs each group once (a per-pipeline TopN without merge).
+Status AggregateStreamingSinkOperator::_push_chunk_by_bounded_preaggregation(RuntimeState* state, const ChunkPtr& chunk,
+                                                                             const size_t chunk_size) {
+    RETURN_IF_ERROR(_push_chunk_by_force_preaggregation(state, chunk, chunk_size));
+    _hand_off_hash_table_if_needed();
+    return Status::OK();
+}
+
+// Called after a chunk was aggregated: decides whether the next chunk may still go into the table.
+bool AggregateStreamingSinkOperator::_should_hand_off_hash_table() const {
+    if (_limited_mem_state.has_limited(*_aggregator)) {
+        return true;
+    }
+    const auto& ht = _aggregator->hash_map_variant();
+    // Below the limited memory budget the table grows freely: AUTO judges the reduction early and can stop a table that
+    // would reduce the input well later, which is what forcing pre-aggregation is for.
+    const auto ht_bytes = static_cast<int64_t>(ht.allocated_memory_usage(_aggregator->mem_pool()));
+    if (ht_bytes < config::streaming_agg_limited_memory_size) {
+        return false;
+    }
+    // Above it, the same reduction test as AUTO: keep growing a table that reduces the input well, hand off one that
+    // does not. Unlike AUTO, do not wait for need_expand(): it compares the totals of a two-level table, whose
+    // sub-tables rehash on their own, so it can stay false while the table keeps growing. The current chunk is already
+    // aggregated, so all input rows count (reset_state() restarts the counts) and no pending chunk is excluded.
+    return !_aggregator->should_expand_preagg_hash_tables(_aggregator->num_input_rows(), 0, ht_bytes, ht.size());
+}
+
+void AggregateStreamingSinkOperator::_hand_off_hash_table_if_needed() {
+    if (!_should_hand_off_hash_table()) {
+        return;
+    }
+    COUNTER_UPDATE(_hash_table_hand_off_counter, 1);
+    // Measure the table while the sink still owns it; close() reports this if the source has not rebuilt it.
+    _handed_off_hash_table_memory_usage = _aggregator->hash_map_memory_usage();
+    auto notify = _aggregator->defer_notify_source();
+    _aggregator->set_streaming_all_states(true);
+}
+
+Status AggregateStreamingSinkOperator::_push_chunk_by_selective_preaggregation(
+        const ChunkPtr& chunk, const size_t chunk_size, bool need_build, std::optional<size_t> precomputed_zero_count) {
     TRY_CATCH_ALLOC_SCOPE_START();
     if (need_build) {
         SCOPED_TIMER(_aggregator->agg_compute_timer());
         _aggregator->build_hash_map_with_selection(chunk_size);
     }
 
-    size_t zero_count = SIMD::count_zero(_aggregator->streaming_selection());
-    // very poor aggregation
+    DCHECK(!need_build || !precomputed_zero_count.has_value());
+    DCHECK(!precomputed_zero_count.has_value() ||
+           *precomputed_zero_count == SIMD::count_zero(_aggregator->streaming_selection()));
+    const size_t zero_count = precomputed_zero_count.has_value() ? *precomputed_zero_count
+                                                                 : SIMD::count_zero(_aggregator->streaming_selection());
+
+    // very poor aggregation: when all selection bytes are non-zero (contains no zeros)
     if (zero_count == 0) {
         SCOPED_TIMER(_aggregator->streaming_timer());
         ChunkPtr res = std::make_shared<Chunk>();
         RETURN_IF_ERROR(_aggregator->output_chunk_by_streaming(chunk.get(), &res));
         _aggregator->offer_chunk_to_buffer(res);
     }
-    // very high aggregation
+    // very high aggregation: when all selection bytes are zero
     else if (zero_count == _aggregator->streaming_selection().size()) {
         SCOPED_TIMER(_aggregator->agg_compute_timer());
         RETURN_IF_ERROR(_aggregator->compute_batch_agg_states(chunk.get(), chunk_size));
@@ -303,7 +368,7 @@ Status AggregateStreamingSinkOperator::_push_chunk_by_auto(RuntimeState* state, 
                          << _auto_context.get_auto_state_string(_auto_state);
             }
         } else {
-            RETURN_IF_ERROR(_push_chunk_by_selective_preaggregation(chunk, chunk_size, false));
+            RETURN_IF_ERROR(_push_chunk_by_selective_preaggregation(chunk, chunk_size, false, hit_count));
             _auto_context.selective_preagg_count++;
             _auto_context.pass_through_count = 0;
             _auto_context.preagg_count = 0;

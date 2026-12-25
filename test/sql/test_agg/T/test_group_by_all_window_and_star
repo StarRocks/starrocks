@@ -1,0 +1,23 @@
+-- name: test_group_by_all_window_and_star
+-- Test Point:
+--   GROUP BY ALL added a window function of the select list as a grouping key and then rejected it; the
+--   grouping keys are what the window function reads. With SELECT * ... GROUP BY ALL every star column is
+--   a grouping key, so HAVING / ORDER BY may name it.
+create database db_${uuid0};
+use db_${uuid0};
+CREATE TABLE t1 (k INT, g INT, v INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t1 VALUES (1,1,10),(2,1,10),(3,2,30),(4,2,40);
+SELECT row_number() OVER (ORDER BY g) AS rn FROM t1 GROUP BY ALL ORDER BY rn;
+SELECT g, sum(v) OVER (PARTITION BY g) AS s FROM t1 GROUP BY ALL ORDER BY g, s;
+SELECT g, count(*) AS c, rank() OVER (ORDER BY g DESC) AS r FROM t1 GROUP BY ALL ORDER BY g;
+CREATE TABLE t2 (k INT, v VARCHAR(20), w INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t2 VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30), (3, 'a', 30);
+SELECT * FROM t2 GROUP BY ALL HAVING v = 'a' ORDER BY k;
+SELECT t2.* FROM t2 GROUP BY ALL HAVING t2.v = 'a' ORDER BY k;
+SELECT * EXCLUDE (w) FROM t2 GROUP BY ALL HAVING v = 'a' ORDER BY k;
+SELECT * FROM t2 GROUP BY ALL ORDER BY v, k;
+SELECT *, count(*) AS c FROM t2 GROUP BY ALL HAVING v = 'a' AND count(*) > 1;
+SELECT * FROM t2 GROUP BY ALL ORDER BY upper(v) DESC, k;
+SELECT * FROM t2 JOIN t1 ON t2.k = t1.k GROUP BY ALL HAVING t2.v = 'a' ORDER BY t1.g, t2.k;
+SELECT * FROM t2 a JOIN t2 b ON a.k = b.k GROUP BY ALL HAVING a.v = 'a' ORDER BY b.w, a.k;
+drop database db_${uuid0};

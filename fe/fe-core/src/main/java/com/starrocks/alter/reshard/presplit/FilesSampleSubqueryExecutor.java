@@ -45,7 +45,7 @@ abstract class FilesSampleSubqueryExecutor extends AbstractSqlSampleSubqueryExec
     /**
      * Subclass-supplied FILES sub-query inputs.
      *
-     * <p>{@code wherePredicateSqlOrNull} is copied verbatim into the sampling sub-query, and
+     * <p>{@code wherePredicateSqlOrNull} becomes the sampling sub-query's hit flag, and
      * {@code targetToSourceColumnNames} re-points each projected target column at the FILES column
      * that backs it. An EMPTY map means the file's columns already carry the target's names.
      * {@code targetToConstantSql} carries the key columns the load feeds with a literal rather
@@ -105,7 +105,8 @@ abstract class FilesSampleSubqueryExecutor extends AbstractSqlSampleSubqueryExec
                 filesProjections(sortKeyColumns, targetToSource, targetToConstantSql, targetToExpressionSql),
                 filesProjections(partitionSourceColumns, targetToSource, targetToConstantSql, targetToExpressionSql),
                 sortKeyColumns, partitionSourceColumns, 0L, false,
-                source.scannedFileBytes(), source.partitionSourceBytes(), source.sessionSemantics());
+                source.scannedFileBytes(), source.partitionSourceBytes(), source.sessionSemantics(),
+                source.wherePredicateSqlOrNull() != null);
     }
 
     /**

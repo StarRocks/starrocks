@@ -176,8 +176,8 @@ def _generate_gradle_deps_string(deps_dict, vars_map, is_constraints, dep_manage
         if info.get('type') == 'pom':
             continue
 
-        if key == 'com.starrocks:jprotobuf-starrocks' and not is_constraints:
-            # special handling manually
+        if key in ('com.starrocks:jprotobuf-starrocks', 'org.apache.kudu:kudu-client') and not is_constraints:
+            # These dependencies have manual configuration outside the sync block.
             continue
 
         merged_info = dep_management.get(key, {}).copy() if dep_management else {}

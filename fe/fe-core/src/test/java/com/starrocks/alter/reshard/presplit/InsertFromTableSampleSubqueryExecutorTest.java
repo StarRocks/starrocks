@@ -121,6 +121,8 @@ class InsertFromTableSampleSubqueryExecutorTest {
                 "user WHERE must be parenthesised before AND rand: " + capturedSql);
         Assertions.assertTrue(capturedSql.toString().contains("ORDER BY rand("),
                 "ORDER BY rand must follow WHERE: " + capturedSql);
+        Assertions.assertEquals("SELECT `k` FROM `db`.`src` WHERE (`a` > 10) AND rand(0) < 0.0011920928955078125 "
+                + "ORDER BY rand(6510615555426900570) LIMIT 200000", capturedSql.toString());
     }
 
     @Test

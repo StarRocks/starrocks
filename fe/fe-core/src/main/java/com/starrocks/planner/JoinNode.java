@@ -403,6 +403,14 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
             return Optional.empty();
         }
 
+        // An outer join outputs a null for the probe column of its null-supplying side on every preserved row without
+        // a match. When the filter keeps such a row above this join, pushing it into an input is wrong: it would test
+        // the preserved row's own key instead, or drop the partner of a matched row and turn that row into a
+        // null-extended one the filter keeps.
+        if (keepsNullProbeRows(context.getDescription()) && isNullSuppliedSlot(probeExpr)) {
+            return Optional.empty();
+        }
+
         // for join types except null-aware-left-anti-join and cross join
         // runtime-filer probe expr uses join column, it can always be push down to both side of the join.
         boolean hasPushedDown = pushDownRuntimeFiltersForChild(context, probeExpr, partitionByExprs, 0);
@@ -410,6 +418,24 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
         return Optional.of(hasPushedDown);
     }
 
+    // Whether rows with a null probe value may be needed above the builder of the filter: a null-safe join filter
+    // matches them, and a TopN or aggregation filter of a NULLS FIRST order puts them ahead of every value (an
+    // aggregation IN filter has no order, and the groups it keeps may include the null one).
+    private static boolean keepsNullProbeRows(RuntimeFilterDescription description) {
+        if (description.getEqualForNull()) {
+            return true;
+        }
+        RuntimeFilterDescription.RuntimeFilterType type = description.runtimeFilterType();
+        return (type.isTopNFilter() || type.isAggInFilter()) && description.isNullsFirst();
+    }
+
+    // whether the outer join outputs expr as null for the preserved rows that find no match
+    private boolean isNullSuppliedSlot(Expr expr) {
+        return (joinOp.isAnyLeftOuterJoin() || joinOp.isFullOuterJoin())
+                && ExprUtils.isBoundByTupleIds(expr, getChild(1).getTupleIds())
+                || (joinOp.isRightOuterJoin() || joinOp.isFullOuterJoin())
+                && ExprUtils.isBoundByTupleIds(expr, getChild(0).getTupleIds());
+    }
 
     // A filter from an ancestor join may also reach the delete side of an Iceberg equality-delete anti join through a
     // `<=>` on an identity partition column. Dropping the deletes of a rejected partition lets its data rows through

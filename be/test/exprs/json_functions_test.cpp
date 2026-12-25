@@ -1711,6 +1711,32 @@ INSTANTIATE_TEST_SUITE_P(JsonKeysTest, JsonKeysTestFixture,
 
 // clang-format on
 
+// A JSON argument that is NULL for the whole chunk arrives as an only-null const column, whose data column is no
+// JsonColumn, e.g. a CASE that folds to NULL on one fragment.
+TEST(JsonKeysOnlyNullTest, only_null_json_argument) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    ASSERT_OK(JsonFunctions::native_json_path_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+    DeferOp close([&] {
+        ASSERT_OK(
+                JsonFunctions::native_json_path_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+    });
+
+    Columns with_path{ColumnHelper::create_const_null_column(3),
+                      ColumnHelper::create_const_column<TYPE_VARCHAR>("$.k1", 3)};
+    ASSIGN_OR_ABORT(auto result, JsonFunctions::json_keys(ctx.get(), with_path));
+    ASSERT_EQ(3, result->size());
+    for (size_t i = 0; i < result->size(); i++) {
+        EXPECT_TRUE(result->is_null(i));
+    }
+
+    Columns without_path{ColumnHelper::create_const_null_column(2)};
+    ASSIGN_OR_ABORT(result, JsonFunctions::json_keys(ctx.get(), without_path));
+    ASSERT_EQ(2, result->size());
+    for (size_t i = 0; i < result->size(); i++) {
+        EXPECT_TRUE(result->is_null(i));
+    }
+}
+
 // 1: JSON Input
 // 2. Path
 // 3. get_json_int execpted result
@@ -2081,8 +2107,8 @@ INSTANTIATE_TEST_SUITE_P(
                 JsonRemoveTestParam{
                         R"({"foo": 123, "bar": 456})", // JSON input
                         {"null"}, // paths_to_remove is null
-                        R"({"foo": 123, "bar": 456})", // Expected result (no change)
-                        "No paths to remove: output should be identical to input"
+                        "null", // Expected result: a NULL path gives NULL, like MySQL
+                        "NULL path should result in null output"
                 },
                 JsonRemoveTestParam{
                         R"({"a": 1, "b": [10, 20, 30]})", 
@@ -2237,6 +2263,43 @@ INSTANTIATE_TEST_SUITE_P(
                         "Unsupported selectors must not accidentally remove bracketed keys"}
         ));
 // clang-format on
+
+// A NULL in a nullable path column was skipped (the document came back unchanged), while a path column
+// that is only NULL made the result NULL. Each row with a NULL path is NULL now, like MySQL.
+TEST_F(JsonFunctionsTest, json_remove_null_path_per_row) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    auto json_column = ColumnHelper::cast_to_nullable_column(JsonColumn::create());
+    for (int i = 0; i < 3; i++) {
+        auto json = JsonValue::parse(R"({"a": 1, "b": 2})");
+        ASSERT_TRUE(json.ok());
+        json_column->append_datum(Datum(&json.value()));
+    }
+    auto path_column = ColumnHelper::cast_to_nullable_column(BinaryColumn::create());
+    path_column->append_datum(Datum(Slice("$.a")));
+    path_column->append_nulls(1);
+    path_column->append_datum(Datum(Slice("$.b")));
+    auto const_path_data = BinaryColumn::create();
+    const_path_data->append(Slice("$.a"));
+    auto const_path = ConstColumn::create(std::move(const_path_data), 3);
+
+    auto check = [&](const Columns& columns, const std::vector<std::string>& expected) {
+        ColumnPtr result = JsonFunctions::json_remove(ctx.get(), columns).value();
+        ASSERT_EQ(expected.size(), result->size());
+        for (size_t row = 0; row < expected.size(); row++) {
+            Datum datum = result->get(row);
+            if (expected[row] == "null") {
+                ASSERT_TRUE(datum.is_null()) << "row " << row;
+            } else {
+                ASSERT_FALSE(datum.is_null()) << "row " << row;
+                ASSERT_EQ(JsonValue::parse(expected[row])->to_string().value(), datum.get_json()->to_string().value())
+                        << "row " << row;
+            }
+        }
+    };
+    check({json_column, path_column}, {R"({"b": 2})", "null", R"({"a": 1})"});
+    check({json_column, const_path, path_column}, {R"({"b": 2})", "null", "{}"});
+    check({json_column, path_column, ColumnHelper::create_const_null_column(3)}, {"null", "null", "null"});
+}
 
 // Test cases for json_contains function
 class JsonContainsTestFixture : public ::testing::TestWithParam<std::tuple<std::string, std::string, bool>> {};

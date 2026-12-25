@@ -94,6 +94,7 @@ set(STORAGE_FILES
     rowset/binary_plain_page.cpp
     rowset/bitmap_index_reader.cpp
     rowset/bitmap_index_writer.cpp
+    rowset/bitshuffle_block_decoder.cpp
     rowset/bitshuffle_page.cpp
     rowset/bitshuffle_wrapper.cpp
     rowset/column_iterator.cpp
@@ -142,6 +143,8 @@ set(STORAGE_FILES
     rowset/rowset_meta.cpp
     rowset/horizontal_update_rowset_writer.cpp
     rowset/bitmap_index_evaluator.cpp
+    rowset/inverted_index_evaluator.cpp
+    rowset/vector_index_evaluator.cpp
     rowset/metadata_cache.cpp
     async_delta_writer.cpp
     chunk_helper.cpp
@@ -296,6 +299,7 @@ set(STORAGE_FILES
     index/inverted/clucene/clucene_inverted_writer.cpp
     index/inverted/clucene/clucene_inverted_reader.cpp
     index/inverted/clucene/match_operator.cpp
+    index/inverted/gin_row_matcher.cpp
     index/vector/vector_index_cache.cpp
     index/vector/vector_index_cache_metrics.cpp
     index/vector/vector_index_builder_factory.cpp
@@ -312,6 +316,8 @@ set(STORAGE_FILES
     index/inverted/builtin/builtin_inverted_writer.cpp
     index/inverted/builtin/builtin_inverted_reader.cpp
     index/inverted/builtin/builtin_inverted_index_iterator.cpp
+    index/inverted/builtin/builtin_gin_tokenizer.cpp
+    index/inverted/builtin/builtin_gin_wildcard.cpp
     index/inverted/builtin/builtin_simple_analyzer.cpp
     manual_compaction.cpp
     rowset/unique_rowset_id_generator.cpp

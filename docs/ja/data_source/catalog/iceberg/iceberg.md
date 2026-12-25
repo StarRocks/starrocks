@@ -45,7 +45,9 @@ Parquet データファイルを使用するフォーマットバージョン 3 
 
 ネストされた値を返すには、末端の値を取り出して明示的にシリアライズします。例えば、配列には `ST_AsText(places[1])`、マップには `ST_AsText(places_by_id[42])`、構造体には `ST_AsBinary(location.shape)` を使用します。GEO フィールドを含むコンテナを直接出力することはできません。
 
-いずれかの階層に GEO 型のマップキーがある場合や、未対応の地理空間メタデータがある場合は、コンテナ全体が `UNKNOWN_TYPE` にマッピングされます。GEO の比較、グループ化、並べ替え、空間境界によるプルーニング、ネストされた GEO を含む SQL 定義の保存、これらのコンテナのネイティブテーブルへの格納には引き続き対応していません。
+いずれかの階層に GEO 型のマップキーがある場合や、未対応の地理空間メタデータがある場合は、コンテナ全体が `UNKNOWN_TYPE` にマッピングされます。GEO の比較、グループ化、並べ替え、空間境界によるプルーニング、これらのコンテナのネイティブテーブルへの格納には引き続き対応していません。
+
+内部カタログのビュー定義では、ネストされた GEO 式を使用できます。マテリアライズドビューやその他の保存 SQL 定義では、ネストされた GEO は引き続き使用できません。
 
 ローリングアップグレードでは、まずすべての BE と CN ノードを Parquet 内の該当するネストされた GEO 型の読み取りに対応するバージョンにアップグレードしてください。その後、FE ノードを SQL での読み取りを有効にするバージョンにアップグレードしてください。
 
@@ -860,11 +862,11 @@ v3.3.3 以降、StarRocks は [定期的なメタデータリフレッシュ戦�
 | iceberg_delete_file_cache_memory_usage_ratio  | 0.1                   | Delete File Manifest キャッシュの最大メモリ使用率。FE 設定項目 `iceberg_delete_file_cache_global_memory_ratio` が `0` より大きい場合は無視されます。v3.5.6 以降でサポートされています。 |
 | iceberg_table_cache_refresh_interval_sec      | 60                    | Iceberg テーブルキャッシュの非同期更新がトリガーされる間隔（秒単位）。v3.5.7 以降でサポートされています。 |
 
-v3.4 以降、StarRocks は、以下のパラメーターを設定することで、Iceberg メタデータを読み取ることで Iceberg テーブルの統計情報を取得できます。これにより、Iceberg テーブルの統計情報の収集を積極的にトリガーする必要はありません。
+v3.4 以降、StarRocks は、Iceberg メタデータを読み取ることで Iceberg テーブルの統計情報を取得します。これにより、Iceberg テーブルの統計情報の収集を積極的にトリガーする必要はありません。
 
 | **パラメーター**                                 | **デフォルト**           | **説明**                                                   |
 | :-------------------------------------------- | :-------------------- | :----------------------------------------------------------- |
-| enable_get_stats_from_external_metadata       | false                 | Iceberg メタデータから統計情報を取得するかどうか。この項目を `true` に設定すると、セッション変数 [`enable_get_stats_from_external_metadata`](../../../sql-reference/System_variable.md#enable_get_stats_from_external_metadata) を通じて、収集する統計情報の種類をさらに制御できます。  |
+| enable_get_stats_from_external_metadata       | true                  | 非推奨であり、効果はありません。統計情報は常に Iceberg メタデータから取得されます。既存のカタログ定義が引き続き動作するように、このプロパティは引き続き受け付けられます。 |
 
 ### 例
 
@@ -1540,19 +1542,19 @@ v3.3.3 以降、StarRocks は [定期的なメタデータリフレッシュ戦�
 
 - 単位: -
 - デフォルト値: true
-- 説明: 定期的な Iceberg メタデータキャッシュのリフレッシュを有効にするかどうか。これが有効になると、StarRocks は Iceberg クラスターのメタストア（Hive Metastore または AWS Glue）をポーリングし、頻繁にアクセスされる Iceberg catalog のキャッシュされたメタデータをリフレッシュしてデータの変更を認識します。`true` は Iceberg メタデータキャッシュのリフレッシュを有効にし、`false` はそれを無効にします。
+- 説明: 外部カタログのキャッシュ済みメタデータを定期的にバックグラウンド更新するかどうか。有効にすると、StarRocks は最近アクセスされた Iceberg テーブルのキャッシュ済みメタデータを更新します。テーブルメタデータは、その Iceberg カタログに設定されたカタログサービス（Hive Metastore、AWS Glue、REST、Hadoop、または JDBC）から読み取ります。そのメタデータが変わった場合、StarRocks はキャッシュ済みのマニフェストとデータファイルも更新します。`true` は更新を有効にし、`false` は無効にします。
 
 ##### background_refresh_metadata_interval_millis
 
 - 単位: ミリ秒
 - デフォルト値: 600000
-- 説明: 2 つの連続した Iceberg メタデータキャッシュリフレッシュの間隔。- 単位: ミリ秒。
+- 説明: 外部カタログのキャッシュ済みメタデータを連続してバックグラウンド更新する間隔。
 
-##### background_refresh_metadata_time_secs_since_last_access_sec
+##### background_refresh_metadata_time_secs_since_last_access_secs
 
 - 単位: 秒
 - デフォルト値: 86400
-- 説明: Iceberg メタデータキャッシュリフレッシュタスクの有効期限。アクセスされた Iceberg catalog に対して、指定された時間を超えてアクセスされていない場合、StarRocks はそのキャッシュされたメタデータのリフレッシュを停止します。アクセスされていない Iceberg catalog に対して、StarRocks はそのキャッシュされたメタデータをリフレッシュしません。
+- 説明: Iceberg テーブルが最後にアクセスされてから、StarRocks がそのテーブルのキャッシュ済みメタデータの更新を続ける時間。StarRocks はテーブルごとに判断します。アクセスされていないテーブルは更新されません。
 
 ## 付録 A: 定期的なメタデータリフレッシュ戦略
 

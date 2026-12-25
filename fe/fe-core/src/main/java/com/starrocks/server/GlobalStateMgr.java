@@ -68,12 +68,12 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.GlobalFunctionMgr;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MetaReplayState;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionAccessTimeMgr;
 import com.starrocks.catalog.PartitionAccessTimePersister;
 import com.starrocks.catalog.RefreshDictionaryCacheTaskDaemon;
 import com.starrocks.catalog.ResourceGroupMgr;
 import com.starrocks.catalog.ResourceMgr;
-import com.starrocks.catalog.SyncMaterializedViewRecoveryException;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.TabletInvertedIndex;
@@ -105,7 +105,6 @@ import com.starrocks.common.util.LeaderDaemon;
 import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.SmallFileMgr;
-import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.Util;
 import com.starrocks.common.util.concurrent.QueryableReentrantLock;
 import com.starrocks.common.util.concurrent.lock.LockManager;
@@ -2278,14 +2277,14 @@ public class GlobalStateMgr {
     void postLoadImageWithRecoveryPolicy() {
         try {
             postLoadImage();
-        } catch (SyncMaterializedViewRecoveryException e) {
-            throw e;
         } catch (Exception t) {
             LOG.warn("there is an exception during processing after load image. exception:", t);
         }
     }
 
     private void postLoadImage() {
+        // Legacy image migration; see removeStaleTableBindings for when this hook can be removed.
+        storageVolumeMgr.removeStaleTableBindings(localMetastore, recycleBin.getAllTableIds());
         onReloadTables();
         processMvRelatedMeta();
     }
@@ -2294,7 +2293,6 @@ public class GlobalStateMgr {
      * Call Table::onReload after load all tables, some properties like FK may depend on other databases/catalogs
      */
     private void onReloadTables() {
-        TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
         for (Database db : localMetastore.getIdToDb().values()) {
             for (Table table : db.getTables()) {
                 try {
@@ -2306,14 +2304,14 @@ public class GlobalStateMgr {
                     table.onReload();
 
                     if (table.isTemporaryTable()) {
-                        temporaryTableMgr.addTemporaryTable(UUIDUtil.genUUID(), db.getId(), table.getName(),
-                                table.getId());
+                        // Under the session that created it, which can still be alive on another FE: once this FE
+                        // is the leader, the statements that session forwards here must find the table, and the
+                        // cleaner must leave it until the session is gone.
+                        temporaryTableMgr.addLoadedTemporaryTable(((OlapTable) table).getSessionId(), db.getId(),
+                                table.getName(), table.getId());
                     }
                 } catch (Throwable e) {
                     LOG.error("reload table failed: {}", table, e);
-                    if (e instanceof SyncMaterializedViewRecoveryException recoveryException) {
-                        throw recoveryException;
-                    }
                 }
             }
         }
@@ -3688,6 +3686,10 @@ public class GlobalStateMgr {
         String catalogName = tableName.getCatalog();
         String dbName = tableName.getDb();
         String tblName = tableName.getTbl();
+        // Before resolving: a table deleted from the data source cannot be resolved, but must leave the caches.
+        if (CatalogMgr.isExternalCatalog(catalogName) && metadataMgr.refreshTableByName(catalogName, dbName, tblName)) {
+            return;
+        }
         Database db = metadataMgr.getDb(context, catalogName, tableName.getDb());
         if (db == null) {
             throw new StarRocksConnectorException("db: " + tableName.getDb() + " not exists");

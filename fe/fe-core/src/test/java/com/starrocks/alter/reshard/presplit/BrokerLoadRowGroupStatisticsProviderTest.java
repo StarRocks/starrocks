@@ -36,6 +36,7 @@ import java.nio.file.Files;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 class BrokerLoadRowGroupStatisticsProviderTest {
 
@@ -77,23 +78,6 @@ class BrokerLoadRowGroupStatisticsProviderTest {
     }
 
     @Test
-    void derivedColumnFileGroupFallsBackToDataTier() throws Exception {
-        // SET sort_key = <expr> maps the sort key, so the raw footer column diverges from the loaded
-        // value. The meta path must reject it before reading footers (reusing the data tier's guard)
-        // and fall back rather than emit skewed boundaries.
-        Path parquetPath = writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L);
-        BrokerFileGroup derivedGroup = Mockito.mock(BrokerFileGroup.class);
-        Mockito.when(derivedGroup.getFileFormat()).thenReturn("parquet");
-        Mockito.when(derivedGroup.getColumnExprList()).thenReturn(List.of(
-                new ImportColumnDesc("sort_key", Mockito.mock(Expr.class))));
-
-        SampleRequest request = bigintSampleRequest(
-                List.of(derivedGroup), List.of(List.of(brokerFileStatus(parquetPath))));
-
-        Assertions.assertThrows(MetaTierUnavailableException.class, () -> provider.fetch(request));
-    }
-
-    @Test
     void identityColumnListWithDisjointPathColumnProducesStatistics() throws Exception {
         // COLUMNS (sort_key, dt) COLUMNS FROM PATH AS (dt): the sort key is still read verbatim from
         // the file, so its footer statistics describe exactly the values the load inserts. The meta
@@ -115,19 +99,68 @@ class BrokerLoadRowGroupStatisticsProviderTest {
     }
 
     @Test
-    void pathColumnSupplyingTheSortKeyFallsBackToDataTier() throws Exception {
-        // The sort key itself comes from the directory name, so no footer carries it.
-        Path parquetPath = writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L);
-        BrokerFileGroup keyFromPathGroup = Mockito.mock(BrokerFileGroup.class);
-        Mockito.when(keyFromPathGroup.getFileFormat()).thenReturn("parquet");
-        Mockito.when(keyFromPathGroup.getColumnsFromPath()).thenReturn(List.of("sort_key"));
-        Mockito.when(keyFromPathGroup.getColumnExprList())
-                .thenReturn(List.of(new ImportColumnDesc("sort_key")));
-
-        SampleRequest request = bigintSampleRequest(
-                List.of(keyFromPathGroup), List.of(List.of(brokerFileStatus(parquetPath))));
+    void aKeyCarriedAsAnExpressionFallsBackToDataTier() throws Exception {
+        // The hook projects the sort key from a path column: no footer carries the directory name.
+        SampleRequest request = mappedSampleRequest(List.of(parquetFileGroup()),
+                List.of(List.of(brokerFileStatus(writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L)))),
+                Map.of(), Map.of("sort_key", "`sort_key`"), null, null);
 
         Assertions.assertThrows(MetaTierUnavailableException.class, () -> provider.fetch(request));
+    }
+
+    @Test
+    void aKeyCarriedAsAConstantFallsBackToDataTier() throws Exception {
+        // The load fills the sort key with its default, whatever the file holds under that name.
+        SampleRequest request = mappedSampleRequest(List.of(parquetFileGroup()),
+                List.of(List.of(brokerFileStatus(writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L)))),
+                Map.of("sort_key", "'7'"), Map.of(), null, null);
+
+        Assertions.assertThrows(MetaTierUnavailableException.class, () -> provider.fetch(request));
+    }
+
+    @Test
+    void aWhereClauseFallsBackToDataTier() throws Exception {
+        // A footer describes every row of the file, including the rows the WHERE leaves out.
+        SampleRequest request = mappedSampleRequest(List.of(parquetFileGroup()),
+                List.of(List.of(brokerFileStatus(writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L)))),
+                Map.of(), Map.of(), "`sort_key` > 0", null);
+
+        Assertions.assertThrows(MetaTierUnavailableException.class, () -> provider.fetch(request));
+    }
+
+    @Test
+    void setOnANonKeyColumnStillReadsFooters() throws Exception {
+        // SET (d = upper(d)) changes no key column, so the footers still describe the keys the load writes.
+        BrokerFileGroup setGroup = parquetFileGroup();
+        Mockito.when(setGroup.getColumnExprList()).thenReturn(List.of(
+                new ImportColumnDesc("sort_key"), new ImportColumnDesc("d", Mockito.mock(Expr.class))));
+        SampleRequest request = mappedSampleRequest(List.of(setGroup),
+                List.of(List.of(brokerFileStatus(writeBigintParquet(/*rowCount=*/ 32, /*valueOffset=*/ 0L)))),
+                Map.of(), Map.of(), null, null);
+
+        Assertions.assertEquals(32L, totalRowCount(provider.fetch(request)));
+    }
+
+    @Test
+    void aDataTierOnlyFormatDeclineLeavesTheFootersReadable() throws Exception {
+        // One FILES call cannot read these files as the load does, but each footer reader can.
+        BrokerFileGroup orcGroup = Mockito.mock(BrokerFileGroup.class);
+        Mockito.when(orcGroup.getFileFormat()).thenReturn("orc");
+        SampleRequest parquetNextToOrc = mappedSampleRequest(List.of(parquetFileGroup(), orcGroup),
+                List.of(List.of(brokerFileStatus(writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L))),
+                        List.of(brokerFileStatus(writeBigintOrc(/*rowCount=*/ 16, /*valueOffset=*/ 0L)))),
+                Map.of(), Map.of(), null, "the load reads its files in more than one format");
+
+        Assertions.assertEquals(24L, totalRowCount(provider.fetch(parquetNextToOrc)));
+
+        // FORMAT AS 'csv' on a .parquet file: the load reads it as Parquet.
+        BrokerFileGroup csvGroup = Mockito.mock(BrokerFileGroup.class);
+        Mockito.when(csvGroup.getFileFormat()).thenReturn("csv");
+        SampleRequest csvOnParquet = mappedSampleRequest(List.of(csvGroup),
+                List.of(List.of(brokerFileStatus(writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L)))),
+                Map.of(), Map.of(), null, "a file is read in another format than its data description declares");
+
+        Assertions.assertEquals(8L, totalRowCount(provider.fetch(csvOnParquet)));
     }
 
     @Test
@@ -341,6 +374,22 @@ class BrokerLoadRowGroupStatisticsProviderTest {
         return new SampleRequest(
                 new BrokerLoadScanContext(
                         brokerDesc, fileGroups, fileStatusesPerGroup, Mockito.mock(ComputeResource.class), "UTC"),
+                List.of(new Column("sort_key", IntegerType.BIGINT)),
+                Long.MAX_VALUE,
+                /*seed=*/ 0L);
+    }
+
+    /** A one-column {@code sort_key} request over a scan context carrying the mapping the hook resolved. */
+    private SampleRequest mappedSampleRequest(
+            List<BrokerFileGroup> fileGroups, List<List<TBrokerFileStatus>> fileStatusesPerGroup,
+            Map<String, String> constants, Map<String, String> expressions, String where, String dataTierDecline) {
+        BrokerDesc brokerDesc = Mockito.mock(BrokerDesc.class);
+        Mockito.when(brokerDesc.hasBroker()).thenReturn(false);
+        Mockito.when(brokerDesc.getProperties()).thenReturn(new HashMap<>());
+        return new SampleRequest(
+                new BrokerLoadScanContext(brokerDesc, fileGroups, fileStatusesPerGroup,
+                        Mockito.mock(ComputeResource.class), "UTC", List.of(), constants, expressions, List.of(),
+                        SampleSessionSemantics.NONE, where, List.of(), List.of(), dataTierDecline, List.of()),
                 List.of(new Column("sort_key", IntegerType.BIGINT)),
                 Long.MAX_VALUE,
                 /*seed=*/ 0L);

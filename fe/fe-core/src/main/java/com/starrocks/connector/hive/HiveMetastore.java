@@ -17,6 +17,7 @@ package com.starrocks.connector.hive;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Maps;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.Table;
@@ -160,6 +161,35 @@ public class HiveMetastore implements IHiveMetastore {
     }
 
     @Override
+    public Optional<Map<String, Partition>> getPartitionsByFilter(String dbName, String tableName,
+                                                                  List<String> partitionColumnNames, String filter,
+                                                                  int maxPartitions) {
+        if (maxPartitions == 0) {
+            return Optional.empty();
+        }
+        int effectiveLimit = maxPartitions > 0 ? Math.min(maxPartitions, Short.MAX_VALUE - 1) : -1;
+        short requestMaxParts = effectiveLimit > 0 ? (short) (effectiveLimit + 1) : (short) -1;
+        List<org.apache.hadoop.hive.metastore.api.Partition> hivePartitions =
+                client.getPartitionsByFilter(dbName, tableName, filter, requestMaxParts);
+        if (effectiveLimit > 0 && hivePartitions.size() > effectiveLimit) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("HMS partition filter [{}] on [{}.{}] matched more than {} partitions, " +
+                                "falling back to listPartitionNames",
+                        HiveMetastoreOperations.abbreviateFilter(filter), dbName, tableName, effectiveLimit);
+            }
+            return Optional.empty();
+        }
+        Map<String, Partition> result = Maps.newLinkedHashMapWithExpectedSize(hivePartitions.size());
+        for (org.apache.hadoop.hive.metastore.api.Partition hivePartition : hivePartitions) {
+            String partitionName = PartitionUtil.toHivePartitionName(
+                    partitionColumnNames, hivePartition.getValues());
+            result.put(partitionName, HiveMetastoreApiConverter.toPartition(
+                    hivePartition.getSd(), hivePartition.getParameters(), hivePartition.getCreateTime()));
+        }
+        return Optional.of(ImmutableMap.copyOf(result));
+    }
+
+    @Override
     public boolean partitionExists(Table table, List<String> partitionValues) {
         HiveTable hiveTable = (HiveTable) table;
         String dbName = hiveTable.getCatalogDBName();
@@ -208,7 +238,8 @@ public class HiveMetastore implements IHiveMetastore {
         Map<List<String>, Partition> partitionValuesToPartition = partitions.stream()
                 .collect(Collectors.toMap(
                         org.apache.hadoop.hive.metastore.api.Partition::getValues,
-                        partition -> HiveMetastoreApiConverter.toPartition(partition.getSd(), partition.getParameters())));
+                        partition -> HiveMetastoreApiConverter.toPartition(partition.getSd(), partition.getParameters(),
+                                partition.getCreateTime())));
 
         ImmutableMap.Builder<String, Partition> resultBuilder = ImmutableMap.builder();
         for (Map.Entry<String, List<String>> entry : partitionNameToPartitionValues.entrySet()) {

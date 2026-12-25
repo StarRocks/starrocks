@@ -49,6 +49,8 @@ public class IcebergRemoteSourceTrigger {
 
     private final boolean needToCheckEqualityIds;
 
+    private volatile boolean closed;
+
     // for incremental scan range
     public IcebergRemoteSourceTrigger(RemoteFileInfoSource remoteFileInfoSource, IcebergTableMORParams tableFullMORParams) {
         this.delegate = remoteFileInfoSource;
@@ -93,11 +95,23 @@ public class IcebergRemoteSourceTrigger {
     }
 
     public boolean hasMoreOutput() {
-        return delegate.hasMoreOutput();
+        return !closed && delegate.hasMoreOutput();
+    }
+
+    /**
+     * Closes the shared file source once. Every scan node of a query is cleared together, when the query ends or its
+     * plan fails to assemble, so the first queue to close is never ahead of a sibling still reading.
+     */
+    public synchronized void close() throws Exception {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        delegate.close();
     }
 
     public synchronized void trigger() {
-        if (!delegate.hasMoreOutput()) {
+        if (closed || !delegate.hasMoreOutput()) {
             return;
         }
 
