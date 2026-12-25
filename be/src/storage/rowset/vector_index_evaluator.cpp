@@ -157,9 +157,9 @@ VectorIndexEvaluator::VectorIndexEvaluator(std::shared_ptr<const VectorSearchOpt
 
 VectorIndexEvaluator::~VectorIndexEvaluator() = default;
 
-Status VectorIndexEvaluator::_init_reader_from_file(const Segment& segment, FileInfo* vi_file,
-                                                    const std::shared_ptr<TabletIndex>& tablet_index_meta,
-                                                    OlapReaderStatistics* stats) {
+Status VectorIndexEvaluator::_probe_index_file(const Segment& segment, FileInfo* vi_file,
+                                               const std::shared_ptr<TabletIndex>& tablet_index_meta,
+                                               OlapReaderStatistics* stats) {
 #ifdef WITH_TENANN
     auto* vector_index_cache = StorageEnv::GetInstance()->vector_index_cache();
     if (vector_index_cache == nullptr) {
@@ -174,9 +174,13 @@ Status VectorIndexEvaluator::_init_reader_from_file(const Segment& segment, File
             .refine_distance = _refine_distance,
             .stats = *stats,
     };
-    ASSIGN_OR_RETURN(auto result, factory.create_and_init(*vi_file, tablet_index_meta, _query_params, options));
+    ASSIGN_OR_RETURN(auto result, factory.probe(*vi_file, tablet_index_meta, _query_params, options));
     if (result.state == VectorIndexReaderInitResult::kFallback) {
         _use_vector_index = false;
+        return Status::OK();
+    }
+    if (result.pending.has_value()) {
+        _pending_load = std::make_shared<VectorIndexPendingLoad>(std::move(*result.pending));
         return Status::OK();
     }
     DCHECK(result.reader != nullptr);
@@ -184,6 +188,35 @@ Status VectorIndexEvaluator::_init_reader_from_file(const Segment& segment, File
     return Status::OK();
 #else
     return Status::OK();
+#endif
+}
+
+StatusOr<bool> VectorIndexEvaluator::_load_pending_index(OlapReaderStatistics* stats) {
+#ifdef WITH_TENANN
+    DCHECK(_pending_load != nullptr);
+    auto* vector_index_cache = StorageEnv::GetInstance()->vector_index_cache();
+    if (vector_index_cache == nullptr) {
+        return Status::InternalError("StorageEnv vector index cache is not initialized");
+    }
+    // Moved out first: a load that falls back is not retried by a reused iterator.
+    std::shared_ptr<VectorIndexPendingLoad> pending = std::move(_pending_load);
+    int64_t load_ns = 0;
+    auto result = [&]() {
+        SCOPED_RAW_TIMER(&load_ns);
+        return VectorIndexReaderFactory(*vector_index_cache).load(std::move(*pending), *stats);
+    }();
+    // The caller runs under the VectorIndexSearch timer; report the read as VectorIndexLoad, as init() does.
+    stats->vector_index_load_ns += load_ns;
+    stats->get_row_ranges_by_vector_index_timer -= load_ns;
+    RETURN_IF_ERROR(result.status());
+    if (result->state == VectorIndexReaderInitResult::kFallback) {
+        return false;
+    }
+    DCHECK(result->reader != nullptr);
+    _ann_reader = std::move(result->reader);
+    return true;
+#else
+    return false;
 #endif
 }
 
@@ -223,10 +256,9 @@ StatusOr<FieldPtr> VectorIndexEvaluator::_setup_brute_force_fallback(const Segme
     return field;
 }
 
-// Opens the .vi and inits the ANN reader. If the index is unusable (footer marks no .vi, or the .vi
-// is missing at runtime), turns it off and -- only for the trust path -- sets up the brute-force
-// fallback (refine recomputes above the scan). Runs before the read schema's column iterators are
-// created so any column the fallback adds to it is read in the same pass.
+// Probes the .vi: a cache hit opens the ANN reader, a .vi not in memory is left for evaluate() to read once the
+// filters show the search needs it. If the index is unusable, sets up brute force for the trust path (refine
+// recomputes above the scan). Runs before column iterators are created so the fallback's embedding column is read.
 StatusOr<FieldPtr> VectorIndexEvaluator::init(const Segment& segment, const SegmentReadOptions& opts,
                                               const DeltaColumnGroupList& dcgs, const Schema& read_schema,
                                               bool post_iterator_filtering) {
@@ -280,7 +312,7 @@ StatusOr<FieldPtr> VectorIndexEvaluator::init(const Segment& segment, const Segm
         // Turns off _use_vector_index on a runtime NotFound / not-supported.
         {
             SCOPED_RAW_TIMER(&opts.stats->vector_index_load_ns);
-            RETURN_IF_ERROR(_init_reader_from_file(segment, &vi_file, tablet_index_meta, opts.stats));
+            RETURN_IF_ERROR(_probe_index_file(segment, &vi_file, tablet_index_meta, opts.stats));
         }
 #else
         _use_vector_index = false; // no TenANN
@@ -309,8 +341,12 @@ StatusOr<FieldPtr> VectorIndexEvaluator::init(const Segment& segment, const Segm
         // top-k.
         const bool must_fallback_for_post_ann_filter =
                 config::enable_vector_index_topk_underfill_fallback && post_iterator_filtering;
-        if (must_fallback_for_post_ann_filter ||
-            (!opts.pred_tree.empty() && !_ann_reader->supports_efficient_filtered_search())) {
+#ifdef WITH_TENANN
+        const bool filtered_search = VectorIndexReaderFactory::supports_efficient_filtered_search();
+#else
+        const bool filtered_search = false;
+#endif
+        if (must_fallback_for_post_ann_filter || (!opts.pred_tree.empty() && !filtered_search)) {
             return _setup_brute_force_fallback(segment, *tablet_index_meta, read_schema);
         }
     }
@@ -338,7 +374,7 @@ bool VectorIndexEvaluator::take_delete_vector(const roaring::Roaring* deleted) {
 #ifdef WITH_TENANN
     // Only a search of this segment's own index replaces scan_range with its result; brute force and refine
     // without an index read every row of scan_range.
-    if (!_use_vector_index || _use_brute_force || _ann_reader == nullptr) {
+    if (!_use_vector_index || _use_brute_force || (_ann_reader == nullptr && _pending_load == nullptr)) {
         return false;
     }
     _deferred_deletes = deleted;
@@ -421,6 +457,22 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
         const double ratio = config::vector_index_brute_selectivity_threshold;
         if (matched_cardinality <= static_cast<uint64_t>(_k) ||
             (ratio > 0 && matched_cardinality <= static_cast<uint64_t>(ratio * segment.num_rows()))) {
+            return _exact_search_over_candidates(segment, matched, scan_range, column_supplier);
+        }
+    }
+
+    // The search needs the index: read it if init() left it unread.
+    if (_ann_reader == nullptr) {
+        bool loaded = false;
+        if (_pending_load != nullptr) {
+            ASSIGN_OR_RETURN(loaded, _load_pending_index(stats));
+        }
+        if (!loaded) {
+            // The .vi is incomplete or marks a segment without an index, or the wait for another query reading it
+            // timed out: score the candidates exactly, as brute force would. The candidates exclude deleted rows.
+            if (!pre_narrowed) {
+                matched = range2roaring(scan_range);
+            }
             return _exact_search_over_candidates(segment, matched, scan_range, column_supplier);
         }
     }

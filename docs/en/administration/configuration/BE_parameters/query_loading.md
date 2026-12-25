@@ -1125,7 +1125,7 @@ This topic introduces the following types of BE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether a top-level vector index cache miss makes the current query fall back to brute-force search while the index is loaded into the cache in the background. Concurrent misses for the same index share one background load and continue to use brute-force search until the index is ready. When this item is `false`, a cache miss loads the index synchronously. Enable it only when the expected cold-load latency is higher than the brute-force search cost and the cache has enough capacity for the query working set. A runtime change affects vector index readers initialized after the change.
+- Description: Whether a top-level vector index cache miss makes the current query fall back to brute-force search while the index is loaded into the cache in the background. Concurrent misses for the same index share one background load and continue to use brute-force search until the index is ready. When this item is `false`, a cache miss loads the index synchronously, but only when the query searches the index: if the filters leave few enough candidates for StarRocks to score them exactly (no more than the query `k`, or no more than the `vector_index_brute_selectivity_threshold` fraction of the Segment), the query does not load the index into the cache. Enable it only when the expected cold-load latency is higher than the brute-force search cost and the cache has enough capacity for the query working set. A runtime change affects vector index readers initialized after the change.
 - Introduced in: v4.2.0
 
 ### vector_index_cache_async_load_threads
