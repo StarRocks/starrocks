@@ -124,7 +124,7 @@ This topic introduces the following types of FE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: No
-- Description: Whether access requests to Apache Ranger carry the cluster name configured with `ranger.plugin.<service type>.access.cluster.name` in the plugin configuration file, for both StarRocks and Hive Services. When `false`, or when the property is not set, requests carry `starrocks`. Ranger audit shows this name and policy conditions such as `accessed-from-cluster` match it, so update the policies that match `starrocks` before you enable this item on a cluster that already has the property set.
+- Description: Whether access requests to Apache Ranger carry the cluster name configured with `ranger.plugin.<service type>.access.cluster.name` in the plugin configuration file, for both StarRocks and Hive Services. When `false`, or when the property is not set, requests carry `starrocks`. Ranger audit shows this name. Policy conditions such as `accessed-from-cluster` match it only if the condition is registered in the service definition, which the StarRocks service definition does not do by default. See [Manage permissions with Apache Ranger](../../user_privs/authorization/ranger_plugin.md). Update the policies that match `starrocks` before you enable this item on a cluster that already has the property set.
 - Introduced in: v4.2.2
 
 ## Query engine
