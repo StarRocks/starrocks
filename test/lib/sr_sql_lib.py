@@ -4781,6 +4781,23 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
     def execute_prepared_sql(self, sql, params):
         return self.mysql_prepared_stmt_lib.execute_prepared(sql, params)
 
+    def execute_prepared_sql_again(self, params):
+        """
+        run the statement of the last execute_prepared_sql() with new parameters, without preparing it again
+        """
+        return self.mysql_prepared_stmt_lib.execute_prepared_again(params)
+
+    def connect_prepared_to_observer(self):
+        """
+        run the prepared statements that follow on the FE that observer: uses
+        """
+        self.connect_observer()
+        observer = self.observer_lib.connector
+        self.mysql_prepared_stmt_lib.close()
+        self.mysql_prepared_stmt_lib.connect(
+            {"host": observer.host, "port": observer.port, "user": self.mysql_user, "password": self.mysql_password})
+        self.mysql_prepared_stmt_lib.execute("SET %s = 'follower'" % FOLLOWER_QUERY_FORWARD_MODE)
+
     def execute_with_prepared_connection(self, sql):
         return self.mysql_prepared_stmt_lib.execute(sql)
 

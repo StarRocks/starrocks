@@ -25,6 +25,7 @@ class MysqlPreparedStmtLib(object):
     def __init__(self):
         self.connector = None
         self.prepared_stmt_cursor = None
+        self.last_prepared_sql = None
 
     def connect(self, query_dict):
         if "database" not in query_dict:
@@ -53,8 +54,13 @@ class MysqlPreparedStmtLib(object):
             self.connector = None
 
     def execute_prepared(self, sql, params):
+        self.last_prepared_sql = sql
         self.prepared_stmt_cursor.execute(sql, params)
         return self._res_to_str(self.prepared_stmt_cursor.fetchall())
+
+    def execute_prepared_again(self, params):
+        # The connector keeps the prepared statement only when it gets the same string object, not an equal one.
+        return self.execute_prepared(self.last_prepared_sql, params)
 
     def execute(self, sql):
         cursor = self.connector.cursor()
