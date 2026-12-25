@@ -228,8 +228,7 @@ private:
         return true;
     }
 
-    void finalize_to_column_without_ndv(FunctionContext* ctx, ConstAggDataPtr __restrict state,
-                                        Column* to) const {
+    void finalize_to_column_without_ndv(FunctionContext* ctx, ConstAggDataPtr __restrict state, Column* to) const {
         if (!check_notnull_const_arg(ctx, 2, "sample_ratio")) {
             to->append_default();
             return;
@@ -303,8 +302,7 @@ private:
         to->append_datum(slice);
     }
 
-    void finalize_to_column_with_ndv(FunctionContext* ctx, ConstAggDataPtr __restrict state,
-                                     Column* to) const {
+    void finalize_to_column_with_ndv(FunctionContext* ctx, ConstAggDataPtr __restrict state, Column* to) const {
         if (!check_notnull_const_arg(ctx, 2, "sample_ratio") || !check_notnull_const_arg(ctx, 3, "ndv_estimator")) {
             to->append_default();
             return;
