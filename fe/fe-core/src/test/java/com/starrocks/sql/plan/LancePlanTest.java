@@ -18,14 +18,19 @@ import com.google.common.collect.ImmutableList;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.common.AnalysisException;
 import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.lance.LanceApiConverter;
 import com.starrocks.connector.lance.LanceIndex;
 import com.starrocks.connector.lance.LanceMetadata;
 import com.starrocks.planner.LanceScanNode;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.AstToSQLBuilder;
+import com.starrocks.sql.parser.ParsingException;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TCloudType;
 import com.starrocks.thrift.TPlanNode;
+import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -39,6 +44,8 @@ import java.util.Map;
 import static com.starrocks.type.IntegerType.INT;
 
 public class LancePlanTest extends PlanTestBase {
+    private static final String SEARCH = "VECTOR_SEARCH(table => 'lance_catalog.db1.vectors_indexed', " +
+            "vector_column => 'embedding', query_vector => [1.0, -2.0], metric => 'l2', top_k => 3";
     private static final List<String> SEGMENTS = List.of("14f86e9c-6f61-4fd2-8f84-bfa052a97952",
             "b3712325-47e7-4353-8b63-a92885bb6941");
 
@@ -90,6 +97,68 @@ public class LancePlanTest extends PlanTestBase {
                 columns, "s3://bucket/events", 0, metadata.getCloudConfiguration()));
 
         metadataMgr.registerMockedMetadata(catalogName, metadata);
+    }
+
+    @Test
+    public void testVectorSearchArgumentsAndViewReplay() throws Exception {
+        String sql = "SELECT v.id, v._score FROM " + SEARCH +
+                ", offset => 2, candidate_k => 20, options => '{\"lance.nprobes\":\"8\",\"lance.refine_factor\":2}') v";
+        String replay = AstToSQLBuilder.toSQL(UtFrameUtils.parseStmtWithNewParser(sql, connectContext));
+        assertContains(replay, "VECTOR_SEARCH(", "lance_catalog.db1.vectors_indexed", "candidate_k");
+        for (String query : List.of(sql, replay)) {
+            assertContains(getFragmentPlan(query), "Lance ANN: L2, segments=2, candidates per segment=20",
+                    "approx_l2_distance", "TOP-N");
+            var scan = getExecPlan(query).getScanNodes().get(0);
+            var ann = scan.treeToThrift().getNodes().get(0).getHdfs_scan_node().getLance_ann_query();
+            Assertions.assertEquals(20, ann.getCandidate_k());
+            Assertions.assertEquals(List.of(1.0, -2.0), ann.getQuery_vector());
+            Assertions.assertEquals(8, ann.getNprobes());
+            Assertions.assertEquals(2, ann.getRefine_factor());
+        }
+    }
+
+    @Test
+    public void testVectorSearchOptionsRemainLocalToEachScan() throws Exception {
+        String sql = "SELECT a.id, b._score FROM " + SEARCH + ", offset => 2) AS a JOIN " +
+                SEARCH + ", candidate_k => 17) AS b ON a.id = b.id";
+        var budgets = getExecPlan(sql).getScanNodes().stream()
+                .map(scan -> scan.treeToThrift().getNodes().get(0).getHdfs_scan_node())
+                .map(node -> node.getLance_ann_query().getCandidate_k()).sorted().toList();
+        Assertions.assertEquals(List.of(5, 17), budgets);
+    }
+
+    @Test
+    public void testVectorSearchFiltersAndFallback() throws Exception {
+        String sql = "SELECT id, _score FROM " + SEARCH + ", candidate_k => 12, filter => id > 2";
+        String pre = getFragmentPlan(sql + ", prefilter => TRUE)");
+        assertContains(pre, "Lance fragments: 3", "PREDICATES", "TOP-N");
+        Assertions.assertFalse(pre.contains("Lance ANN:"), pre);
+        String post = getFragmentPlan(sql + ")");
+        assertContains(post, "Lance ANN: L2, segments=2, candidates per segment=12", "SELECT", "TOP-N");
+        String noIndex = "SELECT * FROM " + SEARCH.replace("vectors_indexed", "vectors_table") + ")";
+        assertContains(getFragmentPlan(noIndex.replace("'l2'", "'dot'")), "approx_inner_product", "TOP-N");
+        assertContains(getFragmentPlan(noIndex.replace("'l2'", "'cosine'")), "approx_cosine_similarity", "TOP-N");
+    }
+
+    @Test
+    public void testVectorSearchRejectsInvalidArguments() {
+        String sql = "SELECT * FROM " + SEARCH;
+        for (String invalid : List.of(sql + ", TOP_K => 4)", sql + ", bad_option => 4)",
+                sql + ", offset => -1)", sql + ", offset => 2147483647)", sql + ", candidate_k => 2)",
+                sql + ", prefilter => TRUE)", sql + ", filter => 'id > 1')",
+                sql + ", options => '{\"lance.nprobes\":0}')", sql + ", options => '{\"unknown\":1}')",
+                sql.replace("'l2'", "'unknown'") + ")", sql.replace("vectors_indexed", "x; select 1") + ")",
+                sql.replace("[1.0, -2.0]", "[1, NULL]") + ")", sql.replace("top_k => 3", "top_k => 0") + ")")) {
+            Assertions.assertThrows(ParsingException.class, () -> SqlParser.parseSingleStatement(invalid, 0), invalid);
+        }
+        String nonLance = sql.replace("lance_catalog.db1.vectors_indexed", "test.t0") + ")";
+        var failure = Assertions.assertThrows(AnalysisException.class,
+                () -> UtFrameUtils.parseStmtWithNewParser(nonLance, connectContext));
+        assertContains(failure.getMessage(), "VECTOR_SEARCH requires a Lance table");
+        String notVector = sql.replace("'embedding'", "'id'") + ")";
+        var invalidColumn = Assertions.assertThrows(AnalysisException.class,
+                () -> UtFrameUtils.parseStmtWithNewParser(notVector, connectContext));
+        assertContains(invalidColumn.getMessage(), "VECTOR_SEARCH requires an ARRAY<FLOAT> vector_column");
     }
 
     @Test

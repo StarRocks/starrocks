@@ -19,6 +19,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.LanceTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.connector.lance.LanceAnnQuery;
+import com.starrocks.sql.ast.VectorSearchRelation;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.OperatorVisitor;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
@@ -30,15 +31,24 @@ import java.util.Objects;
 
 public class LogicalLanceScanOperator extends LogicalScanOperator {
     private LanceAnnQuery annQuery;
+    private VectorSearchRelation.Options searchOptions;
     private ScanOperatorPredicates predicates = new ScanOperatorPredicates();
 
     public LogicalLanceScanOperator(Table table,
                                    Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
                                    Map<Column, ColumnRefOperator> columnMetaToColRefMap,
                                    long limit, ScalarOperator predicate) {
+        this(table, colRefToColumnMetaMap, columnMetaToColRefMap, limit, predicate, null);
+    }
+
+    public LogicalLanceScanOperator(Table table,
+                                   Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
+                                   Map<Column, ColumnRefOperator> columnMetaToColRefMap,
+                                   long limit, ScalarOperator predicate, VectorSearchRelation.Options searchOptions) {
         super(OperatorType.LOGICAL_LANCE_SCAN, table, colRefToColumnMetaMap, columnMetaToColRefMap, limit,
                 predicate, null);
         Preconditions.checkState(table instanceof LanceTable);
+        this.searchOptions = searchOptions;
     }
 
     private LogicalLanceScanOperator() {
@@ -64,14 +74,19 @@ public class LogicalLanceScanOperator extends LogicalScanOperator {
         return annQuery;
     }
 
+    public VectorSearchRelation.Options getSearchOptions() {
+        return searchOptions;
+    }
+
     @Override
     public boolean equals(Object other) {
-        return super.equals(other) && Objects.equals(annQuery, ((LogicalLanceScanOperator) other).annQuery);
+        return super.equals(other) && Objects.equals(annQuery, ((LogicalLanceScanOperator) other).annQuery)
+                && Objects.equals(searchOptions, ((LogicalLanceScanOperator) other).searchOptions);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), annQuery);
+        return Objects.hash(super.hashCode(), annQuery, searchOptions);
     }
 
     public static class Builder
@@ -87,6 +102,7 @@ public class LogicalLanceScanOperator extends LogicalScanOperator {
             super.withOperator(scanOperator);
             builder.predicates = scanOperator.predicates.clone();
             builder.annQuery = scanOperator.annQuery;
+            builder.searchOptions = scanOperator.searchOptions;
             return this;
         }
 

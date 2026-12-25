@@ -24,7 +24,12 @@ import java.util.Set;
 import java.util.UUID;
 
 /** A pinned vector search. Each scan range searches one segment, never a fragment subset. */
-public record LanceAnnQuery(String column, String metric, List<Float> values, int k, List<String> segments) {
+public record LanceAnnQuery(String column, String metric, List<Float> values, int k, List<String> segments,
+                            int nprobes, int refineFactor) {
+    public LanceAnnQuery(String column, String metric, List<Float> values, int k, List<String> segments) {
+        this(column, metric, values, k, segments, 0, 0);
+    }
+
     public LanceAnnQuery {
         values = List.copyOf(values);
         segments = List.copyOf(segments);
@@ -33,6 +38,11 @@ public record LanceAnnQuery(String column, String metric, List<Float> values, in
     // Selecting explicit segments skips the SDK's flat scan of unindexed fragments. A missing,
     // stale or overlapping coverage bitmap must therefore disable the rewrite for the whole scan.
     public static LanceAnnQuery select(LanceTable table, String column, String metric, List<Float> values, int k) {
+        return select(table, column, metric, values, k, 0, 0);
+    }
+
+    public static LanceAnnQuery select(LanceTable table, String column, String metric, List<Float> values,
+                                       int k, int nprobes, int refineFactor) {
         if (table.getDatasetVersion() <= 0 || !table.hasFragmentMetadata() || table.getFragmentIds().isEmpty()
                 || table.getColumn("_distance") != null) {
             return null;
@@ -64,8 +74,8 @@ public record LanceAnnQuery(String column, String metric, List<Float> values, in
                 }
             }
         }
-        return remaining.isEmpty() ? new LanceAnnQuery(column, metric, values, k, selected.stream().sorted().toList())
-                : null;
+        return remaining.isEmpty() ? new LanceAnnQuery(column, metric, values, k, selected.stream().sorted().toList(),
+                nprobes, refineFactor) : null;
     }
 
     private static boolean isCanonicalUuid(String uuid) {
@@ -82,6 +92,12 @@ public record LanceAnnQuery(String column, String metric, List<Float> values, in
         request.setMetric(metric);
         request.setQuery_vector(values.stream().map(Float::doubleValue).toList());
         request.setCandidate_k(k);
+        if (nprobes > 0) {
+            request.setNprobes(nprobes);
+        }
+        if (refineFactor > 0) {
+            request.setRefine_factor(refineFactor);
+        }
         return request;
     }
 }

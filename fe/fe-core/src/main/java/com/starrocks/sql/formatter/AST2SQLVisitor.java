@@ -385,7 +385,7 @@ public class AST2SQLVisitor extends AST2StringVisitor {
 
     @Override
     public String visitSubqueryRelation(SubqueryRelation node, Void context) {
-        StringBuilder sqlBuilder = new StringBuilder("(" + visit(node.getQueryStatement()) + ")");
+        StringBuilder sqlBuilder = new StringBuilder(subquerySourceSql(node));
 
         if (node.getAlias() != null) {
             sqlBuilder.append(" ").append(ParseUtil.backquote(node.getAlias().getTbl()));

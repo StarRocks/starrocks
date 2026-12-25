@@ -98,6 +98,30 @@ ORDER BY score ASC LIMIT 10;
 
 この最適化には、一致するインデックスが 1 つだけ存在し、そのセグメントが選択したバージョンの全 Fragment を重複なくカバーする必要があります。フィルター、複数のソートキー、NULL を許容するベクトル列、またはインデックスの未適用部分がある場合は通常のスキャンを使用します。FE を更新する前に、すべてのワーカーのネイティブリーダーをベクトル検索対応版に更新してください。
 
+### VECTOR_SEARCH の使用
+
+`VECTOR_SEARCH` は、元のテーブルの全列と計算された `_score` 列を返します。検索対象は `_score` という列を持たない Lance テーブルに限られます。表示順は外側の `ORDER BY` で指定します。
+
+```sql
+SELECT v.id, v._score
+FROM VECTOR_SEARCH(
+    table => 'lance_data.datasets.vectors',
+    vector_column => 'embedding',
+    query_vector => [1.0, 2.0],
+    metric => 'l2',
+    top_k => 10,
+    offset => 5,
+    candidate_k => 40,
+    options => '{"lance.nprobes":8,"lance.refine_factor":2}'
+) AS v
+ORDER BY v._score;
+```
+
+- `table`、`vector_column`、`query_vector`、`metric`、`top_k` は必須です。クエリベクトルには `ARRAY<FLOAT>` 列と次元数が一致する 1 ～ 4096 個の数値の配列リテラルを指定します。`l2` はユークリッド距離の二乗の昇順、`cosine` と `dot` は類似度の降順で順位を決めます。
+- `offset` のデフォルトは 0 です。全体の順位から指定した行数をスキップし、最大 `top_k` 行を返します。`candidate_k` はインデックスセグメントごとの候補数の上限で、デフォルト値と最小値は `top_k + offset` です。上記の例では、各セグメントから最大 40 行を取得し、全体で 6 位から 15 位の行を返します。
+- オプションの JSON 文字列 `options` はこの検索にのみ適用されます。`lance.nprobes` は探索するパーティション数、`lance.refine_factor` は SDK が再評価する候補数の倍率です。どちらも正の整数で、インデックスの使用時にのみ有効です。
+- `filter => id > 100` などの述語を指定すると、**全体**の上位 `candidate_k` 行を絞り込んでから、オフセットと行数制限を適用します。除外された候補は補充されません。`prefilter => TRUE` を指定すると、通常のスキャンで絞り込んだ後に順位を決めます。外側の `WHERE` は関数が返した行に適用されます。
+
 ## デプロイ
 
 アップグレード時には、すべての BE と CN のネイティブリーダーを更新してから FE を更新してください。旧バージョンのリーダーは Fragment 単位の Scan Range を拒否します。新バージョンのリーダーは、旧バージョンの FE が送信するデータセット全体のスキャンも処理できます。

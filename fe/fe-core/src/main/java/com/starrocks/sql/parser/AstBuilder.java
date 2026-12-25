@@ -584,6 +584,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -6972,6 +6973,28 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     public ParseNode visitFunctionNamedArgument(
             com.starrocks.sql.parser.StarRocksParser.FunctionNamedArgumentContext context) {
         return buildNamedArgument(context.identifier(), context.expression(), context);
+    }
+
+    @Override
+    public ParseNode visitVectorSearchTableFunction(StarRocksParser.VectorSearchTableFunctionContext context) {
+        NodePosition pos = createPos(context);
+        String name = ((Identifier) visit(context.functionName)).getValue();
+        if (!"vector_search".equalsIgnoreCase(name)) {
+            throw new ParsingException("Named arguments without TABLE(...) require VECTOR_SEARCH", pos);
+        }
+        Map<String, Expr> arguments = new LinkedHashMap<>();
+        for (var arg : context.vectorSearchArgument()) {
+            String key = arg.TABLE() != null ? "table" :
+                    ((Identifier) visit(arg.identifier())).getValue().toLowerCase(Locale.ROOT);
+            if (arguments.put(key, (Expr) visit(arg.expression())) != null) {
+                throw new ParsingException("Duplicate VECTOR_SEARCH argument: " + key, createPos(arg));
+            }
+        }
+        var relation = VectorSearchBuilder.build(arguments, pos);
+        String alias = context.alias == null ? "vector_search" : ((Identifier) visit(context.alias)).getValue();
+        relation.setAlias(new TableName(null, alias));
+        relation.setColumnOutputNames(getColumnNames(context.columnAliases()));
+        return relation;
     }
 
     @Override

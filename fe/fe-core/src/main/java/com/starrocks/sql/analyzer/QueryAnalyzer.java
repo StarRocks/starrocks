@@ -97,6 +97,7 @@ import com.starrocks.sql.ast.TableRelation;
 import com.starrocks.sql.ast.UnionRelation;
 import com.starrocks.sql.ast.UpdateStmt;
 import com.starrocks.sql.ast.ValuesRelation;
+import com.starrocks.sql.ast.VectorSearchRelation;
 import com.starrocks.sql.ast.ViewRelation;
 import com.starrocks.sql.ast.expression.AnalyticExpr;
 import com.starrocks.sql.ast.expression.BinaryPredicate;
@@ -122,7 +123,9 @@ import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.sql.optimizer.dump.HiveMetaStoreTableDumpInfo;
 import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
+import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.NullType;
 import com.starrocks.type.Type;
@@ -690,6 +693,19 @@ public class QueryAnalyzer {
             //Record aliases at this level to prevent alias conflicts
             Set<TableName> aliasSet = new HashSet<>();
             Relation resolvedRelation = resolveTableRef(selectRelation.getRelation(), scope, aliasSet);
+            if (selectRelation.getRelation() instanceof VectorSearchRelation.Source source) {
+                if (!(resolvedRelation instanceof TableRelation table) || !table.getTable().isLanceTable()) {
+                    throw new SemanticException("VECTOR_SEARCH requires a Lance table", selectRelation.getPos());
+                }
+                Column vector = table.getTable().getColumn(source.getVectorColumn());
+                if (vector == null || !(vector.getType() instanceof ArrayType array)
+                        || !FloatType.FLOAT.equals(array.getItemType())) {
+                    throw new SemanticException("VECTOR_SEARCH requires an ARRAY<FLOAT> vector_column", source.getPos());
+                }
+                if (table.getTable().getColumn("_score") != null) {
+                    throw new SemanticException("VECTOR_SEARCH reserves the column name _score", selectRelation.getPos());
+                }
+            }
             if (resolvedRelation instanceof TableFunctionRelation) {
                 throw unsupportedException("Table function must be used with lateral join");
             }

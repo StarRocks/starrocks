@@ -44,6 +44,8 @@ struct LanceAnnSearch {
     std::string_view segment;
     std::vector<float> values;
     int32_t k;
+    int32_t nprobes = 0;
+    int32_t refine_factor = 0;
 };
 
 // Lance-owned adapter: neither Hive nor other connectors depend on the native reader.

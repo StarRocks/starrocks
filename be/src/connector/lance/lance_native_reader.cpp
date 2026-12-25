@@ -377,6 +377,8 @@ Status LanceNativeReader::_open_reader(const std::string& dataset_uri, const TCl
         query.values = ann->values.data();
         query.dimension = ann->values.size();
         query.k = ann->k;
+        query.nprobes = ann->nprobes;
+        query.refine_factor = ann->refine_factor;
         query.segments = &segment;
         query.segment_count = 1;
         if (ann->metric == "L2") {

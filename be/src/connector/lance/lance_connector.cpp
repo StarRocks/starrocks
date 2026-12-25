@@ -81,6 +81,13 @@ Status LanceDataSource::open(RuntimeState* state) {
         ann->metric = request.metric;
         ann->segment = _scan_range.lance_split_info;
         ann->k = request.candidate_k;
+        if ((request.__isset.nprobes && request.nprobes <= 0) ||
+            (request.__isset.refine_factor &&
+             (request.refine_factor <= 0 || request.refine_factor > std::numeric_limits<int32_t>::max() / ann->k))) {
+            return Status::InvalidArgument("Invalid Lance ANN search options");
+        }
+        if (request.__isset.nprobes) ann->nprobes = request.nprobes;
+        if (request.__isset.refine_factor) ann->refine_factor = request.refine_factor;
         ann->values.reserve(request.query_vector.size());
         for (double value : request.query_vector) {
             if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) {

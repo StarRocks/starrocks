@@ -1560,6 +1560,8 @@ struct TLanceAnnQuery {
     2: optional string metric
     3: optional list<double> query_vector
     4: optional i32 candidate_k
+    5: optional i32 nprobes
+    6: optional i32 refine_factor
 }
 
 struct THdfsScanNode {

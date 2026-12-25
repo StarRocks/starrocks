@@ -97,6 +97,7 @@ import com.starrocks.sql.ast.UserAuthOption;
 import com.starrocks.sql.ast.UserRef;
 import com.starrocks.sql.ast.UserVariable;
 import com.starrocks.sql.ast.ValuesRelation;
+import com.starrocks.sql.ast.VectorSearchRelation;
 import com.starrocks.sql.ast.ViewRelation;
 import com.starrocks.sql.ast.expression.AnalyticExpr;
 import com.starrocks.sql.ast.expression.AnalyticWindow;
@@ -659,9 +660,18 @@ public class AST2StringVisitor implements AstVisitorExtendInterface<String, Void
         return selectListString;
     }
 
+    protected String subquerySourceSql(SubqueryRelation node) {
+        if (node instanceof VectorSearchRelation search) {
+            return search.getReplayArguments().entrySet().stream()
+                    .map(arg -> arg.getKey() + " => " + visit(arg.getValue()))
+                    .collect(Collectors.joining(", ", "VECTOR_SEARCH(", ")"));
+        }
+        return "(" + visit(node.getQueryStatement()) + ")";
+    }
+
     @Override
     public String visitSubqueryRelation(SubqueryRelation node, Void context) {
-        StringBuilder sqlBuilder = new StringBuilder("(" + visit(node.getQueryStatement()) + ")");
+        StringBuilder sqlBuilder = new StringBuilder(subquerySourceSql(node));
 
         if (node.getAlias() != null) {
             sqlBuilder.append(" ").append(node.getAlias().getTbl());

@@ -98,6 +98,30 @@ ORDER BY score ASC LIMIT 10;
 
 该优化要求只有一个匹配的索引，且各分段无重叠地覆盖所选版本的所有 Fragment。如果查询包含过滤条件、多个排序键，向量列允许空值，或索引覆盖不完整，则执行普通扫描。升级 FE 前，请先将所有计算节点的原生读取器升级到支持向量检索的版本。
 
+### 使用 VECTOR_SEARCH
+
+`VECTOR_SEARCH` 返回源表的全部列和计算出的 `_score` 列。源表必须是 Lance 表，且不能包含名为 `_score` 的列。可以使用外层 `ORDER BY` 指定结果的显示顺序。
+
+```sql
+SELECT v.id, v._score
+FROM VECTOR_SEARCH(
+    table => 'lance_data.datasets.vectors',
+    vector_column => 'embedding',
+    query_vector => [1.0, 2.0],
+    metric => 'l2',
+    top_k => 10,
+    offset => 5,
+    candidate_k => 40,
+    options => '{"lance.nprobes":8,"lance.refine_factor":2}'
+) AS v
+ORDER BY v._score;
+```
+
+- 必须指定 `table`、`vector_column`、`query_vector`、`metric` 和 `top_k`。查询向量须为包含 1 到 4096 个数值的数组字面量，维度与 `ARRAY<FLOAT>` 列一致。`l2` 按欧氏距离的平方升序排列，`cosine` 和 `dot` 按相似度降序排列。
+- `offset` 默认为 0，表示在全局排序后跳过的行数，最终最多返回 `top_k` 行。`candidate_k` 默认为 `top_k + offset`，且不能小于该值，表示每个索引分段最多返回的候选行数。上例中，每个分段最多返回 40 行，查询最终返回全局排名第 6 到第 15 的行。
+- 可选的 JSON 字符串 `options` 仅对本次查询中的这次搜索生效。`lance.nprobes` 指定探测的分区数，`lance.refine_factor` 指定 SDK 重排候选行数的放大倍数。两者都必须为正整数，且仅在使用索引时生效。
+- 指定 `filter => id > 100` 等谓词后，StarRocks 从**全局**排名前 `candidate_k` 的行中筛选，再应用偏移和行数限制。被过滤掉的候选行不会补齐。如需先筛选再排序，请指定 `prefilter => TRUE`，此时使用常规扫描。外层 `WHERE` 仅筛选函数返回的行。
+
 ## 部署
 
 升级时，请先更新所有 BE 和 CN 的原生读取器，再升级 FE。旧版读取器会拒绝按 Fragment 拆分的 Scan Range。新版读取器仍可处理旧版 FE 下发的整表扫描。

@@ -46,6 +46,8 @@ public:
             segment = ann->segment;
             query = ann->values;
             k = ann->k;
+            nprobes = ann->nprobes;
+            refine_factor = ann->refine_factor;
         }
         return open_status;
     }
@@ -65,6 +67,8 @@ public:
     std::string segment;
     std::vector<float> query;
     int32_t k = 0;
+    int32_t nprobes = 0;
+    int32_t refine_factor = 0;
     Status open_status;
     Status read_status;
 
@@ -254,6 +258,8 @@ TEST_F(LanceConnectorTest, SearchesOneSegmentAtPinnedVersion) {
     query.__set_metric("L2");
     query.__set_query_vector({1.0, -2.0});
     query.__set_candidate_k(7);
+    query.__set_nprobes(8);
+    query.__set_refine_factor(2);
     _plan.hdfs_scan_node.__set_lance_ann_query(query);
     LanceDataSourceProvider provider(nullptr, _plan);
     for (const auto& split : {std::string(), std::string(8, '\0')}) {
@@ -270,8 +276,30 @@ TEST_F(LanceConnectorTest, SearchesOneSegmentAtPinnedVersion) {
     EXPECT_FALSE(_scanner->fragment_id.has_value());
     EXPECT_EQ(segment, _scanner->segment);
     EXPECT_EQ(7, _scanner->k);
+    EXPECT_EQ(8, _scanner->nprobes);
+    EXPECT_EQ(2, _scanner->refine_factor);
     EXPECT_EQ((std::vector<float>{1, -2}), _scanner->query);
     source->close(_state.get());
+}
+
+TEST_F(LanceConnectorTest, RejectsInvalidSearchOptionsBeforeOpeningReader) {
+    set_lance_table(LANCE_TEST_DATASET, 1);
+    _range.hdfs_scan_range.__set_lance_split_info("eecaa7bf-27d7-42ca-bcb4-b15b6951cacc");
+    TLanceAnnQuery query;
+    query.__set_vector_column("embedding");
+    query.__set_metric("L2");
+    query.__set_query_vector({1.0, -2.0});
+    query.__set_candidate_k(7);
+    for (int probes : {0, 8}) {
+        query.__set_nprobes(probes);
+        query.__set_refine_factor(probes == 0 ? 2 : -1);
+        _plan.hdfs_scan_node.__set_lance_ann_query(query);
+        LanceDataSourceProvider provider(nullptr, _plan);
+        auto source = provider.create_data_source(_range);
+        EXPECT_TRUE(source->open(_state.get()).is_invalid_argument());
+        EXPECT_EQ(nullptr, _scanner);
+        source->close(_state.get());
+    }
 }
 
 TEST_F(LanceConnectorTest, RejectsMissingTuple) {

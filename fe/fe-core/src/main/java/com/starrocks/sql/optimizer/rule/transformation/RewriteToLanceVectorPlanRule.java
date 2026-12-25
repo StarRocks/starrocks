@@ -84,8 +84,11 @@ public class RewriteToLanceVectorPlanRule extends TransformationRule {
             case COSINE_SIMILARITY -> "COSINE";
             case INNER_PRODUCT -> "DOT";
         };
+        var options = scan.getSearchOptions();
+        int rows = (int) (topN.getLimit() + topN.getOffset());
+        int candidates = options == null ? rows : Math.max(rows, options.candidateK());
         LanceAnnQuery query = LanceAnnQuery.select((LanceTable) scan.getTable(), column.getName(), distance,
-                values, (int) (topN.getLimit() + topN.getOffset()));
+                values, candidates, options == null ? 0 : options.nprobes(), options == null ? 0 : options.refineFactor());
         if (query == null) {
             return List.of();
         }

@@ -98,6 +98,30 @@ When `EXPLAIN` shows `Lance ANN`, each scan range searches one index segment for
 
 The optimization requires exactly one matching index whose segments cover every fragment in the selected version without overlap. Filters, additional sort keys, nullable vector columns and incomplete index coverage use a regular scan. Upgrade all workers to a native reader with vector search support before upgrading the FE.
 
+### Use VECTOR_SEARCH
+
+`VECTOR_SEARCH` returns the source columns and a computed `_score`. The source must be a Lance table without a column named `_score`. Use an outer `ORDER BY` to specify the display order.
+
+```sql
+SELECT v.id, v._score
+FROM VECTOR_SEARCH(
+    table => 'lance_data.datasets.vectors',
+    vector_column => 'embedding',
+    query_vector => [1.0, 2.0],
+    metric => 'l2',
+    top_k => 10,
+    offset => 5,
+    candidate_k => 40,
+    options => '{"lance.nprobes":8,"lance.refine_factor":2}'
+) AS v
+ORDER BY v._score;
+```
+
+- Specify `table`, `vector_column`, `query_vector`, `metric`, and `top_k`. Use a numeric array literal of 1 to 4096 elements matching the dimension of the `ARRAY<FLOAT>` column. Use `l2` for squared distance (lowest first), or `cosine` or `dot` for similarity (highest first).
+- `offset` defaults to zero. The query skips that many rows in the global ranking and returns up to `top_k` rows. `candidate_k` defaults to `top_k + offset` and cannot be smaller. It sets the maximum number of candidates per index segment. In the example, each segment returns up to 40 rows and the query returns ranks 6 through 15.
+- The optional JSON string `options` controls this search only. `lance.nprobes` sets the number of partitions to probe. `lance.refine_factor` scales the number of candidates the SDK reranks. Both require positive integers and apply only when the plan uses the index.
+- Pass a predicate such as `filter => id > 100` to filter the top `candidate_k` rows **globally** before applying the offset and limit. Discarded candidates are not replaced. Add `prefilter => TRUE` to evaluate the predicate before ranking using a regular scan. An outer `WHERE` applies to the rows returned by the function.
+
 ## Deployment
 
 When upgrading, update the native reader on all BEs and CNs before upgrading the FE. Older readers reject fragment ranges. An older FE can still send a whole-dataset scan to a newer reader.
