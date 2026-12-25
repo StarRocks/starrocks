@@ -34,7 +34,7 @@ SELECT id FROM lance_data.datasets.vectors WHERE id > 10 LIMIT 20;
 
 | プロパティ | 説明 |
 | --- | --- |
-| `lance.catalog.type` | Catalog の実装。デフォルトは `directory` です。`rest` は将来の対応用に予約されており、現在は拒否されます。 |
+| `lance.catalog.type` | Catalog の実装。デフォルトは `directory` です。Lance Namespace REST サービスを使用するには `rest` を指定します。 |
 | `lance.catalog.warehouse` | 必須。Lance データセットを含むローカル絶対パスまたはオブジェクトストレージ URI。 |
 | `lance.namespace.root_database` | Warehouse 直下のデータセットが属する SQL データベースのエイリアス。デフォルトは `default` です。 |
 | `lance.namespace.max_depth` | Warehouse のルートを基準とした Namespace の最大階層数。デフォルトは `32`、範囲は `1`～`128` です。 |
@@ -59,6 +59,31 @@ SELECT * FROM lance_data.`team$project`.events LIMIT 10;
 StarRocks は各ディレクトリ名を UTF-8 でパーセントエンコードし、ASCII 英数字と `-._~` はそのまま保持します。そのため、`team$project` という名前の単一のディレクトリはデータベース `team%24project` に対応します。`SHOW DATABASES` が返す名前を使用してください。
 
 Namespace の検出時、Connector はディレクトリへのシンボリックリンクをスキップし、`.lance` データセットの内部は探索しません。エンコード後のデータベース名は最大 256 文字です。上限を超えた場合、Namespace 名が大文字と小文字の違いだけで区別される場合、またはルートデータベースの別名と競合する場合はエラーになります。
+
+## Lance Namespace REST Catalog の使用
+
+信頼できる Lance Namespace サービスの HTTP または HTTPS ベース URI を `lance.rest.uri` に指定します。オプションの `lance.rest.token` には `Bearer ` プレフィックスを除いたトークンを指定します。トークンの使用には HTTPS が必要です。FE はこのトークンを Namespace サービスへのリクエストにのみ使用します。FE とワーカーノードには別途ストレージへのアクセスを設定してください。
+
+```sql
+CREATE EXTERNAL CATALOG lance_rest
+PROPERTIES (
+    "type" = "lance",
+    "lance.catalog.type" = "rest",
+    "lance.rest.uri" = "https://namespace.example.org",
+    "lance.rest.token" = "<bearer-token>",
+    "lance.namespace.root" = "tenant",
+    "lance.catalog.warehouse" = "s3://example-bucket/datasets/",
+    "aws.s3.use_aws_sdk_default_behavior" = "true"
+);
+
+SHOW DATABASES FROM lance_rest;
+SHOW TABLES FROM lance_rest.`team$project`;
+SELECT * FROM lance_rest.`team$project`.events LIMIT 10;
+```
+
+`lance.namespace.root` で起点となる Namespace を指定し、階層を `$` で区切ります。省略するとサービスのルートが使用されます。この例では `tenant/team/project` は SQL データベース `team$project` に対応します。ルートデータベースの別名と検出上限は選択した Namespace を基準に適用されます。REST の区切り文字 `$` を含む名前はサポートされません。
+
+サービスは Namespace 一覧、テーブル一覧、およびテーブルの詳細情報を提供する必要があります。データセットは `lance.catalog.warehouse` の配下に配置します。宣言のみのテーブル、サービスがバージョンを管理するテーブル、ストレージオプションを含む応答は拒否されます。サービスがバージョンを返した場合はそのバージョンを使用し、省略した場合はスキーマの読み取り時にバージョンを固定します。
 
 ## Azure Data Lake Storage Gen2
 

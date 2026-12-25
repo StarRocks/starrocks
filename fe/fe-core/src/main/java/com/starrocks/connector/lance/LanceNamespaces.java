@@ -39,17 +39,17 @@ final class LanceNamespaces {
     }
 
     private final Namespace root;
-    private final LanceDirectoryCatalog directory;
+    private final LanceCatalog catalog;
     private final Supplier<Configuration> hadoopConf;
     private final int maxDepth;
     private final int maxCount;
     private final Map<Namespace, Optional<Map<String, Namespace>>> children = new HashMap<>();
     private int count;
 
-    LanceNamespaces(String rootDatabase, String warehouse, Map<String, String> properties,
-                    LanceDirectoryCatalog directory, CloudConfiguration cloud) {
-        this.root = new Namespace(rootDatabase, warehouse, 0);
-        this.directory = directory;
+    LanceNamespaces(String rootDatabase, String rootLocation, Map<String, String> properties,
+                    LanceCatalog catalog, CloudConfiguration cloud) {
+        this.root = new Namespace(rootDatabase, rootLocation, 0);
+        this.catalog = catalog;
         this.hadoopConf = Suppliers.memoize(() -> new HdfsEnvironment(cloud).getConfiguration());
         maxDepth = limit(properties, "lance.namespace.max_depth", 32, 128);
         maxCount = limit(properties, "lance.namespace.max_count", 10000, 100000);
@@ -89,7 +89,7 @@ final class LanceNamespaces {
         if (root.database().equalsIgnoreCase(database)) {
             return root;
         }
-        // Only follow canonical keys returned by the filesystem. Never decode a SQL identifier into a path.
+        // Only follow canonical keys returned by the catalog. Never decode a SQL identifier into a path.
         Namespace current = root;
         for (String component : database.split("\\$", -1)) {
             if (component.isEmpty()) {
@@ -104,7 +104,7 @@ final class LanceNamespaces {
     }
 
     private Optional<Map<String, Namespace>> listChildren(Namespace parent) {
-        return directory.listNamespaces(parent.location(), hadoopConf, maxCount - count)
+        return catalog.listNamespaces(parent.location(), hadoopConf, maxCount - count)
                 .map(entries -> indexChildren(parent, entries));
     }
 
