@@ -59,7 +59,8 @@ private:
                                  bool* ann_is_diskann = nullptr, std::vector<float>* decoded_query_vector = nullptr);
     StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> _evaluate(RuntimeState* runtime_state,
                                                                    bool require_exact = false);
-    StatusOr<std::shared_ptr<paimon::ScoredGlobalIndexResult>> _evaluate_vector(RuntimeState* runtime_state);
+    struct AnnSearchResult;
+    StatusOr<AnnSearchResult> _evaluate_vector(RuntimeState* runtime_state);
     Status _emit_result(Slice bytes, ChunkPtr* chunk);
     Status _open_vector_reader(RuntimeState* runtime_state);
 

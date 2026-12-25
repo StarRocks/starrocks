@@ -190,6 +190,11 @@ struct PaimonGlobalIndexOperation {
     RuntimeState* runtime_state = nullptr;
 };
 
+struct PaimonGlobalIndexScanner::AnnSearchResult {
+    std::shared_ptr<paimon::ScoredGlobalIndexResult> hits;
+    std::shared_ptr<const paimon_global_index::AnnCandidateRanges> membership;
+};
+
 PaimonGlobalIndexScanner::PaimonGlobalIndexScanner() = default;
 PaimonGlobalIndexScanner::~PaimonGlobalIndexScanner() = default;
 
@@ -312,9 +317,9 @@ Status PaimonGlobalIndexScanner::do_get_next(RuntimeState* runtime_state, ChunkP
         ASSIGN_OR_RETURN(auto result, std::move(evaluated));
         const int64_t serialize_start_ns = monotonic_nanos();
         auto serialized = paimon_global_index::serialize_ann_result(
-                result, request.vector.k, range.range_from, range.range_to,
+                result.hits, request.vector.k, range.range_from, range.range_to,
                 request.vector.metric_type == TPaimonVectorMetricType::INNER_PRODUCT, request.result_bytes_limit,
-                [&] { return check_query_state(runtime_state); });
+                [&] { return check_query_state(runtime_state); }, result.membership.get());
         _serialize_ns = monotonic_nanos() - serialize_start_ns;
         ASSIGN_OR_RETURN(auto bytes, std::move(serialized));
         _serialized_bytes = bytes.size();
@@ -523,7 +528,7 @@ Status PaimonGlobalIndexScanner::_parse_request(const TPaimonGlobalIndexScanRang
     return Status::OK();
 }
 
-StatusOr<std::shared_ptr<paimon::ScoredGlobalIndexResult>> PaimonGlobalIndexScanner::_evaluate_vector(
+StatusOr<PaimonGlobalIndexScanner::AnnSearchResult> PaimonGlobalIndexScanner::_evaluate_vector(
         RuntimeState* runtime_state) {
     RETURN_IF_ERROR(check_query_state(runtime_state));
     const auto& scan_range = _scanner_ctx->scan_range->paimon_global_index_scan_range;
@@ -547,10 +552,10 @@ StatusOr<std::shared_ptr<paimon::ScoredGlobalIndexResult>> PaimonGlobalIndexScan
             RETURN_IF_ERROR(candidates->add(id));
         }
         if (candidates->empty()) {
-            return std::shared_ptr<paimon::ScoredGlobalIndexResult>(
-                    std::allocate_shared<paimon::BitmapScoredGlobalIndexResult>(
-                            PaimonQueryAllocator<paimon::BitmapScoredGlobalIndexResult>(tracker),
-                            paimon::RoaringBitmap64(), std::vector<float>()));
+            auto empty = std::allocate_shared<paimon::BitmapScoredGlobalIndexResult>(
+                    PaimonQueryAllocator<paimon::BitmapScoredGlobalIndexResult>(tracker), paimon::RoaringBitmap64(),
+                    std::vector<float>());
+            return AnnSearchResult{std::move(empty), std::move(candidates)};
         }
         membership = std::move(candidates);
         cancel_state =
@@ -608,28 +613,7 @@ StatusOr<std::shared_ptr<paimon::ScoredGlobalIndexResult>> PaimonGlobalIndexScan
         return cancel_state->status.ok() ? Status::Cancelled("Paimon ANN search stopped") : cancel_state->status;
     }
     if (!result.ok()) return paimon_error("ANN vector search", result.status());
-    if (membership != nullptr && result.value() != nullptr) {
-        auto iterator = result.value()->CreateScoredIterator();
-        if (!iterator.ok()) return paimon_error("ANN filtered result iteration", iterator.status());
-        if (iterator.value() == nullptr) return Status::InternalError("Null filtered ANN scored iterator");
-        int32_t count = 0;
-        while (iterator.value()->HasNext()) {
-            RETURN_IF_ERROR(check_query_state(runtime_state));
-            if (++count > k || !membership->allows_local(iterator.value()->NextWithScore().first, scan_range.range_from,
-                                                         scan_range.range_to)) {
-                return Status::InternalError("ANN provider returned a row outside the scalar candidates");
-            }
-        }
-        // A filtered graph search can succeed with too few hits. Reject the shard before its bitmap
-        // discards candidates that the final Top-N cannot recover.
-        const auto expected = std::min<uint64_t>(k, membership->count());
-        if (static_cast<uint64_t>(count) < expected) {
-            return Status::NotSupported(
-                    fmt::format("Filtered Paimon ANN returned {} hits, expected {} (k={}, eligible={})", count,
-                                expected, k, membership->count()));
-        }
-    }
-    return std::move(result).value();
+    return AnnSearchResult{std::move(result).value(), std::move(membership)};
 }
 
 StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> PaimonGlobalIndexScanner::_evaluate(RuntimeState* runtime_state,
