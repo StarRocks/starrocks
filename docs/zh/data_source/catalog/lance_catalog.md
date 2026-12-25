@@ -139,6 +139,17 @@ SHOW INDEX FROM lance_data.datasets.vectors;
 
 每行显示一个逻辑索引的名称、列和类型。`Comment` 列显示该索引的物理 Segment 数量。没有用户索引时返回空结果。要判断查询是否使用了索引，请查看执行计划。
 
+## 按版本或标签查询
+
+使用 `FOR VERSION AS OF` 指定正整数版本号或区分大小写的标签。StarRocks 从所选快照读取 Schema 和数据。以下示例分别读取版本 3 和标签 `stable` 指向的版本。
+
+```sql
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 3;
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'stable';
+```
+
+同一条查询中，未指定版本的同一张表使用相同的最新快照，每个标签也只解析一次。您可以在同一条查询中关联同一张表的不同版本。标签或版本不存在时，查询会失败。暂不支持按时间戳或版本范围查询。
+
 ## 部署
 
 Lance **默认关闭**。请在受支持的 Linux 主机上构建并部署启用了 Lance 的 FE 和 BE/CN 安装包：

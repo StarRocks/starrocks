@@ -99,4 +99,9 @@ final class LanceRestCatalog extends LanceCatalog {
             return invoke(true, "describeTable", connection, namespace, table, warehouse, options);
         }
     }
+
+    @Override
+    String describeTable(String namespace, String options, String table, String version, String tag) {
+        throw new StarRocksConnectorException("Lance REST catalog does not support FOR VERSION AS OF");
+    }
 }

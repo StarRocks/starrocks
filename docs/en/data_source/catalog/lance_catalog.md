@@ -139,6 +139,17 @@ SHOW INDEX FROM lance_data.datasets.vectors;
 
 Each row shows the index name, columns, type, and the number of physical segments in `Comment`. Multiple segments of one index share a row. An empty result means that there are no user indexes. Use the query plan to check whether a scan uses an index.
 
+## Read a version or tag
+
+Use `FOR VERSION AS OF` with a positive integer version or a case-sensitive tag. StarRocks reads both the schema and the data from the selected snapshot. For example, the following queries read version 3 and the version named by the tag `stable`.
+
+```sql
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 3;
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'stable';
+```
+
+Each query pins the latest version once per table and resolves each requested tag once. You can join different versions of the same table in one query. A missing tag or version fails the query. Timestamp and version range queries are unsupported.
+
 ## Deployment
 
 Lance is **disabled by default**. Build and deploy Lance-enabled FE and BE/CN packages on supported Linux hosts:

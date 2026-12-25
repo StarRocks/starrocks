@@ -16,6 +16,10 @@ package com.starrocks.connector.lance;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.connector.ConnectorTableVersion;
+import com.starrocks.connector.PointerType;
+import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
@@ -252,6 +256,33 @@ public class LanceMetadataTest {
 
     private static String description(long version) {
         return "{\"location\":\"/tmp/warehouse/Users.lance\",\"version\":" + version + ",\"schema\":" + SCHEMA + "}";
+    }
+
+    @Test
+    public void testVersionsAndMovedTagsStayPinnedPerQuery() {
+        LanceDirectoryCatalog directory = org.mockito.Mockito.mock(LanceDirectoryCatalog.class);
+        var properties = java.util.Map.of("lance.catalog.warehouse", "/tmp/warehouse");
+        org.mockito.Mockito.when(directory.listTables("/tmp/warehouse", "{}")).thenReturn("[\"Users\"]");
+        org.mockito.Mockito.when(directory.describeTable("/tmp/warehouse", "{}", "Users", null, "4"))
+                .thenReturn(description(5), description(6));
+        org.mockito.Mockito.when(directory.describeTable("/tmp/warehouse", "{}", "Users", "4", null))
+                .thenReturn(description(4));
+        var tag = new ConnectorTableVersion(PointerType.VERSION, ConstantOperator.createVarchar("4"));
+        var version = new ConnectorTableVersion(PointerType.VERSION, ConstantOperator.createBigint(4));
+        LanceMetadata query = new LanceMetadata("catalog", properties, directory);
+        LanceTable first = (LanceTable) query.getTableAtVersion(null, "default", "users", tag);
+        Assertions.assertEquals(5, first.getDatasetVersion());
+        Assertions.assertSame(first, query.getTableAtVersion(null, "default", "USERS", tag));
+        LanceTable historical = (LanceTable) query.getTableAtVersion(null, "default", "Users", version);
+        Assertions.assertEquals(4, historical.getDatasetVersion());
+        Assertions.assertNotEquals(first.getId(), historical.getId());
+        LanceMetadata next = new LanceMetadata("catalog", properties, directory);
+        Assertions.assertEquals(6, ((LanceTable) next.getTableAtVersion(null, "default", "Users", tag)).getDatasetVersion());
+        for (ConstantOperator value : List.of(ConstantOperator.createBigint(0), ConstantOperator.createBigint(-1),
+                ConstantOperator.createVarchar(""), ConstantOperator.createNull(BIGINT))) {
+            Assertions.assertThrows(StarRocksConnectorException.class, () -> query.getTableAtVersion(
+                    null, "default", "Users", new ConnectorTableVersion(PointerType.VERSION, value)));
+        }
     }
 
     private static final String SCHEMA = """

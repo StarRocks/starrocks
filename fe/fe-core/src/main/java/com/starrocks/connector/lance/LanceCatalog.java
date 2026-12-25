@@ -81,6 +81,8 @@ abstract class LanceCatalog {
 
     abstract String describeTable(String location, String options, String table);
 
+    abstract String describeTable(String location, String options, String table, String version, String tag);
+
     List<LanceIndex> listIndexes(String uri, String options, long version) {
         try (var ignored = Tracers.watchScope(Tracers.Module.EXTERNAL, "Lance.listIndexes")) {
             String result = invoke(false, "listIndexes", uri, options, Long.toString(version));
