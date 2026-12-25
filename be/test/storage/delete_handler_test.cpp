@@ -37,6 +37,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -62,11 +63,32 @@ namespace starrocks {
 static StorageEngine* k_engine = nullptr;
 static MemTracker* k_metadata_mem_tracker = nullptr;
 static MemTracker* k_schema_change_mem_tracker = nullptr;
-static std::string k_default_storage_root_path = "";
+class DeleteHandlerTestConfig {
+public:
+    ~DeleteHandlerTestConfig() {
+        config::storage_root_path = _storage_root_path;
+        config::tablet_map_shard_size = _tablet_map_shard_size;
+        config::txn_map_shard_size = _txn_map_shard_size;
+        config::txn_shard_size = _txn_shard_size;
+        config::mem_limit = _mem_limit;
+        config::min_file_descriptor_number = _min_file_descriptor_number;
+    }
+
+private:
+    const decltype(config::storage_root_path) _storage_root_path = config::storage_root_path;
+    const decltype(config::tablet_map_shard_size) _tablet_map_shard_size = config::tablet_map_shard_size;
+    const decltype(config::txn_map_shard_size) _txn_map_shard_size = config::txn_map_shard_size;
+    const decltype(config::txn_shard_size) _txn_shard_size = config::txn_shard_size;
+    const decltype(config::mem_limit) _mem_limit = config::mem_limit;
+    const decltype(config::min_file_descriptor_number) _min_file_descriptor_number = config::min_file_descriptor_number;
+};
+
+// Both suites create their own engine, so capture fresh values at each suite boundary.
+static std::optional<DeleteHandlerTestConfig> k_engine_config;
 
 static void set_up(const std::string& sub_path) {
+    k_engine_config.emplace();
     config::mem_limit = "10g";
-    k_default_storage_root_path = config::storage_root_path;
     config::storage_root_path = std::filesystem::current_path().string() + "/" + sub_path;
     fs::remove_all(config::storage_root_path);
     fs::remove_all(string(getenv("STARROCKS_HOME")) + UNUSED_PREFIX);
@@ -99,7 +121,7 @@ static void tear_down(const std::string& sub_path) {
     }
     delete k_metadata_mem_tracker;
     delete k_schema_change_mem_tracker;
-    config::storage_root_path = k_default_storage_root_path;
+    k_engine_config.reset();
 }
 
 void set_scalar_type(TColumn* tcolumn, TPrimitiveType::type type) {
