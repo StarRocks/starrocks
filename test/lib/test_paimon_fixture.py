@@ -66,6 +66,20 @@ class PaimonReaderTest(unittest.TestCase):
         self.assertEqual([call.args[0] for call in client.execute_sql.call_args_list[-2:]],
                          ["SET enable_profile = false", "SET enable_async_profile = true"])
 
+    def test_native_profile_failure_shows_the_profile(self):
+        client = self.client
+
+        def results(profile):
+            return [{"status": True, "result": [(False, True)]},
+                    {"status": True}, {"status": True}, {"status": True},
+                    {"status": True, "result": [("query-1",)]}, {"status": True, "result": [(profile,)]},
+                    {"status": True}, {"status": True}]
+        client.execute_sql.side_effect = results("  - PaimonNativeReader: 1ms")
+        client.assert_paimon_native_profile("select * from t")
+        client.execute_sql.side_effect = results("  - MissingInstanceIds: instance-1")
+        with self.assertRaisesRegex(AssertionError, "query-1(.|\\n)*MissingInstanceIds: instance-1"):
+            client.assert_paimon_native_profile("select * from t")
+
 
 if __name__ == "__main__":
     unittest.main()
