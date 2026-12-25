@@ -146,6 +146,11 @@ public interface ConnectorMetadata {
         return null;
     }
 
+    /** Resolve a table and its read schema together, before the analyzer binds columns. */
+    default Table getTableAtVersion(ConnectContext context, String dbName, String tblName, ConnectorTableVersion version) {
+        throw new UnsupportedOperationException("Versioned schema lookup is not supported");
+    }
+
     /**
      * Lazily fetch the table comment when a caller really needs it
      * (e.g. information_schema.tables). Default implementation returns
