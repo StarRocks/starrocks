@@ -16,14 +16,13 @@
 
 #include <fmt/format.h>
 #include <gtest/gtest.h>
-#include <sys/stat.h>
 #include <unistd.h>
-#include <utime.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <ctime>
+#include <initializer_list>
 #include <optional>
 #include <set>
 #include <string>
@@ -47,6 +46,7 @@
 #include "storage/lake/tablet_metadata.h"
 #include "storage/lake/txn_log.h"
 #include "storage/lake/vacuum_full.h"
+#include "storage/lake/vacuum_test_util.h"
 #include "test_util.h"
 
 #if defined(ADDRESS_SANITIZER)
@@ -116,7 +116,7 @@ public:
 
     void SetUp() override {
         clear_and_init_test_dir();
-        config::lake_vacuum_min_batch_delete_size = GetParam().min_batch_size;
+        _batch_size.emplace(&config::lake_vacuum_min_batch_delete_size, GetParam().min_batch_size);
     }
 
     void TearDown() override {
@@ -126,6 +126,7 @@ public:
     }
 
 protected:
+    std::optional<ConfigResetGuard<int64_t>> _batch_size;
     constexpr static const char* const kTestDir = "./lake_vacuum_test";
 
     void remove_tablet_aliases() {
@@ -142,15 +143,12 @@ protected:
         ASSERT_OK(f->close());
     }
 
-    void set_data_file_mtime(const std::string& name, std::time_t mtime) {
-        auto path = join_path(join_path(kTestDir, kSegmentDirectoryName), name);
-        struct utimbuf times {
-            mtime, mtime
-        };
-        ASSERT_EQ(0, ::utime(path.c_str(), &times));
-        struct stat st {};
-        ASSERT_EQ(0, ::stat(path.c_str(), &st));
-        ASSERT_EQ(mtime, st.st_mtime);
+    void create_gc_data_files(std::initializer_list<std::string> names) {
+        const auto data_dir = join_path(kTestDir, kSegmentDirectoryName);
+        for (const auto& name : names) {
+            ASSERT_NO_FATAL_FAILURE(create_data_file(name));
+            ASSERT_NO_FATAL_FAILURE(set_vacuum_test_file_mtime(join_path(data_dir, name)));
+        }
     }
 
     bool file_exist(const std::string& name) {
@@ -680,10 +678,10 @@ TEST_P(LakeVacuumTest, test_vacuum_1) {
 // Check that vacuum_full cleans up the expected metadata files
 // NOLINTNEXTLINE
 TEST_P(LakeVacuumTest, test_vacuum_full) {
-    create_data_file("0000000000000001_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat");
-    create_data_file("0000000000000001_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat");
-    create_data_file("000000000000FFFF_a542f95a-bff5-48a7-a3a7-2ed05691b58c.dat");
-    create_data_file("0000000000000002_a542ff5a-bff5-48a7-a3a7-2ed05691b58c.dat");
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({"0000000000000001_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat",
+                                                  "0000000000000001_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat",
+                                                  "000000000000FFFF_a542f95a-bff5-48a7-a3a7-2ed05691b58c.dat",
+                                                  "0000000000000002_a542ff5a-bff5-48a7-a3a7-2ed05691b58c.dat"}));
 
     VacuumFullRequest request;
     request.set_partition_id(1);
@@ -799,12 +797,7 @@ TEST_P(LakeVacuumTest, test_vacuum_full_reclaims_orphan_lcrm) {
     const std::string orphan_lcrm = "0000000000000002_a542395a-bff5-48a7-a3a7-2ed05691b58c.lcrm";
     // txn 0xFFFF >= min_active(10) -> in-flight, protected.
     const std::string inflight_lcrm = "000000000000FFFF_bff53950-a542-48a7-a3a7-2ed05691b58c.lcrm";
-    create_data_file(orphan_lcrm);
-    create_data_file(inflight_lcrm);
-    // Both files must pass the age filter so only the transaction ID protects the in-flight file.
-    const auto mtime = std::time(nullptr) - 60;
-    ASSERT_NO_FATAL_FAILURE(set_data_file_mtime(orphan_lcrm, mtime));
-    ASSERT_NO_FATAL_FAILURE(set_data_file_mtime(inflight_lcrm, mtime));
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({orphan_lcrm, inflight_lcrm}));
 
     // A retained metadata (version above max_check_version) that references neither
     // .lcrm -- metadata never references .lcrm, so check_reference_files protects
@@ -888,10 +881,10 @@ TEST_P(LakeVacuumTest, test_vacuum_full_with_initial_meta_no_failure) {
 
 // NOLINTNEXTLINE
 TEST_P(LakeVacuumTest, test_vacuum_full_with_bundle) {
-    create_data_file("0000000000000005_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat");
-    create_data_file("0000000000000005_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat");
-    create_data_file("0000000000000004_a542f95a-bff5-48a7-a3a7-2ed05691b58c.dat");
-    create_data_file("0000000000000004_a542ff5a-bff5-48a7-a3a7-2ed05691b58c.dat");
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({"0000000000000005_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat",
+                                                  "0000000000000005_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat",
+                                                  "0000000000000004_a542f95a-bff5-48a7-a3a7-2ed05691b58c.dat",
+                                                  "0000000000000004_a542ff5a-bff5-48a7-a3a7-2ed05691b58c.dat"}));
 
     VacuumFullRequest request;
     request.set_partition_id(1);
@@ -3413,10 +3406,10 @@ TEST_P(LakeVacuumTest, test_datafile_gc) {
     ASSERT_OK(f->append("111"));
     ASSERT_OK(f->close());
 
-    create_data_file("00000000000259e4_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat");
-    create_data_file("00000000000259e4_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat");
-    create_data_file("0000000000011111_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst");
-    create_data_file("0000000000022222_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst");
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({"00000000000259e4_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat",
+                                                  "00000000000259e4_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat",
+                                                  "0000000000011111_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst",
+                                                  "0000000000022222_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst"}));
 
     ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
         {
@@ -3503,10 +3496,10 @@ TEST_P(LakeVacuumTest, test_datafile_gc_with_bundle_metadata) {
     ASSERT_OK(f->append("111"));
     ASSERT_OK(f->close());
 
-    create_data_file("00000000000259e4_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat");
-    create_data_file("00000000000259e4_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat");
-    create_data_file("0000000000011111_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst");
-    create_data_file("0000000000022222_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst");
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({"00000000000259e4_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat",
+                                                  "00000000000259e4_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat",
+                                                  "0000000000011111_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst",
+                                                  "0000000000022222_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst"}));
 
     TabletSchemaPB schema_pb1;
     {
@@ -5171,11 +5164,11 @@ TEST_P(LakeVacuumTest, test_delete_tablets_vi_files) {
 // Test: find_orphan_data_files protects .vi files referenced by segment_metas
 // NOLINTNEXTLINE
 TEST_P(LakeVacuumTest, test_find_orphan_vi_files) {
-    // Referenced segment and its .vi file
-    create_data_file("00000000000d59e4_aaaa1111-1111-1111-1111-111111111111.dat");
-    create_data_file("00000000000d59e4_aaaa1111-1111-1111-1111-111111111111_5300_500.vi");
-    // Orphan .vi file (not tracked in any segment_metas)
-    create_data_file("00000000000d59e4_aaaa1111-1111-1111-1111-111111111111_5300_999.vi");
+    // Referenced segment, its .vi file and an untracked .vi file
+    ASSERT_NO_FATAL_FAILURE(
+            create_gc_data_files({"00000000000d59e4_aaaa1111-1111-1111-1111-111111111111.dat",
+                                  "00000000000d59e4_aaaa1111-1111-1111-1111-111111111111_5300_500.vi",
+                                  "00000000000d59e4_aaaa1111-1111-1111-1111-111111111111_5300_999.vi"}));
 
     ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
         {
@@ -5225,10 +5218,10 @@ TEST_P(LakeVacuumTest, test_find_orphan_vi_files) {
 // referenced; naming it by uid 0 would leave the live .vi unprotected and delete it.
 // NOLINTNEXTLINE
 TEST_P(LakeVacuumTest, test_find_orphan_vi_files_keeps_legacy_segment_vi) {
-    create_data_file("00000000000d69e4_aaaa1111-1111-1111-1111-111111111111.dat");
-    create_data_file("00000000000d69e4_aaaa1111-1111-1111-1111-111111111111_500.vi");
-    // Orphan .vi file (not tracked in any segment_metas)
-    create_data_file("00000000000d69e4_aaaa1111-1111-1111-1111-111111111111_999.vi");
+    // The _999.vi file is untracked. Keep all three files eligible for the age check.
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({"00000000000d69e4_aaaa1111-1111-1111-1111-111111111111.dat",
+                                                  "00000000000d69e4_aaaa1111-1111-1111-1111-111111111111_500.vi",
+                                                  "00000000000d69e4_aaaa1111-1111-1111-1111-111111111111_999.vi"}));
 
     ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
         {
@@ -5489,8 +5482,7 @@ TEST_P(LakeVacuumTest, idg_idx_files_referenced_by_metadata_are_kept) {
 TEST_P(LakeVacuumTest, idg_idx_files_unreferenced_are_orphaned) {
     const std::string live_idx = "0000000000abc010_idg_live.idx";
     const std::string stranded_idx = "0000000000abc011_idg_stranded.idx";
-    create_data_file(live_idx);
-    create_data_file(stranded_idx);
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({live_idx, stranded_idx}));
 
     auto live = std::make_shared<TabletMetadataPB>();
     live->set_id(8002);
@@ -5517,9 +5509,7 @@ TEST_P(LakeVacuumTest, idg_idx_files_unreferenced_are_orphaned) {
 // same compaction.
 TEST_P(LakeVacuumTest, lcrm_files_unreferenced_are_orphaned) {
     const std::string orphan_lcrm = "0000000000abc020_a542395a-bff5-48a7-a3a7-2ed05691b58c.lcrm";
-    create_data_file(orphan_lcrm);
-    // Old enough for a zero-second cutoff, but still within the one-hour protection window.
-    ASSERT_NO_FATAL_FAILURE(set_data_file_mtime(orphan_lcrm, std::time(nullptr) - 60));
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({orphan_lcrm}));
 
     // Safety: within the expire window an .lcrm is never a candidate, even when it is
     // unreferenced -- an in-flight compaction's mapper must survive until publish.
