@@ -52,10 +52,10 @@ alter table t drop column w;
 [UC]function: wait_alter_table_finish()
 insert into t values (1, 0.29, 'a', 7), (2, 1.238, 'bc', -3);
 -- Once, after the setup: let the other FE replay the CREATE, the schema change and the load.
-other_fe: sync;
-other_fe: [ORDER]select k, mv_d_trunc, mv_s_x, mv_c_inc from mv_expr [_SYNC_MV_] order by k;
+observer: sync;
+observer: [ORDER]select k, mv_d_trunc, mv_s_x, mv_c_inc from mv_expr [_SYNC_MV_] order by k;
 [ORDER]select k, mv_d_trunc, mv_s_x, mv_c_inc from mv_expr [_SYNC_MV_] order by k;
-other_fe: show materialized views like 'mv_expr';
+observer: show materialized views like 'mv_expr';
 show materialized views like 'mv_expr';
 
 CLEANUP {
