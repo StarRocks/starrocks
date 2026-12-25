@@ -391,6 +391,7 @@ if (WITH_CONNECTOR_LANCE)
     ADD_BE_LIB(ConnectorLance
             lance/lance_connector.cpp
             lance/lance_native_reader.cpp
+            lance/lance_runtime_filter.cpp
     )
 
     target_link_libraries(ConnectorLance PUBLIC

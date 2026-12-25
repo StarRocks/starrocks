@@ -75,6 +75,17 @@ Status LanceDataSource::open(RuntimeState* state) {
     TEST_SYNC_POINT_CALLBACK("LanceDataSource::open:scanner", &_scanner);
     std::string_view filter;
     if (hdfs_scan_node.__isset.lance_filter) filter = hdfs_scan_node.lance_filter;
+    // Snapshot only filters already available at open. Never mark a runtime filter as consumed:
+    // the reader can ignore the hint and late arrivals still need the ordinary probe.
+    std::string combined;
+    if (state->enable_join_runtime_filter_pushdown() && _read_limit < 0 && lance_table->lance_dataset_version() > 0) {
+        SCOPED_RAW_TIMER(&_filter_time_ns);
+        combined = _snapshot_runtime_filters();
+        if (!combined.empty()) {
+            if (!filter.empty()) combined = "(" + std::string(filter) + ") AND (" + combined + ")";
+            filter = combined;
+        }
+    }
     RETURN_IF_ERROR(_scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud, filter));
     return Status::OK();
 }

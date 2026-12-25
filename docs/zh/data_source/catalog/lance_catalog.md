@@ -88,6 +88,12 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 
 当 FE 发送过滤条件时，`EXPLAIN VERBOSE` 显示 `LANCE FILTER: requested`。原生过滤需要 StarRocksLance 0.1.4。使用 0.1.2 时，BE 在解码后计算完整谓词。
 
+### Join 运行时过滤
+
+启用 `enable_join_runtime_filter_push_down` 后，BE 打开已固定数据集版本的 Lance 扫描时，可以将此时已就绪的 Join 过滤条件与 FE 下发的谓词合并。BE 不等待尚未到达的过滤条件。扫描已下推行数限制时，跳过此优化。
+
+布尔列和整数列上较小的精确值集合可以转换为 `IN` 条件。对于广播和复制 Join，完整的位图过滤器可提供精确值，Bloom Filter 仅提供整数上下界。上文的常量范围限制同样适用。即使原生 Reader 无法应用这些条件，StarRocks 仍会执行原始谓词和 Join 运行时过滤。
+
 ## 部署
 
 Lance **默认关闭**。请在受支持的 Linux 主机上构建并部署启用了 Lance 的 FE 和 BE/CN 安装包：

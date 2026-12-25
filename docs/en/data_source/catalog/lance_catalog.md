@@ -88,6 +88,12 @@ Eligible predicates include `IS NULL` and `IS NOT NULL` on top-level scalar colu
 
 `EXPLAIN VERBOSE` shows `LANCE FILTER: requested` when the FE sends a filter. Native filtering requires StarRocksLance 0.1.4. With 0.1.2, the BE evaluates the full predicate after decoding.
 
+### Join runtime filters
+
+When `enable_join_runtime_filter_push_down` is enabled, a BE can combine the FE filter with join filters available when it opens a pinned Lance scan. It does not wait for late filters. A scan with a pushed limit skips this optimization.
+
+Small exact sets on Boolean and integer columns can become `IN` conditions. For broadcast and replicated joins, a complete bitset can supply the values. A Bloom filter can supply only integer bounds. The literal ranges above also apply to join filters. StarRocks keeps the original predicates and join filters active, including when the native reader cannot apply the hint.
+
 ## Deployment
 
 Lance is **disabled by default**. Build and deploy Lance-enabled FE and BE/CN packages on supported Linux hosts:
