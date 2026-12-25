@@ -14,6 +14,8 @@
 
 package com.starrocks.connector.iceberg;
 
+import java.util.Locale;
+
 public enum IcebergPartitionTransform {
     YEAR,
     MONTH,
@@ -27,7 +29,7 @@ public enum IcebergPartitionTransform {
     public static IcebergPartitionTransform fromString(String partitionTransform) {
         partitionTransform = partitionTransform.replaceAll("\\[.*\\]$", "");
         try {
-            return IcebergPartitionTransform.valueOf(partitionTransform.toUpperCase());
+            return IcebergPartitionTransform.valueOf(partitionTransform.toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             return UNKNOWN;
         }
