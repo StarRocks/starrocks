@@ -16,6 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -29,7 +30,7 @@ import run_dw_lanes as runner
 
 
 class DispatchTests(unittest.TestCase):
-    def dispatch(self, target="starrocks_dw_test", **env):
+    def dispatch(self, target="starrocks_dw_test", module=".*", **env):
         script = (Path(__file__).resolve().parents[1] / "run-be-ut.sh").read_text()
         start = script.index("run_test_module() {")
         function = script[start:script.index("\n}", start) + 2]
@@ -40,24 +41,60 @@ run_test_module "$1"
 """
         result = subprocess.run(["bash", "-ec", command, "test", target], check=True,
                                 text=True, capture_output=True,
-                                env=dict(PATH=os.environ["PATH"], TEST_MODULE=".*", DRY_RUN="0",
+                                env=dict(PATH=os.environ["PATH"], TEST_MODULE=module, DRY_RUN="0",
                                          STARROCKS_HOME="/src", STARROCKS_TEST_BINARY_DIR="/bin",
                                          TEST_NAME="A.*", GTEST_PARALLEL="/bin/echo", **env))
         return result.stdout.splitlines()[1:]
 
-    def test_ci_worker_options(self):
-        for marker, workers in [({"OSS_UT_REPORT_PATH": "reports"}, "18"), ({"CI": "true"}, "3")]:
-            options = ["-w", workers, "-d", "/tmp/log", "--timeout_per_test", "300"]
-            self.assertEqual(self.dispatch(**marker, GTEST_PARALLEL_OPTIONS=" ".join(options)),
-                             ["/src/build-support/run_dw_lanes.py", "/bin/starrocks_dw_test",
-                              "--gtest_filter=A.*", "--lanes", "auto", *options])
+    targets = {"starrocks_test": "STARROCKS_TEST_LANES",
+               "starrocks_dw_test": "STARROCKS_DW_TEST_LANES"}
 
-    def test_overrides_and_other_targets(self):
-        for env in ({}, {"CI": "true", "STARROCKS_DW_TEST_LANES": "off"}):
-            self.assertIn("--serialize_test_cases", self.dispatch(**env)[0])
-        self.assertIn("--serialize_test_cases", self.dispatch("starrocks_test", CI="true")[0])
-        for env in ({}, {"CI": "true"}):
-            self.assertEqual(self.dispatch(**env, STARROCKS_DW_TEST_LANES="7")[-2:], ["--lanes", "7"])
+    def test_ci_worker_options(self):
+        for target in self.targets:
+            for marker, workers in [({"OSS_UT_REPORT_PATH": "reports"}, "18"),
+                                    ({"CI": "true"}, "3"), ({"CI": "1"}, "2")]:
+                options = ["-w", workers, "-d", "/tmp/log", "--timeout_per_test", "300"]
+                self.assertEqual(self.dispatch(target, **marker, GTEST_PARALLEL_OPTIONS=" ".join(options)),
+                                 ["/src/build-support/run_dw_lanes.py", "/bin/" + target,
+                                  "--gtest_filter=A.*", "--lanes", "auto", *options])
+
+    def test_independent_overrides(self):
+        for target, setting in self.targets.items():
+            other = next(key for key in self.targets.values() if key != setting)
+            for env in ({}, {other: "7"}, {"CI": "true", setting: "off", other: "7"}):
+                self.assertIn("--serialize_test_cases", self.dispatch(target, **env)[0])
+            for env in ({setting: "7"}, {"CI": "true", setting: "7", other: "off"}):
+                self.assertEqual(self.dispatch(target, **env)[-2:], ["--lanes", "7"])
+            self.assertEqual(self.dispatch(target, CI="1", **{other: "off"})[-2:], ["--lanes", "auto"])
+        self.assertIn("--serialize_test_cases", self.dispatch("other_test", CI="true")[0])
+
+    def test_replay_requires_one_module(self):
+        for target in self.targets:
+            env = dict(CI="true", GTEST_PARALLEL_OPTIONS="-w 1 --lane 2")
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.dispatch(target, **env)
+            self.assertEqual(self.dispatch(target, module=target, **env)[-2:], ["--lane", "2"])
+
+    def test_no_fallback_on_invalid_options(self):
+        for target in self.targets:
+            for env in ({"GTEST_OPTIONS": "--gtest_shuffle"}, {"GTEST_PARALLEL_OPTIONS": "--lanes 2"},
+                        {"GTEST_PARALLEL_OPTIONS": "--gtest_filter=B.*"}):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.dispatch(target, CI="true", **env)
+
+    def test_failure_identifies_binary(self):
+        for target, setting in self.targets.items():
+            with tempfile.TemporaryDirectory() as out, patch.dict(os.environ, {}, clear=True), \
+                    patch("sys.argv", ["runner", target, "-d", out, "-w", "3"]), \
+                    patch.object(runner, "list_tests", return_value="A.\n  X\n"), \
+                    patch.object(runner, "run_lane", return_value=False) as run, \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(runner.main(), 1)
+                run.assert_called_once()
+                self.assertIn("--module " + target, err.getvalue())
+                self.assertIn(setting + "=3", err.getvalue())
+                prefix = "dw-" if target == "starrocks_dw_test" else "main-"
+                self.assertEqual(len(list(Path(out).glob(prefix + "*"))), 1)
 
 
 class GroupTests(unittest.TestCase):

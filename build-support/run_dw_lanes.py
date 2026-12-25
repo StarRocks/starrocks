@@ -16,7 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Run DW GoogleTest suites in deterministic processes without timing history."""
+"""Run BE GoogleTest suites in deterministic processes without timing history."""
 
 import argparse
 import concurrent.futures
@@ -103,7 +103,7 @@ def verify(names, log, xml, timeout=None):
 def execute(command, log, timeout, names=(), stderr=subprocess.STDOUT):
     """Give setup, each test, and teardown separate deadlines. Never retry a lane."""
     if cancelled.is_set():
-        raise InterruptedError("DW run cancelled")
+        raise InterruptedError("Test run cancelled")
     with log.open("xb") as stream, selectors.DefaultSelector() as selector:
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr,
                               start_new_session=True) as child:
@@ -117,7 +117,7 @@ def execute(command, log, timeout, names=(), stderr=subprocess.STDOUT):
                 eof = False
                 while True:
                     if cancelled.is_set():
-                        raise InterruptedError("DW run cancelled")
+                        raise InterruptedError("Test run cancelled")
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("No test boundary before timeout")
@@ -177,7 +177,7 @@ def lane_filter(names, original):
         selection = ":".join(names)
     argument = "--gtest_filter=" + selection
     if len(os.fsencode(argument)) >= 128 * 1024:
-        raise ValueError("DW filter too long; increase the number of lanes or narrow the filter")
+        raise ValueError("Test filter too long; increase the number of lanes or narrow the filter")
     return argument
 
 
@@ -204,7 +204,7 @@ def run_lane(binary, number, names, out, timeout, selection):
 def list_tests(command, out, timeout):
     path = out / "listing.txt"
     if execute(command, path, timeout, stderr=None):
-        raise ValueError("Failed to enumerate DW tests")
+        raise ValueError("Failed to enumerate tests")
     return path.read_text()
 
 
@@ -218,6 +218,9 @@ def main():
     parser.add_argument("-d", "--output_dir", type=Path)
     parser.add_argument("--timeout_per_test", type=int, default=300)
     args = parser.parse_args()
+    target = Path(args.binary).name
+    is_dw = target == "starrocks_dw_test"
+    setting = "STARROCKS_DW_TEST_LANES" if is_dw else "STARROCKS_TEST_LANES"
     if args.lanes != "auto" and not re.fullmatch(r"[1-9]\d*", args.lanes):
         parser.error("Expected a positive lane count or auto")
     width = args.workers if args.lanes == "auto" else int(args.lanes)
@@ -226,16 +229,16 @@ def main():
     for key in ("GTEST_REPEAT", "GTEST_SHUFFLE", "GTEST_TOTAL_SHARDS", "GTEST_SHARD_INDEX",
                 "GTEST_ALSO_RUN_DISABLED_TESTS", "GTEST_OUTPUT", "GTEST_BRIEF", "GTEST_FAIL_FAST"):
         if key in os.environ:
-            parser.error(f"DW lanes do not support {key}")
+            parser.error(f"{target} lanes do not support {key}")
     if args.output_dir:
         args.output_dir.mkdir(parents=True, exist_ok=True)
-    out = Path(tempfile.mkdtemp(prefix="dw-", dir=args.output_dir)).resolve()
-    print("DW test logs:", out, flush=True)
+    out = Path(tempfile.mkdtemp(prefix="dw-" if is_dw else "main-", dir=args.output_dir)).resolve()
+    print(target, "test logs:", out, flush=True)
     listing = list_tests([args.binary, "--gtest_list_tests", "--gtest_color=no",
                           "--gtest_filter=" + args.gtest_filter], out, args.timeout_per_test)
     plan = lanes(suites(listing), width)
     if not plan:
-        parser.error("No matching DW tests. Check the filter or set STARROCKS_DW_TEST_LANES=off.")
+        parser.error(f"No matching {target} tests. Check the filter or set {setting}=off.")
     selected = list(enumerate(plan, 1))
     if args.lane is not None:
         if not 1 <= args.lane <= len(plan):
@@ -254,7 +257,7 @@ def main():
         results = list(pool.map(run, selected))
     for (index, _), passed in zip(selected, results):
         if not passed:
-            print(f"Replay with the original filter, STARROCKS_DW_TEST_LANES={width} "
+            print(f"Replay with --module {target}, the original filter, {setting}={width} "
                   f"and GTEST_PARALLEL_OPTIONS='-w 1 --lane {index} --timeout_per_test {args.timeout_per_test}'",
                   file=sys.stderr)
     return int(not all(results))

@@ -87,11 +87,12 @@ Usage: $0 <options>
      --with-arm-pmull               build ARM64 Backend with PMULL instructions
      -j                             build parallel
 
-  DW grouping (starrocks_dw_test only):
+  Suite grouping (starrocks_test and starrocks_dw_test):
     CI uses one group per worker from GTEST_PARALLEL_OPTIONS by default.
-    Set STARROCKS_DW_TEST_LANES=off to restore per-case execution in CI.
+    Set STARROCKS_TEST_LANES=off or STARROCKS_DW_TEST_LANES=off to disable
+    grouping for the corresponding binary. Each setting accepts auto, off or a positive count.
     Local runs keep the original behavior unless grouping is requested:
-    STARROCKS_DW_TEST_LANES=auto GTEST_PARALLEL_OPTIONS='-w 18' $0
+    STARROCKS_TEST_LANES=auto GTEST_PARALLEL_OPTIONS='-w 18' $0 --module starrocks_test
     Use a fixed lane count to reproduce the same grouping with fewer workers.
     STARROCKS_DW_TEST_LANES=18 GTEST_PARALLEL_OPTIONS='-w 1 --lane 3' $0 --module starrocks_dw_test
     Use the same build and filter when replaying a lane. Lane numbers start at 1.
@@ -548,18 +549,23 @@ run_test_module() {
     if [[ $TEST_MODULE == '.*'  || $TEST_MODULE == $TARGET ]]; then
         echo "Run test: ${STARROCKS_TEST_BINARY_DIR}/$TARGET"
         if [ ${DRY_RUN} -eq 0 ]; then
-            local dw_lanes=${STARROCKS_DW_TEST_LANES:-}
+            local lanes
+            case "$TARGET" in
+                starrocks_test) lanes=${STARROCKS_TEST_LANES:-} ;;
+                starrocks_dw_test) lanes=${STARROCKS_DW_TEST_LANES:-} ;;
+                *) lanes=off ;;
+            esac
             # The elastic BE UT container exports its report path even when CI is not forwarded.
-            if [[ -z $dw_lanes && ( ${CI:-} == true || ${CI:-} == 1 || -n ${OSS_UT_REPORT_PATH:-} ) ]]; then
-                dw_lanes=auto
+            if [[ -z $lanes && ( ${CI:-} == true || ${CI:-} == 1 || -n ${OSS_UT_REPORT_PATH:-} ) ]]; then
+                lanes=auto
             fi
-            if [[ $TARGET == starrocks_dw_test && -n $dw_lanes && $dw_lanes != off ]]; then
+            if [[ -n $lanes && $lanes != off ]]; then
                 if [[ -n ${GTEST_OPTIONS:-} ]]; then
-                    echo "DW lanes do not support GTEST_OPTIONS" >&2
+                    echo "$TARGET lanes do not support GTEST_OPTIONS" >&2
                     return 2
                 fi
                 if [[ ${GTEST_PARALLEL_OPTIONS:-} == *$'\n'* || ${GTEST_PARALLEL_OPTIONS:-} == *$'\r'* ]]; then
-                    echo "DW lane options must be a single line" >&2
+                    echo "$TARGET lane options must be a single line" >&2
                     return 2
                 fi
                 local -a lane_options=()
@@ -567,6 +573,12 @@ run_test_module() {
                 local option
                 for option in "${lane_options[@]}"; do
                     case "$option" in
+                        --lane|--lane=*)
+                            if [[ $TEST_MODULE != "$TARGET" ]]; then
+                                echo "Use --module to replay a lane for one binary" >&2
+                                return 2
+                            fi
+                            ;;
                         --gtest_filter|--gtest_filter=*|--lanes|--lanes=*)
                             echo "Set the filter and lane count through run-be-ut.sh" >&2
                             return 2
@@ -575,7 +587,7 @@ run_test_module() {
                 done
                 python3 "${STARROCKS_HOME}/build-support/run_dw_lanes.py" \
                     "${STARROCKS_TEST_BINARY_DIR}/$TARGET" "--gtest_filter=$TEST_NAME" \
-                    --lanes "$dw_lanes" "${lane_options[@]}"
+                    --lanes "$lanes" "${lane_options[@]}"
             elif [ -x "${GTEST_PARALLEL}" ]; then
                 ${GTEST_PARALLEL} ${STARROCKS_TEST_BINARY_DIR}/$TARGET \
                     --gtest_filter=${TEST_NAME} \
