@@ -20,11 +20,14 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.security.cert.Certificate;
+import java.security.cert.X509Certificate;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLEngineResult;
 import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
 
 public class SSLChannelImp implements SSLChannel {
@@ -57,9 +60,8 @@ public class SSLChannelImp implements SSLChannel {
 
         executor = Executors.newSingleThreadExecutor();
 
+        // Client certificate mode comes from SSLContextLoader.newServerEngine (ssl_client_auth).
         sslEngine.setUseClientMode(false);
-        sslEngine.setNeedClientAuth(false);
-        sslEngine.setWantClientAuth(false);
         sslEngine.beginHandshake();
 
         // do handshake
@@ -436,5 +438,15 @@ public class SSLChannelImp implements SSLChannel {
 
     public SSLDecoder createDecoder() {
         return new SSLDecoder(sslEngine, peerNetData, peerAppData);
+    }
+
+    @Override
+    public X509Certificate getPeerCertificate() {
+        try {
+            Certificate[] chain = sslEngine.getSession().getPeerCertificates();
+            return chain.length > 0 && chain[0] instanceof X509Certificate leaf ? leaf : null;
+        } catch (SSLPeerUnverifiedException e) {
+            return null;
+        }
     }
 }

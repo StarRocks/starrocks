@@ -1183,6 +1183,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 安全 provider JAR 的路径。多个路径可以使用系统路径分隔符分隔。如果 provider 类已在 FE classpath 中，可以留空。
 - 引入版本: -
 
+### `ssl_client_auth`
+
+- 默认值: `none`
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: 在 MySQL 协议端口的 TLS 连接上，FE 是否要求客户端提供证书。有效值：`none`（不要求）、`want`（要求，如果客户端提供证书则进行验证）和 `need`（拒绝未提供证书的 TLS 连接）。FE 使用 `ssl_truststore_location` 验证客户端证书。如果该参数设置为 `want` 或 `need`，而 `ssl_keystore_location` 或 `ssl_truststore_location` 为空，FE 将无法启动。详细信息，请参见 [SSL 认证](../../user_privs/ssl_authentication.md#verify-client-certificates)。
+- 引入版本: -
+
 ### `max_mysql_service_task_threads_num`
 
 - 默认值: 4096
