@@ -80,6 +80,16 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 
 同一查询中对同一个表的所有引用（包括自连接）使用一致的数据集版本。如果该版本已不可用，查询会失败。后续查询会发现新的版本。
 
+## 查看索引
+
+使用 `SHOW INDEX` 查看 Lance 数据集中的逻辑索引。
+
+```sql
+SHOW INDEX FROM lance_data.datasets.vectors;
+```
+
+每行显示一个逻辑索引的名称、列和类型。`Comment` 列显示该索引的物理 Segment 数量。没有用户索引时返回空结果。要判断查询是否使用了索引，请查看执行计划。
+
 ## 部署
 
 Lance **默认关闭**。请在受支持的 Linux 主机上构建并部署启用了 Lance 的 FE 和 BE/CN 安装包：
