@@ -218,6 +218,11 @@ struct TDictionaryCacheSink {
     6: optional i32 key_size
 }
 
+struct TAdaptiveLoadSpillMerge {
+    1: optional i64 min_bytes
+    2: optional i32 tasks
+}
+
 struct TOlapTableSink {
     1: required Types.TUniqueId load_id
     2: required i64 txn_id
@@ -282,6 +287,11 @@ struct TOlapTableSink {
     // record their writes in be_tablet_write_log even when the CN's enable_tablet_write_log config
     // is off.
     302: optional bool enable_tablet_write_log
+
+    // Shared-data only: set when the session variable enable_adaptive_load_spill_merge is on. A load spill
+    // merge task is then cut at 1/tasks of the bytes the tablet has spilled, no less than min_bytes and no
+    // more than the CN's load_spill_max_merge_bytes, which is where it is cut without this field.
+    303: optional TAdaptiveLoadSpillMerge adaptive_load_spill_merge
 }
 
 struct TSchemaTableSink {

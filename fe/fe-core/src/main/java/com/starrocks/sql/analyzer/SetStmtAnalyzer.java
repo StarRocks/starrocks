@@ -401,6 +401,22 @@ public class SetStmtAnalyzer {
             ConnectorSinkShuffleMode.fromName(resolvedExpression.getStringValue());
         }
 
+<<<<<<< HEAD
+=======
+        // check changes scan cache mode
+        if (variable.equalsIgnoreCase(SessionVariable.CHANGES_SCAN_CACHE_MODE)) {
+            ChangesScanCacheMode.fromName(resolvedExpression.getStringValue());
+        }
+
+        if (variable.equalsIgnoreCase(SessionVariable.ADAPTIVE_LOAD_SPILL_MERGE_MIN_BYTES)) {
+            checkRangeLongVariable(resolvedExpression, SessionVariable.ADAPTIVE_LOAD_SPILL_MERGE_MIN_BYTES, 1L, null);
+        }
+
+        if (variable.equalsIgnoreCase(SessionVariable.ADAPTIVE_LOAD_SPILL_MERGE_TASKS)) {
+            checkRangeIntVariable(resolvedExpression, SessionVariable.ADAPTIVE_LOAD_SPILL_MERGE_TASKS, 1, null);
+        }
+
+>>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
         if (variable.equalsIgnoreCase(SessionVariable.CONNECTOR_SINK_SHUFFLE_PARTITION_THRESHOLD)) {
             checkRangeLongVariable(resolvedExpression, SessionVariable.CONNECTOR_SINK_SHUFFLE_PARTITION_THRESHOLD, 1L, null);
         }

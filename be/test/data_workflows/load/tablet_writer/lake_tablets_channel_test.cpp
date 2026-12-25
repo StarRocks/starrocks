@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <set>
 #include <thread>
 
@@ -590,6 +591,63 @@ TEST_F(LakeTabletsChannelTest, test_write_bundling_file) {
             }
         }
         ASSERT_EQ(1, bundle_file_offset_count);
+    }
+}
+
+TEST_F(LakeTabletsChannelTest, test_adaptive_load_spill_merge) {
+    lake::ConfigResetGuard<int64_t> max_merge_guard(&config::load_spill_max_merge_bytes, 1L << 30);
+    // Every write fills a memtable, so the load spills instead of writing its only memtable directly.
+    lake::ConfigResetGuard<int64_t> write_buffer_guard(&config::write_buffer_size, 1);
+
+    std::mutex mutex;
+    std::set<size_t> target_bytes;
+    SyncPoint::GetInstance()->SetCallBack("LoadSpillPipelineMergeIterator::target_bytes", [&](void* arg) {
+        std::lock_guard<std::mutex> l(mutex);
+        target_bytes.insert(*static_cast<size_t*>(arg));
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("LoadSpillPipelineMergeIterator::target_bytes");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    constexpr int kChunkSize = 128;
+    constexpr int kChunkSizePerTablet = kChunkSize / 4;
+    for (bool adaptive : {false, true}) {
+        auto open_request = _open_request;
+        open_request.set_num_senders(1);
+        if (adaptive) {
+            auto* adaptive_merge = open_request.mutable_lake_tablet_params()->mutable_adaptive_load_spill_merge();
+            adaptive_merge->set_min_bytes(128L << 20);
+            adaptive_merge->set_tasks(8);
+        }
+        TabletsChannelKey key{UniqueId::gen_uid().to_proto(), 0, kIndexId};
+        auto tablets_channel = new_lake_tablets_channel(_load_channel.get(), _tablet_manager.get(), key,
+                                                        _load_channel->mem_tracker(), _root_profile.get());
+        ASSERT_OK(tablets_channel->open(open_request, &_open_response, _schema_param, false));
+
+        auto chunk = generate_data(kChunkSize);
+        PTabletWriterAddChunkRequest request;
+        PTabletWriterAddBatchResult response;
+        request.set_index_id(kIndexId);
+        request.set_sender_id(0);
+        request.set_eos(true);
+        request.set_packet_seq(0);
+        request.set_timeout_ms(60000);
+        for (int i = 0; i < kChunkSize; i++) {
+            int64_t tablet_id = 10086 + (i / kChunkSizePerTablet);
+            request.add_tablet_ids(tablet_id);
+            request.add_partition_ids(tablet_id < 10088 ? 10 : 11);
+        }
+        ASSIGN_OR_ABORT(auto chunk_pb, serde::ProtobufChunkSerde::serialize(chunk));
+        request.mutable_chunk()->Swap(&chunk_pb);
+
+        bool close_channel;
+        target_bytes.clear();
+        tablets_channel->add_chunk(&chunk, request, &response, &close_channel);
+        ASSERT_EQ(TStatusCode::OK, response.status().status_code());
+        ASSERT_EQ(4, response.tablet_vec_size());
+        EXPECT_EQ(std::set<size_t>{adaptive ? 128UL << 20 : 1UL << 30}, target_bytes);
     }
 }
 

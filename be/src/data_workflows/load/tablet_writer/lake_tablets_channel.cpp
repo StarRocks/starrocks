@@ -1050,6 +1050,12 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
     }
     bool enable_tablet_write_log =
             params.has_lake_tablet_params() && params.lake_tablet_params().enable_tablet_write_log();
+    std::optional<lake::AdaptiveLoadSpillMerge> adaptive_load_spill_merge;
+    if (params.has_lake_tablet_params() && params.lake_tablet_params().has_adaptive_load_spill_merge()) {
+        const auto& adaptive_merge = params.lake_tablet_params().adaptive_load_spill_merge();
+        adaptive_load_spill_merge =
+                lake::AdaptiveLoadSpillMerge{.min_bytes = adaptive_merge.min_bytes(), .tasks = adaptive_merge.tasks()};
+    }
     if (multi_node_write) {
         // Under multi-node write several CNs write the same tablet in one transaction, so each of them
         // produces a PARTIAL txn log. Two FE-side preconditions make that safe, and both are cheap to
@@ -1106,6 +1112,11 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
                                               .set_multi_node_write(multi_node_write)
                                               .set_flat_json_config(flat_json_config)
                                               .set_enable_tablet_write_log(enable_tablet_write_log)
+<<<<<<< HEAD
+=======
+                                              .set_adaptive_load_spill_merge(adaptive_load_spill_merge)
+                                              .set_position_delete(writer_position_delete)
+>>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
                                               .build());
         mutable_delta_writers()->emplace(tablet.tablet_id(), std::move(writer));
         tablet_ids.emplace_back(tablet.tablet_id());

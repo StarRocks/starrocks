@@ -23,6 +23,7 @@
 #include "common/statusor.h"
 #include "gen_cpp/olap_file.pb.h"
 #include "gutil/macros.h"
+#include "storage/lake/adaptive_load_spill_merge.h"
 #include "storage/lake/delta_writer_finish_mode.h"
 #include "storage/memtable_flush_executor.h"
 #include "storage/rowset/segment_file_info.h"
@@ -348,6 +349,21 @@ public:
         return *this;
     }
 
+<<<<<<< HEAD
+=======
+    DeltaWriterBuilder& set_adaptive_load_spill_merge(std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge) {
+        _adaptive_load_spill_merge = adaptive_load_spill_merge;
+        return *this;
+    }
+
+    // See PositionDeleteParams. The slots must then hold one slot per primary key column, named as the column, and
+    // the `_rss_id_` and `_row_id_` slots.
+    DeltaWriterBuilder& set_position_delete(std::optional<PositionDeleteParams> position_delete) {
+        _position_delete = position_delete;
+        return *this;
+    }
+
+>>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
     StatusOr<DeltaWriterPtr> build();
 
 private:
@@ -377,6 +393,11 @@ private:
     bool _force_build_vector_index_inline = false;
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
     bool _enable_tablet_write_log = false;
+<<<<<<< HEAD
+=======
+    std::optional<AdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
+    std::optional<PositionDeleteParams> _position_delete;
+>>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
 };
 
 } // namespace starrocks::lake

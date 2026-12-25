@@ -1039,6 +1039,16 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String ENABLE_IVM_REFRESH = "enable_ivm_refresh";
     public static final String TVR_TARGET_MVID = "tvr_target_mvid";
+<<<<<<< HEAD
+=======
+    public static final String ENABLE_ADAPTIVE_LOAD_SPILL_MERGE = "enable_adaptive_load_spill_merge";
+    public static final String ADAPTIVE_LOAD_SPILL_MERGE_MIN_BYTES = "adaptive_load_spill_merge_min_bytes";
+    public static final String ADAPTIVE_LOAD_SPILL_MERGE_TASKS = "adaptive_load_spill_merge_tasks";
+    public static final String ENABLE_IVM_MV_PARTITION_PRUNING = "enable_ivm_mv_partition_pruning";
+    public static final String ENABLE_IVM_REFRESH_SPLIT_ON_NATIVE_TABLE = "enable_ivm_refresh_split_on_native_table";
+    public static final String ENABLE_IVM_INSERT_ONLY_DELTA = "enable_ivm_insert_only_delta";
+    public static final String ENABLE_IVM_DELTA_BASED_PARTITION_PRUNING = "enable_ivm_delta_based_partition_pruning";
+>>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
     public static final String ENABLE_IVM_MV_SCAN_SORT_KEY_JOIN_KEYS = "enable_ivm_mv_scan_sort_key_join_keys";
 
     public static final String ENABLE_SPM_REWRITE = "enable_spm_rewrite";
@@ -3323,6 +3333,39 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_IVM_REFRESH, flag = VariableMgr.INVISIBLE)
     private boolean enableIVMRefresh = false;
 
+<<<<<<< HEAD
+=======
+    // Whether an INSERT into a cloud native table sizes its load spill merge tasks by the bytes a tablet spilled. An
+    // incremental refresh turns it on by itself, unless the view sets it as a session property.
+    @VarAttr(name = ENABLE_ADAPTIVE_LOAD_SPILL_MERGE, flag = VariableMgr.INVISIBLE)
+    private boolean enableAdaptiveLoadSpillMerge = false;
+
+    // A merge task is cut at 1/adaptive_load_spill_merge_tasks of the bytes the tablet has spilled so far, no less than
+    // adaptive_load_spill_merge_min_bytes and no more than the BE config load_spill_max_merge_bytes.
+    @VarAttr(name = ADAPTIVE_LOAD_SPILL_MERGE_MIN_BYTES, flag = VariableMgr.INVISIBLE)
+    private long adaptiveLoadSpillMergeMinBytes = 256L * 1024 * 1024;
+
+    @VarAttr(name = ADAPTIVE_LOAD_SPILL_MERGE_TASKS, flag = VariableMgr.INVISIBLE)
+    private int adaptiveLoadSpillMergeTasks = 8;
+
+    @VarAttr(name = ENABLE_IVM_MV_PARTITION_PRUNING)
+    private boolean enableIvmMvPartitionPruning = true;
+
+    // Whether an asynchronous incremental refresh reads the changes of a cloud native base table in splits within
+    // the refresh limits of the view, one split per task run. The limits are the view properties max_rows_per_refresh
+    // and max_bytes_per_refresh, or the FE configs mv_max_rows_per_refresh and mv_max_bytes_per_refresh where unset.
+    @VarAttr(name = ENABLE_IVM_REFRESH_SPLIT_ON_NATIVE_TABLE)
+    private boolean enableIvmRefreshSplitOnNativeTable = false;
+
+    // Whether an incremental refresh reads the changes of a primary key base table as insert-only when their change
+    // statistics count no deleted row, so that an aggregate over it merges them as over an append-only table.
+    @VarAttr(name = ENABLE_IVM_INSERT_ONLY_DELTA)
+    private boolean enableIvmInsertOnlyDelta = true;
+
+    @VarAttr(name = ENABLE_IVM_DELTA_BASED_PARTITION_PRUNING)
+    private boolean enableIvmDeltaBasedPartitionPruning = true;
+
+>>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
     @VarAttr(name = ENABLE_IVM_MV_SCAN_SORT_KEY_JOIN_KEYS)
     private boolean enableIvmMvScanSortKeyJoinKeys = true;
 
@@ -6265,6 +6308,57 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return enableIVMRefresh;
     }
 
+<<<<<<< HEAD
+=======
+    public void setEnableAdaptiveLoadSpillMerge(boolean enableAdaptiveLoadSpillMerge) {
+        this.enableAdaptiveLoadSpillMerge = enableAdaptiveLoadSpillMerge;
+    }
+
+    public boolean isEnableAdaptiveLoadSpillMerge() {
+        return enableAdaptiveLoadSpillMerge;
+    }
+
+    public long getAdaptiveLoadSpillMergeMinBytes() {
+        return adaptiveLoadSpillMergeMinBytes;
+    }
+
+    public int getAdaptiveLoadSpillMergeTasks() {
+        return adaptiveLoadSpillMergeTasks;
+    }
+
+    public void setEnableIvmMvPartitionPruning(boolean enableIvmMvPartitionPruning) {
+        this.enableIvmMvPartitionPruning = enableIvmMvPartitionPruning;
+    }
+
+    public boolean isEnableIvmMvPartitionPruning() {
+        return enableIvmMvPartitionPruning;
+    }
+
+    public void setEnableIvmRefreshSplitOnNativeTable(boolean enableIvmRefreshSplitOnNativeTable) {
+        this.enableIvmRefreshSplitOnNativeTable = enableIvmRefreshSplitOnNativeTable;
+    }
+
+    public boolean isEnableIvmRefreshSplitOnNativeTable() {
+        return enableIvmRefreshSplitOnNativeTable;
+    }
+
+    public void setEnableIvmInsertOnlyDelta(boolean enableIvmInsertOnlyDelta) {
+        this.enableIvmInsertOnlyDelta = enableIvmInsertOnlyDelta;
+    }
+
+    public boolean isEnableIvmInsertOnlyDelta() {
+        return enableIvmInsertOnlyDelta;
+    }
+
+    public void setEnableIvmDeltaBasedPartitionPruning(boolean enableIvmDeltaBasedPartitionPruning) {
+        this.enableIvmDeltaBasedPartitionPruning = enableIvmDeltaBasedPartitionPruning;
+    }
+
+    public boolean isEnableIvmDeltaBasedPartitionPruning() {
+        return enableIvmDeltaBasedPartitionPruning;
+    }
+
+>>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
     public void setEnableIvmMvScanSortKeyJoinKeys(boolean enableIvmMvScanSortKeyJoinKeys) {
         this.enableIvmMvScanSortKeyJoinKeys = enableIvmMvScanSortKeyJoinKeys;
     }
