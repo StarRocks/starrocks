@@ -8,13 +8,13 @@ create database db_${uuid0};
 create table db_${uuid0}.t (v int) distributed by hash(v) buckets 1 properties("replication_num" = "1");
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: set query_timeout = 299;
+observer: set query_timeout = 299;
 -- result:
 -- !result
-other_fe: insert into db_${uuid0}.t select 1;
+observer: insert into db_${uuid0}.t select 1;
 -- result:
 -- !result
 shell: curl -s -u 'root:' '${url}/api/query_detail?event_time=0' | python3 -c "import json, sys; d = json.load(sys.stdin); print(sorted({x['querySource'] for x in d if (x.get('sql') or '').startswith('insert into db_${uuid0}.t')}))"
