@@ -176,14 +176,10 @@ public class DistributionPrunerRuleTest {
                 partition.getSubPartitions();
                 result = Arrays.asList(physicalPartition);
 
-<<<<<<< HEAD
-                physicalPartition.getLatestIndex(anyLong);
-=======
                 physicalPartition.hasStorageData();
                 result = true;
 
-                physicalPartition.getQueryableIndex(anyLong);
->>>>>>> 60331f5 ([Enhancement] Skip never-loaded sub-partitions when selecting scan tablets (#88006))
+                physicalPartition.getLatestIndex(anyLong);
                 result = index;
 
                 partition.getDistributionInfo();
@@ -287,14 +283,10 @@ public class DistributionPrunerRuleTest {
                 partition.getSubPartitions();
                 result = Arrays.asList(physicalPartition);
 
-<<<<<<< HEAD
-                physicalPartition.getLatestIndex(anyLong);
-=======
                 physicalPartition.hasStorageData();
                 result = true;
 
-                physicalPartition.getQueryableIndex(anyLong);
->>>>>>> 60331f5 ([Enhancement] Skip never-loaded sub-partitions when selecting scan tablets (#88006))
+                physicalPartition.getLatestIndex(anyLong);
                 result = index;
 
                 partition.getDistributionInfo();
@@ -342,13 +334,13 @@ public class DistributionPrunerRuleTest {
                 neverLoaded.hasStorageData();
                 result = false;
 
-                neverLoaded.getQueryableIndex(anyLong);
+                neverLoaded.getLatestIndex(anyLong);
                 times = 0;
 
                 loaded.hasStorageData();
                 result = true;
 
-                loaded.getQueryableIndex(anyLong);
+                loaded.getLatestIndex(anyLong);
                 result = loadedIndex;
 
                 partition.getDistributionInfo();
