@@ -38,5 +38,6 @@ SELECT ステートメントは、通常、次の句で構成されます。
 - [エイリアス](./SELECT_alias.md)
 - [PIVOT](./SELECT_PIVOT.md)
 - [EXCLUDE](./SELECT_EXCLUDE.md)
+- [ARRAY JOIN](./SELECT_ARRAY_JOIN.md)
 
 詳しい手順については、該当する項目を参照してください。

@@ -38,5 +38,6 @@ The SELECT statement generally consists of the following clauses:
 - [Alias](./SELECT_alias.md)
 - [PIVOT](./SELECT_PIVOT.md)
 - [EXCLUDE](./SELECT_EXCLUDE.md)
+- [ARRAY JOIN](./SELECT_ARRAY_JOIN.md)
 
 For detailed instructions, refer to the corresponding topics.

@@ -6462,13 +6462,19 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             groupByClause = (GroupByClause) visitIfPresent(context.groupingElement());
         }
 
-        SelectRelation resultSelectRelation = new SelectRelation(
-                selectList,
-                from,
-                (Expr) visitIfPresent(context.where),
-                groupByClause,
-                (Expr) visitIfPresent(context.having),
-                createPos(context));
+        SelectRelation resultSelectRelation;
+        //Convert ARRAY JOIN to UNNSET + LATERAL JOIN
+        if (context.arrayJoinClause() != null) {
+            resultSelectRelation = transFormArrayJoinToUnnest(selectList, from, context, groupByClause);
+        } else {
+            resultSelectRelation = new SelectRelation(
+                    selectList,
+                    from,
+                    (Expr) visitIfPresent(context.where),
+                    groupByClause,
+                    (Expr) visitIfPresent(context.having),
+                    createPos(context));
+        }
 
         // extend Query with QUALIFY to nested queries with filter.
         if (context.qualifyFunction != null) {
@@ -10354,6 +10360,85 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         }
 
         return QualifiedName.of(parts, qualifiedName.getPos());
+    }
+
+    private static final String ARRAY_JOIN_TABLE_ALIAS = "__array_join";
+
+    private SelectRelation transFormArrayJoinToUnnest(SelectList selectList,
+                          Relation fromRelation,
+                          com.starrocks.sql.parser.StarRocksParser.QuerySpecificationContext context,
+                          GroupByClause groupByClause) {
+
+        com.starrocks.sql.parser.StarRocksParser.ArrayJoinClauseContext arrayJoinExprContext = context.arrayJoinClause();
+
+        JoinOperator joinType = JoinOperator.INNER_JOIN;
+        if (arrayJoinExprContext.LEFT() != null) {
+            joinType = JoinOperator.LEFT_OUTER_JOIN;
+        }
+
+        fromRelation = buildUnnestJoin(fromRelation, arrayJoinExprContext.arrayJoinList(), joinType);
+
+        return new SelectRelation(
+                selectList,
+                fromRelation,
+                (Expr) visitIfPresent(context.where),
+                groupByClause,
+                (Expr) visitIfPresent(context.having),
+                createPos(context)
+        );
+    }
+
+    private Relation buildUnnestJoin(Relation leftRelation,
+                                     com.starrocks.sql.parser.StarRocksParser.ArrayJoinListContext exprListContext,
+                                     JoinOperator joinType) {
+
+        List<Expr> arrayExprs = Lists.newArrayList();
+        List<String> aliasList = Lists.newArrayList();
+        for (com.starrocks.sql.parser.StarRocksParser.ArrayJoinExprContext exprContext : exprListContext.arrayJoinExpr()) {
+            Expr arrayExpr = (Expr) visit(exprContext.expression());
+            String alias = null;
+            if (exprContext.identifier() != null) {
+                alias = ((Identifier) visit(exprContext.identifier())).getValue();
+            } else if (arrayExpr instanceof SlotRef slotRef) {
+                // `ARRAY JOIN arr` names its output `arr`, also when written as t.arr or with backquotes.
+                alias = slotRef.getColumnName();
+            } else {
+                // Any other expression is named after its text.
+                alias = exprContext.expression().getText();
+                if (alias.length() > 128) {
+                    alias = alias.substring(0, 128);
+                }
+            }
+            aliasList.add(alias);
+            arrayExprs.add(arrayExpr);
+        }
+
+        FunctionCallExpr unnestFunction = createUnnestFunction(arrayExprs);
+
+        TableFunctionRelation unnestRelation = new TableFunctionRelation(unnestFunction);
+        unnestRelation.setChildExpressions(arrayExprs);
+        // A query block has at most one ARRAY JOIN clause, so a fixed alias cannot collide within its scope.
+        // It must stay deterministic: the alias is part of the analyzed query, e.g. of a view definition.
+        unnestRelation.setAlias(new TableName(null, ARRAY_JOIN_TABLE_ALIAS));
+        unnestRelation.setColumnOutputNames(aliasList);
+        unnestRelation.setIsArrayJoin(true);
+        BoolLiteral boolLiteral = null;
+        if (joinType.isLeftOuterJoin()) {
+            unnestRelation.setIsLeftJoin(true);
+            boolLiteral = new BoolLiteral(true);
+        }
+
+        return new JoinRelation(
+                joinType,
+                leftRelation,
+                unnestRelation,
+                boolLiteral,
+                true);
+    }
+
+    private FunctionCallExpr createUnnestFunction(List<Expr> params) {
+        FunctionCallExpr unnestFunc = new FunctionCallExpr("unnest", params);
+        return unnestFunc;
     }
 
     public static IndexDef.IndexType getIndexType(com.starrocks.sql.parser.StarRocksParser.IndexTypeContext indexTypeContext) {
