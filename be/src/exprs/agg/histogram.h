@@ -216,7 +216,7 @@ private:
         });
         auto sorted = column->clone_empty();
         sorted->append_selective(*column, rows);
-        return std::move(sorted);
+        return sorted;
     }
 
     static bool is_ascending(const Column& column) {
@@ -228,7 +228,7 @@ private:
         return true;
     }
 
-    void finalize_to_column_without_ndv(FunctionContext* ctx __attribute__((unused)), ConstAggDataPtr __restrict state,
+    void finalize_to_column_without_ndv(FunctionContext* ctx, ConstAggDataPtr __restrict state,
                                         Column* to) const {
         if (!check_notnull_const_arg(ctx, 2, "sample_ratio")) {
             to->append_default();
@@ -303,7 +303,7 @@ private:
         to->append_datum(slice);
     }
 
-    void finalize_to_column_with_ndv(FunctionContext* ctx __attribute__((unused)), ConstAggDataPtr __restrict state,
+    void finalize_to_column_with_ndv(FunctionContext* ctx, ConstAggDataPtr __restrict state,
                                      Column* to) const {
         if (!check_notnull_const_arg(ctx, 2, "sample_ratio") || !check_notnull_const_arg(ctx, 3, "ndv_estimator")) {
             to->append_default();
