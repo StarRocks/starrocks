@@ -76,8 +76,23 @@ public class LancePlanTest extends PlanTestBase {
         metadata.addTable("db1", table);
         metadata.addTable("db1", new LanceTable(20002, catalogName, "db1", "events",
                 columns, "s3://bucket/events", 0, metadata.getCloudConfiguration()));
+        metadata.addDatabase(new Database(10002, "team$project"));
+        metadata.addTable("team$project", new LanceTable(20004, catalogName, "team$project", "events",
+                columns, "s3://bucket/team/project/events.lance", 3, metadata.getCloudConfiguration()));
 
         metadataMgr.registerMockedMetadata(catalogName, metadata);
+    }
+
+    @Test
+    public void testSameTableNameInNestedNamespace() throws Exception {
+        ExecPlan plan = getExecPlan("SELECT a.id, b.id FROM lance_catalog.db1.events a "
+                + "JOIN lance_catalog.`team$project`.events b ON a.id = b.id");
+        Map<String, String> locations = new HashMap<>();
+        for (var descriptor : plan.getDescTbl().toThrift().getTableDescriptors()) {
+            locations.put(descriptor.getDbName(), descriptor.getLanceTable().getLance_dataset_uri());
+        }
+        Assertions.assertEquals(Map.of("db1", "s3://bucket/events",
+                "team$project", "s3://bucket/team/project/events.lance"), locations);
     }
 
     @Test

@@ -14,7 +14,7 @@ Lance Catalog 支持使用 SQL 查询现有的 Lance 数据集，当前仅支持
 
 ## 创建 Catalog
 
-配置一个 Directory Catalog，将 Warehouse 指向已有 Lance 数据集所在的目录。Connector 会发现 Warehouse 下的直接子数据集，并从 Lance 格式读取各表的 Schema，包括列的可空属性。例如，以下 Warehouse 中的 `vectors.lance` 对应表 `vectors`：
+配置一个 Directory Catalog，将 Warehouse 指向已有 Lance 数据集所在的目录。Connector 会发现 Warehouse 根目录和子目录中的数据集，并从 Lance 读取各表的 Schema，包括列的可空属性。以下示例中，Warehouse 根目录下的 `vectors.lance` 对应表 `datasets.vectors`。
 
 ```sql
 CREATE EXTERNAL CATALOG lance_data
@@ -36,13 +36,29 @@ SELECT id FROM lance_data.datasets.vectors WHERE id > 10 LIMIT 20;
 | --- | --- |
 | `lance.catalog.type` | Catalog 实现，默认为 `directory`。`rest` 预留用于后续支持，目前会被拒绝。 |
 | `lance.catalog.warehouse` | 必填，包含 Lance 数据集的本地绝对路径或对象存储 URI。 |
-| `lance.namespace.root_database` | Warehouse 根目录映射到的 SQL 数据库名称，默认为 `default`。该名称是别名，不是子目录。 |
+| `lance.namespace.root_database` | Warehouse 根目录下的数据集所属的 SQL 数据库别名，默认为 `default`。 |
+| `lance.namespace.max_depth` | Namespace 相对于 Warehouse 根目录的最大深度。默认值为 `32`，取值范围为 `1`–`128`。 |
+| `lance.namespace.max_count` | 可发现的 Namespace 数量上限，不计入 Warehouse 根目录。默认值为 `10000`，取值范围为 `1`–`100000`。 |
 
-不支持 `table.<name>.uri`、`table.<name>.schema` 以及旧的 `database` 参数。当前 Directory 实现不暴露嵌套 Namespace。Connector 只列出现有数据集，不创建或更新 Namespace Manifest。
+不支持 `table.<name>.uri`、`table.<name>.schema` 以及旧的 `database` 参数。Connector 只列出现有数据集，不创建或更新 Namespace Manifest。
 
 使用临时 S3 凭据时，还需要设置 `aws.s3.session_token`。兼容 S3 的端点通过 `aws.s3.endpoint`、`aws.s3.enable_path_style_access` 和 `aws.s3.enable_ssl` 配置。
 
 如需在 FE 和 BE 上使用原生凭据链，请设置 `aws.s3.use_aws_sdk_default_behavior = true`。不支持 Catalog 中显式配置的 STS 角色扮演、`aws.s3.use_instance_profile` 和 `aws.s3.use_web_identity_token_file`；这些配置会明确报错。
+
+## 查询多级 Namespace
+
+StarRocks 将 Warehouse 根目录下的各级目录名用 `$` 连接，作为对应 Namespace 的 SQL 数据库名。例如，`team/project/events.lance` 对应数据库 `team$project` 中的表 `events`。在 SQL 中，请用反引号括起数据库名。
+
+```sql
+SHOW DATABASES FROM lance_data;
+SHOW TABLES FROM lance_data.`team$project`;
+SELECT * FROM lance_data.`team$project`.events LIMIT 10;
+```
+
+StarRocks 对各级目录名分别进行 UTF-8 百分号编码，保留 ASCII 字母、数字和 `-._~`。因此，名为 `team$project` 的单级目录对应的数据库名为 `team%24project`。请使用 `SHOW DATABASES` 返回的名称。
+
+发现 Namespace 时，Connector 会跳过目录符号链接，遇到 `.lance` 数据集时停止向下遍历。编码后的数据库名最长为 256 个字符。如果超出上述限制、两个 Namespace 的名称仅大小写不同，或名称与根数据库别名冲突，Connector 会报错。
 
 ## Azure Data Lake Storage Gen2
 
