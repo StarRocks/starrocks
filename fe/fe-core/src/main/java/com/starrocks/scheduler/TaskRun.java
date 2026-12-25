@@ -58,6 +58,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import javax.annotation.Nullable;
 
 import static com.starrocks.common.util.PropertyAnalyzer.PROPERTIES_WAREHOUSE;
 
@@ -329,27 +330,35 @@ public class TaskRun implements Comparable<TaskRun> {
      * - It's suitable for LDAP-based authorization system, which lacks a proper user for authorization
      */
     private void switchUser(ConnectContext context) {
+        switchToRunAsUser(context, status.getUser(), status.getUserIdentity(), "TaskRun " + taskRunId);
+    }
+
+    /**
+     * Sets the identity that a materialized view's unattended work (refresh, building its plan for query rewrite)
+     * runs as, following {@link Config#mv_use_creator_based_authorization}: the creator {@code user} with all its
+     * roles, or ROOT. Nobody can SET ROLE for this work, so all the creator's roles are
+     * activated, not only its default ones. {@code owner} names the work in the warnings.
+     */
+    public static void switchToRunAsUser(ConnectContext context, String user, @Nullable UserIdentity userIdentity,
+                                         String owner) {
         if (!Config.mv_use_creator_based_authorization) {
             context.setQualifiedUser(AuthenticationMgr.ROOT_USER);
             context.setCurrentUserIdentity(UserIdentity.ROOT);
             context.setCurrentRoleIds(Sets.newHashSet(PrivilegeBuiltinConstants.ROOT_ROLE_ID));
-        } else {
-            context.setQualifiedUser(status.getUser());
-            if (status.getUserIdentity() != null) {
-                context.setCurrentUserIdentity(status.getUserIdentity());
-            } else {
-                context.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(status.getUser(), "%"));
-            }
-            // For internal task runs (e.g., MV refresh), always activate all roles of the task user
-            // to avoid relying on session default roles which may be empty (causing privilege errors).
-            try {
-                context.setCurrentRoleIds(GlobalStateMgr.getCurrentState().getAuthorizationMgr()
-                        .getRoleIdsByUser(context.getCurrentUserIdentity()));
-            } catch (PrivilegeException e) {
-                LOG.warn("TaskRun {} set role failed", taskRunId, e);
-                // Fallback to previous behavior if fetching roles fails
-                context.setCurrentRoleIds(context.getCurrentUserIdentity());
-            }
+            return;
+        }
+        context.setQualifiedUser(user);
+        context.setCurrentUserIdentity(
+                userIdentity != null ? userIdentity : UserIdentity.createAnalyzedUserIdentWithIp(user, "%"));
+        // For internal task runs (e.g., MV refresh), always activate all roles of the task user
+        // to avoid relying on session default roles which may be empty (causing privilege errors).
+        try {
+            context.setCurrentRoleIds(GlobalStateMgr.getCurrentState().getAuthorizationMgr()
+                    .getRoleIdsByUser(context.getCurrentUserIdentity()));
+        } catch (PrivilegeException e) {
+            LOG.warn("{} set role failed", owner, e);
+            // Fallback to previous behavior if fetching roles fails
+            context.setCurrentRoleIds(context.getCurrentUserIdentity());
         }
     }
 
