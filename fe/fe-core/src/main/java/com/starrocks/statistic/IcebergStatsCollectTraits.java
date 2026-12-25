@@ -66,6 +66,12 @@ class IcebergStatsCollectTraits extends ExternalStatsCollectTraits {
         return partitionsSafeToBatch(icebergTable);
     }
 
+    @Override
+    boolean canPackPartitionScans() {
+        return icebergTable.pinsSnapshotAcrossScans()
+                && !((IcebergPartitionTraits) IcebergPartitionTraits.build(icebergTable)).readsEqualityDeletes();
+    }
+
     // A batched query tells its partitions apart row by row in the backend (a CASE over the partitions'
     // predicates, first match wins), where a single-partition query reads each partition on its own. That only
     // gives the same rows per partition when no two partitions overlap, which holds within one partition spec;

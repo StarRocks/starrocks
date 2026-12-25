@@ -95,6 +95,12 @@ class ExternalStatsCollectTraits {
         return false;
     }
 
+    // Whether one query may read several partitions through one scan each. Every scan resolves the table on its own, so
+    // they must all read the same snapshot, and each builds whatever its rows need (e.g. equality deletes) again.
+    boolean canPackPartitionScans() {
+        return false;
+    }
+
     // Source columns of the partition keys when every partition of a batch is identity-partitioned on the same
     // columns (the batched query then groups by them), else null.
     List<String> identityKeyColumns(List<String> batchPartitions) {
