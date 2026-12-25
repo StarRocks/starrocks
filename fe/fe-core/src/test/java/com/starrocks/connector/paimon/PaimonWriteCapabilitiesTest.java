@@ -181,6 +181,116 @@ public class PaimonWriteCapabilitiesTest {
                 () -> PaimonWriteCapabilities.validateWrite(mock(Table.class)));
     }
 
+    @Test
+    public void testRowLevelDeleteRejectsLossyTimestampKeysAndSequenceFields() {
+        Map<String, String> pkOpts = Map.of("bucket", "2", "file.format", "parquet");
+
+        // Primary key with TIMESTAMP(9) or TIMESTAMP_LTZ is rejected for row-level DELETE.
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelDelete(
+                        pkTableWithTypes(DataTypes.TIMESTAMP(9).notNull(), DataTypes.INT(), pkOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelDelete(
+                        pkTableWithTypes(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6).notNull(), DataTypes.INT(),
+                                pkOpts)));
+
+        // sequence.field with TIMESTAMP(9) or TIMESTAMP_LTZ is rejected for row-level DELETE.
+        Map<String, String> seqOpts = Map.of("bucket", "2", "file.format", "parquet", "sequence.field", "seq");
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelDelete(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP(9), seqOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelDelete(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3),
+                                seqOpts)));
+
+        // TIMESTAMP(6) in PK or sequence.field is lossless and allowed.
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateRowLevelDelete(
+                pkTableWithTypes(DataTypes.TIMESTAMP(6).notNull(), DataTypes.TIMESTAMP(6), seqOpts)));
+
+        // Non-PK, non-sequence TIMESTAMP(9) and TIMESTAMP_LTZ value columns are allowed.
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateRowLevelDelete(
+                pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP(9), pkOpts)));
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateRowLevelDelete(
+                pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6), pkOpts)));
+
+        // deletion-vectors.enabled=true is rejected for row-level DELETE.
+        Map<String, String> dvOpts = Map.of("bucket", "2", "file.format", "parquet",
+                "deletion-vectors.enabled", "true");
+        StarRocksConnectorException dvError = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelDelete(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.INT(), dvOpts)));
+        Assertions.assertTrue(dvError.getMessage().contains("deletion-vectors.enabled"));
+    }
+
+    @Test
+    public void testRowLevelUpdateRejectsUnsupportedOptionsAndLossyTimestamps() {
+        Map<String, String> pkOpts = Map.of("bucket", "2", "file.format", "parquet");
+
+        // Append-only table is rejected.
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(table(false, Map.of("bucket", "-1"))));
+
+        // deletion-vectors.enabled=true and rowkind.field are rejected.
+        Map<String, String> dvOpts = Map.of("bucket", "2", "file.format", "parquet",
+                "deletion-vectors.enabled", "true");
+        StarRocksConnectorException dvError = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.INT(), dvOpts)));
+        Assertions.assertTrue(dvError.getMessage().contains("deletion-vectors.enabled"));
+
+        Map<String, String> rowkindOpts = Map.of("bucket", "2", "file.format", "parquet", "rowkind.field", "seq");
+        StarRocksConnectorException rowkindError = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.STRING(), rowkindOpts)));
+        Assertions.assertTrue(rowkindError.getMessage().contains("rowkind.field"));
+
+        // Any column (PK, non-PK value, or nested ARRAY/MAP/ROW) using TIMESTAMP(9) or TIMESTAMP_LTZ is rejected.
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.TIMESTAMP(9).notNull(), DataTypes.INT(), pkOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP(9), pkOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6),
+                                pkOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.ARRAY(DataTypes.TIMESTAMP(9)), pkOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(),
+                                DataTypes.MAP(DataTypes.STRING(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3)),
+                                pkOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(),
+                                DataTypes.ROW(DataTypes.FIELD(10, "t", DataTypes.TIMESTAMP(9))), pkOpts)));
+
+        // TIMESTAMP(0/3/6) and ignore-delete=true are allowed for UPDATE.
+        Map<String, String> ignoreDelOpts = Map.of("bucket", "2", "file.format", "parquet", "ignore-delete", "true");
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP(6), ignoreDelOpts)));
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                pkTableWithTypes(DataTypes.TIMESTAMP(3).notNull(), DataTypes.TIMESTAMP(0), pkOpts)));
+    }
+
+    private static FileStoreTable pkTableWithTypes(DataType pkType, DataType secondType, Map<String, String> options) {
+        Schema.Builder builder = Schema.newBuilder()
+                .column("id", pkType)
+                .column("seq", secondType)
+                .primaryKey("id");
+        Schema schema = builder.build();
+        TableSchema tableSchema = new TableSchema(0, schema.fields(), builder.getHighestFieldId(),
+                schema.partitionKeys(), schema.primaryKeys(), new HashMap<>(options), null);
+        FileStoreTable table = mock(FileStoreTable.class);
+        when(table.schema()).thenReturn(tableSchema);
+        when(table.options()).thenReturn(new HashMap<>(options));
+        return table;
+    }
+
     private static void assertUnsupported(boolean primaryKey, Map<String, String> options, String message) {
         StarRocksConnectorException error = Assertions.assertThrows(StarRocksConnectorException.class,
                 () -> PaimonWriteCapabilities.validateWrite(table(primaryKey, options)));

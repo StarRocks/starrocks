@@ -306,6 +306,17 @@ public class HiveMetadataTest {
     }
 
     @Test
+    public void testGetTableStatisticsWithoutPartitionKeysDeclines() {
+        // a partitioned table given no partition keys has no statistics: counting every partition could list the
+        // whole table while planning
+        HiveTable hiveTable = (HiveTable) hiveMetadata.getTable(new ConnectContext(), "db1", "table1");
+        Map<ColumnRefOperator, Column> columns = new HashMap<>();
+        columns.put(new ColumnRefOperator(0, IntegerType.INT, "col1", true), null);
+        Assertions.assertNull(hiveMetadata.getTableStatistics(optimizerContext, hiveTable, columns, null, null, -1,
+                TvrTableSnapshot.empty()));
+    }
+
+    @Test
     public void testShowCreateHiveTbl() {
         HiveTable hiveTable = (HiveTable) hiveMetadata.getTable(new ConnectContext(), "db1", "table1");
         Assertions.assertEquals("CREATE TABLE `table1` (\n" +
@@ -638,7 +649,8 @@ public class HiveMetadataTest {
     @Test
     public void testFinishSinkTellsOtherFesWhenCleanupAfterCommitFails() {
         // The files and the metastore change are published once doCommit returns: a failure of the cleanup after
-        // it fails the statement, but the other FEs must still learn about the change
+        // it must not fail the statement, whose caller would then delete the published files, and the other FEs
+        // must still learn about the change
         new MockUp<HiveMetastoreOperations>() {
             @Mock
             public boolean partitionExists(Table table, List<String> partitionValues) {
@@ -674,7 +686,7 @@ public class HiveMetadataTest {
             }
         };
 
-        assertThrows(StarRocksConnectorException.class, () ->
+        Assertions.assertDoesNotThrow(() ->
                 hiveMetadata.finishSink("hive_db", "hive_table", Lists.newArrayList(appendCommitInfo()), null));
         Assertions.assertEquals(List.of("refresh [col1=2]", "invalidate"), events);
     }

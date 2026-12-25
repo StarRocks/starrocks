@@ -225,12 +225,49 @@ public class SubqueryTest extends PlanTestBase {
     }
 
     @Test
+    public void testOuterColumnInSubqueryOrderBy() throws Exception {
+        // an outer column in the ORDER BY of a subquery was planned inside the subquery and failed late with
+        // "missing statistic of col"
+        String[] sqls = {
+                "select * from t0 where v1 in (select v4 from t1 order by t0.v2 limit 10)",
+                "select * from t0 where v1 not in (select v4 from t1 order by t0.v2 limit 10)",
+                "select * from t0 where exists (select v4 from t1 order by t0.v2 limit 10)",
+                "select * from t0 where v1 = (select v4 from t1 order by t0.v2 limit 1)",
+                "select (select v4 from t1 order by t0.v2 limit 1) from t0",
+                "select (select v4 from t1 order by t0.v2 + v5 desc limit 1) from t0",
+                // a window over an expression rebuilds the expression mapping before the ORDER BY
+                "select (select sum(v4) over (order by v5 + 1) from t1 order by t0.v2 limit 1) from t0",
+                "select (select sum(v4) over (partition by v5 + 1) from t1 order by t0.v2 limit 1) from t0",
+                "select * from t0 where v1 in (select sum(v4) over (order by v5 + 1) from t1 order by t0.v2 limit 10)",
+                // an outer column grouped or aggregated in the subquery
+                "select (select sum(v4) from t1 group by t0.v2 order by t0.v2 limit 1) from t0",
+                "select (select sum(v4) from t1 order by sum(t0.v2) limit 1) from t0",
+        };
+        for (String sql : sqls) {
+            assertExceptionMsgContains(sql, "Only support use correlated columns in the where clause of subqueries");
+        }
+
+        assertContains(getFragmentPlan("select * from t0 where v1 in (select v4 from t1 order by v5 limit 10)"),
+                "LEFT SEMI JOIN");
+        assertContains(getFragmentPlan("select (select v4 from t1 order by v4 + v5 limit 1) from t0"),
+                "ASSERT NUMBER OF ROWS");
+        assertContains(getFragmentPlan("select v1 from t0 where v2 in (select v4 from t1) order by v3 limit 5"),
+                "LEFT SEMI JOIN");
+        assertContains(getFragmentPlan("select (select sum(v4) from t1 order by sum(v5) limit 1) from t0"),
+                "ASSERT NUMBER OF ROWS");
+        assertContains(getFragmentPlan(
+                "select (select sum(v4) over (order by v5 + 1) from t1 order by v4 limit 1) from t0"),
+                "ASSERT NUMBER OF ROWS");
+    }
+
+    @Test
     public void testCorrelatedComplexInSubQuery() throws Exception {
         String sql = "SELECT v4  FROM t1\n" +
                 "WHERE ( (\"1969-12-09 14:18:03\") IN (\n" +
                 "          SELECT t2.v8 FROM t2 WHERE (t1.v5) = (t2.v9))\n" +
                 "    ) IS NULL\n";
-        Assertions.assertThrows(SemanticException.class, () -> getFragmentPlan(sql));
+        // a constant on the left of an IN subquery used as a value is planned like a column
+        assertContains(getFragmentPlan(sql), "countRows");
     }
 
     @Test
@@ -1647,7 +1684,7 @@ public class SubqueryTest extends PlanTestBase {
                     "  |  predicates: CAST(3: v3 AS DOUBLE) < 13: max\n" +
                     "  |  \n" +
                     "  6:ANALYTIC\n" +
-                    "  |  functions: [, max(CAST(5: v5 AS DOUBLE) / CAST(6: v6 AS DOUBLE) % CAST(4: v4 AS DOUBLE)), ]\n" +
+                    "  |  functions: [, max((CAST(5: v5 AS DOUBLE) / CAST(6: v6 AS DOUBLE)) % CAST(4: v4 AS DOUBLE)), ]\n" +
                     "  |  partition by: 1: v1\n" +
                     "  |  \n" +
                     "  5:SORT\n" +

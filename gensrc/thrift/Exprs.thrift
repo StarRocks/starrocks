@@ -37,6 +37,7 @@ namespace java com.starrocks.thrift
 
 include "Types.thrift"
 include "Opcodes.thrift"
+include "ExprsExt.thrift"
 
 enum TExprNodeType {
   // Be careful, to keep the compatibility between differen version fe and be,
@@ -90,6 +91,9 @@ enum TExprNodeType {
   JIT_EXPR,
 
   MATCH_EXPR,
+
+  // An expression defined outside this tree; TExprNode.ext_type tells which one.
+  EXT_EXPR = 100,
 }
 
 struct TAggregateExpr {
@@ -266,6 +270,19 @@ struct TExprNode {
 
   // Only explicit CAST(x AS CHAR(N)) truncates. Absent/false preserves assignment cast semantics.
   61: optional bool cast_char_truncate
+
+  // For MATCH_EXPR: the properties of the GIN index on the matched column, so a MATCH that the scan cannot
+  // answer from the index (e.g. one above a join or in a projection) is evaluated row by row with the
+  // same tokenizer. Absent when the matched column could not be traced to an indexed base column.
+  62: optional map<string, string> match_gin_properties
+
+  // Set by the FE on an explicit cast that may give NULL: a DECIMAL value with more digits than its precision,
+  // also in an ARRAY, MAP or STRUCT, becomes NULL (or an error). Absent/false keeps it for the sink to check.
+  63: optional bool cast_decimal_check_precision
+
+  // Which expression an EXT_EXPR node is. Set only for EXT_EXPR.
+  64: optional ExprsExt.TExprEnumExt ext_type
+  65: optional ExprsExt.TExprNodeExt ext
 }
 
 struct TPartitionLiteral {

@@ -1,0 +1,180 @@
+-- name: test_big_query_profile_threshold
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) buckets 3 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t0 values (1, 1), (2, 2), (3, 3);
+-- result:
+-- !result
+create table t1(v1 int) duplicate key(v1) distributed by hash(v1) buckets 1 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t1 values (1);
+-- result:
+-- !result
+set enable_profile = false;
+-- result:
+-- !result
+set enable_async_profile = false;
+-- result:
+-- !result
+set big_query_profile_threshold = '2s';
+-- result:
+-- !result
+select count(*) from t0 where v2 > 0;
+-- result:
+3
+-- !result
+select get_query_profile(last_query_id()) = '';
+-- result:
+1
+-- !result
+select sleep(3) from t1;
+-- result:
+1
+-- !result
+select get_query_profile(last_query_id()) like '%Summary%';
+-- result:
+1
+-- !result
+set big_query_profile_threshold = '0';
+-- result:
+-- !result
+select sleep(3) from t1;
+-- result:
+1
+-- !result
+select get_query_profile(last_query_id()) = '';
+-- result:
+1
+-- !result
+set big_query_profile_threshold = '2s';
+-- result:
+-- !result
+set enable_async_profile = true;
+-- result:
+-- !result
+select sleep(3) from t1;
+-- result:
+1
+-- !result
+[UC]qid=select last_query_id();
+LOOP {
+  PROPERTY: {"timeout": 30, "interval": 1, "desc": "wait for the async profile of the slow query"}
+  result=select get_query_profile('${qid}') like '%Summary%';
+  CHECK: int(${result}[-1][0]) == 1
+} END LOOP
+
+drop database db_${uuid0} force;
+-- result:
+-- !result
+-- name: test_get_query_profile_across_fe @multi_fe
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) buckets 3 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t0 values (1, 1), (2, 2), (3, 3);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: set enable_profile = true;
+-- result:
+-- !result
+other_fe: set enable_async_profile = false;
+-- result:
+-- !result
+other_fe: select count(*) from t0 where v2 > 0;
+-- result:
+3
+-- !result
+[UC]other_fe: qid_other=select last_query_id();
+select get_query_profile('${qid_other}') like '%Summary%';
+-- result:
+1
+-- !result
+set enable_profile = true;
+-- result:
+-- !result
+set enable_async_profile = false;
+-- result:
+-- !result
+select count(*) from t0 where v2 > 0;
+-- result:
+3
+-- !result
+[UC]qid_mine=select last_query_id();
+select get_query_profile('${qid_mine}') like '%Summary%';
+-- result:
+1
+-- !result
+LOOP {
+  PROPERTY: {"timeout": 30, "interval": 1, "desc": "read the profile of the case's FE query on the other FE"}
+  other_fe: result=select get_query_profile('${qid_mine}') like '%Summary%';
+  CHECK: int(${result}[-1][0]) == 1
+} END LOOP
+
+select get_query_profile('00000000-0000-0000-0000-000000000000') = '';
+-- result:
+1
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result
+-- name: test_mv_refresh_profile
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) buckets 3 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t0 values (1, 1), (2, 2), (3, 3);
+-- result:
+-- !result
+create materialized view mv0 refresh deferred manual
+properties ("session.enable_profile" = "false", "session.big_query_profile_threshold" = "0")
+as select v1, sum(v2) as s from t0 group by v1;
+-- result:
+-- !result
+[UC]qid_off=refresh materialized view mv0 with sync mode;
+alter materialized view mv0 set ("session.enable_profile" = "true");
+-- result:
+-- !result
+insert into t0 values (4, 4);
+-- result:
+-- !result
+[UC]qid_profile=refresh materialized view mv0 with sync mode;
+select * from mv0 order by v1;
+-- result:
+1	1
+2	2
+3	3
+4	4
+-- !result
+LOOP {
+  PROPERTY: {"timeout": 30, "interval": 1, "desc": "wait for the profile of the refresh with session.enable_profile"}
+  result=select get_query_profile('${qid_profile}') like '%Summary%';
+  CHECK: int(${result}[-1][0]) == 1
+} END LOOP
+
+select get_query_profile('${qid_off}') = '';
+-- result:
+1
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result

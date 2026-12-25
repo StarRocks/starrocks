@@ -212,7 +212,8 @@ public class Group {
 
     public Set<GroupExpression> getSatisfyOutputPropertyGroupExpressions(PhysicalPropertySet outputProperty) {
         Set<GroupExpression> groupExpressions = Sets.newLinkedHashSet();
-        Preconditions.checkState(satisfyOutputPropertyGroupExpressions.containsKey(outputProperty));
+        Preconditions.checkState(satisfyOutputPropertyGroupExpressions.containsKey(outputProperty),
+                "group %s has no plan enumeration info for property %s", id, outputProperty);
         groupExpressions.addAll(satisfyOutputPropertyGroupExpressions.get(outputProperty));
         return groupExpressions;
     }

@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <optional>
+#include <unordered_set>
 #include <vector>
 
 #include "common/object_pool.h"
@@ -48,9 +50,8 @@ namespace starrocks {
 //      branches without standing up a full SegmentIterator.
 //
 // The visitor's lifetime is bounded by a single
-// SegmentIterator::_wrap_or_match_predicates_for_fallback() call; references
-// it holds (iterators, pool, rowid_buffer, has_fallback_predicates) must
-// outlive that call.
+// InvertedIndexEvaluator::evaluate() call; references it holds (iterators,
+// pool, rowid_buffer, has_fallback_predicates) must outlive that call.
 struct OrMatchFallbackVisitor {
     const std::vector<InvertedIndexIterator*>& iterators;
     ObjectPool& pool;
@@ -68,7 +69,8 @@ struct OrMatchFallbackVisitor {
             return Status::OK();
         }
         InvertedIndexIterator* iter = iterators[pred->column_id()];
-        if (iter == nullptr) {
+        if (iter == nullptr || !expr_pred->is_answered_exactly_by_inverted_index()) {
+            // An index that cannot answer the MATCH exactly leaves it to be evaluated per row.
             return Status::OK();
         }
         // Seed with the whole segment and let seek_inverted_index narrow it to the
@@ -90,6 +92,88 @@ struct OrMatchFallbackVisitor {
             RETURN_IF_ERROR(child.visit(*this));
         }
         return Status::OK();
+    }
+};
+
+// Computes, from the inverted index alone, the set of rows an OR subtree of a
+// predicate tree can be TRUE on. Run it after OrMatchFallbackVisitor: every
+// InvertedIndexFallbackPredicate leaf then carries the exact set of rows on which
+// its MATCH is TRUE, and any other leaf is unknown (it may be TRUE on any row).
+//
+// Since a filter keeps a row only when the predicate is TRUE, the TRUE set of
+// (A OR B) is TRUE(A) | TRUE(B) and that of (A AND B) is TRUE(A) & TRUE(B), so
+// the per-leaf bitmaps combine exactly, also under three-valued logic.
+//
+// The result is a superset of the subtree's TRUE rows. `exact` says it is the
+// TRUE set itself (every leaf is answered by the index): the caller may then
+// drop the subtree after narrowing the scan range by `rows`. Otherwise the
+// subtree must still be evaluated per row, but `rows`, when present, can still
+// narrow the scan range. An absent `rows` means "any row".
+struct OrMatchIndexEvaluator {
+    struct Result {
+        std::optional<roaring::Roaring> rows;
+        bool exact = false;
+    };
+
+    Result operator()(const PredicateColumnNode& node) const {
+        const auto* pred = node.col_pred();
+        if (pred->type() != PredicateType::kGinFallback) {
+            return {};
+        }
+        return {down_cast<const InvertedIndexFallbackPredicate*>(pred)->get_bitmap(), true};
+    }
+
+    template <CompoundNodeType Type>
+    Result operator()(const PredicateCompoundNode<Type>& node) const {
+        if (node.empty()) {
+            return {};
+        }
+        Result result{std::nullopt, true};
+        bool first = true;
+        for (auto child : node.children()) {
+            Result child_result = child.visit(*this);
+            result.exact &= child_result.exact;
+            if constexpr (Type == CompoundNodeType::AND) {
+                // An unknown child does not widen an intersection; skip it.
+                if (!child_result.rows.has_value()) {
+                    continue;
+                }
+                if (!result.rows.has_value()) {
+                    result.rows = std::move(child_result.rows);
+                } else {
+                    *result.rows &= *child_result.rows;
+                }
+            } else {
+                // An unknown child makes the union unknown.
+                if (!child_result.rows.has_value()) {
+                    return {};
+                }
+                if (first) {
+                    result.rows = std::move(child_result.rows);
+                } else {
+                    *result.rows |= *child_result.rows;
+                }
+            }
+            first = false;
+        }
+        if (!result.rows.has_value()) {
+            result.exact = false;
+        }
+        return result;
+    }
+};
+
+// Collects the column ids of every leaf in a predicate subtree.
+struct PredicateColumnIdCollector {
+    std::unordered_set<ColumnId>* column_ids;
+
+    void operator()(const PredicateColumnNode& node) const { column_ids->insert(node.col_pred()->column_id()); }
+
+    template <CompoundNodeType Type>
+    void operator()(const PredicateCompoundNode<Type>& node) const {
+        for (auto child : node.children()) {
+            child.visit(*this);
+        }
     }
 };
 

@@ -18,6 +18,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.hash.Hashing;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.connector.PartitionUtil;
@@ -164,6 +165,42 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
     private static AnalyzeStatus newAnalyzeStatus() {
         return new NativeAnalyzeStatus(1L, 1L, 1L, columns(), StatsConstants.AnalyzeType.FULL,
                 StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), LocalDateTime.now());
+    }
+
+    @Test
+    public void testHiveBasicStatisticsReadWithoutScanCaps() throws Exception {
+        Assertions.assertTrue(hiveTable instanceof HiveTable);
+        long originalFilesCap = Config.connector_table_analyze_scan_files_cap;
+        long originalRowsCap = Config.connector_table_analyze_scan_rows_cap;
+        long originalBytesCap = Config.connector_table_analyze_scan_bytes_cap;
+        long sessionRowsCap = connectContext.getSessionVariable().getExternalStatsScanRowsCap();
+        Config.connector_table_analyze_scan_files_cap = 10;
+        Config.connector_table_analyze_scan_rows_cap = 10;
+        Config.connector_table_analyze_scan_bytes_cap = 10;
+        Set<Long> capsSeen = new HashSet<>();
+        try {
+            RecordingJob job = new RecordingJob(partitions(3), columns(), columnTypes(), Set.of()) {
+                @Override
+                public void collectStatisticSync(String sql, ConnectContext context, AnalyzeStatus analyzeStatus)
+                        throws Exception {
+                    capsSeen.add(context.getSessionVariable().getExternalStatsScanFilesCap());
+                    capsSeen.add(context.getSessionVariable().getExternalStatsScanRowsCap());
+                    capsSeen.add(context.getSessionVariable().getExternalStatsScanBytesCap());
+                    super.collectStatisticSync(sql, context, analyzeStatus);
+                }
+            };
+
+            job.collect(connectContext, newAnalyzeStatus());
+
+            // a sampled row count could not be scaled back to the whole partition
+            Assertions.assertEquals(3, job.collectedCount);
+            Assertions.assertEquals(Set.of(0L), capsSeen);
+            Assertions.assertEquals(sessionRowsCap, connectContext.getSessionVariable().getExternalStatsScanRowsCap());
+        } finally {
+            Config.connector_table_analyze_scan_files_cap = originalFilesCap;
+            Config.connector_table_analyze_scan_rows_cap = originalRowsCap;
+            Config.connector_table_analyze_scan_bytes_cap = originalBytesCap;
+        }
     }
 
     @Test
@@ -660,6 +697,39 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
         Assertions.assertEquals(199, columnMeta.getSampledPartitionsHashValue().size());
         Assertions.assertTrue(columnMeta.getSampledPartitionsHashValue().contains(hash("par_col=5")));
         Assertions.assertFalse(columnMeta.getSampledPartitionsHashValue().contains(hash("par_col=50")));
+    }
+
+    // Waits until the clock has moved past `time`, so two instants taken around it compare strictly.
+    private static LocalDateTime nowAfter(LocalDateTime time) {
+        LocalDateTime now = LocalDateTime.now();
+        while (!now.isAfter(time)) {
+            now = LocalDateTime.now();
+        }
+        return now;
+    }
+
+    @Test
+    public void testPartitionCommittedDuringTheRunIsPickedUpNextTime() throws Exception {
+        // The job's partition list is read before it runs. A partition committed while it runs is not in that
+        // list, so the next incremental run must still see it as modified after the statistics were taken:
+        // the stamp has to precede the commit, not be the end of the run that follows it.
+        AtomicReference<LocalDateTime> committedDuringRun = new AtomicReference<>();
+        RecordingJob job = new RecordingJob(partitions(10), columns(), columnTypes(), Set.of()) {
+            @Override
+            public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
+                committedDuringRun.set(nowAfter(getCreateTime()));
+                runCollectPhases(context, analyzeStatus, 1L);
+                nowAfter(committedDuringRun.get());
+            }
+        };
+        AnalyzeStatus analyzeStatus = newAnalyzeStatus();
+        new StatisticExecutor().collectStatistics(connectContext, job, analyzeStatus, false, false);
+
+        ColumnStatsMeta columnMeta = GlobalStateMgr.getCurrentState().getAnalyzeMgr()
+                .getExternalTableBasicStatsMeta(CATALOG, DB, TABLE).getColumnStatsMeta("c1");
+        Assertions.assertEquals(job.getCreateTime(), columnMeta.getUpdateTime());
+        Assertions.assertTrue(columnMeta.getUpdateTime().isBefore(committedDuringRun.get()));
+        Assertions.assertTrue(analyzeStatus.getEndTime().isAfter(committedDuringRun.get()));
     }
 
     @Test

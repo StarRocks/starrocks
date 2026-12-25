@@ -14,8 +14,10 @@
 
 #include "agent/heartbeat_server.h"
 
+#include "base/utility/defer_op.h"
 #include "common/process_exit.h"
 #include "common/system/backend_options.h"
+#include "common/system/master_info.h"
 #include "gen_cpp/Types_types.h"
 #include "gtest/gtest.h"
 
@@ -24,7 +26,28 @@ namespace starrocks {
 // defined in common/process_exit.cpp
 extern std::atomic<bool> k_starrocks_exit;
 
+namespace {
+
+class ScopedHeartbeatExitState {
+public:
+    ~ScopedHeartbeatExitState() {
+        k_starrocks_exit.store(_exit);
+        if (_frontend_aware) {
+            set_frontend_aware_of_exit();
+        } else {
+            clear_frontend_aware_of_exit();
+        }
+    }
+
+private:
+    const bool _exit = k_starrocks_exit.load();
+    const bool _frontend_aware = is_frontend_aware_of_exit();
+};
+
+} // namespace
+
 TEST(HeartbeatServerTest, test_shutdown_heartbeat) {
+    ScopedHeartbeatExitState exit_state;
     HeartbeatServer server;
     THeartbeatResult result;
     TMasterInfo info;
@@ -34,7 +57,6 @@ TEST(HeartbeatServerTest, test_shutdown_heartbeat) {
     EXPECT_EQ(TStatusCode::SHUTDOWN, result.status.status_code);
     Status status(result.status);
     EXPECT_TRUE(status.is_shutdown());
-    k_starrocks_exit = false;
 }
 
 TEST(HeartbeatServerTest, test_print_master_info_with_token_null) {
@@ -79,6 +101,8 @@ TEST(HeartbeatServerTest, test_print_master_info_with_token_hidden) {
 }
 
 TEST(HeartbeatServerTest, test_unmatched_node_type_heartbeat) {
+    // Exercise the role check without network discovery or changes to the backend addresses.
+    DeferOp restore_role([saved = BackendOptions::is_cn()] { BackendOptions::_is_cn = saved; });
     HeartbeatServer server;
     TMasterInfo master_info;
 
@@ -86,29 +110,28 @@ TEST(HeartbeatServerTest, test_unmatched_node_type_heartbeat) {
     StatusOr res = server.compare_master_info(master_info);
     EXPECT_EQ(TStatusCode::OK, res.status().code());
 
-    BackendOptions::init(false);
+    BackendOptions::_is_cn = false;
     master_info.__set_node_type(TNodeType::Backend);
     res = server.compare_master_info(master_info);
     EXPECT_EQ(TStatusCode::OK, res.status().code());
 
-    BackendOptions::init(true);
+    BackendOptions::_is_cn = true;
     master_info.__set_node_type(TNodeType::Compute);
     res = server.compare_master_info(master_info);
     EXPECT_EQ(TStatusCode::OK, res.status().code());
 
-    BackendOptions::init(true);
     master_info.__set_node_type(TNodeType::Backend);
     res = server.compare_master_info(master_info);
     EXPECT_EQ(TStatusCode::INTERNAL_ERROR, res.status().code());
-    EXPECT_TRUE(res.status().message().find("Unmatched node type"));
-    EXPECT_TRUE(res.status().message().find("actually CN"));
+    EXPECT_NE(std::string::npos, res.status().message().find("Unmatched node type"));
+    EXPECT_NE(std::string::npos, res.status().message().find("actually CN"));
 
-    BackendOptions::init(false);
+    BackendOptions::_is_cn = false;
     master_info.__set_node_type(TNodeType::Compute);
     res = server.compare_master_info(master_info);
     EXPECT_EQ(TStatusCode::INTERNAL_ERROR, res.status().code());
-    EXPECT_TRUE(res.status().message().find("Unmatched node type"));
-    EXPECT_TRUE(res.status().message().find("actually BE"));
+    EXPECT_NE(std::string::npos, res.status().message().find("Unmatched node type"));
+    EXPECT_NE(std::string::npos, res.status().message().find("actually BE"));
 }
 
 // FE sends the lake ADD/DROP INDEX fast path only to nodes that report it: a node that predates the fast
@@ -123,7 +146,25 @@ TEST(HeartbeatServerTest, test_report_lake_index_fast_path) {
     EXPECT_TRUE(result.backend_info.support_lake_index_fast_path);
 }
 
+// FE aborts the stream load transactions of a node's old process when the node reports a new process uid, so the
+// uid must stay the same for the life of the process.
+TEST(HeartbeatServerTest, test_report_process_uid) {
+    HeartbeatServer server;
+    THeartbeatResult first;
+    THeartbeatResult second;
+    TMasterInfo info;
+    server.heartbeat(first, info);
+    server.heartbeat(second, info);
+    ASSERT_EQ(TStatusCode::OK, first.status.status_code);
+    ASSERT_TRUE(first.backend_info.__isset.process_uid);
+    ASSERT_TRUE(second.backend_info.__isset.process_uid);
+    EXPECT_EQ(first.backend_info.process_uid, second.backend_info.process_uid);
+    EXPECT_EQ(get_process_uid(), first.backend_info.process_uid);
+}
+
 TEST(HeartbeatServerTest, test_frontend_aware_of_exit) {
+    ScopedHeartbeatExitState exit_state;
+    k_starrocks_exit = false;
     clear_frontend_aware_of_exit();
     ASSERT_FALSE(is_frontend_aware_of_exit());
 
@@ -148,7 +189,6 @@ TEST(HeartbeatServerTest, test_frontend_aware_of_exit) {
         // service is in shutdown, the shutdown response is replied to the frontend
         ASSERT_TRUE(is_frontend_aware_of_exit());
     }
-    k_starrocks_exit = false;
 }
 
 } // namespace starrocks

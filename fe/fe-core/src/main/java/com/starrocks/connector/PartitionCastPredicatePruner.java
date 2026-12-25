@@ -14,21 +14,30 @@
 
 package com.starrocks.connector;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
-import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
+import com.starrocks.sql.optimizer.rewrite.PartitionExpressionEvaluator;
+import com.starrocks.type.Type;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 
 /**
  * StarRocks-side residual partition pruning for STRING partition columns compared against a temporal value.
@@ -47,11 +56,23 @@ import java.util.Map;
  * conjunct definitively folds to {@code false}; anything indeterminate (unfoldable, parse failure, non-boolean)
  * keeps the file, so the pruning can only ever be more conservative than the backend filter (never unsound).
  *
+ * <p>The same evaluation serves other deterministic conjuncts on identity partition columns that the native
+ * engine cannot evaluate, e.g. {@code CAST(concat(year, month, day) AS INT) = 20260901} (see
+ * {@link com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates#splitPartitionResidual}). A column of such a
+ * conjunct is bound to its partition value as a constant of the column's type (see {@link #isBindableType}).
+ *
  * <p>The connector supplies the identity string partition column names and, per file, the raw string partition
  * values; the evaluation logic here is connector agnostic.
  */
 public class PartitionCastPredicatePruner {
     private static final Logger LOG = LogManager.getLogger(PartitionCastPredicatePruner.class);
+
+    // the partition value that stands for NULL, see bind
+    private static final String PARTITION_NULL_VALUE = "null";
+
+    // a date or datetime without a time zone, which the FE applies and the backend ignores
+    private static final Pattern PLAIN_TEMPORAL = Pattern.compile(
+            "[0-9]{4}-[0-9]{2}-[0-9]{2}([ T][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?)?");
 
     private PartitionCastPredicatePruner() {
     }
@@ -61,66 +82,185 @@ public class PartitionCastPredicatePruner {
      * conjuncts, i.e. no conjunct definitively evaluates to {@code false}. Any conjunct that cannot be folded to
      * a boolean constant (parse failure, unbound reference, etc.) is treated as a possible match.
      *
+     * <p>A NULL partition value ({@code null} under the column's name) is bound as a typed NULL when the conjunct
+     * {@link PartitionExpressionEvaluator#propagatesNull propagates} it, else it keeps the file; so does a column
+     * without an entry.
+     *
      * @param partitionValues column name (any case) -> raw partition string value.
      */
     public static boolean partitionMayMatch(List<ScalarOperator> residualConjuncts,
                                             Map<String, String> partitionValues) {
-        if (residualConjuncts.isEmpty()) {
-            return true;
-        }
+        return residualConjuncts.isEmpty() || mayMatch(residualConjuncts, lowerCaseNames(partitionValues));
+    }
 
-        Map<String, String> lowerValues = new HashMap<>();
-        for (Map.Entry<String, String> entry : partitionValues.entrySet()) {
-            if (entry.getValue() != null) {
-                lowerValues.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
-            }
-        }
-
+    // lowerValues: lower-cased column name -> raw value. A column without an entry is unknown and keeps the file; an
+    // entry with a null value is a NULL partition value.
+    private static boolean mayMatch(List<ScalarOperator> residualConjuncts, Map<String, String> lowerValues) {
         for (ScalarOperator conjunct : residualConjuncts) {
-            Map<ColumnRefOperator, ScalarOperator> replaceMap = new HashMap<>();
+            Map<ColumnRefOperator, ConstantOperator> binding = new HashMap<>();
             boolean allBound = true;
+            boolean bindNull = PartitionExpressionEvaluator.propagatesNull(conjunct);
             for (ColumnRefOperator ref : conjunct.getColumnRefs()) {
-                String value = lowerValues.get(ref.getName().toLowerCase(Locale.ROOT));
+                String name = ref.getName().toLowerCase(Locale.ROOT);
+                String raw = lowerValues.get(name);
+                ConstantOperator value = raw == null && bindNull && lowerValues.containsKey(name)
+                        && isBindableType(ref.getType()) ? ConstantOperator.createNull(ref.getType()) : bind(ref, raw);
                 if (value == null) {
                     allBound = false;
                     break;
                 }
-                replaceMap.put(ref, ConstantOperator.createVarchar(value));
+                binding.put(ref, value);
             }
-            if (!allBound) {
-                // Cannot bind every reference to a partition value; be conservative and keep the file.
-                continue;
-            }
-
-            Boolean result = tryFoldToBoolean(conjunct, replaceMap);
-            if (result != null && !result) {
+            // Cannot bind every reference to a partition value: be conservative and keep the file.
+            if (allBound && Boolean.FALSE.equals(foldResidual(conjunct, binding))) {
                 return false;
             }
         }
         return true;
     }
 
-    private static Boolean tryFoldToBoolean(ScalarOperator conjunct,
-                                            Map<ColumnRefOperator, ScalarOperator> replaceMap) {
-        try {
-            ScalarOperator replaced = new ReplaceColumnRefRewriter(replaceMap).rewrite(conjunct);
-            ScalarOperator folded = new ScalarOperatorRewriter().rewrite(
-                    replaced, ScalarOperatorRewriter.FOLD_CONSTANT_RULES);
-            if (folded instanceof ConstantOperator) {
-                ConstantOperator constant = (ConstantOperator) folded;
-                if (constant.isNull()) {
-                    // NULL predicate = not true -> this partition value does not match.
-                    return false;
-                }
-                if (constant.getType().isBoolean()) {
-                    return constant.getBoolean();
+    private static Map<String, String> lowerCaseNames(Map<String, String> partitionValues) {
+        Map<String, String> lowerValues = new HashMap<>();
+        partitionValues.forEach((name, value) -> lowerValues.put(name.toLowerCase(Locale.ROOT), value));
+        return lowerValues;
+    }
+
+    /**
+     * {@link #partitionMayMatch} for the files of one scan: the residual conjuncts are folded once per distinct tuple
+     * of the partition values they reference, not once per file.
+     */
+    public static final class ResidualMatcher {
+        // Past this many tuples the conjuncts are folded per file again, so the memory of one scan stays bounded.
+        private static final int MAX_CACHED_TUPLES = 10000;
+
+        private final List<ScalarOperator> residualConjuncts;
+        private final Set<String> referencedColumns = new HashSet<>();
+        // referenced column (lower case) -> raw value, to the result. Files may be pulled by different threads.
+        private final Map<Map<String, String>, Boolean> results = new ConcurrentHashMap<>();
+
+        public ResidualMatcher(List<ScalarOperator> residualConjuncts) {
+            this.residualConjuncts = residualConjuncts;
+            for (ScalarOperator conjunct : residualConjuncts) {
+                for (ColumnRefOperator ref : conjunct.getColumnRefs()) {
+                    referencedColumns.add(ref.getName().toLowerCase(Locale.ROOT));
                 }
             }
-        } catch (Exception e) {
-            // Strict cast parse failure or any other folding issue: fall back to keeping the file.
-            LOG.debug("residual partition predicate not foldable, keep file: {}", conjunct, e);
+        }
+
+        public boolean mayMatch(Map<String, String> partitionValues) {
+            if (residualConjuncts.isEmpty()) {
+                return true;
+            }
+            Map<String, String> tuple = lowerCaseNames(partitionValues);
+            tuple.keySet().retainAll(referencedColumns);
+            Boolean result = results.get(tuple);
+            if (result == null) {
+                result = PartitionCastPredicatePruner.mayMatch(residualConjuncts, tuple);
+                if (results.size() < MAX_CACHED_TUPLES) {
+                    results.put(tuple, result);
+                }
+            }
+            return result;
+        }
+
+        @VisibleForTesting
+        int cachedTuples() {
+            return results.size();
+        }
+    }
+
+    /**
+     * Whether a partition column of {@code type} can be bound to its partition value: a string column to the value
+     * itself, an integer or DATE column to the value parsed in its canonical form ({@code 42}, {@code 2026-09-01}).
+     * Other types (e.g. TIMESTAMP, whose partition value depends on the writer's time zone) are not bound.
+     */
+    public static boolean isBindableType(Type type) {
+        return type.isStringType() || type.isTinyint() || type.isSmallint() || type.isInt() || type.isBigint()
+                || type.isDate();
+    }
+
+    // The constant a column reference stands for in a partition with raw value `value`, or null when it cannot be
+    // bound (no value, i.e. a NULL partition; an unsupported type; a value that does not parse), which keeps the file.
+    private static ConstantOperator bind(ColumnRefOperator ref, String value) {
+        return bindValue(ref.getType(), value);
+    }
+
+    /**
+     * The constant a partition column of {@code type} stands for in a partition with raw value {@code value}, or
+     * null when it cannot be bound: no value or {@code 'null'} (a NULL partition, see {@link #isNullPartitionValue}),
+     * an unsupported type, a value that does not parse.
+     */
+    public static ConstantOperator bindValue(Type type, String value) {
+        // 'null' stands for a NULL partition value in the Delta Lake and Iceberg partition keys (DeltaLakeTable /
+        // IcebergApiConverter.PARTITION_NULL_VALUE; the Delta Lake scanner reads it as NULL), so binding it as the
+        // string 'null' could fold differently from the scanner: keep the file.
+        if (isNullPartitionValue(value)) {
+            return null;
+        }
+        if (type.isStringType()) {
+            return ConstantOperator.createVarchar(value);
+        }
+        try {
+            if (type.isTinyint() || type.isSmallint() || type.isInt() || type.isBigint()) {
+                return ConstantOperator.createVarchar(value).castTo(type).orElse(null);
+            }
+            if (type.isDate()) {
+                return ConstantOperator.createDate(LocalDate.parse(value).atStartOfDay());
+            }
+        } catch (RuntimeException e) {
+            LOG.debug("partition value {} does not parse as {}, keep file", value, type, e);
         }
         return null;
+    }
+
+    /** Whether a raw partition value stands for NULL: none, or {@code 'null'}, which the scanner reads as NULL. */
+    public static boolean isNullPartitionValue(String value) {
+        return value == null || PARTITION_NULL_VALUE.equals(value);
+    }
+
+    /**
+     * Whether {@link #partitionDefinitelyMatches} can decide {@code conjunct} at all. In an AND / OR / NOT, a
+     * predicate whose FE folding can differ from the backend (e.g. {@code lower(q) = 'ä'}) leaves it undecided for
+     * every partition.
+     */
+    public static boolean isDecidable(ScalarOperator conjunct) {
+        if (!(conjunct instanceof CompoundPredicateOperator)) {
+            return true;
+        }
+        return conjunct.getChildren().stream().allMatch(child -> child instanceof CompoundPredicateOperator
+                ? isDecidable(child)
+                : isTemporalCastPredicate(child) || PartitionExpressionEvaluator.isFoldSafe(child));
+    }
+
+    // Folds a residual conjunct with its columns bound to the partition values: null when it is undecided. The
+    // predicates under an AND / OR / NOT must all fold as the backend evaluates them, since any of them can decide it.
+    private static Boolean foldResidual(ScalarOperator conjunct, Map<ColumnRefOperator, ConstantOperator> binding) {
+        if (conjunct instanceof CompoundPredicateOperator && !foldsAsBackend(conjunct, binding)) {
+            return null;
+        }
+        return PartitionExpressionEvaluator.fold(conjunct, binding);
+    }
+
+    private static boolean foldsAsBackend(ScalarOperator predicate, Map<ColumnRefOperator, ConstantOperator> binding) {
+        if (predicate instanceof CompoundPredicateOperator) {
+            return predicate.getChildren().stream().allMatch(child -> foldsAsBackend(child, binding));
+        }
+        if (isTemporalCastPredicate(predicate)) {
+            return predicate.getColumnRefs().stream().map(binding::get)
+                    .allMatch(value -> value.isNull() || PLAIN_TEMPORAL.matcher(value.getVarchar()).matches());
+        }
+        return PartitionExpressionEvaluator.evaluateConstant(predicate, binding) != null;
+    }
+
+    // A comparison, IN or IS NULL over casts of string columns to DATE / DATETIME and temporal constants.
+    private static boolean isTemporalCastPredicate(ScalarOperator predicate) {
+        if (!(predicate instanceof BinaryPredicateOperator || predicate instanceof InPredicateOperator
+                || predicate instanceof IsNullPredicateOperator)) {
+            return false;
+        }
+        return predicate.getChildren().stream().allMatch(child -> asTemporalConstant(child) != null
+                || (child instanceof CastOperator && (child.getType().isDate() || child.getType().isDatetime())
+                && child.getChild(0) instanceof ColumnRefOperator && child.getChild(0).getType().isStringType()));
     }
 
     /**
@@ -144,16 +284,16 @@ public class PartitionCastPredicatePruner {
             }
         }
         for (ScalarOperator conjunct : residualConjuncts) {
-            Map<ColumnRefOperator, ScalarOperator> replaceMap = new HashMap<>();
+            Map<ColumnRefOperator, ConstantOperator> replaceMap = new HashMap<>();
             for (ColumnRefOperator ref : conjunct.getColumnRefs()) {
-                String value = lowerValues.get(ref.getName().toLowerCase(Locale.ROOT));
+                ConstantOperator value = bind(ref, lowerValues.get(ref.getName().toLowerCase(Locale.ROOT)));
                 if (value == null) {
                     // Cannot bind every reference to a partition value -> not a definite match -> do not delete.
                     return false;
                 }
-                replaceMap.put(ref, ConstantOperator.createVarchar(value));
+                replaceMap.put(ref, value);
             }
-            Boolean result = tryFoldToBoolean(conjunct, replaceMap);
+            Boolean result = foldResidual(conjunct, replaceMap);
             if (result == null || !result) {
                 // Indeterminate or definitely false -> not a definite match -> do not delete.
                 return false;

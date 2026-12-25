@@ -32,10 +32,12 @@ struct IcebergRowDeltaSinkContext : public ConnectorSinkContext {
     std::shared_ptr<IcebergDeleteSinkContext> delete_sink_ctx;
     std::shared_ptr<IcebergChunkSinkContext> data_sink_ctx;
 
-    // Index of the op_code column in the input chunk.
+    // Slot ID of the op_code column in the input chunk.
     // The default -1 means no extra op_code column (such as UPDATE operation),
     // every row goes to both delete and data sub-sinks.
-    int32_t op_code_index = -1;
+    // This is a slot_id (not a positional index) to ensure correct column access
+    // when operators like DictDecodeOperator reorder columns in the chunk.
+    int32_t op_code_slot_id = -1;
 };
 
 // IcebergRowDeltaSinkProvider creates IcebergRowDeltaSink for Iceberg row-delta operations.
@@ -69,7 +71,7 @@ public:
     static constexpr int8_t OP_INSERT = 3;
 
     IcebergRowDeltaSink(std::unique_ptr<ConnectorSink> delete_sink, std::unique_ptr<ConnectorSink> data_sink,
-                        int32_t op_code_index, RuntimeState* state);
+                        int32_t op_code_slot_id, RuntimeState* state);
 
     ~IcebergRowDeltaSink() override = default;
 
@@ -93,7 +95,10 @@ private:
     std::unique_ptr<ConnectorSink> _delete_sink;
     std::unique_ptr<ConnectorSink> _data_sink;
 
-    int32_t _op_code_index;
+    // Slot ID of the op_code column in input chunks (for ROW_DELTA_MIXED mode).
+    // Uses slot-based access instead of positional index to handle column reordering
+    // by operators like DictDecodeOperator.
+    int32_t _op_code_slot_id;
 
     // Reused across add() calls to avoid per-chunk heap allocations
     std::vector<uint32_t> _delete_rows;

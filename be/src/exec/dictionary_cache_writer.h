@@ -14,9 +14,12 @@
 
 #pragma once
 
+#include <atomic>
+#include <vector>
+
 #include "base/brpc/ref_count_closure.h"
 #include "column/vectorized_fwd.h"
-#include "common/thread/threadpool.h"
+#include "common/status.h"
 #include "exec/pipeline/fragment_context.h"
 #include "gen_cpp/InternalService_types.h"
 #include "gen_cpp/internal_service.pb.h"

@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <fmt/format.h>
+
 #include <memory>
 #include <string>
 #include <utility>
@@ -47,7 +49,13 @@ public:
     virtual ~StateCombinator() = default;
 
     // prepare the state combinator
-    virtual Status prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) { return Status::OK(); }
+    virtual Status prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
+        if (_function == nullptr) {
+            return Status::InternalError(fmt::format("State combinator fails to get the nested agg func: {}",
+                                                     _agg_state_desc.debug_string()));
+        }
+        return Status::OK();
+    }
 
     // close the state combinator
     virtual Status close(FunctionContext* context, FunctionContext::FunctionStateScope scope) { return Status::OK(); }

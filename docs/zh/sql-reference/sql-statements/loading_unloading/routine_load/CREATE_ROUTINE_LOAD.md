@@ -107,13 +107,13 @@ PARTITION (p1, p2, p3)
 PROPERTIES ("<key1>" = "<value1>"[, "<key2>" = "<value2>" ...])
 ```
 
-自 v4.2.1 起，以下属性也可以使用描述性名称设置。同一条语句不能同时使用一个属性的两个名称。SHOW CREATE ROUTINE LOAD 按属性最近一次设置时使用的名称返回该属性。作业有属性用描述性名称设置过之后，[SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) 返回的 `JobProperties` 字段除了原有的键（如 `maxBatchIntervalS`），还包含描述性名称对应的键（如 `loadInterval`），两者显示的都是取整后实际生效的值。
+自 v4.2.1 起，以下属性也可以使用描述性名称设置。同一条语句不能同时使用一个属性的两个名称。SHOW CREATE ROUTINE LOAD 按属性最近一次设置时使用的名称返回该属性。作业有属性用描述性名称设置过，或者按 `coordinated` 执行方式运行时，[SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) 返回的 `JobProperties` 字段除了原有的键（如 `maxBatchIntervalS`），还包含描述性名称对应的键（如 `loadInterval`），两者显示的都是取整后实际生效的值。
 
 | 描述性名称 | 原名称 | 描述性名称的取值 |
 | ---------- | ------ | ---------------- |
 | `max_concurrency` | `desired_concurrent_number` | 与原名称相同。 |
 | `max_error_rows` | `max_error_number` | 与原名称相同。 |
-| `load_interval` | `max_batch_interval` | 带单位 `ms` 或 `s` 的时长，例如 `"500ms"` 或 `"10s"`。最小值：`5s`。取值向上取整到秒。 |
+| `load_interval` | `max_batch_interval` | 带单位 `ms` 或 `s` 的时长，例如 `"500ms"` 或 `"10s"`。最小值：`classic` 执行方式下为 `5s`，`coordinated` 执行方式下为 `200ms`。`classic` 执行方式会把取值向上取整到秒。 |
 | `error_window_rows` | `max_batch_rows` | 错误检测窗口的行数，即 `10 * max_batch_rows`。最小值：`2000000`。取值除以 10 后向上取整。 |
 | `max_consume_duration` | `task_consume_second` | 带单位 `ms` 或 `s` 的时长。取值向上取整到秒。 |
 | `load_timeout` | `task_timeout_second` | 带单位 `ms` 或 `s` 的时长。取值向上取整到秒，且取整后必须大于 `max_consume_duration`。 |
@@ -121,6 +121,16 @@ PROPERTIES ("<key1>" = "<value1>"[, "<key2>" = "<value2>" ...])
 不带单位的时长（如 `"10"`）会被拒绝。
 
 只有支持描述性名称的版本才接受这些名称。使用描述性名称的语句，包括对有属性用描述性名称设置过的作业执行 SHOW CREATE ROUTINE LOAD 得到的语句，在更早的版本上会报错，例如 `load_interval is invalid property`。滚动升级期间，请在 Leader FE 升级之后再使用描述性名称。
+
+#### `execution_mode`
+
+**必需**：否\
+**描述**：作业导入数据的方式。取值：
+
+- `coordinated`：作业的每一轮在一个事务中导入有新数据的分区。FE 把这些分区分给多个节点上的实例消费，并提交事务。作业追上数据时，每隔 `load_interval`（默认 `1s`，最小 `200ms`）检查一次新数据；落后时，上一轮提交后立即开始下一轮。`desired_concurrent_number`（或 `max_concurrency`）是每轮实例数的上限。作业开始时每个节点最多一个实例，落后时实例数成倍增加，直到这个上限，可以超过节点数。每个实例占用节点的一个任务槽位（每个节点的槽位数由 FE 参数 `max_routine_load_task_num_per_be` 设置）；作业设置的值不受 FE 参数 `max_routine_load_task_concurrent_num` 限制。仅 Kafka 作业支持该方式。
+- `classic`：作业的每个任务在一个 BE 上导入部分分区，由该 BE 提交任务的事务。
+
+默认值：创建作业时 FE 参数 `routine_load_default_execution_mode` 的值（未修改时为 `classic`）。该属性出现之前创建的作业按 `classic` 方式运行。作业暂停时可以用 ALTER ROUTINE LOAD 修改该属性，作业恢复后从原消费进度继续。当并非所有节点都支持 `coordinated` 方式时（例如滚动升级期间），`coordinated` 作业的该轮按 `classic` 方式执行。
 
 #### `desired_concurrent_number`
 
@@ -132,12 +142,12 @@ PROPERTIES ("<key1>" = "<value1>"[, "<key2>" = "<value2>" ...])
 - `desired_concurrent_number`：单个 Routine Load 作业的期望任务并行度。默认值：`3`。
 - `max_routine_load_task_concurrent_num`：Routine Load 作业的默认最大任务并行度，为 `5`。请参见 [FE 动态参数](../../../../administration/configuration/FE_parameters/FE_parameters.md#configure-fe-dynamic-parameters)。
 
-最大实际任务并行度由存活的 BE 节点数或要消费的分区数决定。
+最大实际任务并行度由存活的 BE 节点数或要消费的分区数决定。以上是 `classic` 执行方式；`coordinated` 执行方式见 `execution_mode`。
 
 #### `max_batch_interval`
 
 **必需**：否\
-**描述**：任务的调度间隔，即任务执行的频率。单位：秒。取值范围：`5` ~ `60`。默认值：`10`。建议设置大于 `10` 的值。如果调度时间小于 10 秒，由于导入频率过高，会生成过多的 tablet 版本。
+**描述**：任务的调度间隔，即任务执行的频率。单位：秒。取值范围：`5` ~ `60`。默认值：`10`。建议设置大于 `10` 的值。如果调度时间小于 10 秒，由于导入频率过高，会生成过多的 tablet 版本。`coordinated` 执行方式下，默认值为 `1`，最小值为 `1`，可用 `load_interval` 设置小于 1 秒的间隔。
 
 #### `max_batch_rows`
 

@@ -47,7 +47,9 @@
 #include "storage/column_predicate_rewriter.h"
 #include "storage/delta_column_group.h"
 #include "storage/flat_json_metrics.h"
+#include "storage/index/inverted/inverted_index_option.h"
 #include "storage/json_path_deriver.h"
+#include "storage/lake/column_mode_partial_update_handler.h"
 #include "storage/lake/index_delta_group_loader.h"
 #include "storage/lake/index_file_reader.h"
 #include "storage/lake/meta_file.h"
@@ -63,6 +65,7 @@
 #include "storage/rowset/read_ahead_budget.h"
 #include "storage/rowset/rowid_range_option.h"
 #include "storage/rowset/rowset_options.h"
+#include "storage/rowset/segment.h"
 #include "storage/rowset/segment_iterator.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/short_key_range_option.h"
@@ -678,9 +681,15 @@ static void warm_idg_indexes(PreparedTabletReadState* state, const TabletSchema&
     }
 }
 
+struct GinWarmColumn {
+    ColumnId cid;
+    bool has_expr_predicate;
+};
+
 // lake_scan_warm_index: starts filling the local cache with the index pages the scan of |state| reads next, and
 // returns without waiting for them (but see warm_idg_indexes()). Per segment: the short key index, the zone map, bloom filter and bitmap index roots of
-// |predicate_cids| and the ordinal index roots of |read_cids|. An index root that is not the sole data page of its
+// |predicate_cids|, and the ordinal index roots of |read_cids| and the dictionary pages of those whose data pages are
+// all dictionary-encoded. An index root that is not the sole data page of its
 // index sits right after that index's other pages, so the block before it is warmed as well (a bitmap index has a
 // single index level, so its roots are warmed alone). The fills are scheduled as a demand; the reads that follow
 // join them. Nothing here is required for correctness: a segment whose file cannot warm is read as
@@ -689,8 +698,12 @@ static void warm_idg_indexes(PreparedTabletReadState* state, const TabletSchema&
 // With a non-null |prune_tree|, a segment that SegmentMetadataFilter excludes is not warmed: Rowset::read skips it by
 // the same test before loading any segment. A rowset whose opened segments are not indexed by metadata position, or a
 // segment without sort key bounds, is warmed as before.
+// Nor is a segment whose segment-level zone maps exclude it by the zone map predicates of |options|: its iterator is
+// never built, so the scan reads none of its index pages. The test reads only the footer of the open segment.
 static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSchema& tablet_schema,
-                                  const TabletMetadataPtr& tablet_metadata, const std::vector<ColumnId>& predicate_cids,
+                                  const TabletMetadataPtr& tablet_metadata, const RowsetReadOptions& options,
+                                  const std::vector<ColumnId>& predicate_cids,
+                                  const std::vector<GinWarmColumn>& gin_columns,
                                   const std::vector<std::pair<ColumnId, IndexType>>& idg_indexes,
                                   const std::vector<ColumnId>& read_cids, const PredicateTree* prune_tree,
                                   const LakeIOOptions& query_io_opts, const std::atomic<bool>* is_cancelled,
@@ -705,8 +718,27 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
 #endif
     // The segments warmed below, by rowset id, for warm_idg_indexes().
     std::vector<std::pair<uint32_t, Segment*>> idg_segments;
+    // What Segment::pruned_by_segment_zone_map() reads of the options Rowset::read gives each segment.
+    SegmentReadOptions zone_map_opts;
+    OlapReaderStatistics zone_map_stats;
+    const bool prune_by_zone_map = !predicate_cids.empty();
+    if (prune_by_zone_map) {
+        zone_map_opts.stats = &zone_map_stats;
+        zone_map_opts.tablet_schema = options.tablet_schema;
+        zone_map_opts.pred_tree_for_zone_map = options.pred_tree_for_zone_map;
+        zone_map_opts.version = options.version;
+        if (options.is_primary_keys) {
+            zone_map_opts.is_primary_keys = true;
+            zone_map_opts.dcg_loader = std::make_shared<LakeDeltaColumnGroupLoader>(tablet_metadata);
+        }
+    }
     for (size_t rowset_idx = 0; rowset_idx < state->rowset_segments.size(); ++rowset_idx) {
         const auto& segments = state->rowset_segments[rowset_idx];
+        const Rowset* rowset = rowset_idx < state->rowsets.size() ? state->rowsets[rowset_idx].get() : nullptr;
+        if (rowset != nullptr) {
+            zone_map_opts.tablet_id = rowset->tablet_id();
+            zone_map_opts.rowset_id = rowset->metadata().id();
+        }
         const RowsetMetadataPB* rowset_meta = nullptr;
         if (prune_tree != nullptr && rowset_idx < state->rowsets.size() && state->rowsets[rowset_idx] != nullptr &&
             static_cast<int64_t>(segments.size()) == state->rowsets[rowset_idx]->metadata().segment_metas_size() &&
@@ -725,6 +757,10 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                 !SegmentMetadataFilter::may_contain(rowset_meta->segment_metas(static_cast<int>(pos)), *prune_tree,
                                                     tablet_schema)) {
                 stats->lake_prepared_tablet_warm_index_pruned_segments++;
+                continue;
+            }
+            if (prune_by_zone_map && rowset != nullptr && segment->pruned_by_segment_zone_map(zone_map_opts)) {
+                stats->lake_prepared_tablet_warm_index_zone_map_pruned_segments++;
                 continue;
             }
             if (!idg_indexes.empty() && rowset_idx < state->rowsets.size() && state->rowsets[rowset_idx] != nullptr) {
@@ -760,6 +796,7 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                 }
                 return segment->column_with_uid(tablet_schema.column(cid).unique_id());
             };
+            bool has_bloom_filter = false;
             for (ColumnId cid : predicate_cids) {
                 if (const auto* reader = reader_of(cid); reader != nullptr) {
                     const auto& roots = reader->index_root_pages();
@@ -767,6 +804,7 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                     // A loaded BloomFilterIndexReader keeps its ordinal index, not its filter data pages, so the
                     // root and the block before it are warmed whether it is loaded or not.
                     add(roots.bloom_filter, !roots.bloom_filter_root_is_data);
+                    has_bloom_filter |= roots.bloom_filter.size != 0;
                     if (config::enable_index_bitmap_filter) {
                         // The bitmap index lookups of each segment load these roots before anything else. Their
                         // indexes have a single level, so no other index page sits before a root. A root that is
@@ -782,6 +820,24 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                     }
                 }
             }
+            for (const auto& [cid, has_expr_predicate] : gin_columns) {
+                // A bloom filter can empty the scan range before the inverted index is opened. Leave ordinary
+                // predicates on untokenized columns to demand reads in that case, but keep warming MATCH.
+                if (!has_expr_predicate && has_bloom_filter && config::enable_index_bloom_filter) {
+                    continue;
+                }
+                if (const auto* reader = reader_of(cid); reader != nullptr) {
+                    // As for a bitmap index: the lookups of each segment load these roots before anything else.
+                    const auto& roots = reader->index_root_pages();
+                    const bool loaded = reader->has_loaded_inverted_index();
+                    auto add_gin_root = [&](const PagePointer& pp, bool root_is_data) {
+                        add_unloaded(pp, loaded && !root_is_data, false);
+                    };
+                    add_gin_root(roots.gin_dict_value, roots.gin_dict_value_root_is_data);
+                    add_gin_root(roots.gin_dict_ordinal, roots.gin_dict_ordinal_root_is_data);
+                    add_gin_root(roots.gin_bitmap_ordinal, roots.gin_bitmap_ordinal_root_is_data);
+                }
+            }
             for (ColumnId cid : read_cids) {
                 if (const auto* reader = reader_of(cid); reader != nullptr) {
                     const auto& roots = reader->index_root_pages();
@@ -789,6 +845,12 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                     // which is its only data page: its loaded flag says nothing about that page, so warm it.
                     add_unloaded(roots.ordinal, !roots.ordinal_root_is_data && reader->has_loaded_ordinal_index(),
                                  false);
+                    // Every page of such a column needs its dictionary page, which is written before the data pages,
+                    // far from the index roots in a large column. The column iterator reads it when it opens, one
+                    // column after another, or before its first page.
+                    if (reader->all_dict_encoded()) {
+                        add(reader->get_dict_page_pointer(), false);
+                    }
                 }
             }
             if (blocks.empty()) {
@@ -1098,6 +1160,13 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
             }
         }
 
+        // A physical split plan does not open a segment that SegmentMetadataFilter excludes, the segments
+        // Rowset::read skips without reading their footers.
+        RowsetReadOptions split_read_options;
+        LakeIOOptions split_io_opts;
+        RETURN_IF_ERROR(init_rowset_read_options_for_split(read_params, &split_read_options, &split_io_opts));
+        const PredicateTree* prune_tree = SegmentMetadataFilter::filter_tree(split_read_options);
+
         if (_could_split_physically && read_params.enable_prepared_physical_split_scan) {
             auto prepared_tablet_read_state = std::make_shared<PreparedTabletReadState>();
             OlapReaderStatistics prepare_stats;
@@ -1106,14 +1175,16 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
                 DeferOp record_prepare_stats([&] { record_tablet_prepare_stats(prepare_stats); });
                 SCOPED_RAW_TIMER(&_stats.lake_prepared_tablet_prepare_ns);
                 RETURN_IF_ERROR(build_prepared_tablet_read_state(read_params, prepared_tablet_read_state.get(),
-                                                                 &prepare_stats));
-                RETURN_IF_ERROR(
-                        build_initial_coarse_split_tasks(read_params, prepared_tablet_read_state, &prepare_stats));
+                                                                 &prepare_stats, prune_tree));
+                RETURN_IF_ERROR(build_initial_coarse_split_tasks(read_params, split_read_options, split_io_opts,
+                                                                 prepared_tablet_read_state, &prepare_stats));
             }
             if (_split_tasks.empty()) {
                 _need_split = false;
                 return init_collector(read_params);
             }
+            // A prepared split reads only its own segment, so no split reports the segments the plan did not open.
+            count_metadata_filtered_segments(*prepared_tablet_read_state, prune_tree);
             return Status::OK();
         }
 
@@ -1121,20 +1192,25 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
         // them one rowset after another, and let the splits read those very Segment objects. A grouped range task
         // has already opened them above.
         // lake_scan_warm_index also opens them here, serially without parallel open, so that it can warm them.
+        // With a segment metadata filter, they are opened here as well, so that the splitter never opens a segment
+        // the filter excludes: the excluded segment's slot stays nullptr, which the splitter skips. The splits then
+        // read their segments as they would without the filter.
         PreparedTabletReadStatePtr classic_state;
+        PreparedTabletReadStatePtr opened_state;
+        const bool share_classic_segments = should_open_segments_in_parallel(read_params.reader_type) ||
+                                            should_warm_index_pages(read_params.reader_type, read_params.lake_io_opts);
         if (_could_split_physically && read_params.grouped_range_task == nullptr &&
-            (should_open_segments_in_parallel(read_params.reader_type) ||
-             should_warm_index_pages(read_params.reader_type, read_params.lake_io_opts)) &&
+            (share_classic_segments || prune_tree != nullptr) &&
             std::all_of(_rowsets.begin(), _rowsets.end(),
                         [](const RowsetPtr& rowset) { return rowset->can_hold_segments(); })) {
-            classic_state = std::make_shared<PreparedTabletReadState>();
+            opened_state = std::make_shared<PreparedTabletReadState>();
             OlapReaderStatistics prepare_stats;
             // Keep reads already performed even if a later preparation step fails.
             DeferOp record_prepare_stats([&] { record_tablet_prepare_stats(prepare_stats); });
             SCOPED_RAW_TIMER(&_stats.lake_prepared_tablet_prepare_ns);
-            auto st = build_prepared_tablet_read_state(read_params, classic_state.get(), &prepare_stats);
-            for (size_t i = 0; st.ok() && i < classic_state->rowsets.size(); ++i) {
-                st = classic_state->rowsets[i]->set_segments_for_split(classic_state->rowset_segments[i]);
+            auto st = build_prepared_tablet_read_state(read_params, opened_state.get(), &prepare_stats, prune_tree);
+            for (size_t i = 0; st.ok() && i < opened_state->rowsets.size(); ++i) {
+                st = opened_state->rowsets[i]->set_segments_for_split(opened_state->rowset_segments[i]);
             }
             if (!st.ok()) {
                 if (st.is_cancelled()) {
@@ -1148,14 +1224,14 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
                 _need_split = false;
                 return init_collector(read_params);
             }
+            if (share_classic_segments) {
+                classic_state = opened_state;
+            }
             // lake_scan_warm_index: the splits share these segments, and the state keeps the warm handles until the
             // last split that holds it is done.
-            if (should_warm_index_pages(read_params.reader_type, read_params.lake_io_opts)) {
-                RowsetReadOptions classic_read_options;
-                LakeIOOptions classic_io_options;
-                RETURN_IF_ERROR(
-                        init_rowset_read_options_for_split(read_params, &classic_read_options, &classic_io_options));
-                warm_index_pages(classic_state.get(), read_params, classic_read_options, classic_io_options);
+            if (classic_state != nullptr &&
+                should_warm_index_pages(read_params.reader_type, read_params.lake_io_opts)) {
+                warm_index_pages(classic_state.get(), read_params, split_read_options, split_io_opts);
             }
         }
 
@@ -1215,14 +1291,19 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
                 break;
             }
         }
-
-    } else {
-        TabletReaderParams effective_params = read_params;
-        if (effective_params.refine_initial_coarse_split_and_append_refined_tasks) {
-            RETURN_IF_ERROR(refine_initial_coarse_split_and_append_refined_tasks(effective_params,
-                                                                                 &effective_params.rowid_range_option));
+        // Each CLASSIC split reads whole rowsets and reports the segments the metadata filter excludes; without a
+        // split, nothing would.
+        if (_split_tasks.empty() && opened_state != nullptr) {
+            count_metadata_filtered_segments(*opened_state, prune_tree);
         }
+
+    } else if (read_params.refine_initial_coarse_split_and_append_refined_tasks) {
+        TabletReaderParams effective_params = read_params;
+        RETURN_IF_ERROR(refine_initial_coarse_split_and_append_refined_tasks(effective_params,
+                                                                             &effective_params.rowid_range_option));
         return init_collector(effective_params);
+    } else {
+        return init_collector(read_params);
     }
 
     return Status::OK();
@@ -1437,6 +1518,8 @@ Status TabletReader::do_get_next(Chunk* chunk, std::vector<RowSourceMask>* sourc
 void TabletReader::record_tablet_prepare_stats(const OlapReaderStatistics& prepare_stats) {
     _stats.lake_prepared_tablet_segments_opened += prepare_stats.segments_opened;
     _stats.lake_prepared_tablet_cached_segments += prepare_stats.lake_prepared_tablet_cached_segments;
+    _stats.lake_prepared_tablet_warm_index_pruned_segments +=
+            prepare_stats.lake_prepared_tablet_warm_index_pruned_segments;
     _stats.lake_prepared_tablet_io_ns += prepare_stats.io_ns;
     _stats.lake_prepared_tablet_io_count += prepare_stats.io_count;
     _stats.lake_prepared_tablet_io_remote_ns += prepare_stats.io_ns_remote;
@@ -1464,6 +1547,8 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
     // The indexes a predicate can use, for those of them ADD INDEX added as IDG .idx files: the scan does not open
     // a .idx file for any other.
     std::vector<std::pair<ColumnId, IndexType>> idg_indexes;
+    // Warm only the builtin GINs that the segment scan can open for these predicates.
+    std::vector<GinWarmColumn> gin_columns;
     for (const auto& [cid, preds] : options.pred_tree.get_all_column_predicate_map()) {
         auto any = [&](auto&& supports) { return std::any_of(preds.begin(), preds.end(), supports); };
         if (config::enable_index_bitmap_filter && any([](const auto* p) { return p->support_bitmap_filter(); })) {
@@ -1477,14 +1562,26 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
                 idg_indexes.emplace_back(cid, IndexType::NGRAMBF);
             }
         }
+        // has_index() is a hash lookup: the index definition is fetched only for a column that has a GIN.
+        if (options.enable_gin_filter && cid < options.tablet_schema->num_columns() &&
+            options.tablet_schema->has_index(options.tablet_schema->column(cid).unique_id(), GIN)) {
+            std::shared_ptr<TabletIndex> index_meta;
+            const auto uid = options.tablet_schema->column(cid).unique_id();
+            if (options.tablet_schema->get_indexes_for_column(uid, GIN, index_meta).ok() && index_meta != nullptr &&
+                is_builtin_inverted_index(*index_meta) && Segment::can_use_builtin_inverted_index(*index_meta, preds)) {
+                const bool has_expr = any([](const auto* p) { return p->type() == PredicateType::kExpr; });
+                gin_columns.push_back({cid, has_expr});
+            }
+        }
     }
-    warm_prepared_indexes(state, *options.tablet_schema, _tablet_metadata, predicate_cids, idg_indexes, read_cids,
-                          SegmentMetadataFilter::filter_tree(options), lake_io_opts,
+    warm_prepared_indexes(state, *options.tablet_schema, _tablet_metadata, options, predicate_cids, gin_columns,
+                          idg_indexes, read_cids, SegmentMetadataFilter::filter_tree(options), lake_io_opts,
                           params.runtime_state != nullptr ? &params.runtime_state->cancelled_ref() : nullptr, &_stats);
 }
 
 Status TabletReader::build_prepared_tablet_read_state(const TabletReaderParams& params, PreparedTabletReadState* state,
-                                                      OlapReaderStatistics* prepare_stats) {
+                                                      OlapReaderStatistics* prepare_stats,
+                                                      const PredicateTree* prune_tree) {
     if (state == nullptr) {
         return Status::InvalidArgument("prepared tablet read state is null");
     }
@@ -1504,14 +1601,19 @@ Status TabletReader::build_prepared_tablet_read_state(const TabletReaderParams& 
     SCOPED_RAW_TIMER(&_stats.lake_prepared_tablet_segment_open_ns);
     const std::atomic<bool>* is_cancelled =
             params.runtime_state != nullptr ? &params.runtime_state->cancelled_ref() : nullptr;
-    if (should_open_segments_in_parallel(params.reader_type)) {
+    const bool open_in_parallel = should_open_segments_in_parallel(params.reader_type);
+    if (open_in_parallel || prune_tree != nullptr) {
         RETURN_IF_ERROR(check_cancelled(params, _tablet_metadata->id()));
         // Include the candidate slots of every rowset even if only some footers can be opened.
         for (const auto& rowset : rowsets) {
             _stats.lake_prepared_tablet_segments += rowset->num_segments();
         }
-        RETURN_IF_ERROR(open_rowset_segments(rowsets, params.lake_io_opts, /*in_parallel=*/true, is_cancelled,
-                                             prepare_stats, &rowset_segments, &state->cached_rowsets));
+        // Without lake_scan_parallel_segment_open, the footers are read on the pool only with
+        // enable_load_segment_parallel, as Rowset::load_segments() reads them.
+        RETURN_IF_ERROR(open_rowset_segments(
+                rowsets, params.lake_io_opts, open_in_parallel || config::enable_load_segment_parallel, is_cancelled,
+                prepare_stats, &rowset_segments, open_in_parallel ? &state->cached_rowsets : nullptr, prune_tree,
+                _tablet_schema.get()));
         // The tasks that had started their IO when the query was cancelled may all have succeeded.
         RETURN_IF_ERROR(check_cancelled(params, _tablet_metadata->id()));
     } else {
@@ -1629,6 +1731,8 @@ Status TabletReader::init_rowset_read_options_for_split(const TabletReaderParams
 }
 
 Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& params,
+                                                      const RowsetReadOptions& rowset_read_options,
+                                                      const LakeIOOptions& lake_io_opts,
                                                       const PreparedTabletReadStatePtr& prepared_tablet_read_state,
                                                       OlapReaderStatistics* prepare_stats) {
     if (prepared_tablet_read_state == nullptr) {
@@ -1639,14 +1743,12 @@ Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& 
         return Status::InvalidArgument("prepared tablet read state has inconsistent rowset state");
     }
 
-    RowsetReadOptions rowset_read_options;
-    LakeIOOptions lake_io_opts;
-    RETURN_IF_ERROR(init_rowset_read_options_for_split(params, &rowset_read_options, &lake_io_opts));
-
     warm_index_pages(prepared_tablet_read_state.get(), params, rowset_read_options, lake_io_opts);
 
     _split_tasks.clear();
     const auto split_rows = rows_per_split(params);
+    // Rows of the segments their zone maps exclude, which no split reports.
+    int64_t zone_map_filtered_rows = 0;
     for (size_t rowset_idx = 0; rowset_idx < prepared_tablet_read_state->rowsets.size(); ++rowset_idx) {
         const auto& rowset = prepared_tablet_read_state->rowsets[rowset_idx];
         if (rowset == nullptr) {
@@ -1676,6 +1778,12 @@ Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& 
             RETURN_IF_ERROR(rowset->init_segment_read_options(rowset_read_options, lake_io_opts, delete_predicates,
                                                               prepare_stats, &segment_read_options));
             RETURN_IF_ERROR(rowset->set_segment_tablet_range(segment_idx, shared_segment_range, &segment_read_options));
+            // A segment its zone map excludes returns no row (Segment::_prune_by_segment_zone_map), so it gets no split
+            // and its short key index, which warm_index_pages() did not warm, is not loaded.
+            if (segment->pruned_by_segment_zone_map(segment_read_options)) {
+                zone_map_filtered_rows += segment->num_rows();
+                continue;
+            }
             ASSIGN_OR_RETURN(auto coarse_scan_range, build_initial_coarse_scan_range(segment, segment_read_options));
             if (coarse_scan_range.span_size() == 0) {
                 continue;
@@ -1698,7 +1806,36 @@ Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& 
             _split_tasks.emplace_back(std::move(ctx));
         }
     }
+    // With no split, the caller reads the tablet unsplit, and that read counts these rows.
+    if (!_split_tasks.empty()) {
+        _stats.segment_stats_filtered += zone_map_filtered_rows;
+    }
     return Status::OK();
+}
+
+void TabletReader::count_metadata_filtered_segments(const PreparedTabletReadState& state,
+                                                    const PredicateTree* prune_tree) {
+    if (prune_tree == nullptr) {
+        return;
+    }
+    for (size_t rowset_idx = 0; rowset_idx < state.rowsets.size() && rowset_idx < state.rowset_segments.size();
+         ++rowset_idx) {
+        const auto& rowset = state.rowsets[rowset_idx];
+        const auto& segments = state.rowset_segments[rowset_idx];
+        if (rowset == nullptr || static_cast<int64_t>(segments.size()) != rowset->metadata().segment_metas_size()) {
+            continue;
+        }
+        for (size_t pos = 0; pos < segments.size(); ++pos) {
+            const auto& segment_meta = rowset->metadata().segment_metas(static_cast<int>(pos));
+            // A slot stays empty for an excluded segment, but also for a lost one.
+            if (segments[pos] != nullptr ||
+                SegmentMetadataFilter::may_contain(segment_meta, *prune_tree, *_tablet_schema)) {
+                continue;
+            }
+            _stats.segments_metadata_filtered++;
+            _stats.segment_metadata_filtered += segment_meta.has_num_rows() ? segment_meta.num_rows() : 0;
+        }
+    }
 }
 
 Status TabletReader::refine_initial_coarse_split_and_append_refined_tasks(const TabletReaderParams& params,

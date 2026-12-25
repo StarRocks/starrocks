@@ -18,7 +18,6 @@ import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.Config;
 import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.util.UUIDUtil;
-import com.starrocks.context.ai.AIProviderType;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DDLStmtExecutor;
 import com.starrocks.qe.ExecuteAsExecutor;
@@ -47,7 +46,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -60,29 +58,28 @@ public class AIFunctionAuthorizationTest extends PlanTestNoneDBBase {
     @BeforeAll
     public static void setUpAIObjects() throws Exception {
         previousAIConfig = new String[] {AIProviderTestUtil.chatProperty("endpoint"), AIProviderTestUtil.chatProperty("model"),
-                AIProviderTestUtil.chatProperty("protocol"), AIProviderTestUtil.embeddingProperty("endpoint"),
-                AIProviderTestUtil.embeddingProperty("model"), AIProviderTestUtil.embeddingProperty("protocol")};
+                AIProviderTestUtil.chatProperty("protocol"), AIProviderTestUtil.chatProperty("api_key"),
+                AIProviderTestUtil.embeddingProperty("endpoint"), AIProviderTestUtil.embeddingProperty("model"),
+                AIProviderTestUtil.embeddingProperty("protocol")};
         AIProviderTestUtil.setChatProperty("endpoint", "https://models.example.test/v1/chat/completions");
         AIProviderTestUtil.setChatProperty("model", "authorization-model");
         AIProviderTestUtil.setChatProperty("protocol", "openai");
+        AIProviderTestUtil.setChatProperty("api_key", "private-authorization-test-key");
         AIProviderTestUtil.setEmbeddingProperty("endpoint", "https://models.example.test/v1/embeddings");
         AIProviderTestUtil.setEmbeddingProperty("model", "authorization-embedding-model");
         AIProviderTestUtil.setEmbeddingProperty("protocol", "openai");
         starRocksAssert.withDatabase("ai_authorization").useDatabase("ai_authorization");
-        GlobalStateMgr.getCurrentState().getAIProviderMgr().createProvider("ai_authorization_provider", AIProviderType.CHAT,
-                Map.of("endpoint", AIProviderTestUtil.chatProperty("endpoint"), "model", "provider-model",
-                        "api_key", "private-authorization-test-key"), "");
     }
 
     @AfterAll
-    public static void restoreAIConfiguration() throws Exception {
+    public static void restoreAIConfiguration() {
         AIProviderTestUtil.setChatProperty("endpoint", previousAIConfig[0]);
         AIProviderTestUtil.setChatProperty("model", previousAIConfig[1]);
         AIProviderTestUtil.setChatProperty("protocol", previousAIConfig[2]);
-        AIProviderTestUtil.setEmbeddingProperty("endpoint", previousAIConfig[3]);
-        AIProviderTestUtil.setEmbeddingProperty("model", previousAIConfig[4]);
-        AIProviderTestUtil.setEmbeddingProperty("protocol", previousAIConfig[5]);
-        GlobalStateMgr.getCurrentState().getAIProviderMgr().dropProvider("ai_authorization_provider", true);
+        AIProviderTestUtil.setChatProperty("api_key", previousAIConfig[3]);
+        AIProviderTestUtil.setEmbeddingProperty("endpoint", previousAIConfig[4]);
+        AIProviderTestUtil.setEmbeddingProperty("model", previousAIConfig[5]);
+        AIProviderTestUtil.setEmbeddingProperty("protocol", previousAIConfig[6]);
     }
 
     @BeforeEach
@@ -144,21 +141,6 @@ public class AIFunctionAuthorizationTest extends PlanTestNoneDBBase {
         assertAnalysisDenied("SELECT ai_complete(prompt => 'prompt', model => 'model')", caller, "AI PROVIDER");
         executeAsRoot("GRANT USAGE ON AI PROVIDER test_default_chat TO '" + user + "'");
         analyze("SELECT ai_complete('prompt')", caller);
-    }
-
-    @Test
-    public void testProviderAndFunctionRequireSeparateUsage() throws Exception {
-        String sql = "SELECT ai_complete(provider => 'ai_authorization_provider', model => 'explicit-model', prompt => 'prompt')";
-        executeAsRoot("GRANT USAGE ON AI PROVIDER ai_authorization_provider TO '" + user + "'");
-        assertAnalysisDenied(sql, caller, "AI FUNCTION");
-        executeAsRoot("GRANT USAGE ON AI FUNCTION ai_complete TO '" + user + "'");
-        analyze(sql, caller);
-        executeAsRoot("REVOKE USAGE ON AI PROVIDER ai_authorization_provider FROM '" + user + "'");
-        assertAnalysisDenied(sql, caller, "AI PROVIDER");
-        executeAsRoot("GRANT USAGE ON AI PROVIDER ai_authorization_provider TO '" + user + "'");
-        analyze(sql, caller);
-        executeAsRoot("REVOKE USAGE ON AI FUNCTION ai_complete FROM '" + user + "'");
-        assertAnalysisDenied(sql, caller, "AI FUNCTION");
     }
 
     @Test

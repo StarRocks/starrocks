@@ -1138,7 +1138,7 @@ public class ExplicitTxnTest {
                     mgr.abortTimeoutTxns();
                     loadMgr.endResidualInsertJobs();
                     if (jobToRemove.get() != null) {
-                        Deencapsulation.invoke(loadMgr, "unprotectedRemoveJobReleatedMeta", jobToRemove.get());
+                        Deencapsulation.invoke(loadMgr, "unprotectedRemoveJobRelatedMeta", jobToRemove.get());
                     }
                 }
             }

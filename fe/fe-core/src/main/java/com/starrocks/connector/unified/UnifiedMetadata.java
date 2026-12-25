@@ -16,6 +16,7 @@ package com.starrocks.connector.unified;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.MvId;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
@@ -24,7 +25,6 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
-import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.tvr.TvrTableDeltaTrait;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
@@ -33,20 +33,22 @@ import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.ConnectorTableVersion;
 import com.starrocks.connector.DelegatingConnectorMetadata;
 import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.connector.MetaPreparationItem;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.SerializedMetaSpec;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.HiveMetadata;
+import com.starrocks.connector.kudu.KuduSupport;
 import com.starrocks.connector.metadata.MetadataTableName;
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.paimon.PaimonUtils;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.sql.ast.AlterTableStmt;
+import com.starrocks.sql.ast.CreateTableLikeStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.sql.ast.TruncateTableStmt;
@@ -54,11 +56,16 @@ import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.thrift.TSinkCommitInfo;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.starrocks.catalog.Table.TableType.DELTALAKE;
@@ -183,11 +190,15 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
 
     // Not every table type has an entry in metadataMap: PAIMON is only registered when the catalog was
     // created with "paimon.catalog.warehouse", while the table type is inferred from the metastore
-    // properties alone. Every caller dereferences the result right away, so report the missing
+    // properties alone. KUDU requires the client in the runtime package. Every caller dereferences
+    // the result right away, so report the missing
     // connector here instead of letting it surface as a NullPointerException.
     private ConnectorMetadata metadataOfType(Table.TableType type) {
         ConnectorMetadata metadata = metadataMap.get(type);
         if (metadata == null) {
+            if (type == KUDU) {
+                throw new StarRocksConnectorException(KuduSupport.UNAVAILABLE_MESSAGE);
+            }
             throw new StarRocksConnectorException("Table type %s is not available in this unified catalog, " +
                     "the corresponding connector is not configured", type);
         }
@@ -258,6 +269,12 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
     }
 
     @Override
+    public Optional<List<String>> listPartitionNamesByFilter(String databaseName, String tableName, String filter) {
+        ConnectorMetadata metadata = metadataOfTable(databaseName, tableName);
+        return metadata.listPartitionNamesByFilter(databaseName, tableName, filter);
+    }
+
+    @Override
     public Table getTable(ConnectContext context, String dbName, String tblName) {
         ConnectorMetadata metadata = metadataOfTable(dbName, tblName);
         return metadata.getTable(context, dbName, tblName);
@@ -293,6 +310,12 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
     }
 
     @Override
+    public Set<DeleteFile> getDeleteFiles(IcebergTable table, Long snapshotId, ScalarOperator predicate,
+                                          FileContent content) {
+        return metadataOfTable(table).getDeleteFiles(table, snapshotId, predicate, content);
+    }
+
+    @Override
     public List<PartitionInfo> getPartitions(Table table, List<String> partitionNames) {
         ConnectorMetadata metadata = metadataOfTable(table);
         return metadata.getPartitions(table, partitionNames);
@@ -307,14 +330,40 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
     }
 
     @Override
+    public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
+        return metadataOfTable(request.table()).planFileStatistics(request);
+    }
+
+    @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        return metadataOfTable(request.table()).metadataCount(request);
+    }
+
+    @Override
+    public long fileStatisticsBudgetMs(Table table) {
+        return metadataOfTable(table).fileStatisticsBudgetMs(table);
+    }
+
+    @Override
+    public boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+        return metadataOfTable(table).analyzedStatisticsDescribe(table, version);
+    }
+
+    @Override
     public Map<String, Pair<Double, Double>> getPartitionSourceColumnRanges(Table table, TvrVersionRange version) {
         return metadataOfTable(table).getPartitionSourceColumnRanges(table, version);
     }
 
     @Override
-    public boolean prepareMetadata(MetaPreparationItem item, Tracers tracers, ConnectContext connectContext) {
-        ConnectorMetadata metadata = metadataOfTable(item.getTable());
-        return metadata.prepareMetadata(item, tracers, connectContext);
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis) {
+        return metadataOfTable(table).getChangesSinceAnalyze(table, version, analyzedAtMillis);
+    }
+
+    @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis,
+                                                    long[] analyzedPartitionNameHashes) {
+        return metadataOfTable(table).getChangesSinceAnalyze(table, version, analyzedAtMillis,
+                analyzedPartitionNameHashes);
     }
 
     @Override
@@ -367,6 +416,20 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
         return metadataMap.get(type).createTable(context, stmt);
     }
 
+    // Routed like CREATE TABLE, by the engine of the statement the source table's DDL was replayed into.
+    @Override
+    public void createTableLike(CreateTableLikeStmt stmt) throws DdlException {
+        CreateTableStmt createTableStmt = stmt.getCreateTableStmt();
+        requireNonNull(createTableStmt.getEngineName(), "engine name is null");
+        Table.TableType type = Table.TableType.deserialize(createTableStmt.getEngineName().toUpperCase());
+        ConnectorMetadata metadata = metadataMap.get(type);
+        if (metadata == null) {
+            throw new StarRocksConnectorException("Unified catalog doesn't support create table like with engine %s",
+                    createTableStmt.getEngineName());
+        }
+        metadata.createTableLike(stmt);
+    }
+
     @Override
     public void dropTable(ConnectContext context, DropTableStmt stmt) throws DdlException {
         ConnectorMetadata metadata = metadataOfTable(stmt.getDbName(), stmt.getTableName());
@@ -402,6 +465,24 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
                            ConnectContext context) {
         ConnectorMetadata metadata = metadataOfTable(dbName, table);
         metadata.finishSink(dbName, table, commitInfos, branch, extra, context);
+    }
+
+    @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos) {
+        ConnectorMetadata metadata = metadataOfTable(dbName, table);
+        metadata.abortSink(dbName, table, commitInfos);
+    }
+
+    @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos, Object extra,
+                          ConnectContext context) {
+        ConnectorMetadata metadata = metadataOfTable(dbName, table);
+        metadata.abortSink(dbName, table, commitInfos, extra, context);
+    }
+
+    @Override
+    public void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        metadataOfTable(table).abortSink(table, dbName, tableName, commitInfos);
     }
 
     @Override

@@ -7,14 +7,17 @@
 -- manifests by DATETIME-domain partition range, so a matching partition's manifest is counted in
 -- full instead of collapsing to 1.
 --
+-- The metadata row count now decides the comparison on the partition value itself, cast to a date, over the
+-- manifests as over the partition summary: the count is exact for both forms.
+--
 -- NOTE: single-table queries are short-circuited to default statistics by
 -- disable_table_stats_from_metadata_for_single_table (default true, #64443), so the connector
 -- metadata path is never reached. We turn it off here to exercise the path; column statistics stay
 -- off so we stay on the manifest path (Path C); query-trigger-analyze is off so cached column
 -- statistics do not flip the estimate to ESTIMATE mid-run.
 
-create external catalog ice_cat_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}");
-create database ice_cat_${uuid0}.ice_db_${uuid0};
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+create database ice_cat_${uuid0}.ice_db_${uuid0} properties ("location" = "${storage_root}/test_iceberg_string_date_partition_cardinality/${uuid0}/ice_db_${uuid0}");
 set catalog ice_cat_${uuid0};
 use ice_cat_${uuid0}.ice_db_${uuid0};
 
@@ -29,7 +32,6 @@ insert into t_card select generate_series, '2020-06-14' from table(generate_seri
 insert into t_card select generate_series, '2020-06-22' from table(generate_series(1, 23));
 insert into t_card select generate_series, '2020-01-02' from table(generate_series(1, 5));
 
-set enable_iceberg_column_statistics = false;
 set disable_table_stats_from_metadata_for_single_table = false;
 set enable_query_trigger_analyze = false;
 
@@ -40,15 +42,21 @@ set enable_query_trigger_analyze = false;
 -- FE config in a shared SQLTester run — it would leak into concurrent cases.
 drop stats t_card;
 
--- cast/interval form: pre-PR2 this collapsed to cardinality=1; PR2 keeps the 2020-06-14 manifest (17 rows).
+-- cast/interval forms: pre-PR2 these collapsed to cardinality=1. Exact now, whether or not the background partition
+-- summary is built.
 function: assert_explain_costs_contains("select * from t_card where c2 = cast('2020-06-15' as date) - interval 1 day", "cardinality=17")
--- a different partition value keeps a different manifest (23 rows), proving range pruning selects per value.
 function: assert_explain_costs_contains("select * from t_card where c2 = cast('2020-06-21' as date) + interval 1 day", "cardinality=23")
--- date_sub builtin form must agree with the operator form.
 function: assert_explain_costs_contains("select * from t_card where c2 = date_sub(cast('2020-06-15' as date), interval 1 day)", "cardinality=17")
--- control: bare 'yyyy-MM-dd' literal (no cast, always worked) must agree with the cast forms.
+-- control: a bare 'yyyy-MM-dd' literal is accepted by the manifest row count: exact.
 function: assert_explain_costs_contains("select * from t_card where c2 = '2020-06-14'", "cardinality=17")
+-- the cast forms read the right partition
+select count(*) from t_card where c2 = cast('2020-06-15' as date) - interval 1 day;
+select count(*) from t_card where c2 = cast('2020-06-21' as date) + interval 1 day;
 
-drop table t_card force;
-drop database ice_cat_${uuid0}.ice_db_${uuid0};
-drop catalog ice_cat_${uuid0};
+CLEANUP {
+drop table if exists ice_cat_${uuid0}.ice_db_${uuid0}.t_card force;
+drop database if exists ice_cat_${uuid0}.ice_db_${uuid0};
+set catalog default_catalog;
+drop catalog if exists ice_cat_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_string_date_partition_cardinality/${uuid0}/ > /dev/null
+} END CLEANUP

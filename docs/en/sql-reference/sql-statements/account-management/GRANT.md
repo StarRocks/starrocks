@@ -34,7 +34,7 @@ Before a GRANT operation is performed, make sure that the related user or role h
 
 ```SQL
 GRANT
-    { CREATE RESOURCE GROUP | CREATE RESOURCE | CREATE EXTERNAL CATALOG | REPOSITORY | BLACKLIST | FILE | OPERATE | CREATE STORAGE VOLUME | SECURITY } 
+    { CREATE RESOURCE GROUP | CREATE RESOURCE | CREATE EXTERNAL CATALOG | REPOSITORY | BLACKLIST | FILE | OPERATE | CREATE STORAGE VOLUME | CREATE AI PROVIDER | SECURITY } 
     ON SYSTEM
     TO { ROLE | USER } { <role_name> | <user_identity> } [ WITH GRANT OPTION ]
 ```
@@ -42,13 +42,16 @@ GRANT
 #### AI functions and providers
 
 ```sql
-GRANT USAGE ON ALL AI FUNCTIONS TO {ROLE <role_name> | USER <user_identity>} [WITH GRANT OPTION];
-GRANT USAGE ON AI FUNCTION <function_name> TO {ROLE <role_name> | USER <user_identity>} [WITH GRANT OPTION];
-GRANT USAGE ON AI PROVIDER <provider_name> TO {ROLE <role_name> | USER <user_identity>} [WITH GRANT OPTION];
-GRANT USAGE ON ALL AI PROVIDERS TO {ROLE <role_name> | USER <user_identity>} [WITH GRANT OPTION];
+GRANT USAGE
+    ON { AI FUNCTION <function_name> [, <function_name>, ...] | ALL AI FUNCTIONS }
+    TO { ROLE <role_name> | USER <user_identity> } [ WITH GRANT OPTION ];
+
+GRANT { USAGE | ALTER | DROP | ALL [PRIVILEGES] }
+    ON { AI PROVIDER <provider_name> [, <provider_name>, ...] | ALL AI PROVIDERS }
+    TO { ROLE <role_name> | USER <user_identity> } [ WITH GRANT OPTION ];
 ```
 
-AI FUNCTION uses an unqualified public builtin family name without a parameter signature. `USAGE ON ALL AI FUNCTIONS` covers current and future families; with `WITH GRANT OPTION`, it permits delegating usage on named or all families. It does not include provider usage. Provider names retain their exact spelling. See [AI privileges](../../../administration/user_privs/authorization/privilege_item.md#ai-function-privileges).
+AI FUNCTION uses an unqualified public builtin family name without a parameter signature. `USAGE ON ALL AI FUNCTIONS` covers current and future families; with `WITH GRANT OPTION`, it permits delegating usage on named or all families. It does not include provider usage. Provider names retain their exact spelling. See [AI privileges](../../../administration/user_privs/authorization/privilege_item.md#ai-function).
 
 
 #### Resource group

@@ -100,14 +100,15 @@ After creating a full-text inverted index, you need to ensure that the system va
 
 #### Supported queries when indexed column is tokenized
 
-When a full-text inverted index column is enabled with tokenization (`parser` = `standard` | `english` | `chinese`), only the `MATCH`, `MATCH_ANY`, or `MATCH_ALL` predicates are supported for filtering. The supported formats are:
+When a full-text inverted index column is enabled with tokenization (`parser` = `standard` | `english` | `chinese`), only the `MATCH`, `MATCH_ANY`, `MATCH_ALL`, or `MATCH_PHRASE` predicates are supported for filtering. The supported formats are:
 - `<col_name> (NOT) MATCH '%keyword%'`
 - `<col_name> (NOT) MATCH_ANY 'keyword1, keyword2'`
 - `<col_name> (NOT) MATCH_ALL 'keyword1, keyword2'`
+- `<col_name> (NOT) MATCH_PHRASE 'keyword1 keyword2'`
 
 Here, keyword must be a string literal; expressions are not supported.
 
-For a nullable indexed column, rows whose value is `NULL` are not returned by `NOT MATCH`, `NOT MATCH_ANY`, or `NOT MATCH_ALL`.
+For a nullable indexed column, rows whose value is `NULL` are not returned by `NOT MATCH`, `NOT MATCH_ANY`, `NOT MATCH_ALL`, or `NOT MATCH_PHRASE`.
 
 1. Create a table and insert a few rows of test data.
 
@@ -159,6 +160,17 @@ For a nullable indexed column, rows whose value is `NULL` are not returned by `N
     ```SQL
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH_ALL "database data";
     ```
+
+5. Use the `MATCH_PHRASE` predicate for querying.
+
+- Query data rows whose `value` column contains the keywords `data` and `warehouse` next to each other and in this order. The keywords are split by the parser of the index, so the punctuation and case in the query do not matter.
+
+    ```SQL
+    MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH_PHRASE "Data, Warehouse";
+    ```
+
+    The inverted index does not keep the positions of the keywords. It narrows the rows down to those containing every keyword, and StarRocks checks the order of the keywords in those rows. `MATCH_PHRASE` is not supported on an index whose `parser` is `none`. Phrase slop, written as a trailing `~N` such as `'data warehouse ~1'`, is not supported yet, and such a query is rejected.
+
 **Notes:**
 
 - During queries, keywords can be matched fuzzily using `%`, in the format of `%keyword%`. However, the keyword must contain a part of a word. For example, if the keyword is `starrocks `, it cannot match the word `starrocks` because it contains spaces.
@@ -176,6 +188,8 @@ For a nullable indexed column, rows whose value is `NULL` are not returned by `N
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "starrocks ";
     Empty set (0.02 sec)
     ```
+
+- For a built-in inverted index (`imp_lib` = `builtin`) with `parser` = `english`, `_` in a `MATCH` keyword matches exactly one character. The English parser keeps only letters and digits in a word, so a word never contains `_`. For example, `MATCH "c_che"` matches the words `cache` and `c4che`. With the other parsers, `_` matches only the character `_` itself.
 
 - If English or multilingual tokenization is used to construct the full-text inverted index, uppercase English words are converted to lowercase when the full-text inverted index is actually stored. Therefore, during queries, keywords need to be lowercase instead of uppercase to utilize the full-text inverted index to locate data rows.
 
@@ -204,42 +218,7 @@ For a nullable indexed column, rows whose value is `NULL` are not returned by `N
     1 row in set (0.01 sec)
     ```
 
-- The `MATCH`, `MATCH_ANY`, or `MATCH_ALL` predicate in the query conditions must be used as a pushdown predicate, so it must be in the WHERE clause and be performed against the indexed column.
-
-    Take the following table and test data as an example:
-
-    ```SQL
-    CREATE TABLE `t_match` (
-        `id1` bigint(20) NOT NULL COMMENT "",
-        `value` varchar(255) NOT NULL COMMENT "",
-        `value_test` varchar(255) NOT NULL COMMENT "",
-        INDEX gin_english (`value`) USING GIN("parser" = "english") COMMENT 'english index'
-    )
-    ENGINE=OLAP 
-    DUPLICATE KEY(`id1`)
-    DISTRIBUTED BY HASH (`id1`) BUCKETS 1 
-    PROPERTIES (
-    "replicated_storage" = "false"
-    );
-    
-    INSERT INTO t_match VALUES (1, "test", "test");
-    ```
-
-    The following query statements do not meet the requirement:
-
-    - Because the `MATCH`, `MATCH_ANY`, or `MATCH_ALL` predicate in the query statement is not in the WHERE clause, it can not be pushed down, resulting in a query error.
-
-        ```SQL
-        MySQL [test]> SELECT value MATCH "test" FROM t_match;
-        ERROR 1064 (HY000): Match can only be used as a pushdown predicate on a column with GIN in a single query.
-        ```
-
-    - Because the column `value_test` against which the `MATCH`, `MATCH_ANY`, or `MATCH_ALL` predicate in the query statement is performed is not an indexed column, the query fails.
-
-        ```SQL
-        MySQL [test]> SELECT * FROM t_match WHERE value_test match "test";
-        ERROR 1064 (HY000): Match can only be used as a pushdown predicate on a column with GIN in a single query.
-        ```
+- The `MATCH`, `MATCH_ANY`, `MATCH_ALL`, or `MATCH_PHRASE` predicate must be performed against a column with a full-text inverted index; otherwise the query is rejected with `MATCH requires a GIN index on column '<col_name>'`. Where the predicate cannot be answered by the index, for example in the SELECT list, in a `CASE` expression, above a join, or when `enable_gin_filter` is `false`, StarRocks evaluates it on each row with the tokenizer of the index, and returns the same rows as the index would. This is slower than filtering with the index.
 
 #### Supported queries when indexed column is not tokenized
 

@@ -364,6 +364,7 @@ OLAP_SCANオペレーターに似ていますが、Iceberg/Hive/Hudi/Deltaなど
 | `GetResultsTime` | 集計結果の抽出にかかった時間。 |
 | `HashTableSize` | ハッシュテーブルのサイズ。 |
 | `HashTableMemoryUsage` | ハッシュテーブルのメモリサイズ。 |
+| `HashTableHandOffCount` | `force_preaggregation` モードで、128 MB を超え集計効果が低いハッシュテーブルが、拡張せずに部分的に集計された結果を下流に送った回数。 |
 | `InputRowCount` | 入力行数。 |
 | `PassThroughRowCount` | Autoモードにおいて、集計率が低くストリーミングモードへ劣化した後にストリーミングモードで処理されたデータ行数。 |
 | `ResultAggAppendTime` | 集計結果列の追加にかかった時間。 |

@@ -17,14 +17,15 @@ package com.starrocks.planner;
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.paimon.PaimonGlobalIndexMetadataTable;
 import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner;
-import com.starrocks.connector.paimon.PaimonGlobalIndexRequest;
 import com.starrocks.credential.CloudConfiguration;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.plan.HDFSScanNodePredicates;
 import com.starrocks.thrift.THdfsFileFormat;
 import com.starrocks.thrift.THdfsScanNode;
 import com.starrocks.thrift.THdfsScanRange;
 import com.starrocks.thrift.TNetworkAddress;
+import com.starrocks.thrift.TPaimonGlobalIndexRequest;
 import com.starrocks.thrift.TPaimonGlobalIndexScanRange;
 import com.starrocks.thrift.TPlanNode;
 import com.starrocks.thrift.TPlanNodeType;
@@ -40,7 +41,8 @@ public final class PaimonGlobalIndexScanNode extends MetadataScanNode {
     private final HDFSScanNodePredicates predicates = new HDFSScanNodePredicates();
     private final List<TScanRangeLocations> ranges = new ArrayList<>();
     private final CloudConfiguration cloud;
-    private String request;
+    private String requestToken;
+    private TPaimonGlobalIndexRequest thriftRequest;
 
     public PaimonGlobalIndexScanNode(PlanNodeId id, TupleDescriptor descriptor) {
         super(id, descriptor, "PaimonGlobalIndexScanNode");
@@ -51,7 +53,7 @@ public final class PaimonGlobalIndexScanNode extends MetadataScanNode {
 
     @Override
     public void preProcessMetadataPredicate(String predicate) {
-        request = predicate;
+        requestToken = predicate;
     }
 
     @Override
@@ -61,27 +63,30 @@ public final class PaimonGlobalIndexScanNode extends MetadataScanNode {
 
     @Override
     public void setupScanRangeLocations() {
-        var binding = PaimonGlobalIndexRequest.parseTransport(request);
-        PaimonGlobalIndexPlanner.Metadata metadata = GlobalStateMgr.getCurrentState().getMetadataMgr()
-                .getSerializedMetaSpec(table.getCatalogName(), table.getOriginDb(), table.getOriginTable(),
-                        binding.getSnapshotId(), request, MetadataTableType.PAIMON_GLOBAL_INDEX).cast();
-        String queryJson = binding.toJson();
-        for (var split : metadata.getSplits()) {
-            var shard = (PaimonGlobalIndexPlanner.Shard) split;
+        ConnectContext context = ConnectContext.get();
+        if (context == null) {
+            throw new IllegalArgumentException("Missing Paimon Global Index metadata context");
+        }
+        var metadata = context.requireMetadataRequest(requestToken, PaimonGlobalIndexPlanner.Metadata.class);
+        metadata.binding().validate(table.getOrigin());
+        var request = metadata.request();
+        thriftRequest = request.toBeThrift();
+        ranges.clear();
+        for (var shard : metadata.shards()) {
             TPaimonGlobalIndexScanRange task = new TPaimonGlobalIndexScanRange();
-            task.setProtocol_version(PaimonGlobalIndexRequest.CURRENT_VERSION);
             task.setShard_id(shard.id());
             task.setRange_from(shard.from());
             task.setRange_to(shard.to());
-            task.setQuery_json(queryJson);
-            task.setTable_path(binding.getTablePath());
-            task.setSnapshot_id(binding.getSnapshotId());
-            task.setIndex_files(shard.files());
+            var files = shard.files();
+            task.setIndex_files(files);
             THdfsScanRange hdfs = new THdfsScanRange();
             hdfs.setPaimon_global_index_scan_range(task);
-            hdfs.setFull_path(shard.path());
-            hdfs.setLength(shard.length());
-            hdfs.setFile_length(shard.length());
+            boolean hasAnnPath = request.isAnn() && !files.isEmpty()
+                    && files.get(0).isSetPath() && !files.get(0).getPath().isEmpty();
+            hdfs.setFull_path(hasAnnPath ? files.get(0).getPath()
+                    : metadata.binding().tablePath() + "/#global-index-range/" + shard.from() + "-" + shard.to());
+            hdfs.setLength(shard.bytes());
+            hdfs.setFile_length(shard.bytes());
             hdfs.setOffset(0);
             hdfs.setFile_format(THdfsFileFormat.UNKNOWN);
             TScanRange range = new TScanRange();
@@ -95,7 +100,9 @@ public final class PaimonGlobalIndexScanNode extends MetadataScanNode {
 
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long length) {
-        return ranges;
+        // Return a defensive copy so backend selectors (for example HDFSBackendSelector when
+        // hdfs_backend_selector_scan_range_shuffle is enabled) cannot reorder our backing list in place.
+        return new ArrayList<>(ranges);
     }
 
     @Override
@@ -104,9 +111,13 @@ public final class PaimonGlobalIndexScanNode extends MetadataScanNode {
         THdfsScanNode node = new THdfsScanNode();
         node.setTuple_id(desc.getId().asInt());
         node.setMetadata_table_type(MetadataTableType.PAIMON_GLOBAL_INDEX.name());
+        if (thriftRequest != null) {
+            node.setPaimon_global_index_request(thriftRequest);
+        }
         if (cloud != null) {
             HdfsScanNode.setCloudConfigurationToThrift(node, cloud);
         }
+        HdfsScanNode.setDataCacheOptionsToThrift(node, dataCacheOptions);
         message.setHdfs_scan_node(node);
     }
 }

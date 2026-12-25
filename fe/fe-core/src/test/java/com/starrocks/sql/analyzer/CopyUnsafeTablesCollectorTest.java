@@ -20,6 +20,8 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.ExternalOlapTable;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.MysqlTable;
+import com.starrocks.common.util.concurrent.lock.LockType;
+import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
@@ -320,5 +322,89 @@ public class CopyUnsafeTablesCollectorTest extends ConnectorPlanTestBase {
     @Test
     public void testExternalOlapTableIsNotALockTarget() {
         Assertions.assertFalse(new ExternalOlapTable().isMetaLockTarget());
+    }
+
+    // dict_mapping names its dictionary table in a string literal; the analyzer reads its partitions under the lock,
+    // so the lock set must hold it, whether qualified or resolved against the current database.
+    @Test
+    public void testDictMappingTableIsLocked() throws Exception {
+        starRocksAssert.useDatabase("test").withTable("CREATE TABLE lock_dict_tbl (\n" +
+                "   k VARCHAR(32) NOT NULL,\n" +
+                "   v BIGINT NOT NULL AUTO_INCREMENT\n" +
+                ") PRIMARY KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1\n" +
+                "PROPERTIES ('replication_num' = '1')");
+        long dictId = tableId("test", "lock_dict_tbl");
+        long t0 = tableId("test", "t0");
+        Assertions.assertEquals(Set.of(t0, dictId),
+                lockedTableIds("select dict_mapping('test.lock_dict_tbl', cast(v1 as varchar)) from test.t0"));
+        Assertions.assertEquals(Set.of(t0, dictId),
+                lockedTableIds("select dict_mapping('lock_dict_tbl', cast(v1 as varchar)) from test.t0"));
+
+        // A dictionary in another database is locked, but does not count as a database the statement reads, which
+        // classifies it into a resource group.
+        starRocksAssert.withDatabase("lock_dict_db").useDatabase("lock_dict_db").withTable(
+                "CREATE TABLE lock_dict_tbl2 (\n" +
+                "   k VARCHAR(32) NOT NULL,\n" +
+                "   v BIGINT NOT NULL AUTO_INCREMENT\n" +
+                ") PRIMARY KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1\n" +
+                "PROPERTIES ('replication_num' = '1')");
+        starRocksAssert.useDatabase("test");
+        String sql = "select dict_mapping('lock_dict_db.lock_dict_tbl2', cast(v1 as varchar)) from test.t0";
+        Assertions.assertEquals(Set.of(t0, tableId("lock_dict_db", "lock_dict_tbl2")), lockedTableIds(sql));
+        new PlannerMetaLocker(connectContext, UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(sql, connectContext));
+        Assertions.assertEquals(Set.of(GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test").getId()),
+                connectContext.getCurrentSqlDbIds());
+    }
+
+    // The analyzer also analyzes a scanned or written table's generated-column expressions and the ORDER BY of a
+    // set operation; a dict_mapping there reads its dictionary under the lock too.
+    @Test
+    public void testDictMappingOutsideTheSelectListIsLocked() throws Exception {
+        starRocksAssert.useDatabase("test").withTable("CREATE TABLE lock_dict_tbl3 (\n" +
+                "   k VARCHAR(32) NOT NULL,\n" +
+                "   v BIGINT NOT NULL AUTO_INCREMENT\n" +
+                ") PRIMARY KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1\n" +
+                "PROPERTIES ('replication_num' = '1')");
+        starRocksAssert.withTable("CREATE TABLE lock_dict_gen (\n" +
+                "   k VARCHAR(32) NOT NULL,\n" +
+                "   v BIGINT AS dict_mapping('test.lock_dict_tbl3', k)\n" +
+                ") DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1\n" +
+                "PROPERTIES ('replication_num' = '1')");
+        long dictId = tableId("test", "lock_dict_tbl3");
+        long genId = tableId("test", "lock_dict_gen");
+        long t0 = tableId("test", "t0");
+        Assertions.assertEquals(Set.of(genId, dictId), lockedTableIds("select k from test.lock_dict_gen"));
+        Assertions.assertEquals(Set.of(genId, dictId),
+                lockedTableIds("insert into test.lock_dict_gen (k) values ('a')"));
+        Assertions.assertEquals(Set.of(genId, dictId),
+                lockedTableIds("delete from test.lock_dict_gen where k = 'a'"));
+        Assertions.assertEquals(Set.of(t0, dictId),
+                lockedTableIds("select v1 from test.t0 union all select v1 from test.t0 "
+                        + "order by dict_mapping('test.lock_dict_tbl3', cast(v1 as varchar))"));
+        Assertions.assertEquals(Set.of(genId, dictId, t0),
+                lockedTableIds("merge into test.lock_dict_gen as t using test.t0 as s "
+                        + "on t.k = cast(s.v1 as varchar) "
+                        + "when matched then update set k = cast(s.v1 as varchar) "
+                        + "when not matched then insert (k) values (cast(s.v1 as varchar))"));
+
+        // The walk runs before the statement's lock, whose wait is bounded: it must take no lock of its own, which
+        // would wait here for as long as a writer holds the table.
+        long dbId = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test").getId();
+        Locker locker = new Locker();
+        locker.lockTableWithIntensiveDbLock(dbId, genId, LockType.WRITE);
+        try {
+            StatementBase stmt = UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(
+                    "select k from test.lock_dict_gen", connectContext);
+            Map<Long, Set<Long>> tables = new HashMap<>();
+            Thread walk = new Thread(() ->
+                    PlannerMetaLocker.collectTablesNeedLock(stmt, connectContext, new HashMap<>(), tables));
+            walk.setDaemon(true);
+            walk.start();
+            walk.join(30_000);
+            Assertions.assertFalse(walk.isAlive());
+            Assertions.assertEquals(Set.of(genId, dictId), tables.get(dbId));
+        } finally {
+            locker.unLockTableWithIntensiveDbLock(dbId, genId, LockType.WRITE);
+        }
     }
 }

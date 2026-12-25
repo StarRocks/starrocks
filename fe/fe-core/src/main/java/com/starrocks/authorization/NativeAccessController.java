@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.InternalCatalog;
+import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.ErrorCode;
@@ -71,9 +72,6 @@ public class NativeAccessController implements AccessController {
     @Override
     public void checkAIProviderAction(ConnectContext context, AIProvider provider, PrivilegeType privilegeType)
             throws AccessDeniedException {
-        if (!PrivilegeType.USAGE.equals(privilegeType) || provider == null) {
-            throw new AccessDeniedException();
-        }
         AuthorizationMgr manager = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
         try {
             PrivilegeCollectionV2 collection = manager.mergePrivilegeCollection(
@@ -85,6 +83,37 @@ public class NativeAccessController implements AccessController {
             }
         } catch (PrivilegeException e) {
             LOG.warn("Failed to check action[{}] on AI PROVIDER {}", privilegeType, provider.getName(), e);
+            throw new AccessDeniedException();
+        }
+    }
+
+    @Override
+    public void checkAIProviderAction(ConnectContext context, String providerName, PrivilegeType privilegeType)
+            throws AccessDeniedException {
+        AIProvider provider = GlobalStateMgr.getCurrentState().getAIProviderMgr().getProvider(providerName);
+        if (provider == null) {
+            return;
+        }
+        checkAIProviderAction(context, provider, privilegeType);
+    }
+
+    @Override
+    public void checkAnyActionOnAIProvider(ConnectContext context, String providerName)
+            throws AccessDeniedException {
+        AIProvider provider = GlobalStateMgr.getCurrentState().getAIProviderMgr().getProvider(providerName);
+        if (provider == null) {
+            return;
+        }
+        AuthorizationMgr manager = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
+        try {
+            PrivilegeCollectionV2 collection = manager.mergePrivilegeCollection(
+                    context.getCurrentUserIdentity(), context.getGroups(), context.getCurrentRoleIds());
+            PEntryObject object = new AIProviderPEntryObject(provider.getId());
+            if (!manager.provider.searchAnyActionOnObject(ObjectType.AI_PROVIDER, object, collection)) {
+                throw new AccessDeniedException();
+            }
+        } catch (PrivilegeException e) {
+            LOG.warn("Failed to check any action on AI PROVIDER {}", provider.getName(), e);
             throw new AccessDeniedException();
         }
     }
@@ -467,12 +496,43 @@ public class NativeAccessController implements AccessController {
      * regardless of whether the cluster runs the native access controller,
      * Ranger-StarRocks, or Ranger-Hive. Returns {@code null} for tables
      * that are not the system table so user-defined RLS is unaffected.
+     *
+     * <p>{@link #checkTableAction} and {@link #checkMaterializedViewAction} look the object up by name and return
+     * without a verdict when it is not found, so the policy confirms each grant they let through on the table or
+     * materialized view the policy enumerated, by its ids.
      */
     @Override
     public Expr getRowAccessPolicy(ConnectContext currentUser, TableName tableName) {
         if (!RejectedRecordsRowAccessPolicy.matches(tableName)) {
             return null;
         }
-        return RejectedRecordsRowAccessPolicy.buildPolicy(currentUser, tableName);
+        return RejectedRecordsRowAccessPolicy.buildPolicy(currentUser, tableName,
+                (context, db, table) -> checkActionByIds(context, db, table, PrivilegeType.SELECT));
+    }
+
+    /**
+     * Throws unless the current user of {@code context} holds {@code privilegeType} on {@code table} of {@code db}:
+     * the MATERIALIZED VIEW privilege for a materialized view, the TABLE privilege otherwise. Unlike
+     * {@link #checkTableAction} and {@link #checkMaterializedViewAction}, nothing is looked up by name: a table that
+     * is gone gets a verdict too. Package-private for tests.
+     */
+    static void checkActionByIds(ConnectContext context, Database db, Table table, PrivilegeType privilegeType)
+            throws AccessDeniedException {
+        ObjectType type = table.isMaterializedView() ? ObjectType.MATERIALIZED_VIEW : ObjectType.TABLE;
+        PEntryObject object = table.isMaterializedView()
+                ? new MaterializedViewPEntryObject(db.getUUID(), table.getUUID())
+                : new TablePEntryObject(db.getUUID(), table.getUUID());
+        AuthorizationMgr manager = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
+        try {
+            PrivilegeCollectionV2 collection = manager.mergePrivilegeCollection(
+                    context.getCurrentUserIdentity(), context.getGroups(), context.getCurrentRoleIds());
+            if (!manager.provider.check(type, privilegeType, object, collection)) {
+                throw new AccessDeniedException();
+            }
+        } catch (PrivilegeException e) {
+            LOG.warn("caught exception when checking action[{}] on {} {}.{}",
+                    privilegeType, type, db.getFullName(), table.getName(), e);
+            throw new AccessDeniedException();
+        }
     }
 }

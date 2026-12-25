@@ -172,7 +172,7 @@ TEST_F(VectorizedCaseExprTest, whenArrayMapCase) {
     expr_node.case_expr.has_case_expr = true;
     expr_node.case_expr.has_else_expr = false;
 
-    std::unique_ptr<Expr> expr(VectorizedCaseExprFactory::from_thrift(expr_node, TYPE_ARRAY, TYPE_MAP));
+    std::unique_ptr<Expr> expr(VectorizedCaseExprFactory::from_thrift(expr_node, TYPE_MAP, TYPE_ARRAY));
 
     auto array0 = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
     array0->append_datum(DatumArray{Datum((int32_t)1), Datum((int32_t)4)}); // [1,4]
@@ -216,16 +216,70 @@ TEST_F(VectorizedCaseExprTest, whenArrayMapCase) {
     {
         Chunk chunk;
         ColumnPtr ptr = expr->evaluate(nullptr, &chunk);
-        if (ptr->is_nullable()) {
-            ptr = down_cast<const NullableColumn*>(ptr.get())->data_column();
-        }
-        ASSERT_TRUE(ptr->is_map());
         ASSERT_EQ(ptr->size(), 3);
-
-        for (int j = 0; j < ptr->size(); ++j) {
-            ASSERT_TRUE(ptr->equals(j, *map_column_not_nullable, j));
-        }
+        // [1,4] matches itself in the second WHEN. A NULL element makes v = w NULL, so [NULL, NULL] and [NULL, 12]
+        // match no WHEN, not even the same value, as in CASE WHEN v = w.
+        ASSERT_FALSE(ptr->is_null(0));
+        ASSERT_TRUE(ptr->is_null(1));
+        ASSERT_TRUE(ptr->is_null(2));
+        const Column* data = ColumnHelper::get_data_column(ptr.get());
+        ASSERT_TRUE(data->is_map());
+        ASSERT_TRUE(data->equals(0, *map_column_not_nullable, 0));
     }
+}
+
+TEST_F(VectorizedCaseExprTest, complexCaseValueTypeFromChildTypeDesc) {
+    expr_node.case_expr.has_case_expr = true;
+    expr_node.case_expr.has_else_expr = false;
+    expr_node.__isset.case_expr = true;
+    expr_node.type = gen_type_desc(TPrimitiveType::VARCHAR);
+
+    // child_type has no value for ARRAY: an FE that does not send child_type_desc leaves it INVALID_TYPE
+    expr_node.child_type = TPrimitiveType::INVALID_TYPE;
+    std::unique_ptr<Expr> legacy(VectorizedCaseExprFactory::from_thrift(expr_node));
+    ASSERT_EQ(nullptr, legacy);
+
+    expr_node.__set_child_type_desc(TYPE_ARRAY_INT_DESC.to_thrift());
+    std::unique_ptr<Expr> expr(VectorizedCaseExprFactory::from_thrift(expr_node));
+    ASSERT_NE(nullptr, expr);
+
+    auto case_column = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
+    case_column->append_datum(DatumArray{Datum((int32_t)1), Datum((int32_t)2)}); // [1,2]
+    case_column->append_datum(DatumArray{Datum((int32_t)3)});                    // [3]
+    case_column->append_datum(DatumArray{Datum((int32_t)1), Datum()});           // [1,NULL]
+    case_column->append_nulls(1);                                                // NULL
+    auto case_expr = MockExpr(TYPE_ARRAY_INT_DESC, std::move(case_column));
+
+    auto when_column = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, false);
+    for (int i = 0; i < 4; ++i) {
+        when_column->append_datum(DatumArray{Datum((int32_t)1), Datum((int32_t)2)}); // [1,2]
+    }
+    auto when_expr = MockExpr(TYPE_ARRAY_INT_DESC, std::move(when_column));
+    auto when_self = MockExpr(TYPE_ARRAY_INT_DESC, case_expr.evaluate(nullptr, nullptr)->clone()); // the value itself
+
+    const TypeDescriptor varchar_desc = TypeDescriptor::create_varchar_type(10);
+    auto then_x_column = ColumnHelper::create_column(varchar_desc, false);
+    auto then_self_column = ColumnHelper::create_column(varchar_desc, false);
+    for (int i = 0; i < 4; ++i) {
+        then_x_column->append_datum(Datum(Slice("x")));
+        then_self_column->append_datum(Datum(Slice("self")));
+    }
+    auto then_x = MockExpr(varchar_desc, std::move(then_x_column));
+    auto then_self = MockExpr(varchar_desc, std::move(then_self_column));
+
+    expr->_children.push_back(&case_expr);
+    expr->_children.push_back(&when_expr);
+    expr->_children.push_back(&then_x);
+    expr->_children.push_back(&when_self);
+    expr->_children.push_back(&then_self);
+
+    Chunk chunk;
+    ColumnPtr ptr = expr->evaluate(nullptr, &chunk);
+    ASSERT_EQ(4, ptr->size());
+    ASSERT_EQ("x", ptr->get(0).get_slice().to_string());
+    ASSERT_EQ("self", ptr->get(1).get_slice().to_string());
+    ASSERT_TRUE(ptr->is_null(2));
+    ASSERT_TRUE(ptr->is_null(3));
 }
 
 // old tests also test _evaluate_complex()
@@ -1399,5 +1453,297 @@ TEST_F(VectorizedCaseExprTest, selectiveEvaluationWithConstWhen) {
             }
         }
     }
+}
+
+template <LogicalType LT>
+static void run_date_or_datetime_case_when_test() {
+    using CppType = RunTimeCppType<LT>;
+    using ColumnType = RunTimeColumnType<LT>;
+
+    constexpr size_t kNumRows = 65; // Crosses two 32-row AVX2 batches + 1-row scalar tail
+    auto make_val = [](size_t seed) -> CppType {
+        if constexpr (LT == TYPE_DATE) {
+            return DateValue{static_cast<int32_t>(DateValue::MIN_DATE_VALUE._julian + seed)};
+        } else {
+            return TimestampValue{static_cast<int64_t>(TimestampValue::MIN_TIMESTAMP_VALUE._timestamp + seed * 1000)};
+        }
+    };
+
+    const int32_t saved_ratio = config::case_when_selective_eval_ratio;
+    DeferOp restore([&]() { config::case_when_selective_eval_ratio = saved_ratio; });
+    config::case_when_selective_eval_ratio = 0;
+
+    // Test SIMD arities (2, 4, 8 <= max_simd_case_when_size) and scalar fallback arity (9 > max_simd_case_when_size).
+    for (int arity : {2, 4, 8, 9}) {
+        SCOPED_TRACE(arity);
+        // Mode 0: all variable non-null columns
+        // Mode 1: mixed variable/ConstColumn THEN + ConstColumn ELSE
+        // Mode 2: nullable THEN0 with has_null() == true (exercises nullable fallback path)
+        // Mode 3: non-canonical boolean WHEN bytes (0x80 and 0xff in raw BooleanColumn buffer via MockExpr)
+        // Mode 4: ConstColumn WHEN on last branch (verifies SIMD path unpacks ConstColumn vs scalar fallback)
+        // Mode 5: NullableColumn WHEN with has_null() == false and non-canonical truthy bytes (0x02, 0x80, 0xff)
+        for (int mode : {0, 1, 2, 3, 4, 5}) {
+            SCOPED_TRACE(mode);
+            TExprNode node;
+            node.opcode = TExprOpcode::ADD;
+            node.child_type = TPrimitiveType::BOOLEAN;
+            node.node_type = TExprNodeType::CASE_EXPR;
+            node.num_children = 2 * arity + 1;
+            node.__isset.opcode = true;
+            node.__isset.child_type = true;
+            node.type = gen_type_desc(to_thrift(LT));
+            node.case_expr.has_case_expr = false;
+            node.case_expr.has_else_expr = true;
+
+            ObjectPool pool;
+            Expr* expr = pool.add(VectorizedCaseExprFactory::from_thrift(node, LT, TYPE_BOOLEAN));
+            expr->set_type(TypeDescriptor(LT));
+
+            BooleanColumn::MutablePtr const_when_data;
+            const uint8_t non_canonical_truthy[3] = {0x02, 0x80, 0xff};
+            for (int b = 0; b < arity; ++b) {
+                ColumnPtr when_col;
+                if (mode == 4 && b == arity - 1) {
+                    const_when_data = BooleanColumn::create();
+                    const_when_data->append(1);
+                    when_col = ConstColumn::create(const_when_data, kNumRows);
+                } else {
+                    auto raw_when = BooleanColumn::create();
+                    auto& when_bytes = raw_when->get_data();
+                    when_bytes.resize(kNumRows);
+                    for (size_t i = 0; i < kNumRows; ++i) {
+                        const int winner = static_cast<int>(i % (arity + 1));
+                        const bool hit = (winner == b) || ((mode == 3 || mode == 5) && winner == b - 1);
+                        if (!hit) {
+                            when_bytes[i] = 0;
+                        } else if (mode == 3) {
+                            when_bytes[i] = ((i + b) & 1) ? 0x80 : 0xff;
+                        } else if (mode == 5) {
+                            when_bytes[i] = non_canonical_truthy[(i + b) % 3];
+                        } else {
+                            when_bytes[i] = 1;
+                        }
+                    }
+                    if (mode == 5) {
+                        auto null_map = NullColumn::create(kNumRows, 0);
+                        when_col = NullableColumn::create(std::move(raw_when), std::move(null_map));
+                    } else {
+                        when_col = std::move(raw_when);
+                    }
+                }
+                expr->add_child(pool.add(new MockExpr(TypeDescriptor(TYPE_BOOLEAN), std::move(when_col))));
+
+                ColumnPtr then_col;
+                if (mode == 1 && (b % 2 == 1)) {
+                    auto c_then = ColumnType::create();
+                    c_then->append(make_val(700 + b));
+                    then_col = ConstColumn::create(std::move(c_then), kNumRows);
+                } else {
+                    auto v_then = ColumnType::create();
+                    for (size_t i = 0; i < kNumRows; ++i) {
+                        v_then->append(make_val(static_cast<size_t>(b + 1) * 100 + i));
+                    }
+                    if (mode == 2 && b == 0) {
+                        auto null_map = NullColumn::create(kNumRows, 0);
+                        null_map->get_data()[0] = 1;
+                        then_col = NullableColumn::create(std::move(v_then), std::move(null_map));
+                    } else {
+                        then_col = std::move(v_then);
+                    }
+                }
+                expr->add_child(pool.add(new MockExpr(TypeDescriptor(LT), std::move(then_col))));
+            }
+
+            ColumnPtr else_col;
+            const CppType const_else_val = make_val(888);
+            if (mode == 1) {
+                auto c_else = ColumnType::create();
+                c_else->append(const_else_val);
+                else_col = ConstColumn::create(std::move(c_else), kNumRows);
+            } else {
+                auto v_else = ColumnType::create();
+                for (size_t i = 0; i < kNumRows; ++i) {
+                    v_else->append(make_val(900 + i));
+                }
+                else_col = std::move(v_else);
+            }
+            expr->add_child(pool.add(new MockExpr(TypeDescriptor(LT), std::move(else_col))));
+
+            Chunk chunk;
+            auto dummy_col = BooleanColumn::create(kNumRows, 0);
+            chunk.append_column(std::move(dummy_col), 0);
+
+            ColumnPtr res = expr->evaluate(nullptr, &chunk);
+            ASSERT_EQ(kNumRows, res->size());
+
+            if (mode == 4) {
+                // evaluate_no_case only enables SIMD_muti_selector for DATE/DATETIME under __AVX2__.
+                // When active with arity <= max_simd_case_when_size (8), ConstColumn WHEN inputs are
+                // unpacked in place to kNumRows; non-AVX2 builds and arity > 8 keep size 1.
+#if defined(__AVX2__)
+                const size_t expected_const_when_size = (arity <= 8) ? kNumRows : size_t{1};
+#else
+                const size_t expected_const_when_size = size_t{1};
+#endif
+                ASSERT_EQ(expected_const_when_size, const_when_data->size());
+            }
+
+            ColumnViewer<LT> viewer(res);
+            for (size_t i = 0; i < kNumRows; ++i) {
+                if (mode == 2 && i == 0) {
+                    ASSERT_TRUE(viewer.is_null(i));
+                    continue;
+                }
+                ASSERT_FALSE(viewer.is_null(i));
+                const int winner = static_cast<int>(i % (arity + 1));
+                CppType expected_val;
+                if (winner < arity) {
+                    expected_val = (mode == 1 && (winner % 2 == 1))
+                                           ? make_val(700 + winner)
+                                           : make_val(static_cast<size_t>(winner + 1) * 100 + i);
+                } else if (mode == 4) {
+                    expected_val = make_val(static_cast<size_t>(arity) * 100 + i);
+                } else {
+                    expected_val = (mode == 1) ? const_else_val : make_val(900 + i);
+                }
+                ASSERT_EQ(expected_val, viewer.value(i)) << "row=" << i;
+            }
+        }
+    }
+}
+
+TEST_F(VectorizedCaseExprTest, whenNoCaseDateTimeAndDateSimdAndFallback) {
+    run_date_or_datetime_case_when_test<TYPE_DATETIME>();
+    run_date_or_datetime_case_when_test<TYPE_DATE>();
+}
+
+template <LogicalType Type>
+static void verify_simd_multi_selector_non_canonical_truthy_bytes() {
+    using CppType = RunTimeCppType<Type>;
+    using ColumnType = RunTimeColumnType<Type>;
+
+    TExprNode node;
+    node.opcode = TExprOpcode::ADD;
+    node.child_type = TPrimitiveType::BOOLEAN;
+    node.node_type = TExprNodeType::CASE_EXPR;
+    node.num_children = 5;
+    node.__isset.opcode = true;
+    node.__isset.child_type = true;
+    node.case_expr.has_case_expr = false;
+    node.case_expr.has_else_expr = true;
+    node.is_nullable = false;
+    node.type = gen_type_desc(to_thrift(Type));
+
+    constexpr uint8_t kTruthyBytes[] = {0x02, 0x80, 0x81, 0xff};
+    const TypeDescriptor result_type(Type);
+
+    for (int n : {33, 64, 65}) {
+        // nullable_when = false: raw non-nullable BooleanColumn WHEN branches.
+        // nullable_when = true: NullableColumn with all-zero null bitmap (has_null() == false),
+        // exercising ColumnHelper::merge_nullable_filter skipping the loop when !has_null().
+        for (bool nullable_when : {false, true}) {
+            for (int const_mode : {0, 1}) {
+                SCOPED_TRACE(testing::Message() << "type=" << Type << " n=" << n << " nullable_when=" << nullable_when
+                                                << " const_mode=" << const_mode);
+
+                std::vector<uint8_t> when1_bytes(n);
+                std::vector<uint8_t> when2_bytes(n);
+                auto when1_data_col = BooleanColumn::create();
+                auto when2_data_col = BooleanColumn::create();
+                when1_data_col->get_data().resize(n);
+                when2_data_col->get_data().resize(n);
+
+                for (int r = 0; r < n; ++r) {
+                    if (r % 3 == 0) {
+                        when1_bytes[r] = kTruthyBytes[(r / 3) % 4];
+                        // Overlap with when1 on even rows to verify first-match-wins.
+                        when2_bytes[r] = (r % 2 == 0) ? kTruthyBytes[(r + 1) % 4] : 0x00;
+                    } else if (r % 3 == 1) {
+                        when1_bytes[r] = 0x00;
+                        when2_bytes[r] = kTruthyBytes[(r / 3) % 4];
+                    } else {
+                        when1_bytes[r] = 0x00;
+                        when2_bytes[r] = 0x00;
+                    }
+                    when1_data_col->get_data()[r] = when1_bytes[r];
+                    when2_data_col->get_data()[r] = when2_bytes[r];
+                }
+
+                auto wrap_when = [&](BooleanColumn::MutablePtr raw) -> ColumnPtr {
+                    if (!nullable_when) {
+                        return raw;
+                    }
+                    auto nullable = NullableColumn::create(std::move(raw), NullColumn::create(n, 0));
+                    nullable->update_has_null();
+                    return nullable;
+                };
+
+                ColumnPtr when1_col = wrap_when(std::move(when1_data_col));
+                ColumnPtr when2_col = wrap_when(std::move(when2_data_col));
+
+                auto make_var_col = [&](int offset) -> ColumnPtr {
+                    auto col = ColumnType::create();
+                    auto& data = col->get_data();
+                    data.resize(n);
+                    for (int r = 0; r < n; ++r) {
+                        data[r] = static_cast<CppType>((r % 30) + offset);
+                    }
+                    return col;
+                };
+
+                constexpr CppType kThen1Const = static_cast<CppType>(42);
+                constexpr CppType kThen2Const = static_cast<CppType>(91);
+                constexpr CppType kElseConst = static_cast<CppType>(121);
+
+                ColumnPtr then1_col =
+                        (const_mode == 1) ? ColumnHelper::create_const_column<Type>(kThen1Const, n) : make_var_col(1);
+                ColumnPtr then2_col =
+                        (const_mode == 0) ? ColumnHelper::create_const_column<Type>(kThen2Const, n) : make_var_col(50);
+                ColumnPtr else_col =
+                        (const_mode == 1) ? ColumnHelper::create_const_column<Type>(kElseConst, n) : make_var_col(100);
+
+                std::unique_ptr<Expr> expr(VectorizedCaseExprFactory::from_thrift(node, Type, TYPE_BOOLEAN));
+                ASSERT_NE(nullptr, expr);
+
+                MockExpr when1_expr(TYPE_BOOLEAN_DESC, when1_col);
+                MockExpr then1_expr(result_type, then1_col);
+                MockExpr when2_expr(TYPE_BOOLEAN_DESC, when2_col);
+                MockExpr then2_expr(result_type, then2_col);
+                MockExpr else_expr(result_type, else_col);
+
+                expr->_children.push_back(&when1_expr);
+                expr->_children.push_back(&then1_expr);
+                expr->_children.push_back(&when2_expr);
+                expr->_children.push_back(&then2_expr);
+                expr->_children.push_back(&else_expr);
+
+                Chunk chunk;
+                ColumnPtr res = expr->evaluate(nullptr, &chunk);
+                ASSERT_NE(nullptr, res);
+                ASSERT_EQ(n, res->size());
+
+                ColumnViewer<Type> viewer(res);
+                for (int r = 0; r < n; ++r) {
+                    ASSERT_FALSE(viewer.is_null(r)) << "r=" << r;
+                    CppType expected;
+                    if (when1_bytes[r] != 0) {
+                        expected = (const_mode == 1) ? kThen1Const : static_cast<CppType>((r % 30) + 1);
+                    } else if (when2_bytes[r] != 0) {
+                        expected = (const_mode == 0) ? kThen2Const : static_cast<CppType>((r % 30) + 50);
+                    } else {
+                        expected = (const_mode == 1) ? kElseConst : static_cast<CppType>((r % 30) + 100);
+                    }
+                    EXPECT_EQ(expected, viewer.value(r)) << "r=" << r;
+                }
+            }
+        }
+    }
+}
+
+TEST_F(VectorizedCaseExprTest, simdMultiSelectorNonCanonicalTruthyBytes) {
+    verify_simd_multi_selector_non_canonical_truthy_bytes<TYPE_TINYINT>();
+    verify_simd_multi_selector_non_canonical_truthy_bytes<TYPE_SMALLINT>();
+    verify_simd_multi_selector_non_canonical_truthy_bytes<TYPE_INT>();
+    verify_simd_multi_selector_non_canonical_truthy_bytes<TYPE_BIGINT>();
 }
 } // namespace starrocks

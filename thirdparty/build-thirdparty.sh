@@ -100,6 +100,12 @@ Usage: $0 [options...] [packages...]
 
     # Clean and build only specific packages
     $0 --clean boost thrift
+
+    # Install the optional, prebuilt Lance shared library
+    $0 -j2 lance
+
+    # Install the optional, prebuilt wasmtime static library (WebAssembly UDFs)
+    $0 wasmtime
   "
     exit 1
 }
@@ -324,10 +330,17 @@ if [[ -z ${THIRD_PARTY_BUILD_WITH_AVX2} ]]; then
     THIRD_PARTY_BUILD_WITH_AVX2=ON
 fi
 
+if [[ -z ${THIRD_PARTY_BUILD_WITH_SSE4_2} ]]; then
+    THIRD_PARTY_BUILD_WITH_SSE4_2=${USE_SSE4_2:-ON}
+fi
+
 if [ -e /proc/cpuinfo ] ; then
     # detect cpuinfo
     if [[ -z $(grep -o 'avx[^ ]\+' /proc/cpuinfo) ]]; then
         THIRD_PARTY_BUILD_WITH_AVX2=OFF
+    fi
+    if [[ -z $(grep -o 'sse4_2' /proc/cpuinfo) || -z $(grep -o 'pclmulqdq' /proc/cpuinfo) ]]; then
+        THIRD_PARTY_BUILD_WITH_SSE4_2=OFF
     fi
 fi
 
@@ -1213,58 +1226,43 @@ build_bitshuffle() {
 }
 
 # croaring bitmap
-# If open AVX512 default, current version will be compiled failed on some machine, so close AVX512 default,
-# When this problem is solved, a switch will be added to control.
+# CRoaring compiles AVX2 kernels using function-scoped target pragmas (CROARING_TARGET_AVX2)
+# and dispatches at runtime via cpuid + xgetbv (croaring_hardware_support()). Keep FORCE_AVX=OFF
+# so FindOptions.cmake does not inject global -mavx2 -mbmi2 into baseline code, while appending
+# -msse4.2 -mpclmul on x86_64 so scalar roaring_hamming() (__builtin_popcountll) emits hardware
+# popcnt instead of __popcountdi2. Keep AVX-512 disabled by default (overridable via
+# ROARING_DISABLE_AVX512=OFF) pending broader AVX-512 benchmark evaluation.
 build_croaringbitmap() {
-    FORCE_AVX=ON
-    # avx2 is not supported by aarch64.
-    if [[ "${MACHINE_TYPE}" == "aarch64" ]]; then
-        FORCE_AVX=FALSE
-    fi
-    if [[ `cat /proc/cpuinfo |grep avx|wc -l` == "0" ]]; then
-        FORCE_AVX=FALSE
-    fi
     check_if_source_exist $CROARINGBITMAP_SOURCE
     cd $TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE
     mkdir -p $BUILD_DIR
     cd $BUILD_DIR
     rm -rf CMakeCache.txt CMakeFiles/
+
+    local croaring_c_flags="${CFLAGS}"
+    local croaring_cxx_flags="${CXXFLAGS}"
+    if [[ "${MACHINE_TYPE}" == "x86_64" && "${THIRD_PARTY_BUILD_WITH_SSE4_2}" == "ON" ]]; then
+        # -msse4.2 implicitly enables -mpopcnt (__POPCNT__) in GCC and Clang, matching be/CMakeLists.txt
+        croaring_c_flags="$(append_flags "${croaring_c_flags}" "-msse4.2 -mpclmul")"
+        croaring_cxx_flags="$(append_flags "${croaring_cxx_flags}" "-msse4.2 -mpclmul")"
+    fi
+
     LDFLAGS="-L${TP_LIB_DIR} -static-libstdc++ -static-libgcc" \
     $CMAKE_CMD -G "${CMAKE_GENERATOR}" -DROARING_BUILD_STATIC=ON -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR \
     -DCMAKE_INCLUDE_PATH="$TP_INSTALL_DIR/include" \
+    -DCMAKE_C_FLAGS="${croaring_c_flags}" \
+    -DCMAKE_CXX_FLAGS="${croaring_cxx_flags}" \
     -DENABLE_ROARING_TESTS=OFF \
+    -DENABLE_ROARING_BENCHMARKS=OFF \
     -DROARING_DISABLE_NATIVE=ON \
-    -DFORCE_AVX=$FORCE_AVX \
-    -DROARING_DISABLE_AVX512=ON \
+    -DFORCE_AVX=${FORCE_AVX:-OFF} \
+    -DROARING_DISABLE_AVX512=${ROARING_DISABLE_AVX512:-ON} \
     -DROARING_USE_CPM=OFF \
     -DCMAKE_INSTALL_LIBDIR=lib \
     -DCMAKE_LIBRARY_PATH="$TP_INSTALL_DIR/lib;$TP_INSTALL_DIR/lib64" ..
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
 }
-#orc
-build_orc() {
-    check_if_source_exist $ORC_SOURCE
-    cd $TP_SOURCE_DIR/$ORC_SOURCE
-    mkdir -p $BUILD_DIR
-    cd $BUILD_DIR
-    rm -rf CMakeCache.txt CMakeFiles/
-    $CMAKE_CMD ../ -DBUILD_JAVA=OFF \
-    -G "${CMAKE_GENERATOR}" \
-    -DPROTOBUF_HOME=$TP_INSTALL_DIR \
-    -DSNAPPY_HOME=$TP_INSTALL_DIR \
-    -DGTEST_HOME=$TP_INSTALL_DIR \
-    -DLZ4_HOME=$TP_INSTALL_DIR \
-    -DLZ4_INCLUDE_DIR=$TP_INSTALL_DIR/include/lz4 \
-    -DZLIB_HOME=$TP_INSTALL_DIR\
-    -DBUILD_LIBHDFSPP=OFF \
-    -DBUILD_CPP_TESTS=OFF \
-    -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR
-
-    ${BUILD_SYSTEM} -j$PARALLEL
-    ${BUILD_SYSTEM} install
-}
-
 #cctz
 build_cctz() {
     check_if_source_exist $CCTZ_SOURCE
@@ -2044,15 +2042,44 @@ build_benchgen() {
     ${CMAKE_CMD} --install build
 }
 
+# Downloaded and built independently, like tenann. No Rust toolchain is needed here.
+build_lance() {
+    if [[ "${LANCE_SUPPORTED:-0}" != "1" ]]; then
+        echo "Prebuilt Lance requires Linux with glibc >= 2.17; build its standalone repository for other platforms."
+        return 1
+    fi
+    check_if_source_exist "${LANCE_SOURCE}"
+    echo "${LANCE_SHA256}  ${TP_SOURCE_DIR}/${LANCE_NAME}" | sha256sum --check --status
+    rm -rf "${TP_INSTALL_DIR}/lance"
+    cp -a "${TP_SOURCE_DIR}/${LANCE_SOURCE}" "${TP_INSTALL_DIR}/lance"
+}
+
+# wasmtime: the official prebuilt C API release. No Rust toolchain is needed here.
+build_wasmtime() {
+    if [[ "${WASMTIME_SUPPORTED:-0}" != "1" ]]; then
+        echo "Prebuilt wasmtime requires Linux with glibc >= 2.17; build the wasmtime C API from source for other platforms."
+        return 1
+    fi
+    check_if_source_exist "${WASMTIME_SOURCE}"
+    echo "${WASMTIME_SHA256}  ${TP_SOURCE_DIR}/${WASMTIME_NAME}" | sha256sum --check --status
+    rm -rf "${TP_INSTALL_DIR}/wasmtime"
+    mkdir -p "${TP_INSTALL_DIR}/wasmtime/lib"
+    cp -a "${TP_SOURCE_DIR}/${WASMTIME_SOURCE}/include" "${TP_INSTALL_DIR}/wasmtime/"
+    # Link statically: the BE should not need another shared library at runtime.
+    cp -a "${TP_SOURCE_DIR}/${WASMTIME_SOURCE}/lib/libwasmtime.a" "${TP_INSTALL_DIR}/wasmtime/lib/"
+}
+
 # paimon-cpp
 # Third-party deps are BUNDLED: paimon-cpp's cmake downloads them at build
 # time from the URLs pinned in its third_party/versions.txt (network required).
-# Protobuf is the one exception and reuses the thirdparty-built one: protoc is
-# a build-time executable, and the protoc built by the bundled protobuf may
-# require a newer runtime libstdc++ than the host provides (e.g. rocky9),
-# while the thirdparty protoc is linked with -static-libstdc++ and runs
-# anywhere. Same pattern as build_arrow. paimon's bundled ORC inherits the
-# resolved protobuf automatically.
+# Exceptions:
+# - Lumina is pre-downloaded by download-thirdparty.sh and passed via
+#   PAIMON_LUMINA_URL (same pattern as ARROW_*_URL in build_arrow).
+# - Protobuf reuses the thirdparty-built one: protoc is a build-time executable,
+#   and the protoc built by the bundled protobuf may require a newer runtime
+#   libstdc++ than the host provides (e.g. rocky9), while the thirdparty protoc
+#   is linked with -static-libstdc++ and runs anywhere. paimon's bundled ORC
+#   inherits the resolved protobuf automatically.
 build_paimon_cpp() {
     check_if_source_exist $PAIMON_CPP_SOURCE
 
@@ -2070,15 +2097,20 @@ build_paimon_cpp() {
     cd $BUILD_DIR
     rm -rf CMakeCache.txt CMakeFiles/
 
+    if [[ -z "${PAIMON_LUMINA_URL+x}" && -f "${TP_SOURCE_DIR}/${PAIMON_LUMINA_NAME}" ]]; then
+        local -x PAIMON_LUMINA_URL="${TP_SOURCE_DIR}/${PAIMON_LUMINA_NAME}"
+    fi
+
     # protobuf required for rocky9
     ${CMAKE_CMD} .. -G "${CMAKE_GENERATOR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR/paimon-cpp \
         -DCMAKE_INSTALL_LIBDIR=lib \
+        '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
         -DPAIMON_BUILD_STATIC=OFF \
         -DPAIMON_ENABLE_ORC=ON \
         -DPAIMON_ENABLE_AVRO=ON \
-        -DPAIMON_ENABLE_LUMINA=OFF \
+        -DPAIMON_ENABLE_LUMINA=ON \
         -DPAIMON_ENABLE_LUCENE=OFF \
         -DPAIMON_ENABLE_FULL_TEXT=OFF \
         -DPAIMON_ENABLE_JINDO=OFF \
@@ -2090,10 +2122,13 @@ build_paimon_cpp() {
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
     # be/ resolves paimon strictly from <prefix>/lib (CMAKE_INSTALL_LIBDIR pinned above).
-    if [[ ! -f "${TP_INSTALL_DIR}/paimon-cpp/lib/libpaimon.so" ]]; then
-        echo "Error: ${TP_INSTALL_DIR}/paimon-cpp/lib/libpaimon.so not found after install; CMAKE_INSTALL_LIBDIR=lib was not honored" >&2
-        exit 1
-    fi
+    local library
+    for library in libpaimon.so libpaimon_lumina_index.so liblumina.so; do
+        if [[ ! -f "${TP_INSTALL_DIR}/paimon-cpp/lib/${library}" ]]; then
+            echo "Error: ${TP_INSTALL_DIR}/paimon-cpp/lib/${library} not found after install" >&2
+            exit 1
+        fi
+    done
     restore_compile_flags
 }
 

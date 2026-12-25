@@ -125,7 +125,7 @@ public class InsertPreSplitHookFilesPartitionedTest {
                     new IndexPreSplitTarget(/*indexMetaId*/ 1L, /*oldTabletId*/ 99L, List.of(bigintColumn("ts"))));
             DefaultPreSplitPipeline pipeline = DefaultPreSplitPipeline.forLoadKind(
                     database, table, indexTargets, /*fileTotalBytes*/ 1024L,
-                    LoadKind.INSERT_FROM_FILES, null);
+                    LoadKind.INSERT_FROM_FILES, null, false);
 
             // Drive the partitioned meta-tier sampler directly via reflection over the
             // package-private field. Then verify it raises MetaTierUnavailableException
@@ -165,7 +165,7 @@ public class InsertPreSplitHookFilesPartitionedTest {
                     new IndexPreSplitTarget(/*indexMetaId*/ 1L, /*oldTabletId*/ 99L, List.of(bigintColumn("ts"))));
             DefaultPreSplitPipeline pipeline = DefaultPreSplitPipeline.forLoadKind(
                     database, table, indexTargets, /*fileTotalBytes*/ 1024L,
-                    LoadKind.INSERT_FROM_FILES, null);
+                    LoadKind.INSERT_FROM_FILES, null, false);
 
             java.lang.reflect.Field metaField = DefaultPreSplitPipeline.class.getDeclaredField("metaTierSampler");
             metaField.setAccessible(true);

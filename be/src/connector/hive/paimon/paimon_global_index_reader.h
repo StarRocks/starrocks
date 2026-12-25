@@ -61,12 +61,27 @@ inline paimon::Result<std::shared_ptr<paimon::GlobalIndexReader>> create_segment
         const std::vector<paimon::GlobalIndexIOMeta>& files, int64_t row_count,
         const std::shared_ptr<paimon::MemoryPool>& pool) {
     // Only Arrow's C data interface crosses into the lazily loaded SDK.
+    ArrowSchema item{};
+    item.format = "f";
+    item.name = "item";
+    item.flags = ARROW_FLAG_NULLABLE;
+    item.release = [](ArrowSchema* value) { value->release = nullptr; };
+    ArrowSchema* item_child = &item;
     ArrowSchema field{};
-    field.format = arrow_key_format(field_type);
-    if (field.format == nullptr) return paimon::Status::Invalid("Unsupported BTree key type");
+    field.format = field_type == "array<float>" ? "+l" : arrow_key_format(field_type);
+    if (field.format == nullptr) return paimon::Status::Invalid("Unsupported global index field type");
+    if (field_type == "array<float>") {
+        field.n_children = 1;
+        field.children = &item_child;
+    }
     field.name = field_name.c_str();
     field.flags = ARROW_FLAG_NULLABLE;
-    field.release = [](ArrowSchema* value) { value->release = nullptr; };
+    field.release = [](ArrowSchema* value) {
+        if (value->n_children != 0 && value->children[0]->release != nullptr) {
+            value->children[0]->release(value->children[0]);
+        }
+        value->release = nullptr;
+    };
     ArrowSchema* child = &field;
     ArrowSchema schema{};
     schema.format = "+s";
@@ -149,7 +164,10 @@ private:
         for (const auto& [reader, offset] : _segments) {
             auto local = action(reader);
             if (!local.ok()) return local.status();
-            if (local.value() == nullptr) return paimon::Status::Invalid("BTree reader returned a null result");
+            // paimon-cpp 0.4.0 returns OK + nullptr when an index skips pruning (e.g., BTree
+            // fallback scans exceeding the size cap). Any unpruned segment makes the whole union
+            // unpruned on this shard, so short-circuit and propagate nullptr cleanly.
+            if (local.value() == nullptr) return std::shared_ptr<paimon::GlobalIndexResult>();
             auto global = local.value()->AddOffset(offset);
             if (!global.ok()) return global.status();
             if (merged == nullptr) {

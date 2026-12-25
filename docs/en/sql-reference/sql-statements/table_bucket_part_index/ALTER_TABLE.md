@@ -522,7 +522,7 @@ Syntax:
 
 ```sql
 ALTER TABLE [<db_name>.]<tbl_name>
-ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
+ADD COLUMN [IF NOT EXISTS] column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 [AFTER column_name|FIRST]
 [TO rollup_index_name]
 [PROPERTIES ("key"="value", ...)]
@@ -535,6 +535,19 @@ Note:
 3. You cannot add a column that already exists in the base index to the rollup. (You can recreate a rollup if needed.)
 4. On range-distribution tables in shared-data clusters, adding a key column (which joins the range sort key) is supported for Duplicate Key, Aggregate, and Unique Key tables, from v4.2 onwards. The operation triggers an online rewrite, and the added key column must have a constant `DEFAULT` value. It is not supported for Primary Key tables, or for tables that have a rollup or synchronous materialized view.
 
+With `IF NOT EXISTS`, StarRocks skips a column whose name already exists in the target index, using case-insensitive comparison. The existing column's type, default value, and position remain unchanged. Without this clause, adding a column that already exists in the base index still reports an error.
+
+For a parenthesized column list, each column is checked separately: existing columns are skipped and missing columns are added. This also applies to columns added earlier in the same ALTER TABLE statement. Each ADD COLUMN clause needs its own `IF NOT EXISTS`. If all the columns in the statement are skipped and the statement has no other clause, the statement makes no change: its `PROPERTIES` are not applied and no Schema Change task is created.
+
+The statement must still pass the normal syntax, column definition, target index, and privilege checks, and the column named in `AFTER` must exist. A skipped column keeps its current position: `FIRST` and `AFTER` do not move it, and the key and value column order of the table is not checked for it. For example, on a Duplicate Key table, `ADD COLUMN IF NOT EXISTS v1 INT FIRST` fails when `v1` does not exist, because a value column cannot be placed before the key columns, but succeeds without any change when `v1` already exists. `IF NOT EXISTS` does not allow concurrent schema changes on the same table; wait for an ongoing change to finish before retrying.
+
+`IF NOT EXISTS` is supported only for StarRocks native tables.
+
+```sql
+ALTER TABLE site_access ADD COLUMN IF NOT EXISTS new_col INT DEFAULT "0";
+ALTER TABLE site_access ADD COLUMN IF NOT EXISTS (new_col INT DEFAULT "0", another_col INT DEFAULT "1");
+```
+
 #### Add multiple columns to specified index
 
 Syntax:
@@ -543,7 +556,7 @@ Syntax:
 
   ```sql
   ALTER TABLE [<db_name>.]<tbl_name>
-  ADD COLUMN (column_name1 column_type [KEY | agg_type] DEFAULT "default_value", ...)
+  ADD COLUMN [IF NOT EXISTS] (column_name1 column_type [KEY | agg_type] DEFAULT "default_value", ...)
   [TO rollup_index_name]
   [PROPERTIES ("key"="value", ...)]
   ```
@@ -552,8 +565,8 @@ Syntax:
 
   ```sql
   ALTER TABLE [<db_name>.]<tbl_name>
-  ADD COLUMN column_name1 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name,
-  ADD COLUMN column_name2 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name
+  ADD COLUMN [IF NOT EXISTS] column_name1 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name,
+  ADD COLUMN [IF NOT EXISTS] column_name2 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name
   [, ...]
   [TO rollup_index_name]
   [PROPERTIES ("key"="value", ...)]
@@ -575,7 +588,7 @@ Syntax:
 
 ```sql
 ALTER TABLE [<db_name>.]<tbl_name>
-ADD COLUMN col_name data_type [NULL] AS generation_expr [COMMENT 'string']
+ADD COLUMN [IF NOT EXISTS] col_name data_type [NULL] AS generation_expr [COMMENT 'string']
 ```
 
 You can add a generated column and specify its expression. [The generated column](../generated_columns.md) can be used to precompute and store the results of expressions, which significantly accelerates queries with the same complex expressions. Since v3.1, StarRocks supports generated columns.

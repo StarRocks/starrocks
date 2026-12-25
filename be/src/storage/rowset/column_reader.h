@@ -165,21 +165,31 @@ public:
     // right after that index's other pages. A size of 0 means the column has no such index.
     struct IndexRootPages {
         PagePointer ordinal;
-        bool ordinal_root_is_data = true;
         PagePointer zone_map;
-        bool zone_map_root_is_data = true;
         PagePointer bloom_filter;
-        bool bloom_filter_root_is_data = true;
         // The bitmap index loads the root of its dictionary's value index, of its dictionary's ordinal index when it
         // has one, and of its bitmaps' ordinal index. The dictionary and the bitmaps are IndexedColumns, whose index
         // has a single level: each root is the only index page of its index, or the only data page of its column.
         // The load does not read a root that is a data page: the lookups do.
         PagePointer bitmap_dict_value;
-        bool bitmap_dict_value_root_is_data = true;
         PagePointer bitmap_dict_ordinal;
-        bool bitmap_dict_ordinal_root_is_data = true;
         PagePointer bitmap_ordinal;
-        bool bitmap_ordinal_root_is_data = true;
+        // The builtin inverted index (GIN) is a bitmap index over the tokens: its load reads the same three roots.
+        // Its ngram columns are loaded only by a wildcard query, so their roots are not listed.
+        PagePointer gin_dict_value;
+        PagePointer gin_dict_ordinal;
+        PagePointer gin_bitmap_ordinal;
+
+        // Keep the flags together to avoid padding after each page pointer on every column.
+        bool ordinal_root_is_data : 1 = true;
+        bool zone_map_root_is_data : 1 = true;
+        bool bloom_filter_root_is_data : 1 = true;
+        bool bitmap_dict_value_root_is_data : 1 = true;
+        bool bitmap_dict_ordinal_root_is_data : 1 = true;
+        bool bitmap_ordinal_root_is_data : 1 = true;
+        bool gin_dict_value_root_is_data : 1 = true;
+        bool gin_dict_ordinal_root_is_data : 1 = true;
+        bool gin_bitmap_ordinal_root_is_data : 1 = true;
     };
     const IndexRootPages& index_root_pages() const { return _index_root_pages; }
     // Sets the bitmap index roots of |roots| from |meta|, which may also come from an IDG .idx file. The page
@@ -191,6 +201,7 @@ public:
     bool has_loaded_ordinal_index() const;
     bool has_loaded_zone_map_index() const;
     bool has_loaded_bitmap_index() const;
+    bool has_loaded_inverted_index() const { return _inverted_index_loaded(); }
 
     PagePointer get_dict_page_pointer() const { return _dict_page_pointer; }
     LogicalType column_type() const { return _column_type; }

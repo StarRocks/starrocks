@@ -48,7 +48,8 @@ import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.RemoteFileOperations;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.PartitionUpdate.UpdateMode;
-import com.starrocks.connector.statistics.StatisticsUtils;
+import com.starrocks.connector.statistics.ConnectorPartitionSummary;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.metric.ConnectorMetricsMgr;
 import com.starrocks.qe.ConnectContext;
@@ -74,6 +75,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.statistic.ExternalFullStatisticsCollectJob;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.THiveFileInfo;
 import com.starrocks.thrift.TSinkCommitInfo;
@@ -85,10 +87,12 @@ import org.apache.logging.log4j.Logger;
 
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 
@@ -374,6 +378,18 @@ public class HiveMetadata implements ConnectorMetadata {
         return hmsOps.getPartitionKeysByValue(dbName, tblName, partitionValues);
     }
 
+    @Override
+    public Optional<List<String>> listPartitionNamesByFilter(String dbName, String tblName, String filter) {
+        if (!properties.enableHmsPartitionFilterPushdown()) {
+            return Optional.empty();
+        }
+        int maxPartitions = properties.getHmsPartitionFilterPushdownMaxPartitions();
+        if (maxPartitions == 0) {
+            return Optional.empty();
+        }
+        return hmsOps.getPartitionKeysByFilter(dbName, tblName, filter, maxPartitions);
+    }
+
     private List<Partition> buildGetRemoteFilesPartitions(Table table, GetRemoteFilesParams params) {
         ImmutableList.Builder<Partition> partitions = ImmutableList.builder();
         if (table.isUnPartitioned()) {
@@ -527,8 +543,11 @@ public class HiveMetadata implements ConnectorMetadata {
                                          ScalarOperator predicate,
                                          long limit,
                                          TvrVersionRange version) {
-        if (!properties.enableGetTableStatsFromExternalMetadata()) {
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+        if (partitionKeys == null && !table.isUnPartitioned()) {
+            // No partition keys for a partitioned table: the scan's kept partitions are not those of the conjuncts
+            // the statistics would report, and counting every partition could list the whole table while planning
+            // (StatisticsCalculator#computeHMSTableScanNode). No statistics: the caller falls back to the default.
+            return null;
         }
 
         Statistics statistics = null;
@@ -571,6 +590,74 @@ public class HiveMetadata implements ConnectorMetadata {
         }
 
         return statistics;
+    }
+
+    // Partitions added since ANALYZE read from the metastore on the planning thread at most.
+    static final int MAX_PARTITIONS_ADDED_SINCE_ANALYZE = 100;
+    // Analyzed partitions a table may have for its partition names to be listed on the planning thread: a pruned
+    // scan lists only the names its partition values select, and this lists them all.
+    static final int MAX_ANALYZED_PARTITIONS = 1000;
+
+    // Hive keeps no history, so only partitions added since ANALYZE are told apart: the partitions it did not see,
+    // when the metastore created every one of them after it, add the rows their statistics record. Writes to a
+    // partition ANALYZE saw cannot be told (its modification time also moves for writes that do not change it, and
+    // stays still for files written past the metastore), so the table is never reported unchanged: with no partition
+    // added, or a partition dropped since, an older partition it did not see, or a new one without a row count, the
+    // changes are unknown. The partition names are listed only for a table with at most MAX_ANALYZED_PARTITIONS
+    // analyzed partitions, and only up to MAX_PARTITIONS_ADDED_SINCE_ANALYZE new partitions are read.
+    @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis,
+                                                    long[] analyzedPartitionNameHashes) {
+        if (analyzedPartitionNameHashes == null || !(table instanceof HiveTable) || table.isUnPartitioned()
+                || analyzedPartitionNameHashes.length > MAX_ANALYZED_PARTITIONS) {
+            return TableChangesSince.UNKNOWN;
+        }
+        try {
+            Set<Long> analyzed = new HashSet<>();
+            for (long hash : analyzedPartitionNameHashes) {
+                analyzed.add(hash);
+            }
+            Set<Long> present = new HashSet<>();
+            List<String> added = new ArrayList<>();
+            for (String name : hmsOps.getPartitionKeys(table.getCatalogDBName(), table.getCatalogTableName())) {
+                // ANALYZE names a NULL partition value NULL and hashes a long name
+                // (ExternalFullStatisticsCollectJob.partitionNameKey); the metastore is still read by its own name
+                long hash = ConnectorPartitionSummary.hashPartitionName(
+                        ExternalFullStatisticsCollectJob.partitionNameKey(table, name));
+                present.add(hash);
+                if (!analyzed.contains(hash)) {
+                    added.add(name);
+                }
+            }
+            if (!present.containsAll(analyzed)) {
+                return TableChangesSince.UNKNOWN;
+            }
+            // with no partition added nothing is told; with too many the metastore is not read on the planning thread
+            if (added.isEmpty() || added.size() > MAX_PARTITIONS_ADDED_SINCE_ANALYZE) {
+                return TableChangesSince.UNKNOWN;
+            }
+            Map<String, Partition> partitions = hmsOps.getPartitionByNames(table, added);
+            long rows = 0;
+            for (String name : added) {
+                Partition partition = partitions.get(name);
+                if (partition == null || partition.getCreateTime() <= 0
+                        || partition.getCreateTime() * 1000 <= analyzedAtMillis) {
+                    return TableChangesSince.UNKNOWN;
+                }
+                // the row count the partition's own parameters record; its column statistics are not needed
+                long partitionRows = partition.getParameters() == null ? -1
+                        : HiveMetastoreApiConverter.toHiveCommonStats(partition.getParameters()).getRowNums();
+                // 0 is also what the metastore keeps for a partition added empty and filled past it
+                if (partitionRows <= 0) {
+                    return TableChangesSince.UNKNOWN;
+                }
+                rows += partitionRows;
+            }
+            return TableChangesSince.appended(rows);
+        } catch (Exception e) {
+            LOG.debug("Failed to read the changes of {} since ANALYZE", table.getName(), e);
+            return TableChangesSince.UNKNOWN;
+        }
     }
 
     @Override
@@ -647,6 +734,14 @@ public class HiveMetadata implements ConnectorMetadata {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HIVE.SINK.commit")) {
             try {
                 committer.commit(partitionUpdates);
+            } catch (RuntimeException e) {
+                if (!committer.isCommitted()) {
+                    throw e;
+                }
+                // The change is published: failing the statement now would make the caller abort the sink and
+                // delete files the table already references.
+                LOG.warn("Hive sink on {}.{} committed, but the cleanup after the commit failed",
+                        dbName, tableName, e);
             } finally {
                 // Also when the cleanup after the commit fails: the change is published by then
                 if (committer.isCommitted()) {

@@ -261,6 +261,9 @@ Status FlatJsonColumnWriter::_init_flat_writers() {
 
         opts.meta->set_name(_flat_paths[i]);
         opts.need_flat = false;
+        // Most rows of a sub-column are often NULL, and flattening leaves their value slots holding whatever the
+        // memory held. Zero them when the table turns flat_json.zero.null.slots on.
+        opts.zero_null_slots = _flat_json_config != nullptr && _flat_json_config->zero_null_slots();
         opts.need_zone_map = config::json_flat_create_zonemap && is_zone_map_key_type(_flat_types[i]);
         opts.need_zone_map |= config::enable_string_prefix_zonemap && is_string_type(_flat_types[i]);
         opts.zone_map_truncate_string = config::enable_string_prefix_zonemap && is_string_type(_flat_types[i]);

@@ -7,14 +7,9 @@
 -- gets first_row_id=1500. A row-group-level base would shift _row_id past the first
 -- row group of each file.
 
-create external catalog iceberg_rowid_${uuid0}
-PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hadoop",
-    "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/"
-);
+function: create_catalog("iceberg_rowid_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/"})
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/rowid_db > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/rowid_db > /dev/null
 
 use iceberg_rowid_${uuid0}.rowid_db;
 
@@ -25,11 +20,11 @@ CREATE TABLE rowid_multi_rg (
   'format-version' = '3'
 );
 
-shell: ossutil64 cp ./sql/test_iceberg/data/row_id_multi_rg/row_id_multi_rg_file1.parquet oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file1.parquet > /dev/null
-shell: ossutil64 cp ./sql/test_iceberg/data/row_id_multi_rg/row_id_multi_rg_file2.parquet oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file2.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_iceberg/data/row_id_multi_rg/row_id_multi_rg_file1.parquet ${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file1.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_iceberg/data/row_id_multi_rg/row_id_multi_rg_file2.parquet ${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file2.parquet > /dev/null
 
-alter table rowid_multi_rg execute add_files(location='oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file1.parquet', file_format='parquet');
-alter table rowid_multi_rg execute add_files(location='oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file2.parquet', file_format='parquet');
+alter table rowid_multi_rg execute add_files(location='${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file1.parquet', file_format='parquet');
+alter table rowid_multi_rg execute add_files(location='${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file2.parquet', file_format='parquet');
 
 set new_planner_optimize_timeout = 30000;
 
@@ -39,6 +34,6 @@ select id, _row_id from rowid_multi_rg where id in (0, 99, 100, 101, 1499, 1500,
 -- Cleanup: drop the table before removing its storage. The hadoop catalog keeps the metadata under the
 -- warehouse, so a drop after the removal fails once the table is no longer cached in the FE.
 drop table rowid_multi_rg force;
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/ > /dev/null
 set catalog default_catalog;
 drop catalog iceberg_rowid_${uuid0};

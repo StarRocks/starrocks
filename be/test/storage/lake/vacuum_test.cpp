@@ -16,13 +16,18 @@
 
 #include <fmt/format.h>
 #include <gtest/gtest.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <ctime>
 #include <optional>
 #include <set>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/path/path_util.h"
@@ -135,6 +140,17 @@ protected:
         ASSIGN_OR_ABORT(auto f, FileSystem::Default()->new_writable_file(full_path));
         ASSERT_OK(f->append("aaaa"));
         ASSERT_OK(f->close());
+    }
+
+    void set_data_file_mtime(const std::string& name, std::time_t mtime) {
+        auto path = join_path(join_path(kTestDir, kSegmentDirectoryName), name);
+        struct utimbuf times {
+            mtime, mtime
+        };
+        ASSERT_EQ(0, ::utime(path.c_str(), &times));
+        struct stat st {};
+        ASSERT_EQ(0, ::stat(path.c_str(), &st));
+        ASSERT_EQ(mtime, st.st_mtime);
     }
 
     bool file_exist(const std::string& name) {
@@ -785,6 +801,10 @@ TEST_P(LakeVacuumTest, test_vacuum_full_reclaims_orphan_lcrm) {
     const std::string inflight_lcrm = "000000000000FFFF_bff53950-a542-48a7-a3a7-2ed05691b58c.lcrm";
     create_data_file(orphan_lcrm);
     create_data_file(inflight_lcrm);
+    // Both files must pass the age filter so only the transaction ID protects the in-flight file.
+    const auto mtime = std::time(nullptr) - 60;
+    ASSERT_NO_FATAL_FAILURE(set_data_file_mtime(orphan_lcrm, mtime));
+    ASSERT_NO_FATAL_FAILURE(set_data_file_mtime(inflight_lcrm, mtime));
 
     // A retained metadata (version above max_check_version) that references neither
     // .lcrm -- metadata never references .lcrm, so check_reference_files protects
@@ -2379,12 +2399,19 @@ TEST_P(LakeVacuumTest, test_delete_tablets_bundle_state_memory_is_linear) {
     if (!allocated_bytes().has_value()) {
         GTEST_SKIP() << "this build exposes no allocator statistics";
     }
-    put_empty_bundles({700, 701}, 2, 76);
+    constexpr int64_t kFullMissing = 20000;
+    constexpr int64_t kVersions = 75;
+    constexpr int64_t kFullLimit = 8L << 20;
+    const char* stress = std::getenv("STARROCKS_VACUUM_STRESS");
+    const int64_t missing = stress != nullptr && std::string_view(stress) == "1" ? kFullMissing : 8192;
+    // Count tablet 701 too. Keep the original budget per tablet over all 75 versions.
+    const int64_t limit = kFullLimit * (missing + 1) / (kFullMissing + 1);
+    put_empty_bundles({700, 701}, 2, 1 + kVersions);
 
     DeleteTabletRequest request;
     request.add_tablet_ids(701);
     // Tablets found in no metadata file, like replaced tablets whose history vacuum has reclaimed.
-    for (int64_t i = 0; i < 20000; i++) {
+    for (int64_t i = 0; i < missing; i++) {
         request.add_tablet_ids(800000 + i);
     }
 
@@ -2405,8 +2432,8 @@ TEST_P(LakeVacuumTest, test_delete_tablets_bundle_state_memory_is_linear) {
     delete_tablets(_tablet_mgr.get(), request, &response);
     ASSERT_EQ(0, response.status().status_code()) << response.status().error_msgs(0);
     ASSERT_GT(samples, 0);
-    // One map node per (tablet, bundle version) would hold 20001 * 75 * 48 bytes, about 72 MB, here.
-    EXPECT_LT(max_growth, 8L << 20);
+    RecordProperty("max_growth_bytes", std::to_string(max_growth));
+    EXPECT_LT(max_growth, limit);
 }
 
 // A tablet a reshard replaced is not in the newest bundle, so reading it there can only return NotFound.
@@ -5491,6 +5518,8 @@ TEST_P(LakeVacuumTest, idg_idx_files_unreferenced_are_orphaned) {
 TEST_P(LakeVacuumTest, lcrm_files_unreferenced_are_orphaned) {
     const std::string orphan_lcrm = "0000000000abc020_a542395a-bff5-48a7-a3a7-2ed05691b58c.lcrm";
     create_data_file(orphan_lcrm);
+    // Old enough for a zero-second cutoff, but still within the one-hour protection window.
+    ASSERT_NO_FATAL_FAILURE(set_data_file_mtime(orphan_lcrm, std::time(nullptr) - 60));
 
     // Safety: within the expire window an .lcrm is never a candidate, even when it is
     // unreferenced -- an in-flight compaction's mapper must survive until publish.

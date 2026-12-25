@@ -22,6 +22,13 @@ output="$PARENT_DIR"/compile_times.txt
 
 start=$(date +%s)
 "$@"
+compile_status=$?
 end=$(date +%s)
 runtime=$((end-start))
 echo "$runtime ${*: -1}" >> "$output"
+log_status=$?
+
+if [ "$compile_status" -ne 0 ]; then
+    exit "$compile_status"
+fi
+exit "$log_status"

@@ -52,6 +52,7 @@ set(RUNTIME_TEST_FILES
     memory/system_allocator_test.cpp
     memory/memory_resource_test.cpp
     memory/counting_allocator_test.cpp
+    memory/roaring_hook_test.cpp
     memory/memory_allocator_test.cpp
     memory/memory_lock_test.cpp
     memory/jemalloc_conf_updater_test.cpp

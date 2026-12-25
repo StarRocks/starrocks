@@ -15,6 +15,7 @@
 #include "column/column_helper.h"
 
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
 #include "column/adaptive_nullable_column.h"
 #include "column/array_column.h"
 #include "column/column_builder.h"
@@ -22,6 +23,7 @@
 #include "column/map_column.h"
 #include "column/nullable_column.h"
 #include "column/struct_column.h"
+#include "common/config_cow_fwd.h"
 #include "gtest/gtest.h"
 #include "gutil/casts.h"
 #include "testutil/column_test_helper.h"
@@ -66,6 +68,38 @@ protected:
         return builder.build(true);
     }
 };
+
+// release_nullable_column() hands over the builder's own columns, while build_nullable_column() copies them when
+// enable_cow_optimization is off.
+TEST_F(ColumnHelperTest, ColumnBuilderReleaseNullableColumnDoesNotCopy) {
+    const bool saved = config::enable_cow_optimization;
+    DeferOp restore([saved] { config::enable_cow_optimization = saved; });
+    config::enable_cow_optimization = false;
+
+    ColumnBuilder<TYPE_VARCHAR> builder(2);
+    builder.append(Slice("v1"));
+    builder.append_null();
+    const auto* data = builder.data_column_raw_ptr();
+    const auto* nulls = builder.null_column_raw_ptr();
+    auto released = std::move(builder).release_nullable_column();
+    ASSERT_TRUE(released->is_nullable());
+    const auto* nullable = down_cast<const NullableColumn*>(released.get());
+    EXPECT_EQ(data, nullable->data_column().get());
+    EXPECT_EQ(nulls, nullable->null_column().get());
+    ASSERT_EQ(2, released->size());
+    EXPECT_EQ("v1", released->get(0).get_slice().to_string());
+    EXPECT_TRUE(released->is_null(1));
+    EXPECT_TRUE(released->has_null());
+
+    ColumnBuilder<TYPE_VARCHAR> copied(1);
+    copied.append(Slice("v2"));
+    const auto* copied_data = copied.data_column_raw_ptr();
+    auto built = copied.build_nullable_column();
+    const auto* built_nullable = down_cast<const NullableColumn*>(built.get());
+    EXPECT_NE(copied_data, built_nullable->data_column().get());
+    EXPECT_EQ("v2", built->get(0).get_slice().to_string());
+    EXPECT_FALSE(built->has_null());
+}
 
 // A const column may report size 1 for a chunk of N rows; the row count comes from a non-const column (RB-1379).
 TEST_F(ColumnHelperTest, num_packed_rows_with_size_one_const) {
@@ -531,6 +565,47 @@ TEST_F(ColumnHelperTest, create_nested_geo_columns) {
         ASSERT_NE(nullptr, map_geo);
         EXPECT_EQ(direct->descriptor(), map_geo->descriptor());
         column->check_or_die();
+    }
+}
+
+TEST_F(ColumnHelperTest, merge_nullable_filter_preserves_non_canonical_truthy_bytes) {
+    const std::vector<uint8_t> raw_bytes = {0x00, 0x01, 0x02, 0x7f, 0x80, 0xff};
+
+    // Case 1: NullableColumn with has_null() == false (all nulls == 0).
+    {
+        auto data_col = BooleanColumn::create();
+        data_col->get_data().assign(raw_bytes.begin(), raw_bytes.end());
+        auto null_col = NullColumn::create(raw_bytes.size(), 0);
+        auto nullable_col = NullableColumn::create(std::move(data_col), std::move(null_col));
+        ASSERT_FALSE(nullable_col->has_null());
+
+        Filter& merged = ColumnHelper::merge_nullable_filter(nullable_col.get());
+        ASSERT_EQ(raw_bytes.size(), merged.size());
+        EXPECT_EQ(0u, merged[0]);
+        for (size_t i = 1; i < raw_bytes.size(); ++i) {
+            EXPECT_NE(0u, merged[i]) << "i=" << i << " byte=" << static_cast<int>(raw_bytes[i]);
+        }
+    }
+
+    // Case 2: NullableColumn with has_null() == true (null on selected indices, non-null on others).
+    {
+        auto data_col = BooleanColumn::create();
+        data_col->get_data().assign(raw_bytes.begin(), raw_bytes.end());
+        auto null_col = NullColumn::create(raw_bytes.size(), 0);
+        null_col->get_data()[2] = 1; // null out 0x02 at index 2
+        null_col->get_data()[5] = 1; // null out 0xff at index 5
+        auto nullable_col = NullableColumn::create(std::move(data_col), std::move(null_col));
+        nullable_col->update_has_null();
+        ASSERT_TRUE(nullable_col->has_null());
+
+        Filter& merged = ColumnHelper::merge_nullable_filter(nullable_col.get());
+        ASSERT_EQ(raw_bytes.size(), merged.size());
+        EXPECT_EQ(0u, merged[0]);
+        EXPECT_NE(0u, merged[1]); // 0x01 not null -> truthy
+        EXPECT_EQ(0u, merged[2]); // 0x02 is null  -> 0
+        EXPECT_NE(0u, merged[3]); // 0x7f not null -> truthy
+        EXPECT_NE(0u, merged[4]); // 0x80 not null -> truthy
+        EXPECT_EQ(0u, merged[5]); // 0xff is null  -> 0
     }
 }
 

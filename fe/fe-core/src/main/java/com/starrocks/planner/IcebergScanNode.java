@@ -267,12 +267,14 @@ public class IcebergScanNode extends ScanNode {
         long scanBytesCap = -1;
         long scanFilesCap = -1;
         long scanRowsCap = -1;
+        boolean scanWeighted = false;
         ConnectContext connectContext = ConnectContext.get();
         if (connectContext != null && connectContext.isStatisticsConnection()) {
             SessionVariable sessionVariable = connectContext.getSessionVariable();
             scanBytesCap = sessionVariable.getExternalStatsScanBytesCap();
             scanFilesCap = sessionVariable.getExternalStatsScanFilesCap();
             scanRowsCap = sessionVariable.getExternalStatsScanRowsCap();
+            scanWeighted = sessionVariable.isExternalStatsScanWeighted();
         }
 
         // the min/max optimization reads the file statistics of the scanned columns only; the runtime filter probe
@@ -299,6 +301,7 @@ public class IcebergScanNode extends ScanNode {
                         .setScanBytesCap(scanBytesCap)
                         .setScanFilesCap(scanFilesCap)
                         .setScanRowsCap(scanRowsCap)
+                        .setScanWeighted(scanWeighted)
                         .setScanNodeId(getId().asInt())
                         .build();
 

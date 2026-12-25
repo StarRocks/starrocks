@@ -203,6 +203,26 @@ col_name col_type [agg_type] [NULL | NOT NULL] [DEFAULT "default_value"] [AUTO_I
 
 - BITMAP: ビットマップ型は、長さやデフォルト値を指定する必要がありません。符号なしのbigint数値のセットを表します。最大の要素は2^64 - 1まで可能です。
 
+#### 実験的なネイティブ GEO 列
+
+分離された shared-nothing または shared-data の OLAP テストクラスターで、FE の起動前に `fe.conf` の [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) を `true` に設定します。互換性のある FE と BE または CN のビルドを使用してください。`INSERT VALUES` と `INSERT SELECT` でネイティブ GEO 値を書き込む例については、[INSERT](../loading_unloading/INSERT.md) を参照してください。ストレージのライフサイクルと、異なるバージョンが混在する環境での互換性は、引き続きこの実験機能の対象外です。
+
+DUPLICATE KEY テーブルの NULL 許容スカラー値列をサポートします。`DEFAULT NULL` を指定するか、デフォルト値を省略してください。`GEOGRAPHY` は球面の辺と `OGC:CRS84` を使用し、`GEOMETRY('<CRS>')` は平面の辺を使用し、明示した CRS 識別子を ASCII の大文字で保存します。GEO 列をキー列、ソート列、パーティション列、分散列、インデックス列（ブルームフィルターを含む）、生成列には使用できません。CTAS、CREATE TABLE LIKE、ALTER ADD/MODIFY COLUMN、およびネストされた GEO 列は対象外です。
+
+```SQL
+CREATE TABLE locations (
+    id BIGINT NOT NULL,
+    location GEOGRAPHY NULL,
+    shape GEOMETRY('EpSg:03857') NULL,
+    custom_shape GEOMETRY('Local:City') NULL DEFAULT NULL
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+```
+
+たとえば、`EpSg:03857` は `EPSG:03857`（SRID は 3857）、`Local:City` は `LOCAL:CITY`（SRID なし）として保存されます。`EPSG:03857` と `EPSG:3857` は別の識別子です。`EPSG:4326` と `OGC:CRS84` も別の識別子です。
+
 ### `agg_type`
 
 集計タイプ。指定しない場合、このカラムはキーカラムです。

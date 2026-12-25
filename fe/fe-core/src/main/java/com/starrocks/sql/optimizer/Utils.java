@@ -568,6 +568,12 @@ public class Utils {
             return Optional.of(ConstantOperator.createNull(descType));
         }
 
+        // At and beyond +/-2^53, adjacent integers can round to the same DOUBLE.
+        if (op.getType().isDouble() && (descType.isBigint() || descType.isLargeIntType())
+                && !(Math.abs(((ConstantOperator) op).getDouble()) < 0x1.0p53)) {
+            return Optional.empty();
+        }
+
         boolean exactNumeric = op.getType().isExactNumericType() && descType.isExactNumericType()
                 && !op.getType().isDecimalV2() && !descType.isDecimalV2();
         Optional<ConstantOperator> result = exactNumeric
@@ -759,7 +765,7 @@ public class Utils {
             }
             if (!GlobalStateMgr.getCurrentState()
                     .isNotAlwaysNullResultWithNullParamFunction(fn.getFunctionName().getFunction())
-                    && !fn.isUdf()
+                    && (!fn.isUdf() || fn.isStrict())
                     && !FunctionSet.ASSERT_TRUE.equals(fn.getFunctionName().getFunction())) {
                 return false;
             }

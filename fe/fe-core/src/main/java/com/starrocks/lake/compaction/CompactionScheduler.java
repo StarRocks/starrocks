@@ -549,6 +549,7 @@ public class CompactionScheduler extends Daemon {
             request.encryptionMeta = GlobalStateMgr.getCurrentState().getKeyMgr().getCurrentKEKAsEncryptionMeta();
             request.forceBaseCompaction = manualCompaction;
             request.allowBaseCompaction = allowBaseCompaction;
+            request.enableTabletWriteLog = table.enableTabletWriteLog();
             request.unshareSegments = priority == PartitionStatistics.CompactionPriority.UNSHARE;
 
             // Set parallel compaction configuration if enabled via table property
@@ -612,6 +613,7 @@ public class CompactionScheduler extends Daemon {
             request.encryptionMeta = GlobalStateMgr.getCurrentState().getKeyMgr().getCurrentKEKAsEncryptionMeta();
             request.forceBaseCompaction = manualCompaction;
             request.allowBaseCompaction = allowBaseCompaction(table, manualCompaction);
+            request.enableTabletWriteLog = table.enableTabletWriteLog();
             request.skipWriteTxnlog = true;
             request.unshareSegments = priority == PartitionStatistics.CompactionPriority.UNSHARE;
 
@@ -775,15 +777,15 @@ public class CompactionScheduler extends Daemon {
      *
      * <p>For a compaction on a physical partition in {@code abortPartitionIds} (a subset of
      * {@code includePartitionIds}, e.g. the partitions where a split job really split a tablet), an
-     * uncommitted pre-reshard compaction is aborted (it is dropped when it is cross-published to the
-     * child tablets anyway, so aborting loses nothing). An already-committed compaction has taken a
+     * uncommitted pre-reshard compaction is aborted: the cross-publish drops it for every tablet that is
+     * split or merged, and keeps it only for a tablet left in place. An already-committed compaction has taken a
      * partition version and must still publish so its version cross-publishes onto the child tablets,
      * hence it is left running for the previous-transactions wait to drain.
      *
      * <p>A compaction on a partition in {@code includePartitionIds} but NOT in {@code abortPartitionIds}
      * is left running and its txn id is not returned, so the previous-transactions wait drains it. A
-     * caller leaves out a partition whose compaction stays valid through the reshard, such as one where
-     * every tablet was kept as an identical tablet: the compaction commits against the indexes it
+     * caller leaves out a partition whose compaction is worth keeping through the reshard, because all or
+     * some of its tablets were kept as identical tablets: the compaction commits against the indexes it
      * registered when it began and publishes onto the identical tablets.
      *
      * <p>A compaction on a partition NOT in {@code includePartitionIds} is unaffected by the reshard: it

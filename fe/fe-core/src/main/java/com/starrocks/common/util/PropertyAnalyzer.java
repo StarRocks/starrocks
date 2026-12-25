@@ -70,6 +70,7 @@ import com.starrocks.connector.ConnectorPartitionTraits;
 import com.starrocks.lake.DataCacheInfo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SqlModeHelper;
+import com.starrocks.qe.VariableMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.StorageVolumeMgr;
@@ -182,6 +183,11 @@ public class PropertyAnalyzer {
 
     public static final String PROPERTIES_FLAT_JSON_COLUMN_MAX = "flat_json.column.max";
 
+    // Whether the value slots of the NULL rows of flat JSON sub-columns are written as zero wherever they hold
+    // anything else. Page format v2 stores the value slot of every row, NULL or not, and flattening leaves those of
+    // NULL rows holding whatever the memory held, which compresses poorly. Defaults to false.
+    public static final String PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS = "flat_json.zero.null.slots";
+
     public static final String PROPERTIES_FLAT_JSON_VERSION = "flat_json.version";
 
     public static final String PROPERTIES_STORAGE_TYPE_COLUMN = "column";
@@ -196,6 +202,10 @@ public class PropertyAnalyzer {
     public static final String PROPERTIES_MUTABLE_BUCKET_NUM = "mutable_bucket_num";
 
     public static final String PROPERTIES_ENABLE_LOAD_PROFILE = "enable_load_profile";
+
+    // Shared-data only: record the table's loads, publishes and compactions in be_tablet_write_log even when
+    // the CN config enable_tablet_write_log is off.
+    public static final String PROPERTIES_ENABLE_TABLET_WRITE_LOG = "enable_tablet_write_log";
 
     public static final String PROPERTIES_BASE_COMPACTION_FORBIDDEN_TIME_RANGES = "base_compaction_forbidden_time_ranges";
 
@@ -636,6 +646,25 @@ public class PropertyAnalyzer {
         } else {
             throw new SemanticException("Flat json column max is not set");
         }
+    }
+
+    // The flat_json.* properties that tune flat JSON, and so can only be set once flat_json.enable is true.
+    public static boolean containsFlatJsonTuningProperty(Map<String, String> properties) {
+        return properties.containsKey(PROPERTIES_FLAT_JSON_NULL_FACTOR)
+                || properties.containsKey(PROPERTIES_FLAT_JSON_SPARSITY_FACTOR)
+                || properties.containsKey(PROPERTIES_FLAT_JSON_COLUMN_MAX)
+                || properties.containsKey(PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS);
+    }
+
+    public static boolean analyzeFlatJsonZeroNullSlots(Map<String, String> properties) {
+        if (properties == null || !properties.containsKey(PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS)) {
+            throw new SemanticException("Flat json zero null slots is not set");
+        }
+        String value = properties.get(PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS);
+        if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
+            throw new SemanticException("Illegal flat json zero null slots: " + value);
+        }
+        return Boolean.parseBoolean(value);
     }
 
     public static boolean analyzeFlatJsonEnabled(Map<String, String> properties) {
@@ -2337,6 +2366,9 @@ public class PropertyAnalyzer {
                 for (Map.Entry<String, String> entry : properties.entrySet()) {
                     SystemVariable variable = getMVSystemVariable(properties, entry);
                     GlobalStateMgr.getCurrentState().getVariableMgr().checkSystemVariableExist(variable);
+                    if (!FeConstants.isReplayFromQueryDump) {
+                        checkMVSessionVariableApplies(variable);
+                    }
                     setListItems.add(variable);
                 }
                 SetStmtAnalyzer.analyze(new SetStmt(setListItems), null);
@@ -2406,6 +2438,18 @@ public class PropertyAnalyzer {
                 PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX.length());
         SystemVariable variable = new SystemVariable(varKey, new StringLiteral(entry.getValue()));
         return variable;
+    }
+
+    /** Rejects a {@code session.} property value that a refresh, applying it the same way, would skip. */
+    public static void checkMVSessionVariableApplies(SystemVariable variable) throws AnalysisException {
+        VariableMgr variableMgr = GlobalStateMgr.getCurrentState().getVariableMgr();
+        try {
+            variableMgr.setSystemVariable(variableMgr.newSessionVariable(), variable, true);
+        } catch (DdlException e) {
+            throw new AnalysisException(String.format("Invalid value '%s' for materialized view property '%s%s': %s",
+                    variable.getResolvedExpression().getStringValue(), PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX,
+                    variable.getVariable(), e.getMessage()));
+        }
     }
 
     public static DataProperty analyzeMVDataProperty(MaterializedView materializedView,

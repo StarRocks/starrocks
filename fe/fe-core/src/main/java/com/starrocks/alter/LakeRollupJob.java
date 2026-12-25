@@ -28,6 +28,7 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.SchemaInfo;
+import com.starrocks.catalog.SyncMvDefinitionRecord;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.catalog.TabletMeta;
@@ -122,6 +123,8 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
 
     @SerializedName(value = "viewDefineSql")
     protected String viewDefineSql;
+    @SerializedName("syncMvRecord")
+    private SyncMvDefinitionRecord syncMvRecord;
     @SerializedName(value = "isColocateMVIndex")
     protected boolean isColocateMVIndex = false;
 
@@ -141,9 +144,6 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
         // appends directly to the field (double-add hazard). No AgentTaskQueue cleanup needed:
         // the demotion drain (abandonInFlightAgentTasks) already emptied the queue.
         rollupBatchTask = new AgentBatchTask();
-        // whereClause deliberately KEPT: this class has no gsonPostProcess restore, so a real
-        // reload silently loses the sync-MV filter (pre-existing reload bug); keep the
-        // strictly-better in-memory value.
     }
 
     public LakeRollupJob(long jobId, long dbId, long tableId, String tableName, long timeoutMs,
@@ -208,6 +208,7 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
         this.rollupShortKeyColumnCount = job.rollupShortKeyColumnCount;
         this.origStmt = job.origStmt;
         this.viewDefineSql = job.viewDefineSql;
+        this.syncMvRecord = job.syncMvRecord;
         this.isColocateMVIndex = job.isColocateMVIndex;
     }
 
@@ -381,9 +382,11 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
             OlapTable tbl = getTableOrThrow();
             Database database = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
             Preconditions.checkState(tbl.getState() == OlapTable.OlapTableState.ROLLUP);
+            MaterializedIndexMeta indexMeta = tbl.getIndexMetaByMetaId(rollupIndexMetaId);
+            RollupJobV2.checkRollupIndexUsable(indexMeta, rollupIndexName);
             // only needs to analyze once
             AlterReplicaTask.RollupJobV2Params rollupJobV2Params =
-                    RollupJobV2.analyzeAndCreateRollupJobV2Params(tbl, rollupSchema, whereClause, database.getFullName());
+                    RollupJobV2.analyzeRegisteredRollupIndex(tbl, indexMeta, database.getFullName());
             for (Map.Entry<Long, MaterializedIndex> entry : this.physicalPartitionIdToRollupIndex.entrySet()) {
                 long partitionId = entry.getKey();
                 PhysicalPartition partition = tbl.getPhysicalPartition(partitionId);
@@ -607,7 +610,10 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
             this.rollupSchemaHash = other.rollupSchemaHash;
             this.rollupKeysType = other.rollupKeysType;
             this.rollupShortKeyColumnCount = other.rollupShortKeyColumnCount;
+            this.origStmt = other.origStmt;
+            this.whereClause = other.whereClause;
             this.viewDefineSql = other.viewDefineSql;
+            this.syncMvRecord = other.syncMvRecord;
             this.isColocateMVIndex = other.isColocateMVIndex;
             this.rollupBatchTask = new AgentBatchTask();
         }
@@ -708,9 +714,10 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
         Preconditions.checkNotNull(indexMeta);
         indexMeta.setDbId(dbId);
         indexMeta.setViewDefineSql(viewDefineSql);
+        indexMeta.setSyncMvRecord(syncMvRecord);
         indexMeta.setColocateMVIndex(isColocateMVIndex);
         indexMeta.setWhereClause(whereClause);
-        tbl.rebuildFullSchema();
+        tbl.resolveSyncMvDefinition(rollupIndexMetaId);
     }
 
     boolean tableHasBeenDropped() {
@@ -893,6 +900,14 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
 
     public String getRollupIndexName() {
         return rollupIndexName;
+    }
+
+    public SyncMvDefinitionRecord getSyncMvRecord() {
+        return syncMvRecord;
+    }
+
+    public void setSyncMvRecord(SyncMvDefinitionRecord syncMvRecord) {
+        this.syncMvRecord = syncMvRecord;
     }
 
     @Override

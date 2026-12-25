@@ -55,7 +55,48 @@ public:
 private:
     bool _fail_offset;
 };
+
+class SchemaCheckingIndexer final : public paimon::GlobalIndexer {
+public:
+    paimon::Result<std::optional<std::vector<std::string>>> GetExtraFieldNames() const override {
+        return std::optional<std::vector<std::string>>();
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexWriter>> CreateWriter(
+            const std::string&, ArrowSchema*, const std::shared_ptr<paimon::GlobalIndexFileWriter>&,
+            const std::shared_ptr<paimon::MemoryPool>&) const override {
+        return paimon::Status::Invalid("unused writer");
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexReader>> CreateReader(
+            ArrowSchema* schema, const std::shared_ptr<paimon::GlobalIndexFileReader>&,
+            const std::vector<paimon::GlobalIndexIOMeta>&, int64_t total_row_count,
+            const std::optional<std::vector<paimon::Range>>& row_ranges,
+            const std::shared_ptr<paimon::MemoryPool>&) const override {
+        EXPECT_EQ(17, total_row_count);
+        EXPECT_FALSE(row_ranges.has_value());
+        auto imported = arrow::ImportSchema(schema);
+        EXPECT_TRUE(imported.ok()) << imported.status().ToString();
+        if (!imported.ok()) return paimon::Status::Invalid("invalid Arrow C layout");
+        imported_schema = imported.ValueOrDie();
+        EXPECT_EQ(nullptr, schema->release);
+        return std::shared_ptr<paimon::GlobalIndexReader>();
+    }
+    mutable std::shared_ptr<arrow::Schema> imported_schema;
+};
 } // namespace
+
+TEST(PaimonGlobalIndexReaderTest, VectorSchemaUsesOnlyArrowCListFloatAndConsumesReleaseOnce) {
+    SchemaCheckingIndexer indexer;
+    auto reader = create_segment_reader(indexer, "vec", "array<float>", nullptr, {}, 17, paimon::GetDefaultPool());
+    ASSERT_TRUE(reader.ok());
+    ASSERT_NE(nullptr, indexer.imported_schema);
+    ASSERT_EQ(1, indexer.imported_schema->num_fields());
+    EXPECT_EQ("vec", indexer.imported_schema->field(0)->name());
+    EXPECT_TRUE(indexer.imported_schema->field(0)->type()->Equals(arrow::list(arrow::float32())));
+    reader = create_segment_reader(indexer, "key", "int", nullptr, {}, 17, paimon::GetDefaultPool());
+    ASSERT_TRUE(reader.ok());
+    EXPECT_EQ("key", indexer.imported_schema->field(0)->name());
+    EXPECT_TRUE(indexer.imported_schema->field(0)->type()->Equals(arrow::int32()));
+}
 
 TEST(PaimonGlobalIndexReaderTest, OffsetsLocalIdsBeforeUnionAndColumnIntersection) {
     SegmentedIndexReader first;
@@ -125,23 +166,43 @@ TEST(PaimonGlobalIndexReaderTest, ForwardsAllScalarOperationsToEverySegment) {
 }
 
 TEST(PaimonGlobalIndexReaderTest, PreservesReaderOffsetAndUnionFailures) {
-    for (int fault = 0; fault < 4; ++fault) {
+    for (const auto& [fault, expected] :
+         {std::pair{0, "reader failure"}, std::pair{2, "offset failure"}, std::pair{3, "union failure"}}) {
         SCOPED_TRACE(fault);
         auto first = std::make_shared<FakeGlobalIndexReader>(std::make_shared<FailingIndexResult>(fault == 2));
         if (fault == 0) first->fail_with(paimon::Status::IOError("injected reader failure"));
-        if (fault == 1) first->set_return_null(true);
         auto second = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{0, 0}}));
         SegmentedIndexReader reader;
         reader.add(first, 100);
         reader.add(second, 200);
         auto result = reader.VisitIsNull();
         ASSERT_FALSE(result.ok());
-        const char* reason[] = {"reader failure", "null result", "offset failure", "union failure"};
-        EXPECT_NE(std::string::npos, result.status().ToString().find(reason[fault]));
+        EXPECT_NE(std::string::npos, result.status().ToString().find(expected));
         if (fault < 3) {
             EXPECT_TRUE(second->last_operation().empty());
         }
     }
+}
+
+TEST(PaimonGlobalIndexReaderTest, PropagatesNullResultWhenSegmentSkipsPruning) {
+    auto skipped = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{0, 0}}));
+    skipped->set_return_null(true);
+    auto following = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{0, 0}}));
+    SegmentedIndexReader reader;
+    reader.add(skipped, 100);
+    reader.add(following, 200);
+    auto result = reader.VisitGreaterThan(paimon::Literal(10));
+    ASSERT_TRUE(result.ok()) << result.status().ToString();
+    EXPECT_EQ(nullptr, result.value());
+    EXPECT_TRUE(following->last_operation().empty());
+
+    SegmentedIndexReader second_skipped;
+    auto first = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{0, 1}}));
+    second_skipped.add(first, 100);
+    second_skipped.add(skipped, 200);
+    auto second_result = second_skipped.VisitLessThan(paimon::Literal(10));
+    ASSERT_TRUE(second_result.ok()) << second_result.status().ToString();
+    EXPECT_EQ(nullptr, second_result.value());
 }
 
 TEST(PaimonGlobalIndexReaderTest, RejectsTruncatedNegativeAndOversizedMetadataLengths) {

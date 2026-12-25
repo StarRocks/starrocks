@@ -184,6 +184,26 @@ public class ExternalStatsDroppedPartitionCleanupTest extends PlanTestNoneDBBase
     }
 
     @Test
+    public void testLiveLongPartitionMatchesItsHashedStoredName() {
+        // A partition name too long for the statistics key is stored hashed.
+        String longName = "par_col=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
+        FakeStatsTable stats = new FakeStatsTable(
+                Lists.newArrayList(StatisticUtils.toStoredPartitionName(longName), "par_col=7"), true);
+        newJob(Lists.newArrayList("par_col=0", longName)).cleanupDroppedPartitionStats(connectContext, 1L);
+        Assertions.assertEquals(Lists.newArrayList("par_col=7"), stats.deleted());
+    }
+
+    // Rows written before the hashing under a long name are no live partition's: they go with the dropped ones.
+    @Test
+    public void testUnhashedRowsOfLongPartitionAreDropped() {
+        String longName = "par_col=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
+        FakeStatsTable stats = new FakeStatsTable(Lists.newArrayList(longName,
+                StatisticUtils.toStoredPartitionName(longName)), true);
+        newJob(Lists.newArrayList("par_col=0", longName)).cleanupDroppedPartitionStats(connectContext, 1L);
+        Assertions.assertEquals(Lists.newArrayList(longName), stats.deleted());
+    }
+
+    @Test
     public void testNothingDeletedWhenNoPartitionIsMissing() {
         FakeStatsTable stats = new FakeStatsTable(Lists.newArrayList("par_col=1"), true);
         newJob(Lists.newArrayList("par_col=0", "par_col=1")).cleanupDroppedPartitionStats(connectContext, 1L);

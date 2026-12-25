@@ -9,13 +9,21 @@
 -- asserts it. tablet_pre_split_target_size is what makes it worthwhile at test scale; only pre-split
 -- granularity depends on it, and the background split/merge daemon keeps using
 -- tablet_reshard_target_size, so it converges the finer tablets back afterwards.
+--
+-- Pre-split skips an input smaller than twice the lesser of tablet_reshard_min_split_size and the
+-- pre-split target size, measured here by the source's stored size. The integer columns compress to a
+-- few KB, so src also carries pad, about 3 MB of incompressible md5 text that no statement below reads,
+-- and the minimum is lowered to 64 KiB.
+[UC]function: original_pre_split_target_size=execute_sql("admin show frontend config like 'tablet_pre_split_target_size'", True)["result"][0][2]
+[UC]function: original_min_split_size=execute_sql("admin show frontend config like 'tablet_reshard_min_split_size'", True)["result"][0][2]
 admin set frontend config ("tablet_pre_split_target_size" = "1048576");
+admin set frontend config ("tablet_reshard_min_split_size" = "65536");
 
 create database db_${uuid0};
 use db_${uuid0};
 
-create table src (k int, v bigint) properties('replication_num' = '1');
-insert into src select x, x from table(generate_series(1, 100000)) as g(x);
+create table src (k int, v bigint, pad varchar(32)) properties('replication_num' = '1');
+insert into src select x, x, md5(cast(x as varchar)) from table(generate_series(1, 100000)) as g(x);
 select count(*), sum(v) from src;
 
 set enable_range_distribution = true;
@@ -43,7 +51,13 @@ SELECT BUCKETS > 1 AS still_split
 FROM information_schema.partitions_meta
 WHERE DB_NAME = 'db_${uuid0}' AND TABLE_NAME = 'dst' AND IS_TEMP = false;
 
-admin set frontend config ("tablet_pre_split_target_size" = "0");
 drop table dst;
 drop table src;
 drop database db_${uuid0};
+
+-- CLEANUP restores the values captured at the top, so they come back even when an assertion above
+-- fails; otherwise the lowered sizes would leak into every later sequential case.
+CLEANUP {
+    admin set frontend config ("tablet_pre_split_target_size" = "${original_pre_split_target_size}");
+    admin set frontend config ("tablet_reshard_min_split_size" = "${original_min_split_size}");
+} END CLEANUP

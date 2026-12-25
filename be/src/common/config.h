@@ -65,6 +65,25 @@ CONF_String(ssl_private_key_path, "");
 // The max number of single connections maintained by the brpc client and each server.
 // These connections are created during the first few access and will be used thereafter
 CONF_Int32(brpc_max_connections_per_server, "1");
+// How an exchange sink picks the bRPC stub (connection) that sends each RPC to a peer. "round_robin" sends every
+// RPC of a channel on the stub the channel got when it was created; BrpcStubCache hands stubs out in round-robin
+// order. "least_loaded" sends each RPC on the stub of the peer with the fewest RPCs and bytes in flight, and
+// creates another stub while all of them are busy, up to brpc_max_connections_per_server; it only takes effect
+// when brpc_connection_type is "single" and brpc_max_connections_per_server is greater than 1, and is
+// "round_robin" otherwise. Read when a query's exchange sink is created, so a change applies to queries started
+// afterwards.
+// Known bad case of "least_loaded": a channel is not tied to one stub, and brpc_max_stubs_per_exchange_channel limits
+// how many stubs it uses. When the number of concurrent large queries times that limit reaches
+// brpc_max_connections_per_server, they keep every connection busy, and a small query finds no lightly loaded
+// connection and can be slower than with "round_robin".
+CONF_mString_enum(brpc_stub_selection_policy, "round_robin", "round_robin,least_loaded");
+// Under the "least_loaded" policy, the most stubs one exchange channel (a sink's destination fragment instance) sends
+// its RPCs on. A channel uses an idle stub of its own first, takes another one from the peer's pool only while all of
+// its own are busy, and once it holds this many, sends on the least-loaded one of its own. This keeps a large exchange
+// on a few connections of the peer, so that the other connections stay free for small queries. 0 means no limit: every
+// RPC goes to the least-loaded stub of the whole pool, which spreads a large exchange over all connections of the peer.
+// Read when a query's exchange sink is created.
+CONF_mInt32(brpc_max_stubs_per_exchange_channel, "2");
 // BRPC stub cache expire configurations
 // The expire time of BRPC stub cache, default 60 minutes.
 CONF_mInt32(brpc_stub_expire_s, "3600"); // 60 minutes
@@ -611,6 +630,16 @@ CONF_mInt64(pk_index_parallel_compaction_task_split_threshold_bytes, "33554432")
 // Target file size for primary key index in shared-data mode.
 // Default is 64MB.
 CONF_mInt64(pk_index_target_file_size, "67108864");
+// Bloom filter bits per key of the sstables that a large shared-data primary key index compaction writes: one that
+// merges the base level, or whose inputs are at least a quarter of the tablet's index bytes. Those filesets hold most
+// keys, so their filters take most of the resident index memory. A lower value saves memory and raises the false
+// positive rate, so lookups of keys that do not exist (inserts, deletes of missing keys) read more blocks; 8 saves
+// about 18% of the filter memory. Smaller compaction outputs and memtable flushes always use 10.
+CONF_mInt32(pk_index_large_sstable_bloom_filter_bits_per_key, "10");
+// Prefix-compress the index block of new shared-data primary key index sstables (restart interval 16 instead of 1).
+// It shrinks the index block that stays in memory; a lookup of a key that is not in the sstable costs a little more.
+// Readers of every version accept both layouts.
+CONF_mBool(enable_pk_index_sstable_index_block_prefix_compression, "false");
 // Compaction score ratio for primary key index in shared-data mode.
 // E.g. if we have N fileset, the compaction score will be N * pk_index_compaction_score_ratio
 // Default is 1.5.
@@ -685,6 +714,24 @@ CONF_mInt64(size_tiered_level_num, "7");
 CONF_mBool(chaos_test_enable_random_compaction_strategy, "false");
 
 CONF_Bool(enable_check_string_lengths, "true");
+
+// Whether a load rejects a row whose CHAR value holds a byte other than NUL after a NUL byte, such as 'b\0x'. A CHAR
+// value ends at its first NUL. When false, the load keeps the bytes before the first NUL and drops the others. NUL bytes
+// alone after the first NUL are accepted and dropped either way. Covers the loads that write through the table sink
+// (INSERT, Stream Load, Broker Load, Routine Load, FILES() and pipes), not Spark Load. The sink reads the value once per
+// chunk, so a change applies to the chunks validated after it, including chunks of loads that are running.
+CONF_mBool(enable_check_char_bytes_after_nul, "false");
+
+// Whether the CSV reader uses SIMD compares to split rows into fields: to find the column delimiters of a row when the
+// column delimiter is one character, and, when an enclose or escape character is set, to skip the bytes of a field that
+// are none of the delimiter, enclose and escape characters. When false it uses one memchr per field, or looks at one
+// byte at a time when an enclose or escape character is set. Rows of long fields, 256 bytes a field and more, are split
+// with one memchr per field whatever the value: that is the faster way for them. Only the speed differs: the parsed
+// rows are the same either way. This covers CSV data in loading and in queries on files, and Hive text files that set
+// neither an enclose nor an escape character (with one set, Hive text files are split by other code, which this does
+// not change). A change applies to readers created after it, that is, to files and Stream Load pipes opened from then
+// on.
+CONF_mBool(enable_simd_csv, "true");
 
 // Max row source mask memory bytes, default is 200M.
 // Should be smaller than compaction_mem_limit.
@@ -918,12 +965,13 @@ CONF_mBool(enable_lake_segment_metadata_filter, "true");
 
 // Once a query scan of a lake tablet has opened its segments, split or not, start filling the local cache with the
 // index pages its reads need next -- the short key index of every segment, the zone map, bloom filter and bitmap
-// index roots of the predicate columns and the ordinal index roots of the read columns -- asynchronously, without
-// waiting for them. The reads then join those fills instead of fetching one page after another. The bitmap index
-// lookups of EQ and IN predicates likewise ask for the dictionary pages of all their values at once, and then for the
-// pages of all the bitmaps they selected, before reading them. Takes effect only for queries and only while the remote
-// I/O scheduler is enabled and initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed,
-// the scan reads its index pages as before. Independent of lake_scan_parallel_segment_open.
+// index roots of the predicate columns, and the ordinal index roots of the read columns and the dictionary pages of
+// those whose data pages are all dictionary-encoded -- asynchronously, without waiting for them. The reads then join
+// those fills instead of fetching one page after another. The bitmap index lookups of EQ and IN predicates likewise
+// ask for the dictionary pages of all their values at once, and then for the pages of all the bitmaps they selected,
+// before reading them. Takes effect only for queries and only while the remote I/O scheduler is enabled and
+// initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed, the scan reads its index pages
+// as before. Independent of lake_scan_parallel_segment_open.
 CONF_mBool(lake_scan_warm_index, "true");
 
 // When a prepared-split scan's main morsel queue is momentarily empty (its seed page-pruning is still
@@ -1433,10 +1481,6 @@ CONF_Int32(pipeline_analytic_max_buffer_size, "128");
 CONF_Int32(pipeline_analytic_removable_chunk_num, "128");
 CONF_Bool(pipeline_analytic_enable_streaming_process, "true");
 CONF_mBool(pipeline_analytic_enable_removable_cumulative_process, "true");
-// `window_fun(... ) IGNORE NULLS` can be evaluated in streaming mode with
-// watermark-based eviction of the input buffer instead of materializing the whole partition.
-// Set to false to fall back to the legacy whole-partition materializing behavior.
-CONF_mBool(pipeline_analytic_enable_ignore_nulls_streaming, "true");
 CONF_Int32(pipline_limit_max_delivery, "4096");
 
 // only used in DCHECK
@@ -1797,7 +1841,7 @@ CONF_Int32(starlet_s3_client_num_instances_per_cache, "1");
 CONF_mBool(starlet_fs_read_prefetch_enable, "false");
 // prefetch threadpool size
 CONF_mInt32(starlet_fs_read_prefetch_threadpool_size, "128");
-// Remote I/O scheduler for shared-data reads (off by default). When enabled, every GET that a lake read issues to the
+// Remote I/O scheduler for shared-data reads (on by default). When enabled, every GET that a lake read issues to the
 // object store after a local cache miss is queued in one process-wide scheduler, which hands out the IOs -- one IO is a
 // GET of a cache block -- by weight: queries, loads, compaction and other background work share by
 // remote_read_*_weight, the resource groups of the queries share by their cpu_weight, and the queries of a group share
@@ -1807,7 +1851,7 @@ CONF_mInt32(starlet_fs_read_prefetch_threadpool_size, "128");
 // logs a warning and the remote reads keep their old paths. While enabled, io_coalesce_lake_read_enable is set to false
 // at startup and starlet_fs_read_prefetch_enable is forced off without changing its value; be.conf is not changed, so
 // a restart with the scheduler disabled restores both. Read once at startup.
-CONF_Bool(remote_io_scheduler_enable, "false");
+CONF_Bool(remote_io_scheduler_enable, "true");
 // Threads that run the scheduled remote GETs. The pool size caps how many GETs are in flight on the node. 0 (the
 // default) means as many as the lake scan threads (pipeline_connector_scan_thread_num_per_cpu x cores), following an
 // update of that config too, which must then leave at least one thread. Only used when remote_io_scheduler_enable is true. Like the other remote_read_* configs it
@@ -2495,6 +2539,9 @@ CONF_Int64(local_exchange_buffer_mem_limit_per_driver, "134217728"); // 128MB
 CONF_mBool(local_exchange_buffer_mem_limit_by_consumer_dop, "true");
 // only used for test. default: 128M
 CONF_mInt64(streaming_agg_limited_memory_size, "134217728");
+// Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted, instead of
+// outputting the whole hash set after all input arrived. Only without LIMIT, HAVING, spill and query cache.
+CONF_mBool(enable_distinct_agg_output_new_keys, "true");
 // mem limit for partition hash join probe side buffer
 CONF_mInt64(partition_hash_join_probe_limit_size, "134217728");
 // pipeline streaming aggregate chunk buffer size
@@ -2712,6 +2759,11 @@ CONF_mInt32(config_tenann_default_build_threshold, "0");
 // Set to true to enable socket_keepalive option in brpc
 CONF_mBool(brpc_socket_keepalive, "false");
 CONF_mBool(apply_del_vec_after_all_index_filter, "true");
+// Convert a roaring bitmap such as a delete vector to row ranges by reading CRoaring's containers directly
+// (roaring2range). That depends on CRoaring's internal container layout. false falls back to CRoaring's public
+// iterator: the same result, but every row is decoded. Turn it off if the container walk is suspected to be wrong,
+// for example after a CRoaring upgrade.
+CONF_mBool(enable_roaring_container_walk, "true");
 
 // connector sink memory watermark
 CONF_mDouble(connector_sink_mem_high_watermark_ratio, "0.3");
@@ -2902,7 +2954,8 @@ CONF_Int32(compaction_parallel_merge_init_threads, "16");
 // this pool, so increasing the count can increase CPU and memory contention as well as IO concurrency.
 CONF_Int32(compaction_parallel_merge_init_pool_threads, "64");
 
-// Enable tablet write log tracking for write amplification analysis
+// Enable tablet write log tracking for write amplification analysis, for every table on this node. A single
+// table is tracked with its enable_tablet_write_log property, whatever this config says.
 CONF_mBool(enable_tablet_write_log, "false");
 // Maximum number of log entries to keep in memory buffer (per CN/BE)
 CONF_mInt32(tablet_write_log_buffer_size, "100000");
