@@ -373,7 +373,7 @@ TEST_F(ArraySortLambdaExprTest, unclosed_ctx_destroyed_with_runtime_state_pool) 
     length_expr->add_child(_pool.add(new ColumnRef(slot_node)));
     pred->_children[1] = length_expr;
 
-    auto* expr = _pool.add(new ArraySortLambdaExpr(TYPE_ARRAY_INT_DESC));
+    auto* expr = _pool.add(new ArraySortLambdaExpr(TYPE_INT_ARRAY_DESC));
     expr->add_child(make_array_expr());
     expr->add_child(comparator);
 
