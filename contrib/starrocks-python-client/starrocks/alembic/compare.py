@@ -54,6 +54,7 @@ from starrocks.common.params import (
     TableObjectInfoKey,
     TablePropertyForFuturePartitions,
 )
+from starrocks.common.types import TableType
 from starrocks.common.utils import (
     CaseInsensitiveDict,
     TableAttributeNormalizer,
@@ -1919,6 +1920,26 @@ def _compare_table_order_by(
         logger.info(f"Detected ORDER BY change on {object_label.lower()} {table_fqn!r}, "
                     f"from {conn_order!r} to {meta_order!r}")
 
+def _value_omitted_from_a_table_that_holds_it(key: str, conn_table_attributes: Dict[str, Any]) -> Optional[str]:
+    """The value of a property the database left out of a table that does hold it, or None.
+
+    StarRocks reports ``bucket_size`` only for RANDOM-distributed tables, and
+    ``primary_index_cache_expire_sec`` only for PRIMARY KEY tables. On those tables it omits
+    each only when it is 0 (``OlapTable.getProperties``), so absent there means 0. On any
+    other table, absent means the table cannot hold it; see ``_UNREPORTED_PROPERTY_REASONS``.
+    """
+    if key == 'bucket_size' and utils.is_random_distribution(conn_table_attributes.get(TableInfoKey.DISTRIBUTED_BY)):
+        return '0'
+    if key == 'primary_index_cache_expire_sec' and _is_primary_key_table(conn_table_attributes):
+        return '0'
+    return None
+
+
+def _is_primary_key_table(table_attributes: Dict[str, Any]) -> bool:
+    key_info = _get_table_key_type(table_attributes)
+    return key_info is not None and key_info.type == TableType.PRIMARY_KEY
+
+
 def _compare_table_properties_impl(
     schema: Optional[str],
     table_name: str,
@@ -1968,12 +1989,8 @@ def _compare_table_properties_impl(
         conn_value = normalized_conn.get(key)
         meta_value = normalized_meta.get(key)
         default_value = default_cls.properties(run_mode).get(key)
-
-        if (key == 'bucket_size' and conn_value is None
-                and utils.is_random_distribution(conn_table_attributes.get(TableInfoKey.DISTRIBUTED_BY))):
-            # A RANDOM-distributed table always reports a positive bucket_size; StarRocks omits
-            # it only when it is 0 (OlapTable.getProperties), so absent here means 0.
-            conn_value = '0'
+        if conn_value is None:
+            conn_value = _value_omitted_from_a_table_that_holds_it(key, conn_table_attributes)
 
         # Convert all to strings for comparison to avoid type issues (e.g., int vs str)
         conn_str = str(conn_value) if conn_value is not None else None

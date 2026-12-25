@@ -1000,3 +1000,83 @@ class EnableStatisticAutoCollectIntegrationTest(fixtures.TestBase):
         assert len(ops) == 1
         assert isinstance(ops[0], AlterTablePropertiesOp)
         assert ops[0].properties == {self.PROP: expected_value}
+
+
+class PrimaryIndexCacheExpireSecIntegrationTest(fixtures.TestBase):
+    """End-to-end tests for the `primary_index_cache_expire_sec` property.
+
+    StarRocks reports it only for PRIMARY KEY tables, and there only when it is above 0
+    (OlapTable.getProperties).
+    """
+
+    PROP = "primary_index_cache_expire_sec"
+
+    __backend__ = True
+    __only_on__ = "starrocks"
+    __requires__ = ("sqlalchemy_2",)
+
+    @classmethod
+    def setup_test_class(cls):
+        """Tables are named with the worker's database, so parallel workers stay apart."""
+        cls.test_schema = config.db.url.database
+
+    _setup_autogen_context = EnableStatisticCollectOnFirstLoadIntegrationTest._setup_autogen_context
+
+    def _create(self, connection: Connection, table_name: str, key_clause: str) -> str:
+        full_name = f"{self.test_schema}.{table_name}"
+        connection.exec_driver_sql(f"DROP TABLE IF EXISTS {full_name}")
+        connection.exec_driver_sql(
+            f"CREATE TABLE {full_name} (id INT NOT NULL, v INT) {key_clause} "
+            'DISTRIBUTED BY HASH(id) PROPERTIES ("replication_num" = "1")'
+        )
+        return full_name
+
+    def _ops_against(self, connection: Connection, table_name: str, key_kwargs: dict, meta_value: str) -> list:
+        """Reflect the table and compare it with a model that sets the property to ``meta_value``."""
+        reflected_table = Table(table_name, MetaData(), autoload_with=connection, schema=self.test_schema)
+        target_table = Table(
+            table_name, MetaData(),
+            Column("id", Integer), Column("v", Integer),
+            schema=self.test_schema,
+            starrocks_distributed_by="HASH(id)",
+            starrocks_properties={"replication_num": "1", self.PROP: meta_value},
+            **key_kwargs,
+        )
+        upgrade_ops = UpgradeOps()
+        compare_starrocks_table(
+            self._setup_autogen_context(connection), upgrade_ops, self.test_schema, table_name,
+            reflected_table, target_table,
+        )
+        return upgrade_ops.ops
+
+    def test_primary_key_table_change_converges(self, connection) -> None:
+        """A PRIMARY KEY table omits it at 0, which compares as 0; each change is detected and,
+        once applied, leaves nothing more to change."""
+        from starrocks.alembic.ops import AlterTablePropertiesOp
+
+        table_name = "pk_index_cache_expiry"
+        key_kwargs = {"starrocks_primary_key": "id"}
+        full_name = self._create(connection, table_name, "PRIMARY KEY(id)")
+        try:
+            assert self._ops_against(connection, table_name, key_kwargs, "0") == []
+            for value in ("60", "0"):
+                ops = self._ops_against(connection, table_name, key_kwargs, value)
+                assert len(ops) == 1
+                assert isinstance(ops[0], AlterTablePropertiesOp)
+                assert ops[0].properties == {self.PROP: value}
+                connection.exec_driver_sql(f'ALTER TABLE {full_name} SET ("{self.PROP}" = "{value}")')
+                assert self._ops_against(connection, table_name, key_kwargs, value) == []
+        finally:
+            connection.exec_driver_sql(f"DROP TABLE IF EXISTS {full_name}")
+
+    def test_duplicate_key_table_warns_instead_of_altering(self, connection, caplog) -> None:
+        """A DUPLICATE KEY table never reports it, so a positive model value logs a warning and
+        gives no ALTER, which would repeat on every run."""
+        table_name = "dup_index_cache_expiry"
+        full_name = self._create(connection, table_name, "DUPLICATE KEY(id)")
+        try:
+            caplog.set_level("WARNING", logger="starrocks.alembic.compare")
+            assert self._ops_against(connection, table_name, {"starrocks_duplicate_key": "id"}, "60") == []
+            assert "StarRocks only reports it for PRIMARY KEY tables" in caplog.text
+        finally:
+            connection.exec_driver_sql(f"DROP TABLE IF EXISTS {full_name}")

@@ -65,7 +65,7 @@ class ReflectionTableDefaults(ReflectionDefaults):
         'enable_load_profile': 'false',
         'enable_statistic_auto_collect': 'true',  # 4.0+
         'mutable_bucket_num': '0',
-        'primary_index_cache_expire_sec': '0',
+        'primary_index_cache_expire_sec': '0',  # PRIMARY KEY tables only; see _UNREPORTED_PROPERTY_REASONS
         'storage_type': 'column',
         # 'bloom_filter_columns': None,
         # 'colocate_with': None,
@@ -86,6 +86,7 @@ class ReflectionTableDefaults(ReflectionDefaults):
         'storage_format': 'StarRocks never reports it',
         'bucket_size': 'StarRocks only reports it for RANDOM-distributed tables',
         'enable_persistent_index': 'StarRocks only reports it for PRIMARY KEY tables',
+        'primary_index_cache_expire_sec': 'StarRocks only reports it for PRIMARY KEY tables',
     }
 
     # Enum-valued properties StarRocks accepts in any case but reports in its own case.

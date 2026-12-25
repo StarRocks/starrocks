@@ -1749,6 +1749,7 @@ class PropertiesNotReportedByDatabaseTest(fixtures.TestBase):
         ("storage_format", "V2"),
         ("bucket_size", "1073741824"),  # on a HASH-distributed table
         ("enable_persistent_index", "false"),  # on a non-PRIMARY KEY table
+        ("primary_index_cache_expire_sec", "60"),  # on a non-PRIMARY KEY table
         argnames="prop_key, value",
     )
     def test_unreported_property_warns_no_op(self, prop_key, value, caplog):
@@ -1785,6 +1786,38 @@ class PropertiesNotReportedByDatabaseTest(fixtures.TestBase):
         caplog.set_level("WARNING")
         assert self._run_random({}, {"bucket_size": "0"}) == ({}, {})
         assert caplog.records == []
+
+    @staticmethod
+    def _run_primary_key(conn_props, meta_props):
+        from starrocks.alembic.compare import _compare_table_properties_impl
+
+        return _compare_table_properties_impl(
+            "test_db", "test_table",
+            {TableInfoKey.PROPERTIES: conn_props, TableInfoKey.PRIMARY_KEY: "id"},
+            {TableInfoKey.PROPERTIES: meta_props, TableInfoKey.PRIMARY_KEY: "id"},
+            SystemRunMode.SHARED_NOTHING,
+        )
+
+    def test_unreported_zero_index_cache_expiry_on_primary_key_table_changed(self, caplog):
+        """A PRIMARY KEY table omits primary_index_cache_expire_sec only when it is 0, so a positive
+        model value is a real change, not a property the table cannot hold."""
+        caplog.set_level("WARNING")
+        to_set, to_reverse = self._run_primary_key({}, {"primary_index_cache_expire_sec": "60"})
+        assert to_set == {"primary_index_cache_expire_sec": "60"}
+        assert to_reverse == {"primary_index_cache_expire_sec": "0"}
+        assert "the database does not report it" not in caplog.text
+
+    def test_unreported_zero_index_cache_expiry_on_primary_key_table_unchanged(self, caplog):
+        caplog.set_level("WARNING")
+        assert self._run_primary_key({}, {"primary_index_cache_expire_sec": "0"}) == ({}, {})
+        assert caplog.records == []
+
+    def test_reported_index_cache_expiry_on_primary_key_table_compared(self):
+        to_set, to_reverse = self._run_primary_key(
+            {"primary_index_cache_expire_sec": "60"}, {"primary_index_cache_expire_sec": "0"}
+        )
+        assert to_set == {"primary_index_cache_expire_sec": "0"}
+        assert to_reverse == {"primary_index_cache_expire_sec": "60"}
 
     @testing.combinations(
         ("write_quorum", "ONE", "one"),

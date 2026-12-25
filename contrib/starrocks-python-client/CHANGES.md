@@ -19,6 +19,7 @@ Version history
 - Stop phantom ALTERs for materialized view properties `query_rewrite_consistency`, `force_external_table_query_rewrite` and `refresh_mode`: `information_schema.tables_config` omits them, so they are now reflected from the MV DDL, and their values (and `partition_refresh_strategy`'s) are compared case-insensitively (#80738 by @chris-celerdata)
 - Stop phantom ALTERs for a materialized view's `force_external_table_query_rewrite` set to `true` or `false`, which StarRocks stores as `CHECKED` or `DISABLE`, and read it as `CHECKED`, its default, when the view's DDL leaves it out (#85264 by @rad-pat)
 - Stop phantom ALTERs for `enable_statistic_auto_collect` set to `true`, which StarRocks only reports when it is false (#85264 by @rad-pat)
+- Warn instead of generating an ALTER on every run for `primary_index_cache_expire_sec` set on a table that is not a PRIMARY KEY table, the only kind StarRocks reports it for (#85264 by @rad-pat)
 
 **1.3.5**
 
