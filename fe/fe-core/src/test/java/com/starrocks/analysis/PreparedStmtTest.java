@@ -19,6 +19,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.Status;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.mysql.MysqlCommand;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.PrepareStmtContext;
 import com.starrocks.qe.SessionVariable;
@@ -40,6 +41,7 @@ import com.starrocks.sql.ast.expression.UserVariableHint;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
+import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TResultBatch;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
@@ -198,9 +200,6 @@ public class PreparedStmtTest{
                 ((SelectRelation) queryStmt.getQueryRelation()).getPredicate().getChild(1));
     }
 
-    // What EXECUTE saw while it planned: the hinted session variable and the hinted user variable.
-    private static final List<String> PLANNED_WITH = new ArrayList<>();
-
     private static void run(String sql) throws Exception {
         StatementBase stmt = SqlParser.parse(sql, ctx.getSessionVariable()).get(0);
         ctx.getState().reset();
@@ -214,10 +213,12 @@ public class PreparedStmtTest{
         ctx.setThreadLocalInfo();
         int sessionTimeout = ctx.getSessionVariable().getQueryTimeoutS();
         Assertions.assertNotEquals(7, sessionTimeout);
+        // What EXECUTE saw while it planned: the hinted session variable and the hinted user variable.
+        List<String> plannedWith = new ArrayList<>();
         new MockUp<PrepareStmtPlanner>() {
             @Mock
-            public static ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
-                PLANNED_WITH.add(session.getSessionVariable().getQueryTimeoutS() + " "
+            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                plannedWith.add(session.getSessionVariable().getQueryTimeoutS() + " "
                         + session.getUserVariables().containsKey("hinted"));
                 // Nothing after planning is under test.
                 throw new SemanticException("planned");
@@ -230,7 +231,7 @@ public class PreparedStmtTest{
         run("set @x = 1");
         // The text of the statement and its quoted form are two ways to write the same PREPARE.
         for (String prepare : List.of(plain, "'" + plain + "'", withParameter, "'" + withParameter + "'")) {
-            PLANNED_WITH.clear();
+            plannedWith.clear();
             run("PREPARE stmt_hint FROM " + prepare);
             Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
 
@@ -240,7 +241,7 @@ public class PreparedStmtTest{
                 Assertions.assertEquals(sessionTimeout, ctx.getSessionVariable().getQueryTimeoutS(), prepare);
                 Assertions.assertFalse(ctx.getUserVariables().containsKey("hinted"), prepare);
             }
-            Assertions.assertEquals(List.of("7 true", "7 true"), PLANNED_WITH, prepare);
+            Assertions.assertEquals(List.of("7 true", "7 true"), plannedWith, prepare);
         }
     }
 
@@ -285,9 +286,11 @@ public class PreparedStmtTest{
     @Test
     public void testExecuteWithSubqueryInHintIsAQuery() throws Exception {
         ctx.setThreadLocalInfo();
+        List<MysqlCommand> subqueryCommands = new ArrayList<>();
         new MockUp<StmtExecutor>() {
             @Mock
             public Pair<List<TResultBatch>, Status> executeStmtWithExecPlan(ConnectContext context, ExecPlan plan) {
+                subqueryCommands.add(context.getCommand());
                 // One row with the value 7, in the text protocol.
                 TResultBatch batch = new TResultBatch(List.of(ByteBuffer.wrap(new byte[] {1, '7'})), false, 0);
                 return Pair.create(List.of(batch), new Status());
@@ -316,6 +319,63 @@ public class PreparedStmtTest{
             }
             Assertions.assertEquals(List.of("7", "7"), plannedWith, prepare);
         }
+
+        // COM_STMT_EXECUTE asks for binary rows. Those of the subquery are read here, as text.
+        subqueryCommands.clear();
+        MysqlCommand command = ctx.getCommand();
+        try {
+            ctx.setCommand(MysqlCommand.COM_STMT_EXECUTE);
+            run("EXECUTE stmt_subquery");
+            Assertions.assertEquals(List.of(MysqlCommand.COM_QUERY), subqueryCommands);
+            Assertions.assertEquals(MysqlCommand.COM_STMT_EXECUTE, ctx.getCommand());
+        } finally {
+            ctx.setCommand(command);
+        }
+    }
+
+    // Every EXECUTE has to plan the query as it is planned when it runs directly now.
+    private static void checkExecuteFollowsUserVariables(String query, List<String> sets) throws Exception {
+        ctx.setThreadLocalInfo();
+        List<String> plans = new ArrayList<>();
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                plans.add(StatementPlanner.plan(stmt, session).getExplainString(TExplainLevel.NORMAL));
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
+
+        for (String prepare : List.of(query, "'" + query + "'")) {
+            plans.clear();
+            run(sets.get(0));
+            run("PREPARE stmt_current FROM " + prepare);
+            Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
+            List<String> direct = new ArrayList<>();
+            for (String set : sets) {
+                run(set);
+                run("EXECUTE stmt_current");
+                StatementBase stmt = SqlParser.parse(query, ctx.getSessionVariable()).get(0);
+                direct.add(StatementPlanner.plan(stmt, ctx).getExplainString(TExplainLevel.NORMAL));
+            }
+            Assertions.assertEquals(direct, plans, prepare);
+            Assertions.assertEquals(sets.size(), direct.stream().distinct().count(), prepare);
+        }
+    }
+
+    @Test
+    public void testExecuteReadsTheCurrentValueOfALimitVariable() throws Exception {
+        // -1 is no limit. The first analysis must not remember that.
+        checkExecuteFollowsUserVariables("select c0 from demo.prepare_stmt limit @skip, @n",
+                List.of("set @skip = 0, @n = -1", "set @n = 2", "set @skip = 3, @n = 4"));
+        checkExecuteFollowsUserVariables("select * from (select c0 from demo.prepare_stmt order by c0 limit @n) x",
+                List.of("set @n = -1", "set @n = 2"));
+    }
+
+    @Test
+    public void testExecuteReadsTheCurrentValueOfAWindowArgument() throws Exception {
+        checkExecuteFollowsUserVariables("select lead(c0, @n) over (order by c0), lag(c1, 1, @n) over (order by c0), "
+                + "ntile(@n) over (order by c0) from demo.prepare_stmt", List.of("set @n = 1", "set @n = 2", "set @n = 3"));
     }
 
     @Test

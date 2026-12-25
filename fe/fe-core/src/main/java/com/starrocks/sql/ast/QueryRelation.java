@@ -87,6 +87,14 @@ public abstract class QueryRelation extends Relation {
         return limit != null;
     }
 
+    /**
+     * Whether the query is written with a LIMIT. {@link #hasLimit()} is about its current value, and a LIMIT @v that is
+     * -1 now can be a limit at the next EXECUTE of the prepared statement.
+     */
+    public boolean hasLimitClause() {
+        return hasLimit();
+    }
+
     public boolean isHasRecursiveCTE() {
         return hasRecursiveCTE;
     }

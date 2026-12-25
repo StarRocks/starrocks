@@ -724,7 +724,7 @@ public class QueryAnalyzer {
                         selectRelation.getHavingClause(),
                         selectRelation.getWhereClause(),
                         selectRelation.getOrderBy(),
-                        selectRelation.getLimit());
+                        selectRelation.getLimitClause());
 
                 selectRelation.fillResolvedAST(analyzeState);
                 GeneratedColumnExprMappingCollector collector = new GeneratedColumnExprMappingCollector();
@@ -1665,7 +1665,7 @@ public class QueryAnalyzer {
             // An ORDER BY without LIMIT does not change what a derived table returns, so it is dropped -- after the
             // query has been analyzed with it, so that an ORDER BY on an unknown column is still an error
             QueryRelation subqueryRelation = subquery.getQueryStatement().getQueryRelation();
-            if (!subqueryRelation.hasLimit() && subqueryRelation.hasOrderByClause()) {
+            if (!subqueryRelation.hasLimitClause() && subqueryRelation.hasOrderByClause()) {
                 subqueryRelation.setOrderBy(new ArrayList<>());
             }
 

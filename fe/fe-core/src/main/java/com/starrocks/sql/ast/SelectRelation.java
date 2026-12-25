@@ -52,6 +52,13 @@ public class SelectRelation extends QueryRelation {
     private Expr having;
     private List<Expr> groupingFunctionCallExprs;
 
+    /**
+     * limitClause is created by parser
+     * and will be converted to limit in Analyzer, which replaces a user variable with its current value.
+     * EXECUTE analyzes the same prepared statement every time, so the clause has to keep the variable.
+     */
+    private LimitElement limitClause;
+
     private boolean isDistinct;
 
     private List<AnalyticExpr> outputAnalytic;
@@ -111,7 +118,7 @@ public class SelectRelation extends QueryRelation {
         this.orderScope = orderScope;
         this.relation = relation;
         this.predicate = predicate;
-        this.limit = limit;
+        setLimit(limit);
 
         this.groupBy = groupBy;
         this.aggregate = aggregate;
@@ -126,6 +133,21 @@ public class SelectRelation extends QueryRelation {
         this.orderByAnalytic = orderByAnalytic;
 
         this.columnReferences = columnReferences;
+    }
+
+    @Override
+    public void setLimit(LimitElement limit) {
+        super.setLimit(limit);
+        this.limitClause = limit;
+    }
+
+    public LimitElement getLimitClause() {
+        return limitClause;
+    }
+
+    @Override
+    public boolean hasLimitClause() {
+        return limitClause != null;
     }
 
     public void fillResolvedAST(AnalyzeState analyzeState) {

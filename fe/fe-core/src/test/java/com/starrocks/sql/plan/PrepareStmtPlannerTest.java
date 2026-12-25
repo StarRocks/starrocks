@@ -34,6 +34,7 @@ import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.UserVariable;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
 import com.starrocks.sql.ast.expression.Expr;
@@ -50,6 +51,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TAIProvider;
 import com.starrocks.thrift.TExplainLevel;
@@ -226,6 +228,18 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
                 () -> Assertions.assertTrue(prepared.context().isCached()),
                 () -> Assertions.assertSame(first.getPhysicalPlan(), second.getPhysicalPlan()),
                 () -> Assertions.assertEquals(2, scanPredicateValue(second)));
+    }
+
+    @Test
+    public void testPointQueryWithALimitVariable() throws Exception {
+        connectContext.modifyUserVariable(new UserVariable("n", new IntLiteral(-1), NodePosition.ZERO));
+        PreparedQuery prepared = prepare("select v1 from tprimary where pk = ? limit @n");
+        execute(prepared, bigint(1));
+
+        // The plan made while @n was no limit must not serve this one.
+        connectContext.modifyUserVariable(new UserVariable("n", new IntLiteral(0), NodePosition.ZERO));
+        String plan = execute(prepared, bigint(1)).getExplainString(TExplainLevel.NORMAL);
+        Assertions.assertTrue(plan.contains("EMPTYSET"), plan);
     }
 
     @Test

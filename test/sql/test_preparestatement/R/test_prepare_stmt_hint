@@ -90,6 +90,29 @@ execute p_array;
 -- result:
 [1,2]
 -- !result
+create table t (k int) duplicate key (k) distributed by hash(k) buckets 1 properties('replication_num' = '1');
+-- result:
+-- !result
+insert into t values (1), (2);
+-- result:
+-- !result
+prepare p_current from select /*+ SET_USER_VARIABLE(@p = (select count(*) from t)) */ generate_series, lead(generate_series, @p, 0) over (order by generate_series) from table(generate_series(1, 5)) order by 1 limit @p;
+-- result:
+-- !result
+execute p_current;
+-- result:
+1	3
+2	4
+-- !result
+insert into t values (3);
+-- result:
+-- !result
+execute p_current;
+-- result:
+1	4
+2	5
+3	0
+-- !result
 select @p;
 -- result:
 None
@@ -105,4 +128,5 @@ CLEANUP {
     deallocate prepare p_variable_quoted;
     deallocate prepare p_lead;
     deallocate prepare p_array;
+    deallocate prepare p_current;
 } END CLEANUP

@@ -1584,6 +1584,7 @@ public class StmtExecutor {
         SessionVariable clonedSessionVariable = null;
         UUID queryId = context.getQueryId();
         final TUniqueId executionId = context.getExecutionId();
+        final MysqlCommand command = context.getCommand();
 
         Map<String, UserVariable> clonedUserVars = new ConcurrentHashMap<>(context.getUserVariables());
         List<HintNode> hints = getQueryScopeHints(parsedStmt);
@@ -1628,10 +1629,13 @@ public class StmtExecutor {
                             try {
                                 final UUID uuid = UUIDUtil.genUUID();
                                 context.setQueryId(uuid);
+                                // The value is decoded from a text row, COM_STMT_EXECUTE would return a binary one.
+                                context.setCommand(MysqlCommand.COM_QUERY);
                                 context.setExecutionId(UUIDUtil.toTUniqueId(uuid));
                                 userVariable.deriveUserVariableExpressionResult(context);
                             } finally {
                                 context.setQueryId(queryId);
+                                context.setCommand(command);
                                 context.setExecutionId(executionId);
                                 context.resetReturnRows();
                                 context.getState().reset();
