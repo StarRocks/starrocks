@@ -1636,6 +1636,9 @@ struct THdfsScanNode {
     30: optional string iceberg_metadata_payload
     31: optional string iceberg_predicate_json
     32: optional TPaimonGlobalIndexRequest paimon_global_index_request
+
+    // Optional Lance SQL prefilter. TPlanNode.conjuncts remains authoritative.
+    33: optional string lance_filter
 }
 
 struct TProjectNode {

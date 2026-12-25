@@ -41,6 +41,7 @@ public class LanceScanNode extends ScanNode {
     private final LanceTable lanceTable;
     private final HDFSScanNodePredicates scanNodePredicates = new HDFSScanNodePredicates();
     private final List<TScanRangeLocations> scanRangeLocationsList = new ArrayList<>();
+    private String lanceFilter;
     private boolean incrementalRangeConsumed;
 
     public LanceScanNode(PlanNodeId id, TupleDescriptor desc, String planNodeName) {
@@ -50,6 +51,10 @@ public class LanceScanNode extends ScanNode {
 
     public LanceTable getLanceTable() {
         return lanceTable;
+    }
+
+    public void setLanceFilter(String lanceFilter) {
+        this.lanceFilter = lanceFilter;
     }
 
     public HDFSScanNodePredicates getScanNodePredicates() {
@@ -122,6 +127,10 @@ public class LanceScanNode extends ScanNode {
         appendExplainPredicates(output, prefix);
         appendExplainStatistics(output, prefix, detailLevel);
         if (detailLevel == TExplainLevel.VERBOSE) {
+            // Do not print the raw filter, which would bypass EXPLAIN desensitization.
+            if (lanceFilter != null) {
+                output.append(prefix).append("LANCE FILTER: requested\n");
+            }
             appendExplainPrunedTypes(output, prefix);
         }
 
@@ -173,6 +182,9 @@ public class LanceScanNode extends ScanNode {
 
         String sqlPredicates = getExplainString(conjuncts);
         msg.hdfs_scan_node.setSql_predicates(sqlPredicates);
+        if (lanceFilter != null) {
+            tHdfsScanNode.setLance_filter(lanceFilter);
+        }
 
         if (lanceTable != null) {
             msg.hdfs_scan_node.setTable_name(lanceTable.getName());
@@ -180,8 +192,7 @@ public class LanceScanNode extends ScanNode {
 
         HdfsScanNode.setScanOptimizeOptionToThrift(tHdfsScanNode, this);
         tHdfsScanNode.setCloud_configuration(lanceTable.getCloudConfiguration());
-        // PlanNode.treeToThrift is the single source of scan predicates. Lance evaluates them
-        // on decoded chunks and does not use Hive partition or min/max predicate channels.
+        // PlanNode.treeToThrift still sends every conjunct for evaluation on decoded chunks.
 
         setConnectorCatalogType(msg);
     }
