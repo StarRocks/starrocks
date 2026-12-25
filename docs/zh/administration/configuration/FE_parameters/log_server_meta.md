@@ -995,6 +995,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 是否在 FE 节点中与 HTTP 服务器一起启用 HTTPS 服务器。
 - 引入版本: v4.0
 
+### `exit_on_brpc_client_fatal_error`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: No
+- 描述: 默认值为 `false`，brpc 客户端可以替换异常停止的 I/O 线程，FE 继续运行。设置为 `true` 时，即使客户端已经替换了该线程，FE 检测到线程异常停止后仍会直接退出，跳过 JVM 关闭钩子。单次 RPC 超时或连接失败不会触发退出。修改后需重启 FE 生效。
+- 引入版本: -
+
 ### `frontend_address`
 
 - 默认值: 0.0.0.0

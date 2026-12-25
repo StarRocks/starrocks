@@ -18,14 +18,20 @@ package com.starrocks.rpc;
 import com.baidu.jprotobuf.pbrpc.client.ProtobufRpcProxy;
 import com.baidu.jprotobuf.pbrpc.transport.RpcClient;
 import com.baidu.jprotobuf.pbrpc.transport.RpcClientOptions;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterables;
 import com.starrocks.common.Config;
 import com.starrocks.common.util.DnsCache;
 import com.starrocks.service.FrontendOptions;
 import com.starrocks.thrift.TNetworkAddress;
+import io.netty.util.concurrent.EventExecutor;
 
 import java.util.concurrent.ConcurrentHashMap;
 
 public class BrpcProxy {
+    // The FE main thread must be able to poll without initializing SingletonHolder or creating an RPC client.
+    private static volatile EventExecutor[] monitoredEventLoops;
+
     private final RpcClient rpcClient;
     // TODO: Eviction
     private final ConcurrentHashMap<TNetworkAddress, PBackendService> backendServiceMap;
@@ -64,6 +70,28 @@ public class BrpcProxy {
      */
     public static void setInstance(BrpcProxy proxy) {
         BrpcProxy.SingletonHolder.INSTANCE = proxy;
+        monitorEventLoops(proxy == null ? null : proxy.rpcClient);
+    }
+
+    @VisibleForTesting
+    static void monitorEventLoops(RpcClient client) {
+        // Jprotobuf replaces a stopped loop in its chooser, leaving the original group intact. Since the first
+        // unexpected stop is fatal, the original loops suffice even if a replacement is already serving requests.
+        monitoredEventLoops = Config.exit_on_brpc_client_fatal_error && client != null
+                ? Iterables.toArray(client.config().group(), EventExecutor.class) : null;
+    }
+
+    // Returns -1 before the first use of the client, when monitoring is disabled, or while all loops are healthy.
+    public static int getStoppedEventLoopIndex() {
+        EventExecutor[] loops = monitoredEventLoops;
+        if (loops != null) {
+            for (int i = 0; i < loops.length; i++) {
+                if (loops[i].isShuttingDown()) {
+                    return i;
+                }
+            }
+        }
+        return -1;
     }
 
     public static TNetworkAddress convertToIpAddress(TNetworkAddress address) {
@@ -117,5 +145,9 @@ public class BrpcProxy {
 
     private static class SingletonHolder {
         private static BrpcProxy INSTANCE = new BrpcProxy();
+
+        static {
+            monitorEventLoops(INSTANCE.rpcClient);
+        }
     }
 }

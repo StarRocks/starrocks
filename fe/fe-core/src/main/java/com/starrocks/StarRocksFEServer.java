@@ -34,6 +34,7 @@
 
 package com.starrocks;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.starrocks.common.CommandLineOptions;
@@ -55,6 +56,7 @@ import com.starrocks.leader.MetaHelper;
 import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.qe.CoordinatorMonitor;
 import com.starrocks.qe.QeService;
+import com.starrocks.rpc.BrpcProxy;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.GracefulExitFlag;
 import com.starrocks.server.RunMode;
@@ -77,9 +79,11 @@ import java.nio.channels.FileLock;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntConsumer;
 
 public class StarRocksFEServer {
     private static final Logger LOG = LogManager.getLogger(StarRocksFEServer.class);
+    private static final IntConsumer HALT = Runtime.getRuntime()::halt;
 
     public static volatile boolean stopped = false;
 
@@ -200,6 +204,7 @@ public class StarRocksFEServer {
             LOG.info("FE started successfully");
 
             while (!stopped) {
+                checkBrpcClient(HALT);
                 Thread.sleep(2000);
             }
 
@@ -209,6 +214,33 @@ public class StarRocksFEServer {
         }
 
         System.exit(0);
+    }
+
+    @VisibleForTesting
+    static void checkBrpcClient(IntConsumer halt) {
+        if (!Config.exit_on_brpc_client_fatal_error) {
+            return;
+        }
+        int index = BrpcProxy.getStoppedEventLoopIndex();
+        // Check the shutdown flags on every poll so the failure path need not load GracefulExitFlag after an OOM.
+        if (stopped || GracefulExitFlag.isGracefulExit() || index < 0) {
+            return;
+        }
+        try {
+            LOG.fatal("brpc client event loop {} stopped unexpectedly, terminating FE "
+                    + "(exit_on_brpc_client_fatal_error=true)", index);
+        } catch (Throwable ignored) {
+            // Logging can fail with a second OOM.
+        }
+        try {
+            System.err.print("Fatal error in brpc client event loop ");
+            System.err.print(index);
+            System.err.println(", terminating FE (exit_on_brpc_client_fatal_error=true)");
+        } catch (Throwable ignored) {
+            // Best effort only.
+        }
+        // Shutdown hooks may allocate or block while the heap is exhausted.
+        halt.accept(-1);
     }
 
     private static void handleGracefulExit() {

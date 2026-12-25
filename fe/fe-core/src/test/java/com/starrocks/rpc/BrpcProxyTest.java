@@ -14,17 +14,80 @@
 
 package com.starrocks.rpc;
 
+import com.baidu.jprotobuf.pbrpc.transport.RpcClient;
+import com.baidu.jprotobuf.pbrpc.transport.RpcClientOptions;
+import com.starrocks.common.Config;
 import com.starrocks.common.util.DnsCache;
 import com.starrocks.service.FrontendOptions;
 import com.starrocks.thrift.TNetworkAddress;
+import io.netty.channel.EventLoop;
+import io.netty.channel.nio.NioEventLoop;
+import io.netty.channel.nio.NioTask;
 import mockit.Expectations;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
+import java.nio.channels.Pipe;
+import java.nio.channels.SelectableChannel;
+import java.nio.channels.SelectionKey;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class BrpcProxyTest {
+    @Test
+    public void testStoppedEventLoopRemainsVisibleAfterReplacement() throws Exception {
+        checkEventLoopFailure(new OutOfMemoryError("injected"));
+        checkEventLoopFailure(new AssertionError("injected"));
+    }
+
+    private static void checkEventLoopFailure(Error failure) throws Exception {
+        boolean previous = Config.exit_on_brpc_client_fatal_error;
+        RpcClientOptions options = new RpcClientOptions();
+        options.setWorkGroupThreadSize(1);
+        RpcClient client = new RpcClient(options);
+        try {
+            Config.exit_on_brpc_client_fatal_error = true;
+            BrpcProxy.monitorEventLoops(client);
+            // A loop that has not started yet is healthy.
+            Assertions.assertEquals(-1, BrpcProxy.getStoppedEventLoopIndex());
+            NioEventLoop original = (NioEventLoop) client.config().group().next();
+
+            // Netty catches errors from submitted tasks. Fail in the selector's I/O path instead.
+            Pipe pipe = Pipe.open();
+            try (Pipe.SourceChannel source = pipe.source(); Pipe.SinkChannel sink = pipe.sink()) {
+                source.configureBlocking(false);
+                original.register(source, SelectionKey.OP_READ, new NioTask<SelectableChannel>() {
+                    @Override
+                    public void channelReady(SelectableChannel channel, SelectionKey key) {
+                        throw failure;
+                    }
+
+                    @Override
+                    public void channelUnregistered(SelectableChannel channel, Throwable cause) {
+                    }
+                });
+                sink.write(ByteBuffer.wrap(new byte[] {1}));
+                Assertions.assertTrue(original.terminationFuture().await(10, TimeUnit.SECONDS));
+                Assertions.assertSame(failure, original.terminationFuture().cause());
+            }
+
+            // Simulate Jprotobuf recovering before the next poll by the FE main thread.
+            EventLoop replacement = client.config().group().next();
+            Assertions.assertNotSame(original, replacement);
+            Assertions.assertTrue(replacement.submit(() -> true).get(10, TimeUnit.SECONDS));
+            Assertions.assertEquals(0, BrpcProxy.getStoppedEventLoopIndex());
+
+            Config.exit_on_brpc_client_fatal_error = false;
+            BrpcProxy.monitorEventLoops(client);
+            Assertions.assertEquals(-1, BrpcProxy.getStoppedEventLoopIndex());
+        } finally {
+            Config.exit_on_brpc_client_fatal_error = previous;
+            BrpcProxy.monitorEventLoops(null);
+            client.shutdown();
+        }
+    }
 
     LakeService getLakeServiceNoException(String hostname, int port) {
         AtomicReference<LakeService> serviceRef = new AtomicReference<>();

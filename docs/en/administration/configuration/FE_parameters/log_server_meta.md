@@ -996,6 +996,15 @@ This topic introduces the following types of FE configurations:
 - Description: Whether to enable HTTPS server alongside HTTP server in FE nodes.
 - Introduced in: v4.0
 
+### `exit_on_brpc_client_fatal_error`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: No
+- Description: When set to `true`, the FE halts without running JVM shutdown hooks if it detects that a brpc client I/O thread has stopped unexpectedly, even if the client has already replaced the thread. An RPC timeout or connection failure alone does not trigger an exit. With the default value `false`, the FE keeps running and the client can replace failed threads. Restart the FE to apply a change.
+- Introduced in: -
+
 ### `frontend_address`
 
 - Default: 0.0.0.0
