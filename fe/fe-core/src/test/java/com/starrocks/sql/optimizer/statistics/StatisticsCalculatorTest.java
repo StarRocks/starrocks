@@ -44,6 +44,7 @@ import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.unified.UnifiedMetadata;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -1881,7 +1882,15 @@ public class StatisticsCalculatorTest {
         // use correlated method to estimate
         ConnectContext.get().getSessionVariable().setUseCorrelatedJoinEstimate(true);
         statisticsCalculator.estimatorStats();
-        Assertions.assertEquals(1800000.0, expressionContext.getStatistics().getOutputRowCount(), 0.0001);
+        // v1 = v3 and v2 = v4 as one composite key: 10000 * 20000 / max(50 * 50, 50 * 100)
+        Assertions.assertEquals(40000.0, expressionContext.getStatistics().getOutputRowCount(), 0.0001);
+        ConnectContext.get().getSessionVariable().setUseCompositeNdvJoinEstimate(false);
+        try {
+            statisticsCalculator.estimatorStats();
+            Assertions.assertEquals(1800000.0, expressionContext.getStatistics().getOutputRowCount(), 0.0001);
+        } finally {
+            ConnectContext.get().getSessionVariable().setUseCompositeNdvJoinEstimate(true);
+        }
 
         // on predicate : t0.v2 = t1.v4 and t0.v1 = t1.v3, the same predicates in the other order: middle ground
         // applies the larger selectivity first whatever the order, so the estimate must not change
@@ -2832,6 +2841,134 @@ public class StatisticsCalculatorTest {
         group.setStatistics(Statistics.builder().setOutputRowCount(rowCount).addColumnStatistics(columns).build());
         group.setLogicalProperty(new LogicalProperty(new ColumnRefSet(Lists.newArrayList(columns.keySet()))));
         return group;
+    }
+
+    // Multi-key equi join: the driving predicate estimate is capped by L * R / max(composite NDV of each side)
+    @Test
+    public void testMultiKeyJoinCappedByCompositeNdv() {
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        boolean correlatedEstimate = sessionVariable.isUseCorrelatedJoinEstimate();
+        final var leftKey1 = columnRefFactory.create("left_key1", IntegerType.BIGINT, true);
+        final var leftKey2 = columnRefFactory.create("left_key2", IntegerType.BIGINT, true);
+        final var rightKey1 = columnRefFactory.create("right_key1", IntegerType.BIGINT, true);
+        final var rightKey2 = columnRefFactory.create("right_key2", IntegerType.BIGINT, true);
+        ColumnStatistic ndv1000 = new ColumnStatistic(1, 1000, 0, 8, 1000);
+        ColumnStatistic ndv500 = new ColumnStatistic(1, 1000, 0, 8, 500);
+        // left: 1000 * 1000 is below its 1e7 rows; right: 500 * 500 exceeds its 1e5 rows, so its NDV is 1e5
+        Group left = joinChild(0, 1e7, ImmutableMap.of(leftKey1, ndv1000, leftKey2, ndv1000));
+        Group right = joinChild(1, 1e5, ImmutableMap.of(rightKey1, ndv500, rightKey2, ndv500));
+        BinaryPredicateOperator eq1 = new BinaryPredicateOperator(BinaryType.EQ, leftKey1, rightKey1);
+        // written with the sides swapped
+        BinaryPredicateOperator eq2 = new BinaryPredicateOperator(BinaryType.EQ, rightKey2, leftKey2);
+        ScalarOperator on = Utils.compoundAnd(eq1, eq2);
+        double driving = 1e7 * 1e5 / 1000 * 0.9;
+        try {
+            sessionVariable.setUseCorrelatedJoinEstimate(true);
+            Assertions.assertEquals(1e7 * 1e5 / 1e6,
+                    estimateJoin(JoinOperator.INNER_JOIN, on, left, right).getOutputRowCount(), 1);
+            // only one key: untouched
+            Assertions.assertEquals(1e7 * 1e5 / 1000,
+                    estimateJoin(JoinOperator.INNER_JOIN, eq1, left, right).getOutputRowCount(), 1);
+
+            // both products exceed the rows of their side: the NDV is limited to the rows, 1e4 * 1e5 / 1e5
+            Group smallLeft = joinChild(0, 1e4, ImmutableMap.of(leftKey1, ndv1000, leftKey2, ndv1000));
+            Assertions.assertEquals(1e4,
+                    estimateJoin(JoinOperator.INNER_JOIN, on, smallLeft, right).getOutputRowCount(), 1);
+            // an anti join keeps the left rows not matched, a semi join emits no more than the matched ones
+            Group tinyRight = joinChild(1, 1e3, ImmutableMap.of(rightKey1, ndv500, rightKey2, ndv500));
+            Assertions.assertEquals(1e4 - 1e3,
+                    estimateJoin(JoinOperator.LEFT_ANTI_JOIN, on, smallLeft, tinyRight).getOutputRowCount(), 1);
+            Assertions.assertEquals(1e3,
+                    estimateJoin(JoinOperator.LEFT_SEMI_JOIN, on, smallLeft, tinyRight).getOutputRowCount(), 1);
+            Assertions.assertEquals(1e4,
+                    estimateJoin(JoinOperator.LEFT_OUTER_JOIN, on, smallLeft, tinyRight).getOutputRowCount(), 1);
+
+            // the same left column twice counts once: 1e7 * 1e5 / max(1000, 1e5)
+            BinaryPredicateOperator sameLeft = new BinaryPredicateOperator(BinaryType.EQ, leftKey1, rightKey2);
+            Assertions.assertEquals(1e7,
+                    estimateJoin(JoinOperator.INNER_JOIN, Utils.compoundAnd(eq1, sameLeft), left, right)
+                            .getOutputRowCount(), 1);
+
+            // a key that is an expression: no cap
+            CallOperator add = new CallOperator("add", IntegerType.BIGINT,
+                    Lists.newArrayList(rightKey2, ConstantOperator.createBigint(1)));
+            Assertions.assertTrue(estimateJoin(JoinOperator.INNER_JOIN,
+                    Utils.compoundAnd(eq1, new BinaryPredicateOperator(BinaryType.EQ, leftKey2, add)), left, right)
+                    .getOutputRowCount() >= driving - 1);
+
+            // a null-safe key: NULLs match each other, no cap
+            ScalarOperator nullSafe = Utils.compoundAnd(eq1,
+                    new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL, leftKey2, rightKey2));
+            Assertions.assertTrue(estimateJoin(JoinOperator.INNER_JOIN, nullSafe, left, right)
+                    .getOutputRowCount() >= driving - 1);
+
+            // a key unknown on one side borrows the other side's statistics, but gets no cap
+            Group unknownRight = joinChild(1, 1e5,
+                    ImmutableMap.of(rightKey1, ndv500, rightKey2, ColumnStatistic.unknown()));
+            Assertions.assertEquals(driving,
+                    estimateJoin(JoinOperator.INNER_JOIN, on, left, unknownRight).getOutputRowCount(), 1);
+
+            sessionVariable.setUseCompositeNdvJoinEstimate(false);
+            Assertions.assertEquals(driving,
+                    estimateJoin(JoinOperator.INNER_JOIN, on, left, right).getOutputRowCount(), 1);
+
+            // the cap belongs to the correlated estimate, the other one stays as it was
+            sessionVariable.setUseCorrelatedJoinEstimate(false);
+            double middleGround = estimateJoin(JoinOperator.INNER_JOIN, on, left, right).getOutputRowCount();
+            sessionVariable.setUseCompositeNdvJoinEstimate(true);
+            Assertions.assertEquals(middleGround,
+                    estimateJoin(JoinOperator.INNER_JOIN, on, left, right).getOutputRowCount(), 0);
+        } finally {
+            sessionVariable.setUseCompositeNdvJoinEstimate(true);
+            sessionVariable.setUseCorrelatedJoinEstimate(correlatedEstimate);
+        }
+    }
+
+    // The combined NDV collected for exactly the key columns of a side replaces the product of their NDVs
+    @Test
+    public void testCompositeNdvUsesCombinedStats() {
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        boolean correlatedEstimate = sessionVariable.isUseCorrelatedJoinEstimate();
+        final var leftTenant = columnRefFactory.create("left_tenant", IntegerType.BIGINT, true);
+        final var leftStore = columnRefFactory.create("left_store", IntegerType.BIGINT, true);
+        final var rightTenant = columnRefFactory.create("right_tenant", IntegerType.BIGINT, true);
+        final var rightStore = columnRefFactory.create("right_store", IntegerType.BIGINT, true);
+        ColumnStatistic ndv100 = new ColumnStatistic(1, 1000, 0, 8, 100);
+        ColumnStatistic ndv1000 = new ColumnStatistic(1, 1000, 0, 8, 1000);
+        Map<ColumnRefOperator, ColumnStatistic> leftColumns = ImmutableMap.of(leftTenant, ndv100, leftStore, ndv1000);
+        Map<ColumnRefOperator, ColumnStatistic> rightColumns = ImmutableMap.of(rightTenant, ndv100, rightStore, ndv1000);
+        Group left = joinChild(0, 1e6, leftColumns);
+        Group right = joinChild(1, 1e6, rightColumns);
+        ScalarOperator on = Utils.compoundAnd(
+                new BinaryPredicateOperator(BinaryType.EQ, leftTenant, rightTenant),
+                new BinaryPredicateOperator(BinaryType.EQ, leftStore, rightStore));
+        try {
+            sessionVariable.setUseCorrelatedJoinEstimate(true);
+            // no combined statistics: 100 * 1000
+            Assertions.assertEquals(1e6 * 1e6 / 1e5,
+                    estimateJoin(JoinOperator.INNER_JOIN, on, left, right).getOutputRowCount(), 1);
+            // the store decides the tenant: the cap (1e9) is above the driving predicate estimate, which stays
+            Assertions.assertEquals(1e6 * 1e6 / 1000 * 0.9, estimateJoin(JoinOperator.INNER_JOIN, on,
+                    withCombinedNdv(left, 1000), withCombinedNdv(right, 1000)).getOutputRowCount(), 1);
+            // partly correlated keys
+            Assertions.assertEquals(1e6 * 1e6 / 5e4, estimateJoin(JoinOperator.INNER_JOIN, on,
+                    withCombinedNdv(left, 50000), withCombinedNdv(right, 50000)).getOutputRowCount(), 1);
+            // collected before a filter reduced the NDV of the columns: the product is the tighter one
+            Assertions.assertEquals(1e6 * 1e6 / 1e5, estimateJoin(JoinOperator.INNER_JOIN, on,
+                    withCombinedNdv(left, 500000), withCombinedNdv(right, 500000)).getOutputRowCount(), 1);
+        } finally {
+            sessionVariable.setUseCorrelatedJoinEstimate(correlatedEstimate);
+        }
+    }
+
+    private static Group withCombinedNdv(Group group, long ndv) {
+        Group result = new Group(group.getId());
+        result.setStatistics(Statistics.buildFrom(group.getStatistics())
+                .addMultiColumnStatistics(ImmutableSet.copyOf(group.getStatistics().getColumnStatistics().keySet()),
+                        new MultiColumnCombinedStats(ndv))
+                .build());
+        result.setLogicalProperty(group.getLogicalProperty());
+        return result;
     }
 
     // A semi join is never estimated above its preserved side, also when a column statistic is unknown (here the
