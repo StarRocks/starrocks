@@ -31,6 +31,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "base/decimal_types.h"
 #include "base/string/utf8.h"
 #include "base/string/utf8_check.h"
 #include "base/time/timezone_utils.h"
@@ -359,8 +360,8 @@ StatusOr<Conversion> make_conversion(const TypeDescriptor& source, const std::sh
                 if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size() || bound <= 0) {
                     return Status::InvalidArgument("Invalid starrocks.paimon.length metadata");
                 }
-                // Native VARCHAR bounds count code points; the SR source length hint must not narrow them.
-                result.length = source.type == TYPE_VARCHAR
+                // Native CHAR/VARCHAR bounds count code points; the SR source length hint must not narrow them.
+                result.length = (source.type == TYPE_VARCHAR || source.type == TYPE_CHAR)
                                         ? bound
                                         : (source.len > 0 ? std::min<int64_t>(source.len, bound) : bound);
             }
@@ -413,7 +414,14 @@ StatusOr<Conversion> make_conversion(const TypeDescriptor& source, const std::sh
             const auto& decimal = static_cast<const arrow::Decimal128Type&>(*target->type());
             const int precision = source.type == TYPE_LARGEINT ? 38 : source.precision;
             const int scale = source.type == TYPE_LARGEINT ? 0 : source.scale;
-            compatible = decimal.precision() == precision && decimal.scale() == scale &&
+            const bool is_decimal_v3 =
+                    source.type == TYPE_DECIMAL32 || source.type == TYPE_DECIMAL64 || source.type == TYPE_DECIMAL128;
+            // FE's ScalarType::matchesType omits casts between DecimalV3 types with the same storage width
+            // and scale (e.g. DECIMAL(12,2) + 10.00 -> DECIMAL(13,2) or DECIMAL(14,2) -> DECIMAL(18,2)).
+            // Allow differing DecimalV3 precisions when scale matches; append_decimal() enforces target
+            // precision bounds at runtime.
+            compatible = decimal.scale() == scale &&
+                         (is_decimal_v3 ? precision > 0 : decimal.precision() == precision) &&
                          (source.type != TYPE_DECIMALV2 || scale == DecimalV2Value::SCALE);
         }
         break;
@@ -605,8 +613,10 @@ Status append_decimal(const Cell& cell, const Conversion& conversion, arrow::Arr
     switch (conversion.source.type) {
     case TYPE_DECIMAL32: {
         const auto* column = dynamic_cast<const Decimal32Column*>(cell.data);
-        if (column == nullptr || column->scale() != conversion.source.scale ||
-            column->precision() != conversion.source.precision) {
+        // BE decimal arithmetic may produce a physical column with storage-width precision
+        // (e.g. DECIMAL32(9, s)) for a narrower FE declared type. Require matching scale and
+        // validate the actual numeric value against the target precision below.
+        if (column == nullptr || column->scale() != conversion.source.scale || column->precision() <= 0) {
             return Status::InvalidArgument("Source DECIMAL32 physical type/precision/scale mismatch");
         }
         value = column->immutable_data()[cell.row];
@@ -614,8 +624,7 @@ Status append_decimal(const Cell& cell, const Conversion& conversion, arrow::Arr
     }
     case TYPE_DECIMAL64: {
         const auto* column = dynamic_cast<const Decimal64Column*>(cell.data);
-        if (column == nullptr || column->scale() != conversion.source.scale ||
-            column->precision() != conversion.source.precision) {
+        if (column == nullptr || column->scale() != conversion.source.scale || column->precision() <= 0) {
             return Status::InvalidArgument("Source DECIMAL64 physical type/precision/scale mismatch");
         }
         value = column->immutable_data()[cell.row];
@@ -623,8 +632,7 @@ Status append_decimal(const Cell& cell, const Conversion& conversion, arrow::Arr
     }
     case TYPE_DECIMAL128: {
         const auto* column = dynamic_cast<const Decimal128Column*>(cell.data);
-        if (column == nullptr || column->scale() != conversion.source.scale ||
-            column->precision() != conversion.source.precision) {
+        if (column == nullptr || column->scale() != conversion.source.scale || column->precision() <= 0) {
             return Status::InvalidArgument("Source DECIMAL128 physical type/precision/scale mismatch");
         }
         value = column->immutable_data()[cell.row];
@@ -643,11 +651,16 @@ Status append_decimal(const Cell& cell, const Conversion& conversion, arrow::Arr
         break;
     }
     }
-    const arrow::Decimal128 decimal(static_cast<int64_t>(value >> 64), static_cast<uint64_t>(value));
     const auto& target = static_cast<const arrow::Decimal128Type&>(*conversion.target->type());
-    if (!decimal.FitsInPrecision(target.precision())) {
+    DCHECK_GE(target.precision(), 1);
+    DCHECK_LE(target.precision(), decimal_precision_limit<int128_t>);
+    // Check bounds directly in int128_t instead of arrow::Decimal128::FitsInPrecision(),
+    // which overflows on INT128_MIN (-2^127) and erroneously reports that it fits.
+    const int128_t max_value = get_max_decimal<int128_t>(target.precision());
+    if (value < -max_value || value > max_value) {
         return Status::InvalidArgument("Paimon decimal precision overflow");
     }
+    const arrow::Decimal128 decimal(static_cast<int64_t>(value >> 64), static_cast<uint64_t>(value));
     return from_arrow(static_cast<arrow::Decimal128Builder*>(builder)->Append(decimal));
 }
 
@@ -703,11 +716,11 @@ Status append_cell(const Column* column, size_t row, const Conversion& conversio
         }
         // Byte length is an upper bound on the code point count, so short values need no extra scan.
         if (conversion.length >= 0 && value.size > conversion.length &&
-            (conversion.source.type != TYPE_VARCHAR ||
+            (conversion.source.type == TYPE_VARBINARY ||
              utf8_len(value.data, value.data + value.size) > conversion.length)) {
-            return Status::InvalidArgument(conversion.source.type == TYPE_VARCHAR
-                                                   ? "Paimon VARCHAR character length exceeded"
-                                                   : "Paimon string/binary byte length exceeded");
+            return Status::InvalidArgument(conversion.source.type == TYPE_VARBINARY
+                                                   ? "Paimon binary byte length exceeded"
+                                                   : "Paimon string character length exceeded");
         }
         if (conversion.source.type == TYPE_VARBINARY) {
             return from_arrow(static_cast<arrow::BinaryBuilder*>(builder)->Append(value.data, value.size));

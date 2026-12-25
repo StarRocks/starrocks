@@ -15,12 +15,7 @@
 package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.Lists;
-import com.starrocks.catalog.Function;
-import com.starrocks.catalog.FunctionName;
 import com.starrocks.catalog.FunctionSet;
-import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.sql.analyzer.DecimalV3FunctionAnalyzer;
-import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.AggType;
@@ -30,11 +25,10 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.AggregateDistinctUtils;
 import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.sql.optimizer.rewrite.scalar.ImplicitCastRule;
-import com.starrocks.sql.optimizer.rewrite.scalar.ScalarOperatorRewriteRule;
-import com.starrocks.type.InvalidType;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.TypeFactory;
 
@@ -42,13 +36,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import static com.starrocks.catalog.Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF;
+import static com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter.DEFAULT_TYPE_CAST_RULE;
 
 public class MultiDistinctByMultiFuncRewriter {
 
-    private static final List<ScalarOperatorRewriteRule> DEFAULT_TYPE_CAST_RULE = Lists.newArrayList(
-            new ImplicitCastRule()
-    );
     private final ScalarOperatorRewriter scalarRewriter = new ScalarOperatorRewriter();
 
     public List<OptExpression> transformImpl(OptExpression input, OptimizerContext context) {
@@ -59,35 +50,12 @@ public class MultiDistinctByMultiFuncRewriter {
         for (Map.Entry<ColumnRefOperator, CallOperator> aggregation : aggregationOperator.getAggregations()
                 .entrySet()) {
             CallOperator oldFunctionCall = aggregation.getValue();
-            if (oldFunctionCall.isDistinct()) {
-                CallOperator newAggOperator;
-
-                if (oldFunctionCall.getFnName().equalsIgnoreCase(FunctionSet.COUNT)) {
-                    newAggOperator = buildMultiCountDistinct(oldFunctionCall);
-                    changed = true;
-                } else if (oldFunctionCall.getFnName().equalsIgnoreCase(FunctionSet.SUM)) {
-                    newAggOperator = buildMultiSumDistinct(oldFunctionCall);
-                    changed = true;
-                } else if (oldFunctionCall.getFnName().equals(FunctionSet.ARRAY_AGG)) {
-                    CallOperator arrayAggDistinct = null;
-                    if (oldFunctionCall.getColumnRefs().size() == 1 &&
-                            !oldFunctionCall.getColumnRefs().get(0).getType().isDecimalOfAnyVersion()) {
-                        arrayAggDistinct = buildArrayAggDistinct(oldFunctionCall);
-                    }
-                    if (arrayAggDistinct != null) {
-                        newAggOperator = arrayAggDistinct;
-                        changed = true;
-                    } else {
-                        // no array_agg_distinct overload for this type, keep array_agg(distinct)
-                        newAggOperator = oldFunctionCall;
-                    }
-                } else {
-                    newAggOperator = oldFunctionCall;
-                }
-                newAggMap.put(aggregation.getKey(), newAggOperator);
-            } else {
-                newAggMap.put(aggregation.getKey(), aggregation.getValue());
+            CallOperator rewritten = AggregateDistinctUtils.rewriteMultiFunctionAggregate(oldFunctionCall);
+            if (rewritten != oldFunctionCall) {
+                rewritten = (CallOperator) scalarRewriter.rewrite(rewritten, DEFAULT_TYPE_CAST_RULE);
+                changed = true;
             }
+            newAggMap.put(aggregation.getKey(), rewritten);
         }
 
         /*
@@ -185,34 +153,13 @@ public class MultiDistinctByMultiFuncRewriter {
     }
 
     private CallOperator buildMultiCountDistinct(CallOperator oldFunctionCall) {
-        Function searchDesc = new Function(new FunctionName(FunctionSet.MULTI_DISTINCT_COUNT),
-                oldFunctionCall.getFunction().getArgs(), InvalidType.INVALID, false);
-        Function fn = GlobalStateMgr.getCurrentState().getFunction(searchDesc, IS_NONSTRICT_SUPERTYPE_OF);
-
         return (CallOperator) scalarRewriter.rewrite(
-                new CallOperator(FunctionSet.MULTI_DISTINCT_COUNT, fn.getReturnType(), oldFunctionCall.getChildren(),
-                        fn),
-                DEFAULT_TYPE_CAST_RULE);
-    }
-
-    private CallOperator buildArrayAggDistinct(CallOperator oldFunctionCall) {
-        Function fn = ExprUtils.getArrayAggDistinctFunction(oldFunctionCall.getFunction().getArgs());
-        if (fn == null) {
-            return null;
-        }
-
-        return (CallOperator) scalarRewriter.rewrite(
-                new CallOperator(FunctionSet.ARRAY_AGG_DISTINCT, fn.getReturnType(), oldFunctionCall.getChildren(),
-                        fn),
+                AggregateDistinctUtils.buildMultiCountDistinct(oldFunctionCall),
                 DEFAULT_TYPE_CAST_RULE);
     }
 
     private CallOperator buildMultiSumDistinct(CallOperator oldFunctionCall) {
-        Function multiDistinctSum = DecimalV3FunctionAnalyzer.convertSumToMultiDistinctSum(
-                oldFunctionCall.getFunction(), oldFunctionCall.getChild(0).getType());
         return (CallOperator) scalarRewriter.rewrite(
-                new CallOperator(
-                        FunctionSet.MULTI_DISTINCT_SUM, multiDistinctSum.getReturnType(),
-                        oldFunctionCall.getChildren(), multiDistinctSum), DEFAULT_TYPE_CAST_RULE);
+                AggregateDistinctUtils.buildMultiSumDistinct(oldFunctionCall), DEFAULT_TYPE_CAST_RULE);
     }
 }

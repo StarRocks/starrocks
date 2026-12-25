@@ -26,37 +26,31 @@ admin set frontend config ("tablet_reshard_min_split_size" = "65536");
 create database db_${uuid0};
 use db_${uuid0};
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_tablet_pre_split/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_tablet_pre_split/${uuid0} > /dev/null
 
 -- CSV fields (v, k): the decoy first, the sort key second.
 insert into files (
-    "path" = "oss://${oss_bucket}/test_tablet_pre_split/${uuid0}/csv_vk/",
+    "path" = "${storage_root}/test_tablet_pre_split/${uuid0}/csv_vk/",
     "format" = "csv",
     "compression" = "uncompressed",
     "csv.column_separator" = ",",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}")
+    ${storage_props})
 select x + 1000000000 as v, x as k from table(generate_series(1, 100000)) as g(x);
 
 -- CSV fields (k, v): the sort key first.
 insert into files (
-    "path" = "oss://${oss_bucket}/test_tablet_pre_split/${uuid0}/csv_kv/",
+    "path" = "${storage_root}/test_tablet_pre_split/${uuid0}/csv_kv/",
     "format" = "csv",
     "compression" = "uncompressed",
     "csv.column_separator" = ",",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}")
+    ${storage_props})
 select x as k, x + 1000000000 as v from table(generate_series(1, 100000)) as g(x);
 
 -- Parquet columns in the order (v, k), so a positional read would pick the decoy.
 insert into files (
-    "path" = "oss://${oss_bucket}/test_tablet_pre_split/${uuid0}/parquet_vk/",
+    "path" = "${storage_root}/test_tablet_pre_split/${uuid0}/parquet_vk/",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}")
+    ${storage_props})
 select x + 1000000000 as v, x as k from table(generate_series(1, 100000)) as g(x);
 
 set enable_range_distribution = true;
@@ -71,14 +65,12 @@ WHERE DB_NAME = 'db_${uuid0}' ORDER BY TABLE_NAME;
 
 -- CSV with no COLUMNS list: the fields map onto the base schema by position, so field 2 is k.
 LOAD LABEL label_csv_schema_${uuid0} (
-    DATA INFILE("oss://${oss_bucket}/test_tablet_pre_split/${uuid0}/csv_vk/*")
+    DATA INFILE("${storage_root}/test_tablet_pre_split/${uuid0}/csv_vk/*")
     INTO TABLE t_csv_schema
     COLUMNS TERMINATED BY ","
     FORMAT AS "csv"
 ) WITH BROKER (
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 function: wait_load_finish("label_csv_schema_${uuid0}")
 select state, error_msg from information_schema.loads where label = "label_csv_schema_${uuid0}";
@@ -88,15 +80,13 @@ select count(*), count(distinct k), min(k), max(k), sum(k), min(v), max(v) from 
 -- CSV with a COLUMNS list that disagrees with the table's column order: field 1 is k here, while
 -- the base schema would put v there. The sampler has to follow the COLUMNS list.
 LOAD LABEL label_csv_columns_${uuid0} (
-    DATA INFILE("oss://${oss_bucket}/test_tablet_pre_split/${uuid0}/csv_kv/*")
+    DATA INFILE("${storage_root}/test_tablet_pre_split/${uuid0}/csv_kv/*")
     INTO TABLE t_csv_columns
     COLUMNS TERMINATED BY ","
     FORMAT AS "csv"
     (k, v)
 ) WITH BROKER (
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 function: wait_load_finish("label_csv_columns_${uuid0}")
 select state, error_msg from information_schema.loads where label = "label_csv_columns_${uuid0}";
@@ -105,20 +95,18 @@ select count(*), count(distinct k), min(k), max(k), sum(k), min(v), max(v) from 
 
 -- Parquet resolves by name, so k is found even though the file stores it second.
 LOAD LABEL label_parquet_${uuid0} (
-    DATA INFILE("oss://${oss_bucket}/test_tablet_pre_split/${uuid0}/parquet_vk/*")
+    DATA INFILE("${storage_root}/test_tablet_pre_split/${uuid0}/parquet_vk/*")
     INTO TABLE t_parquet
     FORMAT AS "parquet"
 ) WITH BROKER (
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 function: wait_load_finish("label_parquet_${uuid0}")
 select state, error_msg from information_schema.loads where label = "label_parquet_${uuid0}";
 shell: env mysql_cmd="${mysql_cmd}" database=db_${uuid0} table=t_parquet bash ${root_path}/sql/test_tablet_pre_split/T/check_pre_split_tablets.sh
 select count(*), count(distinct k), min(k), max(k), sum(k), min(v), max(v) from t_parquet;
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_tablet_pre_split/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_tablet_pre_split/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 drop database db_${uuid0} force;
 
 -- CLEANUP restores the values captured at the top, so they come back even when an assertion above

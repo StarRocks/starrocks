@@ -686,6 +686,30 @@ public class AnalyzeExprTest {
     }
 
     @Test
+    public void testMapFromEntries() {
+        // The first field of the entry struct is the key and the second the value, whatever their names.
+        Assertions.assertEquals(new MapType(IntegerType.BIGINT, IntegerType.BIGINT),
+                firstOutputType("select map_from_entries([row(v1, v2), row(v3, v1)]) from t0"));
+        Assertions.assertEquals(new MapType(IntegerType.BIGINT, IntegerType.BIGINT),
+                firstOutputType("select map_from_entries([named_struct('v', v1, 'k', v2)]) from t0"));
+        Type literalMap = firstOutputType("select map_from_entries([row(1, 'a'), row(2, null)])");
+        Assertions.assertTrue(literalMap.isMapType(), literalMap.toString());
+        Assertions.assertEquals(IntegerType.TINYINT, ((MapType) literalMap).getKeyType());
+        Assertions.assertTrue(((MapType) literalMap).getValueType().isStringType(), literalMap.toString());
+
+        // A NULL or an empty array has no entry type to deduce from.
+        Assertions.assertTrue(firstOutputType("select map_from_entries(null)").isMapType());
+        Assertions.assertTrue(firstOutputType("select map_from_entries([])").isMapType());
+
+        String error = "The argument must be an array of structs with two fields, the key and the value";
+        analyzeFail("select map_from_entries([1, 2])", error);
+        analyzeFail("select map_from_entries([row(1, 2, 3)])", error);
+        analyzeFail("select map_from_entries([row(1)])", error);
+        analyzeFail("select map_from_entries(row(1, 2))");
+        analyzeFail("select map_from_entries([row(1, 2)], [row(3, 4)])");
+    }
+
+    @Test
     public void testMapInvalidKeyType() {
         analyzeSuccess("select map(1, 2)");
         analyzeSuccess("select map(1, [])");

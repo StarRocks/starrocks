@@ -78,7 +78,7 @@ AGGREGATE ([GLOBAL] aggregate [{7: stddev=stddev(2: v2), 8: stddev=stddev(5: v5)
 [sql]
 select sum(distinct v2) from t0 join t1 on t0.v1 = t1.v4;
 [result]
-AGGREGATE ([GLOBAL] aggregate [{7: sum=sum(distinct 2: v2)}] group by [[]] having [null]
+AGGREGATE ([GLOBAL] aggregate [{7: sum=multi_distinct_sum(2: v2)}] group by [[]] having [null]
     EXCHANGE GATHER
         INNER JOIN (join-predicate [1: v1 = 4: v4] post-join-predicate [null])
             SCAN (columns[1: v1, 2: v2] predicate[1: v1 IS NOT NULL])
@@ -543,7 +543,7 @@ AGGREGATE ([GLOBAL] aggregate [{7: sum=sum(10: sum)}] group by [[1: v1]] having 
 [sql]
 select sum(distinct v1) from t0 join t1 on t0.v1 = t1.v4;
 [result]
-AGGREGATE ([GLOBAL] aggregate [{7: sum=sum(distinct 1: v1)}] group by [[]] having [null]
+AGGREGATE ([GLOBAL] aggregate [{7: sum=multi_distinct_sum(1: v1)}] group by [[]] having [null]
     EXCHANGE GATHER
         INNER JOIN (join-predicate [1: v1 = 4: v4] post-join-predicate [null])
             SCAN (columns[1: v1] predicate[1: v1 IS NOT NULL])

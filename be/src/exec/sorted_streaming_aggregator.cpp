@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/simd/simd.h"
 #include "column/adaptive_nullable_column.h"
 #include "column/append_with_mask.h"
 #include "column/array_column.h"
@@ -478,6 +479,10 @@ Status SortedStreamingAggregator::_build_group_by_columns(size_t chunk_size, con
         for (size_t i = 0; i < agg_group_by_columns.size(); ++i) {
             agg_group_by_columns[i]->append(*_last_columns[i], 0, 1);
         }
+    }
+
+    if (!SIMD::contain_zero(selector)) {
+        return Status::OK();
     }
 
     for (size_t i = 0; i < agg_group_by_columns.size(); ++i) {

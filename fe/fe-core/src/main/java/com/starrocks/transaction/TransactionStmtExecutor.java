@@ -72,6 +72,7 @@ import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.task.LoadEtlTask;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TLoadJobType;
+import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -127,8 +128,6 @@ public class TransactionStmtExecutor {
             }
         }
 
-        long transactionId = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
-                .getTransactionIDGenerator().getNextTransactionId();
         // Label priority: 1. stmt.getLabel() 2. labelOverride 3. executionId
         String stmtLabel = stmt.getLabel();
         String label;
@@ -144,31 +143,28 @@ public class TransactionStmtExecutor {
         } else {
             label = DebugUtil.printId(context.getExecutionId());
         }
-        TransactionState transactionState = new TransactionState(
-                transactionId,
-                label,
-                null,
-                sourceType,
-                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE,
-                        FrontendOptions.getLocalHostAddress()),
-                context.getExecTimeout() * 1000L);
-
-        transactionState.setPrepareTime(System.currentTimeMillis());
-        transactionState.setComputeResource(context.getCurrentComputeResource());
+        TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
+                TransactionState.TxnSourceType.FE, FrontendOptions.getLocalHostAddress());
+        long timeoutMs = context.getExecTimeout() * 1000L;
+        ComputeResource computeResource = context.getCurrentComputeResource();
         boolean combinedTxnLog = LakeTableHelper.supportCombinedTxnLog(sourceType);
-        transactionState.setUseCombinedTxnLog(combinedTxnLog);
 
-        ExplicitTxnState explicitTxnState = new ExplicitTxnState();
-        explicitTxnState.setTransactionState(transactionState);
-        if (checkLabelConflict) {
-            try {
-                globalTransactionMgr.addTransactionStateWithLabelCheck(transactionId, explicitTxnState);
-            } catch (LabelAlreadyUsedException e) {
-                throw new SemanticException(e.getMessage());
-            }
-        } else {
-            globalTransactionMgr.addTransactionState(transactionId, explicitTxnState);
+        // The id is drawn together with the registration, so that a lake alter job waiting for the explicit
+        // transactions that began before its watershed cannot miss this one (see
+        // GlobalTransactionMgr#getOldestExplicitTransactionBefore).
+        ExplicitTxnState explicitTxnState;
+        try {
+            explicitTxnState = globalTransactionMgr.beginExplicitTransaction(txnId -> {
+                TransactionState state = new TransactionState(txnId, label, null, sourceType, coordinator, timeoutMs);
+                state.setPrepareTime(System.currentTimeMillis());
+                state.setComputeResource(computeResource);
+                state.setUseCombinedTxnLog(combinedTxnLog);
+                return state;
+            }, checkLabelConflict);
+        } catch (LabelAlreadyUsedException e) {
+            throw new SemanticException(e.getMessage());
         }
+        long transactionId = explicitTxnState.getTransactionState().getTransactionId();
 
         context.setTxnId(transactionId);
         context.getState().setOk(0, 0,
@@ -340,6 +336,12 @@ public class TransactionStmtExecutor {
                     failInfos,
                     txnCommitAttachment,
                     timeout * 1000L);
+            // The transaction is COMMITTED: its table list is final, and the database's scan of running transactions
+            // finds it until it is VISIBLE. End the explicit registration now rather than in the finally block, so
+            // that a lake alter job waiting for the explicit transactions below its watershed
+            // (GlobalTransactionMgr#getOldestExplicitTransactionBefore) does not also wait through the publish wait
+            // and the statistics collection below.
+            globalTransactionMgr.clearExplicitTxnState(transactionId);
 
             // Re-fetch transactionState after commit because the COW pattern in DatabaseTransactionMgr
             // replaces the in-memory state with a deep copy, making the original reference stale.
@@ -390,7 +392,7 @@ public class TransactionStmtExecutor {
             LOG.warn("errors when commit txn {}", transactionId, e);
             context.getState().setError(e.getMessage());
         } finally {
-            //clean global explicit transaction state
+            // Clean the global explicit transaction state, if a successful commit has not already done so.
             globalTransactionMgr.clearExplicitTxnState(context.getTxnId());
             context.setTxnId(0);
         }
@@ -461,6 +463,10 @@ public class TransactionStmtExecutor {
                     commitInfos,
                     failInfos,
                     null);
+            // The transaction is ABORTED. End the explicit registration now, as commitStmt does once it has committed,
+            // so that a lake alter job waiting for the explicit transactions below its watershed does not also wait
+            // through the load job records below.
+            globalTransactionMgr.clearExplicitTxnState(transactionId);
 
             for (ExplicitTxnState.ExplicitTxnStateItem item : explicitTxnStateItems) {
                 if (item.getInsertLoadJobId() != -1) {
@@ -476,7 +482,7 @@ public class TransactionStmtExecutor {
             LOG.warn("errors when abort txn", e);
             context.getState().setError(e.getMessage());
         } finally {
-            //clean global explicit transaction state
+            // Clean the global explicit transaction state, if a successful abort has not already done so.
             globalTransactionMgr.clearExplicitTxnState(context.getTxnId());
             context.setTxnId(0);
         }

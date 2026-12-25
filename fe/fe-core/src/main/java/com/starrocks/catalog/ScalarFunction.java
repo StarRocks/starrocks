@@ -324,6 +324,10 @@ public class ScalarFunction extends Function {
         if (!isolationType) {
             props.put(CreateFunctionStmt.ISOLATION_KEY, CreateFunctionStmt.ISOLATION_SHARED);
         }
+        // Not strict is the default; only emit the property when strict.
+        if (isStrict()) {
+            props.put(CreateFunctionStmt.STRICT_KEY, "true");
+        }
         return props;
     }
 
@@ -364,6 +368,9 @@ public class ScalarFunction extends Function {
         // function was created with isolation = "shared".
         properties.put(CreateFunctionStmt.ISOLATION_KEY,
                 isolationType ? CreateFunctionStmt.ISOLATION_ISOLATED : CreateFunctionStmt.ISOLATION_SHARED);
+        if (isStrict()) {
+            properties.put(CreateFunctionStmt.STRICT_KEY, "true");
+        }
         return new Gson().toJson(properties);
     }
 

@@ -852,6 +852,51 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：Arrow Flight SQL サーバーが受け付けるリクエストヘッダーの合計サイズの上限（バイト）。1 つの gRPC リクエストのすべてのヘッダーを合計して数えます。Arrow Flight SQL セッションの最初のリクエストはクライアントの認証情報をヘッダーで運び、ユーザーの所属グループを列挙した JWT はグループ数に応じて大きくなります。Microsoft Entra ID が 1 つのトークンに入れるグループ ID は最大 200 個で、約 10 KB になります。gRPC のデフォルトの 8 KB では認証が始まる前にこのようなリクエストが拒否されるため、デフォルト値は `http_max_header_size` に合わせています。クライアントがより大きなトークンを送る場合は値を大きくしてください。変更後は FE の再起動が必要です。
 - 導入時期：v4.2
 
+### `arrow_flight_ssl_enable`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：No
+- 説明：FE の Arrow Flight SQL サーバーが TLS（`grpc+tls://`）で提供されるかどうか。FE が Arrow Flight SQL のリクエストを他の FE に転送するときも TLS を使用します。`arrow_flight_ssl_cert_file` と `arrow_flight_ssl_key_file` が必要です。これらが存在しない、読み取れない、秘密鍵が証明書と一致しない、または証明書の有効期限が切れているかまだ有効でない場合、FE は起動しません。BE の Arrow Flight サーバーへの接続は対象外で、平文のままです。クラスターのすべての FE で同じ設定を使用する必要があります。変更後は FE の再起動が必要です。
+- 導入時期：-
+
+### `arrow_flight_ssl_cert_file`
+
+- デフォルト：空文字列
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：Arrow Flight SQL サーバーの証明書（チェーン）を含む PEM ファイル。他の FE、およびクエリ結果を取得するクライアントは、FE が公開しているホスト（通常は IP アドレス）で接続するため、証明書はそのホストに対して有効である必要があります。変更後は FE の再起動が必要です。
+- 導入時期：-
+
+### `arrow_flight_ssl_key_file`
+
+- デフォルト：空文字列
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：`arrow_flight_ssl_cert_file` の秘密鍵を含む PEM ファイル。暗号化されておらず、PKCS#8（`-----BEGIN PRIVATE KEY-----`）または PKCS#1（`-----BEGIN RSA PRIVATE KEY-----`）形式である必要があります。変更後は FE の再起動が必要です。
+- 導入時期：-
+
+### `arrow_flight_ssl_ca_cert_file`
+
+- デフォルト：空文字列
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：信頼する CA 証明書を含む PEM ファイル。FE は、接続先の他の FE を検証するためにこれらを使用します。`arrow_flight_ssl_require_client_auth` が `true` の場合、サーバーはクライアント証明書の検証にも使用します。空の場合は、他の FE の検証に JVM のデフォルトのトラストストアが使用されます。ファイルに PEM 証明書が含まれていない場合、FE は起動しません。変更後は FE の再起動が必要です。
+- 導入時期：-
+
+### `arrow_flight_ssl_require_client_auth`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：No
+- 説明：クライアントに、`arrow_flight_ssl_ca_cert_file` 内のいずれかの CA によって署名された証明書の提示を要求するかどうか（相互 TLS）。FE は他の FE に接続するとき、`arrow_flight_ssl_cert_file` を自身のクライアント証明書として提示するため、その証明書はクライアント認証にも有効である必要があります。変更後は FE の再起動が必要です。
+- 導入時期：-
+
 ### `brpc_idle_wait_max_time`
 
 - デフォルト：10000
@@ -1304,6 +1349,18 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：IANA 名で SSL 暗号スイートをホワイトリストに登録するための、正規表現をサポートするコンマ区切りリスト。ホワイトリストとブラックリストの両方が設定されている場合、ブラックリストが優先されます。
 - 導入時期：v4.0
 
+:::product oss enterprise anywhere
+### `ssl_named_groups`
+
+- デフォルト：Empty string
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：FE が MySQL プロトコル接続と HTTPS 接続で受け入れる鍵交換グループのコンマ区切りリスト（例：`secp384r1,secp521r1`）。空の場合はデフォルトのグループが使われます。FE の JVM で有効なグループのうち、有限体（ffdhe）グループ以外を指定でき、設定すると FE は DHE 鍵交換を拒否します。それ以外のグループがリストに含まれている場合、またはサーバー証明書の EC 鍵の曲線がリストに含まれていない場合、FE は起動しません。詳細は [FE ノードの TLS 強化](../../user_privs/tls_hardening.md) を参照してください。
+- 導入時期：-
+
+:::
+
 ### `task_runs_concurrency`
 
 - デフォルト：4
@@ -1697,6 +1754,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 変更可能：Yes
 - 説明：この項目が `false` (デフォルト) に設定されている場合、StarRocks は、バッチ作成された範囲パーティションが標準の時刻単位境界に揃うことを強制します。穴の作成を避けるために、非整列の範囲は拒否されます。この項目を `true` に設定すると、そのアラインメントチェックが無効になり、バッチで部分的な (非標準の) パーティションを作成できるようになります。これにより、ギャップや誤ったパーティション範囲が生成される可能性があります。意図的に部分的なバッチパーティションが必要であり、関連するリスクを受け入れる場合にのみ `true` に設定する必要があります。
 - 導入時期：v3.2.0
+
+### `enable_graceful_leader_transfer`
+
+- デフォルト：true
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：共有なしクラスタの Leader FE がプロセスを再起動せずに降格できるかどうかを指定します。`false` にすると、FE は `FORCE` の有無にかかわらず `ALTER SYSTEM TRANSFER LEADER` を拒否します。その後 Leader FE がリーダーの役割を失うと、そのプロセスは終了します。設定の変更は FE の再起動なしで反映されます。
+- 導入時期：-
 
 ### `enable_internal_sql`
 

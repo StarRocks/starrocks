@@ -142,6 +142,7 @@ import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.InvalidType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.PrimitiveType;
@@ -347,21 +348,31 @@ public class AnalyzerUtils {
     }
 
     public static boolean containsPresignedFunction(ParseNode node) {
-        PresignedFunctionFinder finder = new PresignedFunctionFinder();
+        return containsFunction(node, AnalyzerUtils::isPresignedBuiltin);
+    }
+
+    /** Whether {@code node} calls a function that {@code matcher} accepts, also inside the SQL UDFs it calls. */
+    public static boolean containsFunction(ParseNode node, Predicate<Function> matcher) {
+        FunctionFinder finder = new FunctionFinder(matcher);
         finder.visit(node);
         return finder.found;
     }
 
-    private static class PresignedFunctionFinder extends AstTraverser<Void, Void> {
+    private static class FunctionFinder extends AstTraverser<Void, Void> {
+        private final Predicate<Function> matcher;
         private boolean found;
+
+        FunctionFinder(Predicate<Function> matcher) {
+            this.matcher = matcher;
+        }
 
         @Override
         public Void visitFunctionCall(FunctionCallExpr expr, Void context) {
-            if (isPresignedBuiltin(expr.getFn())) {
+            if (matcher.apply(expr.getFn())) {
                 found = true;
             }
-            // SQL UDF bodies are not expression children; inspect them too so cached plans cannot skip
-            // storage volume authorization or retain stale credentials for nested presign calls.
+            // SQL UDF bodies are not expression children; inspect them too so, for example, cached plans cannot
+            // skip storage volume authorization or retain stale credentials for nested presign calls.
             if (expr.getFn() instanceof SqlFunction sqlFunction
                     && sqlFunction.getAnalyzeExpr() != null) {
                 visit(sqlFunction.getAnalyzeExpr(), context);
@@ -396,6 +407,10 @@ public class AnalyzerUtils {
             return null;
         }
         String displayName = fn.functionName().toUpperCase(Locale.ROOT);
+        if (context.isSyncMvDefinitionContext()) {
+            throw new SemanticException(String.format("Presigned function %s is not allowed in a synchronous " +
+                    "materialized view definition", displayName), node.getPos());
+        }
 
         // The lookup accepts anything that can be cast implicitly; these functions are stricter about it.
         Type targetType = argTypes[1];
@@ -1935,6 +1950,10 @@ public class AnalyzerUtils {
                     PrimitiveType.DECIMAL32 == srcType.getPrimitiveType()) {
                 newType = TypeFactory.createDecimalV3Type(srcType.getPrimitiveType(),
                         srcType.getPrecision(), srcType.getDecimalDigits());
+            } else if (srcType instanceof GeoType) {
+                // A native GEO type carries its semantic descriptor (CRS, edges). Rebuilding it from the
+                // primitive type would drop the descriptor, so keep it as it is.
+                newType = srcType;
             } else {
                 newType = TypeFactory.createType(srcType.getPrimitiveType());
             }

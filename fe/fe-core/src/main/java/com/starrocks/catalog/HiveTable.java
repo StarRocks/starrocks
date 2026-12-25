@@ -52,6 +52,10 @@ import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.connector.hive.HiveUtils;
 import com.starrocks.connector.hive.Partition;
 import com.starrocks.persist.ModifyTableColumnOperationLog;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.HiveTablePB;
+import com.starrocks.persist.proto.TablePB;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.server.CatalogMgr;
@@ -68,6 +72,8 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -79,6 +85,12 @@ import static com.starrocks.server.CatalogMgr.ResourceMappingCatalog.getResource
 import static com.starrocks.server.CatalogMgr.ResourceMappingCatalog.isResourceMappingCatalog;
 
 public class HiveTable extends Table {
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.DATA_FILE_SINK, TableWriteTrait.PIPELINE_SINK, TableWriteTrait.TABLE_SINK_FRAGMENT,
+            TableWriteTrait.HIVE_STYLE_STATIC_PARTITION, TableWriteTrait.EXTERNAL_WRITE_TARGET,
+            TableWriteTrait.CONNECTOR_SINK_OVERWRITE, TableWriteTrait.INTERNAL_CATALOG_UNSUPPORTED,
+            TableWriteTrait.NO_LOAD_TRANSACTION));
+
     public enum HiveTableType {
         VIRTUAL_VIEW,
         EXTERNAL_TABLE,
@@ -143,6 +155,61 @@ public class HiveTable extends Table {
 
     public HiveTable() {
         super(TableType.HIVE);
+    }
+
+    @Override
+    protected void fillProtoVariant(TablePB.Builder builder) {
+        HiveTablePB.Builder hive = HiveTablePB.newBuilder();
+        if (hiveDbName != null) {
+            hive.setHiveDbName(hiveDbName);
+        }
+        if (hiveTableName != null) {
+            hive.setHiveTableName(hiveTableName);
+        }
+        if (resourceName != null) {
+            hive.setResourceName(resourceName);
+        }
+        if (tableLocation != null) {
+            hive.setTableLocation(tableLocation);
+        }
+        if (partColumnNames != null) {
+            hive.addAllPartColumnNames(ProtoLists.nonNullValues(partColumnNames));
+        }
+        if (dataColumnNames != null) {
+            hive.addAllDataColumnNames(ProtoLists.nonNullValues(dataColumnNames));
+        }
+        if (hiveProperties != null) {
+            hive.putAllHiveProperties(ProtoMaps.withoutNullValues(hiveProperties));
+        }
+        if (serdeProperties != null) {
+            hive.putAllSerdeProperties(ProtoMaps.withoutNullValues(serdeProperties));
+        }
+        if (avroSchemaJson != null) {
+            hive.setAvroSchemaJson(avroSchemaJson);
+        }
+        builder.setHive(hive);
+    }
+
+    void fillFromVariantProto(HiveTablePB pb) {
+        if (pb.hasHiveDbName()) {
+            hiveDbName = pb.getHiveDbName();
+        }
+        if (pb.hasHiveTableName()) {
+            hiveTableName = pb.getHiveTableName();
+        }
+        if (pb.hasResourceName()) {
+            resourceName = pb.getResourceName();
+        }
+        if (pb.hasTableLocation()) {
+            tableLocation = pb.getTableLocation();
+        }
+        partColumnNames = Lists.newArrayList(pb.getPartColumnNamesList());
+        dataColumnNames = Lists.newArrayList(pb.getDataColumnNamesList());
+        hiveProperties = Maps.newHashMap(pb.getHivePropertiesMap());
+        serdeProperties = Maps.newHashMap(pb.getSerdePropertiesMap());
+        if (pb.hasAvroSchemaJson()) {
+            avroSchemaJson = pb.getAvroSchemaJson();
+        }
     }
 
     public HiveTable(long id, String name, List<Column> fullSchema, String resourceName, String catalog,
@@ -508,6 +575,39 @@ public class HiveTable extends Table {
         return true;
     }
 
+    // its statistics source reports the conjuncts it counted with
+    @Override
+    public boolean reportsCountedConjuncts() {
+        return true;
+    }
+
+    @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    @Override
+    public boolean recordsPartitionPreimagePieces() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsHistogramStatistics() {
+        return true;
+    }
+
+    // its statistics scans honor the connector_table_analyze_scan_* caps
+    @Override
+    public boolean capsStatisticsScans() {
+        return true;
+    }
+
+    // every partition carries the value of a partition column as it is
+    @Override
+    public boolean isIdentityPartitionColumn(String columnName) {
+        return getPartitionColumnNames().contains(columnName);
+    }
+
     @Override
     public String toString() {
         final StringBuilder sb = new StringBuilder("HiveTable{");
@@ -663,5 +763,10 @@ public class HiveTable extends Table {
     public Set<TableOperation> getSupportedOperations() {
         return Sets.newHashSet(TableOperation.READ, TableOperation.CREATE, TableOperation.INSERT, TableOperation.DROP,
                 TableOperation.ALTER, TableOperation.CREATE_TABLE_LIKE);
+    }
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 }

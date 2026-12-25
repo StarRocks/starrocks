@@ -16,12 +16,15 @@ package com.starrocks.sql.optimizer.operator.operator;
 
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SqlModeHelper;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.type.CharType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.PrimitiveType;
+import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarbinaryType;
@@ -33,7 +36,10 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 public class ConstantOperatorTest {
@@ -569,5 +575,82 @@ public class ConstantOperatorTest {
         Assertions.assertTrue(a.compareTo(ab) < 0);
         // bytes compare unsigned, as in the BE
         Assertions.assertTrue(high.compareTo(a) > 0);
+    }
+
+    @Test
+    public void testCompareStringByCodePoint() {
+        // The BE orders strings by unsigned UTF-8 bytes, which is code point order:
+        // '，' U+FF0C (EF BC 8C) < '😀' U+1F600 (F0 9F 98 80) < '😁' U+1F601 < '𠀀' U+20000 (F0 A0 80 80).
+        // In UTF-16 '😀' is the surrogate pair D83D DE00, which String.compareTo puts below U+FF0C.
+        ConstantOperator comma = ConstantOperator.createVarchar("，");
+        ConstantOperator emoji = ConstantOperator.createVarchar("😀");
+        Assertions.assertTrue(comma.compareTo(emoji) < 0);
+        // CHAR compares the same way, also against VARCHAR
+        Assertions.assertTrue(ConstantOperator.createChar("，").compareTo(emoji) < 0);
+
+        // agrees with unsigned UTF-8 bytes for well-formed strings: the order inside the BMP, BMP against supplementary
+        // characters, the first different character deciding, an equal prefix sorting first, and a NUL after it
+        List<String> values = List.of("", "a", "b", "a\u0000b", "z", "中", "，", "ｚ", "😀", "😁", "𠀀",
+                "\uFFFD", // replacement character
+                "，a", "😀a", "a，", "a😀");
+        for (String x : values) {
+            for (String y : values) {
+                int expected = Integer.signum(Arrays.compareUnsigned(
+                        x.getBytes(StandardCharsets.UTF_8), y.getBytes(StandardCharsets.UTF_8)));
+                Assertions.assertEquals(expected, Integer.signum(
+                        ConstantOperator.createVarchar(x).compareTo(ConstantOperator.createVarchar(y))), x + " vs " + y);
+                // StringLiteral treats a longer string whose next byte is NUL as equal; compare the rest only
+                if (!x.contains("\u0000") && !y.contains("\u0000")) {
+                    Assertions.assertEquals(expected,
+                            Integer.signum(new StringLiteral(x).compareLiteral(new StringLiteral(y))), x + " vs " + y);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testCompareStringIsATotalOrderWithUnpairedSurrogates() {
+        // unpaired surrogates, written as chars to avoid unicode escapes in the source
+        String high = String.valueOf((char) 0xD83D);
+        String low = String.valueOf((char) 0xDE00);
+        List<ConstantOperator> values = List.of(high, low, high + "x", "x" + low, "，", "😀", "a", "")
+                .stream().map(ConstantOperator::createVarchar).toList();
+        for (ConstantOperator x : values) {
+            for (ConstantOperator y : values) {
+                int xy = Integer.signum(x.compareTo(y));
+                Assertions.assertEquals(-xy, Integer.signum(y.compareTo(x)));
+                Assertions.assertEquals(x.equals(y), xy == 0);
+                for (ConstantOperator z : values) {
+                    if (xy <= 0 && y.compareTo(z) <= 0) {
+                        Assertions.assertTrue(x.compareTo(z) <= 0, x + " " + y + " " + z);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testBinaryEqualsAndHashByBytes() {
+        // Two binary constants built from separate arrays with the same bytes are equal and hash alike
+        ConstantOperator a = ConstantOperator.createBinary(new byte[] {0x01, (byte) 0xAB}, VarbinaryType.VARBINARY);
+        ConstantOperator a2 = ConstantOperator.createBinary(new byte[] {0x01, (byte) 0xAB}, VarbinaryType.VARBINARY);
+        ConstantOperator b = ConstantOperator.createBinary(new byte[] {0x01}, VarbinaryType.VARBINARY);
+        ConstantOperator binary = ConstantOperator.createBinary(new byte[] {0x01, (byte) 0xAB},
+                new ScalarType(PrimitiveType.BINARY));
+        Assertions.assertEquals(a, a2);
+        Assertions.assertEquals(a.hashCode(), a2.hashCode());
+        Assertions.assertEquals(1, new HashSet<>(List.of(a, a2)).size());
+        Assertions.assertNotEquals(a, b);
+        Assertions.assertNotEquals(a, binary);
+        // same length, same Arrays.hashCode (992), different bytes
+        ConstantOperator collision1 = ConstantOperator.createBinary(new byte[] {1, 0}, VarbinaryType.VARBINARY);
+        ConstantOperator collision2 = ConstantOperator.createBinary(new byte[] {0, 31}, VarbinaryType.VARBINARY);
+        Assertions.assertEquals(collision1.hashCode(), collision2.hashCode());
+        Assertions.assertNotEquals(collision1, collision2);
+        // a typed NULL is not an empty value
+        Assertions.assertNotEquals(ConstantOperator.createNull(VarbinaryType.VARBINARY),
+                ConstantOperator.createBinary(new byte[0], VarbinaryType.VARBINARY));
+        // other values hash as before
+        Assertions.assertEquals(Objects.hash(7, PrimitiveType.INT, false), ConstantOperator.createInt(7).hashCode());
     }
 }

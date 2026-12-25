@@ -34,7 +34,9 @@
 
 #include "data_sink/tablet/olap_table_sink.h"
 
+#include <algorithm>
 #include <boost/algorithm/string/predicate.hpp>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <sstream>
@@ -50,6 +52,7 @@
 #include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
+#include "column/geo_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
 #include "column/raw_data_visitor.h"
@@ -143,6 +146,7 @@ Status OlapTableSink::init(const TDataSink& t_sink, RuntimeState* state) {
         flat_json_config.to_pb(&_flat_json_config);
         _has_flat_json_config = true;
     }
+    _enable_tablet_write_log = table_sink.__isset.enable_tablet_write_log && table_sink.enable_tablet_write_log;
     _enable_lake_per_partition_coordinator_txn_log = table_sink.enable_lake_per_partition_coordinator_txn_log;
     _keys_type = table_sink.keys_type;
     if (table_sink.__isset.null_expr_in_auto_increment) {
@@ -351,6 +355,10 @@ Status OlapTableSink::prepare(RuntimeState* state) {
         case TYPE_DECIMALV2:
             _max_decimalv2_val[i].to_max_decimal(slot->type().precision, slot->type().scale);
             _min_decimalv2_val[i].to_min_decimal(slot->type().precision, slot->type().scale);
+            break;
+        case TYPE_GEOGRAPHY:
+        case TYPE_GEOMETRY:
+            _geo_slot_indexes.push_back(i);
             break;
         case TYPE_CHAR:
         case TYPE_VARCHAR:
@@ -895,6 +903,12 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 if (!_output_expr_ctxs.empty()) {
                     chunk = _output_chunk.get();
                 }
+            } else if (_first_sink != nullptr) {
+                // The first sink converted the chunk: into its output chunk when the plan has output exprs, else in
+                // place, with the same tuple.
+                if (!_output_expr_ctxs.empty()) {
+                    chunk = _first_sink->_output_chunk.get();
+                }
             } else if (!_output_expr_ctxs.empty()) {
                 _output_chunk = std::make_unique<Chunk>();
                 for (size_t i = 0; i < _output_expr_ctxs.size(); ++i) {
@@ -922,16 +936,40 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
         }
 
         if (!resend) {
-            {
-                SCOPED_TIMER(_ts_profile->alloc_auto_increment_timer);
-                RETURN_IF_ERROR(_fill_auto_increment_id(chunk));
+            if (_first_sink != nullptr) {
+                // The first sink validated this chunk and changed it: it unwrapped the NOT NULL slots, filled the
+                // auto-increment ids, and cut and padded the CHAR values. Checking it again would admit rows the first
+                // sink rejected. Take the rows the first sink loads instead: the partition this sink writes replaces
+                // one of the first sink's, and must not take a row that one does not.
+                if (_flexible_partial_update) {
+                    // Not a check, and the chunk stays as it is: the node channels and the padding of this sink read
+                    // the column sets of the rows (see _flexible_slots_of_rows()). No double write runs a flexible
+                    // partial update today.
+                    RETURN_IF_ERROR(_resolve_flexible_column_sets(chunk));
+                }
+                _validate_selection = _first_sink->_validate_selection;
+                // Find partitions by the CHAR values the first sink routed by. Its padding has since replaced them in
+                // the chunk, and cut each value longer than its column, which passes when the length check is off.
+                for (const auto& [slot_id, column] : _first_sink->_routed_char_columns) {
+                    DCHECK_EQ(column->size(), num_rows);
+                    // By value: the chunk still registers the column's address, maybe at the index of a freed column
+                    // that had the same address, which the lvalue overload DCHECKs. The chunk takes its own copy, and
+                    // the first sink's column stays as the first sink kept it.
+                    chunk->update_column(ColumnPtr(column), slot_id);
+                }
+            } else {
+                {
+                    SCOPED_TIMER(_ts_profile->alloc_auto_increment_timer);
+                    RETURN_IF_ERROR(_fill_auto_increment_id(chunk));
+                }
+                SCOPED_RAW_TIMER(&_validate_data_ns);
+                if (_flexible_partial_update) {
+                    RETURN_IF_ERROR(_resolve_flexible_column_sets(chunk));
+                }
+                _validate_selection.assign(num_rows, VALID_SEL_OK);
+                _validate_data(state, chunk, config::enable_check_char_bytes_after_nul);
+                _cut_char_values_at_nul(chunk);
             }
-            SCOPED_RAW_TIMER(&_validate_data_ns);
-            if (_flexible_partial_update) {
-                RETURN_IF_ERROR(_resolve_flexible_column_sets(chunk));
-            }
-            _validate_selection.assign(num_rows, VALID_SEL_OK);
-            _validate_data(state, chunk);
         }
         DCHECK_EQ(_validate_selection.size(), num_rows);
         {
@@ -1015,6 +1053,10 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
             }
             // Note: must padding char column after find_tablets.
             _padding_char_column(chunk);
+            if (_first_sink != nullptr) {
+                // Bucket the rows by the stored values (see the declaration).
+                _hash_stored_char_values(chunk);
+            }
 
             // Arrange selection_idx by merging _validate_selection
             // If chunk num_rows is 6
@@ -1027,6 +1069,10 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 selected_size += (_validate_selection[i] & 0x1);
             }
             _validate_select_idx.resize(selected_size);
+            if (!_geo_slot_indexes.empty() && selected_size != 0) {
+                SCOPED_RAW_TIMER(&_validate_data_ns);
+                RETURN_IF_ERROR(_validate_geo_data(*chunk));
+            }
 
             if (!_ignore_out_of_partition) {
                 if (num_rows_after_validate - _validate_select_idx.size() > 0) {
@@ -1053,16 +1099,21 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 }
             }
             _number_output_rows += _validate_select_idx.size();
-            state->update_num_rows_load_sink(_validate_select_idx.size());
+            // The later sinks of a double write load the rows of the first again: only the first counts them.
+            if (_first_sink == nullptr) {
+                state->update_num_rows_load_sink(_validate_select_idx.size());
+            }
         }
     }
     // update incrementally so that FE can get the progress.
     // the real 'num_rows_load_total' will be set when sink being closed.
     _number_input_rows += num_rows;
-    state->update_num_bytes_load_sink(serialize_size);
-    auto* metrics = StreamLoadMetrics::instance();
-    metrics->load_rows_total.increment(num_rows);
-    metrics->load_bytes_total.increment(serialize_size);
+    if (_first_sink == nullptr) {
+        state->update_num_bytes_load_sink(serialize_size);
+        auto* metrics = StreamLoadMetrics::instance();
+        metrics->load_rows_total.increment(num_rows);
+        metrics->load_bytes_total.increment(serialize_size);
+    }
 
     SCOPED_TIMER(_ts_profile->send_data_timer);
     return _tablet_sink_sender->send_chunk(_schema.get(), _partitions, _record_hashes, _validate_select_idx,
@@ -1229,7 +1280,9 @@ Status OlapTableSink::close_wait(RuntimeState* state, Status close_status) {
     _span->SetAttribute("input_rows", _number_input_rows);
     _span->SetAttribute("output_rows", _number_output_rows);
 
-    if (_ts_profile != nullptr) {
+    // The sinks of a double write share a profile. Keep the row counts and times of the first: the later ones neither
+    // convert nor validate a chunk, and count no filtered row.
+    if (_ts_profile != nullptr && _first_sink == nullptr) {
         COUNTER_SET(_ts_profile->input_rows_counter, _number_input_rows);
         COUNTER_SET(_ts_profile->output_rows_counter, _number_output_rows);
         COUNTER_SET(_ts_profile->filtered_rows_counter, _number_filtered_rows);
@@ -1283,14 +1336,18 @@ Status OlapTableSink::_prepare_flexible_validation() {
     }
     const auto& slots = _output_tuple_desc->slots();
     _omittable_slots.assign(slots.size(), 0);
+    _flexible_key_slots.assign(slots.size(), 0);
+    _flexible_always_slots.assign(slots.size(), 0);
     _cset_slot_id = -1;
     for (size_t i = 0; i < slots.size(); ++i) {
         const SlotDescriptor* slot = slots[i];
         const std::string_view name = slot->col_name();
+        const bool is_key = key_columns.count(std::string(strip_shadow_column_prefix(name))) > 0;
+        _flexible_key_slots[i] = is_key ? 1 : 0;
+        _flexible_always_slots[i] = is_key || name == LOAD_CSET_COLUMN || name == "__op";
         if (name == LOAD_CSET_COLUMN) {
             _cset_slot_id = slot->id();
-        } else if (name != "__op" && !slot->is_nullable() &&
-                   key_columns.count(std::string(strip_shadow_column_prefix(name))) == 0) {
+        } else if (name != "__op" && !slot->is_nullable() && !is_key) {
             _omittable_slots[i] = 1;
         }
     }
@@ -1351,7 +1408,32 @@ Status OlapTableSink::_resolve_flexible_column_sets(Chunk* chunk) {
         }
         _row_column_sets[r] = static_cast<uint16_t>(set_id);
     }
+    _flexible_slots_of_rows(nullptr, 0, num_rows, &_flexible_chunk_slots);
     return Status::OK();
+}
+
+void OlapTableSink::_flexible_slots_of_rows(const uint32_t* indexes, uint32_t from, uint32_t size,
+                                            std::vector<uint8_t>* slots) const {
+    const size_t num_slots = _output_tuple_desc->slots().size();
+    *slots = _flexible_always_slots;
+    _flexible_seen_sets.resize(_num_resolved_csets, 0);
+    _flexible_seen_set_ids.clear();
+    for (uint32_t i = 0; i < size; ++i) {
+        const uint32_t row = indexes != nullptr ? indexes[from + i] : from + i;
+        const uint16_t set_id = _row_column_sets[row];
+        if (_flexible_seen_sets[set_id]) {
+            continue;
+        }
+        _flexible_seen_sets[set_id] = 1;
+        _flexible_seen_set_ids.push_back(set_id);
+        const uint8_t* covers = _cset_covers.data() + set_id * num_slots;
+        for (size_t s = 0; s < num_slots; ++s) {
+            (*slots)[s] |= covers[s];
+        }
+    }
+    for (const uint16_t set_id : _flexible_seen_set_ids) {
+        _flexible_seen_sets[set_id] = 0;
+    }
 }
 
 void OlapTableSink::_print_varchar_error_msg(RuntimeState* state, const Slice& str, SlotDescriptor* desc, Chunk* chunk,
@@ -1426,10 +1508,46 @@ void OlapTableSink::_validate_decimal(RuntimeState* state, Chunk* chunk, Column*
     }
 }
 
+Status OlapTableSink::_validate_geo_data(const Chunk& chunk) const {
+    for (size_t i : _geo_slot_indexes) {
+        const auto* slot = _output_tuple_desc->slots()[i];
+        const auto* column = chunk.get_column_raw_ptr_by_slot_id(slot->id());
+        const auto* geo = down_cast<const GeoColumn*>(ColumnHelper::get_data_column(column));
+        const auto validate_row = [&](size_t row) -> Status {
+            Status status = geo->validate_wkb(row);
+            if (!status.ok()) {
+                return Status::InvalidArgument(
+                        strings::Substitute("Invalid WKB in GEO column '$0': $1", slot->col_name(), status.message()));
+            }
+            return Status::OK();
+        };
+        if (column->has_null()) {
+            const auto* nullable = down_cast<const NullableColumn*>(column);
+            const auto* nulls = nullable->immutable_null_column_data().data();
+            for (const auto row : _validate_select_idx) {
+                if (!nulls[row]) {
+                    RETURN_IF_ERROR(validate_row(row));
+                }
+            }
+        } else {
+            for (const auto row : _validate_select_idx) {
+                RETURN_IF_ERROR(validate_row(row));
+            }
+        }
+    }
+    return Status::OK();
+}
+
 /// TODO: recursively validate columns for nested columns, including array, map, struct
-void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk) {
+void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk, bool check_char_bytes_after_nul) {
     size_t num_rows = chunk->num_rows();
+    const size_t num_slots = _output_tuple_desc->slots().size();
     for (int i = 0; i < _output_tuple_desc->slots().size(); ++i) {
+        // Flexible partial update: no row of the chunk declares the slot's column, so every cell is a placeholder
+        // that no node channel sends (see _flexible_chunk_slots), and none of the checks below applies to it.
+        if (_flexible_partial_update && !_flexible_chunk_slots.empty() && !_flexible_chunk_slots[i]) {
+            continue;
+        }
         SlotDescriptor* desc = _output_tuple_desc->slots()[i];
         auto& column_ptr = chunk->get_column_by_slot_id(desc->id());
 
@@ -1492,7 +1610,6 @@ void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk) {
                 // gets its default). Only a NULL the row names fails it. The unwrap below leaves the type's
                 // default value in the placeholder's cell.
                 const bool omittable = _flexible_partial_update && _omittable_slots[i];
-                const size_t num_slots = _output_tuple_desc->slots().size();
                 NullData& nulls = nullable->null_column_data();
                 for (size_t j = 0; j < num_rows; ++j) {
                     if (nulls[j] && _validate_selection[j] != VALID_SEL_FAILED) {
@@ -1530,27 +1647,93 @@ void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk) {
             }
         }
 
+        if (_flexible_partial_update) {
+            if (_flexible_key_slots[i]) {
+                // A row without its key cannot be applied. A key taken from the JSON key of its name is NULL when the
+                // row omits that key, which fails above. A key a columns mapping computes is in the row's set only when
+                // the row carries every key the mapping reads; otherwise its value, computed from the placeholders of
+                // the missing keys, would route the row to some other key.
+                for (size_t j = 0; j < num_rows; ++j) {
+                    if (_validate_selection[j] != VALID_SEL_FAILED &&
+                        !_cset_covers[_row_column_sets[j] * num_slots + i]) {
+                        _validate_selection[j] = VALID_SEL_FAILED;
+                        std::stringstream ss;
+                        ss << "No value for key column '" << desc->col_name()
+                           << "': the row lacks a key that its columns mapping reads";
+#if BE_TEST
+                        LOG(INFO) << ss.str();
+#else
+                        if (!state->has_reached_max_error_msg_num()) {
+                            LoadPathStateHelper::append_error_msg_to_file(state, chunk->debug_row(j), ss.str());
+                        }
+#endif
+                        if (state->enable_log_rejected_record()) {
+                            LoadPathStateHelper::append_rejected_record_to_file(state, chunk->rebuild_csv_row(j, ","),
+                                                                                ss.str(), "");
+                        }
+                    }
+                }
+            } else {
+                // The tablet writers never apply a cell of a column the row's set leaves out, so no check below applies
+                // to it either. For a column taken from a JSON key it is the NULL placeholder, skipped above; for a
+                // column a columns mapping computes it is the value computed from the placeholders of the keys the row
+                // omits, which may not fit the column.
+                for (size_t j = 0; j < num_rows; ++j) {
+                    if (_validate_selection[j] == VALID_SEL_OK && !_cset_covers[_row_column_sets[j] * num_slots + i]) {
+                        _validate_selection[j] = VALID_SEL_OK_AND_NULL;
+                    }
+                }
+            }
+        }
+
         Column* column = chunk->get_column_raw_ptr_by_slot_id(desc->id());
         switch (desc->type().type) {
         case TYPE_CHAR:
         case TYPE_VARCHAR:
         case TYPE_VARBINARY: {
-            if (!config::enable_check_string_lengths) {
-                continue;
+            if (config::enable_check_string_lengths) {
+                uint32_t len = desc->type().len;
+                Column* data_column = ColumnHelper::get_data_column(column);
+                auto* binary = down_cast<BinaryColumn*>(data_column);
+                Offsets& offset = binary->get_offset();
+                for (size_t j = 0; j < num_rows; ++j) {
+                    if (_validate_selection[j] == VALID_SEL_OK) {
+                        if (offset[j + 1] - offset[j] > len) {
+                            _validate_selection[j] = VALID_SEL_FAILED;
+                            _print_varchar_error_msg(state, binary->get_slice(j), desc, chunk, j);
+                            if (state->enable_log_rejected_record()) {
+                                std::string error_msg = strings::Substitute(
+                                        "String (length=$0) is too long. The max length of '$1' is $2",
+                                        binary->get_slice(j).size, desc->col_name(), desc->type().len);
+                                LoadPathStateHelper::append_rejected_record_to_file(
+                                        state, chunk->rebuild_csv_row(j, ","), error_msg, "");
+                            }
+                        }
+                    }
+                }
             }
-            uint32_t len = desc->type().len;
-            Column* data_column = ColumnHelper::get_data_column(column);
-            auto* binary = down_cast<BinaryColumn*>(data_column);
-            Offsets& offset = binary->get_offset();
-            for (size_t j = 0; j < num_rows; ++j) {
-                if (_validate_selection[j] == VALID_SEL_OK) {
-                    if (offset[j + 1] - offset[j] > len) {
+            // Every reader of a CHAR column returns its value cut at the first NUL. A value with other bytes after
+            // that NUL would lose them, so the row fails instead. Runs after the length check, which keeps its
+            // message for a value that fails both, and checks only rows still OK: never a NULL cell, nor the cell of
+            // a column that a flexible partial update row omits.
+            if (check_char_bytes_after_nul && desc->type().type == TYPE_CHAR) {
+                const auto* binary = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(column));
+                for (size_t j = 0; j < num_rows; ++j) {
+                    if (_validate_selection[j] == VALID_SEL_OK && has_bytes_after_nul(binary->get_slice(j))) {
                         _validate_selection[j] = VALID_SEL_FAILED;
-                        _print_varchar_error_msg(state, binary->get_slice(j), desc, chunk, j);
+                        std::string error_msg = strings::Substitute(
+                                "CHAR value has non-NUL bytes after a NUL byte. Column: '$0'. Set BE config "
+                                "enable_check_char_bytes_after_nul to false to keep the bytes before the first NUL "
+                                "instead.",
+                                desc->col_name());
+#if BE_TEST
+                        LOG(INFO) << error_msg;
+#else
+                        if (!state->has_reached_max_error_msg_num()) {
+                            LoadPathStateHelper::append_error_msg_to_file(state, chunk->debug_row(j), error_msg);
+                        }
+#endif
                         if (state->enable_log_rejected_record()) {
-                            std::string error_msg =
-                                    strings::Substitute("String (length=$0) is too long. The max length of '$1' is $2",
-                                                        binary->get_slice(j).size, desc->col_name(), desc->type().len);
                             LoadPathStateHelper::append_rejected_record_to_file(state, chunk->rebuild_csv_row(j, ","),
                                                                                 error_msg, "");
                         }
@@ -1637,10 +1820,99 @@ void pad_char_values(const Offsets& offset, const Bytes& bytes, uint32_t len, si
 }
 } // namespace
 
+size_t first_nul_offset(const Slice& value) {
+    // The data pointer of an empty slice may be null.
+    if (value.size == 0) {
+        return 0;
+    }
+    const void* nul = memchr(value.data, '\0', value.size);
+    return nul == nullptr ? value.size : static_cast<const char*>(nul) - value.data;
+}
+
+bool has_bytes_after_nul(const Slice& value) {
+    const size_t nul = first_nul_offset(value);
+    return nul + 1 < value.size &&
+           SIMD::contains_nonzero_bit(reinterpret_cast<const uint8_t*>(value.data) + nul + 1, value.size - nul - 1);
+}
+
+ColumnPtr cut_char_values_at_nul(const ColumnPtr& column) {
+    DCHECK(!column->is_constant());
+    const BinaryColumn* binary = ColumnHelper::get_binary_column(column.get());
+    const size_t num_rows = binary->size();
+    // The values sit back to back in [offsets[0], offsets[num_rows]), so one scan covers all of them.
+    const auto& offsets = binary->get_offset();
+    const size_t num_bytes = offsets[num_rows] - offsets[0];
+    if (num_bytes == 0 || memchr(binary->get_string_begin() + offsets[0], '\0', num_bytes) == nullptr) {
+        return column;
+    }
+
+    // Reserve the offsets only: the raw bytes can be far more than the cut ones, and include rejected rows.
+    auto cut = BinaryColumn::create();
+    cut->reserve(num_rows);
+    for (size_t row = 0; row < num_rows; ++row) {
+        Slice value = binary->get_slice(row);
+        value.size = first_nul_offset(value);
+        cut->append(value);
+    }
+    if (column->is_nullable()) {
+        return NullableColumn::create(std::move(cut), down_cast<const NullableColumn*>(column.get())->null_column());
+    }
+    return cut;
+}
+
+void OlapTableSink::_cut_char_values_at_nul(Chunk* chunk) {
+    const bool all_slots = !_flexible_partial_update || _flexible_chunk_slots.empty();
+    const auto& slots = _output_tuple_desc->slots();
+    for (size_t slot_index = 0; slot_index < slots.size(); ++slot_index) {
+        SlotDescriptor* desc = slots[slot_index];
+        if (desc->type().type == TYPE_CHAR && (all_slots || _flexible_chunk_slots[slot_index])) {
+            const ColumnPtr& column = chunk->get_column_by_slot_id(desc->id());
+            ColumnPtr cut = cut_char_values_at_nul(column);
+            if (cut.get() != column.get()) {
+                chunk->update_column(std::move(cut), desc->id());
+            }
+        }
+    }
+}
+
+void OlapTableSink::_hash_stored_char_values(const Chunk* chunk) {
+    // With the length check (fixed at startup), each accepted value fits, so the rows hash as they were routed.
+    if (config::enable_check_string_lengths) {
+        return;
+    }
+    if (!_vectorized_partition->is_hash_distribution()) {
+        return;
+    }
+    const auto& slots = _vectorized_partition->distribution_slot_descs();
+    if (std::none_of(slots.begin(), slots.end(),
+                     [](const SlotDescriptor* slot) { return slot->type().type == TYPE_CHAR; })) {
+        return;
+    }
+    const size_t num_rows = chunk->num_rows();
+    _record_hashes.assign(num_rows, 0);
+    // In the order of the distribution columns, as OlapTablePartitionParam::_compute_hashes chains them.
+    for (const SlotDescriptor* slot : slots) {
+        ColumnPtr column = chunk->get_column_by_slot_id(slot->id());
+        if (slot->type().type == TYPE_CHAR) {
+            column = cut_char_values_at_nul(column);
+        }
+        column->crc32_hash(_record_hashes.data(), 0, num_rows);
+    }
+}
+
 void OlapTableSink::_padding_char_column(Chunk* chunk) {
     size_t num_rows = chunk->num_rows();
-    for (auto desc : _output_tuple_desc->slots()) {
-        if (desc->type().type == TYPE_CHAR) {
+    // Flexible partial update: a CHAR column that no row of the chunk declares holds only the placeholders of
+    // the rows that omit it, which no node channel sends (see _flexible_chunk_slots), so it needs no padding.
+    // Padding allocates num_rows * len bytes for every such column of a wide table.
+    const bool all_slots = !_flexible_partial_update || _flexible_chunk_slots.empty();
+    if (_keeps_routed_char_columns) {
+        _routed_char_columns.clear();
+    }
+    const auto& slots = _output_tuple_desc->slots();
+    for (size_t slot_index = 0; slot_index < slots.size(); ++slot_index) {
+        SlotDescriptor* desc = slots[slot_index];
+        if (desc->type().type == TYPE_CHAR && (all_slots || _flexible_chunk_slots[slot_index])) {
             Column* column = chunk->get_column_raw_ptr_by_slot_id(desc->id());
             Column* data_column = ColumnHelper::get_data_column(column);
             auto* binary = down_cast<BinaryColumn*>(data_column);
@@ -1666,6 +1938,9 @@ void OlapTableSink::_padding_char_column(Chunk* chunk) {
                 new_offset.set(j, static_cast<uint64_t>(len) * j);
             }
 
+            if (_keeps_routed_char_columns) {
+                _routed_char_columns.emplace_back(desc->id(), chunk->get_column_by_slot_id(desc->id()));
+            }
             if (desc->is_nullable()) {
                 auto* nullable_column = down_cast<NullableColumn*>(column);
                 auto new_column = NullableColumn::create(std::move(new_binary), nullable_column->null_column());

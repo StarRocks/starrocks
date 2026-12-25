@@ -29,6 +29,21 @@ on:
       - "branch-[0-9]+.[0-9]+.[0-9]+"
     types:
       - closed
+  # By hand: the promotion of the AWS image of a pull request that was merged into a three-digit branch, when the run of its merge did not
+  # do it (a pull request merged before thirdparty-update-image-aws existed, or whose run failed). Only that job runs: the others need the
+  # pull request of the event.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "number of the merged PR whose image <branch>-<pr> is promoted"
+        required: true
+      branch:
+        description: "the three-digit branch the PR was merged into (branch-X.Y.Z)"
+        required: true
+      dry_run:
+        description: "only read and say what would be done"
+        type: boolean
+        default: true
 
 permissions:
   pull-requests: write
@@ -46,7 +61,7 @@ jobs:
   # which never runs for a three-digit base: PRs merged to branch-4.0.18 got no version label
   # (28 of them in 4.0.16..4.1.7, labelled by hand on 2026-11-17). Same steps as there.
   version_label:
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     if: github.event.pull_request.merged == true
     steps:
       - name: prepare version label
@@ -71,7 +86,7 @@ jobs:
   # and is labelled X.Y.(Z+1); this patch-branch copy means users get it in X.Y.Z, so the
   # branch-X.Y PR's label is lowered (ci-tool scripts/reconcile-version-label.py).
   reconcile-version-label:
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     if: github.event.pull_request.merged == true
     # Label accuracy is not worth a red pipeline on a PR that is already merged.
     continue-on-error: true
@@ -138,7 +153,10 @@ jobs:
     needs: thirdparty-filter
     runs-on: [self-hosted, normal]
     name: Thirdparty Update Image
-    if: github.event.pull_request.merged == true && needs.thirdparty-filter.outputs.thirdparty == 'true'
+    # off: the pipelines of the active three-digit branches (branch-4.2.2, branch-4.1.10) run on AWS, whose image is in ECR and promoted by
+    # thirdparty-update-image-aws below; this one renamed the image in the Aliyun registry on an Aliyun runner, which is going. Its first step
+    # also started StarRocks-Dev-Env-Image on the Aliyun Jenkins (Docker Hub); see ci-merged.yml.
+    if: false && (github.event.pull_request.merged == true && needs.thirdparty-filter.outputs.thirdparty == 'true')
     env:
       PR_NUMBER: ${{ github.event.number }}
       BRANCH: ${{ github.base_ref }}
@@ -170,3 +188,74 @@ jobs:
         if: always()
         run: |
           rm -rf ${{ github.workspace }}/*
+
+  # The AWS side of thirdparty-update-image, as CelerData/celerdata-enterprise has it: the image of the pull request that was built on AWS
+  # (<branch>-<pr> in ECR) becomes the latest image of the branch (<branch> for a three-digit branch), as promote-image of
+  # ci-merged-aws.yml does for a push to main, and the multi-arch build is started on the Jenkins of AWS. promote-image.sh and
+  # trigger-dev-env-image.sh (ci-tool cloud/aws/lib) take the role of the promotion (qa-ci-image-promoter) with the OIDC token of this run,
+  # so the job needs id-token: write. The trust of the role lets through only this workflow of main for a pull_request_target run (qa-infra
+  # ci_image_promoter.tf), and the file of that event is the one of the default branch. This job never checks out the code of the pull
+  # request: what runs is the checkout of the host (ci-tool) and nothing of the pull request.
+  # A dry run (the scripts read and say what they would do) until the repository variable THREE_DIGIT_PROMOTE_DRY_RUN is "false"; by hand
+  # it is the input dry_run. While the pipelines of the three-digit branches run on Aliyun the PR image is not in ECR and the job stops at
+  # "not in ECR": in a dry run that does not fail the merge (continue-on-error). thirdparty-update-image above still renames the Aliyun image.
+  thirdparty-update-image-aws:
+    needs: thirdparty-filter
+    runs-on: [self-hosted, aws-light]
+    name: Thirdparty Update Image (AWS)
+    timeout-minutes: 15
+    continue-on-error: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) || (github.event_name != 'workflow_dispatch' && vars.THREE_DIGIT_PROMOTE_DRY_RUN != 'false') }}
+    if: >-
+      !cancelled() && github.repository == 'StarRocks/starrocks' && (github.event_name == 'workflow_dispatch' ||
+      (needs.thirdparty-filter.result == 'success' && github.event.pull_request.merged == true && needs.thirdparty-filter.outputs.thirdparty == 'true'))
+    # one promotion at a time per branch, in the order of the merges: the later merge must not be overwritten by an earlier one
+    concurrency:
+      group: promote-aws-${{ inputs.branch || github.base_ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    env:
+      REPO: ${{ github.repository }}
+      BRANCH: ${{ inputs.branch || github.base_ref }}
+      PR_NUMBER: ${{ inputs.pr || github.event.number }}
+      GH_TOKEN: ${{ github.token }}
+      PROMOTE_ROLE_ARN: arn:aws:iam::878250098076:role/qa-ci-image-promoter
+      PROMOTE_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || (vars.THREE_DIGIT_PROMOTE_DRY_RUN != 'false' && 'true' || 'false') }}
+      TRIGGER_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || (vars.THREE_DIGIT_PROMOTE_DRY_RUN != 'false' && 'true' || 'false') }}
+    steps:
+      # by hand only a three-digit branch; promote-image.sh checks that the pull request was merged into it
+      - name: A three-digit branch
+        if: github.event_name == 'workflow_dispatch'
+        run: '[[ "${BRANCH}" =~ ^branch-[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::${BRANCH} is not a three-digit branch (branch-X.Y.Z)"; exit 1; }'
+
+      # the distros the PR built (the thirdparty-update matrix of the pipeline of that branch): promoting one that was not built stops at
+      # "not in ECR". ubuntu always; rocky9 replaces centos7 from 4.2 onward (CentOS 7 EOL), as in thirdparty-filter above.
+      - name: Decide distros by version
+        id: distro
+        run: |
+          ver=${BRANCH#branch-}; major=${ver%%.*}; rest=${ver#*.}; minor=${rest%%.*}
+          if (( major > 4 || (major == 4 && minor >= 2) )); then
+            echo "centos7=false" >> $GITHUB_OUTPUT; echo "rocky9=true" >> $GITHUB_OUTPUT
+          else
+            echo "centos7=true" >> $GITHUB_OUTPUT; echo "rocky9=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: update image - ubuntu
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh promote-image "$BRANCH" "$PR_NUMBER" ubuntu
+
+      - name: update image - centos7
+        if: steps.distro.outputs.centos7 == 'true'
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh promote-image "$BRANCH" "$PR_NUMBER" centos7
+
+      - name: update image - rocky9
+        if: steps.distro.outputs.rocky9 == 'true'
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh promote-image "$BRANCH" "$PR_NUMBER" rocky9
+
+      # started, not waited for; the Jenkins job of AWS (StarRocks-Dev-Env-Image) builds amd64 and arm64 and replaces the amd64-only image
+      # the re-tag left
+      - name: build the multi-arch image
+        env:
+          OS_PLATFORM: ubuntu${{ steps.distro.outputs.centos7 == 'true' && ',centos7' || '' }}${{ steps.distro.outputs.rocky9 == 'true' && ',rocky9' || '' }}
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh trigger-dev-env-image "$BRANCH" "$OS_PLATFORM"

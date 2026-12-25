@@ -46,7 +46,21 @@ STARCACHE_SOURCE="starcache"
 STARCACHE_MD5SUM="33feda524ae1c47f2828f09da77e98e6"
 
 # pprof
-PPROF_DOWNLOAD="https://github.com/StarRocks/pprof/releases/download/release%2F20261120/pprof-linux-amd64"
+PPROF_DOWNLOAD="https://github.com/StarRocks/pprof/releases/download/release%2F20261217/pprof-linux-amd64"
 PPROF_NAME="pprof"
 PPROF_SOURCE="pprof"
-PPROF_MD5SUM="3a5d99f3efe82a2a1e83824701888ed4"
+PPROF_MD5SUM="35064a4d48c2b248a542e0cb860df0ae"
+
+# Lance native SDK (independently built and tested).
+LANCE_DOWNLOAD="https://github.com/StarRocks/starrocks-thirdparties/releases/download/lance-ffi-0.1.2/lance-ffi-0.1.2-centos7-x86_64.tar.gz"
+LANCE_NAME="lance-ffi-0.1.2-centos7-x86_64.tar.gz"
+LANCE_SOURCE="lance-ffi-0.1.2-centos7-x86_64"
+LANCE_MD5SUM="1a5a5123cefd0730378481c5e57d7cc1"
+LANCE_SHA256="381a217c5252a15ab47bef503e6a709618f4e2ce2340bfa1f23ebed5084d1692"
+
+# Wasmtime C API (official prebuilt static library), for WebAssembly UDFs.
+WASMTIME_DOWNLOAD="https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.0/wasmtime-v52.0.0-x86_64-linux-c-api.tar.xz"
+WASMTIME_NAME="wasmtime-v52.0.0-x86_64-linux-c-api.tar.xz"
+WASMTIME_SOURCE="wasmtime-v52.0.0-x86_64-linux-c-api"
+WASMTIME_MD5SUM="06af6504385ccea55fe74d6d13157eb3"
+WASMTIME_SHA256="74a2b6c8291dc09c832c168bf32361a132ce69311cef3f3fcad23bca689d8d88"

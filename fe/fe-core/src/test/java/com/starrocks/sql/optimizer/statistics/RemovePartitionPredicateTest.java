@@ -18,11 +18,13 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
+import com.starrocks.connector.delta.DeltaLakeMetadata;
 import com.starrocks.connector.metastore.MetastoreTable;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalDeltaLakeScanOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalDeltaLakeScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -46,8 +48,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-// The decision to drop partition conjuncts from a Delta Lake scan's selectivity follows the scan's own statistics,
-// and only conjuncts the kernel scan prunes files with are dropped.
+// The conjuncts dropped from a Delta Lake scan's selectivity are those its statistics report as applied: the Delta
+// source accepts the partition conjuncts the kernel keeps whole partitions with and the data comparisons it
+// interpolates by file min/max, and the scan drops exactly those.
 public class RemovePartitionPredicateTest {
     private static final Statistics TABLE_METADATA =
             Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA).build();
@@ -96,6 +99,12 @@ public class RemovePartitionPredicateTest {
         return new LogicalDeltaLakeScanOperator(table, refToColumn, columnToRef, Operator.DEFAULT_LIMIT, predicate);
     }
 
+    // statistics from the planned files, reporting what the Delta source accepts
+    private Statistics delta(ScalarOperator predicate) {
+        return Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                .setAppliedConjuncts(DeltaLakeMetadata.acceptedConjuncts(table, predicate)).build();
+    }
+
     private ScalarOperator remove(ScalarOperator predicate, Statistics statistics) {
         return calculator.removePartitionPredicate(predicate, scan(predicate), statistics);
     }
@@ -115,31 +124,34 @@ public class RemovePartitionPredicateTest {
         ScalarOperator regionEq = eq(region, ConstantOperator.createVarchar("us"));
         ScalarOperator idEq = eq(id, ConstantOperator.createInt(1));
 
-        Assertions.assertEquals(ConstantOperator.TRUE,
-                remove(Utils.compoundAnd(dtEq, dtRange, dtIn, regionEq), TABLE_METADATA));
-        Assertions.assertEquals(idEq, remove(Utils.compoundAnd(dtEq, idEq), TABLE_METADATA));
+        ScalarOperator partitionOnly = Utils.compoundAnd(dtEq, dtRange, dtIn, regionEq);
+        Assertions.assertEquals(ConstantOperator.TRUE, remove(partitionOnly, delta(partitionOnly)));
+        // a data comparison is interpolated by file min/max; an IN on a data column is not
+        ScalarOperator idIn = new InPredicateOperator(false, id, ConstantOperator.createInt(1),
+                ConstantOperator.createInt(2));
+        ScalarOperator withData = Utils.compoundAnd(dtEq, idEq, idIn);
+        Assertions.assertEquals(idIn, remove(withData, delta(withData)));
         // the table's partition column list is not grown by the call
         Assertions.assertEquals(List.of("dt", "Region"), table.getPartitionColumnNames());
     }
 
     @Test
-    public void testStringToTemporalCastOnPartitionColumnIsRemoved() {
-        // not converted into the kernel predicate, but DeltaLakeMetadata prunes files with it by partition value
+    public void testStringToTemporalCastOnPartitionColumnIsKept() {
+        // the scan prunes files with it by partition value, keeping a file it cannot fold; the statistics do not
+        // accept it, and the optimizer estimates it
         ScalarOperator castEq = eq(new CastOperator(DateType.DATETIME, dt),
                 ConstantOperator.createDatetime(LocalDateTime.of(2026, 11, 1, 0, 0)));
         ScalarOperator regionCastEq = eq(new CastOperator(DateType.DATE, region),
                 ConstantOperator.createDate(LocalDateTime.of(2026, 11, 1, 0, 0)));
-        Assertions.assertEquals(ConstantOperator.TRUE,
-                remove(Utils.compoundAnd(castEq, regionCastEq), TABLE_METADATA));
-        // not with statistics that do not come from the planned files
-        Assertions.assertEquals(castEq, remove(castEq, ANALYZE));
+        ScalarOperator casts = Utils.compoundAnd(castEq, regionCastEq);
+        Assertions.assertEquals(casts, remove(casts, delta(casts)));
     }
 
     @Test
     public void testNotPushedPartitionConjunctsAreKept() {
         // a non-identity cast does not prune files, so the row count still holds the rows it filters out
         ScalarOperator castEq = eq(new CastOperator(IntegerType.INT, dt), ConstantOperator.createInt(20261101));
-        Assertions.assertEquals(castEq, remove(castEq, TABLE_METADATA));
+        Assertions.assertEquals(castEq, remove(castEq, delta(castEq)));
 
         // an IN list over the pushdown limit is not pushed down either
         List<ScalarOperator> args = new ArrayList<>();
@@ -148,7 +160,7 @@ public class RemovePartitionPredicateTest {
             args.add(ConstantOperator.createVarchar("v" + i));
         }
         ScalarOperator longIn = new InPredicateOperator(false, args);
-        Assertions.assertEquals(longIn, remove(longIn, TABLE_METADATA));
+        Assertions.assertEquals(longIn, remove(longIn, delta(longIn)));
     }
 
     @Test
@@ -159,7 +171,23 @@ public class RemovePartitionPredicateTest {
         // default statistics are not computed from the pruned files
         Assertions.assertEquals(dtEq, remove(dtEq, NONE));
         Assertions.assertEquals(dtEq, remove(dtEq, null));
-        Assertions.assertEquals(ConstantOperator.TRUE, remove(dtEq, TABLE_METADATA));
+        // nor metadata statistics without a report: nothing is derived for them after the fact
+        Assertions.assertEquals(dtEq, remove(dtEq, TABLE_METADATA));
+        Assertions.assertEquals(ConstantOperator.TRUE, remove(dtEq, delta(dtEq)));
+    }
+
+    @Test
+    public void testPhysicalScanDropsReportedConjuncts() {
+        // the statistics of a physical scan report the same conjuncts as those of its logical scan, and the physical
+        // scan drops them too, so a partition conjunct is not applied twice when the statistics are derived again
+        ScalarOperator dtEq = eq(dt, ConstantOperator.createVarchar("2026-11-01"));
+        ScalarOperator idIn = new InPredicateOperator(false, id, ConstantOperator.createInt(1),
+                ConstantOperator.createInt(2));
+        ScalarOperator predicate = Utils.compoundAnd(dtEq, idIn);
+        PhysicalDeltaLakeScanOperator physical = new PhysicalDeltaLakeScanOperator(scan(predicate));
+        Assertions.assertEquals(idIn, calculator.removePartitionPredicate(predicate, physical, delta(predicate)));
+        // nothing is derived for statistics without a report
+        Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, physical, TABLE_METADATA));
     }
 
     @Test

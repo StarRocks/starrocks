@@ -17,10 +17,13 @@ package com.starrocks.sql.optimizer.transformer;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.SqlFunction;
+import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.Pair;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
@@ -664,6 +667,15 @@ public final class SqlToScalarOperatorTranslator {
                 throw new SemanticException("multi-column IN predicate is only supported for subquery expressions");
 
             }
+            // like the single-column IN: a subquery on the left side would be translated without a plan builder
+            // and failed with a NullPointerException
+            List<Expr> lhsSubQueries = Lists.newArrayList();
+            for (int i = 0; i < node.getNumberOfColumns(); ++i) {
+                node.getChild(i).collect(Subquery.class, lhsSubQueries);
+            }
+            if (!lhsSubQueries.isEmpty()) {
+                throw new SemanticException("Subquery in left-side child of in-predicate is not supported");
+            }
             QueryStatement queryStatement = ((Subquery) node.getChild(node.getNumberOfColumns())).getQueryStatement();
             LogicalPlan subqueryPlan = getSubqueryPlan(queryStatement);
             List<ColumnRefOperator> leftCorrelationColumns = Lists.newArrayList();
@@ -799,7 +811,25 @@ public final class SqlToScalarOperatorTranslator {
                     .map(child -> visit(child, context.clone(node)))
                     .toArray(ScalarOperator[]::new);
             MatchExpr.MatchOperator matchOperator = node.getMatchOperator();
-            return new MatchExprOperator(matchOperator, children);
+            return new MatchExprOperator(matchOperator, resolveMatchGinProperties(matchOperator, children[0]),
+                    children);
+        }
+
+        /**
+         * Returns the properties of the GIN index on the base column a MATCH reads (MatchGinProperties.resolve).
+         * Returns null when the operand is not traced to a base column (e.g. a CTE or UNION output); a MATCH
+         * pushed down to a scan gets them there (MatchGinProperties.bindToScan).
+         */
+        private Map<String, String> resolveMatchGinProperties(MatchExpr.MatchOperator matchOperator,
+                                                              ScalarOperator left) {
+            if (!(left instanceof ColumnRefOperator) || columnRefFactory == null) {
+                return null;
+            }
+            Pair<Table, Column> tableAndColumn = columnRefFactory.getTableAndColumn((ColumnRefOperator) left);
+            if (tableAndColumn == null || tableAndColumn.first == null || tableAndColumn.second == null) {
+                return null;
+            }
+            return MatchGinProperties.resolve(matchOperator, tableAndColumn.first, tableAndColumn.second);
         }
 
         @Override

@@ -50,9 +50,8 @@ namespace starrocks {
 //      branches without standing up a full SegmentIterator.
 //
 // The visitor's lifetime is bounded by a single
-// SegmentIterator::_wrap_or_match_predicates_for_fallback() call; references
-// it holds (iterators, pool, rowid_buffer, has_fallback_predicates) must
-// outlive that call.
+// InvertedIndexEvaluator::evaluate() call; references it holds (iterators,
+// pool, rowid_buffer, has_fallback_predicates) must outlive that call.
 struct OrMatchFallbackVisitor {
     const std::vector<InvertedIndexIterator*>& iterators;
     ObjectPool& pool;
@@ -70,7 +69,8 @@ struct OrMatchFallbackVisitor {
             return Status::OK();
         }
         InvertedIndexIterator* iter = iterators[pred->column_id()];
-        if (iter == nullptr) {
+        if (iter == nullptr || !expr_pred->is_answered_exactly_by_inverted_index()) {
+            // An index that cannot answer the MATCH exactly leaves it to be evaluated per row.
             return Status::OK();
         }
         // Seed with the whole segment and let seek_inverted_index narrow it to the

@@ -1,0 +1,94 @@
+-- Whether the profile of a finished query can still be read with get_query_profile(<query id>): the FE that
+-- ran the query keeps it, and get_query_profile answers '' for a query whose profile no FE kept.
+
+-- name: test_big_query_profile_threshold
+-- With enable_profile off, a query keeps its profile only when it runs longer than big_query_profile_threshold.
+create database db_${uuid0};
+use db_${uuid0};
+create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) buckets 3 properties("replication_num" = "1");
+insert into t0 values (1, 1), (2, 2), (3, 3);
+-- one row, so sleep() runs once
+create table t1(v1 int) duplicate key(v1) distributed by hash(v1) buckets 1 properties("replication_num" = "1");
+insert into t1 values (1);
+set enable_profile = false;
+set enable_async_profile = false;
+set big_query_profile_threshold = '2s';
+-- shorter than the threshold: no profile
+select count(*) from t0 where v2 > 0;
+select get_query_profile(last_query_id()) = '';
+-- longer than the threshold: the profile is kept
+select sleep(3) from t1;
+select get_query_profile(last_query_id()) like '%Summary%';
+-- a threshold of 0 turns big query profiles off
+set big_query_profile_threshold = '0';
+select sleep(3) from t1;
+select get_query_profile(last_query_id()) = '';
+-- an asynchronously built profile may be missing right after the query, and must arrive
+set big_query_profile_threshold = '2s';
+set enable_async_profile = true;
+select sleep(3) from t1;
+[UC]qid=select last_query_id();
+LOOP {
+  PROPERTY: {"timeout": 30, "interval": 1, "desc": "wait for the async profile of the slow query"}
+  result=select get_query_profile('${qid}') like '%Summary%';
+  CHECK: int(${result}[-1][0]) == 1
+} END LOOP
+drop database db_${uuid0} force;
+
+-- name: test_get_query_profile_across_fe @multi_fe
+-- A profile is kept on the FE that ran the query. get_query_profile on another FE asks the other FEs for it.
+-- The queries filter: an FE that can prove the table's row count from its tablets answers an unfiltered
+-- count(*) itself (RewriteSimpleAggToMetaScanRule), without running anything on a BE, and such a query
+-- has no profile. The leader can, once a tablet stat cycle has passed; on CI it did for every run.
+create database db_${uuid0};
+use db_${uuid0};
+create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) buckets 3 properties("replication_num" = "1");
+insert into t0 values (1, 1), (2, 2), (3, 3);
+other_fe: sync;
+-- a query on the other FE, its profile read on the case's FE
+other_fe: set enable_profile = true;
+other_fe: set enable_async_profile = false;
+other_fe: select count(*) from t0 where v2 > 0;
+[UC]other_fe: qid_other=select last_query_id();
+select get_query_profile('${qid_other}') like '%Summary%';
+-- a query on the case's FE, its profile read on the other FE
+set enable_profile = true;
+set enable_async_profile = false;
+select count(*) from t0 where v2 > 0;
+[UC]qid_mine=select last_query_id();
+-- the case's FE kept it, so a miss on the other FE below is the cross-FE lookup's
+select get_query_profile('${qid_mine}') like '%Summary%';
+LOOP {
+  PROPERTY: {"timeout": 30, "interval": 1, "desc": "read the profile of the case's FE query on the other FE"}
+  other_fe: result=select get_query_profile('${qid_mine}') like '%Summary%';
+  CHECK: int(${result}[-1][0]) == 1
+} END LOOP
+-- a query id no FE knows
+select get_query_profile('00000000-0000-0000-0000-000000000000') = '';
+drop database db_${uuid0} force;
+
+-- name: test_mv_refresh_profile
+-- A materialized view refresh keeps a profile when the MV property session.enable_profile turns it on, and none
+-- when it turns it off. The refresh answers its query id. Without the property the refresh follows the FE config
+-- enable_mv_refresh_collect_profile and the global enable_profile / big_query_profile_threshold, which a shared
+-- cluster may have changed, so the case sets both MV properties.
+create database db_${uuid0};
+use db_${uuid0};
+create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) buckets 3 properties("replication_num" = "1");
+insert into t0 values (1, 1), (2, 2), (3, 3);
+create materialized view mv0 refresh deferred manual
+properties ("session.enable_profile" = "false", "session.big_query_profile_threshold" = "0")
+as select v1, sum(v2) as s from t0 group by v1;
+[UC]qid_off=refresh materialized view mv0 with sync mode;
+alter materialized view mv0 set ("session.enable_profile" = "true");
+insert into t0 values (4, 4);
+[UC]qid_profile=refresh materialized view mv0 with sync mode;
+select * from mv0 order by v1;
+LOOP {
+  PROPERTY: {"timeout": 30, "interval": 1, "desc": "wait for the profile of the refresh with session.enable_profile"}
+  result=select get_query_profile('${qid_profile}') like '%Summary%';
+  CHECK: int(${result}[-1][0]) == 1
+} END LOOP
+-- read after the other profile arrived, so an asynchronously built one would be here by now
+select get_query_profile('${qid_off}') = '';
+drop database db_${uuid0} force;

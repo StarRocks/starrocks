@@ -263,6 +263,15 @@ public class VectorIndexTest extends PlanTestBase {
         }
     }
 
+    // The TopN above the ANN scan still skips the OFFSET rows, so each segment must return LIMIT + OFFSET candidates.
+    @Test
+    public void testOffsetCountsTowardAnnCandidates() throws Exception {
+        String plan = getVerboseExplain("select c1 from test_l2 "
+                + "order by approx_l2_distance([1.1,2.2,3.3,4.4,5.5], c1) limit 10 offset 5");
+        assertContains(plan, "VECTORINDEX: ON");
+        assertContains(plan, "LimitK: 15, Order: ASC");
+    }
+
     @Test
     public void testNotMeetOrderByRequirement() throws Exception {
         String sql;
@@ -1136,6 +1145,18 @@ public class VectorIndexTest extends PlanTestBase {
             connectContext.getSessionVariable().setPartialUpdateMode("auto");
             plan = planDml("update test_pk_vector set c2 = 'b'");
             assertEquals(TPartialUpdateMode.COLUMN_UPDATE_MODE, sinkOf(plan).getPartialUpdateMode());
+            // An auto-mode UPDATE with a WHERE clause is a row mode partial update, whose publish writes a key that
+            // no longer exists as a new row with defaults in the columns it fills. Without a valid default for the
+            // vector column, the statement writes that column too, with the value it read.
+            plan = planDml("update test_pk_vector set c2 = 'b' where c0 = 1");
+            assertEquals(TPartialUpdateMode.ROW_MODE, sinkOf(plan).getPartialUpdateMode());
+            assertEquals(List.of("c0", "c1", "c2"), sinkColumnsOf(plan));
+            plan = planDml("update test_pk_vector set c1 = [1, 2, 3, 4, 5] where c0 = 1");
+            assertEquals(TPartialUpdateMode.ROW_MODE, sinkOf(plan).getPartialUpdateMode());
+            assertEquals(List.of("c0", "c1"), sinkColumnsOf(plan));
+            plan = planDml("update test_pk_vector_default set c2 = 'b' where c0 = 1");
+            assertEquals(TPartialUpdateMode.ROW_MODE, sinkOf(plan).getPartialUpdateMode());
+            assertEquals(List.of("c0", "c2"), sinkColumnsOf(plan));
         } finally {
             connectContext.getSessionVariable().setPartialUpdateMode(originalMode);
         }
@@ -1214,6 +1235,12 @@ public class VectorIndexTest extends PlanTestBase {
         return (OlapTableSink) plan.getFragments().get(0).getSink();
     }
 
+    private static List<String> sinkColumnsOf(ExecPlan plan) {
+        return sinkOf(plan).getTupleDescriptor().getSlots().stream()
+                .map(slot -> slot.getColumn().getName())
+                .collect(Collectors.toList());
+    }
+
     private static long beginTransaction(Database db, OlapTable table, TransactionState.LoadJobSourceType sourceType)
             throws Exception {
         return GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().beginTransaction(db.getId(),
@@ -1270,6 +1297,19 @@ public class VectorIndexTest extends PlanTestBase {
                         Lists.newArrayList(new TBrokerFileStatus(file, false, 1024, true))), 1);
         planner.setPartialUpdateMode(TPartialUpdateMode.COLUMN_UPSERT_MODE);
         planner.plan();
+    }
+
+    // count(*) over an ANN top-k whose other column is read only by the WHERE. The scan then outputs only the
+    // distance, a column the BE fills in after the storage read. The predicate column has to stay in the output as
+    // the row carrier: marked unused, it leaves the BE an empty storage schema.
+    @Test
+    public void testCountOverAnnTopKKeepsARowCarrier() throws Exception {
+        for (String predicate : List.of("c0 in (1, 2, 3)", "c0 >= 1 and c0 < 100")) {
+            String sql = "select count(*) from (select c0 from test.test_l2 where " + predicate
+                    + " order by approx_l2_distance([1.1,2.2,3.3,4.4,5.5], c1) limit 10) t";
+            assertContains(getVerboseExplain(sql), "VECTORINDEX: ON");
+            assertContains(getThriftPlan(sql), "unused_output_column_name:[]");
+        }
     }
 
     private static long countColumns(OlapTable table, String columnName) {

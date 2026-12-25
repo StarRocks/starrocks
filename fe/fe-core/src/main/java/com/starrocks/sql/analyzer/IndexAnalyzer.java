@@ -47,6 +47,7 @@ import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
 import org.apache.commons.lang3.StringUtils;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -471,25 +472,37 @@ public class IndexAnalyzer {
     // vector index check only at publish, where it blocks the tablet. Returns the error if such a column is omitted.
     public static Optional<String> findPartialUpdateVectorIndexError(OlapTable table,
                                                                      Collection<String> writtenColumns) {
-        if (table.getKeysType() != KeysType.PRIMARY_KEYS) {
-            return Optional.empty();
-        }
         Set<String> written = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         written.addAll(writtenColumns);
+        for (Column column : findVectorIndexColumnsWithoutValidDefault(table)) {
+            if (!written.contains(column.getName())) {
+                return Optional.of(String.format("Partial update of table %s must include vector index column %s: "
+                        + "rows with new keys would get an empty vector, which the vector index rejects. "
+                        + "Use UPDATE to change existing rows only.", table.getName(), column.getName()));
+            }
+        }
+        return Optional.empty();
+    }
+
+    // The vector index columns of a primary key table whose default the vector index rejects: a partial update must
+    // write them, since its publish gives a row with a new key the default of each column it does not write.
+    public static List<Column> findVectorIndexColumnsWithoutValidDefault(OlapTable table) {
+        List<Column> columns = new ArrayList<>();
+        if (table.getKeysType() != KeysType.PRIMARY_KEYS) {
+            return columns;
+        }
         for (Index index : table.getIndexes()) {
             if (index.getIndexType() != IndexDef.IndexType.VECTOR) {
                 continue;
             }
             for (ColumnId columnId : index.getColumns()) {
                 Column column = table.getIdToColumn().get(columnId);
-                if (column != null && !written.contains(column.getName()) && !isValidVectorDefault(column, index)) {
-                    return Optional.of(String.format("Partial update of table %s must include vector index column %s: "
-                            + "rows with new keys would get an empty vector, which the vector index rejects. "
-                            + "Use UPDATE to change existing rows only.", table.getName(), column.getName()));
+                if (column != null && !isValidVectorDefault(column, index)) {
+                    columns.add(column);
                 }
             }
         }
-        return Optional.empty();
+        return columns;
     }
 
     // Whether the column's default is a vector the index accepts, as BE checks it: `dim` elements, and unit length

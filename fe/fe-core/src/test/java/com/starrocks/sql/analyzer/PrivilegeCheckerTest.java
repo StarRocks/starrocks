@@ -74,6 +74,7 @@ import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.ExecuteEnv;
 import com.starrocks.sql.ast.AstTraverser;
@@ -1276,6 +1277,17 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
         ctxToRoot();
         DDLStmtExecutor.execute(statement, ctx);
         Authorizer.check(statement, ctx);
+    }
+
+    @Test
+    public void testAddColumnIfNotExistsRequiresAlterPrivilege() throws Exception {
+        for (String clause : List.of("k4 int", "new_column int", "(k4 int)", "(k4 int, new_column int)")) {
+            verifyGrantRevoke(
+                    "alter table db1.tbl1 add column if not exists " + clause,
+                    "grant ALTER on db1.tbl1 to test",
+                    "revoke ALTER on db1.tbl1 from test",
+                    "Access denied; you need (at least one of) the ALTER privilege(s) on TABLE tbl1 for this operation");
+        }
     }
 
     @Test
@@ -3495,6 +3507,143 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
         starRocksAssert.dropMaterializedView("db1.mv5");
         starRocksAssert.dropView("db1.view5");
         ctxToTestUser();
+    }
+
+    @Test
+    public void testWarehouse() throws Exception {
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+
+        verifyGrantRevoke(
+                "create warehouse wbb",
+                "grant create warehouse on system to test",
+                "revoke create warehouse on system from test",
+                "Access denied; you need (at least one of) the CREATE WAREHOUSE privilege(s) on SYSTEM for this operation");
+
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public Warehouse getWarehouseAllowNull(String warehouseName) {
+                return new DefaultWarehouse(12343L, "waa");
+            }
+        };
+
+        verifyGrantRevoke(
+                "suspend warehouse waa",
+                "grant alter on warehouse waa to test",
+                "revoke alter on warehouse waa from test",
+                "Access denied; you need (at least one of) the ALTER privilege(s) on WAREHOUSE waa for this operation");
+
+        verifyGrantRevoke(
+                "resume warehouse waa",
+                "grant alter on warehouse waa to test",
+                "revoke alter on warehouse waa from test",
+                "Access denied; you need (at least one of) the ALTER privilege(s) on WAREHOUSE waa for this operation");
+
+        verifyGrantRevoke(
+                "drop warehouse waa",
+                "grant drop on warehouse waa to test",
+                "revoke drop on warehouse waa from test",
+                "Access denied; you need (at least one of) the DROP privilege(s) on WAREHOUSE waa for this operation");
+
+        verifyGrantRevoke(
+                "set warehouse waa",
+                "grant USAGE on warehouse waa to test",
+                "revoke USAGE on warehouse waa from test",
+                "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE waa for this operation");
+        // switching back to the default warehouse needs no privilege
+        ctxToTestUser();
+        Authorizer.check(UtFrameUtils.parseStmtWithNewParser("set warehouse default_warehouse",
+                starRocksAssert.getCtx()), starRocksAssert.getCtx());
+
+        // test all warehouses
+        verifyGrantRevoke(
+                "drop warehouse waa",
+                "grant drop on all warehouses to test",
+                "revoke drop on all warehouses from test",
+                "Access denied; you need (at least one of) the DROP privilege(s) on WAREHOUSE waa for this operation");
+    }
+
+    @Test
+    public void testSetWarehouseVar() throws Exception {
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+
+        Map<String, Long> warehouseIds = Map.of("aaa", 12344L, "bbb", 12345L);
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public Warehouse getWarehouse(Invocation inv, String name) {
+                return warehouseIds.containsKey(name)
+                        ? new DefaultWarehouse(warehouseIds.get(name), name) : inv.proceed(name);
+            }
+
+            @Mock
+            public Warehouse getWarehouseAllowNull(Invocation inv, String name) {
+                return warehouseIds.containsKey(name)
+                        ? new DefaultWarehouse(warehouseIds.get(name), name) : inv.proceed(name);
+            }
+
+            @Mock
+            public Warehouse getWarehouseAllowNull(Invocation inv, long id) {
+                return warehouseIds.entrySet().stream().filter(e -> e.getValue() == id).findFirst()
+                        .<Warehouse>map(e -> new DefaultWarehouse(e.getValue(), e.getKey())).orElseGet(() -> inv.proceed(id));
+            }
+        };
+
+        boolean enableExperimentalMv = Config.enable_experimental_mv;
+        try {
+            grantRevokeSqlAsRoot("grant SELECT on db1.tbl1 TO test");
+
+            verifyGrantRevoke(
+                    "select /*+ set_var(warehouse='aaa') */ * from db1.tbl1",
+                    "grant USAGE on warehouse aaa to test",
+                    "revoke USAGE on warehouse aaa from test",
+                    "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE aaa for this operation");
+
+            // the warehouse variable inside a SET statement needs the same USAGE as SET WAREHOUSE
+            for (String setSql : List.of("set @@session.warehouse = 'aaa'", "set warehouse = 'aaa', query_timeout = 60")) {
+                verifyGrantRevoke(
+                        setSql,
+                        "grant USAGE on warehouse aaa to test",
+                        "revoke USAGE on warehouse aaa from test",
+                        "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE aaa " +
+                                "for this operation");
+            }
+            // switching back to the default warehouse needs no privilege
+            ctxToTestUser();
+            Authorizer.check(UtFrameUtils.parseStmtWithNewParser("set @@session.warehouse = 'default_warehouse'",
+                    starRocksAssert.getCtx()), starRocksAssert.getCtx());
+
+            // test set_var in "create materialized view" sql
+            Config.enable_experimental_mv = true;
+            grantRevokeSqlAsRoot("grant create materialized view on DATABASE db1 to test");
+
+            String createSql = "create materialized view db1.mv1 " +
+                    "distributed by hash(k2)" +
+                    "refresh async START('9999-12-31') EVERY(INTERVAL 3 SECOND) " +
+                    "PROPERTIES (\n" +
+                    "\"replication_num\" = \"1\"\n" +
+                    ") " +
+                    "as select /*+ set_var(warehouse='bbb') */ k1, db1.tbl1.k2 from db1.tbl1;";
+
+            verifyGrantRevoke(
+                    createSql,
+                    "grant USAGE on warehouse bbb to test",
+                    "revoke USAGE on warehouse bbb from test",
+                    "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE bbb for this operation");
+        } finally {
+            Config.enable_experimental_mv = enableExperimentalMv;
+            grantRevokeSqlAsRoot("revoke create materialized view on DATABASE db1 from test");
+            grantRevokeSqlAsRoot("revoke SELECT on db1.tbl1 from test");
+        }
+
     }
 
     @Test

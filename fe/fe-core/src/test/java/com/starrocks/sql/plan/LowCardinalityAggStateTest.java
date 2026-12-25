@@ -28,12 +28,8 @@ import org.junit.jupiter.api.Test;
  * dictionary codes as if they were still the original values and read wild pointers out of the
  * code buffer.
  *
- * There are two low cardinality implementations and they are mutually exclusive --
- * AddDecodeNodeForDictStringRule bails out when low_cardinality_optimize_v2 is on and
- * LowCardinalityRewriteRule bails out when it is off -- so both have to exclude these columns.
- *
  * The array queries reference the array as a whole: a bare "select col" is subfield pruned and is
- * not a dictionary candidate either way, so it cannot tell the two cases apart.
+ * not a dictionary candidate, so it would not exercise the rewrite at all.
  */
 public class LowCardinalityAggStateTest extends PlanTestBase {
 
@@ -62,7 +58,6 @@ public class LowCardinalityAggStateTest extends PlanTestBase {
     public static void afterClass() {
         FeConstants.USE_MOCK_DICT_MANAGER = false;
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
     }
 
     private void assertNotEncoded(String sql, String encodedType) throws Exception {
@@ -82,8 +77,7 @@ public class LowCardinalityAggStateTest extends PlanTestBase {
     // ---------------------------------------------------------------- LowCardinalityRewriteRule
 
     @Test
-    public void testAggStateColumnIsNotDictEncodedV2() throws Exception {
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
+    public void testAggStateColumnIsNotDictEncoded() throws Exception {
         assertNotEncoded("select array_min(v_state) from agg_state_dict_t", "ARRAY<INT>");
         assertNotEncoded("select k1 from agg_state_dict_t where v_state[0] = 'a'", "ARRAY<INT>");
         assertNotEncoded("select k1, array_min(v_state) from agg_state_dict_t group by k1, v_state", "ARRAY<INT>");
@@ -91,27 +85,9 @@ public class LowCardinalityAggStateTest extends PlanTestBase {
     }
 
     @Test
-    public void testOrdinaryColumnIsStillDictEncodedV2() throws Exception {
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
+    public void testOrdinaryColumnIsStillDictEncoded() throws Exception {
         assertEncoded("select array_min(a_plain) from agg_state_dict_t", "ARRAY<INT>");
         assertEncoded("select k1 from agg_state_dict_t where a_plain[0] = 'a'", "ARRAY<INT>");
-        assertEncoded("select max(s_plain) from agg_state_dict_t", ", INT,");
-    }
-
-    // ------------------------------------------------------- AddDecodeNodeForDictStringRule (v1)
-
-    @Test
-    public void testAggStateColumnIsNotDictEncodedV1() throws Exception {
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
-        // v1 only ever picks scalar varchar columns, and the intermediate type of an
-        // aggregate-state column such as max(varchar) is exactly that
-        assertNotEncoded("select max(s_state) from agg_state_dict_t", ", INT,");
-        assertNotEncoded("select k1 from agg_state_dict_t where s_state = 'a'", ", INT,");
-    }
-
-    @Test
-    public void testOrdinaryColumnIsStillDictEncodedV1() throws Exception {
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
         assertEncoded("select max(s_plain) from agg_state_dict_t", ", INT,");
     }
 }

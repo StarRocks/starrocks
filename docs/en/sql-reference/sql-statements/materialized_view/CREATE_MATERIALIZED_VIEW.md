@@ -76,7 +76,7 @@ SELECT select_expr[, select_expr ...]
   > - Synchronous materialized views do not support clauses such as JOIN and the HAVING clause of GROUP BY.
   > - From v3.1 onwards, each synchronous materialized view can support more than one aggregate function for each column of the base table, for example, query statements such as `select b, sum(a), min(a) from table group by b`.
   > - From v3.1 onwards, synchronous materialized views support complex expressions for SELECT and aggregate functions, for example, query statements such as `select b, sum(a + 1) as sum_a1, min(cast (a as bigint)) as min_a from table group by b` or `select abs(b) as col1, a + 1 as col2, cast(a as bigint) as col3 from table`. The following restrictions are imposed on the complex expression used for synchronous materialized views:
-  >   - Each complex expression must have an alias and different aliases must be assigned to different complex expressions among all the synchronous materialized views of a base table. For example, query statements `select b, sum(a + 1) as sum_a from table group by b` and `select b, sum(a) as sum_a from table group by b` cannot be used to create synchronous materialized views for a same base table. You can set different aliases for a complex expression.
+  >   - Each complex expression must have an alias and different aliases must be assigned to different complex expressions among all the synchronous materialized views of a base table. For example, query statements `select b, sum(a + 1) as sum_a from table group by b` and `select b, sum(a) as sum_a from table group by b` cannot be used to create synchronous materialized views for a same base table. You can set different aliases for a complex expression. A struct field, such as `st.a`, is a complex expression too.
   >   - You can check whether your queries are rewritten by the synchronous materialized views created with complex expressions by executing `EXPLAIN <sql_statement>`. For more information, see [Query analysis](../../../best_practices/query_tuning/query_planning.md).
   > - A synchronous materialized view can use `GEOGRAPHY` and `GEOMETRY` values inside expressions, including values nested in containers. Each output column of the synchronous materialized view must have a type that neither is nor contains `GEOGRAPHY` or `GEOMETRY`. For example, the view can use `length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))`.
 
@@ -97,6 +97,21 @@ SELECT select_expr[, select_expr ...]
   - If this parameter is not specified, the system will automatically supplement the ORDER BY column according to the following rules:
     - If the materialized view is the AGGREGATE type, all GROUP BY columns are automatically used as sort keys.
     - If the materialized view is not the AGGREGATE type, StarRocks automatically selects sort keys based on the prefix columns.
+
+### How the definition is analyzed
+
+StarRocks analyzes the query statement of a synchronous materialized view with the following settings, regardless of the session that runs CREATE MATERIALIZED VIEW. It uses the same settings whenever it analyzes the definition again, for example after an FE restarts or after the materialized view is restored from a backup, so the definition keeps its meaning:
+
+- Session variables take their default values, except the current catalog and `sql_mode`. The `sql_mode` in effect when you run CREATE MATERIALIZED VIEW is recorded with the materialized view and is always used for it.
+- The database of the base table is the current database, so an unqualified function name, such as the name of a user-defined function, resolves in that database.
+- A column qualified with a database name resolves against the database named in the FROM clause, or, if the FROM clause names none, against the current name of the base table's database. If you qualify columns with a database name, name the database in the FROM clause as well. Otherwise the materialized view becomes unavailable after the database is renamed.
+
+The following cannot be used in the query statement:
+
+- Subqueries.
+- User variables (`@var`) and system variables (`@@var`).
+- Functions that read FE metadata, such as `inspect_table_partition_info`, and presigned URL functions, such as `get_presigned_url`.
+- An expression whose generated column name is the name of a base table column. For example, `SUM(v)` cannot be used if the base table has a column named `mv_sum_v`.
 
 ### On shared-data range tables
 
@@ -183,6 +198,36 @@ SELECT
 FROM t1
 GROUP BY dt;
 ```
+
+### Schema changes and availability
+
+While a synchronous materialized view exists, the following schema changes on its base table are rejected, and the error message asks you to drop the materialized view first:
+
+- A change that would change the type of a column that an expression of the materialized view computes, for example changing the type of a base table column that the expression reads.
+- A change that would change which base table columns an expression or the WHERE clause of the materialized view reads, for example adding or renaming a column so that a name in the definition refers to a different column.
+- A change after which the definition can no longer be analyzed, for example dropping a column that the definition reads.
+- Adding a base table column with the name of a column that an expression of the materialized view computes.
+- Renaming a column that the materialized view uses.
+- Any schema change while the materialized view is unresolvable or its definition has changed (see below).
+
+StarRocks analyzes the definition of each synchronous materialized view against its base table again, for example after an FE restarts. If the definition can no longer be analyzed, or its result no longer matches the materialized view, the materialized view becomes inactive: [SHOW MATERIALIZED VIEWS](SHOW_MATERIALIZED_VIEW.md) and [`information_schema.materialized_views`](../../information_schema/materialized_views.md) report `is_active` as `false` and give the cause in `inactive_reason`. An inactive synchronous materialized view is not used for query rewrite, and querying it with `[_SYNC_MV_]` fails with the following error:
+
+```Plain
+Synchronous materialized view <mv_name> is not available; see SHOW MATERIALIZED VIEWS
+```
+
+A synchronous materialized view becomes inactive in one of the following cases:
+
+- Definition changed: the definition still analyzes, but a column it computes now has a different type than when the materialized view was created, a base table column has the same name as one of its computed columns, or the materialized view was created by an earlier version and the definition text it kept for query rewrite no longer matches it. Loads into the base table still write the materialized view, but schema changes on the base table are rejected until you drop the materialized view and create it again.
+- Unresolvable: the definition can no longer be analyzed against the base table, for example because a function it calls was dropped. Loads into the base table fail with the following error until you drop the materialized view. DROP MATERIALIZED VIEW still works.
+
+```Plain
+Cannot load into table <table_name>: synchronous materialized view <mv_name> is unresolvable: <reason>. Drop the materialized view to resume loading.
+```
+
+The FE metric [`mv_sync_inactive_count`](../../../administration/management/monitoring/metrics-materialized_view.md#mv_sync_inactive_count) reports the number of inactive synchronous materialized views in each case, with the label `state` set to `definition_changed` or `unresolvable`.
+
+These rules apply to materialized views created with CREATE MATERIALIZED VIEW. Rollups created with the ROLLUP clause of CREATE TABLE or with `ALTER TABLE ... ADD ROLLUP` are not affected.
 
 ## Asynchronous materialized view
 

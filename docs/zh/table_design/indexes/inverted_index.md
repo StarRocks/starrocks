@@ -100,14 +100,15 @@ ALTER TABLE t DROP index idx;
 
 #### 当索引列已分词时支持的查询
 
-当全文倒排索引列启用分词（`parser` = `standard` | `english` | `chinese`）时，仅支持使用 `MATCH`、`MATCH_ANY` 或 `MATCH_ALL` 谓词进行过滤，格式为：
+当全文倒排索引列启用分词（`parser` = `standard` | `english` | `chinese`）时，仅支持使用 `MATCH`、`MATCH_ANY`、`MATCH_ALL` 或 `MATCH_PHRASE` 谓词进行过滤，格式为：
 - `<col_name> (NOT) MATCH '%keyword%'`
 - `<col_name> (NOT) MATCH_ANY 'keyword1, keyword2'`
 - `<col_name> (NOT) MATCH_ALL 'keyword1, keyword2'`
+- `<col_name> (NOT) MATCH_PHRASE 'keyword1 keyword2'`
 
 其中，keyword 必须为字符串字面量，不支持表达式。
 
-对于可为空的索引列，值为 `NULL` 的行不会出现在 `NOT MATCH`、`NOT MATCH_ANY` 和 `NOT MATCH_ALL` 的查询结果中。
+对于可为空的索引列，值为 `NULL` 的行不会出现在 `NOT MATCH`、`NOT MATCH_ANY`、`NOT MATCH_ALL` 和 `NOT MATCH_PHRASE` 的查询结果中。
 
 1. 创建一个表并插入几行测试数据。
 
@@ -159,6 +160,16 @@ ALTER TABLE t DROP index idx;
     ```SQL
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH_ALL "database data";
     ```
+
+5. 使用 `MATCH_PHRASE` 谓词进行查询。
+
+- 查询 `value` 列中关键词 `data` 和 `warehouse` 按此顺序紧邻出现的数据行。关键词由索引的分词器切分，因此查询中的标点和大小写不影响结果。
+
+    ```SQL
+    MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH_PHRASE "Data, Warehouse";
+    ```
+
+    倒排索引不记录关键词的位置：它先筛出包含全部关键词的行，再由 StarRocks 在这些行上检查关键词的顺序。`parser` 为 `none` 的索引不支持 `MATCH_PHRASE`。短语间隔（slop，写法为结尾的 `~N`，例如 `'data warehouse ~1'`）暂不支持，这样的查询会报错。
   
 **注意：**
 
@@ -177,6 +188,8 @@ ALTER TABLE t DROP index idx;
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "starrocks ";
     Empty set (0.02 sec)
     ```
+
+- 对于内置实现（`imp_lib` = `builtin`）且 `parser` 为 `english` 的倒排索引，`MATCH` 关键词中的 `_` 匹配任意单个字符。英文分词后的词只包含字母和数字，不会含有 `_`。例如，`MATCH "c_che"` 可以匹配 `cache` 和 `c4che`。使用其他分词器时，`_` 只匹配字符 `_` 本身。
 
 - 如果使用英文或多语言分词构建全文倒排索引，存储时会将大写英文单词转换为小写。因此，在使用`MATCH`查询时，关键词需要是小写而不是大写，以利用全文倒排索引定位数据行。
 
@@ -205,42 +218,7 @@ ALTER TABLE t DROP index idx;
     1 row in set (0.01 sec)
     ```
 
-  - 查询条件中的 `MATCH` 、`MATCH_ANY`或`MATCH_ALL`谓词必须用作下推谓词，因此必须在 WHERE 子句中并针对索引列执行。
-
-      以以下表和测试数据为例：
-
-      ```SQL
-      CREATE TABLE `t_match` (
-          `id1` bigint(20) NOT NULL COMMENT "",
-          `value` varchar(255) NOT NULL COMMENT "",
-          `value_test` varchar(255) NOT NULL COMMENT "",
-          INDEX gin_english (`value`) USING GIN("parser" = "english") COMMENT 'english index'
-      )
-      ENGINE=OLAP 
-      DUPLICATE KEY(`id1`)
-      DISTRIBUTED BY HASH (`id1`) BUCKETS 1 
-      PROPERTIES (
-      "replicated_storage" = "false"
-      );
-    
-      INSERT INTO t_match VALUES (1, "test", "test");
-      ```
-
-      以下查询语句不符合要求：
-
-      - 因为查询语句中的 `MATCH` 、`MATCH_ANY`或`MATCH_ALL`谓词不在 WHERE 子句中，无法下推，导致查询错误。
-
-          ```SQL
-          MySQL [test]> SELECT value MATCH "test" FROM t_match;
-          ERROR 1064 (HY000): Match can only be used as a pushdown predicate on a column with GIN in a single query.
-          ```
-
-      - 因为查询语句中 `MATCH`、`MATCH_ANY`或`MATCH_ALL` 谓词执行的列 `value_test` 不是索引列，查询失败。
-
-          ```SQL
-          MySQL [test]> SELECT * FROM t_match WHERE value_test match "test";
-          ERROR 1064 (HY000): Match can only be used as a pushdown predicate on a column with GIN in a single query.
-          ```
+  - `MATCH`、`MATCH_ANY`、`MATCH_ALL` 或 `MATCH_PHRASE` 谓词必须作用于建有全文倒排索引的列，否则查询会报错 `MATCH requires a GIN index on column '<col_name>'`。当谓词无法由索引回答时，例如位于 SELECT 列表、`CASE` 表达式中、在 Join 之上，或 `enable_gin_filter` 为 `false` 时，StarRocks 会用索引的分词器逐行计算，返回与索引相同的结果，但比使用索引过滤慢。
 
 #### 当索引列未分词时支持的查询
 

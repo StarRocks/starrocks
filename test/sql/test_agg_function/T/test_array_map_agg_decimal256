@@ -1,0 +1,9 @@
+-- name: test_array_map_agg_decimal256
+CREATE TABLE t_d256 (k INT, g INT, d DECIMAL(50, 2), ad ARRAY<DECIMAL(50, 2)>) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_d256 VALUES (1, 1, 1.50, [1.50, 2.50]), (2, 1, 1.50, [2.50, NULL]), (3, 1, -2.25, []), (4, 2, NULL, NULL), (5, 2, 123456789012345678901234567890.99, [123456789012345678901234567890.99]);
+SELECT g, array_sort(CAST(array_unique_agg(ad) AS ARRAY<VARCHAR>)) FROM t_d256 GROUP BY g ORDER BY g;
+SELECT g, map_agg(d, k) FROM t_d256 WHERE d IS NOT NULL AND k != 2 GROUP BY g ORDER BY g;
+SELECT g, array_sort(CAST(array_agg_distinct(d) AS ARRAY<VARCHAR>)) FROM t_d256 GROUP BY g ORDER BY g;
+SELECT k, array_sort(CAST(array_agg_distinct(d) OVER (PARTITION BY g) AS ARRAY<VARCHAR>)) FROM t_d256 ORDER BY k;
+SELECT k, array_sort(CAST(array_agg(DISTINCT d) OVER (PARTITION BY g) AS ARRAY<VARCHAR>)) FROM t_d256 ORDER BY k;
+SELECT array_sort(CAST(array_unique_agg(ad) AS ARRAY<VARCHAR>)) FROM t_d256;

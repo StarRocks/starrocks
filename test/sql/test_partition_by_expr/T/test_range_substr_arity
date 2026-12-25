@@ -12,6 +12,12 @@ DUPLICATE KEY(k)
 PARTITION BY RANGE(substr(k)) ()
 DISTRIBUTED BY HASH(k);
 
+-- 4-arg substr in a RANGE partition expression -> the same clean error
+CREATE TABLE ddl5 (k VARCHAR(10) NOT NULL)
+DUPLICATE KEY(k)
+PARTITION BY RANGE(substr(k, 1, 2, 3)) ()
+DISTRIBUTED BY HASH(k);
+
 -- 2-arg substr clears the arity guard (records whatever the downstream analysis does;
 -- the point is it no longer throws IndexOutOfBoundsException).
 CREATE TABLE ddl4 (k VARCHAR(10) NOT NULL)

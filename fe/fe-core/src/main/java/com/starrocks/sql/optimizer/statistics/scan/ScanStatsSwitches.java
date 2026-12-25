@@ -30,40 +30,40 @@ import com.starrocks.sql.optimizer.OptimizerContext;
  * @param limited            the scan has a limit: reading file-level metadata is not worth it
  * <p>
  * The planning budget of the file-level source is not a switch here: it is read when the collection starts
- * ({@link #configuredFileSourceBudgetMs()}), after the policy has looked up the ANALYZE statistics.
+ * ({@link ScanStatsSources#fileSourceBudgetMs}), after the policy has looked up the ANALYZE statistics.
  */
 public record ScanStatsSwitches(boolean incrementalRead,
                                 boolean metadataBlocked,
                                 boolean singleTableDefault,
                                 boolean limited) {
 
-    static ScanStatsSwitches read(ScanStatsRequest request, ScanStatsSources sources) {
+    static ScanStatsSwitches read(ScanStatsRequest request, boolean metadataBlocked) {
         // read for every scan, also where a policy did not look at it before: a context without a session (or
         // without its variables) has none of its switches set
-        OptimizerContext session = request.session();
-        SessionVariable variables = session == null ? null : session.getSessionVariable();
         return new ScanStatsSwitches(request.isIncrementalRead(),
-                sources.isMetadataStatisticsBlocked(request),
-                variables != null && variables.disableTableStatsFromMetadataForSingleTable()
-                        && session.getSourceTablesCount() == 1,
+                metadataBlocked,
+                singleTableDefault(request),
                 request.limit() >= 0);
     }
 
     /**
-     * {@code external_scan_stats_planning_budget_ms}, the planning budget of the file-level metadata source in
-     * milliseconds: 0 turns the source off, a negative value sets no limit.
+     * {@code disable_table_stats_from_metadata_for_single_table} is set and the query reads a single table: without
+     * ANALYZE statistics the scan keeps the default statistics.
      */
-    public static long configuredFileSourceBudgetMs() {
-        return Config.external_scan_stats_planning_budget_ms;
+    public static boolean singleTableDefault(ScanStatsRequest request) {
+        OptimizerContext session = request.session();
+        SessionVariable variables = session == null ? null : session.getSessionVariable();
+        return variables != null && variables.disableTableStatsFromMetadataForSingleTable()
+                && session.getSourceTablesCount() == 1;
+    }
+
+    /** {@code iceberg_scan_stats_planning_budget_ms}, the planning budget of the Iceberg metadata count. */
+    public static long configuredIcebergPlanningBudgetMs() {
+        return Config.iceberg_scan_stats_planning_budget_ms;
     }
 
     /** Whether the file-level metadata source must not run for this scan, whatever its budget. */
     boolean fileSourceOff() {
         return limited || incrementalRead;
-    }
-
-    /** Whether table-format metadata may stand in for missing ANALYZE statistics. */
-    boolean metadataAllowed() {
-        return !metadataBlocked && !singleTableDefault;
     }
 }

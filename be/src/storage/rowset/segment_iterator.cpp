@@ -15,11 +15,9 @@
 #include "segment_iterator.h"
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <memory>
 #include <optional>
-#include <queue>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -55,16 +53,10 @@
 #include "gutil/stl_util.h"
 #include "runtime/chunk_helper.h"
 #include "segment_options.h"
-#include "storage/column_predicate_inverted_index_fallback.h"
 #include "storage/column_predicate_rewriter.h"
 #include "storage/del_vector.h"
 #include "storage/extends_column_utils.h"
-#include "storage/index/index_descriptor.h"
 #include "storage/index/inverted/inverted_index_option.h"
-#include "storage/index/vector/tenann/del_id_filter.h"
-#include "storage/index/vector/vector_index_reader.h"
-#include "storage/index/vector/vector_index_reader_factory.h"
-#include "storage/lake/filenames.h"
 #include "storage/lake/primary_key_manager.h"
 #include "storage/non_closing_chunk_iterator.h"
 #include "storage/rowset/bitmap_index_evaluator.h"
@@ -75,14 +67,14 @@
 #include "storage/rowset/default_value_column_iterator.h"
 #include "storage/rowset/dictcode_column_iterator.h"
 #include "storage/rowset/fill_subfield_iterator.h"
-#include "storage/rowset/or_match_fallback_visitor.h"
+#include "storage/rowset/inverted_index_evaluator.h"
 #include "storage/rowset/rowid_column_iterator.h"
 #include "storage/rowset/scalar_column_iterator.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_prefetch_window.h"
 #include "storage/rowset/short_key_range_option.h"
+#include "storage/rowset/vector_index_evaluator.h"
 #include "storage/runtime_filter_predicate.h"
-#include "storage/storage_env.h"
 #include "storage/storage_metrics.h"
 #include "storage/types.h"
 #include "storage/update_manager.h"
@@ -95,7 +87,6 @@
 #include "storage_primitive/range.h"
 #include "storage_primitive/roaring2range.h"
 #include "storage_primitive/rowid_types.h"
-#include "storage_primitive/schema_helper.h"
 #include "storage_primitive/vector_search_option.h"
 #include "types/logical_type.h"
 #include "types/type_info.h"
@@ -103,12 +94,6 @@
 namespace starrocks {
 
 constexpr static const LogicalType kDictCodeType = TYPE_INT;
-
-enum class VectorMetricType {
-    kL2Distance,
-    kCosineSimilarity,
-    kInnerProduct,
-};
 
 // compare |tuple| with the first row of |chunk|.
 // NULL will be treated as a minimal value.
@@ -292,6 +277,14 @@ private:
         // valid even when iterator ordering changes.
         std::unordered_set<ColumnId> _prune_cols;
         bool _prune_column_after_index_filter = false;
+
+        // Seek, read and prefetch must agree on which columns to skip. Defer the id lookup on the common
+        // seek path where no column was pruned.
+        template <typename GetColumnId>
+        bool is_pruned(GetColumnId get_id) const {
+            return _prune_column_after_index_filter && _prune_cols.contains(get_id());
+        }
+
         bool _enable_predicate_col_late_materialize = false;
         bool _only_output_one_predicate_col_with_filter_push_down = false;
         bool _support_push_down_predicate = false;
@@ -324,72 +317,6 @@ private:
         PredicateLateMaterializationScanStrategy _predicate_late_materialization_scan_strategy;
     };
 
-    // Vector index related context, only created when needed
-    struct VectorIndexContext {
-        VectorIndexContext() = default;
-        ~VectorIndexContext() = default;
-
-        // Vector index parameters
-        int64_t k = 0;
-        bool use_vector_index = false;
-        std::string vector_distance_column_name;
-        int vector_column_id = -1;
-        SlotId vector_slot_id = -1;
-        std::unordered_map<rowid_t, float> id2distance_map;
-        std::map<std::string, std::string> query_params;
-        double vector_range = -1.0;
-        bool has_vector_range = false;
-        int result_order = 0;
-        bool refine_distance = false;
-
-        // Brute-force fallback fields (when .vi file is missing)
-        bool use_brute_force = false;
-        VectorMetricType metric_type = VectorMetricType::kL2Distance;
-        ColumnId vector_data_column_id = 0;
-        int32_t vector_data_column_uid = -1;
-        bool added_vector_data_column = false; // true if we appended vector column to _schema
-
-#ifdef WITH_TENANN
-        tenann::PrimitiveSeqView query_view;
-#endif
-
-        std::shared_ptr<VectorIndexReader> ann_reader;
-
-        bool always_build_rowid() const { return use_vector_index && !refine_distance; }
-    };
-
-    // Inverted index related context, only created when needed
-    struct InvertedIndexContext {
-        InvertedIndexContext() = default;
-        ~InvertedIndexContext() = default;
-
-        // Inverted index state
-        bool has_inverted_index = false;
-        bool has_fallback_predicates = false;
-        std::vector<InvertedIndexIterator*> inverted_index_iterators;
-        std::unordered_set<ColumnId> prune_cols_candidate_by_inverted_index;
-
-        // Reusable buffer of segment-level rowids captured during scan. Owned
-        // here because `InvertedIndexFallbackPredicate` holds a stable pointer
-        // to it and reads rowids[i] for chunk row i during evaluate().
-        std::vector<rowid_t> rowid_buffer;
-
-        // Cleanup method to properly delete iterators
-        void cleanup() {
-            for (auto* iter : inverted_index_iterators) {
-                if (iter != nullptr) {
-                    delete iter;
-                }
-            }
-            inverted_index_iterators.clear();
-            // Filled by the inverted-index stage from the predicates it erased. A reused scan that skips that
-            // stage keeps the full predicate tree, so it must not prune those predicates' columns.
-            prune_cols_candidate_by_inverted_index.clear();
-            has_fallback_predicates = false;
-            has_inverted_index = false;
-        }
-    };
-
     Status _init();
     Status _init_internal();
     Status _init_reused_scan();
@@ -411,10 +338,8 @@ private:
     // them. Returns the subset of `candidate` matching all such predicates, enabling a true pre-filter of
     // the ANN search. Mirrors _apply_inverted_index() but reads + evaluates instead of using an index.
     StatusOr<roaring::Roaring> _evaluate_residual_to_bitmap(const roaring::Roaring& candidate);
-    StatusOr<roaring::Roaring> _narrow_scan_range_by_residual();
     Status _get_row_ranges_by_bloom_filter();
     Status _get_row_ranges_by_rowid_range();
-    Status _get_row_ranges_by_row_ids(std::vector<int64_t>* result_ids, SparseRange<>* r);
     StatusOr<SparseRange<>> _get_prepared_pruned_row_ranges();
 
     Status _apply_tablet_range();
@@ -479,8 +404,6 @@ private:
 
     Status _encode_to_global_id(ScanContext* ctx);
 
-    FieldPtr _make_field(size_t i);
-
     Status _switch_context(ScanContext* to);
     // The chunks `ctx` reads into, built for `_reserve_chunk_size` rows.
     Status _alloc_context_chunks(ScanContext* ctx);
@@ -505,17 +428,7 @@ private:
     // -- no global-dict-code wrapping, no dict/raw mismatch. Vector queries only (_del_predicate_preapplied).
     Status _apply_del_predicate();
 
-    Status _init_inverted_index_iterators();
-
     Status _apply_inverted_index();
-    // Answer the OR subtrees of the predicate tree with the inverted index. Each
-    // MATCH inside an OR subtree is wrapped with `InvertedIndexFallbackPredicate`,
-    // which carries its row bitmap. A subtree whose leaves are all such MATCHes is
-    // resolved by combining the bitmaps: `row_bitmap` is narrowed to its rows and
-    // the subtree is dropped. A subtree mixing in other predicates narrows
-    // `row_bitmap` where it can and stays in the tree; its MATCH leaves then look
-    // up their bitmaps per row through the rowid captured during scan.
-    Status _apply_inverted_index_to_or_predicates(roaring::Roaring* row_bitmap);
 
     Status _read(Chunk* chunk, vector<rowid_t>* rowid, size_t n, bool predicate_col_late_materialize_read);
 
@@ -582,19 +495,9 @@ private:
     bool need_early_materialize_subfield(const FieldPtr& field);
 
     Status _init_ann_reader();
-    Status _setup_brute_force_fallback(const TabletIndex& index);
-    void _compute_brute_force_distances(const Column* vector_column, Chunk* chunk);
-    // Pure distance computation shared by the brute-force fallback and the selectivity-gate rescan:
-    // maps an ARRAY<FLOAT> vector column to a per-row distance column (sentinel for null/dim-mismatch).
-    FloatColumn::MutablePtr _brute_force_distance_column(const Column* vector_column);
-    // Exact distance rescan over a candidate bitmap, used when the HNSW filtered search under-returns
-    // (selective + scattered residual). Fills _vector_index_ctx->id2distance_map and sets _scan_range.
-    Status _exact_search_over_candidates(const roaring::Roaring& candidates);
 
     IndexReadOptions _index_read_options(ColumnId cid) const;
 
-    Status _init_reader_from_file(FileInfo* vi_file, const std::shared_ptr<TabletIndex>& tablet_index_meta,
-                                  const std::map<std::string, std::string>& query_params);
     StatusOr<size_t> _predicate_evaluate(vector<rowid_t>* rowid);
 
     StatusOr<size_t> _predicate_evaluate_without_late_materialize(vector<rowid_t>* rowid);
@@ -629,10 +532,6 @@ private:
     BitmapIndexEvaluator _bitmap_index_evaluator;
     // delete predicates
     std::map<ColumnId, ColumnOrPredicate> _del_predicates;
-    // True once the inverted index has answered some predicates and erased them from the tree: _scan_range
-    // then carries their filtering, so the vector stage must treat it as pre-narrowed even when no residual
-    // predicate is left.
-    bool _gin_resolved_predicates = false;
     // True for a vector (ANN) query on a table carrying non-PK delete predicates: the delete survivors are
     // folded into _scan_range up front by _apply_del_predicate, so the ANN search, the PRE gates and the
     // exact rescan see live rows only. It also tells the read loop to skip its (now redundant) per-chunk
@@ -702,11 +601,10 @@ private:
     std::unordered_map<ColumnId, ColumnAccessPath*> _column_access_paths;
     std::unordered_map<ColumnId, ColumnAccessPath*> _predicate_column_access_paths;
 
-    // Vector index context - only created when needed
-    std::unique_ptr<VectorIndexContext> _vector_index_ctx;
+    // Only created for a vector query.
+    std::unique_ptr<VectorIndexEvaluator> _vector_index_evaluator;
 
-    // Inverted index context - only created when needed
-    std::unique_ptr<InvertedIndexContext> _inverted_index_ctx;
+    InvertedIndexEvaluator _inverted_index_evaluator;
 
     bool _enable_predicate_col_late_materialize;
 };
@@ -766,8 +664,13 @@ Status SegmentIterator::ScanContext::read_columns(Chunk* chunk, const SparseRang
 }
 
 Status SegmentIterator::ScanContext::NormalScanStrategy::seek_columns(ordinal_t pos) {
-    for (auto* iter : _ctx->_column_iterators) {
-        RETURN_IF_ERROR(iter->seek_to_ordinal(pos));
+    for (size_t i = 0; i < _ctx->_column_iterators.size(); i++) {
+        // read_columns() does not read a pruned column, and a seek would read the page at |pos|: for a count over the
+        // rows an inverted index matched, that is a page of the indexed column per row range.
+        if (_ctx->is_pruned([&] { return _ctx->_read_schema.field(i)->id(); })) {
+            continue;
+        }
+        RETURN_IF_ERROR(_ctx->_column_iterators[i]->seek_to_ordinal(pos));
     }
     return Status::OK();
 }
@@ -786,7 +689,7 @@ Status SegmentIterator::ScanContext::NormalScanStrategy::read_columns(Chunk* chu
     size_t pruned_col_size = 0;
     for (size_t i = 0; i < _ctx->_column_iterators.size(); i++) {
         ColumnId column_id = _ctx->_read_schema.field(i)->id();
-        if (_ctx->_prune_column_after_index_filter && _ctx->_prune_cols.count(column_id)) {
+        if (_ctx->is_pruned([&] { return column_id; })) {
             pruned_cols.push_back(column_id);
             continue;
         }
@@ -820,8 +723,13 @@ Status SegmentIterator::ScanContext::NormalScanStrategy::read_columns(Chunk* chu
 }
 
 Status SegmentIterator::ScanContext::PredicateLateMaterializationScanStrategy::seek_columns(ordinal_t pos) {
-    for (auto* iter : _ctx->_column_iterators_for_predicate_late_materialize) {
-        RETURN_IF_ERROR(iter->seek_to_ordinal(pos));
+    const auto& iterators = _ctx->_column_iterators_for_predicate_late_materialize;
+    for (size_t i = 0; i < iterators.size(); i++) {
+        // As NormalScanStrategy::seek_columns(): a pruned column is not read.
+        if (_ctx->is_pruned([&] { return _ctx->_column_id_for_predicate_late_materialize[i]; })) {
+            continue;
+        }
+        RETURN_IF_ERROR(iterators[i]->seek_to_ordinal(pos));
     }
     return Status::OK();
 }
@@ -850,7 +758,7 @@ Status SegmentIterator::ScanContext::PredicateLateMaterializationScanStrategy::r
     size_t pruned_col_size = 0;
     for (size_t i = 0; i < column_iterators.size(); i++) {
         ColumnId column_id = _ctx->_column_id_for_predicate_late_materialize[i];
-        if (_ctx->_prune_column_after_index_filter && _ctx->_prune_cols.count(column_id)) {
+        if (_ctx->is_pruned([&] { return column_id; })) {
             pruned_cols.push_back(column_id);
             continue;
         }
@@ -975,6 +883,7 @@ SegmentIterator::SegmentIterator(std::shared_ptr<Segment> segment, Schema schema
           _opts(options),
           _bitmap_index_evaluator(_schema, _opts.pred_tree),
           _predicate_columns(_opts.pred_tree.num_columns()),
+          _inverted_index_evaluator(_schema, &_obj_pool),
           _enable_predicate_col_late_materialize(_opts.enable_predicate_col_late_materialize) {
     // A file is attributed when it is opened, and the column files are opened lazily, on whatever thread reads first
     // -- a publish's partial update thread pool, say. Without a context of its own, the iterator takes the work that
@@ -984,37 +893,8 @@ SegmentIterator::SegmentIterator(std::shared_ptr<Segment> segment, Schema schema
     // before the search. For the lake split-child path (precomputed scan range) this stays true because
     // the seed already applied it to the range the child inherits.
     _del_predicate_preapplied = _opts.use_vector_index && !_opts.delete_predicates.empty();
-    // Initialize vector index context only when needed
     if (_opts.use_vector_index) {
-        _vector_index_ctx = std::make_unique<VectorIndexContext>();
-        _vector_index_ctx->use_vector_index = true;
-        _vector_index_ctx->vector_distance_column_name = _opts.vector_search_option->vector_distance_column_name;
-        _vector_index_ctx->vector_column_id = _opts.vector_search_option->vector_column_id;
-        _vector_index_ctx->vector_slot_id = _opts.vector_search_option->vector_slot_id;
-        _vector_index_ctx->vector_range = _opts.vector_search_option->vector_range;
-        // The explicit bit supports negative similarity thresholds. The fallback keeps manually
-        // constructed/legacy options that use the old non-negative sentinel convention working.
-        _vector_index_ctx->has_vector_range =
-                _opts.vector_search_option->has_vector_range || _opts.vector_search_option->vector_range >= 0;
-        _vector_index_ctx->result_order = _opts.vector_search_option->result_order;
-        _vector_index_ctx->refine_distance = _opts.vector_search_option->refine_distance;
-        _vector_index_ctx->query_params = _opts.vector_search_option->query_params;
-
-        if (_vector_index_ctx->has_vector_range && _vector_index_ctx->refine_distance) {
-            _vector_index_ctx->k = _opts.vector_search_option->k * _opts.vector_search_option->pq_refine_factor *
-                                   _opts.vector_search_option->k_factor;
-        } else {
-            _vector_index_ctx->k = _opts.vector_search_option->k * _opts.vector_search_option->k_factor;
-        }
-        // Clamp to >= 1: k * a fractional k_factor/pq_refine_factor can truncate to 0, and the top-k
-        // heap in _exact_search_over_candidates would then admit no row and return an empty result set.
-        _vector_index_ctx->k = std::max<int64_t>(1, _vector_index_ctx->k);
-#ifdef WITH_TENANN
-        _vector_index_ctx->query_view = tenann::PrimitiveSeqView{
-                .data = reinterpret_cast<uint8_t*>(_opts.vector_search_option->query_vector.data()),
-                .size = static_cast<uint32_t>(_opts.vector_search_option->query_vector.size()),
-                .elem_type = tenann::PrimitiveType::kFloatType};
-#endif
+        _vector_index_evaluator = std::make_unique<VectorIndexEvaluator>(_opts.vector_search_option);
     }
     // For small segment file (the number of rows is less than chunk_size),
     // the segment iterator will reserve a large amount of memory,
@@ -1157,7 +1037,7 @@ Status SegmentIterator::_init_internal() {
     // are allocated. CACHE SELECT reads a segment even without rows, to warm the primary key index of the tablet,
     // and a vector search has already set up its index reader above.
     RETURN_IF_ERROR(_init_key_scan_range());
-    if (_scan_range.empty() && !_opts.lake_io_opts.cache_file_only && _vector_index_ctx == nullptr) {
+    if (_scan_range.empty() && !_opts.lake_io_opts.cache_file_only && _vector_index_evaluator == nullptr) {
         return Status::EndOfFile("no rows in the key ranges");
     }
     RETURN_IF_ERROR(_init_column_iterators<true>(_schema));
@@ -1380,7 +1260,7 @@ void SegmentIterator::_init_prefetch_window(rowid_t start_row) {
         const FieldPtr& f = _schema.field(i);
         SegmentPrefetchWindow::Column c;
         // A column the inverted index already answered is not read at all (see read_columns()).
-        const bool pruned = _context->_prune_column_after_index_filter && _context->_prune_cols.count(f->id()) > 0;
+        const bool pruned = _context->is_pruned([&] { return f->id(); });
         if (f->is_virtual() || pruned || (i < early && staged_predicate(f->id())) || !column_of(f->id(), &c)) {
             continue;
         }
@@ -1420,15 +1300,10 @@ Status SegmentIterator::_init_reused_scan() {
     _context = nullptr;
     _context_switch_count = 0;
     _cur_rowid = 0;
-    if (_vector_index_ctx) {
-        _vector_index_ctx->id2distance_map.clear();
+    if (_vector_index_evaluator) {
+        _vector_index_evaluator->reset_for_reuse();
     }
-    if (_inverted_index_ctx) {
-        _inverted_index_ctx->cleanup();
-    }
-    // Describes the previous scan's predicate tree. A reused scan that reruns the inverted index sets it
-    // again; one that applies a prepared scan range skips that stage and must not inherit it.
-    _gin_resolved_predicates = false;
+    _inverted_index_evaluator.close();
     // Rebuilt from the reuse-time delete predicates by _get_row_ranges_by_zone_map; that population uses
     // map::insert (no overwrite), so a stale entry would make _apply_del_predicate's prune use the old
     // predicate values. Clear it so the reused scan re-groups against the current predicates.
@@ -1497,314 +1372,46 @@ StatusOr<SparseRange<>> SegmentIterator::_get_prepared_pruned_row_ranges() {
     return _scan_range;
 }
 
-inline Status SegmentIterator::_init_reader_from_file(FileInfo* vi_file,
-                                                      const std::shared_ptr<TabletIndex>& tablet_index_meta,
-                                                      const std::map<std::string, std::string>& query_params) {
-#ifdef WITH_TENANN
-    if (!_vector_index_ctx) {
-        return Status::OK();
-    }
-    auto* vector_index_cache = StorageEnv::GetInstance()->vector_index_cache();
-    if (vector_index_cache == nullptr) {
-        return Status::InternalError("StorageEnv vector index cache is not initialized");
-    }
-    DCHECK(_opts.stats != nullptr);
-
-    VectorIndexReaderFactory factory(*vector_index_cache);
-    VectorIndexReaderInitOptions options{
-            .segment_num_rows = static_cast<size_t>(_segment->num_rows()),
-            .query_k = static_cast<int>(_vector_index_ctx->k),
-            .refine_distance = _vector_index_ctx->refine_distance,
-            .stats = *_opts.stats,
-    };
-    ASSIGN_OR_RETURN(auto result, factory.create_and_init(*vi_file, tablet_index_meta, query_params, options));
-    if (result.state == VectorIndexReaderInitResult::kFallback) {
-        _vector_index_ctx->use_vector_index = false;
-        return Status::OK();
-    }
-    DCHECK(result.reader != nullptr);
-    _vector_index_ctx->ann_reader = std::move(result.reader);
-    return Status::OK();
-#else
-    return Status::OK();
-#endif
-}
-
-// Single home of the vector_range orientation: result_order 0 (ascending, l2) keeps distance <=
-// range; descending (cosine/IP) keeps similarity >= range. Bounds are inclusive, matching the FE's
-// `<=` / `>=` conjunct forms.
-static inline bool within_vector_range(float d, float range, bool ascending) {
-    return ascending ? d <= range : d >= range;
-}
-
-static StatusOr<VectorMetricType> get_vector_metric_type(const TabletIndex& index) {
-    auto it = index.common_properties().find("metric_type");
-    if (it == index.common_properties().end()) {
-        return Status::InvalidArgument("metric_type is missing from vector index metadata");
-    }
-    if (boost::iequals(it->second, "l2_distance")) {
-        return VectorMetricType::kL2Distance;
-    }
-    if (boost::iequals(it->second, "cosine_similarity")) {
-        return VectorMetricType::kCosineSimilarity;
-    }
-    if (boost::iequals(it->second, "inner_product")) {
-        return VectorMetricType::kInnerProduct;
-    }
-    return Status::InvalidArgument(fmt::format("unsupported vector metric_type: {}", it->second));
-}
-
-// Sets up brute-force fallback state and ensures the vector data column is in _schema.
-// Called from _init_ann_reader, before _init_column_iterators.
-Status SegmentIterator::_setup_brute_force_fallback(const TabletIndex& index) {
-    int32_t vector_col_uid = index.col_unique_ids()[0];
-    _vector_index_ctx->use_vector_index = false;
-    _vector_index_ctx->use_brute_force = true;
-    _vector_index_ctx->vector_data_column_uid = vector_col_uid;
-    ASSIGN_OR_RETURN(_vector_index_ctx->metric_type, get_vector_metric_type(index));
-
-    // Check if the vector column is already in _schema
-    for (const auto& field : _schema.fields()) {
-        if (field->uid() == vector_col_uid) {
-            _vector_index_ctx->vector_data_column_id = field->id();
-            return Status::OK();
-        }
-    }
-
-    // Not in schema (pruned by FE) — add it
-    int32_t col_idx = _segment->tablet_schema().field_index(vector_col_uid);
-    if (col_idx < 0) {
-        // Schema/index metadata mismatch: the index references a column the segment does not have.
-        // There is no embedding to score against, so fail loudly rather than emitting a chunk whose
-        // distance slot is never populated (a silent wrong/empty result downstream).
-        return Status::InternalError(
-                fmt::format("vector index references column uid {} absent from tablet schema (segment {})",
-                            vector_col_uid, _segment->file_name()));
-    }
-
-    const auto& col = _segment->tablet_schema().column(col_idx);
-    ColumnId cid = static_cast<ColumnId>(col_idx);
-    auto field = std::make_shared<Field>(StorageSchemaHelper::convert_field(cid, col));
-    _vector_index_ctx->vector_data_column_id = cid;
-    _schema.append(field);
-    _vector_index_ctx->added_vector_data_column = true;
-    return Status::OK();
-}
-
-// Opens the .vi and inits the ANN reader. If the index is unusable (footer marks no .vi, or the .vi
-// is missing at runtime), turns it off and -- only for the trust path -- sets up the brute-force
-// fallback (refine recomputes above the scan). Runs before _init_column_iterators so any column the
-// fallback adds to _schema is read in the same pass.
+// Probes the vector index, or sets up the brute-force fallback, before _init_column_iterators so a column the
+// fallback adds to _schema is read in the same pass. A .vi not in memory is read by the vector stage, after the
+// index and residual filters, only when the search needs it.
 Status SegmentIterator::_init_ann_reader() {
-    if (!_vector_index_ctx || !_vector_index_ctx->use_vector_index) {
+    if (_vector_index_evaluator == nullptr) {
         return Status::OK();
     }
-
-    // Locate the vector index (needed to open the .vi or to build a brute-force fallback).
-    std::shared_ptr<TabletIndex> tablet_index_meta;
-    for (const auto& index : *_segment->tablet_schema().indexes()) {
-        if (index.index_type() == VECTOR && !index.col_unique_ids().empty()) {
-            tablet_index_meta = std::make_shared<TabletIndex>(index);
-            break;
-        }
+    // Rows can still be dropped above the iterator by a predicate evaluated there, or by a runtime filter
+    // that arrives after the per-segment ANN search.
+    const bool has_runtime_filter =
+            _opts.enable_join_runtime_filter_pushdown &&
+            (!_opts.runtime_filter_preds.empty() || _opts.runtime_range_pruner.has_runtime_filters());
+    ASSIGN_OR_RETURN(FieldPtr vector_data_field,
+                     _vector_index_evaluator->init(*_segment, _opts, _dcgs, _schema,
+                                                   _opts.has_predicate_above_iterator || has_runtime_filter));
+    if (vector_data_field != nullptr) {
+        // Pruned by the FE, but brute force needs the embedding column.
+        _schema.append(std::move(vector_data_field));
     }
-    if (!tablet_index_meta) {
-        // Vector query but no VECTOR index in this segment's schema -- fail rather than deref a null reader.
-        return Status::InternalError(
-                fmt::format("vector index is missing from the schema of segment {}", _segment->file_name()));
-    }
-
-    // A column-mode partial update moves the vector column into a .cols file, which this segment's .vi does
-    // not index: searching the .vi would rank rows by their old vectors.
-    const ColumnUID vector_col_uid = tablet_index_meta->col_unique_ids()[0];
-    const bool vector_column_in_dcg = std::any_of(_dcgs.begin(), _dcgs.end(), [&](const auto& dcg) {
-        return dcg->get_column_idx(vector_col_uid).first >= 0;
-    });
-    if (_segment->skip_vector_index() || vector_column_in_dcg) {
-        // Footer marks no .vi for this segment, or the .vi is stale.
-        _vector_index_ctx->use_vector_index = false;
-    } else {
-#ifdef WITH_TENANN
-        std::string index_path;
-        if (_opts.belonged_to_cloud_native) {
-            // Owner tablet id for the .vi name, filled from SegmentMetadataPB by lake Rowset::read()
-            // (the only producer of belonged_to_cloud_native) for every vector-indexed segment.
-            DCHECK_GE(_opts.segment_vector_index_uid, 0)
-                    << "cloud-native ANN read without a resolved .vi owner tablet id";
-            index_path = lake::gen_vector_index_path_from_segment_path(
-                    _segment->file_name(), _opts.segment_vector_index_uid, tablet_index_meta->index_id());
-        } else {
-            index_path = IndexDescriptor::vector_index_file_path(_opts.rowset_path, _opts.rowsetid.to_string(),
-                                                                 segment_id(), tablet_index_meta->index_id());
-        }
-        // Hold the FileSystem by shared_ptr: the .vi reader built from it lands in the tenann
-        // index cache and outlives this iterator, so a raw Segment::file_system() would dangle.
-        FileInfo vi_file{.path = index_path};
-        if (_opts.belonged_to_cloud_native) {
-            vi_file.fs = _segment->shared_file_system();
-        }
-        // Turns off use_vector_index on a runtime NotFound / not-supported.
-        {
-            SCOPED_RAW_TIMER(&_opts.stats->vector_index_load_ns);
-            RETURN_IF_ERROR(_init_reader_from_file(&vi_file, tablet_index_meta, _vector_index_ctx->query_params));
-        }
-#else
-        _vector_index_ctx->use_vector_index = false; // no TenANN
-#endif
-    }
-
-    if (!_vector_index_ctx->use_vector_index && !_vector_index_ctx->refine_distance) {
-        // No usable index: trust needs brute-force to produce the distance column; refine recomputes above.
-        RETURN_IF_ERROR(_setup_brute_force_fallback(*tablet_index_meta));
-    }
-
-    if (_vector_index_ctx->use_vector_index) {
-        // Exact rescans reached from the ANN route still need the logical metric from tablet metadata.
-        ASSIGN_OR_RETURN(_vector_index_ctx->metric_type, get_vector_metric_type(*tablet_index_meta));
-    }
-
-    // Decide PRE vs brute now: routing to brute must add the embedding column to _schema before
-    // _init_column_iterators runs (refine re-ranks above the scan, stays out).
-    if (_vector_index_ctx->use_vector_index && !_vector_index_ctx->refine_distance) {
-        // PRE picks the top-k inside the segment, so anything that drops rows above the iterator --
-        // an above-iterator predicate, or a runtime filter evaluated after the per-segment ANN -- can
-        // make it under-return. When the underfill fallback is enabled, route those queries to exact
-        // brute-force (the upper TopN cuts its k after the filter). When it is disabled, keep the ANN
-        // physical plan and accept that evaluating those predicates later may return fewer than k
-        // rows. A residual additionally needs index filtered-search support; no residual is a plain
-        // top-k.
-        const bool has_runtime_filter =
-                _opts.enable_join_runtime_filter_pushdown &&
-                (!_opts.runtime_filter_preds.empty() || _opts.runtime_range_pruner.has_runtime_filters());
-        const bool must_fallback_for_post_ann_filter = config::enable_vector_index_topk_underfill_fallback &&
-                                                       (_opts.has_predicate_above_iterator || has_runtime_filter);
-        if (must_fallback_for_post_ann_filter ||
-            (!_opts.pred_tree.empty() && !_vector_index_ctx->ann_reader->supports_efficient_filtered_search())) {
-            RETURN_IF_ERROR(_setup_brute_force_fallback(*tablet_index_meta));
-        }
-    }
-
     return Status::OK();
 }
 
 Status SegmentIterator::_get_row_ranges_by_vector_index() {
-    // Brute pre-narrowing: resolve the residual into an exact bitmap first, so the read loop only
-    // touches surviving rows (the embedding column is wide). Outside the TenANN guard: the brute
-    // fallback exists in non-TenANN builds too.
-    if (_vector_index_ctx != nullptr && _vector_index_ctx->use_brute_force && !_opts.pred_tree.empty()) {
-        SCOPED_RAW_TIMER(&_opts.stats->get_row_ranges_by_vector_index_timer);
-        return _narrow_scan_range_by_residual().status();
-    }
-#ifdef WITH_TENANN
-    if (!_vector_index_ctx || !_vector_index_ctx->use_vector_index) {
+    if (_vector_index_evaluator == nullptr) {
         return Status::OK();
     }
-    RETURN_IF(_scan_range.empty(), Status::OK());
-
-    SCOPED_RAW_TIMER(&_opts.stats->get_row_ranges_by_vector_index_timer);
-
-    // PRE: evaluate the whole predicate tree into an exact bitmap and narrow _scan_range before the
-    // search (k unchanged).
-    roaring::Roaring matched;
-    uint64_t matched_cardinality = 0;
-    bool pre_narrowed = false;
-    if (!_opts.pred_tree.empty()) {
-        ASSIGN_OR_RETURN(auto matched_tmp, _narrow_scan_range_by_residual());
-        matched = std::move(matched_tmp);
-        matched_cardinality = matched.cardinality();
-        RETURN_IF(_scan_range.empty(), Status::OK());
-        pre_narrowed = true;
-    } else if (_del_predicate_preapplied || _gin_resolved_predicates) {
-        // Deletes already folded into _scan_range by _apply_del_predicate, or the inverted index already
-        // narrowed _scan_range to the rows its erased predicates select. Treat the range as pre-narrowed so
-        // the short-circuit / count gates still guard a filtered-HNSW under-return on a small or sparse
-        // candidate set. (With a residual, the branch above already ran over the narrowed range.)
-        matched = range2roaring(_scan_range);
-        matched_cardinality = matched.cardinality();
-        pre_narrowed = true;
-    }
-
-    // Short-circuit (PRE only): score candidates exactly when the search cannot pay for itself --
-    // cardinality <= k, or sparse vs the whole graph (a filtered HNSW walk would be slow and likely
-    // under-return). Both paths are exact, top-k and range search alike.
-    if (pre_narrowed && !_vector_index_ctx->refine_distance) {
-        const double ratio = config::vector_index_brute_selectivity_threshold;
-        if (matched_cardinality <= static_cast<uint64_t>(_vector_index_ctx->k) ||
-            (ratio > 0 && matched_cardinality <= static_cast<uint64_t>(ratio * _segment->num_rows()))) {
-            return _exact_search_over_candidates(matched);
-        }
-    }
-
-    int search_k = _vector_index_ctx->k;
-
-    Status st;
-    std::map<rowid_t, float> id2distance_map;
-    std::vector<int64_t> result_ids;
-    std::vector<float> result_distances;
-    std::vector<int64_t> filtered_result_ids;
-    DelIdFilter del_id_filter(_scan_range);
-
-    {
-        SCOPED_RAW_TIMER(&_opts.stats->vector_search_timer);
-        if (_vector_index_ctx->has_vector_range) {
-            st = _vector_index_ctx->ann_reader->range_search(
-                    _vector_index_ctx->query_view, search_k, &result_ids, &result_distances, &del_id_filter,
-                    static_cast<float>(_vector_index_ctx->vector_range), _vector_index_ctx->result_order);
-        } else {
-            result_ids.resize(search_k);
-            result_distances.resize(search_k);
-            st = _vector_index_ctx->ann_reader->search(_vector_index_ctx->query_view, search_k, (result_ids.data()),
-                                                       reinterpret_cast<uint8_t*>(result_distances.data()),
-                                                       &del_id_filter);
-        }
-    }
-
-    if (!st.ok()) {
-        LOG(WARNING) << "Vector index search failed: " << st.to_string();
-        return Status::InternalError(st.to_string());
-    }
-    SCOPED_RAW_TIMER(&_opts.stats->process_vector_distance_and_id_timer);
-
-    for (size_t i = 0; i < result_ids.size() && result_ids[i] != -1; i++) {
-        id2distance_map[result_ids[i]] = result_distances[i];
-    }
-
-    // Count gate: a filtered HNSW search can under-return on scattered survivors (graph reachability).
-    // If it returned fewer than the bitmap could supply, rescan the candidates exactly. Top-k only --
-    // under a radius, returning fewer rows is legitimate.
-    if (pre_narrowed && !_vector_index_ctx->has_vector_range && config::enable_vector_index_topk_underfill_fallback) {
-        const size_t found = id2distance_map.size();
-        const size_t want = std::min(static_cast<size_t>(search_k), static_cast<size_t>(matched_cardinality));
-        if (found < want) {
-            return _exact_search_over_candidates(matched);
-        }
-    }
-
-    SparseRange r;
-    RETURN_IF_ERROR(_get_row_ranges_by_row_ids(&result_ids, &r));
-
-    size_t prev_size = _scan_range.span_size();
-    _scan_range = _scan_range.intersection(r);
-    _opts.stats->rows_vector_index_filtered += (prev_size - _scan_range.span_size());
-
-    SparseRangeIterator range_iter = _scan_range.new_iterator();
-    size_t to_read = _scan_range.span_size();
-    while (range_iter.has_more()) {
-        Range r = range_iter.next(to_read);
-        for (uint32_t i = r.begin(); i < r.end(); i++) {
-            filtered_result_ids.emplace_back(i);
-        }
-    }
-
-    _vector_index_ctx->id2distance_map.reserve(filtered_result_ids.size());
-    for (size_t i = 0; i < filtered_result_ids.size(); i++) {
-        _vector_index_ctx->id2distance_map[static_cast<rowid_t>(filtered_result_ids[i])] =
-                id2distance_map[filtered_result_ids[i]];
-    }
-    return Status::OK();
-#else
-    return Status::OK();
-#endif
+    return _vector_index_evaluator->evaluate(
+            *_segment, _scan_range, _opts.pred_tree,
+            _del_predicate_preapplied || _inverted_index_evaluator.resolved_predicates(),
+            [this](const roaring::Roaring& candidate) { return _evaluate_residual_to_bitmap(candidate); },
+            [this](ColumnId cid, ColumnUID ucid) -> StatusOr<ColumnIterator*> {
+                if (cid >= _column_iterators.size()) {
+                    _column_iterators.resize(cid + 1);
+                }
+                if (_column_iterators[cid] == nullptr) {
+                    RETURN_IF_ERROR(_init_column_iterator_by_cid(cid, ucid, false));
+                }
+                return _column_iterators[cid].get();
+            },
+            _opts.stats);
 }
 
 // If this predicate is generated by join runtime filter,
@@ -2057,25 +1664,9 @@ StatusOr<roaring::Roaring> evaluate_delete_survivors_to_bitmap(
 // inverted-index fallback predicates are present (a MATCH inside an OR), the rowid buffer they
 // resolve chunk rows through (their bitmaps are ready -- _apply_inverted_index ran earlier).
 StatusOr<roaring::Roaring> SegmentIterator::_evaluate_residual_to_bitmap(const roaring::Roaring& candidate) {
-    std::vector<rowid_t>* fallback_rowids =
-            _inverted_index_ctx != nullptr && _inverted_index_ctx->has_fallback_predicates
-                    ? &_inverted_index_ctx->rowid_buffer
-                    : nullptr;
-    return evaluate_pred_tree_to_bitmap(_opts.pred_tree, _schema, _column_iterators, fallback_rowids, candidate,
+    return evaluate_pred_tree_to_bitmap(_opts.pred_tree, _schema, _column_iterators,
+                                        _inverted_index_evaluator.fallback_rowids(), candidate,
                                         &_predicate_need_rewrite);
-}
-
-// Narrows _scan_range to the residual survivors and drops the fully evaluated tree, so the read
-// loop neither reads nor re-evaluates rows the residual already rejected. Returns the survivor
-// bitmap for the PRE gates.
-StatusOr<roaring::Roaring> SegmentIterator::_narrow_scan_range_by_residual() {
-    ASSIGN_OR_RETURN(auto matched, _evaluate_residual_to_bitmap(range2roaring(_scan_range)));
-    const size_t prev_span = _scan_range.span_size();
-    _scan_range = roaring2range(matched);
-    _opts.stats->rows_vector_index_filtered += (prev_span - _scan_range.span_size());
-    // Every surviving row already passed the whole tree. (Predicates are owned at the reader level.)
-    _opts.pred_tree = PredicateTree();
-    return matched;
 }
 
 Status SegmentIterator::_apply_del_predicate() {
@@ -2136,38 +1727,6 @@ Status SegmentIterator::_apply_del_predicate() {
     }
     _opts.stats->rows_del_filtered += static_cast<int64_t>(deleted);
     _scan_range = roaring2range(survivors);
-    return Status::OK();
-}
-
-Status SegmentIterator::_get_row_ranges_by_row_ids(std::vector<int64_t>* result_ids, SparseRange<>* r) {
-    if (result_ids->empty()) {
-        return Status::OK();
-    }
-
-    std::sort(result_ids->begin(), result_ids->end());
-
-    // filter -1 above
-    auto first_valid_id_iter = std::upper_bound(result_ids->begin(), result_ids->end(), -1);
-    if (first_valid_id_iter == result_ids->end()) {
-        // All elements are less than 0
-        return Status::OK();
-    }
-
-    int64_t range_start = *first_valid_id_iter;
-    int64_t range_end = range_start + 1;
-
-    for (auto it = first_valid_id_iter + 1; it != result_ids->end(); ++it) {
-        if (*it == range_end) {
-            ++range_end;
-        } else {
-            r->add(Range<>(range_start, range_end));
-            range_start = *it;
-            range_end = range_start + 1;
-        }
-    }
-
-    r->add(Range<>(range_start, range_end));
-
     return Status::OK();
 }
 
@@ -3324,10 +2883,10 @@ Status SegmentIterator::do_get_next(Chunk* chunk) {
     // The OR-MATCH fallback path requires capturing into the buffer that the
     // InvertedIndexFallbackPredicate already holds a pointer to. The vector
     // index path just needs rowids; a per-call local is fine.
-    if (_inverted_index_ctx && _inverted_index_ctx->has_fallback_predicates) {
-        _inverted_index_ctx->rowid_buffer.clear();
-        p_rowids = &_inverted_index_ctx->rowid_buffer;
-    } else if (_vector_index_ctx && _vector_index_ctx->always_build_rowid()) {
+    if (auto* fallback_rowids = _inverted_index_evaluator.fallback_rowids(); fallback_rowids != nullptr) {
+        fallback_rowids->clear();
+        p_rowids = fallback_rowids;
+    } else if (_vector_index_evaluator && _vector_index_evaluator->need_rowids()) {
         p_rowids = &local_rowids;
     }
     do {
@@ -3370,9 +2929,9 @@ Status SegmentIterator::do_get_next(Chunk* chunk, vector<uint64_t>* rssid_rowids
     // When OR-MATCH fallback predicates are active, capture into the context
     // buffer so the predicate's stored pointer stays valid.
     std::vector<rowid_t>* p_rowids = &local_rowids;
-    if (_inverted_index_ctx && _inverted_index_ctx->has_fallback_predicates) {
-        _inverted_index_ctx->rowid_buffer.clear();
-        p_rowids = &_inverted_index_ctx->rowid_buffer;
+    if (auto* fallback_rowids = _inverted_index_evaluator.fallback_rowids(); fallback_rowids != nullptr) {
+        fallback_rowids->clear();
+        p_rowids = fallback_rowids;
     }
     do {
         st = _do_get_next(chunk, p_rowids);
@@ -3385,26 +2944,6 @@ Status SegmentIterator::do_get_next(Chunk* chunk, vector<uint64_t>* rssid_rowids
         }
     }
     return st;
-}
-
-StatusOr<ColumnPtr> resolve_brute_force_vector_column(const Chunk* chunk, const Chunk* dict_chunk,
-                                                      ColumnId vec_col_id) {
-    if (chunk != nullptr && chunk->is_cid_exist(vec_col_id)) {
-        return chunk->get_column_by_id(vec_col_id);
-    }
-    if (dict_chunk != nullptr && dict_chunk->is_cid_exist(vec_col_id)) {
-        return dict_chunk->get_column_by_id(vec_col_id);
-    }
-    // Chunk::get_column_by_id with a missing cid default-inserts into the internal index map
-    // and returns _columns[0]. Downcasting that arbitrary column to ArrayColumn in
-    // _compute_brute_force_distances would corrupt memory and crash in a release build. Fail
-    // loudly instead — this indicates that the planner's late-materialization pruning let
-    // through a query without keeping the embedding column eager, despite VectorIndexReadiness
-    // reporting the index as ready.
-    return Status::InternalError(
-            strings::Substitute("brute-force vector fallback: vector column $0 missing in both output chunk "
-                                "and _dict_chunk; late-materialization pruned a column that the BE still needs",
-                                vec_col_id));
 }
 
 Status SegmentIterator::_do_get_next(Chunk* result, vector<rowid_t>* rowid) {
@@ -3538,8 +3077,10 @@ Status SegmentIterator::_do_get_next(Chunk* result, vector<rowid_t>* rowid) {
         // held as Cow ImmutPtr — same as Chunk::filter_range, use
         // as_mutable_raw_ptr to mutate in place.)
         Column* brute_force_vec_col = nullptr;
-        if (_vector_index_ctx != nullptr && _vector_index_ctx->use_brute_force) {
-            auto vec_cid = _vector_index_ctx->vector_data_column_id;
+        const std::optional<ColumnId> brute_force_cid =
+                _vector_index_evaluator != nullptr ? _vector_index_evaluator->brute_force_column() : std::nullopt;
+        if (brute_force_cid.has_value()) {
+            auto vec_cid = *brute_force_cid;
             if (!chunk->is_cid_exist(vec_cid)) {
                 const auto& col = _context->_dict_chunk->get_column_by_id(vec_cid);
                 if (col != nullptr && col->size() == old_sz) {
@@ -3580,74 +3121,8 @@ Status SegmentIterator::_do_get_next(Chunk* result, vector<rowid_t>* rowid) {
         chunk = _context->_adapt_global_dict_chunk.get();
     }
 
-    if (_vector_index_ctx && _vector_index_ctx->use_vector_index && !_vector_index_ctx->refine_distance) {
-        DCHECK(rowid != nullptr);
-        FloatColumn::MutablePtr distance_column = FloatColumn::create();
-        vector<rowid_t> rowids;
-        for (const auto& rid : *rowid) {
-            auto it = _vector_index_ctx->id2distance_map.find(rid);
-            if (LIKELY(it != _vector_index_ctx->id2distance_map.end())) {
-                rowids.emplace_back(it->first);
-            } else {
-                DCHECK(false) << "not found row id:" << rid << " in distance map";
-                return Status::InternalError(fmt::format("not found row id:{} in distance map", rid));
-            }
-        }
-        for (const auto& vrid : rowids) {
-            distance_column->append(_vector_index_ctx->id2distance_map[vrid]);
-        }
-
-        // TODO: plan vector column in FE Planner
-        // The distance column reuses vector_column_id as its column id because the FE does not yet
-        // allocate a distinct one. The scan loop `do { _do_get_next(chunk); } while (chunk->num_rows()
-        // == 0)` re-invokes _do_get_next on the same chunk whenever a batch is fully filtered (e.g. the
-        // vector_range predicate dropped every row), and Chunk::reset() keeps the appended column in
-        // _cid_to_index. append_or_update_column tolerates that by updating the distance column in place
-        // instead of appending a duplicate.
-        chunk->append_or_update_column(std::move(distance_column), _make_field(_vector_index_ctx->vector_column_id),
-                                       _vector_index_ctx->vector_slot_id);
-    } else if (_vector_index_ctx && _vector_index_ctx->use_brute_force) {
-        // Brute-force fallback: compute distances from the raw vector column. It lives in `chunk` when
-        // FE kept it (swapped in by _build_final_chunk), or in _dict_chunk when FE pruned it and
-        // _setup_brute_force_fallback re-added it to the read schema (the delete-pred filter above keeps
-        // it row-aligned). resolve_brute_force_vector_column picks the right one; the distance is
-        // appended to `chunk`, which always holds the planner-allocated slot.
-        auto vec_col_id = _vector_index_ctx->vector_data_column_id;
-        ASSIGN_OR_RETURN(ColumnPtr vector_column,
-                         resolve_brute_force_vector_column(chunk, _context->_dict_chunk.get(), vec_col_id));
-        DCHECK_EQ(vector_column->size(), chunk->num_rows())
-                << "brute-force vector column row count must match chunk; row alignment was lost";
-        if (UNLIKELY(vector_column->size() != chunk->num_rows())) {
-            return Status::InternalError("brute-force vector column row count does not match chunk row count");
-        }
-        _compute_brute_force_distances(vector_column.get(), chunk);
-
-        // Apply vector_range filter before removing columns, so slot_id mapping is intact
-        double vr = _vector_index_ctx->vector_range;
-        if (_vector_index_ctx->has_vector_range && chunk->num_rows() > 0) {
-            auto dist_col = chunk->get_column_by_slot_id(_vector_index_ctx->vector_slot_id);
-            const auto* distances = down_cast<const FloatColumn*>(dist_col.get());
-            const float* dist_data = distances->get_data().data();
-            size_t num = chunk->num_rows();
-            // result_order: 0 = ASC, 1 = DESC (matches FE VectorSearchOptions
-            // and tenann::AnnSearcher::ResultOrder convention).
-            bool ascending = (_vector_index_ctx->result_order == 0);
-            Buffer<uint8_t> selection(num);
-            for (size_t i = 0; i < num; i++) {
-                selection[i] = within_vector_range(dist_data[i], static_cast<float>(vr), ascending);
-            }
-            chunk->filter_range(selection, 0, num);
-            if (rowid != nullptr) {
-                auto new_sz = ColumnHelper::filter_range<uint32_t>(selection, rowid->data(), 0, num);
-                rowid->resize(new_sz);
-            }
-        }
-
-        // Remove the vector data column if we added it (it was pruned by FE)
-        if (_vector_index_ctx->added_vector_data_column && chunk->is_cid_exist(vec_col_id)) {
-            auto idx = chunk->get_column_id_to_index_map().at(vec_col_id);
-            chunk->remove_column_by_index(idx);
-        }
+    if (_vector_index_evaluator != nullptr) {
+        RETURN_IF_ERROR(_vector_index_evaluator->append_distance_column(chunk, _context->_dict_chunk.get(), rowid));
     }
 
     result->swap_chunk(*chunk);
@@ -3843,246 +3318,11 @@ StatusOr<size_t> SegmentIterator::_predicate_evaluate_without_late_materialize(v
     return chunk_size;
 }
 
-FieldPtr SegmentIterator::_make_field(size_t i) {
-    DCHECK(_vector_index_ctx != nullptr);
-    return std::make_shared<Field>(i, _vector_index_ctx->vector_distance_column_name, get_type_info(TYPE_FLOAT), false);
-}
-
-FloatColumn::MutablePtr SegmentIterator::_brute_force_distance_column(const Column* vector_column) {
-    DCHECK(_vector_index_ctx != nullptr);
-    const auto& query_vec = _opts.vector_search_option->query_vector;
-    const size_t dim = query_vec.size();
-    const size_t num_rows = vector_column->size();
-
-    const VectorMetricType metric_type = _vector_index_ctx->metric_type;
-    const bool is_cosine_similarity = metric_type == VectorMetricType::kCosineSimilarity;
-    const bool is_inner_product = metric_type == VectorMetricType::kInnerProduct;
-
-    // Unwrap NullableColumn if needed
-    const Column* data_col = vector_column;
-    const uint8_t* null_data = nullptr;
-    if (vector_column->is_nullable()) {
-        const auto* nullable = down_cast<const NullableColumn*>(vector_column);
-        data_col = nullable->data_column().get();
-        if (nullable->has_null()) {
-            null_data = nullable->null_column()->raw_data();
-        }
-    }
-    const auto* array_col = down_cast<const ArrayColumn*>(data_col);
-    const auto& offsets = array_col->offsets().get_data();
-    // elements() may be NullableColumn wrapping FloatColumn. Vector index columns are
-    // ARRAY<FLOAT> with a nullable element column at the schema level, but tenann's
-    // builder rejects a row with any null element at write time. Defensively, if the
-    // elements column actually carries nulls at read time we treat the entire row as
-    // null (sentinel distance) rather than reading whatever undefined float lives in
-    // the slot.
-    const Column* elem_col = &array_col->elements();
-    const uint8_t* elem_null_data = nullptr;
-    if (elem_col->is_nullable()) {
-        const auto* nullable_elem = down_cast<const NullableColumn*>(elem_col);
-        if (nullable_elem->has_null()) {
-            elem_null_data = nullable_elem->null_column()->raw_data();
-        }
-        elem_col = nullable_elem->data_column().get();
-    }
-    const auto* float_col = down_cast<const FloatColumn*>(elem_col);
-    const float* elements_data = float_col->get_data().data();
-
-    FloatColumn::MutablePtr distance_column = FloatColumn::create();
-    distance_column->reserve(num_rows);
-
-    // Pre-compute the query-vector norm once: it is constant across all rows and
-    // brute-force scans can sweep many rows. (cosine path only.)
-    float query_norm = 0.0f;
-    if (is_cosine_similarity) {
-        for (size_t j = 0; j < dim; j++) {
-            query_norm += query_vec[j] * query_vec[j];
-        }
-        query_norm = std::sqrt(query_norm);
-    }
-
-    const float sentinel = is_cosine_similarity ? -1.0f
-                                                : (is_inner_product ? std::numeric_limits<float>::lowest()
-                                                                    : std::numeric_limits<float>::max());
-    for (size_t i = 0; i < num_rows; i++) {
-        if (null_data && null_data[i]) {
-            // Null vector: use max distance / min similarity as sentinel
-            distance_column->append(sentinel);
-            continue;
-        }
-        const size_t row_offset = offsets[i];
-        size_t vec_dim = offsets[i + 1] - row_offset;
-        // If any element of this row's array is null, treat the whole vector as null.
-        if (elem_null_data != nullptr) {
-            bool has_null_elem = false;
-            for (size_t j = 0; j < vec_dim; j++) {
-                if (elem_null_data[row_offset + j]) {
-                    has_null_elem = true;
-                    break;
-                }
-            }
-            if (has_null_elem) {
-                distance_column->append(sentinel);
-                continue;
-            }
-        }
-        const float* vec = elements_data + row_offset;
-        // tenann's index build validates dim equality at write time, so a row
-        // here with a different dim would point to corruption or a schema/index
-        // mismatch. Truncate to the shorter side and warn rather than crash.
-        if (vec_dim != dim) {
-            LOG_EVERY_N(WARNING, 1024) << "brute-force vector fallback: row " << i << " dim=" << vec_dim
-                                       << " differs from query dim " << dim << " in segment " << _segment->file_name();
-        }
-        size_t calc_dim = std::min(dim, vec_dim);
-
-        if (is_cosine_similarity) {
-            // cosine_similarity = dot(q, v) / (|q| * |v|)
-            float dot = 0, norm_v = 0;
-            for (size_t j = 0; j < calc_dim; j++) {
-                dot += query_vec[j] * vec[j];
-                norm_v += vec[j] * vec[j];
-            }
-            float denom = query_norm * std::sqrt(norm_v);
-            float sim = denom > 0 ? dot / denom : 0.0f;
-            // Non-finite (NaN/Inf from Inf inputs) would break the top-k heap's ordering (NaN compares
-            // false both ways), so map it to the sentinel -- ranked worst, like a null vector.
-            distance_column->append(std::isfinite(sim) ? sim : sentinel);
-        } else if (is_inner_product) {
-            float score = 0;
-            for (size_t j = 0; j < calc_dim; j++) {
-                score += query_vec[j] * vec[j];
-            }
-            distance_column->append(std::isfinite(score) ? score : sentinel);
-        } else {
-            // l2_distance = sum((q[j] - v[j])^2)
-            float dist = 0;
-            for (size_t j = 0; j < calc_dim; j++) {
-                float diff = query_vec[j] - vec[j];
-                dist += diff * diff;
-            }
-            distance_column->append(std::isfinite(dist) ? dist : sentinel);
-        }
-    }
-
-    return distance_column;
-}
-
-void SegmentIterator::_compute_brute_force_distances(const Column* vector_column, Chunk* chunk) {
-    // append_or_update_column tolerates the scan loop re-emitting the distance column onto a reused
-    // chunk (see the ANN path in _do_get_next).
-    chunk->append_or_update_column(_brute_force_distance_column(vector_column),
-                                   _make_field(_vector_index_ctx->vector_column_id), _vector_index_ctx->vector_slot_id);
-}
-
-// Exact distance rescan over a candidate bitmap. Reached only when the HNSW filtered search returned
-// fewer survivors than the exact pre-filter bitmap could supply (selective + scattered residual, where
-// graph reachability misses candidates). The candidate set is small here, so reading the embedding
-// column for just those rows and computing exact distances is cheap and restores completeness.
-Status SegmentIterator::_exact_search_over_candidates(const roaring::Roaring& candidates) {
-    // Locate the embedding column from the segment's vector index metadata.
-    int32_t vec_ucid = -1;
-    for (const auto& index : *_segment->tablet_schema().indexes()) {
-        if (index.index_type() == VECTOR && !index.col_unique_ids().empty()) {
-            vec_ucid = index.col_unique_ids()[0];
-            break;
-        }
-    }
-    if (vec_ucid < 0) {
-        return Status::InternalError("exact vector rescan: no vector index column in segment metadata");
-    }
-    int32_t col_idx = _segment->tablet_schema().field_index(vec_ucid);
-    if (col_idx < 0) {
-        return Status::InternalError("exact vector rescan: vector column not found in tablet schema");
-    }
-    const ColumnId vec_cid = static_cast<ColumnId>(col_idx);
-
-    // PRE does not add the embedding column to _schema, so create its iterator on demand.
-    if (vec_cid >= _column_iterators.size()) {
-        _column_iterators.resize(vec_cid + 1);
-    }
-    if (_column_iterators[vec_cid] == nullptr) {
-        RETURN_IF_ERROR(_init_column_iterator_by_cid(vec_cid, vec_ucid, false));
-    }
-
-    const auto& tcol = _segment->tablet_schema().column(vec_cid);
-    auto field = std::make_shared<Field>(StorageSchemaHelper::convert_field(vec_cid, tcol));
-
-    _vector_index_ctx->id2distance_map.clear();
-    // Enforce the range-query radius here: the FE folded the distance conjunct out of the scan
-    // predicate, so nothing downstream re-checks it. Same convention as the brute read path
-    // (ascending keeps d <= range, descending keeps d >= range).
-    const bool has_range = _vector_index_ctx->has_vector_range;
-    const auto range = static_cast<float>(_vector_index_ctx->vector_range);
-    const bool ascending = _vector_index_ctx->result_order == 0;
-
-    // Top-k mode keeps only the k best rows (bounded heap), matching the HNSW path's per-segment contract
-    // -- the upper TopN merges into the global top-k. Keeping every candidate would size id2distance_map
-    // and _scan_range to the whole live set (a memory cliff on a large delete-narrowed rescan). Range
-    // search cannot bound to k: it returns every row within the radius.
-    struct Cand {
-        float dist;
-        rowid_t rid;
-    };
-    // Heap top is the WORST kept row (evicted first): the largest distance when ascending (smaller is
-    // nearer), the smallest when descending (larger is nearer).
-    auto worse_on_top = [ascending](const Cand& a, const Cand& b) {
-        return ascending ? (a.dist < b.dist) : (a.dist > b.dist);
-    };
-    std::priority_queue<Cand, std::vector<Cand>, decltype(worse_on_top)> topk(worse_on_top);
-    const size_t k = static_cast<size_t>(_vector_index_ctx->k);
-
-    roaring::Roaring survivors;
-    SparseRange<> rows = roaring2range(candidates);
-    for (auto it = rows.new_iterator(); it.has_more();) {
-        Range<> r = it.next(4096);
-        MutableColumnPtr col = ChunkFactory::column_from_field(*field);
-        RETURN_IF_ERROR(_column_iterators[vec_cid]->seek_to_ordinal(r.begin()));
-        // Array row ordinals are rowid_t, but their flattened element ordinals are 64-bit and can
-        // exceed UINT32_MAX. Do not wrap this contiguous row range in SparseRange<rowid_t>: the Array
-        // iterator would truncate the element range before passing it to the element iterator.
-        size_t rows_to_read = r.span_size();
-        RETURN_IF_ERROR(_column_iterators[vec_cid]->next_batch(&rows_to_read, col.get()));
-        DCHECK_EQ(rows_to_read, r.span_size());
-        auto dist = _brute_force_distance_column(col.get());
-        const auto& dvals = dist->get_data();
-        const uint32_t bn = r.end() - r.begin();
-        for (uint32_t i = 0; i < bn; i++) {
-            const float d = dvals[i];
-            const rowid_t rid = r.begin() + i;
-            if (has_range) {
-                if (!within_vector_range(d, range, ascending)) {
-                    continue;
-                }
-                _vector_index_ctx->id2distance_map[rid] = d;
-                survivors.add(rid);
-            } else if (k > 0) {
-                topk.push(Cand{d, rid});
-                if (topk.size() > k) {
-                    topk.pop();
-                }
-            }
-        }
-    }
-    if (!has_range) {
-        while (!topk.empty()) {
-            const Cand& c = topk.top();
-            _vector_index_ctx->id2distance_map[c.rid] = c.dist;
-            survivors.add(c.rid);
-            topk.pop();
-        }
-    }
-    _scan_range = roaring2range(survivors);
-    return Status::OK();
-}
-
 Status SegmentIterator::_switch_context(ScanContext* to) {
     const bool rebuild_prefetch_window = _context != nullptr && _prefetch_window != nullptr;
     if (_context != nullptr) {
         const ordinal_t ordinal = _cur_rowid;
-        for (ColumnIterator* iter : to->_column_iterators) {
-            RETURN_IF_ERROR(iter->seek_to_ordinal(ordinal));
-        }
+        RETURN_IF_ERROR(to->seek_columns(ordinal, false));
         _context->close();
     }
 
@@ -4357,8 +3597,6 @@ Status SegmentIterator::_build_context(ScanContext* ctx) {
     ctx->_column_iterators.reserve(ctx_fields);
     ctx->_skip_dict_decode_indexes.reserve(ctx_fields);
 
-    ctx->_prune_column_after_index_filter = _opts.prune_column_after_index_filter;
-
     // init skip dict_decode_code column indexes
     std::set<ColumnId> delete_pred_columns;
     _opts.delete_predicates.get_column_ids(&delete_pred_columns);
@@ -4377,9 +3615,9 @@ Status SegmentIterator::_build_context(ScanContext* ctx) {
             ctx->_skip_dict_decode_indexes.push_back(false);
         } else {
             ctx->_skip_dict_decode_indexes.push_back(true);
-            if (_inverted_index_ctx && _inverted_index_ctx->prune_cols_candidate_by_inverted_index.count(f->id())) {
+            if (_inverted_index_evaluator.prunable_columns().count(f->id())) {
                 // The column is pruneable if and only if:
-                // 1. column in _prune_cols_candidate_by_inverted_index
+                // 1. column in _inverted_index_evaluator.prunable_columns()
                 // 2. column not in output schema
                 // 3. column is not one of the delete predicate columns
                 // 4. column must not be dict decoded when the read is finished
@@ -4449,6 +3687,9 @@ Status SegmentIterator::_build_context(ScanContext* ctx) {
         ctx->_column_ids_to_column_iterators.emplace(cid, ctx->_column_iterators.back());
         ctx->_column_ids_to_index.emplace(cid, i);
     }
+
+    // Avoid looking up a column id on every seek and read when the index pruned no columns.
+    ctx->_prune_column_after_index_filter = _opts.prune_column_after_index_filter && !ctx->_prune_cols.empty();
 
     size_t build_read_index_size = ctx->_read_schema.num_fields();
     if (late_materialization && (predicate_count < _schema.num_fields() || !ctx->_subfield_columns.empty())) {
@@ -4540,9 +3781,7 @@ Status SegmentIterator::_init_context() {
     // post-read distance column; brute's internally added embedding column), so force the eager
     // context. Refine has no such columns (distance is computed above the scan) and keeps late
     // materialization.
-    const bool vector_read_active = _vector_index_ctx != nullptr &&
-                                    ((_vector_index_ctx->use_vector_index && !_vector_index_ctx->refine_distance) ||
-                                     _vector_index_ctx->use_brute_force);
+    const bool vector_read_active = _vector_index_evaluator != nullptr && _vector_index_evaluator->forces_eager_read();
     if (_predicate_columns == 0 || _opts.pred_tree.empty() || vector_read_active ||
         (_predicate_columns >= _schema.num_fields() && _predicate_column_access_paths.empty() &&
          !_enable_predicate_col_late_materialize)) {
@@ -4889,21 +4128,6 @@ Status SegmentIterator::_encode_to_global_id(ScanContext* ctx) {
     return Status::OK();
 }
 
-static void erase_column_pred_from_pred_tree(PredicateTree& pred_tree,
-                                             const std::unordered_set<const ColumnPredicate*>& erased_preds) {
-    PredicateAndNode new_root;
-    PredicateAndNode useless_root;
-    pred_tree.release_root().partition_move(
-            [&](const auto& node_var) {
-                return node_var.visit(overloaded{
-                        [&](const PredicateColumnNode& node) { return !erased_preds.contains(node.col_pred()); },
-                        [&](const auto&) { return true; },
-                });
-            },
-            &new_root, &useless_root);
-    pred_tree = PredicateTree::create(std::move(new_root));
-}
-
 // Prefer the new double field (which can carry sub-1% values such as 0.5); fall back to the legacy
 // integer field for backward compatibility with an old FE that does not set probability_percent_v2.
 static double sample_probability_percent(const TTableSampleOptions& opts) {
@@ -5088,6 +4312,13 @@ Status SegmentIterator::_apply_del_vector() {
     SCOPED_RAW_TIMER(&_opts.stats->del_vector_apply_ns);
     RETURN_IF(_scan_range.empty(), Status::OK());
     if (_opts.is_primary_keys && _opts.version > 0 && _del_vec && !_del_vec->empty()) {
+        // A segment answered by its own vector index search folds the delete vector into the search filter; only
+        // the rows the search returns are read, so the live rows never become ranges. Not when the delete vector
+        // goes before the index filters, which would then see the deleted rows.
+        if (config::apply_del_vec_after_all_index_filter && _vector_index_evaluator != nullptr &&
+            _vector_index_evaluator->take_delete_vector(_del_vec->roaring())) {
+            return Status::OK();
+        }
         Roaring row_bitmap = range2roaring(_scan_range);
         size_t input_rows = row_bitmap.cardinality();
         row_bitmap -= *(_del_vec->roaring());
@@ -5098,187 +4329,77 @@ Status SegmentIterator::_apply_del_vector() {
     return Status::OK();
 }
 
-Status SegmentIterator::_init_inverted_index_iterators() {
-    if (!_inverted_index_ctx) {
-        _inverted_index_ctx = std::make_unique<InvertedIndexContext>();
-    }
+Status SegmentIterator::_apply_inverted_index() {
+    RETURN_IF(_scan_range.empty(), Status::OK());
+    RETURN_IF(!_opts.enable_gin_filter, Status::OK());
 
-    _inverted_index_ctx->inverted_index_iterators.resize(ChunkSchemaHelper::max_column_id(_schema) + 1, nullptr);
     std::unordered_map<ColumnId, ColumnUID> cid_2_ucid;
-
     for (const auto& field : _schema.fields()) {
         if (field->is_virtual()) {
             continue;
         }
         cid_2_ucid[field->id()] = field->uid();
     }
-    for (const auto& pair : _opts.pred_tree.get_all_column_predicate_map()) {
-        if (cid_2_ucid.find(pair.first) == cid_2_ucid.end()) {
-            continue;
-        }
+    const bool prefetch = _should_prefetch_bitmap_index_pages();
+    RETURN_IF_ERROR(_inverted_index_evaluator.init(
+            _opts.pred_tree, num_rows(),
+            [&cid_2_ucid, prefetch, this](ColumnId cid,
+                                          const PredicateList& predicates) -> StatusOr<InvertedIndexIterator*> {
+                InvertedIndexIterator* iter = nullptr;
+                const auto it = cid_2_ucid.find(cid);
+                if (it == cid_2_ucid.end()) {
+                    return iter;
+                }
 
-        ColumnId cid = pair.first;
-        // Same as _apply_bitmap_index: deliberately the column's OWN unique id. An extended column
-        // (JSON subfield) owns no inverted index, so this resolves to no index rather than to the root
-        // JSON column's one. Only the value-read path uses storage_column_uid().
-        ColumnUID ucid = cid_2_ucid[cid];
+                // Same as _apply_bitmap_index: deliberately the column's OWN unique id. An extended column
+                // (JSON subfield) owns no inverted index, so this resolves to no index rather than to the root
+                // JSON column's one. Only the value-read path uses storage_column_uid().
+                const ColumnUID ucid = it->second;
 
-        IndexReadOptions index_opts;
-        index_opts.use_page_cache =
-                !_opts.temporary_data && _opts.use_page_cache && !config::disable_storage_page_cache;
-        index_opts.lake_io_opts = _opts.lake_io_opts;
-        index_opts.read_file = _column_files[cid].get();
-        index_opts.stats = _opts.stats;
-        index_opts.segment_rows = num_rows();
+                IndexReadOptions index_opts;
+                index_opts.use_page_cache =
+                        !_opts.temporary_data && _opts.use_page_cache && !config::disable_storage_page_cache;
+                index_opts.lake_io_opts = _opts.lake_io_opts;
+                index_opts.read_file = _column_files[cid].get();
+                index_opts.stats = _opts.stats;
+                index_opts.segment_rows = num_rows();
+                index_opts.prefetch_bitmap_index_pages = prefetch;
 
-        if (_inverted_index_ctx->inverted_index_iterators[cid] == nullptr) {
-            // Column-mode partial update rewrites a column into a delta column group
-            // (.cols) file and leaves the base segment untouched, so the base segment's
-            // inverted index still reflects pre-update values. Mirror _apply_bitmap_index:
-            // take the index from the DCG segment when the column has been rewritten, so
-            // the index stays consistent with the data actually returned.
-            ASSIGN_OR_RETURN(std::shared_ptr<Segment> segment_ptr, _get_dcg_segment(ucid));
-            if (segment_ptr == nullptr) {
-                // find segment from delta column group failed, using main segment
-                segment_ptr = _segment;
-            } else {
-                std::shared_ptr<TabletIndex> index_meta;
-                RETURN_IF_ERROR(segment_ptr->tablet_schema().get_indexes_for_column(ucid, GIN, index_meta));
-                if (index_meta != nullptr) {
-                    ASSIGN_OR_RETURN(auto imp_type, get_inverted_imp_type(*index_meta));
-                    if (imp_type != InvertedImplementType::BUILTIN) {
-                        // Standalone (CLucene) inverted indexes are not produced by the DCG
-                        // writer, and the base segment's copy is stale for this column, so no
-                        // index is served. Ordinary predicates (e.g. equality) then evaluate
-                        // on the fresh column data. MATCH predicates cannot be evaluated
-                        // without an index and fail with an explicit error -- preferable to
-                        // silently filtering on pre-update values. Compaction rewrites the
-                        // base segment and restores index acceleration.
-                        continue;
+                // Column-mode partial update rewrites a column into a delta column group
+                // (.cols) file and leaves the base segment untouched, so the base segment's
+                // inverted index still reflects pre-update values. Mirror _apply_bitmap_index:
+                // take the index from the DCG segment when the column has been rewritten, so
+                // the index stays consistent with the data actually returned.
+                ASSIGN_OR_RETURN(std::shared_ptr<Segment> segment_ptr, _get_dcg_segment(ucid));
+                if (segment_ptr == nullptr) {
+                    // find segment from delta column group failed, using main segment
+                    segment_ptr = _segment;
+                } else {
+                    std::shared_ptr<TabletIndex> index_meta;
+                    RETURN_IF_ERROR(segment_ptr->tablet_schema().get_indexes_for_column(ucid, GIN, index_meta));
+                    if (index_meta != nullptr) {
+                        ASSIGN_OR_RETURN(auto imp_type, get_inverted_imp_type(*index_meta));
+                        if (imp_type != InvertedImplementType::BUILTIN) {
+                            // Standalone (CLucene) inverted indexes are not produced by the DCG
+                            // writer, and the base segment's copy is stale for this column, so no
+                            // index is served. Ordinary predicates (e.g. equality) then evaluate
+                            // on the fresh column data, and so does a MATCH that carries the GIN
+                            // index properties (evaluated row by row with the index's tokenizer);
+                            // one without them fails with an explicit error -- preferable to
+                            // silently filtering on pre-update values. Compaction rewrites the
+                            // base segment and restores index acceleration.
+                            return iter;
+                        }
                     }
                 }
-            }
-            RETURN_IF_ERROR(segment_ptr->new_inverted_index_iterator(
-                    ucid, &_inverted_index_ctx->inverted_index_iterators[cid], _opts, index_opts));
-            _inverted_index_ctx->has_inverted_index |= (_inverted_index_ctx->inverted_index_iterators[cid] != nullptr);
-        }
-    }
-    return Status::OK();
-}
+                RETURN_IF_ERROR(segment_ptr->new_inverted_index_iterator(ucid, &iter, _opts, index_opts, predicates));
+                return iter;
+            }));
+    RETURN_IF(!_inverted_index_evaluator.has_inverted_index(), Status::OK());
 
-Status SegmentIterator::_apply_inverted_index_to_or_predicates(roaring::Roaring* row_bitmap) {
-    // Immediate AND-children of the root keep the normal inverted-index filtering path.
-    if (!_opts.pred_tree.has_or_predicate()) {
-        return Status::OK();
-    }
-
-    const auto& iterators = _inverted_index_ctx->inverted_index_iterators;
-    std::unordered_set<ColumnId> erased_col_ids;
-    auto root = _opts.pred_tree.release_root();
-    auto& or_children = root.compound_children();
-    for (auto it = or_children.begin(); it != or_children.end();) {
-        // Load the bitmap of every MATCH in this OR subtree from the inverted index.
-        bool child_has_fallback = false;
-        OrMatchFallbackVisitor visitor{iterators, _obj_pool, &_inverted_index_ctx->rowid_buffer, &child_has_fallback,
-                                       num_rows()};
-        RETURN_IF_ERROR(it->visit(visitor));
-
-        // Combine the bitmaps: union for OR, intersection for AND.
-        auto result = it->visit(OrMatchIndexEvaluator{});
-        if (result.rows.has_value()) {
-            *row_bitmap &= *result.rows;
-        }
-        if (result.exact) {
-            // The index answered the whole subtree; no row needs to evaluate it again.
-            it->visit(PredicateColumnIdCollector{&erased_col_ids});
-            it = or_children.erase(it);
-            _gin_resolved_predicates = true;
-            continue;
-        }
-        // Some leaf needs the column data: evaluate the subtree per row, the MATCH leaves
-        // reading their pre-loaded bitmaps.
-        _inverted_index_ctx->has_fallback_predicates |= child_has_fallback;
-        ++it;
-    }
-    _opts.pred_tree = PredicateTree::create(std::move(root));
-    for (ColumnId cid : erased_col_ids) {
-        if (!remaining_predicates_require_column(_opts.pred_tree, cid)) {
-            _inverted_index_ctx->prune_cols_candidate_by_inverted_index.insert(cid);
-        }
-    }
-    return Status::OK();
-}
-
-Status SegmentIterator::_apply_inverted_index() {
-    RETURN_IF(_scan_range.empty(), Status::OK());
-    RETURN_IF(!_opts.enable_gin_filter, Status::OK());
-
-    RETURN_IF_ERROR(_init_inverted_index_iterators());
-    if (!_inverted_index_ctx || !_inverted_index_ctx->has_inverted_index) {
-        return Status::OK();
-    }
     SCOPED_RAW_TIMER(&_opts.stats->gin_index_filter_ns);
-
-    roaring::Roaring row_bitmap = range2roaring(_scan_range);
-    size_t input_rows = row_bitmap.cardinality();
-    RETURN_IF_ERROR(_apply_inverted_index_to_or_predicates(&row_bitmap));
-    std::unordered_set<const ColumnPredicate*> erased_preds;
-    std::unordered_set<ColumnId> erased_pred_col_ids;
-
-    std::unordered_map<ColumnId, ColumnId> cid_2_fid;
-    for (int i = 0; i < _schema.num_fields(); i++) {
-        cid_2_fid.emplace(_schema.field(i)->id(), i);
-    }
-
-    for (const auto& [cid, pred_list] : _opts.pred_tree.get_immediate_column_predicate_map()) {
-        InvertedIndexIterator* inverted_iter = _inverted_index_ctx->inverted_index_iterators[cid];
-        if (inverted_iter == nullptr) {
-            continue;
-        }
-        const auto& it = cid_2_fid.find(cid);
-        RETURN_IF(it == cid_2_fid.end(),
-                  Status::InternalError(strings::Substitute("No fid can be mapped by cid $0", cid)));
-        std::string column_name(_schema.field(it->second)->name());
-        for (const ColumnPredicate* pred : pred_list) {
-            if (_inverted_index_ctx->inverted_index_iterators[cid]->is_untokenized() ||
-                pred->type() == PredicateType::kExpr) {
-                Status res = pred->seek_inverted_index(column_name, _inverted_index_ctx->inverted_index_iterators[cid],
-                                                       &row_bitmap);
-                if (res.ok()) {
-                    erased_preds.emplace(pred);
-                    erased_pred_col_ids.emplace(cid);
-                } else {
-                    LOG(WARNING) << "Failed to seek inverted index for column " << column_name
-                                 << ", reason: " << res.detailed_message();
-                }
-            }
-        }
-    }
-    DCHECK_LE(row_bitmap.cardinality(), _scan_range.span_size());
-    _scan_range = roaring2range(row_bitmap);
-
-    // ---------------------------------------------------------
-    // Erase predicates that hit inverted index.
-    // ---------------------------------------------------------
-    if (!erased_preds.empty()) {
-        erase_column_pred_from_pred_tree(_opts.pred_tree, erased_preds);
-        _gin_resolved_predicates = true;
-
-        for (const auto& cid : erased_pred_col_ids) {
-            if (!remaining_predicates_require_column(_opts.pred_tree, cid)) {
-                // predicate for pred->column_id() has been total erased by
-                // inverted index filtering.These columns may can be pruned.
-                _inverted_index_ctx->prune_cols_candidate_by_inverted_index.insert(cid);
-            }
-        }
-    }
-
-    for (auto* iter : _inverted_index_ctx->inverted_index_iterators) {
-        if (iter != nullptr) {
-            RETURN_IF_ERROR(iter->close());
-        }
-    }
-
+    const size_t input_rows = _scan_range.span_size();
+    RETURN_IF_ERROR(_inverted_index_evaluator.evaluate(_scan_range, _opts.pred_tree));
     _opts.stats->rows_gin_filtered += input_rows - _scan_range.span_size();
     return Status::OK();
 }
@@ -5557,10 +4678,7 @@ void SegmentIterator::close() {
     STLClearObject(&_selected_idx);
 
     _bitmap_index_evaluator.close();
-
-    if (_inverted_index_ctx) {
-        _inverted_index_ctx->cleanup();
-    }
+    _inverted_index_evaluator.close();
     _one_time_setup_done = false;
     _inited = false;
     _read_ahead_init_status = Status::OK();

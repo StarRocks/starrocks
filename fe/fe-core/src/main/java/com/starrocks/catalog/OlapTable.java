@@ -54,6 +54,7 @@ import com.starrocks.alter.AlterJobV2Builder;
 import com.starrocks.alter.OlapTableAlterJobV2Builder;
 import com.starrocks.alter.OlapTableRollupJobBuilder;
 import com.starrocks.alter.OptimizeJobV2Builder;
+import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.backup.Status;
 import com.starrocks.backup.mv.MvBackupInfo;
 import com.starrocks.backup.mv.MvRestoreContext;
@@ -78,6 +79,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.io.DeepCopy;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.common.util.DynamicPartitionUtil;
+import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.RangeUtils;
 import com.starrocks.common.util.TimeUtils;
@@ -90,20 +92,24 @@ import com.starrocks.lake.StorageInfo;
 import com.starrocks.memory.estimate.IgnoreMemoryTrack;
 import com.starrocks.persist.ColocatePersistInfo;
 import com.starrocks.persist.OriginStatementInfo;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.KeysTypePB;
+import com.starrocks.persist.proto.MaterializedIndexMetaPB;
+import com.starrocks.persist.proto.OlapTableCorePB;
+import com.starrocks.persist.proto.OlapTablePB;
+import com.starrocks.persist.proto.PrimaryKeyEncodingTypePB;
+import com.starrocks.persist.proto.StringListPB;
+import com.starrocks.persist.proto.TablePB;
+import com.starrocks.persist.proto.ZstdCompressionPageSizesPB;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
-import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.TemporaryTableMgr;
-import com.starrocks.sql.analyzer.AnalyzeState;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
-import com.starrocks.sql.analyzer.ExpressionAnalyzer;
-import com.starrocks.sql.analyzer.Field;
-import com.starrocks.sql.analyzer.RelationFields;
-import com.starrocks.sql.analyzer.RelationId;
-import com.starrocks.sql.analyzer.Scope;
-import com.starrocks.sql.analyzer.SelectAnalyzer;
+import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.analyzer.SyncMvResolution;
 import com.starrocks.sql.ast.IndexDef.IndexType;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.Expr;
@@ -149,6 +155,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -336,7 +343,8 @@ public class OlapTable extends Table {
     // Keyed by object: a partition put into the copy later (a bookmark read's) is read at its own version.
     private Reference2LongOpenHashMap<PhysicalPartition> planningVisibleVersions = null;
 
-    // Not persisted. The newest visible version time among the formal partitions when the copy was taken.
+    // Not persisted. The newest visible version time among the formal partitions when the copy was taken, on the
+    // global dict clock: never-loaded partitions are skipped, as in getGlobalDictVersionTime().
     private long planningVisibleVersionTime = 0L;
 
     // Not persisted. Set when an optimizer rule chose what the plan reads by live metadata; see PlanningVersionRecheck.
@@ -619,12 +627,13 @@ public class OlapTable extends Table {
     }
 
     // Records the version of each of the partition's physical partitions and returns their newest visible version
-    // time. A copy of a copy records what its source recorded, not the live version.
+    // time on the global dict clock (see getGlobalDictVersionTime), which planningCopyOlderThan compares a dict's
+    // collected version with. A copy of a copy records what its source recorded, not the live version.
     private long recordVisibleVersions(Partition partition, Reference2LongOpenHashMap<PhysicalPartition> into) {
         long newestVisibleVersionTime = 0L;
         for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
             into.put(physicalPartition, getVisibleVersionForQuery(physicalPartition));
-            newestVisibleVersionTime = Math.max(newestVisibleVersionTime, physicalPartition.getVisibleVersionTime());
+            newestVisibleVersionTime = Math.max(newestVisibleVersionTime, globalDictVersionTime(physicalPartition));
         }
         return newestVisibleVersionTime;
     }
@@ -1037,7 +1046,7 @@ public class OlapTable extends Table {
         if (column != null) {
             return column;
         }
-        
+
         // Check if this is a virtual column using registry
         return VirtualColumnRegistry.getColumn(name);
     }
@@ -1143,6 +1152,18 @@ public class OlapTable extends Table {
 
     public MaterializedIndexMeta getIndexMetaByMetaId(long indexMetaId) {
         return indexMetaIdToMeta.get(indexMetaId);
+    }
+
+    // The index that contributes the full-schema column named columnName when it is not a base column: the first
+    // other index with a column of that name, as rebuildFullSchema picks it.
+    public MaterializedIndexMeta getIndexMetaOfColumn(String columnName) {
+        for (MaterializedIndexMeta indexMeta : indexMetaIdToMeta.values()) {
+            if (indexMeta.getIndexMetaId() != baseIndexMetaId
+                    && indexMeta.getSchema().stream().anyMatch(column -> column.nameEquals(columnName, false))) {
+                return indexMeta;
+            }
+        }
+        return null;
     }
 
     public List<Long> getIndexMetaIdListExceptBaseIndex() {
@@ -1582,12 +1603,24 @@ public class OlapTable extends Table {
     }
 
     public void addPartition(Partition partition) {
+        attachPartition(partition);
+        invalidateMinMaxStats();
+    }
+
+    /**
+     * Restores the partition lookup maps during image loading.
+     * Invalidate MIN/MAX statistics only when changing the serving table.
+     */
+    public void addPartitionForImageLoad(Partition partition) {
+        attachPartition(partition);
+    }
+
+    private void attachPartition(Partition partition) {
         idToPartition.put(partition.getId(), partition);
         nameToPartition.put(partition.getName(), partition);
         for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
             physicalPartitionIdToPartitionId.put(physicalPartition.getId(), partition.getId());
         }
-        invalidateMinMaxStats();
     }
 
     public void removePhysicalPartition(PhysicalPartition physicalPartition) {
@@ -1822,6 +1855,34 @@ public class OlapTable extends Table {
         return idToPartition.values().stream()
                 .flatMap(partition -> partition.getSubPartitions().stream())
                 .collect(Collectors.toList());
+    }
+
+    /**
+     * The version time of the table's low-cardinality global dicts: the newest visible version time among the
+     * formal physical partitions that were ever loaded. A partition still at PARTITION_INIT_VERSION holds no rows,
+     * so adding one (dynamic partitioning, automatic partitioning, a new random-bucket sub-partition) adds no value
+     * to any column and must not make every dict of the table look out of date. Its first load moves it to
+     * PARTITION_INIT_VERSION + 1 and sets its visible version time, so that load still advances this version.
+     * The dict collection and the planner's dict check must both use this method so they agree on the version, and
+     * the planning copy's watermark (planningVisibleVersionTime) must be on the same clock: on a shared-nothing table
+     * the visible version time is the commit time, so a load committed before an empty partition was created can
+     * become visible after a copy was taken, and a watermark that counted the empty partition would then be newer
+     * than a dict collected from that load and wrongly let planningCopyOlderThan accept it.
+     */
+    public long getGlobalDictVersionTime() {
+        long versionTime = 0L;
+        for (Partition partition : idToPartition.values()) {
+            for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
+                versionTime = Math.max(versionTime, globalDictVersionTime(physicalPartition));
+            }
+        }
+        return versionTime;
+    }
+
+    // A physical partition's visible version time on the global dict clock: 0 while it was never loaded.
+    private static long globalDictVersionTime(PhysicalPartition physicalPartition) {
+        return physicalPartition.getVisibleVersion() == PhysicalPartition.PARTITION_INIT_VERSION
+                ? 0L : physicalPartition.getVisibleVersionTime();
     }
 
     public Collection<PhysicalPartition> getAllPhysicalPartitions() {
@@ -2131,6 +2192,10 @@ public class OlapTable extends Table {
             }
         }
 
+        rebuildPartitionInfoAfterImageLoad();
+    }
+
+    private void rebuildPartitionInfoAfterImageLoad() {
         if (partitionInfo instanceof ExpressionRangePartitionInfo) {
             ((ExpressionRangePartitionInfo) partitionInfo).updateSlotRef(idToColumn);
         } else if (partitionInfo instanceof ListPartitionInfo) {
@@ -2139,9 +2204,177 @@ public class OlapTable extends Table {
 
         lastSchemaUpdateTime = new AtomicLong(-1);
 
+        relatedMaterializedViews = relatedMaterializedViews == null
+                ? Sets.newConcurrentHashSet() : Sets.newConcurrentHashSet(relatedMaterializedViews);
+
         // Keep the FE metadata of shared-data primary-key tables on the cloud-native persistent
         // index after an image load (mirrors the BE normalization). See the method for details.
         normalizeCloudNativePersistentIndex();
+    }
+
+    @Override
+    protected void rebuildTransientState() {
+        // Partition entries populate the lookup maps after the table definition has been restored.
+        rebuildFullSchema();
+        rebuildPartitionInfoAfterImageLoad();
+    }
+
+    @Override
+    protected boolean persistsFullSchema() {
+        return false;
+    }
+
+    @Override
+    protected void fillProtoVariant(TablePB.Builder builder) throws IOException {
+        builder.setOlap(OlapTablePB.newBuilder().setOlap(toOlapCoreProto()));
+    }
+
+    void fillFromVariantProto(OlapTablePB pb) throws IOException {
+        fillFromOlapCoreProto(pb.getOlap());
+    }
+
+    /**
+     * The fields declared by this class, shared with the lake, external and materialized-view subclasses. The
+     * partitions are not here: they are the entries of the PARTITION section and are attached on load.
+     */
+    protected OlapTableCorePB toOlapCoreProto() throws IOException {
+        OlapTableCorePB.Builder builder = OlapTableCorePB.newBuilder()
+                .setBfFpp(bfFpp)
+                .setBaseIndexMetaId(baseIndexMetaId)
+                .setMaxIndexId(maxIndexId);
+        if (maxColUniqueId != null) {
+            builder.setMaxColUniqueId(maxColUniqueId.get());
+        }
+        if (state != null) {
+            builder.setState(ProtoEnums.toProto(state, OlapTableCorePB.State.class));
+        }
+        for (MaterializedIndexMeta indexMeta : indexMetaIdToMeta.values()) {
+            builder.addIndexMetas(indexMeta.toProto());
+        }
+        builder.putAllIndexNameToMetaId(ProtoMaps.withoutNullValues(indexNameToMetaId));
+        if (keysType != null) {
+            builder.setKeysType(ProtoEnums.toProto(keysType, KeysTypePB.class, "KEYS_TYPE_"));
+        }
+        if (partitionInfo != null) {
+            builder.setPartitionInfo(partitionInfo.toProto());
+        }
+        if (defaultDistributionInfo != null) {
+            builder.setDefaultDistributionInfo(defaultDistributionInfo.toProto());
+        }
+        if (bfColumns != null) {
+            StringListPB.Builder columns = StringListPB.newBuilder();
+            for (ColumnId columnId : bfColumns) {
+                if (columnId != null && columnId.getId() != null) {
+                    columns.addValues(columnId.getId());
+                }
+            }
+            builder.setBfColumns(columns);
+        }
+        if (colocateGroup != null) {
+            builder.setColocateGroup(colocateGroup);
+        }
+        if (indexes != null) {
+            builder.setIndexes(indexes.toProto());
+        }
+        if (tableProperty != null) {
+            builder.setTableProperty(tableProperty.toProto());
+        }
+        if (primaryKeyEncodingType != null) {
+            builder.setPrimaryKeyEncodingType(
+                    ProtoEnums.toProto(primaryKeyEncodingType, PrimaryKeyEncodingTypePB.class));
+        }
+        if (sessionId != null) {
+            builder.setSessionId(sessionId.toString());
+        }
+        if (zstdCompressionColumns != null) {
+            StringListPB.Builder columns = StringListPB.newBuilder();
+            for (ColumnId columnId : zstdCompressionColumns) {
+                if (columnId != null && columnId.getId() != null) {
+                    columns.addValues(columnId.getId());
+                }
+            }
+            builder.setZstdCompressionColumns(columns);
+        }
+        if (zstdCompressionPageSizes != null) {
+            ZstdCompressionPageSizesPB.Builder sizes = ZstdCompressionPageSizesPB.newBuilder();
+            ProtoMaps.withoutNullValues(zstdCompressionPageSizes).forEach((columnId, size) -> {
+                if (columnId.getId() != null) {
+                    sizes.putValues(columnId.getId(), size);
+                }
+            });
+            builder.setZstdCompressionPageSizes(sizes);
+        }
+        return builder.build();
+    }
+
+    protected void fillFromOlapCoreProto(OlapTableCorePB pb) throws IOException {
+        if (pb.hasState()) {
+            state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(),
+                    OlapTableState.class, state);
+        }
+        indexMetaIdToMeta = Maps.newHashMap();
+        for (MaterializedIndexMetaPB indexMetaPb : pb.getIndexMetasList()) {
+            MaterializedIndexMeta indexMeta = MaterializedIndexMeta.fromProto(indexMetaPb);
+            indexMetaIdToMeta.put(indexMeta.getIndexMetaId(), indexMeta);
+        }
+        indexNameToMetaId = Maps.newHashMap(pb.getIndexNameToMetaIdMap());
+        if (pb.hasKeysType()) {
+            keysType = ProtoEnums.fromProto(pb.getKeysType(), pb.getKeysTypeValue(),
+                    KeysType.class, "KEYS_TYPE_", keysType);
+        }
+        if (pb.hasPartitionInfo()) {
+            partitionInfo = PartitionInfo.fromProto(pb.getPartitionInfo());
+        }
+        if (pb.hasDefaultDistributionInfo()) {
+            defaultDistributionInfo = DistributionInfo.fromProto(pb.getDefaultDistributionInfo());
+        }
+        if (pb.hasBfColumns()) {
+            bfColumns = Sets.newLinkedHashSet();
+            for (String columnId : pb.getBfColumns().getValuesList()) {
+                bfColumns.add(ColumnId.create(columnId));
+            }
+        }
+        if (pb.hasBfFpp()) {
+            bfFpp = pb.getBfFpp();
+        }
+        if (pb.hasColocateGroup()) {
+            colocateGroup = pb.getColocateGroup();
+        }
+        if (pb.hasIndexes()) {
+            indexes = TableIndexes.fromProto(pb.getIndexes());
+        }
+        if (pb.hasBaseIndexMetaId()) {
+            baseIndexMetaId = pb.getBaseIndexMetaId();
+        }
+        if (pb.hasTableProperty()) {
+            tableProperty = TableProperty.fromProto(pb.getTableProperty());
+        }
+        if (pb.hasMaxColUniqueId()) {
+            maxColUniqueId.set(pb.getMaxColUniqueId());
+        }
+        if (pb.hasMaxIndexId()) {
+            maxIndexId = pb.getMaxIndexId();
+        }
+        if (pb.hasPrimaryKeyEncodingType()) {
+            primaryKeyEncodingType = ProtoEnums.fromProto(pb.getPrimaryKeyEncodingType(),
+                    pb.getPrimaryKeyEncodingTypeValue(),
+                    TPrimaryKeyEncodingType.class, primaryKeyEncodingType);
+        }
+        if (pb.hasSessionId()) {
+            sessionId = UUID.fromString(pb.getSessionId());
+        }
+        if (pb.hasZstdCompressionColumns()) {
+            zstdCompressionColumns = Sets.newLinkedHashSet();
+            for (String columnId : pb.getZstdCompressionColumns().getValuesList()) {
+                zstdCompressionColumns.add(ColumnId.create(columnId));
+            }
+        }
+        if (pb.hasZstdCompressionPageSizes()) {
+            zstdCompressionPageSizes = Maps.newHashMap();
+            pb.getZstdCompressionPageSizes().getValuesMap().forEach(
+                    (columnId, size) -> zstdCompressionPageSizes.put(ColumnId.create(columnId), size));
+        }
+
     }
 
     // Shared-data primary-key tables only support the cloud-native persistent index; the local-disk
@@ -2740,6 +2973,16 @@ public class OlapTable extends Table {
         return tableProperty.enableLoadProfile();
     }
 
+    public boolean enableTabletWriteLog() {
+        return tableProperty != null && tableProperty.enableTabletWriteLog();
+    }
+
+    public void setEnableTabletWriteLog(boolean enable) {
+        tableProperty.modifyTableProperties(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG,
+                Boolean.toString(enable));
+        tableProperty.buildEnableTabletWriteLog();
+    }
+
     public int getLoadInitialOpenPartitionNumber() {
         return tableProperty == null ? TableProperty.INVALID : tableProperty.getLoadInitialOpenPartitionNumber();
     }
@@ -3283,7 +3526,10 @@ public class OlapTable extends Table {
     @Override
     public void onReload() {
         analyzePartitionInfo();
-        analyzeRollupIndexMeta();
+        // gsonPostProcess has rebuilt the full schema; only installing resolved views changes it again.
+        if (indexMetaIdToMeta.values().stream().anyMatch(MaterializedIndexMeta::isSyncMaterializedView)) {
+            resolveSyncMvDefinitions();
+        }
         tryToAssignIndexId();
         updateBaseCompactionForbiddenTimeRanges(false);
 
@@ -3359,128 +3605,92 @@ public class OlapTable extends Table {
     }
 
     /**
-     * Analyze defined expr of columns in rollup index meta.
+     * Derives the definition of every synchronous materialized view of this table from its statement and installs
+     * it (see {@link #resolveSyncMvDefinition}), then rebuilds the full schema once. Never throws for a definition
+     * that does not resolve: that view alone becomes unusable.
      */
-    private void analyzeRollupIndexMeta() {
-        if (indexMetaIdToMeta.size() <= 1) {
-            return;
+    public void resolveSyncMvDefinitions() {
+        for (MaterializedIndexMeta meta : List.copyOf(indexMetaIdToMeta.values())) {
+            if (meta.getIndexMetaId() != baseIndexMetaId && meta.isSyncMaterializedView()) {
+                installSyncMvDefinition(meta);
+            }
         }
-        for (MaterializedIndexMeta indexMeta : indexMetaIdToMeta.values()) {
-            if (indexMeta.getIndexMetaId() == baseIndexMetaId) {
+        rebuildFullSchema();
+    }
+
+    /**
+     * Derives the definition of the synchronous materialized view with index meta {@code indexMetaId} from its
+     * statement, against the base schema, or for the shadow index of a schema change against the registered
+     * base shadow schema when there is one. The registered meta and its columns are left as they are: a copy of the
+     * meta carrying copies of the derived columns, the WHERE and the status replaces it, so planning copies of the
+     * table keep what they had. The full schema is rebuilt either way. Returns the installed meta, or the
+     * registered one for an index that is not a synchronous materialized view.
+     */
+    public MaterializedIndexMeta resolveSyncMvDefinition(long indexMetaId) {
+        MaterializedIndexMeta meta = indexMetaIdToMeta.get(indexMetaId);
+        if (indexMetaId != baseIndexMetaId && meta.isSyncMaterializedView()) {
+            meta = installSyncMvDefinition(meta);
+        }
+        rebuildFullSchema();
+        return meta;
+    }
+
+    /**
+     * Derives the definition of a synchronous materialized view this table does not hold yet, to be named
+     * {@code indexName}, against the base schema. Returns a copy of {@code meta} carrying copies of the derived
+     * columns, the WHERE and the status; neither the table nor {@code meta} changes.
+     */
+    public MaterializedIndexMeta resolveDetachedSyncMvDefinition(MaterializedIndexMeta meta, String indexName) {
+        return resolvedSyncMvCopy(meta, indexName, getBaseSchema());
+    }
+
+    private MaterializedIndexMeta installSyncMvDefinition(MaterializedIndexMeta meta) {
+        long indexMetaId = meta.getIndexMetaId();
+        String indexName = getIndexNameByMetaId(indexMetaId);
+        List<Column> sourceSchema = getBaseSchema();
+        if (indexName != null && indexName.startsWith(SchemaChangeHandler.SHADOW_NAME_PREFIX)) {
+            Long baseShadowId = indexNameToMetaId.get(SchemaChangeHandler.SHADOW_NAME_PREFIX
+                    + getIndexNameByMetaId(baseIndexMetaId));
+            if (baseShadowId != null) {
+                sourceSchema = indexMetaIdToMeta.get(baseShadowId).getSchema();
+            }
+        }
+        MaterializedIndexMeta resolved = resolvedSyncMvCopy(meta, indexName, sourceSchema);
+        indexMetaIdToMeta.put(indexMetaId, resolved);
+        return resolved;
+    }
+
+    private MaterializedIndexMeta resolvedSyncMvCopy(MaterializedIndexMeta meta, String indexName,
+                                                     List<Column> sourceSchema) {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(meta.getDbId());
+        SyncMvResolution resolution = CreateSyncMVStmtAnalyzer.resolve(meta.getDefineStmt(), meta.getViewDefineSql(),
+                meta.getSyncMvRecord(), sourceSchema, meta.getSchema(), db == null ? null : db.getFullName());
+        MaterializedIndexMeta resolved = meta.shallowCopy();
+        resolved.applySyncMvResolution(resolution, sourceSchema);
+        MaterializedIndexMeta.SyncMvStatus status = resolved.getSyncMvStatus();
+        if (status.state() != MaterializedIndexMeta.SyncMvState.NORMAL) {
+            LOG.warn("Synchronous materialized view {} on table {} is {}: {}{}", indexName, getName(), status.state(),
+                    status.reason(), resolution.isResolvable() ? ""
+                            : ". Analysis error: " + LogUtil.desensitizeText(resolution.getError()));
+        }
+        return resolved;
+    }
+
+    /**
+     * Rejects a load into this table while one of its synchronous materialized views, shadow indexes included, has
+     * no usable definition: the load could not compute the view's rows.
+     */
+    public void checkSyncMvsWritable() {
+        for (MaterializedIndexMeta meta : indexMetaIdToMeta.values()) {
+            if (meta.getIndexMetaId() == baseIndexMetaId || !meta.isSyncMaterializedView()) {
                 continue;
             }
-            if (indexMeta.getSyncMvDefinition() != null) {
-                try {
-                    analyzeRollupIndexMeta(indexMeta);
-                } catch (SemanticException e) {
-                    // Only authoritative catalog reload failures are fatal at image startup.
-                    // The shared analyzer also serves detached live/replay job validation.
-                    throw new SyncMaterializedViewRecoveryException(getName(), indexMeta.getIndexMetaId(), e);
-                }
-            } else {
-                try {
-                    analyzeRollupIndexMeta(indexMeta);
-                } catch (Exception e) {
-                    LOG.warn("Analyze rollup index meta failed, index id: {}, table:{}",
-                            indexMeta.getIndexMetaId(), getName(), e);
-                }
+            MaterializedIndexMeta.SyncMvStatus status = meta.getSyncMvStatus();
+            if (status == null || status.state() == MaterializedIndexMeta.SyncMvState.UNRESOLVABLE) {
+                throw new SemanticException(String.format("Cannot load into table %s: synchronous materialized view "
+                                + "%s is unresolvable: %s. Drop the materialized view to resume loading.", getName(),
+                        Column.removeNamePrefix(getIndexNameByMetaId(meta.getIndexMetaId())), meta.getSyncMvReason()));
             }
-        }
-    }
-
-    public void analyzeRollupIndexMetasBestEffort() {
-        indexMetaIdToMeta.values().forEach(this::analyzeRollupIndexMetaBestEffort);
-    }
-
-    /** Recover a journaled rollup without preventing replay of the remaining metadata. */
-    public void analyzeRollupIndexMetaBestEffort(MaterializedIndexMeta indexMeta) {
-        if (indexMeta.getIndexMetaId() == baseIndexMetaId) {
-            return;
-        }
-        try {
-            analyzeRollupIndexMeta(indexMeta);
-        } catch (Exception e) {
-            LOG.warn("Analyze rollup index meta failed, index id: {}, table:{}",
-                    indexMeta.getIndexMetaId(), getName(), e);
-        }
-    }
-
-    /** Strictly recover and analyze a particular rollup against the registered base schema. */
-    public void analyzeRollupIndexMeta(MaterializedIndexMeta indexMeta) {
-        analyzeRollupIndexMeta(indexMeta, null);
-    }
-
-    /** Analyze detached metadata against a proposed source schema without changing the catalog. */
-    public void analyzeRollupIndexMeta(MaterializedIndexMeta indexMeta, List<Column> sourceSchema) {
-        try {
-            if (indexMeta.getSyncMvDefinition() != null) {
-                indexMeta.setWhereClause(indexMeta.getSyncMvDefinition().restore(indexMeta.getSchema()));
-            }
-            TableName tableName = new TableName(null, getName());
-            ConnectContext session = ConnectContext.buildInner();
-            if (sourceSchema == null) {
-                sourceSchema = getBaseSchema();
-                String indexName = getIndexNameByMetaId(indexMeta.getIndexMetaId());
-                // Original/visible indexes must keep the visible base's bindings while ALTER shadows coexist.
-                // Only a registered ALTER target with a durable definition uses the registered base-shadow schema.
-                // Legacy recovery keeps its original visible-base scope.
-                if (indexMeta.getSyncMvDefinition() != null && indexName != null &&
-                        !Column.removeNamePrefix(indexName).equals(indexName)) {
-                    String baseIndexName = getIndexNameByMetaId(baseIndexMetaId);
-                    for (Map.Entry<Long, MaterializedIndexMeta> entry : indexMetaIdToMeta.entrySet()) {
-                        String name = getIndexNameByMetaId(entry.getKey());
-                        if (name != null && !name.equals(baseIndexName) &&
-                                Column.removeNamePrefix(name).equalsIgnoreCase(baseIndexName)) {
-                            sourceSchema = entry.getValue().getSchema();
-                            break;
-                        }
-                    }
-                }
-            }
-            // Do not use fullSchema: unrelated derived MV columns cannot establish source provenance.
-            Set<String> sourceColumnNames = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
-            for (Column column : sourceSchema) {
-                sourceColumnNames.add(Column.removeNamePrefix(column.getName()));
-            }
-            Scope scope = new Scope(RelationId.anonymous(), new RelationFields(sourceSchema.stream()
-                    .map(column -> new Field(Column.removeNamePrefix(column.getName()), column.getType(), tableName, null))
-                    .collect(Collectors.toList())));
-            SelectAnalyzer.SlotRefTableNameCleaner cleaner =
-                    new SelectAnalyzer.SlotRefTableNameCleaner(scope, session);
-            for (Column column : indexMeta.getSchema()) {
-                Expr expr = column.getDefineExpr();
-                if (expr == null) {
-                    if (indexMeta.getSyncMvDefinition() != null &&
-                            !sourceColumnNames.contains(Column.removeNamePrefix(column.getName()))) {
-                        throw new SemanticException("Synchronous MV source column %s is not in base schema", column.getName());
-                    }
-                    continue;
-                }
-                expr.accept(cleaner, null);
-                ExpressionAnalyzer.analyzeExpression(expr, new AnalyzeState(), scope, session);
-                if (indexMeta.getSyncMvDefinition() != null) {
-                    AnalyzerUtils.verifyNoAggregateFunctions(expr, "Synchronous MV per-row definition");
-                    if (column.getAggStateDesc() != null &&
-                            !column.getAggStateDesc().equals(expr.getType().getAggStateDesc())) {
-                        throw new SemanticException("Synchronous MV aggregate state for column %s "
-                                + "does not match its definition", column.getName());
-                    }
-                }
-            }
-            Expr where = indexMeta.getWhereClause();
-            if (where != null) {
-                where.accept(cleaner, null);
-                ExpressionAnalyzer.analyzeExpression(where, new AnalyzeState(), scope, session);
-                if (indexMeta.getSyncMvDefinition() != null) {
-                    AnalyzerUtils.verifyNoAggregateFunctions(where, "Synchronous MV WHERE");
-                }
-                if (!where.getType().isBoolean()) {
-                    throw new SemanticException("Synchronous MV WHERE expression must be BOOLEAN");
-                }
-            }
-        } catch (Exception e) {
-            throw new SemanticException("Failed to analyze rollup index " + indexMeta.getIndexMetaId() +
-                    " on table " + getName() + ": " + e.getMessage(), e);
         }
     }
 
@@ -3642,6 +3852,10 @@ public class OlapTable extends Table {
         Boolean enableLoadProfile = enableLoadProfile();
         if (enableLoadProfile) {
             properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_LOAD_PROFILE, "true");
+        }
+
+        if (enableTabletWriteLog()) {
+            properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, "true");
         }
 
         if (isSetEnableStatisticCollectOnFirstLoad()) {
@@ -3857,6 +4071,13 @@ public class OlapTable extends Table {
             if (!Strings.isNullOrEmpty(flatJsonColumnMax)) {
                 properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX, flatJsonColumnMax);
             }
+
+            // Shown only when on, so the definition of a table left at the default still runs on a version
+            // without this property.
+            String zeroNullSlots = tableProperties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS);
+            if ("true".equalsIgnoreCase(zeroNullSlots)) {
+                properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS, zeroNullSlots);
+            }
         }
     }
 
@@ -3868,6 +4089,15 @@ public class OlapTable extends Table {
     @Override
     public boolean supportInsert() {
         return true;
+    }
+
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.PIPELINE_SINK,
+            TableWriteTrait.TABLE_SINK_FRAGMENT));
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 
     public boolean hasRowStorageType() {

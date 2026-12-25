@@ -19,7 +19,9 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 public enum MetastoreType {
     HMS,
     GLUE,
-    DLF;
+    DLF,
+    // Delta Lake only: tables are discovered from a warehouse directory instead of a metastore service.
+    FILESYSTEM;
 
     public static MetastoreType get(String type) {
         if (type.equalsIgnoreCase("hive")) {

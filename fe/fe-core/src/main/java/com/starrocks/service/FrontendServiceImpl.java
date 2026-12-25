@@ -134,6 +134,7 @@ import com.starrocks.lake.compaction.CompactionMgr;
 import com.starrocks.leader.CheckpointController;
 import com.starrocks.leader.LeaderImpl;
 import com.starrocks.load.EtlJobType;
+import com.starrocks.load.Load;
 import com.starrocks.load.LoadJobRedaction;
 import com.starrocks.load.LoadJobVisibility;
 import com.starrocks.load.LoadJobVisibility.VisibleTask;
@@ -190,6 +191,7 @@ import com.starrocks.sql.LoadPlanner;
 import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.Authorizer;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.CancelAlterTableStmt;
@@ -1908,15 +1910,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         // Otherwise, it will result in error like "call frontend service failed"
         timeoutMs = timeoutMs * 3 / 4;
 
-        Locker locker = new Locker();
-        if (!locker.tryLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ,
-                timeoutMs, TimeUnit.MILLISECONDS)) {
+        StreamLoadInfo streamLoadInfo = StreamLoadInfo.fromTStreamLoadPutRequest(request, db);
+        PlannerMetaLocker locker = Load.lockTablesToPlan(db, (OlapTable) table, streamLoadInfo.getColumnExprDescs(),
+                streamLoadInfo.getWhereExpr(), timeoutMs);
+        if (locker == null) {
             throw new LockTimeoutException(
                     "get database read lock timeout, database=" + dbName + ", timeout=" + timeoutMs + "ms");
         }
         try {
-            StreamLoadInfo streamLoadInfo = StreamLoadInfo.fromTStreamLoadPutRequest(request, db);
-
             TExecPlanFragmentParams plan;
             Coordinator coord;
             StreamLoadTask streamLoadTask;
@@ -2015,7 +2016,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
             return plan;
         } finally {
-            locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ);
+            locker.unlock();
         }
     }
 
@@ -2121,6 +2122,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             ConnectorTableTriggerAnalyzeMgr mgr = GlobalStateMgr.getCurrentState().getConnectorTableTriggerAnalyzeMgr();
             for (TTriggerExternalAnalyzeTable table : request.getTables()) {
                 mgr.addTriggeredColumns(table.getTable_uuid(), table.getColumns());
+                mgr.addTriggeredHistogramColumns(table.getTable_uuid(), table.getHistogram_columns());
             }
         }
         response.setStatus(new TStatus(OK));

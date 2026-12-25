@@ -16,11 +16,15 @@ package com.starrocks.catalog;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Strings;
+import com.google.common.collect.Sets;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.paimon.PaimonMetadata;
+import com.starrocks.connector.paimon.PaimonPartitionPredicates;
 import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.PaimonScanNode;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPreimages;
 import com.starrocks.thrift.TPaimonTable;
 import com.starrocks.thrift.TTableDescriptor;
 import com.starrocks.thrift.TTableType;
@@ -32,16 +36,24 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static com.starrocks.connector.ConnectorTableId.CONNECTOR_ID_GENERATOR;
 
 public class PaimonTable extends Table {
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.PIPELINE_SINK, TableWriteTrait.TABLE_SINK_FRAGMENT, TableWriteTrait.EXTERNAL_WRITE_TARGET,
+            TableWriteTrait.CONNECTOR_SINK_OVERWRITE, TableWriteTrait.NO_LOAD_TRANSACTION));
+
     private static final Logger LOG = LogManager.getLogger(PaimonTable.class);
 
     private String catalogName;
@@ -122,6 +134,10 @@ public class PaimonTable extends Table {
         return nativeIdentity;
     }
 
+    public boolean hasNativeWriteIdentity() {
+        return nativeIdentity != null;
+    }
+
     public String getNativeWriteIdentity() {
         String identity = nativeIdentity;
         if (identity == null) {
@@ -134,6 +150,17 @@ public class PaimonTable extends Table {
     public boolean supportInsert() {
         // A cheap type gate only. Every write still passes PaimonWriteCapabilities in analysis and sink construction.
         return paimonNativeTable instanceof FileStoreTable;
+    }
+
+    @Override
+    public boolean supportsUpdate() {
+        return paimonNativeTable instanceof FileStoreTable && !paimonNativeTable.primaryKeys().isEmpty();
+    }
+
+    @Override
+    public Set<TableOperation> getSupportedOperations() {
+        return Sets.newHashSet(TableOperation.READ, TableOperation.CREATE, TableOperation.INSERT,
+                TableOperation.UPDATE, TableOperation.DELETE, TableOperation.DROP, TableOperation.ALTER);
     }
 
     @Override
@@ -197,6 +224,11 @@ public class PaimonTable extends Table {
     }
 
     @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    @Override
     public boolean isUnPartitioned() {
         return partColumnNames.isEmpty();
     }
@@ -204,6 +236,28 @@ public class PaimonTable extends Table {
     @Override
     public boolean isSupported() {
         return true;
+    }
+
+    // its statistics source reports the conjuncts it counted with
+    @Override
+    public boolean reportsCountedConjuncts() {
+        return true;
+    }
+
+    @Override
+    public Collection<String> partitionNullValues() {
+        return PaimonMetadata.PARTITION_NULL_VALUES;
+    }
+
+    // the preimages Paimon partition pruning prunes with
+    @Override
+    public ScanStatisticsPreimages statisticsPreimages() {
+        org.apache.paimon.table.Table nativeTable = getNativeTable();
+        if (nativeTable == null) {
+            return null;
+        }
+        return ScanStatisticsPreimages.of(conjuncts -> PaimonPartitionPredicates.preimages(nativeTable, conjuncts),
+                conjuncts -> PaimonPartitionPredicates.jointPreimages(nativeTable, conjuncts));
     }
 
     @Override
@@ -259,5 +313,10 @@ public class PaimonTable extends Table {
     @Override
     public int hashCode() {
         return Objects.hash(catalogName, databaseName, tableName, getTableIdentifier());
+    }
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 }

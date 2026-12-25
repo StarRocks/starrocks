@@ -19,12 +19,16 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.Function;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
+import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.StringLiteral;
@@ -48,13 +52,17 @@ import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.StringType;
+import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -111,6 +119,48 @@ public class ListPartitionPrunerTest {
         pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null, null);
     }
 
+    @Test
+    public void testDoubleInWithNegativeZeroAndWideIntegers() throws AnalysisException {
+        ColumnRefOperator id = new ColumnRefOperator(1, IntegerType.BIGINT, "id", false);
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new IntLiteral(0, IntegerType.BIGINT), Set.of(1L));
+        values.put(new IntLiteral(1L << 53, IntegerType.BIGINT), Set.of(2L));
+        values.put(new IntLiteral((1L << 53) + 1, IntegerType.BIGINT), Set.of(3L));
+        values.put(new IntLiteral(1, IntegerType.BIGINT), Set.of(4L));
+        ScalarOperator predicate = new InPredicateOperator(new CastOperator(FloatType.DOUBLE, id, true),
+                ConstantOperator.createDouble(0x1.0p53), ConstantOperator.createDouble(-0.0));
+        ListPartitionPruner listPruner = new ListPartitionPruner(Map.of(id, values), Map.of(id, Set.of()),
+                List.of(predicate), null);
+        Assertions.assertEquals(Set.of(1L, 2L, 3L), Set.copyOf(listPruner.prune()));
+    }
+
+    @Test
+    public void testPositiveZeroLowerBound() throws AnalysisException {
+        Assertions.assertEquals(Set.of(1L, 2L), pruneZeroRange("0", "-1", BinaryType.GE, 0.0));
+        Assertions.assertEquals(Set.of(), pruneZeroRange("0", "-1", BinaryType.GT, 0.0));
+    }
+
+    @Test
+    public void testNegativeZeroUpperBound() throws AnalysisException {
+        Assertions.assertEquals(Set.of(1L, 2L), pruneZeroRange("+0", "1", BinaryType.LE, -0.0));
+        Assertions.assertEquals(Set.of(), pruneZeroRange("+0", "1", BinaryType.LT, -0.0));
+    }
+
+    private Set<Long> pruneZeroRange(String positiveZero, String other, BinaryType type, double bound)
+            throws AnalysisException {
+        ColumnRefOperator column = new ColumnRefOperator(1, VarcharType.VARCHAR, "s", false);
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new StringLiteral("-0"), Set.of(1L));
+        // String order determines which zero survives as the cast key: "+0" < "-0" < "0".
+        values.put(new StringLiteral(positiveZero), Set.of(2L));
+        values.put(new StringLiteral(other), Set.of(3L));
+        ScalarOperator predicate = new BinaryPredicateOperator(type, new CastOperator(FloatType.DOUBLE, column),
+                ConstantOperator.createDouble(bound));
+        ListPartitionPruner listPruner = new ListPartitionPruner(Map.of(column, values), Map.of(column, Set.of()),
+                List.of(predicate), null);
+        return Set.copyOf(listPruner.prune());
+    }
+
     private ListPartitionPruner charPruner(ScalarOperator predicate) {
         ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
         values.put(new StringLiteral("hello world"), Sets.newHashSet(1L));
@@ -139,6 +189,98 @@ public class ListPartitionPrunerTest {
             Assertions.assertEquals(List.of(predicate), charPruner.getNoEvalConjuncts());
             Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(predicate));
         }
+    }
+
+    @Test
+    public void testDecimalPrecisionCastPredicatesRemainForExecution() throws AnalysisException {
+        // A cast to DECIMAL(3, 0) turns 9999 into NULL, so the IS NULL is true in partition 1, which holds no NULL
+        ColumnRefOperator bigintColumn = new ColumnRefOperator(4, IntegerType.BIGINT, "k", true);
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new IntLiteral(9999, IntegerType.BIGINT), Sets.newHashSet(1L));
+        values.put(new IntLiteral(999, IntegerType.BIGINT), Sets.newHashSet(2L));
+        Type decimal3 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 3, 0);
+        ScalarOperator isNull = new IsNullPredicateOperator(new CastOperator(decimal3, bigintColumn));
+        ListPartitionPruner decimalPruner = new ListPartitionPruner(Map.of(bigintColumn, values),
+                Map.of(bigintColumn, Set.of(3L)), List.of(isNull), null);
+        Assertions.assertNull(decimalPruner.prune());
+        Assertions.assertEquals(List.of(isNull), decimalPruner.getNoEvalConjuncts());
+        Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(isNull));
+
+        // A comparison of the cast column follows the precision check on the partition values, so it prunes
+        // (testDecimalPrecisionCastPrunesValuesPastPrecisionAsNull); one on a cast constant doesn't
+        ConstantOperator decimal999 = ConstantOperator.createDecimal(new BigDecimal("999"), decimal3);
+        ScalarOperator explicitEq = BinaryPredicateOperator.eq(new CastOperator(decimal3, bigintColumn), decimal999);
+        Assertions.assertTrue(ListPartitionPruner.canPruneWithConjunct(explicitEq));
+        ScalarOperator castConstant = BinaryPredicateOperator.eq(bigintColumn,
+                new CastOperator(decimal3, ConstantOperator.createBigint(9999)));
+        Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(castConstant));
+    }
+
+    @Test
+    public void testDecimalPrecisionCastPrunesValuesPastPrecisionAsNull() throws AnalysisException {
+        // An explicit cast to DECIMAL(3, 0) turns 9999 (partition 1) into NULL, so partition 1 is pruned as the NULL
+        // partition 4 is, and the predicate is exact
+        ColumnRefOperator bigintColumn = new ColumnRefOperator(4, IntegerType.BIGINT, "k", true);
+        Type decimal3 = decimal3();
+        ScalarOperator cast = new CastOperator(decimal3, bigintColumn);
+
+        ScalarOperator eq = BinaryPredicateOperator.eq(cast, decimal3("999"));
+        ScalarOperator gt = BinaryPredicateOperator.gt(cast, decimal3("0"));
+        ScalarOperator ne = BinaryPredicateOperator.ne(cast, decimal3("5"));
+        ScalarOperator in = new InPredicateOperator(false, cast, decimal3("999"), decimal3("5"));
+        ScalarOperator eqForNull = new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL, cast,
+                ConstantOperator.createNull(decimal3));
+        Map<ScalarOperator, Set<Long>> expected = Map.of(eq, Set.of(2L), gt, Set.of(2L, 3L), ne, Set.of(2L),
+                in, Set.of(2L, 3L), eqForNull, Set.of(1L, 4L));
+        for (Map.Entry<ScalarOperator, Set<Long>> entry : expected.entrySet()) {
+            ListPartitionPruner p = bigintPruner(bigintColumn, entry.getKey());
+            Assertions.assertEquals(entry.getValue(), new HashSet<>(p.prune()), entry.getKey().toString());
+            Assertions.assertTrue(p.getNoEvalConjuncts().isEmpty(), entry.getKey().toString());
+        }
+
+        // An implicit cast keeps 9999, as does an explicit one with the check turned off
+        ScalarOperator implicitGt = BinaryPredicateOperator.gt(new CastOperator(decimal3, bigintColumn, true),
+                decimal3("0"));
+        Assertions.assertEquals(Set.of(1L, 2L, 3L), new HashSet<>(bigintPruner(bigintColumn, implicitGt).prune()));
+        ConnectContext context = new ConnectContext();
+        context.setThreadLocalInfo();
+        try {
+            context.getSessionVariable().setEnableDecimalCastPrecisionCheck(false);
+            Assertions.assertEquals(Set.of(1L, 2L, 3L), new HashSet<>(bigintPruner(bigintColumn, gt).prune()));
+            context.getSessionVariable().setEnableDecimalCastPrecisionCheck(true);
+
+            // With ERROR_IF_OVERFLOW the BE raises an error for 9999: partition 1 is kept, and so is the predicate
+            context.getSessionVariable().setSqlMode(SqlModeHelper.MODE_ERROR_IF_OVERFLOW);
+            ListPartitionPruner errorPruner = bigintPruner(bigintColumn, gt);
+            Assertions.assertEquals(Set.of(1L, 2L, 3L), new HashSet<>(errorPruner.prune()));
+            Assertions.assertEquals(List.of(gt), errorPruner.getNoEvalConjuncts());
+        } finally {
+            ConnectContext.remove();
+        }
+
+        // The BE rounds a DOUBLE by its binary value, which the partition values don't follow: no pruning
+        ColumnRefOperator doubleColumn = new ColumnRefOperator(5, FloatType.DOUBLE, "d", true);
+        ScalarOperator doubleGt = BinaryPredicateOperator.gt(new CastOperator(decimal3, doubleColumn),
+                decimal3("0"));
+        Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(doubleGt));
+    }
+
+    private static Type decimal3() {
+        return TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 3, 0);
+    }
+
+    private static ConstantOperator decimal3(String value) {
+        return ConstantOperator.createDecimal(new BigDecimal(value), decimal3());
+    }
+
+    // k = 9999 in partition 1, 999 in 2, 5 in 3 and NULL in 4
+    private static ListPartitionPruner bigintPruner(ColumnRefOperator bigintColumn, ScalarOperator conjunct) {
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new IntLiteral(9999, IntegerType.BIGINT), Sets.newHashSet(1L));
+        values.put(new IntLiteral(999, IntegerType.BIGINT), Sets.newHashSet(2L));
+        values.put(new IntLiteral(5, IntegerType.BIGINT), Sets.newHashSet(3L));
+        return new ListPartitionPruner(Map.of(bigintColumn, values), Map.of(bigintColumn, Set.of(4L)),
+                List.of(conjunct), null);
     }
 
     @Test
@@ -233,6 +375,124 @@ public class ListPartitionPrunerTest {
         ListPartitionPruner plainPruner = uncastablePruner(plain);
         Assertions.assertEquals(List.of(3L), plainPruner.prune());
         Assertions.assertTrue(plainPruner.getNoEvalConjuncts().isEmpty());
+    }
+
+    @Test
+    public void testInexactPruningConjuncts() throws AnalysisException {
+        // A conjunct that narrows the partitions but keeps some it could not decide is recorded as inexact: the kept
+        // partitions hold a superset of its rows, so statistics counting them do not hold its row count.
+        stringColumn = new ColumnRefOperator(3, VarcharType.VARCHAR, "s", true);
+        CastOperator castToInt = new CastOperator(IntegerType.INT, stringColumn);
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, castToInt, ConstantOperator.createInt(1));
+        ScalarOperator plain = new BinaryPredicateOperator(BinaryType.EQ, stringColumn,
+                ConstantOperator.createVarchar("3"));
+        ScalarOperator or = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, eq, plain);
+        for (ScalarOperator conjunct : List.of(eq, or)) {
+            ListPartitionPruner pruner = uncastablePruner(conjunct);
+            pruner.prune();
+            Assertions.assertEquals(List.of(conjunct), pruner.getInexactPruningConjuncts(), conjunct.toString());
+        }
+
+        // an OR of two exact branches is exact
+        ScalarOperator exactOr = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, plain,
+                new BinaryPredicateOperator(BinaryType.EQ, stringColumn, ConstantOperator.createVarchar("1")));
+        ListPartitionPruner exactPruner = uncastablePruner(exactOr);
+        Assertions.assertEquals(Set.of(2L, 3L), new HashSet<>(exactPruner.prune()));
+        Assertions.assertTrue(exactPruner.getNoEvalConjuncts().isEmpty());
+        Assertions.assertTrue(exactPruner.getInexactPruningConjuncts().isEmpty());
+
+        // CAST(s AS INT) IS NOT NULL prunes only the NULL partitions, keeping 'hello' whose cast is NULL, so it is
+        // inexact and stays for execution, alone or inside AND / OR
+        ScalarOperator castIsNotNull = new IsNullPredicateOperator(true, castToInt);
+        ScalarOperator castIsNotNullAnd = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
+                castIsNotNull, new BinaryPredicateOperator(BinaryType.NE, stringColumn,
+                ConstantOperator.createVarchar("1")));
+        ScalarOperator castIsNotNullOr = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                castIsNotNull, plain);
+        for (ScalarOperator conjunct : List.of(castIsNotNull, castIsNotNullAnd, castIsNotNullOr)) {
+            ListPartitionPruner notNullPruner = new ListPartitionPruner(
+                    Map.of(stringColumn, uncastableValues()), Map.of(stringColumn, Set.of(4L)), List.of(conjunct),
+                    null);
+            List<Long> pruned = notNullPruner.prune();
+            Assertions.assertNotNull(pruned, conjunct.toString());
+            Assertions.assertFalse(pruned.contains(4L), conjunct.toString());
+            Assertions.assertEquals(List.of(conjunct), notNullPruner.getInexactPruningConjuncts(), conjunct.toString());
+            Assertions.assertEquals(List.of(conjunct), notNullPruner.getNoEvalConjuncts(), conjunct.toString());
+        }
+        // the bare column IS NOT NULL is exact
+        ListPartitionPruner bareNotNullPruner = new ListPartitionPruner(
+                Map.of(stringColumn, uncastableValues()), Map.of(stringColumn, Set.of(4L)),
+                List.of(new IsNullPredicateOperator(true, stringColumn)), null);
+        Assertions.assertEquals(Set.of(1L, 2L, 3L), new HashSet<>(bareNotNullPruner.prune()));
+        Assertions.assertTrue(bareNotNullPruner.getNoEvalConjuncts().isEmpty());
+        Assertions.assertTrue(bareNotNullPruner.getInexactPruningConjuncts().isEmpty());
+
+        // a conjunct the pruner does not evaluate does not narrow the partitions
+        ScalarOperator not = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, plain);
+        ListPartitionPruner notPruner = uncastablePruner(not);
+        Assertions.assertNull(notPruner.prune());
+        Assertions.assertEquals(List.of(not), notPruner.getNoEvalConjuncts());
+        Assertions.assertTrue(notPruner.getInexactPruningConjuncts().isEmpty());
+    }
+
+    @Test
+    public void testKeptByExactConjuncts() throws AnalysisException {
+        // Whether the exact conjuncts alone keep the selected partitions: an inexact conjunct or a range derived only
+        // to prune blocks them only when it removed a partition they keep.
+        stringColumn = new ColumnRefOperator(3, VarcharType.VARCHAR, "s", true);
+        ScalarOperator castEq = new BinaryPredicateOperator(BinaryType.EQ,
+                new CastOperator(IntegerType.INT, stringColumn), ConstantOperator.createInt(1));
+        ScalarOperator eqOne = new BinaryPredicateOperator(BinaryType.EQ, stringColumn,
+                ConstantOperator.createVarchar("1"));
+        ScalarOperator eqThree = new BinaryPredicateOperator(BinaryType.EQ, stringColumn,
+                ConstantOperator.createVarchar("3"));
+        ScalarOperator exactOr = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, eqOne,
+                eqThree);
+
+        // CAST(s AS INT) = 1 keeps 'hello' and '1'; with s = '1' it removes no partition s = '1' keeps
+        ListPartitionPruner redundant = stringPruner(List.of(castEq, eqOne));
+        Assertions.assertEquals(List.of(2L), redundant.prune());
+        Assertions.assertEquals(List.of(castEq), redundant.getInexactPruningConjuncts());
+        Assertions.assertTrue(redundant.isKeptByExactConjuncts());
+
+        // alone it removes '3'
+        ListPartitionPruner alone = stringPruner(List.of(castEq));
+        Assertions.assertEquals(Set.of(1L, 2L), new HashSet<>(alone.prune()));
+        Assertions.assertFalse(alone.isKeptByExactConjuncts());
+
+        // with the OR of '1' and '3' it removes '3', whichever comes first
+        for (List<ScalarOperator> conjuncts : List.of(List.of(castEq, exactOr), List.of(exactOr, castEq))) {
+            ListPartitionPruner narrowing = stringPruner(conjuncts);
+            Assertions.assertEquals(List.of(2L), narrowing.prune());
+            Assertions.assertFalse(narrowing.isKeptByExactConjuncts(), conjuncts.toString());
+        }
+
+        // a range derived from the OR removes nothing the OR keeps, but one narrower than it does
+        ScalarOperator derived = new InPredicateOperator(stringColumn, ConstantOperator.createVarchar("1"),
+                ConstantOperator.createVarchar("3"));
+        derived.setFromPredicateRangeDerive(true);
+        ListPartitionPruner derivedPruner = stringPruner(List.of(exactOr, derived));
+        Assertions.assertEquals(Set.of(2L, 3L), new HashSet<>(derivedPruner.prune()));
+        Assertions.assertTrue(derivedPruner.isKeptByExactConjuncts());
+
+        ScalarOperator narrower = new InPredicateOperator(stringColumn, ConstantOperator.createVarchar("1"));
+        narrower.setFromPredicateRangeDerive(true);
+        ListPartitionPruner narrowerPruner = stringPruner(List.of(exactOr, narrower));
+        Assertions.assertEquals(List.of(2L), narrowerPruner.prune());
+        Assertions.assertFalse(narrowerPruner.isKeptByExactConjuncts());
+    }
+
+    private ListPartitionPruner stringPruner(List<ScalarOperator> conjuncts) {
+        return new ListPartitionPruner(Map.of(stringColumn, uncastableValues()), Map.of(stringColumn, Set.of()),
+                new ArrayList<>(conjuncts), null);
+    }
+
+    private static ConcurrentNavigableMap<LiteralExpr, Set<Long>> uncastableValues() {
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new StringLiteral("hello"), Sets.newHashSet(1L));
+        values.put(new StringLiteral("1"), Sets.newHashSet(2L));
+        values.put(new StringLiteral("3"), Sets.newHashSet(3L));
+        return values;
     }
 
     private ListPartitionPruner uncastablePruner(ScalarOperator predicate) {
@@ -1019,5 +1279,154 @@ public class ListPartitionPrunerTest {
         Assertions.assertEquals("1.56", normalized.lastKey().getStringValue());
         Assertions.assertEquals(Sets.newHashSet(1L), normalized.get(normalizedKey));
         Assertions.assertEquals(Sets.newHashSet(2L), normalized.get(normalized.lastKey()));
+    }
+
+    private static CallOperator fn(String name, Type returnType, ScalarOperator... args) {
+        Type[] argTypes = Arrays.stream(args).map(ScalarOperator::getType).toArray(Type[]::new);
+        Function function = ExprUtils.getBuiltinFunction(name, argTypes, Function.CompareMode.IS_IDENTICAL);
+        Assertions.assertNotNull(function, name);
+        return new CallOperator(name, returnType, Lists.newArrayList(args), function);
+    }
+
+    @Test
+    public void testPartitionExpressionPruning() throws AnalysisException {
+        // int_col + 1 = 2: the value maps cannot evaluate it, the expression pruning folds it per partition value
+        ScalarOperator addOne = new BinaryPredicateOperator(BinaryType.EQ,
+                fn("add", IntegerType.BIGINT, new CastOperator(IntegerType.BIGINT, intColumn),
+                        ConstantOperator.createBigint(1)),
+                ConstantOperator.createBigint(2));
+        conjuncts.add(addOne);
+        Assertions.assertNull(pruner.prune());
+        Assertions.assertEquals(List.of(addOne), pruner.getNoEvalConjuncts());
+
+        pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null, null);
+        pruner.enablePartitionExpressionPruning();
+        // NULL + 1 = 2 is NULL, so the NULL partition 9 is pruned too; the conjunct still goes to the scan
+        Assertions.assertEquals(Sets.newHashSet(1L, 4L, 7L), new HashSet<>(pruner.prune()));
+        Assertions.assertEquals(List.of(addOne), pruner.getNoEvalConjuncts());
+        Assertions.assertEquals(List.of(addOne), pruner.getFullyAppliedExpressionConjuncts());
+
+        // coalesce does not propagate NULL: the NULL partition 9 is kept, undecided
+        Function coalesceFn = ExprUtils.getBuiltinFunction("coalesce", new Type[] {IntegerType.INT},
+                Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+        Assertions.assertNotNull(coalesceFn);
+        ScalarOperator coalesce = new BinaryPredicateOperator(BinaryType.EQ,
+                fn("add", IntegerType.BIGINT, new CastOperator(IntegerType.BIGINT,
+                        new CallOperator("coalesce", IntegerType.INT,
+                                Lists.newArrayList(intColumn, ConstantOperator.createInt(5)), coalesceFn)),
+                        ConstantOperator.createBigint(1)),
+                ConstantOperator.createBigint(2));
+        conjuncts.clear();
+        conjuncts.add(coalesce);
+        pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null, null);
+        pruner.enablePartitionExpressionPruning();
+        Assertions.assertEquals(Sets.newHashSet(1L, 4L, 7L, 9L), new HashSet<>(pruner.prune()));
+        Assertions.assertTrue(pruner.getFullyAppliedExpressionConjuncts().isEmpty());
+
+        // two partition columns: int_col = day(date_col) - 1, and intersected with a value-map conjunct
+        ScalarOperator twoColumns = new BinaryPredicateOperator(BinaryType.EQ,
+                new CastOperator(IntegerType.BIGINT, intColumn),
+                fn("subtract", IntegerType.BIGINT,
+                        new CastOperator(IntegerType.BIGINT, fn("day", IntegerType.TINYINT, dateColumn)),
+                        ConstantOperator.createBigint(1)));
+        ScalarOperator dateGe = new BinaryPredicateOperator(BinaryType.GE, dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 2, 0, 0)));
+        conjuncts.clear();
+        conjuncts.add(twoColumns);
+        conjuncts.add(dateGe);
+        pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null, null);
+        pruner.enablePartitionExpressionPruning();
+        // (2021-01-01, 0) = 0, (2021-01-02, 1) = 4, (2021-01-03, 2) = 8; date_col >= 2021-01-02 drops 0 and 9
+        Assertions.assertEquals(Sets.newHashSet(4L, 8L), new HashSet<>(pruner.prune()));
+        Assertions.assertEquals(List.of(twoColumns), pruner.getNoEvalConjuncts());
+        // every candidate folded to a definite result: the kept partitions hold exactly the conjunct's rows
+        Assertions.assertEquals(List.of(twoColumns), pruner.getFullyAppliedExpressionConjuncts());
+
+        // a value that does not bind to the column type keeps its partition
+        ColumnRefOperator city = new ColumnRefOperator(3, IntegerType.INT, "city", true);
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new StringLiteral("1"), Sets.newHashSet(1L));
+        values.put(new StringLiteral("2"), Sets.newHashSet(2L));
+        values.put(new StringLiteral("bj"), Sets.newHashSet(3L));
+        ScalarOperator cityPlusOne = new BinaryPredicateOperator(BinaryType.EQ,
+                fn("add", IntegerType.BIGINT, new CastOperator(IntegerType.BIGINT, city),
+                        ConstantOperator.createBigint(1)),
+                ConstantOperator.createBigint(2));
+        ListPartitionPruner cityPruner = new ListPartitionPruner(Map.of(city, values), Map.of(city, Set.of()),
+                Lists.newArrayList(cityPlusOne), null);
+        cityPruner.enablePartitionExpressionPruning();
+        Assertions.assertEquals(Sets.newHashSet(1L, 3L), new HashSet<>(cityPruner.prune()));
+        Assertions.assertTrue(cityPruner.getFullyAppliedExpressionConjuncts().isEmpty());
+
+        // the expression is folded only over the partitions the value maps kept: none here
+        ScalarOperator dateGeFuture = new BinaryPredicateOperator(BinaryType.GE, dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2030, 1, 1, 0, 0)));
+        conjuncts.clear();
+        conjuncts.add(addOne);
+        conjuncts.add(dateGeFuture);
+        pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null, null);
+        pruner.enablePartitionExpressionPruning();
+        Assertions.assertTrue(pruner.prune().isEmpty());
+        Assertions.assertEquals(List.of(addOne), pruner.getNoEvalConjuncts());
+
+        // a function whose folding may differ from the backend prunes nothing
+        ScalarOperator regex = new BinaryPredicateOperator(BinaryType.EQ,
+                fn("regexp_replace", VarcharType.VARCHAR, new CastOperator(VarcharType.VARCHAR, intColumn),
+                        ConstantOperator.createVarchar("1|10"), ConstantOperator.createVarchar("x")),
+                ConstantOperator.createVarchar("x"));
+        conjuncts.clear();
+        conjuncts.add(regex);
+        pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null, null);
+        pruner.enablePartitionExpressionPruning();
+        Assertions.assertNull(pruner.prune());
+        Assertions.assertTrue(pruner.getFullyAppliedExpressionConjuncts().isEmpty());
+    }
+
+    // Whether an expression conjunct applied exactly is decided on the partitions finally selected: a partition it
+    // cannot decide (several values) but another conjunct removes does not make it inexact, in either order.
+    @Test
+    public void testPartitionExpressionExactnessIndependentOfOrder() throws AnalysisException {
+        ColumnRefOperator a = new ColumnRefOperator(11, IntegerType.INT, "a", true);
+        ColumnRefOperator b = new ColumnRefOperator(12, IntegerType.INT, "b", true);
+        // partitions (a, b): 1 = (1, 1), 2 = (2, 2), 3 = (NULL or 7, 5), undecided on a
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> aValues = new ConcurrentSkipListMap<>();
+        aValues.put(new IntLiteral(1, IntegerType.INT), Sets.newHashSet(1L));
+        aValues.put(new IntLiteral(2, IntegerType.INT), Sets.newHashSet(2L));
+        aValues.put(new IntLiteral(7, IntegerType.INT), Sets.newHashSet(3L));
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> bValues = new ConcurrentSkipListMap<>();
+        bValues.put(new IntLiteral(1, IntegerType.INT), Sets.newHashSet(1L));
+        bValues.put(new IntLiteral(2, IntegerType.INT), Sets.newHashSet(2L));
+        bValues.put(new IntLiteral(5, IntegerType.INT), Sets.newHashSet(3L));
+        Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> valueMaps = Map.of(a, aValues, b, bValues);
+        Map<ColumnRefOperator, Set<Long>> nullPartitions = Map.of(a, Set.of(3L), b, Set.of());
+
+        // a + 1 < 3 keeps 1 and the undecided 3; b + 1 = 2 keeps only 1
+        ScalarOperator onA = new BinaryPredicateOperator(BinaryType.LT,
+                fn("add", IntegerType.BIGINT, new CastOperator(IntegerType.BIGINT, a), ConstantOperator.createBigint(1)),
+                ConstantOperator.createBigint(3));
+        ScalarOperator onB = new BinaryPredicateOperator(BinaryType.EQ,
+                fn("add", IntegerType.BIGINT, new CastOperator(IntegerType.BIGINT, b), ConstantOperator.createBigint(1)),
+                ConstantOperator.createBigint(2));
+        for (List<ScalarOperator> order : List.of(List.of(onA, onB), List.of(onB, onA))) {
+            ListPartitionPruner orderedPruner =
+                    new ListPartitionPruner(valueMaps, nullPartitions, Lists.newArrayList(order), null);
+            orderedPruner.enablePartitionExpressionPruning();
+            Assertions.assertEquals(List.of(1L), orderedPruner.prune());
+            Assertions.assertEquals(Set.of(onA, onB), new HashSet<>(orderedPruner.getFullyAppliedExpressionConjuncts()));
+            Assertions.assertTrue(orderedPruner.getInexactPruningConjuncts().isEmpty());
+            Assertions.assertTrue(orderedPruner.isKeptByExactConjuncts());
+        }
+
+        // b + 1 > 2 keeps 2 and 3, so the undecided partition stays: a + 1 < 3 did not apply exactly and removed 2
+        ScalarOperator onBGt = new BinaryPredicateOperator(BinaryType.GT,
+                fn("add", IntegerType.BIGINT, new CastOperator(IntegerType.BIGINT, b), ConstantOperator.createBigint(1)),
+                ConstantOperator.createBigint(2));
+        ListPartitionPruner keptPruner =
+                new ListPartitionPruner(valueMaps, nullPartitions, Lists.newArrayList(onA, onBGt), null);
+        keptPruner.enablePartitionExpressionPruning();
+        Assertions.assertEquals(List.of(3L), keptPruner.prune());
+        Assertions.assertEquals(List.of(onBGt), keptPruner.getFullyAppliedExpressionConjuncts());
+        Assertions.assertEquals(List.of(onA), keptPruner.getInexactPruningConjuncts());
+        Assertions.assertFalse(keptPruner.isKeptByExactConjuncts());
     }
 }

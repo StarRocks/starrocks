@@ -209,7 +209,8 @@ public class HiveMetastoreOperations {
                 .setPartitionColumnNames(partitionColNames)
                 .setDataColumnNames(stmt.getColumns().stream()
                         .map(Column::getName)
-                        .collect(Collectors.toList()).subList(0, stmt.getColumns().size() - partitionColNames.size()))
+                        .filter(name -> partitionColNames.stream().noneMatch(name::equalsIgnoreCase))
+                        .collect(Collectors.toList()))
                 .setFullSchema(stmt.getColumns())
                 .setTableLocation(tablePath == null ? null : tablePath.toString())
                 .setProperties(stmt.getProperties())
@@ -255,10 +256,9 @@ public class HiveMetastoreOperations {
     }
 
     public boolean createTableLike(CreateTableLikeStmt stmt) throws DdlException {
-        String existedDbName = stmt.getExistedDbName();
-        String existedTableName = stmt.getExistedTableName();
-        Table likeTable = getTable(existedDbName, existedTableName);
-        return createTable(stmt.getCreateTableStmt(), likeTable.getPartitionColumns());
+        // The analyzer put the partition columns of the source table aside, or a user-written PARTITION BY on the
+        // CREATE TABLE it built; the former is passed directly, as `createTable` takes it.
+        return createTable(stmt.getCreateTableStmt(), stmt.getInheritedPartitionColumns());
     }
 
     public void dropTable(String dbName, String tableName) {
@@ -293,6 +293,37 @@ public class HiveMetastoreOperations {
             }
         }
         return metastore.getPartitionKeysByValue(dbName, tableName, partitionValues);
+    }
+
+    public Optional<List<String>> getPartitionKeysByFilter(String dbName, String tableName, String filter,
+                                                           int maxPartitions) {
+        if (metastoreType != MetastoreType.HMS || maxPartitions == 0) {
+            return Optional.empty();
+        }
+        if (metastore.hasCachedAllPartitionKeys(dbName, tableName)) {
+            return Optional.empty();
+        }
+        try {
+            Table table = getTable(dbName, tableName);
+            if (!(table instanceof HiveTable) || partitionProjectionService.isEnabled(table)) {
+                return Optional.empty();
+            }
+            return metastore.getPartitionsByFilter(
+                    dbName, tableName, table.getPartitionColumnNames(), filter, maxPartitions)
+                    .map(partitions -> new ArrayList<>(partitions.keySet()));
+        } catch (Exception e) {
+            LOG.warn("Failed to get partitions by filter [{}] on [{}.{}.{}], falling back to listPartitionNames",
+                    abbreviateFilter(filter), catalogName, dbName, tableName, e);
+            return Optional.empty();
+        }
+    }
+
+    static String abbreviateFilter(String filter) {
+        final int maxLen = 256;
+        if (filter == null || filter.length() <= maxLen) {
+            return filter;
+        }
+        return filter.substring(0, maxLen) + "...(truncated, len=" + filter.length() + ")";
     }
 
     public Partition getPartition(String dbName, String tableName, List<String> partitionValues) {

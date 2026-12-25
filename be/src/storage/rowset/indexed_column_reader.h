@@ -122,8 +122,9 @@ public:
 
     int64_t num_values() const { return _num_values; }
 
-    // The data page IndexedColumnIterator::seek_at_or_after(|key|) reads, looked up in the index load() read, without
-    // any I/O. Returns false if the column has no value index or no values.
+    // The data page IndexedColumnIterator::seek_at_or_after(|key|) reads first, looked up in the index load() read,
+    // without any I/O. When |key| is greater than every value of that page, the iterator also reads the next page,
+    // which is not returned here. Returns false if the column has no value index or no values.
     bool data_page_at_or_after(const void* key, PagePointer* page) const;
 
     // Appends to |pages| the data pages holding the entries [|from|, |to|), at most |max_pages| of them, looked up in

@@ -341,6 +341,13 @@ public:
         return *this;
     }
 
+    // The destination table's enable_tablet_write_log property carried by the load request. When set,
+    // the writer records its write in be_tablet_write_log whatever config::enable_tablet_write_log says.
+    DeltaWriterBuilder& set_enable_tablet_write_log(bool enable_tablet_write_log) {
+        _enable_tablet_write_log = enable_tablet_write_log;
+        return *this;
+    }
+
     StatusOr<DeltaWriterPtr> build();
 
 private:
@@ -369,6 +376,7 @@ private:
     std::shared_ptr<const TabletSchema> _tablet_schema;
     bool _force_build_vector_index_inline = false;
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
+    bool _enable_tablet_write_log = false;
 };
 
 } // namespace starrocks::lake
