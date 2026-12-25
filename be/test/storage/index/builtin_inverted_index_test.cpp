@@ -1174,6 +1174,35 @@ TEST_F(BuiltinInvertedIndexTest, test_invalid_wildcard) {
     delete iter;
 }
 
+// One iterator answers the LIKE predicates of a query on its column one after the other. Here the dictionary entries
+// that '%rare%' tests start right after the last one that '%common%' tested, and those of '%repeated%' right after
+// the last one of '%rare%': the second lookup of each pair must not read the first one's last entry again.
+TEST_F(BuiltinInvertedIndexTest, test_wildcard_lookups_on_one_iterator) {
+    std::vector<std::optional<std::string>> rows;
+    for (int i = 0; i < 2200; ++i) {
+        if (i % 22 < 10) {
+            rows.emplace_back("common prefix " + std::to_string(i) + " tail");
+        } else if (i % 22 < 20) {
+            rows.emplace_back("repeated value");
+        } else if (i % 22 == 20) {
+            rows.emplace_back(std::nullopt);
+        } else {
+            rows.emplace_back("rare " + std::to_string(i));
+        }
+    }
+    for (int gram_num : {3, 0}) {
+        ASSERT_NO_FATAL_FAILURE(build_parser_none_index("one_iterator_" + std::to_string(gram_num), rows, gram_num));
+        for (const std::string pattern :
+             {"%common%", "%rare%", "%repeated%", "%rare%", "%common%", "%e%", "%tail", "%value", "rare%", "%"}) {
+            roaring::Roaring bitmap;
+            Slice query(pattern);
+            ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                      &bitmap));
+            ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern << ", gram_num " << gram_num;
+        }
+    }
+}
+
 // Test complex wildcard query like "a%c" to trigger predicate seek
 TEST_F(BuiltinInvertedIndexTest, test_complex_wildcard_query) {
     std::vector<std::string> values = {"abc", "acc", "aec", "afc", "bbc"};

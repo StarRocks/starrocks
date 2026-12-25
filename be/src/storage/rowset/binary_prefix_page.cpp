@@ -149,6 +149,7 @@ template <LogicalType Type>
 Status BinaryPrefixPageDecoder<Type>::_seek_to_restart_point(uint32_t restart_point_index) {
     _cur_pos = restart_point_index * _restart_point_internal;
     _next_ptr = _get_restart_point(restart_point_index);
+    _current_value_pending = false;
     return _read_next_value();
 }
 
@@ -164,6 +165,7 @@ Status BinaryPrefixPageDecoder<Type>::init() {
     _num_values = decode_fixed32_le(_footer_start);
     _restart_point_internal = decode_fixed8(_footer_start + 4);
     _parsed = true;
+    _current_value_pending = false;
     return _read_next_value();
 }
 
@@ -175,7 +177,13 @@ Status BinaryPrefixPageDecoder<Type>::seek_to_position_in_page(uint32_t pos) {
     // seek past the last value is valid
     if (pos == _num_values) {
         _cur_pos = _num_values;
+        _current_value_pending = false;
         return Status::OK();
+    }
+    if (_current_value_pending && pos == _cur_pos) {
+        // a read ended just before |pos|: decode its value from the one before it, without going back to a restart
+        _current_value_pending = false;
+        return _read_next_value();
     }
 
     uint32_t restart_point_index = pos / _restart_point_internal;
@@ -288,7 +296,7 @@ Status BinaryPrefixPageDecoder<Type>::next_batch(size_t* n, Column* dst) {
     uint32_t begin = current_index();
     read_range.add(Range<>(begin, begin + *n));
     RETURN_IF_ERROR(next_batch(read_range, dst));
-    *n = current_index() - begin + 1;
+    *n = current_index() - begin;
     return Status::OK();
 }
 
@@ -301,30 +309,34 @@ Status BinaryPrefixPageDecoder<Type>::next_batch(const SparseRange<>& range, Col
     size_t to_read = std::min(static_cast<size_t>(range.span_size()), static_cast<size_t>(_num_values - _cur_pos));
 
     SparseRangeIterator<> iter = range.new_iterator();
-    if constexpr (Type == TYPE_CHAR) {
-        while (to_read > 0) {
-            RETURN_IF_ERROR(seek_to_position_in_page(iter.begin()));
-            bool ok = dst->append_strings(std::vector<Slice>{_current_value});
-            DCHECK(ok);
-            Range<> r = iter.next(to_read);
-            for (size_t i = 1; i < r.span_size(); ++i) {
+    const bool read_any = to_read > 0;
+    while (to_read > 0) {
+        RETURN_IF_ERROR(seek_to_position_in_page(iter.begin()));
+        Range<> r = iter.next(to_read);
+        for (size_t i = 0; i < r.span_size(); ++i) {
+            if (i > 0) {
                 RETURN_IF_ERROR(_next_value(&_current_value));
-                size_t len = strnlen(reinterpret_cast<const char*>(_current_value.data()), _current_value.size());
-                (void)dst->append_strings(std::vector<Slice>{Slice(_current_value.data(), len)});
             }
-            to_read -= r.span_size();
+            Slice value(_current_value);
+            if constexpr (Type == TYPE_CHAR) {
+                // CHAR values are stored padded with '\0'
+                value.size = strnlen(value.data, value.size);
+            }
+            bool ok = dst->append_strings(&value, 1);
+            DCHECK(ok);
         }
-    } else {
-        while (to_read > 0) {
-            RETURN_IF_ERROR(seek_to_position_in_page(iter.begin()));
-            bool ok = dst->append_strings(std::vector<Slice>{_current_value});
-            DCHECK(ok);
-            Range<> r = iter.next(to_read);
-            for (size_t i = 1; i < r.span_size(); ++i) {
-                RETURN_IF_ERROR(_next_value(&_current_value));
-                (void)dst->append_strings(std::vector<Slice>{_current_value});
-            }
-            to_read -= r.span_size();
+        to_read -= r.span_size();
+    }
+    if (read_any) {
+        // Leave the decoder after the last value read (or at the end), as the other decoders do: then current_index()
+        // is the next position to read, and a read that follows without a seek continues there instead of returning
+        // the last value again. That value is decoded only when it is read (seek_to_position_in_page()): it may be
+        // large and never asked for, as when a lookup reads one short dictionary entry next to a long one.
+        if (_cur_pos + 1 < _num_values) {
+            ++_cur_pos;
+            _current_value_pending = true;
+        } else {
+            _cur_pos = _num_values;
         }
     }
     return Status::OK();
