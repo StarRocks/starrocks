@@ -582,7 +582,23 @@ public class HiveTable extends Table {
     }
 
     @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    @Override
+    public boolean recordsPartitionPreimagePieces() {
+        return true;
+    }
+
+    @Override
     public boolean supportsHistogramStatistics() {
+        return true;
+    }
+
+    // its statistics scans honor the connector_table_analyze_scan_* caps
+    @Override
+    public boolean capsStatisticsScans() {
         return true;
     }
 

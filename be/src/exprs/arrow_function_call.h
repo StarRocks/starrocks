@@ -43,5 +43,7 @@ private:
 
     std::string _lib_path;
     std::shared_ptr<ArrowCallStubCtx> _call_stub_ctx;
+    // Created with "strict" = "true": rows with a NULL argument are not passed to the UDF.
+    bool _strict = false;
 };
 } // namespace starrocks

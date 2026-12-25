@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   basic-checker:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: RUN CHECKER
     env:
       PR_NUMBER: ${{ github.event.number }}
@@ -100,11 +100,29 @@ jobs:
           echo "check_res=false" >> $GITHUB_OUTPUT
           echo "comment=${comment}" >> $GITHUB_OUTPUT
 
+      # The members of the feature-reviewer team need a token that can read org teams. The runners of AWS carry no credential (PR code runs
+      # in them), so this step gets a short-lived token of the starrocks-bot App with members:read, for Check Approve only (ci-tool
+      # scripts/.env takes it as GH_CI_TOKEN_STARROCKS). A pull request from a fork gets no secret: the token is empty then, and Check
+      # Approve fails as before.
+      - name: Token for Check Approve
+        id: approve_token
+        if: steps.branch_access_check.outputs.check_res == 'false'
+        continue-on-error: true
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.STARROCKS_BOT_APP_ID }}
+          private-key: ${{ secrets.STARROCKS_BOT_PRIVATE_KEY }}
+          owner: StarRocks
+          permission-members: read
+          permission-pull-requests: read
+
       - name: Check Approve
         if: steps.branch_access_check.outputs.check_res == 'false'
         env:
           TEAM: feature-reviewer
           PRE_COMMENT: ${{ steps.branch_access_check.outputs.comment }}
+          GH_TOKEN: ${{ github.token }}
+          GH_CI_TOKEN_STARROCKS: ${{ steps.approve_token.outputs.token }}
         run: |
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull >/dev/null
           ./scripts/check-approve.sh
@@ -264,7 +282,7 @@ jobs:
           python3 build-support/check_thirdparty_merge_base.py --head "${HEAD_SHA}" --base "origin/${BASE_REF}"
 
   thirdparty-update:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: [be-checker, thirdparty-merge-base]
     if: ${{ needs.be-checker.outputs.output2 == 'true' }}
     name: Thirdparty Update
@@ -272,6 +290,8 @@ jobs:
       PR_NUMBER: ${{ github.event.number }}
       BRANCH: ${{ github.base_ref }}
       REPO: ${{ github.repository }}
+      # the image builder runs PR code: the token of the job (it reads this repository), not the broader one of lib/init.sh
+      GITHUB_ACCESS_TOKEN: ${{ github.token }}
     strategy:
       fail-fast: false
       matrix:
@@ -380,7 +400,7 @@ jobs:
           fi
 
   be-ut:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: [be-checker, thirdparty-info]
     timeout-minutes: 180
     name: BE UT
@@ -525,7 +545,7 @@ jobs:
           reviewdog_flags: "-tee"
 
   fe-ut:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: [fe-codestyle-check, thirdparty-info]
     name: FE UT
     if: >
@@ -568,7 +588,9 @@ jobs:
         run: |
           echo ${{ steps.run_ut.outputs.ECI_ID }}
           echo ">>> Dmesg info:"
-          eci exec ${{ steps.run_ut.outputs.ECI_ID }} bash -c "dmesg -T"
+          # the Pods of AWS may not read the kernel buffer ("dmesg: read kernel buffer failed: Operation not permitted"): it is a diagnostic,
+          # and with `bash -e` its failure ended the step before `eci rm`, so the Pod was never released by it
+          eci exec ${{ steps.run_ut.outputs.ECI_ID }} bash -c "dmesg -T" || true
           eci rm ${{ steps.run_ut.outputs.ECI_ID }} || true
 
       - name: Upload log
@@ -590,7 +612,7 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   Teardown:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: Teardown
     needs: [fe-ut, be-ut]
     if: always()

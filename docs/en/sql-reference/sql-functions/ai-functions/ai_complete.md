@@ -18,7 +18,7 @@ ai_complete(prompt, file[, provider[, model[, options]]])
 ## Arguments
 
 - `prompt`: A VARCHAR expression describing the task for the model. You can use a text column.
-- `file`: A FILE expression supplying the image or video. See [FILE input support](ai_functions.mdx#file-input).
+- `file`: A FILE expression supplying the image or video. See [FILE input support](ai_functions.mdx#file-input-support).
 - `options`: An optional constant JSON object. See [JSON options](ai_functions.mdx#json-options).
 
 For the types and default behavior of `provider` and `model`, see [Common calling rules](ai_functions.mdx#common-calling-rules).
@@ -40,7 +40,7 @@ SELECT ai_complete(
 );
 ```
 
-For an image, see the [OpenAI-compatible Chat example](ai_functions.mdx#vision-chat). For a video, the following query uses the native multimodal Provider `dashscope_chat` from [CREATE AI PROVIDER](../../sql-statements/cluster-management/ai_provider/CREATE_AI_PROVIDER.md).
+For an image, see the [OpenAI-compatible Chat example](ai_functions.mdx#describe-an-image-with-a-vision-model). For a video, the following query uses the native multimodal Provider `dashscope_chat` from [CREATE AI PROVIDER](../../sql-statements/cluster-management/ai_provider/CREATE_AI_PROVIDER.md).
 
 ```sql
 SELECT ai_complete(

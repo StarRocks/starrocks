@@ -298,6 +298,12 @@ vectorized_functions = [
     [20074, 'bit_shift_right_logical', True, False, 'LARGEINT', ['LARGEINT', 'BIGINT'],
      "BitFunctions::bitShiftRightLogical<TYPE_LARGEINT>"],
 
+    [20080, 'bit_count', True, False, 'INT', ['TINYINT'], "BitFunctions::bitCount<TYPE_TINYINT>"],
+    [20081, 'bit_count', True, False, 'INT', ['SMALLINT'], "BitFunctions::bitCount<TYPE_SMALLINT>"],
+    [20082, 'bit_count', True, False, 'INT', ['INT'], "BitFunctions::bitCount<TYPE_INT>"],
+    [20083, 'bit_count', True, False, 'INT', ['BIGINT'], "BitFunctions::bitCount<TYPE_BIGINT>"],
+    [20084, 'bit_count', True, False, 'INT', ['LARGEINT'], "BitFunctions::bitCount<TYPE_LARGEINT>"],
+
     # 30xxx: string functions
     [30010, 'substr', True, False, 'VARCHAR', ['VARCHAR', 'INT'], 'StringFunctions::substring',
      'StringFunctions::sub_str_prepare', 'StringFunctions::sub_str_close'],
@@ -1775,6 +1781,7 @@ vectorized_functions = [
     [170006, 'distinct_map_keys', True, False, 'ANY_MAP', ['ANY_MAP'], 'MapFunctions::distinct_map_keys'],
     [170007, 'map_concat', True, False, 'ANY_MAP', ['ANY_MAP', "..."], 'MapFunctions::map_concat'],
     [170008, 'map_entries', True, False, 'ANY_ARRAY', ['ANY_MAP'], 'MapFunctions::map_entries'],
+    [170009, 'map_from_entries', True, False, 'ANY_MAP', ['ANY_ARRAY'], 'MapFunctions::map_from_entries'],
 
     # map, array common functions
     [170100, 'cardinality', True, False, 'INT', ['ANY_MAP'], 'MapFunctions::map_size'],

@@ -1,0 +1,86 @@
+-- name: test_map_from_entries
+CREATE TABLE map_entries_src (
+    id INT,
+    entries ARRAY<STRUCT<k INT, v VARCHAR(16)>>
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO map_entries_src VALUES
+(1, [row(1, 'a'), row(2, 'b')]),
+(2, [row(1, 'a'), row(1, 'b')]),
+(3, []),
+(4, NULL),
+(5, [row(NULL, 'x'), row(3, NULL)]),
+(6, [row(4, 'd')]);
+-- result:
+-- !result
+SELECT id, map_from_entries(entries) FROM map_entries_src ORDER BY id;
+-- result:
+1	{1:"a",2:"b"}
+2	{1:"b"}
+3	{}
+4	None
+5	{null:"x",3:null}
+6	{4:"d"}
+-- !result
+SELECT id, map_from_entries(entries)[1] FROM map_entries_src ORDER BY id;
+-- result:
+1	a
+2	b
+3	None
+4	None
+5	None
+6	None
+-- !result
+SELECT id, cardinality(map_from_entries(entries)), map_keys(map_from_entries(entries)) FROM map_entries_src ORDER BY id;
+-- result:
+1	2	[1,2]
+2	1	[1]
+3	0	[]
+4	None	None
+5	2	[null,3]
+6	1	[4]
+-- !result
+SELECT map_from_entries([row(1, 'a'), row(2, 'b')]);
+-- result:
+{1:"a",2:"b"}
+-- !result
+SELECT map_from_entries([named_struct('name', 'x', 'value', 1), named_struct('name', 'y', 'value', 2)]);
+-- result:
+{"x":1,"y":2}
+-- !result
+SELECT map_from_entries(map_entries(map{1: 'a', 2: 'b'}));
+-- result:
+{1:"a",2:"b"}
+-- !result
+SELECT map_from_entries([row(1, [1, 2]), row(2, NULL)]);
+-- result:
+{1:[1,2],2:null}
+-- !result
+SELECT map_from_entries(NULL);
+-- result:
+None
+-- !result
+SELECT map_from_entries([]);
+-- result:
+{}
+-- !result
+function: assert_query_error_contains("SELECT map_from_entries([row(1, 'a'), NULL])", "map_from_entries does not accept a NULL entry")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("SELECT map_from_entries([1, 2])", "The argument must be an array of structs with two fields")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("SELECT map_from_entries([row(1, 2, 3)])", "The argument must be an array of structs with two fields")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("SELECT map_from_entries([row(to_bitmap(1), 1)])", "Map key doesn't support type: BITMAP")
+-- result:
+None
+-- !result

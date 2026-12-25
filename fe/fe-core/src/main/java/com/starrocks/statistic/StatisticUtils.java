@@ -71,6 +71,7 @@ import com.starrocks.type.ScalarType;
 import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
+import com.starrocks.type.VarcharType;
 import com.starrocks.warehouse.Warehouse;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -804,6 +805,12 @@ public class StatisticUtils {
         if (c != null) {
             return quoting(columnName);
         }
+        // the same precedence as resolveQueryStatisticsColumnType: a VARIANT path only when no struct path resolves
+        Column variant = variantPathBase(table, columnName);
+        if (variant != null && resolveStructPath(table, columnName) == null) {
+            return "get_variant_string(" + quoting(variant.getName()) + ", '$."
+                    + columnName.substring(variant.getName().length() + 1) + "')";
+        }
 
         int start = 0;
         int end;
@@ -902,23 +909,67 @@ public class StatisticUtils {
     }
 
     public static Type getQueryStatisticsColumnType(Table table, String column) {
+        Type type = resolveQueryStatisticsColumnType(table, column);
+        if (type == null) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_BAD_FIELD_ERROR, column, table.getName());
+        }
+        return type;
+    }
+
+    private static final Pattern VARIANT_PATH_SEGMENT = Pattern.compile("^[a-zA-Z0-9_-]+$");
+
+    /**
+     * The VARIANT column a statistics name like {@code v.a.b} is a path of, or null when it is not one. A path's segments
+     * are restricted as the VARIANT path rewrite restricts them, which names its columns for paths the same way.
+     */
+    public static Column variantPathBase(Table table, String name) {
+        int dot = name.indexOf('.');
+        if (dot <= 0) {
+            return null;
+        }
+        Column base = table.getColumn(name.substring(0, dot));
+        if (base == null || !base.getType().isVariantType()) {
+            return null;
+        }
+        for (String segment : name.substring(dot + 1).split("\\.", -1)) {
+            if (!VARIANT_PATH_SEGMENT.matcher(segment).matches()) {
+                return null;
+            }
+        }
+        return base;
+    }
+
+    /** The type {@link #getQueryStatisticsColumnType} resolves {@code column} to, or null when it resolves to none. */
+    public static Type resolveQueryStatisticsColumnType(Table table, String column) {
         // Try the full column name first so that columns with dots in their
         // names (e.g. "customer.is_verified_email") resolve correctly.
         Column directMatch = table.getColumn(column);
         if (directMatch != null) {
             return directMatch.getType();
         }
+        // A struct path through existing columns takes precedence over a VARIANT path of the same name: a column
+        // named with dots (e.g. `v.a` in a table that also has VARIANT v) may otherwise shadow it.
+        Type structField = resolveStructPath(table, column);
+        if (structField != null) {
+            return structField;
+        }
+        // a VARIANT path is collected as a string: the type its values take can differ between files
+        if (variantPathBase(table, column) != null) {
+            return VarcharType.VARCHAR;
+        }
+        return null;
+    }
 
-        // Otherwise the name must be a base column followed by struct subfields.
-        // A base column name may itself contain dots, so we try the candidate
-        // base-column prefixes from the longest to the shortest. A prefix is only
-        // accepted when the remaining suffix fully resolves through struct fields,
-        // which both prefers the most specific base column when several prefixes
-        // exist (e.g. "customer" vs "customer.profile") and avoids returning a
-        // wrong type or NPE-ing when a subfield does not exist.
+    // The type of a base column followed by struct subfields, or null when the name is no such path.
+    // A base column name may itself contain dots, so we try the candidate
+    // base-column prefixes from the longest to the shortest. A prefix is only
+    // accepted when the remaining suffix fully resolves through struct fields,
+    // which both prefers the most specific base column when several prefixes
+    // exist (e.g. "customer" vs "customer.profile") and avoids returning a
+    // wrong type or NPE-ing when a subfield does not exist.
+    private static Type resolveStructPath(Table table, String column) {
         for (int end = column.lastIndexOf('.'); end > 0; end = column.lastIndexOf('.', end - 1)) {
-            String prefix = column.substring(0, end);
-            Column base = table.getColumn(prefix);
+            Column base = table.getColumn(column.substring(0, end));
             if (base == null) {
                 continue;
             }
@@ -928,7 +979,6 @@ public class StatisticUtils {
             }
         }
 
-        ErrorReport.reportSemanticException(ErrorCode.ERR_BAD_FIELD_ERROR, column, table.getName());
         return null;
     }
 

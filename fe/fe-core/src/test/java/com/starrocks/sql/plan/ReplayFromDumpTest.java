@@ -190,7 +190,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
     public void testTPCDS54() throws Exception {
         Pair<QueryDumpInfo, String> replayPair = getCostPlanFragment(getDumpInfoFromFile("query_dump/tpcds54"));
         // Check the size of the left and right tables
-        Assertions.assertTrue(replayPair.second.contains("51:NESTLOOP JOIN\n" +
+        Assertions.assertTrue(replayPair.second.contains("52:NESTLOOP JOIN\n" +
                 "  |  join op: INNER JOIN\n" +
                 "  |  other join predicates: cast([208: d_month_seq, INT, true] as BIGINT) <= [291: expr, BIGINT, " +
                 "true]\n" +
@@ -199,12 +199,12 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                 "  |  * d_date_sk-->[2415022.0, 2488070.0, 0.0, 4.0, 18262.25] ESTIMATE\n" +
                 "  |  * d_month_seq-->[0.0, 2400.0, 0.0, 4.0, 2398.0] ESTIMATE\n" +
                 "  |  * expr-->[3.0, 2403.0, 0.0, 8.0, 30.135726072607262] ESTIMATE\n"), replayPair.second);
-        Assertions.assertTrue(replayPair.second.contains("  |----18:EXCHANGE\n" +
+        Assertions.assertTrue(replayPair.second.contains("  |----17:EXCHANGE\n" +
                 "  |       distribution type: SHUFFLE\n" +
                 "  |       partition exprs: [70: cs_bill_customer_sk, INT, true]\n" +
                 "  |       cardinality: 6304\n" +
                 "  |    \n" +
-                "  2:OlapScanNode"), replayPair.second);
+                "  1:OlapScanNode"), replayPair.second);
     }
 
     @Test
@@ -256,14 +256,14 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                 + "  |  equal join conjunct: [1: ss_item_sk, INT, false] = [24: sr_item_sk, INT, true]\n"
                 + "  |  other predicates: [25: sr_ticket_number, INT, true] IS NULL\n"
                 + "  |  output columns: 1, 3, 5, 11, 12, 14\n"
-                + "  |  cardinality: 37372757"), replayPair.second);
+                + "  |  cardinality: 246180159"), replayPair.second);
         Assertions.assertTrue(replayPair.second.contains("15:HASH JOIN\n"
                 + "  |  join op: LEFT OUTER JOIN (BUCKET_SHUFFLE)\n"
                 + "  |  equal join conjunct: [76: ws_order_number, INT, false] = [110: wr_order_number, INT, true]\n"
                 + "  |  equal join conjunct: [75: ws_item_sk, INT, false] = [109: wr_item_sk, INT, true]\n"
                 + "  |  other predicates: [110: wr_order_number, INT, true] IS NULL\n"
                 + "  |  output columns: 75, 77, 80, 93, 94, 96\n"
-                + "  |  cardinality: 7914602"), replayPair.second);
+                + "  |  cardinality: 64702010"), replayPair.second);
     }
 
     @Test
@@ -311,7 +311,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
     public void testTPCDS64() throws Exception {
         Pair<QueryDumpInfo, String> replayPair =
                 getPlanFragment(getDumpInfoFromFile("query_dump/tpcds64"), null, TExplainLevel.NORMAL);
-        Assertions.assertTrue(replayPair.second.contains("  86:SELECT\n" +
+        Assertions.assertTrue(replayPair.second.contains("  85:SELECT\n" +
                 "  |  predicates: 457: d_year = 1999"), replayPair.second);
     }
 

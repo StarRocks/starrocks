@@ -147,6 +147,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：`connector_partition_summary_max_partitions` と同じ上限で、パーティション列のパーティションごとの統計情報をその列の値ごとにマージできるテーブル（Iceberg テーブルの identity パーティション列）に適用されます。上限を超えると、その列は値ごとに 1 エントリを保持し、同じ値のすべてのパーティション（例：複数の日付にまたがる 1 テナント）が 1 エントリにマージされます。そのため、その列に対するフィルタは引き続き分析済みの行数から推定され、他のテーブルより低い上限で FE のメモリと計画時間を節約できます。マージは統計情報の読み込み時にバックグラウンドで行われます。値の数が上限を超える列、または他のパーティション列に対するフィルタは、テーブル全体の統計情報にフォールバックします。`0` はこれらのテーブルのパーティションごとの統計情報を無効にします。変更は、その後に読み込まれる統計情報に適用されます。
 - 導入時期：v26.4
 
+### `connector_partition_summary_load_timeout_second`
+
+- デフォルト：60
+- タイプ：Long
+- 単位：秒
+- 変更可能：Yes
+- 説明：外部テーブルの列のパーティションごとの統計情報（`connector_partition_summary_max_partitions` を参照）を統計情報キャッシュに読み込むクエリのタイムアウト。これらのクエリはすべてのテーブルの統計情報キャッシュを読み込むスレッド上で実行されるため、停止したクエリは他のテーブルの統計情報を遅らせます。読み込みがタイムアウトした列はテーブル全体の統計情報を保持します。`<= 0` は `statistic_collect_query_timeout` を使用します。
+- 導入時期：v26.4
+
 ### `connector_table_analyze_scan_bytes_cap`
 
 - デフォルト：2147483648（2 GB）
@@ -197,7 +206,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：-
 - 変更可能：Yes
-- 説明：外部テーブル（Iceberg）の統計情報収集クエリ 1 本で収集するパーティションの最大数です。小さなパーティションは、メタデータ上の行数、ファイル数、データサイズの合計がスキャン上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`）に収まる限り、パーティションごとにグループ化して 1 本のクエリでまとめて収集されます。これにより、小さなパーティションが多いテーブルの収集クエリ数が減ります。`1` を指定すると、パーティションごとに 1 本のクエリで収集します。
+- 説明：外部テーブル（Iceberg）の統計情報収集クエリの 1 回のスキャンで収集する小さなパーティションの最大数です。小さなパーティションは、メタデータ上の行数、ファイル数、データサイズの合計がスキャン上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`）に収まる限り、パーティションごとにグループ化して 1 本のクエリでまとめて収集されます。これにより、小さなパーティションが多いテーブルの収集クエリ数が減ります。`statistic_collect_parallel` を使い切るために、1 本のクエリがこのようなスキャンを複数まとめる場合もあります。`1` を指定すると、パーティションごとに 1 本のクエリで収集します。
 - 導入時期：-
 
 ### `connector_table_analyze_collect_sql_shape`
@@ -209,22 +218,13 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：外部テーブルの統計情報収集クエリの SQL 形式です。`agg` はすべての列の統計情報を 1 回の集計で計算し、その結果を列ごとの行に変換するため、BE の CPU 使用量が少なくなります。`cte` はデータを 1 回スキャンし、共有したスキャン上で列ごとに集計を実行します。有効な値：`agg` と `cte`。
 - 導入時期：-
 
-### `connector_table_analyze_columns_per_branch`
-
-- デフォルト：0
-- タイプ：Int
-- 単位：-
-- 変更可能：Yes
-- 説明：`agg` SQL 形式で 1 つのパーティションを収集し、`statistic_collect_parallel` が 1 より大きい場合に、1 つのスキャン分岐に含める最小列数です。これはすべてのスキャン上限が無効な Iceberg テーブルに適用されます。`agg` 形式では、列は独立したスキャン分岐に分割され、1 本のクエリ内で `UNION ALL` によって結合されます。分岐の列幅は `max(この値, ceil(列数 / statistic_collect_parallel))` です。`0` 以下の場合は `ceil(列数 / statistic_collect_parallel)` を使用します。したがって分岐数は最大で `statistic_collect_parallel` です。いずれかのスキャン上限が正の場合、または connector が Iceberg でない場合、クエリは単一スキャンの形式を維持します。
-- 導入時期：-
-
 ### `connector_table_analyze_branch_pipeline_dop_limit`
 
 - デフォルト：4
 - タイプ：Int
 - 単位：-
 - 変更可能：Yes
-- 説明：独立した列スキャン分岐に分割された外部テーブルの統計情報収集クエリに割り当てる `pipeline_dop` の上限です。分割タスクの並列度は `min(この値, max(1, statistic_collect_parallel / branch_count))` です。単一スキャンのクエリは設定された並列度をそのまま使用します。この上限により、分岐数が少ない場合に各分岐へ過大な `pipeline_dop` が割り当てられるのを防ぎつつ、分岐が少ないときの並列度を適切に引き上げます。`1` 未満の値は `1` として扱われます。
+- 説明：複数のスキャン分岐を持つ外部テーブルの統計情報収集クエリ（1 つのタスクを列で分割したもの、または複数のパーティションをまとめたもの）に割り当てる `pipeline_dop` の上限です。このようなクエリの並列度は `min(この値, max(1, statistic_collect_parallel / branch_count))` です。単一スキャンのクエリは設定された並列度をそのまま使用します。この上限により、分岐数が少ない場合に各分岐へ過大な `pipeline_dop` が割り当てられるのを防ぎつつ、分岐が少ないときの並列度を適切に引き上げます。`1` 未満の値は `1` として扱われます。
 - 導入時期：-
 
 ### `connector_table_analyze_sample_enumeration_ratio`
@@ -763,15 +763,6 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：1 つの Delta Lake スキャンが、そのバージョンのパーティションサマリー（読み取られた最新バージョンの add-file から FE がバックグラウンドで構築）で行数を数えるのに使用できる計画時間。サマリーがまだない間は、テーブルに ANALYZE 統計がない場合に、統計（行数。セッション変数 `enable_delta_lake_column_statistics` が有効な場合は集約された列統計も含む）のためにスナップショットの add-file を読み取るのにも使用されます。ファイルはストリームとして読み取られ、集約結果のみが保持され、ファイルリストは保持されません。実際の収集が予算の 1.5 倍を超えると中止し、スキャンはデフォルトの統計で計画されます。予算は読み取るファイルとバッチの間でチェックされ、1 回の読み取りの途中では中断されません。メタデータキャッシュにまだない checkpoint やログファイルは先に全体が読み取られるため、1 回の遅い読み取りが予算を超える場合があります。`-1` などの負の値は時間制限なしを意味します。`0` でこの統計を無効にします。
 - 導入時期：-
 
-### `external_scan_stats_planning_budget_ms`
-
-- デフォルト：500
-- タイプ：Long
-- 単位：ミリ秒
-- 変更可能：Yes
-- 説明：非推奨であり、効果はありません。`iceberg_scan_stats_planning_budget_ms` を使用してください。既存の設定が引き続き成功するように、このパラメータは残されています。
-- 導入時期：-
-
 ### `iceberg_scan_stats_planning_budget_ms`
 
 - デフォルト：500
@@ -806,6 +797,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：この FE のすべての外部テーブルのメタデータサマリーが、推定サイズ（パーティションあたり数百バイト）の合計で使用できる FE ヒープの割合の上限。これを超えると最も長く使われていないサマリーが破棄されます。サマリーはメモリにのみ保持され、FE の再起動後に再構築されます。
+- 導入時期：-
+
+### `connector_metadata_summary_max_data_files_per_build`
+
+- デフォルト：10000000
+- タイプ：Long
+- 単位：-
+- 変更可能：Yes
+- 説明：1 つの外部テーブルのメタデータサマリーを 1 回構築する際に読み取れるファイルエントリ数の上限。Iceberg と Paimon では manifest のファイルエントリ（データファイルと削除ファイル、manifest で削除済みとされたものを含む）で、manifest を読み取る前に manifest list から数えます。Delta Lake ではそのバージョンの add ファイルで、読み取りながら数えます。数える前に読み取られる内容はこの上限の対象外です：Delta Lake のログは先に再生され、ファイル数を持たない manifest list（Iceberg v1）では manifest の有効なエントリのみを数えます。これを超えるテーブルはサマリーが構築されず、1 時間は再試行されません（この上限を引き上げると直ちに再試行されます）。そのスキャンはサマリーなしで推定されます。`<= 0` は上限なしを意味します。
 - 導入時期：-
 
 ### `connector_metadata_summary_max_partitions_per_table`

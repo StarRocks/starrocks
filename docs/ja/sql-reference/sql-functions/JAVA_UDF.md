@@ -406,6 +406,7 @@ PROPERTIES (
 | type      | UDF の種類。値を `StarrocksJar` に設定します。これは、UDF が Java ベースの関数であることを指定します。 |
 | file      | UDF のコードを含む JAR ファイルをダウンロードできる HTTP URL。このパラメーターの値は `http://<http_server_ip>:<http_server_port>/<jar_package_name>` 形式です。 |
 | isolation | (オプション) UDF 実行間で関数インスタンスを共有し、静的変数をサポートするために、これを "shared" に設定します。 |
+| strict    | (オプション) `true` に設定すると、いずれかの引数が NULL の行は関数を呼び出さずに NULL を返します。そのため、関数が NULL を受け取ることはありません (SQL 標準の `RETURNS NULL ON NULL INPUT`)。デフォルト: `false`。すべての行で関数を呼び出し、NULL 引数もそのまま渡します。`true` はスカラー UDF でのみ使用できます。 |
 
 #### UDAF を作成
 

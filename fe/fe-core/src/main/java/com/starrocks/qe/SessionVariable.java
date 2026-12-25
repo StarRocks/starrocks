@@ -582,6 +582,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_MAX_REORDER_NODE_USE_GREEDY = "cbo_max_reorder_node_use_greedy";
     public static final String CBO_ENABLE_REPLICATED_JOIN = "cbo_enable_replicated_join";
     public static final String CBO_USE_CORRELATED_JOIN_ESTIMATE = "cbo_use_correlated_join_estimate";
+    public static final String CBO_USE_COMPOSITE_NDV_JOIN_ESTIMATE = "cbo_use_composite_ndv_join_estimate";
     public static final String CBO_USE_CORRELATED_PREDICATE_ESTIMATE = "cbo_use_correlated_predicate_estimate";
     public static final String ALWAYS_COLLECT_LOW_CARD_DICT = "always_collect_low_card_dict";
     public static final String ALWAYS_COLLECT_LOW_CARD_DICT_ON_LAKE = "always_collect_low_card_dict_on_lake";
@@ -620,6 +621,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_JSON_V2_REWRITE = "cbo_json_v2_rewrite";
     public static final String CBO_JSON_V2_DICT_OPT = "cbo_json_v2_dict_opt";
     public static final String CBO_VARIANT_PATH_REWRITE = "cbo_variant_path_rewrite";
+    // An explicit cast to DECIMAL(p, s) gives NULL (or the overflow error with ERROR_IF_OVERFLOW) for a value with
+    // more than p digits. Off keeps the former behavior, which checks only the range of the storage type.
+    public static final String ENABLE_DECIMAL_CAST_PRECISION_CHECK = "enable_decimal_cast_precision_check";
 
     public static final String CBO_DISABLED_RULES = "cbo_disabled_rules";
 
@@ -740,6 +744,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING = "enable_hive_function_predicate_pruning";
     public static final String ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING = "enable_fluss_function_predicate_pruning";
     public static final String ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING = "enable_paimon_function_predicate_pruning";
+    public static final String ENABLE_LIST_PARTITION_EXPRESSION_PRUNING = "enable_list_partition_expression_pruning";
 
     public static final String DISABLE_TABLE_STATS_FROM_METADATA_FOR_SINGLE_TABLE =
             "disable_table_stats_from_metadata_for_single_table";
@@ -1264,6 +1269,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String ENABLE_PLAN_ADVISOR = "enable_plan_advisor";
     public static final String ENABLE_PLAN_ADVISOR_BLACKLIST = "enable_plan_advisor_blacklist";
+    public static final String ENABLE_BOUNDED_FORCE_PREAGGREGATION = "enable_bounded_force_preaggregation";
 
     public static final String DISABLE_GENERATED_COLUMN_REWRITE = "disable_generated_column_rewrite";
 
@@ -1713,6 +1719,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = CBO_USE_CORRELATED_JOIN_ESTIMATE, flag = VariableMgr.INVISIBLE)
     private boolean useCorrelatedJoinEstimate = true;
 
+    // Cap the correlated estimate of a multi-key equi join with the NDV of all its keys taken as one composite key.
+    // Only takes effect when cbo_use_correlated_join_estimate is on.
+    @VariableMgr.VarAttr(name = CBO_USE_COMPOSITE_NDV_JOIN_ESTIMATE, flag = VariableMgr.INVISIBLE)
+    private boolean useCompositeNdvJoinEstimate = true;
+
     @VariableMgr.VarAttr(name = CBO_USE_CORRELATED_PREDICATE_ESTIMATE)
     private boolean useCorrelatedPredicateEstimate = true;
 
@@ -1773,6 +1784,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = CBO_VARIANT_PATH_REWRITE)
     private boolean cboVariantPathRewrite = false;
+
+    @VarAttr(name = ENABLE_DECIMAL_CAST_PRECISION_CHECK)
+    private boolean enableDecimalCastPrecisionCheck = true;
 
     @VarAttr(name = ENABLE_SPLIT_TOPN_AGG)
     private boolean enableSplitTopNAgg = true;
@@ -2528,6 +2542,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = ENABLE_PLAN_ADVISOR_BLACKLIST)
     private boolean enablePlanAdvisorBlacklist = true;
+
+    // Lets a forced streaming pre-aggregation hand a large, poorly reducing hash table downstream and start a new
+    // one instead of growing it until the BE runs out of memory. False keeps the whole table, as before.
+    @VarAttr(name = ENABLE_BOUNDED_FORCE_PREAGGREGATION)
+    private boolean enableBoundedForcePreaggregation = true;
 
     @VarAttr(name = COUNT_DISTINCT_IMPLEMENTATION)
     private String countDistinctImplementation = "default";
@@ -3678,6 +3697,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING)
     private boolean enablePaimonFunctionPredicatePruning = true;
 
+    // Prune the partitions of a native LIST partitioned table by any expression over partition columns.
+    @VarAttr(name = ENABLE_LIST_PARTITION_EXPRESSION_PRUNING)
+    private boolean enableListPartitionExpressionPruning = true;
+
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
 
@@ -3878,6 +3901,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableHiveFunctionPredicatePruning(boolean enableHiveFunctionPredicatePruning) {
         this.enableHiveFunctionPredicatePruning = enableHiveFunctionPredicatePruning;
+    }
+
+    public boolean isEnableListPartitionExpressionPruning() {
+        return enableListPartitionExpressionPruning;
+    }
+
+    public void setEnableListPartitionExpressionPruning(boolean enableListPartitionExpressionPruning) {
+        this.enableListPartitionExpressionPruning = enableListPartitionExpressionPruning;
     }
 
     public boolean isEnableFlussFunctionPredicatePruning() {
@@ -5639,6 +5670,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.useCorrelatedJoinEstimate = useCorrelatedJoinEstimate;
     }
 
+    public boolean isUseCompositeNdvJoinEstimate() {
+        return useCompositeNdvJoinEstimate;
+    }
+
+    public void setUseCompositeNdvJoinEstimate(boolean useCompositeNdvJoinEstimate) {
+        this.useCompositeNdvJoinEstimate = useCompositeNdvJoinEstimate;
+    }
+
     public boolean isUseCorrelatedPredicateEstimate() {
         return useCorrelatedPredicateEstimate;
     }
@@ -6871,6 +6910,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.enablePlanAdvisorBlacklist = enablePlanAdvisorBlacklist;
     }
 
+    public boolean isEnableBoundedForcePreaggregation() {
+        return enableBoundedForcePreaggregation;
+    }
+
+    public void setEnableBoundedForcePreaggregation(boolean enableBoundedForcePreaggregation) {
+        this.enableBoundedForcePreaggregation = enableBoundedForcePreaggregation;
+    }
+
     public void setCountDistinctImplementation(String countDistinctImplementation) {
         this.countDistinctImplementation = countDistinctImplementation;
     }
@@ -7170,6 +7217,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableVariantPathRewrite(boolean enableVariantPathRewrite) {
         this.cboVariantPathRewrite = enableVariantPathRewrite;
+    }
+
+    public boolean isEnableDecimalCastPrecisionCheck() {
+        return enableDecimalCastPrecisionCheck;
+    }
+
+    public void setEnableDecimalCastPrecisionCheck(boolean enableDecimalCastPrecisionCheck) {
+        this.enableDecimalCastPrecisionCheck = enableDecimalCastPrecisionCheck;
     }
 
     public boolean isEnableDropTableCheckMvDependency() {

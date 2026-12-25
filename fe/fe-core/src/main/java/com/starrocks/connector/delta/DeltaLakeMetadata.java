@@ -41,7 +41,6 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.IdentityPartitionCount;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
-import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
@@ -168,8 +167,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                                          List<PartitionKey> partitionKeys, ScalarOperator predicate, long limit,
                                          TvrVersionRange versionRange) {
         // The file-level statistics of a Delta scan are a ScanStatsPlan (planFileStatistics); without them the scan
-        // has no estimate from table metadata.
-        return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+        // has no estimate from table metadata, and the scan statistics policy gives it the default statistics.
+        return null;
     }
 
     @Override
@@ -304,6 +303,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         }
         IdentityPartitionSummary.Builder builder =
                 new IdentityPartitionSummary.Builder(version, partitionColumns, () -> Thread.interrupted());
+        // the add files read: the log does not count them before it is replayed, so they are bounded as they come
+        long filesRead = 0;
         try (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> files =
                 ((DeltaLakeEngine) table.getDeltaEngine()).withFileSystemAccess(
                         scanFiles(table, null, false, ScanStatsDeadline.NONE))) {
@@ -311,6 +312,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new IllegalStateException("cancelled");
                 }
+                ConnectorMetadataSummaryStore.checkFilesToRead(++filesRead);
                 FileScanTask task = files.next().first;
                 ConstantOperator[] values = new ConstantOperator[types.length];
                 for (int i = 0; i < types.length; i++) {
@@ -609,6 +611,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         // Evaluate the cast-on-string-partition residual StarRocks-side: keep a file unless its partition value
         // provably cannot satisfy the residual (partitionMayMatch drops only on a definitive false), consistent
         // with the backend filter and never dropping a possibly-matching file.
+        PartitionCastPredicatePruner.ResidualMatcher matcher =
+                new PartitionCastPredicatePruner.ResidualMatcher(residual.residual);
         return engine.withFileSystemAccess(new CloseableIterator<>() {
             Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> nextMatch = null;
             boolean finished = false;
@@ -637,8 +641,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                 // the base iterator checks the deadline before each candidate it reads
                 while (baseIterator.hasNext()) {
                     Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> candidate = baseIterator.next();
-                    if (PartitionCastPredicatePruner.partitionMayMatch(
-                            residual.residual, candidate.first.getPartitionValues())) {
+                    if (matcher.mayMatch(candidate.first.getPartitionValues())) {
                         nextMatch = candidate;
                         return;
                     }

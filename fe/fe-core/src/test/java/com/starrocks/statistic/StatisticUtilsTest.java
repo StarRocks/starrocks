@@ -512,4 +512,38 @@ class StatisticUtilsTest extends PlanTestBase {
         Assertions.assertEquals(longPartition, StatisticUtils.toStoredPartitionName(longPartition));
         Assertions.assertEquals(longName, StatisticUtils.toStoredExternalColumnName(longName));
     }
+    @Test
+    public void testVariantPathStatisticsName() {
+        Table table = Mockito.mock(Table.class);
+        Column data = new Column("data", VariantType.VARIANT);
+        Mockito.when(table.getColumn("data")).thenReturn(data);
+        Mockito.when(table.getColumn("k")).thenReturn(new Column("k", IntegerType.INT));
+
+        Assertions.assertSame(data, StatisticUtils.variantPathBase(table, "data.a.b-c_1"));
+        Assertions.assertEquals(VarcharType.VARCHAR, StatisticUtils.resolveQueryStatisticsColumnType(table, "data.a"));
+        Assertions.assertEquals("get_variant_string(`data`, '$.a.b')", StatisticUtils.quoting(table, "data.a.b"));
+        // not a VARIANT column, a segment the path rewrite does not accept, an empty segment
+        Assertions.assertNull(StatisticUtils.variantPathBase(table, "k.a"));
+        Assertions.assertNull(StatisticUtils.variantPathBase(table, "data.a'b"));
+        Assertions.assertNull(StatisticUtils.variantPathBase(table, "data.a..b"));
+        Assertions.assertNull(StatisticUtils.resolveQueryStatisticsColumnType(table, "data.a'b"));
+    }
+
+    @Test
+    public void testStructPathBeforeVariantPath() {
+        Table table = Mockito.mock(Table.class);
+        Column variant = new Column("v", VariantType.VARIANT);
+        Column struct = new Column("v.a", new StructType(new ArrayList<>(List.of(new StructField("b", IntegerType.INT)))));
+        Mockito.when(table.getColumn("v")).thenReturn(variant);
+        Mockito.when(table.getColumn("v.a")).thenReturn(struct);
+
+        // a STRUCT column named with dots takes precedence over a VARIANT path of the same name
+        Assertions.assertEquals(IntegerType.INT, StatisticUtils.resolveQueryStatisticsColumnType(table, "v.a.b"));
+        Assertions.assertEquals("`v.a`.`b`", StatisticUtils.quoting(table, "v.a.b"));
+        // a path that is no struct path stays a VARIANT path, including a struct prefix with an unknown field
+        Assertions.assertEquals(VarcharType.VARCHAR, StatisticUtils.resolveQueryStatisticsColumnType(table, "v.x.y"));
+        Assertions.assertEquals("get_variant_string(`v`, '$.x.y')", StatisticUtils.quoting(table, "v.x.y"));
+        Assertions.assertEquals(VarcharType.VARCHAR, StatisticUtils.resolveQueryStatisticsColumnType(table, "v.a.x"));
+        Assertions.assertEquals("get_variant_string(`v`, '$.a.x')", StatisticUtils.quoting(table, "v.a.x"));
+    }
 }

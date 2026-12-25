@@ -16,14 +16,19 @@ package com.starrocks.connector.hive;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.connector.ConnectorScanRangeSource;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.RemoteFileBlockDesc;
 import com.starrocks.connector.RemoteFileDesc;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
+import com.starrocks.connector.ScanBudgetSampler;
+import com.starrocks.connector.StatisticsScanCaps;
 import com.starrocks.datacache.DataCacheExprRewriter;
 import com.starrocks.datacache.DataCacheMgr;
 import com.starrocks.datacache.DataCacheOptions;
@@ -136,12 +141,20 @@ public class HiveConnectorScanRangeSource extends ConnectorScanRangeSource {
             }
         }
 
-        GetRemoteFilesParams params =
+        GetRemoteFilesParams.Builder builder =
                 GetRemoteFilesParams.newBuilder().setPartitionKeys(partitionKeys)
                         .setPartitionAttachments(partitionAttachments)
-                        .setUseCache(useMetadataCache())
-                        .build();
-        remoteFileInfoSource = GlobalStateMgr.getCurrentState().getMetadataMgr().getRemoteFilesAsync(table, params);
+                        .setUseCache(useMetadataCache());
+        // bounded-cost statistics-scan budgets, honored only inside a statistics-collection context
+        StatisticsScanCaps.apply(builder, ConnectContext.get());
+        GetRemoteFilesParams params = builder.build();
+        RemoteFileInfoSource files = GlobalStateMgr.getCurrentState().getMetadataMgr()
+                .getRemoteFilesAsync(table, params);
+        if (table instanceof HiveTable && params.hasScanBudget()) {
+            files = new BudgetedRemoteFileInfoSource(files, params.getScanBytesCap(), params.getScanFilesCap(),
+                    params.getScanRowsCap(), estimatedRowSize(table));
+        }
+        remoteFileInfoSource = files;
     }
 
     private Optional<List<DataCacheOptions>> generateDataCacheOptions(Table table,
@@ -197,6 +210,130 @@ public class HiveConnectorScanRangeSource extends ConnectorScanRangeSource {
             }
         }
         return Optional.of(dataCacheOptions);
+    }
+
+    // Bytes per row for a Hive file whose row count is not in its metadata. Only the rows cap of the scan budget
+    // uses it (the bytes and files caps bind on what the listing holds).
+    private static long estimatedRowSize(Table table) {
+        long size = 0;
+        List<Column> columns = table.getFullVisibleSchema();
+        if (columns != null) {
+            for (Column column : columns) {
+                size += column.getType().getTypeSize();
+            }
+        }
+        return Math.max(1, size);
+    }
+
+    // Picks, over all the files listed for the scan, the statistics sample the connector_table_analyze_scan_* caps
+    // allow: the files with the smallest path hash, just enough to reach the first positive cap (the same soft-cap
+    // sample Iceberg and Delta Lake use, ScanBudgetSampler). The listing is drained at most
+    // connector_table_analyze_sample_enumeration_ratio times the files cap, so FE listing work stays bounded.
+    static final class BudgetedRemoteFileInfoSource implements RemoteFileInfoSource {
+        private record FileTask(RemoteFileInfo info, RemoteFileDesc file, long hash) {
+        }
+
+        private final RemoteFileInfoSource delegate;
+        private final long bytesCap;
+        private final long filesCap;
+        private final long rowsCap;
+        private final long rowSize;
+        private final long maxEnumerated;
+        private List<RemoteFileInfo> picked;
+        private int index;
+        private boolean closed;
+
+        BudgetedRemoteFileInfoSource(RemoteFileInfoSource delegate, long bytesCap, long filesCap, long rowsCap,
+                                     long rowSize) {
+            this.delegate = delegate;
+            this.bytesCap = bytesCap;
+            this.filesCap = filesCap;
+            this.rowsCap = rowsCap;
+            this.rowSize = Math.max(1, rowSize);
+            this.maxEnumerated = ScanBudgetSampler.maxEnumeratedFiles(filesCap,
+                    Config.connector_table_analyze_sample_enumeration_ratio);
+        }
+
+        private void pick() {
+            if (picked != null) {
+                return;
+            }
+            Iterator<FileTask> files = new Iterator<>() {
+                private RemoteFileInfo current;
+                private Iterator<RemoteFileDesc> currentFiles = Collections.emptyIterator();
+
+                @Override
+                public boolean hasNext() {
+                    while (!currentFiles.hasNext()) {
+                        if (!delegate.hasMoreOutput()) {
+                            return false;
+                        }
+                        current = delegate.getOutput();
+                        currentFiles = current == null || current.getFiles() == null
+                                ? Collections.emptyIterator() : current.getFiles().iterator();
+                    }
+                    return true;
+                }
+
+                @Override
+                public FileTask next() {
+                    if (!hasNext()) {
+                        throw new java.util.NoSuchElementException();
+                    }
+                    RemoteFileDesc file = currentFiles.next();
+                    String location = file.getFullPath() != null ? file.getFullPath()
+                            : (current.getFullPath() == null ? "" : current.getFullPath()) + "/" + file.getFileName();
+                    return new FileTask(current, file, ScanBudgetSampler.sampleHash(location, 0));
+                }
+            };
+            List<FileTask> kept = ScanBudgetSampler.pickSampleTasks(files,
+                    task -> new ScanBudgetSampler.Task(task.hash(), Math.max(0, task.file().getLength()),
+                            task.file().getLength() > 0 ? Math.max(1, task.file().getLength() / rowSize) : 0),
+                    bytesCap, filesCap, rowsCap, maxEnumerated);
+            closeDelegate();
+            Map<RemoteFileInfo, List<RemoteFileDesc>> byInfo = new java.util.LinkedHashMap<>();
+            for (FileTask task : kept) {
+                byInfo.computeIfAbsent(task.info(), ignored -> new ArrayList<>()).add(task.file());
+            }
+            picked = new ArrayList<>(byInfo.size());
+            for (Map.Entry<RemoteFileInfo, List<RemoteFileDesc>> entry : byInfo.entrySet()) {
+                RemoteFileInfo original = entry.getKey();
+                RemoteFileInfo sampled = new RemoteFileInfo(original.getFormat(), entry.getValue(),
+                        original.getFullPath());
+                sampled.setAttachment(original.getAttachment());
+                picked.add(sampled);
+            }
+            index = 0;
+        }
+
+        private void closeDelegate() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            try {
+                delegate.close();
+            } catch (Exception e) {
+                LOG.warn("close Hive remote file source failed", e);
+            }
+        }
+
+        @Override
+        public boolean hasMoreOutput() {
+            pick();
+            return index < picked.size();
+        }
+
+        @Override
+        public RemoteFileInfo getOutput() {
+            pick();
+            return picked.get(index++);
+        }
+
+        @Override
+        public void close() {
+            closeDelegate();
+        }
     }
 
     class ScanRangeIterator implements Iterator<TScanRangeLocations> {

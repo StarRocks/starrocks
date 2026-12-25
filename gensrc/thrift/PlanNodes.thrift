@@ -1040,10 +1040,11 @@ struct TAsofJoinCondition {
 }
 
 enum TStreamingPreaggregationMode {
-  AUTO,
-  FORCE_STREAMING,
-  FORCE_PREAGGREGATION,
-  LIMITED_MEM
+  AUTO = 0,
+  FORCE_STREAMING = 1,
+  FORCE_PREAGGREGATION = 2,
+  LIMITED_MEM = 3
+  // Value 4 is reserved (allocated separately for extensions). Next value must start at 5.
 }
 
 enum TJoinOp {
@@ -1232,6 +1233,10 @@ struct TAggregationNode {
   30: optional list<RuntimeFilter.TRuntimeFilterDescription> build_runtime_filters
 
   31: optional list<Exprs.TExpr> group_by_min_max
+
+  // FORCE_PREAGGREGATION may hand an over-budget hash table to the source and start a new one, so a group key can
+  // reach the parent more than once. False when the parent needs each key once (a per-pipeline TopN without merge).
+  32: optional bool bound_force_preaggregation = false
 
 }
 

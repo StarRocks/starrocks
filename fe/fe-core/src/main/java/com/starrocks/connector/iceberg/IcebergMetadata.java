@@ -84,7 +84,6 @@ import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.share.iceberg.IcebergTablePayload;
 import com.starrocks.connector.share.iceberg.SerializableTable;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
-import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.metric.ConnectorMetricsMgr;
@@ -167,6 +166,7 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.encryption.StarRocksKeyMetadata;
+import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
@@ -655,8 +655,9 @@ public class IcebergMetadata implements ConnectorMetadata {
             // function (rand(), uuid(), ...) only materializes per row at execution and never folds to a constant,
             // so executeMetadataDelete could evaluate nothing and silently delete nothing. Such predicates must be
             // evaluated per row -> fall back to row-level delete.
+            // The same holds for a predicate the FE cannot decide as the backend does.
             for (ScalarOperator conjunct : residual.residual) {
-                if (Utils.hasNonDeterministicFunc(conjunct)) {
+                if (Utils.hasNonDeterministicFunc(conjunct) || !PartitionCastPredicatePruner.isDecidable(conjunct)) {
                     return false;
                 }
             }
@@ -1593,6 +1594,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         List<VariantBoundsPruner.PathPredicate> variantPredicates =
                 VariantBoundsPruner.extract(scalarOperators, icebergTable.getReadSchema());
 
+        PartitionCastPredicatePruner.ResidualMatcher residualMatcher =
+                new PartitionCastPredicatePruner.ResidualMatcher(residual.residual);
         List<FileScanTask> icebergScanTasks = Lists.newArrayList();
         try (CloseableIterator<FileScanTask> iterator =
                      maybeApplyScanBudget(
@@ -1600,8 +1603,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                              applyScanBudget ? params : null)) {
             while (iterator.hasNext()) {
                 FileScanTask scanTask = iterator.next();
-                if (residual.hasResidual() && !PartitionCastPredicatePruner.partitionMayMatch(residual.residual,
-                        icebergPartitionValues(scanTask, icebergTable))) {
+                if (residual.hasResidual() && !residualMatcher.mayMatch(icebergPartitionValues(scanTask, icebergTable))) {
                     continue;
                 }
                 if (!VariantBoundsPruner.mayMatch(scanTask.file(), variantPredicates)) {
@@ -2082,6 +2084,7 @@ public class IcebergMetadata implements ConnectorMetadata {
     private RemoteFileInfoSource filterByPartitionResidual(RemoteFileInfoSource base,
                                                            List<ScalarOperator> residual,
                                                            IcebergTable table) {
+        PartitionCastPredicatePruner.ResidualMatcher matcher = new PartitionCastPredicatePruner.ResidualMatcher(residual);
         return new RemoteFileInfoSource() {
             private RemoteFileInfo next;
 
@@ -2090,8 +2093,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                     RemoteFileInfo candidate = base.getOutput();
                     if (candidate instanceof IcebergRemoteFileInfo) {
                         FileScanTask task = ((IcebergRemoteFileInfo) candidate).getFileScanTask();
-                        if (!PartitionCastPredicatePruner.partitionMayMatch(
-                                residual, icebergPartitionValues(task, table))) {
+                        if (!matcher.mayMatch(icebergPartitionValues(task, table))) {
                             continue;
                         }
                     }
@@ -2188,7 +2190,8 @@ public class IcebergMetadata implements ConnectorMetadata {
             // Names as the read sees them (a time-travel read keeps its snapshot's schema). An older spec can reference a
             // since-dropped column; a null key would NPE in partitionMayMatch.
             String name = table.getPartitionSourceName(table.getReadSchema(), field);
-            if (name != null && value != null) {
+            if (name != null) {
+                // null: a NULL partition value, unlike a column without an entry, which is unknown
                 result.put(name, value);
             }
         }
@@ -2869,9 +2872,10 @@ public class IcebergMetadata implements ConnectorMetadata {
             // Keep a delete file unless its partition value definitely cannot satisfy the residual (partitionMayMatch
             // drops only on a definitive false). Dropping a possibly-matching delete file would under-apply deletes,
             // so this only prunes delete files from partitions that provably cannot match.
+            PartitionCastPredicatePruner.ResidualMatcher matcher =
+                    new PartitionCastPredicatePruner.ResidualMatcher(residual.residual);
             deleteFiles = deleteFiles.stream()
-                    .filter(f -> PartitionCastPredicatePruner.partitionMayMatch(
-                            residual.residual, deleteFilePartitionValues(f, icebergTable)))
+                    .filter(f -> matcher.mayMatch(deleteFilePartitionValues(f, icebergTable)))
                     .collect(Collectors.toSet());
         }
         return deleteFiles;
@@ -2988,16 +2992,10 @@ public class IcebergMetadata implements ConnectorMetadata {
                                          long limit,
                                          TvrVersionRange version) {
         // Statistics read manifests in the optimizer, before any scan plans: the I/O goes to the table.
-        Statistics statistics;
+        // Null when the metadata has no estimate: the scan statistics policy owns the default statistics.
         try (IcebergPlanningIoStats.Scope ignored = enterTableIo(table)) {
-            statistics = getTableStatisticsInternal(session, table, columns, partitionKeys, predicate, limit, version);
+            return getTableStatisticsInternal(session, table, columns, partitionKeys, predicate, limit, version);
         }
-        // The manifest-list count reports the conjuncts it accepted (getStatisticsFromManifest); any other estimate
-        // here (the default statistics) includes none.
-        if (statistics == null || statistics.hasReportedAppliedConjuncts()) {
-            return statistics;
-        }
-        return Statistics.buildFrom(statistics).setAppliedConjuncts(List.of()).build();
     }
 
     @Override
@@ -3025,7 +3023,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                                                   TvrVersionRange version) {
         IcebergTable icebergTable = (IcebergTable) table;
         if (version == null || version.isEmpty()) {
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+            return null;
         }
 
         boolean isIncrementalDelta = version instanceof TvrTableDelta &&
@@ -3040,7 +3038,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         //    defaults.
         if (isIncrementalDelta) {
             Tracers.record(EXTERNAL, "ICEBERG.manifestStats", "incremental read: not estimated from metadata");
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+            return null;
         }
         //
         // C. Whole-table snapshot (non-delta):
@@ -3050,7 +3048,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         //    pruning via filterManifests at manifest-granularity yields a safe over-estimate.
         //    Cost: O(manifests), ZERO data or delete manifest opens, ZERO DataFile enumeration.
         //    A matching manifest missing row-count metadata (v1 manifest list or pre-0.10 Iceberg) gives
-        //    the default statistics: counting its files would plan them without a bound.
+        //    no estimate: counting its files would plan them without a bound.
         return getStatisticsFromManifest(session, icebergTable, columns, predicate, limit, version);
     }
 
@@ -3064,7 +3062,7 @@ public class IcebergMetadata implements ConnectorMetadata {
     //
     // If any matching manifest has files but is missing both addedRowsCount and existingRowsCount
     // (e.g. older or upgraded Iceberg metadata with v1 manifest list), the manifest-pruned count
-    // would be incomplete: the default statistics are returned instead.
+    // would be incomplete: there is no estimate.
     private Statistics getStatisticsFromManifest(OptimizerContext session,
                                                   IcebergTable icebergTable,
                                                   Map<ColumnRefOperator, Column> columns,
@@ -3088,7 +3086,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                 // Manifest row-count metadata incomplete (v1 manifest lists): planning every file to count them would
                 // take planning time without bound, so leave the row count to ANALYZE or the defaults.
                 Tracers.record(EXTERNAL, "ICEBERG.manifestStats", "manifest row counts missing");
-                return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+                return null;
             }
             // The Puffin NDVs of the snapshot need only the table metadata: reported apart from the (unknown) column
             // statistics, for a policy that pairs this row count with an ANALYZE distribution.
@@ -3632,15 +3630,35 @@ public class IcebergMetadata implements ConnectorMetadata {
             return String.format("Iceberg table %s was changed by another commit after this statement read it, " +
                     "and the change conflicts with this statement: %s. %s", table, e.getMessage(), remedy);
         }
-        // Raised by Iceberg when the commit applies the BE's Parquet position deletes to a table that is now
-        // format version 3 or later: the statement was planned against older, format-version-2 metadata.
-        if (e instanceof IllegalArgumentException && e.getMessage() != null
-                && e.getMessage().startsWith("Must use DVs for position deletes")) {
+        if (isPositionDeletesOnV3Refusal(e)) {
             return String.format("Iceberg table %s was upgraded to a newer format version after this statement " +
                     "was planned against its format-version-2 metadata, so the position delete files it wrote " +
                     "are no longer accepted (%s). %s", table, e.getMessage(), remedy);
         }
         return e.getMessage();
+    }
+
+    // Raised by Iceberg when it applies the BE's Parquet position deletes to a table that is now format version 3
+    // or later (the statement was planned against format-version-2 metadata): while staging, or while replaying the
+    // staged update on a refreshed table inside commitTransaction(), in both cases before the catalog is called.
+    private static boolean isPositionDeletesOnV3Refusal(Exception e) {
+        return e instanceof IllegalArgumentException && e.getMessage() != null
+                && e.getMessage().startsWith("Must use DVs for position deletes");
+    }
+
+    private void publishStagedTransaction(Transaction transaction) {
+        try {
+            transaction.commitTransaction();
+        } catch (CommitStateUnknownException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            // Only a refusal proves nothing landed. Anything else, e.g. a lost REST response or a failed post-commit
+            // cleanup, can follow a commit the catalog applied, and commitWithCleanup must then keep the files.
+            if (e instanceof CleanableFailure || isPositionDeletesOnV3Refusal(e)) {
+                throw e;
+            }
+            throw new CommitStateUnknownException(e);
+        }
     }
 
     private void invalidateCacheAfterCommit(String dbName, String tableName) {
@@ -4006,7 +4024,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                             referencedDataFileMap));
                 }
                 rowDelta.commit();
-                transaction.commitTransaction();
+                publishStagedTransaction(transaction);
             }, () -> invalidateCacheAfterCommit(dbName, tableName), dataFiles, dbName, tableName);
 
             // Record metrics after successful commit, from the head of the branch it committed to
@@ -4142,7 +4160,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                     }
                 }
                 rowDelta.commit();
-                transaction.commitTransaction();
+                publishStagedTransaction(transaction);
             }, () -> invalidateCacheAfterCommit(dbName, tableName), dataFiles, dbName, tableName);
 
             if (isMerge) {
@@ -4254,7 +4272,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                     try {
                         icebergDataFiles.forEach(batchWrite::addFile);
                         batchWrite.commit();
-                        txn.commitTransaction();
+                        publishStagedTransaction(txn);
                         return;
                     } catch (CommitFailedException e) {
                         // A rewrite's commit only fails here after Iceberg's own retries all lost the

@@ -1,21 +1,23 @@
-name: CI Report (AWS shadow)
+name: CI Report (AWS)
 run-name: >-
-  CI Report (AWS shadow) —
+  CI Report (AWS) —
   ${{ github.event.workflow_run.pull_requests[0].number
       && format('PR #{0} ({1})', github.event.workflow_run.pull_requests[0].number, github.event.workflow_run.head_branch)
       || github.event.workflow_run.head_branch }}
   (parent #${{ github.event.workflow_run.id }})
 
-# The report of a finished run of "CI PIPELINE (AWS shadow)" (ci-shadow-main.yml): the test results as check runs, read from the S3
-# directories the shadow wrote (reports/<repo>/pr/<pr>/<run>-<attempt>/), by the steps of cloud/aws/lib/report.sh of ci-tool, which is what
-# CelerData/celerdata-enterprise runs as ci-report-aws.yml. It is the dry run of the AWS report of this repository, next to ci-report.yml
-# (Aliyun), which it does not touch: the check runs are named "shadow / ...", and the incremental coverage (a comment on the pull request
-# and the statuses "Fe Cover Checker" / "Be Cover Checker", which are required checks of main) is NOT done until the repository variable
-# SR_REPORT_AWS_COVERAGE is "true": two reports must not write the same comment and the same required status.
-# The producers are looked for under the names of the shadow ("shadow / FE UT"); when the pipeline itself is the AWS one the prefix goes.
+# The report of a finished "CI PIPELINE" run (main) or "CI PIPELINE - BRANCH" run (the release branches whose pipeline runs on AWS: branch-4.2,
+# 4.1, 4.0), both on AWS: the test results as check runs and, for a PR to main only, the incremental coverage of the PR (a comment, and the
+# statuses "Fe Cover Checker" / "Be Cover Checker", which are required checks of main; no check of this report is required on a release
+# branch), read from the S3 directories the pipeline wrote (reports/<repo>/pr/<pr>/<run>-<attempt>/, runs/<repo>/<run>-<attempt>/coverage/)
+# by the steps of cloud/aws/lib/report.sh of ci-tool, which is what CelerData/celerdata-enterprise runs as ci-report-aws.yml. It is a
+# workflow_run workflow for the same reason ci-report.yml is: the run of a PR from a fork has a read-only token. It replaces ci-report.yml for
+# those runs (its INFO job skips CI PIPELINE and the PRs to those branches), which reads what the Aliyun side wrote. A report job runs only
+# when its job ran in the parent run (report.sh gate): the branch pipeline has no SQL-Tester / ADMIT TEST, so those reports are not made. A run
+# of a three-digit branch (still on Aliyun, reported by ci-report.yml) wrote nothing to S3: its report jobs find no file and publish nothing.
 on:
   workflow_run:
-    workflows: ["CI PIPELINE (AWS shadow)"]
+    workflows: ["CI PIPELINE", "CI PIPELINE - BRANCH"]
     types:
       - completed
 
@@ -47,8 +49,10 @@ jobs:
       PR_NUMBER: ${{ steps.pr_details.outputs.PR_NUMBER }}
       BASE_REF: ${{ steps.pr_details.outputs.BASE_REF }}
       PR_STATE: ${{ steps.pr_details.outputs.PR_STATE }}
-      # the incremental coverage is checked for PRs that target main and are not [UT] or [Doc], and only when SR_REPORT_AWS_COVERAGE is true
+      # the incremental coverage is checked for PRs that target main and are not [UT] or [Doc] and not synced from CelerData / Mirrorship
       COV: ${{ steps.pr_details.outputs.COV }}
+      # such a PR (SKIP_COV) gets the coverage statuses as passed, as on Aliyun (ci-report.yml): its code passed coverage at its source
+      SKIP_COV: ${{ steps.pr_details.outputs.SKIP_COV }}
     steps:
       # a run of a fork has no pull_requests and its commit is not in this repository: the pipeline writes the number into an artifact
       # the workspace of a runner is reused: a number left by the INFO job of another run must not be read as this one's
@@ -69,7 +73,6 @@ jobs:
         env:
           PR_FROM_RUN: ${{ github.event.workflow_run.pull_requests[0].number }}
           PR_ARTIFACT: ${{ steps.download_pr.outcome }}
-          COVERAGE_ON: ${{ vars.SR_REPORT_AWS_COVERAGE }}
         run: |
           pr=${PR_FROM_RUN}
           if [[ -z "${pr}" && "${PR_ARTIFACT}" == success && -f pr_num.txt ]]; then
@@ -82,17 +85,20 @@ jobs:
             echo "::notice::no pull request for ${HEAD_SHA}: nothing to report"
             exit 0
           fi
-          pr_info=$(gh pr view "${pr}" -R "${REPO}" --json baseRefName,state,title)
+          pr_info=$(gh pr view "${pr}" -R "${REPO}" --json baseRefName,state,title,labels)
           base_ref=$(jq -r .baseRefName <<<"${pr_info}")
           title=$(jq -r .title <<<"${pr_info}")
+          synced=$(jq -r '[.labels[].name] | (index("PAI-contributed") != null or index("MS-contributed") != null)' <<<"${pr_info}")
+          skip_cov=false
+          [[ "${title}" == *"[UT]"* || "${title}" == *"[Doc]"* || "${synced}" == true ]] && skip_cov=true
           cov=false
-          [[ "${COVERAGE_ON}" == true && "${base_ref}" == main ]] && cov=true
-          [[ "${title}" != *"[UT]"* && "${title}" != *"[Doc]"* ]] || cov=false
+          [[ "${base_ref}" == main && "${skip_cov}" == false ]] && cov=true
           {
             echo "PR_NUMBER=${pr}"
             echo "BASE_REF=${base_ref}"
             echo "PR_STATE=$(jq -r .state <<<"${pr_info}")"
             echo "COV=${cov}"
+            echo "SKIP_COV=${skip_cov}"
           } >> "${GITHUB_OUTPUT}"
 
   FE-REPORT:
@@ -108,7 +114,7 @@ jobs:
       # a report is only made for a job that ran in the parent run: the directory of another attempt may hold older files
       - name: Producer ran?
         id: gate
-        run: ${REPORT} gate "shadow / FE UT"
+        run: ${REPORT} gate "FE UT"
 
       - name: Fetch the FE UT report
         id: fetch
@@ -123,7 +129,7 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           token: ${{ secrets.GITHUB_TOKEN }}
         with:
-          check_name: "shadow / FE UT Report"
+          check_name: "FE UT Report"
           detailed_summary: true
           fail_on_failure: true
           commit: ${{ github.event.workflow_run.head_sha }}
@@ -150,7 +156,7 @@ jobs:
       # the Java extensions are tested by BE UT
       - name: Producer ran?
         id: gate
-        run: ${REPORT} gate "shadow / BE UT"
+        run: ${REPORT} gate "BE UT"
 
       - name: Fetch the Java extension UT report
         id: fetch
@@ -165,7 +171,7 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           token: ${{ secrets.GITHUB_TOKEN }}
         with:
-          check_name: "shadow / Java Extensions UT Report"
+          check_name: "Java Extensions UT Report"
           detailed_summary: true
           fail_on_failure: true
           commit: ${{ github.event.workflow_run.head_sha }}
@@ -191,7 +197,7 @@ jobs:
 
       - name: Producer ran?
         id: gate
-        run: ${REPORT} gate "shadow / SQL-Tester"
+        run: ${REPORT} gate "SQL-Tester"
 
       - name: Fetch the SQL-Tester XML
         id: fetch
@@ -210,7 +216,7 @@ jobs:
         if: steps.prepare-tools.outcome == 'success'
         uses: ./.actions/nose-report-action
         with:
-          check_name: "shadow / SQL-Tester Report"
+          check_name: "SQL-Tester Report"
           fail_on_failure: true
           detailed_summary: true
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -233,7 +239,7 @@ jobs:
 
       - name: Producer ran?
         id: gate
-        run: ${REPORT} gate "shadow / ADMIT TEST"
+        run: ${REPORT} gate "ADMIT TEST"
 
       - name: Fetch the Admit XML
         id: fetch
@@ -252,7 +258,7 @@ jobs:
         if: steps.prepare-tools.outcome == 'success'
         uses: ./.actions/nose-report-action
         with:
-          check_name: "shadow / Admit Report"
+          check_name: "Admit Report"
           fail_on_failure: true
           detailed_summary: true
           commit: ${{ env.HEAD_SHA }}
@@ -277,7 +283,7 @@ jobs:
 
       - name: Producer ran?
         id: gate
-        run: ${REPORT} gate "shadow / BE UT"
+        run: ${REPORT} gate "BE UT"
 
       - name: Fetch the BE UT coverage
         id: fetch
@@ -298,3 +304,46 @@ jobs:
       - name: Clean ENV
         if: always()
         run: git -C "${GITHUB_WORKSPACE}" clean -ffdxq 2>/dev/null || rm -rf "${GITHUB_WORKSPACE:?}"/*
+
+  # "Fe Cover Checker" and "Be Cover Checker" are required checks of main: every PR to main gets them, as from ci-report.yml on Aliyun.
+  # The cover checker of the jobs above posts them when it ran; one that is still missing for the commit is posted here, and an exempt PR
+  # gets them as passed in any case (it may carry a failure from before it was retitled or labelled):
+  #   a PR that is [UT] / [Doc] or synced from CelerData / Mirrorship   success (Skipped), always
+  #   no coverage, and the PR changes the sources of that module          failure (not computed: coverage is checked once its UT runs)
+  #   no coverage, and the PR does not change them                        success (no source change)
+  COVER-STATUS:
+    runs-on: [self-hosted, aws-quick]
+    needs: [INFO, FE-REPORT, JAVA-EXTENSION-REPORT, BE-REPORT]
+    if: >-
+      always() && needs.INFO.result == 'success' && needs.INFO.outputs.PR_NUMBER != '' &&
+      needs.INFO.outputs.BASE_REF == 'main' && needs.INFO.outputs.PR_STATE != 'MERGED'
+    env:
+      PR_NUMBER: ${{ needs.INFO.outputs.PR_NUMBER }}
+      SKIP_COV: ${{ needs.INFO.outputs.SKIP_COV }}
+    steps:
+      - name: Post the missing coverage statuses
+        run: |
+          have=$(gh api --paginate "repos/${REPO}/commits/${HEAD_SHA}/statuses?per_page=100" --jq '.[].context' | sort -u)
+          files=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[].filename')
+          post() { # <context> <state> <description>
+            gh api "repos/${REPO}/statuses/${HEAD_SHA}" -f state="$2" -f context="$1" -f description="$3" >/dev/null \
+              && echo "$1: $2 ($3)" || echo "::warning::could not post $1"
+          }
+          #             context                          sources of the module (regex on the paths of the PR)
+          while IFS='|' read -r ctx src; do
+            # an exempt PR gets passed whatever is there: a failure posted before it was retitled or labelled must not stay
+            if [[ "${SKIP_COV}" == true ]]; then
+              post "${ctx}" success "Skipped: [UT]/[Doc] PR or synced from CelerData"
+            elif grep -qxF "${ctx}" <<<"${have}"; then
+              echo "${ctx}: posted by the report"
+            elif grep -qE "${src}" <<<"${files}"; then
+              echo "::error::${ctx}: the PR changes ${src} but no coverage was computed for ${HEAD_SHA::10}"
+              post "${ctx}" failure "Coverage was not computed for this commit; it is checked once the UT runs"
+            else
+              post "${ctx}" success "No source change of this module"
+            fi
+          done <<'EOF_CTX'
+          Fe Cover Checker|^fe/fe-core/src/main/java/.*[.]java$
+          Be Cover Checker|^be/src/.*[.](cpp|cc|h|hpp)$
+          Java-Extensions Cover Checker|^java-extensions/.*/src/main/java/.*[.]java$
+          EOF_CTX

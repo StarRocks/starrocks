@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,6 +43,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -1522,74 +1524,46 @@ public class IcebergCommitQueueManagerTest {
 
     @Test
     public void testBlockWhenQueueFullPolicyInterrupted() throws Exception {
-        // Test that BlockWhenQueueFullPolicy handles interruption correctly
-        IcebergCommitQueueManager.Config smallQueueConfig =
-                new IcebergCommitQueueManager.Config(true, 120, 10);
-        IcebergCommitQueueManager queueManager =
-                new IcebergCommitQueueManager(smallQueueConfig);
-
+        CountDownLatch workerStarted = new CountDownLatch(1);
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        ExecutorService callers = Executors.newFixedThreadPool(2);
         try {
-            CountDownLatch taskRunning = new CountDownLatch(1);
-            CountDownLatch proceedWithFirst = new CountDownLatch(1);
-            Thread.currentThread();
+            Future<IcebergCommitQueueManager.CommitResult> first = callers.submit(() ->
+                    manager.submitCommit("catalog", "db", "table", () -> {
+                        workerStarted.countDown();
+                        releaseWorker.await();
+                    }));
+            assertTrue(workerStarted.await(5, TimeUnit.SECONDS));
 
-            // Submit first task that blocks and occupies the worker thread
-            ExecutorService executor = Executors.newSingleThreadExecutor();
-            executor.submit(() -> {
-                queueManager.submitCommit("catalog", "db", "table", () -> {
-                    taskRunning.countDown();
-                    try {
-                        proceedWithFirst.await(10, TimeUnit.SECONDS);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
-                });
-            });
-
-            // Wait for first task to start
-            assertTrue(taskRunning.await(5, TimeUnit.SECONDS));
-
-            // Fill the queue with tasks
-            for (int i = 0; i < 10; i++) {
-                queueManager.submitCommit("catalog", "db", "table", () -> {});
+            // submitCommit waits for completion. Queue work directly while the only worker is blocked.
+            ThreadPoolExecutor executor = (ThreadPoolExecutor) getExecutorForKey(manager,
+                    newTableCommitKey("catalog", "db", "table"));
+            for (int i = 0; i < config.getMaxQueueSize(); i++) {
+                executor.execute(() -> {});
             }
 
-            // Now interrupt the thread that will try to submit (in a separate thread)
-            CountDownLatch submissionStarted = new CountDownLatch(1);
-            CountDownLatch submissionComplete = new CountDownLatch(1);
-            AtomicReference<IcebergCommitQueueManager.CommitResult> resultRef = new AtomicReference<>();
-
-            Thread interruptingThread = new Thread(() -> {
-                submissionStarted.countDown();
-                try {
-                    // This should block in offer(), then be interrupted
-                    IcebergCommitQueueManager.CommitResult result =
-                            queueManager.submitCommit("catalog", "db", "table", () -> {});
-                    resultRef.set(result);
-                } finally {
-                    submissionComplete.countDown();
-                }
+            // Interrupt only after the submission has reached the full-queue policy.
+            CompletableFuture<Thread> rejectedCaller = new CompletableFuture<>();
+            RejectedExecutionHandler policy = executor.getRejectedExecutionHandler();
+            executor.setRejectedExecutionHandler((task, pool) -> {
+                rejectedCaller.complete(Thread.currentThread());
+                policy.rejectedExecution(task, pool);
             });
+            Future<IcebergCommitQueueManager.CommitResult> submission = callers.submit(() ->
+                    manager.submitCommit("catalog", "db", "table", () -> {}));
+            rejectedCaller.get(5, TimeUnit.SECONDS).interrupt();
 
-            interruptingThread.start();
-            assertTrue(submissionStarted.await(5, TimeUnit.SECONDS));
+            IcebergCommitQueueManager.CommitResult result = submission.get(5, TimeUnit.SECONDS);
+            assertFalse(result.isSuccess());
+            assertInstanceOf(RejectedExecutionException.class, result.getError());
+            assertInstanceOf(InterruptedException.class, result.getError().getCause());
 
-            // Interrupt the thread while it's waiting in offer()
-            interruptingThread.interrupt();
-
-            // The submission should complete (with failure)
-            assertTrue(submissionComplete.await(5, TimeUnit.SECONDS));
-
-            // Check that the commit failed (not succeeded)
-            IcebergCommitQueueManager.CommitResult result = resultRef.get();
-            assertNotNull(result);
-            assertFalse(result.isSuccess(), "Commit should fail when interrupted");
-
-            proceedWithFirst.countDown();
-            executor.shutdown();
-            executor.awaitTermination(5, TimeUnit.SECONDS);
+            releaseWorker.countDown();
+            assertTrue(first.get(5, TimeUnit.SECONDS).isSuccess());
         } finally {
-            queueManager.shutdownAll();
+            releaseWorker.countDown();
+            callers.shutdownNow();
+            assertTrue(callers.awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 

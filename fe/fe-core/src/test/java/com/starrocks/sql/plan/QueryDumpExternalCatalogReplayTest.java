@@ -182,7 +182,7 @@ public class QueryDumpExternalCatalogReplayTest extends ReplayFromDumpTestBase {
         // captured dt statistic (NDV 3, range [20240101, 20240103]) is narrowed by the dt >= 20240102 predicate,
         // and k keeps its real captured statistic, not the [-inf,inf]/UNKNOWN the dump fed before the row count
         // + stats were captured.
-        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 3.0]"),
+        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 1.5]"),
                 "expected the captured dt statistic on the scan, plan:\n" + plan);
         Assertions.assertTrue(plan.contains("k-->[1.0, 3.0, 0.0, 4.0, 3.0]"),
                 "expected the captured k statistic on the scan, plan:\n" + plan);
@@ -221,7 +221,7 @@ public class QueryDumpExternalCatalogReplayTest extends ReplayFromDumpTestBase {
         // 3 of 5 partitions survive dt >= 20240102: (20240102,bj),(20240102,sh),(20240103,bj).
         Assertions.assertTrue(plan.contains("partitions=3/5"),
                 "expected multi-column partition pruning 3/5, plan:\n" + plan);
-        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 3.0]"),
+        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 1.5]"),
                 "expected the captured dt statistic on the scan, plan:\n" + plan);
         // The dt selectivity on the captured total (see the single-column test).
         Assertions.assertTrue(plan.contains("cardinality=500"),
@@ -307,7 +307,7 @@ public class QueryDumpExternalCatalogReplayTest extends ReplayFromDumpTestBase {
         Assertions.assertTrue(plan.contains("HdfsScanNode"), "expected a hive scan, plan:\n" + plan);
         Assertions.assertTrue(plan.contains("partitions=2/3"),
                 "expected hive partition pruning 2/3, plan:\n" + plan);
-        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 3.0]"),
+        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 1.5]"),
                 "expected the captured dt statistic (selectivized to the pruned range), plan:\n" + plan);
         Assertions.assertTrue(plan.contains("k-->[1.0, 3.0, 0.0, 4.0, 3.0]"),
                 "expected the captured k statistic on the scan, plan:\n" + plan);
@@ -334,7 +334,7 @@ public class QueryDumpExternalCatalogReplayTest extends ReplayFromDumpTestBase {
         // 3 of 5 (dt, city) partitions survive dt >= 20240102.
         Assertions.assertTrue(plan.contains("partitions=3/5"),
                 "expected multi-column hive partition pruning 3/5, plan:\n" + plan);
-        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 3.0]"),
+        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 1.5]"),
                 "expected the captured dt statistic, plan:\n" + plan);
         Assertions.assertTrue(plan.contains("city-->[-Infinity, Infinity, 0.0, 2.0, 2.0]"),
                 "expected the captured string city statistic (NDV 2), plan:\n" + plan);
@@ -361,7 +361,7 @@ public class QueryDumpExternalCatalogReplayTest extends ReplayFromDumpTestBase {
         String plan = replayPair.second;
         // The captured column statistic must reach the planner UNCLAMPED: the iceberg scan shows the real
         // NDV (~3.8M) and a cardinality driven by the captured row count (~6E8), not the fallback default.
-        Assertions.assertTrue(plan.contains("lo_orderkey-->[1000.0, 5.99999776E8, 0.0, 4.0, 3869052.0]"),
+        Assertions.assertTrue(plan.contains("lo_orderkey-->[1000.0, 5.99999776E8, 0.0, 4.0, 3869045.790168839]"),
                 "expected the captured lo_orderkey statistic on the iceberg scan, plan:\n" + plan);
         Assertions.assertTrue(plan.contains("cardinality=600036939"),
                 "expected the iceberg scan cardinality from the captured row count, plan:\n" + plan);

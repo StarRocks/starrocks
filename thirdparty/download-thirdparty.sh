@@ -659,13 +659,14 @@ if [[ -d $TP_SOURCE_DIR/$JEMALLOC_SOURCE ]] ; then
 fi
 
 # patch CRoaring
-if [[ $CROARINGBITMAP_SOURCE == "CRoaring-4.2.1" && -d "$TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE" ]]; then
+if [[ $CROARINGBITMAP_SOURCE == "CRoaring-5.7.1" && -d "$TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE" ]]; then
     cd "$TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE"
     if [[ ! -f $PATCHED_MARK.run_decode ]]; then
-        apply_patch -p1 "$TP_PATCH_DIR/roaring-bitmap-patch-v4.2.1.patch"
+        apply_patch -p1 "$TP_PATCH_DIR/roaring-bitmap-patch-v5.7.1.patch"
         touch "$PATCHED_MARK.run_decode"
     fi
     cd -
+    echo "Finished patching $CROARINGBITMAP_SOURCE"
 fi
 
 # patch streamvbyte
