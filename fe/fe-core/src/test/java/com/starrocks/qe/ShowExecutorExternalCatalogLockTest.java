@@ -14,7 +14,9 @@
 
 package com.starrocks.qe;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.starrocks.catalog.Database;
+import com.starrocks.common.util.concurrent.lock.LockInfo;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.connector.MockedMetadataMgr;
@@ -26,10 +28,10 @@ import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * SHOW TABLES / SHOW MATERIALIZED VIEWS must not lock an external-catalog database. Its id is minted by the
@@ -63,47 +65,98 @@ public class ShowExecutorExternalCatalogLockTest extends ConnectorPlanTestBase {
         metadataMgr.registerMockedMetadata(MockedHiveMetadata.MOCKED_HIVE_CATALOG_NAME, new FixedIdHiveMetadata());
     }
 
-    /**
-     * Runs {@code sql} on another thread while this thread holds a WRITE lock on {@code contendedDbId}.
-     *
-     * @return true if the statement completed while the lock was held, i.e. it never tried to lock that id.
-     */
-    private static boolean completesWhileDbIsWriteLocked(String sql, long contendedDbId) throws Exception {
-        CountDownLatch done = new CountDownLatch(1);
-        AtomicReference<Throwable> error = new AtomicReference<>();
+    /** Shared by SHOW and DESC. Each invocation owns one worker and one DB WRITE lock. */
+    public static final class DbWriteLockProbe implements AutoCloseable {
+        private final CountDownLatch done = new CountDownLatch(1);
+        private final Thread worker;
+        private Throwable failure;
 
+        private DbWriteLockProbe(Executable operation) {
+            worker = new Thread(() -> {
+                try {
+                    operation.execute();
+                } catch (Throwable t) {
+                    failure = t;
+                } finally {
+                    done.countDown();
+                }
+            });
+        }
+
+        /** Returns true for successful completion under WRITE, false only for an observed wait behind it. */
+        public static boolean completesWhileLocked(long dbId, Executable operation) throws InterruptedException {
+            try (DbWriteLockProbe probe = new DbWriteLockProbe(operation)) {
+                Locker holder = new Locker();
+                holder.lockDatabase(dbId, LockType.WRITE);
+                try {
+                    return probe.observe(dbId, holder);
+                } finally {
+                    holder.unLockDatabase(dbId, LockType.WRITE);
+                }
+            }
+        }
+
+        private boolean observe(long dbId, Locker holder) throws InterruptedException {
+            worker.start();
+            long remaining = TimeUnit.SECONDS.toNanos(3);
+            long deadline = System.nanoTime() + remaining;
+            while (remaining > 0) {
+                // Poll the queue only if completion hasn't already settled the result.
+                long interval = Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(10));
+                boolean completed = done.await(interval, TimeUnit.NANOSECONDS);
+                if (deadline - System.nanoTime() <= 0) {
+                    break;
+                }
+                if (completed) {
+                    return true;
+                }
+                boolean queued = isQueuedBehind(dbId, holder);
+                remaining = deadline - System.nanoTime();
+                if (queued && remaining > 0) {
+                    Assertions.assertEquals(1L, done.getCount(), "Queued worker completed before WRITE was released");
+                    return false;
+                }
+            }
+            throw new AssertionError("No completion or matching WRITE lock wait observed within 3s for database " + dbId);
+        }
+
+        private boolean isQueuedBehind(long dbId, Locker holder) {
+            // Owners and waiters for a resource are copied under the same lock-table mutex.
+            for (LockInfo lock : GlobalStateMgr.getCurrentState().getLockManager().dumpLockManager()) {
+                if (lock.getRid() == dbId && lock.getOwners().stream().anyMatch(owner ->
+                        owner.getLocker() == holder && owner.getLockType() == LockType.WRITE)) {
+                    return lock.getWaiters().stream().anyMatch(waiter -> waiter.getLocker().getLockerThread() == worker);
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public void close() throws InterruptedException {
+            // Always release WRITE before joining, even when observation was interrupted or timed out.
+            Uninterruptibles.joinUninterruptibly(worker, 20, TimeUnit.SECONDS);
+            Assertions.assertFalse(worker.isAlive(), "Worker did not exit after releasing the DB WRITE lock");
+            if (failure != null) {
+                throw new RuntimeException(failure);
+            }
+            if (Thread.interrupted()) {
+                throw new InterruptedException("Interrupted while joining the database lock probe worker");
+            }
+        }
+    }
+
+    private static boolean completesWhileDbIsWriteLocked(String sql, long contendedDbId) throws Exception {
         // Parse and analyze before taking the lock, so the measurement covers ShowExecutor.execute only.
         ConnectContext ctx = UtFrameUtils.createDefaultCtx();
         ShowStmt stmt = (ShowStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx);
-
-        Locker holder = new Locker();
-        holder.lockDatabase(contendedDbId, LockType.WRITE);
-        Thread worker = new Thread(() -> {
+        return DbWriteLockProbe.completesWhileLocked(contendedDbId, () -> {
             try {
                 ctx.setThreadLocalInfo();
                 ShowExecutor.execute(stmt, ctx);
-            } catch (Throwable t) {
-                error.set(t);
             } finally {
                 ConnectContext.remove();
-                done.countDown();
             }
         });
-        try {
-            worker.start();
-            boolean completed = done.await(3, TimeUnit.SECONDS);
-            if (completed && error.get() != null) {
-                throw new RuntimeException(error.get());
-            }
-            return completed;
-        } finally {
-            holder.unLockDatabase(contendedDbId, LockType.WRITE);
-            // If the statement was blocked, releasing lets it finish; never leave the thread parked.
-            worker.join(TimeUnit.SECONDS.toMillis(20));
-            if (error.get() != null) {
-                throw new RuntimeException(error.get());
-            }
-        }
     }
 
     /**
