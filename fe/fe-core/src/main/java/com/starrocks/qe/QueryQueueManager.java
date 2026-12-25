@@ -113,12 +113,16 @@ public class QueryQueueManager {
                 }
 
                 Future<LogicalSlot> slotFuture = slotProvider.requireSlot(slotRequirement);
+                // A cancelled rewrite may have missed cancelSlotRequirement before registration.
+                // Release either the pending request or a slot granted concurrently, also on retry.
+                checkRewriteCancellation(context, coord);
 
                 // Wait for slot allocated.
                 try {
                     if (!awaitSlot(context, coord, slotFuture, deadlineEpochMs)) {
                         return;
                     }
+                    checkRewriteCancellation(context, coord);
                     allocatedSlot = slotRequirement;
                     coord.markSlotAdmitted();
                 } catch (ExecutionException e) {
@@ -154,6 +158,14 @@ public class QueryQueueManager {
                 ResourceGroupMetricMgr.increaseQueuedQuery(context, -1L);
                 context.setPending(false);
             }
+        }
+    }
+
+    private static void checkRewriteCancellation(ConnectContext context, DefaultCoordinator coord)
+            throws StarRocksException {
+        if (context.isOptimizeRewrite() && context.isStatementCancelled()) {
+            coord.onReleaseSlots();
+            throw new StarRocksException("OPTIMIZE rewrite cancelled during queue admission");
         }
     }
 

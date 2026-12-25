@@ -125,7 +125,7 @@ public class TaskRun implements Comparable<TaskRun> {
 
     public static final int INVALID_TASK_PROGRESS = -1;
 
-    private boolean isKilled = false;
+    private String killReason;
 
     @SerializedName("taskId")
     private long taskId;
@@ -241,12 +241,22 @@ public class TaskRun implements Comparable<TaskRun> {
         return taskRunId;
     }
 
-    public void kill() {
-        isKilled = true;
+    public synchronized void kill() {
+        kill("TaskRun killed before SQL execution");
     }
 
-    public boolean isKilled() {
-        return isKilled;
+    synchronized void kill(String reason) {
+        if (killReason == null) {
+            killReason = reason;
+        }
+    }
+
+    synchronized String getKillReason() {
+        return killReason;
+    }
+
+    public synchronized boolean isKilled() {
+        return killReason != null;
     }
 
     /**

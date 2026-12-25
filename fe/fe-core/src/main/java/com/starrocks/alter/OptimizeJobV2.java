@@ -380,6 +380,12 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
     protected void runRunningJob() throws AlterCancelException {
         Preconditions.checkState(jobState == JobState.RUNNING, jobState);
 
+        // AlterJobV2.run falls through when timeout cancellation cannot take the task run lock.
+        // Retry cancellation next round, even if the rewrites have finished in the meantime.
+        if (isTimeout()) {
+            return;
+        }
+
         // must check if db or table still exist first.
         // or if table is dropped, the tasks will never be finished,
         // and the job will be in RUNNING state forever.
@@ -790,6 +796,18 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
     @Override
     protected synchronized boolean cancelImpl(String errMsg) {
         if (jobState.isFinalState()) {
+            return false;
+        }
+
+        // A submitted rewrite may still be queued. Cancel by the assigned task id, never by a name
+        // that may have collided during registration. Replay only applies the recorded state changes.
+        List<Long> taskIds = rewriteTasks.stream()
+                .filter(task -> task.getOptimizeTaskState() == Constants.TaskRunState.RUNNING)
+                .map(OptimizeTask::getId)
+                .collect(Collectors.toList());
+        if (!taskIds.isEmpty() && !GlobalStateMgr.getCurrentState().getTaskManager()
+                .cancelTaskRuns(taskIds, "Cancelled by OPTIMIZE job " + jobId)) {
+            LOG.warn("Could not acquire the task run lock to cancel rewrites for optimize job {}", jobId);
             return false;
         }
 
