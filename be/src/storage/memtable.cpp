@@ -70,6 +70,18 @@ Schema MemTable::convert_schema(const TabletSchemaCSPtr& tablet_schema,
     }
 }
 
+Status MemTable::validate_slot_count() const {
+    // insert() fills memtable column i from the load's slot i. A concurrent schema change during planning can
+    // leave a column without a slot. Reject the load before sorting can read from that empty column.
+    if (_slot_descs != nullptr && _slot_descs->size() != _vectorized_schema->num_fields()) {
+        return Status::InternalError(fmt::format(
+                "memtable of tablet {}: the load carries {} columns but its write schema has {}, so the load was "
+                "planned against another version of the table schema. Retry the load",
+                _tablet_id, _slot_descs->size(), _vectorized_schema->num_fields()));
+    }
+    return Status::OK();
+}
+
 void MemTable::_init_aggregator_if_needed() {
     if (_keys_type != KeysType::DUP_KEYS) {
         // The ChunkAggregator used by MemTable may be used to aggregate into a large Chunk,

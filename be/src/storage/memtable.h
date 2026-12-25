@@ -94,6 +94,8 @@ public:
     size_t write_buffer_size() const;
     size_t write_buffer_rows() const;
 
+    Status validate_slot_count() const;
+
     // return true suggests caller should flush this memory table
     StatusOr<bool> insert(const Chunk& chunk, const uint32_t* indexes, uint32_t from, uint32_t size);
 

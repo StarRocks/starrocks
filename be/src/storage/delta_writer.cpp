@@ -452,7 +452,7 @@ Status DeltaWriter::write(const Chunk& chunk, const uint32_t* indexes, uint32_t 
                     "memory limit exceeded, please reduce load frequency or increase config "
                     "`load_process_max_memory_hard_limit_ratio` or add more BE nodes");
         }
-        _reset_mem_table();
+        RETURN_IF_ERROR(_reset_mem_table());
     }
     auto state = get_state();
     if (state != kWriting) {
@@ -480,15 +480,15 @@ Status DeltaWriter::write(const Chunk& chunk, const uint32_t* indexes, uint32_t 
     if (_mem_tracker->limit_exceeded()) {
         VLOG(2) << "Flushing memory table due to memory limit exceeded";
         st = _flush_memtable();
-        _reset_mem_table();
     } else if (_mem_tracker->parent() && _mem_tracker->parent()->limit_exceeded()) {
         VLOG(2) << "Flushing memory table due to parent memory limit exceeded";
         st = _flush_memtable();
-        _reset_mem_table();
     } else if (full) {
         st = flush_memtable_async();
-        _reset_mem_table();
         ADD_COUNTER_RELAXED(_stats.memtable_full_count, 1);
+    }
+    if (st.ok() && _mem_table == nullptr) {
+        st = _reset_mem_table();
     }
     if (!st.ok()) {
         _set_state(kAborted, st);
@@ -699,20 +699,25 @@ Status DeltaWriter::_build_current_tablet_schema(int64_t index_id, const POlapTa
     return Status::OK();
 }
 
-void DeltaWriter::_reset_mem_table() {
+Status DeltaWriter::_reset_mem_table() {
     if (!_schema_initialized) {
         _vectorized_schema = MemTable::convert_schema(_tablet_schema, _opt.slots);
         _schema_initialized = true;
     }
+    // Validate before publishing the memtable so that the next write cannot reuse a rejected memtable.
+    std::unique_ptr<MemTable> mem_table;
     if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && !_opt.merge_condition.empty()) {
-        _mem_table = std::make_unique<MemTable>(_tablet->tablet_id(), &_vectorized_schema, _opt.slots,
-                                                _mem_table_sink.get(), _opt.merge_condition, _mem_tracker);
+        mem_table = std::make_unique<MemTable>(_tablet->tablet_id(), &_vectorized_schema, _opt.slots,
+                                               _mem_table_sink.get(), _opt.merge_condition, _mem_tracker);
     } else {
-        _mem_table = std::make_unique<MemTable>(_tablet->tablet_id(), &_vectorized_schema, _opt.slots,
-                                                _mem_table_sink.get(), "", _mem_tracker);
+        mem_table = std::make_unique<MemTable>(_tablet->tablet_id(), &_vectorized_schema, _opt.slots,
+                                               _mem_table_sink.get(), "", _mem_tracker);
     }
-    _mem_table->set_write_buffer_row(_memtable_buffer_row);
-    _write_buffer_size = _mem_table->write_buffer_size();
+    RETURN_IF_ERROR(mem_table->validate_slot_count());
+    mem_table->set_write_buffer_row(_memtable_buffer_row);
+    _write_buffer_size = mem_table->write_buffer_size();
+    _mem_table = std::move(mem_table);
+    return Status::OK();
 }
 
 Status DeltaWriter::commit() {
