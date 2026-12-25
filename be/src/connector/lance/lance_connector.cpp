@@ -74,6 +74,23 @@ Status LanceDataSource::open(RuntimeState* state) {
     _scanner = std::make_unique<LanceNativeReader>();
     TEST_SYNC_POINT_CALLBACK("LanceDataSource::open:scanner", &_scanner);
     RETURN_IF_ERROR(_scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud));
+#ifdef SR_LANCE_HAS_READER_OPTIONS
+    if (_runtime_profile != nullptr) {
+        const char* name = "LanceDatasetCacheBypasses";
+        switch (_scanner->dataset_cache_status()) {
+        case SR_LANCE_DATASET_HIT:
+            name = "LanceDatasetCacheHits";
+            break;
+        case SR_LANCE_DATASET_MISS:
+            name = "LanceDatasetCacheMisses";
+            break;
+        case SR_LANCE_DATASET_WAIT:
+            name = "LanceDatasetCacheWaiters";
+            break;
+        }
+        COUNTER_UPDATE(ADD_COUNTER(_runtime_profile, name, TUnit::UNIT), 1);
+    }
+#endif
     return Status::OK();
 }
 

@@ -80,6 +80,22 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 
 同一查询中对同一个表的所有引用（包括自连接）使用一致的数据集版本。如果该版本已不可用，查询会失败。后续查询会发现新的版本。
 
+### 在 BE 或 CN 上复用固定版本的 Dataset
+
+使用 StarRocksLance 0.1.5 时，可以在 BE 或 CN 配置文件中添加以下配置并重启节点。
+
+```properties
+lance_dataset_cache_enable = true
+lance_dataset_cache_max_entries = 64
+lance_dataset_cache_ttl_seconds = 600
+```
+
+缓存默认关闭。示例采用默认容量和有效期。容量或有效期小于等于零、使用旧版读取包或未指定版本时，扫描会跳过缓存。
+
+同一节点可复用 URI、版本和存储配置均相同的 Dataset。每次扫描单独创建 Scanner。该缓存不保存文件内容或查询结果。访问时检查过期时间，容量满时淘汰最久未使用的条目。建议将有效期设为小于版本保留期的值。缓存有效期间，请勿在同一位置重建使用相同版本号的数据集。
+
+在支持该功能的节点上，可查看 Query Profile 中的 `LanceDatasetCacheHits`、`LanceDatasetCacheMisses`、`LanceDatasetCacheWaiters` 和 `LanceDatasetCacheBypasses`。Waiters 表示等待同一节点上正在加载的 Dataset 的次数。
+
 ## 部署
 
 Lance **默认关闭**。请在受支持的 Linux 主机上构建并部署启用了 Lance 的 FE 和 BE/CN 安装包：
