@@ -50,9 +50,12 @@ import static com.starrocks.connector.ConnectorTableId.CONNECTOR_ID_GENERATOR;
 public class LanceMetadata implements ConnectorMetadata {
     private final String catalogName;
     private final CloudConfiguration cloudConfiguration;
+    private final String warehouse;
+    private final String rootDatabase;
     private final LanceNamespaces namespaces;
     private final String storageOptions;
     private final LanceCatalog catalog;
+    private final LanceSnapshotCache snapshots;
     // This metadata instance belongs to one query, including all aliases in a self-join.
     private record TableKey(String database, String table) {
     }
@@ -62,12 +65,22 @@ public class LanceMetadata implements ConnectorMetadata {
     private final Map<String, Database> databases = new ConcurrentHashMap<>();
     private final Map<String, List<Table>> tables = new ConcurrentHashMap<>();
 
+    static LanceCatalog createCatalog(Map<String, String> properties) {
+        return "rest".equalsIgnoreCase(properties.get("lance.catalog.type"))
+                ? new LanceRestCatalog(properties) : new LanceDirectoryCatalog();
+    }
+
     public LanceMetadata(String catalogName, Map<String, String> properties) {
-        this(catalogName, properties, "rest".equalsIgnoreCase(properties.get("lance.catalog.type"))
-                ? new LanceRestCatalog(properties) : new LanceDirectoryCatalog());
+        this(catalogName, properties, createCatalog(properties));
     }
 
     LanceMetadata(String catalogName, Map<String, String> properties, LanceCatalog catalog) {
+        this(catalogName, properties, catalog, null);
+    }
+
+    LanceMetadata(String catalogName, Map<String, String> properties, LanceCatalog catalog,
+                  LanceSnapshotCache snapshots) {
+        this.snapshots = snapshots;
         this.catalogName = catalogName;
         String type = properties.getOrDefault("lance.catalog.type", "directory");
         boolean rest = "rest".equalsIgnoreCase(type);
@@ -78,7 +91,7 @@ public class LanceMetadata implements ConnectorMetadata {
             throw new StarRocksConnectorException("Use lance.catalog.warehouse and lance.namespace.root_database; "
                     + "table URIs and schemas are discovered from Lance datasets");
         }
-        String warehouse = properties.getOrDefault("lance.catalog.warehouse", "").trim();
+        this.warehouse = properties.getOrDefault("lance.catalog.warehouse", "").trim();
         if (warehouse.isEmpty()) {
             throw new StarRocksConnectorException("lance.catalog.warehouse is required");
         }
@@ -95,7 +108,7 @@ public class LanceMetadata implements ConnectorMetadata {
             throw new StarRocksConnectorException("Invalid Lance warehouse URI; use an absolute path or storage URI "
                     + "without query parameters or fragments");
         }
-        String rootDatabase = properties.getOrDefault("lance.namespace.root_database", "default").trim();
+        this.rootDatabase = properties.getOrDefault("lance.namespace.root_database", "default").trim();
         if (rootDatabase.isEmpty()) {
             throw new StarRocksConnectorException("lance.namespace.root_database must not be empty");
         }
@@ -198,17 +211,55 @@ public class LanceMetadata implements ConnectorMetadata {
                 key -> loadTable(namespace, name));
     }
 
-    private LanceTable loadTable(LanceNamespaces.Namespace namespace, String name) {
-        JsonObject description = JsonParser.parseString(catalog.describeTable(namespace.location(), storageOptions, name))
-                .getAsJsonObject();
-        List<Column> columns = LanceApiConverter.fromSchema(description.getAsJsonObject("schema"));
+    String loadSnapshot(String name) {
+        String raw = catalog.describeTable(warehouse, storageOptions, name);
+        // Do not replace a valid snapshot during refresh with an incomplete response.
+        validate(JsonParser.parseString(raw).getAsJsonObject());
+        return raw;
+    }
+
+    private static List<Column> validate(JsonObject description) {
         if (!description.has("version") || description.get("version").getAsLong() <= 0) {
             throw new StarRocksConnectorException("Lance metadata must include a positive dataset version");
         }
+        if (!description.has("location") || description.get("location").getAsString().isBlank()) {
+            throw new StarRocksConnectorException("Lance metadata must include a dataset location");
+        }
+        return LanceApiConverter.fromSchema(description.getAsJsonObject("schema"));
+    }
+
+    private LanceTable loadTable(LanceNamespaces.Namespace namespace, String name) {
+        String raw = snapshots != null && rootDatabase.equals(namespace.database()) ? snapshots.get(name)
+                : catalog.describeTable(namespace.location(), storageOptions, name);
+        JsonObject description = JsonParser.parseString(raw).getAsJsonObject();
+        List<Column> columns = validate(description);
         String uri = description.get("location").getAsString();
         long version = description.get("version").getAsLong();
         return new LanceTable(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalogName, namespace.database(), name,
                 columns, uri, version, cloudConfiguration, () -> catalog.listIndexes(uri, storageOptions, version));
+    }
+
+    @Override
+    public void refreshTable(String dbName, Table table, List<String> partitions, boolean onlyCachedPartitions) {
+        if (partitions != null && !partitions.isEmpty()) {
+            throw new StarRocksConnectorException("Lance supports only whole-table refresh");
+        }
+        if (snapshots != null && rootDatabase.equals(dbName)) {
+            snapshots.refresh(table.getName());
+        }
+    }
+
+    @Override
+    public void invalidateCachedTable(String dbName, String tableName) {
+        if (snapshots != null && rootDatabase.equals(dbName)) {
+            snapshots.invalidate(tableName);
+        }
+    }
+
+    @Override
+    public void invalidateTableForRead(String dbName, Table table) {
+        invalidateCachedTable(dbName, table.getName());
+        discoveredTables.remove(new TableKey(dbName, table.getName()));
     }
 
     @Override
