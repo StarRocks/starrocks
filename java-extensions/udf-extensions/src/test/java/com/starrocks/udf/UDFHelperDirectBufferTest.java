@@ -22,6 +22,7 @@ import sun.misc.Unsafe;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
+import java.nio.ReadOnlyBufferException;
 
 public class UDFHelperDirectBufferTest {
     private static final Unsafe UNSAFE;
@@ -78,6 +79,32 @@ public class UDFHelperDirectBufferTest {
                 buffer.get(actual);
                 Assertions.assertArrayEquals(segments[i], actual);
             }
+        } finally {
+            UNSAFE.freeMemory(base);
+        }
+    }
+
+    // The buffers point to column memory that may be shared, so user code must not be able to write through them.
+    @Test
+    public void testBatchCreateDirectBufferReadOnly() throws Exception {
+        long base = UNSAFE.allocateMemory(Integer.BYTES);
+        try {
+            byte[] expected = {0, 0, 1, 2};
+            for (int i = 0; i < expected.length; i++) {
+                UNSAFE.putByte(base + i, expected[i]);
+            }
+
+            Object[] buffers = UDFHelper.batchCreateDirectBuffer(base, new int[] {0, Integer.BYTES}, 1);
+            ByteBuffer buffer = (ByteBuffer) buffers[0];
+            Assertions.assertTrue(buffer.isReadOnly());
+            Assertions.assertThrows(ReadOnlyBufferException.class, () -> buffer.putInt(0, 42));
+            Assertions.assertThrows(ReadOnlyBufferException.class, () -> buffer.duplicate().put((byte) 42));
+
+            for (int i = 0; i < expected.length; i++) {
+                Assertions.assertEquals(expected[i], UNSAFE.getByte(base + i));
+            }
+            // The byte order is still big endian, as serialize() writes it.
+            Assertions.assertEquals(0x0102, buffer.getInt());
         } finally {
             UNSAFE.freeMemory(base);
         }

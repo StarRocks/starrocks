@@ -1409,13 +1409,15 @@ public class UDFHelper {
         static final DirectByteBufferFactory INSTANCE = DirectByteBufferFactory.resolve();
     }
 
+    // Wrap the serialized states of a binary column for UDAF merge. The buffers point directly to the memory of the
+    // column, which may be shared with other readers, so user code only gets read-only views.
     public static Object[] batchCreateDirectBuffer(long data, int[] offsets, int size) throws Exception {
         DirectByteBufferFactory factory = DirectByteBufferFactoryHolder.INSTANCE;
         Object[] res = new Object[size];
         for (int i = 0; i < size; i++) {
             long address = data + offsets[i];
             int length = offsets[i + 1] - offsets[i];
-            res[i] = factory.newBuffer(address, length);
+            res[i] = ((ByteBuffer) factory.newBuffer(address, length)).asReadOnlyBuffer();
         }
         return res;
     }
