@@ -1,0 +1,15 @@
+-- name: test_forwarded_statement_query_source @multi_fe @sequential
+-- The leader runs a forwarded statement in a session of its own. It first sets the variables that the
+-- forwarding session has modified, with an internal statement. The statement of the client stays EXTERNAL.
+admin set frontend config ("enable_collect_query_detail_info" = "true");
+create database db_${uuid0};
+create table db_${uuid0}.t (v int) distributed by hash(v) buckets 1 properties("replication_num" = "1");
+other_fe: sync;
+other_fe: set query_timeout = 299;
+other_fe: insert into db_${uuid0}.t select 1;
+shell: curl -s -u 'root:' '${url}/api/query_detail?event_time=0' | python3 -c "import json, sys; d = json.load(sys.stdin); print(sorted({x['querySource'] for x in d if (x.get('sql') or '').startswith('insert into db_${uuid0}.t')}))"
+
+CLEANUP {
+    admin set frontend config ("enable_collect_query_detail_info" = "false");
+    drop database if exists db_${uuid0} force;
+} END CLEANUP
