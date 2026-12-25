@@ -14,6 +14,8 @@
 
 #include "storage/compaction_manager.h"
 
+#include <butil/file_util.h>
+#include <butil/files/file_path.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -80,23 +82,17 @@ class CompactionManagerTest : public testing::Test {
             _config_guard;
 
 public:
-    ~CompactionManagerTest() override {
-        if (_engine) {
-            _engine->stop();
-            delete _engine;
-            _engine = nullptr;
-        }
-    }
-
     void SetUp() override {
         config::min_cumulative_compaction_num_singleton_deltas = 2;
         config::max_compaction_concurrency = 10;
         config::enable_event_based_compaction_framework = false;
         config::vertical_compaction_max_columns_per_group = 5;
 
-        config::storage_root_path = std::filesystem::current_path().string() + "/compaction_manager_test";
-        fs::remove_all(config::storage_root_path);
-        ASSERT_TRUE(fs::create_directories(config::storage_root_path).ok());
+        // The config regression runs this fixture from another suite, possibly in a parallel process.
+        butil::FilePath dir;
+        ASSERT_TRUE(butil::CreateNewTempDirectory("compaction_manager_test_", &dir));
+        _test_dir = dir.value();
+        config::storage_root_path = _test_dir;
         std::vector<StorePath> paths;
         paths.emplace_back(config::storage_root_path);
 
@@ -118,12 +114,18 @@ public:
     }
 
     void TearDown() override {
-        if (fs::path_exist(config::storage_root_path)) {
-            ASSERT_TRUE(fs::remove_all(config::storage_root_path).ok());
+        if (_engine) {
+            _engine->stop();
+            delete _engine;
+            _engine = nullptr;
+        }
+        if (!_test_dir.empty()) {
+            ASSERT_TRUE(fs::remove_all(_test_dir).ok());
         }
     }
 
 protected:
+    std::string _test_dir;
     StorageEngine* _engine = nullptr;
     std::shared_ptr<TabletSchema> _tablet_schema;
     std::string _schema_hash_path;
