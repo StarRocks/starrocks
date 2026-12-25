@@ -14,8 +14,12 @@
 
 #include "storage/lake/tablet_reshard.h"
 
+#include <sys/stat.h>
+#include <utime.h>
+
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <future>
 #include <map>
 #include <numeric>
@@ -496,6 +500,23 @@ TEST_F(LakeTabletReshardTest, test_range_reshard_vacuum_eligible_attempt_objects
     const auto protected_attempt = failed_attempt(live_txn_id + 2);
     ASSERT_EQ(1, eligible.size());
     ASSERT_EQ(1, protected_attempt.size());
+
+    // Make every file pass the age filter so only metadata references and transaction IDs protect files.
+    auto vacuum_files = expected_live_files;
+    vacuum_files.insert(*eligible.begin());
+    vacuum_files.insert(*protected_attempt.begin());
+    const auto mtime = std::time(nullptr) - 60;
+    struct utimbuf times {
+        mtime, mtime
+    };
+    for (const auto& name : vacuum_files) {
+        const auto path = lake::join_path(_location_provider->segment_root_location(current->id()), name);
+        ASSERT_EQ(0, ::utime(path.c_str(), &times)) << path;
+        struct stat st {};
+        ASSERT_EQ(0, ::stat(path.c_str(), &st)) << path;
+        ASSERT_EQ(mtime, st.st_mtime) << path;
+    }
+
     auto run_vacuum = [&](int64_t min_active_txn_id) {
         EXPECT_LT(live_txn_id, min_active_txn_id)
                 << "live delvec protection must come from metadata references, not transaction retention";

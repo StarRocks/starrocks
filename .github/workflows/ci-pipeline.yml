@@ -195,11 +195,11 @@ jobs:
       PRE_COMMIT_CONCLUSION: ${{ needs.basic-checker.outputs.PRE_COMMIT_CONCLUSION }}
       PRE_COMMIT_JOB_STATUS_DICT: ${{ needs.basic-checker.outputs.PRE_COMMIT_JOB_STATUS_DICT }}
     outputs:
-      src_filter: ${{ steps.path-filter.outputs.be }}
+      src_filter: ${{ steps.source-filter.outputs.be }}
       test_filter: ${{ steps.path-filter.outputs.ut }}
       architecture_filter: ${{ steps.path-filter.outputs.architecture }}
       thirdparty_filter: ${{ steps.prepare-info.outputs.thirdparty_filter }}
-      clang_tidy_filter: ${{ steps.path-filter.outputs.clang_tidy }}
+      clang_tidy_filter: ${{ steps.source-filter.outputs.clang_tidy }}
       only_test: ${{ needs.basic-checker.outputs.ONLY_BE_TEST }}
       pre_commit: ${{ needs.basic-checker.outputs.PRE_COMMIT }}
       pre_commit_conclusion: ${{ needs.basic-checker.outputs.PRE_COMMIT_CONCLUSION }}
@@ -210,28 +210,9 @@ jobs:
         id: path-filter
         with:
           filters: |
-            be:
-              - 'be/!(test)**'
-              - 'gensrc/**'
-              - 'build.sh'
-              - 'thirdparty/**'
-              - 'docker/dockerfiles/dev-env/dev-env.Dockerfile'
             ut:
               - 'be/test/**'
               - 'run-be-ut.sh'
-            clang_tidy:
-              - 'be/**/*.c'
-              - 'be/**/*.cc'
-              - 'be/**/*.cpp'
-              - 'be/**/*.cxx'
-              - 'be/**/*.h'
-              - 'be/**/*.hh'
-              - 'be/**/*.hpp'
-              - 'be/**/*.hxx'
-              - 'be/**/CMakeLists.txt'
-              - 'be/cmake_modules/**'
-              - 'gensrc/**'
-              - '!be/test/**'
             architecture:
               - '.github/workflows/ci-pipeline.yml'
               - 'AGENTS.md'
@@ -264,6 +245,23 @@ jobs:
               - 'build-support/runtime_state_header_include_allowlist.txt'
               - 'be/src/common/config_fwd_headers_manifest.json'
 
+      # The guides for contributors and coding agents go into no build and no test, so changing only
+      # them must not start one. A '!' pattern excludes files only with `every`: with the default
+      # `some`, one matching pattern is enough, and '!be/test/**' matches every file outside be/test/.
+      - uses: dorny/paths-filter@v3
+        id: source-filter
+        with:
+          predicate-quantifier: every
+          filters: |
+            be:
+              - '{be/**,gensrc/**,build.sh,thirdparty/**,docker/dockerfiles/dev-env/dev-env.Dockerfile}'
+              - '!be/test/**'
+              - '!{be,gensrc}/**/{AGENTS,CLAUDE,README}.md'
+            clang_tidy:
+              - '{be/**/*.{c,cc,cpp,cxx,h,hh,hpp,hxx},be/**/CMakeLists.txt,be/cmake_modules/**,gensrc/**}'
+              - '!be/test/**'
+              - '!{be,gensrc}/**/{AGENTS,CLAUDE,README}.md'
+
       # Keep aligned with THIRDPARTY_PATHSPECS in build-support/check_thirdparty_merge_base.py.
       - uses: dorny/paths-filter@v3
         id: linux-thirdparty-filter
@@ -286,11 +284,11 @@ jobs:
           fi
           echo "thirdparty_filter=${thirdparty_filter}" >> $GITHUB_OUTPUT
           mkdir be-path-filter && cd be-path-filter
-          echo ${{ steps.path-filter.outputs.be }} > src_filter.txt
+          echo ${{ steps.source-filter.outputs.be }} > src_filter.txt
           echo ${{ steps.path-filter.outputs.ut }} > test_filter.txt
           echo ${{ steps.path-filter.outputs.architecture }} > architecture_filter.txt
           echo ${thirdparty_filter} > thirdparty_filter.txt
-          echo ${{ steps.path-filter.outputs.clang_tidy }} > clang_tidy_filter.txt
+          echo ${{ steps.source-filter.outputs.clang_tidy }} > clang_tidy_filter.txt
 
       - name: Upload the BE Filter Info
         uses: actions/upload-artifact@v6
@@ -705,7 +703,7 @@ jobs:
       PRE_COMMIT_CONCLUSION: ${{ needs.basic-checker.outputs.PRE_COMMIT_CONCLUSION }}
       PRE_COMMIT_JOB_STATUS_DICT: ${{ needs.basic-checker.outputs.PRE_COMMIT_JOB_STATUS_DICT }}
     outputs:
-      src_filter: ${{ steps.path-filter.outputs.fe }}
+      src_filter: ${{ steps.source-filter.outputs.fe }}
       test_filter: ${{ steps.path-filter.outputs.ut }}
       java_filter: ${{ steps.path-filter.outputs.java }}
       extension_filter: ${{ steps.path-filter.outputs.extension }}
@@ -720,10 +718,6 @@ jobs:
         id: path-filter
         with:
           filters: |
-            fe:
-              - 'fe/!(**/test/**)**'
-              - 'gensrc/**'
-              - 'java-extensions/**'
             ut:
               - 'fe/**/test/**'
               - 'run-fe-ut.sh'
@@ -739,10 +733,21 @@ jobs:
               - 'java-extensions/pom.xml'
               - 'java-extensions/**/pom.xml'
 
+      # `every` makes the '!' patterns exclude files, see BE FILTER.
+      - uses: dorny/paths-filter@v3
+        id: source-filter
+        with:
+          predicate-quantifier: every
+          filters: |
+            fe:
+              - '{fe/**,gensrc/**,java-extensions/**}'
+              - '!fe/**/test/**'
+              - '!**/{AGENTS,CLAUDE,README}.md'
+
       - name: Prepare info
         run: |
           mkdir fe-path-filter && cd fe-path-filter
-          echo ${{ steps.path-filter.outputs.fe }} > src_filter.txt
+          echo ${{ steps.source-filter.outputs.fe }} > src_filter.txt
           echo ${{ steps.path-filter.outputs.ut }} > test_filter.txt
           echo ${{ steps.path-filter.outputs.java }} > java_filter.txt
           echo ${{ steps.path-filter.outputs.extension }} > extension_filter.txt
@@ -758,7 +763,7 @@ jobs:
 
       - name: check pre-commit conclusion
         id: check_pre_commit_conclusion
-        if: (steps.path-filter.outputs.fe == 'true' || steps.path-filter.outputs.ut == 'true') && needs.basic-checker.outputs.ONLY_FE_TEST == 'true' && env.PRE_COMMIT != '' && env.PRE_COMMIT_JOB_STATUS_DICT != ''
+        if: (steps.source-filter.outputs.fe == 'true' || steps.path-filter.outputs.ut == 'true') && needs.basic-checker.outputs.ONLY_FE_TEST == 'true' && env.PRE_COMMIT != '' && env.PRE_COMMIT_JOB_STATUS_DICT != ''
         run: |
           pre_commit_job_status_dict='${{ env.PRE_COMMIT_JOB_STATUS_DICT }}'
           pre_ut_conclusion=$(echo $pre_commit_job_status_dict | jq -r '."FE UT"')
@@ -924,9 +929,12 @@ jobs:
       - uses: dorny/paths-filter@v3
         id: path-filter
         with:
+          # `every` makes the '!' pattern exclude files, see BE FILTER.
+          predicate-quantifier: every
           filters: |
             test:
               - 'test/**'
+              - '!**/{AGENTS,CLAUDE,README}.md'
 
       - name: Check integration test results
         id: check-integration-test-results

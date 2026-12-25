@@ -33,6 +33,7 @@
 #include "storage/base_compaction.h"
 #include "storage/chunk_helper.h"
 #include "storage/compaction.h"
+#include "storage/compaction_test_guard.h"
 #include "storage/compaction_utils.h"
 #include "storage/flat_json_metrics.h"
 #include "storage/rowset/rowset_factory.h"
@@ -47,6 +48,14 @@
 namespace starrocks {
 
 class CumulativeCompactionTest : public testing::Test {
+    CompactionTestGuard<config::min_cumulative_compaction_num_singleton_deltas,
+                        config::max_cumulative_compaction_num_singleton_deltas, config::max_compaction_concurrency,
+                        config::enable_event_based_compaction_framework, config::storage_root_path,
+                        config::vertical_compaction_max_columns_per_group,
+                        config::enable_compaction_parallel_merge_init, config::max_segment_file_size,
+                        config::compaction_memory_limit_per_worker>
+            _config_guard;
+
 public:
     ~CumulativeCompactionTest() override {
         if (_engine) {
@@ -285,7 +294,6 @@ public:
         config::enable_event_based_compaction_framework = false;
         Compaction::init(config::max_compaction_concurrency);
 
-        _default_storage_root_path = config::storage_root_path;
         config::storage_root_path = std::filesystem::current_path().string() + "/cumulative_compaction_test";
         fs::remove_all(config::storage_root_path);
         ASSERT_TRUE(fs::create_directories(config::storage_root_path).ok());
@@ -316,7 +324,6 @@ public:
         if (fs::path_exist(config::storage_root_path)) {
             ASSERT_TRUE(fs::remove_all(config::storage_root_path).ok());
         }
-        config::storage_root_path = _default_storage_root_path;
     }
 
 protected:
@@ -326,7 +333,6 @@ protected:
     std::unique_ptr<MemTracker> _metadata_mem_tracker;
     std::unique_ptr<MemTracker> _compaction_mem_tracker;
     std::unique_ptr<MemPool> _mem_pool;
-    std::string _default_storage_root_path;
 
     int64_t _rowset_id;
     int64_t _version;
@@ -988,7 +994,6 @@ TEST_F(CumulativeCompactionTest, test_multi_segment_cumulative_compaction) {
     create_tablet_schema(UNIQUE_KEYS);
 
     config::max_segment_file_size = 128;
-    DeferOp defer([&] { config::max_segment_file_size = 1073741824; });
 
     TabletMetaSharedPtr tablet_meta = std::make_shared<TabletMeta>();
     create_tablet_meta(tablet_meta.get());
@@ -1016,7 +1021,6 @@ TEST_F(CumulativeCompactionTest, test_cumulative_single_rowset) {
     create_tablet_schema(UNIQUE_KEYS);
 
     config::max_segment_file_size = 128;
-    DeferOp defer([&] { config::max_segment_file_size = 1073741824; });
 
     TabletMetaSharedPtr tablet_meta = std::make_shared<TabletMeta>();
     create_tablet_meta(tablet_meta.get());
