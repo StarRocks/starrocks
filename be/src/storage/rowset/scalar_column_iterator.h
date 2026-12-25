@@ -34,6 +34,13 @@
 
 #pragma once
 
+<<<<<<< HEAD
+=======
+#include <limits>
+#include <vector>
+
+#include "cache/mem_cache/page_handle.h"
+>>>>>>> eb5d1bf ([Enhancement] Sum each array size page once when seeking array and map rows (#88236))
 #include "column/fixed_length_column.h"
 #include "storage/range.h"
 #include "storage/rowset/column_iterator.h"
@@ -198,6 +205,25 @@ private:
     int64_t _element_ordinal = 0;
 
     UInt32Column _array_size;
+<<<<<<< HEAD
+=======
+
+    // Cached IDG probe result from init(). `_reader` alone only sees the
+    // segment-footer-embedded bloom filter, so for fast-path-built bloom
+    // filters (sidecar .idx file, no footer payload) we need supplemental
+    // bits to surface via has_{original,ngram}_bloom_filter_index() to
+    // BloomFilterSupportChecker and to the short-circuit in
+    // get_row_ranges_by_bloom_filter. At most one flavor can be present per
+    // column at a time, matching the footer constraint.
+    bool _has_idg_ngram_bf = false;
+    bool _has_idg_original_bf = false;
+
+    // For an array/map size column: entry i is the number of elements before row i of page `_offsets_page`, known up
+    // to the furthest row of the page sought into so far.
+    static constexpr uint32_t kNoPage = std::numeric_limits<uint32_t>::max();
+    uint32_t _offsets_page = kNoPage;
+    std::vector<uint64_t> _page_element_offsets;
+>>>>>>> eb5d1bf ([Enhancement] Sum each array size page once when seeking array and map rows (#88236))
 };
 
 } // namespace starrocks
