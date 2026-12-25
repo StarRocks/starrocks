@@ -16,6 +16,8 @@ package com.starrocks.analysis;
 
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
+import com.starrocks.common.Pair;
+import com.starrocks.common.Status;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.PrepareStmtContext;
@@ -33,10 +35,12 @@ import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.UserVariable;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.UserVariableHint;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
+import com.starrocks.thrift.TResultBatch;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import com.starrocks.warehouse.cngroup.ComputeResource;
@@ -47,6 +51,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -274,6 +279,42 @@ public class PreparedStmtTest{
                         .getAllQueryScopeHints().get(0)).getUserVariables().get("v");
                 Assertions.assertNull(hinted.getEvaluatedExpression(), prepare);
             }
+        }
+    }
+
+    @Test
+    public void testExecuteWithSubqueryInHintIsAQuery() throws Exception {
+        ctx.setThreadLocalInfo();
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public Pair<List<TResultBatch>, Status> executeStmtWithExecPlan(ConnectContext context, ExecPlan plan) {
+                // One row with the value 7, in the text protocol.
+                TResultBatch batch = new TResultBatch(List.of(ByteBuffer.wrap(new byte[] {1, '7'})), false, 0);
+                return Pair.create(List.of(batch), new Status());
+            }
+        };
+        List<String> plannedWith = new ArrayList<>();
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                UserVariable variable = session.getUserVariables().get("v");
+                plannedWith.add(((LiteralExpr) variable.getEvaluatedExpression()).getStringValue());
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
+
+        String query = "select /*+ SET_USER_VARIABLE(@v = (select count(*) from demo.prepare_stmt)) */ @v";
+        for (String prepare : List.of(query, "'" + query + "'")) {
+            plannedWith.clear();
+            run("PREPARE stmt_subquery FROM " + prepare);
+            Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
+            Assertions.assertFalse(ctx.getState().isQuery(), prepare);
+            for (int i = 0; i < 2; i++) {
+                run("EXECUTE stmt_subquery");
+                Assertions.assertTrue(ctx.getState().isQuery(), prepare);
+            }
+            Assertions.assertEquals(List.of("7", "7"), plannedWith, prepare);
         }
     }
 
