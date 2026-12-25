@@ -70,6 +70,16 @@ public class HdfsScanNode extends ScanNode {
         setupCloudCredential();
     }
 
+    private long partitionTopNLimit;
+
+    public void setPartitionTopN(long limit) {
+        partitionTopNLimit = limit;
+    }
+
+    public boolean hasPartitionTopN() {
+        return partitionTopNLimit > 0;
+    }
+
     public HDFSScanNodePredicates getScanNodePredicates() {
         return scanNodePredicates;
     }
@@ -131,6 +141,9 @@ public class HdfsScanNode extends ScanNode {
         if (null != sortColumn) {
             output.append(prefix).append("SORT COLUMN: ").append(sortColumn).append("\n");
         }
+        if (hasPartitionTopN()) {
+            output.append(prefix).append("HIVE PARTITION TOPN: ").append(partitionTopNLimit).append("\n");
+        }
         if (!scanNodePredicates.getPartitionConjuncts().isEmpty()) {
             output.append(prefix).append("PARTITION PREDICATES: ").append(
                     explainExpr(scanNodePredicates.getPartitionConjuncts())).append("\n");
@@ -186,6 +199,9 @@ public class HdfsScanNode extends ScanNode {
         msg.node_type = TPlanNodeType.HDFS_SCAN_NODE;
         THdfsScanNode tHdfsScanNode = new THdfsScanNode();
         tHdfsScanNode.setTuple_id(desc.getId().asInt());
+        if (hasPartitionTopN()) {
+            tHdfsScanNode.setHive_partition_topn_limit(partitionTopNLimit);
+        }
         msg.hdfs_scan_node = tHdfsScanNode;
 
         if (hiveTable != null) {
@@ -306,6 +322,7 @@ public class HdfsScanNode extends ScanNode {
 
     @Override
     public void setScanSampleStrategy(RemoteFilesSampleStrategy strategy) {
+        partitionTopNLimit = 0;
         scanRangeSource.setSampleStrategy(strategy);
     }
 
