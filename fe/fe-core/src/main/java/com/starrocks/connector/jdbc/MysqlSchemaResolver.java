@@ -32,6 +32,7 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 
 import static java.lang.Math.max;
 
@@ -109,7 +110,7 @@ public class MysqlSchemaResolver extends JDBCSchemaResolver {
     @Override
     public Type convertColumnType(int dataType, String typeName, int columnSize, int digits) {
         PrimitiveType primitiveType;
-        boolean isUnsigned = typeName.toLowerCase().contains("unsigned");
+        boolean isUnsigned = typeName.toLowerCase(Locale.ROOT).contains("unsigned");
 
         switch (dataType) {
             case Types.BOOLEAN:
