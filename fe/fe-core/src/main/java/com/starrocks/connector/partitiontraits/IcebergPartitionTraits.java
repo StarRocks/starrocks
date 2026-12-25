@@ -138,6 +138,11 @@ public class IcebergPartitionTraits extends DefaultTraits {
         return result;
     }
 
+    // Whether the snapshot this table reads carries equality deletes.
+    public boolean readsEqualityDeletes() {
+        return snapshotHasEqualityDeletes(readSnapshot());
+    }
+
     // Package-private for unit testing. record_count when both delete counts are known to be zero, else -1.
     static long exactRowCount(long recordCount, long positionDeleteRecordCount, long equalityDeleteRecordCount) {
         return positionDeleteRecordCount == 0 && equalityDeleteRecordCount == 0 && recordCount > 0 ? recordCount : -1;
