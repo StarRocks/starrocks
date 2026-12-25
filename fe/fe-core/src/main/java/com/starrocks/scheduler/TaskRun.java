@@ -24,7 +24,6 @@ import com.google.gson.annotations.SerializedName;
 import com.starrocks.alter.AlterMVJobExecutor;
 import com.starrocks.alter.OptimizeTask;
 import com.starrocks.authentication.AuthenticationMgr;
-import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
 import com.starrocks.authorization.PrivilegeException;
 import com.starrocks.catalog.Database;
@@ -42,7 +41,6 @@ import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.load.loadv2.InsertLoadJob;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.qe.ExecuteAsExecutor;
 import com.starrocks.qe.QueryState;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.StmtExecutor;
@@ -56,7 +54,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.NotNull;
 
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -364,7 +361,7 @@ public class TaskRun implements Comparable<TaskRun> {
     /**
      * Sets the identity that a materialized view's unattended work (refresh, building its plan for query rewrite)
      * runs as, following {@link Config#mv_use_creator_based_authorization}: the creator {@code user} with all its
-     * roles and the roles of its groups, or ROOT. Nobody can SET ROLE for this work, so all the creator's roles are
+     * roles, or ROOT. Nobody can SET ROLE for this work, so all the creator's roles are
      * activated, not only its default ones. {@code owner} names the work in the warnings.
      */
     public static void switchToRunAsUser(ConnectContext context, String user, @Nullable UserIdentity userIdentity,
@@ -378,6 +375,8 @@ public class TaskRun implements Comparable<TaskRun> {
         context.setQualifiedUser(user);
         context.setCurrentUserIdentity(
                 userIdentity != null ? userIdentity : UserIdentity.createAnalyzedUserIdentWithIp(user, "%"));
+        // For internal task runs (e.g., MV refresh), always activate all roles of the task user
+        // to avoid relying on session default roles which may be empty (causing privilege errors).
         try {
             context.setCurrentRoleIds(GlobalStateMgr.getCurrentState().getAuthorizationMgr()
                     .getRoleIdsByUser(context.getCurrentUserIdentity()));
@@ -385,25 +384,6 @@ public class TaskRun implements Comparable<TaskRun> {
             LOG.warn("{} set role failed", owner, e);
             // Fallback to previous behavior if fetching roles fails
             context.setCurrentRoleIds(context.getCurrentUserIdentity());
-        }
-        Set<String> groups = resolveCreatorGroups(context, owner);
-        context.setGroups(groups);
-        if (!groups.isEmpty()) {
-            AuthorizationMgr authorizationMgr = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
-            Set<Long> roleIds = new HashSet<>(context.getCurrentRoleIds());
-            groups.forEach(group -> roleIds.addAll(authorizationMgr.getRoleIdListByGroup(group)));
-            context.setCurrentRoleIds(roleIds);
-        }
-    }
-
-    private static Set<String> resolveCreatorGroups(ConnectContext context, String owner) {
-        try {
-            return ExecuteAsExecutor.resolveGroups(context, context.getCurrentUserIdentity());
-        } catch (Exception e) {
-            // Unlike a login, a failed lookup does not fail the task: it runs without groups, as EXECUTE AS does.
-            LOG.warn("{} failed to resolve the groups of {}, running without them",
-                    owner, context.getCurrentUserIdentity(), e);
-            return Set.of();
         }
     }
 

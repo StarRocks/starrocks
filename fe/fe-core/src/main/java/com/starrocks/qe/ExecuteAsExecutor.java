@@ -102,7 +102,20 @@ public class ExecuteAsExecutor {
             // resting on "no one happens to read the field".
             ctx.getAccessControlContext().setMemberOfGroups(Set.of());
 
-            Set<String> groups = resolveGroups(ctx, userIdentity);
+            ResolvedTarget target = resolveTarget(ctx, userIdentity);
+
+            Set<String> groups = new HashSet<>();
+            // `memberof` means the group providers are ignored - the same rule as on the login path.
+            if (target.ldapProvider == null || target.ldapProvider.isGroupProviderUsed()) {
+                // Hand the group providers the real DN when resolving the target produced one: a
+                // provider without `ldap_user_search_attr` keys its cache by DN, and a login name
+                // would simply never match there.
+                String distinguishedName = target.distinguishedName == null
+                        ? userIdentity.getUser() : target.distinguishedName;
+                groups.addAll(AuthenticationHandler.resolveGroupsFromProviders(
+                        userIdentity, distinguishedName, target.groupProviderList));
+            }
+            groups.addAll(target.memberOfGroups);
 
             // Set groups to context
             ctx.setGroups(groups);
@@ -120,28 +133,6 @@ public class ExecuteAsExecutor {
             ctx.setGroups(Set.of());
             ctx.setCurrentRoleIds(userIdentity, Set.of());
         }
-    }
-
-    /**
-     * The groups a login of {@code userIdentity} would resolve, worked out without its credential, so
-     * groups that only a credential carries (a JWT claim) are not among them.
-     */
-    public static Set<String> resolveGroups(ConnectContext ctx, UserIdentity userIdentity) {
-        ResolvedTarget target = resolveTarget(ctx, userIdentity);
-
-        Set<String> groups = new HashSet<>();
-        // `memberof` means the group providers are ignored - the same rule as on the login path.
-        if (target.ldapProvider == null || target.ldapProvider.isGroupProviderUsed()) {
-            // Hand the group providers the real DN when resolving the target produced one: a
-            // provider without `ldap_user_search_attr` keys its cache by DN, and a login name
-            // would simply never match there.
-            String distinguishedName = target.distinguishedName == null
-                    ? userIdentity.getUser() : target.distinguishedName;
-            groups.addAll(AuthenticationHandler.resolveGroupsFromProviders(
-                    userIdentity, distinguishedName, target.groupProviderList));
-        }
-        groups.addAll(target.memberOfGroups);
-        return groups;
     }
 
     /**
