@@ -582,6 +582,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_MAX_REORDER_NODE_USE_GREEDY = "cbo_max_reorder_node_use_greedy";
     public static final String CBO_ENABLE_REPLICATED_JOIN = "cbo_enable_replicated_join";
     public static final String CBO_USE_CORRELATED_JOIN_ESTIMATE = "cbo_use_correlated_join_estimate";
+    public static final String CBO_USE_COMPOSITE_NDV_JOIN_ESTIMATE = "cbo_use_composite_ndv_join_estimate";
     public static final String CBO_USE_CORRELATED_PREDICATE_ESTIMATE = "cbo_use_correlated_predicate_estimate";
     public static final String ALWAYS_COLLECT_LOW_CARD_DICT = "always_collect_low_card_dict";
     public static final String ALWAYS_COLLECT_LOW_CARD_DICT_ON_LAKE = "always_collect_low_card_dict_on_lake";
@@ -1711,6 +1712,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     private boolean disableColocateSet = false;
     @VariableMgr.VarAttr(name = CBO_USE_CORRELATED_JOIN_ESTIMATE, flag = VariableMgr.INVISIBLE)
     private boolean useCorrelatedJoinEstimate = true;
+
+    // Cap the correlated estimate of a multi-key equi join with the NDV of all its keys taken as one composite key.
+    // Only takes effect when cbo_use_correlated_join_estimate is on.
+    @VariableMgr.VarAttr(name = CBO_USE_COMPOSITE_NDV_JOIN_ESTIMATE, flag = VariableMgr.INVISIBLE)
+    private boolean useCompositeNdvJoinEstimate = true;
 
     @VariableMgr.VarAttr(name = CBO_USE_CORRELATED_PREDICATE_ESTIMATE)
     private boolean useCorrelatedPredicateEstimate = true;
@@ -5639,6 +5645,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setUseCorrelatedJoinEstimate(boolean useCorrelatedJoinEstimate) {
         this.useCorrelatedJoinEstimate = useCorrelatedJoinEstimate;
+    }
+
+    public boolean isUseCompositeNdvJoinEstimate() {
+        return useCompositeNdvJoinEstimate;
+    }
+
+    public void setUseCompositeNdvJoinEstimate(boolean useCompositeNdvJoinEstimate) {
+        this.useCompositeNdvJoinEstimate = useCompositeNdvJoinEstimate;
     }
 
     public boolean isUseCorrelatedPredicateEstimate() {

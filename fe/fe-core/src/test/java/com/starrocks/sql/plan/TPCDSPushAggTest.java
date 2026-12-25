@@ -240,7 +240,7 @@ public class TPCDSPushAggTest extends TPCDS1TTestBase {
                 Arguments.of("Q51", 4, 4, false, 8, true, 8, true, 8, true),
                 Arguments.of("Q52", 2, 2, false, 4, true, 4, true, 4, true),
                 Arguments.of("Q53", 2, 2, false, 4, true, 4, true, 4, true),
-                Arguments.of("Q54", 9, 9, false, 18, true, 11, true, 17, true),
+                Arguments.of("Q54", 9, 11, true, 18, true, 11, true, 17, true),
                 Arguments.of("Q55", 2, 2, false, 4, true, 4, true, 4, true),
                 Arguments.of("Q56", 8, 8, false, 14, true, 14, true, 14, true),
                 //                Arguments.of("Q57", 2, 2, true, 4, true, 4, true, 4, true),

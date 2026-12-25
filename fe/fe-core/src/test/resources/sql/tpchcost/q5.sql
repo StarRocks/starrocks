@@ -57,10 +57,10 @@ OutPut Exchange Id: 24
 |  output columns:
 |  46 <-> [46: N_NAME, VARCHAR, false]
 |  54 <-> [25: L_EXTENDEDPRICE, DOUBLE, false] * (1.0 - [26: L_DISCOUNT, DOUBLE, false])
-|  cardinality: 16390852
+|  cardinality: 728482
 |  column statistics:
 |  * N_NAME-->[-Infinity, Infinity, 0.0, 25.0, 5.0] ESTIMATE
-|  * expr-->[810.9, 104949.5, 0.0, 8.0, 932377.0] ESTIMATE
+|  * expr-->[810.9, 104949.5, 0.0, 8.0, 728482.3284823283] ESTIMATE
 |
 21:HASH JOIN
 |  join op: INNER JOIN (BUCKET_SHUFFLE)
@@ -70,14 +70,14 @@ OutPut Exchange Id: 24
 |  - filter_id = 4, build_expr = (4: C_NATIONKEY), remote = false
 |  - filter_id = 5, build_expr = (10: O_ORDERKEY), remote = false
 |  output columns: 25, 26, 46
-|  cardinality: 16390852
+|  cardinality: 728482
 |  column statistics:
-|  * L_EXTENDEDPRICE-->[901.0, 104949.5, 0.0, 8.0, 932377.0] ESTIMATE
+|  * L_EXTENDEDPRICE-->[901.0, 104949.5, 0.0, 8.0, 728482.3284823283] ESTIMATE
 |  * L_DISCOUNT-->[0.0, 0.1, 0.0, 8.0, 11.0] ESTIMATE
 |  * S_NATIONKEY-->[0.0, 24.0, 0.0, 4.0, 5.0] ESTIMATE
 |  * N_NATIONKEY-->[0.0, 24.0, 0.0, 4.0, 5.0] ESTIMATE
 |  * N_NAME-->[-Infinity, Infinity, 0.0, 25.0, 5.0] ESTIMATE
-|  * expr-->[810.9, 104949.5, 0.0, 8.0, 932377.0] ESTIMATE
+|  * expr-->[810.9, 104949.5, 0.0, 8.0, 728482.3284823283] ESTIMATE
 |
 |----20:EXCHANGE
 |       distribution type: SHUFFLE
