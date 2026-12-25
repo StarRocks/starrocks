@@ -98,6 +98,10 @@ class ReflectionTableDefaults(ReflectionDefaults):
         'write_quorum',
     })
 
+    # Values StarRocks stores under another name, keyed by property and then by the lowercase
+    # value given, mapped to the lowercase value StarRocks reports instead.
+    _VALUES_STORED_AS: dict = {}
+
     # Default table options
     # engine -> key -> comment -> partition -> distribution -> order by -> properties
 
@@ -172,13 +176,14 @@ class ReflectionTableDefaults(ReflectionDefaults):
     @classmethod
     def normalize_property_value(cls, key: str, value: Optional[str]) -> Optional[str]:
         """Normalize a property value for comparison: booleans and the enums in
-        ``_CASE_INSENSITIVE_PROPERTIES`` compare case-insensitively.
+        ``_CASE_INSENSITIVE_PROPERTIES`` compare case-insensitively, and a value in
+        ``_VALUES_STORED_AS`` compares as the value StarRocks stores it as.
         """
         if value is None:
             return None
         if key in cls._CASE_INSENSITIVE_PROPERTIES or value.lower() in ('true', 'false'):
-            return value.lower()
-        return value
+            value = value.lower()
+        return cls._VALUES_STORED_AS.get(key, {}).get(value, value)
 
 
 class ReflectionViewDefaults(ReflectionTableDefaults):
@@ -224,6 +229,9 @@ class ReflectionMVDefaults(ReflectionViewDefaults):
     """Central place for materialized view reflection default values and normalization."""
 
     _DEFAULT_PROPERTIES = {
+        # The DDL leaves it out unless it was set; StarRocks then uses CHECKED
+        # (QueryRewriteConsistencyMode.defaultForExternalTable).
+        "force_external_table_query_rewrite": "CHECKED",
         "mv_rewrite_staleness_second": "0",
         "storage_medium": "HDD",
     }
@@ -243,6 +251,12 @@ class ReflectionMVDefaults(ReflectionViewDefaults):
         'partition_refresh_strategy',
         'query_rewrite_consistency',
         'refresh_mode',
+    }
+
+    # The CREATE MATERIALIZED VIEW docs give force_external_table_query_rewrite as true or false,
+    # which StarRocks stores as CHECKED or DISABLE (TableProperty.analyzeExternalTableQueryRewrite).
+    _VALUES_STORED_AS: dict = {
+        'force_external_table_query_rewrite': {'true': 'checked', 'false': 'disable'},
     }
 
     # Properties that information_schema.tables_config omits for materialized views, and which

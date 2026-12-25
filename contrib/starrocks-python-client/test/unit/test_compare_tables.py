@@ -1790,19 +1790,49 @@ class PropertiesNotReportedByDatabaseTest(fixtures.TestBase):
     @testing.combinations(
         ("query_rewrite_consistency", "LOOSE", "loose"),
         ("force_external_table_query_rewrite", "CHECKED", "checked"),
+        # The docs give it as true or false, which StarRocks stores as CHECKED or DISABLE
+        ("force_external_table_query_rewrite", "CHECKED", "true"),
+        ("force_external_table_query_rewrite", "CHECKED", "TRUE"),
+        ("force_external_table_query_rewrite", "DISABLE", "false"),
         ("partition_refresh_strategy", "adaptive", "ADAPTIVE"),
         ("refresh_mode", "pct", "PCT"),
         argnames="prop_key, conn_value, meta_value",
     )
     def test_mv_value_case_insensitive(self, prop_key, conn_value, meta_value):
+        assert self._run_mv({prop_key: conn_value}, {prop_key: meta_value}) == ({}, {})
+
+    @testing.combinations(
+        ("DISABLE", "true"), ("CHECKED", "false"), ("CHECKED", "disable"),
+        argnames="conn_value, meta_value",
+    )
+    def test_mv_force_external_table_query_rewrite_change_detected(self, conn_value, meta_value):
+        prop_key = "force_external_table_query_rewrite"
+        to_set, to_reverse = self._run_mv({prop_key: conn_value}, {prop_key: meta_value})
+        assert to_set == {prop_key: meta_value}
+        assert to_reverse == {prop_key: conn_value}
+
+    @testing.combinations(
+        ("true", None), ("checked", None), ("false", "false"), argnames="meta_value, expected_value"
+    )
+    def test_mv_unset_force_external_table_query_rewrite_compared_as_checked(self, meta_value, expected_value):
+        """The DDL leaves it out unless it was set, and StarRocks then uses CHECKED."""
+        prop_key = "force_external_table_query_rewrite"
+        to_set, to_reverse = self._run_mv({}, {prop_key: meta_value})
+        if expected_value is None:
+            assert (to_set, to_reverse) == ({}, {})
+        else:
+            assert to_set == {prop_key: expected_value}
+            assert to_reverse == {prop_key: "CHECKED"}
+
+    @staticmethod
+    def _run_mv(conn_props, meta_props):
         from starrocks.alembic.compare import _compare_table_properties_impl
 
-        to_set, _ = _compare_table_properties_impl(
+        return _compare_table_properties_impl(
             "test_db", "test_mv",
-            {TableInfoKey.PROPERTIES: {prop_key: conn_value}}, {TableInfoKey.PROPERTIES: {prop_key: meta_value}},
+            {TableInfoKey.PROPERTIES: conn_props}, {TableInfoKey.PROPERTIES: meta_props},
             SystemRunMode.SHARED_NOTHING, default_cls=ReflectionMVDefaults,
         )
-        assert to_set == {}
 
 
 class ORMTableObjectsTest(fixtures.TestBase):

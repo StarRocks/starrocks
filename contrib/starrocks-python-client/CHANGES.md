@@ -17,6 +17,7 @@ Version history
 - Autogenerate no longer resets a table or materialized view property the model omits back to a hardcoded default; it is left as the database has it. Many defaults depend on the StarRocks version or FE config (`replication_num`, `fast_schema_evolution`, `bucket_size`), so the reset was often spurious. To manage a property, declare it in the model (#80738 by @chris-celerdata)
 - Stop phantom property ALTERs when StarRocks does not report a value the model sets: add defaults for properties only reported when non-default (`write_quorum`, `compaction_strategy`, `enable_load_profile`, `mutable_bucket_num`, `primary_index_cache_expire_sec`, `storage_type`), compare enum and boolean values case-insensitively, and warn instead of generating an ALTER for a property the table cannot hold (`storage_format`, `bucket_size` on a non-RANDOM table, `enable_persistent_index` on a non-PRIMARY KEY table) (#80738 by @chris-celerdata)
 - Stop phantom ALTERs for materialized view properties `query_rewrite_consistency`, `force_external_table_query_rewrite` and `refresh_mode`: `information_schema.tables_config` omits them, so they are now reflected from the MV DDL, and their values (and `partition_refresh_strategy`'s) are compared case-insensitively (#80738 by @chris-celerdata)
+- Stop phantom ALTERs for a materialized view's `force_external_table_query_rewrite` set to `true` or `false`, which StarRocks stores as `CHECKED` or `DISABLE`, and read it as `CHECKED`, its default, when the view's DDL leaves it out (#85264 by @rad-pat)
 
 **1.3.5**
 
