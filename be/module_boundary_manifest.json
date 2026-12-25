@@ -1322,6 +1322,8 @@
       "owned_roots": ["be/src/connector/lance"],
       "allowed_include_prefixes": [
         "connector/lance/",
+        "cache/data_cache_hit_rate_counter.hpp",
+        "cache/disk_cache/block_cache.h",
         "formats/arrow/",
         "connector_primitive/",
         "exprs/",
@@ -1338,7 +1340,7 @@
         "connector/connector_registry.h",
         "exec/exec_env.h"
       ],
-      "allowed_target_deps": ["FormatCore", "ConnectorPrimitive", "Expr", "Runtime", "ChunkCore", "ColumnCore", "Types", "Common", "Base", "Gutil", "StarRocksGen"],
+      "allowed_target_deps": ["Cache", "FormatCore", "ConnectorPrimitive", "Expr", "Runtime", "ChunkCore", "ColumnCore", "Types", "Common", "Base", "Gutil", "StarRocksGen"],
       "remediation": "Keep ConnectorLance limited to Lance read-side scan logic that uses its isolated Rust SDK FFI; keep registration in ModuleBootstrap and avoid registry, storage, service, or full Exec dependencies."
     },
     {

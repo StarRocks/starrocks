@@ -80,6 +80,24 @@ SAS トークンと一時的な S3 認証情報は静的な Catalog 構成です
 
 自己結合を含め、同一クエリ内で同じテーブルを参照する場合は一貫したデータセットのバージョンを使用します。そのバージョンが利用できなくなると、クエリは失敗します。後続のクエリでは新しいバージョンを検出します。
 
+## リモートデータの範囲をキャッシュする
+
+StarRocksLance 0.1.4 とローカルディスクの DataCache を使用すると、BE または CN は変更されない Lance データファイルのバイト範囲を再利用できます。スキャンには固定されたデータセットバージョンが必要です。ネイティブパッケージが古い場合やキャッシュを利用できない場合は、ストレージから直接読み取ります。
+
+```sql
+SET enable_scan_datacache = true;
+SET populate_datacache_mode = 'always';
+SELECT id FROM lance_data.datasets.vectors WHERE id > 10;
+SET populate_datacache_mode = 'never';
+SELECT id FROM lance_data.datasets.vectors WHERE id > 10;
+```
+
+最初のクエリではキャッシュに書き込めます。次のクエリでは、同じノード上の既存のキャッシュを利用し、新しいエントリは追加しません。デフォルトの `auto` モードではオプティマイザが書き込みを判断します。`enable_scan_datacache = false` を設定すると、キャッシュの読み書きを無効にできます。
+
+対象は SDK が `data/` 配下に生成したファイルから読み取る 8 MiB 以下の単一範囲です。データセット URI、バージョン、ストレージオプション、オブジェクトパス、正確なバイト範囲で各エントリを識別します。ローカルファイル、マニフェスト、インデックスは対象外です。キャッシュミスや読み取りエラーが発生した場合はオブジェクトストレージから読み取ります。
+
+クエリプロファイルで `DataCacheReadBytes`、`DataCacheMissBytes`、`DataCacheWriteBytes`、`DataCacheWriteFailBytes` を確認できます。非同期書き込みでは、受け付けたリクエストのバイト数が書き込み量に計上されます。
+
 ## デプロイ
 
 Lance は**デフォルトで無効**です。サポート対象の Linux ホストで、Lance を有効にした FE と BE/CN パッケージをビルドしてデプロイしてください。

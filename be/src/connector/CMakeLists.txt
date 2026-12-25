@@ -390,6 +390,7 @@ if (WITH_CONNECTOR_LANCE)
     add_subdirectory(lance)
     ADD_BE_LIB(ConnectorLance
             lance/lance_connector.cpp
+            lance/lance_data_cache.cpp
             lance/lance_native_reader.cpp
     )
 
@@ -407,5 +408,5 @@ if (WITH_CONNECTOR_LANCE)
             StarRocksGen
     )
     target_link_libraries(ConnectorLance PUBLIC lance_rust)
-    target_link_libraries(ConnectorLance PRIVATE arrow)
+    target_link_libraries(ConnectorLance PRIVATE arrow Cache)
 endif()

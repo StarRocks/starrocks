@@ -80,6 +80,24 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 
 同一查询中对同一个表的所有引用（包括自连接）使用一致的数据集版本。如果该版本已不可用，查询会失败。后续查询会发现新的版本。
 
+## 缓存远端数据文件
+
+使用 StarRocksLance 0.1.4 且本地磁盘 DataCache 可用时，BE 或 CN 可以复用不可变 Lance 数据文件中的字节范围。扫描必须固定数据集版本。使用旧版原生依赖或节点缓存不可用时，扫描会直接读取存储。
+
+```sql
+SET enable_scan_datacache = true;
+SET populate_datacache_mode = 'always';
+SELECT id FROM lance_data.datasets.vectors WHERE id > 10;
+SET populate_datacache_mode = 'never';
+SELECT id FROM lance_data.datasets.vectors WHERE id > 10;
+```
+
+第一次查询可以填充缓存。第二次查询可以复用同一节点上的已有缓存，不再写入新条目。默认模式 `auto` 由优化器判断是否填充缓存。设置 `enable_scan_datacache = false` 可以同时关闭缓存读写。
+
+仅缓存 SDK 在 `data/` 下生成的数据文件中不超过 8 MiB 的单个读取范围。每个缓存条目由数据集 URI、版本、存储选项、对象路径和精确的字节范围标识。本地文件、清单和索引不使用此缓存。缓存未命中或读取出错时，扫描会回退到对象存储。
+
+可以在 Query Profile 中查看 `DataCacheReadBytes`、`DataCacheMissBytes`、`DataCacheWriteBytes` 和 `DataCacheWriteFailBytes`。启用异步填充时，写入字节数按缓存已接收的请求统计。
+
 ## 部署
 
 Lance **默认关闭**。请在受支持的 Linux 主机上构建并部署启用了 Lance 的 FE 和 BE/CN 安装包：

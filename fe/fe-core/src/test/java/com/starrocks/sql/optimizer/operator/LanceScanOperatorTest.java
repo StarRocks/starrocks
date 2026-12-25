@@ -17,7 +17,10 @@ package com.starrocks.sql.optimizer.operator;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.LanceTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.StmtExecutor;
+import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.LogicalPlanPrinter;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -32,6 +35,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.rule.implementation.LanceScanImplementationRule;
 import com.starrocks.sql.optimizer.rule.transformation.PruneScanColumnRule;
+import com.starrocks.sql.optimizer.rule.tree.DataCachePopulateRewriteRule;
 import com.starrocks.sql.optimizer.task.TaskContext;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.IntegerType;
@@ -51,6 +55,36 @@ public class LanceScanOperatorTest {
     private static LanceTable newLanceTable() {
         List<Column> schema = List.of(new Column("c1", IntegerType.INT));
         return new LanceTable(1L, "lance", schema, "file:///tmp/lance");
+    }
+
+    @Test
+    public void testDataCachePopulateMode() {
+        ConnectContext context = mock(ConnectContext.class);
+        StmtExecutor executor = mock(StmtExecutor.class);
+        when(context.getExecutor()).thenReturn(executor);
+        when(executor.getParsedStmt()).thenReturn(mock(QueryStatement.class));
+        SessionVariable session = new SessionVariable();
+        when(context.getSessionVariable()).thenReturn(session);
+        DataCachePopulateRewriteRule rule = new DataCachePopulateRewriteRule(context);
+        Column id = new Column("id", IntegerType.INT);
+        Column value = new Column("value", IntegerType.INT);
+        LanceTable table = new LanceTable(1L, "vectors", List.of(id, value), "s3://bucket/vectors.lance");
+        ColumnRefOperator idRef = new ColumnRefOperator(1, IntegerType.INT, "id", true);
+        PhysicalLanceScanOperator scan = new PhysicalLanceScanOperator(new LogicalLanceScanOperator(
+                table, Map.of(idRef, id), Map.of(id, idRef), -1, null));
+        OptExpression plan = OptExpression.create(scan);
+        session.setEnableScanDataCache(false);
+        rule.rewrite(plan, null);
+        Assertions.assertNull(scan.getDataCacheOptions());
+        session.setEnableScanDataCache(true);
+        for (String mode : List.of("auto", "never", "always")) {
+            session.setDataCachePopulateMode(mode);
+            rule.rewrite(plan, null);
+            Assertions.assertEquals(!mode.equals("never"), scan.getDataCacheOptions().isEnablePopulate());
+        }
+        session.setEnablePopulateDataCache(false);
+        rule.rewrite(plan, null);
+        Assertions.assertFalse(scan.getDataCacheOptions().isEnablePopulate());
     }
 
     @Test

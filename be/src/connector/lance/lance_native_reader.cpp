@@ -363,9 +363,23 @@ Status LanceNativeReader::_open_reader(const std::string& dataset_uri, const TCl
     const auto* table = dynamic_cast<const LanceTableDescriptor*>(_tuple->table_desc());
     const int64_t version = table == nullptr ? 0 : table->lance_dataset_version();
     if (version < 0) return Status::InvalidArgument("Invalid Lance dataset version");
-    int result = sr_lance_reader_open(to_lance_string(dataset_uri), version, fields.data(), fields.size(),
+    int result;
+#ifdef SR_LANCE_HAS_SCAN_OPTIONS
+    if (_data_cache && version > 0) {
+        auto callbacks = _data_cache->callbacks();
+        SrLanceScanOptions options{};
+        options.struct_size = sizeof(options);
+        options.cache = &callbacks;
+        result = sr_lance_reader_open_with_options(to_lance_string(dataset_uri), version, &options, fields.data(),
+                                                   fields.size(), _max_chunk_size, cloud.cloud_type, properties.data(),
+                                                   properties.size(), {is_cancelled, _state}, &_reader, &error);
+    } else
+#endif
+    {
+        result = sr_lance_reader_open(to_lance_string(dataset_uri), version, fields.data(), fields.size(),
                                       _max_chunk_size, cloud.cloud_type, properties.data(), properties.size(),
                                       {is_cancelled, _state}, &_reader, &error);
+    }
     if (_state->is_cancelled()) {
         sr_lance_free_error(error);
         return Status::Cancelled("Lance scan cancelled");
