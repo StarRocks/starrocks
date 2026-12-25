@@ -337,9 +337,10 @@ public class JDBCMetaCacheNullLoadTest {
                 try {
                     for (int i = 0; i < concurrency; i++) {
                         futures.add(executor.submit(() -> {
+                            ConnectContext ctx = new ConnectContext();
                             ready.countDown();
                             start.await();
-                            return metadata.getDb(new ConnectContext(), "test_db");
+                            return metadata.getDb(ctx, "test_db");
                         }));
                     }
                     Assertions.assertTrue(ready.await(5, TimeUnit.SECONDS));
