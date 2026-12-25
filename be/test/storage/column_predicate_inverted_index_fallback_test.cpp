@@ -205,7 +205,7 @@ TEST_F(InvertedIndexFallbackPredicateTest, inherits_wrapped_attributes) {
     EXPECT_EQ(7u, pred.column_id());
 }
 
-// Calling seek_inverted_index on a fallback wrapper is a programming error:
+// Reading the index for a fallback wrapper is a programming error:
 // fallback predicates already carry their pre-loaded segment bitmap.
 TEST_F(InvertedIndexFallbackPredicateTest, seek_inverted_index_is_rejected) {
     std::unique_ptr<ColumnExprPredicate> wrapped(make_wrapped());
@@ -214,7 +214,7 @@ TEST_F(InvertedIndexFallbackPredicateTest, seek_inverted_index_is_rejected) {
     InvertedIndexFallbackPredicate pred(wrapped.get(), std::move(bitmap), &rowids);
 
     roaring::Roaring out;
-    auto st = pred.seek_inverted_index("c0", /*iterator=*/nullptr, &out);
+    auto st = pred.narrow_by_inverted_index("c0", /*iterator=*/nullptr, &out).status();
     EXPECT_FALSE(st.ok());
     EXPECT_TRUE(st.is_internal_error());
 }

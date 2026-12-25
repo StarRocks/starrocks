@@ -54,11 +54,53 @@ struct PersistentIndexTestParam {
 
 class PersistentIndexTest : public testing::TestWithParam<PersistentIndexTestParam> {
 public:
-    virtual ~PersistentIndexTest() {}
+    ~PersistentIndexTest() override {
+        config::enable_parallel_get_and_bf = _enable_parallel_get_and_bf;
+        config::enable_pindex_compression = _enable_pindex_compression;
+        config::enable_pindex_filter = _enable_pindex_filter;
+        config::enable_pindex_minor_compaction = _enable_pindex_minor_compaction;
+        config::enable_pindex_read_by_page = _enable_pindex_read_by_page;
+        config::l0_l1_merge_ratio = _l0_l1_merge_ratio;
+        config::l0_max_file_size = _l0_max_file_size;
+        config::l0_max_mem_usage = _l0_max_mem_usage;
+        config::l0_min_mem_usage = _l0_min_mem_usage;
+        config::l0_snapshot_size = _l0_snapshot_size;
+        config::max_allow_pindex_l2_num = _max_allow_pindex_l2_num;
+        config::max_tmp_l1_num = _max_tmp_l1_num;
+        config::pindex_major_compaction_limit_per_disk = _pindex_major_compaction_limit_per_disk;
+        config::pindex_major_compaction_schedule_interval_seconds = _pindex_major_compaction_schedule_interval_seconds;
+        config::skip_pindex_l1_l2_check_in_insert = _skip_pindex_l1_l2_check_in_insert;
+        write_pindex_bf = _write_pindex_bf;
+    }
+
     void SetUp() override {
         config::enable_pindex_compression = GetParam().enable_pindex_compression;
         config::enable_pindex_read_by_page = GetParam().enable_pindex_read_by_page;
     }
+
+private:
+    // Snapshot before SetUp, including settings overridden only by individual cases.
+    const decltype(config::enable_parallel_get_and_bf) _enable_parallel_get_and_bf = config::enable_parallel_get_and_bf;
+    const decltype(config::enable_pindex_compression) _enable_pindex_compression = config::enable_pindex_compression;
+    const decltype(config::enable_pindex_filter) _enable_pindex_filter = config::enable_pindex_filter;
+    const decltype(config::enable_pindex_minor_compaction) _enable_pindex_minor_compaction =
+            config::enable_pindex_minor_compaction;
+    const decltype(config::enable_pindex_read_by_page) _enable_pindex_read_by_page = config::enable_pindex_read_by_page;
+    const decltype(config::l0_l1_merge_ratio) _l0_l1_merge_ratio = config::l0_l1_merge_ratio;
+    const decltype(config::l0_max_file_size) _l0_max_file_size = config::l0_max_file_size;
+    const decltype(config::l0_max_mem_usage) _l0_max_mem_usage = config::l0_max_mem_usage;
+    const decltype(config::l0_min_mem_usage) _l0_min_mem_usage = config::l0_min_mem_usage;
+    const decltype(config::l0_snapshot_size) _l0_snapshot_size = config::l0_snapshot_size;
+    const decltype(config::max_allow_pindex_l2_num) _max_allow_pindex_l2_num = config::max_allow_pindex_l2_num;
+    const decltype(config::max_tmp_l1_num) _max_tmp_l1_num = config::max_tmp_l1_num;
+    const decltype(config::pindex_major_compaction_limit_per_disk) _pindex_major_compaction_limit_per_disk =
+            config::pindex_major_compaction_limit_per_disk;
+    const decltype(config::pindex_major_compaction_schedule_interval_seconds)
+            _pindex_major_compaction_schedule_interval_seconds =
+                    config::pindex_major_compaction_schedule_interval_seconds;
+    const decltype(config::skip_pindex_l1_l2_check_in_insert) _skip_pindex_l1_l2_check_in_insert =
+            config::skip_pindex_l1_l2_check_in_insert;
+    const decltype(write_pindex_bf) _write_pindex_bf = write_pindex_bf;
 };
 
 TEST_P(PersistentIndexTest, test_fixlen_mutable_index) {
@@ -1076,8 +1118,14 @@ TEST_P(PersistentIndexTest, test_l0_min_memory_usage) {
 
     auto manager = StorageEngine::instance()->update_manager();
     // set memory tracker limit
-    manager->mem_tracker()->set_limit(1);
-    manager->mem_tracker()->consume(2);
+    auto* tracker = manager->mem_tracker();
+    const auto saved_limit = tracker->limit();
+    tracker->set_limit(1);
+    tracker->consume(2);
+    DeferOp restore_memory([&] {
+        tracker->release(2);
+        tracker->set_limit(saved_limit);
+    });
 
     EditVersion version(0, 0);
     index_meta.set_key_size(0);
@@ -1112,7 +1160,6 @@ TEST_P(PersistentIndexTest, test_l0_min_memory_usage) {
     }
     config::l0_min_mem_usage = old_l0_min_mem_usage;
     config::l0_max_mem_usage = old_l0_max_mem_usage;
-    manager->mem_tracker()->set_limit(-1);
     write_pindex_bf = true;
 
     ASSERT_TRUE(fs::remove_all(kPersistentIndexDir).ok());
@@ -2023,37 +2070,41 @@ void build_persistent_index_from_tablet(size_t N) {
 TEST_P(PersistentIndexTest, test_build_from_tablet_snapshot) {
     auto manager = StorageEngine::instance()->update_manager();
     config::l0_max_mem_usage = 104857600;
+    const auto saved_limit = manager->mem_tracker()->limit();
+    DeferOp restore_limit([&] { manager->mem_tracker()->set_limit(saved_limit); });
     manager->mem_tracker()->set_limit(-1);
     // dump snapshot
     build_persistent_index_from_tablet(1000);
-    config::l0_max_mem_usage = 104857600;
 }
 
 TEST_P(PersistentIndexTest, test_build_from_tablet_wal) {
     auto manager = StorageEngine::instance()->update_manager();
     config::l0_max_mem_usage = 104857600;
+    const auto saved_limit = manager->mem_tracker()->limit();
+    DeferOp restore_limit([&] { manager->mem_tracker()->set_limit(saved_limit); });
     manager->mem_tracker()->set_limit(-1);
     // write wal
     build_persistent_index_from_tablet(250000);
-    config::l0_max_mem_usage = 104857600;
 }
 
 TEST_P(PersistentIndexTest, test_build_from_tablet_flush) {
     auto manager = StorageEngine::instance()->update_manager();
+    const auto saved_limit = manager->mem_tracker()->limit();
+    DeferOp restore_limit([&] { manager->mem_tracker()->set_limit(saved_limit); });
     manager->mem_tracker()->set_limit(-1);
     // flush l1
     config::l0_max_mem_usage = 100000;
     build_persistent_index_from_tablet(100000);
-    config::l0_max_mem_usage = 104857600;
 }
 
 TEST_P(PersistentIndexTest, test_build_from_tablet_flush_advance) {
     auto manager = StorageEngine::instance()->update_manager();
+    const auto saved_limit = manager->mem_tracker()->limit();
+    DeferOp restore_limit([&] { manager->mem_tracker()->set_limit(saved_limit); });
     manager->mem_tracker()->set_limit(-1);
     // flush one tmp l1
     config::l0_max_mem_usage = 50000;
     build_persistent_index_from_tablet(100000);
-    config::l0_max_mem_usage = 104857600;
 }
 
 TEST_P(PersistentIndexTest, test_load_from_tablet_mem_error) {

@@ -55,7 +55,11 @@
 namespace starrocks {
 
 class RowsetUpdateStateTest : public ::testing::Test {
+    const bool _encryption_enabled = config::enable_transparent_data_encryption;
+
 public:
+    ~RowsetUpdateStateTest() override { config::enable_transparent_data_encryption = _encryption_enabled; }
+
     void SetUp() override {
         config::enable_transparent_data_encryption = true;
         // add encryption keys
@@ -76,7 +80,6 @@ public:
     }
 
     void TearDown() override {
-        config::enable_transparent_data_encryption = false;
         if (_tablet) {
             StorageEngine::instance()->tablet_manager()->drop_tablet(_tablet->tablet_id());
             _tablet.reset();

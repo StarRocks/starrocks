@@ -32,7 +32,7 @@ permissions:
 jobs:
   ai-analyze:
     name: AI ANALYSIS
-    runs-on: [self-hosted, ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["self-hosted","ubuntu","ai"]') }}
     env:
       BRANCH:     ${{ inputs.branch || 'main' }}
       CASE_TYPES: ${{ inputs.case_types || 'all' }}

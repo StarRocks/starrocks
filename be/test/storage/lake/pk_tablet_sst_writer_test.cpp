@@ -57,6 +57,7 @@
 #include "storage/lake/transactions.h"
 #include "storage/lake/txn_log.h"
 #include "storage/lake/vacuum_full.h"
+#include "storage/lake/vacuum_test_util.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/storage_engine.h"
@@ -441,6 +442,16 @@ TEST_F(PkTabletSSTWriterTest, test_full_vacuum_reclaims_sst_of_cancelled_load) {
         ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(index_sst_path));
         ASSERT_OK(wf->append("index sstable"));
         ASSERT_OK(wf->close());
+    }
+
+    // Only transaction IDs should distinguish active, abandoned and index-owned files.
+    ASSERT_NO_FATAL_FAILURE(set_vacuum_test_file_mtime(index_sst_path));
+    for (const auto& sst : txn_log->op_write().ssts()) {
+        ASSERT_NO_FATAL_FAILURE(set_vacuum_test_file_mtime(_tablet_mgr->sst_location(tablet_id, sst.name())));
+    }
+    for (const auto& segment : txn_log->op_write().rowset().segment_metas()) {
+        ASSERT_NO_FATAL_FAILURE(
+                set_vacuum_test_file_mtime(_tablet_mgr->segment_location(tablet_id, segment.filename())));
     }
 
     auto full_vacuum = [&](int64_t min_active_txn_id) {

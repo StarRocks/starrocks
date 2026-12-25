@@ -1703,6 +1703,15 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             OptExpression optExpression = context.getOptExpression();
             SessionVariable sessionVariable = ConnectContext.get().getSessionVariable();
 
+            if (eqOnPredicates.size() > 1 && sessionVariable.isUseCorrelatedJoinEstimate() &&
+                    sessionVariable.isUseCompositeNdvJoinEstimate()) {
+                // Uses the children's own statistics, not the borrowed ones: a key unknown on either side gets no cap.
+                double cap = estimateRowCountByCompositeNdv(leftStatistics, rightStatistics, eqOnPredicates);
+                if (cap < innerJoinStats.getOutputRowCount()) {
+                    innerJoinStats = innerJoinStats.withOutputRowCount(cap);
+                }
+            }
+
             if (optExpression != null && sessionVariable.isEnableUKFKOpt()) {
                 UKFKConstraintsCollector.collectColumnConstraints(optExpression);
                 UKFKConstraints constraints = optExpression.getConstraints();
@@ -2435,6 +2444,58 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             return statistics;
         }
         return bestDrivingStats.withOutputRowCount(bestRowCount);
+    }
+
+    // Inner join rows when the equi-join keys of each side are taken as one composite key:
+    //     L * R / max(ndv(left keys), ndv(right keys))
+    // The composite NDV of a side is the product of its distinct key columns' NDVs, but never more than its rows, nor
+    // than the combined NDV collected for exactly these columns (e.g. tenant id and store id, where the store alone
+    // decides the tenant).
+    // That limit is what keeps correlated keys (e.g. order id and item id) from being under-estimated by orders of
+    // magnitude, as multiplying the selectivities of the keys would do. The driving predicate estimate above applies
+    // only a constant factor per additional key, so it is far too high when no single key is selective.
+    // Returns infinity (no cap) when a key is not a plain column or has unknown statistics on either side, or is
+    // compared with <=>: rows with NULL keys match each other, which the NDVs do not tell.
+    private static double estimateRowCountByCompositeNdv(Statistics left, Statistics right,
+                                                         List<BinaryPredicateOperator> eqOnPredicates) {
+        // A column may be equated to several columns of the other side: count it once.
+        Set<ColumnRefOperator> leftKeys = new HashSet<>();
+        Set<ColumnRefOperator> rightKeys = new HashSet<>();
+        ColumnRefSet leftColumns = left.getUsedColumns();
+        for (BinaryPredicateOperator predicate : eqOnPredicates) {
+            if (predicate.getBinaryType() == BinaryType.EQ_FOR_NULL ||
+                    !predicate.getChild(0).isColumnRef() || !predicate.getChild(1).isColumnRef()) {
+                return Double.POSITIVE_INFINITY;
+            }
+            ColumnRefOperator first = (ColumnRefOperator) predicate.getChild(0);
+            ColumnRefOperator second = (ColumnRefOperator) predicate.getChild(1);
+            boolean firstIsLeft = leftColumns.contains(first);
+            leftKeys.add(firstIsLeft ? first : second);
+            rightKeys.add(firstIsLeft ? second : first);
+        }
+        double leftNdv = compositeNdv(left, leftKeys);
+        double rightNdv = compositeNdv(right, rightKeys);
+        if (Double.isNaN(leftNdv) || Double.isNaN(rightNdv)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        return Math.max(1, left.getOutputRowCount() * right.getOutputRowCount() / Math.max(leftNdv, rightNdv));
+    }
+
+    // NaN when a column has unknown statistics.
+    private static double compositeNdv(Statistics statistics, Set<ColumnRefOperator> columns) {
+        double ndv = 1;
+        for (ColumnRefOperator column : columns) {
+            ColumnStatistic columnStatistic = statistics.getColumnStatistic(column);
+            if (columnStatistic.isUnknown()) {
+                return Double.NaN;
+            }
+            ndv *= Math.max(1, columnStatistic.getDistinctValuesCount());
+        }
+        MultiColumnCombinedStats combinedStats = statistics.getMultiColumnCombinedStats().get(columns);
+        if (combinedStats != null && combinedStats.getNdv() > 0) {
+            ndv = Math.min(ndv, combinedStats.getNdv());
+        }
+        return Math.max(1, Math.min(ndv, statistics.getOutputRowCount()));
     }
 
     private double getPredicateSelectivity(PredicateOperator predicateOperator, Statistics statistics) {
