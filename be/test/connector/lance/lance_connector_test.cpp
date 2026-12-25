@@ -24,6 +24,7 @@
 #include "column/fixed_length_column.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/query/fragment_runtime_state.h"
+#include "connector/lance/lance_lookup_context.h"
 #include "connector/lance/lance_native_reader.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors_ext.h"
@@ -799,6 +800,16 @@ TEST_F(LanceConnectorTest, NativeReaderUsesDescriptorVersionWithoutLatestFallbac
             EXPECT_FALSE(status.ok());
         }
     }
+}
+
+TEST_F(LanceConnectorTest, MissingLookupContextDoesNotAssertOrRegisterScan) {
+    GlobalLateMaterilizationContextMgr manager;
+    LanceLookupContext lookup{LanceLookupContext::Take{}};
+    EXPECT_EQ(nullptr, manager.find_ctx(7));
+    ASSERT_EQ(&lookup, manager.get_or_create_ctx(7, [&]() { return &lookup; }));
+    EXPECT_EQ(nullptr, manager.find_ctx(8));
+    EXPECT_EQ(&lookup, manager.find_ctx(7));
+    EXPECT_EQ(&lookup, manager.get_ctx(7));
 }
 
 TEST_F(LanceConnectorTest, LookupRequiresPinnedSnapshotAndReaderSupport) {

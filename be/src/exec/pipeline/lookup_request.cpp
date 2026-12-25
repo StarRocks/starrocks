@@ -656,6 +656,9 @@ Status LanceLookUpTask::process(RuntimeState* state, const ChunkPtr& request_chu
     }
     const auto row_slot = _ctx->fetch_ref_slot_ids.front();
     const auto* desc = state->desc_tbl().get_slot_descriptor(row_slot);
+    if (!request_chunk || !request_chunk->is_slot_exist(row_slot)) {
+        return Status::InvalidArgument("Missing Lance row ID column");
+    }
     const auto& column = request_chunk->get_column_by_slot_id(row_slot);
     if (!desc || desc->type().type != TYPE_DECIMAL128 || column->has_null()) {
         return Status::InvalidArgument("Invalid Lance row ID column");
@@ -669,13 +672,17 @@ Status LanceLookUpTask::process(RuntimeState* state, const ChunkPtr& request_chu
         }
         ids.emplace_back(static_cast<uint64_t>(id));
     }
-    auto* manager = state->query_runtime_state()->global_late_materialization_ctx_mgr();
-    const auto* lookup = dynamic_cast<const LanceLookupContext*>(manager->get_ctx(_ctx->scan_id));
+    auto* query = state->query_runtime_state();
+    auto* manager = query ? query->global_late_materialization_ctx_mgr() : nullptr;
+    const auto* lookup = manager ? dynamic_cast<const LanceLookupContext*>(manager->find_ctx(_ctx->scan_id)) : nullptr;
     if (!lookup) {
         return Status::InternalError("Missing Lance lookup context");
     }
     std::vector<SlotDescriptor*> slots;
     const auto* tuple = state->desc_tbl().get_tuple_descriptor(_ctx->request_tuple_id);
+    if (!tuple) {
+        return Status::InvalidArgument("Missing Lance lookup tuple");
+    }
     for (auto* slot : tuple->slots()) {
         if (slot->id() != _ctx->lookup_ref_slot_ids.front()) slots.emplace_back(slot);
     }
@@ -685,7 +692,7 @@ Status LanceLookUpTask::process(RuntimeState* state, const ChunkPtr& request_chu
         SCOPED_TIMER(_ctx->parent->_get_data_from_storage_timer);
         ASSIGN_OR_RETURN(result, lookup->take(state, ids, slots));
     }
-    if (result->num_rows() != ids.size()) {
+    if (!result || result->num_rows() != ids.size()) {
         return Status::InternalError("Unexpected number of rows from Lance lookup");
     }
     SCOPED_TIMER(_ctx->parent->_fill_response_timer);

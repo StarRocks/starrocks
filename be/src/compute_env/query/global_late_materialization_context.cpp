@@ -18,13 +18,18 @@
 
 namespace starrocks {
 
-GlobalLateMaterilizationContext* GlobalLateMaterilizationContextMgr::get_ctx(int64_t scan_node_id) const {
+GlobalLateMaterilizationContext* GlobalLateMaterilizationContextMgr::find_ctx(int64_t scan_node_id) const {
     // Read the value inside the map's read lock. Returning `_ctx_map.at()` would deref a slot
     // reference after the lock is released, racing with a concurrent lazy_emplace()/resize()
     // that frees the slot array (heap-use-after-free).
     GlobalLateMaterilizationContext* ctx = nullptr;
-    [[maybe_unused]] bool found = _ctx_map.if_contains(scan_node_id, [&](const auto& value) { ctx = value; });
-    DCHECK(found);
+    _ctx_map.if_contains(scan_node_id, [&](const auto& value) { ctx = value; });
+    return ctx;
+}
+
+GlobalLateMaterilizationContext* GlobalLateMaterilizationContextMgr::get_ctx(int64_t scan_node_id) const {
+    auto* ctx = find_ctx(scan_node_id);
+    DCHECK(ctx != nullptr);
     return ctx;
 }
 
