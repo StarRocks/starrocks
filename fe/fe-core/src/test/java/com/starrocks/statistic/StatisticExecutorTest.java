@@ -180,6 +180,8 @@ public class StatisticExecutorTest extends PlanTestBase {
 
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
         OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("test", "stats_ann");
+        // The name the plan gives the distance column is the one the loader skips.
+        Assertions.assertTrue(StatisticExecutor.isSyntheticVectorColumn(table, synthetic));
         Assertions.assertDoesNotThrow(() -> new StatisticExecutor().queryStatisticSync(
                 connectContext, db.getId(), table.getId(), List.of("id", synthetic)));
     }
