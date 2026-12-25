@@ -16,6 +16,9 @@ package com.starrocks.planner;
 
 import com.google.common.base.MoreObjects;
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.connector.lance.LanceScalarIndexSelector;
+import com.starrocks.connector.lance.ScalarOperatorToLanceSql;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.plan.HDFSScanNodePredicates;
 import com.starrocks.thrift.TConnectorScanNode;
@@ -36,12 +39,17 @@ import org.apache.logging.log4j.Logger;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 public class LanceScanNode extends ScanNode {
     private static final Logger LOG = LogManager.getLogger(LanceScanNode.class);
     private final LanceTable lanceTable;
     private final HDFSScanNodePredicates scanNodePredicates = new HDFSScanNodePredicates();
     private final List<TScanRangeLocations> scanRangeLocationsList = new ArrayList<>();
+    private String lanceFilter;
+    private String groupingIndex;
+    private int uncoveredFragments;
     private boolean incrementalRangeConsumed;
 
     public LanceScanNode(PlanNodeId id, TupleDescriptor desc, String planNodeName) {
@@ -51,6 +59,10 @@ public class LanceScanNode extends ScanNode {
 
     public LanceTable getLanceTable() {
         return lanceTable;
+    }
+
+    public void setLanceFilter(String lanceFilter) {
+        this.lanceFilter = lanceFilter;
     }
 
     public HDFSScanNodePredicates getScanNodePredicates() {
@@ -87,18 +99,50 @@ public class LanceScanNode extends ScanNode {
     }
 
     public void setupScanRangeLocations(int maxFragments) {
+        setupScanRangeLocations(maxFragments, Optional.empty());
+    }
+
+    public void setupScanRangeLocations(SessionVariable session,
+                                        Optional<ScalarOperatorToLanceSql.Translation> translation) {
+        setLanceFilter(translation.map(ScalarOperatorToLanceSql.Translation::filter).orElse(null));
+        int maxFragments = session.getLanceScanRangeMaxFragments();
+        Optional<LanceScalarIndexSelector.Grouping> grouping = Optional.empty();
+        if (maxFragments > 1 && session.preferLanceScalarIndexSegments()) {
+            grouping = LanceScalarIndexSelector.select(lanceTable,
+                    translation.map(ScalarOperatorToLanceSql.Translation::indexCandidates).orElse(Map.of()),
+                    session.getLanceScalarScanRangeIndexColumn());
+        }
+        setupScanRangeLocations(maxFragments, grouping);
+    }
+
+    private void setupScanRangeLocations(int maxFragments, Optional<LanceScalarIndexSelector.Grouping> grouping) {
         if (maxFragments < 1) {
             throw new IllegalArgumentException("Lance scan range must allow at least one fragment");
         }
         incrementalRangeConsumed = false;
         scanRangeLocationsList.clear();
+        groupingIndex = null;
+        uncoveredFragments = 0;
         // Only a legacy metadata extension can omit the fragment list. A known empty snapshot
         // has no ranges. All ranges share the version and URI in the table descriptor.
         if (!lanceTable.hasFragmentMetadata()) {
             addScanRange(List.of());
             return;
         }
-        List<Long> ids = lanceTable.getFragmentIds();
+        if (grouping.isPresent()) {
+            var layout = grouping.get();
+            groupingIndex = layout.index();
+            uncoveredFragments = layout.uncovered().size();
+            for (List<Long> segment : layout.segments()) {
+                addFragmentRanges(segment, maxFragments);
+            }
+            addFragmentRanges(layout.uncovered(), maxFragments);
+        } else {
+            addFragmentRanges(lanceTable.getFragmentIds(), maxFragments);
+        }
+    }
+
+    private void addFragmentRanges(List<Long> ids, int maxFragments) {
         for (int start = 0; start < ids.size();) {
             int end = start + Math.min(maxFragments, ids.size() - start);
             addScanRange(ids.subList(start, end));
@@ -141,6 +185,10 @@ public class LanceScanNode extends ScanNode {
         if (lanceTable.hasFragmentMetadata()) {
             output.append(prefix).append("Lance fragments: ").append(lanceTable.getFragmentIds().size()).append("\n");
             output.append(prefix).append("Lance scan ranges: ").append(scanRangeLocationsList.size()).append("\n");
+            if (groupingIndex != null) {
+                output.append(prefix).append("Lance grouping index: ").append(groupingIndex).append("\n");
+                output.append(prefix).append("Lance uncovered fragments: ").append(uncoveredFragments).append("\n");
+            }
         }
 
         if (null != sortColumn) {
@@ -149,6 +197,9 @@ public class LanceScanNode extends ScanNode {
         appendExplainPredicates(output, prefix);
         appendExplainStatistics(output, prefix, detailLevel);
         if (detailLevel == TExplainLevel.VERBOSE) {
+            if (lanceFilter != null) {
+                output.append(prefix).append("LANCE FILTER: requested\n");
+            }
             appendExplainPrunedTypes(output, prefix);
         }
 
@@ -200,6 +251,9 @@ public class LanceScanNode extends ScanNode {
 
         String sqlPredicates = getExplainString(conjuncts);
         msg.hdfs_scan_node.setSql_predicates(sqlPredicates);
+        if (lanceFilter != null) {
+            tHdfsScanNode.setLance_filter(lanceFilter);
+        }
 
         if (lanceTable != null) {
             msg.hdfs_scan_node.setTable_name(lanceTable.getName());
@@ -207,8 +261,7 @@ public class LanceScanNode extends ScanNode {
 
         HdfsScanNode.setScanOptimizeOptionToThrift(tHdfsScanNode, this);
         tHdfsScanNode.setCloud_configuration(lanceTable.getCloudConfiguration());
-        // PlanNode.treeToThrift is the single source of scan predicates. Lance evaluates them
-        // on decoded chunks and does not use Hive partition or min/max predicate channels.
+        // PlanNode.treeToThrift still sends every conjunct for evaluation on decoded chunks.
 
         setConnectorCatalogType(msg);
     }

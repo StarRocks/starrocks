@@ -333,7 +333,8 @@ LanceNativeReader::~LanceNativeReader() {
 }
 
 Status LanceNativeReader::open(RuntimeState* state, const TupleDescriptor* tuple, const std::string& uri,
-                               const TCloudConfiguration& cloud, const std::vector<uint64_t>& fragment_ids) {
+                               const TCloudConfiguration& cloud, const std::vector<uint64_t>& fragment_ids,
+                               std::string_view filter) {
     close();
     RETURN_IF_CANCELLED(state);
     _tuple = tuple;
@@ -342,7 +343,7 @@ Status LanceNativeReader::open(RuntimeState* state, const TupleDescriptor* tuple
     _max_chunk_size = state->chunk_size();
     _init_read_fields();
     if (_field_names.empty()) return Status::NotSupported("Lance scan requires a materialized slot");
-    return _open_reader(uri, cloud, fragment_ids);
+    return _open_reader(uri, cloud, fragment_ids, filter);
 }
 
 void LanceNativeReader::_init_read_fields() {
@@ -352,7 +353,8 @@ void LanceNativeReader::_init_read_fields() {
 }
 
 Status LanceNativeReader::_open_reader(const std::string& dataset_uri, const TCloudConfiguration& cloud,
-                                       const std::vector<uint64_t>& fragment_ids) {
+                                       const std::vector<uint64_t>& fragment_ids,
+                                       [[maybe_unused]] std::string_view filter) {
     std::vector<SrLanceString> fields;
     fields.reserve(_field_names.size());
     for (const auto& name : _field_names) fields.emplace_back(to_lance_string(name));
@@ -365,6 +367,18 @@ Status LanceNativeReader::_open_reader(const std::string& dataset_uri, const TCl
     const int64_t version = table == nullptr ? 0 : table->lance_dataset_version();
     if (version < 0) return Status::InvalidArgument("Invalid Lance dataset version");
     int result;
+#ifdef SR_LANCE_HAS_SCAN_OPTIONS
+    if (!fragment_ids.empty() || (version > 0 && !filter.empty())) {
+        SrLanceScanOptions options{};
+        options.struct_size = sizeof(options);
+        options.fragment_ids = fragment_ids.empty() ? nullptr : fragment_ids.data();
+        options.fragment_count = fragment_ids.size();
+        options.filter = to_lance_string(filter);
+        result = sr_lance_reader_open_with_options(to_lance_string(dataset_uri), version, &options, fields.data(),
+                                                   fields.size(), _max_chunk_size, cloud.cloud_type, properties.data(),
+                                                   properties.size(), {is_cancelled, _state}, &_reader, &error);
+    } else
+#else
     if (!fragment_ids.empty()) {
 #ifdef SR_LANCE_HAS_FRAGMENT_SCAN
         // The native reader rejects duplicate or missing IDs against this pinned manifest.
@@ -375,7 +389,9 @@ Status LanceNativeReader::_open_reader(const std::string& dataset_uri, const TCl
 #else
         return Status::NotSupported("Lance fragment scans require a fragment-aware native reader");
 #endif
-    } else {
+    } else
+#endif
+    {
         result = sr_lance_reader_open(to_lance_string(dataset_uri), version, fields.data(), fields.size(),
                                       _max_chunk_size, cloud.cloud_type, properties.data(), properties.size(),
                                       {is_cancelled, _state}, &_reader, &error);

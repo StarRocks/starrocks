@@ -74,7 +74,6 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 - By default, the FE creates one scan range per fragment in the selected dataset version. StarRocks distributes the ranges across eligible BEs or CNs. An empty dataset produces no ranges.
 - To reduce reader startup costs for many small fragments, set the positive integer session variable `lance_scan_range_max_fragments`. The default is `1`. For example, `SET lance_scan_range_max_fragments = 4;` groups ten fragments into three ranges of four, four, and two. Use a value greater than `1` only after all eligible BEs and CNs support grouped ranges. Older readers reject multi-fragment ranges.
 - Compare `Lance fragments` and `Lance scan ranges` in `EXPLAIN` with the workers that read rows in the query profile. Each range runs on one worker, so larger groups can reduce parallelism.
-- StarRocks evaluates SQL predicates on decoded rows. Predicate pushdown into Lance is not supported.
 - Column pruning reads the projected columns and columns required by predicates. `COUNT(*)` retains a scalar column when available.
 - Arrow large strings and large binary values are supported. Their types are inferred from the dataset schema. Unsigned integers widen without overflow: `uint8` → `SMALLINT`, `uint16` → `INT`, `uint32` → `BIGINT`, and `uint64` → `DECIMAL(20,0)`.
 - With `enable_decimal_v3=false`, decimal schemas must fit DecimalV2: at most 18 integer digits and 9 fractional digits. Larger schemas, including `uint64`, are rejected before scanning; use DecimalV3 to preserve their full range.
@@ -82,6 +81,27 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 - The catalog is read-only. For local file URIs, the FE and every eligible BE or CN must be able to access the same files at the same path.
 
 A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. Later queries discover fresh versions.
+
+### Predicate pushdown
+
+For a pinned dataset version, StarRocks can ask Lance to filter rows before decoding them. For example, in `WHERE id > 10 AND label LIKE 'a%'`, Lance can apply `id > 10` when `id` is an `INT`. StarRocks checks both conditions on the returned rows before applying `LIMIT`.
+
+Eligible predicates include `IS NULL` and `IS NOT NULL` on top-level scalar columns, comparisons with Boolean or integer constants of the same type, and `IN` or `NOT IN` lists of up to 256 such constants. To accommodate widened unsigned fields, literals for `SMALLINT`, `INT`, and `BIGINT` must fall within 0–255, 0–65535, and 0–4294967295, respectively. Other expressions, including string comparisons, stay in StarRocks.
+
+`EXPLAIN VERBOSE` shows `LANCE FILTER: requested` when the FE sends a filter. Native filtering requires StarRocksLance 0.1.4. With 0.1.3, the BE evaluates the full predicate after decoding.
+
+### Group scan ranges by scalar index segment
+
+With `lance_scalar_scan_range_mode = 'index_segment'` (the default), the FE can group fragments covered by the same scalar index segment. Set `lance_scan_range_max_fragments` above `1` to enable grouping. The default limit of `1` skips index discovery. Each segment respects this limit. Fragments outside the index use ordinary ranges.
+
+```sql
+SET lance_scan_range_max_fragments = 4;
+SELECT id FROM events WHERE id > 10;
+```
+
+The FE considers scalar indexes compatible with pushed equality, range, or `IN` predicates. It prefers the index covering the most estimated rows, breaking ties by name. Set `lance_scalar_scan_range_index_column` to a column name to select its index even without a pushed predicate. The default is an empty string. To skip index discovery, set `lance_scalar_scan_range_mode = 'fragment'`.
+
+`EXPLAIN` shows the grouping index and uncovered fragment count. This describes scheduling. The Lance SDK independently chooses how to execute the filter. If no index has usable coverage, StarRocks uses ordinary fragment grouping.
 
 ## Deployment
 

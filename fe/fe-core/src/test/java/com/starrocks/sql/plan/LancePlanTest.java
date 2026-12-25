@@ -21,6 +21,7 @@ import com.starrocks.catalog.LanceTable;
 import com.starrocks.common.DdlException;
 import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.lance.LanceApiConverter;
+import com.starrocks.connector.lance.LanceIndex;
 import com.starrocks.connector.lance.LanceMetadata;
 import com.starrocks.planner.LanceScanNode;
 import com.starrocks.qe.SessionVariable;
@@ -78,6 +79,11 @@ public class LancePlanTest extends PlanTestBase {
         LanceTable table = new LanceTable(20001, catalogName, "db1", "vectors_table",
                 columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration(), List.of(0L, 2L, 9L));
         metadata.addTable("db1", table);
+        metadata.addTable("db1", new LanceTable(20004, catalogName, "db1", "indexed_rows",
+                columns, "s3://bucket/indexed", 7, metadata.getCloudConfiguration(), List.of(0L, 2L, 3L, 8L, 9L),
+                () -> List.of(new LanceIndex("id_tree", "BTREE", List.of("id"), "",
+                        List.of(new LanceIndex.Segment("a", List.of(3L, 0L, 8L, 55L)),
+                                new LanceIndex.Segment("b", List.of(2L))), 14))));
         metadata.addTable("db1", new LanceTable(20002, catalogName, "db1", "events",
                 columns, "s3://bucket/events", 0, metadata.getCloudConfiguration()));
 
@@ -146,6 +152,34 @@ public class LancePlanTest extends PlanTestBase {
     }
 
     @Test
+    public void testScalarSegmentGroupingKeepsTheResidualAndEveryLiveFragment() throws Exception {
+        String query = "SELECT /*+ SET_VAR(lance_scan_range_max_fragments=2) */ id "
+                + "FROM lance_catalog.db1.indexed_rows WHERE id > 10";
+        assertContains(getFragmentPlan(query), "Lance grouping index: id_tree",
+                "Lance uncovered fragments: 1", "Lance scan ranges: 4");
+        var scan = getExecPlan(query).getScanNodes().get(0);
+        var thrift = scan.treeToThrift().getNodes().get(0);
+        Assertions.assertEquals("`id` > 10", thrift.getHdfs_scan_node().getLance_filter());
+        Assertions.assertEquals(1, thrift.getConjunctsSize());
+        var groups = scan.getScanRangeLocations(0).stream().map(range -> {
+            var ids = ByteBuffer.wrap(range.scan_range.hdfs_scan_range.getLance_split_info()).asLongBuffer();
+            long[] values = new long[ids.remaining()];
+            ids.get(values);
+            return java.util.Arrays.stream(values).boxed().toList();
+        }).toList();
+        Assertions.assertEquals(List.of(List.of(0L, 3L), List.of(8L), List.of(2L), List.of(9L)), groups);
+        String disabled = query.replace("fragments=2", "fragments=2,lance_scalar_scan_range_mode='fragment'");
+        assertContains(getFragmentPlan(disabled), "Lance scan ranges: 3");
+        Assertions.assertFalse(getFragmentPlan(disabled).contains("Lance grouping index"));
+        assertContains(getFragmentPlan(query.replace("fragments=2", "fragments=1")), "Lance scan ranges: 5");
+        String explicit = query.replace("fragments=2", "fragments=2,lance_scalar_scan_range_index_column='ID'")
+                .replace(" WHERE id > 10", "");
+        assertContains(getFragmentPlan(explicit), "Lance grouping index: id_tree");
+        Assertions.assertThrows(DdlException.class, () ->
+                VariableVarConverters.convert(SessionVariable.LANCE_SCALAR_SCAN_RANGE_MODE, "unknown"));
+    }
+
+    @Test
     public void testSelectWithPredicate() throws Exception {
         String sql = "SELECT id, embedding FROM lance_catalog.db1.vectors_table WHERE id > 10";
         String plan = getFragmentPlan(sql);
@@ -163,6 +197,7 @@ public class LancePlanTest extends PlanTestBase {
         Assertions.assertFalse(scan.getDesc().getSlots().get(0).toThrift().isIsNullable());
         TPlanNode thrift = scan.treeToThrift().getNodes().get(0);
         Assertions.assertEquals(1, thrift.getConjunctsSize());
+        Assertions.assertEquals("`id` > 10", thrift.getHdfs_scan_node().getLance_filter());
         Assertions.assertEquals(3, thrift.getLimit());
         Assertions.assertEquals(TCloudType.AWS, thrift.getHdfs_scan_node().getCloud_configuration().getCloud_type());
         Map<String, String> cloud = thrift.getHdfs_scan_node().getCloud_configuration().getCloud_properties();
@@ -170,6 +205,25 @@ public class LancePlanTest extends PlanTestBase {
         Assertions.assertEquals("test-secret", cloud.get("aws.s3.secret_key"));
         Assertions.assertEquals("test-session", cloud.get("aws.s3.session_token"));
         Assertions.assertFalse(getFragmentPlan("SELECT id FROM lance_catalog.db1.vectors_table").contains("test-secret"));
+    }
+
+    @Test
+    public void testLanceFilterNeverReplacesResiduals() throws Exception {
+        String query = "SELECT id FROM lance_catalog.db1.vectors_table WHERE ";
+        String residual = "array_length(embedding) > 2";
+        ExecPlan plan = getExecPlan(query + "id > 10 AND " + residual + " LIMIT 3");
+        TPlanNode thrift = plan.getScanNodes().get(0).treeToThrift().getNodes().get(0);
+        Assertions.assertEquals("`id` > 10", thrift.getHdfs_scan_node().getLance_filter());
+        Assertions.assertEquals(2, thrift.getConjunctsSize());
+        Assertions.assertEquals(3, thrift.getLimit());
+
+        for (String sql : List.of(query + residual, query + "id > 10 OR " + residual,
+                "SELECT id FROM lance_catalog.db1.events WHERE id > 10")) {
+            // Untranslatable predicates and legacy (unpinned) tables rely on StarRocks evaluation.
+            TPlanNode node = getExecPlan(sql).getScanNodes().get(0).treeToThrift().getNodes().get(0);
+            Assertions.assertFalse(node.getHdfs_scan_node().isSetLance_filter());
+            Assertions.assertFalse(node.getConjuncts().isEmpty());
+        }
     }
 
     @Test

@@ -37,11 +37,12 @@ class StubLanceScanner final : public LanceNativeReader {
 public:
     explicit StubLanceScanner(int* close_count) : _close_count(close_count) {}
     Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri, const TCloudConfiguration& cloud,
-                const std::vector<uint64_t>& fragment_ids) override {
+                const std::vector<uint64_t>& fragment_ids, std::string_view filter) override {
         this->tuple = tuple;
         this->uri = uri;
         this->cloud = cloud;
         this->fragment_ids = fragment_ids;
+        this->filter = filter;
         return open_status;
     }
     Status get_next(RuntimeState*, ChunkPtr* chunk) override {
@@ -57,6 +58,7 @@ public:
     std::string uri;
     TCloudConfiguration cloud;
     std::vector<uint64_t> fragment_ids;
+    std::string filter;
     Status open_status;
     Status read_status;
 
@@ -155,6 +157,7 @@ TEST_F(LanceConnectorTest, ProviderAndFullDatasetScan) {
     EXPECT_EQ("abfss://data@account.dfs.core.windows.net/rows.lance", _scanner->uri);
     EXPECT_EQ(TCloudType::DEFAULT, _scanner->cloud.cloud_type);
     EXPECT_TRUE(_scanner->fragment_ids.empty());
+    EXPECT_TRUE(_scanner->filter.empty());
     EXPECT_EQ(_tuple, _scanner->tuple);
     EXPECT_EQ(0, source->num_rows_read());
     EXPECT_EQ(0, source->num_bytes_read());
@@ -843,6 +846,26 @@ TEST_F(LanceConnectorTest, GroupedFragmentRangesPreserveGapsAndRejectInvalidIds)
         source->close(_state.get());
     }
 #else
+    auto source = provider.create_data_source(_range);
+    EXPECT_TRUE(source->open(_state.get()).is_not_supported());
+    source->close(_state.get());
+#endif
+}
+
+TEST_F(LanceConnectorTest, ScalarFilterRespectsGroupedFragments) {
+    SyncPoint::GetInstance()->DisableProcessing();
+    set_lance_table(LANCE_TEST_DATASET, 1);
+    _range.hdfs_scan_range.__set_lance_split_info(std::string(15, '\0') + '\x02');
+    _plan.hdfs_scan_node.__set_lance_filter("`id` IN (1, 3, 5)");
+#ifdef SR_LANCE_HAS_SCAN_OPTIONS
+    // Fragment 1 contains matching row 3 but is outside this scan range.
+    check_native_range({1, 5});
+    _plan.hdfs_scan_node.__set_lance_filter("id = (");
+    check_native_range({0, 1, 4, 5});
+#elif defined(SR_LANCE_HAS_FRAGMENT_SCAN)
+    check_native_range({0, 1, 4, 5});
+#else
+    LanceDataSourceProvider provider(nullptr, _plan);
     auto source = provider.create_data_source(_range);
     EXPECT_TRUE(source->open(_state.get()).is_not_supported());
     source->close(_state.get());
