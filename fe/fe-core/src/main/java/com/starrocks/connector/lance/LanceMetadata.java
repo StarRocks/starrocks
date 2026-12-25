@@ -17,24 +17,26 @@ package com.starrocks.connector.lance;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.LanceTable;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.StatisticsCalcUtils;
 
 import java.net.URI;
 import java.util.ArrayList;
@@ -171,11 +173,41 @@ public class LanceMetadata implements ConnectorMetadata {
         JsonObject description = JsonParser.parseString(directory.describeTable(warehouse, storageOptions, name))
                 .getAsJsonObject();
         List<Column> columns = LanceApiConverter.fromSchema(description.getAsJsonObject("schema"));
-        if (!description.has("version") || description.get("version").getAsLong() <= 0) {
+        long version = readLong(description.get("version"), "dataset version");
+        if (version <= 0) {
             throw new StarRocksConnectorException("Lance metadata must include a positive dataset version");
         }
         return new LanceTable(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalogName, rootDatabase, name,
-                columns, description.get("location").getAsString(), description.get("version").getAsLong(), cloudConfiguration);
+                columns, description.get("location").getAsString(), version, cloudConfiguration,
+                readLongList(description.get("fragmentIds"), "fragment ID"),
+                readLongList(description.get("fragmentRowCounts"), "fragment row count"),
+                new JsonPrimitive(true).equals(description.get("checkedDeletions")));
+    }
+
+    private static List<Long> readLongList(JsonElement values, String field) {
+        if (values == null) {
+            return null;
+        }
+        if (!values.isJsonArray()) {
+            throw new StarRocksConnectorException("Invalid Lance %s list", field);
+        }
+        List<Long> result = new ArrayList<>(values.getAsJsonArray().size());
+        for (JsonElement value : values.getAsJsonArray()) {
+            result.add(readLong(value, field));
+        }
+        return result;
+    }
+
+    private static long readLong(JsonElement value, String field) {
+        if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()) {
+            try {
+                // Gson's getAsLong can silently truncate a fractional or out-of-range ID.
+                return Long.parseLong(value.getAsString());
+            } catch (NumberFormatException ignored) {
+                // Do not include raw metadata in connector errors.
+            }
+        }
+        throw new StarRocksConnectorException("Invalid Lance %s", field);
     }
 
     @Override
@@ -186,10 +218,16 @@ public class LanceMetadata implements ConnectorMetadata {
                                          ScalarOperator predicate,
                                          long limit,
                                          TvrVersionRange versionRange) {
-        // Dataset statistics are not available yet. Leave predicate and LIMIT evaluation to the optimizer.
-        return StatisticsCalcUtils.estimateScanColumns(table, columns, session)
-                .setOutputRowCount(Config.default_statistics_output_row_count)
-                .build();
+        // MetadataMgr combines ANALYZE with connector statistics. Do not query the internal table-ID cache
+        // or apply filters and LIMIT a second time here.
+        var liveRows = ((LanceTable) table).getLiveRows();
+        if (liveRows.isEmpty()) {
+            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+        }
+        Statistics.Builder builder = Statistics.builder().setOutputRowCount(liveRows.getAsLong())
+                .setStatsSource(Statistics.StatsSource.TABLE_METADATA);
+        columns.keySet().forEach(ref -> builder.addColumnStatistic(ref, ColumnStatistic.unknown()));
+        return builder.build();
     }
 
     // In-memory registrations used by planner test fixtures; production metadata comes from the directory.

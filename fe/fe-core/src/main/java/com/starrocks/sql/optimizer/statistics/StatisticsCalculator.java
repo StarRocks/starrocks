@@ -1038,10 +1038,19 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     private Void computeLanceScanNode(Operator node, ExpressionContext context, Table table,
                                       Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
-        Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                optimizerContext, table.getCatalogName(), table, columnRefOperatorColumnMap, null,
-                node.getPredicate(), -1, TvrTableSnapshot.empty());
-        context.setStatistics(stats);
+        if (context.getStatistics() == null) {
+            TvrVersionRange version = node instanceof LogicalLanceScanOperator scan ? scan.getTvrVersionRange()
+                    : ((PhysicalLanceScanOperator) node).getTvrVersionRange();
+            context.setStatistics(GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
+                    optimizerContext, table.getCatalogName(), table, columnRefOperatorColumnMap, null,
+                    node.getPredicate(), node.getLimit(), version));
+        }
+        if (node instanceof LogicalLanceScanOperator scan) {
+            // A row count alone cannot establish that every required join column has statistics.
+            Map<ColumnRefOperator, ColumnStatistic> stats = context.getStatistics().getColumnStatistics();
+            scan.setHasUnknownColumn(columnRefOperatorColumnMap.keySet().stream()
+                    .anyMatch(ref -> !stats.containsKey(ref) || stats.get(ref).isUnknown()));
+        }
 
         return visitOperator(node, context);
     }
