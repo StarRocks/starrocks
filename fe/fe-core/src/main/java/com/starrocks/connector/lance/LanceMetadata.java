@@ -20,6 +20,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.LanceTable;
@@ -179,7 +180,8 @@ public class LanceMetadata implements ConnectorMetadata {
         return new LanceTable(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalogName, rootDatabase, name,
                 columns, description.get("location").getAsString(), version, cloudConfiguration,
                 readLongList(description.get("fragmentIds"), "fragment ID"),
-                readLongList(description.get("fragmentRowCounts"), "fragment row count"));
+                readLongList(description.get("fragmentRowCounts"), "fragment row count"),
+                new JsonPrimitive(true).equals(description.get("checkedDeletions")));
     }
 
     private static List<Long> readLongList(JsonElement values, String field) {

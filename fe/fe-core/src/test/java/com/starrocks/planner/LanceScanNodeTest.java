@@ -65,6 +65,41 @@ public class LanceScanNodeTest {
     }
 
     @Test
+    public void testLimitPrunesOnlyProvenRowsAndPreservesRetry() {
+        LanceScanNode scan = newScan(new LanceTable(1, "catalog", "db", "vectors", List.of(),
+                "s3://bucket/data.lance", 7, new CloudConfiguration(), List.of(0L, 3L, 6L), List.of(1L, 2L, 5L), true));
+        scan.setupScanRangeLocations();
+        scan.setLimit(3);
+        Assertions.assertEquals(2, scan.getScanRangeLocations(0).size());
+        Assertions.assertTrue(scan.getNodeExplainString("", TExplainLevel.NORMAL).contains("Lance fragments after limit: 2"));
+        Assertions.assertEquals(2, scan.getScanRangeLocations(1).size());
+        Assertions.assertTrue(scan.getScanRangeLocations(1).isEmpty());
+        scan.prepareRetry();
+        scan.setProbeRuntimeFilters(List.of(org.mockito.Mockito.mock(RuntimeFilterDescription.class)));
+        Assertions.assertEquals(3, scan.getScanRangeLocations(1).size());
+        scan.setProbeRuntimeFilters(List.of());
+        scan.getConjuncts().add(new BoolLiteral(false));
+        Assertions.assertEquals(3, scan.getScanRangeLocations(0).size());
+        scan.getConjuncts().clear();
+        scan.setLimit(1);
+        Assertions.assertEquals(1, scan.getScanRangeLocations(0).size());
+        scan.setScanOptimizeOption(new com.starrocks.sql.optimizer.ScanOptimizeOption());
+        Assertions.assertEquals(1, scan.treeToThrift().getNodes().get(0).getLimit());
+    }
+
+    @Test
+    public void testUnknownCountsAndOldExtensionsNeverPrune() {
+        for (boolean checked : List.of(false, true)) {
+            List<Long> rows = checked ? List.of(-1L, 2L, 8L) : List.of(10L, 2L, 8L);
+            LanceScanNode scan = newScan(new LanceTable(1, "catalog", "db", "vectors", List.of(),
+                    "s3://bucket/data.lance", 7, new CloudConfiguration(), List.of(0L, 3L, 6L), rows, checked));
+            scan.setupScanRangeLocations();
+            scan.setLimit(1);
+            Assertions.assertEquals(3, scan.getScanRangeLocations(0).size());
+        }
+    }
+
+    @Test
     public void testKnownEmptySnapshotHasNoWholeDatasetRange() {
         LanceScanNode scan = newScan(new LanceTable(1, "catalog", "db", "empty", List.of(),
                 "s3://bucket/empty.lance", 1, new CloudConfiguration(), List.of()));

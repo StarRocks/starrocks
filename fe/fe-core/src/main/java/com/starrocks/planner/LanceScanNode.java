@@ -74,7 +74,32 @@ public class LanceScanNode extends ScanNode {
             }
             incrementalRangeConsumed = true;
         }
-        return scanRangeLocationsList;
+        int count = plannedFragmentCount();
+        return count == scanRangeLocationsList.size() ? scanRangeLocationsList
+                : new ArrayList<>(scanRangeLocationsList.subList(0, count));
+    }
+
+    private int plannedFragmentCount() {
+        // Runtime filters can be attached after setupScanRangeLocations. Never mutate the original
+        // ranges. Retry and EXPLAIN must see the current filters and the same snapshot.
+        int size = scanRangeLocationsList.size();
+        if (limit <= 0 || !conjuncts.isEmpty() || !probeRuntimeFilters.isEmpty()
+                || !scanNodePredicates.getNonPartitionConjuncts().isEmpty()
+                || !scanNodePredicates.getPartitionConjuncts().isEmpty()
+                || !scanNodePredicates.getNoEvalPartitionConjuncts().isEmpty()
+                || !scanNodePredicates.getMinMaxConjuncts().isEmpty()
+                || !lanceTable.canPruneFragmentsForLimit() || lanceTable.getFragmentRowCounts().size() != size) {
+            return size;
+        }
+        long remaining = limit;
+        for (int i = 0; i < size; i++) {
+            long rows = lanceTable.getFragmentRowCounts().get(i);
+            if (rows >= remaining) {
+                return i + 1;
+            }
+            remaining -= rows;
+        }
+        return size;
     }
 
     @Override
@@ -128,6 +153,10 @@ public class LanceScanNode extends ScanNode {
         output.append(prefix).append("TABLE: ").append(lanceTable.getName()).append("\n");
         if (lanceTable.hasFragmentMetadata()) {
             output.append(prefix).append("Lance fragments: ").append(lanceTable.getFragmentIds().size()).append("\n");
+            int planned = plannedFragmentCount();
+            if (planned < scanRangeLocationsList.size()) {
+                output.append(prefix).append("Lance fragments after limit: ").append(planned).append("\n");
+            }
         }
 
         if (null != sortColumn) {

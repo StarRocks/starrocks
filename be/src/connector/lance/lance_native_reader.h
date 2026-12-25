@@ -42,7 +42,8 @@ public:
     LanceNativeReader();
     virtual ~LanceNativeReader();
     virtual Status open(RuntimeState* state, const TupleDescriptor* tuple, const std::string& uri,
-                        const TCloudConfiguration& cloud, std::optional<uint64_t> fragment_id = std::nullopt);
+                        const TCloudConfiguration& cloud, std::optional<uint64_t> fragment_id = std::nullopt,
+                        uint64_t reader_limit = 0);
     virtual Status get_next(RuntimeState* state, ChunkPtr* chunk);
     virtual void close();
     int64_t cpu_time_spent() const { return _convert_time_ns; }
@@ -54,7 +55,7 @@ public:
 
 private:
     Status _open_reader(const std::string& dataset_uri, const TCloudConfiguration& cloud,
-                        std::optional<uint64_t> fragment_id);
+                        std::optional<uint64_t> fragment_id, uint64_t reader_limit);
     Status _next_batch();
     Status _append_batch_to_read_chunk(ChunkPtr* chunk);
     void _init_read_fields();

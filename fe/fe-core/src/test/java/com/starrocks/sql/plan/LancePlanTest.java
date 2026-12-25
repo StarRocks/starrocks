@@ -75,7 +75,8 @@ public class LancePlanTest extends PlanTestBase {
                 new Column("embedding", LanceApiConverter.parseType("fixed_size_list<float32, 128>"))
         );
         LanceTable table = new LanceTable(20001, catalogName, "db1", "vectors_table",
-                columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration(), List.of(0L, 2L, 9L));
+                columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration(), List.of(0L, 2L, 9L),
+                List.of(2L, 3L, 8L), true);
         metadata.addTable("db1", table);
         metadata.addTable("db1", new LanceTable(20002, catalogName, "db1", "events",
                 columns, "s3://bucket/events", 0, metadata.getCloudConfiguration()));
@@ -131,6 +132,15 @@ public class LancePlanTest extends PlanTestBase {
                 .map(range -> ByteBuffer.wrap(range.getLance_split_info()).getLong())
                 .sorted().toList();
         Assertions.assertEquals(List.of(0L, 2L, 9L), ids);
+    }
+
+    @Test
+    public void testUnfilteredLimitOnlyPrunesBeforeRemainingRows() throws Exception {
+        String source = "SELECT id FROM lance_catalog.db1.vectors_table";
+        assertContains(getFragmentPlan(source + " LIMIT 3"), "Lance fragments after limit: 2");
+        Assertions.assertFalse(getFragmentPlan(source + " WHERE id > 10 LIMIT 3").contains("fragments after limit"));
+        Assertions.assertFalse(getFragmentPlan(source + " ORDER BY id LIMIT 3").contains("fragments after limit"));
+        Assertions.assertFalse(getFragmentPlan(source + " LIMIT 5, 1").contains("fragments after limit"));
     }
 
     @Test

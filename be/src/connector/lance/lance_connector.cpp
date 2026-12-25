@@ -90,7 +90,20 @@ Status LanceDataSource::open(RuntimeState* state) {
     }
     _scanner = std::make_unique<LanceNativeReader>();
     TEST_SYNC_POINT_CALLBACK("LanceDataSource::open:scanner", &_scanner);
-    return _scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud, fragment_id);
+    // Unlike load-style conversion, LanceNativeReader::convert_batch returns every row or an error.
+    // Count rows in the reader only if no residual or dynamically attached filter can remove them.
+    uint64_t reader_limit = 0;
+#ifdef SR_LANCE_HAS_READER_OPTIONS
+    if (_read_limit > 0 && lance_table->lance_dataset_version() > 0 && _conjunct_ctxs.empty() &&
+        (_runtime_filters == nullptr || _runtime_filters->size() == 0)) {
+        reader_limit = _read_limit;
+        if (_runtime_profile != nullptr) {
+            COUNTER_UPDATE(ADD_COUNTER(_runtime_profile, "LanceReaderLimitsApplied", TUnit::UNIT), 1);
+        }
+    }
+#endif
+    return _scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud, fragment_id,
+                          reader_limit);
 }
 
 void LanceDataSource::close(RuntimeState* state) {

@@ -81,6 +81,14 @@ class LanceDirectoryNamespaceTest {
     }
 
     @Test
+    void neverCountAnUnknownDeletionFileTowardsALimit() {
+        assertEquals(-1L, LanceDirectoryNamespace.liveRows(6, null));
+        assertEquals(-1L, LanceDirectoryNamespace.liveRows(6, -1L));
+        assertEquals(-1L, LanceDirectoryNamespace.liveRows(6, 7L));
+        assertEquals(4L, LanceDirectoryNamespace.liveRows(6, 2L));
+    }
+
+    @Test
     void discoverFragmentIdsAfterAppendAndDeletion() throws Exception {
         String uri = warehouse.resolve("events.lance").toString();
         Schema schema = new Schema(List.of(Field.notNullable("id", new ArrowType.Int(32, true))));
@@ -111,6 +119,7 @@ class LanceDirectoryNamespaceTest {
                 assertTrue(after.get("version").asLong() > before.get("version").asLong());
                 assertEquals(json.readTree("[0,2]"), after.get("fragmentIds"));
                 assertEquals(json.readTree("[1,2]"), after.get("fragmentRowCounts"));
+                assertTrue(after.get("checkedDeletions").asBoolean());
             }
         }
     }

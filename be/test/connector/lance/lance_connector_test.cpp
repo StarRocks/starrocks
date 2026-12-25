@@ -37,11 +37,12 @@ class StubLanceScanner final : public LanceNativeReader {
 public:
     explicit StubLanceScanner(int* close_count) : _close_count(close_count) {}
     Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri, const TCloudConfiguration& cloud,
-                std::optional<uint64_t> fragment_id) override {
+                std::optional<uint64_t> fragment_id, uint64_t reader_limit) override {
         this->tuple = tuple;
         this->uri = uri;
         this->cloud = cloud;
         this->fragment_id = fragment_id;
+        this->reader_limit = reader_limit;
         return open_status;
     }
     Status get_next(RuntimeState*, ChunkPtr* chunk) override {
@@ -57,6 +58,7 @@ public:
     std::string uri;
     TCloudConfiguration cloud;
     std::optional<uint64_t> fragment_id;
+    uint64_t reader_limit = 0;
     Status open_status;
     Status read_status;
 
@@ -212,6 +214,30 @@ TEST_F(LanceConnectorTest, ForwardsBigEndianFragmentIdWithoutTruncation) {
     ASSERT_OK(source->open(_state.get()));
     ASSERT_TRUE(_scanner->fragment_id.has_value());
     EXPECT_EQ(0x0102030405060708ULL, *_scanner->fragment_id);
+    source->close(_state.get());
+}
+
+TEST_F(LanceConnectorTest, ReaderLimitRequiresPinnedUnfilteredScan) {
+    LanceDataSourceProvider provider(nullptr, _plan);
+    auto source = provider.create_data_source(_range);
+    source->set_read_limit(3);
+    ASSERT_OK(source->open(_state.get()));
+    EXPECT_EQ(0, _scanner->reader_limit);
+    source->close(_state.get());
+
+    set_lance_table(LANCE_TEST_DATASET, 1);
+    ASSERT_OK(source->open(_state.get()));
+#ifdef SR_LANCE_HAS_READER_OPTIONS
+    EXPECT_EQ(3, _scanner->reader_limit);
+#else
+    EXPECT_EQ(0, _scanner->reader_limit);
+#endif
+    source->close(_state.get());
+
+    // The reader must not consume a limit before the connector applies its residual.
+    source->set_predicates({nullptr});
+    ASSERT_OK(source->open(_state.get()));
+    EXPECT_EQ(0, _scanner->reader_limit);
     source->close(_state.get());
 }
 
@@ -803,6 +829,24 @@ TEST_F(LanceConnectorTest, ReadsNativeDatasetAcrossEveryFragment) {
     set_lance_table(LANCE_TEST_DATASET);
     check_native_range({0, 1, 2, 3, 4, 5, 6});
 }
+
+#ifdef SR_LANCE_HAS_READER_OPTIONS
+TEST_F(LanceConnectorTest, NativeLimitStaysInsideAssignedFragment) {
+    SyncPoint::GetInstance()->DisableProcessing();
+    set_lance_table(LANCE_TEST_DATASET, 1);
+    _range.hdfs_scan_range.__set_lance_split_info(std::string(7, '\0') + '\x02');
+    LanceDataSourceProvider provider(nullptr, _plan);
+    auto source = provider.create_data_source(_range);
+    source->set_read_limit(1);
+    ASSERT_OK(source->open(_state.get()));
+    ChunkPtr chunk;
+    ASSERT_OK(source->get_next(_state.get(), &chunk));
+    ASSERT_EQ(1, chunk->num_rows());
+    EXPECT_EQ(4, chunk->get_column_by_index(0)->get(0).get_int32());
+    EXPECT_TRUE(source->get_next(_state.get(), &chunk).is_end_of_file());
+    source->close(_state.get());
+}
+#endif
 
 TEST_F(LanceConnectorTest, NativeFragmentRangesNeverFallBackToFullScan) {
     SyncPoint::GetInstance()->DisableProcessing();

@@ -41,6 +41,7 @@ public class LanceTable extends Table {
     // Aligned with fragmentIds from the same manifest. Missing counts never imply zero rows.
     private final List<Long> fragmentRowCounts;
     private final OptionalLong liveRows;
+    private final boolean checkedDeletions;
 
     private final String catalogName;
 
@@ -78,6 +79,13 @@ public class LanceTable extends Table {
     public LanceTable(long id, String catalogName, String dbName, String name, List<Column> schema, String uri,
                       long datasetVersion, CloudConfiguration cloudConfiguration, List<Long> fragmentIds,
                       List<Long> fragmentRowCounts) {
+        this(id, catalogName, dbName, name, schema, uri, datasetVersion, cloudConfiguration, fragmentIds,
+                fragmentRowCounts, false);
+    }
+
+    public LanceTable(long id, String catalogName, String dbName, String name, List<Column> schema, String uri,
+                      long datasetVersion, CloudConfiguration cloudConfiguration, List<Long> fragmentIds,
+                      List<Long> fragmentRowCounts, boolean checkedDeletions) {
         super(id, name, TableType.LANCE, schema);
         if (fragmentIds != null) {
             if (datasetVersion <= 0) {
@@ -96,6 +104,7 @@ public class LanceTable extends Table {
         }
         this.fragmentRowCounts = fragmentRowCounts == null ? List.of() : List.copyOf(fragmentRowCounts);
         this.liveRows = countRows();
+        this.checkedDeletions = checkedDeletions;
         this.cloudConfiguration = new TCloudConfiguration();
         cloudConfiguration.toThrift(this.cloudConfiguration);
         this.datasetVersion = datasetVersion;
@@ -155,6 +164,10 @@ public class LanceTable extends Table {
 
     public OptionalLong getLiveRows() {
         return liveRows;
+    }
+
+    public boolean canPruneFragmentsForLimit() {
+        return checkedDeletions && liveRows.isPresent();
     }
 
     public List<Long> getFragmentRowCounts() {

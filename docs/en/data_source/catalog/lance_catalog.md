@@ -92,6 +92,16 @@ ANALYZE TABLE lance_data.datasets.vectors(id);
 
 The optimizer can use collected column statistics when estimating joins. When it needs a row count from metadata, it sums the live rows in the pinned dataset's fragments, excluding deleted rows. If the counts are unavailable, it uses a default estimate. Run `ANALYZE TABLE` again after large changes because column statistics are shared across versions of the same table.
 
+### Reduce scans with LIMIT
+
+```sql
+EXPLAIN SELECT id FROM lance_data.datasets.vectors LIMIT 10;
+```
+
+For an unfiltered scan, StarRocks can skip trailing fragments when the pinned manifest provides enough live rows to satisfy the scan limit. `EXPLAIN` shows `Lance fragments after limit` when it skips fragments. Unknown deletion counts, predicates, or runtime filters prevent this pruning.
+
+With StarRocksLance 0.1.5, a worker can also stop an unfiltered reader at the scan limit. The `LanceReaderLimitsApplied` profile counter counts readers using this optimization. StarRocks still applies the final SQL limit across workers.
+
 ## Deployment
 
 When upgrading, update the native reader on all BEs and CNs before upgrading the FE. Older readers reject fragment ranges. An older FE can still send a whole-dataset scan to a newer reader.

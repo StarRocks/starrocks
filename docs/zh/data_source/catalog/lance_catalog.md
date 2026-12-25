@@ -92,6 +92,16 @@ ANALYZE TABLE lance_data.datasets.vectors(id);
 
 优化器可以使用已采集的列统计信息估算 Join 的代价。需要从元数据估算表行数时，优化器汇总查询所用版本各个 Fragment 中未删除的行数。无法获取行数时，优化器使用默认估计值。同一张表的不同版本共用列统计信息，因此建议在数据发生较大变化后重新执行 `ANALYZE TABLE`。
 
+### 使用 LIMIT 减少扫描量
+
+```sql
+EXPLAIN SELECT id FROM lance_data.datasets.vectors LIMIT 10;
+```
+
+对于没有过滤条件的扫描，当查询所用版本的清单能够确认前面的 Fragment 中已有足够的有效行时，StarRocks 可以跳过剩余的 Fragment。发生裁剪时，`EXPLAIN` 显示 `Lance fragments after limit`。如果删除行数未知、存在谓词或运行时过滤器，则不进行此裁剪。
+
+使用 StarRocksLance 0.1.5 时，工作节点还可让无过滤条件的读取器在达到扫描行数上限后停止读取。Profile 中的 `LanceReaderLimitsApplied` 记录采用该优化的读取器数量。StarRocks 仍对各节点的结果执行最终的 SQL 行数限制。
+
 ## 部署
 
 升级时，请先更新所有 BE 和 CN 的原生读取器，再升级 FE。旧版读取器会拒绝按 Fragment 拆分的 Scan Range。新版读取器仍可处理旧版 FE 下发的整表扫描。
