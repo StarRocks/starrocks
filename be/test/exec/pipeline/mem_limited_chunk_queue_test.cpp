@@ -583,30 +583,38 @@ TEST_F(MemLimitedChunkQueueTest, test_concurrent_load_flush) {
         AutoIncChunkBuilder builder;
 
         ASSERT_OK(queue.push(builder.get_next()));
-        SyncPoint::GetInstance()->EnableProcessing();
-        SyncPoint::GetInstance()->LoadDependency(
-                {{"MemLimitedChunkQueue::can_pop::return_true::1", "MemLimitedChunkQueue::before_execute_flush_task"}});
-        SyncPoint::GetInstance()->LoadDependency(
-                {{"MemLimitedChunkQueue::after_execute_flush_task", "MemLimitedChunkQueue::pop::before_pop"}});
-        SyncPoint::GetInstance()->SetCallBack("MemLimitedChunkQueue::flush::after_find_block_to_flush", [&](void* arg) {
-            MemLimitedChunkQueue::Block* block = (MemLimitedChunkQueue::Block*)arg;
-            // this block is about to be read, won't be flushed
+        auto* sync_point = SyncPoint::GetInstance();
+        // LoadDependency replaces the entire graph. Keep both edges of can_pop -> flush -> pop.
+        sync_point->LoadDependency({
+                {"MemLimitedChunkQueue::can_pop::return_true::1", "MemLimitedChunkQueue::before_execute_flush_task"},
+                {"MemLimitedChunkQueue::after_execute_flush_task", "MemLimitedChunkQueue::pop::before_pop"},
+        });
+        bool checked_pending_reader = false;
+        int32_t flushed_blocks = 0;
+        sync_point->SetCallBack("MemLimitedChunkQueue::flush::after_find_block_to_flush", [&](void* arg) {
+            auto* block = static_cast<MemLimitedChunkQueue::Block*>(arg);
+            checked_pending_reader = true;
             ASSERT_TRUE(block->has_pending_reader());
         });
-        int32_t flushed_blocks = 0;
-        SyncPoint::GetInstance()->SetCallBack("MemLimitedChunkQueue::after_flush_block",
-                                              [&](void* arg) { flushed_blocks++; });
-        DeferOp defer([]() {
-            SyncPoint::GetInstance()->ClearAllCallBacks();
-            SyncPoint::GetInstance()->DisableProcessing();
+        sync_point->SetCallBack("MemLimitedChunkQueue::after_flush_block", [&](void*) { flushed_blocks++; });
+        DeferOp cleanup([&]() {
+            sync_point->DisableProcessing();
+            // Release a flush waiting for can_pop if an assertion exits the test early.
+            sync_point->LoadDependency({});
+            while (queue.has_pending_io_tasks()) {
+                bthread_usleep(1000);
+            }
+            sync_point->ClearAllCallBacks();
         });
-        // after can pop, trigger a flush task
+        sync_point->EnableProcessing();
+
+        // Submit the flush first. It must wait for can_pop to register the reader.
         ASSERT_OK(queue.push(builder.get_next()));
         ASSERT_FALSE(queue.can_push());
 
         ASSERT_TRUE(queue.can_pop(0));
         ASSERT_OK(queue.pop(0));
-        // no block is flushed
+        ASSERT_TRUE(checked_pending_reader);
         ASSERT_EQ(flushed_blocks, 0);
     }
 }
