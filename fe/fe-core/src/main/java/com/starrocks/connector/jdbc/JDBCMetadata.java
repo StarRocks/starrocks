@@ -243,20 +243,28 @@ public class JDBCMetadata implements ConnectorMetadata {
         JDBCTableName jdbcTable = new JDBCTableName(null, dbName, tblName);
         return tableInstanceCache.get(jdbcTable,
                 k -> {
-                    try (Connection connection = getConnection();
-                            ResultSet columnSet = schemaResolver.getColumns(connection, dbName, tblName)) {
+                    try (Connection connection = getConnection()) {
                         Map<String, Integer> originalJdbcTypes = new HashMap<>();
-                        List<Column> fullSchema = schemaResolver.convertToSRTable(columnSet, originalJdbcTypes);
-                        List<Column> partitionColumns = Lists.newArrayList();
-                        if (schemaResolver.isSupportPartitionInformation()) {
-                            partitionColumns = listPartitionColumns(dbName, tblName, fullSchema);
+                        List<Column> fullSchema;
+                        try (ResultSet columnSet = schemaResolver.getColumns(connection, dbName, tblName)) {
+                            fullSchema = schemaResolver.convertToSRTable(columnSet, originalJdbcTypes);
                         }
                         if (fullSchema.isEmpty()) {
                             return null;
                         }
 
+<<<<<<< HEAD
                         Integer tableId = tableIdCache.getPersistentCache(jdbcTable,
                                 j -> ConnectorTableId.CONNECTOR_ID_GENERATOR.getNextId().asInt());
+=======
+                        List<Column> partitionColumns = Lists.newArrayList();
+                        if (schemaResolver.isSupportPartitionInformation()) {
+                            partitionColumns = listPartitionColumns(connection, dbName, tblName, fullSchema);
+                        }
+
+                        Long tableId = tableIdCache.getPersistentCache(jdbcTable,
+                                j -> ConnectorTableId.CONNECTOR_ID_GENERATOR.getNextId().asLong());
+>>>>>>> 2adb366 ([BugFix] Fix HikariPool starvation deadlock in JDBCMetadata.getTable() (#88175))
                         Table table = schemaResolver.getTable(tableId, tblName, fullSchema,
                                 partitionColumns, dbName, catalogName, properties);
                         if (table != null) {
@@ -297,6 +305,16 @@ public class JDBCMetadata implements ConnectorMetadata {
 
     public List<Column> listPartitionColumns(String databaseName, String tableName, List<Column> fullSchema) {
         try (Connection connection = getConnection()) {
+            return listPartitionColumns(connection, databaseName, tableName, fullSchema);
+        } catch (SQLException e) {
+            LOG.warn("list partition columns for JDBC catalog fail!", e);
+            return Lists.newArrayList();
+        }
+    }
+
+    private List<Column> listPartitionColumns(Connection connection, String databaseName, String tableName,
+                                              List<Column> fullSchema) {
+        try {
             Set<String> partitionColumnNames = schemaResolver.listPartitionColumns(connection, databaseName, tableName)
                     .stream().map(String::toLowerCase).collect(Collectors.toSet());
             if (!partitionColumnNames.isEmpty()) {
@@ -306,7 +324,7 @@ public class JDBCMetadata implements ConnectorMetadata {
             } else {
                 return Lists.newArrayList();
             }
-        } catch (SQLException | StarRocksConnectorException e) {
+        } catch (StarRocksConnectorException e) {
             LOG.warn("list partition columns for JDBC catalog fail!", e);
             return Lists.newArrayList();
         }
