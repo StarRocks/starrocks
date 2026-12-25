@@ -1619,6 +1619,9 @@ public class StmtExecutor {
                         SetStmtAnalyzer.analyzeUserVariable(userVariable);
                         SetStmtAnalyzer.calcuteUserVariable(userVariable);
                         if (userVariable.getEvaluatedExpression() == null) {
+                            // reset() below also clears this flag of the statement that has the hint, and nothing
+                            // sets it again: the audit log and the query metrics would not count it as a query.
+                            boolean isQuery = context.getState().isQuery();
                             try {
                                 final UUID uuid = UUIDUtil.genUUID();
                                 context.setQueryId(uuid);
@@ -1629,6 +1632,7 @@ public class StmtExecutor {
                                 context.setExecutionId(executionId);
                                 context.resetReturnRows();
                                 context.getState().reset();
+                                context.getState().setIsQuery(isQuery);
                             }
                         }
                         clonedUserVars.put(entry.getKey(), userVariable);

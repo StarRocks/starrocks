@@ -223,6 +223,7 @@ public class SetVarTest extends PlanTestBase {
         for (int count : new int[] {1, 9, 20}) {
             subqueryResult.set(count);
             execute(ctx, "EXECUTE stmt_variable");
+            assertTrue(ctx.getState().isQuery(), "The subquery of the hint must leave the EXECUTE marked as a query");
             assertFalse(ctx.getUserVariables().containsKey("total"));
             hints.add(ctx.getPreparedStmt("stmt_variable").getStmt().getInnerStmt().getAllQueryScopeHints()
                     .get(0).getValue().toString());
