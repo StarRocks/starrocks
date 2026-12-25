@@ -18,6 +18,13 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+<<<<<<< HEAD
+=======
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+>>>>>>> 556e1a47c4e... [Enhancement][RB-3004] Reduce FE CPU cost of SQL credential redaction and vector literal parsing (#74918)
 public class SqlCredentialRedactorTest {
 
     @Test
@@ -189,6 +196,57 @@ public class SqlCredentialRedactorTest {
                 "ALTER USER u IDENTIFIED\n  WITH mysql_native_password BY 'x'"));
         Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction(
                 "SET\n PASSWORD FOR u = PASSWORD('p')"));
+<<<<<<< HEAD
+=======
+        Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction(
+                "CREATE EXTERNAL CATALOG sr PROPERTIES(\"starrocks.password\"=\"secret\")"));
+    }
+
+    @Test
+    public void testMayNeedCredentialRedactionFindsEveryKey() {
+        String filler = "[0.017456309869885445,-3.0e-05] ".repeat(500);
+        for (String key : PrintableMap.SENSITIVE_KEY) {
+            for (String written : List.of(key, key.toUpperCase(Locale.ROOT))) {
+                Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction(
+                        filler + "'" + written + "'='v'" + filler), written);
+            }
+        }
+        for (String prefix : PrintableMap.SENSITIVE_KEY_PREFIX) {
+            Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction("'" + prefix + "acct'='v'"), prefix);
+        }
+        Assertions.assertFalse(SqlCredentialRedactor.mayNeedCredentialRedaction(filler));
+        // redact() lowercases keys, and the lowercase of the Kelvin sign is an ASCII k
+        Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction("'api_" + (char) 0x212A + "ey'='v'"));
+        // the text before a key may itself be the start of a key
+        Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction("'aws.s3.aws.s3.secret_key'='v'"));
+        Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction("ppasswd"));
+    }
+
+    @Test
+    public void testRedactStarRocksCatalogPassword() {
+        String sql = "CREATE EXTERNAL CATALOG sr PROPERTIES (\n" +
+                "  \"type\" = \"starrocks\",\n" +
+                "  \"starrocks.fe.http.url\" = \"127.0.0.1:8030\",\n" +
+                "  \"starrocks.user\" = \"root\",\n" +
+                "  \"starrocks.password\" = \"plain_secret\"\n" +
+                ")";
+
+        String redacted = SqlCredentialRedactor.redact(sql);
+
+        Assertions.assertFalse(redacted.contains("plain_secret"));
+        Assertions.assertTrue(redacted.contains("\"starrocks.password\" = ***"));
+    }
+
+    @Test
+    public void testPrintableMapHidesStarRocksCatalogPassword() {
+        String printable = new PrintableMap<>(
+                Map.of("starrocks.password", "plain_secret", "starrocks.user", "root"),
+                "=", true, false, true).toString();
+
+        Assertions.assertFalse(printable.contains("plain_secret"));
+        Assertions.assertTrue(printable.contains("\"starrocks.password\" = \"***\""));
+        Assertions.assertTrue(printable.contains("\"starrocks.user\" = \"root\""));
+>>>>>>> 556e1a47c4e... [Enhancement][RB-3004] Reduce FE CPU cost of SQL credential redaction and vector literal parsing (#74918)
     }
 
     @Test

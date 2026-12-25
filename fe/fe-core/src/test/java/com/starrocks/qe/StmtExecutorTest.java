@@ -423,6 +423,8 @@ public class StmtExecutorTest {
         StmtExecutor plainExecutor = new StmtExecutor(UtFrameUtils.createDefaultCtx(), plainStmt);
         String plainResult = plainExecutor.getRedactedOriginStmtInString();
         Assertions.assertEquals("SELECT * FROM t0 WHERE id = 1", plainResult);
+        // not a copy: a statement without credentials is held in memory once
+        Assertions.assertSame(plainExecutor.getOriginStmtInString(), plainResult);
 
         // Case 2: INSERT ... SELECT FROM FILES should redact both key and secret.
         StatementBase insertSelectFilesStmt = SqlParser.parseSingleStatement(
@@ -438,6 +440,9 @@ public class StmtExecutorTest {
         Assertions.assertFalse(insertSelectFilesRedacted.contains("AKIA_STMT_EXECUTOR"));
         Assertions.assertFalse(insertSelectFilesRedacted.contains("STMT_EXECUTOR_SECRET"));
         Assertions.assertTrue(insertSelectFilesRedacted.contains("***"));
+        // redacted once per statement, and the statement that is executed or forwarded keeps its credentials
+        Assertions.assertSame(insertSelectFilesRedacted, insertSelectFilesExecutor.getRedactedOriginStmtInString());
+        Assertions.assertTrue(insertSelectFilesExecutor.getOriginStmtInString().contains("STMT_EXECUTOR_SECRET"));
 
         // Case 3: SELECT FROM FILES should redact secret.
         StatementBase selectFilesStmt = SqlParser.parseSingleStatement(

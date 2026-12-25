@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.starrocks.sql.optimizer.rule.transformation;
 
+import com.fasterxml.jackson.core.io.NumberInput;
 import com.google.common.base.Enums;
 import com.google.common.base.Preconditions;
 import com.starrocks.catalog.Column;
@@ -42,6 +43,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.FloatType;
+import com.starrocks.type.Type;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.ArrayList;
@@ -455,6 +457,7 @@ public class RewriteToVectorPlanRule extends TransformationRule {
         if (scalarOperator instanceof ColumnRefOperator) {
             return;
         }
+<<<<<<< HEAD
 
         // CAST(StringLiteral AS ARRAY<FLOAT>) form: parse the string as a comma-separated
         // float list and append each value. Used by prepared-statement vector queries.
@@ -462,6 +465,18 @@ public class RewriteToVectorPlanRule extends TransformationRule {
             ConstantOperator stringConst = (ConstantOperator) scalarOperator.getChild(0);
             String literal = String.valueOf(stringConst.getValue());
             VectorPlanRewriteUtils.parseStringAsFloatList(literal, vectorQuery);
+=======
+        // The prepared-statement form: the FE only ever has the text, because FoldConstantsRule
+        // cannot fold CAST(StringLiteral AS ARRAY<FLOAT>) -- ConstantOperator.castTo has no array
+        // branch. An implicit cast may sit above it, so test for it at every level.
+        if (isCastStringToArrayFloat(op)) {
+            parseStringAsFloatArray(String.valueOf(((ConstantOperator) op.getChild(0)).getValue()),
+                    ((ArrayType) op.getType()).getItemType(), out);
+            return;
+        }
+        if (op instanceof ConstantOperator) {
+            out.add(constantToFloat((ConstantOperator) op));
+>>>>>>> 556e1a47c4e... [Enhancement][RB-3004] Reduce FE CPU cost of SQL credential redaction and vector literal parsing (#74918)
             return;
         }
 
@@ -470,8 +485,76 @@ public class RewriteToVectorPlanRule extends TransformationRule {
             return;
         }
 
+<<<<<<< HEAD
         for (ScalarOperator child : scalarOperator.getChildren()) {
             extractValuesFromConstantArray(child, vectorQuery);
+=======
+    /**
+     * Parse {@code "[f1, f2, ..., fN]"} and append the values, rounded as the BE rounds
+     * {@code CAST(literal AS ARRAY<elementType>)} before the distance function reads it as float32.
+     *
+     * <p>The element type matters: {@code 1.0000000596046448} is 1.0000001 when parsed straight to float,
+     * but 1.0 when it is a double first, because the nearest double is a float32 halfway point.
+     *
+     * <p>The finiteness check runs on the float32 result, so an element such as {@code 3.5e38} --
+     * finite as a double, but past FLT_MAX -- is rejected rather than becoming {@code +inf}.
+     */
+    // also decodes the query vector a cached prepared plan is rebound to (AnnQueryPlanRebinder)
+    public static void parseStringAsFloatArray(String literal, Type elementType, List<Float> out) {
+        if (literal == null) {
+            throw new SemanticException("Vector array literal cannot be null");
+        }
+        String trimmed = literal.trim();
+        int open = trimmed.indexOf('[');
+        int close = trimmed.lastIndexOf(']');
+        if (open < 0 || close <= open) {
+            throw new SemanticException("Vector array literal must be enclosed in [..]: " + literal);
+        }
+        String body = trimmed.substring(open + 1, close);
+        int n = body.length();
+        int i = 0;
+        boolean expectAnother = false;
+        while (i < n) {
+            while (i < n && Character.isWhitespace(body.charAt(i))) {
+                i++;
+            }
+            if (i >= n) {
+                break;
+            }
+            int tokStart = i;
+            while (i < n && body.charAt(i) != ',') {
+                i++;
+            }
+            String tok = body.substring(tokStart, i).trim();
+            if (tok.isEmpty()) {
+                throw new SemanticException("Empty element in vector array literal: " + literal);
+            }
+            float value;
+            try {
+                // The fast parser skips the JDK's BigInteger slow path that the 17-digit decimals clients
+                // usually print fall into.
+                value = elementType.isDouble()
+                        ? (float) NumberInput.parseDouble(tok, true) : NumberInput.parseFloat(tok, true);
+            } catch (NumberFormatException e) {
+                throw new SemanticException("Invalid float in vector array literal: '" + tok + "'");
+            }
+            // BE cast_expr rejects NaN/Inf when casting string to float; mirror that here so
+            // `CAST(? AS ARRAY<FLOAT>)` has identical semantics regardless of whether the
+            // rewrite rule fires (cf. be/src/exprs/cast_expr.cpp string -> float).
+            if (!Float.isFinite(value)) {
+                throw new SemanticException("Non-finite float in vector array literal: '" + tok + "'");
+            }
+            out.add(value);
+            if (i < n && body.charAt(i) == ',') {
+                i++;
+                expectAnother = true;
+            } else {
+                expectAnother = false;
+            }
+        }
+        if (expectAnother) {
+            throw new SemanticException("Trailing comma in vector array literal: " + literal);
+>>>>>>> 556e1a47c4e... [Enhancement][RB-3004] Reduce FE CPU cost of SQL credential redaction and vector literal parsing (#74918)
         }
     }
 
