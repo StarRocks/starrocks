@@ -2216,6 +2216,10 @@ CONF_mBool(lake_clear_corrupted_cache_meta, "true");
 CONF_mBool(lake_clear_corrupted_cache_data, "true");
 // clear corrupted datacache for external tables, as lake_clear_corrupted_cache_data does for lake tables
 CONF_mBool(external_table_clear_corrupted_cache_data, "true");
+// Best-effort local cache eviction of private garbage files after publish. Replication is excluded.
+CONF_mBool(lake_drop_garbage_file_cache_on_publish, "false");
+// Bypass the local filesystem cache for combined txn log reads and writes (not the metacache).
+CONF_mBool(lake_skip_local_cache_for_combined_txn_log, "false");
 // The maximum number of files which need to rebuilt in cloud native pk index.
 // If files which need to rebuilt larger than this, we will flush memtable immediately.
 CONF_mInt32(cloud_native_pk_index_rebuild_files_threshold, "50");

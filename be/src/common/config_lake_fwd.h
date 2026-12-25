@@ -227,6 +227,12 @@ CONF_mBool(lake_enable_txn_vlog_group, "true");
 // clear *.meta cache for lake table
 CONF_mBool(lake_clear_corrupted_cache_meta, "true");
 
+// Best-effort local cache eviction of private garbage files after publish. Replication is excluded.
+CONF_mBool(lake_drop_garbage_file_cache_on_publish, "false");
+
+// Bypass the local filesystem cache for combined txn log reads and writes (not the metacache).
+CONF_mBool(lake_skip_local_cache_for_combined_txn_log, "false");
+
 // if set to true, CACHE SELECT will only read file, save CPU time
 // if set to false, CACHE SELECT will behave like SELECT
 CONF_mBool(lake_cache_select_in_physical_way, "true");

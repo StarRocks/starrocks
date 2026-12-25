@@ -1047,6 +1047,24 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Description: Keepalive interval for idle JDBC connections. Idle connections are tested at this interval to detect stale connections proactively. Set to 0 to disable keepalive probing. When enabled, must be >= 30000 and less than `jdbc_connection_max_lifetime_ms`. Invalid enabled values are silently disabled (reset to 0).
 - Introduced in: -
 
+### lake_drop_garbage_file_cache_on_publish
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes (no restart required)
+- Description: Opt-in, best-effort eviction of private garbage files from the publishing CN's local data cache after a successful publish. Shared/bundled files and all files still referenced by the new metadata are excluded. Any publish batch containing a replication operation (incremental or full) is excluded. Eviction runs asynchronously on the existing storage cleanup executor, without retries or object-storage deletion. Missed files remain until normal LRU eviction. Readers of older versions may incur cache misses. The default preserves existing behavior.
+- Introduced in: -
+
+### lake_skip_local_cache_for_combined_txn_log
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes (no restart required)
+- Description: Skip local filesystem cache fills on combined transaction log writes and publish-time combined log reads. The in-memory metacache is unchanged. Per-tablet transaction logs, tablet/bundled metadata, segments, delvecs, and SST writes are unchanged. This can add an object-storage GET when a combined log is read by the CN that wrote it. The default preserves existing behavior.
+- Introduced in: -
+
 ### lake_clear_corrupted_cache_data
 
 - Default: true

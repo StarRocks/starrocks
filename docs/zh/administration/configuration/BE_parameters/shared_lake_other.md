@@ -1044,6 +1044,24 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：空闲 JDBC 连接的保活间隔。空闲连接会在此间隔进行测试，以主动检测陈旧连接。设置为 0 可禁用保活探测。启用时，必须 >= 30000 且小于 `jdbc_connection_max_lifetime_ms`。无效的启用值将被静默禁用（重置为 0）。
 - 引入版本：-
 
+### lake_drop_garbage_file_cache_on_publish
+
+- 默认值：false
+- 类型：Boolean
+- 单位：-
+- 是否动态：是（无需重启）
+- 描述：显式开启后，发布成功的 CN 会异步、尽力从本地数据缓存中移除私有垃圾文件。跳过共享或打包文件，以及新元数据仍引用的全部文件。包含任何复制操作（增量或全量）的发布批次均跳过。复用现有存储清理执行器异步执行，不重试，不删除对象存储文件。遗漏的文件仍由正常 LRU 淘汰。读取旧版本可能产生缓存未命中。默认保持现有行为。
+- 引入版本：-
+
+### lake_skip_local_cache_for_combined_txn_log
+
+- 默认值：false
+- 类型：Boolean
+- 单位：-
+- 是否动态：是（无需重启）
+- 描述：写入合并事务日志以及发布时读取合并事务日志时，不填充本地文件系统缓存。内存元数据缓存不变。单 Tablet 事务日志、Tablet/打包元数据、Segment、Delvec 和 SST 的写入不变。当写入日志的 CN 读取该日志时，可能增加一次对象存储 GET。默认保持现有行为。
+- 引入版本：-
+
 ### lake_clear_corrupted_cache_data
 
 - 默认值：true

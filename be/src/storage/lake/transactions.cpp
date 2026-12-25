@@ -198,7 +198,12 @@ StatusOr<std::vector<TxnLogVector>> load_txn_log(TabletManager* tablet_mgr, std:
                 continue;
             }
             auto log_path = tablet_mgr->combined_txn_log_location(tablet_id, txn_info.txn_id());
-            ASSIGN_OR_RETURN(auto combined_log, tablet_mgr->get_combined_txn_log(log_path, true));
+            ASSIGN_OR_RETURN(
+                    auto combined_log,
+                    tablet_mgr->get_combined_txn_log(
+                            log_path,
+                            CacheOptions{.fill_meta_cache = true,
+                                         .fill_data_cache = !config::lake_skip_local_cache_for_combined_txn_log}));
             for (const auto& log : combined_log->txn_logs()) {
                 if (log.tablet_id() == tablet_id) {
                     if (!txn_logs.empty()) {
@@ -501,6 +506,7 @@ static StatusOr<TabletMetadataPtr> do_publish_version(TabletManager* tablet_mgr,
     std::unique_ptr<TxnLogApplier> log_applier;
     std::shared_ptr<TabletMetadataPB> new_metadata;
     std::vector<std::string> files_to_delete;
+    bool has_replication = false;
     auto commit_time = txns.back().commit_time();
     auto gtid = txns.back().gtid();
 
@@ -678,6 +684,7 @@ static StatusOr<TabletMetadataPtr> do_publish_version(TabletManager* tablet_mgr,
                 TRACE_COUNTER_SCOPE_LATENCY_US("convert_txn_log_us");
                 ASSIGN_OR_RETURN(auto converted_txn_log, convert_txn_log(txn_log, base_metadata, tablet_info));
                 txn_log = std::move(converted_txn_log);
+                has_replication |= txn_log->has_op_replication();
             }
             // multi statement transaction
             if (txns[i].load_ids_size() > 0) {
@@ -776,6 +783,7 @@ static StatusOr<TabletMetadataPtr> do_publish_version(TabletManager* tablet_mgr,
                 txn_vlogs.reserve(txn_vlogs_or->size());
                 for (const auto& log : txn_vlogs_or.value()) {
                     ASSIGN_OR_RETURN(auto converted, convert_txn_log(log, base_metadata, tablet_info));
+                    has_replication |= converted->has_op_replication();
                     txn_vlogs.emplace_back(std::move(converted));
                 }
                 // Preserve each statement's write schema and local segment/delete positions. The
@@ -818,6 +826,12 @@ static StatusOr<TabletMetadataPtr> do_publish_version(TabletManager* tablet_mgr,
         tablet_mgr->cache_bundled_metadata_partition_marker(tablet_info.get_tablet_id_in_metadata());
     }
 
+    // Replication can replace rather than accumulate garbage lists, so exclude the entire batch
+    // (incremental or full) rather than infer which files became garbage. Missed garbage simply
+    // remains cached until LRU eviction, as it does with the flag off.
+    if (config::lake_drop_garbage_file_cache_on_publish && !has_replication) {
+        drop_garbage_file_cache(tablet_mgr, *base_metadata, *new_metadata);
+    }
     delete_files_async(std::move(files_to_delete));
 
     FAIL_POINT_TRIGGER_EXECUTE(lake_publish_tablet_delay_past_timeout,

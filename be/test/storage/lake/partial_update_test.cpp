@@ -20,6 +20,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -472,6 +473,20 @@ public:
 };
 
 TEST_P(LakePartialUpdateTest, test_write) {
+    ConfigResetGuard drop_guard(&config::lake_drop_garbage_file_cache_on_publish, true);
+    std::set<std::string> dropped;
+    std::set<std::string> partial_sources;
+    std::mutex drop_mutex;
+    SyncPoint::GetInstance()->SetCallBack("drop_local_cache_async:drop_local_cache", [&](void* arg) {
+        std::lock_guard lock(drop_mutex);
+        dropped.insert(*static_cast<const std::string*>(arg));
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp cleanup([] {
+        StorageEngine::instance()->wait_storage_cleanup_tasks();
+        SyncPoint::GetInstance()->ClearCallBack("drop_local_cache_async:drop_local_cache");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
     auto chunk0 = generate_data(kChunkSize, 0, false, 3);
     auto chunk1 = generate_data(kChunkSize, 0, true, 3);
     auto indexes = std::vector<uint32_t>(kChunkSize);
@@ -519,7 +534,10 @@ TEST_P(LakePartialUpdateTest, test_write) {
                                                    .build());
         ASSERT_OK(delta_writer->open());
         ASSERT_OK(delta_writer->write(chunk1, indexes.data(), indexes.size()));
-        ASSERT_OK(delta_writer->finish_with_txnlog());
+        ASSIGN_OR_ABORT(auto partial_log, delta_writer->finish_with_txnlog());
+        for (const auto& segment : partial_log->op_write().rowset().segment_metas()) {
+            partial_sources.insert(_tablet_mgr->segment_location(tablet_id, segment.filename()));
+        }
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
@@ -543,6 +561,20 @@ TEST_P(LakePartialUpdateTest, test_write) {
     } else {
         EXPECT_EQ(new_tablet_metadata->rowsets_size(), 6);
     }
+    StorageEngine::instance()->wait_storage_cleanup_tasks();
+    if (GetParam().partial_update_mode != PartialUpdateMode::COLUMN_UPDATE_MODE) {
+        EXPECT_EQ(partial_sources, dropped);
+    }
+    // Every partial source was replaced; no base or rewritten output segment is garbage.
+    for (const auto& file : dropped) {
+        EXPECT_OK(FileSystem::Default()->path_exists(file));
+    }
+    for (const auto& rowset : new_tablet_metadata->rowsets()) {
+        for (const auto& segment : rowset.segment_metas()) {
+            EXPECT_EQ(0, dropped.count(_tablet_mgr->segment_location(tablet_id, segment.filename())));
+        }
+    }
+    EXPECT_EQ(GetParam().partial_update_mode == PartialUpdateMode::COLUMN_UPDATE_MODE ? 5 : 3, dropped.size());
     EXPECT_TRUE(_primary_key_mgr->update_state_mem_tracker()->consumption() == 0);
 }
 
@@ -2448,6 +2480,19 @@ TEST_P(LakePartialUpdateTest, test_concurrent_write_publish) {
 }
 
 TEST_P(LakePartialUpdateTest, test_batch_publish) {
+    ConfigResetGuard drop_guard(&config::lake_drop_garbage_file_cache_on_publish, true);
+    std::vector<std::string> dropped;
+    std::mutex drop_mutex;
+    SyncPoint::GetInstance()->SetCallBack("drop_local_cache_async:drop_local_cache", [&](void* arg) {
+        std::lock_guard lock(drop_mutex);
+        dropped.push_back(*static_cast<const std::string*>(arg));
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp cleanup([] {
+        StorageEngine::instance()->wait_storage_cleanup_tasks();
+        SyncPoint::GetInstance()->ClearCallBack("drop_local_cache_async:drop_local_cache");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
     auto chunk0 = generate_data(kChunkSize, 0, false, 3);
     auto chunk1 = generate_data(kChunkSize, 0, true, 3);
     auto indexes = std::vector<uint32_t>(kChunkSize);
@@ -2501,6 +2546,16 @@ TEST_P(LakePartialUpdateTest, test_batch_publish) {
     auto new_version = base_version + 3;
 
     ASSERT_OK(batch_publish(tablet_id, base_version, new_version, txn_ids).status());
+    StorageEngine::instance()->wait_storage_cleanup_tasks();
+    EXPECT_EQ(GetParam().partial_update_mode == PartialUpdateMode::COLUMN_UPDATE_MODE ? 5 : 3, dropped.size());
+    std::set<std::string> unique_drops(dropped.begin(), dropped.end());
+    EXPECT_EQ(dropped.size(), unique_drops.size());
+
+    // A metacache retry returns before finish() and must not enqueue garbage again.
+    const auto drop_count = dropped.size();
+    ASSERT_OK(batch_publish(tablet_id, base_version, new_version, txn_ids).status());
+    StorageEngine::instance()->wait_storage_cleanup_tasks();
+    EXPECT_EQ(drop_count, dropped.size());
 
     ASSIGN_OR_ABORT(new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, new_version));
     if (GetParam().partial_update_mode == PartialUpdateMode::COLUMN_UPDATE_MODE) {
@@ -2515,8 +2570,11 @@ TEST_P(LakePartialUpdateTest, test_batch_publish) {
     ASSERT_EQ(kChunkSize, check(version, [](int c0, int c1, int c2) { return (c0 * 3 == c1) && (c0 * 4 == c2); }));
     _primary_key_mgr->try_remove_primary_index_cache(tablet_id);
 
-    // publish again
+    // After pruning, the existing publish path reapplies the logs through finish().
+    // Repeating best-effort cache drops is safe; only early returns skip the hook.
     ASSERT_OK(batch_publish(tablet_id, base_version, new_version, txn_ids).status());
+    StorageEngine::instance()->wait_storage_cleanup_tasks();
+    EXPECT_EQ(2 * drop_count, dropped.size());
     ASSERT_EQ(kChunkSize, check(version, [](int c0, int c1, int c2) { return (c0 * 3 == c1) && (c0 * 4 == c2); }));
     ASSIGN_OR_ABORT(new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, new_version));
     if (GetParam().partial_update_mode == PartialUpdateMode::COLUMN_UPDATE_MODE) {

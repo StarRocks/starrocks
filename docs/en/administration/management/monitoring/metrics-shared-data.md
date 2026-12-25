@@ -32,6 +32,20 @@ Shared-data Dashboard includes the following categories of monitoring metrics:
 
 - Description: The number of Public Version tasks in the queue.
 
+#### Publish garbage cache eviction
+
+These process-lifetime bvar counters use unit **files**, with no labels. They apply to `lake_drop_garbage_file_cache_on_publish`; replication batches are excluded.
+
+| Counter | Meaning |
+| --- | --- |
+| `lake_garbage_cache_drop_files` | Successful local-cache drop calls. |
+| `lake_garbage_cache_drop_failed` | Failed calls or filesystem creation errors, excluding NotFound. No retries. |
+| `lake_garbage_cache_drop_skipped_shared` | Distinct candidates skipped because they may be shared or bundled. |
+| `lake_garbage_cache_drop_skipped_live` | Distinct candidates removed by the final live-file safety filter. Expected to stay at **0**; nonzero indicates inconsistent garbage production, not an unsafe eviction. |
+| `lake_garbage_cache_drop_rejected` | Files skipped because their background task could not be submitted. |
+
+NotFound is ignored, counting as neither success nor failure. Candidates are deduplicated per publish; live filtering precedes shared filtering. These counters do not measure object-storage deletes. Queue and active-task metrics remain shared with file deletion.
+
 ### Metadata
 
 #### Get Tablet Metadata

@@ -88,13 +88,14 @@ static bvar::LatencyRecorder g_read_bundle_tablet_meta_latency("lake", "lake_rea
 
 // Save a lake metadata/txn-log protobuf, using the checksummed header format when
 // lake_enable_protobuf_file_checksum is on and the legacy headerless format otherwise.
-static Status save_lake_protobuf(const std::string& path, const ::google::protobuf::Message& message) {
+static Status save_lake_protobuf(const std::string& path, const ::google::protobuf::Message& message,
+                                 bool skip_fill_local_cache = false) {
     if (config::lake_enable_protobuf_file_checksum) {
         ProtobufFileWithHeader file(path, LAKE_META_HEADER_MAGIC_NUMBER, /*allow_plain_protobuf_fallback=*/true);
-        return file.save(message);
+        return file.save(message, /*sync=*/true, skip_fill_local_cache);
     }
     ProtobufFile file(path);
-    return file.save(message);
+    return file.save(message, /*sync=*/true, skip_fill_local_cache);
 }
 
 // Load a lake metadata/txn-log protobuf. Auto-detects the checksummed header format and
@@ -1634,14 +1635,19 @@ StatusOr<CombinedTxnLogPtr> TabletManager::load_combined_txn_log(const std::stri
 }
 
 StatusOr<CombinedTxnLogPtr> TabletManager::get_combined_txn_log(const std::string& path, bool fill_cache) {
+    return get_combined_txn_log(path, CacheOptions{.fill_meta_cache = fill_cache, .fill_data_cache = fill_cache});
+}
+
+StatusOr<CombinedTxnLogPtr> TabletManager::get_combined_txn_log(const std::string& path,
+                                                                const CacheOptions& cache_opts) {
     ASSIGN_OR_RETURN(auto cache_key, MetacacheKey::combined_txn_log(*_location_provider, path));
     if (auto ptr = _metacache->lookup_combined_txn_log(cache_key); ptr != nullptr) {
         TRACE("got cached combined txn log");
         return ptr;
     }
     return _combined_txn_log_group.Do(std::string(cache_key.view()), [&]() -> StatusOr<CombinedTxnLogPtr> {
-        ASSIGN_OR_RETURN(auto log, load_combined_txn_log(path, fill_cache));
-        if (fill_cache) {
+        ASSIGN_OR_RETURN(auto log, load_combined_txn_log(path, cache_opts.fill_data_cache));
+        if (cache_opts.fill_meta_cache) {
             _metacache->cache_combined_txn_log(cache_key, log);
         }
         return log;
@@ -1815,7 +1821,7 @@ Status TabletManager::put_combined_txn_log(const starrocks::CombinedTxnLogPB& lo
         normalize_txn_log_after_load(&log);
         RETURN_IF_ERROR(normalize_txn_log_before_save(&log));
     }
-    return save_lake_protobuf(path, normalized_logs);
+    return save_lake_protobuf(path, normalized_logs, config::lake_skip_local_cache_for_combined_txn_log);
 }
 
 StatusOr<int64_t> TabletManager::get_tablet_data_size(int64_t tablet_id, int64_t* version_hint) {
