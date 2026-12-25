@@ -143,6 +143,10 @@ void CompactionTaskCallback::cache_txn_log(const CompactionTaskContext& context)
 }
 
 void CompactionTaskCallback::finish_task(std::unique_ptr<CompactionTaskContext>&& context) {
+    // Keep |this| alive until after |l| releases |_mtx| when |context->callback| is detached below,
+    // in case the caller did not hold its own shared_ptr to the callback. Left empty until past the
+    // no-throw acceptance boundary so an earlier throw leaves |context| untouched for caller retry.
+    std::shared_ptr<CompactionTaskCallback> self_guard;
     std::unique_lock l(_mtx);
 
     // Everything that can throw happens up here, before the response or the completed-context list is
@@ -224,12 +228,20 @@ void CompactionTaskCallback::finish_task(std::unique_ptr<CompactionTaskContext>&
         _response->add_failed_tablets(context->tablet_id);
     }
 
-    // Register a parallel merged context so remove_states() can defer cleanup of
-    // its individual subtask rows until the RPC response is sent. list_tasks()
-    // deliberately hides this aggregation-only context.
-    if (context->is_parallel_merged && _scheduler != nullptr) {
+    // Detach |context->callback| before storing |context| in |_contexts| to break the ownership cycle
+    // (_contexts -> context -> callback -> this). Synchronize under |_scheduler->_contexts_lock| when
+    // a scheduler is attached so CompactionScheduler::abort() cannot race with the reset while walking
+    // |_scheduler->_contexts|. For a parallel merged context, also register it in |_scheduler->_contexts|
+    // so remove_states() can defer cleanup of its individual subtask rows until the RPC response is sent;
+    // list_tasks() deliberately hides this aggregation-only context.
+    if (_scheduler != nullptr) {
         std::lock_guard ctx_lock(_scheduler->_contexts_lock);
-        _scheduler->_contexts.Append(context.get());
+        if (context->is_parallel_merged) {
+            _scheduler->_contexts.Append(context.get());
+        }
+        self_guard = std::move(context->callback);
+    } else {
+        self_guard = std::move(context->callback);
     }
 
     // Keep the context until the RPC request finishes. Regular contexts remain
@@ -895,7 +907,8 @@ void CompactionScheduler::abort_compaction(std::unique_ptr<CompactionTaskContext
     LOG(WARNING) << "Fail to compact tablet " << tablet_id << ". version=" << version << " txn_id=" << txn_id << " : "
                  << context->status << " table_id=" << context->table_id << " partition_id=" << context->partition_id;
     // make sure every task can be finished no matter it is succeeded or failed.
-    context->callback->finish_task(std::move(context));
+    auto cb = context->callback;
+    cb->finish_task(std::move(context));
 }
 
 Status CompactionScheduler::abort(int64_t txn_id) {
@@ -903,7 +916,7 @@ Status CompactionScheduler::abort(int64_t txn_id) {
     for (butil::LinkNode<CompactionTaskContext>* node = _contexts.head(); node != _contexts.end();
          node = node->next()) {
         CompactionTaskContext* context = node->value();
-        if (context->txn_id == txn_id) {
+        if (context->txn_id == txn_id && context->callback != nullptr) {
             auto cb = context->callback;
             l.unlock();
             // Do NOT touch |context| since here, it may have been destroyed.
