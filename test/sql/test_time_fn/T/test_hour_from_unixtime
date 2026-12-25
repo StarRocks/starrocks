@@ -17,3 +17,16 @@ select id, hour(convert_tz(from_unixtime(ts), 'UTC', 'Asia/Seoul')), hour(date_a
 select id, hour(convert_tz(to_datetime(ts), 'UTC', 'Asia/Seoul')), hour(date_add(to_datetime(ts * 1000, 3), interval 9 hour)) from hour_unixtime_test order by id;
 select id, hour(cast(from_unixtime(ts) as date)), hour(date_trunc('day', from_unixtime(ts))) from hour_unixtime_test order by id;
 select id from (select id, convert_tz(from_unixtime(ts), 'UTC', 'Asia/Seoul') as kst from hour_unixtime_test) t where hour(kst) = 7;
+
+select id,
+       hour(to_datetime(unix_timestamp(from_unixtime(ts)) - 3600)),
+       hour(to_datetime(unix_timestamp(from_unixtime(ts, '%Y-%m-%d %H:%i:%s')) - 1))
+from hour_unixtime_test order by id;
+
+select hour(to_datetime(unix_timestamp(from_unixtime(ts, '%Y-%m-%d %H:%i:%s')) * 1000 - 1, 3)),
+       hour(to_datetime(unix_timestamp(from_unixtime(ts, '%Y-%m-%d %H:%i:%s')) * 1000000 - 1, 6)),
+       hour(to_datetime(unix_timestamp(from_unixtime(ts, '%Y-%m-%d %H:%i:%s')) + 253402243200))
+from hour_unixtime_test where id = 2;
+
+select id from hour_unixtime_test
+where hour(to_datetime(unix_timestamp(from_unixtime(ts, '%Y-%m-%d %H:%i:%s')) - 1)) = 23;

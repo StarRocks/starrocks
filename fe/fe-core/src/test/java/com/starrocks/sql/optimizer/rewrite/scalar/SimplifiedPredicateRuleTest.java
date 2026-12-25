@@ -75,6 +75,7 @@ public class SimplifiedPredicateRuleTest extends PlanTestBase {
     public static void beforeAll() throws Exception {
         starRocksAssert.withTable("CREATE TABLE IF NOT EXISTS `test_timestamp` (\n" +
                 "  `id` bigint NULL COMMENT \"\",\n" +
+                "  `ts_int` int NULL,\n" +
                 "  `ts` bigint NULL COMMENT \"unix timestamp\"\n" +
                 ") ENGINE=OLAP\n" +
                 "DUPLICATE KEY(`id`)\n" +
@@ -212,9 +213,43 @@ public class SimplifiedPredicateRuleTest extends PlanTestBase {
             }
         }
 
+        starRocksAssert.query("SELECT hour(cast(from_unixtime(ts) AS DATETIME)) FROM test_timestamp")
+                .explainWithout("hour_from_unixtime");
+
         // the direct to_datetime is rewritten with its own argument, not with the one of the nested from_unixtime
         starRocksAssert.query("SELECT hour(to_datetime(unix_timestamp(from_unixtime(ts)))) FROM test_timestamp")
                 .explainContains("hour_from_unixtime(unix_timestamp(");
+    }
+
+    @Test
+    public void hourPreservesImplicitIntegerWidening() throws Exception {
+        starRocksAssert.query("SELECT hour(to_datetime(ts_int)) FROM test_timestamp")
+                .explainContains("hour_from_unixtime(CAST(", "ts_int AS BIGINT)");
+        starRocksAssert.query("SELECT hour(to_datetime(ts_int, 3)) FROM test_timestamp")
+                .explainContains("hour_from_unixtime(CAST(", "ts_int AS BIGINT) / 1000");
+        starRocksAssert.query("SELECT hour(to_datetime(cast(ts_int AS BIGINT))) FROM test_timestamp")
+                .explainWithout("hour_from_unixtime");
+        starRocksAssert.query("SELECT hour(to_datetime(cast(ts - 1 AS INT))) FROM test_timestamp")
+                .explainWithout("hour_from_unixtime");
+    }
+
+    @Test
+    public void hourKeepsComputedToDatetimeInputs() throws Exception {
+        // With ts = 0 the subtraction crosses the epoch. The formatted call used to prevent
+        // the rewrite because hour_from_unixtime has no two-argument overload.
+        String seconds = "unix_timestamp(from_unixtime(ts, '%Y-%m-%d %H:%i:%s'))";
+        for (String args : new String[] {
+                seconds + " - 1",
+                seconds + " - 1, 0",
+                seconds + " * 1000 - 1, 3",
+                seconds + " * 1000000 - 1, 6",
+                seconds + " + 253402243200",
+                "unix_timestamp(from_unixtime(ts)) - 3600",
+                "ts - 1"}) {
+            String sql = "SELECT hour(to_datetime(" + args + ")) FROM test_timestamp";
+            starRocksAssert.query(sql).explainContains("hour(to_datetime(");
+            starRocksAssert.query(sql).explainWithout("hour_from_unixtime");
+        }
     }
 
     private static CallOperator timeFn(String name, ScalarOperator datetime, int amount) {

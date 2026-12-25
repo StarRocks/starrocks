@@ -47,3 +47,24 @@ select id from (select id, convert_tz(from_unixtime(ts), 'UTC', 'Asia/Seoul') as
 -- result:
 1
 -- !result
+select id,
+       hour(to_datetime(unix_timestamp(from_unixtime(ts)) - 3600)),
+       hour(to_datetime(unix_timestamp(from_unixtime(ts, '%Y-%m-%d %H:%i:%s')) - 1))
+from hour_unixtime_test order by id;
+-- result:
+1	21	22
+2	23	23
+3	None	None
+-- !result
+select hour(to_datetime(unix_timestamp(from_unixtime(ts, '%Y-%m-%d %H:%i:%s')) * 1000 - 1, 3)),
+       hour(to_datetime(unix_timestamp(from_unixtime(ts, '%Y-%m-%d %H:%i:%s')) * 1000000 - 1, 6)),
+       hour(to_datetime(unix_timestamp(from_unixtime(ts, '%Y-%m-%d %H:%i:%s')) + 253402243200))
+from hour_unixtime_test where id = 2;
+-- result:
+23	23	8
+-- !result
+select id from hour_unixtime_test
+where hour(to_datetime(unix_timestamp(from_unixtime(ts, '%Y-%m-%d %H:%i:%s')) - 1)) = 23;
+-- result:
+2
+-- !result
