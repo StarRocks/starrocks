@@ -423,6 +423,8 @@ public class StmtExecutor {
         this(ctx, parsedStmt, false, deploymentFinished);
     }
 
+    // ctx stays marked as INTERNAL. A caller that runs an internal statement in the session of a client has to set
+    // the query source back afterwards, or the statements of the client count as internal from then on.
     public static StmtExecutor newInternalExecutor(ConnectContext ctx, StatementBase parsedStmt) {
         // Set query source to INTERNAL for system/internal queries only if not already set
         if (ctx.getQuerySource().equals(QueryDetail.QuerySource.EXTERNAL)) {

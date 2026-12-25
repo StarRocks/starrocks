@@ -21,6 +21,7 @@ import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DDLStmtExecutor;
+import com.starrocks.qe.QueryDetail;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
@@ -120,6 +121,7 @@ public class RecursiveCTEExecutor {
 
     public void prepareRecursiveCTE() throws Exception {
         UUID origUUID = connectContext.getQueryId();
+        QueryDetail.QuerySource origQuerySource = connectContext.getQuerySource();
         try (var ignore = Tracers.watchScope("prepareRecursiveCTE")) {
             prepareRecursiveCTEImpl();
         } catch (Exception e) {
@@ -128,6 +130,7 @@ public class RecursiveCTEExecutor {
         } finally {
             connectContext.setQueryId(origUUID);
             connectContext.setExecutionId(UUIDUtil.toTUniqueId(origUUID));
+            connectContext.setQuerySource(origQuerySource);
         }
     }
 

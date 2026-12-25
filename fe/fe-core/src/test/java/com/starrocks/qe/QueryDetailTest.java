@@ -20,12 +20,17 @@ import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.Config;
+import com.starrocks.common.Pair;
+import com.starrocks.common.Status;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.metric.Metric;
 import com.starrocks.metric.MetricLabel;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.planner.PlanFragment;
+import com.starrocks.planner.ScanNode;
 import com.starrocks.plugin.AuditEvent;
+import com.starrocks.qe.recursivecte.RecursiveCTEExecutor;
 import com.starrocks.scheduler.MVTaskRunProcessor;
 import com.starrocks.scheduler.SqlTaskRunProcessor;
 import com.starrocks.scheduler.Task;
@@ -34,10 +39,18 @@ import com.starrocks.scheduler.TaskRun;
 import com.starrocks.scheduler.TaskRunBuilder;
 import com.starrocks.scheduler.TaskRunContext;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
+import com.starrocks.sql.ast.DmlStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.sql.plan.ExecPlan;
+import com.starrocks.thrift.TDescriptorTable;
+import com.starrocks.thrift.TMasterOpRequest;
+import com.starrocks.thrift.TResultBatch;
+import com.starrocks.thrift.TUserIdentity;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Mock;
+import mockit.MockUp;
 import mockit.Mocked;
 import org.apache.iceberg.SnapshotRef;
 import org.junit.jupiter.api.Assertions;
@@ -45,7 +58,10 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -326,6 +342,114 @@ public class QueryDetailTest {
         Assertions.assertNotNull(queryDetail);
         Assertions.assertEquals("user_a", queryDetail.getUser());
         Assertions.assertEquals("user_b", queryDetail.getImpersonatedUser());
+    }
+
+    // Some statements of a client run internal ones in the same session. Only those are INTERNAL, not the statement of
+    // the client and not what the client sends next.
+    @Test
+    public void testInternalStatementsInClientSession() throws Exception {
+        String dbName = "test_client_query_source_db";
+        starRocksAssert.withDatabase(dbName).useDatabase(dbName)
+                .withTable("CREATE TABLE t (v INT) PROPERTIES('replication_num'='1')");
+        List<QueryDetail.QuerySource> sources = new ArrayList<>();
+        new MockUp<StmtExecutor>() {
+            // The subquery of a user variable. Returns one row with the value 7, in the text protocol.
+            @Mock
+            public Pair<List<TResultBatch>, Status> executeStmtWithExecPlan(ConnectContext context, ExecPlan plan) {
+                if (context != connectContext) {
+                    // A background query for column statistics.
+                    return Pair.create(List.of(), new Status());
+                }
+                sources.add(context.getQuerySource());
+                TResultBatch batch = new TResultBatch(List.of(ByteBuffer.wrap(new byte[] {1, '7'})), false, 0);
+                return Pair.create(List.of(batch), new Status());
+            }
+
+            // The INSERTs of a recursive CTE.
+            @Mock
+            public void handleDMLStmt(ExecPlan execPlan, DmlStmt stmt) {
+                sources.add(ConnectContext.get().getQuerySource());
+            }
+        };
+        new MockUp<DefaultCoordinator.Factory>() {
+            // The query of the client, or the one that the plan advisor runs. There is no BE to run it on.
+            @Mock
+            public DefaultCoordinator createQueryScheduler(ConnectContext context, List<PlanFragment> fragments,
+                                                           List<ScanNode> scanNodes, TDescriptorTable descTable,
+                                                           ExecPlan execPlan) {
+                sources.add(context.getQuerySource());
+                throw new IllegalStateException("no BE");
+            }
+        };
+
+        QueryDetail.QuerySource internal = QueryDetail.QuerySource.INTERNAL;
+        QueryDetail.QuerySource external = QueryDetail.QuerySource.EXTERNAL;
+        // What runs in the session, in order, and then what the session is left with.
+        Map<String, List<QueryDetail.QuerySource>> expected = Map.of(
+                "SET @s = (SELECT max(v) FROM t)", List.of(internal, external),
+                "SELECT /*+ SET_USER_VARIABLE(@m = (SELECT max(v) FROM t)) */ @m, v FROM t",
+                List.of(internal, external, external),
+                "ALTER PLAN ADVISOR ADD SELECT * FROM t", List.of(internal, external));
+        Map<String, List<QueryDetail.QuerySource>> actual = new HashMap<>();
+        for (String sql : expected.keySet()) {
+            sources.clear();
+            connectContext.setThreadLocalInfo();
+            connectContext.setQuerySource(external);
+            connectContext.setQueryId(UUIDUtil.genUUID());
+            connectContext.getState().reset();
+            StatementBase statement = SqlParser.parse(sql, connectContext.getSessionVariable()).get(0);
+            new StmtExecutor(connectContext, statement).execute();
+            if (connectContext.getState().isError()) {
+                Assertions.assertEquals("no BE", connectContext.getState().getErrorMessage(), sql);
+            }
+            sources.add(connectContext.getQuerySource());
+            actual.put(sql, List.copyOf(sources));
+        }
+        Assertions.assertEquals(expected, actual);
+
+        sources.clear();
+        connectContext.setQuerySource(external);
+        connectContext.getState().reset();
+        connectContext.getSessionVariable().setEnableRecursiveCTE(true);
+        RecursiveCTEExecutor cteExecutor = new RecursiveCTEExecutor(connectContext);
+        cteExecutor.splitOuterStmt(SqlParser.parse(
+                "WITH RECURSIVE c AS (SELECT v FROM t UNION ALL SELECT v + 1 FROM c WHERE v < 3) SELECT * FROM c",
+                connectContext.getSessionVariable()).get(0));
+        cteExecutor.prepareRecursiveCTE();
+        cteExecutor.finalizeRecursiveCTE();
+        Assertions.assertEquals(List.of(internal, internal), sources);
+        Assertions.assertEquals(external, connectContext.getQuerySource());
+        starRocksAssert.dropDatabase(dbName);
+    }
+
+    // The leader first sets the session variables of the forwarding session, with an internal statement.
+    @Test
+    public void testForwardedStatementQuerySource() throws Exception {
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public void execute() {
+            }
+        };
+        for (boolean isInternalStmt : List.of(false, true)) {
+            TMasterOpRequest request = new TMasterOpRequest();
+            request.setCatalog("default_catalog");
+            request.setDb("test_db");
+            request.setUser("root");
+            request.setSql("SELECT 1");
+            request.setIsInternalStmt(isInternalStmt);
+            request.setModified_variables_sql("SET query_timeout = 10");
+            request.setCurrent_user_ident(new TUserIdentity().setUsername("root").setHost("127.0.0.1"));
+            request.setQueryId(UUIDUtil.genTUniqueId());
+            request.setSession_id(UUID.randomUUID().toString());
+            request.setIsLastStmt(true);
+
+            ConnectContext leaderContext = createQueryContext();
+            new ConnectProcessor(leaderContext).proxyExecute(request, null);
+            Assertions.assertFalse(leaderContext.getState().isError(), leaderContext.getState().getErrorMessage());
+            Assertions.assertEquals(
+                    isInternalStmt ? QueryDetail.QuerySource.INTERNAL : QueryDetail.QuerySource.EXTERNAL,
+                    leaderContext.getQueryDetail().getQuerySource());
+        }
     }
 
     @Test
