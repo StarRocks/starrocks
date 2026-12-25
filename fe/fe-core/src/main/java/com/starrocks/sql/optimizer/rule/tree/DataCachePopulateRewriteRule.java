@@ -153,6 +153,7 @@ public class DataCachePopulateRewriteRule implements TreeRewriteRule {
             if (operatorType == OperatorType.PHYSICAL_HIVE_SCAN || operatorType == OperatorType.PHYSICAL_ICEBERG_SCAN ||
                     operatorType == OperatorType.PHYSICAL_ICEBERG_EQUALITY_DELETE_SCAN ||
                     operatorType == OperatorType.PHYSICAL_FILE_SCAN ||
+                    operatorType == OperatorType.PHYSICAL_LANCE_SCAN ||
                     operatorType == OperatorType.PHYSICAL_HUDI_SCAN ||
                     operatorType == OperatorType.PHYSICAL_DELTALAKE_SCAN ||
                     operatorType == OperatorType.PHYSICAL_PAIMON_SCAN) {

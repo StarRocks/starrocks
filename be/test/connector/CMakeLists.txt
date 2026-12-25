@@ -259,6 +259,7 @@ if (WITH_CONNECTOR_LANCE)
             ${BE_TEST_JNI_ENV_STUB}
             hive/hive_test_main.cpp
             lance/lance_connector_test.cpp
+            lance/lance_data_cache_test.cpp
     )
     get_target_property(LANCE_TEST_DATASET lance_rust STARROCKS_LANCE_TEST_DATASET)
     if (NOT EXISTS "${LANCE_TEST_DATASET}/_versions")

@@ -16,6 +16,7 @@ package com.starrocks.planner;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.datacache.DataCacheOptions;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.thrift.TExplainLevel;
@@ -35,6 +36,22 @@ public class LanceScanNodeTest {
         TupleDescriptor tuple = new DescriptorTable().createTupleDescriptor();
         tuple.setTable(new LanceTable(1, "vectors", List.of(), "file:///tmp/vectors.lance"));
         return new LanceScanNode(new PlanNodeId(0), tuple, "LanceScanNode");
+    }
+
+    @Test
+    public void testDataCachePopulationIsSerializedAndExplained() {
+        LanceScanNode scan = newScan();
+        scan.setScanOptimizeOption(new com.starrocks.sql.optimizer.ScanOptimizeOption());
+        Assertions.assertFalse(scan.treeToThrift().getNodes().get(0).hdfs_scan_node.isSetDatacache_options());
+        for (boolean populate : List.of(true, false)) {
+            scan.setDataCacheOptions(DataCacheOptions.DataCacheOptionsBuilder.builder()
+                    .setEnablePopulate(populate).build());
+            var options = scan.treeToThrift().getNodes().get(0).hdfs_scan_node.getDatacache_options();
+            Assertions.assertTrue(options.isSetEnable_populate_datacache());
+            Assertions.assertEquals(populate, options.isEnable_populate_datacache());
+            Assertions.assertTrue(scan.getNodeExplainString("", TExplainLevel.VERBOSE)
+                    .contains("dataCacheOptions={populate: " + populate + "}"));
+        }
     }
 
     @Test

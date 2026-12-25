@@ -17,11 +17,13 @@
 #include <lance_rs_ffi.h>
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "column/vectorized_fwd.h"
 #include "common/object_pool.h"
 #include "common/status.h"
+#include "connector/lance/lance_data_cache.h"
 
 namespace arrow {
 class RecordBatch;
@@ -44,6 +46,12 @@ public:
                         const TCloudConfiguration& cloud);
     virtual Status get_next(RuntimeState* state, ChunkPtr* chunk);
     virtual void close();
+#ifdef SR_LANCE_HAS_SCAN_OPTIONS
+    void set_data_cache(scoped_refptr<LanceDataCache> cache) { _data_cache = std::move(cache); }
+    void update_cache_profile(RuntimeProfile* profile) const {
+        if (_data_cache) _data_cache->update_profile(profile);
+    }
+#endif
     int64_t cpu_time_spent() const { return _convert_time_ns; }
     int64_t io_time_spent() const { return _io_time_ns; }
 
@@ -65,6 +73,9 @@ private:
     std::shared_ptr<MemTracker> _mem_tracker;
     int64_t _batch_bytes = 0;
     SrLanceReader* _reader = nullptr;
+#ifdef SR_LANCE_HAS_SCAN_OPTIONS
+    scoped_refptr<LanceDataCache> _data_cache;
+#endif
     const TupleDescriptor* _tuple = nullptr;
     std::shared_ptr<arrow::RecordBatch> _arrow_batch;
     int64_t _batch_start_idx = 0;

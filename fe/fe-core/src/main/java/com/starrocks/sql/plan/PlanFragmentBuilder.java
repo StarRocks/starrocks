@@ -2039,6 +2039,7 @@ public class PlanFragmentBuilder {
             LanceScanNode lanceScanNode =
                     new LanceScanNode(context.getNextNodeId(), tupleDescriptor, "LanceScanNode");
             lanceScanNode.setScanOptimizeOption(node.getScanOptimizeOption());
+            lanceScanNode.setDataCacheOptions(node.getDataCacheOptions());
             lanceScanNode.computeStatistics(optExpression.getStatistics());
             currentExecGroup.add(lanceScanNode, true);
             try {
