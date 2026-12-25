@@ -796,7 +796,7 @@ StatusOr<int> TabletParallelCompactionManager::create_parallel_tasks(
                      create_and_register_tablet_state(tablet_id, txn_id, version, max_parallel, max_bytes, is_unshare,
                                                       std::move(callback), release_token));
     state_ptr->is_base_compaction = is_base_compaction;
-    state_ptr->unshare_rewrites_index = is_unshare && !tablet.get_schema()->has_separate_sort_key();
+    state_ptr->unshare_rewrites_index = is_unshare && is_pk_table && !tablet.get_schema()->has_separate_sort_key();
     {
         // Carry over the queue wait of the caller's context, which is about to be destroyed.
         std::lock_guard<std::mutex> lock(state_ptr->mutex);
@@ -2321,6 +2321,12 @@ std::vector<SubtaskGroup> TabletParallelCompactionManager::_group_small_rowsets(
 std::vector<SubtaskGroup> TabletParallelCompactionManager::_create_unshare_subtask_groups(
         int64_t tablet_id, const std::vector<RowsetPtr>& rowsets, int32_t max_parallel, int64_t max_bytes_per_subtask) {
     if (rowsets.empty() || max_parallel <= 1 || max_bytes_per_subtask <= 0) {
+        return {};
+    }
+    // A subtask reads with the newest schema of its own inputs. Without the rowset of a delete predicate among them, that
+    // schema may lack a column the predicate names.
+    if (std::any_of(rowsets.begin(), rowsets.end(),
+                    [](const RowsetPtr& rowset) { return rowset->metadata().has_delete_predicate(); })) {
         return {};
     }
 
