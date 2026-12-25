@@ -35,11 +35,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-<<<<<<< HEAD
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <list>
@@ -56,12 +56,6 @@
 #include "base/utility/alignment.h"
 #include "base/utility/defer_op.h"
 #include "cache/mem_cache/page_handle.h"
-=======
-#include <functional>
-#include <iostream>
-#include <random>
-
->>>>>>> 5d9b39fa963... [Enhancement][RB-1554] Sum each array size page once when seeking array and map rows (#69495)
 #include "column/array_column.h"
 #include "column/binary_column.h"
 #include "column/chunk_factory.h"
@@ -70,10 +64,7 @@
 #include "column/column_helper.h"
 #include "column/datum_convert.h"
 #include "column/fixed_length_column.h"
-<<<<<<< HEAD
 #include "column/geo_column.h"
-=======
->>>>>>> 5d9b39fa963... [Enhancement][RB-1554] Sum each array size page once when seeking array and map rows (#69495)
 #include "column/map_column.h"
 #include "column/nullable_column.h"
 #include "column/runtime_type_traits.h"
@@ -1494,25 +1485,6 @@ TEST_F(ColumnReaderWriterTest, test_array_fetch_by_rowid_offsets_only) {
 
 namespace {
 
-<<<<<<< HEAD
-=======
-// Writer options of a page format 2 array/map column without zone map; the caller adds the child metas.
-ColumnWriterOptions make_nested_writer_opts(ColumnMetaPB* meta, LogicalType type, bool is_nullable) {
-    ColumnWriterOptions writer_opts;
-    writer_opts.page_format = 2;
-    writer_opts.meta = meta;
-    meta->set_column_id(0);
-    meta->set_unique_id(0);
-    meta->set_type(type);
-    meta->set_length(0);
-    meta->set_encoding(DEFAULT_ENCODING);
-    meta->set_compression(LZ4_FRAME);
-    meta->set_is_nullable(is_nullable);
-    writer_opts.need_zone_map = false;
-    return writer_opts;
-}
-
->>>>>>> 5d9b39fa963... [Enhancement][RB-1554] Sum each array size page once when seeking array and map rows (#69495)
 // Meta of a child column of an array/map, as the column writer expects it.
 ColumnMetaPB* add_child_meta(ColumnMetaPB* parent, LogicalType type, bool nullable = false) {
     ColumnMetaPB* child = parent->add_children_columns();
@@ -1526,47 +1498,10 @@ ColumnMetaPB* add_child_meta(ColumnMetaPB* parent, LogicalType type, bool nullab
     return child;
 }
 
-<<<<<<< HEAD
-=======
-void write_nested_column(FileSystem* fs, const std::string& fname, const ColumnWriterOptions& writer_opts,
-                         TabletColumn* column, const Column& src) {
-    ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(fname));
-    ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, column, wfile.get()));
-    ASSERT_OK(writer->init());
-    ASSERT_OK(writer->append(src));
-    ASSERT_OK(writer->finish());
-    ASSERT_OK(writer->write_data());
-    ASSERT_OK(writer->write_ordinal_index());
-    ASSERT_OK(wfile->close());
-}
-
-// An initialized iterator over a written column, with the reader and file it reads through.
-struct ColumnScan {
-    std::unique_ptr<ColumnReader> reader;
-    std::unique_ptr<RandomAccessFile> read_file;
-    OlapReaderStatistics stats;
-    std::unique_ptr<ColumnIterator> iter;
-};
-
-void open_column_scan(FileSystem* fs, const std::string& fname, ColumnMetaPB* meta, Segment* segment,
-                      bool check_dict_encoding, ColumnScan* scan) {
-    ASSIGN_OR_ABORT(scan->reader, ColumnReader::create(meta, segment, nullptr));
-    ASSIGN_OR_ABORT(scan->iter, scan->reader->new_iterator());
-    ASSIGN_OR_ABORT(scan->read_file, fs->new_random_access_file(fname));
-    ColumnIteratorOptions iter_opts;
-    iter_opts.stats = &scan->stats;
-    iter_opts.read_file = scan->read_file.get();
-    iter_opts.use_page_cache = true;
-    iter_opts.check_dict_encoding = check_dict_encoding;
-    ASSERT_OK(scan->iter->init(iter_opts));
-}
-
->>>>>>> 5d9b39fa963... [Enhancement][RB-1554] Sum each array size page once when seeking array and map rows (#69495)
 MutableColumnPtr new_int_elements() {
     return NullableColumn::create(Int32Column::create(), NullColumn::create());
 }
 
-<<<<<<< HEAD
 } // namespace
 
 // CACHE SELECT only collects the IO ranges of the column. A complex iterator hands each child iterator the child's
@@ -1596,7 +1531,200 @@ static void check_io_ranges(ColumnIterator* iter, size_t num_rows,
 // A NOT NULL array<array<int>>: the inner array is nullable, the outer one is not.
 TEST_F(ColumnReaderWriterTest, test_nested_array_io_ranges) {
     const size_t kNumRows = 20000;
-=======
+    TabletColumn outer_column = create_array(0, false, sizeof(Collection));
+    TabletColumn inner_column = create_array(1, true, sizeof(Collection));
+    inner_column.add_sub_column(create_int_value(2, STORAGE_AGGREGATE_NONE, true));
+    outer_column.add_sub_column(inner_column);
+
+    auto elements = new_int_elements();
+    auto inner_offsets = UInt32Column::create();
+    inner_offsets->append(0);
+    auto outer_offsets = UInt32Column::create();
+    outer_offsets->append(0);
+    for (size_t i = 0; i < kNumRows; i++) {
+        for (size_t k = 0; k < i % 3; k++) {
+            elements->append_datum(static_cast<int32_t>(i));
+            inner_offsets->append(elements->size());
+        }
+        outer_offsets->append(inner_offsets->size() - 1);
+    }
+    ColumnPtr inner = ArrayColumn::create(std::move(elements), std::move(inner_offsets));
+    ColumnPtr nullable_inner = NullableColumn::create(inner, NullColumn::create(inner->size(), 0));
+    ColumnPtr src = ArrayColumn::create(nullable_inner, std::move(outer_offsets));
+
+    ColumnMetaPB meta;
+    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+    auto segment = create_dummy_segment(fname);
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_ARRAY, DEFAULT_ENCODING, 2>(&meta, false, false);
+        add_child_meta(add_child_meta(writer_opts.meta, TYPE_ARRAY, true), TYPE_INT);
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &outer_column, wfile.get()));
+        ASSERT_OK(writer->init());
+        ASSERT_OK(writer->append(*src));
+        flush_column_writer(writer.get());
+        ASSERT_OK(wfile->close());
+    }
+
+    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+    auto new_column = []() -> MutableColumnPtr {
+        return ArrayColumn::create(
+                NullableColumn::create(ArrayColumn::create(new_int_elements(), UInt32Column::create()),
+                                       NullColumn::create()),
+                UInt32Column::create());
+    };
+    ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
+}
+
+// A NOT NULL struct<f1 int, f2 array<int>> whose array field is nullable.
+TEST_F(ColumnReaderWriterTest, test_struct_with_array_io_ranges) {
+    const size_t kNumRows = 20000;
+    TabletColumn struct_column = create_struct(0, false);
+    struct_column.add_sub_column(create_int_value(1, STORAGE_AGGREGATE_NONE, false));
+    TabletColumn array_column = create_array(2, true, sizeof(Collection));
+    array_column.add_sub_column(create_int_value(3, STORAGE_AGGREGATE_NONE, true));
+    struct_column.add_sub_column(array_column);
+
+    auto f1 = Int32Column::create();
+    auto elements = new_int_elements();
+    auto offsets = UInt32Column::create();
+    offsets->append(0);
+    for (size_t i = 0; i < kNumRows; i++) {
+        f1->append(static_cast<int32_t>(i));
+        for (size_t j = 0; j < i % 4; j++) {
+            elements->append_datum(static_cast<int32_t>(i * 10 + j));
+        }
+        offsets->append(elements->size());
+    }
+    MutableColumns fields;
+    fields.emplace_back(std::move(f1));
+    fields.emplace_back(NullableColumn::create(ArrayColumn::create(std::move(elements), std::move(offsets)),
+                                               NullColumn::create(kNumRows, 0)));
+    ColumnPtr src = StructColumn::create(std::move(fields), std::vector<std::string>{"f1", "f2"});
+
+    ColumnMetaPB meta;
+    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+    auto segment = create_dummy_segment(fname);
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_STRUCT, DEFAULT_ENCODING, 2>(&meta, false, false);
+        add_child_meta(writer_opts.meta, TYPE_INT, false);
+        add_child_meta(add_child_meta(writer_opts.meta, TYPE_ARRAY, true), TYPE_INT);
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &struct_column, wfile.get()));
+        ASSERT_OK(writer->init());
+        ASSERT_OK(writer->append(*src));
+        flush_column_writer(writer.get());
+        ASSERT_OK(wfile->close());
+    }
+
+    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+    auto new_column = []() -> MutableColumnPtr {
+        MutableColumns fields;
+        fields.emplace_back(Int32Column::create());
+        fields.emplace_back(NullableColumn::create(ArrayColumn::create(new_int_elements(), UInt32Column::create()),
+                                                   NullColumn::create()));
+        return StructColumn::create(std::move(fields), std::vector<std::string>{"f1", "f2"});
+    };
+    ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
+}
+
+// A NOT NULL map<int, int>. Collecting its IO ranges without a destination column builds a scratch map column,
+// whose keys and values must be nullable like any map column's.
+TEST_F(ColumnReaderWriterTest, test_map_io_ranges) {
+    const size_t kNumRows = 20000;
+    TabletColumn map_column = create_map(0, false);
+    map_column.add_sub_column(create_int_value(1, STORAGE_AGGREGATE_NONE, true));
+    map_column.add_sub_column(create_int_value(2, STORAGE_AGGREGATE_NONE, true));
+
+    auto keys = new_int_elements();
+    auto values = new_int_elements();
+    auto offsets = UInt32Column::create();
+    offsets->append(0);
+    for (size_t i = 0; i < kNumRows; i++) {
+        for (size_t k = 0; k < i % 3; k++) {
+            keys->append_datum(static_cast<int32_t>(k));
+            values->append_datum(static_cast<int32_t>(i));
+        }
+        offsets->append(keys->size());
+    }
+    ColumnPtr src = MapColumn::create(std::move(keys), std::move(values), std::move(offsets));
+
+    ColumnMetaPB meta;
+    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+    auto segment = create_dummy_segment(fname);
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_MAP, DEFAULT_ENCODING, 2>(&meta, false, false);
+        add_child_meta(writer_opts.meta, TYPE_INT, true);
+        add_child_meta(writer_opts.meta, TYPE_INT, true);
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &map_column, wfile.get()));
+        ASSERT_OK(writer->init());
+        ASSERT_OK(writer->append(*src));
+        flush_column_writer(writer.get());
+        ASSERT_OK(wfile->close());
+    }
+
+    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+    auto new_column = []() -> MutableColumnPtr {
+        return MapColumn::create(new_int_elements(), new_int_elements(), UInt32Column::create());
+    };
+    ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
+}
+
+// A NOT NULL map<int, array<int>> whose values are nullable arrays.
+TEST_F(ColumnReaderWriterTest, test_map_with_array_value_io_ranges) {
+    const size_t kNumRows = 20000;
+    TabletColumn map_column = create_map(0, false);
+    map_column.add_sub_column(create_int_value(1, STORAGE_AGGREGATE_NONE, true));
+    TabletColumn value_column = create_array(2, true, sizeof(Collection));
+    value_column.add_sub_column(create_int_value(3, STORAGE_AGGREGATE_NONE, true));
+    map_column.add_sub_column(value_column);
+
+    auto keys = new_int_elements();
+    auto elements = new_int_elements();
+    auto value_offsets = UInt32Column::create();
+    value_offsets->append(0);
+    auto offsets = UInt32Column::create();
+    offsets->append(0);
+    for (size_t i = 0; i < kNumRows; i++) {
+        for (size_t k = 0; k < i % 3; k++) {
+            keys->append_datum(static_cast<int32_t>(k));
+            elements->append_datum(static_cast<int32_t>(i));
+            value_offsets->append(elements->size());
+        }
+        offsets->append(keys->size());
+    }
+    ColumnPtr values = ArrayColumn::create(std::move(elements), std::move(value_offsets));
+    ColumnPtr nullable_values = NullableColumn::create(values, NullColumn::create(values->size(), 0));
+    ColumnPtr src = MapColumn::create(std::move(keys), nullable_values, std::move(offsets));
+
+    ColumnMetaPB meta;
+    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+    auto segment = create_dummy_segment(fname);
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_MAP, DEFAULT_ENCODING, 2>(&meta, false, false);
+        add_child_meta(writer_opts.meta, TYPE_INT, true);
+        add_child_meta(add_child_meta(writer_opts.meta, TYPE_ARRAY, true), TYPE_INT);
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &map_column, wfile.get()));
+        ASSERT_OK(writer->init());
+        ASSERT_OK(writer->append(*src));
+        flush_column_writer(writer.get());
+        ASSERT_OK(wfile->close());
+    }
+
+    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+    auto new_column = []() -> MutableColumnPtr {
+        return MapColumn::create(new_int_elements(),
+                                 NullableColumn::create(ArrayColumn::create(new_int_elements(), UInt32Column::create()),
+                                                        NullColumn::create()),
+                                 UInt32Column::create());
+    };
+    ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
+}
+
+namespace {
+
 // Reads `src` back from `iter` in sparse patterns -- by rowid, many short ranges, seeks in any order -- and checks
 // every row against what was written. Each pattern seeks into the pages of the array/map size column many times.
 void check_sparse_reads(ColumnIterator* iter, const Column& src, const std::function<MutableColumnPtr()>& new_column) {
@@ -1697,8 +1825,6 @@ void check_sparse_reads(ColumnIterator* iter, const Column& src, const std::func
 TEST_F(ColumnReaderWriterTest, test_array_sparse_reads) {
     const size_t kNumRows = 100000; // about 7 pages of the array size column
     for (bool nullable : {false, true}) {
-        auto fs = std::make_shared<MemoryFileSystem>();
-        ASSERT_OK(fs->create_dir(TEST_DIR));
         TabletColumn array_column = create_array(0, nullable, sizeof(Collection));
         TabletColumn int_column = create_int_value(0, STORAGE_AGGREGATE_NONE, true);
         array_column.add_sub_column(int_column);
@@ -1719,14 +1845,20 @@ TEST_F(ColumnReaderWriterTest, test_array_sparse_reads) {
         ColumnPtr src = nullable ? ColumnPtr(NullableColumn::create(array, std::move(nulls))) : array;
 
         ColumnMetaPB meta;
-        const std::string fname = TEST_DIR + "/test_array_sparse_reads.data";
-        auto segment = create_dummy_segment(fs, fname);
-        ColumnWriterOptions writer_opts = make_nested_writer_opts(&meta, TYPE_ARRAY, nullable);
-        add_child_meta(writer_opts.meta, TYPE_INT);
-        ASSERT_NO_FATAL_FAILURE(write_nested_column(fs.get(), fname, writer_opts, &array_column, *src));
+        const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+        auto segment = create_dummy_segment(fname);
+        {
+            ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+            ColumnWriterOptions writer_opts = make_writer_opts<TYPE_ARRAY, DEFAULT_ENCODING, 2>(&meta, nullable, false);
+            add_child_meta(writer_opts.meta, TYPE_INT);
+            ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &array_column, wfile.get()));
+            ASSERT_OK(writer->init());
+            ASSERT_OK(writer->append(*src));
+            flush_column_writer(writer.get());
+            ASSERT_OK(wfile->close());
+        }
 
-        ColumnScan scan;
-        ASSERT_NO_FATAL_FAILURE(open_column_scan(fs.get(), fname, &meta, segment.get(), false, &scan));
+        auto iter = create_and_init_iterator(meta, segment.get(), fname);
         auto new_column = [&]() -> MutableColumnPtr {
             auto dst = ArrayColumn::create(new_int_elements(), UInt32Column::create());
             if (!nullable) {
@@ -1734,16 +1866,13 @@ TEST_F(ColumnReaderWriterTest, test_array_sparse_reads) {
             }
             return NullableColumn::create(std::move(dst), NullColumn::create());
         };
-        ASSERT_NO_FATAL_FAILURE(check_sparse_reads(scan.iter.get(), *src, new_column)) << "nullable " << nullable;
+        ASSERT_NO_FATAL_FAILURE(check_sparse_reads(iter.get(), *src, new_column)) << "nullable " << nullable;
     }
 }
 
 // Same for array<array<int>>: both levels have their own size column.
 TEST_F(ColumnReaderWriterTest, test_nested_array_sparse_reads) {
     const size_t kNumRows = 60000;
-    auto fs = std::make_shared<MemoryFileSystem>();
-    ASSERT_OK(fs->create_dir(TEST_DIR));
->>>>>>> 5d9b39fa963... [Enhancement][RB-1554] Sum each array size page once when seeking array and map rows (#69495)
     TabletColumn outer_column = create_array(0, false, sizeof(Collection));
     TabletColumn inner_column = create_array(1, true, sizeof(Collection));
     inner_column.add_sub_column(create_int_value(2, STORAGE_AGGREGATE_NONE, true));
@@ -1755,29 +1884,20 @@ TEST_F(ColumnReaderWriterTest, test_nested_array_sparse_reads) {
     auto outer_offsets = UInt32Column::create();
     outer_offsets->append(0);
     for (size_t i = 0; i < kNumRows; i++) {
-<<<<<<< HEAD
-        for (size_t k = 0; k < i % 3; k++) {
-            elements->append_datum(static_cast<int32_t>(i));
-=======
         for (size_t k = 0; k < i % 4; k++) {
             for (size_t j = 0; j < (i + k) % 3; j++) {
                 elements->append_datum(static_cast<int32_t>(i * 100 + k * 10 + j));
             }
->>>>>>> 5d9b39fa963... [Enhancement][RB-1554] Sum each array size page once when seeking array and map rows (#69495)
             inner_offsets->append(elements->size());
         }
         outer_offsets->append(inner_offsets->size() - 1);
     }
-<<<<<<< HEAD
-=======
     // Array elements are nullable columns, an inner array included.
->>>>>>> 5d9b39fa963... [Enhancement][RB-1554] Sum each array size page once when seeking array and map rows (#69495)
     ColumnPtr inner = ArrayColumn::create(std::move(elements), std::move(inner_offsets));
     ColumnPtr nullable_inner = NullableColumn::create(inner, NullColumn::create(inner->size(), 0));
     ColumnPtr src = ArrayColumn::create(nullable_inner, std::move(outer_offsets));
 
     ColumnMetaPB meta;
-<<<<<<< HEAD
     const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
     auto segment = create_dummy_segment(fname);
     {
@@ -1792,92 +1912,18 @@ TEST_F(ColumnReaderWriterTest, test_nested_array_sparse_reads) {
     }
 
     auto iter = create_and_init_iterator(meta, segment.get(), fname);
-=======
-    const std::string fname = TEST_DIR + "/test_nested_array_sparse_reads.data";
-    auto segment = create_dummy_segment(fs, fname);
-    ColumnWriterOptions writer_opts = make_nested_writer_opts(&meta, TYPE_ARRAY, false);
-    add_child_meta(add_child_meta(writer_opts.meta, TYPE_ARRAY, true), TYPE_INT);
-    ASSERT_NO_FATAL_FAILURE(write_nested_column(fs.get(), fname, writer_opts, &outer_column, *src));
-
-    ColumnScan scan;
-    ASSERT_NO_FATAL_FAILURE(open_column_scan(fs.get(), fname, &meta, segment.get(), false, &scan));
->>>>>>> 5d9b39fa963... [Enhancement][RB-1554] Sum each array size page once when seeking array and map rows (#69495)
     auto new_column = []() -> MutableColumnPtr {
         return ArrayColumn::create(
                 NullableColumn::create(ArrayColumn::create(new_int_elements(), UInt32Column::create()),
                                        NullColumn::create()),
                 UInt32Column::create());
     };
-<<<<<<< HEAD
-    ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
-}
-
-// A NOT NULL struct<f1 int, f2 array<int>> whose array field is nullable.
-TEST_F(ColumnReaderWriterTest, test_struct_with_array_io_ranges) {
-    const size_t kNumRows = 20000;
-    TabletColumn struct_column = create_struct(0, false);
-    struct_column.add_sub_column(create_int_value(1, STORAGE_AGGREGATE_NONE, false));
-    TabletColumn array_column = create_array(2, true, sizeof(Collection));
-    array_column.add_sub_column(create_int_value(3, STORAGE_AGGREGATE_NONE, true));
-    struct_column.add_sub_column(array_column);
-
-    auto f1 = Int32Column::create();
-    auto elements = new_int_elements();
-    auto offsets = UInt32Column::create();
-    offsets->append(0);
-    for (size_t i = 0; i < kNumRows; i++) {
-        f1->append(static_cast<int32_t>(i));
-        for (size_t j = 0; j < i % 4; j++) {
-            elements->append_datum(static_cast<int32_t>(i * 10 + j));
-        }
-        offsets->append(elements->size());
-    }
-    MutableColumns fields;
-    fields.emplace_back(std::move(f1));
-    fields.emplace_back(NullableColumn::create(ArrayColumn::create(std::move(elements), std::move(offsets)),
-                                               NullColumn::create(kNumRows, 0)));
-    ColumnPtr src = StructColumn::create(std::move(fields), std::vector<std::string>{"f1", "f2"});
-
-    ColumnMetaPB meta;
-    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
-    auto segment = create_dummy_segment(fname);
-    {
-        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
-        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_STRUCT, DEFAULT_ENCODING, 2>(&meta, false, false);
-        add_child_meta(writer_opts.meta, TYPE_INT, false);
-        add_child_meta(add_child_meta(writer_opts.meta, TYPE_ARRAY, true), TYPE_INT);
-        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &struct_column, wfile.get()));
-        ASSERT_OK(writer->init());
-        ASSERT_OK(writer->append(*src));
-        flush_column_writer(writer.get());
-        ASSERT_OK(wfile->close());
-    }
-
-    auto iter = create_and_init_iterator(meta, segment.get(), fname);
-    auto new_column = []() -> MutableColumnPtr {
-        MutableColumns fields;
-        fields.emplace_back(Int32Column::create());
-        fields.emplace_back(NullableColumn::create(ArrayColumn::create(new_int_elements(), UInt32Column::create()),
-                                                   NullColumn::create()));
-        return StructColumn::create(std::move(fields), std::vector<std::string>{"f1", "f2"});
-    };
-    ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
-}
-
-// A NOT NULL map<int, int>. Collecting its IO ranges without a destination column builds a scratch map column,
-// whose keys and values must be nullable like any map column's.
-TEST_F(ColumnReaderWriterTest, test_map_io_ranges) {
-    const size_t kNumRows = 20000;
-=======
-    ASSERT_NO_FATAL_FAILURE(check_sparse_reads(scan.iter.get(), *src, new_column));
+    ASSERT_NO_FATAL_FAILURE(check_sparse_reads(iter.get(), *src, new_column));
 }
 
 // Same for map<int, int>, whose offsets column is read the same way.
 TEST_F(ColumnReaderWriterTest, test_map_sparse_reads) {
     const size_t kNumRows = 100000;
-    auto fs = std::make_shared<MemoryFileSystem>();
-    ASSERT_OK(fs->create_dir(TEST_DIR));
->>>>>>> 5d9b39fa963... [Enhancement][RB-1554] Sum each array size page once when seeking array and map rows (#69495)
     TabletColumn map_column = create_map(0, false);
     map_column.add_sub_column(create_int_value(1, STORAGE_AGGREGATE_NONE, true));
     map_column.add_sub_column(create_int_value(2, STORAGE_AGGREGATE_NONE, true));
@@ -1887,29 +1933,22 @@ TEST_F(ColumnReaderWriterTest, test_map_sparse_reads) {
     auto offsets = UInt32Column::create();
     offsets->append(0);
     for (size_t i = 0; i < kNumRows; i++) {
-<<<<<<< HEAD
-        for (size_t k = 0; k < i % 3; k++) {
-            keys->append_datum(static_cast<int32_t>(k));
-            values->append_datum(static_cast<int32_t>(i));
-=======
         for (size_t j = 0; j < i % 5; j++) {
             keys->append_datum(static_cast<int32_t>(j));
             values->append_datum(static_cast<int32_t>(i * 10 + j));
->>>>>>> 5d9b39fa963... [Enhancement][RB-1554] Sum each array size page once when seeking array and map rows (#69495)
         }
         offsets->append(keys->size());
     }
     ColumnPtr src = MapColumn::create(std::move(keys), std::move(values), std::move(offsets));
 
     ColumnMetaPB meta;
-<<<<<<< HEAD
     const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
     auto segment = create_dummy_segment(fname);
     {
         ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
         ColumnWriterOptions writer_opts = make_writer_opts<TYPE_MAP, DEFAULT_ENCODING, 2>(&meta, false, false);
-        add_child_meta(writer_opts.meta, TYPE_INT, true);
-        add_child_meta(writer_opts.meta, TYPE_INT, true);
+        add_child_meta(writer_opts.meta, TYPE_INT);
+        add_child_meta(writer_opts.meta, TYPE_INT);
         ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &map_column, wfile.get()));
         ASSERT_OK(writer->init());
         ASSERT_OK(writer->append(*src));
@@ -1921,59 +1960,96 @@ TEST_F(ColumnReaderWriterTest, test_map_sparse_reads) {
     auto new_column = []() -> MutableColumnPtr {
         return MapColumn::create(new_int_elements(), new_int_elements(), UInt32Column::create());
     };
-    ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
+    ASSERT_NO_FATAL_FAILURE(check_sparse_reads(iter.get(), *src, new_column));
 }
 
-// A NOT NULL map<int, array<int>> whose values are nullable arrays.
-TEST_F(ColumnReaderWriterTest, test_map_with_array_value_io_ranges) {
-    const size_t kNumRows = 20000;
-    TabletColumn map_column = create_map(0, false);
-    map_column.add_sub_column(create_int_value(1, STORAGE_AGGREGATE_NONE, true));
-    TabletColumn value_column = create_array(2, true, sizeof(Collection));
-    value_column.add_sub_column(create_int_value(3, STORAGE_AGGREGATE_NONE, true));
-    map_column.add_sub_column(value_column);
+// array<varchar> of a few distinct words is dict encoded: its values and its dict codes are read by rowid, each row's
+// elements located through the size page.
+TEST_F(ColumnReaderWriterTest, test_array_varchar_dict_codes_sparse_reads) {
+    const size_t kNumRows = 100000;
+    TabletColumn array_column = create_array(0, false, sizeof(Collection));
+    array_column.add_sub_column(create_varchar_key(1, true, 32));
 
-    auto keys = new_int_elements();
-    auto elements = new_int_elements();
-    auto value_offsets = UInt32Column::create();
-    value_offsets->append(0);
+    auto elements = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
     auto offsets = UInt32Column::create();
     offsets->append(0);
     for (size_t i = 0; i < kNumRows; i++) {
-        for (size_t k = 0; k < i % 3; k++) {
-            keys->append_datum(static_cast<int32_t>(k));
-            elements->append_datum(static_cast<int32_t>(i));
-            value_offsets->append(elements->size());
+        for (size_t j = 0; j < i % 6; j++) {
+            const std::string word = "w" + std::to_string((i + j) % 50);
+            elements->append_datum(Slice(word));
         }
-        offsets->append(keys->size());
+        offsets->append(elements->size());
     }
-    ColumnPtr values = ArrayColumn::create(std::move(elements), std::move(value_offsets));
-    ColumnPtr nullable_values = NullableColumn::create(values, NullColumn::create(values->size(), 0));
-    ColumnPtr src = MapColumn::create(std::move(keys), nullable_values, std::move(offsets));
+    ColumnPtr src = ArrayColumn::create(std::move(elements), std::move(offsets));
 
     ColumnMetaPB meta;
     const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
     auto segment = create_dummy_segment(fname);
     {
         ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
-        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_MAP, DEFAULT_ENCODING, 2>(&meta, false, false);
-        add_child_meta(writer_opts.meta, TYPE_INT, true);
-        add_child_meta(add_child_meta(writer_opts.meta, TYPE_ARRAY, true), TYPE_INT);
-        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &map_column, wfile.get()));
+        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_ARRAY, DEFAULT_ENCODING, 2>(&meta, false, false);
+        ColumnMetaPB* element_meta = add_child_meta(writer_opts.meta, TYPE_VARCHAR, true);
+        element_meta->set_length(32);
+        element_meta->set_encoding(DICT_ENCODING);
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &array_column, wfile.get()));
         ASSERT_OK(writer->init());
         ASSERT_OK(writer->append(*src));
         flush_column_writer(writer.get());
         ASSERT_OK(wfile->close());
     }
 
-    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+    ASSIGN_OR_ABORT(_reader, ColumnReader::create(&meta, segment.get(), nullptr));
+    ASSIGN_OR_ABORT(auto iter, _reader->new_iterator());
+    ASSIGN_OR_ABORT(_read_file, _fs->new_random_access_file(fname));
+    ColumnIteratorOptions iter_opts;
+    iter_opts.stats = &_stats;
+    iter_opts.read_file = _read_file.get();
+    iter_opts.use_page_cache = true;
+    iter_opts.check_dict_encoding = true; // what makes the array iterator expose its elements' dict codes
+    ASSERT_OK(iter->init(iter_opts));
+    ASSERT_TRUE(iter->all_page_dict_encoded());
     auto new_column = []() -> MutableColumnPtr {
-        return MapColumn::create(new_int_elements(),
-                                 NullableColumn::create(ArrayColumn::create(new_int_elements(), UInt32Column::create()),
-                                                        NullColumn::create()),
-                                 UInt32Column::create());
+        return ArrayColumn::create(NullableColumn::create(BinaryColumn::create(), NullColumn::create()),
+                                   UInt32Column::create());
     };
-    ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
+    ASSERT_NO_FATAL_FAILURE(check_sparse_reads(iter.get(), *src, new_column));
+
+    // The words of row `row` of an array column whose elements are the strings `words`.
+    auto row_words = [](const ArrayColumn& array, const BinaryColumn& words, size_t row) {
+        const auto& offs = array.offsets().immutable_data();
+        std::string out;
+        for (uint32_t k = offs[row]; k < offs[row + 1]; k++) {
+            out += words.get_slice(k).to_string() + ",";
+        }
+        return out;
+    };
+    const auto& src_array = down_cast<const ArrayColumn&>(*src);
+    const auto& src_words =
+            down_cast<const BinaryColumn&>(*down_cast<const NullableColumn&>(src_array.elements()).data_column());
+    std::mt19937 rng(7);
+    // The last case repeats every rowid: each copy gets its own codes.
+    for (auto [ratio, copies] : {std::pair{0.5, 1}, std::pair{0.01, 1}, std::pair{0.01, 2}}) {
+        std::bernoulli_distribution keep(ratio);
+        std::vector<rowid_t> rowids;
+        for (rowid_t r = 0; r < kNumRows; r++) {
+            if (keep(rng)) {
+                rowids.insert(rowids.end(), copies, r);
+            }
+        }
+        auto codes = ArrayColumn::create(new_int_elements(), UInt32Column::create());
+        ASSERT_OK(iter->fetch_dict_codes_by_rowid(rowids.data(), rowids.size(), codes.get()));
+        ASSERT_EQ(rowids.size(), codes->size());
+        const ArrayColumn& codes_array = *codes;
+        const auto& code_data =
+                down_cast<const Int32Column&>(*down_cast<const NullableColumn&>(codes_array.elements()).data_column())
+                        .immutable_data();
+        auto words = BinaryColumn::create();
+        ASSERT_OK(iter->decode_dict_codes(code_data.data(), code_data.size(), words.get()));
+        for (size_t i = 0; i < rowids.size(); i++) {
+            ASSERT_EQ(row_words(src_array, src_words, rowids[i]), row_words(codes_array, *words, i))
+                    << "ratio " << ratio << " copies " << copies << " rowid " << rowids[i];
+        }
+    }
 }
 
 // Covers ParsedPageV2::read_by_rowids on a nullable v2 VARCHAR column: scattered, repeated
@@ -2043,98 +2119,6 @@ TEST_F(ColumnReaderWriterTest, test_nullable_varchar_fetch_by_rowid) {
         } else {
             ASSERT_FALSE(dst->is_null(pos)) << " pos " << pos << " rowid " << rowid;
             ASSERT_EQ(Slice(values[rowid]), dst->get(pos).get_slice()) << " pos " << pos << " rowid " << rowid;
-=======
-    const std::string fname = TEST_DIR + "/test_map_sparse_reads.data";
-    auto segment = create_dummy_segment(fs, fname);
-    ColumnWriterOptions writer_opts = make_nested_writer_opts(&meta, TYPE_MAP, false);
-    add_child_meta(writer_opts.meta, TYPE_INT);
-    add_child_meta(writer_opts.meta, TYPE_INT);
-    ASSERT_NO_FATAL_FAILURE(write_nested_column(fs.get(), fname, writer_opts, &map_column, *src));
-
-    ColumnScan scan;
-    ASSERT_NO_FATAL_FAILURE(open_column_scan(fs.get(), fname, &meta, segment.get(), false, &scan));
-    auto new_column = []() -> MutableColumnPtr {
-        return MapColumn::create(new_int_elements(), new_int_elements(), UInt32Column::create());
-    };
-    ASSERT_NO_FATAL_FAILURE(check_sparse_reads(scan.iter.get(), *src, new_column));
-}
-
-// array<varchar> of a few distinct words is dict encoded: its values and its dict codes are read by rowid, each row's
-// elements located through the size page.
-TEST_F(ColumnReaderWriterTest, test_array_varchar_dict_codes_sparse_reads) {
-    const size_t kNumRows = 100000;
-    auto fs = std::make_shared<MemoryFileSystem>();
-    ASSERT_OK(fs->create_dir(TEST_DIR));
-    TabletColumn array_column = create_array(0, false, sizeof(Collection));
-    array_column.add_sub_column(create_varchar_key(1, true, 32));
-
-    auto elements = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
-    auto offsets = UInt32Column::create();
-    offsets->append(0);
-    for (size_t i = 0; i < kNumRows; i++) {
-        for (size_t j = 0; j < i % 6; j++) {
-            const std::string word = "w" + std::to_string((i + j) % 50);
-            elements->append_datum(Slice(word));
-        }
-        offsets->append(elements->size());
-    }
-    ColumnPtr src = ArrayColumn::create(std::move(elements), std::move(offsets));
-
-    ColumnMetaPB meta;
-    const std::string fname = TEST_DIR + "/test_array_varchar_dict_codes_sparse_reads.data";
-    auto segment = create_dummy_segment(fs, fname);
-    ColumnWriterOptions writer_opts = make_nested_writer_opts(&meta, TYPE_ARRAY, false);
-    ColumnMetaPB* element_meta = add_child_meta(writer_opts.meta, TYPE_VARCHAR, true);
-    element_meta->set_length(32);
-    element_meta->set_encoding(DICT_ENCODING);
-    ASSERT_NO_FATAL_FAILURE(write_nested_column(fs.get(), fname, writer_opts, &array_column, *src));
-
-    // check_dict_encoding is what makes the array iterator expose its elements' dict codes.
-    ColumnScan scan;
-    ASSERT_NO_FATAL_FAILURE(open_column_scan(fs.get(), fname, &meta, segment.get(), true, &scan));
-    ColumnIterator* iter = scan.iter.get();
-    ASSERT_TRUE(iter->all_page_dict_encoded());
-    auto new_column = []() -> MutableColumnPtr {
-        return ArrayColumn::create(NullableColumn::create(BinaryColumn::create(), NullColumn::create()),
-                                   UInt32Column::create());
-    };
-    ASSERT_NO_FATAL_FAILURE(check_sparse_reads(iter, *src, new_column));
-
-    // The words of row `row` of an array column whose elements are the strings `words`.
-    auto row_words = [](const ArrayColumn& array, const BinaryColumn& words, size_t row) {
-        const auto& offs = array.offsets().immutable_data();
-        std::string out;
-        for (uint32_t k = offs[row]; k < offs[row + 1]; k++) {
-            out += words.get_slice(k).to_string() + ",";
-        }
-        return out;
-    };
-    const auto& src_array = down_cast<const ArrayColumn&>(*src);
-    const auto& src_words =
-            down_cast<const BinaryColumn&>(*down_cast<const NullableColumn&>(src_array.elements()).data_column());
-    std::mt19937 rng(7);
-    // The last case repeats every rowid: each copy gets its own codes.
-    for (auto [ratio, copies] : {std::pair{0.5, 1}, std::pair{0.01, 1}, std::pair{0.01, 2}}) {
-        std::bernoulli_distribution keep(ratio);
-        std::vector<rowid_t> rowids;
-        for (rowid_t r = 0; r < kNumRows; r++) {
-            if (keep(rng)) {
-                rowids.insert(rowids.end(), copies, r);
-            }
-        }
-        auto codes = ArrayColumn::create(new_int_elements(), UInt32Column::create());
-        ASSERT_OK(iter->fetch_dict_codes_by_rowid(rowids.data(), rowids.size(), codes.get()));
-        ASSERT_EQ(rowids.size(), codes->size());
-        const ArrayColumn& codes_array = *codes;
-        const auto& code_data =
-                down_cast<const Int32Column&>(*down_cast<const NullableColumn&>(codes_array.elements()).data_column())
-                        .immutable_data();
-        auto words = BinaryColumn::create();
-        ASSERT_OK(iter->decode_dict_codes(code_data.data(), code_data.size(), words.get()));
-        for (size_t i = 0; i < rowids.size(); i++) {
-            ASSERT_EQ(row_words(src_array, src_words, rowids[i]), row_words(codes_array, *words, i))
-                    << "ratio " << ratio << " copies " << copies << " rowid " << rowids[i];
->>>>>>> 5d9b39fa963... [Enhancement][RB-1554] Sum each array size page once when seeking array and map rows (#69495)
         }
     }
 }
