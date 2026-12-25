@@ -50,6 +50,10 @@ public class OptDistributionPruner {
         for (Long partitionId : selectedPartitionIds) {
             Partition partition = olapTable.getPartition(partitionId);
             for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
+                // A sub-partition that has never been loaded has no rows at any readable version.
+                if (!physicalPartition.hasStorageData()) {
+                    continue;
+                }
                 MaterializedIndex table = physicalPartition.getLatestIndex(olapScanOperator.getSelectedIndexMetaId());
                 Collection<Long> tabletIds = distributionPrune(table, partition.getDistributionInfo(),
                         olapScanOperator, olapTable.getIdToColumn());
