@@ -34,6 +34,7 @@
 #include "storage/compaction.h"
 #include "storage/compaction_context.h"
 #include "storage/compaction_task.h"
+#include "storage/compaction_test_guard.h"
 #include "storage/compaction_utils.h"
 #include "storage/default_compaction_policy.h"
 #include "storage/storage_engine.h"
@@ -71,6 +72,13 @@ TEST(CompactionManagerStatusTest, releases_task_lock_before_counting_candidates)
 }
 
 class CompactionManagerTest : public testing::Test {
+    CompactionTestGuard<config::min_cumulative_compaction_num_singleton_deltas, config::max_compaction_concurrency,
+                        config::enable_event_based_compaction_framework,
+                        config::vertical_compaction_max_columns_per_group, config::storage_root_path,
+                        config::max_compaction_candidate_num, config::cumulative_compaction_num_threads_per_disk,
+                        config::base_compaction_num_threads_per_disk>
+            _config_guard;
+
 public:
     ~CompactionManagerTest() override {
         if (_engine) {
@@ -82,13 +90,10 @@ public:
 
     void SetUp() override {
         config::min_cumulative_compaction_num_singleton_deltas = 2;
-        //config::max_cumulative_compaction_num_singleton_deltas = 5;
         config::max_compaction_concurrency = 10;
         config::enable_event_based_compaction_framework = false;
         config::vertical_compaction_max_columns_per_group = 5;
-        Compaction::init(config::max_compaction_concurrency);
 
-        _default_storage_root_path = config::storage_root_path;
         config::storage_root_path = std::filesystem::current_path().string() + "/compaction_manager_test";
         fs::remove_all(config::storage_root_path);
         ASSERT_TRUE(fs::create_directories(config::storage_root_path).ok());
@@ -116,12 +121,6 @@ public:
         if (fs::path_exist(config::storage_root_path)) {
             ASSERT_TRUE(fs::remove_all(config::storage_root_path).ok());
         }
-        config::storage_root_path = _default_storage_root_path;
-        config::max_compaction_concurrency = -1;
-        config::enable_event_based_compaction_framework = true;
-        config::max_compaction_candidate_num = 40960;
-        config::cumulative_compaction_num_threads_per_disk = 1;
-        config::base_compaction_num_threads_per_disk = 1;
     }
 
 protected:
@@ -131,8 +130,39 @@ protected:
     std::unique_ptr<MemTracker> _metadata_mem_tracker;
     std::unique_ptr<MemTracker> _compaction_mem_tracker;
     std::unique_ptr<MemPool> _mem_pool;
-    std::string _default_storage_root_path;
 };
+
+TEST(CompactionManagerConfigTest, restores_settings_between_cases) {
+    struct Probe final : CompactionManagerTest {
+        void TestBody() override {}
+    };
+    CompactionTestGuard<config::enable_event_based_compaction_framework,
+                        config::min_cumulative_compaction_num_singleton_deltas, config::max_compaction_candidate_num>
+            guard;
+    config::enable_event_based_compaction_framework = false;
+    config::min_cumulative_compaction_num_singleton_deltas = 7;
+    config::max_compaction_candidate_num = 37;
+    const auto root = config::storage_root_path;
+    {
+        Probe fixture;
+        fixture.SetUp();
+        EXPECT_EQ(2, config::min_cumulative_compaction_num_singleton_deltas);
+        config::max_compaction_candidate_num = 10;
+        fixture.TearDown();
+    }
+    EXPECT_FALSE(config::enable_event_based_compaction_framework);
+    EXPECT_EQ(7, config::min_cumulative_compaction_num_singleton_deltas);
+    EXPECT_EQ(37, config::max_compaction_candidate_num);
+    EXPECT_EQ(root, config::storage_root_path);
+
+    // Model a fatal assertion returning before explicit cleanup.
+    [] {
+        Probe fixture;
+        config::enable_event_based_compaction_framework = true;
+        return;
+    }();
+    EXPECT_FALSE(config::enable_event_based_compaction_framework);
+}
 
 TEST_F(CompactionManagerTest, test_candidates) {
     std::vector<CompactionCandidate> candidates;
@@ -185,6 +215,7 @@ TEST_F(CompactionManagerTest, test_candidates) {
 }
 
 TEST_F(CompactionManagerTest, test_candidates_exceede) {
+    const auto saved_limit = config::max_compaction_candidate_num;
     config::max_compaction_candidate_num = 10;
     std::vector<CompactionCandidate> candidates;
     DataDir data_dir("./data_dir");
@@ -208,7 +239,7 @@ TEST_F(CompactionManagerTest, test_candidates_exceede) {
 
     _engine->compaction_manager()->update_candidates(candidates);
 
-    config::max_compaction_candidate_num = 40960;
+    config::max_compaction_candidate_num = saved_limit;
     {
         ASSERT_EQ(10, _engine->compaction_manager()->candidates_size());
         CompactionCandidate candidate_1;
