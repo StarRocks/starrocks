@@ -180,8 +180,11 @@ private:
     const uint8_t* _restarts_ptr = nullptr;
     // ordinal of the first value to return in next_batch()
     uint32_t _cur_pos = 0;
-    // first value to return in next_batch()
+    // the value at `_cur_pos`, unless `_current_value_pending` is set
     faststring _current_value;
+    // Set after a read: `_cur_pos` is the position after the last value read, `_current_value` still holds that
+    // value, and `_next_ptr` points at the entry of `_cur_pos`, which is decoded only when a read gets there.
+    bool _current_value_pending = false;
     // pointer to the start of next value to read, advanced by `_read_next_value`
     const uint8_t* _next_ptr = nullptr;
 };

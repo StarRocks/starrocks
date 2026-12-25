@@ -328,7 +328,6 @@ Status IndexedColumnIterator::next_batch(size_t* n, Column* column) {
         remaining -= rows_read;
     }
     *n -= remaining;
-    _seeked = false;
     return Status::OK();
 }
 
