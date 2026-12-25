@@ -14,8 +14,10 @@
 
 #pragma once
 
+#include <memory>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "base/container/raw_container.h"
 #include "column/column_helper.h"
@@ -137,6 +139,15 @@ public:
     NullColumn* null_column_raw_ptr() { return _null_column.get(); }
     void set_has_null(bool v) { _has_null = v; }
 
+    // Appends |size| strings at once, nulls[i] != 0 marking a NULL row.
+    void append_strings(const Slice* slices, const uint8_t* nulls, size_t size,
+                        bool has_null) requires std::is_same_v<DataColumn, BinaryColumn> {
+        _column->append_strings(slices, size);
+        auto& null_data = _null_column->get_data();
+        null_data.insert(null_data.end(), nulls, nulls + size);
+        _has_null = _has_null || has_null;
+    }
+
 protected:
     // Column::mutate(Ptr) reuses the column when this was its last reference, whatever enable_cow_optimization says.
     template <typename T>
@@ -148,6 +159,61 @@ protected:
     typename DataColumn::WrappedPtr _column;
     NullColumn::WrappedPtr _null_column;
     bool _has_null;
+};
+
+// Collects the rows of a string result, each a slice of an input column or a NULL, and appends them to a
+// ColumnBuilder at once: appending each row to a BinaryColumn costs calls that are not inlined. The slices must
+// stay valid until flush_to(), so they may only point into columns that outlive it.
+class BinaryResultCollector {
+public:
+    // The slices are written before they are read, so their storage is left uninitialized.
+    explicit BinaryResultCollector(size_t num_rows)
+            : _slices(std::allocator<Slice>().allocate(num_rows)), _capacity(num_rows) {
+        raw::make_room(&_nulls, num_rows);
+    }
+
+    ~BinaryResultCollector() { std::allocator<Slice>().deallocate(_slices, _capacity); }
+
+    BinaryResultCollector(const BinaryResultCollector&) = delete;
+    BinaryResultCollector& operator=(const BinaryResultCollector&) = delete;
+
+    ALWAYS_INLINE void append(const Slice& value) {
+        DCHECK_LT(_size, _capacity);
+        std::construct_at(_slices + _size, value);
+        _nulls[_size] = 0;
+        ++_size;
+    }
+
+    // As ColumnBuilder::append(value, is_null), the value is kept under a NULL flag too.
+    ALWAYS_INLINE void append(const Slice& value, bool is_null) {
+        DCHECK_LT(_size, _capacity);
+        std::construct_at(_slices + _size, value);
+        _nulls[_size] = is_null;
+        _has_null = _has_null || is_null;
+        ++_size;
+    }
+
+    ALWAYS_INLINE void append_null() {
+        DCHECK_LT(_size, _capacity);
+        std::construct_at(_slices + _size);
+        _nulls[_size] = 1;
+        _has_null = true;
+        ++_size;
+    }
+
+    template <LogicalType Type>
+    void flush_to(ColumnBuilder<Type>* builder) {
+        builder->append_strings(_slices, _nulls.data(), _size, _has_null);
+        _size = 0;
+        _has_null = false;
+    }
+
+private:
+    Slice* _slices;
+    size_t _capacity;
+    std::vector<uint8_t> _nulls;
+    size_t _size = 0;
+    bool _has_null = false;
 };
 
 class NullableBinaryColumnBuilder : public ColumnBuilder<TYPE_VARCHAR> {
