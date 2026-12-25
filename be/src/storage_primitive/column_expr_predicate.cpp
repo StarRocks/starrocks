@@ -241,6 +241,7 @@ Status ColumnExprPredicate::convert_to(const ColumnPredicate** output, const Typ
 
     ASSIGN_OR_RETURN(auto pred, ColumnExprPredicate::make_column_expr_predicate(target_type_info, _column_id, _state,
                                                                                 nullptr, _slot_desc));
+    obj_pool->add(pred);
 
     pred->_add_expr_ctxs(_expr_ctxs);
     pred->_add_expr_ctx(std::move(cast_expr_ctx));
