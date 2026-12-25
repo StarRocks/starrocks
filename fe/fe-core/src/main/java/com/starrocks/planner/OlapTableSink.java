@@ -1526,6 +1526,8 @@ public class OlapTableSink extends DataSink {
         private final int writerWidth;
         // Buffer at most one StarOS shard lookup batch before flushing pending locations.
         private final int batchSize = Math.max(1, Config.star_client_get_shard_info_batch_size);
+        // All batches append to this result. Only build() exposes it after flushing the last batch.
+        private final TOlapTableLocationParam locationParam = new TOlapTableLocationParam();
         // Pending tablet IDs in sink order, possibly spanning multiple indexes and partitions.
         private final List<Long> tabletIds = new ArrayList<>();
         // Bit i marks tabletIds.get(i) for multi-node writes. Both buffers reset after each flush.
@@ -1546,18 +1548,22 @@ public class OlapTableSink extends DataSink {
             return singleWriterLists.computeIfAbsent(nodeId, Collections::singletonList);
         }
 
-        private void add(long tabletId, boolean multiNodeWrite, TOlapTableLocationParam locationParam)
-                throws StarRocksException {
+        private void add(long tabletId, boolean multiNodeWrite) throws StarRocksException {
             if (multiNodeWrite) {
                 multiNodeWrites.set(tabletIds.size());
             }
             tabletIds.add(tabletId);
             if (tabletIds.size() == batchSize) {
-                flush(locationParam);
+                flush();
             }
         }
 
-        private void flush(TOlapTableLocationParam locationParam) throws StarRocksException {
+        private TOlapTableLocationParam build() throws StarRocksException {
+            flush();
+            return locationParam;
+        }
+
+        private void flush() throws StarRocksException {
             if (tabletIds.isEmpty()) {
                 return;
             }
@@ -1606,13 +1612,13 @@ public class OlapTableSink extends DataSink {
                                                          ComputeResource computeResource,
                                                          TransactionState txnState,
                                                          int writerNodeCount) throws StarRocksException {
-        TOlapTableLocationParam locationParam = new TOlapTableLocationParam();
+        TOlapTableLocationParam localLocations = new TOlapTableLocationParam();
         // replica -> path hash
         Multimap<Long, Long> allBePathsMap = HashMultimap.create();
         Map<Long, Long> bePrimaryMap = new HashMap<>();
         SystemInfoService infoService = getSystemInfoService(table);
         if (partitionParam.getPartitions() == null) {
-            return locationParam;
+            return localLocations;
         }
         Optional<LakeTabletLocations> lakeLocations = table.isCloudNativeTableOrMaterializedView()
                 ? Optional.of(new LakeTabletLocations(computeResource, infoService, writerNodeCount))
@@ -1649,7 +1655,7 @@ public class OlapTableSink extends DataSink {
                 for (int idx = 0; idx < index.getTablets().size(); ++idx) {
                     Tablet tablet = index.getTablets().get(idx);
                     if (lakeLocations.isPresent()) {
-                        lakeLocations.get().add(tablet.getId(), multiNodeWriteIndex, locationParam);
+                        lakeLocations.get().add(tablet.getId(), multiNodeWriteIndex);
                     } else {
                         // we should ensure the replica backend is alive
                         // otherwise, there will be a 'unknown node id, id=xxx' error for stream load
@@ -1680,7 +1686,7 @@ public class OlapTableSink extends DataSink {
                                 LOG.warn("Tablet {} replicas {} all has write fail flag", tablet.getId(), replicas);
                             }
                         }
-                        locationParam
+                        localLocations
                                 .addToTablets(new TTabletLocation(tablet.getId(), replicas.stream().map(Replica::getBackendId)
                                         .collect(Collectors.toList())));
                         for (Map.Entry<Replica, Long> entry : bePathsMap.entries()) {
@@ -1691,9 +1697,7 @@ public class OlapTableSink extends DataSink {
             }
         }
 
-        if (lakeLocations.isPresent()) {
-            lakeLocations.get().flush(locationParam);
-        }
+        TOlapTableLocationParam locationParam = lakeLocations.isPresent() ? lakeLocations.get().build() : localLocations;
 
         // Double-check the tablet location backend alive info
         if (RunMode.isSharedDataMode()) {

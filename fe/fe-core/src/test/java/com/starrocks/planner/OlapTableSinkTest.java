@@ -1722,6 +1722,11 @@ public class OlapTableSinkTest {
     // three, the first batch straddles both partitions and the last has just one tablet.
     private List<TTabletLocation> buildLakeLocations(GlobalStateMgr state, RecordingWarehouseManager warehouse,
                                                       int batchSize) throws Exception {
+        return buildLakeLocations(state, warehouse, batchSize, 100L);
+    }
+
+    private List<TTabletLocation> buildLakeLocations(GlobalStateMgr state, RecordingWarehouseManager warehouse,
+                                                      int batchSize, long firstTabletId) throws Exception {
         SystemInfoService info = new SystemInfoService();
         new Expectations() {
             {
@@ -1750,7 +1755,7 @@ public class OlapTableSinkTest {
         HashDistributionInfo distribution = new HashDistributionInfo(2, List.of(key));
         LakeTable table = new LakeTable(1L, "t", List.of(key), KeysType.PRIMARY_KEYS, partitions, distribution);
         TOlapTablePartitionParam param = new TOlapTablePartitionParam();
-        long tabletId = 100L;
+        long tabletId = firstTabletId;
         for (int count : List.of(2, 5)) {
             long partitionId = 10L + count;
             long physicalId = 20L + count;
@@ -1791,6 +1796,34 @@ public class OlapTableSinkTest {
         Assertions.assertSame(owner, locations.get(5).getNode_ids());
         Assertions.assertSame(owner, locations.get(6).getNode_ids());
         assertThrows(UnsupportedOperationException.class, () -> owner.set(0, 10003L));
+    }
+
+    @Test
+    public void testLakeLocationBuildsKeepFullAndPartialBatchesSeparate(@Mocked GlobalStateMgr state) throws Exception {
+        RecordingWarehouseManager warehouse = new RecordingWarehouseManager();
+        List<Long> firstIds = List.of(100L, 101L, 102L, 103L, 104L, 105L, 106L);
+        List<Long> secondIds = List.of(200L, 201L, 202L, 203L, 204L, 205L, 206L);
+
+        // The first build ends on a batch boundary. The second has only a pending batch.
+        List<TTabletLocation> first = buildLakeLocations(state, warehouse, 7, 100L);
+        Assertions.assertEquals(List.of(firstIds), warehouse.batches);
+        List<TTabletLocation> second = buildLakeLocations(state, warehouse, 8, 200L);
+        Assertions.assertEquals(List.of(firstIds, secondIds), warehouse.batches);
+        Assertions.assertEquals(firstIds, first.stream().map(TTabletLocation::getTablet_id).toList());
+        Assertions.assertEquals(secondIds, second.stream().map(TTabletLocation::getTablet_id).toList());
+    }
+
+    @Test
+    public void testLakeLocationBuildFallsBackForFinalPartialBatch(@Mocked GlobalStateMgr state) throws Exception {
+        RecordingWarehouseManager warehouse = new RecordingWarehouseManager();
+        warehouse.failBatch = 3;
+        List<TTabletLocation> locations = buildLakeLocations(state, warehouse, 3);
+        Assertions.assertEquals(EXPECTED_LAKE_BATCHES, warehouse.batches);
+        // The final batch contains only tablet 106. The first two batches have one missing or dead owner each.
+        Assertions.assertEquals(List.of(101L, 104L, 106L), warehouse.fallbacks);
+        Assertions.assertEquals(7, locations.size());
+        Assertions.assertEquals(106L, locations.get(6).getTablet_id());
+        Assertions.assertEquals(List.of(10002L), locations.get(6).getNode_ids());
     }
 
     @Test
