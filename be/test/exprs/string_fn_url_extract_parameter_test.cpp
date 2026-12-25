@@ -34,6 +34,8 @@ struct UrlExtractParameterTest : public ::testing::Test {
             {"https://starrocks.com/doc?k0=100&kk12=10", "kk1", "", true},
             {"https://starrocks.com/doc?k0=1000kk12=10", "k12", "", true},
             {"https://starrocks.com/doc?k0=abc&k1=10#section1", "k1", "10", false},
+            {"https://starrocks.com/doc#section1?k1=10", "k1", "", true},
+            {"https://starrocks.com/doc?k0=abc#section1?k1=10", "k1", "", true},
             {"https://starrocks.com/doc?k0=100&k1=10=20", "k1", "10=20", false},
             {"https://starrocks.com/doc?k0=1000&k1", "k1", "", false},
             {"https://starrocks.com/doc?k0=1000&k1&k1=2", "k1", "", false},

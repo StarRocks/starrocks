@@ -57,4 +57,76 @@ TEST(UrlParserTest, reletive) {
     TEST_URL_PARSE("2025-02-02/124", "PATH", "2025-02-02/124");
 }
 
+TEST(UrlParserTest, delimiters_in_ref) {
+    const char* url = "https://example.com/path#ref?name=/a:b@c";
+    TEST_URL_PARSE(url, "AUTHORITY", "example.com");
+    TEST_URL_PARSE(url, "FILE", "/path");
+    TEST_URL_PARSE(url, "HOST", "example.com");
+    TEST_URL_PARSE(url, "PATH", "/path");
+    TEST_URL_PARSE(url, "PROTOCOL", "https");
+    TEST_URL_PARSE(url, "QUERY", "<null>");
+    TEST_URL_PARSE(url, "REF", "ref?name=/a:b@c");
+    TEST_URL_PARSE(url, "USERINFO", "<null>");
+
+    // No path before the ref.
+    url = "https://example.com#user@host/path?name=value";
+    TEST_URL_PARSE(url, "AUTHORITY", "example.com");
+    TEST_URL_PARSE(url, "FILE", "");
+    TEST_URL_PARSE(url, "HOST", "example.com");
+    TEST_URL_PARSE(url, "PATH", "");
+    TEST_URL_PARSE(url, "QUERY", "<null>");
+    TEST_URL_PARSE(url, "REF", "user@host/path?name=value");
+    TEST_URL_PARSE(url, "USERINFO", "<null>");
+
+    // Both a query and a '?' in the ref.
+    url = "https://example.com/path?name=value#ref?name=other";
+    TEST_URL_PARSE(url, "FILE", "/path?name=value");
+    TEST_URL_PARSE(url, "PATH", "/path");
+    TEST_URL_PARSE(url, "QUERY", "name=value");
+    TEST_URL_PARSE(url, "REF", "ref?name=other");
+
+    // Relative URL.
+    url = "/path#ref?name=value";
+    TEST_URL_PARSE(url, "FILE", "/path");
+    TEST_URL_PARSE(url, "PATH", "/path");
+    TEST_URL_PARSE(url, "QUERY", "<null>");
+    TEST_URL_PARSE(url, "REF", "ref?name=value");
+}
+TEST(UrlParserTest, delimiters_in_query) {
+    // No path before the query.
+    const char* url = "https://example.com?back=http://user@host:80/path#ref";
+    TEST_URL_PARSE(url, "AUTHORITY", "example.com");
+    TEST_URL_PARSE(url, "FILE", "?back=http://user@host:80/path");
+    TEST_URL_PARSE(url, "HOST", "example.com");
+    TEST_URL_PARSE(url, "PATH", "");
+    TEST_URL_PARSE(url, "PROTOCOL", "https");
+    TEST_URL_PARSE(url, "QUERY", "back=http://user@host:80/path");
+    TEST_URL_PARSE(url, "REF", "ref");
+    TEST_URL_PARSE(url, "USERINFO", "<null>");
+
+    url = "https://user:pass@example.com:80?mail=a@b.com";
+    TEST_URL_PARSE(url, "AUTHORITY", "user:pass@example.com:80");
+    TEST_URL_PARSE(url, "HOST", "example.com");
+    TEST_URL_PARSE(url, "USERINFO", "user:pass");
+}
+TEST(UrlParserTest, delimiters_in_path) {
+    const char* url = "https://example.com/@user/a:b";
+    TEST_URL_PARSE(url, "AUTHORITY", "example.com");
+    TEST_URL_PARSE(url, "HOST", "example.com");
+    TEST_URL_PARSE(url, "PATH", "/@user/a:b");
+    TEST_URL_PARSE(url, "USERINFO", "<null>");
+}
+TEST(UrlParserTest, empty_components) {
+    TEST_URL_PARSE("https://example.com", "FILE", "");
+    TEST_URL_PARSE("https://example.com", "PATH", "");
+    TEST_URL_PARSE("https://example.com", "QUERY", "<null>");
+    TEST_URL_PARSE("https://example.com", "REF", "<null>");
+    TEST_URL_PARSE("https://example.com/?#", "FILE", "/?");
+    TEST_URL_PARSE("https://example.com/?#", "PATH", "/");
+    TEST_URL_PARSE("https://example.com/?#", "QUERY", "");
+    TEST_URL_PARSE("https://example.com/?#", "REF", "");
+    TEST_URL_PARSE("", "PATH", "");
+    TEST_URL_PARSE("", "HOST", "<null>");
+}
+
 } // namespace starrocks
