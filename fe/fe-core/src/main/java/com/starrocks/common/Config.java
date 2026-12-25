@@ -3431,9 +3431,10 @@ public class Config extends ConfigBase {
     public static long connector_table_analyze_sample_enumeration_ratio = 100;
 
     // Small partitions are collected several to one query (grouped by partition) instead of one query each,
-    // as long as their metadata row counts fit the rows cap together. Iceberg only; 1 turns it off.
-    @ConfField(mutable = true, comment = "Max partitions collected by one external-table analyze query; " +
-            "1 means one query per partition.")
+    // as long as their metadata row counts fit the rows cap together. Iceberg only; 1 turns it off, and with it the
+    // queries that take several partitions to use statistic_collect_parallel, which this value does not bound.
+    @ConfField(mutable = true, comment = "Max small partitions collected by one scan of an external-table " +
+            "analyze query; 1 means one query per partition.")
     public static int connector_table_analyze_partitions_per_query = 16;
 
     // The most analyzed partitions of an external table column whose per-partition statistics the FE keeps one by
@@ -3465,18 +3466,10 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, comment = "SQL shape of external-table analyze collection queries: cte or agg.")
     public static String connector_table_analyze_collect_sql_shape = "agg";
 
-    // With the agg SQL shape on a single unbounded Iceberg partition (all scan caps disabled),
-    // statistic_collect_parallel may split the columns into parallel UNION ALL scan branches instead of
-    // scanning all columns in one aggregation. 0 derives the branch width from the parallelism
-    // (ceil(columns / statistic_collect_parallel)); a positive value is a lower bound on the number of columns
-    // per branch, capping the number of parallel branches.
-    @ConfField(mutable = true, comment = "Minimum number of columns per aggregation branch for external-table " +
-            "analyze with the agg SQL shape; 0 derives the width from statistic_collect_parallel.")
-    public static int connector_table_analyze_columns_per_branch = 0;
-
-    // Upper bound for pipeline_dop on a statistics query split into independent column scan branches. Split
-    // tasks get min(this, max(1, statistic_collect_parallel / branchCount)); single-scan tasks keep the
-    // configured parallelism. Values below 1 are treated as 1.
+    // Upper bound for pipeline_dop on a statistics query of several scan branches, whether they split the columns
+    // of one task or read several partitions. Such a query gets
+    // min(this, max(1, statistic_collect_parallel / branchCount)); a query of a single scan keeps the configured
+    // parallelism. Values below 1 are treated as 1.
     @ConfField(mutable = true, comment = "Maximum pipeline_dop for an external-table analyze query split into " +
             "column scan branches; the effective value is min(this, max(1, statistic_collect_parallel / branches)).")
     public static int connector_table_analyze_branch_pipeline_dop_limit = 4;
@@ -3880,13 +3873,6 @@ public class Config extends ConfigBase {
     /** The metadata summary builds that may wait for a thread; a request past it is dropped. */
     @ConfField
     public static int connector_metadata_summary_build_queue_size = 256;
-
-    /**
-     * Deprecated and ignored: use {@link #iceberg_scan_stats_planning_budget_ms}. Kept so that an existing fe.conf or
-     * ADMIN SET FRONTEND CONFIG naming it still succeeds.
-     */
-    @ConfField(mutable = true)
-    public static long external_scan_stats_planning_budget_ms = 500L;
 
     /**
      * The planning time, in milliseconds, one Delta Lake scan may spend counting its rows over the partition summary of

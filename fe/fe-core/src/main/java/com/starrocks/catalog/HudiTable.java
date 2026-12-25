@@ -385,6 +385,16 @@ public class HudiTable extends Table {
         return true;
     }
 
+    @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    @Override
+    public boolean recordsPartitionPreimagePieces() {
+        return true;
+    }
+
     // its statistics source reports the conjuncts it counted with
     @Override
     public boolean reportsCountedConjuncts() {

@@ -743,6 +743,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING = "enable_hive_function_predicate_pruning";
     public static final String ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING = "enable_fluss_function_predicate_pruning";
     public static final String ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING = "enable_paimon_function_predicate_pruning";
+    public static final String ENABLE_LIST_PARTITION_EXPRESSION_PRUNING = "enable_list_partition_expression_pruning";
 
     public static final String DISABLE_TABLE_STATS_FROM_METADATA_FOR_SINGLE_TABLE =
             "disable_table_stats_from_metadata_for_single_table";
@@ -1267,6 +1268,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String ENABLE_PLAN_ADVISOR = "enable_plan_advisor";
     public static final String ENABLE_PLAN_ADVISOR_BLACKLIST = "enable_plan_advisor_blacklist";
+    public static final String ENABLE_BOUNDED_FORCE_PREAGGREGATION = "enable_bounded_force_preaggregation";
 
     public static final String DISABLE_GENERATED_COLUMN_REWRITE = "disable_generated_column_rewrite";
 
@@ -2535,6 +2537,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_PLAN_ADVISOR_BLACKLIST)
     private boolean enablePlanAdvisorBlacklist = true;
 
+    // Lets a forced streaming pre-aggregation hand a large, poorly reducing hash table downstream and start a new
+    // one instead of growing it until the BE runs out of memory. False keeps the whole table, as before.
+    @VarAttr(name = ENABLE_BOUNDED_FORCE_PREAGGREGATION)
+    private boolean enableBoundedForcePreaggregation = true;
+
     @VarAttr(name = COUNT_DISTINCT_IMPLEMENTATION)
     private String countDistinctImplementation = "default";
 
@@ -3684,6 +3691,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING)
     private boolean enablePaimonFunctionPredicatePruning = true;
 
+    // Prune the partitions of a native LIST partitioned table by any expression over partition columns.
+    @VarAttr(name = ENABLE_LIST_PARTITION_EXPRESSION_PRUNING)
+    private boolean enableListPartitionExpressionPruning = true;
+
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
 
@@ -3884,6 +3895,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableHiveFunctionPredicatePruning(boolean enableHiveFunctionPredicatePruning) {
         this.enableHiveFunctionPredicatePruning = enableHiveFunctionPredicatePruning;
+    }
+
+    public boolean isEnableListPartitionExpressionPruning() {
+        return enableListPartitionExpressionPruning;
+    }
+
+    public void setEnableListPartitionExpressionPruning(boolean enableListPartitionExpressionPruning) {
+        this.enableListPartitionExpressionPruning = enableListPartitionExpressionPruning;
     }
 
     public boolean isEnableFlussFunctionPredicatePruning() {
@@ -6875,6 +6894,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnablePlanAdvisorBlacklist(boolean enablePlanAdvisorBlacklist) {
         this.enablePlanAdvisorBlacklist = enablePlanAdvisorBlacklist;
+    }
+
+    public boolean isEnableBoundedForcePreaggregation() {
+        return enableBoundedForcePreaggregation;
+    }
+
+    public void setEnableBoundedForcePreaggregation(boolean enableBoundedForcePreaggregation) {
+        this.enableBoundedForcePreaggregation = enableBoundedForcePreaggregation;
     }
 
     public void setCountDistinctImplementation(String countDistinctImplementation) {

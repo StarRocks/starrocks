@@ -1429,6 +1429,11 @@ public class ConnectContext {
         isStatisticsJob = statisticsJob;
     }
 
+    // Unlike isStatisticsJob(), never true for a user query, not even one that reads the statistics tables.
+    public boolean isStatisticsContext() {
+        return isStatisticsContext;
+    }
+
     public void setStatisticsContext(boolean isStatisticsContext) {
         this.isStatisticsContext = isStatisticsContext;
     }

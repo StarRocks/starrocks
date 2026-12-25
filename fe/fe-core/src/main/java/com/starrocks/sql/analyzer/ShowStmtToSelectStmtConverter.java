@@ -15,12 +15,7 @@
 package com.starrocks.sql.analyzer;
 
 import com.google.common.collect.ImmutableMap;
-<<<<<<< HEAD
-=======
-import com.starrocks.agentbase.AgentBase;
-import com.starrocks.agentbase.AgentBaseStatement;
 import com.starrocks.catalog.FunctionSet;
->>>>>>> 366ad6b89cf... [BugFix][RB-1063][RB-1071] Keep LIKE, ORDER BY and LIMIT when a SHOW is answered by a SELECT (#74370)
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.system.information.InfoSchemaDb;

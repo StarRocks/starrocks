@@ -57,7 +57,6 @@ import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.ConnectorNdvEstimator;
 import com.starrocks.connector.statistics.IdentityPartitionCount;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
-import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
@@ -1257,7 +1256,7 @@ public class PaimonMetadata implements ConnectorMetadata {
 
     /**
      * The native statistics of the version read, the whole table's, with no conjunct of the scan predicate in them, when
-     * the session asks for column statistics and the table has them; otherwise the default statistics. The count of the
+     * the session asks for column statistics and the table has them; otherwise null. The count of the
      * splits a predicate keeps is the file-level source (planFileStatistics), which the policy tries first.
      */
     @Override
@@ -1269,9 +1268,8 @@ public class PaimonMetadata implements ConnectorMetadata {
                                          long limit,
                                          TvrVersionRange versionRange) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "GetPaimonTableStatistics")) {
-            Statistics statistics = session.getSessionVariable().enablePaimonColumnStatistics()
+            return session.getSessionVariable().enablePaimonColumnStatistics()
                     ? nativeStatistics(table, columns, versionRange) : null;
-            return statistics != null ? statistics : StatisticsUtils.buildDefaultStatistics(columns.keySet());
         }
     }
 

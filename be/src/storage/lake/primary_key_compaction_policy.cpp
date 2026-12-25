@@ -234,7 +234,45 @@ static bool unshare_picks(const TabletMetadataPB& metadata, const RowsetMetadata
     return separate_sort_key ? carries_shared_segment(rowset) : holds_shared_file(metadata, rowset);
 }
 
+// Outside primary-key tablets the order of the rowsets decides which value of a key wins and which rows a delete predicate
+// covers, so a compaction replaces adjacent rowsets by one: here, those from the first to the last holding a shared file.
+//
+// A tablet with delete predicates is rewritten from its first rowset, up to the last predicate at least, as a base
+// compaction would: a predicate may only be dropped together with all the rowsets before it, and none should stay. A
+// rewritten rowset left in front of a predicate is newer than the predicate, and a tablet merge, which orders the rowsets
+// of its sources by version, could then place the predicate behind rows a sibling got after the delete.
+std::vector<RowsetPtr> UnshareCompactionPolicy::pick_adjacent_rowsets() {
+    int first = -1;
+    int last = -1;
+    int last_predicate = -1;
+    for (int i = 0; i < _tablet_metadata->rowsets_size(); ++i) {
+        const auto& rowset = _tablet_metadata->rowsets(i);
+        if (rowset.has_delete_predicate()) {
+            last_predicate = i;
+        } else if (holds_shared_file(*_tablet_metadata, rowset)) {
+            first = first < 0 ? i : first;
+            last = i;
+        }
+    }
+    std::vector<RowsetPtr> input_rowsets;
+    if (first < 0) {
+        return input_rowsets;
+    }
+    if (last_predicate >= 0) {
+        first = 0;
+        last = std::max(last, last_predicate);
+    }
+    for (int i = first; i <= last; ++i) {
+        input_rowsets.emplace_back(
+                std::make_shared<Rowset>(_tablet_mgr, _tablet_metadata, i, 0 /* compaction_segment_limit */));
+    }
+    return input_rowsets;
+}
+
 StatusOr<std::vector<RowsetPtr>> UnshareCompactionPolicy::pick_rowsets() {
+    if (_tablet_metadata->schema().keys_type() != PRIMARY_KEYS) {
+        return pick_adjacent_rowsets();
+    }
     const bool separate_sort_key = TabletSchema::create(_tablet_metadata->schema())->has_separate_sort_key();
     std::vector<RowsetPtr> input_rowsets;
     for (int i = 0; i < _tablet_metadata->rowsets_size(); ++i) {
@@ -248,14 +286,15 @@ StatusOr<std::vector<RowsetPtr>> UnshareCompactionPolicy::pick_rowsets() {
 
 StatusOr<bool> UnshareCompactionPolicy::has_work(const TabletMetadataPB& metadata) {
     const auto schema = TabletSchema::create(metadata.schema());
-    const bool separate_sort_key = schema->has_separate_sort_key();
+    const bool primary_key = schema->keys_type() == PRIMARY_KEYS;
+    const bool separate_sort_key = primary_key && schema->has_separate_sort_key();
     if (std::any_of(metadata.rowsets().begin(), metadata.rowsets().end(), [&](const RowsetMetadataPB& rowset) {
             return unshare_picks(metadata, rowset, separate_sort_key);
         })) {
         return true;
     }
-    // Mirrors the index step of an UNSHARE, which runs only without a separate sort key.
-    if (separate_sort_key || !metadata.has_range()) {
+    // Mirrors the index step of an UNSHARE, which runs only on a primary-key tablet without a separate sort key.
+    if (!primary_key || separate_sort_key || !metadata.has_range()) {
         return false;
     }
     ASSIGN_OR_RETURN(auto tablet_range, TabletRangeHelper::create_sst_seek_range_from(metadata.range(), schema));
