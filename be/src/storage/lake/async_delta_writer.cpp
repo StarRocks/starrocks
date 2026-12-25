@@ -546,11 +546,7 @@ StatusOr<AsyncDeltaWriterBuilder::AsyncDeltaWriterPtr> AsyncDeltaWriterBuilder::
                                           .set_multi_node_write(_multi_node_write)
                                           .set_flat_json_config(_flat_json_config)
                                           .set_enable_tablet_write_log(_enable_tablet_write_log)
-<<<<<<< HEAD
-=======
                                           .set_adaptive_load_spill_merge(_adaptive_load_spill_merge)
-                                          .set_position_delete(_position_delete)
->>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
                                           .build());
     auto impl = new AsyncDeltaWriterImpl(std::move(writer));
     return std::make_unique<AsyncDeltaWriter>(impl);

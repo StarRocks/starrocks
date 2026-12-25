@@ -16,118 +16,140 @@ package com.starrocks.scheduler.mv.ivm;
 
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PhysicalPartition;
+import com.starrocks.catalog.TableName;
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
+import com.starrocks.qe.StmtExecutor;
+import com.starrocks.scheduler.TaskRunContext;
+import com.starrocks.scheduler.mv.MVRefreshProcessor;
+import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
+import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.ast.DmlStmt;
+import com.starrocks.sql.ast.InsertStmt;
+import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TAdaptiveLoadSpillMerge;
 import com.starrocks.thrift.TOlapTableSink;
+import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
-public class IvmLoadSpillMergeFlagTest extends IvmCloudNativeRefreshTestBase {
-    private static final String DB = "db_ivm_load_spill_merge_flag";
+public class IvmLoadSpillMergeFlagTest extends IvmIcebergRefreshJobTestBase {
+    /** What each write of a refresh sent to the CNs, null when it left the merge size to them. */
+    private final List<TAdaptiveLoadSpillMerge> merges = new ArrayList<>();
 
+    /** Hides the shared-nothing cluster of the base class: only a write to a cloud native table carries the sizes. */
     @BeforeAll
     public static void beforeClass() throws Exception {
-        setUpSharedDataCluster(DB);
+        UtFrameUtils.createMinStarRocksCluster(RunMode.SHARED_DATA);
+        connectContext = UtFrameUtils.createDefaultCtx();
+        UtFrameUtils.setDefaultConfigForAsyncMVTest(connectContext);
+        starRocksAssert = new StarRocksAssert(connectContext);
+        starRocksAssert.withDatabase(DB_NAME).useDatabase(DB_NAME);
+        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
+    }
+
+    /** The shared DML fake bumps replica versions through LocalTablet, which a cloud native view does not have. */
+    @BeforeEach
+    public void captureWrites() {
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public void handleDMLStmt(ExecPlan execPlan, DmlStmt stmt) {
+                InsertStmt insertStmt = (InsertStmt) stmt;
+                merges.add(sinkOf(execPlan).getAdaptive_load_spill_merge());
+                TableName tableName = TableName.fromTableRef(insertStmt.getTableRef());
+                OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                        .getTable(tableName.getDb(), tableName.getTbl());
+                for (Long partitionId : insertStmt.getTargetPartitionIds()) {
+                    PhysicalPartition partition = table.getPartition(partitionId).getDefaultPhysicalPartition();
+                    partition.setVisibleVersion(partition.getVisibleVersion() + 1, System.currentTimeMillis());
+                }
+            }
+        };
     }
 
     @Test
     public void testOnlyTheIncrementalRunOfAnIncrementalViewIsFlagged() throws Exception {
-        OlapTable fact = createFact("fact_first_build");
-        loadEveryPartition(fact);
-        MaterializedView mv = createMv("mv_first_build", fact, "INCREMENTAL");
-        List<Boolean> flags = captureFlags();
+        MaterializedView mv = createFactMv("mv_first_build", "incremental");
+        runJob(mv);
+        assertNoneFlagged("the first full build is flagged");
 
-        runJob(mv, fact);
-        Assertions.assertFalse(flags.isEmpty());
-        Assertions.assertFalse(flags.contains(true), "the first full build is flagged: " + flags);
-
-        flags.clear();
-        loadPartition(fact, "p1");
+        merges.clear();
+        loadFact();
         Assertions.assertEquals("INCREMENTAL", executedRefreshMode(runFirstBatch(mv)));
-        Assertions.assertEquals(List.of(true), flags);
+        Assertions.assertEquals(List.of(sizes(256L << 20, 8)), merges);
 
-        flags.clear();
-        loadPartition(fact, "p1");
+        merges.clear();
+        loadFact();
         Assertions.assertEquals("PCT", executedRefreshMode(runForceFirstBatch(mv)));
-        Assertions.assertEquals(List.of(false), flags, "a FORCE rebuild is flagged");
+        assertNoneFlagged("a FORCE rebuild is flagged");
     }
 
     @Test
     public void testARunThatFallsBackToPctIsNotFlagged() throws Exception {
-        OlapTable fact = createFact("fact_fallback");
-        loadEveryPartition(fact);
-        MaterializedView mv = createMv("mv_fallback", fact, "AUTO");
-        List<Boolean> flags = captureFlags();
-        runJob(mv, fact);
+        MaterializedView mv = createFactMv("mv_fallback", "auto");
+        runJob(mv);
 
-        flags.clear();
-        loadPartition(fact, "p1");
-        rejectIncrementalExecutionOnce();
+        merges.clear();
+        loadFact();
+        failOnceAfterIncrementalPlanning();
         Assertions.assertEquals("PCT", executedRefreshMode(runFirstBatch(mv)));
-        Assertions.assertEquals(List.of(false), flags);
+        assertNoneFlagged("the fallback is flagged");
     }
 
     @Test
     public void testAPctViewIsNotFlagged() throws Exception {
-        OlapTable fact = createFact("fact_pct");
-        loadEveryPartition(fact);
-        MaterializedView mv = createMv("mv_pct", fact, "PCT");
-        List<Boolean> flags = captureFlags();
-        runJob(mv, fact);
+        MaterializedView mv = createFactMv("mv_pct", "pct");
+        runJob(mv);
 
-        flags.clear();
-        loadPartition(fact, "p1");
+        merges.clear();
+        loadFact();
         Assertions.assertEquals("PCT", executedRefreshMode(runFirstBatch(mv)));
-        Assertions.assertEquals(List.of(false), flags);
+        assertNoneFlagged("a PCT refresh is flagged");
     }
 
     @Test
     public void testAViewCanTurnItOffForItsIncrementalRun() throws Exception {
-        OlapTable fact = createFact("fact_turned_off");
-        loadEveryPartition(fact);
-        MaterializedView mv = createMv("mv_turned_off", fact, "INCREMENTAL");
+        MaterializedView mv = createFactMv("mv_turned_off", "incremental");
         starRocksAssert.alterMvProperties("ALTER MATERIALIZED VIEW mv_turned_off " +
                 "SET ('session.enable_adaptive_load_spill_merge' = 'false')");
-        List<Boolean> flags = captureFlags();
-        runJob(mv, fact);
+        runJob(mv);
 
-        flags.clear();
-        loadPartition(fact, "p1");
+        merges.clear();
+        loadFact();
         Assertions.assertEquals("INCREMENTAL", executedRefreshMode(runFirstBatch(mv)));
-        Assertions.assertEquals(List.of(false), flags);
+        assertNoneFlagged("the view turned it off");
     }
 
     @Test
     public void testAViewSetsTheSizesOfItsIncrementalRun() throws Exception {
-        OlapTable fact = createFact("fact_sizes");
-        loadEveryPartition(fact);
-        MaterializedView mv = createMv("mv_sizes", fact, "INCREMENTAL");
-        List<TAdaptiveLoadSpillMerge> merges = new ArrayList<>();
-        mockLakeDml((insertStmt, execPlan) -> merges.add(sinkOf(execPlan).getAdaptive_load_spill_merge()));
-        runJob(mv, fact);
-
-        merges.clear();
-        loadPartition(fact, "p1");
-        runFirstBatch(mv);
+        MaterializedView mv = createFactMv("mv_sizes", "incremental");
         starRocksAssert.alterMvProperties("ALTER MATERIALIZED VIEW mv_sizes " +
                 "SET ('session.adaptive_load_spill_merge_min_bytes' = '134217728')");
         starRocksAssert.alterMvProperties("ALTER MATERIALIZED VIEW mv_sizes " +
                 "SET ('session.adaptive_load_spill_merge_tasks' = '4')");
-        loadPartition(fact, "p1");
-        runFirstBatch(mv);
-        Assertions.assertEquals(List.of(sizes(256L << 20, 8), sizes(128L << 20, 4)), merges);
+        runJob(mv);
+
+        merges.clear();
+        loadFact();
+        Assertions.assertEquals("INCREMENTAL", executedRefreshMode(runFirstBatch(mv)));
+        Assertions.assertEquals(List.of(sizes(128L << 20, 4)), merges);
     }
 
     @Test
     public void testAnOrdinaryInsertFollowsTheSessionVariables() throws Exception {
-        OlapTable source = createFact("fact_insert_source");
-        createFact("fact_insert_target");
-        loadEveryPartition(source);
+        starRocksAssert.withTable("CREATE TABLE insert_target (id INT, data STRING) DISTRIBUTED BY HASH(id) BUCKETS 1");
         Assertions.assertFalse(sinkOf(planInsert("")).isSetAdaptive_load_spill_merge());
         Assertions.assertEquals(sizes(256L << 20, 8),
                 sinkOf(planInsert("/*+ SET_VAR(enable_adaptive_load_spill_merge = true) */")).getAdaptive_load_spill_merge());
@@ -137,19 +159,34 @@ public class IvmLoadSpillMergeFlagTest extends IvmCloudNativeRefreshTestBase {
                         .getAdaptive_load_spill_merge());
     }
 
+    private void assertNoneFlagged(String message) {
+        Assertions.assertFalse(merges.isEmpty(), "nothing was written");
+        Assertions.assertEquals(Collections.nCopies(merges.size(), null), merges, message);
+    }
+
+    private static void failOnceAfterIncrementalPlanning() {
+        boolean[] armed = {true};
+        new MockUp<MVIVMRefreshProcessor>() {
+            @Mock
+            public MVRefreshProcessor.ProcessExecPlan getProcessExecPlan(Invocation invocation,
+                                                                          TaskRunContext taskRunContext) {
+                MVRefreshProcessor.ProcessExecPlan plan = invocation.proceed();
+                if (armed[0]) {
+                    armed[0] = false;
+                    throw new SemanticException("incremental planning failed (simulated)");
+                }
+                return plan;
+            }
+        };
+    }
+
     private static ExecPlan planInsert(String hint) throws Exception {
-        return UtFrameUtils.getPlanAndFragment(starRocksAssert.getCtx(),
-                "INSERT " + hint + " INTO fact_insert_target SELECT * FROM fact_insert_source").second;
+        return UtFrameUtils.getPlanAndFragment(connectContext,
+                "INSERT " + hint + " INTO insert_target SELECT id, data FROM insert_target").second;
     }
 
     private static TAdaptiveLoadSpillMerge sizes(long minBytes, int tasks) {
         return new TAdaptiveLoadSpillMerge().setMin_bytes(minBytes).setTasks(tasks);
-    }
-
-    private static List<Boolean> captureFlags() {
-        List<Boolean> flags = new ArrayList<>();
-        mockLakeDml((insertStmt, execPlan) -> flags.add(sinkOf(execPlan).isSetAdaptive_load_spill_merge()));
-        return flags;
     }
 
     private static TOlapTableSink sinkOf(ExecPlan plan) {

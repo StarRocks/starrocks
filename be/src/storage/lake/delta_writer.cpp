@@ -138,13 +138,8 @@ public:
                              BundleWritableFileContext* bundle_writable_file_context,
                              GlobalDictByNameMaps* global_dicts, bool is_multi_statements_txn, bool multi_node_write,
                              std::shared_ptr<const TabletSchema> tablet_schema, bool force_build_vector_index_inline,
-<<<<<<< HEAD
-                             std::shared_ptr<FlatJsonConfig> flat_json_config, bool enable_tablet_write_log)
-=======
                              std::shared_ptr<FlatJsonConfig> flat_json_config, bool enable_tablet_write_log,
-                             std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge,
-                             std::optional<PositionDeleteParams> position_delete)
->>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
+                             std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge)
             : _tablet_manager(tablet_manager),
               _tablet_id(tablet_id),
               _txn_id(txn_id),
@@ -170,13 +165,8 @@ public:
               _multi_node_write(multi_node_write),
               _force_build_vector_index_inline(force_build_vector_index_inline),
               _flat_json_config(std::move(flat_json_config)),
-<<<<<<< HEAD
-              _enable_tablet_write_log(enable_tablet_write_log) {}
-=======
               _enable_tablet_write_log(enable_tablet_write_log),
-              _adaptive_load_spill_merge(adaptive_load_spill_merge),
-              _position_delete(std::move(position_delete)) {}
->>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
+              _adaptive_load_spill_merge(adaptive_load_spill_merge) {}
 
     ~DeltaWriterImpl() = default;
 
@@ -432,13 +422,7 @@ private:
     // The table's enable_tablet_write_log property from the load request: record this write in
     // be_tablet_write_log even when config::enable_tablet_write_log is off.
     bool _enable_tablet_write_log = false;
-<<<<<<< HEAD
-=======
     std::optional<AdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
-    // Set for a writer of a position delete, which writes no segment: its memtables flush into a
-    // PositionDeleteMemTableSink, its |_mem_table_sink|.
-    std::optional<PositionDeleteParams> _position_delete;
->>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
 
     // Record the time when DeltaWriter is opened
     int64_t _begin_time_ms = 0;
@@ -1790,12 +1774,7 @@ StatusOr<DeltaWriterBuilder::DeltaWriterPtr> DeltaWriterBuilder::build() {
             _db_id, _table_id, _immutable_tablet_size, _mem_tracker, _max_buffer_size, _schema_id, _partial_update_mode,
             _flexible_partial_update, _column_to_expr_value, _load_id, _profile, _bundle_writable_file_context,
             _global_dicts, _is_multi_statements_txn, _multi_node_write, _tablet_schema,
-<<<<<<< HEAD
-            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log);
-=======
-            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log, _adaptive_load_spill_merge,
-            _position_delete);
->>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
+            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log, _adaptive_load_spill_merge);
     return std::make_unique<DeltaWriter>(impl);
 }
 

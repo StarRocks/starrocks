@@ -307,21 +307,11 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
         if (_parent->_enable_tablet_write_log) {
             request.mutable_lake_tablet_params()->set_enable_tablet_write_log(true);
         }
-<<<<<<< HEAD
-=======
         if (_parent->_adaptive_load_spill_merge.has_value()) {
             auto* adaptive_merge = request.mutable_lake_tablet_params()->mutable_adaptive_load_spill_merge();
             adaptive_merge->set_min_bytes(_parent->_adaptive_load_spill_merge->min_bytes);
             adaptive_merge->set_tasks(_parent->_adaptive_load_spill_merge->tasks);
         }
-        if (_parent->_position_delete_read_versions.has_value()) {
-            auto* read_versions =
-                    request.mutable_lake_tablet_params()->mutable_position_delete()->mutable_read_versions();
-            for (const auto& [partition_id, version] : *_parent->_position_delete_read_versions) {
-                (*read_versions)[partition_id] = version;
-            }
-        }
->>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
     }
     request.set_is_replicated_storage(_parent->_enable_replicated_storage);
     request.set_node_id(_node_id);

@@ -60,6 +60,7 @@
 #include "storage/lake/metacache.h"
 #include "storage/lake/primary_key_manager.h"
 #include "storage/lake/tablet_manager.h"
+#include "storage/lake/test_util.h"
 #include "storage/lake/txn_log.h"
 #include "storage/lake/vacuum.h"
 #include "storage/rowset/segment.h"

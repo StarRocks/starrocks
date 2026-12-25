@@ -263,21 +263,12 @@ public:
         return *this;
     }
 
-<<<<<<< HEAD
-=======
     AsyncDeltaWriterBuilder& set_adaptive_load_spill_merge(
             std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge) {
         _adaptive_load_spill_merge = adaptive_load_spill_merge;
         return *this;
     }
 
-    // See PositionDeleteParams.
-    AsyncDeltaWriterBuilder& set_position_delete(std::optional<PositionDeleteParams> position_delete) {
-        _position_delete = position_delete;
-        return *this;
-    }
-
->>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
     StatusOr<AsyncDeltaWriterPtr> build();
 
 private:
@@ -304,11 +295,7 @@ private:
     bool _multi_node_write = false;
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
     bool _enable_tablet_write_log = false;
-<<<<<<< HEAD
-=======
     std::optional<AdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
-    std::optional<PositionDeleteParams> _position_delete;
->>>>>>> 072ee570d5a... [Enhancement][RB-3014] Size the load spill merge of an incremental MV refresh by the data it spilled (#75055)
 };
 
 } // namespace starrocks::lake
