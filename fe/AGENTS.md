@@ -334,6 +334,22 @@ try { ... } finally { locker.unLockDatabase(dbId, LockType.READ); }
 - Metric `HISTO_SLOW_LOCK_WAIT_TIME_MS` - track contention.
 - Test helpers in `fe/fe-core/src/test/java/com/starrocks/common/lock/` (`LockTestUtils`, `LockTask`, `LockThread`, `LockResult`) - use these when writing concurrency tests for a relaxation.
 
+### Statements Inside a Client's Session
+
+FE sometimes runs a statement of its own while it serves one from a client: the subquery of `SET @a = (SELECT ...)`, the `INSERT`s of a recursive CTE. If that statement runs in the client's `ConnectContext`, what it changes there stays for the rest of the client's statement, and in the case of `querySource` for every later statement of the connection.
+
+**Use another context if you can.** `StatisticUtils.buildConnectContext()` is for background work and runs as root. `SimpleExecutor.executeDQLAsCaller()` reads data for a client and keeps the client's identity, so privileges and row and column policies apply.
+
+**If the statement has to run in the client's context, save what it changes and restore it in `finally`:**
+
+| State | Changed by | Wrong value shows up in |
+|-------|------------|-------------------------|
+| `querySource` | `StmtExecutor.newInternalExecutor()`: `EXTERNAL` becomes `INTERNAL` | Audit log, `/api/query_detail`, `SHOW PROC '/current_queries'` |
+| `QueryState.isQuery` | `StmtExecutor.execute()` sets it for the nested statement, `getState().reset()` clears it | `IsQuery` in the audit log, query metrics (total, error, latency, resource group), SQL digest |
+| Query ID, execution ID | Code around the nested statement, `execute()`, `executeStmtWithExecPlan()` | Audit log, profile |
+
+**Test what comes after it**, in the same connection: the client's own statement and the next one, not only the nested one. Include a nested statement that throws. An error that is only recorded in `QueryState` does not show whether the restore is in `finally`.
+
 ## Common Patterns
 
 ### Status and Error Handling
@@ -352,6 +368,11 @@ try {
     throw new DdlException("Failed to analyze: " + e.getMessage(), e);
 }
 ```
+
+Code that records a failure or restores state has to cover every way out of the block:
+
+- `e.getMessage()` can be null, for example for the `ClosedChannelException` of a client that disconnected. Keep the `Throwable`; do not use the message to decide whether something failed.
+- An `Error` such as `OutOfMemoryError` is not caught by `catch (Exception e)`. Put state that must always be restored in `finally`.
 
 ### Visitor Pattern
 
@@ -555,6 +576,8 @@ Example: `[Feature] Add support for PIVOT clause in SQL`
 - [ ] No new checkstyle violations
 - [ ] AST nodes remain immutable (no setters added)
 - [ ] **If acquiring a metadata lock**: justified against the rubric in "Database and Table Locks"; default to the intensive path; no new `lockDatabase` calls without explicit reason
+- [ ] **If a statement runs inside a client's `ConnectContext`**: what it changes is restored in `finally`, see "Statements Inside a Client's Session"
+- [ ] **If existing code now runs more often** (a cache, an early return or a first-time-only check is gone): its side effects, including the audit log and metrics, were compared with `main` for each execution, not only the first
 - [ ] **If config changed**: Updated `docs/en/administration/management/FE_configuration.md`
 - [ ] **If metrics changed**: Updated `docs/en/administration/management/monitoring/metrics.md`
 
