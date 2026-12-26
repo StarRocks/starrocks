@@ -68,6 +68,9 @@ ADD_BE_BENCH(${SRC_DIR}/bench/flat_json_vertical_compaction_mem_bench)
 target_sources(flat_json_vertical_compaction_mem_bench PRIVATE ${SRC_DIR}/service/mem_hook.cpp)
 ADD_BE_BENCH(${SRC_DIR}/bench/tdigest_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/spinlock_bench)
+ADD_BE_BENCH(${SRC_DIR}/bench/hash_join_bench)
+# Peak tracked bytes need the malloc hooks of starrocks_be.
+target_sources(hash_join_bench PRIVATE ${SRC_DIR}/service/mem_hook.cpp)
 
 ADD_BE_BENCH(${SRC_DIR}/bench/maxmin_by_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/column_array_serde_bench)
