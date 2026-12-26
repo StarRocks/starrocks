@@ -300,19 +300,19 @@ Exchange Operator 负责在 BE 节点之间传输数据。可以有几种交换�
 | ChannelNum | 通道数量。通常，通道数量等于接收者数量。 |
 | DestFragments | 目标 FragmentInstance ID 列表。 |
 | DestID | 目标节点 ID。 |
-| PartType | 数据分布模式，包括：UNPARTITIONED、RANDOM、HASH_PARTITIONED 和 BUCKET_SHUFFLE_HASH_PARTITIONED。 |
+| PartType | 数据分布模式，包括：UNPARTITIONED、RANDOM、HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED 和 ADAPTIVE_HASH_PARTITIONED。 |
 | SerializeChunkTime | 序列化 chunk 所花费的时间。 |
 | SerializedBytes | 序列化数据的大小。 |
-| ShuffleChunkAppendCounter | 当 PartType 为 HASH_PARTITIONED 或 BUCKET_SHUFFLE_HASH_PARTITIONED 时，Chunk Append 操作的次数。 |
-| ShuffleChunkAppendTime | 当 PartType 为 HASH_PARTITIONED 或 BUCKET_SHUFFLE_HASH_PARTITIONED 时，Chunk Append 操作所花费的时间。 |
-| ShuffleHashTime | 当 PartType 为 HASH_PARTITIONED 或 BUCKET_SHUFFLE_HASH_PARTITIONED 时，计算哈希所花费的时间。 |
+| ShuffleChunkAppendCounter | 当 PartType 为 HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED 或 ADAPTIVE_HASH_PARTITIONED 时，Chunk Append 操作的次数。 |
+| ShuffleChunkAppendTime | 当 PartType 为 HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED 或 ADAPTIVE_HASH_PARTITIONED 时，Chunk Append 操作所花费的时间。 |
+| ShuffleHashTime | 当 PartType 为 HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED 或 ADAPTIVE_HASH_PARTITIONED 时，计算哈希所花费的时间。 |
 | RequestSent | 发送的数据包数量。 |
 | RequestUnsent | 未发送的数据包数量。当存在短路逻辑时，此指标为非零；否则为零。 |
 | BytesSent | 发送的数据大小。 |
 | BytesUnsent | 未发送的数据大小。当存在短路逻辑时，此指标为非零；否则为零。 |
 | BytesPassThrough | 如果目标节点是当前节点，数据将不会通过网络传输，这称为 passthrough 数据。此指标指示此类 passthrough 数据的大小。Passthrough 由 `enable_exchange_pass_through` 控制。 |
 | PassThroughBufferPeakMemoryUsage | PassThrough Buffer 的内存使用峰值。 |
-| ShuffleChunkBufferNum | 当 PartType 为 HASH_PARTITIONED 或 BUCKET_SHUFFLE_HASH_PARTITIONED 时，Sink 为每个目标 Pipeline Driver 缓存数据而分配的 Partial Chunk 数量。Partial Chunk 被释放后重新分配时，该值会超过目标 Driver 的数量。 |
+| ShuffleChunkBufferNum | 当 PartType 为 HASH_PARTITIONED、BUCKET_SHUFFLE_HASH_PARTITIONED 或 ADAPTIVE_HASH_PARTITIONED 时，Sink 为每个目标 Pipeline Driver 缓存数据而分配的 Partial Chunk 数量。Partial Chunk 被释放后重新分配时，该值会超过目标 Driver 的数量。 |
 | ShuffleChunkBufferPeakMemoryUsage | 上述 Partial Chunk 占用内存的峰值。Partial Chunk 只有在攒满后才会发送，因此在目标数量多、DOP 高且行较宽时，该值可能接近 Sink 的全部输入。该值受 BE 配置项 `exchange_sink_buffer_flush_threshold_bytes` 限制。 |
 | ShuffleBufferFlushCount | Partial Chunk 占用内存超过 `exchange_sink_buffer_flush_threshold_bytes`、在攒满前被提前发送的次数。 |
 | ShuffleBufferFlushRows | 提前发送的行数。 |
@@ -337,6 +337,11 @@ Exchange Operator 负责在 BE 节点之间传输数据。可以有几种交换�
 | OverallTime | 整个传输过程的总时间，即从发送第一个数据包到确认最后一个数据包正确接收的时间。 |
 | RpcAvgTime | RPC 的平均时间。 |
 | RpcCount | RPC 的总次数。 |
+| SkewRebalancePassCount | 倾斜分区重均衡器在跨过全局阈值 `connector_sink_skew_rebalance_min_data_processed` 后实际执行的 rebalance pass 次数。仅在 PartType 为 ADAPTIVE_HASH_PARTITIONED 且 ChannelNum > 1 时输出。 |
+| SkewRebalanceSpreadEvents | 重均衡器向热点逻辑分区追加下游 task 的总次数。均匀负载下为 0。仅在 PartType 为 ADAPTIVE_HASH_PARTITIONED 且 ChannelNum > 1 时输出。 |
+| SkewRebalanceMaxAssignedTasks | 单个逻辑分区被分配过的最大下游 task 数量。未发生扩写时为 1。仅在 PartType 为 ADAPTIVE_HASH_PARTITIONED 且 ChannelNum > 1 时输出。 |
+| SkewRebalanceSpreadPartitionCount | 被扩写到超过 1 个下游 task 的不同逻辑分区数量。仅在 PartType 为 ADAPTIVE_HASH_PARTITIONED 且 ChannelNum > 1 时输出。 |
+| SkewRebalanceDataProcessed | 本 BE 共享重均衡器累计观测到的总数据字节数。仅在 PartType 为 ADAPTIVE_HASH_PARTITIONED 且 ChannelNum > 1 时输出。 |
 
 #### Exchange Source Operator
 

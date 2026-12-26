@@ -26,6 +26,7 @@
 #include "exec/pipeline/exchange/exchange_compression_strategy.h"
 #include "exec/pipeline/exchange/shuffler.h"
 #include "exec/pipeline/exchange/sink_buffer.h"
+#include "exec/pipeline/exchange/skewed_partition_shuffler.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec_primitive/data_sink.h"
 #include "exec_primitive/pipeline/operator_factory.h"
@@ -53,7 +54,9 @@ public:
                          const std::vector<ExprContext*>& partition_expr_ctxs, bool enable_exchange_pass_through,
                          bool enable_exchange_perf, FragmentContext* const fragment_ctx,
                          const std::vector<int32_t>& output_columns,
-                         const std::vector<TBucketProperty>& bucket_properties, std::atomic<int32_t>& num_sinkers);
+                         const std::vector<TBucketProperty>& bucket_properties, std::atomic<int32_t>& num_sinkers,
+                         std::shared_ptr<SharedSkewedPartitionRebalancer> shared_skew_rebalancer = nullptr,
+                         std::shared_ptr<RuntimeProfile> skew_metrics_profile = nullptr);
 
     ~ExchangeSinkOperator() override = default;
 
@@ -99,6 +102,7 @@ public:
     void set_compress_codec_for_testing(const BlockCompressionCodec* codec) { _compress_codec = codec; }
     // For testing only: rows currently held by the shuffle partial chunks of this operator.
     size_t num_buffered_shuffle_rows_for_testing() const;
+    size_t num_buffered_shuffle_rows_for_channel_for_testing(size_t channel_idx) const;
     void set_enable_shuffle_buffer_flush_for_testing(bool enable) { _enable_shuffle_buffer_flush = enable; }
 #endif
 
@@ -258,7 +262,11 @@ private:
     std::vector<uint32_t> _round_ids;
     std::vector<uint32_t> _bucket_ids;
 
+    friend class ExchangeSinkOperatorFactory;
+
     std::unique_ptr<Shuffler> _shuffler;
+    std::unique_ptr<SkewedPartitionShuffler> _skew_shuffler;
+    std::shared_ptr<RuntimeProfile> _skew_metrics_profile;
 
     std::atomic<int32_t>& _num_sinkers;
 };
@@ -306,6 +314,9 @@ private:
 
     const std::vector<int32_t> _output_columns;
     const std::vector<TBucketProperty> _bucket_properties;
+
+    std::shared_ptr<SharedSkewedPartitionRebalancer> _skew_rebalancer;
+    std::shared_ptr<RuntimeProfile> _skew_metrics_profile;
 
     std::atomic<int32_t> _num_sinkers = 0;
 };
