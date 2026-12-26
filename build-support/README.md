@@ -53,3 +53,41 @@ FE Kudu table, operator, optimizer, and planner classes still compile into the
 FE package's `fe-core` JAR. Metadata access rejects Kudu queries when the client is
 absent, before those queries reach scan planning. The switch controls runtime
 dependencies and reader packaging; the FE classes remain compiled and packaged.
+
+## Paimon ANN runtime qualification
+
+Build the focused BE test binary with the Paimon C++ and Lumina libraries from
+the artifact being qualified, for example:
+
+```bash
+./run-be-ut.sh --build-target connector_hive_test --module connector_hive_test --without-java-ext
+python3 -m unittest build-support/test_run_paimon_ann_runtime_tests.py
+python3 build-support/run_paimon_ann_runtime_tests.py \
+  --test-binary be/ut_build_ASAN/test/connector_hive_test \
+  --output-dir /tmp/paimon-ann-runtime-results --timeout 600 --repetitions 3
+```
+
+Use the same runtime-library/JVM environment as `run-be-ut.sh` when launching
+the gate directly. The output directory must be new so a stale XML file cannot
+make a failed run pass. On Linux, the runner kills the entire test process group
+when an iteration reaches its deadline. It neither builds nor downloads code.
+
+The gate sets the test-only `STARROCKS_REQUIRE_PAIMON_LUMINA=1` environment
+variable and requires every selected testcase to complete without failure or
+skip. Missing Lumina is therefore a failure, rather than the normal optional
+plugin skip. Each iteration retains its binary output and GTest XML.
+
+The real brute-force Lumina case must retrieve the exact three prefiltered
+rows: a provider error or `NotSupported` does not pass. The existing filtered
+DiskANN case checks either all required filtered hits or explicit rejection
+without partial results; it does **not** claim that every graph search succeeds.
+Other selected cases check shared-query concurrent memory-budget rejection and
+rollback, cancellation isolation and callback cleanup, and rejection of legacy
+or future node-request versions before I/O. They do not prove peak SDK memory
+accounting, in-call cooperative cancellation, or rolling-upgrade interoperability.
+
+For release qualification, additionally record exact FE/BE commits, packaged
+Paimon/Lumina libraries, actual native/JNI scan paths, and the results of real
+SQL/EXPLAIN/Trace tests. Test both old-FE/new-BE and new-FE/old-BE combinations
+against supported releases. This runner cannot substitute for those cluster
+tests: an expected protocol rejection is safe failure, not upgrade success.
