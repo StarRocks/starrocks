@@ -145,6 +145,106 @@ echo "*********************************"
 cd ${STARROCKS_HOME}/fe/
 mkdir -p build/compile
 
+# Temporary ECI measurement only. Leave the normal filters and Maven invocation intact.
+# Resolve the launcher's cgroup, including containers with a nested mount.
+# Ignore unrelated host totals if membership cannot be established.
+fe_ut_group() {
+    local base=/sys/fs/cgroup dir id controllers path
+    [[ -z $1 ]] || base="$base/$1"
+    [[ -d $base ]] || return 1
+    if grep -qx "$$" "$base/cgroup.procs" 2>/dev/null; then
+        printf '%s' "$base"
+        return
+    fi
+    while IFS=: read -r id controllers path; do
+        [[ $path == /* && $path != *..* ]] || continue
+        [[ $controllers == "$1" || ( -n $1 && ,$controllers, == *,"$1",* ) ]] || continue
+        dir="$base$path"
+        if grep -qx "$$" "$dir/cgroup.procs" 2>/dev/null; then
+            printf '%s' "$dir"
+            return
+        fi
+    done < "/proc/$$/cgroup"
+    return 1
+}
+
+# Read only container counters. Keep missing counters distinguishable from zero.
+fe_ut_resources() (
+    set +x
+    local key value group dir
+    printf '[fe-ut] phase=%s forks=%s heap_mib=%s' "$1" "$FE_UT_PARALLEL" "$2"
+    for key in cpu.max cpu.stat memory.current memory.max memory.peak memory.events \
+               cpu/cpu.cfs_quota_us cpu/cpu.cfs_period_us cpu/cpu.stat cpuacct/cpuacct.usage \
+               cpu,cpuacct/cpuacct.usage memory/memory.usage_in_bytes memory/memory.limit_in_bytes \
+               memory/memory.max_usage_in_bytes memory/memory.failcnt memory/memory.oom_control; do
+        group=""
+        [[ $key != */* ]] || group=${key%%/*}
+        dir=$(fe_ut_group "$group") || continue
+        [[ -r $dir/${key##*/} ]] || continue
+        value=$(tr '\n' ',' < "$dir/${key##*/}" 2>/dev/null) || continue
+        printf ' %s=%s' "$key" "${value%,}"
+    done
+    printf '\n'
+)
+
+# Older kernels may lack memory.peak. Keep a sampled high-water mark too.
+fe_ut_sample() {
+    set +x
+    local file dir value
+    if dir=$(fe_ut_group ""); then
+        file=$dir/memory.current
+    elif dir=$(fe_ut_group memory); then
+        file=$dir/memory.usage_in_bytes
+    else
+        return 0
+    fi
+    [[ -r $file ]] || return 0
+    trap 'kill "$wait_pid" 2>/dev/null || :; exit 0' TERM
+    while kill -0 "$1" 2>/dev/null && read -r value < "$file"; do
+        printf '[fe-ut] elapsed_s=%s memory_bytes=%s\n' "$((SECONDS - $2))" "$value"
+        sleep 15 &
+        wait_pid=$!
+        wait "$wait_pid" || break
+    done
+}
+
+fe_ut_finish() {
+    local rc=$?
+    kill "${fe_ut_sampler:-}" 2>/dev/null || :
+    fe_ut_resources after "$fe_ut_heap" || :
+    if [[ -n $fe_ut_saved_pom ]] && ! mv "$fe_ut_saved_pom" "$fe_ut_pom"; then
+        echo "[fe-ut] could not restore pom.xml" >&2
+        [[ $rc != 0 ]] || rc=2
+    fi
+    echo "[fe-ut] elapsed_s=$((SECONDS - fe_ut_start)) exit=$rc"
+    exit "$rc"
+}
+
+if [[ -n ${OSS_UT_REPORT_PATH:-} && ${FE_UT_PARALLEL:-} == 18 && $PARALLEL == 18 &&
+      -n $FILTER_TEST && $DRY_RUN == 0 && $RUN_SPECIFIED_TEST == 0 && $COVERAGE == 0 && $DUMPCASE == 0 ]]; then
+    PARALLEL=18
+    export FE_UT_PARALLEL=$PARALLEL
+    fe_ut_heap=3072
+    fe_ut_pom="$STARROCKS_HOME/fe/fe-core/pom.xml"
+    fe_ut_saved_pom=""
+    # Check the unique heap option after dispatcher's normal substitution.
+    [[ $(grep -c -- '-Xmx' "$fe_ut_pom") == 1 ]]
+    grep -Eq '^[[:space:]]*-Xmx3072m[[:space:]]*$' "$fe_ut_pom"
+    fe_ut_start=$SECONDS
+    trap fe_ut_finish EXIT
+    trap 'exit 143' TERM
+    if [[ $fe_ut_heap != 3072 ]]; then
+        fe_ut_backup=$(mktemp)
+        cp -p "$fe_ut_pom" "$fe_ut_backup"
+        fe_ut_saved_pom=$fe_ut_backup
+        sed "s/-Xmx3072m/-Xmx${fe_ut_heap}m/" "$fe_ut_saved_pom" > "$fe_ut_pom"
+    fi
+    grep -Eq "^[[:space:]]*-Xmx${fe_ut_heap}m[[:space:]]*$" "$fe_ut_pom"
+    fe_ut_resources before "$fe_ut_heap" || :
+    fe_ut_sample "$$" "$fe_ut_start" &
+    fe_ut_sampler=$!
+fi
+
 # Set FE_UT_PARALLEL if -j parameter is provided
 export FE_UT_PARALLEL=$PARALLEL
 echo "Unit test parallel is: $FE_UT_PARALLEL"
