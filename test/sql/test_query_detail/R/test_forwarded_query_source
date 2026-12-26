@@ -1,0 +1,28 @@
+-- name: test_forwarded_statement_query_source @multi_fe @sequential
+admin set frontend config ("enable_collect_query_detail_info" = "true");
+-- result:
+-- !result
+create database db_${uuid0};
+-- result:
+-- !result
+create table db_${uuid0}.t (v int) distributed by hash(v) buckets 1 properties("replication_num" = "1");
+-- result:
+-- !result
+observer: sync;
+-- result:
+-- !result
+observer: set query_timeout = 299;
+-- result:
+-- !result
+observer: insert into db_${uuid0}.t select 1;
+-- result:
+-- !result
+shell: curl -s -u 'root:' '${url}/api/query_detail?event_time=0' | python3 -c "import json, sys; d = json.load(sys.stdin); print(sorted({x['querySource'] for x in d if (x.get('sql') or '').startswith('insert into db_${uuid0}.t')}))"
+-- result:
+0
+['EXTERNAL']
+-- !result
+CLEANUP {
+    admin set frontend config ("enable_collect_query_detail_info" = "false");
+    drop database if exists db_${uuid0} force;
+} END CLEANUP
