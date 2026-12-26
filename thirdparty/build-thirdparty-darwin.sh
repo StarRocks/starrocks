@@ -1370,6 +1370,9 @@ build_croaringbitmap() {
 unsupported_package() {
     local package="$1"
     case "${package}" in
+        lance)
+            echo "UNSUPPORTED[darwin] lance: only Linux prebuilt archives are available" >&2
+            ;;
         starcache)
             echo "UNSUPPORTED[darwin] starcache: only Linux prebuilt archives are available" >&2
             ;;
@@ -3335,7 +3338,7 @@ for package in "${packages[@]}"; do
         clucene)
             build_clucene
             ;;
-        starcache|tenann|pprof|breakpad)
+        lance|starcache|tenann|pprof|breakpad)
             unsupported_package "${package}"
             exit 1
             ;;
