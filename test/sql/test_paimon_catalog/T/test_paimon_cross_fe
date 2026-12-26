@@ -103,3 +103,19 @@ CLEANUP {
   drop database if exists paimon_xfe_upd_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};
   drop catalog if exists paimon_xfe_upd_${paimon_ddl_warehouse_id};
 } END CLEANUP
+
+-- name: test_paimon_drop_database_visible_on_other_fe @multi_fe
+-- CREATE and DROP DATABASE return once every FE has dropped its cached copy of the database
+-- (StarRocks/starrocks#88010).
+function: create_paimon_ddl_catalog("paimon_xfe_db_${uuid0}", "${uuid0}")
+create database paimon_xfe_db_${uuid0}.db_${uuid0};
+set catalog paimon_xfe_db_${uuid0};
+observer: sync;
+observer: show create database db_${uuid0};
+drop database db_${uuid0};
+observer: show create database db_${uuid0};
+CLEANUP {
+  set catalog default_catalog;
+  drop database if exists paimon_xfe_db_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};
+  drop catalog if exists paimon_xfe_db_${paimon_ddl_warehouse_id};
+} END CLEANUP

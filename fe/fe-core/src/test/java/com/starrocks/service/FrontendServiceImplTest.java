@@ -269,6 +269,31 @@ public class FrontendServiceImplTest {
     }
 
     @Test
+    public void testRefreshTableInvalidateOnlyWithoutTableInvalidatesTheDatabase() throws TException {
+        List<String> invalidated = new ArrayList<>();
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public void invalidateCachedDatabase(String catalogName, String dbName) {
+                invalidated.add(catalogName + "." + dbName);
+            }
+
+            @Mock
+            public void invalidateCachedTable(String catalogName, String dbName, String tableName) {
+                Assertions.fail("the request names no table");
+            }
+        };
+
+        TRefreshTableRequest request = new TRefreshTableRequest();
+        request.setCatalog_name("c");
+        request.setDb_name("d");
+        request.setInvalidate_only(true);
+        TRefreshTableResponse response = new FrontendServiceImpl(exeEnv).refreshTable(request);
+
+        Assertions.assertEquals(TStatusCode.OK, response.getStatus().getStatus_code());
+        Assertions.assertEquals(List.of("c.d"), invalidated);
+    }
+
+    @Test
     public void testMvReportIsCompatibilityNoOp() throws TException {
         FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
         TMVMaintenanceTasks request = new TMVMaintenanceTasks();

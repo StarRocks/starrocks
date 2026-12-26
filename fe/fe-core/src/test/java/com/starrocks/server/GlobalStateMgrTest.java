@@ -989,6 +989,26 @@ public class GlobalStateMgrTest {
     }
 
     @Test
+    public void testInvalidateOthersFeDatabaseNamesNoTable() throws Exception {
+        GlobalStateMgr globalStateMgr = createInvalidateTestGlobalStateMgr();
+        InvalidateRpcRecorder recorder = new InvalidateRpcRecorder(null);
+        try {
+            globalStateMgr.invalidateOthersFeDatabase("c", "d", 1500);
+
+            Assertions.assertEquals(List.of(new TNetworkAddress("127.0.0.2", 9021)), recorder.addresses);
+            Assertions.assertEquals(1, recorder.requests.size());
+            TRefreshTableRequest request = recorder.requests.get(0);
+            Assertions.assertTrue(request.isInvalidate_only());
+            Assertions.assertEquals("c", request.getCatalog_name());
+            Assertions.assertEquals("d", request.getDb_name());
+            Assertions.assertFalse(request.isSetTable_name());
+            Assertions.assertEquals(1500, recorder.timeoutMs.get());
+        } finally {
+            shutdownRefreshOtherFeExecutors(globalStateMgr);
+        }
+    }
+
+    @Test
     public void testInvalidateOthersFeTableStopsWaitingAtTimeout() throws Exception {
         GlobalStateMgr globalStateMgr = createInvalidateTestGlobalStateMgr();
         CountDownLatch block = new CountDownLatch(1);

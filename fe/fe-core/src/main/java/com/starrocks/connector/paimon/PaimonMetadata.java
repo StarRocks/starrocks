@@ -276,6 +276,9 @@ public class PaimonMetadata implements ConnectorMetadata {
         // have dropped the tables, leaving positive entries even though this database is empty.
         Catalog catalog = paimonNativeCatalog;
         while (catalog instanceof DelegateCatalog delegate) {
+            if (catalog instanceof CachingPaimonCatalog caching) {
+                caching.invalidateDatabase(dbName);
+            }
             if (catalog instanceof CachingCatalog caching) {
                 caching.tableCache().asMap().keySet().stream()
                         .filter(identifier -> identifier.getDatabaseName().equals(dbName)).forEach(cached::add);
@@ -384,6 +387,11 @@ public class PaimonMetadata implements ConnectorMetadata {
     @Override
     public void invalidateCachedTable(String dbName, String tableName) {
         invalidateTableAfterDdl(new Identifier(dbName, tableName));
+    }
+
+    @Override
+    public void invalidateCachedDatabase(String dbName) {
+        invalidateDatabaseAfterDdl(dbName);
     }
 
     @Override

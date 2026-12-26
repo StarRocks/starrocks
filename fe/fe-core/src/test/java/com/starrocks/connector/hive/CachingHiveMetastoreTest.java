@@ -40,6 +40,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
@@ -128,6 +129,21 @@ public class CachingHiveMetastoreTest {
                 expireAfterWriteSec, refreshAfterWriteSec, 1000, false);
         List<String> databaseNames = cachingHiveMetastore.getAllTableNames("xxx");
         Assertions.assertEquals(Lists.newArrayList("table1", "table2"), databaseNames);
+    }
+
+    @Test
+    public void testInvalidateDatabaseDropsEverySpellingOfTheName() {
+        IHiveMetastore hms = Mockito.mock(IHiveMetastore.class);
+        Mockito.when(hms.getDb(Mockito.anyString())).thenAnswer(invocation -> new Database(1, invocation.getArgument(0)));
+        CachingHiveMetastore cachingHiveMetastore = new CachingHiveMetastore(
+                hms, executor, executor, expireAfterWriteSec, refreshAfterWriteSec, 1000, false);
+        Database mixedCase = cachingHiveMetastore.getDb("Db");
+        Database other = cachingHiveMetastore.getDb("db2");
+        Assertions.assertSame(mixedCase, cachingHiveMetastore.getDb("Db"));
+
+        cachingHiveMetastore.invalidateDatabase("db");
+        Assertions.assertNotSame(mixedCase, cachingHiveMetastore.getDb("Db"));
+        Assertions.assertSame(other, cachingHiveMetastore.getDb("db2"));
     }
 
     @Test

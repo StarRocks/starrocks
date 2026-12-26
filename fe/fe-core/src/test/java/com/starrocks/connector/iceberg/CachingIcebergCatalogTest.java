@@ -78,7 +78,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -128,6 +130,59 @@ public class CachingIcebergCatalogTest {
         cachingIcebergCatalog.dropTable(connectContext, "test", "table", true);
         cachingIcebergCatalog.invalidateCache("test", "table");
         cachingIcebergCatalog.invalidatePartitionCache("test", "table");
+    }
+
+    @Test
+    public void testInvalidateDatabaseCacheDropsEverySpellingOfTheName() {
+        IcebergCatalog metastore = Mockito.mock(IcebergCatalog.class);
+        Mockito.when(metastore.getDB(Mockito.any(), Mockito.anyString()))
+                .thenAnswer(invocation -> new Database(1, invocation.getArgument(1)));
+        CachingIcebergCatalog catalog = new CachingIcebergCatalog(CATALOG_NAME, metastore,
+                DEFAULT_CATALOG_PROPERTIES, Executors.newSingleThreadExecutor());
+        Database mixedCase = catalog.getDB(connectContext, "Db");
+        Database other = catalog.getDB(connectContext, "db2");
+        Assertions.assertSame(mixedCase, catalog.getDB(connectContext, "Db"));
+
+        catalog.invalidateDatabaseCache("db");
+        Assertions.assertNotSame(mixedCase, catalog.getDB(connectContext, "Db"));
+        Assertions.assertSame(other, catalog.getDB(connectContext, "db2"));
+    }
+
+    @Test
+    public void testInvalidateDatabaseCacheDropsADatabaseBeingLoaded() throws Exception {
+        Database before = new Database(1, "db", "hdfs://nn/before");
+        Database after = new Database(2, "db", "hdfs://nn/after");
+        CountDownLatch read = new CountDownLatch(1);
+        CountDownLatch answer = new CountDownLatch(1);
+        IcebergCatalog metastore = Mockito.mock(IcebergCatalog.class);
+        Mockito.when(metastore.getDB(Mockito.any(), Mockito.eq("db"))).thenAnswer(invocation -> {
+            read.countDown();
+            Assertions.assertTrue(answer.await(30, TimeUnit.SECONDS));
+            return before;
+        }).thenReturn(after);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            CachingIcebergCatalog catalog = new CachingIcebergCatalog(CATALOG_NAME, metastore,
+                    DEFAULT_CATALOG_PROPERTIES, executor);
+            Future<Database> query = executor.submit(() -> catalog.getDB(connectContext, "db"));
+            Assertions.assertTrue(read.await(30, TimeUnit.SECONDS));
+
+            // The query has read the old database but not cached it yet
+            Future<?> invalidation = executor.submit(() -> catalog.invalidateDatabaseCache("db"));
+            try {
+                invalidation.get(500, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                // it waits for the load
+            }
+            answer.countDown();
+            Assertions.assertSame(before, query.get(30, TimeUnit.SECONDS));
+            invalidation.get(30, TimeUnit.SECONDS);
+
+            Assertions.assertSame(after, catalog.getDB(connectContext, "db"));
+        } finally {
+            answer.countDown();
+            executor.shutdownNow();
+        }
     }
 
     @Test

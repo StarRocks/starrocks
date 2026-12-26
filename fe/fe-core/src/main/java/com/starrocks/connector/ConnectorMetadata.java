@@ -390,6 +390,13 @@ public interface ConnectorMetadata {
     }
 
     /**
+     * Drop what this FE cached about the database, by name and with no remote I/O. Run after CREATE or DROP DATABASE
+     * on every FE, so none keeps serving the database as it was before the statement.
+     */
+    default void invalidateCachedDatabase(String dbName) {
+    }
+
+    /**
      * Whether {@link #refreshTableByName} can refresh a table this FE can no longer resolve, so REFRESH EXTERNAL
      * TABLE does not require the table to exist when the statement is analyzed.
      */

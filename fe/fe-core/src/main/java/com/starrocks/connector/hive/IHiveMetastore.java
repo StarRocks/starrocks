@@ -96,6 +96,9 @@ public interface IHiveMetastore extends IMetastore {
     default void invalidateAll() {
     }
 
+    default void invalidateDatabase(String dbName) {
+    }
+
     default void invalidateTable(String dbName, String tableName) {
     }
 

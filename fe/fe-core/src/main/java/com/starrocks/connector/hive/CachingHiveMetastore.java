@@ -929,8 +929,10 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
         avroSchemaCache.invalidateAll();
     }
 
+    @Override
     public synchronized void invalidateDatabase(String dbName) {
-        databaseCache.invalidate(dbName);
+        // The metastore ignores the case of a name, and each spelling that was used has its own entry
+        databaseCache.asMap().keySet().removeIf(dbName::equalsIgnoreCase);
         databaseNamesCache.invalidateAll();
     }
 
