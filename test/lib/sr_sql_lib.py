@@ -4781,8 +4781,25 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
     def execute_prepared_sql(self, sql, params):
         return self.mysql_prepared_stmt_lib.execute_prepared(sql, params)
 
+    def execute_prepared_sql_again(self, params):
+        """
+        run the statement of the last execute_prepared_sql() again without preparing it again
+        """
+        return self.mysql_prepared_stmt_lib.execute_prepared_again(params)
+
     def execute_with_prepared_connection(self, sql):
         return self.mysql_prepared_stmt_lib.execute(sql)
+
+    def assert_execute_prepared_sql_again_fails(self, params, expect):
+        """
+        run the statement of the last execute_prepared_sql() again and assert that it fails with that message
+        """
+        try:
+            res = self.mysql_prepared_stmt_lib.execute_prepared_again(params)
+        except mysql.connector.Error as e:
+            tools.assert_in(expect, str(e))
+        else:
+            tools.assert_true(False, "expected the error '%s', but the query returned %s" % (expect, res))
 
     def assert_trace_times_contains(self, query, *expects):
         """
