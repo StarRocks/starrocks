@@ -65,6 +65,7 @@ set(JOIN_CORE_TEST_FILES
     ${BE_TEST_MACOS_LINK_STUBS}
     ${BE_TEST_JNI_ENV_STUB}
     join_hash_map_test.cpp
+    join_hash_key_hash_test.cpp
 )
 
 set(JOIN_CORE_TEST_LINK_LIBS

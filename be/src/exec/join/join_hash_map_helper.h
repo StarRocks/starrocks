@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "base/hash/hash.h"
 #include "base/phmap/phmap.h"
 #include "exec/join/join_hash_map_helper.h"
 #include "exec/join/join_hash_table_descriptor.h"
@@ -53,12 +54,25 @@ struct JoinKeyHash<T, 8> {
     }
 };
 
+template <typename T>
+struct JoinKeyHash<T, 16> {
+    static constexpr uint64_t CRC_SEED = 0x811C9DC5ULL;
+    uint32_t operator()(const T& value, uint32_t num_buckets, uint32_t num_log_buckets) const {
+        const uint64_t hash = crc_hash_64(&value, static_cast<int32_t>(sizeof(T)), CRC_SEED);
+        return static_cast<uint32_t>(hash) & (num_buckets - 1);
+    }
+};
+
 template <>
 struct JoinKeyHash<Slice> {
-    static const uint32_t CRC_SEED = 0x811C9DC5;
+    static constexpr uint32_t CRC_SEED = 0x811C9DC5;
     uint32_t operator()(const Slice& slice, uint32_t num_buckets, uint32_t num_log_buckets) const {
-        const size_t hash = crc_hash_32(slice.data, slice.size, CRC_SEED);
-        return hash & (num_buckets - 1);
+        if (slice.size < 8) {
+            const uint32_t hash = crc_hash_32(slice.data, static_cast<int32_t>(slice.size), CRC_SEED);
+            return hash & (num_buckets - 1);
+        }
+        const uint64_t hash = crc_hash_64(slice.data, static_cast<int32_t>(slice.size), CRC_SEED);
+        return static_cast<uint32_t>(hash) & (num_buckets - 1);
     }
 };
 
