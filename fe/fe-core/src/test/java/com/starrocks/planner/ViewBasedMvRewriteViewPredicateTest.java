@@ -28,15 +28,25 @@ public class ViewBasedMvRewriteViewPredicateTest extends MaterializedViewTestBas
         starRocksAssert.useDatabase(MATERIALIZED_DB_NAME);
         starRocksAssert.withTable("CREATE TABLE t_vp (k int, v int) DUPLICATE KEY(k) " +
                 "DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES('replication_num'='1')");
+        starRocksAssert.withTable("CREATE TABLE t_vp_const_a (id int, name varchar(32)) DUPLICATE KEY(id) " +
+                "DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES('replication_num'='1')");
+        starRocksAssert.withTable("CREATE TABLE t_vp_const_b (id int, name varchar(32)) DUPLICATE KEY(id) " +
+                "DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES('replication_num'='1')");
         starRocksAssert.withView("CREATE VIEW v_vp_where AS SELECT k, v FROM t_vp WHERE v > 10");
         starRocksAssert.withView("CREATE VIEW v_vp_having AS SELECT k, sum(v) s FROM t_vp GROUP BY k HAVING sum(v) > 10");
         starRocksAssert.withView("CREATE VIEW v_vp_limit AS SELECT k, v FROM t_vp ORDER BY v LIMIT 2");
+        starRocksAssert.withView("CREATE VIEW v_vp_const_union AS " +
+                "SELECT 'tenant_a' AS tenant, id, name FROM t_vp_const_a " +
+                "UNION ALL SELECT 'tenant_b' AS tenant, id, name FROM t_vp_const_b WHERE 1 = 0");
         createAndRefreshMV(MATERIALIZED_DB_NAME, "CREATE MATERIALIZED VIEW mv_vp_where DISTRIBUTED BY RANDOM " +
                 "REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS " +
                 "SELECT k, count(1) AS c FROM v_vp_where GROUP BY k");
         createAndRefreshMV(MATERIALIZED_DB_NAME, "CREATE MATERIALIZED VIEW mv_vp_having DISTRIBUTED BY RANDOM " +
                 "REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS " +
                 "SELECT k, count(1) AS c FROM v_vp_having GROUP BY k");
+        createAndRefreshMV(MATERIALIZED_DB_NAME, "CREATE MATERIALIZED VIEW mv_vp_const_union DISTRIBUTED BY RANDOM " +
+                "REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS " +
+                "SELECT tenant, id FROM v_vp_const_union WHERE id = -1");
         connectContext.getSessionVariable().setEnableViewBasedMvRewrite(true);
         connectContext.getSessionVariable().setEnableMaterializedViewMultiStagesRewrite(true);
     }
@@ -74,5 +84,25 @@ public class ViewBasedMvRewriteViewPredicateTest extends MaterializedViewTestBas
                 "<slot 8> : CAST(7: v AS BIGINT)\n");
         assertReplacedPlanContains(MV_BRANCH + "UNION ALL SELECT k, v + 1 FROM v_vp_limit WHERE k = 1", expected,
                 "<slot 8> : CAST(7: v AS BIGINT) + 1\n");
+    }
+
+    @Test
+    public void testFoldConstantPredicateOnReplacedView() {
+        // After pruning the second branch (WHERE 1 = 0), v_vp_const_union optimizes to a single scan over
+        // t_vp_const_a with a constant projection `'tenant_a' AS tenant`. Replacing back the unrewritten view
+        // scan rewrites `tenant = 'tenant_a'`, `tenant = 'tenant_b'`, and `tenant = name` through that
+        // projection; the resulting constant comparisons must be normalized and folded before statistics
+        // estimation.
+        assertReplacedPlanContains(
+                MV_BRANCH + "UNION ALL SELECT id, id FROM v_vp_const_union WHERE tenant = 'tenant_a'",
+                "TABLE: mv_vp_where", "TABLE: t_vp_const_a");
+        // Constant-false predicate folds to FALSE without throwing ConstantRef-cmp-ConstantRef.
+        assertReplacedPlanContains(
+                MV_BRANCH + "UNION ALL SELECT id, id FROM v_vp_const_union WHERE tenant = 'tenant_b'",
+                "TABLE: mv_vp_where");
+        // Constant-cmp-Column normalizes to Column-cmp-Constant.
+        assertReplacedPlanContains(
+                MV_BRANCH + "UNION ALL SELECT id, id FROM v_vp_const_union WHERE tenant = name",
+                "TABLE: mv_vp_where", "TABLE: t_vp_const_a", "name = 'tenant_a'");
     }
 }
