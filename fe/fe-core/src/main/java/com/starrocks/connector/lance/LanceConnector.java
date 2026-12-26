@@ -24,26 +24,33 @@ import java.util.Map;
 public class LanceConnector implements Connector {
     private final String catalogName;
     private final Map<String, String> properties;
+    private final LanceDirectoryCatalog directory = new LanceDirectoryCatalog();
+    private final LanceSnapshotCache snapshots;
 
     public LanceConnector(ConnectorContext context) {
         this.catalogName = context.getCatalogName();
         this.properties = Map.copyOf(context.getProperties());
         // Validate configuration before publishing the connector.
-        new LanceMetadata(catalogName, properties);
+        // The loader belongs to this catalog generation, independent of the first query to use it.
+        LanceMetadata loader = new LanceMetadata(catalogName, this.properties, directory);
+        snapshots = LanceSnapshotCache.create(this.properties, loader::loadSnapshot);
     }
 
     @Override
     public ConnectorMetadata getMetadata() {
         ConnectContext context = ConnectContext.get();
         if (context == null) {
-            return new LanceMetadata(catalogName, properties);
+            return new LanceMetadata(catalogName, properties, directory, snapshots);
         }
         // Cache eviction or ALTER CATALOG must not replace a statement's pinned snapshots.
-        return context.getOrCreateLanceMetadata(catalogName, () -> new LanceMetadata(catalogName, properties));
+        return context.getOrCreateLanceMetadata(catalogName,
+                () -> new LanceMetadata(catalogName, properties, directory, snapshots));
     }
 
     @Override
     public void shutdown() {
-        // No-op for Phase 1
+        if (snapshots != null) {
+            snapshots.clear();
+        }
     }
 }
