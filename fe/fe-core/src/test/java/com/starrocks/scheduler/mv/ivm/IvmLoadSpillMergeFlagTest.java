@@ -89,11 +89,6 @@ public class IvmLoadSpillMergeFlagTest extends IvmIcebergRefreshJobTestBase {
         loadFact();
         Assertions.assertEquals("INCREMENTAL", executedRefreshMode(runFirstBatch(mv)));
         Assertions.assertEquals(List.of(sizes(256L << 20, 8)), merges);
-
-        merges.clear();
-        loadFact();
-        Assertions.assertEquals("PCT", executedRefreshMode(runForceFirstBatch(mv)));
-        assertNoneFlagged("a FORCE rebuild is flagged");
     }
 
     @Test

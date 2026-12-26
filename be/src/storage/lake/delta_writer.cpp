@@ -573,8 +573,9 @@ Status DeltaWriterImpl::build_schema_and_writer() {
                 RETURN_IF_ERROR(_load_spill_block_mgr->init());
             }
             // Init SpillMemTableSink
-            _mem_table_sink = std::make_unique<SpillMemTableSink>(_load_spill_block_mgr.get(), _tablet_writer.get(),
-                                                                  _profile, _preserve_txn_delete_order);
+            _mem_table_sink =
+                    std::make_unique<SpillMemTableSink>(_load_spill_block_mgr.get(), _tablet_writer.get(), _profile,
+                                                        _preserve_txn_delete_order, _adaptive_load_spill_merge);
             // Use concurrent flush token to improve the flush speed when spilling is enabled.
             // PERFORMANCE: Concurrent mode allows multiple memtables to flush in parallel,
             // which improves throughput when data is spilled to temporary storage before
@@ -646,33 +647,6 @@ Status DeltaWriterImpl::build_schema_and_writer() {
                 _max_buffer_rows = _max_buffer_size / avg_row_size;
             }
         }
-<<<<<<< HEAD
-=======
-        // Init SpillMemTableSink
-        _mem_table_sink =
-                std::make_unique<SpillMemTableSink>(_load_spill_block_mgr.get(), _tablet_writer.get(), _profile,
-                                                    _preserve_txn_delete_order, _adaptive_load_spill_merge);
-        // Use concurrent flush token to improve the flush speed when spilling is enabled.
-        // PERFORMANCE: Concurrent mode allows multiple memtables to flush in parallel,
-        // which improves throughput when data is spilled to temporary storage before
-        // being merged and written to final segments. The slot_idx ensures correct
-        // ordering during the final merge phase.
-        _flush_token = StorageEngine::instance()->lake_memtable_flush_executor()->create_flush_token(
-                ThreadPool::ExecutionMode::CONCURRENT);
-    } else {
-        // Init normal TabletWriterSink
-        _mem_table_sink = std::make_unique<TabletWriterSink>(_tablet_writer.get());
-        // Use serial flush token to ensure all mem-tables from one tablet are flushed in order.
-        // CORRECTNESS: Serial mode is required for non-spill scenario because data is written
-        // directly to segments, and segment files must be created in the correct order to
-        // maintain data consistency and allow proper delta file management.
-        _flush_token = StorageEngine::instance()->lake_memtable_flush_executor()->create_flush_token(
-                ThreadPool::ExecutionMode::SERIAL);
-    }
-    if (_flush_token == nullptr) {
-        return Status::InternalError(fmt::format(
-                "Failed to create flush token for delta writer, tablet_id={}, txn_id={}", _tablet_id, _txn_id));
->>>>>>> 8226b51 ([Enhancement] Size the load spill merge of an incremental MV refresh by the data it spilled (#88248))
     }
     return Status::OK();
 }
