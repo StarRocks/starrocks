@@ -1538,6 +1538,15 @@ This topic introduces the following types of FE configurations:
 - Description: The timeout duration to obtain the global lock.
 - Introduced in: -
 
+### `checkpoint_busy_wait_timeout_seconds`
+
+- Default: 3600
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: The maximum time that a checkpoint waits for an FE that is running the other kind of checkpoint. An FE has two kinds of checkpoints: one for the FE metadata (GlobalStateMgr) and one for StarMgr. Each checkpoint loads a full copy of the metadata into memory, so an FE does not run both kinds at the same time. If every FE that could run a checkpoint is running the other kind, the checkpoint waits, and the leader FE starts no new checkpoint of the other kind until an FE has taken the waiting one. After this period, the leader FE no longer keeps the two kinds apart, and an FE can run both at the same time. A value of `0` or less disables this behavior. Regardless of this item, a checkpoint stops waiting when the metadata log entries not yet included in an image have doubled since it started waiting, and have reached either twice `edit_log_roll_num` in number or twice `edit_log_roll_bytes` in size (if `edit_log_roll_bytes` is greater than 0).
+- Introduced in: v26.4
+
 ### `checkpoint_only_on_leader`
 
 - Default: false
