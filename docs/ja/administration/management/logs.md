@@ -321,5 +321,5 @@ enable_query_cost_prediction = false  // デフォルトでは無効
 
 - `appender.rolling.fileName`: アクティブなログファイルのパス。デフォルトは `${env:STARROCKS_HOME:-/tmp}/log/jni.INFO.log` です。
 - `appender.rolling.filePattern`: ローテーションされたログファイルのパターン。デフォルトは `${env:STARROCKS_HOME:-/tmp}/log/jni.INFO.log.%d{yyyyMMdd}`（日次ローテーション）です。
-- `rootLogger`: ログレベル。デフォルトは `INFO` です。
+- `rootLogger`: ルートロガーのログレベルと appender。デフォルトは `INFO, rollingFileAppender` です（ログレベルを変更する際は `, rollingFileAppender` を残してください）。
 - `appender.rolling.strategy.delete.*`: ログローテーション（rollover）時に実行されるクリーンアップポリシー。デフォルトでは、次回のローテーション時に 7 日より古い（`ifLastModified.age = 7d`）または最新の 7 ファイルを超える（`ifAccumulatedFileCount.exceeds = 7`）`jni.INFO.log.*` アーカイブファイルが自動的に削除されます。
