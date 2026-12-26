@@ -2609,6 +2609,8 @@ PARALLEL_TEST(VecStringFunctionsTest, replaceWithEmptyPattern) {
     ASSERT_TRUE(StringFunctions::replace_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     const auto result = StringFunctions::replace(context, columns).value();
+    // The result must not share the input column, which belongs to the input chunk.
+    ASSERT_NE(str.get(), result.get());
     const auto v = ColumnHelper::as_column<BinaryColumn>(result);
 
     for (int i = 0; i < sizeof(strs) / sizeof(strs[0]); ++i) {
@@ -2618,6 +2620,54 @@ PARALLEL_TEST(VecStringFunctionsTest, replaceWithEmptyPattern) {
     ASSERT_TRUE(StringFunctions::replace_close(context,
                                                FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
+}
+
+// An empty constant pattern leaves the string as it is, but a NULL replacement still makes the row NULL.
+PARALLEL_TEST(VecStringFunctionsTest, replaceWithEmptyPatternAndNullReplacement) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    auto context = ctx.get();
+
+    auto str = BinaryColumn::create();
+    str->append("abc");
+    str->append("abc");
+    auto repl_data = BinaryColumn::create();
+    repl_data->append("");
+    repl_data->append("x");
+    auto repl_null = NullColumn::create();
+    repl_null->append(1);
+    repl_null->append(0);
+
+    Columns columns{str, ColumnHelper::create_const_column<TYPE_VARCHAR>("", 2),
+                    NullableColumn::create(repl_data, repl_null)};
+    context->set_constant_columns(columns);
+
+    ASSERT_TRUE(StringFunctions::replace_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    const auto result = StringFunctions::replace(context, columns).value();
+    ASSERT_EQ(2, result->size());
+    EXPECT_TRUE(result->is_null(0));
+    EXPECT_FALSE(result->is_null(1));
+    EXPECT_EQ("abc", ColumnHelper::get_data_column(result.get())->get(1).get_slice().to_string());
+    ASSERT_TRUE(StringFunctions::replace_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+}
+
+// An empty constant pattern with a constant NULL replacement makes every row NULL.
+PARALLEL_TEST(VecStringFunctionsTest, replaceWithEmptyPatternAndConstNullReplacement) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    auto context = ctx.get();
+
+    auto str = BinaryColumn::create();
+    str->append("abc");
+    str->append("def");
+
+    Columns columns{str, ColumnHelper::create_const_column<TYPE_VARCHAR>("", 2),
+                    ColumnHelper::create_const_null_column(2)};
+    context->set_constant_columns(columns);
+
+    ASSERT_TRUE(StringFunctions::replace_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    const auto result = StringFunctions::replace(context, columns).value();
+    ASSERT_EQ(2, result->size());
+    EXPECT_TRUE(result->only_null());
+    ASSERT_TRUE(StringFunctions::replace_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 }
 
 PARALLEL_TEST(VecStringFunctionsTest, moneyFormatDouble) {
