@@ -40,7 +40,7 @@ StarRocks クラスターのメンテナンスを容易にするために、Star
 | GET                 | `/api/profile?query_id={}`                                      | 指定されたクエリ ID のプロファイル情報を取得します。FE 設定項目 `authorization_enable_query_profile_access_check` を `true` に設定した場合、クエリを実行したユーザーまたは SYSTEM レベルの OPERATE 権限を持つユーザーのみが取得できます。 |
 | GET                 | `/api/query_detail`                                             | クエリ詳細を取得します。詳細は [Query detail API](./query_detail.md) を参照してください。              |
 | GET                 | `/api/connection`                                               | |
-| GET                 | `/api/show_data?db={}`                                          | 指定されたデータベースのサイズをクエリします。                                                                       |
+| GET                 | `/api/show_data?db={}&table={}`                                 | 指定されたデータベースまたはテーブルのサイズをクエリします（省略時は全データベース）。                               |
 | POST                | `/api/query_dump`                                               | クエリダンプ情報を取得します。詳細は [Query Dump](../../faq/Dump_query.md) を参照してください。                         |
 | GET                 | `/api/stop`                                                     | |
 | GET                 | `/image`                                                        | |

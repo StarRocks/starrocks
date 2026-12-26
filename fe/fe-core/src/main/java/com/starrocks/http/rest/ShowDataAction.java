@@ -34,11 +34,13 @@
 
 package com.starrocks.http.rest;
 
+import com.google.common.base.Strings;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
+import com.starrocks.common.util.Util;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.http.ActionController;
@@ -72,46 +74,93 @@ public class ShowDataAction extends RestBaseAction {
         return Config.enable_http_auth;
     }
 
+    private long getDataSizeOfTable(Database db, long tableId) {
+        Locker locker = new Locker();
+        if (!locker.lockTableAndCheckDbExist(db, tableId, LockType.READ)) {
+            return -1L;
+        }
+        try {
+            Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getId(), tableId);
+            if (table == null || !table.isNativeTableOrMaterializedView()) {
+                return 0L;
+            }
+            return ((OlapTable) table).getDataSize();
+        } finally {
+            locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
+        }
+    }
+
+    private long getDataSizeOfTable(Database db, String tableName) {
+        long tableId;
+        Locker locker = new Locker();
+        if (!locker.lockDatabaseAndCheckExist(db, LockType.INTENTION_SHARED)) {
+            return -1L;
+        }
+        try {
+            Table table = db.getTable(tableName);
+            if (table == null) {
+                return -1L;
+            }
+            tableId = table.getId();
+        } finally {
+            locker.unLockDatabase(db.getId(), LockType.INTENTION_SHARED);
+        }
+
+        if (!locker.lockTableAndCheckDbExist(db, tableId, LockType.READ)) {
+            return -1L;
+        }
+        try {
+            Table lockedTable = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getId(), tableId);
+            if (lockedTable == null || !lockedTable.getName().equals(tableName)) {
+                return -1L;
+            }
+            if (!lockedTable.isNativeTableOrMaterializedView()) {
+                return 0L;
+            }
+            return ((OlapTable) lockedTable).getDataSize();
+        } finally {
+            locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
+        }
+    }
+
     public long getDataSizeOfDatabase(Database db) {
-        // The result of the total size is not necessary to be absolutely accurate.
-        // So we can avoid holding the database lock for a long time.
         long totalSize = 0;
         List<Long> tableIds = new ArrayList<>();
         Locker locker = new Locker();
-        locker.lockDatabase(db.getId(), LockType.READ);
+        if (!locker.lockDatabaseAndCheckExist(db, LockType.INTENTION_SHARED)) {
+            return 0;
+        }
         try {
-            // get the table id list under the READ lock
             db.getTables().forEach(x -> tableIds.add(x.getId()));
         } finally {
-            locker.unLockDatabase(db.getId(), LockType.READ);
+            locker.unLockDatabase(db.getId(), LockType.INTENTION_SHARED);
         }
         for (long tableId : tableIds) {
-            if (!locker.lockTableAndCheckDbExist(db, tableId, LockType.READ)) {
-                // db is dropped
+            long tableSize = getDataSizeOfTable(db, tableId);
+            if (tableSize < 0) {
                 return 0;
             }
-            try {
-                Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getId(), tableId);
-                if (table == null) {
-                    // table is dropped after we get the table id list.
-                    continue;
-                }
-                if (!table.isNativeTableOrMaterializedView()) {
-                    continue;
-                }
-                totalSize += ((OlapTable) table).getDataSize();
-            } finally {
-                locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
-            }
+            totalSize += tableSize;
         }
         return totalSize;
     }
 
     @Override
     protected void executeWithoutPassword(BaseRequest request, BaseResponse response) throws AccessDeniedException {
+        response.setContentType("text/plain; charset=UTF-8");
         requireOperateIfHttpAuthEnabled();
 
         String dbName = request.getSingleParameter("db");
+        if (Strings.isNullOrEmpty(dbName)) {
+            dbName = null;
+        }
+        String tableName = request.getSingleParameter("table");
+        if (Strings.isNullOrEmpty(tableName)) {
+            tableName = null;
+        } else {
+            tableName = Util.normalizeName(tableName);
+        }
+
         ConcurrentHashMap<String, Database> fullNameToDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getFullNameToDb();
         long totalSize = 0;
         if (dbName != null) {
@@ -121,10 +170,36 @@ public class ShowDataAction extends RestBaseAction {
                 sendResult(request, response, HttpResponseStatus.NOT_FOUND);
                 return;
             }
-            totalSize = getDataSizeOfDatabase(db);
+            if (tableName == null) {
+                totalSize = getDataSizeOfDatabase(db);
+            } else {
+                long tableSize = getDataSizeOfTable(db, tableName);
+                if (tableSize < 0) {
+                    response.getContent().append("table " + tableName + " not found.");
+                    sendResult(request, response, HttpResponseStatus.NOT_FOUND);
+                    return;
+                }
+                totalSize = tableSize;
+            }
         } else {
-            for (Database db : fullNameToDb.values()) {
-                totalSize += getDataSizeOfDatabase(db);
+            if (tableName == null) {
+                for (Database db : fullNameToDb.values()) {
+                    totalSize += getDataSizeOfDatabase(db);
+                }
+            } else {
+                boolean found = false;
+                for (Database db : fullNameToDb.values()) {
+                    long tableSize = getDataSizeOfTable(db, tableName);
+                    if (tableSize >= 0) {
+                        found = true;
+                        totalSize += tableSize;
+                    }
+                }
+                if (!found) {
+                    response.getContent().append("table " + tableName + " not found.");
+                    sendResult(request, response, HttpResponseStatus.NOT_FOUND);
+                    return;
+                }
             }
         }
         response.getContent().append(String.valueOf(totalSize));
