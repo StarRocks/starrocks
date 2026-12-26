@@ -68,7 +68,8 @@ public class JDBCMetaCacheNullLoadTest {
 
     private MockResultSet createCatalogsResultSet() {
         MockResultSet rs = new MockResultSet("catalogs");
-        rs.addColumn("TABLE_CAT", Collections.singletonList("test_db"));
+        // MysqlSchemaResolver only looks for information_schema.partitions when the catalog list has information_schema.
+        rs.addColumn("TABLE_CAT", Arrays.asList("information_schema", "test_db"));
         return rs;
     }
 
