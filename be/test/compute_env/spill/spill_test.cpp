@@ -1808,6 +1808,116 @@ TEST_F(SpillTest, buffered_input_stream_serves_prefetch_request_that_lost_the_ra
     ASSERT_FALSE(stream->eof());
 }
 
+namespace {
+class ScriptedSpillInputStream final : public spill::SpillInputStream {
+public:
+    ScriptedSpillInputStream(std::vector<ChunkPtr> chunks, Status terminal_status)
+            : _chunks(std::move(chunks)), _terminal_status(std::move(terminal_status)) {}
+
+    StatusOr<ChunkUniquePtr> get_next(workgroup::YieldContext& yield_ctx, spill::SerdeContext& ctx) override {
+        if (_idx < _chunks.size()) {
+            return _chunks[_idx++]->clone_unique();
+        }
+        return _terminal_status;
+    }
+
+    bool is_ready() override { return true; }
+    void close() override {}
+
+private:
+    std::vector<ChunkPtr> _chunks;
+    size_t _idx = 0;
+    Status _terminal_status;
+};
+
+ChunkPtr make_sorted_int_chunk(const std::vector<int32_t>& vals) {
+    auto chunk = std::make_shared<Chunk>();
+    auto col = Int32Column::create();
+    for (int32_t v : vals) {
+        col->append(v);
+    }
+    chunk->append_column(std::move(col), 0);
+    return chunk;
+}
+} // namespace
+
+// Regression test: OrderedInputStream::get_next() must propagate non-EOF errors from
+// child streams instead of swallowing them and returning a clean EndOfFile (silent truncation).
+TEST_F(SpillTest, ordered_input_stream_propagates_child_error) {
+    ObjectPool pool;
+    TExprBuilder order_by_builder;
+    order_by_builder << TYPE_INT;
+    auto order_bys = order_by_builder.get_res();
+
+    SortExecExprs sort_exprs;
+    ASSERT_OK(sort_exprs.init(order_bys, nullptr, &pool, &dummy_rt_st));
+    ASSERT_OK(sort_exprs.prepare(&dummy_rt_st));
+    ASSERT_OK(sort_exprs.open(&dummy_rt_st));
+    DeferOp close_exprs([&]() { sort_exprs.close(&dummy_rt_st); });
+
+    SortDescs descs = SortDescs::asc_null_first(1);
+    workgroup::YieldContext yield_ctx;
+    spill::SerdeContext serde_ctx;
+
+    // 1. Child stream fails with IOError after yielding one chunk: must surface IOError, never EOF.
+    {
+        auto failing_stream = std::make_shared<ScriptedSpillInputStream>(
+                std::vector<ChunkPtr>{make_sorted_int_chunk({1, 3, 5})}, Status::IOError("simulated spill read error"));
+        auto ok_stream = std::make_shared<ScriptedSpillInputStream>(
+                std::vector<ChunkPtr>{make_sorted_int_chunk({2, 4}), make_sorted_int_chunk({6, 8})},
+                Status::EndOfFile("eof"));
+        std::vector<spill::InputStreamPtr> inputs = {failing_stream, ok_stream};
+
+        ASSIGN_OR_ABORT(auto ordered, spill::detail::make_ordered_input_stream(std::move(inputs), &dummy_rt_st, nullptr,
+                                                                               &sort_exprs, &descs, nullptr));
+        Status final_st;
+        for (int i = 0; i < 16; ++i) {
+            ASSERT_TRUE(ordered->is_ready());
+            auto res = ordered->get_next(yield_ctx, serde_ctx);
+            if (!res.ok()) {
+                final_st = res.status();
+                break;
+            }
+        }
+        ASSERT_TRUE(final_st.is_io_error()) << final_st;
+        EXPECT_NE(final_st.message().find("simulated spill read error"), std::string::npos);
+
+        // Subsequent calls must stay ready and continue reporting the error rather than EOF.
+        ASSERT_TRUE(ordered->is_ready());
+        auto repeat = ordered->get_next(yield_ctx, serde_ctx);
+        ASSERT_TRUE(repeat.status().is_io_error()) << repeat.status();
+    }
+
+    // 2. Normal path: all child streams reach EOF cleanly and output is fully merged in order.
+    {
+        auto s0 = std::make_shared<ScriptedSpillInputStream>(std::vector<ChunkPtr>{make_sorted_int_chunk({1, 3, 5})},
+                                                             Status::EndOfFile("eof"));
+        auto s1 = std::make_shared<ScriptedSpillInputStream>(
+                std::vector<ChunkPtr>{make_sorted_int_chunk({2, 4}), make_sorted_int_chunk({6, 8})},
+                Status::EndOfFile("eof"));
+        std::vector<spill::InputStreamPtr> inputs = {s0, s1};
+
+        ASSIGN_OR_ABORT(auto ordered, spill::detail::make_ordered_input_stream(std::move(inputs), &dummy_rt_st, nullptr,
+                                                                               &sort_exprs, &descs, nullptr));
+        std::vector<int32_t> merged;
+        Status final_st;
+        while (true) {
+            ASSERT_TRUE(ordered->is_ready());
+            auto res = ordered->get_next(yield_ctx, serde_ctx);
+            if (!res.ok()) {
+                final_st = res.status();
+                break;
+            }
+            auto* col = down_cast<const Int32Column*>(res.value()->columns()[0].get());
+            for (size_t i = 0; i < col->size(); ++i) {
+                merged.push_back(col->get_data()[i]);
+            }
+        }
+        ASSERT_TRUE(final_st.is_end_of_file()) << final_st;
+        EXPECT_EQ((std::vector<int32_t>{1, 2, 3, 4, 5, 6, 8}), merged);
+    }
+}
+
 /*
 TEST_F(SpillTest, file_group_test) {
     auto chunk = std::make_unique<Chunk>();

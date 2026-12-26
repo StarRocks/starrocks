@@ -358,6 +358,9 @@ public:
         }
     }
     bool is_ready() override {
+        if (!_status.ok()) {
+            return true;
+        }
         return _merger.is_data_ready() && std::all_of(_input_streams.begin(), _input_streams.end(),
                                                       [](auto& stream) { return stream->is_ready(); });
     }
@@ -400,14 +403,17 @@ Status OrderedInputStream::init(const SerdePtr& serde, const SortExecExprs* sort
         chunk_providers.emplace_back(std::move(chunk_provider));
     }
     RETURN_IF_ERROR(_merger.init(chunk_providers, &(sort_exprs->lhs_ordering_expr_ctxs()), *descs));
+    RETURN_IF_ERROR(_status);
     return Status::OK();
 }
 
 StatusOr<ChunkUniquePtr> OrderedInputStream::get_next(workgroup::YieldContext& yield_ctx, SerdeContext& ctx) {
+    RETURN_IF_ERROR(_status);
     ChunkUniquePtr chunk;
     bool should_exit = false;
     std::atomic_bool eos = false;
     RETURN_IF_ERROR(_merger.get_next(&chunk, &eos, &should_exit));
+    RETURN_IF_ERROR(_status);
     if (chunk && !chunk->is_empty()) {
         return std::move(chunk);
     }
