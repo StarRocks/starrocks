@@ -16,11 +16,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "common/statusor.h"
 #include "exprs/function_context.h"
+#include "exprs/udf/udf_strict.h"
 #include "jni.h"
 #include "runtime/java/java_global_ref.h"
 #include "runtime/java/jvm_class.h"
@@ -243,6 +245,9 @@ struct JavaUDAFUniqueContext {
     std::unique_ptr<UDAFFunction> _func;
     std::unique_ptr<DirectByteBuffer> buffer;
     std::vector<uint8_t> buffer_data;
+
+    // How update() takes NULL arguments.
+    UdfNullPolicy null_policy;
 };
 
 // Java UDAF lifecycle management based on FunctionContext::FRAGMENT_LOCAL state.

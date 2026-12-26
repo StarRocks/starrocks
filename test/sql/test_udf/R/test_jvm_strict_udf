@@ -1,0 +1,271 @@
+-- name: test_jvm_strict_udf @no_arrow_flight_sql
+CREATE TABLE t_strict (id INT, a INT, b INT, v BIGINT, s STRING)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_strict VALUES (1, 1, 10, 100, 'x'), (2, NULL, 20, NULL, NULL), (3, 3, NULL, 300, 'yy'), (4, NULL, NULL, NULL, 'zzz');
+-- result:
+-- !result
+CREATE FUNCTION arrow_add(INT, INT)
+RETURNS INT
+PROPERTIES (
+    "symbol" = "com.starrocks.example.udf.UDFArrowAdd",
+    "type" = "StarrocksJar",
+    "input" = "arrow",
+    "file" = "${udf_url}/starrocks-jdbc/arrow.jar"
+);
+-- result:
+-- !result
+CREATE FUNCTION arrow_add_strict(INT, INT)
+RETURNS INT
+PROPERTIES (
+    "symbol" = "com.starrocks.example.udf.UDFArrowAdd",
+    "type" = "StarrocksJar",
+    "input" = "arrow",
+    "file" = "${udf_url}/starrocks-jdbc/arrow.jar",
+    "strict" = "true"
+);
+-- result:
+-- !result
+SELECT id, arrow_add(a, b), arrow_add_strict(a, b) FROM t_strict ORDER BY id;
+-- result:
+1	12	12
+2	None	None
+3	None	None
+4	None	None
+-- !result
+SELECT arrow_add_strict(NULL, 1), arrow_add_strict(1, 2);
+-- result:
+None	4
+-- !result
+SELECT id FROM t_strict WHERE arrow_add_strict(a, b) IS NULL ORDER BY id;
+-- result:
+2
+3
+4
+-- !result
+CREATE FUNCTION exception_test(string)
+RETURNS string
+PROPERTIES (
+    "symbol" = "ExceptionUDF2",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/ExceptionUDF2.jar"
+);
+-- result:
+-- !result
+CREATE FUNCTION exception_test_strict(string)
+RETURNS string
+PROPERTIES (
+    "symbol" = "ExceptionUDF2",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/ExceptionUDF2.jar",
+    "strict" = "true"
+);
+-- result:
+-- !result
+SELECT exception_test(NULL);
+-- result:
+[REGEX].*java.lang.NullPointerException.*
+-- !result
+SELECT exception_test_strict(NULL);
+-- result:
+None
+-- !result
+SELECT id, exception_test_strict(s) FROM t_strict WHERE s IS NULL ORDER BY id;
+-- result:
+2	None
+-- !result
+CREATE AGGREGATE FUNCTION sumbigint(bigint)
+RETURNS bigint
+symbol = "Sumbigint"
+type = "StarrocksJar"
+file = "${udf_url}/starrocks-jdbc%2FSumbigint.jar";
+-- result:
+-- !result
+CREATE AGGREGATE FUNCTION sumbigint_strict(bigint)
+RETURNS bigint
+PROPERTIES (
+    "symbol" = "Sumbigint",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc%2FSumbigint.jar",
+    "strict" = "true"
+);
+-- result:
+-- !result
+SELECT sumbigint(v), sumbigint_strict(v), sum(v) FROM t_strict;
+-- result:
+400	400	400
+-- !result
+SELECT id % 2 AS g, sumbigint_strict(v), sum(v) FROM t_strict GROUP BY g ORDER BY g;
+-- result:
+0	0	None
+1	400	400
+-- !result
+SELECT sumbigint_strict(v) FROM t_strict WHERE v IS NULL;
+-- result:
+0
+-- !result
+SELECT sumbigint_strict(NULL) FROM t_strict;
+-- result:
+0
+-- !result
+CREATE AGGREGATE FUNCTION arrow_sum(INT)
+RETURNS BIGINT
+PROPERTIES (
+    "symbol" = "com.starrocks.example.udf.ArrowSum",
+    "type" = "StarrocksJar",
+    "input" = "arrow",
+    "file" = "${udf_url}/starrocks-jdbc/arrow.jar"
+);
+-- result:
+-- !result
+CREATE AGGREGATE FUNCTION arrow_sum_strict(INT)
+RETURNS BIGINT
+PROPERTIES (
+    "symbol" = "com.starrocks.example.udf.ArrowSum",
+    "type" = "StarrocksJar",
+    "input" = "arrow",
+    "file" = "${udf_url}/starrocks-jdbc/arrow.jar",
+    "strict" = "true"
+);
+-- result:
+-- !result
+SELECT arrow_sum(a), arrow_sum_strict(a), sum(a) FROM t_strict;
+-- result:
+4	4	4
+-- !result
+CREATE TABLE FUNCTION udtfstring(string)
+RETURNS string
+symbol = "UDTFstring"
+type = "StarrocksJar"
+file = "${udf_url}/starrocks-jdbc%2FUDTFstring.jar";
+-- result:
+-- !result
+CREATE TABLE FUNCTION udtfstring_strict(string)
+RETURNS string
+PROPERTIES (
+    "symbol" = "UDTFstring",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc%2FUDTFstring.jar",
+    "strict" = "true"
+);
+-- result:
+-- !result
+SELECT id, udtfstring FROM t_strict, udtfstring(s) ORDER BY id, udtfstring;
+-- result:
+1	x
+1	x
+2	None
+2	None
+3	yy
+3	yy
+4	zzz
+4	zzz
+-- !result
+SELECT id, udtfstring_strict FROM t_strict, udtfstring_strict(s) ORDER BY id, udtfstring_strict;
+-- result:
+1	x
+1	x
+3	yy
+3	yy
+4	zzz
+4	zzz
+-- !result
+CREATE TABLE FUNCTION arrow_repeat(INT)
+RETURNS INT
+PROPERTIES (
+    "symbol" = "com.starrocks.example.udf.UDTFArrowRepeat",
+    "type" = "StarrocksJar",
+    "input" = "arrow",
+    "file" = "${udf_url}/starrocks-jdbc/arrow.jar"
+);
+-- result:
+-- !result
+CREATE TABLE FUNCTION arrow_repeat_strict(INT)
+RETURNS INT
+PROPERTIES (
+    "symbol" = "com.starrocks.example.udf.UDTFArrowRepeat",
+    "type" = "StarrocksJar",
+    "input" = "arrow",
+    "file" = "${udf_url}/starrocks-jdbc/arrow.jar",
+    "strict" = "true"
+);
+-- result:
+-- !result
+SELECT id, arrow_repeat FROM t_strict, arrow_repeat(a) ORDER BY id, arrow_repeat;
+-- result:
+1	1
+1	10
+3	3
+3	30
+-- !result
+SELECT id, arrow_repeat_strict FROM t_strict, arrow_repeat_strict(a) ORDER BY id, arrow_repeat_strict;
+-- result:
+1	1
+1	10
+3	3
+3	30
+-- !result
+SHOW CREATE FUNCTION arrow_add_strict(INT, INT);
+-- result:
+[REGEX].*"strict" = "true".*
+-- !result
+SHOW CREATE FUNCTION sumbigint_strict(bigint);
+-- result:
+[REGEX].*"strict" = "true".*
+-- !result
+SHOW CREATE FUNCTION udtfstring_strict(string);
+-- result:
+[REGEX].*"strict" = "true".*
+-- !result
+SHOW CREATE FUNCTION sumbigint(bigint);
+-- result:
+[REGEX]^(?![\s\S]*strict)[\s\S]*CREATE AGGREGATE FUNCTION
+-- !result
+CREATE AGGREGATE FUNCTION sumbigint_bad_strict(bigint)
+RETURNS bigint
+PROPERTIES (
+    "symbol" = "Sumbigint",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc%2FSumbigint.jar",
+    "strict" = "yes"
+);
+-- result:
+E: (5064, "Getting analyzing error. Detail message: 'strict' must be 'true' or 'false', but was 'yes'.")
+-- !result
+DROP FUNCTION arrow_add(INT, INT);
+-- result:
+-- !result
+DROP FUNCTION arrow_add_strict(INT, INT);
+-- result:
+-- !result
+DROP FUNCTION exception_test(string);
+-- result:
+-- !result
+DROP FUNCTION exception_test_strict(string);
+-- result:
+-- !result
+DROP FUNCTION sumbigint(bigint);
+-- result:
+-- !result
+DROP FUNCTION sumbigint_strict(bigint);
+-- result:
+-- !result
+DROP FUNCTION arrow_sum(INT);
+-- result:
+-- !result
+DROP FUNCTION arrow_sum_strict(INT);
+-- result:
+-- !result
+DROP FUNCTION udtfstring(string);
+-- result:
+-- !result
+DROP FUNCTION udtfstring_strict(string);
+-- result:
+-- !result
+DROP FUNCTION arrow_repeat(INT);
+-- result:
+-- !result
+DROP FUNCTION arrow_repeat_strict(INT);
+-- result:
+-- !result

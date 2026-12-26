@@ -262,6 +262,7 @@ public class TableFunction extends Function {
         if (getInputType() != null && !getInputType().isEmpty()) {
             props.put(CreateFunctionStmt.INPUT_TYPE, getInputType());
         }
+        addStrictProperty(props);
         return props;
     }
 
@@ -273,6 +274,7 @@ public class TableFunction extends Function {
         properties.put(CreateFunctionStmt.MD5_CHECKSUM, checksum);
         properties.put(CreateFunctionStmt.SYMBOL_KEY, symbolName);
         properties.put(CreateFunctionStmt.TYPE_KEY, getBinaryType().name());
+        addStrictProperty(properties);
         return new Gson().toJson(properties);
     }
 
