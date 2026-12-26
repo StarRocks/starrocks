@@ -5337,6 +5337,15 @@ public class Config extends ConfigBase {
             "resource when the catalog prefix is enabled")
     public static String ranger_hive_catalog_prefix_separator = "_";
 
+    /**
+     * Comma-separated login user names that may set the session variable `ranger_access_cluster_name`,
+     * e.g. the service account of a trusted gateway. The login user is the user the session connected as,
+     * which EXECUTE AS does not change. Empty (the default) means nobody may set it, so every request
+     * carries the Ranger plugin's configured cluster name. Set it to the same value on every FE.
+     */
+    @ConfField(mutable = true)
+    public static String ranger_access_cluster_name_setters = "";
+
     @ConfField(mutable = true)
     public static int catalog_metadata_cache_size = 500;
 
