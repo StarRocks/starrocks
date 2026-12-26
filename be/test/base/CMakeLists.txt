@@ -76,6 +76,7 @@ set(BASE_TEST_FILES
     random/random_test.cpp
     simd/byte_match_mask_test.cpp
     simd/byte_stream_split_test.cpp
+    simd/zero_mask_test.cpp
     simd/batch_run_counter_test.cpp
     simd/filter_test.cpp
     simd/simd_expand_test.cpp
