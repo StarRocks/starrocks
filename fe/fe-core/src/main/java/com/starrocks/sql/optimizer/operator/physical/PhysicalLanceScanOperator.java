@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.optimizer.operator.physical;
 
+import com.starrocks.connector.lance.LanceAnnQuery;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
@@ -22,13 +23,31 @@ import com.starrocks.sql.optimizer.operator.OperatorVisitor;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.logical.LogicalLanceScanOperator;
 
+import java.util.Objects;
+
 public class PhysicalLanceScanOperator extends PhysicalScanOperator {
+    private final LanceAnnQuery annQuery;
     private ScanOperatorPredicates predicates;
 
     public PhysicalLanceScanOperator(LogicalLanceScanOperator scan) {
         super(OperatorType.PHYSICAL_LANCE_SCAN, scan);
         // Keep mutable predicate collections independent from the logical plan and other alternatives.
         this.predicates = scan.getScanOperatorPredicates().clone();
+        this.annQuery = scan.getAnnQuery();
+    }
+
+    public LanceAnnQuery getAnnQuery() {
+        return annQuery;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        return super.equals(other) && Objects.equals(annQuery, ((PhysicalLanceScanOperator) other).annQuery);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(super.hashCode(), annQuery);
     }
 
     @Override

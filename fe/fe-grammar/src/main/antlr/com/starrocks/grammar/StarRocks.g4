@@ -2615,6 +2615,8 @@ relationPrimary
     | '(' VALUES rowConstructor (',' rowConstructor)* ')'
         (AS? alias=identifier columnAliases?)?                                          #inlineTable
     | ASSERT_ROWS? subquery (AS? alias=identifier columnAliases?)?                      #subqueryWithAlias
+    | functionName=identifier '(' vectorSearchArgument (',' vectorSearchArgument)* ')'
+        (AS? alias=identifier columnAliases?)?                                          #vectorSearchTableFunction
     | qualifiedName '(' expressionList ')'
         (AS? alias=identifier columnAliases?)?                                          #tableFunction
     | TABLE '(' qualifiedName '(' argumentList ')' ')'
@@ -2640,6 +2642,11 @@ pivotValue
 
 sampleClause
     : SAMPLE propertyList?
+    ;
+
+// Require => so that a positional argument such as UNNEST(a = b) keeps its meaning.
+vectorSearchArgument
+    : (identifier | TABLE) '=>' expression
     ;
 
 argumentList

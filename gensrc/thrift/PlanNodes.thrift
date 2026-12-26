@@ -641,7 +641,9 @@ struct THdfsScanRange {
 
     // Deprecated: native Lance plans identify the reader with file_format=LANCE. Keep ordinal 39 reserved.
     39: optional bool deprecated_use_lance_jni_reader
-    // lance split info (serialized fragment metadata)
+    // Lance: one nonnegative fragment ID (8 bytes, big-endian), or one canonical 36-byte
+    // segment UUID for a scan with lance_ann_query. Both use the pinned dataset version.
+    // Absent means a whole-dataset scan. A present but invalid payload must fail the scan.
     40: optional binary lance_split_info
 
     // whether to use JNI scanner to read data of fluss table
@@ -1552,6 +1554,16 @@ struct TEnforceUniqueRowLocatorNode {
     1: optional list<Types.TSlotId> unique_key_slot_ids
 }
 
+// Shared by all index segment ranges of a Lance ANN scan.
+struct TLanceAnnQuery {
+    1: optional string vector_column
+    2: optional string metric
+    3: optional list<double> query_vector
+    4: optional i32 candidate_k
+    5: optional i32 nprobes
+    6: optional i32 refine_factor
+}
+
 struct THdfsScanNode {
     1: optional Types.TTupleId tuple_id
 
@@ -1636,6 +1648,7 @@ struct THdfsScanNode {
     30: optional string iceberg_metadata_payload
     31: optional string iceberg_predicate_json
     32: optional TPaimonGlobalIndexRequest paimon_global_index_request
+    34: optional TLanceAnnQuery lance_ann_query
 }
 
 struct TProjectNode {
