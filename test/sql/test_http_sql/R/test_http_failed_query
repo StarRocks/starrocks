@@ -1,0 +1,41 @@
+-- name: test_http_failed_query
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t0 (v1 int) distributed by hash(v1) buckets 1 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t0 values (1), (2), (3);
+-- result:
+-- !result
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/db_${uuid0}/sql' -u 'root:' -H 'Content-Type: application/json' -d '{"query": "select v1 from t0;"}' > /dev/null && echo complete || echo broken
+-- result:
+0
+complete
+-- !result
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/db_${uuid0}/sql' -u 'root:' -H 'Content-Type: application/json' -d '{"query": "select assert_true(v1 < 0) from t0;"}' > /dev/null && echo complete || echo broken
+-- result:
+0
+broken
+-- !result
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/db_${uuid0}/sql' -u 'root:' -H 'Content-Type: application/json' -d '{"query": "select assert_true(v1 < 0) from t0;", "onlyOutputResultRaw": true}' > /dev/null && echo complete || echo broken
+-- result:
+0
+broken
+-- !result
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/db_${uuid0}/sql' -u 'root:' -H 'Content-Type: application/json' -d '{"query": "select generate_series, assert_true(generate_series < 200000) from table(generate_series(1, 300000));"}' > /dev/null && echo complete || echo broken
+-- result:
+0
+broken
+-- !result
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/db_${uuid0}/sql' -u 'root:' -H 'Content-Type: application/json' -d '{"query": "show tables where assert_true(false);"}' > /dev/null && echo complete || echo broken
+-- result:
+0
+broken
+-- !result
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP

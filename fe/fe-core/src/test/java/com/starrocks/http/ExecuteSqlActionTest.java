@@ -13,20 +13,34 @@
 // limitations under the License.
 package com.starrocks.http;
 
+import com.starrocks.common.InternalErrorCode;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.Status;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.ScanNode;
+import com.starrocks.plugin.AuditEvent;
+import com.starrocks.proto.PQueryStatistics;
+import com.starrocks.qe.AuditEventProcessor;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.RowBatch;
+import com.starrocks.qe.SessionVariable;
+import com.starrocks.rpc.RpcException;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.service.ExecuteEnv;
+import com.starrocks.sql.analyzer.ShowStmtToSelectStmtConverter;
+import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.ShowStmt;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TDescriptorTable;
+import com.starrocks.thrift.TResultBatch;
+import com.starrocks.thrift.TStatusCode;
+import mockit.Delegate;
 import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
@@ -38,6 +52,8 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okio.Buffer;
+import okio.BufferedSource;
 import org.awaitility.Awaitility;
 import org.json.JSONObject;
 import org.junit.jupiter.api.Assertions;
@@ -48,10 +64,15 @@ import org.junit.jupiter.api.TestMethodOrder;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Queue;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import static org.mockito.Mockito.mock;
@@ -61,6 +82,7 @@ import static org.mockito.Mockito.when;
 public class ExecuteSqlActionTest extends StarRocksHttpTestCase {
     private static final String QUERY_EXECUTE_API = "/api/v1/catalogs/default_catalog/sql";
     private static final UUID QUERY_ID = UUID.fromString("12345678-1234-5678-9abc-def012345678");
+    private static final String ROW = "{\"data\":[1]}\n";
 
     @BeforeEach
     @Override
@@ -366,11 +388,161 @@ public class ExecuteSqlActionTest extends StarRocksHttpTestCase {
         }
     }
 
+    @Test
+    public void testFailedBatchClosesConnection(@Mocked DefaultCoordinator coordinator) throws Exception {
+        mockQueryCoordinator(coordinator);
+        Queue<Object> results = new ArrayDeque<>();
+        returnResults(coordinator, results);
+        List<AuditEvent> audits = recordQueryAudits();
+
+        // SHOW ... WHERE runs as a query. The one on information_schema cannot be planned here.
+        new MockUp<ShowStmtToSelectStmtConverter>() {
+            @Mock
+            public static QueryStatement toSelectStmt(ShowStmt stmt) {
+                return (QueryStatement) SqlParser.parse("select 1", new SessionVariable()).get(0);
+            }
+        };
+
+        // BE can report a failure along with the statistics of the query, before or after it returned rows.
+        for (String sql : List.of("select 1", "show variables where variable_name = 'autocommit'")) {
+            for (int rows : new int[] {0, 1}) {
+                for (boolean onlyOutputResultRaw : new boolean[] {false, true}) {
+                    String name = sql + ", " + rows + " rows, onlyOutputResultRaw=" + onlyOutputResultRaw;
+                    audits.clear();
+                    if (rows > 0) {
+                        results.add(rowBatch(ROW));
+                    }
+                    results.add(failedBatch(InternalErrorCode.INTERNAL_ERR, 3));
+
+                    String received = readBrokenResponse(sqlRequest(sql, onlyOutputResultRaw));
+                    Assertions.assertEquals(rows > 0, received.contains(ROW), name + ": " + received);
+                    Assertions.assertFalse(received.contains("\"statistics\""), name + ": " + received);
+                    Assertions.assertEquals(1, audits.size(), name);
+                    Assertions.assertEquals("ERR", audits.get(0).state, name);
+                    Assertions.assertEquals(3, audits.get(0).scanRows, name);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testRetryBeforeAnyRowContinuesTheResponse(@Mocked DefaultCoordinator coordinator) throws Exception {
+        mockQueryCoordinator(coordinator);
+        Queue<Object> results = new ArrayDeque<>(List.of(
+                new RpcException("host", "test failure of the first attempt"), rowBatch(ROW), lastBatch()));
+        returnResults(coordinator, results);
+
+        try (Response response = networkClient.newCall(sqlRequest("select 1")).execute()) {
+            String body = Objects.requireNonNull(response.body()).string();
+            Assertions.assertEquals(List.of("connectionId", "meta", "data", "statistics"), body.lines()
+                    .map(line -> new JSONObject(line).keys().next()).toList(), body);
+        }
+        Assertions.assertTrue(results.isEmpty(), "The query must be retried");
+    }
+
+    @Test
+    public void testNoRetryOnceRowsAreSent(@Mocked DefaultCoordinator coordinator) throws Exception {
+        mockQueryCoordinator(coordinator);
+        Queue<Object> results = new ArrayDeque<>();
+        returnResults(coordinator, results);
+
+        // Both are retried as long as the client has no rows.
+        for (Object failure : List.of(new RpcException("host", "test failure after a row"),
+                failedBatch(InternalErrorCode.CANCEL_NODE_NOT_ALIVE_ERR, 3))) {
+            results.clear();
+            results.addAll(List.of(rowBatch(ROW), failure, rowBatch(ROW), lastBatch()));
+            String received = readBrokenResponse(sqlRequest("select 1"));
+            Assertions.assertEquals(1, received.lines().filter(ROW.strip()::equals).count(), failure + ": " + received);
+            Assertions.assertEquals(2, results.size(), failure + ": the query must not run again");
+        }
+    }
+
+    // Returns what the client got of a response that started and then ended with the connection, not with a last chunk.
+    private String readBrokenResponse(Request request) throws IOException {
+        OkHttpClient client = networkClient.newBuilder()
+                .retryOnConnectionFailure(false)
+                .callTimeout(10, TimeUnit.SECONDS)
+                .build();
+        Buffer received = new Buffer();
+        try (Response response = client.newCall(request).execute()) {
+            Assertions.assertEquals(200, response.code(), "The streaming response has already started");
+            BufferedSource body = Objects.requireNonNull(response.body()).source();
+            IOException error = Assertions.assertThrows(IOException.class, () -> {
+                while (body.read(received, 8192) != -1) {
+                    // Keep what arrives before the failure.
+                }
+            }, () -> "The response looks complete: " + received.clone().readUtf8());
+            Assertions.assertFalse(error instanceof InterruptedIOException, "The connection must close without timing out");
+        } finally {
+            client.connectionPool().evictAll();
+        }
+        return received.readUtf8();
+    }
+
+    // getNext() returns the batches and throws the exceptions of the queue, in order.
+    private static void returnResults(DefaultCoordinator coordinator, Queue<Object> results) throws Exception {
+        new Expectations() {
+            {
+                coordinator.getNext();
+                result = new Delegate<RowBatch>() {
+                    RowBatch getNext() throws Exception {
+                        Object next = results.remove();
+                        if (next instanceof Exception failure) {
+                            throw failure;
+                        }
+                        return (RowBatch) next;
+                    }
+                };
+            }
+        };
+    }
+
+    private static RowBatch rowBatch(String row) {
+        RowBatch batch = new RowBatch();
+        batch.setEos(false);
+        batch.setBatch(new TResultBatch(List.of(ByteBuffer.wrap(row.getBytes(StandardCharsets.UTF_8))), false, 0));
+        return batch;
+    }
+
+    private static RowBatch lastBatch() {
+        RowBatch batch = new RowBatch();
+        batch.setQueryStatistics(new PQueryStatistics());
+        return batch;
+    }
+
+    private static RowBatch failedBatch(InternalErrorCode errorCode, long scanRows) {
+        RowBatch batch = new RowBatch();
+        batch.setStatus(new Status(TStatusCode.INTERNAL_ERROR, "test failure on BE"));
+        batch.setInternalErrorCode(errorCode);
+        PQueryStatistics statistics = new PQueryStatistics();
+        statistics.scanRows = scanRows;
+        batch.setQueryStatistics(statistics);
+        return batch;
+    }
+
+    private static List<AuditEvent> recordQueryAudits() {
+        List<AuditEvent> audits = new CopyOnWriteArrayList<>();
+        new MockUp<AuditEventProcessor>() {
+            @Mock
+            public void handleAuditEvent(AuditEvent event) {
+                if (event.type == AuditEvent.EventType.AFTER_QUERY) {
+                    audits.add(event);
+                }
+            }
+        };
+        return audits;
+    }
+
     private Request sqlRequest(String sql) {
+        return sqlRequest(sql, false);
+    }
+
+    private Request sqlRequest(String sql, boolean onlyOutputResultRaw) {
         return new Request.Builder()
                 .addHeader("Authorization", rootAuth)
                 .url(BASE_URL + QUERY_EXECUTE_API)
-                .post(RequestBody.create(JSON, new JSONObject().put("query", sql).toString()))
+                .post(RequestBody.create(JSON, new JSONObject().put("query", sql)
+                        .put("onlyOutputResultRaw", onlyOutputResultRaw).toString()))
                 .build();
     }
 
