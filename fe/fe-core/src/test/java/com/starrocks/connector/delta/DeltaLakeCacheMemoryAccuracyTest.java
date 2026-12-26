@@ -14,8 +14,11 @@
 
 package com.starrocks.connector.delta;
 
+import com.fasterxml.jackson.core.JsonEncoding;
+import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.cache.Cache;
@@ -43,9 +46,9 @@ import org.junit.jupiter.api.Test;
 import org.openjdk.jol.info.GraphLayout;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -53,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
+import java.util.stream.IntStream;
 
 /**
  * Checks the Delta Lake checkpoint and json caches' memory accounting -- the Guava weigher ledger that eviction
@@ -69,8 +73,10 @@ public class DeltaLakeCacheMemoryAccuracyTest {
 
     private static final double LOW = 0.90;
     private static final double HIGH = 1.15;
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = new ObjectMapper().disable(SerializationFeature.FLUSH_AFTER_WRITE_VALUE);
     private static final int COLUMNS = 30;
+    private static final List<String> COLUMN_NAMES = IntStream.range(0, COLUMNS)
+            .mapToObj(i -> "column_name_" + i).toList();
 
     // Every ratio of a test is printed before any is asserted, so one run shows the whole picture.
     private final List<String> outOfBand = new ArrayList<>();
@@ -95,7 +101,7 @@ public class DeltaLakeCacheMemoryAccuracyTest {
         ArrayNode fields = root.putArray("fields");
         for (int i = 0; i < COLUMNS; i++) {
             ObjectNode f = fields.addObject();
-            f.put("name", "column_name_" + i);
+            f.put("name", COLUMN_NAMES.get(i));
             f.put("type", i % 2 == 0 ? "string" : "long");
             f.put("nullable", true);
             f.putObject("metadata");
@@ -109,7 +115,7 @@ public class DeltaLakeCacheMemoryAccuracyTest {
     }
 
     private static String rnd(Random r, int len) {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(len);
         for (int i = 0; i < len; i++) {
             sb.append((char) ('a' + r.nextInt(26)));
         }
@@ -123,7 +129,7 @@ public class DeltaLakeCacheMemoryAccuracyTest {
         ObjectNode max = s.putObject("maxValues");
         ObjectNode nulls = s.putObject("nullCount");
         for (int i = 0; i < COLUMNS; i++) {
-            String c = "column_name_" + i;
+            String c = COLUMN_NAMES.get(i);
             if (i % 2 == 0) {
                 min.put(c, rnd(r, 8 + r.nextInt(24)));
                 max.put(c, rnd(r, 8 + r.nextInt(24)));
@@ -160,13 +166,15 @@ public class DeltaLakeCacheMemoryAccuracyTest {
         return a;
     }
 
-    private static void writeCommit(File log, long version, List<ObjectNode> actions) throws Exception {
-        StringBuilder sb = new StringBuilder();
-        for (ObjectNode a : actions) {
-            sb.append(MAPPER.writeValueAsString(a)).append('\n');
-        }
-        Files.writeString(new File(log, String.format("%020d.json", version)).toPath(), sb.toString(),
-                StandardCharsets.UTF_8);
+    private static JsonGenerator openCommit(File log, long version) throws IOException {
+        File file = new File(log, String.format("%020d.json", version));
+        // Each action ends with a newline, so Jackson must not insert spaces between root values.
+        return MAPPER.getFactory().createGenerator(file, JsonEncoding.UTF8).setRootValueSeparator(null);
+    }
+
+    private static void writeAction(JsonGenerator out, ObjectNode action) throws IOException {
+        MAPPER.writeValue(out, action);
+        out.writeRaw('\n');
     }
 
     // Builds a table with `commits` commits of `filesPerCommit` adds, optionally removes `removeRatio` of them
@@ -177,10 +185,8 @@ public class DeltaLakeCacheMemoryAccuracyTest {
         File log = new File(dir, "_delta_log");
         log.mkdirs();
         Random r = new Random(17);
-        List<ObjectNode> first = new ArrayList<>();
         ObjectNode protocol = MAPPER.createObjectNode();
         protocol.putObject("protocol").put("minReaderVersion", 1).put("minWriterVersion", 2);
-        first.add(protocol);
         ObjectNode meta = MAPPER.createObjectNode();
         ObjectNode md = meta.putObject("metaData");
         md.put("id", UUID.randomUUID().toString());
@@ -189,40 +195,44 @@ public class DeltaLakeCacheMemoryAccuracyTest {
         md.putArray("partitionColumns").add("dt");
         md.putObject("configuration");
         md.put("createdTime", System.currentTimeMillis());
-        first.add(meta);
-        writeCommit(log, 0, first);
         long version = 0;
+        try (JsonGenerator out = openCommit(log, version)) {
+            writeAction(out, protocol);
+            writeAction(out, meta);
+        }
+        List<String> partNumbers = IntStream.range(0, filesPerCommit).mapToObj(i -> String.format("%05d", i)).toList();
         List<String[]> live = new ArrayList<>();
         for (int c = 0; c < commits; c++) {
-            List<ObjectNode> actions = new ArrayList<>();
             String dt = "2025-01-" + String.format("%02d", 1 + c % 28);
-            for (int i = 0; i < filesPerCommit; i++) {
-                String path = "dt=" + dt + "/part-" + String.format("%05d", i) + "-" + UUID.randomUUID() +
-                        ".c000.snappy.parquet";
-                actions.add(add(r, path, dt));
-                live.add(new String[] {path, dt});
+            try (JsonGenerator out = openCommit(log, ++version)) {
+                for (String part : partNumbers) {
+                    String path = "dt=" + dt + "/part-" + part + "-" + UUID.randomUUID() + ".c000.snappy.parquet";
+                    writeAction(out, add(r, path, dt));
+                    if (removeRatio > 0) {
+                        live.add(new String[] {path, dt});
+                    }
+                }
             }
-            writeCommit(log, ++version, actions);
         }
         if (removeRatio > 0) {
-            List<ObjectNode> actions = new ArrayList<>();
             int n = (int) (live.size() * removeRatio);
-            for (int i = 0; i < n; i++) {
-                // every other file, so removes interleave with adds the way compaction leaves them
-                String[] f = live.get((i * 2) % live.size());
-                actions.add(remove(f[0], f[1]));
+            try (JsonGenerator out = openCommit(log, ++version)) {
+                for (int i = 0; i < n; i++) {
+                    // every other file, so removes interleave with adds the way compaction leaves them
+                    String[] f = live.get((i * 2) % live.size());
+                    writeAction(out, remove(f[0], f[1]));
+                }
             }
-            writeCommit(log, ++version, actions);
         }
         DefaultEngine engine = DefaultEngine.create(new Configuration());
         Table.forPath(engine, dir.getAbsolutePath()).checkpoint(engine, version);
         for (int t = 0; t < tailCommits; t++) {
-            List<ObjectNode> actions = new ArrayList<>();
-            for (int i = 0; i < filesPerCommit; i++) {
-                actions.add(add(r, "dt=2025-02-01/part-tail-" + t + "-" + i + "-" + UUID.randomUUID() +
-                        ".c000.snappy.parquet", "2025-02-01"));
+            try (JsonGenerator out = openCommit(log, ++version)) {
+                for (int i = 0; i < filesPerCommit; i++) {
+                    writeAction(out, add(r, "dt=2025-02-01/part-tail-" + t + "-" + i + "-" + UUID.randomUUID() +
+                            ".c000.snappy.parquet", "2025-02-01"));
+                }
             }
-            writeCommit(log, ++version, actions);
         }
         return dir.getAbsolutePath();
     }
