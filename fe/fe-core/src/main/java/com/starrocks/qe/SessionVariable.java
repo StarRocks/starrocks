@@ -1040,6 +1040,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String ENABLE_IVM_REFRESH = "enable_ivm_refresh";
     public static final String TVR_TARGET_MVID = "tvr_target_mvid";
+    public static final String ENABLE_ADAPTIVE_LOAD_SPILL_MERGE = "enable_adaptive_load_spill_merge";
+    public static final String ADAPTIVE_LOAD_SPILL_MERGE_MIN_BYTES = "adaptive_load_spill_merge_min_bytes";
+    public static final String ADAPTIVE_LOAD_SPILL_MERGE_TASKS = "adaptive_load_spill_merge_tasks";
     public static final String ENABLE_IVM_MV_SCAN_SORT_KEY_JOIN_KEYS = "enable_ivm_mv_scan_sort_key_join_keys";
 
     public static final String ENABLE_SPM_REWRITE = "enable_spm_rewrite";
@@ -3328,6 +3331,19 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = ENABLE_IVM_REFRESH, flag = VariableMgr.INVISIBLE)
     private boolean enableIVMRefresh = false;
+
+    // Whether an INSERT into a cloud native table sizes its load spill merge tasks by the bytes a tablet spilled. An
+    // incremental refresh turns it on by itself, unless the view sets it as a session property.
+    @VarAttr(name = ENABLE_ADAPTIVE_LOAD_SPILL_MERGE, flag = VariableMgr.INVISIBLE)
+    private boolean enableAdaptiveLoadSpillMerge = false;
+
+    // A merge task is cut at 1/adaptive_load_spill_merge_tasks of the bytes the tablet has spilled so far, no less than
+    // adaptive_load_spill_merge_min_bytes and no more than the BE config load_spill_max_merge_bytes.
+    @VarAttr(name = ADAPTIVE_LOAD_SPILL_MERGE_MIN_BYTES, flag = VariableMgr.INVISIBLE)
+    private long adaptiveLoadSpillMergeMinBytes = 256L * 1024 * 1024;
+
+    @VarAttr(name = ADAPTIVE_LOAD_SPILL_MERGE_TASKS, flag = VariableMgr.INVISIBLE)
+    private int adaptiveLoadSpillMergeTasks = 8;
 
     @VarAttr(name = ENABLE_IVM_MV_SCAN_SORT_KEY_JOIN_KEYS)
     private boolean enableIvmMvScanSortKeyJoinKeys = true;
@@ -6277,6 +6293,22 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public boolean isEnableIVMRefresh() {
         return enableIVMRefresh;
+    }
+
+    public void setEnableAdaptiveLoadSpillMerge(boolean enableAdaptiveLoadSpillMerge) {
+        this.enableAdaptiveLoadSpillMerge = enableAdaptiveLoadSpillMerge;
+    }
+
+    public boolean isEnableAdaptiveLoadSpillMerge() {
+        return enableAdaptiveLoadSpillMerge;
+    }
+
+    public long getAdaptiveLoadSpillMergeMinBytes() {
+        return adaptiveLoadSpillMergeMinBytes;
+    }
+
+    public int getAdaptiveLoadSpillMergeTasks() {
+        return adaptiveLoadSpillMergeTasks;
     }
 
     public void setEnableIvmMvScanSortKeyJoinKeys(boolean enableIvmMvScanSortKeyJoinKeys) {

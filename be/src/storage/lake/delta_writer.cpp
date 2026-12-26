@@ -138,7 +138,8 @@ public:
                              BundleWritableFileContext* bundle_writable_file_context,
                              GlobalDictByNameMaps* global_dicts, bool is_multi_statements_txn, bool multi_node_write,
                              std::shared_ptr<const TabletSchema> tablet_schema, bool force_build_vector_index_inline,
-                             std::shared_ptr<FlatJsonConfig> flat_json_config, bool enable_tablet_write_log)
+                             std::shared_ptr<FlatJsonConfig> flat_json_config, bool enable_tablet_write_log,
+                             std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge)
             : _tablet_manager(tablet_manager),
               _tablet_id(tablet_id),
               _txn_id(txn_id),
@@ -164,7 +165,8 @@ public:
               _multi_node_write(multi_node_write),
               _force_build_vector_index_inline(force_build_vector_index_inline),
               _flat_json_config(std::move(flat_json_config)),
-              _enable_tablet_write_log(enable_tablet_write_log) {}
+              _enable_tablet_write_log(enable_tablet_write_log),
+              _adaptive_load_spill_merge(adaptive_load_spill_merge) {}
 
     ~DeltaWriterImpl() = default;
 
@@ -420,6 +422,7 @@ private:
     // The table's enable_tablet_write_log property from the load request: record this write in
     // be_tablet_write_log even when config::enable_tablet_write_log is off.
     bool _enable_tablet_write_log = false;
+    std::optional<AdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
 
     // Record the time when DeltaWriter is opened
     int64_t _begin_time_ms = 0;
@@ -593,8 +596,9 @@ Status DeltaWriterImpl::init_memtable_sink() {
             RETURN_IF_ERROR(_load_spill_block_mgr->init());
         }
         // Init SpillMemTableSink
-        _mem_table_sink = std::make_unique<SpillMemTableSink>(_load_spill_block_mgr.get(), _tablet_writer.get(),
-                                                              _profile, _preserve_txn_delete_order);
+        _mem_table_sink =
+                std::make_unique<SpillMemTableSink>(_load_spill_block_mgr.get(), _tablet_writer.get(), _profile,
+                                                    _preserve_txn_delete_order, _adaptive_load_spill_merge);
         // Use concurrent flush token to improve the flush speed when spilling is enabled.
         // PERFORMANCE: Concurrent mode allows multiple memtables to flush in parallel,
         // which improves throughput when data is spilled to temporary storage before
@@ -1770,7 +1774,7 @@ StatusOr<DeltaWriterBuilder::DeltaWriterPtr> DeltaWriterBuilder::build() {
             _db_id, _table_id, _immutable_tablet_size, _mem_tracker, _max_buffer_size, _schema_id, _partial_update_mode,
             _flexible_partial_update, _column_to_expr_value, _load_id, _profile, _bundle_writable_file_context,
             _global_dicts, _is_multi_statements_txn, _multi_node_write, _tablet_schema,
-            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log);
+            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log, _adaptive_load_spill_merge);
     return std::make_unique<DeltaWriter>(impl);
 }
 
