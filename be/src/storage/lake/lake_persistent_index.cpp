@@ -980,6 +980,29 @@ Status LakePersistentIndex::_dump_sstable_meta(PersistentIndexSstableMetaPB* sst
     return Status::OK();
 }
 
+bool LakePersistentIndex::sstables_match(const PersistentIndexSstableMetaPB& sstable_meta) const {
+    std::lock_guard<std::mutex> lg(_load_lock);
+    if (!_loaded || !_status.ok()) {
+        return true;
+    }
+    int i = 0;
+    for (const auto& sstable_fileset : _sstable_filesets) {
+        PersistentIndexSstableMetaPB fileset_meta;
+        sstable_fileset->get_all_sstable_pbs(&fileset_meta);
+        for (const auto& sstable_pb : fileset_meta.sstables()) {
+            if (i == sstable_meta.sstables_size()) {
+                // The rest were flushed after |sstable_meta| was written.
+                return true;
+            }
+            if (sstable_meta.sstables(i).filename() != sstable_pb.filename()) {
+                return false;
+            }
+            i++;
+        }
+    }
+    return i == sstable_meta.sstables_size();
+}
+
 Status LakePersistentIndex::commit(MetaFileBuilder* builder, int64_t generation_version, bool wait_inflight_flushes) {
     // Before the guard, as it was on the facade's forward: an early return still reports the (near
     // zero) latency rather than leaving a publish trace with no commit entry at all.

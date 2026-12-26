@@ -501,7 +501,7 @@ public:
 
     Status check_meta_version() {
         // check tablet meta
-        RETURN_IF_ERROR(_tablet.primary_key_mgr()->check_meta_version(_tablet, _base_version));
+        RETURN_IF_ERROR(_tablet.primary_key_mgr()->check_meta_version(_tablet, _base_version, _metadata.get()));
         return Status::OK();
     }
 
