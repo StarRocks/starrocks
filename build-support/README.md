@@ -53,3 +53,53 @@ FE Kudu table, operator, optimizer, and planner classes still compile into the
 FE package's `fe-core` JAR. Metadata access rejects Kudu queries when the client is
 absent, before those queries reach scan planning. The switch controls runtime
 dependencies and reader packaging; the FE classes remain compiled and packaged.
+
+## Paimon ANN runtime qualification
+
+From the repository root on Linux, use a configured `JAVA_HOME` and the Paimon
+C++ and Lumina libraries from the artifact being qualified. Set
+`STARROCKS_THIRDPARTY` if the dependencies are outside the default directory.
+
+```bash
+./run-be-ut.sh --build-target paimon_cpp_test --module paimon_cpp_test --without-java-ext
+python3 -m unittest build-support/test_run_paimon_ann_runtime_tests.py
+
+# The exports in run-be-ut.sh do not persist in the calling shell.
+export STARROCKS_HOME="$PWD"
+export UDF_RUNTIME_DIR="$STARROCKS_HOME/lib/udf-runtime" LOG_DIR="$STARROCKS_HOME/log"
+mkdir -p "$UDF_RUNTIME_DIR" "$LOG_DIR"
+tp="${STARROCKS_THIRDPARTY:-$STARROCKS_HOME/thirdparty}/installed"
+export LD_LIBRARY_PATH="$tp/jemalloc/lib-shared:$tp/lib:$tp/lib64:$tp/paimon-cpp/lib:$JAVA_HOME/lib/server:$JAVA_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+test_dir="${CMAKE_BUILD_PREFIX:-$STARROCKS_HOME/be}/ut_build_${BUILD_TYPE:-ASAN}/test"
+python3 build-support/run_paimon_ann_runtime_tests.py \
+  --test-binary "$test_dir/connector/paimon/paimon_cpp_test" \
+  --output-dir "$(mktemp -d)/results" --timeout 600 --repetitions 3
+```
+
+Match any additional library paths used by your toolchain. The output directory
+must be new so a stale XML file cannot make a failed run pass. On Linux, the
+runner kills the entire test process group when an iteration reaches its deadline.
+It neither builds nor downloads code.
+
+The gate sets the test-only `STARROCKS_REQUIRE_PAIMON_LUMINA=1` environment
+variable and requires every selected testcase to complete without failure or
+skip. With on-demand plugin loading, a normal run can skip the Lumina tests
+when the plugin is missing. If the binary lists `libpaimon_lumina_index.so`
+as a direct dependency, a missing library prevents GTest from starting, so
+there is no XML report. The gate fails in both cases and retains the process
+output and any GTest XML produced.
+
+The real brute-force Lumina case must retrieve the three nearest of five eligible
+rows: a provider error or `NotSupported` does not pass. The existing filtered
+DiskANN case checks either all required filtered hits or explicit rejection
+without partial results; it does **not** claim that every graph search succeeds.
+Other selected cases check shared-query concurrent memory-budget rejection and
+rollback, cancellation isolation and callback cleanup, and rejection of legacy
+or future node-request versions before I/O. They do not prove peak SDK memory
+accounting, in-call cooperative cancellation, or rolling-upgrade interoperability.
+
+For release qualification, additionally record exact FE/BE commits, packaged
+Paimon/Lumina libraries, actual native/JNI scan paths, and the results of real
+SQL/EXPLAIN/Trace tests. Test both old-FE/new-BE and new-FE/old-BE combinations
+against supported releases. This runner cannot substitute for those cluster
+tests: an expected protocol rejection is safe failure, not upgrade success.
