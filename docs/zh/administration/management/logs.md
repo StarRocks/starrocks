@@ -313,3 +313,14 @@ enable_query_cost_prediction = false  // 默认禁用
 
 #### 配置
 - `load_error_log_reserve_hours`: 错误日志文件保留时间。默认是48小时，意味着日志文件将在创建48小时后删除。
+
+### `jni.INFO.log`
+
+此日志主要记录 BE/CN 节点通过 JNI 访问外部数据源或执行 Java UDF 时内置 JVM 产生的运行日志，由 `${STARROCKS_HOME}/conf/log4j2.properties` 控制（修改后需重启 BE/CN 生效）。
+
+#### 配置
+
+- `appender.rolling.fileName`: 当前活跃日志文件路径，默认为 `${env:STARROCKS_HOME:-/tmp}/log/jni.INFO.log`。
+- `appender.rolling.filePattern`: 滚动归档日志文件命名模式，默认为 `${env:STARROCKS_HOME:-/tmp}/log/jni.INFO.log.%d{yyyyMMdd}`（按天滚动）。
+- `rootLogger`: 根日志级别与 appender，默认为 `INFO, rollingFileAppender`（调整日志级别时需保留 `, rollingFileAppender`）。
+- `appender.rolling.strategy.delete.*`: 日志滚动（rollover）时触发的清理策略。默认配置会在下一次触发滚动时自动删除超过 7 天（`ifLastModified.age = 7d`）或超出最新 7 份（`ifAccumulatedFileCount.exceeds = 7`）的 `jni.INFO.log.*` 归档文件。
