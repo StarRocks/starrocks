@@ -96,7 +96,6 @@ set(EXEC_FILES
         ./exprs/table_function/java_udtf_factory_test.cpp
         ./exprs/dict_expr_test.cpp
         ./exprs/dict_functions_test.cpp
-<<<<<<< HEAD
         ./formats/json/binary_column_test.cpp
         ./formats/json/numeric_column_test.cpp
         ./formats/json/nullable_column_test.cpp
@@ -111,10 +110,7 @@ set(EXEC_FILES
         ./formats/avro/cpp/date_column_reader_test.cpp
         ./formats/avro/cpp/numeric_column_reader_test.cpp
         ./formats/avro/cpp/utils_test.cpp
-=======
-        ./exprs/gin_match_expr_test.cpp
         ./formats/orc/orc_compression_test.cpp
->>>>>>> e9e01be ([BugFix] Reset ORC compression state when suppressing PRESENT streams (#86498))
         ./formats/orc/orc_chunk_reader_test.cpp
         ./formats/orc/orc_file_writer_test.cpp
         ./formats/parquet/arrow_parquet_writer_test.cpp
