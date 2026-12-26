@@ -2050,7 +2050,9 @@ public class PlanFragmentBuilder {
                     lanceScanNode.getConjuncts()
                             .add(ScalarOperatorToExpr.buildExecExpression(predicate, formatterContext));
                 }
-                lanceScanNode.setupScanRangeLocations();
+                // A later optimizer pass may have added residual predicates or a scan-local limit.
+                lanceScanNode.setupScanRangeLocations(node.getPredicate() == null && !node.hasLimit()
+                        ? node.getAnnQuery() : null);
                 // Lance uses the complete scan predicate above; partition pruning is not supported yet.
             } catch (Exception e) {
                 LOG.warn("Lance scan node get scan range locations failed : ", e);
