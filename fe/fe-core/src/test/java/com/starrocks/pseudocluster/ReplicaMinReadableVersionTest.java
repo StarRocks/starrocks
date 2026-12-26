@@ -16,18 +16,22 @@ package com.starrocks.pseudocluster;
 
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Replica;
+import com.starrocks.clone.TabletScheduler;
 import com.starrocks.common.Config;
 import com.starrocks.server.GlobalStateMgr;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.TimeUnit;
+
 public class ReplicaMinReadableVersionTest {
-    private static final Logger LOG = LogManager.getLogger(ReplicaMinReadableVersionTest.class);
-    static PseudoCluster cluster;
+    private static final long REPAIR_TIMEOUT_SECONDS = 120;
+    private static final long POLL_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
+
+    private static Long originalStateUpdateIntervalMs;
+    private static PseudoCluster cluster;
     static String tableName = "test";
 
     @BeforeAll
@@ -35,17 +39,38 @@ public class ReplicaMinReadableVersionTest {
         Config.tablet_sched_checker_interval_seconds = 2;
         Config.tablet_sched_repair_delay_factor_second = 2;
         Config.alter_scheduler_interval_millisecond = 5000;
-        PseudoCluster.getOrCreateWithRandomPort(true, 3);
-        cluster = PseudoCluster.getInstance();
-        cluster.runSql(null, "create database test");
-        String createTable = PseudoCluster.newCreateTableSqlBuilder().setTableName(tableName).setBuckets(1).setReplication(3)
-                .build();
-        cluster.runSql("test", createTable);
+        originalStateUpdateIntervalMs = TabletScheduler.stateUpdateIntervalMs;
+        try {
+            // The FE starts before the BEs register, so its first load snapshot may miss the clone destination.
+            TabletScheduler.stateUpdateIntervalMs = 1000;
+            cluster = PseudoCluster.getOrCreateWithRandomPort(true, 3);
+            cluster.runSql(null, "create database test");
+            String createTable = PseudoCluster.newCreateTableSqlBuilder().setTableName(tableName)
+                    .setBuckets(1).setReplication(3).build();
+            cluster.runSql("test", createTable);
+        } catch (Exception | Error setupFailure) {
+            try {
+                tearDown();
+            } catch (RuntimeException | Error cleanupFailure) {
+                setupFailure.addSuppressed(cleanupFailure);
+            }
+            throw setupFailure;
+        }
     }
 
     @AfterAll
-    public static void tearDown() throws Exception {
-        PseudoCluster.getInstance().shutdown(true);
+    public static void tearDown() {
+        try {
+            if (cluster != null) {
+                cluster.shutdown(true);
+            }
+        } finally {
+            cluster = null;
+            if (originalStateUpdateIntervalMs != null) {
+                TabletScheduler.stateUpdateIntervalMs = originalStateUpdateIntervalMs;
+                originalStateUpdateIntervalMs = null;
+            }
+        }
     }
 
     @Test
@@ -63,17 +88,32 @@ public class ReplicaMinReadableVersionTest {
         // so it's minReadableVersion should change to 11
         cluster.runSql(null, "ADMIN SET REPLICA STATUS PROPERTIES(\"tablet_id\" = \"" + tablet.id +
                 "\", \"backend_id\" = \"10001\", \"status\" = \"bad\");", true);
-        while (true) {
-            Replica replica = GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getReplica(tablet.id, 10001);
-            if (replica == null) {
-                LOG.info("replica null\n");
-            } else {
-                LOG.info("replica minversion: %d version: %d\n", replica.getMinReadableVersion(), replica.getVersion());
-                if (replica.getMinReadableVersion() == 11) {
-                    break;
-                }
+        waitForMinReadableVersion(tablet.id, 10001, 11);
+    }
+
+    private static void waitForMinReadableVersion(long tabletId, long backendId, long expectedVersion)
+            throws InterruptedException {
+        long timeoutNanos = TimeUnit.SECONDS.toNanos(REPAIR_TIMEOUT_SECONDS);
+        long startNanos = System.nanoTime();
+        Long lastMinReadableVersion = null;
+        while (System.nanoTime() - startNanos < timeoutNanos) {
+            if (Thread.interrupted()) {
+                throw new InterruptedException("Interrupted waiting for replica repair");
             }
-            Thread.sleep(1000);
+            // Cloning can replace the replica, so look it up again on every poll.
+            Replica replica = GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getReplica(tabletId, backendId);
+            lastMinReadableVersion = replica == null ? null : replica.getMinReadableVersion();
+            long remainingNanos = timeoutNanos - (System.nanoTime() - startNanos);
+            if (remainingNanos <= 0) {
+                break;
+            }
+            if (lastMinReadableVersion != null && lastMinReadableVersion == expectedVersion) {
+                return;
+            }
+            TimeUnit.NANOSECONDS.sleep(Math.min(POLL_INTERVAL_NANOS, remainingNanos));
         }
+        Assertions.fail("Timed out after " + REPAIR_TIMEOUT_SECONDS + "s waiting for tablet " + tabletId +
+                " on BE " + backendId + " to report minReadableVersion=" + expectedVersion + "; last state: " +
+                (lastMinReadableVersion == null ? "replica missing" : "minReadableVersion=" + lastMinReadableVersion));
     }
 }
