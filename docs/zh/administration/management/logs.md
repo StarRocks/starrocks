@@ -322,5 +322,5 @@ enable_query_cost_prediction = false  // 默认禁用
 
 - `appender.rolling.fileName`: 当前活跃日志文件路径，默认为 `${env:STARROCKS_HOME:-/tmp}/log/jni.INFO.log`。
 - `appender.rolling.filePattern`: 滚动归档日志文件命名模式，默认为 `${env:STARROCKS_HOME:-/tmp}/log/jni.INFO.log.%d{yyyyMMdd}`（按天滚动）。
-- `rootLogger`: 日志级别，默认为 `INFO`。
+- `rootLogger`: 根日志级别与 appender，默认为 `INFO, rollingFileAppender`（调整日志级别时需保留 `, rollingFileAppender`）。
 - `appender.rolling.strategy.delete.*`: 日志滚动（rollover）时触发的清理策略。默认配置会在下一次触发滚动时自动删除超过 7 天（`ifLastModified.age = 7d`）或超出最新 7 份（`ifAccumulatedFileCount.exceeds = 7`）的 `jni.INFO.log.*` 归档文件。
