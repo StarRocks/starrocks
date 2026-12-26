@@ -3476,8 +3476,13 @@ public class GlobalStateMgr {
             return;
         }
         Map<String, Future<TStatus>> resultMap = Maps.newHashMapWithExpectedSize(allFrontends.size() - 1);
+        String selfHost = GlobalStateMgr.getCurrentState().getNodeMgr().getSelfNode().first;
         for (Frontend fe : allFrontends) {
-            if (fe.getHost().equals(GlobalStateMgr.getCurrentState().getNodeMgr().getSelfNode().first)) {
+            if (fe.getHost().equals(selfHost)) {
+                continue;
+            }
+            if (!fe.isAlive()) {
+                LOG.info("Skipping refresh of external table {} on unavailable FE {}", tableName, fe.getHost());
                 continue;
             }
 
