@@ -176,6 +176,12 @@ public:
 
     bool is_finished() const;
 
+    // Hand every received chunk to the consumer at once instead of batching (see has_output). Set for exchanges
+    // with a LIMIT above them in their fragment, where a few rows can finish the query.
+    void set_deliver_eagerly(bool deliver_eagerly) {
+        _deliver_eagerly.store(deliver_eagerly, std::memory_order_relaxed);
+    }
+
 private:
     struct ChunkItem {
         int64_t chunk_bytes = 0;
@@ -230,6 +236,7 @@ private:
 
     std::atomic<bool> _is_cancelled{false};
     std::atomic<int> _num_remaining_senders;
+    std::atomic<bool> _deliver_eagerly{false};
 
     typedef SpinLock Mutex;
     Mutex _lock;
