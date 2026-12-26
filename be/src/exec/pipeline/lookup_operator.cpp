@@ -114,7 +114,7 @@ StatusOr<LookUpTaskPtr> LookUpProcessor::_create_task(const LookUpTaskContextPtr
     case RowPositionDescriptor::Type::LAKE_SCAN:
     case RowPositionDescriptor::Type::OLAP_SCAN: {
         ASSIGN_OR_RETURN(auto adaptor, create_look_up_tablet_adaptor(row_pos_type));
-        return std::make_shared<NativeLookUpTask>(ctx, std::move(adaptor));
+        return std::make_shared<NativeLookUpTask>(ctx, std::move(adaptor), row_pos_type);
     }
     default:
         return Status::InternalError("unknown row position descriptor type: " + std::to_string(row_pos_desc->type()));
