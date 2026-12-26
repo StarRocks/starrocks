@@ -2314,6 +2314,12 @@ struct TStartCheckpointRequest {
     1: optional i64 epoch;
     2: optional i64 journal_id;
     3: optional bool is_global_state_mgr;
+<<<<<<< HEAD
+=======
+    // Take the checkpoint even if the node is doing the other kind of checkpoint.
+    4: optional bool ignore_node_busy;
+    // Field 5 is reserved (allocated separately for extensions). Next field must start at 6.
+>>>>>>> e4aaa9c ([Enhancement] Do not run the FE checkpoint and the StarMgr checkpoint on the same FE at the same time (#88304))
 }
 
 struct TStartCheckpointResponse {
