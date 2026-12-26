@@ -294,6 +294,7 @@ public class SimpleExecutorTest {
         parent.getSessionVariable().setSqlSelectLimit(7);
         parent.getSessionVariable().setQueryTimeoutS(120);
         parent.getSessionVariable().setEnableProfile(true);
+        parent.getSessionVariable().setRangerAccessClusterName("gw");
         parent.setThreadLocalInfo();
         SimpleExecutor executor = new SimpleExecutor("testExecutor", TResultSinkType.HTTP_PROTOCAL) {
             @Override
@@ -316,6 +317,8 @@ public class SimpleExecutorTest {
                 assertEquals(234567890L, context.getSessionVariable().getMaxExecMemByte());
                 assertEquals(parent.getCurrentWarehouseName(), context.getCurrentWarehouseName());
                 assertEquals("UTC", context.getSessionVariable().getTimeZone());
+                // Ranger checks of the internal query carry the caller's cluster name
+                assertEquals("gw", context.getSessionVariable().getRangerAccessClusterName());
                 assertEquals(0L, context.getSessionVariable().getSqlMode());
                 assertEquals(SessionVariable.DEFAULT_SELECT_LIMIT, context.getSessionVariable().getSqlSelectLimit());
                 assertEquals(30, context.getSessionVariable().getQueryTimeoutS());

@@ -91,12 +91,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 public class AlterMaterializedViewTest extends MVTestBase  {
     private static GlobalStateMgr currentState;
 
-    // Unparsable, rejected by the variable's own check, read-only, global-only.
+    // Unparsable, rejected by the variable's own check, read-only, global-only, settable only by a SET statement.
     private static final List<Map.Entry<String, String>> SESSION_VALUES_A_REFRESH_SKIPS = List.of(
             Map.entry("enable_spill", "abc"), Map.entry("enable_spill", ""), Map.entry("enable_spill", "yes"),
             Map.entry("pipeline_dop", "abc"), Map.entry("pipeline_dop", ""), Map.entry("pipeline_dop", "1.5"),
             Map.entry("insert_max_filter_ratio", "2"), Map.entry("insert_max_filter_ratio", "-1"),
-            Map.entry("version", "1.0"), Map.entry("query_cache_size", "1024"));
+            Map.entry("version", "1.0"), Map.entry("query_cache_size", "1024"),
+            Map.entry("ranger_access_cluster_name", "x"));
 
     @BeforeAll
     public static void beforeClass() throws Exception {

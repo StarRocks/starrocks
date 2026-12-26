@@ -210,6 +210,8 @@ public class SimpleExecutor {
         variables.setCatalog(callerVariables.getCatalog());
         variables.setSqlMode(callerVariables.getSqlMode());
         variables.setTimeZone(callerVariables.getTimeZone());
+        // Ranger checks of the internal query carry the caller's cluster name, as the caller's own checks do.
+        variables.setRangerAccessClusterName(callerVariables.getRangerAccessClusterName());
         variables.setQueryTimeoutS(timeout);
         variables.setInsertTimeoutS(timeout);
 

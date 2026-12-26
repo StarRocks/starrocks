@@ -19,6 +19,7 @@ import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.authorization.PrivilegeException;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.UserIdentity;
+import com.starrocks.common.DdlException;
 import com.starrocks.common.Pair;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
@@ -496,5 +497,28 @@ public class UserPropertyTest {
         UserProperty userProperty = new UserProperty();
         Map<String, String> sessionVariables = userProperty.getSessionVariables();
         Assertions.assertEquals(0, sessionVariables.size());
+    }
+
+    @Test
+    public void testRangerAccessClusterNameCannotBeAUserProperty() throws Exception {
+        UserProperty userProperty = new UserProperty();
+        for (String key : List.of("session." + SessionVariable.RANGER_ACCESS_CLUSTER_NAME,
+                "session." + SessionVariable.RANGER_ACCESS_CLUSTER_NAME.toUpperCase())) {
+            List<Pair<String, String>> properties = new ArrayList<>();
+            properties.add(new Pair<>(key, "x"));
+            DdlException e = Assertions.assertThrows(DdlException.class, () -> userProperty.checkUpdate(properties));
+            Assertions.assertTrue(e.getMessage().contains("can only be set with a SET statement"), e.getMessage());
+        }
+        Assertions.assertTrue(userProperty.getSessionVariables().isEmpty());
+
+        // an empty value only clears a property, so it stays allowed
+        List<Pair<String, String>> clear = new ArrayList<>();
+        clear.add(new Pair<>("session." + SessionVariable.RANGER_ACCESS_CLUSTER_NAME, ""));
+        userProperty.checkUpdate(clear);
+
+        // a value already stored must not break journal replay
+        List<Pair<String, String>> replayed = new ArrayList<>();
+        replayed.add(new Pair<>("session." + SessionVariable.RANGER_ACCESS_CLUSTER_NAME, "x"));
+        Assertions.assertDoesNotThrow(() -> userProperty.updateForReplayJournal(replayed));
     }
 }
