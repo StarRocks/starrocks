@@ -31,8 +31,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>No {@code UtFrameUtils}, {@code GlobalStateMgr}, or {@code EditLog} is
  * required — {@link ResourceGroup#show} has no such dependencies.
- * Groups are injected directly into the volatile {@code snapshot}
- * field via reflection, avoiding {@code createResourceGroup}'s EditLog call.
+ * Groups are injected directly into the {@code snapshot} via package-private
+ * {@code @VisibleForTesting} hooks, avoiding {@code createResourceGroup}'s EditLog call.
  *
  * <p>This class intentionally has no {@code @BeforeEach} / {@code @AfterEach}
  * so it runs cleanly in every test environment.
@@ -57,8 +57,8 @@ class ResourceGroupMgrShowTest {
     }
 
     /**
-     * Injects (name → group) pairs directly into the volatile
-     * {@code snapshot} field of the given {@link ResourceGroupMgr},
+     * Injects (name → group) pairs directly into the {@code snapshot}
+     * of the given {@link ResourceGroupMgr} via {@code @VisibleForTesting} hooks,
      * bypassing {@code createResourceGroup} and its EditLog dependency.
      *
      * <p>Both {@code byName} and {@code byId} are populated so that the full

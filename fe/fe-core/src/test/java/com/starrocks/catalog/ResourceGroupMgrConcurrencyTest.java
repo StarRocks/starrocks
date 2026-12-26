@@ -28,8 +28,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -80,19 +78,6 @@ class ResourceGroupMgrConcurrencyTest {
 
     private Map<Long, ResourceGroupClassifier> byClassifier() {
         return mgr.getSnapshotForTest().byClassifier;
-    }
-
-    private void injectRgIntoMap(Object... namesAndGroups) {
-        Map<String, ResourceGroup> bName = new LinkedHashMap<>();
-        Map<Long, ResourceGroup>   bId   = new HashMap<>();
-        for (int i = 0; i < namesAndGroups.length; i += 2) {
-            ResourceGroup rg = (ResourceGroup) namesAndGroups[i + 1];
-            bName.put((String) namesAndGroups[i], rg);
-            bId.put(rg.getId(), rg);
-        }
-        ResourceGroupMgr.ResourceGroupSnapshot snap = ResourceGroupMgr.newSnapshotForTest(
-                bName, bId, Collections.emptyMap(), null);
-        mgr.setSnapshotForTest(snap);
     }
 
     @Test
@@ -336,23 +321,6 @@ class ResourceGroupMgrConcurrencyTest {
     }
 
     @Test
-    void testCandidateGroupIdsBuildMatchesStreamApproach() throws Exception {
-        mgr.createResourceGroup(mvStmt("rg_cand_a", "1"));
-        mgr.createResourceGroup(mvStmt("rg_cand_b", "1"));
-        Map<String, ResourceGroup> snap = byName();
-        Set<Long> streamIds = new java.util.HashSet<>();
-        for (ResourceGroup rg : snap.values()) {
-            streamIds.add(rg.getId());
-        }
-        Set<Long> loopIds = new java.util.HashSet<>();
-        for (ResourceGroup rg : snap.values()) {
-            loopIds.add(rg.getId());
-        }
-        Assertions.assertEquals(streamIds, loopIds);
-        Assertions.assertTrue(loopIds.size() >= 2);
-    }
-
-    @Test
     void testGroupVolatileVisibilityAfterCreate() throws Exception {
         Assertions.assertFalse(byName().containsKey("rg_visible_mv"));
         mgr.createResourceGroup(mvStmt("rg_visible_mv", "1"));
@@ -492,62 +460,6 @@ class ResourceGroupMgrConcurrencyTest {
         Map<String, ResourceGroup> snap = byName();
         Assertions.assertThrows(UnsupportedOperationException.class, () -> snap.put("rg_injected", null));
         Assertions.assertThrows(UnsupportedOperationException.class, snap::clear);
-    }
-
-    @Test
-    void testShowAllResourceGroupsListAll() {
-        ResourceGroup rgA = new ResourceGroup();
-        rgA.setName("rg_show_a");
-        rgA.setId(1001L);
-        rgA.setMemLimit(0.1);
-        rgA.setResourceGroupType(TWorkGroupType.WG_NORMAL);
-        rgA.setClassifiers(Collections.emptyList());
-        ResourceGroup rgB = new ResourceGroup();
-        rgB.setName("rg_show_b");
-        rgB.setId(1002L);
-        rgB.setMemLimit(0.1);
-        rgB.setResourceGroupType(TWorkGroupType.WG_NORMAL);
-        rgB.setClassifiers(Collections.emptyList());
-        injectRgIntoMap("rg_show_a", rgA, "rg_show_b", rgB);
-        java.util.List<java.util.List<String>> rows = mgr.showAllResourceGroups(null, false, true);
-        Assertions.assertFalse(rows.isEmpty());
-        Assertions.assertTrue(rows.stream().anyMatch(r -> r.contains("rg_show_a")));
-        Assertions.assertTrue(rows.stream().anyMatch(r -> r.contains("rg_show_b")));
-    }
-
-    @Test
-    void testShowAllResourceGroupsPerUserVisibility() {
-        ResourceGroup rg = new ResourceGroup();
-        rg.setName("rg_show_user");
-        rg.setId(2001L);
-        rg.setMemLimit(0.1);
-        rg.setResourceGroupType(TWorkGroupType.WG_NORMAL);
-        rg.setClassifiers(Collections.emptyList());
-        injectRgIntoMap("rg_show_user", rg);
-        com.starrocks.qe.ConnectContext ctx = new com.starrocks.qe.ConnectContext();
-        ctx.setRemoteIP("127.0.0.1");
-        ctx.setQualifiedUser("test_user");
-        com.starrocks.qe.ConnectContext.set(ctx);
-        try {
-            Assertions.assertNotNull(mgr.showAllResourceGroups(ctx, false, false));
-        } finally {
-            com.starrocks.qe.ConnectContext.set(null);
-        }
-    }
-
-    @Test
-    void testShowOneResourceGroupFoundAndNotFound() {
-        ResourceGroup rg = new ResourceGroup();
-        rg.setName("rg_show_one");
-        rg.setId(3001L);
-        rg.setMemLimit(0.1);
-        rg.setResourceGroupType(TWorkGroupType.WG_NORMAL);
-        rg.setClassifiers(Collections.emptyList());
-        injectRgIntoMap("rg_show_one", rg);
-        java.util.List<java.util.List<String>> found = mgr.showOneResourceGroup("rg_show_one", false);
-        Assertions.assertFalse(found.isEmpty());
-        Assertions.assertTrue(found.stream().anyMatch(r -> r.contains("rg_show_one")));
-        Assertions.assertTrue(mgr.showOneResourceGroup("rg_does_not_exist", false).isEmpty());
     }
 
     // -------------------------------------------------------------------------
@@ -848,8 +760,16 @@ class ResourceGroupMgrConcurrencyTest {
         rgNullCls.setMemLimit(0.5);
         rgNullCls.setClassifiers(null);
 
-        // Must not throw NPE when classifiers is null
+        // copy() must also normalize null classifiers to an empty list
+        ResourceGroup copied = rgNullCls.copy();
+        Assertions.assertNotNull(copied.getClassifiers());
+        Assertions.assertTrue(copied.getClassifiers().isEmpty());
+
+        // Must normalize null classifiers on add so downstream show()/remove() never NPE
         Assertions.assertDoesNotThrow(() -> mgr.addResourceGroupInternal(rgNullCls));
+        Assertions.assertNotNull(mgr.getResourceGroup("rg_null_cls").getClassifiers());
+        Assertions.assertTrue(mgr.getResourceGroup("rg_null_cls").getClassifiers().isEmpty());
+        Assertions.assertFalse(mgr.showOneResourceGroup("rg_null_cls", false).isEmpty());
 
         ResourceGroup rgNew = new ResourceGroup();
         rgNew.setName("rg_null_cls");
@@ -858,9 +778,26 @@ class ResourceGroupMgrConcurrencyTest {
         rgNew.setMemLimit(0.6);
         rgNew.setClassifiers(null);
 
-        // Must not throw NPE when replacing group with null classifiers
+        // Must normalize null classifiers on replace and allow show()/remove() without NPE
         Assertions.assertDoesNotThrow(() -> mgr.replaceResourceGroupInternal("rg_null_cls", rgNew));
         Assertions.assertEquals(0.6, mgr.getResourceGroup("rg_null_cls").getMemLimit());
+        Assertions.assertNotNull(mgr.getResourceGroup("rg_null_cls").getClassifiers());
+        Assertions.assertFalse(mgr.showOneResourceGroup("rg_null_cls", false).isEmpty());
+        Assertions.assertDoesNotThrow(() -> mgr.removeResourceGroupInternal("rg_null_cls"));
+
+        // short_query group with null classifiers must not NPE in chooseResourceGroup
+        ResourceGroup sqNullCls = new ResourceGroup();
+        sqNullCls.setName("sq_null_cls");
+        sqNullCls.setId(778L);
+        sqNullCls.setResourceGroupType(TWorkGroupType.WG_SHORT_QUERY);
+        sqNullCls.setMemLimit(0.5);
+        sqNullCls.setClassifiers(null);
+        mgr.addResourceGroupInternal(sqNullCls);
+
+        com.starrocks.qe.ConnectContext ctx = new com.starrocks.qe.ConnectContext();
+        ctx.setRemoteIP("127.0.0.1");
+        ctx.setQualifiedUser("test_user");
+        Assertions.assertDoesNotThrow(() -> mgr.chooseResourceGroup(ctx, null, null));
     }
 
     @Test

@@ -238,6 +238,8 @@ public class ResourceGroup {
             rg.classifiers = this.classifiers.stream()
                     .map(ResourceGroupClassifier::copy)
                     .toList();
+        } else {
+            rg.classifiers = Collections.emptyList();
         }
         return rg;
     }

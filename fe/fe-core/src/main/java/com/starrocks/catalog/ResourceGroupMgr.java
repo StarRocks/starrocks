@@ -809,8 +809,10 @@ public class ResourceGroupMgr implements Writable {
         Map<Long, ResourceGroup> newById = new HashMap<>(old.byId);
         newById.remove(wg.getId());
         Map<Long, ResourceGroupClassifier> newByClassifier = new HashMap<>(old.byClassifier);
-        for (ResourceGroupClassifier classifier : wg.classifiers) {
-            newByClassifier.remove(classifier.getId());
+        if (wg.getClassifiers() != null) {
+            for (ResourceGroupClassifier classifier : wg.getClassifiers()) {
+                newByClassifier.remove(classifier.getId());
+            }
         }
         ResourceGroup shortQuery = (wg.getResourceGroupType() == TWorkGroupType.WG_SHORT_QUERY)
                 ? null : old.shortQueryResourceGroup;
@@ -820,6 +822,12 @@ public class ResourceGroupMgr implements Writable {
 
     @VisibleForTesting
     void addResourceGroupInternal(ResourceGroup wg) {
+        // Normalize null classifiers before publishing so downstream readers
+        // (chooseResourceGroup, show, removeResourceGroupInternal, alterResourceGroup)
+        // never encounter a NullPointerException.
+        if (wg.getClassifiers() == null) {
+            wg.setClassifiers(Collections.emptyList());
+        }
         // CopyOnWrite: build new snapshot from old then atomically publish via set().
         ResourceGroupSnapshot old = this.snapshot.get();
         Map<String, ResourceGroup> newByName = new HashMap<>(old.byName);
@@ -827,10 +835,8 @@ public class ResourceGroupMgr implements Writable {
         Map<Long, ResourceGroup> newById = new HashMap<>(old.byId);
         newById.put(wg.getId(), wg);
         Map<Long, ResourceGroupClassifier> newByClassifier = new HashMap<>(old.byClassifier);
-        if (wg.getClassifiers() != null) {
-            for (ResourceGroupClassifier classifier : wg.getClassifiers()) {
-                newByClassifier.put(classifier.getId(), classifier);
-            }
+        for (ResourceGroupClassifier classifier : wg.getClassifiers()) {
+            newByClassifier.put(classifier.getId(), classifier);
         }
         ResourceGroup shortQuery = (wg.getResourceGroupType() == TWorkGroupType.WG_SHORT_QUERY)
                 ? wg : old.shortQueryResourceGroup;
@@ -843,7 +849,7 @@ public class ResourceGroupMgr implements Writable {
 
 
     /**
-     * Atomically replaces {@code oldName} with {@code newWg} in the snapshot using a single volatile write.
+     * Atomically replaces {@code oldName} with {@code newWg} in the snapshot using a single atomic write.
      * Builds all three indexes in local maps (single pass: remove old entries, add new entries) before
      * publishing, so lock-free readers never observe a transient window where the group is absent.
      *
@@ -851,10 +857,13 @@ public class ResourceGroupMgr implements Writable {
      */
     @VisibleForTesting
     void replaceResourceGroupInternal(String oldName, ResourceGroup newWg) {
+        if (newWg.getClassifiers() == null) {
+            newWg.setClassifiers(Collections.emptyList());
+        }
         ResourceGroupSnapshot old = this.snapshot.get();
         ResourceGroup oldWg = old.byName.get(oldName);
 
-        // Single pass: build all three local maps before any volatile write.
+        // Single pass: build all three local maps before any atomic write.
         Map<String, ResourceGroup>         newByName       = new HashMap<>(old.byName);
         Map<Long, ResourceGroup>           newById         = new HashMap<>(old.byId);
         Map<Long, ResourceGroupClassifier> newByClassifier = new HashMap<>(old.byClassifier);
@@ -873,10 +882,8 @@ public class ResourceGroupMgr implements Writable {
         // Add new entries.
         newByName.put(newWg.getName(), newWg);
         newById.put(newWg.getId(), newWg);
-        if (newWg.getClassifiers() != null) {
-            for (ResourceGroupClassifier c : newWg.getClassifiers()) {
-                newByClassifier.put(c.getId(), c);
-            }
+        for (ResourceGroupClassifier c : newWg.getClassifiers()) {
+            newByClassifier.put(c.getId(), c);
         }
 
         // Determine the short_query group for the new snapshot.
