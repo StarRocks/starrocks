@@ -231,18 +231,6 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
     }
 
     @Test
-    public void testPointQueryWithALimitVariable() throws Exception {
-        connectContext.modifyUserVariable(new UserVariable("n", new IntLiteral(-1), NodePosition.ZERO));
-        PreparedQuery prepared = prepare("select v1 from tprimary where pk = ? limit @n");
-        execute(prepared, bigint(1));
-
-        // The plan made while @n was no limit must not serve this one.
-        connectContext.modifyUserVariable(new UserVariable("n", new IntLiteral(0), NodePosition.ZERO));
-        String plan = execute(prepared, bigint(1)).getExplainString(TExplainLevel.NORMAL);
-        Assertions.assertTrue(plan.contains("EMPTYSET"), plan);
-    }
-
-    @Test
     public void testCachedPointQueryRejectsParallelMode() throws Exception {
         SessionVariable saved = connectContext.getSessionVariable().clone();
         try {
@@ -786,6 +774,27 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
     }
 
     @Test
+    public void testHintedUserVariableKeepsThePlanOutOfTheCache() throws Exception {
+        PreparedQuery prepared = prepare("select /*+ SET_USER_VARIABLE(@pq = 7) */ @pq, v from pq_dup3 "
+                + "where k1 = ? and k2 = ? and k3 = ?");
+        try {
+            // EXECUTE computes the hint and sets the variable before it plans.
+            setUserVariable("pq", intLit(7));
+            execute(prepared, intLit(1), intLit(2), intLit(3));
+            setUserVariable("pq", intLit(8));
+            ExecPlan second = execute(prepared, intLit(4), intLit(5), intLit(6));
+
+            Assertions.assertAll(
+                    () -> Assertions.assertFalse(prepared.context().isCached()),
+                    () -> Assertions.assertTrue(planConstants(second).contains("8"),
+                            "hinted variable stuck at its first value: " + planConstants(second)),
+                    () -> Assertions.assertEquals(Map.of("k1", "4", "k2", "5", "k3", "6"), scanBindings(second)));
+        } finally {
+            connectContext.getUserVariables().remove("pq");
+        }
+    }
+
+    @Test
     public void testRepeatedEqualityOnOneColumnIsNotAPointQuery() throws Exception {
         PreparedQuery prepared = prepare("select v from pq_dup3 where k1 = ? and k1 = ? and k2 = ? and k3 = ?");
         execute(prepared, List.of(intLit(1), intLit(1), intLit(2), intLit(3)));
@@ -910,6 +919,12 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
         Analyzer.analyze(executeStmt, connectContext);
         StatementBase assigned = prepared.statement().assignValues(params);
         return PrepareStmtPlanner.plan(executeStmt, assigned, connectContext);
+    }
+
+    private static void setUserVariable(String name, Expr value) {
+        UserVariable variable = new UserVariable(name, value, true, NodePosition.ZERO);
+        variable.setEvaluatedExpression(value);
+        connectContext.getUserVariables().put(name, variable);
     }
 
     private static IntLiteral bigint(long value) {

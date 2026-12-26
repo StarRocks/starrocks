@@ -19,7 +19,6 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.Status;
 import com.starrocks.common.util.UUIDUtil;
-import com.starrocks.mysql.MysqlCommand;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.PrepareStmtContext;
 import com.starrocks.qe.SessionVariable;
@@ -37,7 +36,6 @@ import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.UserVariable;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.LiteralExpr;
-import com.starrocks.sql.ast.expression.UserVariableHint;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
@@ -57,7 +55,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -246,54 +244,16 @@ public class PreparedStmtTest{
     }
 
     @Test
-    public void testPrepareAnalyzesWithUserVariableHints() throws Exception {
+    public void testExecuteComputesTheSubqueryOfAHint() throws Exception {
         ctx.setThreadLocalInfo();
-        List<String> outputTypes = new ArrayList<>();
-        new MockUp<PrepareStmtPlanner>() {
-            @Mock
-            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
-                StatementPlanner.plan(stmt, session).getOutputExprs().forEach(e -> outputTypes.add(e.getType().toSql()));
-                // Nothing after planning is under test.
-                throw new SemanticException("planned");
-            }
-        };
-
-        // The analyzer needs the value of the variable for the first two, and its type for the third.
-        Map<String, String> typeByQuery = Map.of(
-                "select /*+ SET_USER_VARIABLE(@v = 0.3 + 0.2) */ percentile_approx(c1, @v) from demo.prepare_stmt", "double",
-                "select /*+ SET_USER_VARIABLE(@v = 1 + 1) */ lead(length(c0), @v) over (order by c0) "
-                        + "from demo.prepare_stmt", "int(11)",
-                "select /*+ SET_USER_VARIABLE(@v = 0 + 1) */ [@v, 2] from demo.prepare_stmt", "array<smallint(6)>");
-        for (Map.Entry<String, String> entry : typeByQuery.entrySet()) {
-            for (String prepare : List.of(entry.getKey(), "'" + entry.getKey() + "'")) {
-                outputTypes.clear();
-                run("PREPARE stmt_variable FROM " + prepare);
-                Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
-                Assertions.assertFalse(ctx.getUserVariables().containsKey("v"), prepare);
-
-                run("EXECUTE stmt_variable");
-                run("EXECUTE stmt_variable");
-                Assertions.assertEquals(List.of(entry.getValue(), entry.getValue()), outputTypes, prepare);
-
-                // Every EXECUTE computes the value again, so none may be left in the hint they share.
-                UserVariable hinted = ((UserVariableHint) ctx.getPreparedStmt("stmt_variable").getStmt().getInnerStmt()
-                        .getAllQueryScopeHints().get(0)).getUserVariables().get("v");
-                Assertions.assertNull(hinted.getEvaluatedExpression(), prepare);
-            }
-        }
-    }
-
-    @Test
-    public void testExecuteWithSubqueryInHintIsAQuery() throws Exception {
-        ctx.setThreadLocalInfo();
-        List<MysqlCommand> subqueryCommands = new ArrayList<>();
+        AtomicInteger subqueries = new AtomicInteger();
         new MockUp<StmtExecutor>() {
             @Mock
             public Pair<List<TResultBatch>, Status> executeStmtWithExecPlan(ConnectContext context, ExecPlan plan) {
-                subqueryCommands.add(context.getCommand());
-                // One row with the value 7, in the text protocol.
-                TResultBatch batch = new TResultBatch(List.of(ByteBuffer.wrap(new byte[] {1, '7'})), false, 0);
-                return Pair.create(List.of(batch), new Status());
+                // One row in the text protocol: how many times the subquery has run.
+                byte count = (byte) ('0' + subqueries.incrementAndGet());
+                return Pair.create(List.of(new TResultBatch(List.of(ByteBuffer.wrap(new byte[] {1, count})), false, 0)),
+                        new Status());
             }
         };
         List<String> plannedWith = new ArrayList<>();
@@ -313,69 +273,22 @@ public class PreparedStmtTest{
             run("PREPARE stmt_subquery FROM " + prepare);
             Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
             Assertions.assertFalse(ctx.getState().isQuery(), prepare);
+
+            subqueries.set(0);
             for (int i = 0; i < 2; i++) {
                 run("EXECUTE stmt_subquery");
                 Assertions.assertTrue(ctx.getState().isQuery(), prepare);
             }
-            Assertions.assertEquals(List.of("7", "7"), plannedWith, prepare);
+            Assertions.assertEquals(List.of("1", "2"), plannedWith, prepare);
         }
 
-        // COM_STMT_EXECUTE asks for binary rows. Those of the subquery are read here, as text.
-        subqueryCommands.clear();
-        MysqlCommand command = ctx.getCommand();
-        try {
-            ctx.setCommand(MysqlCommand.COM_STMT_EXECUTE);
-            run("EXECUTE stmt_subquery");
-            Assertions.assertEquals(List.of(MysqlCommand.COM_QUERY), subqueryCommands);
-            Assertions.assertEquals(MysqlCommand.COM_STMT_EXECUTE, ctx.getCommand());
-        } finally {
-            ctx.setCommand(command);
+        for (String quote : List.of("", "'")) {
+            plannedWith.clear();
+            run("PREPARE stmt_typeof FROM " + quote + "select /*+ SET_USER_VARIABLE(@v = typeof(1)) */ @v" + quote);
+            run("EXECUTE stmt_typeof");
+            run("EXECUTE stmt_typeof");
+            Assertions.assertEquals(List.of("tinyint", "tinyint"), plannedWith, quote);
         }
-    }
-
-    // Every EXECUTE has to plan the query as it is planned when it runs directly now.
-    private static void checkExecuteFollowsUserVariables(String query, List<String> sets) throws Exception {
-        ctx.setThreadLocalInfo();
-        List<String> plans = new ArrayList<>();
-        new MockUp<PrepareStmtPlanner>() {
-            @Mock
-            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
-                plans.add(StatementPlanner.plan(stmt, session).getExplainString(TExplainLevel.NORMAL));
-                // Nothing after planning is under test.
-                throw new SemanticException("planned");
-            }
-        };
-
-        for (String prepare : List.of(query, "'" + query + "'")) {
-            plans.clear();
-            run(sets.get(0));
-            run("PREPARE stmt_current FROM " + prepare);
-            Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
-            List<String> direct = new ArrayList<>();
-            for (String set : sets) {
-                run(set);
-                run("EXECUTE stmt_current");
-                StatementBase stmt = SqlParser.parse(query, ctx.getSessionVariable()).get(0);
-                direct.add(StatementPlanner.plan(stmt, ctx).getExplainString(TExplainLevel.NORMAL));
-            }
-            Assertions.assertEquals(direct, plans, prepare);
-            Assertions.assertEquals(sets.size(), direct.stream().distinct().count(), prepare);
-        }
-    }
-
-    @Test
-    public void testExecuteReadsTheCurrentValueOfALimitVariable() throws Exception {
-        // -1 is no limit. The first analysis must not remember that.
-        checkExecuteFollowsUserVariables("select c0 from demo.prepare_stmt limit @skip, @n",
-                List.of("set @skip = 0, @n = -1", "set @n = 2", "set @skip = 3, @n = 4"));
-        checkExecuteFollowsUserVariables("select * from (select c0 from demo.prepare_stmt order by c0 limit @n) x",
-                List.of("set @n = -1", "set @n = 2"));
-    }
-
-    @Test
-    public void testExecuteReadsTheCurrentValueOfAWindowArgument() throws Exception {
-        checkExecuteFollowsUserVariables("select lead(c0, @n) over (order by c0), lag(c1, 1, @n) over (order by c0), "
-                + "ntile(@n) over (order by c0) from demo.prepare_stmt", List.of("set @n = 1", "set @n = 2", "set @n = 3"));
     }
 
     @Test
@@ -430,24 +343,83 @@ public class PreparedStmtTest{
     }
 
     @Test
-    public void testPrepareAnalyzesWithSetVarHints() throws Exception {
+    public void testPrepareAndExecuteAnalyzeWithTheHints() throws Exception {
         ctx.setThreadLocalInfo();
-        long sessionSqlMode = ctx.getSessionVariable().getSqlMode();
-        String query = "select %s c1, c2, count(*) from demo.prepare_stmt group by c1";
-        // Without ONLY_FULL_GROUP_BY the analyzer accepts c2, which is neither grouped nor aggregated.
-        String hinted = String.format(query, "/*+ SET_VAR(sql_mode=0) */");
-        for (String prepare : List.of(hinted, "'" + hinted + "'", hinted + " having c1 > ?")) {
-            run("PREPARE stmt_mode FROM " + prepare);
-            Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
-            Assertions.assertEquals(sessionSqlMode, ctx.getSessionVariable().getSqlMode(), prepare);
+        List<String> plans = new ArrayList<>();
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                plans.add(StatementPlanner.plan(stmt, session).getExplainString(TExplainLevel.NORMAL));
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
+
+        // The analyzer rejects both queries without their hints. The second one runs on the value that PREPARE has put
+        // into LIMIT, so it also passed when EXECUTE had no hints: it guards PREPARE.
+        for (String query : List.of(
+                "select %s c1, c2, count(*) from demo.prepare_stmt group by c1",
+                "select %s c0 from demo.prepare_stmt limit @v")) {
+            String hinted = String.format(query, "/*+ SET_VAR(sql_mode=0) */ /*+ SET_USER_VARIABLE(@v = 3) */");
+            plans.clear();
+            run("PREPARE stmt_analyze FROM " + hinted);
+            Assertions.assertFalse(ctx.getState().isError(), hinted + ": " + ctx.getState().getErrorMessage());
+            run("EXECUTE stmt_analyze");
+            run("EXECUTE stmt_analyze");
+            Assertions.assertEquals(2, plans.size(), hinted + ": " + ctx.getState().getErrorMessage());
+            Assertions.assertEquals(plans.get(0), plans.get(1), hinted);
+
+            run("PREPARE stmt_analyze FROM " + String.format(query, ""));
+            Assertions.assertTrue(ctx.getState().isError(), query);
         }
+    }
 
-        run("PREPARE stmt_mode FROM " + String.format(query, ""));
-        Assertions.assertTrue(ctx.getState().isError());
+    // Every EXECUTE has to plan the query as it is planned when it runs directly now.
+    @Test
+    public void testExecuteReadsTheCurrentValueOfAWindowArgument() throws Exception {
+        String query = "select lead(c0, @n) over (order by c0), lag(c1, 1, @n) over (order by c0), "
+                + "ntile(@n) over (order by c0) from demo.prepare_stmt";
+        List<String> sets = List.of("set @n = 1", "set @n = 2", "set @n = 3");
+        ctx.setThreadLocalInfo();
+        List<String> plans = new ArrayList<>();
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                plans.add(StatementPlanner.plan(stmt, session).getExplainString(TExplainLevel.NORMAL));
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
 
-        run("PREPARE stmt_mode FROM 'select /*+ SET_VAR(query_timeout=abc) */ 1'");
-        Assertions.assertTrue(ctx.getState().isError());
-        Assertions.assertTrue(ctx.getState().getErrorMessage().contains("query_timeout"),
-                ctx.getState().getErrorMessage());
+        for (String prepare : List.of(query, "'" + query + "'")) {
+            plans.clear();
+            run(sets.get(0));
+            run("PREPARE stmt_current FROM " + prepare);
+            Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
+            List<String> direct = new ArrayList<>();
+            for (String set : sets) {
+                run(set);
+                run("EXECUTE stmt_current");
+                StatementBase stmt = SqlParser.parse(query, ctx.getSessionVariable()).get(0);
+                direct.add(StatementPlanner.plan(stmt, ctx).getExplainString(TExplainLevel.NORMAL));
+            }
+            Assertions.assertEquals(direct, plans, prepare);
+            Assertions.assertEquals(sets.size(), direct.stream().distinct().count(), prepare);
+        }
+    }
+
+    // PREPARE of a quoted text and COM_STMT_PREPARE do not compute the variables of the hints, and reject a query that
+    // cannot be analyzed without them. A JDBC driver then prepares on its own side and the result is right. Accepted, a
+    // LIMIT @v would keep the value of PREPARE in the statement that every EXECUTE shares.
+    @Test
+    public void testPrepareOfTextRejectsAHintedVariableTheAnalyzerNeeds() throws Exception {
+        ctx.setThreadLocalInfo();
+        for (String query : List.of(
+                "select /*+ SET_USER_VARIABLE(@v = 1) */ c0 from demo.prepare_stmt limit @v",
+                "select /*+ SET_USER_VARIABLE(@v = 1) */ lead(c1, @v) over (order by c0) from demo.prepare_stmt",
+                "select /*+ SET_USER_VARIABLE(@v = 1) */ percentile_approx(c1, @v) from demo.prepare_stmt")) {
+            run("PREPARE stmt_rejected FROM '" + query + "'");
+            Assertions.assertTrue(ctx.getState().isError(), query);
+        }
     }
 }

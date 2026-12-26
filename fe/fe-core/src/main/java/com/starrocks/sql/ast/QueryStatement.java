@@ -86,7 +86,7 @@ public class QueryStatement extends StatementBase {
         }
 
         SelectRelation selectRelation = (SelectRelation) queryRelation;
-        if (selectRelation.hasLimitClause() || selectRelation.hasOffset() || selectRelation.hasHavingClause() ||
+        if (selectRelation.hasLimit() || selectRelation.hasOffset() || selectRelation.hasHavingClause() ||
                 selectRelation.hasAggregation() || selectRelation.hasOrderByClause() ||
                 selectRelation.hasWithClause()) {
             return false;

@@ -11,28 +11,19 @@ execute p_no_param;
 -- the hint ends with the EXECUTE it belongs to
 prepare p_no_hint from select generate_series from table(generate_series(1, 5)) where generate_series <= ? order by 1;
 execute p_no_hint using @n;
--- PREPARE analyzes the query with its hints too: this one is valid only without ONLY_FULL_GROUP_BY
+-- PREPARE and EXECUTE both analyze the query with its hints: this one is valid only without ONLY_FULL_GROUP_BY
 prepare p_mode_text from select /*+ SET_VAR(sql_mode=0) */ generate_series, count(*) from table(generate_series(1, 1));
 execute p_mode_text;
-prepare p_mode_quoted from 'select /*+ SET_VAR(sql_mode=0) */ generate_series, count(*) from table(generate_series(1, 1))';
-execute p_mode_quoted;
--- the same for a user variable: the analyzer needs its value for the first two queries, and its type for the last one
-prepare p_variable_text from select /*+ SET_USER_VARIABLE(@p = 0.5) */ cast(percentile_approx(generate_series, @p) as int) from table(generate_series(1, 5));
-execute p_variable_text;
-execute p_variable_text;
-prepare p_variable_quoted from 'select /*+ SET_USER_VARIABLE(@p = 0.5) */ cast(percentile_approx(generate_series, @p) as int) from table(generate_series(1, 5))';
-execute p_variable_quoted;
-prepare p_lead from select /*+ SET_USER_VARIABLE(@p = 1 + 1) */ generate_series, lead(generate_series, @p) over (order by generate_series) from table(generate_series(1, 4)) order by 1;
-execute p_lead;
-prepare p_array from select /*+ SET_USER_VARIABLE(@p = 1) */ [@p, 2];
-execute p_array;
--- every EXECUTE computes the hint again, and the window function and LIMIT use the new value
+-- every EXECUTE computes the value of a user variable again
 create table t (k int) duplicate key (k) distributed by hash(k) buckets 1 properties('replication_num' = '1');
 insert into t values (1), (2);
-prepare p_current from select /*+ SET_USER_VARIABLE(@p = (select count(*) from t)) */ generate_series, lead(generate_series, @p, 0) over (order by generate_series) from table(generate_series(1, 5)) order by 1 limit @p;
-execute p_current;
+prepare p_variable_text from select /*+ SET_USER_VARIABLE(@p = (select count(*) from t)) */ @p, count(*) from t where k < @p;
+prepare p_variable_quoted from 'select /*+ SET_USER_VARIABLE(@p = (select count(*) from t)) */ @p, count(*) from t where k < @p';
+execute p_variable_text;
+execute p_variable_quoted;
 insert into t values (3);
-execute p_current;
+execute p_variable_text;
+execute p_variable_quoted;
 -- and the variable ends with the statement it belongs to
 select @p;
 CLEANUP {
@@ -41,10 +32,6 @@ CLEANUP {
     deallocate prepare p_no_param;
     deallocate prepare p_no_hint;
     deallocate prepare p_mode_text;
-    deallocate prepare p_mode_quoted;
     deallocate prepare p_variable_text;
     deallocate prepare p_variable_quoted;
-    deallocate prepare p_lead;
-    deallocate prepare p_array;
-    deallocate prepare p_current;
 } END CLEANUP

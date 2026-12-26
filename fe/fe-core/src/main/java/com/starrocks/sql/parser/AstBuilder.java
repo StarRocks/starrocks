@@ -693,17 +693,13 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     public ParseNode visitSingleStatement(com.starrocks.sql.parser.StarRocksParser.SingleStatementContext context) {
         if (context.statement() != null) {
             StatementBase stmt = (StatementBase) visit(context.statement());
-            attachQueryScopeHints(stmt);
+            if (MapUtils.isNotEmpty(hintMap)) {
+                stmt.setAllQueryScopeHints(extractQueryScopeHintNode());
+                hintMap.clear();
+            }
             return stmt;
         } else {
             return visit(context.emptyStatement());
-        }
-    }
-
-    private void attachQueryScopeHints(StatementBase stmt) {
-        if (MapUtils.isNotEmpty(hintMap)) {
-            stmt.setAllQueryScopeHints(extractQueryScopeHintNode());
-            hintMap.clear();
         }
     }
 
@@ -9786,8 +9782,11 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         StatementBase statement = null;
         if (context.prepareSql().statement() != null) {
             statement = (StatementBase) visitStatement(context.prepareSql().statement());
-            // EXECUTE runs the prepared statement, not this wrapper, so its hints belong to the former.
-            attachQueryScopeHints(statement);
+            // PREPARE analyzes the statement with the hints that visitSingleStatement() gives to the PrepareStmt.
+            // EXECUTE runs the statement without that wrapper, so the statement needs them as well.
+            if (MapUtils.isNotEmpty(hintMap)) {
+                statement.setAllQueryScopeHints(extractQueryScopeHintNode());
+            }
             return new PrepareStmt(stmtName, statement, parameters);
         } else if (context.prepareSql().SINGLE_QUOTED_TEXT() != null) {
             String sql = context.prepareSql().SINGLE_QUOTED_TEXT().getText();
