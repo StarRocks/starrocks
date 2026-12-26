@@ -160,6 +160,8 @@ public:
 
     ////////////////// util  //////////////////////
     StatusOr<std::string> to_string() const;
+    // Appends the JSON text of this value to out; on error out keeps its old contents.
+    Status append_to_string(std::string* out) const;
     std::string to_string_uncheck() const;
     int compare(const JsonValue& rhs) const;
     static int compare(const Slice& lhs, const Slice& rhs);
