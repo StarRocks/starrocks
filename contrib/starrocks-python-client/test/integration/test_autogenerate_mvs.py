@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import logging
+from typing import Optional
 
 from alembic.autogenerate import api
 from alembic.runtime.migration import MigrationContext
-from sqlalchemy import MetaData, text
+from sqlalchemy import MetaData, testing, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.testing import config, expect_raises, fixtures
 
 from starrocks.alembic.compare import combine_include_object
@@ -410,6 +412,105 @@ class AlterMaterializedViewTest(_MaterializedViewAutogenerateBase):
         finally:
             connection.execute(text(f"DROP MATERIALIZED VIEW IF EXISTS {mv_name}"))
             connection.execute(text(f"DROP TABLE IF EXISTS {base_table}"))
+
+    @testing.combinations(
+        # StarRocks reports these two uppercased, whatever case the CREATE used
+        ("query_rewrite_consistency", "loose", "loose"),
+        ("force_external_table_query_rewrite", "checked", "checked"),
+        # The docs give it as true or false, which StarRocks stores as CHECKED or DISABLE
+        ("force_external_table_query_rewrite", "true", "true"),
+        ("force_external_table_query_rewrite", "false", "FALSE"),
+        # Left out of the DDL, it defaults to CHECKED
+        ("force_external_table_query_rewrite", None, "true"),
+        # StarRocks reports these as written, but accepts them in any case
+        ("partition_refresh_strategy", "adaptive", "ADAPTIVE"),
+        ("refresh_mode", "pct", "PCT"),
+        argnames="prop_key, ddl_value, meta_value",
+    )
+    def test_no_diff_for_mv_enum_property_case(
+        self, connection, prop_key: str, ddl_value: Optional[str], meta_value: str
+    ) -> None:
+        """No change: an MV enum property differing from the reflected value only in case, or
+        given as the value StarRocks stores, or as its default when the CREATE left it out."""
+        mv_name = "test_mv_enum_property_case"
+        connection.execute(text(f"DROP MATERIALIZED VIEW IF EXISTS {mv_name}"))
+        ddl_properties = "'replication_num' = '1'" + (f", '{prop_key}' = '{ddl_value}'" if ddl_value else "")
+        try:
+            connection.execute(text(
+                f"CREATE MATERIALIZED VIEW {mv_name} "
+                "REFRESH DEFERRED MANUAL "
+                f"PROPERTIES ({ddl_properties}) "
+                "AS SELECT val FROM t_autogen"
+            ))
+        except OperationalError as e:
+            # partition_refresh_strategy and refresh_mode do not exist on older versions
+            if "unknown properties" in str(e):
+                config.skip_test(f"{prop_key} is not supported by this StarRocks version")
+            raise
+        try:
+            target_metadata = MetaData()
+            MaterializedView(
+                mv_name,
+                target_metadata,
+                definition="SELECT val FROM t_autogen",
+                starrocks_refresh="DEFERRED MANUAL",
+                starrocks_properties={"replication_num": "1", prop_key: meta_value},
+            )
+            mc = create_migration_context(connection, target_metadata)
+            migration_script = api.produce_migrations(mc, target_metadata)
+
+            mv_ops = [op for op in migration_script.upgrade_ops.ops if getattr(op, "view_name", None) == mv_name]
+            assert mv_ops == [], (
+                f"Unexpected op for MV whose {prop_key} differs only in case: "
+                f"{[getattr(op, 'properties', op) for op in mv_ops]}"
+            )
+        finally:
+            connection.execute(text(f"DROP MATERIALIZED VIEW IF EXISTS {mv_name}"))
+
+    @testing.combinations(
+        ("query_rewrite_consistency", "loose", "checked"),
+        ("force_external_table_query_rewrite", "true", "false"),
+        argnames="prop_key, ddl_value, meta_value",
+    )
+    def test_mv_enum_property_change_detected(
+        self, connection, prop_key: str, ddl_value: str, meta_value: str
+    ) -> None:
+        """ALTER: a real change to a case-insensitive MV enum property is still detected.
+
+        Once the ALTER is applied, autogenerate finds nothing more to change.
+        """
+        mv_name = "test_mv_enum_property_change"
+        connection.execute(text(f"DROP MATERIALIZED VIEW IF EXISTS {mv_name}"))
+        connection.execute(text(
+            f"CREATE MATERIALIZED VIEW {mv_name} "
+            "REFRESH DEFERRED MANUAL "
+            f"PROPERTIES ('replication_num' = '1', '{prop_key}' = '{ddl_value}') "
+            "AS SELECT val FROM t_autogen"
+        ))
+        try:
+            target_metadata = MetaData()
+            MaterializedView(
+                mv_name,
+                target_metadata,
+                definition="SELECT val FROM t_autogen",
+                starrocks_refresh="DEFERRED MANUAL",
+                starrocks_properties={"replication_num": "1", prop_key: meta_value},
+            )
+
+            def ops_for_this_mv() -> list:
+                migration_script = api.produce_migrations(create_migration_context(connection, target_metadata),
+                                                          target_metadata)
+                return [op for op in migration_script.upgrade_ops.ops if getattr(op, "view_name", None) == mv_name]
+
+            mv_ops = ops_for_this_mv()
+            assert len(mv_ops) == 1
+            assert isinstance(mv_ops[0], AlterMaterializedViewOp)
+            assert mv_ops[0].properties == {prop_key: meta_value}
+
+            connection.execute(text(f"ALTER MATERIALIZED VIEW {mv_name} SET ('{prop_key}' = '{meta_value}')"))
+            assert ops_for_this_mv() == []
+        finally:
+            connection.execute(text(f"DROP MATERIALIZED VIEW IF EXISTS {mv_name}"))
 
     def test_refresh_interval_change_detected(self, connection) -> None:
         """ALTER: a genuine change to the refresh interval is still detected.

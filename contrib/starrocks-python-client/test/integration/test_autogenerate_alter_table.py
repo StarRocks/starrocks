@@ -48,7 +48,11 @@ from starrocks.alembic.compare import compare_starrocks_table
 from starrocks.common.params import AlterTableEnablement, TableInfoKeyWithPrefix
 from starrocks.common.types import PartitionType, SystemRunMode
 from starrocks.engine.interfaces import ReflectedPartitionInfo
-from test.util import STATISTIC_COLLECT_PROPERTY_MISSING, normalize_sql
+from test.util import (
+    STATISTIC_AUTO_COLLECT_PROPERTY_MISSING,
+    STATISTIC_COLLECT_PROPERTY_MISSING,
+    normalize_sql,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -704,6 +708,79 @@ class AlterTableIntegrationTest(fixtures.TestBase):
         finally:
             connection.exec_driver_sql(f"DROP TABLE IF EXISTS {self.test_schema}.{table_name}")
 
+    @testing.combinations(
+        ("to_2gib", "2147483648", True), ("stays_zero", "0", False),
+        argnames="meta_bucket_size, expect_change", id_="iaa",
+    )
+    def test_random_zero_bucket_size_compared(self, connection, meta_bucket_size: str, expect_change: bool) -> None:
+        """
+        Test: a RANDOM table with bucket_size 0 is still compared against the model.
+
+        StarRocks accepts bucket_size 0 but does not report it (only positive sizes are), so
+        the reflected table has no bucket_size. That must read as 0, not as a property the
+        table cannot hold.
+        - to_2gib: the model sets 2 GiB, so an ALTER is generated.
+        - stays_zero: the model sets 0, so nothing is generated.
+        """
+        table_name = "test_random_zero_bucket_size"
+
+        connection.exec_driver_sql(f"""
+            CREATE TABLE {self.test_schema}.{table_name} (
+                id INT,
+                name VARCHAR(50)
+            )
+            DUPLICATE KEY(id)
+            DISTRIBUTED BY RANDOM
+            PROPERTIES ("replication_num" = "1", "bucket_size" = "0")
+        """)
+
+        try:
+            reflected_table = Table(
+                table_name, MetaData(),
+                autoload_with=connection,
+                schema=self.test_schema
+            )
+            assert "bucket_size" not in reflected_table.dialect_options["starrocks"]["properties"]
+
+            target_table = Table(
+                table_name, MetaData(),
+                Column('id', Integer),
+                Column('name', String(50)),
+                **{
+                    "starrocks_duplicate_key": "id",
+                    "starrocks_distributed_by": "RANDOM",
+                    "starrocks_properties": {"replication_num": "1", "bucket_size": meta_bucket_size}
+                },
+                schema=self.test_schema
+            )
+
+            autogen_context = self._setup_autogen_context(connection)
+            upgrade_ops = UpgradeOps()
+            compare_starrocks_table(
+                autogen_context, upgrade_ops, self.test_schema, table_name, reflected_table, target_table
+            )
+            if not expect_change:
+                assert upgrade_ops.ops == [], f"Expected no changes, but got: {upgrade_ops.ops}"
+                return
+
+            assert len(upgrade_ops.ops) == 1
+            from starrocks.alembic.ops import AlterTablePropertiesOp
+            op = upgrade_ops.ops[0]
+            assert isinstance(op, AlterTablePropertiesOp)
+            assert op.properties == {"bucket_size": meta_bucket_size}
+
+            connection.exec_driver_sql(f"ALTER TABLE {self.test_schema}.{table_name} "
+                                       f"SET ('bucket_size' = '{meta_bucket_size}')")
+            reflected_table = Table(
+                table_name, MetaData(),
+                autoload_with=connection,
+                schema=self.test_schema
+            )
+            assert reflected_table.dialect_options["starrocks"]["properties"]["bucket_size"] == meta_bucket_size
+
+        finally:
+            connection.exec_driver_sql(f"DROP TABLE IF EXISTS {self.test_schema}.{table_name}")
+
     def test_multiple_changes_detection(self, connection) -> None:
         """
         Test: Multiple changes detection with real reflection.
@@ -873,3 +950,133 @@ class EnableStatisticCollectOnFirstLoadIntegrationTest(fixtures.TestBase):
         prop_ops = [o for o in ops if isinstance(o, AlterTablePropertiesOp)]
         assert len(prop_ops) == 1
         assert prop_ops[0].properties.get(self.PROP) == "true"
+
+
+class EnableStatisticAutoCollectIntegrationTest(fixtures.TestBase):
+    """End-to-end tests for the `enable_statistic_auto_collect` property (StarRocks 4.0.17+ and 4.1.7+).
+
+    StarRocks only reports it when it is false (OlapTable.getProperties), so a table that has
+    it true, set or by default, reflects without it. That must compare as true.
+    """
+
+    PROP = "enable_statistic_auto_collect"
+
+    __backend__ = True
+    __only_on__ = "starrocks"
+    __requires__ = ("sqlalchemy_2",)
+
+    @classmethod
+    def setup_test_class(cls):
+        """Tables are named with the worker's database, so parallel workers stay apart."""
+        cls.test_schema = config.db.url.database
+
+    _setup_autogen_context = EnableStatisticCollectOnFirstLoadIntegrationTest._setup_autogen_context
+    _ops_for = EnableStatisticCollectOnFirstLoadIntegrationTest._ops_for
+
+    @STATISTIC_AUTO_COLLECT_PROPERTY_MISSING
+    @testing.combinations(
+        ("set_true", "true", "true", None),
+        ("default_true", None, "true", None),
+        ("both_false", "false", "false", None),
+        ("unmanaged_false", "false", None, None),
+        ("false_to_true", "false", "true", "true"),
+        ("default_to_false", None, "false", "false"),
+        argnames="db_value, meta_value, expected_value",
+        id_="iaaa",
+    )
+    def test_unreported_true_compared_as_true(self, connection, db_value, meta_value, expected_value):
+        """Only a model value that differs from the table's, read as true when unreported, gives an ALTER.
+
+        Unannotated: on SQLAlchemy 1.4 the skip decorator rebuilds the signature and cannot
+        parse annotations.
+        """
+        from starrocks.alembic.ops import AlterTablePropertiesOp
+
+        meta_props = {self.PROP: meta_value} if meta_value is not None else {}
+        ops = self._ops_for(connection, "stat_auto_collect", db_value=db_value, meta_props=meta_props)
+        if expected_value is None:
+            assert ops == [], f"Unexpected diff: {[getattr(o, 'properties', o) for o in ops]}"
+            return
+        assert len(ops) == 1
+        assert isinstance(ops[0], AlterTablePropertiesOp)
+        assert ops[0].properties == {self.PROP: expected_value}
+
+
+class PrimaryIndexCacheExpireSecIntegrationTest(fixtures.TestBase):
+    """End-to-end tests for the `primary_index_cache_expire_sec` property.
+
+    StarRocks reports it only for PRIMARY KEY tables, and there only when it is above 0
+    (OlapTable.getProperties).
+    """
+
+    PROP = "primary_index_cache_expire_sec"
+
+    __backend__ = True
+    __only_on__ = "starrocks"
+    __requires__ = ("sqlalchemy_2",)
+
+    @classmethod
+    def setup_test_class(cls):
+        """Tables are named with the worker's database, so parallel workers stay apart."""
+        cls.test_schema = config.db.url.database
+
+    _setup_autogen_context = EnableStatisticCollectOnFirstLoadIntegrationTest._setup_autogen_context
+
+    def _create(self, connection: Connection, table_name: str, key_clause: str) -> str:
+        full_name = f"{self.test_schema}.{table_name}"
+        connection.exec_driver_sql(f"DROP TABLE IF EXISTS {full_name}")
+        connection.exec_driver_sql(
+            f"CREATE TABLE {full_name} (id INT NOT NULL, v INT) {key_clause} "
+            'DISTRIBUTED BY HASH(id) PROPERTIES ("replication_num" = "1")'
+        )
+        return full_name
+
+    def _ops_against(self, connection: Connection, table_name: str, key_kwargs: dict, meta_value: str) -> list:
+        """Reflect the table and compare it with a model that sets the property to ``meta_value``."""
+        reflected_table = Table(table_name, MetaData(), autoload_with=connection, schema=self.test_schema)
+        target_table = Table(
+            table_name, MetaData(),
+            Column("id", Integer), Column("v", Integer),
+            schema=self.test_schema,
+            starrocks_distributed_by="HASH(id)",
+            starrocks_properties={"replication_num": "1", self.PROP: meta_value},
+            **key_kwargs,
+        )
+        upgrade_ops = UpgradeOps()
+        compare_starrocks_table(
+            self._setup_autogen_context(connection), upgrade_ops, self.test_schema, table_name,
+            reflected_table, target_table,
+        )
+        return upgrade_ops.ops
+
+    def test_primary_key_table_change_converges(self, connection) -> None:
+        """A PRIMARY KEY table omits it at 0, which compares as 0; each change is detected and,
+        once applied, leaves nothing more to change."""
+        from starrocks.alembic.ops import AlterTablePropertiesOp
+
+        table_name = "pk_index_cache_expiry"
+        key_kwargs = {"starrocks_primary_key": "id"}
+        full_name = self._create(connection, table_name, "PRIMARY KEY(id)")
+        try:
+            assert self._ops_against(connection, table_name, key_kwargs, "0") == []
+            for value in ("60", "0"):
+                ops = self._ops_against(connection, table_name, key_kwargs, value)
+                assert len(ops) == 1
+                assert isinstance(ops[0], AlterTablePropertiesOp)
+                assert ops[0].properties == {self.PROP: value}
+                connection.exec_driver_sql(f'ALTER TABLE {full_name} SET ("{self.PROP}" = "{value}")')
+                assert self._ops_against(connection, table_name, key_kwargs, value) == []
+        finally:
+            connection.exec_driver_sql(f"DROP TABLE IF EXISTS {full_name}")
+
+    def test_duplicate_key_table_warns_instead_of_altering(self, connection, caplog) -> None:
+        """A DUPLICATE KEY table never reports it, so a positive model value logs a warning and
+        gives no ALTER, which would repeat on every run."""
+        table_name = "dup_index_cache_expiry"
+        full_name = self._create(connection, table_name, "DUPLICATE KEY(id)")
+        try:
+            caplog.set_level("WARNING", logger="starrocks.alembic.compare")
+            assert self._ops_against(connection, table_name, {"starrocks_duplicate_key": "id"}, "60") == []
+            assert "StarRocks only reports it for PRIMARY KEY tables" in caplog.text
+        finally:
+            connection.exec_driver_sql(f"DROP TABLE IF EXISTS {full_name}")
