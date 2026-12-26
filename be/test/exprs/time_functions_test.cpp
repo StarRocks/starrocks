@@ -4911,4 +4911,264 @@ TEST_F(TimeFunctionsTest, hourFromUnixTime) {
     }
 }
 
+<<<<<<< HEAD
+=======
+// Tests for sec_to_time function
+TEST_F(TimeFunctionsTest, secToTimeTest) {
+    {
+        auto int_value = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
+
+        int_value->append_datum(Datum(int64_t(0)));
+        int_value->append_datum(Datum(int64_t(1)));
+        int_value->append_datum(Datum(int64_t(60)));
+        int_value->append_datum(Datum(int64_t(3600)));
+        int_value->append_datum(Datum(int64_t(36000)));
+        int_value->append_datum(Datum(int64_t(86399)));
+        int_value->append_datum(Datum(int64_t(3024000)));
+        int_value->append_datum(Datum(int64_t(4000000)));
+
+        Columns columns;
+        columns.emplace_back(int_value);
+
+        ColumnPtr result = TimeFunctions::sec_to_time(_utils->get_fn_ctx(), columns).value();
+        auto v = ColumnHelper::cast_to<TYPE_TIME>(result);
+
+        EXPECT_EQ(8, result->size());
+        EXPECT_EQ(0, v->get_data()[0]);
+        EXPECT_EQ(1, v->get_data()[1]);
+        EXPECT_EQ(60, v->get_data()[2]);
+        EXPECT_EQ(3600, v->get_data()[3]);
+        EXPECT_EQ(36000, v->get_data()[4]);
+        EXPECT_EQ(86399, v->get_data()[5]);
+        EXPECT_EQ(3023999, v->get_data()[6]);
+        EXPECT_EQ(3023999, v->get_data()[7]);
+    }
+    {
+        auto int_value = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
+
+        int_value->append_datum(Datum(int64_t(0)));
+        int_value->append_datum(Datum(int64_t(-1)));
+        int_value->append_datum(Datum(int64_t(-60)));
+        int_value->append_datum(Datum(int64_t(-3600)));
+        int_value->append_datum(Datum(int64_t(-36000)));
+        int_value->append_datum(Datum(int64_t(-86399)));
+        int_value->append_datum(Datum(int64_t(-3024000)));
+        int_value->append_datum(Datum(int64_t(-4000000)));
+
+        Columns columns;
+        columns.emplace_back(int_value);
+
+        ColumnPtr result = TimeFunctions::sec_to_time(_utils->get_fn_ctx(), columns).value();
+        auto v = ColumnHelper::cast_to<TYPE_TIME>(result);
+
+        EXPECT_EQ(8, result->size());
+        EXPECT_EQ(0, v->get_data()[0]);
+        EXPECT_EQ(-1, v->get_data()[1]);
+        EXPECT_EQ(-60, v->get_data()[2]);
+        EXPECT_EQ(-3600, v->get_data()[3]);
+        EXPECT_EQ(-36000, v->get_data()[4]);
+        EXPECT_EQ(-86399, v->get_data()[5]);
+        EXPECT_EQ(-3023999, v->get_data()[6]);
+        EXPECT_EQ(-3023999, v->get_data()[7]);
+    }
+
+    {
+        // Create null column
+        auto null_value = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
+
+        (void)null_value->append_nulls(1);
+
+        Columns columns;
+        columns.emplace_back(null_value);
+
+        ColumnPtr result = TimeFunctions::sec_to_time(_utils->get_fn_ctx(), columns).value();
+
+        EXPECT_EQ(1, result->size());
+        ASSERT_TRUE(result->is_nullable());
+    }
+}
+
+TEST_F(TimeFunctionsTest, currentTimezoneTest) {
+    ColumnPtr result = TimeFunctions::current_timezone(_utils->get_fn_ctx(), Columns()).value();
+    ASSERT_TRUE(result->is_constant());
+    auto v = ColumnHelper::get_const_value<TYPE_VARCHAR>(result);
+    ASSERT_EQ("America/Los_Angeles", v);
+}
+
+TEST_F(TimeFunctionsTest, unixtimeToDatetimeConstScaleMatchesPerRowScale) {
+    std::mt19937_64 rng(20261216);
+    const int64_t min_civil_second = -62135596800LL;
+    const int64_t max_civil_second = 253402300799LL;
+    // 2024-03-10 10:00 UTC and 2024-11-03 09:00 UTC: Los Angeles daylight saving changes.
+    const std::vector<int64_t> pivot_seconds = {
+            0, 1700000000, 1710064800, 1730624400, min_civil_second, max_civil_second, -2208988800LL, 4102444800LL};
+
+    for (const char* zone : {"America/Los_Angeles", "Asia/Shanghai", "UTC"}) {
+        TQueryGlobals globals;
+        globals.__set_now_string("2019-08-06 01:38:57");
+        globals.__set_timestamp_ms(1565080737805);
+        globals.__set_time_zone(zone);
+        auto state = std::make_shared<RuntimeState>(globals);
+
+        for (bool timezone_aware : {true, false}) {
+            for (int scale : {0, 3, 6}) {
+                const int64_t factor = scale == 0 ? 1 : (scale == 3 ? 1000 : 1000000);
+                for (bool nullable : {false, true}) {
+                    auto data = Int64Column::create();
+                    for (int64_t v : {int64_t(0), int64_t(1), int64_t(-1), std::numeric_limits<int64_t>::min(),
+                                      std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min() / factor,
+                                      std::numeric_limits<int64_t>::max() / factor}) {
+                        data->append(v);
+                    }
+                    for (int64_t second : pivot_seconds) {
+                        for (int64_t delta_seconds : {int64_t(-2 * 86400 - 1), int64_t(-3601), int64_t(-1), int64_t(0),
+                                                      int64_t(1), int64_t(3601), int64_t(2 * 86400 + 1)}) {
+                            const int64_t base = (second + delta_seconds) * factor;
+                            for (int64_t sub : {int64_t(0), int64_t(1), factor - 1, int64_t(-1), 1 - factor}) {
+                                data->append(base + sub);
+                            }
+                        }
+                    }
+                    std::uniform_int_distribution<int64_t> civil(min_civil_second - 10 * 86400,
+                                                                 max_civil_second + 10 * 86400);
+                    std::uniform_int_distribution<int64_t> sub_second(-factor + 1, factor - 1);
+                    std::uniform_int_distribution<int64_t> any(std::numeric_limits<int64_t>::min(),
+                                                               std::numeric_limits<int64_t>::max());
+                    for (int i = 0; i < 3000; i++) {
+                        data->append(i % 10 == 0 ? any(rng) : civil(rng) * factor + sub_second(rng));
+                    }
+                    const size_t size = data->size();
+
+                    ColumnPtr timestamps;
+                    if (nullable) {
+                        auto nulls = NullColumn::create();
+                        std::bernoulli_distribution is_null(0.15);
+                        for (size_t i = 0; i < size; i++) {
+                            nulls->append(is_null(rng));
+                        }
+                        timestamps = NullableColumn::create(std::move(data), std::move(nulls));
+                    } else {
+                        timestamps = std::move(data);
+                    }
+
+                    auto run = [&](const Columns& columns) {
+                        FunctionContext::TypeDesc return_type;
+                        return_type.type = TYPE_DATETIME;
+                        FunctionContext::TypeDesc bigint_type;
+                        bigint_type.type = TYPE_BIGINT;
+                        FunctionContext::TypeDesc int_type;
+                        int_type.type = TYPE_INT;
+                        std::vector<FunctionContext::TypeDesc> arg_types{bigint_type};
+                        if (columns.size() == 2) {
+                            arg_types.push_back(int_type);
+                        }
+                        std::unique_ptr<FunctionContext> fn_ctx(
+                                FunctionContext::create_context(state.get(), nullptr, return_type, arg_types));
+                        fn_ctx->set_constant_columns(columns);
+                        const auto scope = FunctionContext::FunctionStateScope::FRAGMENT_LOCAL;
+                        ColumnPtr result;
+                        if (timezone_aware) {
+                            EXPECT_OK(TimeFunctions::unixtime_to_datetime_prepare(fn_ctx.get(), scope));
+                            result = TimeFunctions::unixtime_to_datetime(fn_ctx.get(), columns).value();
+                            EXPECT_OK(TimeFunctions::unixtime_to_datetime_close(fn_ctx.get(), scope));
+                        } else {
+                            EXPECT_OK(TimeFunctions::unixtime_to_datetime_ntz_prepare(fn_ctx.get(), scope));
+                            result = TimeFunctions::unixtime_to_datetime_ntz(fn_ctx.get(), columns).value();
+                            EXPECT_OK(TimeFunctions::unixtime_to_datetime_ntz_close(fn_ctx.get(), scope));
+                        }
+                        return result;
+                    };
+
+                    auto per_row_scale = Int32Column::create();
+                    for (size_t i = 0; i < size; i++) {
+                        per_row_scale->append(scale);
+                    }
+                    ColumnPtr expected = run({timestamps, std::move(per_row_scale)});
+
+                    std::vector<ColumnPtr> actuals;
+                    actuals.push_back(run({timestamps, ColumnHelper::create_const_column<TYPE_INT>(scale, size)}));
+                    if (scale == 0) {
+                        actuals.push_back(run({timestamps}));
+                    }
+
+                    for (const ColumnPtr& actual : actuals) {
+                        ASSERT_EQ(expected->size(), actual->size());
+                        ASSERT_EQ(expected->is_nullable(), actual->is_nullable())
+                                << zone << " tz_aware=" << timezone_aware << " scale=" << scale;
+                        const auto& expected_values =
+                                ColumnHelper::cast_to_raw<TYPE_DATETIME>(ColumnHelper::get_data_column(expected.get()))
+                                        ->immutable_data();
+                        const auto& actual_values =
+                                ColumnHelper::cast_to_raw<TYPE_DATETIME>(ColumnHelper::get_data_column(actual.get()))
+                                        ->immutable_data();
+                        for (size_t i = 0; i < size; i++) {
+                            ASSERT_EQ(expected->is_null(i), actual->is_null(i))
+                                    << zone << " tz_aware=" << timezone_aware << " scale=" << scale << " row=" << i;
+                            ASSERT_EQ(expected_values[i], actual_values[i])
+                                    << zone << " tz_aware=" << timezone_aware << " scale=" << scale << " row=" << i;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The date part of last_day is case-insensitive, but the per-row path must match it without rewriting the
+// argument column: the same column can be projected, filtered or grouped on after last_day has read it.
+TEST_F(TimeFunctionsTest, lastDayWithFormatKeepsFormatColumn) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    auto date_col = TimestampColumn::create();
+    auto format_col = BinaryColumn::create();
+    const std::vector<std::string> formats{"YEAR", "Month", "QUARTER", "month"};
+    for (const auto& format : formats) {
+        date_col->append(TimestampValue::create(2024, 5, 10, 0, 0, 0));
+        format_col->append(Slice(format));
+    }
+    Columns columns{std::move(date_col), std::move(format_col)};
+    ctx->set_constant_columns(columns);
+
+    ASSERT_OK(TimeFunctions::last_day_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+    DeferOp close([&] {
+        (void)TimeFunctions::last_day_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL);
+    });
+    ASSIGN_OR_ABORT(auto result, TimeFunctions::last_day_with_format(ctx.get(), columns));
+    ASSERT_EQ("[2024-12-31, 2024-05-31, 2024-06-30, 2024-05-31]", result->debug_string());
+
+    auto* format_data = down_cast<const BinaryColumn*>(columns[1].get());
+    for (size_t i = 0; i < formats.size(); ++i) {
+        ASSERT_EQ(formats[i], format_data->get_slice(i).to_string());
+    }
+
+    // An unknown date part is still rejected.
+    auto bad_dates = TimestampColumn::create();
+    bad_dates->append(TimestampValue::create(2024, 5, 10, 0, 0, 0));
+    auto bad_formats = BinaryColumn::create();
+    bad_formats->append(Slice("week"));
+    ASSERT_FALSE(TimeFunctions::last_day_with_format(ctx.get(), {std::move(bad_dates), std::move(bad_formats)}).ok());
+}
+
+// A constant date part is lower-cased once in prepare, on a copy, and matched case-insensitively.
+TEST_F(TimeFunctionsTest, lastDayWithConstFormat) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    auto date_col = DateColumn::create();
+    date_col->append(DateValue::create(2024, 5, 10));
+    auto format_data = BinaryColumn::create();
+    format_data->append(Slice("Quarter"));
+    ColumnPtr format_col = ConstColumn::create(std::move(format_data), 1);
+    Columns columns{std::move(date_col), format_col};
+    ctx->set_constant_columns(columns);
+
+    ASSERT_OK(TimeFunctions::last_day_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+    DeferOp close([&] {
+        (void)TimeFunctions::last_day_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL);
+    });
+    ASSIGN_OR_ABORT(auto result, TimeFunctions::last_day_date_with_format(ctx.get(), columns));
+    ASSERT_EQ("[2024-06-30]", result->debug_string());
+    ASSERT_EQ("Quarter", ColumnHelper::get_const_value<TYPE_VARCHAR>(format_col).to_string());
+}
+
+>>>>>>> b6c59a7 ([BugFix] Stop last_day from lower-casing its date-part argument column (#87950))
 } // namespace starrocks
