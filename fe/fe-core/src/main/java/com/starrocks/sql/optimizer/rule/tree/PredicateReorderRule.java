@@ -74,6 +74,11 @@ public class PredicateReorderRule implements TreeRewriteRule {
             List<OptExpression> childOptExpressions = optExpression.getInputs();
             Statistics.Builder statisticsBuilder = Statistics.builder();
             statisticsBuilder.setOutputRowCount(optExpression.getStatistics().getOutputRowCount());
+            // Not every column a predicate reads has statistics: the inputs have none for the aggregates of a HAVING, and
+            // a scan has none for the dictionary column of a string array. Such a column is unknown unless the statistics
+            // added below cover it; a missing one would fail the query.
+            predicate.getColumnRefs().forEach(
+                    column -> statisticsBuilder.addColumnStatistic(column, ColumnStatistic.unknown()));
             if (childOptExpressions != null && childOptExpressions.size() > 0) {
                 childOptExpressions.forEach(child -> {
                     statisticsBuilder.addColumnStatistics(child.getStatistics().getColumnStatistics());
