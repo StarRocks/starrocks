@@ -2348,18 +2348,32 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
         return false;
     }
 
+    // With the count gate met, the row counts below only serve the skew check, which is best effort: take them from
+    // the planner (TInternalScanRange.row_count) instead of reading every tablet's metadata, which here runs serially
+    // and costs one remote GET per tablet on a cold node. A planner count can lag the queried version (FE refreshes
+    // it on a first load, a range-distributed publish and the periodic tablet statistics, and reports 0 before
+    // that), so a stale count can only miss or add the split of a big tablet, never change the rows read. A range
+    // without a count reads the metadata.
+    const bool use_planner_row_counts =
+            !force_split && num_total_scan_ranges >= pipeline_dop &&
+            std::all_of(scan_ranges.begin(), scan_ranges.end(), [](const TScanRangeParams& range) {
+                return range.scan_range.internal_scan_range.__isset.row_count;
+            });
     int64_t num_table_rows = 0;
     int64_t max_tablet_rows = 0;
     for (const auto& tablet_scan_range : scan_ranges) {
         const auto& internal_scan_range = tablet_scan_range.scan_range.internal_scan_range;
-        int64_t version = std::stoll(internal_scan_range.version);
-        auto tablet_num_rows_or = _tablet_manager->get_tablet_num_rows(internal_scan_range.tablet_id, version);
-        if (!tablet_num_rows_or.ok()) {
-            return as_lake_meta_version_status(internal_scan_range, version, tablet_num_rows_or.status());
+        int64_t tablet_num_rows = std::max<int64_t>(0, internal_scan_range.row_count);
+        if (!use_planner_row_counts) {
+            int64_t version = std::stoll(internal_scan_range.version);
+            auto tablet_num_rows_or = _tablet_manager->get_tablet_num_rows(internal_scan_range.tablet_id, version);
+            if (!tablet_num_rows_or.ok()) {
+                return as_lake_meta_version_status(internal_scan_range, version, tablet_num_rows_or.status());
+            }
+            tablet_num_rows = static_cast<int64_t>(tablet_num_rows_or.value());
         }
-        auto tablet_num_rows = tablet_num_rows_or.value();
-        num_table_rows += static_cast<int64_t>(tablet_num_rows);
-        max_tablet_rows = std::max(max_tablet_rows, static_cast<int64_t>(tablet_num_rows));
+        num_table_rows += tablet_num_rows;
+        max_tablet_rows = std::max(max_tablet_rows, tablet_num_rows);
     }
 
     ASSIGN_OR_RETURN(*splitted_scan_rows, _compute_splitted_scan_rows());
