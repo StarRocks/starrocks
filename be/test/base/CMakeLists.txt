@@ -114,6 +114,7 @@ set(BASE_TEST_FILES
     uuid/uuid_generator_test.cpp
     status_test.cpp
 )
+list(APPEND BASE_TEST_FILES simd/gather_test.cpp)
 
 # delta_decode_test guards each ISA kernel with a runtime __builtin_cpu_supports check, so it is
 # built (and meaningfully exercises the AVX2/AVX-512 kernels on capable CPUs) regardless of USE_AVX512.

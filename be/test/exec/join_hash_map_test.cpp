@@ -1247,6 +1247,108 @@ TEST_F(JoinHashMapTest, JoinBuildProbeFuncNullable) {
 }
 
 // NOLINTNEXTLINE
+TEST_F(JoinHashMapTest, BucketChainedLookupInitLargePoolPrefetch) {
+    // 4M buckets = 16 MiB for uint32_t first array, meeting kPrefetchPoolBytes threshold.
+    constexpr size_t kBucketSize = 4 * 1024 * 1024;
+    constexpr size_t kProbeRows = 512; // meets kPrefetchMinRows
+    constexpr size_t kUnalignedRows = 515;
+
+    auto int_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
+    auto make_strided_col = [&](size_t rows, int32_t stride) -> ColumnPtr {
+        MutableColumnPtr col = ColumnHelper::create_column(int_type, false);
+        for (size_t i = 0; i < rows; i++) {
+            col->append_datum(static_cast<int32_t>(i * stride));
+        }
+        return col;
+    };
+
+    JoinHashTableItems table_items;
+    table_items.first.assign(kBucketSize, 0);
+    table_items.first[0] = 1;
+    table_items.bucket_size = kBucketSize;
+    table_items.log_bucket_size = 22; // 2^22 = 4M
+
+    HashTableProbeState probe_state;
+    probe_state.probe_row_count = kProbeRows;
+    probe_state.buckets.resize(config::vector_chunk_size);
+    probe_state.next.resize(config::vector_chunk_size, 0);
+
+    using JoinHashMapMethod = BucketChainedJoinHashMap<LogicalType::TYPE_INT>;
+    using ProbeKeyConstructor = ProbeKeyConstructorForOneKey<LogicalType::TYPE_INT>;
+    ImmBuffer<int32_t> empty_build_keys{};
+
+    // 1. Direct lookup_init: high-cardinality non-null (unfiltered prefetch path).
+    ColumnPtr high_card_col = make_strided_col(kProbeRows, 8192);
+    Columns high_card_cols{high_card_col};
+    probe_state.key_columns = &high_card_cols;
+    const auto* raw_int_col = ColumnHelper::as_raw_column<Int32Column>(high_card_col);
+    ImmBuffer<int32_t> probe_keys(raw_int_col->get_data().data(), kProbeRows);
+
+    JoinHashMapMethod::lookup_init(table_items, &probe_state, empty_build_keys, probe_keys, std::nullopt);
+    for (size_t i = 0; i < kProbeRows; i++) {
+        ASSERT_EQ(probe_state.next[i], table_items.first[probe_state.buckets[i]]);
+    }
+
+    // 2. Direct lookup_init: nullable with nulls (filtered gather path).
+    auto nullable_probe_col = JoinHashMapTest::create_int32_nullable_column(kProbeRows, 0);
+    Columns nullable_cols{nullable_probe_col};
+    probe_state.key_columns = &nullable_cols;
+    ProbeKeyConstructor::prepare(nullptr, &probe_state);
+    ProbeKeyConstructor::build_key(table_items, &probe_state);
+    ASSERT_TRUE(probe_state.null_array.has_value());
+
+    const auto& nullable_data = ColumnHelper::as_raw_column<NullableColumn>(nullable_probe_col)->data_column();
+    ImmBuffer<int32_t> nullable_keys(ColumnHelper::as_raw_column<Int32Column>(nullable_data.get())->get_data().data(),
+                                     kProbeRows);
+    JoinHashMapMethod::lookup_init(table_items, &probe_state, empty_build_keys, nullable_keys, probe_state.null_array);
+    const auto* is_nulls = probe_state.null_array->data();
+    for (size_t i = 0; i < kProbeRows; i++) {
+        ASSERT_EQ(probe_state.next[i], is_nulls[i] != 0 ? 0u : table_items.first[probe_state.buckets[i]]);
+    }
+
+    // 3. End-to-end JoinHashMap::probe() covering non-null prefetch, locality rejection, nullable, and scalar tails.
+    table_items.join_type = TJoinOp::INNER_JOIN;
+    table_items.row_count = 1;
+    table_items.next.resize(2, 0);
+    auto build_col = ColumnHelper::create_column(int_type, false);
+    build_col->append_default();
+    build_col->append_datum(static_cast<int32_t>(0));
+    table_items.key_columns.emplace_back(std::move(build_col));
+    table_items.build_chunk = std::make_shared<Chunk>();
+    table_items.build_chunk->append_column(table_items.key_columns[0], 0);
+    table_items.build_column_count = 1;
+
+    TDescriptorTableBuilder row_desc_builder;
+    add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_INT, false, 1);
+    auto record_desc = create_probe_desc(&row_desc_builder);
+    for (auto* slot : record_desc->slots()) {
+        HashTableSlotDescriptor desc{};
+        desc.slot = slot;
+        desc.need_output = true;
+        table_items.build_slots.push_back(desc);
+        table_items.probe_slots.push_back(desc);
+    }
+
+    auto run_probe = [&](const ColumnPtr& col) {
+        HashTableProbeState local_state;
+        auto join_hash_map = std::make_unique<JoinHashMapForOneKey(TYPE_INT)>(&table_items, &local_state);
+        join_hash_map->probe_prepare(_runtime_state.get());
+        Columns cols{col};
+        auto probe_chunk = std::make_shared<Chunk>();
+        probe_chunk->append_column(col, 0);
+        ChunkPtr result_chunk = std::make_shared<Chunk>();
+        bool has_remain = false;
+        join_hash_map->probe(_runtime_state.get(), cols, &probe_chunk, &result_chunk, &has_remain);
+    };
+
+    run_probe(high_card_col);
+    run_probe(make_strided_col(kProbeRows, 0));
+    run_probe(nullable_probe_col);
+    run_probe(make_strided_col(kUnalignedRows, 8192));
+    run_probe(JoinHashMapTest::create_int32_nullable_column(kUnalignedRows, 0));
+}
+
+// NOLINTNEXTLINE
 TEST_F(JoinHashMapTest, DirectMappingJoinBuildProbeFunc) {
     TDescriptorTableBuilder row_desc_builder;
     add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_TINYINT, false, 1);
