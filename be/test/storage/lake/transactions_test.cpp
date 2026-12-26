@@ -754,6 +754,58 @@ TEST_F(CalNewBaseVersionTest, index_version_beyond_new_version_unloads_index) {
 }
 
 // ===========================================================================
+// Tablet metadata cache hit and miss counters of a publish: they follow the reads
+// it needs, not its probes for the new version, which a first attempt always misses.
+// ===========================================================================
+
+class PublishMetadataCacheStatsTest : public TestBase {
+public:
+    PublishMetadataCacheStatsTest() : TestBase(kTestDirectory) {
+        _tablet_metadata = generate_simple_tablet_metadata(DUP_KEYS);
+    }
+
+    void SetUp() override {
+        clear_and_init_test_dir();
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    }
+
+    void TearDown() override { remove_test_dir_ignore_error(); }
+
+protected:
+    constexpr static const char* const kTestDirectory = "test_publish_metadata_cache_stats";
+
+    // Publishes an empty transaction and checks how many hits and misses that counts.
+    void publish(int64_t new_version, bool file_bundling, uint64_t expected_hits, uint64_t expected_misses) {
+        const int64_t tablet_id = _tablet_metadata->id();
+        const int64_t txn_id = next_id();
+        ASSERT_OK(_tablet_mgr->put_txn_log(make_txn_log(tablet_id, txn_id)));
+
+        const auto hits = Metacache::TEST_tablet_metadata_hit_count();
+        const auto misses = Metacache::TEST_tablet_metadata_miss_count();
+        ASSERT_OK(file_bundling ? aggregate_publish_version({tablet_id}, new_version, txn_id)
+                                : publish_single_version(tablet_id, new_version, txn_id).status());
+        EXPECT_EQ(expected_hits, Metacache::TEST_tablet_metadata_hit_count() - hits);
+        EXPECT_EQ(expected_misses, Metacache::TEST_tablet_metadata_miss_count() - misses);
+    }
+
+    std::shared_ptr<TabletMetadataPB> _tablet_metadata;
+};
+
+TEST_F(PublishMetadataCacheStatsTest, counts_only_the_base_version_read) {
+    // The base version is cached.
+    publish(2, /*file_bundling=*/false, /*expected_hits=*/1, /*expected_misses=*/0);
+    publish(3, /*file_bundling=*/true, /*expected_hits=*/1, /*expected_misses=*/0);
+
+    // The base version was evicted: one read from storage is one miss, although reading it from a bundle looks its
+    // key up in the cache twice.
+    _tablet_mgr->prune_metacache();
+    publish(4, /*file_bundling=*/true, /*expected_hits=*/0, /*expected_misses=*/1);
+
+    // A retry finds the new version in the cache and reads nothing else.
+    publish(4, /*file_bundling=*/false, /*expected_hits=*/0, /*expected_misses=*/0);
+}
+
+// ===========================================================================
 // Remote read attribution of a publish: it reads as a load, one flow per
 // transaction (see fs/remote_read_context.h).
 // ===========================================================================

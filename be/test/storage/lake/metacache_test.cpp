@@ -86,6 +86,26 @@ TEST_F(LakeMetacacheTest, test_tablet_metadata_cache) {
     ASSERT_TRUE(log == nullptr);
 }
 
+TEST_F(LakeMetacacheTest, test_tablet_metadata_lookup_count_stats) {
+    Metacache metacache(1 << 20, 1 << 20);
+    const auto cached = MetacacheKey::TEST_from_string("metadata1");
+    const auto absent = MetacacheKey::TEST_from_string("metadata2");
+    metacache.cache_tablet_metadata(cached, std::make_shared<TabletMetadataPB>());
+
+    const auto hits = Metacache::TEST_tablet_metadata_hit_count();
+    const auto misses = Metacache::TEST_tablet_metadata_miss_count();
+
+    EXPECT_NE(nullptr, metacache.lookup_tablet_metadata(cached, /*count_stats=*/false));
+    EXPECT_EQ(nullptr, metacache.lookup_tablet_metadata(absent, /*count_stats=*/false));
+    EXPECT_EQ(hits, Metacache::TEST_tablet_metadata_hit_count());
+    EXPECT_EQ(misses, Metacache::TEST_tablet_metadata_miss_count());
+
+    EXPECT_NE(nullptr, metacache.lookup_tablet_metadata(cached));
+    EXPECT_EQ(nullptr, metacache.lookup_tablet_metadata(absent));
+    EXPECT_EQ(hits + 1, Metacache::TEST_tablet_metadata_hit_count());
+    EXPECT_EQ(misses + 1, Metacache::TEST_tablet_metadata_miss_count());
+}
+
 TEST_F(LakeMetacacheTest, test_txn_log_cache) {
     auto* metacache = _tablet_mgr->metacache();
 
@@ -695,7 +715,7 @@ TEST_F(LakeMetacacheTest, test_combined_txn_log_cache) {
 // Even in UT builds with -fno-access-control, a bare path cannot be passed to
 // cache APIs: no single-argument constructor or implicit conversion exists.
 static_assert(!std::is_constructible_v<MetacacheKey, std::string_view>);
-static_assert(!std::is_invocable_v<decltype(&Metacache::lookup_tablet_metadata), Metacache*, std::string_view>);
+static_assert(!std::is_invocable_v<decltype(&Metacache::lookup_tablet_metadata), Metacache*, std::string_view, bool>);
 static_assert(!std::is_invocable_v<decltype(&Metacache::cache_txn_log), Metacache*, std::string_view, TxnLogPtr>);
 static_assert(!std::is_invocable_v<decltype(&Metacache::erase), Metacache*, std::string_view>);
 
