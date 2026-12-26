@@ -93,6 +93,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
@@ -124,13 +125,72 @@ import static org.mockito.Mockito.spy;
 
 public class GlobalTransactionMgrTest {
 
-    private static FakeEditLog fakeEditLog;
-    private static FakeGlobalStateMgr fakeGlobalStateMgr;
-    private static FakeTransactionIDGenerator fakeTransactionIDGenerator;
-    private static GlobalTransactionMgr masterTransMgr;
-    private static GlobalTransactionMgr slaveTransMgr;
-    private static GlobalStateMgr masterGlobalStateMgr;
-    private static GlobalStateMgr slaveGlobalStateMgr;
+    private FakeEditLog fakeEditLog;
+    private FakeGlobalStateMgr fakeGlobalStateMgr;
+    private FakeTransactionIDGenerator fakeTransactionIDGenerator;
+    private GlobalTransactionMgr masterTransMgr;
+    private GlobalTransactionMgr slaveTransMgr;
+    private GlobalStateMgr masterGlobalStateMgr;
+    private GlobalStateMgr slaveGlobalStateMgr;
+
+    private enum Fixture {
+        MASTER_ONLY, CURRENT_ONLY, BOTH
+    }
+
+    // Opt in only audited methods. New or renamed tests keep the full fixture, including the
+    // distinct current state used implicitly by e.g. testBeginTransactionFailed's safe mode check.
+    private static Fixture fixtureFor(String method) {
+        return switch (method) {
+            // These tests use the initially current state (the second one), not masterTransMgr.
+            case "testRetryCommitOnRateLimitExceededTimeout",
+                    "testInterruptibleRetryCommitCommitsAtTheAllowedCommitTime",
+                    "testInterruptibleRetryCommitStopsWaitingOnInterrupt",
+                    "testInterruptibleRetryCommitStopsWaitingWhenLeavingTheLeaderRole",
+                    "testInterruptibleRetryCommitFailsWhenAllowedOnlyAfterTheTimeout",
+                    "testRetryCommitPreparedOnRateLimitExceeded",
+                    "testRetryCommitPreparedUsesRemainingLockTimeout",
+                    "testRetryCommitPreparedOnRateLimitExceededTimeout",
+                    "testPublishVersionTimeout",
+                    "testPublishWaitStopsAfterCommitWhenLeaderDemotes",
+                    "testRetryCommitOnRateLimitExceededThrowUnexpectedException",
+                    "testRetryCommitMissingTransactionDoesNotThrowNpe",
+                    "testRetryCommitOnRateLimitExceededThrowLockTimeoutException",
+                    "testCommitLockTimeout",
+                    "testCheckValidTimeoutSecond",
+                    "testTouchedPartitionsRetainsConservativeFallback" -> Fixture.CURRENT_ONLY;
+            // These select the master before doing transaction work or only query its manager map.
+            case "testBeginTransaction",
+                    "testBeginTransactionEditLogException",
+                    "testBeginTransactionWithSameLabel",
+                    "testAbortTransactionEditLogException",
+                    "testCommitRoutineLoadTransaction",
+                    "testCommitRoutineLoadTransactionWithErrorMax",
+                    "testPrepareTransactionEditLogException",
+                    "testCommitPreparedTransactionEditLogException",
+                    "testFinishTransactionEditLogException",
+                    "testGetLabelStatus",
+                    "testMarkNoOpPublishRejectsWhenConfigDisabled",
+                    "testMarkNoOpPublishRejectsNonCommittedState",
+                    "testMarkNoOpPublishRejectsUnsupportedSourceType",
+                    "testMarkNoOpPublishHappyPath",
+                    "testMarkNoOpPublishRejectsNonLakeTable",
+                    "testExistCommittedTxnsReturnsFalseForAbsentDb",
+                    "testExistCommittedTxnsTrueForPopulatedPartitionCommitInfo",
+                    "testExistCommittedTxnsFalseWhenTableCommitInfoNull",
+                    "testGetConflictingTxnIdsMatchesPhysicalPartitionId",
+                    "testGetConflictingTxnIdsIgnoresUnrelatedTargets",
+                    "testGetConflictingTxnIdsDetectsCommittedTxn",
+                    "testCommittedTxnIgnoresPlannedButUnwrittenPartitions",
+                    "testGetConflictingTxnIdsByPartitionReportsEachPartition",
+                    "testGetPhysicalPartitionsWithCommittedTxns",
+                    "testGetConflictingTxnIdsCoversExplicitTxnBetweenPlanAndWrite",
+                    "testCommittedExplicitTxnIgnoresStalePlannedPartitions",
+                    "testGetConflictingTxnIdsKeepsExplicitTxnThatNeverWroteUntilCleared",
+                    "testPlainInsertOnEmptyPartitionsRejectedOnceAnotherTxnCommitted",
+                    "testAbortTxnWhenCoordinateBeRestart" -> Fixture.MASTER_ONLY;
+            default -> Fixture.BOTH;
+        };
+    }
 
     private TransactionState.TxnCoordinator transactionSource =
             new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "localfe");
@@ -139,19 +199,36 @@ public class GlobalTransactionMgrTest {
             new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.BE, "localbe");
 
     @BeforeEach
-    public void setUp() throws InstantiationException, IllegalAccessException, IllegalArgumentException,
+    public void setUp(TestInfo testInfo) throws InstantiationException, IllegalAccessException, IllegalArgumentException,
             InvocationTargetException, NoSuchMethodException, SecurityException {
         fakeEditLog = new FakeEditLog();
         fakeGlobalStateMgr = new FakeGlobalStateMgr();
         fakeTransactionIDGenerator = new FakeTransactionIDGenerator();
-        masterGlobalStateMgr = GlobalStateMgrTestUtil.createTestState();
-        masterGlobalStateMgr.setFrontendNodeType(FrontendNodeType.LEADER);
-        slaveGlobalStateMgr = GlobalStateMgrTestUtil.createTestState();
-        masterTransMgr = masterGlobalStateMgr.getGlobalTransactionMgr();
-        slaveTransMgr = slaveGlobalStateMgr.getGlobalTransactionMgr();
+
+        // createTestState installs its result as current and rebuilds the shared fake backend list.
+        // The first MetricRepo.init captures managers from the second state, so preserve that setup.
+        GlobalStateMgr first = GlobalStateMgrTestUtil.createTestState();
+        Fixture fixture = MetricRepo.hasInit
+                ? testInfo.getTestMethod().map(method -> fixtureFor(method.getName())).orElse(Fixture.BOTH)
+                : Fixture.BOTH;
+        masterGlobalStateMgr = fixture == Fixture.CURRENT_ONLY ? null : first;
+        if (masterGlobalStateMgr != null) {
+            masterGlobalStateMgr.setFrontendNodeType(FrontendNodeType.LEADER);
+        }
+        slaveGlobalStateMgr = switch (fixture) {
+            case MASTER_ONLY -> null;
+            case CURRENT_ONLY -> first;
+            case BOTH -> GlobalStateMgrTestUtil.createTestState();
+        };
+        masterTransMgr = masterGlobalStateMgr == null ? null : masterGlobalStateMgr.getGlobalTransactionMgr();
+        slaveTransMgr = slaveGlobalStateMgr == null ? null : slaveGlobalStateMgr.getGlobalTransactionMgr();
         MetricRepo.init();
 
-        UtFrameUtils.setUpForPersistTest();
+        // The journal harness replaces the current edit log and opens leader admission. It must
+        // never run on the master, which uses the original log even in the write-failure tests.
+        if (slaveGlobalStateMgr != null) {
+            UtFrameUtils.setUpForPersistTest();
+        }
     }
 
     @AfterEach
