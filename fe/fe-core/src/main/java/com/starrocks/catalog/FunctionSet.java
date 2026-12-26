@@ -418,6 +418,10 @@ public class FunctionSet {
     public static final String COLUMN_SIZE = "column_size";
     public static final String COLUMN_COMPRESSED_SIZE = "column_compressed_size";
     public static final String MANN_WHITNEY_U_TEST = "mann_whitney_u_test";
+    public static final String OLS_TRAIN = "ols_train";
+    public static final String OLS = "ols";
+    public static final String WLS_TRAIN = "wls_train";
+    public static final String WLS = "wls";
 
     // Bitmap functions:
     public static final String BITMAP_AND = "bitmap_and";
@@ -1790,6 +1794,9 @@ public class FunctionSet {
 
         // causal inference functions.
         registerBuiltinHypothesisTestingFunctions();
+
+        // regression
+        registerBuiltinRegressionFunctions();
     }
 
     private void registerBuiltinHypothesisTestingFunctions() {
@@ -1804,6 +1811,29 @@ public class FunctionSet {
                 Lists.newArrayList(FloatType.DOUBLE, BooleanType.BOOLEAN), JsonType.JSON,
                 VarbinaryType.VARBINARY, false, false, false));
     }
+
+    private void registerBuiltinRegressionFunctions() {
+        // ordinary least squares: ols(y, X, use_bias[, arg_names[, XTX_inv, XTX]])
+        addBuiltin(AggregateFunction.createBuiltin(OLS_TRAIN,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, BooleanType.BOOLEAN), JsonType.JSON, VarbinaryType.VARBINARY, false, false, false));
+        addBuiltin(AggregateFunction.createBuiltin(OLS,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, BooleanType.BOOLEAN), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
+        addBuiltin(AggregateFunction.createBuiltin(OLS,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, BooleanType.BOOLEAN, VarcharType.VARCHAR), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
+        addBuiltin(AggregateFunction.createBuiltin(OLS,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, BooleanType.BOOLEAN, VarcharType.VARCHAR, JsonType.JSON, JsonType.JSON), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
+
+        // weighted least squares: wls(y, X, weight, use_bias[, arg_names[, XTX_inv, XTX]])
+        addBuiltin(AggregateFunction.createBuiltin(WLS_TRAIN,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, FloatType.DOUBLE, BooleanType.BOOLEAN), JsonType.JSON, VarbinaryType.VARBINARY, false, false, false));
+        addBuiltin(AggregateFunction.createBuiltin(WLS,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, FloatType.DOUBLE, BooleanType.BOOLEAN), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
+        addBuiltin(AggregateFunction.createBuiltin(WLS,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, FloatType.DOUBLE, BooleanType.BOOLEAN, VarcharType.VARCHAR), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
+        addBuiltin(AggregateFunction.createBuiltin(WLS,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, FloatType.DOUBLE, BooleanType.BOOLEAN, VarcharType.VARCHAR, JsonType.JSON, JsonType.JSON), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
+    }
+
 
     private void registerBuiltinSumAggFunction(String name) {
         for (ScalarType type : FloatType.FLOAT_TYPES) {

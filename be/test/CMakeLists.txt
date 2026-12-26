@@ -85,6 +85,8 @@ set(EXEC_FILES
         ./exprs/agg/json_each_test.cpp
         ./exprs/agg/aggregate_test.cpp
         ./exprs/agg/covariance_test.cpp
+        ./exprs/agg/ols_test.cpp
+        ./exprs/agg/serialize_helpers_test.cpp
         ./exprs/agg/window_test.cpp
         ./exprs/agg/agg_compressed_key_test.cpp
         ./exprs/agg/distinct_two_level_test.cpp
