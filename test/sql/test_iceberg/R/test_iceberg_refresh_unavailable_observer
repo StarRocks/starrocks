@@ -7,9 +7,7 @@ function: create_catalog("reader_${uuid0}", {"type": "iceberg", "iceberg.catalog
 -- result:
 None
 -- !result
-create database writer_${uuid0}.db_${uuid0} properties (
-    "location" = "${storage_root}/test_refresh_external_table_unavailable_observer/${uuid0}/db"
-);
+create database writer_${uuid0}.db_${uuid0};
 -- result:
 -- !result
 create table writer_${uuid0}.db_${uuid0}.t (k int);
@@ -53,5 +51,4 @@ drop table if exists writer_${uuid0}.db_${uuid0}.t force;
 drop database if exists writer_${uuid0}.db_${uuid0};
 drop catalog if exists reader_${uuid0};
 drop catalog if exists writer_${uuid0};
-shell: ${storage_cli} rm -rf ${storage_root}/test_refresh_external_table_unavailable_observer/${uuid0}/ > /dev/null
 } END CLEANUP
