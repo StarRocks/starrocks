@@ -18,6 +18,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.util.List;
+import java.util.Locale;
+
 public class SqlCredentialRedactorTest {
 
     @Test
@@ -189,6 +192,26 @@ public class SqlCredentialRedactorTest {
                 "ALTER USER u IDENTIFIED\n  WITH mysql_native_password BY 'x'"));
         Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction(
                 "SET\n PASSWORD FOR u = PASSWORD('p')"));
+    }
+
+    @Test
+    public void testMayNeedCredentialRedactionFindsEveryKey() {
+        String filler = "[0.017456309869885445,-3.0e-05] ".repeat(500);
+        for (String key : PrintableMap.SENSITIVE_KEY) {
+            for (String written : List.of(key, key.toUpperCase(Locale.ROOT))) {
+                Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction(
+                        filler + "'" + written + "'='v'" + filler), written);
+            }
+        }
+        for (String prefix : PrintableMap.SENSITIVE_KEY_PREFIX) {
+            Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction("'" + prefix + "acct'='v'"), prefix);
+        }
+        Assertions.assertFalse(SqlCredentialRedactor.mayNeedCredentialRedaction(filler));
+        // redact() lowercases keys, and the lowercase of the Kelvin sign is an ASCII k
+        Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction("'api_" + (char) 0x212A + "ey'='v'"));
+        // the text before a key may itself be the start of a key
+        Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction("'aws.s3.aws.s3.secret_key'='v'"));
+        Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction("ppasswd"));
     }
 
     @Test
