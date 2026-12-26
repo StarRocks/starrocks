@@ -81,6 +81,7 @@ set(BASE_TEST_FILES
     simd/simd_expand_test.cpp
     simd/simd_test.cpp
     simd/rle_simd_test.cpp
+    simd/multi_byte_search_test.cpp
     simd/string_length_filter_test.cpp
     stats/ndv_estimator_test.cpp
     string/base85_test.cpp
