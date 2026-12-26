@@ -316,10 +316,10 @@ Status LogBlockManager::release_block(BlockPtr block) {
 
 Status LogBlockManager::release_affinity_group(const BlockAffinityGroup affinity_group) {
     std::lock_guard<std::mutex> l(_mutex);
-    size_t count = _available_containers.erase(affinity_group);
-    DCHECK(count == 1) << "can't find affinity_group: " << affinity_group;
-    return count == 1 ? Status::OK()
-                      : Status::InternalError(fmt::format("can't find affinity_group {}", affinity_group));
+    // In HyBirdBlockManager mode, all blocks of an affinity group may have been placed on
+    // remote storage so the group may never have created an entry in _available_containers.
+    _available_containers.erase(affinity_group);
+    return Status::OK();
 }
 
 StatusOr<LogBlockContainerPtr> LogBlockManager::get_or_create_container(
