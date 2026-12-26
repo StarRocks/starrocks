@@ -623,7 +623,10 @@ Status PartitionedSpillerWriter::_split_input_partitions(workgroup::YieldContext
         flush_ctx.left->spill_writer->acquire_mem_table();
         flush_ctx.right->spill_writer->acquire_mem_table();
 
-        DCHECK_EQ(flush_ctx.left->spill_output_stream->append_rows(), flush_ctx.left->num_rows);
+        DCHECK_EQ(flush_ctx.left->spill_output_stream ? flush_ctx.left->spill_output_stream->append_rows() : 0,
+                  flush_ctx.left->num_rows);
+        DCHECK_EQ(flush_ctx.right->spill_output_stream ? flush_ctx.right->spill_output_stream->append_rows() : 0,
+                  flush_ctx.right->num_rows);
         DCHECK_EQ(flush_ctx.left->spill_writer->block_group_num_rows(), flush_ctx.left->num_rows);
         DCHECK_EQ(flush_ctx.right->spill_writer->block_group_num_rows(), flush_ctx.right->num_rows);
 
@@ -685,8 +688,11 @@ Status PartitionedSpillerWriter::_pick_and_compact_skew_partitions(std::vector<S
         auto output_mem_size = mem_table->mem_usage();
         partition->num_rows += output_num_rows;
         partition->num_rows -= input_num_rows;
-        partition->mem_size += output_mem_size;
-        partition->mem_size -= input_mem_size;
+        // _choose_partitions_to_flush() already resets partition->mem_size to 0 for flushing partitions;
+        // only update mem_size when it still tracks the live mem_table to avoid unsigned underflow.
+        if (partition->mem_size > 0) {
+            partition->mem_size = output_mem_size;
+        }
         if (is_done) {
             RETURN_IF_ERROR(mem_table->done());
         }
@@ -699,8 +705,8 @@ Status PartitionedSpillerWriter::_pick_and_compact_skew_partitions(std::vector<S
             COUNTER_UPDATE(_spiller->metrics().skew_mem_table_input_rows, input_num_rows);
             COUNTER_UPDATE(_spiller->metrics().skew_mem_table_output_rows, output_num_rows);
             int64_t skew_ratio =
-                    input_mem_size > 0
-                            ? (static_cast<int64_t>((input_mem_size - output_mem_size) * 100 / input_mem_size))
+                    input_mem_size > output_mem_size
+                            ? static_cast<int64_t>((input_mem_size - output_mem_size) * 100 / input_mem_size)
                             : 0;
             COUNTER_SET(_spiller->metrics().skew_mem_table_skew_ratio, skew_ratio);
         }
