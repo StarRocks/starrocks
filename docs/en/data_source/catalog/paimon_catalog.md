@@ -952,7 +952,7 @@ StarRocks can use Paimon Lumina vector global indexes to accelerate single-table
 
 - **Table properties**: An append-only (no primary key) Paimon table on the `main` branch with `'data-evolution.enabled' = 'true'` and `'row-tracking.enabled' = 'true'`.
 - **Column type**: The vector column must be a non-null `ARRAY<FLOAT>` with non-null elements.
-- **Index coverage**: The queried snapshot (or the selected partitions when partition filters are present) must be fully covered by `lumina` global indexes (`bruteforce` or `diskann` with `rawf32` encoding and no tag extensions) whose distance metric and vector dimension match the query.
+- **Index coverage**: Each searched segment must be fully visible in the selected snapshot and partitions. Use a `lumina` index (`bruteforce` or `diskann` with `rawf32` encoding and no tag extensions) with the same distance metric and dimension as the query.
 - **Query pattern**: The query must use a constant query vector, an explicit `LIMIT`, and one of the following sort orders:
   - `APPROX_L2_DISTANCE(...) ASC`
   - `APPROX_COSINE_SIMILARITY(...) DESC`
@@ -969,18 +969,36 @@ LIMIT 10;
 
 #### Filtered vector search
 
-You can add `WHERE` filters on **partition columns** or columns with **complete BTree global index coverage**, using comparison operators, `IN`, `IS [NOT] NULL`, and `AND` combinations of them:
+You can add `WHERE` filters on **partition columns** or columns with **BTree global index coverage for each searched vector segment**, using comparison operators, `IN`, `IS [NOT] NULL`, and `AND` combinations of them:
 
 - Partition filters prune target partitions first.
 - BTree filters narrow candidate rows before vector search runs.
-- Queries with other unsupported predicates fall back to a regular scan.
+- Without an exact prefilter, StarRocks can skip ANN and use scalar pruning or a regular scan unless indexed-only search is requested.
 
 #### Execution modes
 
 Control index execution with the `paimon_global_index_mode` session variable:
 
-- `auto` (default): Falls back to a regular scan on the same snapshot when the index cannot be used or encounters a recoverable error.
-- `distributed`: Forces distributed index execution and returns an error on failure.
+- `auto` (default): With partial coverage, StarRocks can combine BTree or ANN hits with the uncovered row ranges in one scan of the same snapshot. If any required BTree prefilter is incomplete for a vector segment, the entire segment is scanned instead. StarRocks can use a regular scan when coverage is zero, the additional scan is too large, ranges are unsafe or a recoverable error occurs.
+- `distributed`: By default, incomplete coverage fails the coverage check. An ineligible query can still skip distributed search.
+- `off` disables Global Index pruning. `local` delegates index selection to Paimon.
+
+Hybrid ANN searches the covered segments approximately for up to `LIMIT + OFFSET` candidates. StarRocks applies the original predicates, score and final Top-N to the combined data. Including unindexed rows does not guarantee exact recall or the same Top-K as computing distances on every row.
+
+#### Search only indexed ANN segments
+
+The session variable `paimon_ann_indexed_only` defaults to `false`. Enable it only for read-only ANN retrieval in `auto` or `distributed` mode when omitting newly written or otherwise unindexed rows is acceptable. Prefer a statement hint:
+
+```SQL
+SELECT /*+ SET_VAR(paimon_ann_indexed_only=true) */ id
+FROM documents
+ORDER BY APPROX_L2_DISTANCE(embedding, CAST([1, 2, 3, 4] AS ARRAY<FLOAT>))
+LIMIT 10;
+```
+
+A partial search excludes unsearchable segments. If the selected data is known to have no covered segments, the result is empty. Both cases generate a warning. Check plain `EXPLAIN` for `search_scope=ann_indexed_only`, `excluded_row_ids` and `incomplete=true`. Hybrid scans show `search_scope=hybrid` and `supplemental_row_ids`. Counts describe row IDs before SQL filters, not result rows.
+
+For a recognized ANN Top-N query, a missing provider, unsupported rewrite or filter, unknown coverage, failed index lookup or conflicting mode causes an error instead of a wider scan. The setting does not restrict scalar queries or a distance expression used only in the projection.
 
 ### Inspect the planned scan size
 

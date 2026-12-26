@@ -1777,17 +1777,23 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: false
 * **Introduced in**: v3.1.10
 
+### paimon_ann_indexed_only
+
+* **Description**: Restricts read-only Paimon ANN Top-N queries to fully searchable index segments in `auto` or `distributed` mode. If a segment lacks an exact prefilter, the search excludes that segment. Excluded rows generate a warning. If no selected rows are covered, the result is empty. An unsupported search, missing provider, unknown coverage, conflicting mode, or index failure returns an error rather than widening the search. This session-only setting does not restrict scalar queries. See [Paimon catalog](../data_source/catalog/paimon_catalog.md).
+* **Default**: false
+* **Data type**: Boolean
+
 ### paimon_global_index_mode
 
 * **Description**: Controls where Paimon Global Index predicates are evaluated during scan planning. Values are case-insensitive:
   * `off`: Disables Global Index use, including during optimizer statistics collection. Ordinary partition and file pruning remain available.
   * `local`: Uses the Paimon Java SDK on FE, respecting the table's `global-index.enabled` setting.
-  * `auto`: Sends eligible scalar BTree index file information to BE/CN for evaluation, then passes the returned bitmap to the Java SDK to generate data splits. If distributed evaluation is unavailable or fails, including when applying the bitmap to split planning, plans a fresh data scan with the original predicate and snapshot. Automatic SDK index evaluation is disabled, including during optimizer statistics collection.
+  * `auto`: Sends eligible BTree and ANN index tasks to BE/CN. When coverage is partial, the FE can combine index hits with bounded uncovered row ranges in one scan. ANN results can differ from a full distance calculation. If the index cannot be used or a recoverable error occurs, the FE plans a fresh ordinary scan with the original predicate and snapshot. Automatic SDK index evaluation is disabled, including during statistics collection.
   * `distributed`: Uses the same distributed evaluation path as `auto`, and returns index discovery, validation, execution, collection, or bitmap application errors to the caller. Scans without an eligible indexed predicate use ordinary data planning with automatic SDK index evaluation disabled.
 * **Default**: auto
 * **Data type**: String
 * **Introduced in**: v4.2.1
-* **Limits**: Distributed evaluation applies to snapshot reads of data evolution tables on the main branch with compatible key schemas and complete index coverage. At most 4096 index shards and 1 MiB of serialized bitmap per shard. FE collection sets a budget of one eighth of the query memory limit, capped at 64 MiB, with conservative bounds on serialized bytes and candidate row count. Coverage, budget, row-filtering, and column-masking checks can reject distributed evaluation. In `auto`, these errors trigger ordinary data planning without Global Index pruning. In `distributed`, they are returned to the caller. Query cancellation, an exhausted outer timeout, or a failed fallback scan stops planning.
+* **Limits**: Distributed evaluation applies to snapshot reads of data evolution tables on the main branch with compatible key schemas. By default, `distributed` rejects incomplete coverage during validation. At most 4096 index shards and 1 MiB of serialized bitmap per shard. FE collection sets a budget of one eighth of the query memory limit, capped at 64 MiB, with conservative bounds on serialized bytes and candidate row count. Coverage, budget, row-filtering, and column-masking checks can reject distributed evaluation. Unless `paimon_ann_indexed_only` applies, in `auto` these errors trigger ordinary data planning without Global Index pruning. In `distributed`, they are returned to the caller. Query cancellation, an exhausted outer timeout, or a failed fallback scan stops planning.
 * **Diagnostics**: External traces include `PaimonGlobalIndex.Mode`, `PaimonGlobalIndex.Evaluate`, `PaimonGlobalIndex.ValidateCoverage`, `PaimonGlobalIndex.Result` and `PaimonGlobalIndex.Fallback`. With metadata profiling enabled, native scanner profiles include index open, evaluation and serialization times, serialized bytes and filesystem I/O counters.
 
 ### paimon_reader_mode

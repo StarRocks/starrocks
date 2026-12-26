@@ -61,6 +61,7 @@ import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.QueryWarning;
 import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -101,7 +102,9 @@ import org.apache.paimon.catalog.DelegateCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.GlobalIndexResult;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.metrics.Gauge;
 import org.apache.paimon.metrics.Metric;
 import org.apache.paimon.operation.metrics.ScanMetrics;
@@ -128,6 +131,7 @@ import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.PartitionPathUtils;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.StringUtils;
 import org.apache.paimon.utils.TagManager;
@@ -1036,6 +1040,13 @@ public class PaimonMetadata implements ConnectorMetadata {
 
         boolean evaluateIndex = usesDistributedIndex && forScan && indexEnabled && DEFAULT_MAIN_BRANCH.equals(currentBranch)
                 && tvrVersionRange.start().isEmpty();
+        boolean annOnly = forScan && params instanceof PaimonScanRangeParams scan
+                && scan.getVectorSearchQuery() != null && caller != null
+                && caller.getSessionVariable().isPaimonAnnIndexedOnly();
+        if (annOnly && !evaluateIndex) {
+            throw new StarRocksConnectorException("paimon_ann_indexed_only requires an enabled distributed ANN " +
+                    "scan on the main branch at a single snapshot");
+        }
         PaimonSplitsInfo splitsInfo;
         if (evaluateIndex) {
             // Scans that can attempt distributed indexing must plan their own splits.
@@ -1108,25 +1119,55 @@ public class PaimonMetadata implements ConnectorMetadata {
         List<Split> splits = null;
         RuntimeException indexFailure = null;
         CollectedIndex collectedIndex = null;
+        PaimonIndexCoverage coverage = null;
+        boolean annOnly = hasVectorSearchQuery && caller.getSessionVariable().isPaimonAnnIndexedOnly();
         if (evaluateIndex && paimonNativeTable instanceof FileStoreTable fileStore) {
             SimpleExecutor.checkInternalQueryState(caller);
             try {
-                collectedIndex = evaluateGlobalIndex(
-                        paimonTable, fileStore, (PaimonScanRangeParams) params, snapshotId, caller);
+                var scan = (PaimonScanRangeParams) params;
+                var policy = annOnly ? PaimonGlobalIndexPlanner.ScanPolicy.ANN_ONLY
+                        : mode == PaimonGlobalIndexMode.AUTO ? PaimonGlobalIndexPlanner.ScanPolicy.AUTO
+                        : PaimonGlobalIndexPlanner.ScanPolicy.COMPLETE;
+                var job = new PaimonGlobalIndexCollectJob(paimonTable, PaimonGlobalIndexRequest.resultBudget());
+                try (Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonGlobalIndex.Evaluate")) {
+                    var plan = PaimonGlobalIndexPlanner.plan(fileStore, snapshotId, scan.getVectorSearchQuery(),
+                            scan.getPredicate(), scan.getColumnNames(), () -> job.prepare(caller), policy);
+                    if (annOnly && (plan == null || (plan.metadata() != null && !plan.metadata().request().isAnn()))) {
+                        throw new StarRocksConnectorException("paimon_ann_indexed_only requires an ANN scan plan");
+                    }
+                    if (plan != null) {
+                        coverage = plan.coverage();
+                        if (plan.metadata() != null) {
+                            collectedIndex = job.collect(plan.metadata());
+                            if (annOnly && !collectedIndex.ann()) {
+                                throw new StarRocksConnectorException("paimon_ann_indexed_only requires ANN candidates");
+                            }
+                        } else if (!coverage.useOrdinaryScan()) {
+                            // Proven empty snapshot, or an indexed-only scan with no searchable segments.
+                            splits = List.of();
+                        }
+                    }
+                }
                 if (collectedIndex != null) {
                     SimpleExecutor.checkInternalQueryState(caller);
-                    splits = planDataSplits(readBuilder, paimonMetricRegistry, collectedIndex.result());
-                } else {
+                    splits = coverage != null && coverage.hybrid()
+                            ? planHybridSplits(readBuilder, paimonMetricRegistry, coverage, collectedIndex.result(), caller)
+                            : planDataSplits(readBuilder, paimonMetricRegistry, collectedIndex.result());
+                    if (annOnly && splits.stream().anyMatch(split -> !(split instanceof IndexedSplit))) {
+                        throw new StarRocksConnectorException("Paimon ANN row restriction was not applied");
+                    }
+                } else if (coverage == null) {
                     Tracers.record(EXTERNAL, "PaimonGlobalIndex.Result",
                             hasVectorSearchQuery ? "no eligible ANN snapshot" : "no supported indexed scalar predicate");
                 }
             } catch (RuntimeException e) {
-                if (mode != PaimonGlobalIndexMode.AUTO) {
+                if (mode != PaimonGlobalIndexMode.AUTO || annOnly) {
                     throw e;
                 }
                 if (caller.isStatementCancelled() || SimpleExecutor.remainingQueryTimeoutS(caller) <= 0) {
                     throw new StarRocksConnectorException("Paimon index evaluation cancelled or timed out", e);
                 }
+                splits = null;
                 indexFailure = e;
                 Tracers.record(EXTERNAL, "PaimonGlobalIndex.Fallback", String.valueOf(e.getMessage()));
                 LOG.debug("Paimon Global Index unavailable for {}.{}", paimonTable.getCatalogDBName(),
@@ -1135,11 +1176,14 @@ public class PaimonMetadata implements ConnectorMetadata {
         }
         boolean applied = splits != null;
         if (applied) {
-            Tracers.record(EXTERNAL, "PaimonGlobalIndex.Result", "applied");
-            if (collectedIndex.ann()) {
+            Tracers.record(EXTERNAL, "PaimonGlobalIndex.Result", collectedIndex == null ? "empty" : "applied");
+            if (collectedIndex != null && collectedIndex.ann()) {
                 Tracers.record(EXTERNAL, "PaimonGlobalIndex.ANN", "applied");
             }
         } else {
+            if (annOnly) {
+                throw new StarRocksConnectorException("paimon_ann_indexed_only cannot use an ordinary scan");
+            }
             if (indexFailure != null) {
                 paimonMetricRegistry = new PaimonMetricRegistry();
             }
@@ -1160,13 +1204,27 @@ public class PaimonMetadata implements ConnectorMetadata {
         if (evaluateIndex) {
             SimpleExecutor.checkInternalQueryState(caller);
             if (applied) {
-                planInfo = new PaimonGlobalIndexPlanInfo(mode, Result.APPLIED, null, collectedIndex.details());
+                planInfo = new PaimonGlobalIndexPlanInfo(mode, collectedIndex == null ? Result.EMPTY : Result.APPLIED,
+                        null, collectedIndex == null ? null : collectedIndex.details());
             } else if (indexFailure != null) {
                 Reason reason = collectedIndex == null
                         ? Reason.INDEX_EVALUATION_FAILED : Reason.INDEXED_SPLIT_PLANNING_FAILED;
                 planInfo = new PaimonGlobalIndexPlanInfo(mode, Result.FALLBACK, reason, null);
+            } else if (coverage != null) {
+                Reason reason = coverage.coveredRows() == 0 ? Reason.ZERO_COVERAGE : Reason.HYBRID_BUDGET_EXCEEDED;
+                planInfo = new PaimonGlobalIndexPlanInfo(mode, Result.FALLBACK, reason, null);
+                Tracers.record(EXTERNAL, "PaimonGlobalIndex.Fallback", reason.name());
             } else {
                 planInfo = new PaimonGlobalIndexPlanInfo(mode, Result.SKIPPED, Reason.NO_INDEX_REQUEST, null);
+            }
+            if (coverage != null) {
+                planInfo = planInfo.withCoverage(coverage);
+                Tracers.record(EXTERNAL, "PaimonGlobalIndex.Coverage", planInfo.coverage().explain());
+                if (annOnly && coverage.uncoveredRows() > 0) {
+                    caller.addWarning(new QueryWarning("Warning", "1105",
+                            "paimon_ann_indexed_only excluded " + coverage.uncoveredRows() + " row IDs from " +
+                                    paimonTable.getCatalogTableName() + " at snapshot " + snapshotId));
+                }
             }
         }
         splits = PaimonPartitionPredicates.pruneSplits(paimonNativeTable, splits, partitionResidual);
@@ -1175,15 +1233,28 @@ public class PaimonMetadata implements ConnectorMetadata {
         return new PaimonSplitsInfo(predicates, splits, paimonNativeTable, planInfo);
     }
 
-    private static CollectedIndex evaluateGlobalIndex(PaimonTable paimonTable, FileStoreTable fileStore,
-                                                      PaimonScanRangeParams params, long snapshotId,
-                                                      ConnectContext caller) {
-        try (Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonGlobalIndex.Evaluate")) {
-            var job = new PaimonGlobalIndexCollectJob(paimonTable, PaimonGlobalIndexRequest.resultBudget());
-            var metadata = PaimonGlobalIndexPlanner.plan(fileStore, snapshotId, params.getVectorSearchQuery(),
-                    params.getPredicate(), params.getColumnNames(), () -> job.prepare(caller));
-            return metadata == null ? null : job.collect(metadata);
+    private static List<Split> planHybridSplits(ReadBuilder builder, PaimonMetricRegistry metrics,
+                                                PaimonIndexCoverage coverage, GlobalIndexResult result,
+                                                ConnectContext caller) {
+        // DataEvolutionBatchScan's bitmap and range setters are mutually exclusive. Do not mutate
+        // the shared builder: a failed attachment must leave AUTO a clean ordinary scan.
+        if (!(builder.newScan() instanceof DataEvolutionBatchScan scan)) {
+            throw new StarRocksConnectorException("Paimon hybrid scan needs row-range support");
         }
+        List<Range> ranges = coverage.hybridRanges(result);
+        SimpleExecutor.checkInternalQueryState(caller);
+        List<Split> splits = scan.withRowRanges(ranges).withMetricRegistry(metrics).plan().splits();
+        long rangeCount = 0;
+        for (Split split : splits) {
+            SimpleExecutor.checkInternalQueryState(caller);
+            if (!(split instanceof IndexedSplit indexed)) {
+                throw new StarRocksConnectorException("Paimon hybrid row ranges were not applied");
+            }
+            rangeCount += indexed.rowRanges().size();
+            PaimonIndexCoverage.checkRangeBudget(rangeCount);
+        }
+        Tracers.record(EXTERNAL, "PaimonGlobalIndex.HybridRanges", String.valueOf(rangeCount));
+        return splits;
     }
 
     private static List<Split> planDataSplits(ReadBuilder readBuilder, PaimonMetricRegistry metricRegistry,

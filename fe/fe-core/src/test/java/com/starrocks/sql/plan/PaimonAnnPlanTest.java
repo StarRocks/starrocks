@@ -55,6 +55,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PaimonAnnPlanTest extends PlanTestBase {
@@ -85,7 +86,9 @@ class PaimonAnnPlanTest extends PlanTestBase {
         GlobalStateMgr.getCurrentState().getCatalogMgr().createCatalog("paimon", catalogName, "", Map.of(
                 "type", "paimon", "paimon.catalog.type", "filesystem", "paimon.catalog.warehouse", warehouse));
         String previousMode = connectContext.getSessionVariable().getPaimonGlobalIndexMode().modeName();
+        boolean previousIndexedOnly = connectContext.getSessionVariable().isPaimonAnnIndexedOnly();
         try {
+            connectContext.getSessionVariable().setPaimonAnnIndexedOnly(false);
             var scanParams = new AtomicReference<PaimonScanRangeParams>();
             new MockUp<MetadataMgr>() {
                 @Mock
@@ -178,13 +181,35 @@ class PaimonAnnPlanTest extends PlanTestBase {
             assertNull(scanParams.get().getVectorSearchQuery());
             assertTrue(plan.contains("approx_l2_distance") && plan.contains("top-n"), plan);
 
+            // The same SQL may not silently become a full scan under an explicit ANN-only request.
+            connectContext.getSessionVariable().setPaimonAnnIndexedOnly(true);
+            Exception unrewritten = assertThrows(Exception.class, () -> getFragmentPlan(constantExpression));
+            assertTrue(unrewritten.getMessage().contains("paimon_ann_indexed_only"), unrewritten.getMessage());
+            Exception secondary = assertThrows(Exception.class,
+                    () -> getFragmentPlan(select + "ORDER BY score, id LIMIT 3"));
+            assertTrue(secondary.getMessage().contains("paimon_ann_indexed_only"), secondary.getMessage());
+            for (String mode : List.of("off", "local")) {
+                connectContext.getSessionVariable().setPaimonGlobalIndexMode(mode);
+                Exception conflict = assertThrows(Exception.class,
+                        () -> getFragmentPlan(select + "ORDER BY score LIMIT 3"));
+                assertTrue(conflict.getMessage().contains("paimon_ann_indexed_only"), conflict.getMessage());
+                // Only projecting the distance is not an ANN search and must remain unaffected.
+                scanParams.set(null);
+                getFragmentPlan(select + "LIMIT 3");
+                assertNotNull(scanParams.get());
+                assertNull(scanParams.get().getVectorSearchQuery());
+            }
+            connectContext.getSessionVariable().setPaimonAnnIndexedOnly(false);
+
             // Exercise both SQL planners and metadata lookup, stopping before any BE is scheduled.
             var planned = new AtomicReference<PaimonGlobalIndexRequest>();
             var resolved = new AtomicReference<PaimonGlobalIndexRequest>();
             new MockUp<PaimonGlobalIndexPlanner>() {
                 @Mock
-                public Metadata plan(FileStoreTable table, long snapshotId, PaimonVectorSearchQuery vector,
-                                     ScalarOperator predicate, Map<Integer, String> columns, Runnable beforeCoverage) {
+                public PaimonGlobalIndexPlanner.ScanPlan plan(
+                        FileStoreTable table, long snapshotId, PaimonVectorSearchQuery vector,
+                        ScalarOperator predicate, Map<Integer, String> columns, Runnable beforeCoverage,
+                        PaimonGlobalIndexPlanner.ScanPolicy policy) {
                     if (vector == null) {
                         return null;
                     }
@@ -195,7 +220,8 @@ class PaimonAnnPlanTest extends PlanTestBase {
                     planned.set(request);
                     var binding = new TableBinding(table.location().toString(), snapshotId,
                             table.schema().id(), table.schema().timeMillis());
-                    return new Metadata(binding, request, List.of(new Shard(0, 0, 11, 100, List.of())));
+                    return new PaimonGlobalIndexPlanner.ScanPlan(
+                            new Metadata(binding, request, List.of(new Shard(0, 0, 11, 100, List.of()))), null);
                 }
             };
             new MockUp<PaimonGlobalIndexRequest>() {
@@ -210,8 +236,16 @@ class PaimonAnnPlanTest extends PlanTestBase {
             assertNotNull(planned.get());
             assertSame(planned.get(), resolved.get());
             assertTrue(plan.contains("approx_l2_distance") && plan.contains("top-n"), plan);
+            connectContext.getSessionVariable().setPaimonAnnIndexedOnly(true);
+            planned.set(null);
+            resolved.set(null);
+            // The supported shape passes the optimizer guard, but the injected index failure must not fall back.
+            assertThrows(Exception.class, () -> getFragmentPlan(select + "ORDER BY score LIMIT 7"));
+            assertNotNull(planned.get());
+            assertSame(planned.get(), resolved.get());
         } finally {
             connectContext.getSessionVariable().setPaimonGlobalIndexMode(previousMode);
+            connectContext.getSessionVariable().setPaimonAnnIndexedOnly(previousIndexedOnly);
             starRocksAssert.dropCatalog(catalogName);
         }
     }
