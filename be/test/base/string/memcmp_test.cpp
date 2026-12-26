@@ -244,6 +244,37 @@ TEST(MemcmpTest, PageBoundaryGuard) {
     munmap(map2, 2 * page_size);
 }
 
+// Complements PageBoundaryGuard: buffers start flush against a PROT_NONE page, proving memequal never reads
+// before p1/p2 (the overlapping tail load must be at (end - 16), never below the buffer start).
+TEST(MemcmpTest, MemequalLeadingPageBoundaryGuard) {
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    void* map1 = mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* map2 = mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, map1);
+    ASSERT_NE(MAP_FAILED, map2);
+    ASSERT_EQ(0, mprotect(map1, page_size, PROT_NONE));
+    ASSERT_EQ(0, mprotect(map2, page_size, PROT_NONE));
+
+    char* start1 = static_cast<char*>(map1) + page_size;
+    char* start2 = static_cast<char*>(map2) + page_size;
+
+    for (size_t len = 1; len <= 64; ++len) {
+        for (size_t i = 0; i < len; ++i) {
+            start1[i] = static_cast<char>((i * 37 + 11) & 0xFF);
+            start2[i] = start1[i];
+        }
+        EXPECT_TRUE(memequal(start1, len, start2, len)) << "len=" << len;
+        for (size_t pos = 0; pos < len; ++pos) {
+            start2[pos] ^= 0x01;
+            EXPECT_FALSE(memequal(start1, len, start2, len)) << "len=" << len << " pos=" << pos;
+            start2[pos] ^= 0x01;
+        }
+    }
+
+    munmap(map1, 2 * page_size);
+    munmap(map2, 2 * page_size);
+}
+
 TEST(MemcmpTest, MemequalSingleBitFlipAllPositionsAndLengths) {
     for (size_t len = 1; len <= 96; ++len) {
         std::vector<char> buf1(len);

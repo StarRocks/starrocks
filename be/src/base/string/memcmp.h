@@ -80,11 +80,14 @@ inline bool memequal(const char* p1, size_t size1, const char* p2, size_t size2)
     }
 
     if (size1 >= 16) {
-        const char* end1 = p1 + size1;
-        const char* end2 = p2 + size1;
+        // last1/last2 point at the final 16 bytes of each buffer (size1 >= 16, so they never precede p1/p2).
+        // Comparing against last1 instead of `p1 + 16 < end1` keeps every computed pointer inside
+        // [p1, p1 + size1], avoiding a pointer more than one-past-the-end when size1 % 16 != 0.
+        const char* last1 = p1 + size1 - 16;
+        const char* last2 = p2 + size1 - 16;
 #if defined(__SSE4_1__)
         __m128i zero16 = _mm_setzero_si128();
-        while (p1 + 16 < end1) {
+        while (p1 < last1) {
             if (!_mm_testc_si128(zero16, _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1)),
                                                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2))))) {
                 return false;
@@ -92,10 +95,10 @@ inline bool memequal(const char* p1, size_t size1, const char* p2, size_t size2)
             p1 += 16;
             p2 += 16;
         }
-        return _mm_testc_si128(zero16, _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(end1 - 16)),
-                                                     _mm_loadu_si128(reinterpret_cast<const __m128i*>(end2 - 16))));
+        return _mm_testc_si128(zero16, _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(last1)),
+                                                     _mm_loadu_si128(reinterpret_cast<const __m128i*>(last2))));
 #elif defined(__ARM_NEON) && defined(__aarch64__)
-        while (p1 + 16 < end1) {
+        while (p1 < last1) {
             uint8x16_t v1 = vld1q_u8(reinterpret_cast<const uint8_t*>(p1));
             uint8x16_t v2 = vld1q_u8(reinterpret_cast<const uint8_t*>(p2));
             if (vmaxvq_u32(vreinterpretq_u32_u8(veorq_u8(v1, v2))) != 0) {
@@ -104,8 +107,8 @@ inline bool memequal(const char* p1, size_t size1, const char* p2, size_t size2)
             p1 += 16;
             p2 += 16;
         }
-        uint8x16_t t1 = vld1q_u8(reinterpret_cast<const uint8_t*>(end1 - 16));
-        uint8x16_t t2 = vld1q_u8(reinterpret_cast<const uint8_t*>(end2 - 16));
+        uint8x16_t t1 = vld1q_u8(reinterpret_cast<const uint8_t*>(last1));
+        uint8x16_t t2 = vld1q_u8(reinterpret_cast<const uint8_t*>(last2));
         return vmaxvq_u32(vreinterpretq_u32_u8(veorq_u8(t1, t2))) == 0;
 #else
         return memcmp(p1, p2, size1) == 0;
