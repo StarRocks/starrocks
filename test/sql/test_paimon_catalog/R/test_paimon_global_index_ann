@@ -133,6 +133,24 @@ function: assert_paimon_global_index_trace("select id from paimon_ann_${uuid0}.p
 -- result:
 None
 -- !result
+[ORDER]select /*+ SET_VAR(paimon_ann_indexed_only=true) */ id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 3 offset 2;
+-- result:
+298	0
+297	0
+302	0
+-- !result
+function: assert_paimon_global_index_trace("select /*+ SET_VAR(paimon_ann_indexed_only=true) */ id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 3 offset 2", ["PaimonGlobalIndex.ANN: applied", "search_scope=ann_indexed_only"], ["PaimonGlobalIndex.Fallback", "PLAN NOT AVAILABLE"])
+-- result:
+None
+-- !result
+function: assert_query_error_contains("select /*+ SET_VAR(paimon_ann_indexed_only=true) */ id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([cos(0.0),cos(0.0),cos(0.0),cos(0.0)] AS ARRAY<FLOAT>)) limit 1", "paimon_ann_indexed_only")
+-- result:
+None
+-- !result
+[ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([cos(0.0),cos(0.0),cos(0.0),cos(0.0)] AS ARRAY<FLOAT>)) limit 1;
+-- result:
+1
+-- !result
 CLEANUP {
   set paimon_force_jni_reader = '${saved_paimon_force_jni_reader}';
   set paimon_reader_mode = '${saved_paimon_reader_mode}';

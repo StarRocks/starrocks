@@ -159,6 +159,31 @@ public class PaimonScanNodeTest {
     }
 
     @Test
+    public void testPlainExplainShowsExcludedAnnRows(@Mocked GlobalStateMgr globalStateMgr,
+                                                    @Mocked MetadataMgr metadataMgr, @Mocked PaimonTable table) {
+        var zero = new PaimonGlobalIndexPlanInfo(PaimonGlobalIndexMode.AUTO, Result.EMPTY, null, null,
+                new PaimonGlobalIndexPlanInfo.Coverage(42, "zero", true, false, 0, 17));
+        var files = createRemoteFiles(new PaimonSplitsInfo(List.of(), List.of(), null, zero));
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState().getMetadataMgr();
+                result = metadataMgr;
+                metadataMgr.getRemoteFiles(table, (GetRemoteFilesParams) any);
+                result = files;
+            }
+        };
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+        desc.setTable(table);
+        PaimonScanNode scan = new PaimonScanNode(new PlanNodeId(0), desc, "PaimonScanNode");
+        scan.setupScanRangeLocations(desc, null, -1);
+        String plain = scan.getExplainString("", "  ", TExplainLevel.NORMAL);
+        Assertions.assertTrue(plain.contains("path=empty, result=empty"), plain);
+        Assertions.assertTrue(plain.contains("coverage=zero, search_scope=ann_indexed_only"), plain);
+        Assertions.assertTrue(plain.contains("excluded_row_ids=17, incomplete=true"), plain);
+        Assertions.assertTrue(scan.getVerboseExplain("", "  ").contains("snapshot_id=42"));
+    }
+
+    @Test
     public void testExplainGlobalIndexDecisionsPerScan(@Mocked GlobalStateMgr globalStateMgr,
                                                       @Mocked MetadataMgr metadataMgr,
                                                       @Mocked PaimonTable table) {

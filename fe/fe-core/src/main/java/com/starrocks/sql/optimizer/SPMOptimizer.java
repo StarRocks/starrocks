@@ -48,6 +48,7 @@ import com.starrocks.sql.optimizer.rule.tree.PushDownDistinctAggregateRule;
 import com.starrocks.sql.optimizer.task.OptimizeGroupTask;
 import com.starrocks.sql.optimizer.task.TaskContext;
 import com.starrocks.sql.optimizer.task.TaskScheduler;
+import com.starrocks.sql.optimizer.validate.PaimonAnnIndexedOnlyGuard;
 
 import java.util.List;
 
@@ -64,6 +65,7 @@ public class SPMOptimizer extends Optimizer {
     public OptExpression optimize(OptExpression tree, PhysicalPropertySet requiredProperty,
                                   ColumnRefSet requiredColumns) {
 
+        PaimonAnnIndexedOnlyGuard annGuard = PaimonAnnIndexedOnlyGuard.capture(tree, context);
         context.setMemo(memo);
         context.setTaskScheduler(scheduler);
         context.setEnableJoinIsNullPredicateDerive(false);
@@ -76,7 +78,9 @@ public class SPMOptimizer extends Optimizer {
         memo.deriveAllGroupLogicalProperty();
         memoOptimize(memo, taskContext);
 
-        return extractBestPlan(requiredProperty, memo.getRootGroup());
+        OptExpression result = extractBestPlan(requiredProperty, memo.getRootGroup());
+        annGuard.validate(result);
+        return result;
     }
 
     /*

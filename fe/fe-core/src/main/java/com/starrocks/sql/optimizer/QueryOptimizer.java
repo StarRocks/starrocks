@@ -154,6 +154,7 @@ import com.starrocks.sql.optimizer.task.TaskScheduler;
 import com.starrocks.sql.optimizer.validate.AIFunctionPlacementValidator;
 import com.starrocks.sql.optimizer.validate.MVRewriteValidator;
 import com.starrocks.sql.optimizer.validate.OptExpressionValidator;
+import com.starrocks.sql.optimizer.validate.PaimonAnnIndexedOnlyGuard;
 import com.starrocks.sql.util.Util;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
@@ -206,6 +207,7 @@ public class QueryOptimizer extends Optimizer {
     public OptExpression optimize(OptExpression logicOperatorTree, PhysicalPropertySet requiredProperty,
                                   ColumnRefSet requiredColumns) {
         try {
+            PaimonAnnIndexedOnlyGuard annGuard = PaimonAnnIndexedOnlyGuard.capture(logicOperatorTree, context);
             // prepare for optimizer
             prepare(logicOperatorTree);
 
@@ -226,6 +228,7 @@ public class QueryOptimizer extends Optimizer {
                     optimizeByRule(logicOperatorTree, requiredProperty, requiredColumns) :
                     optimizeByCost(context.getConnectContext(), logicOperatorTree, requiredProperty,
                             requiredColumns);
+            annGuard.validate(result);
             return result;
         } finally {
             // make sure clear caches in OptimizerContext
@@ -270,6 +273,9 @@ public class QueryOptimizer extends Optimizer {
         try (Timer ignored = Tracers.watchScope("RuleBaseOptimize")) {
             logicOperatorTree = rewriteAndValidatePlan(logicOperatorTree, rootTaskContext);
         }
+        // Equality pruning can turn ORDER BY fixed_key, distance into an ANN Top-N. Check the
+        // normalized targets as well as the original ones, even when vector pushdown was skipped.
+        var normalizedAnnGuard = PaimonAnnIndexedOnlyGuard.capture(logicOperatorTree, context);
 
         // the bounds only matter to the cost-based reorder that cbo_join_reorder_with_unknown_stats turns on
         if (context.getSessionVariable().isCboJoinReorderWithUnknownStats()) {
@@ -341,6 +347,7 @@ public class QueryOptimizer extends Optimizer {
         mvScan.stream().map(scan -> ((MaterializedView) scan.getTable()).getDbId()).forEach(currentSqlDbIds::add);
 
         try (Timer ignored = Tracers.watchScope("PlanValidate")) {
+            normalizedAnnGuard.validate(finalPlan);
             AIFunctionPlacementValidator.validate(finalPlan);
             rootTaskContext.getPlanValidator().enableAllCheckers();
             // valid the final plan

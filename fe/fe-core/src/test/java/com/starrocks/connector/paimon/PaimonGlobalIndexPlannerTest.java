@@ -148,7 +148,7 @@ class PaimonGlobalIndexPlannerTest {
         FileStoreTable table = table();
         assertNull(PaimonGlobalIndexPlanner.plan(table, 1, null, equal(PART), COLUMNS, () -> {
             throw new AssertionError("An ineligible lookup must not start an internal query");
-        }));
+        }, PaimonGlobalIndexPlanner.ScanPolicy.COMPLETE));
         assertNoDiscovery(table);
     }
 

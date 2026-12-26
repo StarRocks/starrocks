@@ -520,6 +520,17 @@ public class PaimonScanNode extends ScanNode {
         output.append(prefix).append("Paimon Global Index: mode=").append(globalIndexPlanInfo.mode().modeName())
                 .append(", path=").append(globalIndexPlanInfo.result().path())
                 .append(", result=").append(globalIndexPlanInfo.result().name().toLowerCase(Locale.ROOT)).append("\n");
+        var coverage = globalIndexPlanInfo.coverage();
+        if (coverage != null) {
+            output.append(prefix).append("  ").append(coverage.explain());
+            if (coverage.indexedOnly() && coverage.uncovered() > 0) {
+                output.append(", incomplete=true");
+            }
+            output.append("\n");
+            if (globalIndexPlanInfo.details() == null && detailLevel == VERBOSE) {
+                output.append(prefix).append("  snapshot_id=").append(coverage.snapshotId()).append("\n");
+            }
+        }
         // COSTS uses the verbose node detail path.
         if (detailLevel != VERBOSE) {
             return;
