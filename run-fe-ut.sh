@@ -62,6 +62,7 @@ COVERAGE=0
 DUMPCASE=0
 ENABLE_PROFILER=0
 PARALLEL=${FE_UT_PARALLEL:-4}
+FE_TRIAL_EXPLICIT_J=0
 
 # Prefer GNU getopt when available. Fall back to a manual parser on macOS/BSD.
 USE_GNU_GETOPT=0
@@ -101,7 +102,7 @@ if [ ${USE_GNU_GETOPT} -eq 1 ]; then
             --dry-run) DRY_RUN=1 ; shift ;;
             --enable-profiler) ENABLE_PROFILER=$2; shift 2;;
             --help) HELP=1 ; shift ;;
-            -j) PARALLEL=$2; shift 2 ;;
+            -j) FE_TRIAL_EXPLICIT_J=1; PARALLEL=$2; shift 2 ;;
             --) shift ;  break ;;
             *) echo "Internal error" ; exit 1 ;;
         esac
@@ -125,7 +126,7 @@ else
             --help) HELP=1 ; shift ;;
             -j)
                 if [ -z "$2" ]; then usage; fi
-                PARALLEL=$2; shift 2 ;;
+                FE_TRIAL_EXPLICIT_J=1; PARALLEL=$2; shift 2 ;;
             --) shift ; break ;;
             -*) usage ;;
             *) break ;;
@@ -159,11 +160,18 @@ fe_ut_group() {
     while IFS=: read -r id controllers path; do
         [[ $path == /* && $path != *..* ]] || continue
         [[ $controllers == "$1" || ( -n $1 && ,$controllers, == *,"$1",* ) ]] || continue
-        dir="$base$path"
-        if grep -qx "$$" "$dir/cgroup.procs" 2>/dev/null; then
-            printf '%s' "$dir"
-            return
-        fi
+        # A subtree mount may hide leading components of the membership path.
+        # Require this PID at the selected leaf, never assume a host-wide total.
+        while [[ $path == /* && $path != / ]]; do
+            dir="$base$path"
+            if grep -qx "$$" "$dir/cgroup.procs" 2>/dev/null; then
+                printf '%s' "$dir"
+                return
+            fi
+            path=${path#/}
+            [[ $path == */* ]] || break
+            path="/${path#*/}"
+        done
     done < "/proc/$$/cgroup"
     return 1
 }
@@ -220,11 +228,11 @@ fe_ut_finish() {
     exit "$rc"
 }
 
-if [[ -n ${OSS_UT_REPORT_PATH:-} && ${FE_UT_PARALLEL:-} == 18 && $PARALLEL == 18 &&
+if [[ -n ${OSS_UT_REPORT_PATH:-} && ${FE_UT_PARALLEL:-} == 18 && $PARALLEL == 18 && $FE_TRIAL_EXPLICIT_J == 0 &&
       -n $FILTER_TEST && $DRY_RUN == 0 && $RUN_SPECIFIED_TEST == 0 && $COVERAGE == 0 && $DUMPCASE == 0 ]]; then
-    PARALLEL=18
+    PARALLEL=32
     export FE_UT_PARALLEL=$PARALLEL
-    fe_ut_heap=3072
+    fe_ut_heap=1536
     fe_ut_pom="$STARROCKS_HOME/fe/fe-core/pom.xml"
     fe_ut_saved_pom=""
     # Check the unique heap option after dispatcher's normal substitution.
