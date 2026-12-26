@@ -60,4 +60,11 @@ Status HyBirdBlockManager::release_block(BlockPtr block) {
     }
     return _local_block_manager->release_block(std::move(block));
 }
+
+Status HyBirdBlockManager::release_affinity_group(const BlockAffinityGroup affinity_group) {
+    Status local_st = _local_block_manager->release_affinity_group(affinity_group);
+    Status remote_st = _remote_block_manager->release_affinity_group(affinity_group);
+    RETURN_IF_ERROR(local_st);
+    return remote_st;
+}
 } // namespace starrocks::spill
