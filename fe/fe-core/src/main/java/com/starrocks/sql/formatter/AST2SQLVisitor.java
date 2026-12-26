@@ -49,6 +49,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.MapExpr;
 import com.starrocks.sql.ast.expression.Parameter;
 import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.sql.ast.expression.VarBinaryLiteral;
 import com.starrocks.type.MapType;
 import com.starrocks.type.Type;
 import org.apache.commons.collections4.CollectionUtils;
@@ -726,6 +727,17 @@ public class AST2SQLVisitor extends AST2StringVisitor {
             return sql;
         }
         return (node.getType().isDatetime() ? "DATETIME " : "DATE ") + sql;
+    }
+
+    /**
+     * Writes a binary literal as X'...'. Without the prefix the hex digits read back as a string literal, so a view
+     * comparing against X'6161' (the bytes 'aa') would compare against the four bytes of '6161' once its definition is
+     * parsed again. The digests print the literal as ?.
+     */
+    @Override
+    public String visitVarBinaryLiteral(VarBinaryLiteral node, Void context) {
+        String sql = visitLiteral(node, context);
+        return "?".equals(sql) ? sql : "X'" + node.getStringValue() + "'";
     }
 
     @Override
