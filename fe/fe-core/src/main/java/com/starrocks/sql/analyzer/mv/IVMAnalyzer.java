@@ -51,6 +51,7 @@ import com.starrocks.sql.ast.expression.ExprSubstitutionMap;
 import com.starrocks.sql.ast.expression.ExprSubstitutionVisitor;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.ExprUtils;
+import com.starrocks.sql.ast.expression.FieldReference;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.IsNullPredicate;
@@ -424,6 +425,7 @@ public class IVMAnalyzer {
         // share the QUERY_COMPUTED path with a matching __ROW_ID__ join key. Re-analysis re-derives
         // isDistinct from the SelectList and groupBy from the GroupByClause, so set both at the source.
         if (selectRelation.isDistinct() && CollectionUtils.isEmpty(groupByExprs)) {
+            expandStarItems(selectRelation);
             List<Expr> distinctKeys = normalizeGroupKeys(selectRelation.getOutputExpression());
             // normalizeGroupKeys keeps a lone constant only when every output is constant
             // (SELECT DISTINCT 1) -- that has no real grouping key, so leave it to the gate below
@@ -553,6 +555,31 @@ public class IVMAnalyzer {
             selectRelation.setGroupByClause(new GroupByClause(shiftedKeys, GroupByClause.GroupingType.GROUP_BY));
         }
         return true;
+    }
+
+    // The analyzer rejects a star next to GROUP BY. List its columns under the names the stored definition prints for
+    // them, so that CREATE and refresh rewrite the same query.
+    private static void expandStarItems(SelectRelation selectRelation) {
+        SelectList selectList = selectRelation.getSelectList();
+        if (selectList.getItems().stream().noneMatch(SelectListItem::isStar)) {
+            return;
+        }
+        List<Field> outputFields = selectRelation.getRelationFields().getAllFields();
+        List<SelectListItem> items = new ArrayList<>(outputFields.size());
+        List<Expr> outputs = new ArrayList<>(outputFields.size());
+        for (int i = 0; i < outputFields.size(); i++) {
+            Field field = outputFields.get(i);
+            Expr output = selectRelation.getOutputExpression().get(i);
+            if (output instanceof FieldReference) {
+                SlotRef column = new SlotRef(field.getRelationAlias(), field.getName());
+                column.setType(output.getType());
+                output = column;
+            }
+            items.add(new SelectListItem(output, field.getName()));
+            outputs.add(output);
+        }
+        selectList.setItems(items);
+        selectRelation.setOutputExpr(outputs);
     }
 
     private Expr substituteWithMap(Expr expr, ExprSubstitutionMap substitutionMap) {
