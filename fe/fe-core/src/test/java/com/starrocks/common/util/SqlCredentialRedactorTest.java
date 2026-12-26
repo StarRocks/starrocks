@@ -18,13 +18,10 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-<<<<<<< HEAD
-=======
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
->>>>>>> 556e1a47c4e... [Enhancement][RB-3004] Reduce FE CPU cost of SQL credential redaction and vector literal parsing (#74918)
 public class SqlCredentialRedactorTest {
 
     @Test
@@ -196,8 +193,6 @@ public class SqlCredentialRedactorTest {
                 "ALTER USER u IDENTIFIED\n  WITH mysql_native_password BY 'x'"));
         Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction(
                 "SET\n PASSWORD FOR u = PASSWORD('p')"));
-<<<<<<< HEAD
-=======
         Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction(
                 "CREATE EXTERNAL CATALOG sr PROPERTIES(\"starrocks.password\"=\"secret\")"));
     }
@@ -246,7 +241,6 @@ public class SqlCredentialRedactorTest {
         Assertions.assertFalse(printable.contains("plain_secret"));
         Assertions.assertTrue(printable.contains("\"starrocks.password\" = \"***\""));
         Assertions.assertTrue(printable.contains("\"starrocks.user\" = \"root\""));
->>>>>>> 556e1a47c4e... [Enhancement][RB-3004] Reduce FE CPU cost of SQL credential redaction and vector literal parsing (#74918)
     }
 
     @Test
