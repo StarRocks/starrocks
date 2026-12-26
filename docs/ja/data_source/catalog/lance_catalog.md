@@ -14,7 +14,7 @@ Lance catalog を使用すると、既存の Lance データセットを SQL で
 
 ## Catalog の作成
 
-既存の Lance データセットを含むディレクトリを Warehouse として指定し、Directory Catalog を構成します。Connector は Warehouse 直下のデータセットを検出し、列の null 許容属性を含むスキーマを Lance 形式から読み取ります。例えば、次の Warehouse 内の `vectors.lance` はテーブル `vectors` に対応します。
+既存の Lance データセットを含むディレクトリを Warehouse として指定し、Directory Catalog を構成します。Connector は Warehouse 直下とサブディレクトリ内のデータセットを検出し、列の null 許容属性を含むスキーマを Lance から読み取ります。次の例では、Warehouse 直下の `vectors.lance` はテーブル `datasets.vectors` に対応します。
 
 ```sql
 CREATE EXTERNAL CATALOG lance_data
@@ -34,15 +34,56 @@ SELECT id FROM lance_data.datasets.vectors WHERE id > 10 LIMIT 20;
 
 | プロパティ | 説明 |
 | --- | --- |
-| `lance.catalog.type` | Catalog の実装。デフォルトは `directory` です。`rest` は将来の対応用に予約されており、現在は拒否されます。 |
+| `lance.catalog.type` | Catalog の実装。デフォルトは `directory` です。Lance Namespace REST サービスを使用するには `rest` を指定します。 |
 | `lance.catalog.warehouse` | 必須。Lance データセットを含むローカル絶対パスまたはオブジェクトストレージ URI。 |
-| `lance.namespace.root_database` | Warehouse のルートに対応する SQL データベース名。デフォルトは `default` です。サブディレクトリではなくエイリアスです。 |
+| `lance.namespace.root_database` | Warehouse 直下のデータセットが属する SQL データベースのエイリアス。デフォルトは `default` です。 |
+| `lance.namespace.max_depth` | Warehouse のルートを基準とした Namespace の最大階層数。デフォルトは `32`、範囲は `1`～`128` です。 |
+| `lance.namespace.max_count` | Warehouse のルートを除く、検出対象の Namespace 数の上限。デフォルトは `10000`、範囲は `1`～`100000` です。 |
 
-`table.<name>.uri`、`table.<name>.schema`、従来の `database` プロパティはサポートされません。この Directory 実装では、ネストされた Namespace は公開されません。Connector は既存のデータセットを一覧表示し、Namespace Manifest の作成や更新は行いません。
+`table.<name>.uri`、`table.<name>.schema`、従来の `database` プロパティはサポートされません。Connector は既存のデータセットを一覧表示し、Namespace Manifest の作成や更新は行いません。
 
 一時的な S3 認証情報を使用する場合は、`aws.s3.session_token` も設定します。S3 互換エンドポイントには `aws.s3.endpoint`、`aws.s3.enable_path_style_access`、`aws.s3.enable_ssl` を使用します。
 
 FE と BE の両方でネイティブ認証情報チェーンを使用するには、`aws.s3.use_aws_sdk_default_behavior = true` を設定します。Catalog に明示的に設定する STS ロール引き受け、`aws.s3.use_instance_profile`、`aws.s3.use_web_identity_token_file` はサポートされず、明示的なエラーになります。
+
+## ネストされた Namespace のクエリ
+
+StarRocks は Warehouse のルートから各階層のディレクトリ名を `$` で連結し、Namespace に対応する SQL データベース名として使用します。例えば、`team/project/events.lance` はデータベース `team$project` のテーブル `events` に対応します。SQL ではデータベース名をバッククォートで囲みます。
+
+```sql
+SHOW DATABASES FROM lance_data;
+SHOW TABLES FROM lance_data.`team$project`;
+SELECT * FROM lance_data.`team$project`.events LIMIT 10;
+```
+
+StarRocks は各ディレクトリ名を UTF-8 でパーセントエンコードし、ASCII 英数字と `-._~` はそのまま保持します。そのため、`team$project` という名前の単一のディレクトリはデータベース `team%24project` に対応します。`SHOW DATABASES` が返す名前を使用してください。
+
+Namespace の検出時、Connector はディレクトリへのシンボリックリンクをスキップし、`.lance` データセットの内部は探索しません。エンコード後のデータベース名は最大 256 文字です。上限を超えた場合、Namespace 名が大文字と小文字の違いだけで区別される場合、またはルートデータベースの別名と競合する場合はエラーになります。
+
+## Lance Namespace REST Catalog の使用
+
+信頼できる Lance Namespace サービスの HTTP または HTTPS ベース URI を `lance.rest.uri` に指定します。オプションの `lance.rest.token` には `Bearer ` プレフィックスを除いたトークンを指定します。トークンの使用には HTTPS が必要です。FE はこのトークンを Namespace サービスへのリクエストにのみ使用します。FE とワーカーノードには別途ストレージへのアクセスを設定してください。
+
+```sql
+CREATE EXTERNAL CATALOG lance_rest
+PROPERTIES (
+    "type" = "lance",
+    "lance.catalog.type" = "rest",
+    "lance.rest.uri" = "https://namespace.example.org",
+    "lance.rest.token" = "<bearer-token>",
+    "lance.namespace.root" = "tenant",
+    "lance.catalog.warehouse" = "s3://example-bucket/datasets/",
+    "aws.s3.use_aws_sdk_default_behavior" = "true"
+);
+
+SHOW DATABASES FROM lance_rest;
+SHOW TABLES FROM lance_rest.`team$project`;
+SELECT * FROM lance_rest.`team$project`.events LIMIT 10;
+```
+
+`lance.namespace.root` で起点となる Namespace を指定し、階層を `$` で区切ります。省略するとサービスのルートが使用されます。この例では `tenant/team/project` は SQL データベース `team$project` に対応します。ルートデータベースの別名と検出上限は選択した Namespace を基準に適用されます。REST の区切り文字 `$` を含む名前はサポートされません。
+
+サービスは Namespace 一覧、テーブル一覧、およびテーブルの詳細情報を提供する必要があります。データセットは `lance.catalog.warehouse` の配下に配置します。宣言のみのテーブル、サービスがバージョンを管理するテーブル、ストレージオプションを含む応答は拒否されます。サービスがバージョンを返した場合はそのバージョンを使用し、省略した場合はスキーマの読み取り時にバージョンを固定します。
 
 ## Azure Data Lake Storage Gen2
 

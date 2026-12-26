@@ -14,7 +14,7 @@ A Lance catalog lets you query existing Lance datasets with SQL. It is read-only
 
 ## Create a catalog
 
-Configure a directory catalog with the warehouse containing your existing Lance datasets. The connector discovers datasets directly under the warehouse and reads each schema from the Lance format, including column nullability. For example, `vectors.lance` under the following warehouse becomes the table `vectors`:
+Configure a directory catalog with the warehouse containing your existing Lance datasets. The connector discovers datasets at the warehouse root and in subdirectories. It reads each schema from Lance, including column nullability. In this example, `vectors.lance` at the warehouse root maps to the table `datasets.vectors`.
 
 ```sql
 CREATE EXTERNAL CATALOG lance_data
@@ -34,15 +34,56 @@ SELECT id FROM lance_data.datasets.vectors WHERE id > 10 LIMIT 20;
 
 | Property | Description |
 | --- | --- |
-| `lance.catalog.type` | Catalog implementation. Defaults to `directory`. `rest` is reserved for future support and is currently rejected. |
+| `lance.catalog.type` | Catalog implementation. Defaults to `directory`. Set `rest` to use a Lance Namespace REST service. |
 | `lance.catalog.warehouse` | Required absolute local path or object storage URI containing the Lance datasets. |
-| `lance.namespace.root_database` | SQL database name for the warehouse root. Defaults to `default`. This is an alias, not a subdirectory. |
+| `lance.namespace.root_database` | SQL database alias for datasets at the warehouse root. Defaults to `default`. |
+| `lance.namespace.max_depth` | Maximum namespace depth relative to the warehouse root. Defaults to `32` and accepts integers from `1` to `128`. |
+| `lance.namespace.max_count` | Maximum number of namespaces to discover, excluding the warehouse root. Defaults to `10000` and accepts integers from `1` to `100000`. |
 
-`table.<name>.uri`, `table.<name>.schema`, and the old `database` property are not supported. Nested namespaces are not exposed in this directory implementation. The connector lists existing datasets without creating or updating a namespace manifest.
+`table.<name>.uri`, `table.<name>.schema`, and the old `database` property are not supported. The connector lists existing datasets without creating or updating a namespace manifest.
 
 For temporary S3 credentials, also set `aws.s3.session_token`. S3-compatible endpoints use `aws.s3.endpoint`, `aws.s3.enable_path_style_access`, and `aws.s3.enable_ssl`.
 
 For the native credential chain on both FE and BE, use `aws.s3.use_aws_sdk_default_behavior = true`. Explicit catalog STS role assumptions, `aws.s3.use_instance_profile`, and `aws.s3.use_web_identity_token_file` are not supported and fail explicitly.
+
+## Query nested namespaces
+
+StarRocks maps each namespace to a SQL database by joining the directory names below the warehouse root with `$`. For example, `team/project/events.lance` maps to the table `events` in the database `team$project`. Enclose the database name in backticks.
+
+```sql
+SHOW DATABASES FROM lance_data;
+SHOW TABLES FROM lance_data.`team$project`;
+SELECT * FROM lance_data.`team$project`.events LIMIT 10;
+```
+
+StarRocks percent-encodes each directory name in UTF-8, leaving ASCII letters, digits, and `-._~` unchanged. A single directory named `team$project` therefore maps to `team%24project`. Use the name returned by `SHOW DATABASES`.
+
+Namespace discovery skips symbolic links and stops at `.lance` datasets. Encoded database names can contain up to 256 characters. Discovery fails if a limit is exceeded, if two namespace names differ only in case, or if a name conflicts with the root database alias.
+
+## Use a Lance Namespace REST catalog
+
+Set `lance.rest.uri` to the HTTP or HTTPS base URI of a trusted Lance Namespace service. The optional `lance.rest.token` is a bearer token without the `Bearer ` prefix and requires HTTPS. The FE uses it only for namespace requests. Configure storage access separately on the FE and workers.
+
+```sql
+CREATE EXTERNAL CATALOG lance_rest
+PROPERTIES (
+    "type" = "lance",
+    "lance.catalog.type" = "rest",
+    "lance.rest.uri" = "https://namespace.example.org",
+    "lance.rest.token" = "<bearer-token>",
+    "lance.namespace.root" = "tenant",
+    "lance.catalog.warehouse" = "s3://example-bucket/datasets/",
+    "aws.s3.use_aws_sdk_default_behavior" = "true"
+);
+
+SHOW DATABASES FROM lance_rest;
+SHOW TABLES FROM lance_rest.`team$project`;
+SELECT * FROM lance_rest.`team$project`.events LIMIT 10;
+```
+
+Use `lance.namespace.root` to select a subtree. Separate the components with `$`, or omit the property to use the service root. In this example, the namespace `tenant/team/project` maps to the SQL database `team$project`. The root database alias and discovery limits apply relative to the selected subtree. Names containing the REST delimiter `$` are unsupported.
+
+The service must support listing namespaces and tables and describing tables. Each dataset must reside under `lance.catalog.warehouse`. StarRocks rejects declared-only tables, service-managed versions and responses containing storage options. The reader uses the version returned by the service, or pins the dataset version when it reads the schema if the service omits the version.
 
 ## Azure Data Lake Storage Gen2
 
