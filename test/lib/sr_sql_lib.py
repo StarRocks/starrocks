@@ -1164,7 +1164,8 @@ class StarrocksSQLApiLib(object):
                 raise AssertionError("cannot read Paimon query profile")
             profile = "\n".join(str(value) for row in result["result"] for value in row)
             if not re.search(r"^\s*-\s*PaimonNativeReader:", profile, re.MULTILINE):
-                raise AssertionError("executed query has no PaimonNativeReader profile section")
+                raise AssertionError("executed query %s has no PaimonNativeReader profile section; profile:\n%s"
+                                     % (query_id, profile))
         finally:
             self.execute_sql("SET enable_profile = %s" % str(enabled).lower(), True)
             self.execute_sql("SET enable_async_profile = %s" % str(asynchronous).lower(), True)
