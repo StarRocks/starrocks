@@ -38,12 +38,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
-import java.io.File;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.Collections;
@@ -66,16 +63,13 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
     private static final String DB = "partitioned_db";
     private static final String TABLE = "t1";
 
-    @TempDir
-    public static File temp;
-
     private static Database hiveDb;
     private static Table hiveTable;
 
     @BeforeAll
     public static void beforeClass() throws Exception {
         PlanTestNoneDBBase.beforeClass();
-        ConnectorPlanTestBase.mockAllCatalogs(connectContext, newFolder(temp, "junit").toURI().toString());
+        ConnectorPlanTestBase.mockCatalog(connectContext, CATALOG);
         hiveDb = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, CATALOG, DB);
         hiveTable = connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, CATALOG, DB, TABLE);
     }
@@ -1389,13 +1383,5 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
                 sampledStats(100000, 1000, 10, 0));
 
         Assertions.assertEquals(1000, estimated.getColumnStatistic().getDistinctValuesCount(), 0.001);
-    }
-
-    private static File newFolder(File root, String... subDirs) throws IOException {
-        File result = new File(root, String.join("/", subDirs));
-        if (!result.mkdirs()) {
-            throw new IOException("Couldn't create folders " + root);
-        }
-        return result;
     }
 }
