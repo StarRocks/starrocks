@@ -454,4 +454,53 @@ TEST_F(RuntimeRangePrunerTest, update_has_null) {
     ASSERT_EQ(pred_size, 1);
     ASSERT_EQ(pred, "OR(0:AND(0:(columnId(0)>=11), 1:(columnId(0)<=15)), 1:(ColumnId(0) IS NULL))");
 }
+
+TEST_F(RuntimeRangePrunerTest, adaptive_backoff_and_recovery) {
+    SlotDescriptor slot(0, "c0", TYPE_INT_DESC);
+    std::vector<SlotDescriptor*> slot_descs{&slot};
+    ConnectorPredicateParser predicate_parser(&slot_descs);
+
+    ASSIGN_OR_ASSERT_FAIL(auto runtime_filter_desc, _gen_runtime_filter_desc());
+
+    UnarrivedRuntimeFilterList unarrivedRuntimeFilterList;
+    unarrivedRuntimeFilterList.add_unarrived_rf(runtime_filter_desc.get(), &slot, 1);
+    RuntimeScanRangePruner pruner(&predicate_parser, unarrivedRuntimeFilterList);
+
+    MinMaxRuntimeFilter<TYPE_INT> rf;
+    rf.insert(10);
+    rf.insert(100);
+    runtime_filter_desc->set_runtime_filter(&rf);
+
+    size_t invoke_count = 0;
+    bool next_effective = false;
+    auto updater = [&](auto /*vid*/, const PredicateList & /*predicates*/) -> StatusOr<bool> {
+        ++invoke_count;
+        return next_effective;
+    };
+
+    // Initial arrival triggers immediately; returning effective=false backs off threshold 4x (40960 -> 163840).
+    ASSERT_OK(pruner.update_range_if_arrived_with_feedback(nullptr, updater, false, 0));
+    ASSERT_EQ(invoke_count, 1);
+
+    // Version bumps, but 50000 <= 163840 -> skipped due to backoff.
+    rf.update_min_max<false>(90);
+    ASSERT_OK(pruner.update_range_if_arrived_with_feedback(nullptr, updater, false, 50000));
+    ASSERT_EQ(invoke_count, 1);
+
+    // Once rows_since_update exceeds 163840 -> invoked again; returning effective=true resets threshold to 40960.
+    next_effective = true;
+    ASSERT_OK(pruner.update_range_if_arrived_with_feedback(nullptr, updater, false, 170000));
+    ASSERT_EQ(invoke_count, 2);
+
+    // Next version bump after > 40960 rows triggers immediately because threshold recovered to baseline.
+    rf.update_min_max<false>(80);
+    ASSERT_OK(pruner.update_range_if_arrived_with_feedback(nullptr, updater, false, 220000));
+    ASSERT_EQ(invoke_count, 3);
+
+    // force=true always bypasses backoff even when rows_since_update == 0.
+    next_effective = false;
+    rf.update_min_max<false>(70);
+    ASSERT_OK(pruner.update_range_if_arrived_with_feedback(nullptr, updater, true, 220000));
+    ASSERT_EQ(invoke_count, 4);
+}
 } // namespace starrocks
