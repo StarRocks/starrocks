@@ -2319,8 +2319,9 @@ struct TStartCheckpointRequest {
     1: optional i64 epoch;
     2: optional i64 journal_id;
     3: optional bool is_global_state_mgr;
-    // Field 4 is free; field 5 is reserved (allocated separately for extensions).
-    // Next field after 4 must skip 5 and continue at 6.
+    // Take the checkpoint even if the node is doing the other kind of checkpoint.
+    4: optional bool ignore_node_busy;
+    // Field 5 is reserved (allocated separately for extensions). Next field must start at 6.
 }
 
 struct TStartCheckpointResponse {

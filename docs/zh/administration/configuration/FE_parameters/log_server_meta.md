@@ -1645,6 +1645,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 获取全局锁的超时时长。
 - 引入版本: -
 
+### `checkpoint_busy_wait_timeout_seconds`
+
+- 默认值: 3600
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: 一个 Checkpoint 等待正在执行另一类 Checkpoint 的 FE 的最长时间。FE 有两类 Checkpoint：FE 元数据（GlobalStateMgr）的 Checkpoint 和 StarMgr 的 Checkpoint。每类 Checkpoint 都要在内存中加载一份完整的元数据，因此同一个 FE 不会同时执行两类 Checkpoint。如果所有可以执行 Checkpoint 的 FE 都在执行另一类 Checkpoint，当前 Checkpoint 进入等待，在它被某个 FE 接收之前，Leader FE 不再发起新的另一类 Checkpoint。超过该时间后，Leader FE 不再错开两类 Checkpoint，同一个 FE 可以同时执行两类 Checkpoint。设置为 `0` 或负数时关闭该行为。无论该参数取值如何，如果尚未包含在镜像中的元数据日志条目相比开始等待时已经翻倍，并且条目数达到 `edit_log_roll_num` 的两倍，或者大小达到 `edit_log_roll_bytes` 的两倍（`edit_log_roll_bytes` 大于 0 时），Checkpoint 也会停止等待。
+- 引入版本: v26.4
+
 ### `checkpoint_only_on_leader`
 
 - 默认值: false

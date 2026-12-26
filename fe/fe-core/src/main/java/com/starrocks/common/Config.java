@@ -953,6 +953,18 @@ public class Config extends ConfigBase {
     public static boolean checkpoint_only_on_leader = false;
 
     /**
+     * An FE does not run the GlobalStateMgr checkpoint and the StarMgr checkpoint at the same time. A checkpoint
+     * that finds the FE busy with the other kind waits for it, and while it waits the leader starts no new
+     * checkpoint of the other kind. This is the longest time, in seconds, that a checkpoint waits. After that the
+     * leader sends it as it did before this limit existed, and an FE runs it together with the other kind.
+     * 0 or less turns the limit off. Whatever this value, a checkpoint stops waiting once the journals since the
+     * last image have doubled while it waited and are at least twice *edit_log_roll_num*, or twice
+     * *edit_log_roll_bytes* in size.
+     */
+    @ConfField(mutable = true)
+    public static long checkpoint_busy_wait_timeout_seconds = 3600;
+
+    /**
      * While an FE downloads a metadata image from another FE, it syncs the image file to disk each time this
      * many MB have been written, instead of only once when the download is complete. A single sync of a whole
      * image keeps the meta disk busy for as long as writing the image takes, and the BDB journal writes on the
