@@ -25,7 +25,6 @@ import com.starrocks.common.util.KafkaUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.CreateRoutineLoadStmt;
-import com.starrocks.system.BackendHbResponse;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.thrift.TKafkaRLTaskProgress;
 import com.starrocks.thrift.TLoadSourceType;
@@ -149,10 +148,9 @@ public class CoordinatedRoundModelTest {
     @BeforeEach
     public void setUp() {
         connectContext.setThreadLocalInfo();
-        for (ComputeNode node : GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackends()) {
-            node.setKafkaScanRangeSupported(true);
-        }
-        new MockUp<BackendHbResponse>() {
+        // The model assumes all nodes support Kafka scan ranges. Mock the getter instead of setting the flag on
+        // shared nodes because a heartbeat from a simulated backend can overwrite it.
+        new MockUp<ComputeNode>() {
             @Mock
             public boolean isKafkaScanRangeSupported() {
                 return true;
