@@ -78,7 +78,27 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 - Scalar values, dates, timestamps, and lists are supported by the reader. Dates and timestamps retain UTC semantics, including fractional values before the Unix epoch. Unsupported schema conversions fail the query instead of dropping rows.
 - The catalog is read-only. Local file URIs must be accessible at the same path on the FE and the BE selected for the scan.
 
-A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. Later queries discover fresh versions.
+## Read a version or tag
+
+Use `FOR VERSION AS OF` with a positive integer version or a case-sensitive tag. StarRocks reads both the schema and the data from the selected snapshot. For example, the following queries read version 3 and the version named by the tag `stable`.
+
+```sql
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 3;
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'stable';
+```
+
+Each query pins the latest version once per table and resolves each requested tag once. You can join different versions of the same table in one query. A missing tag or version fails the query. Timestamp and version range queries are unsupported.
+
+### Read a named branch
+
+Use `FOR VERSION AS OF 'branch:dev'` to read the latest snapshot on the `dev` branch. Append `@3` to select version 3 on that branch. The table name and its access controls stay the same.
+
+```sql
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'branch:dev';
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'branch:dev@3';
+```
+
+Branch names are case-sensitive. Lance tag names cannot contain `:`, and branch names cannot contain `@`. A missing branch or version fails the query. Each branch has its own version history, so the same version number can refer to different data on two branches.
 
 ## Deployment
 

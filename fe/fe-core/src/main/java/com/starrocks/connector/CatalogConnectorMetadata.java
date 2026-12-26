@@ -169,6 +169,11 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     }
 
     @Override
+    public Table getTableAtVersion(ConnectContext context, String dbName, String tblName, ConnectorTableVersion version) {
+        return metadataOfTable(dbName, tblName).getTableAtVersion(context, dbName, tblName, version);
+    }
+
+    @Override
     public String getTableComment(ConnectContext context, String dbName, String tblName) {
         return metadataOfTable(dbName, tblName).getTableComment(context, dbName, tblName);
     }

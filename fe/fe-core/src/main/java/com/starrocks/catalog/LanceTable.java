@@ -78,6 +78,11 @@ public class LanceTable extends Table {
         return getName();
     }
 
+    @Override
+    public boolean isTemporal() {
+        return true;
+    }
+
     public String getUri() {
         return uri;
     }

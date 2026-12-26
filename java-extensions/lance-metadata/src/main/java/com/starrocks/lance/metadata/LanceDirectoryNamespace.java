@@ -18,6 +18,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.lance.Dataset;
 import org.lance.ReadOptions;
+import org.lance.Ref;
 import org.lance.namespace.DirectoryNamespace;
 import org.lance.namespace.model.DescribeTableRequest;
 import org.lance.namespace.model.DescribeTableResponse;
@@ -57,6 +58,22 @@ public final class LanceDirectoryNamespace {
     }
 
     public static String describeTable(String warehouse, String options, String table) throws Exception {
+        return describeTable(warehouse, options, table, null, null);
+    }
+
+    public static String describeTable(String warehouse, String options, String table, String version, String tag)
+            throws Exception {
+        return describeSnapshot(warehouse, options, table, version, tag == null ? null : Ref.ofTag(tag));
+    }
+
+    public static String describeBranch(String warehouse, String options, String table, String branch, String version)
+            throws Exception {
+        Ref ref = version == null ? Ref.ofBranch(branch) : Ref.ofBranch(branch, Long.parseLong(version));
+        return describeSnapshot(warehouse, options, table, null, ref);
+    }
+
+    private static String describeSnapshot(String warehouse, String options, String table, String version, Ref ref)
+            throws Exception {
         try (DirectoryNamespace namespace = open(warehouse, options)) {
             DescribeTableResponse response = namespace.describeTable(
                     new DescribeTableRequest().id(List.of(table)));
@@ -65,12 +82,19 @@ public final class LanceDirectoryNamespace {
             }
             // Do not return credentials or SDK-specific objects to the FE class loader.
             Map<String, String> storage = JSON.readValue(options, new TypeReference<Map<String, String>>() {});
-            try (Dataset dataset = Dataset.open().uri(response.getLocation())
-                    .readOptions(new ReadOptions.Builder().setStorageOptions(storage).build()).build()) {
+            ReadOptions.Builder read = new ReadOptions.Builder().setStorageOptions(storage);
+            if (version != null) {
+                read.setVersion(Long.parseLong(version));
+            }
+            try (Dataset dataset = Dataset.open().uri(response.getLocation()).readOptions(read.build()).build();
+                    Dataset checkedOut = ref == null ? null : dataset.checkout(ref)) {
                 // Namespace JSON types omit details such as decimal precision. Read the persisted schema instead.
                 // getLanceSchema does not allocate Arrow C Data buffers in the FE.
-                return JSON.writeValueAsString(Map.of("location", response.getLocation(), "version", dataset.version(), "schema",
-                        JSON.readTree(dataset.getLanceSchema().asArrowSchema().toJson())));
+                Dataset selected = checkedOut == null ? dataset : checkedOut;
+                // Branches can have the same version number. Keep the SDK-resolved URI with its version.
+                String uri = checkedOut == null ? response.getLocation() : selected.uri();
+                return JSON.writeValueAsString(Map.of("location", uri, "version", selected.version(),
+                        "schema", JSON.readTree(selected.getLanceSchema().asArrowSchema().toJson())));
             }
         }
     }

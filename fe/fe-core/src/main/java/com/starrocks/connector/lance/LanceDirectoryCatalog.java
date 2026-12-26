@@ -75,6 +75,14 @@ class LanceDirectoryCatalog {
         return invoke("describeTable", warehouse, options, table);
     }
 
+    String describeTable(String warehouse, String options, String table, String version, String tag) {
+        return invoke("describeTable", warehouse, options, table, version, tag);
+    }
+
+    String describeBranch(String warehouse, String options, String table, String branch, String version) {
+        return invoke("describeBranch", warehouse, options, table, branch, version);
+    }
+
     private String invoke(String method, String... args) {
         ClassLoader previous = Thread.currentThread().getContextClassLoader();
         try {
