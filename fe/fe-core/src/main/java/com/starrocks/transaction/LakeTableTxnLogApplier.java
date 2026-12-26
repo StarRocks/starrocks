@@ -310,7 +310,15 @@ public class LakeTableTxnLogApplier implements TransactionLogApplier {
             warehouseManager.recordWarehouseInfoForTable(tableId, txnState.getComputeResource());
         }
 
-        if (!GlobalStateMgr.isCheckpointThread() && dictCollectedVersions.size() == validDictCacheColumns.size()) {
+        boolean dictVersionsReported = dictCollectedVersions.size() == validDictCacheColumns.size();
+        if (maxPartitionVersionTime != -1
+                && txnState.getSourceType() != TransactionState.LoadJobSourceType.LAKE_COMPACTION) {
+            // Keep only the dicts the load was checked against, which updateGlobalDict gives its version below.
+            // Compaction rewrites the data without adding values, so it keeps every dict.
+            IDictManager.getInstance().removeGlobalDictsNotValidatedBy(table,
+                    dictVersionsReported ? validDictCacheColumns : List.of());
+        }
+        if (!GlobalStateMgr.isCheckpointThread() && dictVersionsReported) {
             boolean hasContentIdentities = !dictContentIdentities.isEmpty();
             for (int i = 0; i < validDictCacheColumns.size(); i++) {
                 ColumnId columnName = validDictCacheColumns.get(i);
