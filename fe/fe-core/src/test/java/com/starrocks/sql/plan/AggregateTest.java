@@ -3081,6 +3081,24 @@ public class AggregateTest extends PlanTestBase {
             String actualMessage = exception.getMessage();
             Assertions.assertTrue(actualMessage.contains(expectedMessage));
         }
+        // LARGEINT values that do not fit in a BIGINT must not be truncated to their low 64 bits:
+        // 2^64 + 2 used to be accepted as 2.
+        for (String k : new String[] {"9223372036854775808", "18446744073709551617", "18446744073709551618"}) {
+            Exception exception = Assertions.assertThrows(SemanticException.class, () -> {
+                String sql = "select approx_top_k(L_LINENUMBER, " + k + ", 3) from lineitem";
+                getFragmentPlan(sql);
+            });
+            String expectedMessage = "The second parameter of APPROX_TOP_K must be a constant positive integer";
+            Assertions.assertTrue(exception.getMessage().contains(expectedMessage), exception.getMessage());
+        }
+        {
+            Exception exception = Assertions.assertThrows(SemanticException.class, () -> {
+                String sql = "select approx_top_k(L_LINENUMBER, 2, 18446744073709551619) from lineitem";
+                getFragmentPlan(sql);
+            });
+            String expectedMessage = "The third parameter of APPROX_TOP_K must be a constant positive integer";
+            Assertions.assertTrue(exception.getMessage().contains(expectedMessage), exception.getMessage());
+        }
     }
 
     @Test
