@@ -844,4 +844,68 @@ TEST_F(SIMDTest, count_zero_unaligned_tails_256b_blocks_and_contains_nonzero_bit
     }
 }
 
+TEST_F(SIMDTest, count_zero_deferred_rollover_and_unaligned_offsets) {
+    // 1. All-zero overflow stress across deferred 8-bit accumulator rollover boundaries:
+    //    255 * 64 = 16,320 bytes (1 block) and 2 * 16,320 = 32,640 bytes (2 blocks).
+    const std::vector<size_t> rollover_sizes = {
+            16319, 16320, 16321, 16351, 16352, 16383, 16384, 32639, 32640, 32641, 65535, 65536,
+    };
+    for (size_t n : rollover_sizes) {
+        std::vector<uint8_t> u8_zeros(n, 0);
+        std::vector<int8_t> i8_zeros(n, 0);
+        EXPECT_EQ(n, SIMD::count_zero(u8_zeros.data(), n)) << "u8 all-zero n=" << n;
+        EXPECT_EQ(n, SIMD::count_zero(i8_zeros.data(), n)) << "i8 all-zero n=" << n;
+        EXPECT_EQ(0u, SIMD::count_nonzero(u8_zeros.data(), n)) << "u8 all-zero nonzero n=" << n;
+
+        // Flip first, middle, and last byte to non-zero (including signed negative -1 and INT8_MIN).
+        u8_zeros[0] = 1;
+        u8_zeros[n / 2] = 0x80;
+        u8_zeros[n - 1] = 0xFF;
+        i8_zeros[0] = 1;
+        i8_zeros[n / 2] = INT8_MIN;
+        i8_zeros[n - 1] = -1;
+        EXPECT_EQ(n - 3, SIMD::count_zero(u8_zeros.data(), n)) << "u8 3-nonzero n=" << n;
+        EXPECT_EQ(n - 3, SIMD::count_zero(i8_zeros.data(), n)) << "i8 3-nonzero n=" << n;
+    }
+
+    // 2. Unaligned pointer offsets above 1 KiB across deferred-rollover boundaries.
+    std::mt19937_64 rng(0x51AD2026ULL);
+    std::vector<uint8_t> u8_buf(16500);
+    std::vector<int8_t> i8_buf(u8_buf.size());
+    for (size_t i = 0; i < u8_buf.size(); ++i) {
+        uint8_t v = (rng() % 3 == 0) ? 0 : static_cast<uint8_t>((rng() % 255) + 1);
+        u8_buf[i] = v;
+        i8_buf[i] = static_cast<int8_t>(v);
+    }
+    for (size_t off : {size_t(1), size_t(7), size_t(15), size_t(31)}) {
+        for (size_t n : {size_t(4095), size_t(4096), size_t(4097), size_t(16319), size_t(16320), size_t(16321),
+                         size_t(16351), size_t(16384)}) {
+            const size_t expected = std::count(u8_buf.begin() + off, u8_buf.begin() + off + n, static_cast<uint8_t>(0));
+            EXPECT_EQ(expected, SIMD::count_zero(u8_buf.data() + off, n)) << "u8 off=" << off << " n=" << n;
+            EXPECT_EQ(expected, SIMD::count_zero(i8_buf.data() + off, n)) << "i8 off=" << off << " n=" << n;
+        }
+    }
+
+    // 3. 32-bit unsigned & signed high-bit values across dispatch thresholds (0..66, 255..257, 4095..4097).
+    std::vector<uint32_t> u32_buf(4120);
+    std::vector<int32_t> i32_buf(u32_buf.size());
+    for (size_t i = 0; i < u32_buf.size(); ++i) {
+        uint32_t r = static_cast<uint32_t>(rng());
+        uint32_t v = (r % 3 == 0) ? 0u : ((r & 1u) ? 0x80000000u : (r | 1u));
+        u32_buf[i] = v;
+        i32_buf[i] = static_cast<int32_t>(v);
+    }
+    std::vector<size_t> u32_sizes = {255, 256, 257, 4095, 4096, 4097};
+    for (size_t n = 0; n <= 66; ++n) {
+        u32_sizes.push_back(n);
+    }
+    for (size_t off : {size_t(0), size_t(1), size_t(3), size_t(7)}) {
+        for (size_t n : u32_sizes) {
+            const size_t expected = std::count(u32_buf.begin() + off, u32_buf.begin() + off + n, 0u);
+            EXPECT_EQ(expected, SIMD::count_zero(u32_buf.data() + off, n)) << "u32 off=" << off << " n=" << n;
+            EXPECT_EQ(expected, SIMD::count_zero(i32_buf.data() + off, n)) << "i32 off=" << off << " n=" << n;
+        }
+    }
+}
+
 } // namespace starrocks
