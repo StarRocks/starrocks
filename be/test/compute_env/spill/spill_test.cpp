@@ -1129,6 +1129,98 @@ TEST_F(SpillTest, partitioned_spill_after_cancelled_flush_does_not_compact_again
     EXPECT_EQ(0, spiller->_writer->running_flush_tasks());
 }
 
+// Regression test: when 100% of rows in a splitting partition hash to the right child,
+// left->spill_output_stream remains nullptr and _split_input_partitions() must not dereference it.
+TEST_F(SpillTest, partitioned_skew_split_empty_child_does_not_crash) {
+    constexpr size_t kRowsPerChunk = 1024;
+    constexpr size_t kChunks = 8;
+    // All bits set -> every split level sends 100% of rows to the right child (left has 0 rows).
+    constexpr uint32_t kAllRightHash = 0xffffffffu;
+
+    SpilledOptions options(4);
+    options.mem_table_pool_size = 1;
+    options.spill_mem_table_bytes_size = 16 * 1024;
+    options.spill_type = spill::SpillFormaterType::SPILL_BY_COLUMN;
+    options.block_manager = dummy_block_mgr.get();
+    options.splittable = true;
+
+    auto spiller = spill::make_spilled_factory()->create(options);
+    spiller->set_metrics(metrics);
+    ASSERT_OK(spiller->prepare(&dummy_rt_st));
+
+    for (size_t i = 0; i < kChunks; ++i) {
+        auto chunk = std::make_shared<Chunk>();
+        auto col = Int64Column::create();
+        col->get_data().resize(kRowsPerChunk, static_cast<int64_t>(i));
+        chunk->append_column(std::move(col), 0);
+        chunk->append_column(spill::SpillHashColumn::create(kRowsPerChunk, kAllRightHash), -1);
+        ASSERT_OK(spiller->spill<SyncExecutor>(&dummy_rt_st, chunk, EmptyMemGuard{}));
+        ASSERT_OK(spiller->task_status());
+    }
+    ASSERT_OK(spiller->flush<SyncExecutor>(&dummy_rt_st, EmptyMemGuard{}));
+    ASSERT_OK(spiller->task_status());
+
+    std::vector<const SpillPartitionInfo*> partitions;
+    spiller->get_all_partitions(&partitions);
+    EXPECT_GT(partitions.size(), 4u) << "expected at least one partition split";
+    size_t total_rows = 0;
+    for (const auto* p : partitions) {
+        total_rows += p->num_rows;
+    }
+    EXPECT_EQ(kRowsPerChunk * kChunks, total_rows);
+}
+
+// Regression test: skew compaction shrinks a flushing partition's mem_table after
+// _choose_partitions_to_flush() has already reset partition->mem_size to 0; mem_size must
+// remain 0 instead of underflowing unsigned size_t to ~16 EiB.
+TEST_F(SpillTest, partitioned_skew_compaction_does_not_underflow_mem_size) {
+    constexpr size_t kRowsPerChunk = 1024;
+    constexpr uint32_t kHotHash = 7;
+
+    SpilledOptions options(4);
+    options.mem_table_pool_size = 1;
+    options.spill_mem_table_bytes_size = 8 * 1024;
+    options.spill_type = spill::SpillFormaterType::SPILL_BY_COLUMN;
+    options.block_manager = dummy_block_mgr.get();
+    options.splittable = false;
+
+    size_t compactions = 0;
+    options.skew_chunk_compactor = [&](std::vector<ChunkPtr>& chunks, const spill::SpillSkewChunkCompactContext&) {
+        ++compactions;
+        auto compacted = std::make_shared<Chunk>();
+        auto val = Int32Column::create();
+        val->get_data().resize(16, 42);
+        compacted->append_column(std::move(val), 0);
+        compacted->append_column(spill::SpillHashColumn::create(16, kHotHash), Chunk::HASH_AGG_SPILL_HASH_SLOT_ID);
+        chunks = {std::move(compacted)};
+        return Status::OK();
+    };
+
+    auto spiller = spill::make_spilled_factory()->create(options);
+    spiller->set_metrics(metrics);
+    ASSERT_OK(spiller->prepare(&dummy_rt_st));
+
+    for (int i = 0; i < 4; ++i) {
+        auto chunk = std::make_shared<Chunk>();
+        auto val = Int32Column::create();
+        val->get_data().resize(kRowsPerChunk, 42);
+        chunk->append_column(std::move(val), 0);
+        chunk->append_column(spill::SpillHashColumn::create(kRowsPerChunk, kHotHash),
+                             Chunk::HASH_AGG_SPILL_HASH_SLOT_ID);
+        ASSERT_OK(spiller->spill<SyncExecutor>(&dummy_rt_st, chunk, EmptyMemGuard{}));
+        ASSERT_OK(spiller->task_status());
+    }
+    ASSERT_OK(spiller->flush<SyncExecutor>(&dummy_rt_st, EmptyMemGuard{}));
+    ASSERT_OK(spiller->task_status());
+    ASSERT_GT(compactions, 0u);
+
+    std::vector<const SpillPartitionInfo*> partitions;
+    spiller->get_all_partitions(&partitions);
+    for (const auto* p : partitions) {
+        EXPECT_LE(p->mem_size, options.spill_mem_table_bytes_size) << "partition " << p->partition_id;
+    }
+}
+
 // Submit failure on the raw-writer flush choke point must fully compensate:
 // in-flight aggregate and per-writer counter back to zero, the mem-table back in
 // the pool, the error published, and both observer lists woken.
