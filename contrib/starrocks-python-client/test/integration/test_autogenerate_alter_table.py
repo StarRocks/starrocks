@@ -49,7 +49,7 @@ from starrocks.common.params import AlterTableEnablement, TableInfoKeyWithPrefix
 from starrocks.common.types import PartitionType, SystemRunMode
 from starrocks.engine.interfaces import ReflectedPartitionInfo
 from test.util import (
-    STATISTIC_AUTO_COLLECT_PROPERTY_NEEDS_4_0,
+    STATISTIC_AUTO_COLLECT_PROPERTY_MISSING,
     STATISTIC_COLLECT_PROPERTY_MISSING,
     normalize_sql,
 )
@@ -953,7 +953,7 @@ class EnableStatisticCollectOnFirstLoadIntegrationTest(fixtures.TestBase):
 
 
 class EnableStatisticAutoCollectIntegrationTest(fixtures.TestBase):
-    """End-to-end tests for the `enable_statistic_auto_collect` property (StarRocks 4.0+).
+    """End-to-end tests for the `enable_statistic_auto_collect` property (StarRocks 4.0.17+ and 4.1.7+).
 
     StarRocks only reports it when it is false (OlapTable.getProperties), so a table that has
     it true, set or by default, reflects without it. That must compare as true.
@@ -973,7 +973,7 @@ class EnableStatisticAutoCollectIntegrationTest(fixtures.TestBase):
     _setup_autogen_context = EnableStatisticCollectOnFirstLoadIntegrationTest._setup_autogen_context
     _ops_for = EnableStatisticCollectOnFirstLoadIntegrationTest._ops_for
 
-    @STATISTIC_AUTO_COLLECT_PROPERTY_NEEDS_4_0
+    @STATISTIC_AUTO_COLLECT_PROPERTY_MISSING
     @testing.combinations(
         ("set_true", "true", "true", None),
         ("default_true", None, "true", None),
