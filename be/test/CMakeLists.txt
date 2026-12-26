@@ -226,7 +226,6 @@ set(EXEC_FILES
         ./exprs/expr_test.cpp
         ./exprs/table_function/test_list_rowsets.cpp
         ./exprs/dict_expr_test.cpp
-<<<<<<< HEAD
         ./formats/csv/array_converter_test.cpp
         ./formats/csv/boolean_converter_test.cpp
         ./formats/csv/csv_file_writer_test.cpp
@@ -257,11 +256,7 @@ set(EXEC_FILES
         ./formats/avro/cpp/date_column_reader_test.cpp
         ./formats/avro/cpp/numeric_column_reader_test.cpp
         ./formats/avro/cpp/utils_test.cpp
-=======
-        ./exprs/dict_functions_test.cpp
-        ./exprs/gin_match_expr_test.cpp
         ./formats/orc/orc_compression_test.cpp
->>>>>>> e9e01be ([BugFix] Reset ORC compression state when suppressing PRESENT streams (#86498))
         ./formats/orc/orc_chunk_reader_test.cpp
         ./formats/orc/orc_column_reader_test.cpp
         ./formats/orc/orc_file_writer_test.cpp
