@@ -34,10 +34,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.io.File;
-import java.io.IOException;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -53,9 +50,6 @@ public class ExternalStatsDroppedPartitionCleanupTest extends PlanTestNoneDBBase
     private static final String DB = "partitioned_db";
     private static final String TABLE = "t1";
 
-    @TempDir
-    public static File temp;
-
     private static Database hiveDb;
     private static Table hiveTable;
 
@@ -70,7 +64,7 @@ public class ExternalStatsDroppedPartitionCleanupTest extends PlanTestNoneDBBase
     @BeforeAll
     public static void beforeClass() throws Exception {
         PlanTestNoneDBBase.beforeClass();
-        ConnectorPlanTestBase.mockAllCatalogs(connectContext, newFolder(temp, "junit").toURI().toString());
+        ConnectorPlanTestBase.mockCatalog(connectContext, CATALOG);
         hiveDb = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, CATALOG, DB);
         hiveTable = connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, CATALOG, DB, TABLE);
     }
@@ -90,15 +84,6 @@ public class ExternalStatsDroppedPartitionCleanupTest extends PlanTestNoneDBBase
         analyzeMgr.getExternalBasicStatsMetaMap().clear();
         analyzeMgr.getAnalyzeStatusMap().remove(RUNNING_ANALYZE_ID);
         analyzeMgr.resetExternalDroppedPartitionCleanupRound();
-    }
-
-    private static File newFolder(File root, String... subDirs) throws IOException {
-        String subFolder = String.join("/", subDirs);
-        File result = new File(root, subFolder);
-        if (!result.mkdirs()) {
-            throw new IOException("Couldn't create folders " + root);
-        }
-        return result;
     }
 
     private static List<String> columns() {
