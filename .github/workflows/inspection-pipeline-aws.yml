@@ -75,7 +75,8 @@ jobs:
     name: BUILD
     needs:
       - info
-    continue-on-error: true
+    # no continue-on-error, unlike inspection-pipeline.yml whose system tests run on whatever was built: nothing comes after this job,
+    # so a build that publishes no package must turn the run red. fail-fast: false keeps the other variants going
     strategy:
       fail-fast: false
       matrix:
