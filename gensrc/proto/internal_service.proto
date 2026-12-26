@@ -208,6 +208,12 @@ message PTabletWriterOpenRequest {
         // The destination table's enable_tablet_write_log property: its delta writers record their
         // writes in be_tablet_write_log even when the CN's enable_tablet_write_log config is off.
         optional bool enable_tablet_write_log = 300;
+        // See TOlapTableSink.adaptive_load_spill_merge.
+        message AdaptiveLoadSpillMerge {
+            optional int64 min_bytes = 1;
+            optional int32 tasks = 2;
+        }
+        optional AdaptiveLoadSpillMerge adaptive_load_spill_merge = 301;
     };
 
     required PUniqueId id = 1;
