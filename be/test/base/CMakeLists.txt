@@ -132,6 +132,7 @@ set(BASE_TEST_LINK_LIBS
     ${WL_END_GROUP}
 )
 
+list(APPEND BASE_TEST_FILES simd/gather_int16_test.cpp)
 add_library(starrocks_base_test_objs OBJECT ${BASE_TEST_FILES})
 target_link_libraries(starrocks_base_test_objs PRIVATE StarRocksPCH)
 set_target_properties(starrocks_base_test_objs PROPERTIES COMPILE_FLAGS "-fno-access-control")
