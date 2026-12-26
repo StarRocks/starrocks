@@ -51,6 +51,7 @@ import com.starrocks.sql.analyzer.MaterializedViewAnalyzer;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
 import com.starrocks.sql.analyzer.Scope;
+import com.starrocks.sql.analyzer.SelectAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprSubstitutionMap;
@@ -58,6 +59,7 @@ import com.starrocks.sql.ast.expression.ExprSubstitutionVisitor;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
+import com.starrocks.sql.ast.expression.MatchExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.common.PCell;
@@ -191,15 +193,68 @@ public class PartitionSelector {
     }
 
     /**
-     * Return filtered partition ids by whereExpr with extra input cells which are used for mv refresh.
+     * Validate partition retention condition without performing actual partition selection.
+     * This method only validates the expression syntax, semantic, and function restrictions
+     * without executing any backend queries. It is designed to be called under an existing
+     * WRITE lock to avoid deadlock when the actual partition selection would query
+     * information_schema.partitions_meta.
+     * See StarRocks issue #87686.
+     *
+     * @param context the connect context
+     * @param tableName the table name
+     * @param olapTable the table to validate
+     * @param whereExpr the retention condition expression
+     * @param isDropPartitionCondition true for recycling/dropping condition, false for retention condition
+     * @param partitionByExprMap optional map for adjusting partition expressions (used for MV)
+     * @throws SemanticException if validation fails
      */
-    private static List<Long> getPartitionIdsByExpr(ConnectContext context,
-                                                    TableName tableName,
-                                                    OlapTable olapTable,
-                                                    Expr whereExpr,
-                                                    boolean isDropPartitionCondition,
-                                                    Map<Long, PCell> inputCells,
-                                                    Map<Expr, Expr> partitionByExprMap) {
+    public static void validatePartitionRetentionCondition(ConnectContext context,
+                                                           TableName tableName,
+                                                           OlapTable olapTable,
+                                                           Expr whereExpr,
+                                                           boolean isDropPartitionCondition,
+                                                           Map<Expr, Expr> partitionByExprMap) {
+        // The partitions_meta fallback replaces partition slots with JSON casts, but MATCH requires a slot.
+        if (olapTable.getPartitionInfo().isListPartition() && whereExpr.contains(MatchExpr.class)) {
+            throw new SemanticException("MATCH is not supported in list partition retention conditions");
+        }
+        analyzePartitionRetentionCondition(context, olapTable, tableName, whereExpr, isDropPartitionCondition,
+                partitionByExprMap);
+    }
+
+    /**
+     * Internal result container for partition retention condition analysis.
+     * Contains all information needed for both validation and partition selection.
+     */
+    private static class PartitionAnalysisResult {
+        final ScalarOperator scalarOperator;
+        final Expr whereExpr;  // Original where expression (may be adjusted for MV)
+        final Map<Column, ColumnRefOperator> columnRefOperatorMap;
+        final Map<Expr, Integer> exprToColumnIdxes;
+
+        PartitionAnalysisResult(ScalarOperator scalarOperator,
+                                Expr whereExpr,
+                                Map<Column, ColumnRefOperator> columnRefOperatorMap,
+                                Map<Expr, Integer> exprToColumnIdxes) {
+            this.scalarOperator = scalarOperator;
+            this.whereExpr = whereExpr;
+            this.columnRefOperatorMap = columnRefOperatorMap;
+            this.exprToColumnIdxes = exprToColumnIdxes;
+        }
+    }
+
+    /**
+     * Analyze and validate partition retention condition, returning the parsed scalar operator
+     * and supporting data structures needed for both validation and partition selection.
+     * This shared logic avoids code duplication between validatePartitionRetentionCondition()
+     * and getPartitionIdsByExpr().
+     */
+    private static PartitionAnalysisResult analyzePartitionRetentionCondition(ConnectContext context,
+                                                                              OlapTable olapTable,
+                                                                              TableName tableName,
+                                                                              Expr whereExpr,
+                                                                              boolean isDropPartitionCondition,
+                                                                              Map<Expr, Expr> partitionByExprMap) {
         PartitionInfo partitionInfo = olapTable.getPartitionInfo();
         if (!partitionInfo.isPartitioned()) {
             throw new SemanticException(String.format("Partition condition `%s` is supported for a partitioned table",
@@ -210,6 +265,7 @@ public class PartitionSelector {
                         .map(col -> new Field(col.getName(), col.getType(), tableName, null))
                         .collect(Collectors.toList())));
         ExpressionAnalyzer.analyzeExpression(whereExpr, new AnalyzeState(), scope, context);
+        whereExpr = SelectAnalyzer.validateWherePredicate(whereExpr, context);
 
         // replace partitionByExpr with partition slotRef if partitionByExprMap is not empty.
         if (olapTable.isMaterializedView() && CollectionUtils.sizeIsEmpty(partitionByExprMap)) {
@@ -272,12 +328,12 @@ public class PartitionSelector {
         String partitionExpressions = Joiner.on("/").join(partitionDefinedQueries);
         if (scalarOperator == null) {
             throw new SemanticException(String.format("Failed to parse the partition condition:%s, please use " +
-                            "table's partition expressions directly: %s", ExprToSql.toSql(whereExpr), partitionExpressions));
+                    "table's partition expressions directly: %s", ExprToSql.toSql(whereExpr), partitionExpressions));
         }
         // validate scalar operator
         validateRetentionConditionPredicate(olapTable, scalarOperator);
 
-        LOG.debug("Get partition ids by where expression: {}", scalarOperator.toString());
+        LOG.debug("Validate partition retention condition: {}", scalarOperator);
 
         // Deduce a predicate on a generated partition column from one on its source column. The
         // deduction only widens: c1 < '2024-01-02 00:00:00' deduces c2 <= '2024-01-02' for
@@ -295,23 +351,52 @@ public class PartitionSelector {
             LOG.debug("Failed to deduce generated column expr to partition slotRef: " + e.getMessage());
         }
 
-        LOG.debug("Get partition ids by where expression after deduce: {}", scalarOperator.toString());
+        LOG.debug("Validate partition retention condition after deduce: {}", scalarOperator);
 
         List<ColumnRefOperator> usedPartitionColumnRefs = Lists.newArrayList();
         scalarOperator.getColumnRefs(usedPartitionColumnRefs);
         if (CollectionUtils.isEmpty(usedPartitionColumnRefs)) {
             throw new SemanticException(String.format("No partition columns are used in the partition condition: %s, " +
-                    "please use table's partition expressions directly: %s" + ExprToSql.toSql(whereExpr), partitionExpressions));
+                    "please use table's partition expressions directly: %s",
+                    ExprToSql.toSql(whereExpr), partitionExpressions));
         }
         // check if all used columns are partition columns
         for (ColumnRefOperator colRef : usedPartitionColumnRefs) {
             if (!partitionColNames.contains(colRef.getName())) {
-
                 throw new SemanticException(String.format("Column `%s` in the partition condition is not a table's partition " +
                                 "expression, please use table's partition expressions: %s",
                         colRef.getName(), partitionExpressions));
             }
         }
+
+        // For list partitions with non-FE-evaluable functions, the actual partition selection
+        // will be done at runtime by querying information_schema.partitions_meta.
+        // This validation is intentionally NOT calling getPartitionsByFEConstantEvaluation()
+        // or getPartitionsByQuerying() to avoid deadlock.
+        // See StarRocks issue #87686.
+        return new PartitionAnalysisResult(scalarOperator, whereExpr, columnRefOperatorMap,
+                exprToColumnIdxes);
+    }
+
+    /**
+     * Return filtered partition ids by whereExpr with extra input cells which are used for mv refresh.
+     */
+    private static List<Long> getPartitionIdsByExpr(ConnectContext context,
+                                                    TableName tableName,
+                                                    OlapTable olapTable,
+                                                    Expr whereExpr,
+                                                    boolean isDropPartitionCondition,
+                                                    Map<Long, PCell> inputCells,
+                                                    Map<Expr, Expr> partitionByExprMap) {
+        // Reuse the common analysis logic
+        PartitionAnalysisResult result = analyzePartitionRetentionCondition(context, olapTable, tableName,
+                whereExpr, isDropPartitionCondition, partitionByExprMap);
+
+        ScalarOperator scalarOperator = result.scalarOperator;
+        Map<Column, ColumnRefOperator> columnRefOperatorMap = result.columnRefOperatorMap;
+        Map<Expr, Integer> exprToColumnIdxes = result.exprToColumnIdxes;
+
+        PartitionInfo partitionInfo = olapTable.getPartitionInfo();
         List<Long> selectedPartitionIds;
         if (partitionInfo.isRangePartition()) {
             RangePartitionInfo rangePartitionInfo = (RangePartitionInfo) partitionInfo;
@@ -320,12 +405,13 @@ public class PartitionSelector {
         } else if (partitionInfo.isListPartition()) {
             ListPartitionInfo listPartitionInfo = (ListPartitionInfo) partitionInfo;
             selectedPartitionIds = getListPartitionIdsByExpr(tableName.getDb(), olapTable, listPartitionInfo,
-                    whereExpr, scalarOperator, exprToColumnIdxes, isDropPartitionCondition, inputCells);
+                    result.whereExpr, scalarOperator, exprToColumnIdxes, isDropPartitionCondition, inputCells);
         } else {
             throw new SemanticException("Unsupported partition type: " + partitionInfo.getType());
         }
         if (selectedPartitionIds == null) {
-            throw new SemanticException("Failed to get partitions with partition condition: " + ExprToSql.toSql(whereExpr));
+            throw new SemanticException("Failed to get partitions with partition condition: "
+                    + ExprToSql.toSql(result.whereExpr));
         }
         return selectedPartitionIds;
     }
@@ -509,9 +595,6 @@ public class PartitionSelector {
         Map<Long, String> inputCellIdToNameMap = Maps.newHashMap();
         List<Long> retentionPartitionIds = getPartitionsByRetentionCondition(db, olapTable, ttlCondition, inputCells,
                 inputCellIdToNameMap, isMockPartitionIds);
-        if (retentionPartitionIds == null) {
-            return null;
-        }
         Set<Long> retentionPartitionSet = Sets.newHashSet(retentionPartitionIds);
         List<String> result = olapTable.getVisiblePartitions().stream()
                 .filter(p -> pred.apply(Pair.create(retentionPartitionSet, p.getId())))
