@@ -887,29 +887,33 @@ public class CoordinatedRoundExecutorTest {
     @Test
     public void testTheCommitDoesNotWaitForTheSource() throws Exception {
         KafkaTaskInfo task = createRunningJob("job_ask_while_committing", "");
+        // The publisher may advance the transaction to VISIBLE between two polls. Both states prove commit.
+        Set<TransactionStatus> committed = Set.of(TransactionStatus.COMMITTED, TransactionStatus.VISIBLE);
         List<TransactionStatus> statusWhenAnswered = new CopyOnWriteArrayList<>();
         new MockUp<KafkaUtil>() {
             @Mock
             public Map<Integer, Long> getLatestOffsets(String brokerList, String topic,
                                                        ImmutableMap<String, String> properties,
                                                        List<Integer> partitions, ComputeResource computeResource) {
-                long deadline = System.currentTimeMillis() + 10000;
+                long start = System.nanoTime();
+                TransactionStatus status = txnState(task).getTransactionStatus();
                 try {
-                    while (txnState(task).getTransactionStatus() != TransactionStatus.COMMITTED
-                            && System.currentTimeMillis() < deadline) {
+                    while (!committed.contains(status) && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10)) {
                         Thread.sleep(10);
+                        status = txnState(task).getTransactionStatus();
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
-                statusWhenAnswered.add(txnState(task).getTransactionStatus());
+                statusWhenAnswered.add(status);
                 return new HashMap<>(Map.of(0, 10L, 1, 10L, 2, 0L));
             }
         };
         report(new HashMap<>(Map.of(0, 9L, 1, 9L)), 0, 0, false);
         runRound(task);
 
-        Assertions.assertEquals(List.of(TransactionStatus.COMMITTED), statusWhenAnswered);
+        Assertions.assertEquals(1, statusWhenAnswered.size());
+        Assertions.assertTrue(committed.contains(statusWhenAnswered.get(0)), statusWhenAnswered::toString);
         Assertions.assertEquals(Boolean.TRUE, task.getCaughtUpAfterRound());
     }
 
