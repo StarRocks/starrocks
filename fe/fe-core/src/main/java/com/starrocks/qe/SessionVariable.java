@@ -874,6 +874,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String HUDI_MOR_FORCE_JNI_READER = "hudi_mor_force_jni_reader";
     public static final String PAIMON_FORCE_JNI_READER = "paimon_force_jni_reader";
     public static final String PAIMON_GLOBAL_INDEX_MODE = "paimon_global_index_mode";
+    public static final String PAIMON_ANN_INDEXED_ONLY = "paimon_ann_indexed_only";
     public static final String PAIMON_READER_MODE = "paimon_reader_mode";
     public static final String AVRO_USE_JNI_READER = "avro_use_jni_reader";
     public static final String ENABLE_DYNAMIC_PRUNE_SCAN_RANGE = "enable_dynamic_prune_scan_range";
@@ -3195,6 +3196,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = PAIMON_GLOBAL_INDEX_MODE)
     private String paimonGlobalIndexMode = PaimonGlobalIndexMode.AUTO.modeName();
 
+    @VariableMgr.VarAttr(name = PAIMON_ANN_INDEXED_ONLY, flag = VariableMgr.SESSION_ONLY)
+    private boolean paimonAnnIndexedOnly = false;
+
     @VariableMgr.VarAttr(name = PAIMON_READER_MODE)
     private String paimonReaderMode = PaimonReaderMode.AUTO.name();
 
@@ -4215,6 +4219,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setPaimonGlobalIndexMode(String mode) {
         paimonGlobalIndexMode = PaimonGlobalIndexMode.fromName(mode).modeName();
+    }
+
+    public boolean isPaimonAnnIndexedOnly() {
+        return paimonAnnIndexedOnly;
+    }
+
+    public void setPaimonAnnIndexedOnly(boolean indexedOnly) {
+        paimonAnnIndexedOnly = indexedOnly;
     }
 
     public boolean getPaimonForceJNIReader() {

@@ -152,6 +152,7 @@ import com.starrocks.sql.optimizer.task.TaskScheduler;
 import com.starrocks.sql.optimizer.validate.AIFunctionPlacementValidator;
 import com.starrocks.sql.optimizer.validate.MVRewriteValidator;
 import com.starrocks.sql.optimizer.validate.OptExpressionValidator;
+import com.starrocks.sql.optimizer.validate.PaimonAnnIndexedOnlyGuard;
 import com.starrocks.sql.util.Util;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
@@ -204,6 +205,7 @@ public class QueryOptimizer extends Optimizer {
     public OptExpression optimize(OptExpression logicOperatorTree, PhysicalPropertySet requiredProperty,
                                   ColumnRefSet requiredColumns) {
         try {
+            PaimonAnnIndexedOnlyGuard annGuard = PaimonAnnIndexedOnlyGuard.capture(logicOperatorTree, context);
             // prepare for optimizer
             prepare(logicOperatorTree);
 
@@ -224,6 +226,7 @@ public class QueryOptimizer extends Optimizer {
                     optimizeByRule(logicOperatorTree, requiredProperty, requiredColumns) :
                     optimizeByCost(context.getConnectContext(), logicOperatorTree, requiredProperty,
                             requiredColumns);
+            annGuard.validate(result);
             return result;
         } finally {
             // make sure clear caches in OptimizerContext

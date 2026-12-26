@@ -952,7 +952,7 @@ StarRocks 支持使用 Paimon 的 Lumina 向量全局索引加速单表向量 To
 
 - **表属性**：Paimon 无主键表（Append-Only），且开启 `'data-evolution.enabled' = 'true'` 和 `'row-tracking.enabled' = 'true'`，查询目标位于 `main` 分支。
 - **列类型**：向量列必须为非空的 `ARRAY<FLOAT>`，且数组元素不能为空。
-- **索引覆盖**：查询快照（或带分区过滤时命中的分区）需被 `lumina` 向量索引完整覆盖，索引类型为 `bruteforce` 或 `diskann`（`rawf32` 编码、不含 tag 扩展），且距离度量和向量维度与查询一致。
+- **索引覆盖**：参与检索的每个向量段必须在所选快照和分区内完整可见。`lumina` 索引类型为 `bruteforce` 或 `diskann`（`rawf32` 编码、不含 tag 扩展），距离度量和向量维度与查询一致。
 - **查询语法**：查询向量需为常量，包含显式 `LIMIT`，并按以下方式排序：
   - `APPROX_L2_DISTANCE(...) ASC`
   - `APPROX_COSINE_SIMILARITY(...) DESC`
@@ -969,18 +969,36 @@ LIMIT 10;
 
 #### 配合过滤条件查询
 
-支持在 `WHERE` 子句中对**分区列**或**已有完整 BTree 全局索引的列**添加过滤条件，支持比较运算、`IN`、`IS [NOT] NULL` 以及它们的 `AND` 组合：
+支持在 `WHERE` 子句中对**分区列**或**在参与检索的向量段内有完整 BTree 全局索引的列**添加过滤条件，支持比较运算、`IN`、`IS [NOT] NULL` 以及它们的 `AND` 组合：
 
 - 分区过滤会先裁剪目标分区；
 - BTree 索引过滤会先缩小候选行范围，再执行向量检索；
-- 如果包含其他不支持的过滤条件，查询会自动退回普通扫描执行。
+- 如果无法精确预过滤，默认可跳过 ANN，使用标量索引或普通扫描。
 
 #### 执行模式与回退
 
 通过会话变量 `paimon_global_index_mode` 控制执行行为：
 
-- `auto`（默认）：索引不可用或遇到可恢复错误时，自动回退到同一快照的普通扫描；
-- `distributed`：强制使用分布式索引查询，失败时直接返回错误。
+- `auto`（默认）：部分覆盖时，可以在同一快照中一次读取 BTree 或 ANN 候选行和未覆盖的行范围。只要某个必要的 BTree 预过滤条件未覆盖整个向量段，就补扫整段。零覆盖、补扫量过大、无法安全使用行范围或出现可恢复错误时，可改用普通扫描。
+- `distributed`：默认情况下，进入覆盖检查后发现覆盖不完整会报错。不满足索引条件的查询仍可能跳过分布式检索。
+- `off` 禁用全局索引裁剪，`local` 由 Paimon 决定是否使用索引。
+
+混合扫描在已覆盖段内使用近似 ANN，最多选取 `LIMIT + OFFSET` 个候选行。合并补扫数据后，仍按原 SQL 过滤、计算距离并执行最终 Top-N。包含未索引行不代表精确召回，结果可能与逐行计算距离得到的 Top-K 不同。
+
+#### 仅检索已建索引的 ANN 段
+
+会话变量 `paimon_ann_indexed_only` 默认为 `false`。只有在允许遗漏新写入等未索引数据时，才在 `auto` 或 `distributed` 模式下对只读 ANN 查询启用它。建议仅对单条语句设置：
+
+```SQL
+SELECT /*+ SET_VAR(paimon_ann_indexed_only=true) */ id
+FROM documents
+ORDER BY APPROX_L2_DISTANCE(embedding, CAST([1, 2, 3, 4] AS ARRAY<FLOAT>))
+LIMIT 10;
+```
+
+部分覆盖时排除未覆盖段；已确认所选数据没有可检索段时返回空结果。两种情况均产生告警。可在普通 `EXPLAIN` 中查看 `search_scope=ann_indexed_only`、`excluded_row_ids` 和 `incomplete=true`。混合扫描显示 `search_scope=hybrid` 和 `supplemental_row_ids`。这些计数表示 SQL 过滤前的行 ID 数，不是结果行数。
+
+对已识别的 ANN Top-N 查询，缺少索引提供方、无法改写或精确预过滤、覆盖未知、索引执行失败或模式冲突都会报错，不会扩大检索范围。普通标量查询和仅在输出列计算距离的查询不受影响。
 
 ### 查看计划扫描的数据量
 

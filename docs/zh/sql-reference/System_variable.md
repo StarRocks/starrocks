@@ -1545,17 +1545,23 @@ FROM test;
 * 描述：设置通过 Hive Catalog 读取 ORC 文件时，列的对应方式。默认值是 `false`，即按照 Hive 表中列的顺序对应。如果设置为 `true`，则按照列名称对应。
 * 引入版本：v3.1.10
 
+### paimon_ann_indexed_only
+
+* 描述：在 `auto` 或 `distributed` 模式下，将只读 Paimon ANN Top-N 查询限制在可完整检索的索引段内。缺少精确预过滤的段会被排除。排除数据时产生告警，已确认所选数据均未覆盖时返回空结果。无法执行检索、缺少索引提供方、覆盖未知、模式冲突或索引执行失败时直接报错，不扩大检索范围。该变量只在会话级生效，不限制普通标量查询。参见 [Paimon Catalog](../data_source/catalog/paimon_catalog.md)。
+* 默认值：false
+* 类型：Boolean
+
 ### paimon_global_index_mode
 
 * 描述：控制扫描规划期间 Paimon Global Index 谓词的求值位置。取值不区分大小写：
   * `off`：禁用 Global Index，包括优化器收集统计信息时。仍可使用普通的分区和文件裁剪。
   * `local`：由 FE 中的 Paimon Java SDK 处理，遵循表的 `global-index.enabled` 配置。
-  * `auto`：将符合条件的标量 BTree 索引文件信息交给 BE/CN 求值，再将返回的 bitmap 交给 Java SDK 生成数据分片。分布式求值不可用或失败，包括应用 bitmap 规划分片时失败，会保留原谓词和同一快照，重新规划普通数据扫描。关闭 SDK 自动索引求值，包括优化器收集统计信息时。
+  * `auto`：将符合条件的 BTree 和 ANN 索引任务交给 BE/CN。部分覆盖时，FE 可以在一次扫描中合并索引候选和有界的未覆盖行范围。ANN 结果可能不同于逐行计算距离的结果。索引不可用或发生可恢复错误时，FE 保留原谓词和同一快照，重新规划普通扫描。关闭 SDK 自动索引求值，包括优化器收集统计信息时。
   * `distributed`：使用与 `auto` 相同的分布式求值路径，索引发现、校验、执行、结果收集或 bitmap 应用出错时，将错误返回给调用者。没有符合条件的索引谓词时，使用普通数据规划，并关闭 SDK 自动索引求值。
 * 默认值：auto
 * 类型：String
 * 引入版本：v4.2.1
-* 限制：分布式求值适用于 main 分支上 data evolution 表的快照查询，要求索引键的 schema 兼容且索引完整覆盖数据。最多 4096 个索引分片，每个分片最多返回 1 MiB 序列化 bitmap。FE 收集预算最多为查询内存限制的八分之一，上限 64 MiB，并对序列化字节数和候选行数实施保守限制。覆盖范围、预算、行过滤和列脱敏检查可能拒绝分布式求值。`auto` 遇到这些错误会规划不使用 Global Index 裁剪的普通数据扫描，`distributed` 会将错误返回给调用者。查询被取消、外层超时预算耗尽或回退扫描失败时停止规划。
+* 限制：分布式求值适用于 main 分支上 data evolution 表的快照查询，要求索引键的 schema 兼容。默认情况下，`distributed` 在覆盖检查中发现覆盖不完整时会报错。最多 4096 个索引分片，每个分片最多返回 1 MiB 序列化 bitmap。FE 收集预算最多为查询内存限制的八分之一，上限 64 MiB，并对序列化字节数和候选行数实施保守限制。覆盖范围、预算、行过滤和列脱敏检查可能拒绝分布式求值。当 `paimon_ann_indexed_only` 不生效时，`auto` 遇到这些错误会规划不使用 Global Index 裁剪的普通数据扫描，`distributed` 会将错误返回给调用者。查询被取消、外层超时预算耗尽或回退扫描失败时停止规划。
 * 诊断：External Trace 包括 `PaimonGlobalIndex.Mode`、`PaimonGlobalIndex.Evaluate`、`PaimonGlobalIndex.ValidateCoverage`、`PaimonGlobalIndex.Result` 和 `PaimonGlobalIndex.Fallback`。开启 metadata profile 后，可查看原生 scanner 的索引打开、求值、序列化耗时、序列化字节数以及文件系统 I/O 计数。
 
 ### paimon_reader_mode
