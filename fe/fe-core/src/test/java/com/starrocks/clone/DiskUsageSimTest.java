@@ -20,6 +20,7 @@ import com.starrocks.pseudocluster.PseudoCluster;
 import com.starrocks.pseudocluster.PseudoClusterUtils;
 import com.starrocks.pseudocluster.Tablet;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.system.Backend;
 import com.starrocks.system.SystemInfoService;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 
 import java.sql.SQLException;
+import java.util.concurrent.TimeUnit;
 
 @TestMethodOrder(MethodName.class)
 public class DiskUsageSimTest {
@@ -55,6 +57,32 @@ public class DiskUsageSimTest {
         PseudoCluster.getInstance().shutdown(true);
     }
 
+    private void waitForDiskUsage(SystemInfoService systemInfoService, int rowsets) throws InterruptedException {
+        long delta = rowsets * PseudoBackend.DEFAULT_SIZE_ON_DISK_PER_ROWSET_B;
+        long expectedUsed = 2 * bytesOneGB + delta;
+        long expectedAvailable = 8 * bytesOneGB - delta + 1;
+        long timeoutMs = PseudoBackend.reportIntervalMs + 1000;
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (true) {
+            if (Thread.interrupted()) {
+                throw new InterruptedException("Interrupted waiting for disk usage of backend 10001");
+            }
+            // Backend.updateDisks writes these fields separately. Neither value alone is sufficient.
+            Backend backend = systemInfoService.getBackend(10001);
+            long used = backend.getDataUsedCapacityB();
+            long available = backend.getAvailableCapacityB();
+            if (used == expectedUsed && available == expectedAvailable) {
+                return;
+            }
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                Assertions.fail("Timed out after " + timeoutMs + " ms waiting for backend 10001 (" + rowsets +
+                        " rowsets): expected used/available " + expectedUsed + "/" + expectedAvailable +
+                        " bytes, observed " + used + "/" + available);
+            }
+            TimeUnit.NANOSECONDS.sleep(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(50)));
+        }
+    }
 
     @Test
     public void test1SetInitialDiskCapacity() throws InterruptedException {
@@ -67,7 +95,8 @@ public class DiskUsageSimTest {
         backend1.setInitialCapacity(10 * bytesOneGB, 8 * bytesOneGB, 2 * bytesOneGB);
         PseudoBackend backend2 = cluster.getBackend(10002);
         backend2.setInitialCapacity(20 * bytesOneGB, 8 * bytesOneGB, 6 * bytesOneGB);
-        // wait for the disk info to be reported
+        // setInitialCapacity calls Backend.setDisks directly. Matching values alone cannot prove a report
+        // has arrived if the FE shares that Backend, so keep the initial reporting window.
         Thread.sleep(PseudoBackend.reportIntervalMs + 1000);
         Assertions.assertEquals(10 * bytesOneGB,
                 systemInfoService.getBackend(10001).getTotalCapacityB());
@@ -85,8 +114,8 @@ public class DiskUsageSimTest {
         PseudoBackend be = cluster.getBackend(10001);
         be.setInitialCapacity(10 * bytesOneGB, 8 * bytesOneGB, 2 * bytesOneGB);
         cluster.runSql("test", "insert into test values (1,\"1\", 1), (2,\"2\",2), (3,\"3\",3);");
-        Thread.sleep(PseudoBackend.reportIntervalMs + 1000);
         SystemInfoService systemInfoService = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        waitForDiskUsage(systemInfoService, 1);
         Assertions.assertEquals(2 * bytesOneGB + PseudoBackend.DEFAULT_SIZE_ON_DISK_PER_ROWSET_B,
                 systemInfoService.getBackend(10001).getDataUsedCapacityB());
         Assertions.assertEquals(8 * bytesOneGB - PseudoBackend.DEFAULT_SIZE_ON_DISK_PER_ROWSET_B + 1,
@@ -98,8 +127,8 @@ public class DiskUsageSimTest {
         PseudoCluster cluster = PseudoCluster.getInstance();
         // this will commit 2 transactions
         PseudoClusterUtils.triggerIncrementalCloneOnce(cluster, 10001);
-        Thread.sleep(PseudoBackend.reportIntervalMs + 1000);
         SystemInfoService systemInfoService = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        waitForDiskUsage(systemInfoService, 3);
         System.out.println(systemInfoService.getBackend(10001).getDataUsedCapacityB());
         Assertions.assertEquals(2 * bytesOneGB + PseudoBackend.DEFAULT_SIZE_ON_DISK_PER_ROWSET_B * 3,
                 systemInfoService.getBackend(10001).getDataUsedCapacityB());
@@ -146,8 +175,8 @@ public class DiskUsageSimTest {
             Thread.sleep(1000);
         }
         // check disk usage after clone
-        Thread.sleep(PseudoBackend.reportIntervalMs + 1000);
         SystemInfoService systemInfoService = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        waitForDiskUsage(systemInfoService, 6);
         Assertions.assertEquals(2 * bytesOneGB + PseudoBackend.DEFAULT_SIZE_ON_DISK_PER_ROWSET_B * 6,
                 systemInfoService.getBackend(10001).getDataUsedCapacityB());
         Assertions.assertEquals(8 * bytesOneGB - PseudoBackend.DEFAULT_SIZE_ON_DISK_PER_ROWSET_B * 6 + 1,
@@ -158,8 +187,17 @@ public class DiskUsageSimTest {
     public void test5DiskUsageAfterTabletDropped() throws SQLException, InterruptedException {
         PseudoCluster cluster = PseudoCluster.getInstance();
         SystemInfoService systemInfoService = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        // Zero rowsets also matches the initial state. Only shorten the wait for a known 6 -> 0 transition.
+        Backend backend = systemInfoService.getBackend(10001);
+        long sixRowsets = 6 * PseudoBackend.DEFAULT_SIZE_ON_DISK_PER_ROWSET_B;
+        boolean sawFullCloneUsage = backend.getDataUsedCapacityB() == 2 * bytesOneGB + sixRowsets &&
+                backend.getAvailableCapacityB() == 8 * bytesOneGB - sixRowsets + 1;
         cluster.runSql("test", "drop table test force");
-        Thread.sleep(PseudoBackend.reportIntervalMs + 1000);
+        if (sawFullCloneUsage) {
+            waitForDiskUsage(systemInfoService, 0);
+        } else {
+            Thread.sleep(PseudoBackend.reportIntervalMs + 1000);
+        }
         // The disk usage should return to initial state after the only table dropped.
         Assertions.assertEquals(2 * bytesOneGB, systemInfoService.getBackend(10001).getDataUsedCapacityB());
         Assertions.assertEquals(8 * bytesOneGB + 1, systemInfoService.getBackend(10001).getAvailableCapacityB());
