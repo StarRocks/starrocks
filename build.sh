@@ -885,6 +885,22 @@ if [ ${BUILD_BE} -eq 1 ]; then
         mkdir -p "${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib"
         cp -r -p ${STARROCKS_HOME}/be/output/lib/paimon-cpp-lib/. ${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib/
         cp -r -p "${paimon_cpp_libs[@]}" ${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib/
+        # The dlopen-loaded reader needs a dynamic C++ runtime even when
+        # starrocks_be links its own runtime statically. Bundle the build
+        # toolchain's runtime on Linux so hosts with an older system libstdc++
+        # (such as CentOS 7, Rocky 9, or Ubuntu 22.04) can load paimon-cpp-lib.
+        if ! starrocks_is_darwin; then
+            mkdir -p "${STARROCKS_OUTPUT}/be/lib/cxx-runtime"
+            for runtime in libstdc++.so.6 libgcc_s.so.1; do
+                runtime_path=$("${STARROCKS_GCC_HOME}/bin/g++" "-print-file-name=${runtime}")
+                if [[ "${runtime_path}" == "${runtime}" || ! -f "${runtime_path}" ]]; then
+                    echo "Error: ${STARROCKS_GCC_HOME}/bin/g++ cannot locate ${runtime}: ${runtime_path}" >&2
+                    exit 1
+                fi
+                # Copy symlink targets so the package is independent of the build host.
+                cp -L -p "${runtime_path}" "${STARROCKS_OUTPUT}/be/lib/cxx-runtime/${runtime}"
+            done
+        fi
     fi
     if [[ -f ${STARROCKS_THIRDPARTY}/installed/jemalloc/bin/jeprof ]]; then
         cp -r -p ${STARROCKS_THIRDPARTY}/installed/jemalloc/bin/jeprof ${STARROCKS_OUTPUT}/be/bin

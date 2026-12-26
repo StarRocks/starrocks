@@ -168,6 +168,30 @@ export CLASSPATH=${STARROCKS_HOME}/lib/jni-packages/starrocks-hadoop-ext.jar:$ST
 # ================= native section =====================
 export LD_LIBRARY_PATH=$STARROCKS_HOME/lib/hadoop/native:$LD_LIBRARY_PATH
 
+# Select the packaged C++ runtime before loading JNI or native readers when the
+# host runtime cannot satisfy the Paimon native shim (e.g. CentOS 7, Rocky 9,
+# or Ubuntu 22.04). This applies to both BE and CN, independently of JAVA_HOME,
+# while leaving newer host runtimes untouched when they already satisfy it.
+if [[ -d "${STARROCKS_HOME}/lib/cxx-runtime" && -f "${STARROCKS_HOME}/lib/paimon-cpp-lib/libstarrocks_paimon.so" ]]; then
+    paimon_shim="${STARROCKS_HOME}/lib/paimon-cpp-lib/libstarrocks_paimon.so"
+    if command -v ldd >/dev/null 2>&1; then
+        paimon_ldd_output=$(LC_ALL=C ldd -r "${paimon_shim}" 2>&1 || true)
+        if grep -qE '(libstdc\+\+\.so\.6|libgcc_s\.so\.1).*not found|undefined symbol:.*, version (GLIBCXX|CXXABI|GCC)_' <<<"${paimon_ldd_output}"; then
+            export LD_LIBRARY_PATH="${STARROCKS_HOME}/lib/cxx-runtime${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+        fi
+    elif [[ -r /etc/os-release ]] && (
+        ID= VERSION_ID=
+        . /etc/os-release
+        [[ ("${ID}" == "centos" && "${VERSION_ID%%.*}" == "7") || \
+           ("${ID}" == "rocky" && "${VERSION_ID%%.*}" == "9") || \
+           ("${ID}" == "rhel" && "${VERSION_ID%%.*}" == "9") || \
+           ("${ID}" == "almalinux" && "${VERSION_ID%%.*}" == "9") || \
+           ("${ID}" == "ubuntu" && "${VERSION_ID}" == "22.04") ]]
+    ); then
+        export LD_LIBRARY_PATH="${STARROCKS_HOME}/lib/cxx-runtime${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    fi
+fi
+
 
 # ================= jemalloc section =====================
 # Enable jemalloc and set LD_LIBRARY_PATH based on mode
