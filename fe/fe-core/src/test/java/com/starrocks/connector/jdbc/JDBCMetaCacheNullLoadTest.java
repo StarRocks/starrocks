@@ -68,7 +68,8 @@ public class JDBCMetaCacheNullLoadTest {
 
     private MockResultSet createCatalogsResultSet() {
         MockResultSet rs = new MockResultSet("catalogs");
-        rs.addColumn("TABLE_CAT", Collections.singletonList("test_db"));
+        // The partition support probe looks for information_schema in the catalogs before it lists the tables.
+        rs.addColumn("TABLE_CAT", Arrays.asList("information_schema", "test_db"));
         return rs;
     }
 
