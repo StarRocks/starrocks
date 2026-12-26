@@ -18,6 +18,7 @@
 package com.starrocks.qe;
 
 import com.google.common.collect.Maps;
+import com.google.common.primitives.Ints;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
@@ -41,6 +42,19 @@ public class VariableVarConverters {
         CONVERTERS.put(SessionVariable.INSERT_MAX_FILTER_RATIO, new InsertMaxFilterRatioConverter());
         CONVERTERS.put(SessionVariable.CUSTOM_SESSION_NAME, new CustomSessionNameConverter());
         CONVERTERS.put(SessionVariable.PAIMON_READER_MODE, new PaimonReaderModeConverter());
+        CONVERTERS.put(SessionVariable.LANCE_SCALAR_SCAN_RANGE_MODE, value -> {
+            if (!"fragment".equalsIgnoreCase(value) && !"index_segment".equalsIgnoreCase(value)) {
+                throw new DdlException("lance_scalar_scan_range_mode must be fragment or index_segment");
+            }
+            return value.toLowerCase(Locale.ROOT);
+        });
+        CONVERTERS.put(SessionVariable.LANCE_SCAN_RANGE_MAX_FRAGMENTS, value -> {
+            Integer count = Ints.tryParse(value);
+            if (count == null || count < 1) {
+                throw new DdlException("lance_scan_range_max_fragments must be a positive integer");
+            }
+            return value;
+        });
     }
 
     public static String convert(String varName, String value) throws DdlException {

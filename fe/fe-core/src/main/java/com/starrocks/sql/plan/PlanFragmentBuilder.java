@@ -60,6 +60,7 @@ import com.starrocks.common.VectorSearchOptions;
 import com.starrocks.connector.BucketProperty;
 import com.starrocks.connector.delta.DeltaLakePreimagePredicates;
 import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
+import com.starrocks.connector.lance.ScalarOperatorToLanceSql;
 import com.starrocks.connector.metadata.MetadataTable;
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.load.BrokerFileGroup;
@@ -2050,8 +2051,11 @@ public class PlanFragmentBuilder {
                     lanceScanNode.getConjuncts()
                             .add(ScalarOperatorToExpr.buildExecExpression(predicate, formatterContext));
                 }
-                lanceScanNode.setupScanRangeLocations();
-                // Lance uses the complete scan predicate above; partition pruning is not supported yet.
+                // All predicates remain residuals, even those used to group index segments.
+                lanceScanNode.setupScanRangeLocations(context.getConnectContext().getSessionVariable(),
+                        lanceScanNode.getLanceTable().getDatasetVersion() > 0
+                                ? new ScalarOperatorToLanceSql().translateForScan(predicates, node.getColRefToColumnMetaMap())
+                                : Optional.empty());
             } catch (Exception e) {
                 LOG.warn("Lance scan node get scan range locations failed : ", e);
                 throw new StarRocksPlannerException(e.getMessage(), INTERNAL_ERROR);

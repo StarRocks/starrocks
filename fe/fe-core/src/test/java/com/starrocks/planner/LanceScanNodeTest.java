@@ -16,6 +16,7 @@ package com.starrocks.planner;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.thrift.TExplainLevel;
@@ -32,16 +33,71 @@ import java.util.List;
 
 public class LanceScanNodeTest {
     private LanceScanNode newScan() {
+        return newScan(new LanceTable(1, "vectors", List.of(), "file:///tmp/vectors.lance"));
+    }
+
+    private LanceScanNode newScan(LanceTable table) {
         TupleDescriptor tuple = new DescriptorTable().createTupleDescriptor();
-        tuple.setTable(new LanceTable(1, "vectors", List.of(), "file:///tmp/vectors.lance"));
+        tuple.setTable(table);
         return new LanceScanNode(new PlanNodeId(0), tuple, "LanceScanNode");
+    }
+
+    @Test
+    public void testFragmentWireFormatAndRetry() {
+        LanceTable table = new LanceTable(1, "catalog", "db", "vectors", List.of(),
+                "s3://bucket/vectors.lance", 42, new CloudConfiguration(), List.of(0L, 0xfedcba98L));
+        LanceScanNode scan = newScan(table);
+        scan.setupScanRangeLocations();
+        scan.setupScanRangeLocations();
+        var ranges = scan.getScanRangeLocations(0);
+        Assertions.assertEquals(2, ranges.size());
+        Assertions.assertArrayEquals(new byte[8], ranges.get(0).scan_range.hdfs_scan_range.getLance_split_info());
+        Assertions.assertArrayEquals(new byte[] {0, 0, 0, 0, (byte) 0xfe, (byte) 0xdc, (byte) 0xba, (byte) 0x98},
+                ranges.get(1).scan_range.hdfs_scan_range.getLance_split_info());
+        Assertions.assertEquals(42, table.toThrift(List.of()).getLanceTable().getLance_dataset_version());
+        Assertions.assertTrue(scan.getNodeExplainString("", TExplainLevel.NORMAL).contains("Lance fragments: 2"));
+        // All pinned fragments belong to one eager scheduling batch, even for incremental scheduling.
+        Assertions.assertEquals(ranges, scan.getScanRangeLocations(1));
+        Assertions.assertFalse(scan.hasMoreScanRanges());
+        Assertions.assertTrue(scan.getScanRangeLocations(1).isEmpty());
+        scan.prepareRetry();
+        Assertions.assertEquals(ranges, scan.getScanRangeLocations(1));
+    }
+
+    @Test
+    public void testGroupedFragmentsPreserveIdsAndRetry() {
+        LanceScanNode scan = newScan(new LanceTable(1, "catalog", "db", "vectors", List.of(),
+                "s3://bucket/vectors.lance", 42, new CloudConfiguration(), List.of(0L, 7L, Long.MAX_VALUE)));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> scan.setupScanRangeLocations(0));
+        scan.setupScanRangeLocations(Integer.MAX_VALUE);
+        var ranges = scan.getScanRangeLocations(1);
+        Assertions.assertEquals(1, ranges.size());
+        byte[] split = ranges.get(0).scan_range.hdfs_scan_range.getLance_split_info();
+        Assertions.assertArrayEquals(java.nio.ByteBuffer.allocate(24).putLong(0).putLong(7).putLong(Long.MAX_VALUE).array(),
+                split);
+        Assertions.assertTrue(scan.getScanRangeLocations(1).isEmpty());
+        scan.prepareRetry();
+        Assertions.assertEquals(ranges, scan.getScanRangeLocations(1));
+        scan.setupScanRangeLocations();
+        Assertions.assertEquals(3, scan.getScanRangeLocations(0).size());
+    }
+
+    @Test
+    public void testKnownEmptySnapshotHasNoWholeDatasetRange() {
+        LanceScanNode scan = newScan(new LanceTable(1, "catalog", "db", "empty", List.of(),
+                "s3://bucket/empty.lance", 1, new CloudConfiguration(), List.of()));
+        scan.setupScanRangeLocations(3);
+        Assertions.assertTrue(scan.getScanRangeLocations(0).isEmpty());
+        Assertions.assertTrue(scan.getScanRangeLocations(1).isEmpty());
+        Assertions.assertFalse(scan.hasMoreScanRanges());
+        Assertions.assertTrue(scan.getNodeExplainString("", TExplainLevel.NORMAL).contains("Lance fragments: 0"));
     }
 
     @Test
     public void testWholeDatasetRangeIsIdempotent() {
         LanceScanNode scan = newScan();
         scan.setupScanRangeLocations();
-        scan.setupScanRangeLocations();
+        scan.setupScanRangeLocations(3);
         Assertions.assertEquals(1, scan.getScanRangeLocations(0).size());
         THdfsScanRange range = scan.getScanRangeLocations(0).get(0).scan_range.hdfs_scan_range;
         // Old Hive workers must reach table-type validation, not the empty-file shortcut.

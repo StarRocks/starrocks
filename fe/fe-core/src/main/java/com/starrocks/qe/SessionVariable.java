@@ -875,6 +875,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String PAIMON_FORCE_JNI_READER = "paimon_force_jni_reader";
     public static final String PAIMON_GLOBAL_INDEX_MODE = "paimon_global_index_mode";
     public static final String PAIMON_READER_MODE = "paimon_reader_mode";
+    public static final String LANCE_SCAN_RANGE_MAX_FRAGMENTS = "lance_scan_range_max_fragments";
+    public static final String LANCE_SCALAR_SCAN_RANGE_MODE = "lance_scalar_scan_range_mode";
+    public static final String LANCE_SCALAR_SCAN_RANGE_INDEX_COLUMN = "lance_scalar_scan_range_index_column";
     public static final String AVRO_USE_JNI_READER = "avro_use_jni_reader";
     public static final String ENABLE_DYNAMIC_PRUNE_SCAN_RANGE = "enable_dynamic_prune_scan_range";
     public static final String ENABLE_RUNTIME_FILTER_SCAN_RANGE_PRUNING = "enable_runtime_filter_scan_range_pruning";
@@ -3198,6 +3201,15 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = PAIMON_READER_MODE)
     private String paimonReaderMode = PaimonReaderMode.AUTO.name();
 
+    @VariableMgr.VarAttr(name = LANCE_SCAN_RANGE_MAX_FRAGMENTS)
+    private int lanceScanRangeMaxFragments = 1;
+
+    @VariableMgr.VarAttr(name = LANCE_SCALAR_SCAN_RANGE_MODE)
+    private String lanceScalarScanRangeMode = "index_segment";
+
+    @VariableMgr.VarAttr(name = LANCE_SCALAR_SCAN_RANGE_INDEX_COLUMN)
+    private String lanceScalarScanRangeIndexColumn = "";
+
     @VariableMgr.VarAttr(name = AVRO_USE_JNI_READER)
     private boolean avroUseJNIReader = false;
 
@@ -4207,6 +4219,18 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public boolean getHudiMORForceJNIReader() {
         return hudiMORForceJNIReader;
+    }
+
+    public int getLanceScanRangeMaxFragments() {
+        return lanceScanRangeMaxFragments;
+    }
+
+    public boolean preferLanceScalarIndexSegments() {
+        return "index_segment".equalsIgnoreCase(lanceScalarScanRangeMode);
+    }
+
+    public String getLanceScalarScanRangeIndexColumn() {
+        return lanceScalarScanRangeIndexColumn.trim();
     }
 
     public PaimonGlobalIndexMode getPaimonGlobalIndexMode() {

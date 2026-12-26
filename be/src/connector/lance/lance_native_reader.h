@@ -17,6 +17,7 @@
 #include <lance_rs_ffi.h>
 
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #include "column/vectorized_fwd.h"
@@ -41,7 +42,8 @@ public:
     LanceNativeReader();
     virtual ~LanceNativeReader();
     virtual Status open(RuntimeState* state, const TupleDescriptor* tuple, const std::string& uri,
-                        const TCloudConfiguration& cloud);
+                        const TCloudConfiguration& cloud, const std::vector<uint64_t>& fragment_ids = {},
+                        std::string_view filter = {});
     virtual Status get_next(RuntimeState* state, ChunkPtr* chunk);
     virtual void close();
     int64_t cpu_time_spent() const { return _convert_time_ns; }
@@ -52,7 +54,8 @@ public:
                                 const std::shared_ptr<arrow::RecordBatch>& batch, ChunkPtr* chunk);
 
 private:
-    Status _open_reader(const std::string& dataset_uri, const TCloudConfiguration& cloud);
+    Status _open_reader(const std::string& dataset_uri, const TCloudConfiguration& cloud,
+                        const std::vector<uint64_t>& fragment_ids, std::string_view filter);
     Status _next_batch();
     Status _append_batch_to_read_chunk(ChunkPtr* chunk);
     void _init_read_fields();
