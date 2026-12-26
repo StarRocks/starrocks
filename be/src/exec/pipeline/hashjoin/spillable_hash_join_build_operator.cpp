@@ -61,6 +61,8 @@ Status SpillableHashJoinBuildOperator::prepare(RuntimeState* state) {
     }
     _peak_revocable_mem_bytes = _unique_metrics->AddHighWaterMarkCounter(
             "PeakRevocableMemoryBytes", TUnit::BYTES, RuntimeProfile::Counter::create_strategy(TUnit::BYTES));
+    _peak_estimated_mem_reserved = _unique_metrics->AddHighWaterMarkCounter(
+            "PeakEstimatedMemoryReserved", TUnit::BYTES, RuntimeProfile::Counter::create_strategy(TUnit::BYTES));
     return Status::OK();
 }
 
@@ -74,13 +76,23 @@ void SpillableHashJoinBuildOperator::close(RuntimeState* state) {
 
 size_t SpillableHashJoinBuildOperator::estimated_memory_reserved(const ChunkPtr& chunk) {
     if (chunk && !chunk->is_empty()) {
-        return chunk->memory_usage() + _join_builder->hash_join_builder()->ht_mem_usage();
+        const size_t reserved = static_cast<size_t>(
+                std::max<int64_t>(0, _join_builder->hash_join_builder()->estimate_append_memory_bytes(chunk)));
+        if (_peak_estimated_mem_reserved != nullptr) {
+            COUNTER_SET(_peak_estimated_mem_reserved, static_cast<int64_t>(reserved));
+        }
+        return reserved;
     }
     return 0;
 }
 
 size_t SpillableHashJoinBuildOperator::estimated_memory_reserved() {
-    return _join_builder->hash_join_builder()->ht_mem_usage() * 2;
+    const size_t reserved = static_cast<size_t>(
+            std::max<int64_t>(0, _join_builder->hash_join_builder()->estimate_build_memory_bytes()));
+    if (_peak_estimated_mem_reserved != nullptr) {
+        COUNTER_SET(_peak_estimated_mem_reserved, static_cast<int64_t>(reserved));
+    }
+    return reserved;
 }
 
 bool SpillableHashJoinBuildOperator::need_input() const {
@@ -222,9 +234,8 @@ Status SpillableHashJoinBuildOperator::append_hash_columns(const ChunkPtr& chunk
 
 Status SpillableHashJoinBuildOperator::init_spiller_partitions(RuntimeState* state, HashJoinBuilder* builder) {
     if (builder->hash_table_row_count() > 0) {
-        // We estimate the size of the hash table to be twice the size of the already input hash table
-        auto num_partitions =
-                builder->ht_mem_usage() * 2 / _join_builder->spiller()->options().spill_mem_table_bytes_size;
+        const int64_t total_ht_bytes = builder->ht_mem_usage() + builder->estimate_build_memory_bytes();
+        auto num_partitions = total_ht_bytes / _join_builder->spiller()->options().spill_mem_table_bytes_size;
         _join_builder->spiller()->set_partition(state, num_partitions);
     }
     return Status::OK();

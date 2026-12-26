@@ -82,6 +82,7 @@ public:
     uint32_t find_asof_match(CppType probe_value) const;
 
     size_t size() const { return _entries.size(); }
+    size_t memory_usage() const { return sizeof(*this) + _entries.capacity() * sizeof(Entry); }
     bool empty() const { return _entries.empty(); }
     void clear() { _entries.clear(); }
 
@@ -169,6 +170,21 @@ struct JoinHashTableItems {
                     for (auto& ptr : buffer) {
                         if (ptr) ptr->sort();
                     }
+                },
+                asof_index_vector);
+    }
+
+    int64_t asof_index_memory_usage() const {
+        return std::visit(
+                [](const auto& buffer) -> int64_t {
+                    int64_t bytes = static_cast<int64_t>(buffer.capacity() *
+                                                         sizeof(typename std::decay_t<decltype(buffer)>::value_type));
+                    for (const auto& ptr : buffer) {
+                        if (ptr != nullptr) {
+                            bytes += static_cast<int64_t>(ptr->memory_usage());
+                        }
+                    }
+                    return bytes;
                 },
                 asof_index_vector);
     }

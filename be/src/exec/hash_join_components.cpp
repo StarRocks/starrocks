@@ -25,6 +25,7 @@
 #include "common/runtime_profile.h"
 #include "common/system/cpu_info.h"
 #include "exec/hash_joiner.h"
+#include "exec/join/join_hash_map_helper.h"
 #include "exec/join/join_hash_table.h"
 #include "exprs/expr_context.h"
 #include "gutil/casts.h"
@@ -455,6 +456,18 @@ public:
     }
 
     int64_t ht_mem_usage() const { return _builder == nullptr ? 0 : _builder->ht_mem_usage(); }
+    int64_t estimate_build_memory_bytes() const {
+        return _builder == nullptr ? 0 : _builder->estimate_build_memory_bytes();
+    }
+    int64_t estimate_append_memory_bytes(const ChunkPtr& chunk) const {
+        if (_builder == nullptr) {
+            return chunk == nullptr ? 0 : static_cast<int64_t>(chunk->memory_usage());
+        }
+        return _builder->estimate_append_memory_bytes(chunk);
+    }
+    std::optional<std::pair<int64_t, int64_t>> single_int_key_min_max() const {
+        return _builder == nullptr ? std::nullopt : _builder->hash_table().single_int_key_min_max();
+    }
 
     void close() {
         if (_builder != nullptr) {
@@ -486,6 +499,8 @@ public:
     bool anti_join_key_column_has_null() const override;
 
     int64_t ht_mem_usage() const override;
+    int64_t estimate_build_memory_bytes() const override;
+    int64_t estimate_append_memory_bytes(const ChunkPtr& chunk) const override;
 
     void get_build_info(size_t* bucket_size, float* avg_keys_per_bucket, std::string* hash_map_type) override;
 
@@ -805,8 +820,96 @@ size_t AdaptivePartitionHashJoinBuilder::get_output_build_column_count() const {
 }
 
 int64_t AdaptivePartitionHashJoinBuilder::ht_mem_usage() const {
-    return std::accumulate(_builders.begin(), _builders.end(), 0L,
-                           [](int64_t sum, const auto& builder) { return sum + builder.ht_mem_usage(); });
+    int64_t usage = std::accumulate(_builders.begin(), _builders.end(), 0L,
+                                    [](int64_t sum, const auto& builder) { return sum + builder.ht_mem_usage(); });
+    usage += _mem_tracker.consumption();
+    return usage;
+}
+
+int64_t AdaptivePartitionHashJoinBuilder::estimate_build_memory_bytes() const {
+    const size_t total_rows = hash_table_row_count();
+    if (total_rows == 0) {
+        return 0;
+    }
+    if (_partition_num == 1) {
+        return _builders.empty() ? 0 : _builders[0].estimate_build_memory_bytes();
+    }
+    if (!_need_partition_join_for_build(total_rows)) {
+        // build() calls _convert_to_single_partition() then builds one combined hash table.
+        // In BUFFERING, _unpartition_chunks (tracked by _mem_tracker) are copied into _builders[0].
+        // In APPENDING, _builders[1..N-1] and _partition_input_channels are merged into _builders[0]
+        // before _builders[1..N-1] are erased; ht_mem_usage() covers the payload copy + growth.
+        std::optional<std::pair<int64_t, int64_t>> key_min_max;
+        auto merge_min_max = [&](const std::optional<std::pair<int64_t, int64_t>>& mm) {
+            if (!mm.has_value()) {
+                return;
+            }
+            if (!key_min_max.has_value()) {
+                key_min_max = mm;
+            } else {
+                key_min_max->first = std::min(key_min_max->first, mm->first);
+                key_min_max->second = std::max(key_min_max->second, mm->second);
+            }
+        };
+        if (_stage == Stage::BUFFERING) {
+            if (_hash_table_param.join_keys.size() == 1 && !_hash_table_param.join_keys[0].is_null_safe_equal &&
+                _hash_table_param.join_keys[0].type != nullptr && _hash_table_param.join_keys[0].col_ref != nullptr) {
+                const LogicalType lt = _hash_table_param.join_keys[0].type->type;
+                const SlotId slot_id = _hash_table_param.join_keys[0].col_ref->slot_id();
+                for (const auto& chunk : _unpartition_chunks) {
+                    if (chunk != nullptr && !chunk->is_empty()) {
+                        const auto& col = chunk->get_column_by_slot_id(slot_id);
+                        merge_min_max(JoinHashTable::int_column_min_max(col.get(), lt, 0, col->size()));
+                    }
+                }
+            }
+        } else {
+            for (const auto& builder : _builders) {
+                merge_min_max(builder.single_int_key_min_max());
+            }
+        }
+        const int64_t ht_delta = JoinHashTable::estimate_hash_map_build_bytes(
+                _hash_table_param.join_keys, _hash_table_param.join_type, _hash_table_param.with_other_conjunct,
+                total_rows, 0, key_min_max);
+        return ht_mem_usage() + ht_delta;
+    }
+    // build() calls _flush_buffer_chunks() then builds each partition's hash table.
+    if (_stage == Stage::BUFFERING) {
+        const size_t per_part_rows = (total_rows + _partition_num - 1) / _partition_num;
+        const int64_t per_part_ht =
+                JoinHashTable::estimate_hash_map_build_bytes(_hash_table_param.join_keys, _hash_table_param.join_type,
+                                                             _hash_table_param.with_other_conjunct, per_part_rows);
+        return _mem_tracker.consumption() + static_cast<int64_t>(_partition_num) * per_part_ht;
+    }
+    int64_t total = _mem_tracker.consumption();
+    for (const auto& builder : _builders) {
+        total += builder.estimate_build_memory_bytes();
+    }
+    return total;
+}
+
+int64_t AdaptivePartitionHashJoinBuilder::estimate_append_memory_bytes(const ChunkPtr& chunk) const {
+    if (chunk == nullptr || chunk->is_empty()) {
+        return 0;
+    }
+    if (_partition_num == 1) {
+        return _builders.empty() ? static_cast<int64_t>(chunk->memory_usage())
+                                 : _builders[0].estimate_append_memory_bytes(chunk);
+    }
+    const int64_t chunk_bytes = static_cast<int64_t>(chunk->memory_usage());
+    if (!_need_partition_join_for_append(hash_table_row_count())) {
+        // do_append_chunk() converts to single partition before appending chunk.
+        return ht_mem_usage() + chunk_bytes;
+    }
+    if (_stage == Stage::BUFFERING) {
+        const size_t next_rows = hash_table_row_count() + chunk->num_rows();
+        const bool will_transition =
+                (next_rows >= _partition_join_l2_min_rows || next_rows >= _partition_join_l3_min_rows);
+        // Transitioning to APPENDING copies buffered chunks into partition channels/builders.
+        return chunk_bytes + (will_transition ? _mem_tracker.consumption() : 0);
+    }
+    // In APPENDING stage, chunk rows are partitioned across _builders (~chunk_bytes + hash/selection scratch).
+    return chunk_bytes + static_cast<int64_t>(chunk->num_rows() * (sizeof(uint32_t) * 2));
 }
 
 Status AdaptivePartitionHashJoinBuilder::_convert_to_single_partition(RuntimeState* state) {
@@ -950,7 +1053,8 @@ Status AdaptivePartitionHashJoinBuilder::do_append_chunk(RuntimeState* state, co
     }
 
     if (_partition_num > 1 && ++_pushed_chunks % 8 == 0) {
-        const size_t build_row_size = (ht_mem_usage() + _mem_tracker.consumption()) / hash_table_row_count();
+        // ht_mem_usage() already includes _mem_tracker.consumption() (buffered chunks and partition channels).
+        const size_t build_row_size = ht_mem_usage() / hash_table_row_count();
         _adjust_partition_rows(build_row_size, _hash_table_probing_bytes_per_row);
         if (_partition_num == 1) {
             RETURN_IF_ERROR(_convert_to_single_partition(state));

@@ -71,6 +71,7 @@ private:
     HashJoinBuildChunkSlicer _build_chunk_slicer;
     std::function<StatusOr<ChunkPtr>()> _hash_table_slice_iterator;
     bool _is_first_time_spill = true;
+    RuntimeProfile::HighWaterMarkCounter* _peak_estimated_mem_reserved = nullptr;
     DECLARE_ONCE_DETECTOR(_set_finishing_once);
 };
 

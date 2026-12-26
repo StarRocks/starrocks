@@ -20,18 +20,23 @@
 #include <vector>
 
 #include "base/testutil/assert.h"
+#include "column/array_column.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
+#include "column/nullable_column.h"
 #include "common/config_exec_fwd.h"
+#include "common/system/cpu_info.h"
 #include "exec/join/join_hash_map.hpp"
 #include "exec/join/join_hash_map_helper.h"
 #include "exec/join/join_hash_map_method.h"
 #include "exec/join/join_hash_map_method.hpp"
 #include "exec/join/join_hash_table.h"
 #include "exec/join/join_key_constructor.h"
+#include "exprs/column_ref.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/mem_tracker.h"
 #include "testutil/column_test_helper.h"
+#include "types/datum.h"
 
 namespace starrocks {
 
@@ -3591,6 +3596,518 @@ TEST_F(JoinHashMapTest, TestProbeKeyConstructorForSerializedNullable) {
         for (uint32_t i = 0; i < 13; ++i) {
             ASSERT_EQ(is_nulls[i] != 0, i >= 10);
         }
+    }
+}
+
+TEST_F(JoinHashMapTest, TestJoinHashTableMemUsageAndAnalyticalEstimators) {
+    static std::once_flag cpu_once;
+    std::call_once(cpu_once, []() { CpuInfo::init(); });
+    TQueryOptions opts;
+    opts.__set_batch_size(4096);
+    opts.__set_enable_hash_join_range_direct_mapping_opt(true);
+    opts.__set_enable_hash_join_linear_chained_opt(true);
+    opts.__set_enable_hash_join_serialize_fixed_size_string(true);
+    RuntimeState state(TUniqueId(), opts, TQueryGlobals(), nullptr);
+
+    // 1. Wide table with expression key (col_ref == nullptr) + RIGHT_OUTER_JOIN (allocates build_match_index).
+    TDescriptorTableBuilder row_desc_builder;
+    add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_BIGINT, false, 1);
+    add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_BIGINT, false, 16);
+    auto probe_desc = create_probe_desc(&row_desc_builder);
+    auto build_desc = create_build_desc(&row_desc_builder);
+
+    std::vector<SlotDescriptor*> build_slots;
+    for (auto* s : build_desc->slots()) {
+        build_slots.push_back(s);
+    }
+
+    TypeDescriptor bigint_type = TYPE_BIGINT_DESC;
+    HashTableParam param;
+    param.with_other_conjunct = false;
+    param.join_type = TJoinOp::RIGHT_OUTER_JOIN;
+    param.build_record_desc = build_desc.get();
+    param.probe_record_desc = probe_desc.get();
+    // col_ref == nullptr simulates an expression join key stored separately in table_items->key_columns.
+    param.join_keys.push_back(JoinKeyDesc{&bigint_type, false, nullptr});
+
+    JoinHashTable ht;
+    ht.create(param);
+
+    constexpr uint32_t kNumChunks = 8;
+    constexpr uint32_t kChunkRows = 4096;
+    for (uint32_t c = 0; c < kNumChunks; ++c) {
+        auto chunk = std::make_shared<Chunk>();
+        for (size_t col_idx = 0; col_idx < build_slots.size(); ++col_idx) {
+            auto col = Int64Column::create();
+            col->reserve(kChunkRows);
+            for (uint32_t r = 0; r < kChunkRows; ++r) {
+                col->append(static_cast<int64_t>((c * kChunkRows + r) * 100003LL));
+            }
+            chunk->append_column(std::move(col), build_slots[col_idx]->id());
+        }
+        Columns expr_keys{chunk->get_column_by_slot_id(build_slots[0]->id())};
+        if (c == kNumChunks - 1) {
+            // Check append estimate before pushing a chunk when columns already hold 7*4096 = 28672 rows (capacity 32768).
+            int64_t est_append = ht.estimate_append_memory_bytes(chunk);
+            int64_t naive_append = static_cast<int64_t>(chunk->memory_usage()) + ht.mem_usage();
+            EXPECT_LT(est_append, naive_append / 2) << "est_append=" << est_append << " naive_append=" << naive_append;
+        }
+        ht.append_chunk(chunk, expr_keys);
+    }
+
+    // Verify expression key_column memory is included in mem_usage().
+    int64_t build_chunk_bytes = static_cast<int64_t>(ht.get_build_chunk()->memory_usage());
+    int64_t expr_key_bytes = static_cast<int64_t>(ht.get_key_columns()[0]->memory_usage());
+    EXPECT_GE(ht.mem_usage(), build_chunk_bytes + expr_key_bytes);
+
+    int64_t pre_build_mem = ht.mem_usage();
+    int64_t est_build_delta = ht.estimate_build_memory_bytes();
+    ASSERT_OK(ht.build(&state));
+    int64_t post_build_mem = ht.mem_usage();
+    int64_t actual_build_delta = post_build_mem - pre_build_mem;
+
+    ASSERT_GT(actual_build_delta, 0);
+    double ratio = static_cast<double>(est_build_delta) / static_cast<double>(actual_build_delta);
+    EXPECT_GE(ratio, 0.90) << "est=" << est_build_delta << " actual=" << actual_build_delta;
+    EXPECT_LE(ratio, 1.35) << "est=" << est_build_delta << " actual=" << actual_build_delta;
+    // Wide 16-column table: analytical estimate must be far below naive ht_mem_usage() * 2.
+    EXPECT_LT(est_build_delta, pre_build_mem / 4);
+    // Post-build estimate accounts for already-allocated index buffers.
+    EXPECT_LE(ht.estimate_build_memory_bytes(), est_build_delta);
+}
+
+TEST_F(JoinHashMapTest, TestEstimateAppendMemoryBytesAllColumnTypes) {
+    TQueryOptions opts;
+    opts.__set_batch_size(4096);
+    RuntimeState state(TUniqueId(), opts, TQueryGlobals(), nullptr);
+
+    TDescriptorTableBuilder desc_builder;
+    add_tuple_descriptor(&desc_builder, LogicalType::TYPE_INT, false, 1);
+
+    // Build tuple with diverse column types: INT (non-null), INT (nullable), VARCHAR (view), VARCHAR (binary),
+    // ARRAY<INT>, TINYINT, SMALLINT, DOUBLE.
+    TTupleDescriptorBuilder btuple;
+    btuple.add_slot(TSlotDescriptorBuilder().type(TYPE_INT).column_name("c_int").column_pos(0).nullable(false).build());
+    btuple.add_slot(
+            TSlotDescriptorBuilder().type(TYPE_INT).column_name("c_null_int").column_pos(1).nullable(true).build());
+    btuple.add_slot(
+            TSlotDescriptorBuilder().string_type(64).column_name("c_view_str").column_pos(2).nullable(false).build());
+    btuple.add_slot(
+            TSlotDescriptorBuilder().string_type(64).column_name("c_bin_str").column_pos(3).nullable(false).build());
+    btuple.add_slot(TSlotDescriptorBuilder()
+                            .type(TypeDescriptor::create_array_type(TypeDescriptor(TYPE_INT)))
+                            .column_name("c_arr")
+                            .column_pos(4)
+                            .nullable(false)
+                            .build());
+    btuple.add_slot(
+            TSlotDescriptorBuilder().type(TYPE_TINYINT).column_name("c_tiny").column_pos(5).nullable(false).build());
+    btuple.add_slot(
+            TSlotDescriptorBuilder().type(TYPE_SMALLINT).column_name("c_small").column_pos(6).nullable(false).build());
+    btuple.add_slot(
+            TSlotDescriptorBuilder().type(TYPE_DOUBLE).column_name("c_dbl").column_pos(7).nullable(false).build());
+    btuple.build(&desc_builder);
+
+    auto probe_desc = create_probe_desc(&desc_builder);
+    auto build_desc = create_build_desc(&desc_builder);
+    std::vector<SlotDescriptor*> slots(build_desc->slots().begin(), build_desc->slots().end());
+
+    TypeDescriptor varchar_type = TYPE_VARCHAR_DESC;
+    TypeDescriptor tinyint_type = TYPE_TINYINT_DESC;
+    TypeDescriptor smallint_type = TYPE_SMALLINT_DESC;
+    TypeDescriptor int_type = TYPE_INT_DESC;
+    HashTableParam param;
+    param.with_other_conjunct = false;
+    param.join_type = TJoinOp::INNER_JOIN;
+    param.build_record_desc = build_desc.get();
+    param.probe_record_desc = probe_desc.get();
+    param.column_view_concat_rows_limit = 0; // keeps non-key VARCHAR column as ColumnView
+    // Expression keys (col_ref == nullptr) covering fixed-size (TINYINT, SMALLINT, INT) and variable-size (VARCHAR).
+    param.join_keys.push_back(JoinKeyDesc{&varchar_type, false, nullptr});
+    param.join_keys.push_back(JoinKeyDesc{&tinyint_type, false, nullptr});
+    param.join_keys.push_back(JoinKeyDesc{&smallint_type, false, nullptr});
+    param.join_keys.push_back(JoinKeyDesc{&int_type, false, nullptr});
+
+    JoinHashTable ht;
+    ht.create(param);
+
+    // Null / empty chunk returns 0.
+    EXPECT_EQ(0, ht.estimate_append_memory_bytes(nullptr));
+    auto empty_chunk = std::make_shared<Chunk>();
+    EXPECT_EQ(0, ht.estimate_append_memory_bytes(empty_chunk));
+
+    auto make_chunk = [&](size_t n, bool make_c0_nullable, bool make_c1_nullable, size_t str_len) {
+        auto chunk = std::make_shared<Chunk>();
+        auto c0_data = Int32Column::create();
+        for (size_t i = 0; i < n; ++i) c0_data->append(static_cast<int32_t>(i));
+        if (make_c0_nullable) {
+            auto n0 = NullColumn::create(n, 0);
+            chunk->append_column(NullableColumn::create(std::move(c0_data), std::move(n0)), slots[0]->id());
+        } else {
+            chunk->append_column(std::move(c0_data), slots[0]->id());
+        }
+
+        auto c1_data = Int32Column::create();
+        for (size_t i = 0; i < n; ++i) c1_data->append(static_cast<int32_t>(i));
+        if (make_c1_nullable) {
+            auto n1 = NullColumn::create(n, 0);
+            chunk->append_column(NullableColumn::create(std::move(c1_data), std::move(n1)), slots[1]->id());
+        } else {
+            chunk->append_column(std::move(c1_data), slots[1]->id());
+        }
+
+        std::string payload(str_len, 'x');
+        auto c2 = BinaryColumn::create();
+        auto c3 = BinaryColumn::create();
+        for (size_t i = 0; i < n; ++i) {
+            c2->append(Slice(payload));
+            c3->append(Slice(payload));
+        }
+        chunk->append_column(std::move(c2), slots[2]->id());
+        chunk->append_column(std::move(c3), slots[3]->id());
+
+        auto elem = NullableColumn::create(Int32Column::create(), NullColumn::create());
+        auto offsets = UInt32Column::create();
+        offsets->append(0);
+        for (size_t i = 0; i < n; ++i) {
+            elem->append_datum(Datum(static_cast<int32_t>(i)));
+            offsets->append(static_cast<uint32_t>(i + 1));
+        }
+        chunk->append_column(ArrayColumn::create(std::move(elem), std::move(offsets)), slots[4]->id());
+
+        auto c5 = Int8Column::create();
+        auto c6 = Int16Column::create();
+        auto c7 = DoubleColumn::create();
+        for (size_t i = 0; i < n; ++i) {
+            c5->append(static_cast<int8_t>(i & 0x7f));
+            c6->append(static_cast<int16_t>(i));
+            c7->append(static_cast<double>(i));
+        }
+        chunk->append_column(std::move(c5), slots[5]->id());
+        chunk->append_column(std::move(c6), slots[6]->id());
+        chunk->append_column(std::move(c7), slots[7]->id());
+        return chunk;
+    };
+
+    auto keys_of = [&](const ChunkPtr& ch) {
+        return Columns{
+                ch->get_column_by_slot_id(slots[3]->id()),
+                ch->get_column_by_slot_id(slots[5]->id()),
+                ch->get_column_by_slot_id(slots[6]->id()),
+                ch->get_column_by_slot_id(slots[0]->id()),
+        };
+    };
+
+    // First chunk seeds dst columns (non-null c0, nullable c1, view c2, binary c3, array c4, fixed c5..c7).
+    auto ch1 = make_chunk(32, false, true, 16);
+    EXPECT_GT(ht.estimate_append_memory_bytes(ch1), 0);
+    ht.append_chunk(ch1, keys_of(ch1));
+
+    // Second chunk: nullable c1 + non-null src for c1 (tests dst->is_nullable && !src->is_nullable),
+    // and large strings forcing BinaryColumn offset + bytes capacity growth.
+    auto ch2 = make_chunk(64, false, false, 128);
+    EXPECT_GT(ht.estimate_append_memory_bytes(ch2), 0);
+
+    // Third chunk: nullable c0 upgrading non-nullable dst c0 (tests !dst->is_nullable && src->is_nullable)
+    // and nullable c1 + nullable src (tests dst->is_nullable && src->is_nullable).
+    auto ch3 = make_chunk(16, true, true, 8);
+    EXPECT_GT(ht.estimate_append_memory_bytes(ch3), 0);
+
+    // Fourth small chunk: fits within already-grown capacities of fixed columns while VARCHAR expression key still counts.
+    auto ch_big = make_chunk(256, false, true, 32);
+    ht.append_chunk(ch_big, keys_of(ch_big));
+    auto ch_small = make_chunk(4, false, true, 4);
+    EXPECT_GT(ht.estimate_append_memory_bytes(ch_small), 0);
+}
+
+TEST_F(JoinHashMapTest, TestEstimateBuildMemoryBytesAllKeyAndJoinTypes) {
+    TQueryOptions opts;
+    opts.__set_batch_size(4096);
+    opts.__set_enable_hash_join_linear_chained_opt(true);
+    RuntimeState state(TUniqueId(), opts, TQueryGlobals(), nullptr);
+
+    // 1. Empty hash table returns 0.
+    {
+        TDescriptorTableBuilder db;
+        add_tuple_descriptor(&db, LogicalType::TYPE_INT, false, 1);
+        add_tuple_descriptor(&db, LogicalType::TYPE_INT, false, 1);
+        auto pdesc = create_probe_desc(&db);
+        auto bdesc = create_build_desc(&db);
+        HashTableParam param;
+        param.join_type = TJoinOp::INNER_JOIN;
+        param.build_record_desc = bdesc.get();
+        param.probe_record_desc = pdesc.get();
+        param.join_keys.push_back(JoinKeyDesc{&_int_type, false, nullptr});
+        JoinHashTable ht;
+        ht.create(param);
+        EXPECT_EQ(0, ht.estimate_build_memory_bytes());
+    }
+
+    // 2. Single-key BOOLEAN (2 buckets), TINYINT (256 buckets), SMALLINT (65536 buckets), and VARCHAR (Slice).
+    auto test_single_key = [&](LogicalType lt, const TypeDescriptor& td) {
+        TDescriptorTableBuilder db;
+        add_tuple_descriptor(&db, lt, false, 1);
+        add_tuple_descriptor(&db, lt, false, 1);
+        auto pdesc = create_probe_desc(&db);
+        auto bdesc = create_build_desc(&db);
+        SlotDescriptor* bslot = *bdesc->slots().begin();
+        auto* col_ref = _object_pool->add(new ColumnRef(bslot));
+        HashTableParam param;
+        param.join_type = TJoinOp::INNER_JOIN;
+        param.build_record_desc = bdesc.get();
+        param.probe_record_desc = pdesc.get();
+        param.join_keys.push_back(JoinKeyDesc{&td, false, col_ref});
+        JoinHashTable ht;
+        ht.create(param);
+        auto chunk = std::make_shared<Chunk>();
+        MutableColumnPtr col = ColumnHelper::create_column(td, false);
+        for (int i = 0; i < 16; ++i) {
+            if (lt == TYPE_BOOLEAN) {
+                down_cast<BooleanColumn*>(col.get())->append(static_cast<uint8_t>(i & 1));
+            } else if (lt == TYPE_TINYINT) {
+                down_cast<Int8Column*>(col.get())->append(static_cast<int8_t>(i));
+            } else if (lt == TYPE_SMALLINT) {
+                down_cast<Int16Column*>(col.get())->append(static_cast<int16_t>(i));
+            } else {
+                down_cast<BinaryColumn*>(col.get())->append(Slice("key_" + std::to_string(i)));
+            }
+        }
+        chunk->append_column(std::move(col), bslot->id());
+        Columns bkeys{chunk->get_column_by_slot_id(bslot->id())};
+        ht.append_chunk(chunk, bkeys);
+        EXPECT_GT(ht.estimate_build_memory_bytes(), 0);
+        ASSERT_OK(ht.build(&state));
+        EXPECT_GT(ht.mem_usage(), 0);
+    };
+    TypeDescriptor bool_td = TYPE_BOOLEAN_DESC;
+    TypeDescriptor tiny_td = TYPE_TINYINT_DESC;
+    TypeDescriptor small_td = TYPE_SMALLINT_DESC;
+    test_single_key(TYPE_BOOLEAN, bool_td);
+    test_single_key(TYPE_TINYINT, tiny_td);
+    test_single_key(TYPE_SMALLINT, small_td);
+    test_single_key(TYPE_VARCHAR, _varchar_type);
+
+    // 3. Multi-key fixed-size (<=4B, <=8B, <=16B with null-safe-equal) and serialized (VARCHAR + INT, col_ref & expr).
+    auto test_multi_key = [&](LogicalType lt1, const TypeDescriptor& td1, LogicalType lt2, const TypeDescriptor& td2,
+                              bool null_safe, bool use_col_ref) {
+        TDescriptorTableBuilder db;
+        add_tuple_descriptor(&db, LogicalType::TYPE_INT, false, 1);
+        TTupleDescriptorBuilder bt;
+        bt.add_slot(TSlotDescriptorBuilder().type(td1).column_name("k1").column_pos(0).nullable(false).build());
+        bt.add_slot(TSlotDescriptorBuilder().type(td2).column_name("k2").column_pos(1).nullable(false).build());
+        bt.build(&db);
+        auto pdesc = create_probe_desc(&db);
+        auto bdesc = create_build_desc(&db);
+        std::vector<SlotDescriptor*> bslots(bdesc->slots().begin(), bdesc->slots().end());
+        ColumnRef* ref0 = use_col_ref ? _object_pool->add(new ColumnRef(bslots[0])) : nullptr;
+        ColumnRef* ref1 = use_col_ref ? _object_pool->add(new ColumnRef(bslots[1])) : nullptr;
+
+        HashTableParam param;
+        param.join_type = TJoinOp::INNER_JOIN;
+        param.build_record_desc = bdesc.get();
+        param.probe_record_desc = pdesc.get();
+        param.join_keys.push_back(JoinKeyDesc{&td1, null_safe, ref0});
+        param.join_keys.push_back(JoinKeyDesc{&td2, false, ref1});
+        JoinHashTable ht;
+        ht.create(param);
+
+        auto chunk = std::make_shared<Chunk>();
+        auto make_col = [](LogicalType lt, const TypeDescriptor& td) {
+            MutableColumnPtr c = ColumnHelper::create_column(td, false);
+            for (int i = 0; i < 32; ++i) {
+                if (lt == TYPE_BOOLEAN) {
+                    down_cast<BooleanColumn*>(c.get())->append(static_cast<uint8_t>(i & 1));
+                } else if (lt == TYPE_TINYINT) {
+                    down_cast<Int8Column*>(c.get())->append(static_cast<int8_t>(i));
+                } else if (lt == TYPE_INT) {
+                    down_cast<Int32Column*>(c.get())->append(i);
+                } else if (lt == TYPE_BIGINT) {
+                    down_cast<Int64Column*>(c.get())->append(i);
+                } else {
+                    down_cast<BinaryColumn*>(c.get())->append(Slice("val_" + std::to_string(i)));
+                }
+            }
+            return c;
+        };
+        chunk->append_column(make_col(lt1, td1), bslots[0]->id());
+        chunk->append_column(make_col(lt2, td2), bslots[1]->id());
+        Columns bkeys{chunk->get_column_by_slot_id(bslots[0]->id()), chunk->get_column_by_slot_id(bslots[1]->id())};
+        ht.append_chunk(chunk, bkeys);
+        EXPECT_GT(ht.estimate_build_memory_bytes(), 0);
+        ASSERT_OK(ht.build(&state));
+        EXPECT_GT(ht.mem_usage(), 0);
+    };
+    TypeDescriptor bigint_td = TYPE_BIGINT_DESC;
+    test_multi_key(TYPE_BOOLEAN, bool_td, TYPE_TINYINT, tiny_td, false, true);      // <= 4B
+    test_multi_key(TYPE_INT, _int_type, TYPE_INT, _int_type, false, true);          // <= 8B
+    test_multi_key(TYPE_BIGINT, bigint_td, TYPE_INT, _int_type, true, true);        // <= 16B (with null-safe)
+    test_multi_key(TYPE_VARCHAR, _varchar_type, TYPE_INT, _int_type, false, true);  // serialized via col_ref
+    test_multi_key(TYPE_VARCHAR, _varchar_type, TYPE_INT, _int_type, false, false); // serialized via key_columns
+
+    // 4. ASOF_INNER_JOIN covers is_asof_join in estimate_build_memory_bytes() and asof_index_memory_usage() in mem_usage().
+    {
+        TDescriptorTableBuilder db;
+        TTupleDescriptorBuilder pt;
+        pt.add_slot(TSlotDescriptorBuilder().type(TYPE_INT).column_name("pk").column_pos(0).nullable(false).build());
+        pt.add_slot(TSlotDescriptorBuilder().type(TYPE_BIGINT).column_name("pt").column_pos(1).nullable(false).build());
+        pt.build(&db);
+        TTupleDescriptorBuilder bt;
+        bt.add_slot(TSlotDescriptorBuilder().type(TYPE_INT).column_name("bk").column_pos(0).nullable(false).build());
+        bt.add_slot(TSlotDescriptorBuilder().type(TYPE_BIGINT).column_name("bt").column_pos(1).nullable(false).build());
+        bt.build(&db);
+        auto pdesc = create_probe_desc(&db);
+        auto bdesc = create_build_desc(&db);
+        std::vector<SlotDescriptor*> pslots(pdesc->slots().begin(), pdesc->slots().end());
+        std::vector<SlotDescriptor*> bslots(bdesc->slots().begin(), bdesc->slots().end());
+        auto* col_ref = _object_pool->add(new ColumnRef(bslots[0]));
+
+        HashTableParam param;
+        param.join_type = TJoinOp::ASOF_INNER_JOIN;
+        param.build_record_desc = bdesc.get();
+        param.probe_record_desc = pdesc.get();
+        param.join_keys.push_back(JoinKeyDesc{&_int_type, false, col_ref});
+        param.asof_join_condition_desc.probe_slot_id = pslots[1]->id();
+        param.asof_join_condition_desc.build_slot_id = bslots[1]->id();
+        param.asof_join_condition_desc.probe_logical_type = TYPE_BIGINT;
+        param.asof_join_condition_desc.build_logical_type = TYPE_BIGINT;
+        param.asof_join_condition_desc.condition_op = TExprOpcode::GE;
+
+        JoinHashTable ht;
+        ht.create(param);
+        auto chunk = std::make_shared<Chunk>();
+        auto kcol = Int32Column::create();
+        auto tcol = Int64Column::create();
+        for (int i = 0; i < 64; ++i) {
+            kcol->append(i % 8);
+            tcol->append(static_cast<int64_t>(i * 10));
+        }
+        chunk->append_column(std::move(kcol), bslots[0]->id());
+        chunk->append_column(std::move(tcol), bslots[1]->id());
+        Columns bkeys{chunk->get_column_by_slot_id(bslots[0]->id())};
+        ht.append_chunk(chunk, bkeys);
+        EXPECT_GT(ht.estimate_build_memory_bytes(), 0);
+        ASSERT_OK(ht.build(&state));
+        EXPECT_GT(ht.table_items()->asof_index_memory_usage(), 0);
+        EXPECT_GT(ht.mem_usage(), ht.table_items()->asof_index_memory_usage());
+    }
+}
+
+TEST_F(JoinHashMapTest, TestEstimateBuildMemoryBytesRangeDirectMapping) {
+    TQueryOptions opts;
+    opts.__set_batch_size(4096);
+    opts.__set_enable_hash_join_range_direct_mapping_opt(true);
+    opts.__set_enable_hash_join_linear_chained_opt(true);
+    RuntimeState state(TUniqueId(), opts, TQueryGlobals(), nullptr);
+
+    // 1. Wide-range BIGINT LEFT_SEMI_JOIN without other conjuncts: RANGE_DIRECT_MAPPING_SET allocates key_bitset.
+    {
+        TDescriptorTableBuilder db;
+        add_tuple_descriptor(&db, LogicalType::TYPE_BIGINT, false, 1);
+        add_tuple_descriptor(&db, LogicalType::TYPE_BIGINT, false, 1);
+        auto pdesc = create_probe_desc(&db);
+        auto bdesc = create_build_desc(&db);
+        SlotDescriptor* bslot = *bdesc->slots().begin();
+        auto* col_ref = _object_pool->add(new ColumnRef(bslot));
+        TypeDescriptor bigint_td = TYPE_BIGINT_DESC;
+
+        HashTableParam param;
+        param.with_other_conjunct = false;
+        param.join_type = TJoinOp::LEFT_SEMI_JOIN;
+        param.build_record_desc = bdesc.get();
+        param.probe_record_desc = pdesc.get();
+        param.join_keys.push_back(JoinKeyDesc{&bigint_td, false, col_ref});
+
+        JoinHashTable ht;
+        ht.create(param);
+
+        // 100k rows -> bucket_size = 131072, bucket_size * 64 = 8 MiB.
+        // Keys spanning [0, 64'000'000] -> key_bitset = ~8,000,001 bytes (vs ~924 KiB default index).
+        constexpr size_t kRows = 100000;
+        constexpr int64_t kMaxKey = 64000000;
+        auto chunk = std::make_shared<Chunk>();
+        auto col = Int64Column::create();
+        col->reserve(kRows);
+        for (size_t i = 0; i + 1 < kRows; ++i) {
+            col->append(static_cast<int64_t>(i));
+        }
+        col->append(kMaxKey);
+        chunk->append_column(std::move(col), bslot->id());
+        Columns bkeys{chunk->get_column_by_slot_id(bslot->id())};
+        ht.append_chunk(chunk, bkeys);
+
+        const int64_t pre_mem = ht.mem_usage();
+        const int64_t est = ht.estimate_build_memory_bytes();
+        EXPECT_GE(est, (kMaxKey + 1 + 7) / 8);
+
+        ASSERT_OK(ht.build(&state));
+        EXPECT_NE(ht.get_hash_map_type().find("RANGE_DIRECT_MAPPING_SET"), std::string::npos)
+                << "got: " << ht.get_hash_map_type();
+        const int64_t actual_delta = ht.mem_usage() - pre_mem;
+        EXPECT_LE(actual_delta, est + 4096);
+        EXPECT_EQ(0, ht.estimate_build_memory_bytes());
+    }
+
+    // 2. INT INNER_JOIN with interval > bucket_size and <= L2_CACHE_SIZE: RANGE_DIRECT_MAPPING allocates wider `first`.
+    {
+        TDescriptorTableBuilder db;
+        add_tuple_descriptor(&db, LogicalType::TYPE_INT, false, 1);
+        add_tuple_descriptor(&db, LogicalType::TYPE_INT, false, 1);
+        auto pdesc = create_probe_desc(&db);
+        auto bdesc = create_build_desc(&db);
+        SlotDescriptor* bslot = *bdesc->slots().begin();
+        auto* col_ref = _object_pool->add(new ColumnRef(bslot));
+
+        HashTableParam param;
+        param.with_other_conjunct = false;
+        param.join_type = TJoinOp::INNER_JOIN;
+        param.build_record_desc = bdesc.get();
+        param.probe_record_desc = pdesc.get();
+        param.join_keys.push_back(JoinKeyDesc{&_int_type, false, col_ref});
+
+        JoinHashTable ht;
+        ht.create(param);
+
+        constexpr size_t kRows = 500;
+        constexpr int32_t kMaxKey = 20000;
+        auto chunk = std::make_shared<Chunk>();
+        auto col = Int32Column::create();
+        col->reserve(kRows);
+        for (size_t i = 0; i + 1 < kRows; ++i) {
+            col->append(static_cast<int32_t>(i));
+        }
+        col->append(kMaxKey);
+        chunk->append_column(std::move(col), bslot->id());
+        Columns bkeys{chunk->get_column_by_slot_id(bslot->id())};
+        ht.append_chunk(chunk, bkeys);
+
+        const int64_t est = ht.estimate_build_memory_bytes();
+        EXPECT_GE(est, static_cast<int64_t>((kMaxKey + 1 + kRows + 1) * sizeof(uint32_t)));
+        ASSERT_OK(ht.build(&state));
+        EXPECT_EQ(0, ht.estimate_build_memory_bytes());
+    }
+
+    // 3. Direct unit check of estimate_hash_map_build_bytes for DENSE_RANGE_DIRECT_MAPPING, overflow, and 0 rows.
+    {
+        TypeDescriptor bigint_td = TYPE_BIGINT_DESC;
+        std::vector<JoinKeyDesc> keys{JoinKeyDesc{&bigint_td, false, nullptr}};
+        EXPECT_EQ(0, JoinHashTable::estimate_hash_map_build_bytes(keys, TJoinOp::INNER_JOIN, false, 0));
+
+        // 1M rows -> bucket_size = 2M. Interval 4M qualifies for DENSE_RANGE_DIRECT_MAPPING.
+        const int64_t dense_est = JoinHashTable::estimate_hash_map_build_bytes(
+                keys, TJoinOp::INNER_JOIN, false, 1000000, 0, std::make_pair<int64_t, int64_t>(0, 4000000));
+        const int64_t base_est =
+                JoinHashTable::estimate_hash_map_build_bytes(keys, TJoinOp::INNER_JOIN, false, 1000000);
+        EXPECT_GE(dense_est, base_est);
+
+        // Extreme min/max overflow guard and >= UINT32_MAX interval fall back to default index size.
+        EXPECT_EQ(base_est,
+                  JoinHashTable::estimate_hash_map_build_bytes(
+                          keys, TJoinOp::LEFT_SEMI_JOIN, false, 1000000, 0,
+                          std::make_pair(std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max())));
+        EXPECT_EQ(base_est,
+                  JoinHashTable::estimate_hash_map_build_bytes(keys, TJoinOp::LEFT_SEMI_JOIN, false, 1000000, 0,
+                                                               std::make_pair<int64_t, int64_t>(0, 5000000000LL)));
+        EXPECT_FALSE(JoinHashTable::int_column_min_max(nullptr, TYPE_VARCHAR, 0, 1).has_value());
     }
 }
 

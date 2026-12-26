@@ -105,6 +105,8 @@ public:
     virtual void reset(const HashTableParam& param) = 0;
 
     virtual int64_t ht_mem_usage() const = 0;
+    virtual int64_t estimate_build_memory_bytes() const = 0;
+    virtual int64_t estimate_append_memory_bytes(const ChunkPtr& chunk) const = 0;
 
     // used for check NULL_AWARE_LEFT_ANTI_JOIN build side has null
     virtual bool anti_join_key_column_has_null() const = 0;
@@ -145,6 +147,7 @@ public:
     void create(const HashTableParam& param) override;
 
     JoinHashTable& hash_table() { return _ht; }
+    const JoinHashTable& hash_table() const { return _ht; }
 
     void close() override;
 
@@ -157,6 +160,10 @@ public:
     bool anti_join_key_column_has_null() const override;
 
     int64_t ht_mem_usage() const override { return _ht.mem_usage(); }
+    int64_t estimate_build_memory_bytes() const override { return _ht.estimate_build_memory_bytes(); }
+    int64_t estimate_append_memory_bytes(const ChunkPtr& chunk) const override {
+        return _ht.estimate_append_memory_bytes(chunk);
+    }
 
     void get_build_info(size_t* bucket_size, float* avg_keys_per_bucket, std::string* hash_map_type) override {
         *bucket_size = _ht.get_bucket_size();
