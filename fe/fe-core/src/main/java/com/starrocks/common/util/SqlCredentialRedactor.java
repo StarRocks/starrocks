@@ -108,6 +108,15 @@ public class SqlCredentialRedactor {
         }
     }
 
+    // Texts one of which is in every statement that redact() can change. "password" is a credential key, so
+    // "SET PASSWORD" is covered. "identified" alone, without BY or WITH, covers any whitespace after it.
+    private static final AsciiKeywordMatcher CREDENTIAL_MARKERS = new AsciiKeywordMatcher(
+            ImmutableSet.<String>builder()
+                    .addAll(CREDENTIAL_KEYS_LOWERCASE)
+                    .addAll(PrintableMap.SENSITIVE_KEY_PREFIX)
+                    .add("identified")
+                    .build());
+
     // Simplified pattern to match any key-value pair in SQL
     // This pattern handles cases like:
     // "key"="value"
@@ -165,25 +174,7 @@ public class SqlCredentialRedactor {
      * to skip full redaction when the text has no credential-related markers.
      */
     public static boolean mayNeedCredentialRedaction(String sql) {
-        if (sql == null || sql.isEmpty()) {
-            return false;
-        }
-        String lower = sql.toLowerCase(Locale.ROOT);
-        for (String key : CREDENTIAL_KEYS_LOWERCASE) {
-            if (lower.indexOf(key) >= 0) {
-                return true;
-            }
-        }
-        for (String prefix : PrintableMap.SENSITIVE_KEY_PREFIX) {
-            if (lower.indexOf(prefix) >= 0) {
-                return true;
-            }
-        }
-        // "password" is already in CREDENTIAL_KEYS_LOWERCASE, so "set password"
-        // (with any whitespace) is caught by the loop above. Only "identified"
-        // needs a separate check — a single keyword avoids false negatives from
-        // whitespace variations like IDENTIFIED\nBY or IDENTIFIED\tWITH.
-        return lower.contains("identified");
+        return sql != null && CREDENTIAL_MARKERS.containsAny(sql);
     }
 
     /**
