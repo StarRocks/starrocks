@@ -1622,22 +1622,30 @@ public class StmtExecutor {
                             throw new SemanticException(PARSER_ERROR_MSG.invalidUserVariableHint(entry.getKey(),
                                     "the user variable name in the hint must not match any existing variable names"));
                         }
-                        SetStmtAnalyzer.analyzeUserVariable(entry.getValue());
-                        SetStmtAnalyzer.calcuteUserVariable(entry.getValue());
-                        if (entry.getValue().getEvaluatedExpression() == null) {
+                        // Every EXECUTE of a prepared statement shares this hint, so compute the value in a copy.
+                        UserVariable hinted = entry.getValue();
+                        UserVariable userVariable = new UserVariable(hinted.getVariable(),
+                                hinted.getUnevaluatedExpression(), hinted.isFromHint(), hinted.getPos());
+                        SetStmtAnalyzer.analyzeUserVariable(userVariable);
+                        SetStmtAnalyzer.calcuteUserVariable(userVariable);
+                        if (userVariable.getEvaluatedExpression() == null) {
+                            // reset() below also clears this flag of the statement that has the hint, and nothing
+                            // sets it again: the audit log and the query metrics would not count it as a query.
+                            boolean isQuery = context.getState().isQuery();
                             try {
                                 final UUID uuid = UUIDUtil.genUUID();
                                 context.setQueryId(uuid);
                                 context.setExecutionId(UUIDUtil.toTUniqueId(uuid));
-                                entry.getValue().deriveUserVariableExpressionResult(context);
+                                userVariable.deriveUserVariableExpressionResult(context);
                             } finally {
                                 context.setQueryId(queryId);
                                 context.setExecutionId(executionId);
                                 context.resetReturnRows();
                                 context.getState().reset();
+                                context.getState().setIsQuery(isQuery);
                             }
                         }
-                        clonedUserVars.put(entry.getKey(), entry.getValue());
+                        clonedUserVars.put(entry.getKey(), userVariable);
                     }
                 }
             }
