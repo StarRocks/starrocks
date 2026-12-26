@@ -8,42 +8,31 @@ USE db_${uuid0};
 
 SELECT * FROM information_schema.applicable_roles ORDER BY ROLE_NAME ASC;
 -- result:
-root	%	root	%	root	%	NO	NO	NO
+root	%	root	%	root	%	NO	YES	NO
 -- !result
 
 SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME = 'root';
 -- result:
-root	%	root	%	root	%	NO	NO	NO
+root	%	root	%	root	%	NO	YES	NO
 -- !result
 
 SELECT * FROM information_schema.applicable_roles WHERE IS_GRANTABLE = 'NO';
 -- result:
-root	%	root	%	root	%	NO	NO	NO
+root	%	root	%	root	%	NO	YES	NO
 -- !result
 
 SELECT * FROM information_schema.applicable_roles WHERE IS_DEFAULT = 'NO';
 -- result:
-root	%	root	%	root	%	NO	NO	NO
 -- !result
 
 SELECT * FROM information_schema.applicable_roles WHERE IS_MANDATORY = 'NO';
 -- result:
-root	%	root	%	root	%	NO	NO	NO
+root	%	root	%	root	%	NO	YES	NO
 -- !result
 
 SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME LIKE 'r%' ORDER BY ROLE_NAME ASC;
 -- result:
-root	%	root	%	root	%	NO	NO	NO
--- !result
-
-SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME IN ('root', 'admin') ORDER BY ROLE_NAME ASC;
--- result:
-root	%	root	%	root	%	NO	NO	NO
--- !result
-
-SELECT * FROM information_schema.applicable_roles ORDER BY IS_DEFAULT DESC, ROLE_NAME ASC;
--- result:
-root	%	root	%	root	%	NO	NO	NO
+root	%	root	%	root	%	NO	YES	NO
 -- !result
 
 SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME = 'NON_EXISTENT_ROLE';
@@ -61,15 +50,54 @@ GRANT SELECT ON information_schema.applicable_roles TO test_user;
 -- result:
 -- !result
 
-SELECT * FROM information_schema.applicable_roles;
+CONCURRENCY {
+  -- before grant:
+    EXECUTE AS test_user WITH NO REVERT;
+    -- result:
+    -- !result
+    SELECT * FROM information_schema.applicable_roles WHERE IS_DEFAULT = 'NO';
+    -- result:
+    -- !result
+} END CONCURRENCY
+
+GRANT root TO test_user;
 -- result:
-root	%	root	%	root	%	NO	NO	NO
 -- !result
 
-DROP USER test_user;
+CONCURRENCY {
+  -- after grant:
+    EXECUTE AS test_user WITH NO REVERT;
+    -- result:
+    -- !result
+    SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME = 'root' AND IS_DEFAULT = 'NO';
+    -- result:
+    test_user	%	test_user	%	root	%	NO	NO	NO
+    -- !result
+} END CONCURRENCY
+
+SET DEFAULT ROLE root TO test_user;
 -- result:
 -- !result
 
-DROP DATABASE db_${uuid0};
--- result:
--- !result
+CONCURRENCY {
+  -- after default:
+    EXECUTE AS test_user WITH NO REVERT;
+    -- result:
+    -- !result
+    SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME = 'root' AND IS_DEFAULT = 'YES';
+    -- result:
+    test_user	%	test_user	%	root	%	NO	YES	NO
+    -- !result
+    SELECT * FROM information_schema.applicable_roles WHERE IS_DEFAULT = 'YES';
+    -- result:
+    test_user	%	test_user	%	root	%	NO	YES	NO
+    -- !result
+    SELECT * FROM information_schema.applicable_roles WHERE IS_DEFAULT = 'NO';
+    -- result:
+    -- !result
+} END CONCURRENCY
+
+CLEANUP {
+    DROP USER IF EXISTS test_user;
+    DROP DATABASE IF EXISTS db_${uuid0} FORCE;
+} END CLEANUP

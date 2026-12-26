@@ -21,21 +21,22 @@ The following fields are provided in `role_edges`:
 | FROM_ROLE | The role that is granted. Multiple records with the same `FROM_ROLE` can be returned because a role can be granted to multiple roles and users. |
 | TO_ROLE   | The role to whom the current `FROM_ROLE` is granted. `NULL` is returned if the current `FROM_ROLE` is granted to a user. |
 | TO_USER   | The user to whom the current `FROM_ROLE` is granted. `NULL` is returned if the current `FROM_ROLE` is granted to a role. |
+| IS_DEFAULT | Indicates whether the current role is the default role of the user. "YES" means the role is granted as a default role to the user via `SET DEFAULT ROLE`. "NO" means the role is either not granted as a default role, or granted to a role (not a user). |
 
 Example:
 
 ```Plain
 MySQL > SELECT * FROM sys.role_edges;
-+------------+------------+---------------+
-| FROM_ROLE  | TO_ROLE    | TO_USER       |
-+------------+------------+---------------+
-| dba_leader | director   | NULL          |
-| dba        | dba_leader | NULL          |
-| dba        | NULL       | 'aneesh'@'%'  |
-| dba        | NULL       | 'chelsea'@'%' |
-| dba_leader | NULL       | 'albert'@'%'  |
-| director   | NULL       | 'stan'@'%'    |
-| root       | NULL       | 'root'@'%'    |
++------------+------------+---------------+-------------+
+| FROM_ROLE  | TO_ROLE    | TO_USER       | IS_DEFAULT  |
++------------+------------+---------------+-------------+
+| dba_leader | director   | NULL          | NO |
+| dba        | dba_leader | NULL          | NO |
+| dba        | NULL       | 'aneesh'@'%'  | NO |
+| dba        | NULL       | 'chelsea'@'%' | NO |
+| dba_leader | NULL       | 'albert'@'%'  | NO |
+| director   | NULL       | 'stan'@'%'    | NO |
+| root       | NULL       | 'root'@'%'    | NO |
 +------------+------------+---------------+
 ```
 

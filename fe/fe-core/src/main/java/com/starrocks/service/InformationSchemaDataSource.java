@@ -737,6 +737,13 @@ public class InformationSchemaDataSource {
         }
 
         AuthorizationMgr authMgr = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
+        Set<Long> defaultRoleIds;
+        try {
+            defaultRoleIds = authMgr.getDefaultRoleIdsByUser(currentUser);
+        } catch (PrivilegeException e) {
+            // Ephemeral users or users without privilege collection have no default roles
+            defaultRoleIds = new HashSet<>();
+        }
         try {
             for (RolePrivilegeCollectionV2 role : authMgr.getApplicableRoles(currentUser,
                     result.authContext.getGroups(), result.authContext.getCurrentRoleIds())) {
@@ -745,7 +752,8 @@ public class InformationSchemaDataSource {
 
                 // TODO The related functions of 'isGrantable' may be expanded in the future
                 String isGrantable = "NO";
-                String isDefault = "NO";
+                Long roleId = authMgr.getRoleIdByNameAllowNull(roleName);
+                String isDefault = (roleId != null && defaultRoleIds.contains(roleId)) ? "YES" : "NO";
                 String isMandatory = "NO";
 
                 TApplicableRolesInfo roleInfo = new TApplicableRolesInfo();
