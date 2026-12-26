@@ -34,6 +34,7 @@
 
 #pragma once
 
+#include "base/simd/block_split_bloom_filter_simd.h"
 #include "common/bloom_filter.h"
 
 namespace starrocks {
@@ -53,26 +54,20 @@ public:
 
     bool test_hash(uint64_t hash) const override;
 
+    void add_hashes(const uint64_t* hashes, size_t count) override;
+
+    void test_hashes(const uint64_t* hashes, size_t count, uint8_t* results) const override;
+
 protected:
-    void _set_masks(uint32_t key, uint32_t* masks) const {
-        for (int i = 0; i < BITS_SET_PER_BLOCK; ++i) {
-            // add some salt to key
-            masks[i] = key * SALT[i];
-            // masks[i] mod 32
-            masks[i] = masks[i] >> 27;
-            // set the masks[i]-th bit
-            masks[i] = 0x1 << masks[i];
-        }
+    bool _validate_num_bytes(uint32_t num_bytes) const override {
+        return num_bytes >= BYTES_PER_BLOCK && (num_bytes & (num_bytes - 1)) == 0;
     }
 
-protected:
     // Bytes in a tiny Bloom filter block.
-    static const uint32_t BYTES_PER_BLOCK = 32;
+    static constexpr uint32_t BYTES_PER_BLOCK = simd::block_split_bloom_filter::kBytesPerBlock;
 
-    // The number of bits to set in a tiny Bloom filter block
-    static const int BITS_SET_PER_BLOCK = 8;
-
-    static const uint32_t SALT[BITS_SET_PER_BLOCK];
+    // The number of bits to set in a tiny Bloom filter block.
+    static constexpr int BITS_SET_PER_BLOCK = simd::block_split_bloom_filter::kBitsSetPerBlock;
 };
 
 } // namespace starrocks
