@@ -17,6 +17,7 @@ package com.starrocks.scheduler.history;
 import com.google.common.base.Stopwatch;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.scheduler.persist.ArchiveTaskRunsLog;
@@ -32,64 +33,205 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
 
 public class TaskRunHistory {
     private static final Logger LOG = LogManager.getLogger(TaskRunHistory.class);
 
+    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
+
     // Thread-Safe history map:
     // QueryId -> TaskRunStatus
     // The same task-id may contain multi history task run status, so use query_id instead.
     private final Map<String, TaskRunStatus> historyTaskRunMap = Maps.newLinkedHashMap();
+    // Secondary index: lower(QueryId) -> TaskRunStatus for case-insensitive O(1) lookup.
+    // UUIDs are expected not to have case-only collisions.
+    private final Map<String, TaskRunStatus> lowerQueryIdMap = Maps.newHashMap();
     // TaskName -> TaskRunStatus
     private final Map<String, TaskRunStatus> taskName2Status = Maps.newLinkedHashMap();
+    // Secondary index: lower(TaskName) -> (QueryId -> TaskRunStatus) in insertion order
+    private final Map<String, Map<String, TaskRunStatus>> taskNameToHistoryMap = Maps.newHashMap();
 
     private final TaskRunHistoryTable historyTable = new TaskRunHistoryTable();
 
-    public synchronized void addHistory(TaskRunStatus status) {
-        historyTaskRunMap.put(status.getQueryId(), status);
-        taskName2Status.put(status.getTaskName(), status);
+    private static String normalizeTaskName(String taskName) {
+        return taskName == null ? null : taskName.toLowerCase(Locale.ROOT);
     }
 
-    public synchronized TaskRunStatus getTaskByName(String taskName) {
-        return taskName2Status.get(taskName);
+    public void addHistory(TaskRunStatus status) {
+        if (status == null) {
+            return;
+        }
+        String queryId = status.getQueryId();
+        rwLock.writeLock().lock();
+        try {
+            if (historyTaskRunMap.containsKey(queryId)) {
+                removeTaskByQueryIdLocked(queryId, null);
+            }
+            historyTaskRunMap.put(queryId, status);
+            if (queryId != null) {
+                lowerQueryIdMap.put(queryId.toLowerCase(Locale.ROOT), status);
+            }
+            taskName2Status.put(status.getTaskName(), status);
+            taskNameToHistoryMap
+                    .computeIfAbsent(normalizeTaskName(status.getTaskName()), k -> Maps.newLinkedHashMap())
+                    .put(queryId, status);
+        } finally {
+            rwLock.writeLock().unlock();
+        }
     }
 
-    public synchronized TaskRunStatus getTask(String queryId) {
+    public TaskRunStatus getTaskByName(String taskName) {
+        rwLock.readLock().lock();
+        try {
+            return taskName2Status.get(taskName);
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
+    public TaskRunStatus getTask(String queryId) {
         if (queryId == null) {
             return null;
         }
-        return historyTaskRunMap.get(queryId);
+        rwLock.readLock().lock();
+        try {
+            return historyTaskRunMap.get(queryId);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
-    public synchronized void removeTaskByQueryId(String queryId) {
+    public void removeTaskByQueryId(String queryId) {
         if (queryId == null) {
             return;
         }
+        rwLock.writeLock().lock();
+        try {
+            removeTaskByQueryIdLocked(queryId, null);
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    private void removeTasksByQueryIdsLocked(List<String> queryIds) {
+        Set<String> dirtyTaskNames = Sets.newHashSet();
+        for (String queryId : queryIds) {
+            removeTaskByQueryIdLocked(queryId, dirtyTaskNames);
+        }
+        for (String taskName : dirtyTaskNames) {
+            refreshLatestTaskStatusLocked(taskName);
+        }
+    }
+
+    private void removeTaskByQueryIdLocked(String queryId, Set<String> dirtyTaskNames) {
         TaskRunStatus task = historyTaskRunMap.remove(queryId);
         if (task != null) {
-            taskName2Status.remove(task.getTaskName());
+            if (queryId != null) {
+                lowerQueryIdMap.remove(queryId.toLowerCase(Locale.ROOT), task);
+            }
+            String taskName = task.getTaskName();
+            String lowerTaskName = normalizeTaskName(taskName);
+            Map<String, TaskRunStatus> taskRuns = taskNameToHistoryMap.get(lowerTaskName);
+            if (taskRuns != null) {
+                taskRuns.remove(queryId);
+                if (taskRuns.isEmpty()) {
+                    taskNameToHistoryMap.remove(lowerTaskName);
+                }
+            }
+            // Only removing the latest entry triggers recomputation.
+            if (taskName2Status.get(taskName) == task) {
+                if (dirtyTaskNames != null) {
+                    dirtyTaskNames.add(taskName);
+                } else {
+                    refreshLatestTaskStatusLocked(taskName);
+                }
+            }
+        }
+    }
+
+    private void refreshLatestTaskStatusLocked(String taskName) {
+        Map<String, TaskRunStatus> taskRuns = taskNameToHistoryMap.get(normalizeTaskName(taskName));
+        if (taskRuns == null || taskRuns.isEmpty()) {
+            taskName2Status.remove(taskName);
+            return;
+        }
+        TaskRunStatus latest = null;
+        for (TaskRunStatus s : taskRuns.values()) {
+            if (Objects.equals(s.getTaskName(), taskName)) {
+                latest = s;
+            }
+        }
+        if (latest == null) {
+            taskName2Status.remove(taskName);
+        } else {
+            taskName2Status.put(taskName, latest);
         }
     }
 
     // Reserve historyTaskRunMap values to keep the last insert at the first.
-    public synchronized List<TaskRunStatus> getInMemoryHistory() {
-        List<TaskRunStatus> historyRunStatus = new ArrayList<>(historyTaskRunMap.values());
-        Collections.reverse(historyRunStatus);
-        return historyRunStatus;
+    public List<TaskRunStatus> getInMemoryHistory() {
+        rwLock.readLock().lock();
+        try {
+            List<TaskRunStatus> historyRunStatus = new ArrayList<>(historyTaskRunMap.values());
+            Collections.reverse(historyRunStatus);
+            return historyRunStatus;
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
-    public synchronized long getTaskRunCount() {
-        return historyTaskRunMap.size();
+    public long getTaskRunCount() {
+        rwLock.readLock().lock();
+        try {
+            return historyTaskRunMap.size();
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
+    private List<TaskRunStatus> lookupInMemoryByTaskNames(String dbName, Set<String> taskNames) {
+        if (CollectionUtils.isEmpty(taskNames)) {
+            return getInMemoryHistory().stream()
+                    .filter(x -> x.matchByTaskName(dbName, taskNames))
+                    .collect(Collectors.toList());
+        }
+        List<TaskRunStatus> result = Lists.newArrayList();
+        Set<String> seenKeys = Sets.newHashSetWithExpectedSize(taskNames.size());
+        rwLock.readLock().lock();
+        try {
+            for (String taskName : taskNames) {
+                String lowerTaskName = normalizeTaskName(taskName);
+                if (!seenKeys.add(lowerTaskName)) {
+                    continue;
+                }
+                Map<String, TaskRunStatus> taskRuns = taskNameToHistoryMap.get(lowerTaskName);
+                if (taskRuns == null || taskRuns.isEmpty()) {
+                    continue;
+                }
+                List<TaskRunStatus> matched = Lists.newArrayListWithCapacity(taskRuns.size());
+                for (TaskRunStatus status : taskRuns.values()) {
+                    if (status.matchByTaskName(dbName, taskNames)) {
+                        matched.add(status);
+                    }
+                }
+                Collections.reverse(matched);
+                result.addAll(matched);
+            }
+        } finally {
+            rwLock.readLock().unlock();
+        }
+        return result;
     }
 
     public List<TaskRunStatus> lookupHistoryByTaskNames(String dbName, Set<String> taskNames) {
-        List<TaskRunStatus> result = getInMemoryHistory().stream()
-                .filter(x -> x.matchByTaskName(dbName, taskNames))
-                .collect(Collectors.toList());
+        List<TaskRunStatus> result = lookupInMemoryByTaskNames(dbName, taskNames);
         if (isEnableArchiveHistory()) {
             result.addAll(historyTable.lookupByTaskNames(dbName, taskNames));
         }
@@ -101,9 +243,7 @@ public class TaskRunHistory {
      * Each task run has a `startTaskRunId` as JobId, a job may have multiple task runs.
      */
     public List<TaskRunStatus> lookupLastJobOfTasks(String dbName, Set<String> taskNames) {
-        List<TaskRunStatus> result = getInMemoryHistory().stream()
-                .filter(x -> x.matchByTaskName(dbName, taskNames))
-                .collect(Collectors.toList());
+        List<TaskRunStatus> result = lookupInMemoryByTaskNames(dbName, taskNames);
         if (isEnableArchiveHistory()) {
             result.addAll(historyTable.lookupLastJobOfTasks(dbName, taskNames));
         }
@@ -111,16 +251,51 @@ public class TaskRunHistory {
     }
 
     public List<TaskRunStatus> lookupHistory(TGetTasksParams params) {
-        List<TaskRunStatus> result = getInMemoryHistory().stream()
-                .filter(x -> x.match(params))
-                .collect(Collectors.toList());
+        List<TaskRunStatus> result;
+        rwLock.readLock().lock();
+        try {
+            if (params != null && params.isSetQuery_id() && params.getQuery_id() != null) {
+                String queryId = params.getQuery_id();
+                TaskRunStatus status = historyTaskRunMap.get(queryId);
+                if (status == null) {
+                    status = lowerQueryIdMap.get(queryId.toLowerCase(Locale.ROOT));
+                }
+                if (status != null && status.match(params)) {
+                    result = Lists.newArrayList(status);
+                } else {
+                    result = Lists.newArrayList();
+                }
+            } else if (params != null && params.isSetTask_name() && params.getTask_name() != null) {
+                Map<String, TaskRunStatus> taskRuns = taskNameToHistoryMap.get(normalizeTaskName(params.getTask_name()));
+                if (taskRuns != null && !taskRuns.isEmpty()) {
+                    result = Lists.newArrayListWithCapacity(taskRuns.size());
+                    for (TaskRunStatus status : taskRuns.values()) {
+                        if (status.match(params)) {
+                            result.add(status);
+                        }
+                    }
+                    Collections.reverse(result);
+                } else {
+                    result = Lists.newArrayList();
+                }
+            } else {
+                result = Lists.newArrayList();
+                for (TaskRunStatus status : historyTaskRunMap.values()) {
+                    if (params == null || status.match(params)) {
+                        result.add(status);
+                    }
+                }
+                Collections.reverse(result);
+            }
+        } finally {
+            rwLock.readLock().unlock();
+        }
         if (isEnableArchiveHistory()) {
             result.addAll(historyTable.lookup(params));
         }
         return result;
     }
 
-    // TODO: make it thread safe
     /**
      * Remove expired task runs, would be called in regular daemon thread, and also in checkpoint.
      *
@@ -141,8 +316,17 @@ public class TaskRunHistory {
     }
 
     public void replay(ArchiveTaskRunsLog log) {
-        for (String queryId : ListUtils.emptyIfNull(log.getTaskRuns())) {
-            removeTaskByQueryId(queryId);
+        List<String> queryIds = ListUtils.emptyIfNull(log.getTaskRuns()).stream()
+                .filter(Objects::nonNull)
+                .collect(Collectors.toList());
+        if (queryIds.isEmpty()) {
+            return;
+        }
+        rwLock.writeLock().lock();
+        try {
+            removeTasksByQueryIdsLocked(queryIds);
+        } finally {
+            rwLock.writeLock().unlock();
         }
     }
 
@@ -160,19 +344,35 @@ public class TaskRunHistory {
 
         long currentTimeMs = System.currentTimeMillis();
         List<String> historyToDelete = Lists.newArrayList();
-        List<TaskRunStatus> taskRunHistory = getInMemoryHistory();
-        // only SUCCESS and FAILED in taskRunHistory
-        Iterator<TaskRunStatus> iterator = taskRunHistory.iterator();
-        while (iterator.hasNext()) {
-            TaskRunStatus taskRunStatus = iterator.next();
-            long expireTime = taskRunStatus.getExpireTime();
-            if (currentTimeMs > expireTime) {
-                historyToDelete.add(taskRunStatus.getQueryId());
-                removeTaskByQueryId(taskRunStatus.getQueryId());
-                iterator.remove();
+        rwLock.readLock().lock();
+        try {
+            // only SUCCESS and FAILED in historyTaskRunMap
+            for (TaskRunStatus taskRunStatus : historyTaskRunMap.values()) {
+                if (currentTimeMs > taskRunStatus.getExpireTime()) {
+                    historyToDelete.add(taskRunStatus.getQueryId());
+                }
+            }
+        } finally {
+            rwLock.readLock().unlock();
+        }
+        List<String> verifiedToDelete = Lists.newArrayList();
+        if (!historyToDelete.isEmpty()) {
+            rwLock.writeLock().lock();
+            try {
+                for (String queryId : historyToDelete) {
+                    TaskRunStatus current = historyTaskRunMap.get(queryId);
+                    if (current != null && currentTimeMs > current.getExpireTime()) {
+                        verifiedToDelete.add(queryId);
+                    }
+                }
+                if (!verifiedToDelete.isEmpty()) {
+                    removeTasksByQueryIdsLocked(verifiedToDelete);
+                }
+            } finally {
+                rwLock.writeLock().unlock();
             }
         }
-        LOG.info("remove expired run history:{}", historyToDelete);
+        LOG.info("remove expired run history:{}", verifiedToDelete);
     }
 
     protected void archiveHistory() {
@@ -211,23 +411,39 @@ public class TaskRunHistory {
             return;
         }
 
-        List<TaskRunStatus> allHistory = getInMemoryHistory();
-        int beforeSize = allHistory.size();
-        LOG.info("try to trigger force gc, size before GC:{}, task_runs_max_history_number:{}.", beforeSize,
-                Config.task_runs_max_history_number);
-        if (beforeSize <= Config.task_runs_max_history_number) {
-            return;
+        int maxHistory = Config.task_runs_max_history_number;
+        int beforeSize;
+        rwLock.readLock().lock();
+        try {
+            beforeSize = historyTaskRunMap.size();
+            if (beforeSize <= maxHistory) {
+                return;
+            }
+        } finally {
+            rwLock.readLock().unlock();
         }
-        int startIndex = Math.min(allHistory.size(), Config.task_runs_max_history_number);
-        // Creating a new list for elements to be removed to avoid ConcurrentModificationException
-        List<String> idsToRemove = allHistory.subList(startIndex, beforeSize)
-                .stream()
-                .map(TaskRunStatus::getQueryId)
-                .collect(Collectors.toList());
+        LOG.info("try to trigger force gc, size before GC:{}, task_runs_max_history_number:{}.",
+                beforeSize, maxHistory);
 
-        // Now remove outside of iteration
-        idsToRemove.forEach(this::removeTaskByQueryId);
+        List<String> idsToRemove = Lists.newArrayList();
+        int afterSize;
+        rwLock.writeLock().lock();
+        try {
+            beforeSize = historyTaskRunMap.size();
+            if (beforeSize <= maxHistory) {
+                return;
+            }
+            int numToRemove = beforeSize - maxHistory;
+            Iterator<TaskRunStatus> it = historyTaskRunMap.values().iterator();
+            while (it.hasNext() && idsToRemove.size() < numToRemove) {
+                idsToRemove.add(it.next().getQueryId());
+            }
+            removeTasksByQueryIdsLocked(idsToRemove);
+            afterSize = historyTaskRunMap.size();
+        } finally {
+            rwLock.writeLock().unlock();
+        }
         LOG.warn("Too much task metadata triggers forced task_run GC, " +
-                "size before GC:{}, size after GC:{}.", beforeSize, getTaskRunCount());
+                "size before GC:{}, size after GC:{}.", beforeSize, afterSize);
     }
 }
