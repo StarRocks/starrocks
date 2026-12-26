@@ -688,6 +688,11 @@ public class InsertPlanner {
                 if (session.getTxnId() != 0) {
                     ((OlapTableSink) dataSink).setIsMultiStatementsTxn(true);
                 }
+                if (session.getSessionVariable().isEnableAdaptiveLoadSpillMerge()) {
+                    ((OlapTableSink) dataSink).setAdaptiveLoadSpillMerge(
+                            session.getSessionVariable().getAdaptiveLoadSpillMergeMinBytes(),
+                            session.getSessionVariable().getAdaptiveLoadSpillMergeTasks());
+                }
                 if (insertStmt.getTargetWriteIndexId() != null) {
                     ((OlapTableSink) dataSink).setTargetWriteIndexId(insertStmt.getTargetWriteIndexId());
                 }

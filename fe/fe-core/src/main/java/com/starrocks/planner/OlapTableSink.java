@@ -104,6 +104,7 @@ import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TAdaptiveLoadSpillMerge;
 import com.starrocks.thrift.TColumn;
 import com.starrocks.thrift.TDataSink;
 import com.starrocks.thrift.TDataSinkType;
@@ -175,6 +176,7 @@ public class OlapTableSink extends DataSink {
     private boolean isFromOverwrite = false;
     private boolean isMultiStatementTxn = false;
     private boolean isStreamingLoad = false;
+    private TAdaptiveLoadSpillMerge adaptiveLoadSpillMerge = null;
     // When set, only the index with this id is written (schema + partitions + loaded-index state).
     // null (default) means write all indexes, i.e. today's behavior.
     private Long targetWriteIndexId = null;
@@ -282,6 +284,9 @@ public class OlapTableSink extends DataSink {
         }
         if (writesToCloudNativeTable() && dstTable.enableTabletWriteLog()) {
             tSink.setEnable_tablet_write_log(true);
+        }
+        if (writesToCloudNativeTable() && adaptiveLoadSpillMerge != null) {
+            tSink.setAdaptive_load_spill_merge(adaptiveLoadSpillMerge);
         }
         tSink.setEnable_lake_per_partition_coordinator_txn_log(
                 Config.lake_enable_per_partition_coordinator_txn_log);
@@ -579,6 +584,10 @@ public class OlapTableSink extends DataSink {
 
     public void setIsStreamingLoad(boolean isStreamingLoad) {
         this.isStreamingLoad = isStreamingLoad;
+    }
+
+    public void setAdaptiveLoadSpillMerge(long minBytes, int tasks) {
+        adaptiveLoadSpillMerge = new TAdaptiveLoadSpillMerge().setMin_bytes(minBytes).setTasks(tasks);
     }
 
     public void setTargetWriteIndexId(Long targetWriteIndexId) {

@@ -401,6 +401,14 @@ public class SetStmtAnalyzer {
             ConnectorSinkShuffleMode.fromName(resolvedExpression.getStringValue());
         }
 
+        if (variable.equalsIgnoreCase(SessionVariable.ADAPTIVE_LOAD_SPILL_MERGE_MIN_BYTES)) {
+            checkRangeLongVariable(resolvedExpression, SessionVariable.ADAPTIVE_LOAD_SPILL_MERGE_MIN_BYTES, 1L, null);
+        }
+
+        if (variable.equalsIgnoreCase(SessionVariable.ADAPTIVE_LOAD_SPILL_MERGE_TASKS)) {
+            checkRangeIntVariable(resolvedExpression, SessionVariable.ADAPTIVE_LOAD_SPILL_MERGE_TASKS, 1, null);
+        }
+
         if (variable.equalsIgnoreCase(SessionVariable.CONNECTOR_SINK_SHUFFLE_PARTITION_THRESHOLD)) {
             checkRangeLongVariable(resolvedExpression, SessionVariable.CONNECTOR_SINK_SHUFFLE_PARTITION_THRESHOLD, 1L, null);
         }
