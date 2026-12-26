@@ -172,6 +172,12 @@ public class BatchWriteMgr extends LeaderDaemon {
      */
     public RequestLoadResult requestLoad(
             TableId tableId, StreamLoadKvParams params, UserIdentity userIdentity, long backendId, String backendHost) {
+        return requestLoad(tableId, params, userIdentity, backendId, backendHost, null);
+    }
+
+    public RequestLoadResult requestLoad(
+            TableId tableId, StreamLoadKvParams params, UserIdentity userIdentity, long backendId, String backendHost,
+            String previousLabel) {
         lock.readLock().lock();
         try {
             Pair<TStatus, MergeCommitJob> result = getOrCreateJob(tableId, params, userIdentity);
@@ -180,10 +186,16 @@ public class BatchWriteMgr extends LeaderDaemon {
             }
 
             String user = userIdentity != null ? userIdentity.getUser() : "";
-            return result.second.requestLoad(user, backendId, backendHost);
+            return result.second.requestLoad(user, backendId, backendHost, previousLabel);
         } finally {
             lock.readLock().unlock();
         }
+    }
+
+    public TStatus getLoadFailure(TableId tableId, StreamLoadKvParams params, long backendId, String label) {
+        MergeCommitJob job = mergeCommitJobs.get(new BatchWriteId(tableId, params));
+        RequestLoadResult result = job == null ? null : job.getPreviousTaskResult(label, backendId, true);
+        return result == null ? new TStatus(TStatusCode.OK) : result.getStatus();
     }
 
     /**

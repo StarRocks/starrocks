@@ -138,6 +138,7 @@ import com.starrocks.load.Load;
 import com.starrocks.load.LoadJobRedaction;
 import com.starrocks.load.LoadJobVisibility;
 import com.starrocks.load.LoadJobVisibility.VisibleTask;
+import com.starrocks.load.batchwrite.BatchWriteMgr;
 import com.starrocks.load.batchwrite.RequestLoadResult;
 import com.starrocks.load.batchwrite.TableId;
 import com.starrocks.load.loadv2.LoadJob;
@@ -2021,6 +2022,15 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TMergeCommitResult requestMergeCommit(TMergeCommitRequest request) throws TException {
+        return processMergeCommitRequest(request, false);
+    }
+
+    @Override
+    public TMergeCommitResult getMergeCommitFailure(TMergeCommitRequest request) throws TException {
+        return processMergeCommitRequest(request, true);
+    }
+
+    private TMergeCommitResult processMergeCommitRequest(TMergeCommitRequest request, boolean statusOnly) {
         TMergeCommitResult result = new TMergeCommitResult();
         try {
             GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
@@ -2041,8 +2051,17 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
             TableId tableId = new TableId(request.getDb(), request.getTbl());
             StreamLoadKvParams params = new StreamLoadKvParams(request.getParams());
-            RequestLoadResult loadResult = GlobalStateMgr.getCurrentState().getBatchWriteMgr().requestLoad(
-                            tableId, params, userIdentity, request.getBackend_id(), request.getBackend_host());
+            BatchWriteMgr batchWriteMgr = globalStateMgr.getBatchWriteMgr();
+            if (statusOnly) {
+                result.setStatus(batchWriteMgr.getLoadFailure(tableId, params, request.getBackend_id(),
+                        request.getPrevious_label()));
+                return result;
+            }
+            RequestLoadResult loadResult = request.isSetPrevious_label()
+                    ? batchWriteMgr.requestLoad(tableId, params, userIdentity, request.getBackend_id(),
+                            request.getBackend_host(), request.getPrevious_label())
+                    : batchWriteMgr.requestLoad(tableId, params, userIdentity, request.getBackend_id(),
+                            request.getBackend_host());
             result.setStatus(loadResult.getStatus());
             if (loadResult.isOk()) {
                 result.setLabel(loadResult.getValue());
