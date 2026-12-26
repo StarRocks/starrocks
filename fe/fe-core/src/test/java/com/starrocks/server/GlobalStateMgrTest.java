@@ -1074,7 +1074,7 @@ public class GlobalStateMgrTest {
     }
 
     @Test
-    public void testRefreshOthersFeTableSkipsAllUnavailablePeers() throws Exception {
+    public void testRefreshOthersFeTableSkipsUnavailablePeersUntilRecovery() throws Exception {
         GlobalStateMgr state = createRefreshTestGlobalStateMgr(1);
         try {
             state.getNodeMgr().getFrontends().get("fe2").setAlive(false);
@@ -1086,6 +1086,12 @@ public class GlobalStateMgrTest {
                 state.refreshOthersFeTable(new TableName("c", "d", "t"), List.of("p1"), true);
                 Assertions.assertTrue(recorder.addresses.isEmpty());
                 Assertions.assertTrue(recorder.requests.isEmpty());
+
+                state.getNodeMgr().getFrontends().get("fe2").setAlive(true);
+                state.refreshOthersFeTable(new TableName("c", "d", "t"), List.of("p2"), true);
+                Assertions.assertEquals(List.of(new TNetworkAddress("127.0.0.2", 9021)), recorder.addresses);
+                Assertions.assertEquals(1, recorder.requests.size());
+                Assertions.assertEquals(List.of("p2"), recorder.requests.get(0).getPartitions());
             }
         } finally {
             shutdownRefreshOtherFeExecutors(state);
