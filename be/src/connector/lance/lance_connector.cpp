@@ -73,7 +73,9 @@ Status LanceDataSource::open(RuntimeState* state) {
     }
     _scanner = std::make_unique<LanceNativeReader>();
     TEST_SYNC_POINT_CALLBACK("LanceDataSource::open:scanner", &_scanner);
-    RETURN_IF_ERROR(_scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud));
+    std::string_view filter;
+    if (hdfs_scan_node.__isset.lance_filter) filter = hdfs_scan_node.lance_filter;
+    RETURN_IF_ERROR(_scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud, filter));
     return Status::OK();
 }
 
