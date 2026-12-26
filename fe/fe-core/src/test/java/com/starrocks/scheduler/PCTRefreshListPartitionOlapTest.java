@@ -39,6 +39,7 @@ import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.utframe.LockProbe;
+import com.starrocks.utframe.MockedPartitionValueQuery;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Invocation;
 import mockit.Mock;
@@ -1347,6 +1348,38 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
             MaterializedView mv = starRocksAssert.getMv("test", "mv1");
             refreshMV("test", mv);
             starRocksAssert.dropMaterializedView("mv1");
+        });
+    }
+
+    @Test
+    public void testRefreshMVChecksRetentionConditionForEachPartitionValue() {
+        // concat has an FE constant function, but the evaluator does not fold a call that mixes VARCHAR and CHAR
+        // arguments. The retention condition then queries the partition values. The mv partition of p1 has a value
+        // that satisfies the condition, so it is kept. The mv partition of p2 does not, so refresh does not create it,
+        // and a refresh after TTL does not create it again.
+        new MockedPartitionValueQuery(values -> values.get(0).equals("beijing"));
+        starRocksAssert.withTable(T1, () -> {
+            starRocksAssert.withMaterializedView("create materialized view mv_ttl_unevaluated\n" +
+                    "partition by province \n" +
+                    "distributed by random \n" +
+                    "REFRESH DEFERRED MANUAL \n" +
+                    "PROPERTIES ('partition_retention_condition' = " +
+                    "'concat(province, CAST(\\'x\\' AS CHAR(1))) = \\'beijingx\\'')\n" +
+                    "as select * from t1;");
+            MaterializedView mv = starRocksAssert.getMv("test", "mv_ttl_unevaluated");
+            ListPartitionInfo partitionInfo = (ListPartitionInfo) mv.getPartitionInfo();
+            refreshMV("test", mv);
+            Collection<Partition> partitions = mv.getVisiblePartitions();
+            Assertions.assertEquals(1, partitions.size());
+            Partition partition = partitions.iterator().next();
+            String values = partitionInfo.getValuesFormat(partition.getId());
+            Assertions.assertTrue(values.contains("\"beijing\"") && values.contains("\"chongqing\""), values);
+
+            GlobalStateMgr.getCurrentState().getDynamicPartitionScheduler().runOnceForTest();
+            refreshMV("test", mv);
+            Assertions.assertEquals(List.of(partition.getId()),
+                    mv.getVisiblePartitions().stream().map(Partition::getId).collect(Collectors.toList()));
+            starRocksAssert.dropMaterializedView("mv_ttl_unevaluated");
         });
     }
 

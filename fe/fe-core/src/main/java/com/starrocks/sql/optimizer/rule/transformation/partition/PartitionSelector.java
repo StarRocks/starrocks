@@ -108,6 +108,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import static com.starrocks.persist.gson.GsonUtils.GSON;
 import static com.starrocks.sql.ast.PartitionValue.STARROCKS_DEFAULT_PARTITION_VALUE;
 import static com.starrocks.sql.optimizer.rewrite.OptOlapPartitionPruner.doFurtherPartitionPrune;
 import static com.starrocks.sql.optimizer.rewrite.OptOlapPartitionPruner.isNeedFurtherPrune;
@@ -132,6 +133,10 @@ public class PartitionSelector {
             "FROM _statistics_.external_column_statistics " +
             "WHERE TABLE_UUID IN ('%s', '%s') AND PARTITION_NAME in (%s)) DEDUP_T " +
             "WHERE RN = 1 GROUP BY PARTITION_NAME;";
+    // Uses the PARTITION_NAME and PARTITION_VALUE columns of `partitions_meta`. Each row is one value of a partition
+    // that the `partitions_meta` query cannot evaluate, and PARTITION_NAME holds the partition id.
+    private static final String PARTITION_VALUES_TEMPLATE = "SELECT PARTITION_NAME FROM (VALUES %s) " +
+            "AS T(PARTITION_NAME, PARTITION_VALUE) WHERE %s;";
     // NOTE: `json` to `datetime` is not supported yet, so we use `string` here.
     private static final String JSON_QUERY_TEMPLATE = "CAST(CAST(JSON_QUERY(%s, '$[0].[%d]') AS STRING) AS %s)";
 
@@ -672,8 +677,10 @@ public class PartitionSelector {
         }
 
         String sql = "";
+        String predicateSql = "";
         try {
-            sql = buildPartitionSelectQuery(dbName, olapTable, whereExpr, exprToColumnIdxes);
+            predicateSql = buildPartitionValuePredicate(olapTable, whereExpr, exprToColumnIdxes);
+            sql = buildPartitionSelectQuery(dbName, olapTable, predicateSql);
         } catch (Exception e) {
             LOG.warn("Failed to build partition select query: " + e.getMessage());
             throw new SemanticException("Build partition query from information_schema.partition_meta failed: "
@@ -684,8 +691,8 @@ public class PartitionSelector {
         }
 
         try {
-            // TODO: support to prune extra inputCells.
-            return getPartitionsByQuerying(olapTable, listPartitionInfo, sql);
+            return getPartitionsByQuerying(olapTable, listPartitionInfo, sql, predicateSql, isDropPartitionCondition,
+                    inputCells);
         } catch (Exception e) {
             LOG.warn("Get partitions from information_schema.partition_meta querying failed: " + e.getMessage());
             throw new SemanticException("Get partitions from information_schema.partition_meta querying failed:\n " + sql);
@@ -917,10 +924,25 @@ public class PartitionSelector {
         return result;
     }
 
+    /**
+     * Rewrite the partition columns of whereExpr to read the `PARTITION_VALUE` json column.
+     */
+    private static String buildPartitionValuePredicate(OlapTable olapTable,
+                                                       Expr whereExpr,
+                                                       Map<Expr, Integer> exprToColumnIdxes) {
+        ExprSubstitutionMap aliasMap = new ExprSubstitutionMap();
+        List<Column> partitionCols = olapTable.getPartitionColumns();
+        for (Map.Entry<Expr, Integer> e : exprToColumnIdxes.entrySet()) {
+            Expr alias = buildJsonQuery(partitionCols, e.getValue());
+            aliasMap.put(e.getKey(), alias);
+        }
+        Expr newExpr = ExprSubstitutionVisitor.rewrite(whereExpr, aliasMap);
+        return ExprToSql.toSql(newExpr);
+    }
+
     private static String buildPartitionSelectQuery(String dbName,
                                                     OlapTable olapTable,
-                                                    Expr whereExpr,
-                                                    Map<Expr, Integer> exprToColumnIdxes) {
+                                                    String predicateSql) {
         Database infoSchemaDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(InfoSchemaDb.DATABASE_NAME);
         if (infoSchemaDb == null) {
             return null;
@@ -929,44 +951,83 @@ public class PartitionSelector {
         if (partitionsMetaTbl == null) {
             return null;
         }
-        ExprSubstitutionMap aliasMap = new ExprSubstitutionMap();
-        List<Column> partitionCols = olapTable.getPartitionColumns();
-        for (Map.Entry<Expr, Integer> e : exprToColumnIdxes.entrySet()) {
-            Expr alias = buildJsonQuery(partitionCols, e.getValue());
-            aliasMap.put(e.getKey(), alias);
-        }
-        Expr newExpr = ExprSubstitutionVisitor.rewrite(whereExpr, aliasMap);
-        String newWhereSql = ExprToSql.toSql(newExpr);
-        String sql = String.format(PARTITIONS_META_TEMPLATE, dbName, olapTable.getName(), newWhereSql);
+        String sql = String.format(PARTITIONS_META_TEMPLATE, dbName, olapTable.getName(), predicateSql);
         LOG.info("Get partition ids by sql: {}", sql);
         return sql;
     }
 
     /**
      * Use `information_schema.partitions_meta` to filter selected partition names by using whereExpr.
+     *
+     * <p>The `partitions_meta` query checks only the first value of a list partition, and it does not know the input
+     * cells of a partition that does not exist yet (for example, a new partition of an mv refresh). These partitions
+     * are checked by {@link #getPartitionsByValues} with one row for each value.
      */
     private static List<Long> getPartitionsByQuerying(OlapTable olapTable,
                                                       ListPartitionInfo listPartitionInfo,
-                                                      String sql) {
+                                                      String sql,
+                                                      String predicateSql,
+                                                      boolean isDropPartitionCondition,
+                                                      Map<Long, PCell> inputCells) {
         List<TResultBatch> batch = SimpleExecutor.getRepoExecutor().executeDQL(sql);
         List<String> partitionNames = deserializeLookupResult(batch);
-        // multi items in the single partition is not supported yet since `JSON_QUERY_TEMPLATE` is constructed the first element.
-        Set<Long> excludedPartitionIds = Sets.newHashSet();
+        // `JSON_QUERY_TEMPLATE` reads only the first value, so a partition with more values is checked by value.
+        Map<Long, List<List<String>>> uncheckedPartitionValues = Maps.newLinkedHashMap();
         listPartitionInfo.getLiteralExprValues().entrySet()
                 .stream()
                 .filter(e -> e.getValue().size() > 1)
-                .map(Map.Entry::getKey)
-                .forEach(excludedPartitionIds::add);
+                .forEach(e -> uncheckedPartitionValues.put(e.getKey(), e.getValue().stream()
+                        .map(value -> List.of(value.getStringValue()))
+                        .collect(Collectors.toList())));
         listPartitionInfo.getMultiLiteralExprValues().entrySet()
                 .stream()
                 .filter(e -> e.getValue().size() > 1)
-                .map(Map.Entry::getKey)
-                .forEach(excludedPartitionIds::add);
+                .forEach(e -> uncheckedPartitionValues.put(e.getKey(), e.getValue().stream()
+                        .map(values -> values.stream().map(LiteralExpr::getStringValue).collect(Collectors.toList()))
+                        .collect(Collectors.toList())));
         // ensure all partition names are existed
-        return partitionNames.stream()
+        List<Long> result = partitionNames.stream()
                 .map(olapTable::getPartition)
                 .map(Partition::getId)
-                .filter(id -> !excludedPartitionIds.contains(id))
+                .filter(id -> !uncheckedPartitionValues.containsKey(id))
+                .collect(Collectors.toCollection(Lists::newArrayList));
+        if (inputCells != null) {
+            // An input cell without a partition in the table is not in partitions_meta.
+            inputCells.entrySet().stream()
+                    .filter(e -> olapTable.getPartition(e.getKey()) == null)
+                    .forEach(e -> uncheckedPartitionValues.put(e.getKey(),
+                            ((PListCell) e.getValue()).getPartitionItems()));
+        }
+        result.addAll(getPartitionsByValues(predicateSql, uncheckedPartitionValues, isDropPartitionCondition));
+        return result;
+    }
+
+    /**
+     * Evaluate predicateSql for each value of the partitions, with the same rules as the FE constant evaluation.
+     * A retention condition selects a partition if one of its values is satisfied. A drop condition selects a
+     * partition only if all of its values are satisfied.
+     */
+    private static List<Long> getPartitionsByValues(String predicateSql,
+                                                    Map<Long, List<List<String>>> partitionValues,
+                                                    boolean isDropPartitionCondition) {
+        List<String> rows = Lists.newArrayList();
+        partitionValues.forEach((id, values) -> values.forEach(value ->
+                rows.add(String.format("('%d', '%s')", id, SqlUtils.escapeSqlString(GSON.toJson(List.of(value)))))));
+        if (rows.isEmpty()) {
+            return Lists.newArrayList();
+        }
+        String sql = String.format(PARTITION_VALUES_TEMPLATE, Joiner.on(", ").join(rows), predicateSql);
+        LOG.info("Get partition ids by values sql: {}", sql);
+        Map<String, Long> satisfiedValueCounts = deserializeLookupResult(SimpleExecutor.getRepoExecutor().executeDQL(sql))
+                .stream()
+                .collect(Collectors.groupingBy(Function.identity(), Collectors.counting()));
+        return partitionValues.entrySet().stream()
+                .filter(e -> !e.getValue().isEmpty())
+                .filter(e -> {
+                    long count = satisfiedValueCounts.getOrDefault(String.valueOf(e.getKey()), 0L);
+                    return isDropPartitionCondition ? count == e.getValue().size() : count > 0;
+                })
+                .map(Map.Entry::getKey)
                 .collect(Collectors.toList());
     }
 
