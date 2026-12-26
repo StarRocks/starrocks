@@ -63,6 +63,7 @@ Useful core binaries for fast iterations:
 - Keep include order: corresponding header, C system, C++ stdlib, third-party, StarRocks.
 - Use `Status` and `StatusOr` for recoverable errors.
 - Treat hot-path allocations and row-by-row virtual dispatch as performance smells.
+- Do not notify observers or wake other drivers while holding a lock, such as an operator's `_task_mutex`. A notify can evaluate another driver's `has_output()` or `is_finished()` and take its locks. Decide under the lock what to notify, and notify after releasing it.
 
 ## Architecture Workflow
 
