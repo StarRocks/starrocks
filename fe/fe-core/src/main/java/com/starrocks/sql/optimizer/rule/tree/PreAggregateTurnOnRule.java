@@ -131,6 +131,14 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
                 rewriteProject(opt, context);
             }
 
+            // A limit below the aggregation (LIMIT, TOP-N, or a limit pushed into an exchange, a projection or the
+            // scan itself) decides which rows reach the aggregation. With pre-aggregation on, the unmerged versions
+            // of one key are separate rows, so they take places in the limit that other keys should have taken.
+            // An aggregation resets this: its own limit applies to its output, not to the rows it reads.
+            if (opt.getOp().hasLimit()) {
+                context.notPreAggregationReason = "Has limit between aggregation and scan";
+            }
+
             opt.getOp().accept(this, opt, context);
             return null;
         }
@@ -161,8 +169,17 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
             context.groupings =
                     aggregate.getGroupBys().stream().map(ScalarOperator::clone).collect(Collectors.toList());
             context.notPreAggregationJoin = false;
+            context.notPreAggregationReason = null;
 
             return process(optExpression.inputAt(0), context);
+        }
+
+        // A window function computes its result over the rows the scan returns, and a filter or a limit above it can
+        // drop rows by that result. Unmerged versions of one key would be counted as separate rows.
+        @Override
+        public Void visitPhysicalAnalytic(OptExpression optExpression, PreAggregationContext context) {
+            context.notPreAggregationReason = "Has window function between aggregation and scan";
+            return visit(optExpression, context);
         }
 
         @Override
@@ -188,6 +205,11 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
 
             if (context.aggregations.isEmpty() && context.groupings.isEmpty()) {
                 scan.setTurnOffReason("None aggregate function");
+                return null;
+            }
+
+            if (context.notPreAggregationReason != null) {
+                scan.setTurnOffReason(context.notPreAggregationReason);
                 return null;
             }
             // check has value conjunct
@@ -504,6 +526,8 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
     public static class PreAggregationContext {
         // Indicates that a pre-aggregation can not be turned on below the join
         public boolean notPreAggregationJoin = false;
+        // Why pre-aggregation can not be turned on below an operator between the aggregation and the scan, or null
+        public String notPreAggregationReason = null;
         public List<ScalarOperator> aggregations = Lists.newArrayList();
         public List<ScalarOperator> groupings = Lists.newArrayList();
         public List<ScalarOperator> joinPredicates = Lists.newArrayList();
