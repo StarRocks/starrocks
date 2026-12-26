@@ -2860,11 +2860,10 @@ TEST_F(VectorResidualPrefilterTest, cardinality_below_k_short_circuits_search) {
 }
 
 TEST_F(VectorResidualPrefilterTest, refine_scores_candidates_below_k_exactly) {
-    // RB-2745: same 2 candidates {6,7}, with refine on. A filtered search over them can return fewer (truncated
-    // to none here) and refine only re-ranks what the scan returns, so they must be scored exactly as without
-    // refine. The underfill rescan is off so that it cannot hide the miss.
+    // RB-2745: same 2 candidates {6,7}, with refine on. A filtered search over them can return fewer rows,
+    // and refine only re-ranks what the scan returns, so they must be scored exactly as without refine.
+    // The underfill fallback is off so that it cannot hide the miss.
     config::enable_vector_index_topk_underfill_fallback = false;
-    TruncateAnnResult truncate(0);
     ResidualCaseConfig cfg;
     cfg.refine_distance = true;
     std::unique_ptr<ColumnPredicate> pred;
