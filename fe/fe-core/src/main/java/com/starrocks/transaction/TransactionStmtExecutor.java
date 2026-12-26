@@ -289,7 +289,7 @@ public class TransactionStmtExecutor {
             // holding a running-transaction slot, its label and its tables against schema changes.
             String abortError = null;
             try {
-                abortError = abortRegisteredTransaction(transactionState,
+                abortError = abortRegisteredTransaction(explicitTxnState,
                         "no data loaded in the explicit transaction before commit");
             } finally {
                 globalTransactionMgr.clearExplicitTxnState(context.getTxnId());
@@ -391,6 +391,9 @@ public class TransactionStmtExecutor {
                     buildMessage(transactionState.getLabel(), txnStatus, transactionId, database.getId()));
         } catch (StarRocksException | LockTimeoutException e) {
             LOG.warn("errors when commit txn {}", transactionId, e);
+            // The session lets go of the transaction below. Abort it as a ROLLBACK would; otherwise it stays running
+            // until the transaction timeout, holding its label and its tables against schema changes.
+            abortRegisteredTransaction(explicitTxnState, "commit failed: " + e.getMessage());
             context.getState().setError(e.getMessage());
         } finally {
             // Clean the global explicit transaction state, if a successful commit has not already done so.
@@ -419,7 +422,7 @@ public class TransactionStmtExecutor {
             // PREPARE until the transaction timeout and keeps its tables against schema changes.
             String abortError = null;
             try {
-                abortError = abortRegisteredTransaction(transactionState, USER_ROLLBACK_REASON);
+                abortError = abortRegisteredTransaction(explicitTxnState, USER_ROLLBACK_REASON);
             } finally {
                 // Same contract as the branch below: the explicit state is gone whatever the abort
                 // did, a failure is reported to the user, and the transaction timeout checker bounds
@@ -525,23 +528,31 @@ public class TransactionStmtExecutor {
     }
 
     /**
-     * Abort the transaction in the database transaction manager it was registered with, if any. A transaction
-     * that already reached a final state (aborted by a failed load or by the timeout checker) is left alone.
+     * Abort the transaction in the database transaction manager it was registered with, if any, with the tablets
+     * its statements wrote, as ROLLBACK does. A transaction that already reached a final state (aborted by a failed
+     * load or by the timeout checker) is left alone.
      *
      * @return null when the transaction is aborted, was never registered or is already final; otherwise the
      *         error message of the failed abort
      */
-    private static String abortRegisteredTransaction(TransactionState transactionState, String reason) {
+    private static String abortRegisteredTransaction(ExplicitTxnState explicitTxnState, String reason) {
+        TransactionState transactionState = explicitTxnState.getTransactionState();
         if (transactionState.getDbId() == 0 || !transactionState.isRunning()) {
             return null;
         }
+        List<TabletCommitInfo> commitInfos = Lists.newArrayList();
+        List<TabletFailInfo> failInfos = Lists.newArrayList();
+        for (ExplicitTxnState.ExplicitTxnStateItem item : explicitTxnState.getTransactionStateItems()) {
+            commitInfos.addAll(item.getTabletCommitInfos());
+            failInfos.addAll(item.getTabletFailInfos());
+        }
         try {
-            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().abortTransaction(
-                    transactionState.getDbId(), transactionState.getTransactionId(), reason);
+            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().abortTransaction(transactionState.getDbId(),
+                    transactionState.getTransactionId(), reason, commitInfos, failInfos, null);
         } catch (TransactionNotFoundException e) {
             LOG.debug("txn {} already reached a final state before rollback", transactionState.getTransactionId());
         } catch (StarRocksException e) {
-            LOG.warn("errors when abort txn {} without items", transactionState.getTransactionId(), e);
+            LOG.warn("errors when abort txn {}", transactionState.getTransactionId(), e);
             return e.getMessage();
         }
         return null;
