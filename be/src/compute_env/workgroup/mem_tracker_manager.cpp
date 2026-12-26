@@ -23,6 +23,26 @@
 
 namespace starrocks::workgroup {
 
+namespace {
+const char* const kMemPoolMetricsHookName = "mem_pool_metrics_hook";
+} // namespace
+
+MemTrackerManager::MemTrackerManager(MetricRegistry* metrics) : _metrics(metrics) {
+    // Register the hook here, before any memory pool exists and with no lock held.
+    // register_workgroup() runs with WorkGroupManager::_mutex held, and MetricRegistry runs all hooks with its hooks
+    // lock held. One of these hooks takes WorkGroupManager::_mutex. Thus a register_hook() call from
+    // register_workgroup() can deadlock with the metrics collector.
+    if (_metrics != nullptr) {
+        _metrics_hook_registered = _metrics->register_hook(kMemPoolMetricsHookName, [this] { _update_metrics(); });
+    }
+}
+
+MemTrackerManager::~MemTrackerManager() {
+    if (_metrics_hook_registered) {
+        _metrics->deregister_hook(kMemPoolMetricsHookName);
+    }
+}
+
 MemTrackerPtr MemTrackerManager::register_workgroup(const WorkGroupPtr& wg) {
     if (WorkGroup::DEFAULT_MEM_POOL == wg->mem_pool()) {
         return RuntimeEnv::GetInstance()->query_pool_mem_tracker_shared();
@@ -84,9 +104,6 @@ void MemTrackerManager::_add_metrics_unlocked(const std::string& mem_pool, Uniqu
     if (_metrics == nullptr) {
         return;
     }
-    std::call_once(_register_metrics_hook_once_flag,
-                   [this] { _metrics->register_hook("mem_pool_metrics_hook", [this] { _update_metrics(); }); });
-
     if (_shared_mem_trackers_metrics.contains(mem_pool)) {
         return;
     }
