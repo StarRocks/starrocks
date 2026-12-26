@@ -715,6 +715,13 @@ CONF_mBool(chaos_test_enable_random_compaction_strategy, "false");
 
 CONF_Bool(enable_check_string_lengths, "true");
 
+// Whether a load rejects a row whose CHAR value holds a byte other than NUL after a NUL byte, such as 'b\0x'. A CHAR
+// value ends at its first NUL. When false, the load keeps the bytes before the first NUL and drops the others. NUL bytes
+// alone after the first NUL are accepted and dropped either way. Covers the loads that write through the table sink
+// (INSERT, Stream Load, Broker Load, Routine Load, FILES() and pipes), not Spark Load. The sink reads the value once per
+// chunk, so a change applies to the chunks validated after it, including chunks of loads that are running.
+CONF_mBool(enable_check_char_bytes_after_nul, "false");
+
 // Whether the CSV reader uses SIMD compares to split rows into fields: to find the column delimiters of a row when the
 // column delimiter is one character, and, when an enclose or escape character is set, to skip the bytes of a field that
 // are none of the delimiter, enclose and escape characters. When false it uses one memchr per field, or looks at one
@@ -2752,6 +2759,11 @@ CONF_mInt32(config_tenann_default_build_threshold, "0");
 // Set to true to enable socket_keepalive option in brpc
 CONF_mBool(brpc_socket_keepalive, "false");
 CONF_mBool(apply_del_vec_after_all_index_filter, "true");
+// Convert a roaring bitmap such as a delete vector to row ranges by reading CRoaring's containers directly
+// (roaring2range). That depends on CRoaring's internal container layout. false falls back to CRoaring's public
+// iterator: the same result, but every row is decoded. Turn it off if the container walk is suspected to be wrong,
+// for example after a CRoaring upgrade.
+CONF_mBool(enable_roaring_container_walk, "true");
 
 // connector sink memory watermark
 CONF_mDouble(connector_sink_mem_high_watermark_ratio, "0.3");

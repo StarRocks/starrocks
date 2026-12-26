@@ -1,0 +1,22 @@
+-- name: test_replace_empty_pattern_null
+CREATE TABLE t_replace_empty (
+    id INT,
+    s VARCHAR(20),
+    p VARCHAR(20),
+    r VARCHAR(20)
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_replace_empty VALUES (1, 'abc', '', NULL), (2, 'abc', '', 'x'), (3, NULL, '', 'x'), (4, 'abc', 'b', NULL);
+SELECT id, replace(s, '', r) FROM t_replace_empty ORDER BY id;
+SELECT id, replace(s, p, r) FROM t_replace_empty ORDER BY id;
+SELECT id, replace(s, '', NULL) FROM t_replace_empty ORDER BY id;
+SELECT id, replace(s, '', 'x') FROM t_replace_empty ORDER BY id;
+SELECT id, replace(s, 'b', r) FROM t_replace_empty ORDER BY id;
+SELECT count(*) FROM t_replace_empty WHERE replace(s, '', r) IS NULL;
+CREATE TABLE t_replace_alias (
+    a INT NOT NULL,
+    s VARCHAR(20) NOT NULL,
+    r VARCHAR(20)
+) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_replace_alias SELECT g, CAST(g AS VARCHAR), 'x' FROM TABLE(generate_series(1, 30000)) t(g);
+set cbo_enable_low_cardinality_optimize = false;
+SELECT x.a, x.s, x.n FROM (SELECT a, s, replace(s, '', r) n FROM t_replace_alias) x WHERE x.n LIKE '%3' AND x.a <= 60 ORDER BY x.a;

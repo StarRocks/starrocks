@@ -3,7 +3,9 @@
 -- name: test_refresh_external_table_unavailable_observer @multi_fe @sequential
 function: create_catalog("writer_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
 function: create_catalog("reader_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
-create database writer_${uuid0}.db_${uuid0};
+create database writer_${uuid0}.db_${uuid0} properties (
+    "location" = "${storage_root}/test_refresh_external_table_unavailable_observer/${uuid0}/db"
+);
 create table writer_${uuid0}.db_${uuid0}.t (k int);
 insert into writer_${uuid0}.db_${uuid0}.t values (1);
 observer: sync;
@@ -19,4 +21,5 @@ drop table if exists writer_${uuid0}.db_${uuid0}.t force;
 drop database if exists writer_${uuid0}.db_${uuid0};
 drop catalog if exists reader_${uuid0};
 drop catalog if exists writer_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_refresh_external_table_unavailable_observer/${uuid0}/ > /dev/null
 } END CLEANUP

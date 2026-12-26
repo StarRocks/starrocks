@@ -1,0 +1,17 @@
+-- name: test_window_array_agg_distinct_types
+-- array_agg(DISTINCT x) OVER (...) must remove duplicates for argument types that are not rewritten to
+-- array_agg_distinct (only boolean, numeric and string arguments are).
+CREATE DATABASE test_window_array_agg_distinct_types_${uuid0};
+USE test_window_array_agg_distinct_types_${uuid0};
+CREATE TABLE t (k INT, g INT, dt DATE, ts DATETIME, j JSON, a ARRAY<INT>, v VARBINARY) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, 1, "2024-01-01", "2024-01-01 10:00:00", json_object("a", 1), [1, 2], x"AB"), (2, 1, "2024-01-01", "2024-01-01 10:00:00", json_object("a", 1), [1, 2], x"AB"), (3, 1, "2024-01-02", "2024-01-02 11:00:00", json_object("a", 2), [3], x"CD"), (4, 2, "2024-01-03", "2024-01-03 12:00:00", NULL, NULL, NULL), (5, 2, "2024-01-03", "2024-01-03 12:00:00", NULL, NULL, NULL);
+SELECT k, array_sort(array_agg(DISTINCT dt) OVER (PARTITION BY g)) FROM t ORDER BY k;
+SELECT k, array_sort(array_agg(DISTINCT ts) OVER (PARTITION BY g)) FROM t ORDER BY k;
+SELECT k, array_sort(array_agg(DISTINCT dt) OVER ()) FROM t ORDER BY k;
+SELECT k, array_agg(DISTINCT dt) OVER (PARTITION BY g ORDER BY k) FROM t ORDER BY k;
+SELECT k, array_length(array_agg(DISTINCT CAST(ts AS TIME)) OVER (PARTITION BY g)) FROM t ORDER BY k;
+SELECT k, array_length(array_agg(DISTINCT j) OVER (PARTITION BY g)) FROM t ORDER BY k;
+SELECT k, array_length(array_agg(DISTINCT a) OVER (PARTITION BY g)) FROM t ORDER BY k;
+SELECT k, array_length(array_agg(DISTINCT v) OVER (PARTITION BY g)) FROM t ORDER BY k;
+SELECT k, array_length(array_agg(dt) OVER (PARTITION BY g)) FROM t ORDER BY k;
+DROP DATABASE test_window_array_agg_distinct_types_${uuid0} FORCE;

@@ -650,6 +650,11 @@ private:
     const Derived& _derived() const { return static_cast<const Derived&>(*this); }
 };
 
+// Opt-in for NullableAggregateFunctionVariadic to hand chunks to the nested batch updates. Single-state updates
+// first copy out the rows without NULL arguments; grouped updates of chunks with NULL arguments stay per row.
+template <typename State>
+inline constexpr bool IsVariadicBatchUpdateState = false;
+
 using AggregateFunctionPtr = const AggregateFunction*;
 
 struct AggregateFunctionEmptyState {};

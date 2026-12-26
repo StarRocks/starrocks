@@ -330,7 +330,8 @@ public class StatisticSQLBuilder {
             context.put("type", type);
             context.put("predicate",
                     tableUUIDPredicate + " and column_name in (" +
-                            names.stream().map(c -> "\"" + c + "\"").collect(Collectors.joining(", ")) + ")");
+                            StatisticUtils.toStoredExternalColumnNames(names).stream().map(c -> "\"" + c + "\"")
+                                    .collect(Collectors.joining(", ")) + ")");
             querySQL.add(build(context, template));
         });
 
@@ -346,7 +347,8 @@ public class StatisticSQLBuilder {
                 + " partition by partition_name, column_name order by update_time desc) as rn"
                 + " FROM " + EXTERNAL_FULL_STATISTICS_TABLE_NAME
                 + " WHERE " + buildTableUUIDInPredicate(tableUUID)
-                + " and column_name in (" + quotedInList(columnNames) + ")) dedup_t"
+                + " and column_name in (" + quotedInList(StatisticUtils.toStoredExternalColumnNames(columnNames))
+                + ")) dedup_t"
                 + " WHERE rn = 1"
                 + " ORDER BY column_name, partition_name"
                 + " LIMIT " + limit;
@@ -366,7 +368,8 @@ public class StatisticSQLBuilder {
                 + " partition by partition_name, column_name order by update_time desc) as rn"
                 + " FROM " + EXTERNAL_FULL_STATISTICS_TABLE_NAME
                 + " WHERE " + buildTableUUIDInPredicate(tableUUID)
-                + " and column_name in (" + quotedInList(List.of(columnName)) + ")) dedup_t"
+                + " and column_name in ("
+                + quotedInList(List.of(StatisticUtils.toStoredExternalColumnName(columnName))) + ")) dedup_t"
                 // a partition analyzed with no rows is no value of the column
                 + " WHERE rn = 1 and row_count > 0) value_t"
                 + " GROUP BY v, column_name"
@@ -487,7 +490,7 @@ public class StatisticSQLBuilder {
                                                                             long graceSeconds) {
         return "SELECT partition_name FROM " + EXTERNAL_FULL_STATISTICS_TABLE_NAME +
                 " WHERE " + buildTableUUIDInPredicateQuoted(tableUUID) +
-                " AND COLUMN_NAME IN (" + quotedInList(columnNames) + ")" +
+                " AND COLUMN_NAME IN (" + quotedInList(StatisticUtils.toStoredExternalColumnNames(columnNames)) + ")" +
                 " GROUP BY partition_name" +
                 " HAVING max(update_time) < date_sub(now(), INTERVAL " + graceSeconds + " SECOND)";
     }
@@ -502,7 +505,7 @@ public class StatisticSQLBuilder {
         return "DELETE FROM " + EXTERNAL_FULL_STATISTICS_TABLE_NAME +
                 " WHERE " + buildTableUUIDInPredicateQuoted(tableUUID) +
                 " AND PARTITION_NAME IN (" + quotedInList(partitionNames) + ")" +
-                " AND COLUMN_NAME IN (" + quotedInList(columnNames) + ")";
+                " AND COLUMN_NAME IN (" + quotedInList(StatisticUtils.toStoredExternalColumnNames(columnNames)) + ")";
     }
 
     private static String quotedInList(List<String> values) {

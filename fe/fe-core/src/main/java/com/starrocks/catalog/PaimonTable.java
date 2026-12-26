@@ -19,9 +19,12 @@ import com.google.common.base.Strings;
 import com.google.common.collect.Sets;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.paimon.PaimonMetadata;
+import com.starrocks.connector.paimon.PaimonPartitionPredicates;
 import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.PaimonScanNode;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPreimages;
 import com.starrocks.thrift.TPaimonTable;
 import com.starrocks.thrift.TTableDescriptor;
 import com.starrocks.thrift.TTableType;
@@ -33,6 +36,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -220,6 +224,11 @@ public class PaimonTable extends Table {
     }
 
     @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    @Override
     public boolean isUnPartitioned() {
         return partColumnNames.isEmpty();
     }
@@ -227,6 +236,28 @@ public class PaimonTable extends Table {
     @Override
     public boolean isSupported() {
         return true;
+    }
+
+    // its statistics source reports the conjuncts it counted with
+    @Override
+    public boolean reportsCountedConjuncts() {
+        return true;
+    }
+
+    @Override
+    public Collection<String> partitionNullValues() {
+        return PaimonMetadata.PARTITION_NULL_VALUES;
+    }
+
+    // the preimages Paimon partition pruning prunes with
+    @Override
+    public ScanStatisticsPreimages statisticsPreimages() {
+        org.apache.paimon.table.Table nativeTable = getNativeTable();
+        if (nativeTable == null) {
+            return null;
+        }
+        return ScanStatisticsPreimages.of(conjuncts -> PaimonPartitionPredicates.preimages(nativeTable, conjuncts),
+                conjuncts -> PaimonPartitionPredicates.jointPreimages(nativeTable, conjuncts));
     }
 
     @Override

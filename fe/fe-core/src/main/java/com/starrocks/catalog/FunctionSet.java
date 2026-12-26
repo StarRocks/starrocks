@@ -242,6 +242,8 @@ public class FunctionSet {
     public static final String ENDS_WITH = "ends_with";
     public static final String FIND_IN_SET = "find_in_set";
     public static final String GROUP_CONCAT = "group_concat";
+    // internal: group_concat's result over a single row, see EliminateAggRule
+    public static final String GROUP_CONCAT_TRUNCATE = "__group_concat_truncate";
     public static final String STRING_AGG = "string_agg";
     public static final String FORMAT_BYTES = "format_bytes";
     public static final String INSTR = "instr";
@@ -258,6 +260,7 @@ public class FunctionSet {
     public static final String REGEXP_EXTRACT = "regexp_extract";
     public static final String REGEXP_REPLACE = "regexp_replace";
     public static final String REGEXP_POSITION = "regexp_position";
+    public static final String REGEXP_INSTR = "regexp_instr";
     public static final String REPEAT = "repeat";
     public static final String REPLACE = "replace";
     public static final String REVERSE = "reverse";
@@ -440,6 +443,10 @@ public class FunctionSet {
     public static final String BITMAP_UNION_COUNT = "bitmap_union_count";
     public static final String BITMAP_UNION_INT = "bitmap_union_int";
     public static final String INTERSECT_COUNT = "intersect_count";
+    public static final String ORTHOGONAL_BITMAP_INTERSECT = "orthogonal_bitmap_intersect";
+    public static final String ORTHOGONAL_BITMAP_DIFFERENCE = "orthogonal_bitmap_difference";
+    public static final String BITMAP_INTERSECT_COUNT_EACH_COLUMN = "bitmap_intersect_count_each_column";
+    public static final String BITMAP_DIFFERENCE_COUNT_EACH_COLUMN = "bitmap_difference_count_each_column";
     public static final String BITMAP_DICT = "bitmap_dict";
     public static final String BITMAP_FROM_BINARY = "bitmap_from_binary";
     public static final String EXCHANGE_BYTES = "exchange_bytes";
@@ -603,6 +610,7 @@ public class FunctionSet {
     public static final String MAP_CONCAT = "map_concat";
 
     public static final String MAP_FROM_ARRAYS = "map_from_arrays";
+    public static final String MAP_FROM_ENTRIES = "map_from_entries";
     public static final String MAP_KEYS = "map_keys";
     public static final String MAP_ENTRIES = "map_entries";
     public static final String ARRAYS_ZIP = "arrays_zip";
@@ -1017,6 +1025,10 @@ public class FunctionSet {
                     .add(WINDOW_FUNNEL)
                     .add(APPROX_TOP_K)
                     .add(INTERSECT_COUNT)
+                    .add(ORTHOGONAL_BITMAP_INTERSECT)
+                    .add(ORTHOGONAL_BITMAP_DIFFERENCE)
+                    .add(BITMAP_INTERSECT_COUNT_EACH_COLUMN)
+                    .add(BITMAP_DIFFERENCE_COUNT_EACH_COLUMN)
                     .add(LC_PERCENTILE_DISC)
                     .add(MAP_AGG)
                     .add(SUM_MAP)
@@ -1527,6 +1539,18 @@ public class FunctionSet {
             // INTERSECT_COUNT
             addBuiltin(AggregateFunction.createBuiltin(INTERSECT_COUNT,
                     Lists.newArrayList(BitmapType.BITMAP, t, t), IntegerType.BIGINT, VarcharType.VARCHAR, true,
+                    true, false, true));
+            addBuiltin(AggregateFunction.createBuiltin(ORTHOGONAL_BITMAP_INTERSECT,
+                    Lists.newArrayList(BitmapType.BITMAP, t, t), BitmapType.BITMAP, VarcharType.VARCHAR, true,
+                    true, false, true));
+            addBuiltin(AggregateFunction.createBuiltin(ORTHOGONAL_BITMAP_DIFFERENCE,
+                    Lists.newArrayList(BitmapType.BITMAP, t, t), BitmapType.BITMAP, VarcharType.VARCHAR, true,
+                    true, false, true));
+            addBuiltin(AggregateFunction.createBuiltin(BITMAP_INTERSECT_COUNT_EACH_COLUMN,
+                    Lists.newArrayList(BitmapType.BITMAP, t, t), ArrayType.ARRAY_BIGINT, VarcharType.VARCHAR, true,
+                    true, false, true));
+            addBuiltin(AggregateFunction.createBuiltin(BITMAP_DIFFERENCE_COUNT_EACH_COLUMN,
+                    Lists.newArrayList(BitmapType.BITMAP, t, t), ArrayType.ARRAY_BIGINT, VarcharType.VARCHAR, true,
                     true, false, true));
         }
 

@@ -113,7 +113,8 @@ StatusOr<WkbGeometry> h3_parse_geo(const ColumnViewer<TYPE_GEOGRAPHY>& input, si
     const Slice wkb = input.value(row);
     ASSIGN_OR_RETURN(const auto info, inspect_geo_wkb(wkb));
     if (info.dimension != GEO_DIMENSION_XY ||
-        (polygon ? (info.geometry_type != 3 && info.geometry_type != 6) : info.geometry_type != 1)) {
+        (polygon ? info.geometry_type != WkbGeometryType::POLYGON && info.geometry_type != WkbGeometryType::MULTIPOLYGON
+                 : info.geometry_type != WkbGeometryType::POINT)) {
         return Status::InvalidArgument(polygon ? "H3_PolygonToCells requires XY POLYGON or MULTIPOLYGON"
                                                : "H3_FromGeo requires XY POINT");
     }
@@ -137,21 +138,18 @@ struct H3Point {
 };
 
 // Decodes an XY POINT without building a WkbGeometry. inspect_geo_wkb accepts an XY
-// POINT only as exactly 21 bytes with byte order 0 or 1 and type code 1, so every
-// other payload is rejected here; inspect_geo_wkb supplies the structural diagnostic.
+// POINT only in the shape is_iso_xy_point checks, so every other payload is rejected
+// here; inspect_geo_wkb supplies the structural diagnostic.
 // Coordinate checks and messages match WkbCodec::parse_wkb with CRS84 semantics.
 // Producer validation metadata is never trusted.
 StatusOr<H3Point> h3_decode_point(Slice wkb) {
-    constexpr size_t kTypeOffset = 1;
-    constexpr size_t kXOffset = kTypeOffset + sizeof(uint32_t);
+    constexpr size_t kXOffset = kWkbHeaderSize;
     constexpr size_t kYOffset = kXOffset + sizeof(double);
-    constexpr size_t kPointWkbSize = kYOffset + sizeof(double);
-    const bool known_order = wkb.size == kPointWkbSize && (wkb.data[0] == 0 || wkb.data[0] == 1);
-    const bool little_endian = known_order && wkb.data[0] == 1;
-    if (!known_order || read_wkb_number<uint32_t>(wkb.data + kTypeOffset, little_endian) != 1) {
+    if (!is_iso_xy_point(wkb)) {
         RETURN_IF_ERROR(inspect_geo_wkb(wkb).status());
         return Status::InvalidArgument("H3_FromGeo requires XY POINT");
     }
+    const bool little_endian = wkb.data[0] == 1;
     const double x = std::bit_cast<double>(read_wkb_number<uint64_t>(wkb.data + kXOffset, little_endian));
     const double y = std::bit_cast<double>(read_wkb_number<uint64_t>(wkb.data + kYOffset, little_endian));
     if (std::isnan(x) && std::isnan(y)) return H3Point{{x, y}, true};
@@ -501,8 +499,8 @@ class H3BoundaryWkb {
 public:
     H3BoundaryWkb() {
         _bytes[0] = 1;
-        encode_fixed32_le(_bytes.data() + 1, static_cast<uint32_t>(WkbGeometryType::POLYGON));
-        encode_fixed32_le(_bytes.data() + 1 + sizeof(uint32_t), 1);
+        encode_fixed32_le(_bytes.data() + kWkbTypeOffset, wkb_type_code(WkbGeometryType::POLYGON));
+        encode_fixed32_le(_bytes.data() + kWkbHeaderSize, 1);
     }
 
     Status encode(const CellBoundary& boundary) {

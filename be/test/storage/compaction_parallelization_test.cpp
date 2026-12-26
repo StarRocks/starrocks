@@ -31,18 +31,32 @@
 #include "storage/chunk_helper.h"
 #include "storage/compaction.h"
 #include "storage/compaction_manager.h"
+#include "storage/compaction_test_guard.h"
 #include "storage/compaction_utils.h"
+#include "storage/geo_compaction_test_data.h"
 #include "storage/horizontal_compaction_task.h"
+#include "storage/rowset/column_reader.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/rowset/segment.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet_meta.h"
+#include "storage/tablet_meta_manager.h"
 #include "storage/tablet_reader.h"
 #include "storage/tablet_reader_params.h"
+#include "storage/vertical_compaction_task.h"
 
 namespace starrocks {
 class CompactionParallelizationTest : public testing::Test {
+    CompactionTestGuard<config::min_cumulative_compaction_num_singleton_deltas,
+                        config::max_cumulative_compaction_num_singleton_deltas, config::max_compaction_concurrency,
+                        config::enable_event_based_compaction_framework,
+                        config::vertical_compaction_max_columns_per_group,
+                        config::enable_size_tiered_compaction_strategy, config::compaction_memory_limit_per_worker,
+                        config::vector_chunk_size>
+            _config_guard;
+
 public:
     ~CompactionParallelizationTest() override {
         if (_engine) {
@@ -212,6 +226,83 @@ protected:
     int64_t _rowset_id;
     int64_t _version;
 };
+
+TEST_F(CompactionParallelizationTest, native_geo_compaction) {
+    const auto saved_columns = config::vertical_compaction_max_columns_per_group;
+    DeferOp restore_config([&] { config::vertical_compaction_max_columns_per_group = saved_columns; });
+    GeoCompactionTestData data;
+    TabletSchemaPB schema_pb;
+    ASSERT_NO_FATAL_FAILURE(data.init(&schema_pb));
+    _tablet_schema = TabletSchema::create(schema_pb);
+    const auto schema = ChunkHelper::convert_schema(_tablet_schema);
+
+    for (bool vertical : {false, true}) {
+        SCOPED_TRACE(vertical);
+        config::vertical_compaction_max_columns_per_group = vertical ? 2 : schema.num_fields();
+        auto meta = std::make_shared<TabletMeta>();
+        create_tablet_meta(meta.get());
+        auto* store = _engine->get_stores()[0];
+        auto tablet = Tablet::create_tablet_from_meta(meta, store);
+        ASSERT_OK(tablet->init());
+
+        std::vector<RowsetId> input_ids;
+        for (int rowset = 0; rowset < data.kRowsets; ++rowset) {
+            RowsetWriterContext context;
+            create_rowset_writer_context(&context, rowset);
+            context.segments_overlap = NONOVERLAPPING;
+            std::unique_ptr<RowsetWriter> writer;
+            ASSERT_OK(RowsetFactory::create_rowset_writer(context, &writer));
+            for (int segment = 0; segment < data.kSegmentsPerRowset; ++segment) {
+                ASSERT_OK(writer->flush_chunk(*data.make_chunk(schema, rowset, segment)));
+            }
+            ASSIGN_OR_ABORT(auto input, writer->build());
+            ASSERT_EQ(data.kSegmentsPerRowset, input->num_segments());
+            ASSERT_GT(input->num_rows(), 0);
+            input_ids.push_back(input->rowset_id());
+            ASSERT_OK(tablet->add_inc_rowset(input, rowset));
+        }
+
+        ASSERT_TRUE(tablet->need_compaction());
+        auto task = tablet->create_compaction_task();
+        ASSERT_NE(nullptr, task);
+        ASSERT_EQ(vertical, dynamic_cast<VerticalCompactionTask*>(task.get()) != nullptr);
+        ASSERT_EQ(!vertical, dynamic_cast<HorizontalCompactionTask*>(task.get()) != nullptr);
+        ASSERT_EQ(input_ids.size(), task->input_rowsets().size());
+        for (size_t i = 0; i < input_ids.size(); ++i) {
+            ASSERT_EQ(input_ids[i], task->input_rowsets()[i]->rowset_id());
+        }
+        task->run();
+        ASSERT_EQ(COMPACTION_SUCCESS, task->compaction_task_state()) << task->get_task_info();
+        ASSERT_FALSE(task->is_shortcut_compaction());
+        const Version output_version(0, data.kRowsets - 1);
+        ASSERT_EQ(1, tablet->tablet_meta()->all_rs_metas().size());
+        auto output = tablet->get_rowset_by_version(output_version);
+        ASSERT_NE(nullptr, output);
+        ASSERT_EQ(input_ids.end(), std::find(input_ids.begin(), input_ids.end(), output->rowset_id()));
+        ASSERT_GT(output->num_segments(), 0);
+
+        auto saved_meta = std::make_shared<TabletMeta>();
+        ASSERT_OK(TabletMetaManager::get_tablet_meta(store, tablet->tablet_id(), tablet->schema_hash(),
+                                                     saved_meta.get()));
+        ASSERT_EQ(1, saved_meta->all_rs_metas().size());
+        auto reopened = Tablet::create_tablet_from_meta(saved_meta, store);
+        ASSERT_OK(reopened->init());
+        auto persisted = reopened->get_rowset_by_version(output_version);
+        ASSERT_NE(nullptr, persisted);
+        ASSERT_EQ(output->rowset_id(), persisted->rowset_id());
+        ASSERT_EQ(output->num_segments(), persisted->num_segments());
+        OlapReaderStatistics stats;
+        RowsetReadOptions options;
+        options.stats = &stats;
+        options.use_page_cache = false;
+        options.chunk_size = data.kRowsPerSegment;
+        options.tablet_schema = persisted->schema();
+        auto persisted_schema = ChunkHelper::convert_schema(options.tablet_schema);
+        ASSIGN_OR_ABORT(auto reader, persisted->new_iterator(persisted_schema, options));
+        ASSERT_NO_FATAL_FAILURE(data.check_rows(reader.get(), persisted_schema));
+        EXPECT_GT(persisted->segments().front()->column_with_uid(2)->num_data_pages(), 1);
+    }
+}
 
 TEST_F(CompactionParallelizationTest, horizontal_chunk_size_uses_total_row_size) {
     const auto old_compaction_memory_limit_per_worker = config::compaction_memory_limit_per_worker;

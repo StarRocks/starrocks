@@ -435,6 +435,52 @@ WITH BROKER
 
 以上两个示例中，`StorageCredentialParams` 代表一组认证参数，具体包含哪些参数，需要根据您所使用的认证方式来确定，详情请参见 [BROKER LOAD](../sql-reference/sql-statements/loading_unloading/BROKER_LOAD.md#aws-s3)。
 
+### 从 CSV 导入原生 GEOGRAPHY 和 GEOMETRY
+
+在隔离的存算一体或存算分离 OLAP 测试集群中，启动各个 FE 前，在其 `fe.conf` 中设置实验性参数 `enable_experimental_geo_table=true`。在 `DUPLICATE KEY` 表中使用允许为 NULL 的 GEO 值列。
+
+将 `a.csv` 和 `b.csv` 上传至 `s3://bucket_s3/geo_input/`。每行依次包含 WKT、ID、十六进制编码的 WKB 和标签。示例中，将下列第一行写入 `a.csv`，第二行写入 `b.csv`。
+
+```text
+POINT (1 2)|1|0101000000000000000000F03F0000000000000040|point
+POINT EMPTY|3|0101000000000000000000F87F000000000000F87F|empty
+```
+
+将存储桶和 S3 连接参数替换为实际值。`SET` 子句将 WKT 转换为 GEOGRAPHY，并将十六进制字符串解码为二进制 WKB，再构造采用 EPSG:3857 的 GEOMETRY。
+
+```sql
+CREATE DATABASE geo_db;
+USE geo_db;
+CREATE TABLE places (
+    id INT NOT NULL, geog GEOGRAPHY NULL, geom GEOMETRY('EPSG:3857') NULL,
+    omitted GEOGRAPHY NULL DEFAULT NULL, tag VARCHAR(12) NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+
+LOAD LABEL geo_db.load_places (
+    DATA INFILE("s3://bucket_s3/geo_input/*.csv")
+    INTO TABLE places COLUMNS TERMINATED BY "|" FORMAT AS "csv" (wkt, id, wkb, tag)
+    SET (geog = ST_GeogFromText(wkt), geom = ST_GeomFromWKB(hex_decode_binary(wkb), 'EPSG:3857'))
+) WITH BROKER (
+    "aws.s3.endpoint" = "<s3-endpoint>",
+    "aws.s3.region" = "<s3-region>",
+    "aws.s3.access_key" = "<access-key>",
+    "aws.s3.secret_key" = "<secret-key>",
+    "aws.s3.enable_path_style_access" = "true"
+) PROPERTIES ("strict_mode" = "true", "max_filter_ratio" = "0");
+
+SHOW LOAD FROM geo_db WHERE LABEL = 'load_places';
+```
+
+Broker Load 异步执行。重复执行 `SHOW LOAD`，直到作业进入终态。
+
+- 作业状态为 `FINISHED` 时，可以查询导入的数据。
+- 作业状态为 `CANCELLED` 时，查看 `SHOW LOAD` 返回的错误信息，并停止轮询。
+
+```sql
+SELECT id, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(geom)), ST_SRID(geom), omitted IS NULL, tag
+FROM geo_db.places ORDER BY id;
+```
+
 ### 查看导入作业
 
 Broker Load 支持通过 SHOW LOAD 语句和 curl 命令两种方式来查看导入作业的执行情况。

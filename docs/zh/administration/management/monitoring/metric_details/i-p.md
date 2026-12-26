@@ -761,6 +761,12 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## `metadata_mem_bytes (Deprecated)`
 
+## `mv_sync_inactive_count`
+
+- 单位：计数
+- 类型：Gauge
+- 描述：集群中当前失效的同步物化视图数量（即 SHOW MATERIALIZED VIEWS 中 `is_active` 为 `false` 的同步物化视图），按标签 `state` 区分：`definition_changed`（需删除并重新创建物化视图）和 `unresolvable`（删除物化视图之前，导入基表会失败）。两个标签值始终输出，没有对应状态的物化视图时值为 `0`。详细信息请参见 [CREATE MATERIALIZED VIEW](../../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md)。
+
 ## `network_receive_bytes`
 
 - 单位：字节

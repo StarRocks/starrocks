@@ -20,14 +20,19 @@ import com.google.common.collect.Maps;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.connector.GetRemoteFilesParams;
+import com.starrocks.connector.RemoteFileDesc;
+import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.VariableMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
+import com.starrocks.server.NodeMgr;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.plan.HDFSScanNodePredicates;
+import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TScanRangeLocations;
 import com.starrocks.type.PrimitiveType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,6 +42,8 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -101,6 +108,100 @@ public class HiveConnectorScanRangeSourceTest {
         HiveConnectorScanRangeSource.PartitionAttachment attachment =
                 (HiveConnectorScanRangeSource.PartitionAttachment) capturedParams.getPartitionAttachments().get(0);
         assertThat(attachment.partitionId).isEqualTo(100L);
+    }
+
+    private static final class ListRemoteFileInfoSource implements RemoteFileInfoSource {
+        private final List<RemoteFileInfo> infos;
+        private int index;
+
+        ListRemoteFileInfoSource(List<RemoteFileInfo> infos) {
+            this.infos = infos;
+        }
+
+        @Override
+        public RemoteFileInfo getOutput() {
+            return infos.get(index++);
+        }
+
+        @Override
+        public boolean hasMoreOutput() {
+            return index < infos.size();
+        }
+    }
+
+    private static RemoteFileInfo remoteFileInfo(String partitionPath, long fileLength, int fileCount) {
+        List<RemoteFileDesc> files = new ArrayList<>();
+        for (int i = 0; i < fileCount; i++) {
+            files.add(new RemoteFileDesc("f" + i, "", fileLength, 0, ImmutableList.of()));
+        }
+        RemoteFileInfo info = new RemoteFileInfo(RemoteFileInputFormat.PARQUET, files, partitionPath);
+        info.setAttachment(new HiveConnectorScanRangeSource.PartitionAttachment());
+        return info;
+    }
+
+    private static long scannedBytes(List<TScanRangeLocations> ranges) {
+        return ranges.stream().mapToLong(r -> r.getScan_range().getHdfs_scan_range().getLength()).sum();
+    }
+
+    private HiveConnectorScanRangeSource scanSourceWithFiles(List<RemoteFileInfo> infos, boolean statisticsQuery,
+                                                            long bytesCap, long filesCap, long rowsCap) throws Exception {
+        GlobalStateMgr globalStateMgr = Mockito.mock(GlobalStateMgr.class);
+        globalStateMgrMockedStatic.when(GlobalStateMgr::getCurrentState).thenReturn(globalStateMgr);
+        Mockito.when(globalStateMgr.getVariableMgr()).thenReturn(new VariableMgr());
+        MetadataMgr metadataMgr = Mockito.mock(MetadataMgr.class);
+        Mockito.when(globalStateMgr.getMetadataMgr()).thenReturn(metadataMgr);
+        NodeMgr nodeMgr = Mockito.mock(NodeMgr.class);
+        Mockito.when(nodeMgr.getClusterInfo()).thenReturn(Mockito.mock(SystemInfoService.class));
+        Mockito.when(globalStateMgr.getNodeMgr()).thenReturn(nodeMgr);
+
+        ConnectContext context = new ConnectContext();
+        context.getSessionVariable().setEnableScanDataCache(false);
+        context.setStatisticsConnection(statisticsQuery);
+        context.getSessionVariable().setExternalStatsScanBytesCap(bytesCap);
+        context.getSessionVariable().setExternalStatsScanFilesCap(filesCap);
+        context.getSessionVariable().setExternalStatsScanRowsCap(rowsCap);
+        ConnectContext.set(context);
+
+        HiveTable table = Mockito.mock(HiveTable.class);
+        Mockito.when(table.getPartitionColumnNames()).thenReturn(ImmutableList.of("col1"));
+        Mockito.when(table.getCatalogName()).thenReturn("hive_catalog");
+        Mockito.when(table.getCatalogDBName()).thenReturn("db1");
+        Mockito.when(table.getCatalogTableName()).thenReturn("tbl1");
+        Mockito.when(table.getFullVisibleSchema()).thenReturn(ImmutableList.of());
+
+        PartitionKey partitionKey = new PartitionKey();
+        partitionKey.pushColumn(new IntLiteral(1), PrimitiveType.INT);
+        Map<Long, PartitionKey> idToPartitionKey = Maps.newHashMap();
+        idToPartitionKey.put(100L, partitionKey);
+        HDFSScanNodePredicates predicates = new HDFSScanNodePredicates();
+        predicates.setIdToPartitionKey(idToPartitionKey);
+        predicates.setSelectedPartitionIds(Lists.newArrayList(100L));
+
+        Mockito.when(metadataMgr.getRemoteFilesAsync(Mockito.eq(table), Mockito.any(GetRemoteFilesParams.class)))
+                .thenReturn(new ListRemoteFileInfoSource(infos));
+        return new HiveConnectorScanRangeSource(new DescriptorTable(), table, predicates);
+    }
+
+    @Test
+    public void testStatisticsScanBudgetCapsFiles() throws Exception {
+        List<RemoteFileInfo> infos = List.of(remoteFileInfo("/p1", 100, 3), remoteFileInfo("/p2", 100, 2));
+        HiveConnectorScanRangeSource source = scanSourceWithFiles(infos, true, -1, 3, -1);
+        List<TScanRangeLocations> ranges = source.getAllOutputs();
+        assertThat(ranges).hasSize(3);
+        assertThat(scannedBytes(ranges)).isEqualTo(300);
+        // a plain query keeps every file whatever the session caps say
+        source = scanSourceWithFiles(infos, false, -1, 3, -1);
+        ranges = source.getAllOutputs();
+        assertThat(ranges).hasSize(5);
+        assertThat(scannedBytes(ranges)).isEqualTo(500);
+        // the bytes cap picks the hash-ordered prefix long enough to reach it
+        source = scanSourceWithFiles(infos, true, 150, -1, -1);
+        ranges = source.getAllOutputs();
+        assertThat(ranges).hasSize(2);
+        assertThat(scannedBytes(ranges)).isEqualTo(200);
+        // no cap set: every file
+        source = scanSourceWithFiles(infos, true, -1, -1, -1);
+        assertThat(source.getAllOutputs()).hasSize(5);
     }
 
     private static class TestHiveConnectorScanRangeSource extends HiveConnectorScanRangeSource {

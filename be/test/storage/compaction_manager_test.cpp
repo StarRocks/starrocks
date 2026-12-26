@@ -14,11 +14,16 @@
 
 #include "storage/compaction_manager.h"
 
+#include <butil/file_util.h>
+#include <butil/files/file_path.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -31,6 +36,7 @@
 #include "storage/compaction.h"
 #include "storage/compaction_context.h"
 #include "storage/compaction_task.h"
+#include "storage/compaction_test_guard.h"
 #include "storage/compaction_utils.h"
 #include "storage/default_compaction_policy.h"
 #include "storage/storage_engine.h"
@@ -39,28 +45,54 @@
 
 namespace starrocks {
 
-class CompactionManagerTest : public testing::Test {
-public:
-    ~CompactionManagerTest() override {
-        if (_engine) {
-            _engine->stop();
-            delete _engine;
-            _engine = nullptr;
-        }
-    }
+TEST(CompactionManagerStatusTest, releases_task_lock_before_counting_candidates) {
+    using namespace std::chrono_literals;
+    CompactionManager manager;
+    std::string status;
+    std::promise<void> started;
 
+    // Release the candidate lock before either future is destroyed, even on early exit.
+    std::future<void> request;
+    std::future<uint16_t> count;
+    {
+        // Simulate pick_candidate() holding the candidate lock while the HTTP request reads the status.
+        std::lock_guard candidates_lock(manager._candidates_mutex);
+        request = std::async(std::launch::async, [&] {
+            started.set_value();
+            manager.get_running_status(&status);
+        });
+        started.get_future().wait();
+        EXPECT_EQ(std::future_status::timeout, request.wait_for(100ms));
+
+        // A task count lookup must still make progress.
+        count = std::async(std::launch::async, [&] { return manager.running_tasks_num(); });
+        EXPECT_EQ(std::future_status::ready, count.wait_for(5s));
+    }
+    EXPECT_EQ(0, count.get());
+    request.get();
+    EXPECT_NE(std::string::npos, status.find("\"candidate_num\": 0"));
+}
+
+class CompactionManagerTest : public testing::Test {
+    CompactionTestGuard<config::min_cumulative_compaction_num_singleton_deltas, config::max_compaction_concurrency,
+                        config::enable_event_based_compaction_framework,
+                        config::vertical_compaction_max_columns_per_group, config::storage_root_path,
+                        config::max_compaction_candidate_num, config::cumulative_compaction_num_threads_per_disk,
+                        config::base_compaction_num_threads_per_disk>
+            _config_guard;
+
+public:
     void SetUp() override {
         config::min_cumulative_compaction_num_singleton_deltas = 2;
-        //config::max_cumulative_compaction_num_singleton_deltas = 5;
         config::max_compaction_concurrency = 10;
         config::enable_event_based_compaction_framework = false;
         config::vertical_compaction_max_columns_per_group = 5;
-        Compaction::init(config::max_compaction_concurrency);
 
-        _default_storage_root_path = config::storage_root_path;
-        config::storage_root_path = std::filesystem::current_path().string() + "/compaction_manager_test";
-        fs::remove_all(config::storage_root_path);
-        ASSERT_TRUE(fs::create_directories(config::storage_root_path).ok());
+        // The config regression runs this fixture from another suite, possibly in a parallel process.
+        butil::FilePath dir;
+        ASSERT_TRUE(butil::CreateNewTempDirectory("compaction_manager_test_", &dir));
+        _test_dir = dir.value();
+        config::storage_root_path = _test_dir;
         std::vector<StorePath> paths;
         paths.emplace_back(config::storage_root_path);
 
@@ -82,26 +114,57 @@ public:
     }
 
     void TearDown() override {
-        if (fs::path_exist(config::storage_root_path)) {
-            ASSERT_TRUE(fs::remove_all(config::storage_root_path).ok());
+        if (_engine) {
+            _engine->stop();
+            delete _engine;
+            _engine = nullptr;
         }
-        config::storage_root_path = _default_storage_root_path;
-        config::max_compaction_concurrency = -1;
-        config::enable_event_based_compaction_framework = true;
-        config::max_compaction_candidate_num = 40960;
-        config::cumulative_compaction_num_threads_per_disk = 1;
-        config::base_compaction_num_threads_per_disk = 1;
+        if (!_test_dir.empty()) {
+            ASSERT_TRUE(fs::remove_all(_test_dir).ok());
+        }
     }
 
 protected:
+    std::string _test_dir;
     StorageEngine* _engine = nullptr;
     std::shared_ptr<TabletSchema> _tablet_schema;
     std::string _schema_hash_path;
     std::unique_ptr<MemTracker> _metadata_mem_tracker;
     std::unique_ptr<MemTracker> _compaction_mem_tracker;
     std::unique_ptr<MemPool> _mem_pool;
-    std::string _default_storage_root_path;
 };
+
+TEST(CompactionManagerConfigTest, restores_settings_between_cases) {
+    struct Probe final : CompactionManagerTest {
+        void TestBody() override {}
+    };
+    CompactionTestGuard<config::enable_event_based_compaction_framework,
+                        config::min_cumulative_compaction_num_singleton_deltas, config::max_compaction_candidate_num>
+            guard;
+    config::enable_event_based_compaction_framework = false;
+    config::min_cumulative_compaction_num_singleton_deltas = 7;
+    config::max_compaction_candidate_num = 37;
+    const auto root = config::storage_root_path;
+    {
+        Probe fixture;
+        fixture.SetUp();
+        EXPECT_EQ(2, config::min_cumulative_compaction_num_singleton_deltas);
+        config::max_compaction_candidate_num = 10;
+        fixture.TearDown();
+    }
+    EXPECT_FALSE(config::enable_event_based_compaction_framework);
+    EXPECT_EQ(7, config::min_cumulative_compaction_num_singleton_deltas);
+    EXPECT_EQ(37, config::max_compaction_candidate_num);
+    EXPECT_EQ(root, config::storage_root_path);
+
+    // Model a fatal assertion returning before explicit cleanup.
+    [] {
+        Probe fixture;
+        config::enable_event_based_compaction_framework = true;
+        return;
+    }();
+    EXPECT_FALSE(config::enable_event_based_compaction_framework);
+}
 
 TEST_F(CompactionManagerTest, test_candidates) {
     std::vector<CompactionCandidate> candidates;
@@ -154,6 +217,7 @@ TEST_F(CompactionManagerTest, test_candidates) {
 }
 
 TEST_F(CompactionManagerTest, test_candidates_exceede) {
+    const auto saved_limit = config::max_compaction_candidate_num;
     config::max_compaction_candidate_num = 10;
     std::vector<CompactionCandidate> candidates;
     DataDir data_dir("./data_dir");
@@ -177,7 +241,7 @@ TEST_F(CompactionManagerTest, test_candidates_exceede) {
 
     _engine->compaction_manager()->update_candidates(candidates);
 
-    config::max_compaction_candidate_num = 40960;
+    config::max_compaction_candidate_num = saved_limit;
     {
         ASSERT_EQ(10, _engine->compaction_manager()->candidates_size());
         CompactionCandidate candidate_1;

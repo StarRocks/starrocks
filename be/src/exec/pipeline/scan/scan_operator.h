@@ -98,8 +98,8 @@ public:
     void set_query_ctx(const QueryContextPtr& query_ctx) override;
 
     // A callback that clears `waiting` and wakes the operator, for a chunk source whose input became readable
-    // (ChunkSource::is_waiting_for_input). It may run on any thread, also after the operator closed, when it only
-    // clears the flag.
+    // (ChunkSource::is_waiting_for_input). It may run on any thread, also after the operator closed; it holds no lock,
+    // and touches the operator only while it keeps the query alive.
     std::function<void()> input_ready_callback(std::shared_ptr<std::atomic<bool>> waiting);
 
     virtual int available_pickup_morsel_count() { return _io_tasks_per_scan_operator; }
@@ -328,13 +328,6 @@ private:
     // we should hold a weak ptr because query context may be released before running io task
     std::weak_ptr<QueryContext> _query_ctx;
 
-    class InputReadyWaker;
-    // Created by the first chunk source that waits for its input, and detached when the operator closes; one created
-    // after that is detached from the start.
-    std::mutex _input_ready_waker_lock;
-    std::shared_ptr<InputReadyWaker> _input_ready_waker;
-    bool _input_ready_waker_detached = false;
-
     workgroup::WorkGroupPtr _workgroup = nullptr;
 
     query_cache::ScanCacheContextPtr _cache_context = nullptr;
@@ -364,6 +357,14 @@ private:
     // Back-pressure releases on this: throttling only exists to wait for the filter to arrive, and the
     // selectivity-based release goes stale once storage zonemap pruning empties the pulled chunks.
     bool _topn_runtime_filter_arrived() const;
+    // IO tasks a scan may run while back-pressure waits for the TopN RF (topn_filter_back_pressure_io_tasks, <= 0 = no
+    // limit), and the limit in force now: 0 once the RF has arrived or back-pressure has given up.
+    int _topn_back_pressure_io_tasks = 0;
+    int _topn_back_pressure_io_task_limit() const;
+    // Set while parked at that limit. TopN RF descriptors skip precondition waiting, so a TopN RF observer clears it and
+    // wakes the driver, once: the TopN sink republishes the filter on every chunk.
+    std::shared_ptr<std::atomic<bool>> _topn_rf_wakeup_armed;
+    void _register_topn_rf_arrival_wakeup(RuntimeState* state);
     // Wakes this driver when the throttle window ends; without it a throttled driver is only re-checked
     // by the fallback poller (the throttle was never wired into the event scheduler). Re-armed per window.
     mutable std::shared_ptr<RFScanWaitTimeout> _bp_throttle_timer;

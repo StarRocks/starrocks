@@ -676,6 +676,12 @@ public class PartitionUtil {
                     hiveScanOperator);
 
             ScanOperatorPredicates scanOperatorPredicates = hiveScanOperator.getScanOperatorPredicates();
+            if (scanOperatorPredicates.getNonPartitionConjuncts().isEmpty()
+                    && scanOperatorPredicates.isPartitionNamesPreFiltered()
+                    && scanOperatorPredicates.getIdToPartitionKey().isEmpty()) {
+                LOG.info("Partition pruning selected 0 partitions after metastore pre-filtering");
+                return Lists.newArrayList();
+            }
             if (!scanOperatorPredicates.getNonPartitionConjuncts().isEmpty() ||
                     !scanOperatorPredicates.getNoEvalPartitionConjuncts().isEmpty()) {
                 LOG.warn("Partition filter contains non-partition predicates or can not eval predicates, " +

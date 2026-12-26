@@ -22,6 +22,7 @@ import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 
 import java.util.Collection;
 import java.util.Collections;
@@ -79,6 +80,17 @@ public class Statistics {
     // time each was computed at: a merge with ANALYZE statistics takes whichever NDV is newer. Never null.
     private final Map<ColumnRefOperator, VersionNdv> versionDistinctValues;
 
+    // The statistics collected for a subfield path of a scanned column (s.a, a STRUCT field), by the expression that
+    // reads it, so that a predicate on the path is estimated with them. A subfield read has no column ref of its own,
+    // so these are not in columnStatistics. Never null.
+    private final Map<SubfieldOperator, ColumnStatistic> subfieldStatistics;
+
+    // The output row count of a scan before its predicate is applied, the base its predicate selectivity was
+    // estimated over. Kept for a projection above the scan, whose input rows already include the predicate and
+    // which narrows a projected path with the predicate again. NaN when not a scan whose statistics were computed
+    // here.
+    private final double outputRowCountBeforePredicate;
+
     /**
      * An NDV read for the table version scanned, and when it was computed (epoch millis): {@link #EXACT} when it
      * counts the very rows scanned (identity partition values of the counted files), so it is never older than
@@ -114,6 +126,8 @@ public class Statistics {
         this.rowCountGranularity = builder.rowCountGranularity;
         this.multiColumnCombinedStats = Collections.unmodifiableMap(builder.multiColumnCombinedStats);
         this.versionDistinctValues = Collections.unmodifiableMap(builder.versionDistinctValues);
+        this.subfieldStatistics = builder.subfieldStatistics;
+        this.outputRowCountBeforePredicate = builder.outputRowCountBeforePredicate;
     }
 
     private Statistics(double outputRowCount,
@@ -125,7 +139,9 @@ public class Statistics {
                        List<ScalarOperator> estimatedConjuncts,
                        RowCountGranularity rowCountGranularity,
                        Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats,
-                       Map<ColumnRefOperator, VersionNdv> versionDistinctValues) {
+                       Map<ColumnRefOperator, VersionNdv> versionDistinctValues,
+                       Map<SubfieldOperator, ColumnStatistic> subfieldStatistics,
+                       double outputRowCountBeforePredicate) {
         this.outputRowCount = outputRowCount;
         this.columnStatistics = Collections.unmodifiableMap(columnStatistics);
         this.tableRowCountMayInaccurate = tableRowCountMayInaccurate;
@@ -136,6 +152,8 @@ public class Statistics {
         this.rowCountGranularity = rowCountGranularity;
         this.multiColumnCombinedStats = Collections.unmodifiableMap(multiColumnCombinedStats);
         this.versionDistinctValues = versionDistinctValues;
+        this.subfieldStatistics = subfieldStatistics;
+        this.outputRowCountBeforePredicate = outputRowCountBeforePredicate;
     }
 
     public double getOutputRowCount() {
@@ -149,7 +167,7 @@ public class Statistics {
         }
         return new Statistics(clamped, columnStatistics, tableRowCountMayInaccurate, shadowColumns, statsSource,
                 appliedConjuncts, estimatedConjuncts, rowCountGranularity, multiColumnCombinedStats,
-                versionDistinctValues);
+                versionDistinctValues, subfieldStatistics, outputRowCountBeforePredicate);
     }
 
     public double getOutputSize(ColumnRefSet outputColumns) {
@@ -260,6 +278,21 @@ public class Statistics {
         return versionDistinctValues;
     }
 
+    /**
+     * The statistics of a subfield path read by {@code subfield}, or null when none were collected (see the field).
+     */
+    public ColumnStatistic getSubfieldStatistic(SubfieldOperator subfield) {
+        return subfieldStatistics.get(subfield);
+    }
+
+    /**
+     * The output row count of a scan before its predicate was applied, or NaN when not a scan whose statistics were
+     * computed here (see the field).
+     */
+    public double getOutputRowCountBeforePredicate() {
+        return outputRowCountBeforePredicate;
+    }
+
     public boolean isPartitionGranularRowCount() {
         return rowCountGranularity == RowCountGranularity.PARTITION;
     }
@@ -342,7 +375,9 @@ public class Statistics {
                 other.estimatedConjuncts,
                 other.rowCountGranularity,
                 other.multiColumnCombinedStats,
-                other.versionDistinctValues);
+                other.versionDistinctValues,
+                other.subfieldStatistics,
+                other.outputRowCountBeforePredicate);
     }
 
     public static Builder builder() {
@@ -362,6 +397,8 @@ public class Statistics {
         private RowCountGranularity rowCountGranularity;
         private final Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats;
         private Map<ColumnRefOperator, VersionNdv> versionDistinctValues = Map.of();
+        private Map<SubfieldOperator, ColumnStatistic> subfieldStatistics = Map.of();
+        private double outputRowCountBeforePredicate = NaN;
 
 
         public Builder() {
@@ -374,7 +411,9 @@ public class Statistics {
                         List<ScalarOperator> estimatedConjuncts,
                         RowCountGranularity rowCountGranularity,
                         Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats,
-                        Map<ColumnRefOperator, VersionNdv> versionDistinctValues) {
+                        Map<ColumnRefOperator, VersionNdv> versionDistinctValues,
+                        Map<SubfieldOperator, ColumnStatistic> subfieldStatistics,
+                        double outputRowCountBeforePredicate) {
             this.outputRowCount = outputRowCount;
             this.columnStatistics = new HashMap<>(columnStatistics);
             this.tableRowCountMayInaccurate = tableRowCountMayInaccurate;
@@ -386,12 +425,15 @@ public class Statistics {
             this.multiColumnCombinedStats = (multiColumnCombinedStats == null || multiColumnCombinedStats.isEmpty()) ?
                     new HashMap<>() : new HashMap<>(multiColumnCombinedStats);
             this.versionDistinctValues = versionDistinctValues;
+            this.subfieldStatistics = subfieldStatistics;
+            this.outputRowCountBeforePredicate = outputRowCountBeforePredicate;
         }
 
         private Builder(double outputRowCount, Map<ColumnRefOperator, ColumnStatistic> columnStatistics,
                         boolean tableRowCountMayInaccurate) {
             this(outputRowCount, columnStatistics, tableRowCountMayInaccurate, Lists.newArrayList(),
-                    StatsSource.NONE, null, List.of(), RowCountGranularity.TABLE, new HashMap<>(), Map.of());
+                    StatsSource.NONE, null, List.of(), RowCountGranularity.TABLE, new HashMap<>(), Map.of(), Map.of(),
+                    NaN);
         }
 
         public Builder setOutputRowCount(double outputRowCount) {
@@ -414,6 +456,11 @@ public class Statistics {
 
         public Builder addColumnStatistic(ColumnRefOperator column, ColumnStatistic statistic) {
             this.columnStatistics.put(column, statistic);
+            return this;
+        }
+
+        public Builder removeColumnStatistic(ColumnRefOperator column) {
+            this.columnStatistics.remove(column);
             return this;
         }
 
@@ -468,6 +515,17 @@ public class Statistics {
         }
 
         /** The NDVs read for the table version scanned, by column; see {@link #getVersionDistinctValues}. */
+        public Builder setSubfieldStatistics(Map<SubfieldOperator, ColumnStatistic> subfieldStatistics) {
+            this.subfieldStatistics = subfieldStatistics == null ? Map.of() : Map.copyOf(subfieldStatistics);
+            return this;
+        }
+
+        /** The scan's row count before its predicate; see {@link #getOutputRowCountBeforePredicate}. */
+        public Builder setOutputRowCountBeforePredicate(double outputRowCountBeforePredicate) {
+            this.outputRowCountBeforePredicate = outputRowCountBeforePredicate;
+            return this;
+        }
+
         public Builder setVersionDistinctValues(Map<ColumnRefOperator, VersionNdv> versionDistinctValues) {
             this.versionDistinctValues = versionDistinctValues == null ? Map.of() : Map.copyOf(versionDistinctValues);
             return this;

@@ -590,6 +590,31 @@ public class AggregateTest extends PlanTestBase {
     }
 
     @Test
+    public void testOrthogonalBitmapFunctions() throws Exception {
+        connectContext.getSessionVariable().setNewPlanerAggStage(2);
+        try {
+            String sql = "select orthogonal_bitmap_intersect(b1, v1, 2, 1), orthogonal_bitmap_difference(b1, v1, 2, 1), " +
+                    "bitmap_intersect_count_each_column(b1, v1, 2, 1, 3), " +
+                    "bitmap_difference_count_each_column(b1, v1, 2, 1, 3) from test_object";
+            String plan = getVerboseExplain(sql);
+            // The merge phase gets the filter values back, in order, after the intermediate column.
+            assertContains(plan, "orthogonal_bitmap_difference[([14: orthogonal_bitmap_difference, VARCHAR, true], " +
+                    "2, 1); args: BITMAP,INT,INT; result: BITMAP;");
+            assertContains(plan, "bitmap_intersect_count_each_column[([15: bitmap_intersect_count_each_column, " +
+                    "VARCHAR, true], 2, 1, 3); args: BITMAP,INT,INT; result: ARRAY<BIGINT>;");
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(0);
+        }
+
+        Exception e = assertThrows(SemanticException.class,
+                () -> getFragmentPlan("select orthogonal_bitmap_difference(b1, v1) from test_object"));
+        assertContains(e.getMessage(), "No matching function with signature: orthogonal_bitmap_difference(bitmap, int(11))");
+        e = assertThrows(SemanticException.class,
+                () -> getFragmentPlan("select bitmap_intersect_count_each_column(b1, v1, v2) from test_object"));
+        assertContains(e.getMessage(), "bitmap_intersect_count_each_column function filter_values arg must be constant");
+    }
+
+    @Test
     public void testMergeAggregateNormal() throws Exception {
         String sql;
         String plan;
@@ -3900,5 +3925,23 @@ public class AggregateTest extends PlanTestBase {
         } finally {
             starRocksAssert.dropTable("t_wide_sum");
         }
+    }
+
+    // A forced pre-aggregation is merged by the global aggregation, so the BE may bound it in memory by handing an
+    // over-budget hash table off and starting a new one.
+    @Test
+    public void testForcePreaggregationIsBounded() throws Exception {
+        String sql = "select /*+ SET_VAR(streaming_preaggregation_mode = 'force_preaggregation', " +
+                "new_planner_agg_stage = '2') */ v1, sum(v2) from t0 group by v1";
+        String thriftPlan = getThriftPlan(sql);
+        assertContains(thriftPlan, "streaming_preaggregation_mode:FORCE_PREAGGREGATION");
+        assertContains(thriftPlan, "bound_force_preaggregation:true");
+
+        String unbounded = "select /*+ SET_VAR(streaming_preaggregation_mode = 'force_preaggregation', " +
+                "new_planner_agg_stage = '2', enable_bounded_force_preaggregation = 'false') */ v1, sum(v2) " +
+                "from t0 group by v1";
+        thriftPlan = getThriftPlan(unbounded);
+        assertContains(thriftPlan, "streaming_preaggregation_mode:FORCE_PREAGGREGATION");
+        assertContains(thriftPlan, "bound_force_preaggregation:false");
     }
 }

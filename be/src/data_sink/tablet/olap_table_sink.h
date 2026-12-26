@@ -36,6 +36,7 @@
 
 #include <string_view>
 
+#include "column/column.h"
 #include "common/statusor.h"
 #include "data_sink/tablet/tablet_sink_sender.h"
 #include "exec_primitive/async_data_sink.h"
@@ -54,6 +55,19 @@ class TableMetrics;
 // halves of an index -- the slot names, which carry it, and TabletColumn::name(), which does not --
 // can be matched. A no-op for every other name. Defined in olap_table_sink.cpp, where the caller is.
 std::string_view strip_shadow_column_prefix(std::string_view name);
+
+// The offset of the first NUL byte of `value`, or `value.size` when it holds none: the length of the value every reader
+// of a CHAR column returns. Defined in olap_table_sink.cpp, where the callers are.
+size_t first_nul_offset(const Slice& value);
+
+// Whether `value` holds a byte other than NUL after its first NUL byte: bytes that no reader of a CHAR column returns.
+// NUL bytes alone after the first NUL do not count. Defined in olap_table_sink.cpp, where the callers are.
+bool has_bytes_after_nul(const Slice& value);
+
+// Returns a new column with every value of `column`, a CHAR column (nullable or not), cut at its first NUL: the value
+// every reader of a CHAR column returns. Returns `column` itself when no value holds a NUL. Never changes `column`.
+// Defined in olap_table_sink.cpp, where the callers are.
+ColumnPtr cut_char_values_at_nul(const ColumnPtr& column);
 
 // Write data to Olap Table.
 // When OlapTableSink::open() called, there will be a consumer thread running in the background.
@@ -118,6 +132,15 @@ public:
     // only once, as every sink did before, and return EAgain only to create a partition.
     void set_update_immutable_partitions_inline() { _update_immutable_partitions_inline = true; }
 
+    // A double write sends a chunk to each of its sinks in turn. The sinks after the first send the rows of the first:
+    // they take the chunk it converted and validated, and the rows it loads, instead of checking the chunk again. They
+    // find partitions by the CHAR values it routed by, which it keeps for them when its padding replaces them, and
+    // bucket rows by the stored values (see _hash_stored_char_values()).
+    void set_first_sink(OlapTableSink* first) {
+        _first_sink = first;
+        first->_keeps_routed_char_columns = true;
+    }
+
     // close() came with a failure while a partition request ran, and the channels are not cancelled yet: a later
     // try_close() cancels them once the request is done.
     bool is_close_deferred() const { return !_close_status_after_request.ok() && !_close_wait_done; }
@@ -137,10 +160,24 @@ private:
     template <LogicalType LT>
     void _validate_decimal(RuntimeState* state, Chunk* chunk, Column* column, const SlotDescriptor* desc,
                            std::vector<uint8_t>* validate_selection);
-    // This method will change _validate_selection
-    void _validate_data(RuntimeState* state, Chunk* chunk);
+    // This method will change _validate_selection. With `check_char_bytes_after_nul`, it also fails a row whose CHAR
+    // value has a byte other than NUL after a NUL (BE config enable_check_char_bytes_after_nul, read once per chunk).
+    void _validate_data(RuntimeState* state, Chunk* chunk, bool check_char_bytes_after_nul);
+    Status _validate_geo_data(const Chunk& chunk) const;
 
     Status _init_node_channels(RuntimeState* state, IndexIdToTabletBEMap& index_id_to_tablet_be_map);
+
+    // Every reader of a CHAR column returns its value cut at the first NUL. Cuts the CHAR values of `chunk` the same
+    // way before the rows are routed, so that the bucket hash, the partition, the memtable sort and the storage
+    // indexes see the value a query reads. Runs after _validate_data, which checks the length of each value as it was
+    // sent.
+    void _cut_char_values_at_nul(Chunk* chunk);
+    // A later sink of a double write: computes the bucket hashes of `chunk` again from the stored values, its padded
+    // CHAR columns cut at the first NUL. The partitions it writes are also filled by the rewrite of an online optimize,
+    // which reads the stored values and buckets by them. A value differs from the one the rows were routed by only
+    // when it is longer than its column, which passes with the length check off. Does nothing with the length check
+    // on, or unless the table is hash distributed on a CHAR column.
+    void _hash_stored_char_values(const Chunk* chunk);
 
     // When compute buckect hash, we should use real string for char column.
     // So we need to pad char column after compute buckect hash.
@@ -257,6 +294,7 @@ private:
     // this is tuple descriptor of destination OLAP table
     TupleDescriptor* _output_tuple_desc = nullptr;
     std::vector<ExprContext*> _output_expr_ctxs;
+    std::vector<size_t> _geo_slot_indexes;
 
     // number of senders used to insert into OlapTable, if we only support single node insert,
     // all data from select should collectted and then send to OlapTable.
@@ -280,6 +318,7 @@ private:
     // The destination table's enable_tablet_write_log property (TOlapTableSink.enable_tablet_write_log),
     // forwarded to every lake tablet writer this sink opens.
     bool _enable_tablet_write_log = false;
+    std::optional<TAdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
     bool _enable_lake_per_partition_coordinator_txn_log = false;
 
     TKeysType::type _keys_type;
@@ -368,6 +407,12 @@ private:
     std::atomic<bool> _is_immutable_partition_update_running = false;
     Status _immutable_partition_update_status;
     bool _update_immutable_partitions_inline = false;
+    // Set on the sinks after the first of a double write: see set_first_sink().
+    const OlapTableSink* _first_sink = nullptr;
+    // Set on the first sink of a double write: the CHAR columns of the last chunk as it routed them, which its padding
+    // replaced (see set_first_sink()).
+    bool _keeps_routed_char_columns = false;
+    std::vector<std::pair<SlotId, ColumnPtr>> _routed_char_columns;
     RuntimeState* _state = nullptr;
 
     PLoadChannelProfileConfig _load_channel_profile_config;

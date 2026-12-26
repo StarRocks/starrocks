@@ -449,11 +449,18 @@ Status HdfsOrcScanner::build_io_ranges(ORCHdfsFileStream* file_stream, const std
 Status HdfsOrcScanner::resolve_columns(orc::Reader* reader) {
     // An Iceberg ORC file with field ids is resolved by id: its columns are named by their current Iceberg names
     // and mapped by position, so a renamed column still reads its data.
+    // An Iceberg ORC file without field ids is matched by name; a column renamed after the file was written is found
+    // under the older name the table's name mapping keeps for it. Its subfields are still matched by name.
     _iceberg_column_names.clear();
+    _iceberg_column_names_by_id = false;
     const TIcebergSchema* lake_schema = _scanner_ctx->format_scan_context.lake_schema;
     if (lake_schema != nullptr) {
         if (auto names = OrcMappingFactory::iceberg_column_names(reader->getType(), *lake_schema)) {
             _iceberg_column_names = std::move(*names);
+            _iceberg_column_names_by_id = true;
+        } else if (auto mapped = OrcMappingFactory::iceberg_mapped_column_names(
+                           reader->getType(), *lake_schema, _scanner_ctx->format_scan_context.options.case_sensitive)) {
+            _iceberg_column_names = std::move(*mapped);
         }
     }
     std::unordered_set<std::string> known_column_names;
@@ -621,7 +628,7 @@ Status HdfsOrcScanner::do_open(RuntimeState* runtime_state) {
     _orc_reader->set_hive_column_names(column_names());
     _orc_reader->set_case_sensitive(_scanner_ctx->format_scan_context.options.case_sensitive);
     _orc_reader->set_use_orc_column_names(use_orc_column_names());
-    if (!_iceberg_column_names.empty()) {
+    if (_iceberg_column_names_by_id) {
         _orc_reader->set_iceberg_schema(_scanner_ctx->format_scan_context.lake_schema);
     }
     // for hive table, we set this flag

@@ -38,6 +38,7 @@
 #include "exprs/udf/java/java_udf.h"
 #include "exprs/udf/java/java_udf_context.h"
 #include "exprs/udf/java/java_udf_reflection.h"
+#include "exprs/udf/udf_strict.h"
 #include "gutil/casts.h"
 #include "jni.h"
 #include "platform/user_function_cache.h"
@@ -51,7 +52,7 @@ struct UDFFunctionCallHelper {
     JavaUDFContext* fn_desc;
     JavaUdfMethodDescriptor* call_desc;
 
-    StatusOr<ColumnPtr> call(FunctionContext* ctx, Columns& columns, size_t size) {
+    StatusOr<ColumnPtr> call(FunctionContext* ctx, const Columns& columns, size_t size) {
         auto& helper = JVMFunctionHelper::getInstance();
         JNIEnv* env = JVMHelper::getInstance().getEnv();
         int num_cols = ctx->get_num_args();
@@ -117,7 +118,8 @@ struct UDFFunctionCallHelper {
     }
 };
 
-JavaFunctionCallExpr::JavaFunctionCallExpr(const TExprNode& node) : Expr(node) {}
+JavaFunctionCallExpr::JavaFunctionCallExpr(const TExprNode& node)
+        : Expr(node), _strict(_fn.__isset.strict && _fn.strict) {}
 
 StatusOr<ColumnPtr> JavaFunctionCallExpr::evaluate_checked(ExprContext* context, Chunk* ptr) {
     Columns columns(children().size());
@@ -125,9 +127,17 @@ StatusOr<ColumnPtr> JavaFunctionCallExpr::evaluate_checked(ExprContext* context,
     for (int i = 0; i < _children.size(); ++i) {
         ASSIGN_OR_RETURN(columns[i], _children[i]->evaluate_checked(context, ptr));
     }
+    const size_t num_rows = ptr != nullptr ? ptr->num_rows() : 1;
+    FunctionContext* fn_ctx = context->fn_context(_fn_context_index);
     StatusOr<ColumnPtr> res;
     auto call_udf = [&]() {
-        res = _call_helper->call(context->fn_context(_fn_context_index), columns, ptr != nullptr ? ptr->num_rows() : 1);
+        if (_strict) {
+            res = call_strict_udf(_type, columns, num_rows, [&](const Columns& args, size_t rows) {
+                return _call_helper->call(fn_ctx, args, rows);
+            });
+        } else {
+            res = _call_helper->call(fn_ctx, columns, num_rows);
+        }
         return Status::OK();
     };
     (void)JavaEnv::GetInstance()->submit_java_udf_call(_runtime_state, call_udf)->get_future().get();

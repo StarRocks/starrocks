@@ -158,25 +158,27 @@ hello
 function: wait_load_finish("label")
 ```
 
-### Reads on Another FE
+### Reads on an Observer FE
 
 ```sql
 -- name: test_write_visible_on_other_fe @multi_fe
 -- setup statements here, then once:
-other_fe: sync;
+observer: sync;
 insert into hive_cat_${uuid0}.db_${uuid0}.t values (1, 1);
-other_fe: select count(*) from hive_cat_${uuid0}.db_${uuid0}.t;
+observer: select count(*) from hive_cat_${uuid0}.db_${uuid0}.t;
 ```
 
-`other_fe:` runs a statement on another FE, never the leader, and keeps its reads there (`follower_query_forward_mode` is `follower`; do not set it in an `other_fe:` statement). Tag the case `@multi_fe` (reading the file fails if the tag and `other_fe:` do not come together); sync once after the setup, never before the reads that check a change. On a one-FE cluster the statements run on the case's own FE: the case is checked, nothing across FEs is. Details: `test/README.md`, "RUN A STATEMENT ON ANOTHER FE".
+Use `observer:` to run a statement on an observer FE, never on the leader or a follower. `other_fe:` is the old name and no longer runs; replace it with `observer:` where you see it.
+
+Its reads stay on the observer (`follower_query_forward_mode` is `follower`; do not set it in an `observer:` statement). Tag the case `@multi_fe` (reading the file fails if the tag and `observer:` do not come together); sync once after the setup, never before the reads that check a change. On a cluster without an observer the statements run on the case's own FE: the case is checked, nothing across FEs is. Details: `test/README.md`, "RUN A STATEMENT ON AN OBSERVER FE".
 
 #### When a Case Needs Another FE
 
 Every FE keeps its own copy of the metadata and its own caches, and a non-leader FE runs some statements differently from the leader. A one-FE cluster hides bugs in both. Ask two questions about the change under test:
 
-1. **Does a non-leader FE handle the statement differently?** A non-leader forwards DDL, DML, transaction statements and some `SHOW`s to the leader; `RedirectStatus` (`fe-core/.../qe/RedirectStatus.java`) decides which, and `LeaderOpExecutor` sends the statement with the session's catalog, database, user and session variables. If the change adds a statement, changes its `RedirectStatus`, changes what the forward carries, or adds a check or a side effect that runs only on the leader, check the statement through `other_fe:`.
+1. **Does a non-leader FE handle the statement differently?** A non-leader forwards DDL, DML, transaction statements and some `SHOW`s to the leader; `RedirectStatus` (`fe-core/.../qe/RedirectStatus.java`) decides which, and `LeaderOpExecutor` sends the statement with the session's catalog, database, user and session variables. If the change adds a statement, changes its `RedirectStatus`, changes what the forward carries, or adds a check or a side effect that runs only on the leader, check the statement through `observer:`.
 2. **Does the change keep state that the other FEs must see?** Two kinds:
-   - Metadata written to the journal (`EditLog`) and replayed on each FE: catalogs, databases, tables, partitions, MVs, users, roles and privileges, resource groups, global variables, storage volumes. Check that the replay builds the same state: write on the leader, read through `other_fe:`.
+   - Metadata written to the journal (`EditLog`) and replayed on each FE: catalogs, databases, tables, partitions, MVs, users, roles and privileges, resource groups, global variables, storage volumes. Check that the replay builds the same state: write on the leader, read through `observer:`.
    - Caches that are not in the journal: external-table metadata (`CachingHiveMetastore`, `CachingIcebergCatalog`, `ConnectorMetadataCache`), statistics (`CachedStatisticStorage`), and any new in-memory cache. Check that a write or `REFRESH` on one FE invalidates the cache on the others.
 
 If either answer is yes, add a `@multi_fe` case for the cross-FE part. If both are no, as for most changes, a one-FE case is enough: planner rules, expressions and functions, BE execution and storage formats return the same result on every FE.
@@ -201,7 +203,8 @@ The object-store backend (OSS, S3, MinIO, local) is chosen in `sr.conf`, not in 
 - MUST NOT hard-code a scheme or bucket (`oss://`, `s3://`, `${oss_bucket}`), a storage tool (`ossutil64`, `aws s3`, `mc`), or credentials (AK/SK, `${oss_ak}`, `${oss_sk}`, `aliyun.oss.*`, `aws.s3.access_key`, `aws.s3.secret_key`, `aws.s3.endpoint`).
 - Paths: `${storage_root}/<case_name>/${uuid0}/...`, so every run writes under its own prefix.
 - Storage commands: `shell: ${storage_cli} cp|rm|mkdir|cat|ls ...` (ossutil-style arguments; `ls` lists a prefix recursively, one object URI per line).
-- Catalogs whose files live in the object store (Iceberg, Delta Lake, Paimon, Hudi, unified, Hive with a `${storage_root}` location): `function: create_catalog("<name>_${uuid0}", {"type": "...", ...})`, not a plain `create external catalog`. A plain `create external catalog` is only for catalogs that need no object-store credentials, such as JDBC/MySQL. Pass the properties you would have written in `PROPERTIES (...)` minus credentials; the helper appends `${storage_props}`. Pass credential keys (`aws.*`, `fs.oss.*`) only for a catalog that must not use the test backend's, e.g. Glue with its own credential chain.
+- Catalogs whose files live in the object store (Iceberg, Delta Lake, Paimon, Hudi, unified, Hive): `function: create_catalog("<name>_${uuid0}", {"type": "...", ...})`, not a plain `create external catalog`. A plain `create external catalog` is only for catalogs that need no object-store credentials, such as JDBC/MySQL. Pass the properties you would have written in `PROPERTIES (...)` minus credentials; the helper appends `${storage_props}`. Pass credential keys (`aws.*`, `fs.oss.*`) only for a catalog that must not use the test backend's, e.g. Glue with its own credential chain.
+- Databases in a Hive catalog: `function: create_hive_database("<db>_${uuid0}")`, not a plain `create database`, whose data goes to the metastore's default warehouse instead of the test backend. The helper sets a location under `${storage_root}`, and tearDown removes it. Do not write the location in the case: the PR pipeline has no object store and skips every case that names `${storage_root}`. For an Iceberg catalog on a Hive metastore, `create_catalog` sets a default warehouse under `${storage_root}/sqltest_warehouse/`, and tearDown removes it.
 - Inline property lists such as `files(...)`: append `${storage_props}`, e.g. `files("path" = "${storage_root}/...", "format" = "parquet", ${storage_props})`.
 
 Minimal Iceberg case:
@@ -226,6 +229,29 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_my_feature/${uuid0}/ >
 ```
 
 Backend selection and `bin/storage-cli`: `test/README.md`, "Object storage backend".
+
+### Shared External Services (MUST)
+
+The services in the `[env]` section of `sr.conf` (MySQL, Hive metastore, Kafka and so on) are shared: the CI jobs of all pull requests and branches use the same ones at the same time, while each job has a StarRocks cluster of its own.
+
+- MUST put `${uuid0}`, or another id that is new in every run, in the name of whatever a case creates there: database, table, topic. This includes names inside a `shell: mysql ...` command.
+- MUST NOT create, change or drop anything there under a fixed name. Reading preloaded data under its fixed name is fine.
+- `drop database if exists <fixed name>` at the start of a case does not make a fixed name safe. It is what deletes the tables of another job that runs the same case at that moment, which then fails with `Unknown database`, `Unknown table` or `doesn't exist` right after it created them. `@sequential` does not help either: it orders the cases of one job.
+- A plan that prints the name is no reason for a fixed one. Check the lines that matter with `function: assert_explain_contains(...)`; the tester replaces `${uuid0}` in its arguments too.
+- End the `shell:` command that creates the database with the `create database` statement, and create the tables in the next one. The tester takes the last word of that line for the database name and stops with `Duplicate DBs` when two cases end it alike.
+
+```sql
+-- name: test_jdbc_my_feature
+shell: mysql -h${external_mysql_ip} -P${external_mysql_port} -u${external_mysql_user} -p${external_mysql_password} -e 'create database db_my_feature_${uuid0};'
+shell: mysql -h${external_mysql_ip} -P${external_mysql_port} -u${external_mysql_user} -p${external_mysql_password} -e 'create table db_my_feature_${uuid0}.orders (id int);'
+create external catalog jdbc_cat_${uuid0} properties ("type"="jdbc", "user"="${external_mysql_user}", "password"="${external_mysql_password}", "jdbc_uri"="jdbc:mysql://${external_mysql_ip}:${external_mysql_port}", "driver_url"="${udf_url}/starrocks-jdbc%2Fmysql-connector-java-5.1.37.jar", "driver_class"="com.mysql.jdbc.Driver");
+function: assert_explain_contains("select id from jdbc_cat_${uuid0}.db_my_feature_${uuid0}.orders where id > 1", "`id` > 1")
+
+CLEANUP {
+drop catalog if exists jdbc_cat_${uuid0};
+shell: mysql -h${external_mysql_ip} -P${external_mysql_port} -u${external_mysql_user} -p${external_mysql_password} -e 'drop database if exists db_my_feature_${uuid0};'
+} END CLEANUP
+```
 
 ### Cluster Mode Tags
 
@@ -282,7 +308,7 @@ Backend selection and `bin/storage-cli`: `test/README.md`, "Object storage backe
 
 ## Best Practices
 
-1. **Use unique names**: Always use `${uuid0}` for database/table names
+1. **Use unique names**: Always use `${uuid0}` for database/table names, above all in a service that other CI jobs share (see "Shared External Services")
 2. **Clean up in CLEANUP**: The final drops and storage removal go in the `CLEANUP` block, not at the end of the case body (see "Cleanup")
 3. **No hard-coded storage**: Use `${storage_root}`, `${storage_cli}`, `create_catalog` and `${storage_props}`; never `oss://`, `ossutil64` or credentials (see "External Storage and Catalogs")
 4. **Order results**: Use `[ORDER]` tag when order matters

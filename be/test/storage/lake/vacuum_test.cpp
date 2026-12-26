@@ -20,9 +20,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <ctime>
+#include <initializer_list>
 #include <optional>
 #include <set>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/path/path_util.h"
@@ -42,6 +46,7 @@
 #include "storage/lake/tablet_metadata.h"
 #include "storage/lake/txn_log.h"
 #include "storage/lake/vacuum_full.h"
+#include "storage/lake/vacuum_test_util.h"
 #include "test_util.h"
 
 #if defined(ADDRESS_SANITIZER)
@@ -111,7 +116,7 @@ public:
 
     void SetUp() override {
         clear_and_init_test_dir();
-        config::lake_vacuum_min_batch_delete_size = GetParam().min_batch_size;
+        _batch_size.emplace(&config::lake_vacuum_min_batch_delete_size, GetParam().min_batch_size);
     }
 
     void TearDown() override {
@@ -121,6 +126,7 @@ public:
     }
 
 protected:
+    std::optional<ConfigResetGuard<int64_t>> _batch_size;
     constexpr static const char* const kTestDir = "./lake_vacuum_test";
 
     void remove_tablet_aliases() {
@@ -135,6 +141,14 @@ protected:
         ASSIGN_OR_ABORT(auto f, FileSystem::Default()->new_writable_file(full_path));
         ASSERT_OK(f->append("aaaa"));
         ASSERT_OK(f->close());
+    }
+
+    void create_gc_data_files(std::initializer_list<std::string> names) {
+        const auto data_dir = join_path(kTestDir, kSegmentDirectoryName);
+        for (const auto& name : names) {
+            ASSERT_NO_FATAL_FAILURE(create_data_file(name));
+            ASSERT_NO_FATAL_FAILURE(set_vacuum_test_file_mtime(join_path(data_dir, name)));
+        }
     }
 
     bool file_exist(const std::string& name) {
@@ -664,10 +678,10 @@ TEST_P(LakeVacuumTest, test_vacuum_1) {
 // Check that vacuum_full cleans up the expected metadata files
 // NOLINTNEXTLINE
 TEST_P(LakeVacuumTest, test_vacuum_full) {
-    create_data_file("0000000000000001_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat");
-    create_data_file("0000000000000001_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat");
-    create_data_file("000000000000FFFF_a542f95a-bff5-48a7-a3a7-2ed05691b58c.dat");
-    create_data_file("0000000000000002_a542ff5a-bff5-48a7-a3a7-2ed05691b58c.dat");
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({"0000000000000001_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat",
+                                                  "0000000000000001_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat",
+                                                  "000000000000FFFF_a542f95a-bff5-48a7-a3a7-2ed05691b58c.dat",
+                                                  "0000000000000002_a542ff5a-bff5-48a7-a3a7-2ed05691b58c.dat"}));
 
     VacuumFullRequest request;
     request.set_partition_id(1);
@@ -783,8 +797,7 @@ TEST_P(LakeVacuumTest, test_vacuum_full_reclaims_orphan_lcrm) {
     const std::string orphan_lcrm = "0000000000000002_a542395a-bff5-48a7-a3a7-2ed05691b58c.lcrm";
     // txn 0xFFFF >= min_active(10) -> in-flight, protected.
     const std::string inflight_lcrm = "000000000000FFFF_bff53950-a542-48a7-a3a7-2ed05691b58c.lcrm";
-    create_data_file(orphan_lcrm);
-    create_data_file(inflight_lcrm);
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({orphan_lcrm, inflight_lcrm}));
 
     // A retained metadata (version above max_check_version) that references neither
     // .lcrm -- metadata never references .lcrm, so check_reference_files protects
@@ -868,10 +881,10 @@ TEST_P(LakeVacuumTest, test_vacuum_full_with_initial_meta_no_failure) {
 
 // NOLINTNEXTLINE
 TEST_P(LakeVacuumTest, test_vacuum_full_with_bundle) {
-    create_data_file("0000000000000005_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat");
-    create_data_file("0000000000000005_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat");
-    create_data_file("0000000000000004_a542f95a-bff5-48a7-a3a7-2ed05691b58c.dat");
-    create_data_file("0000000000000004_a542ff5a-bff5-48a7-a3a7-2ed05691b58c.dat");
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({"0000000000000005_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat",
+                                                  "0000000000000005_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat",
+                                                  "0000000000000004_a542f95a-bff5-48a7-a3a7-2ed05691b58c.dat",
+                                                  "0000000000000004_a542ff5a-bff5-48a7-a3a7-2ed05691b58c.dat"}));
 
     VacuumFullRequest request;
     request.set_partition_id(1);
@@ -2379,12 +2392,19 @@ TEST_P(LakeVacuumTest, test_delete_tablets_bundle_state_memory_is_linear) {
     if (!allocated_bytes().has_value()) {
         GTEST_SKIP() << "this build exposes no allocator statistics";
     }
-    put_empty_bundles({700, 701}, 2, 76);
+    constexpr int64_t kFullMissing = 20000;
+    constexpr int64_t kVersions = 75;
+    constexpr int64_t kFullLimit = 8L << 20;
+    const char* stress = std::getenv("STARROCKS_VACUUM_STRESS");
+    const int64_t missing = stress != nullptr && std::string_view(stress) == "1" ? kFullMissing : 8192;
+    // Count tablet 701 too. Keep the original budget per tablet over all 75 versions.
+    const int64_t limit = kFullLimit * (missing + 1) / (kFullMissing + 1);
+    put_empty_bundles({700, 701}, 2, 1 + kVersions);
 
     DeleteTabletRequest request;
     request.add_tablet_ids(701);
     // Tablets found in no metadata file, like replaced tablets whose history vacuum has reclaimed.
-    for (int64_t i = 0; i < 20000; i++) {
+    for (int64_t i = 0; i < missing; i++) {
         request.add_tablet_ids(800000 + i);
     }
 
@@ -2405,8 +2425,8 @@ TEST_P(LakeVacuumTest, test_delete_tablets_bundle_state_memory_is_linear) {
     delete_tablets(_tablet_mgr.get(), request, &response);
     ASSERT_EQ(0, response.status().status_code()) << response.status().error_msgs(0);
     ASSERT_GT(samples, 0);
-    // One map node per (tablet, bundle version) would hold 20001 * 75 * 48 bytes, about 72 MB, here.
-    EXPECT_LT(max_growth, 8L << 20);
+    RecordProperty("max_growth_bytes", std::to_string(max_growth));
+    EXPECT_LT(max_growth, limit);
 }
 
 // A tablet a reshard replaced is not in the newest bundle, so reading it there can only return NotFound.
@@ -3386,10 +3406,10 @@ TEST_P(LakeVacuumTest, test_datafile_gc) {
     ASSERT_OK(f->append("111"));
     ASSERT_OK(f->close());
 
-    create_data_file("00000000000259e4_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat");
-    create_data_file("00000000000259e4_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat");
-    create_data_file("0000000000011111_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst");
-    create_data_file("0000000000022222_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst");
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({"00000000000259e4_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat",
+                                                  "00000000000259e4_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat",
+                                                  "0000000000011111_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst",
+                                                  "0000000000022222_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst"}));
 
     ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
         {
@@ -3476,10 +3496,10 @@ TEST_P(LakeVacuumTest, test_datafile_gc_with_bundle_metadata) {
     ASSERT_OK(f->append("111"));
     ASSERT_OK(f->close());
 
-    create_data_file("00000000000259e4_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat");
-    create_data_file("00000000000259e4_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat");
-    create_data_file("0000000000011111_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst");
-    create_data_file("0000000000022222_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst");
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({"00000000000259e4_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat",
+                                                  "00000000000259e4_a542395a-bff5-48a7-a3a7-2ed05691b58c.dat",
+                                                  "0000000000011111_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst",
+                                                  "0000000000022222_a542395a-bff5-48a7-a3a7-2ed05691b58c.sst"}));
 
     TabletSchemaPB schema_pb1;
     {
@@ -5144,11 +5164,11 @@ TEST_P(LakeVacuumTest, test_delete_tablets_vi_files) {
 // Test: find_orphan_data_files protects .vi files referenced by segment_metas
 // NOLINTNEXTLINE
 TEST_P(LakeVacuumTest, test_find_orphan_vi_files) {
-    // Referenced segment and its .vi file
-    create_data_file("00000000000d59e4_aaaa1111-1111-1111-1111-111111111111.dat");
-    create_data_file("00000000000d59e4_aaaa1111-1111-1111-1111-111111111111_5300_500.vi");
-    // Orphan .vi file (not tracked in any segment_metas)
-    create_data_file("00000000000d59e4_aaaa1111-1111-1111-1111-111111111111_5300_999.vi");
+    // Referenced segment, its .vi file and an untracked .vi file
+    ASSERT_NO_FATAL_FAILURE(
+            create_gc_data_files({"00000000000d59e4_aaaa1111-1111-1111-1111-111111111111.dat",
+                                  "00000000000d59e4_aaaa1111-1111-1111-1111-111111111111_5300_500.vi",
+                                  "00000000000d59e4_aaaa1111-1111-1111-1111-111111111111_5300_999.vi"}));
 
     ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
         {
@@ -5191,6 +5211,130 @@ TEST_P(LakeVacuumTest, test_find_orphan_vi_files) {
     EXPECT_EQ(orphan_files.count("00000000000d59e4_aaaa1111-1111-1111-1111-111111111111.dat"), 0);
     // The untracked .vi file SHOULD be in orphan list
     EXPECT_EQ(orphan_files.count("00000000000d59e4_aaaa1111-1111-1111-1111-111111111111_5300_999.vi"), 1);
+}
+
+// Test: a segment written before segment_vector_index_uid existed (vector_index_ids, no uid) keeps its
+// .vi under the pre-uid name "<segment_base>_<index_id>.vi". The orphan sweep must treat that file as
+// referenced; naming it by uid 0 would leave the live .vi unprotected and delete it.
+// NOLINTNEXTLINE
+TEST_P(LakeVacuumTest, test_find_orphan_vi_files_keeps_legacy_segment_vi) {
+    // The _999.vi file is untracked. Keep all three files eligible for the age check.
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({"00000000000d69e4_aaaa1111-1111-1111-1111-111111111111.dat",
+                                                  "00000000000d69e4_aaaa1111-1111-1111-1111-111111111111_500.vi",
+                                                  "00000000000d69e4_aaaa1111-1111-1111-1111-111111111111_999.vi"}));
+
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
+        {
+            "id": 5310,
+            "version": 2,
+            "rowsets": [
+                {
+                    "segment_metas": [
+                        {
+                            "filename": "00000000000d69e4_aaaa1111-1111-1111-1111-111111111111.dat",
+                            "vector_index_ids": [
+                                500
+                            ]
+                        }
+                    ]
+                }
+            ],
+            "commit_time": 1
+        }
+        )DEL")));
+
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString(kTestDir));
+    auto metadata_root = join_path(kTestDir, kMetadataDirectoryName);
+    std::list<std::string> meta_files;
+    ASSERT_OK(ignore_not_found(fs->iterate_dir(metadata_root, [&](std::string_view name) {
+        if (is_tablet_metadata(name)) {
+            meta_files.emplace_back(name);
+        }
+        return true;
+    })));
+    std::list<std::string> bundle_meta_files;
+
+    ASSIGN_OR_ABORT(auto orphan_files, find_orphan_data_files(fs.get(), kTestDir, 0 /*expired_seconds*/, meta_files,
+                                                              bundle_meta_files, nullptr /*audit_ostream*/));
+
+    EXPECT_EQ(orphan_files.count("00000000000d69e4_aaaa1111-1111-1111-1111-111111111111_500.vi"), 0);
+    EXPECT_EQ(orphan_files.count("00000000000d69e4_aaaa1111-1111-1111-1111-111111111111.dat"), 0);
+    EXPECT_EQ(orphan_files.count("00000000000d69e4_aaaa1111-1111-1111-1111-111111111111_999.vi"), 1);
+}
+
+// Test: once a legacy segment (vector_index_ids, no uid) is compacted away, vacuum deletes its .vi
+// under the pre-uid name, so the file is reclaimed instead of leaking.
+// NOLINTNEXTLINE
+TEST_P(LakeVacuumTest, test_vacuum_vi_files_of_legacy_segment) {
+    create_data_file("00000000000c69f0_dddd0001-0001-0001-0001-000000000001.dat");
+    create_data_file("00000000000c69f1_eeee0002-0002-0002-0002-000000000002.dat");
+    create_data_file("00000000000c69f0_dddd0001-0001-0001-0001-000000000001_100.vi");
+
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
+        {
+            "id": 6010,
+            "version": 2,
+            "rowsets": [
+                {
+                    "data_size": 4096,
+                    "segment_metas": [
+                        {
+                            "filename": "00000000000c69f0_dddd0001-0001-0001-0001-000000000001.dat",
+                            "vector_index_ids": [100]
+                        }
+                    ]
+                }
+            ],
+            "commit_time": 1
+        }
+        )DEL")));
+
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
+        {
+            "id": 6010,
+            "version": 3,
+            "rowsets": [
+                {
+                    "data_size": 100,
+                    "segment_metas": [
+                        {
+                            "filename": "00000000000c69f1_eeee0002-0002-0002-0002-000000000002.dat"
+                        }
+                    ]
+                }
+            ],
+            "compaction_inputs": [
+                {
+                    "data_size": 4096,
+                    "segment_metas": [
+                        {
+                            "filename": "00000000000c69f0_dddd0001-0001-0001-0001-000000000001.dat",
+                            "vector_index_ids": [100]
+                        }
+                    ]
+                }
+            ],
+            "prev_garbage_version": 2,
+            "commit_time": 1
+        }
+        )DEL")));
+
+    VacuumRequest request;
+    VacuumResponse response;
+    request.set_delete_txn_log(false);
+    auto* info = request.add_tablet_infos();
+    info->set_tablet_id(6010);
+    info->set_min_version(2);
+    request.set_min_retain_version(3);
+    request.set_grace_timestamp(::time(nullptr) + 10);
+    request.set_min_active_txn_id(99999);
+    vacuum(_tablet_mgr.get(), request, &response);
+    ASSERT_TRUE(response.has_status());
+    EXPECT_EQ(0, response.status().status_code()) << response.status().error_msgs(0);
+
+    EXPECT_FALSE(file_exist("00000000000c69f0_dddd0001-0001-0001-0001-000000000001.dat"));
+    EXPECT_FALSE(file_exist("00000000000c69f0_dddd0001-0001-0001-0001-000000000001_100.vi"));
+    EXPECT_TRUE(file_exist("00000000000c69f1_eeee0002-0002-0002-0002-000000000002.dat"));
 }
 
 // Test: vacuum honours the `i < segment_metas_size()` defensive guard in
@@ -5338,8 +5482,7 @@ TEST_P(LakeVacuumTest, idg_idx_files_referenced_by_metadata_are_kept) {
 TEST_P(LakeVacuumTest, idg_idx_files_unreferenced_are_orphaned) {
     const std::string live_idx = "0000000000abc010_idg_live.idx";
     const std::string stranded_idx = "0000000000abc011_idg_stranded.idx";
-    create_data_file(live_idx);
-    create_data_file(stranded_idx);
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({live_idx, stranded_idx}));
 
     auto live = std::make_shared<TabletMetadataPB>();
     live->set_id(8002);
@@ -5366,7 +5509,7 @@ TEST_P(LakeVacuumTest, idg_idx_files_unreferenced_are_orphaned) {
 // same compaction.
 TEST_P(LakeVacuumTest, lcrm_files_unreferenced_are_orphaned) {
     const std::string orphan_lcrm = "0000000000abc020_a542395a-bff5-48a7-a3a7-2ed05691b58c.lcrm";
-    create_data_file(orphan_lcrm);
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({orphan_lcrm}));
 
     // Safety: within the expire window an .lcrm is never a candidate, even when it is
     // unreferenced -- an in-flight compaction's mapper must survive until publish.

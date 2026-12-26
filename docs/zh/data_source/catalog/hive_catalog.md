@@ -519,6 +519,8 @@ StarRocks 默认采用[自动异步更新策略](#附录理解元数据自动异
 | remote_file_cache_ttl_sec              | 否       | StarRocks 自动淘汰缓存的 Hive 表或分区的数据文件的元数据的时间间隔。单位：秒。默认值：自 v3.5.7 和 v4.0.0 起为 `86400`，即 24 小时；更早版本为 `129600`，即 36 小时。 |
 | enable_cache_list_names                | 否       | 指定 StarRocks 是否缓存 Hive Partition Names。取值范围：`true` 和 `false`。默认值：`true`。取值为 `true` 表示开启缓存，取值为 `false` 表示关闭缓存。 |
 | remote_file_cache_memory_ratio         | 否       | 远程文件缓存的最大内存使用率。默认值：`0.1`，即 10%。自 v3.5.6 起支持。 |
+| enable_hms_partition_filter_pushdown   | 否       | 指定是否将支持的 Hive `STRING` 分区谓词（不含 `CHAR(n)` / 定长 `VARCHAR(n)` 及包含 Hive 分区路径转义字符的字面量；仅限由 `=`、`IN`、`AND` 及整体可转换的 `OR` 组成的非派生顶层 `AND` 合取项）通过 `get_partitions_by_filter` 下推至原生 HMS。取值范围：`true` 和 `false`。未设置时继承 FE 配置项 `enable_hms_partition_filter_pushdown`（默认值：`false`）。由于下推路径不会回填全量分区名缓存（`enable_cache_list_names`），主要适用于 `enable_cache_list_names = false` 或分区名频繁变更的场景。 |
+| hms_partition_filter_pushdown_max_partitions | 否 | 通过 HMS `get_partitions_by_filter` 单次允许拉取的最大分区数，超出后回退到 `listPartitionNames`。未设置时继承 FE 配置项 `hms_partition_filter_pushdown_max_partitions`（默认值：`1000`）。正整数 `N`（最大 `32766`）在匹配数超过 `N` 时回退；`0` 表示禁用下推；`-1` 表示不限制返回分区数（若 HMS 使用了在 `max_parts` 之后按分区粒度裁剪结果的自定义服务端 `MetaStoreFilterHook`，建议设为 `-1`）。 |
 
 ### 示例
 

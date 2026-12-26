@@ -18,6 +18,7 @@
 
 #include "base/bit/bit_util.h"
 #include "column/array_column.h"
+#include "column/geo_column.h"
 #include "column/map_column.h"
 #include "column/struct_column.h"
 #include "column/vectorized_fwd.h"
@@ -164,7 +165,6 @@ struct ColumnRefState {
     }
 };
 
-// Array/Map/Struct/Json
 template <typename ColumnType>
 class ReplaceAggregator<ColumnType, ColumnRefState> final : public ValueColumnAggregator<ColumnType, ColumnRefState> {
 public:
@@ -186,7 +186,16 @@ public:
         }
     }
 
-    bool need_deep_copy() const override { return true; }
+    void preserve_source_value() override {
+        auto& state = this->data();
+        if (state.column.get() != this->_source_column.get()) {
+            return;
+        }
+        auto owned = state.column->clone_empty();
+        owned->append(*state.column, state.row, 1);
+        state.column = std::move(owned);
+        state.row = 0;
+    }
 };
 
 class ReplaceNullableColumnAggregator final : public ValueColumnAggregatorBase {
@@ -306,8 +315,6 @@ public:
         _agg_func->merge_batch_single_state(_func_ctx, _state, input.get(), start, end - start);
     }
 
-    bool need_deep_copy() const override { return false; };
-
     void aggregate_values(int start, int nums, const uint32* aggregate_loops, bool previous_neq) override {
         if (nums <= 0) {
             return;
@@ -397,6 +404,8 @@ ValueColumnAggregatorPtr create_value_aggregator(LogicalType type, StorageAggreg
             CASE_REPLACE(TYPE_OBJECT, BitmapColumn, BitmapValue)
             CASE_REPLACE(TYPE_PERCENTILE, PercentileColumn, PercentileValue)
             CASE_REPLACE(TYPE_JSON, JsonColumn, ColumnRefState)
+            CASE_REPLACE(TYPE_GEOGRAPHY, GeoColumn, ColumnRefState)
+            CASE_REPLACE(TYPE_GEOMETRY, GeoColumn, ColumnRefState)
             CASE_DEFAULT_WARNING(type)
         }
     }

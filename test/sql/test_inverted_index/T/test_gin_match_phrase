@@ -1,0 +1,83 @@
+-- name: test_gin_match_phrase_builtin
+-- MATCH_PHRASE keeps the rows whose value holds the query's terms in order and next to each other, as tokenized
+-- by the column's GIN index. The index keeps no term positions: the scan narrows the rows to those holding every
+-- term and checks them row by row. The result is the same in a projection, above an OR (also one whose every
+-- leaf the index reads), negated, and with the GIN filter disabled. An untokenized index holds no phrase and is
+-- rejected while planning.
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE docs (
+  id INT NOT NULL,
+  en VARCHAR(1000) NULL,
+  zh VARCHAR(1000) NULL,
+  tag VARCHAR(100) NULL,
+  INDEX idx_en (en) USING GIN ("imp_lib" = "builtin", "parser" = "english"),
+  INDEX idx_zh (zh) USING GIN ("imp_lib" = "builtin", "parser" = "chinese"),
+  INDEX idx_tag (tag) USING GIN ("imp_lib" = "builtin", "parser" = "none")
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO docs SELECT id, txt, txt, txt FROM (SELECT 1 AS id, 'the Quick Brown fox' AS txt UNION ALL SELECT 2, 'brown quick fox' UNION ALL SELECT 3, 'quick the fox' UNION ALL SELECT 4, 'fox, quick brown' UNION ALL SELECT 5, NULL UNION ALL SELECT 6, '' UNION ALL SELECT 7, '数据库查询引擎' UNION ALL SELECT 8, '大数据库 查询' UNION ALL SELECT 9, '查询数据' ) t;
+SELECT id, en MATCH_PHRASE 'quick brown', en MATCH_PHRASE 'brown quick', en MATCH_PHRASE 'Quick, FOX' FROM docs ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown' ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown' AND en MATCH 'fox' ORDER BY id;
+SELECT id FROM docs WHERE NOT (en MATCH_PHRASE 'quick brown') ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick fox' OR id = 6 ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick fox' OR en MATCH 'zzz' ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'brown quick' OR en MATCH_PHRASE 'quick brown' ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE '!!' ORDER BY id;
+SELECT id FROM (SELECT id, en FROM docs UNION ALL SELECT id + 100, en FROM docs) u WHERE en MATCH_PHRASE 'quick brown' ORDER BY id;
+SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库' ORDER BY id;
+SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库 查询' ORDER BY id;
+SELECT id, zh MATCH_PHRASE '查询 数据' FROM docs ORDER BY id;
+SET enable_gin_filter = false;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown' ORDER BY id;
+SELECT id FROM docs WHERE NOT (en MATCH_PHRASE 'quick brown') ORDER BY id;
+SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库' ORDER BY id;
+SET enable_gin_filter = true;
+SELECT id FROM docs WHERE tag MATCH_PHRASE 'quick fox';
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown ~1';
+CLEANUP {
+    DROP DATABASE IF EXISTS db_${uuid0} FORCE;
+} END CLEANUP
+
+-- name: test_gin_match_phrase_clucene @native
+-- MATCH_PHRASE keeps the rows whose value holds the query's terms in order and next to each other, as tokenized
+-- by the column's GIN index. A CLucene index keeps no term positions either, and the scan checks the rows holding
+-- every term row by row; the standard parser drops stop words without leaving a gap. The result is the same in a
+-- projection, above an OR (also one whose every leaf the index reads), negated, and with the GIN filter disabled.
+-- An untokenized index holds no phrase and is rejected while planning.
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE docs (
+  id INT NOT NULL,
+  en VARCHAR(1000) NULL,
+  zh VARCHAR(1000) NULL,
+  std VARCHAR(1000) NULL,
+  tag VARCHAR(100) NULL,
+  INDEX idx_en (en) USING GIN ("imp_lib" = "clucene", "parser" = "english"),
+  INDEX idx_zh (zh) USING GIN ("imp_lib" = "clucene", "parser" = "chinese"),
+  INDEX idx_std (std) USING GIN ("imp_lib" = "clucene", "parser" = "standard"),
+  INDEX idx_tag (tag) USING GIN ("imp_lib" = "clucene", "parser" = "none")
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO docs SELECT id, txt, txt, txt, txt FROM (SELECT 1 AS id, 'the Quick Brown fox' AS txt UNION ALL SELECT 2, 'brown quick fox' UNION ALL SELECT 3, 'quick the fox' UNION ALL SELECT 4, 'fox, quick brown' UNION ALL SELECT 5, NULL UNION ALL SELECT 6, '' UNION ALL SELECT 7, '数据库查询引擎' UNION ALL SELECT 8, '大数据库 查询' UNION ALL SELECT 9, '查询数据' ) t;
+SELECT id, en MATCH_PHRASE 'quick brown', en MATCH_PHRASE 'brown quick', en MATCH_PHRASE 'Quick, FOX' FROM docs ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown' ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown' AND en MATCH 'fox' ORDER BY id;
+SELECT id FROM docs WHERE NOT (en MATCH_PHRASE 'quick brown') ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick fox' OR id = 6 ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick fox' OR en MATCH 'zzz' ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'brown quick' OR en MATCH_PHRASE 'quick brown' ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE '!!' ORDER BY id;
+SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库' ORDER BY id;
+SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库 查询' ORDER BY id;
+SELECT id, zh MATCH_PHRASE '查询 数据' FROM docs ORDER BY id;
+SELECT id FROM docs WHERE std MATCH_PHRASE 'quick fox' ORDER BY id;
+SELECT id, std MATCH_PHRASE 'quick fox' FROM docs ORDER BY id;
+SET enable_gin_filter = false;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown' ORDER BY id;
+SELECT id FROM docs WHERE NOT (en MATCH_PHRASE 'quick brown') ORDER BY id;
+SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库' ORDER BY id;
+SET enable_gin_filter = true;
+SELECT id FROM docs WHERE tag MATCH_PHRASE 'quick fox';
+CLEANUP {
+    DROP DATABASE IF EXISTS db_${uuid0} FORCE;
+} END CLEANUP

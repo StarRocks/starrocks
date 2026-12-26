@@ -292,7 +292,7 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
         // constant default for the rewrite INSERT and every concurrent double-write, while the prefix keeps it
         // out of the user namespace until the flip strips it. No-op for a same-column-set shadow (reorder /
         // keyness flip / drop). Mirrors addShadowIndexToCatalog.
-        table.rebuildFullSchema();
+        table.resolveSyncMvDefinitions();
     }
 
     @VisibleForTesting
@@ -499,7 +499,8 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
         if (originIndexMetaId == table.getBaseIndexMetaId()) {
             table.setBaseIndexMetaId(shadowIndexMetaId);
         }
-        table.rebuildFullSchema();
+        // Rebinds the synchronous MVs to the new base, also on the FINISHED replay, which reloads before the flip.
+        table.resolveSyncMvDefinitions();
         SchemaChangeHandler.applyPinnedColocateWith(table, pinnedColocateWith,
                 "range-rewrite schema change job " + jobId);
 

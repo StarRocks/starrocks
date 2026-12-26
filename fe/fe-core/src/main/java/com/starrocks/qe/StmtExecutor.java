@@ -288,6 +288,7 @@ import com.starrocks.thrift.TLoadJobType;
 import com.starrocks.thrift.TQueryType;
 import com.starrocks.thrift.TResultBatch;
 import com.starrocks.thrift.TSinkCommitInfo;
+import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.thrift.TWorkGroup;
 import com.starrocks.transaction.GlobalTransactionMgr;
@@ -1277,6 +1278,13 @@ public class StmtExecutor {
                                                 context.getSessionVariable().getProfileTimeout() * 1000L);
                             } else {
                                 QeProcessorImpl.INSTANCE.unregisterQuery(context.getExecutionId());
+                            }
+                            // The record ties this query to the tuning guides it was planned with. A successful
+                            // run consumes it in analyzePlanWithExecStats. Settle it here in every other way the
+                            // query ends: a failure without a result batch, e.g. an instance that runs out of
+                            // memory before returning statistics, is only visible in the coordinator status.
+                            if (!needRetry) {
+                                handleTuningGuidesOfFailedQuery(coord != null ? coord.getExecStatus() : Status.OK);
                             }
                         }
                     }
@@ -2331,7 +2339,7 @@ public class StmtExecutor {
      * The query result batch will piggyback query statistics in it
      */
     @VisibleForTesting
-    void processQueryStatisticsFromResult(RowBatch batch, ExecPlan execPlan, boolean isOutfileQuery) {
+    public void processQueryStatisticsFromResult(RowBatch batch, ExecPlan execPlan, boolean isOutfileQuery) {
         if (batch != null && parsedStmt.getOrigStmt() != null && parsedStmt.getOrigStmt().getOrigStmt() != null) {
             statisticsForAuditLog = batch.getQueryStatistics();
             if (!isOutfileQuery) {
@@ -2340,11 +2348,20 @@ public class StmtExecutor {
                 context.getState().setOk(statisticsForAuditLog.returnedRows, 0, "");
             }
 
+            // A failed batch is still passed here so its statistics reach the audit log, but its
+            // elapsed time and exec stats must not feed the plan advisor.
+            boolean queryFailed = batch.getStatus() != null && batch.getInternalErrorCode() != null;
+            if (queryFailed) {
+                handleTuningGuidesOfFailedQuery(batch.getStatus());
+            }
+
             if (null == statisticsForAuditLog) {
                 return;
             }
 
-            analyzePlanWithExecStats(execPlan);
+            if (!queryFailed) {
+                analyzePlanWithExecStats(execPlan);
+            }
             // Arrow Flight SQL and OUTFILE queries do not deliver result rows to the client through
             // the normal row batches (the responseRowBatch path in the result loop is skipped for
             // both), so context.returnRows is never accumulated from batch sizes for them. Take the
@@ -2377,6 +2394,28 @@ public class StmtExecutor {
                 entity.counterScanFinishedTotal.increase(1L);
             }
         }
+    }
+
+    // A query that failed while running with tuning guides must not count as an optimized run: its shorter
+    // elapsed time would make the guides look useful. When it ran out of memory the guides may be the cause,
+    // e.g. a forced pre-aggregation, so drop them instead of reusing them, and blacklist the pattern only when
+    // the session allows blacklisting (same setting as ApplyTuningGuideRule). Other failures, such as a cancel,
+    // a timeout or a lost node, say nothing about the guides, so the guides are kept.
+    private void handleTuningGuidesOfFailedQuery(Status status) {
+        OperatorTuningGuides usedTuningGuides =
+                PlanTuningAdvisor.getInstance().getOperatorTuningGuides(context.getQueryId());
+        if (usedTuningGuides == null) {
+            return;
+        }
+        PlanTuningAdvisor.getInstance().removeOptimizedQueryRecord(context.getQueryId());
+        TStatusCode code = status.getErrorCode();
+        if (code != TStatusCode.MEM_LIMIT_EXCEEDED && code != TStatusCode.MEM_ALLOC_FAILED) {
+            return;
+        }
+        boolean blacklist = context.getSessionVariable().isEnablePlanAdvisorBlacklist();
+        PlanTuningAdvisor.getInstance().deleteTuningGuides(usedTuningGuides.getOriginalQueryId(), blacklist);
+        LOG.warn("Query {} ran out of memory with tuning guides of query {}, discard them (blacklist={})",
+                DebugUtil.printId(context.getQueryId()), usedTuningGuides.getOriginalQueryId(), blacklist);
     }
 
     private void analyzePlanWithExecStats(ExecPlan execPlan) {
@@ -3855,6 +3894,9 @@ public class StmtExecutor {
         TransactionStatus txnStatus = TransactionStatus.ABORTED;
         boolean insertError = false;
         boolean fileNamePrefixClaimed = false;
+        // Whether a failure may still delete the files an external file-system sink wrote. Cleared once the
+        // table may reference them: the publication is done, or its outcome can be unknown.
+        boolean externalSinkAbortable = true;
         String trackingSql = "";
         try {
             coord = getCoordinatorFactory().createInsertScheduler(
@@ -4018,6 +4060,13 @@ public class StmtExecutor {
                         // Retain the quality failure as the user-visible error if cleanup cannot be proven safe.
                         LOG.warn("Cannot abort filtered Paimon operation", abortException);
                     }
+                } else if (targetTable.isExternalTableWithFileSystem()) {
+                    try {
+                        abortExternalSink(targetTable, catalogName, dbName, tableName);
+                    } catch (Exception abortException) {
+                        // Keep the quality failure as the user-visible error
+                        LOG.warn("Cannot clean up the files of a filtered write", abortException);
+                    }
                 } else if (targetTable.getWriteTraits().contains(TableWriteTrait.NO_LOAD_TRANSACTION)) {
                     // schema table does not need txn
                 } else {
@@ -4070,8 +4119,10 @@ public class StmtExecutor {
                 // schema table does not need txn
                 txnStatus = TransactionStatus.VISIBLE;
             } else if (targetTable.isIcebergTable()) {
-                // TODO(stephen): support abort interface and delete data files when aborting.
                 List<TSinkCommitInfo> commitInfos = coord.getSinkCommitInfos();
+                // A failed Iceberg commit can leave the outcome unknown, and the connector cleans up the files
+                // of a commit it knows failed
+                externalSinkAbortable = false;
 
                 DataSink dataSink = execPlan.getFragments().get(0).getSink();
                 if (dataSink instanceof IcebergRowDeltaSink rowDeltaSink) {
@@ -4139,6 +4190,8 @@ public class StmtExecutor {
                 }
                 context.getGlobalStateMgr().getMetadataMgr()
                         .finishSink(catalogName, dbName, tableName, commitInfos, null);
+                // The Hive committer rolls back a commit that fails; once it returns, the files are published
+                externalSinkAbortable = false;
                 txnStatus = TransactionStatus.VISIBLE;
                 label = "FAKE_HIVE_SINK_LABEL";
             } else if (targetTable.isTableFunctionTable()) {
@@ -4257,9 +4310,9 @@ public class StmtExecutor {
                 } else if (targetTable.isPaimonTable()) {
                     abortPaimonSink(catalogName, dbName, tableName);
                 } else if (targetTable.isExternalTableWithFileSystem()) {
-                    GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(
-                            catalogName, dbName, tableName,
-                            coord == null ? Collections.emptyList() : coord.getSinkCommitInfos());
+                    if (externalSinkAbortable) {
+                        abortExternalSink(targetTable, catalogName, dbName, tableName);
+                    }
                     recordExternalSinkFailure(targetTable, dmlType, t);
                 } else if (targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable()) {
                     // INSERT INTO FILES(...) (table function) and black hole tables begin no FE txn
@@ -4394,6 +4447,12 @@ public class StmtExecutor {
         } finally {
             table.releaseFileNamePrefix();
         }
+    }
+
+    // Deletes the files this statement wrote. Only before the sink is committed: the table references them after.
+    private void abortExternalSink(Table targetTable, String catalogName, String dbName, String tableName) {
+        GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(catalogName, targetTable, dbName, tableName,
+                coord == null ? Collections.emptyList() : coord.getSinkCommitInfos());
     }
 
     private void abortPaimonSink(String catalogName, String dbName, String tableName) {

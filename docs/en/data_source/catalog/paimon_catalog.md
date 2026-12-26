@@ -873,7 +873,7 @@ An explicit column list and `BY NAME` are supported. For a static partition, omi
 Primary-key tables also support `UPDATE` and `DELETE`:
 
 - `UPDATE <table_name> SET <col> = <expr> [, ...] WHERE <condition>` updates matching rows in a primary-key table (`WITH` CTEs are supported). A `WHERE` clause is required, and primary-key, partition, bucket-key, and `sequence.field` columns cannot be updated. `FROM`, Unified Catalog targets, tables with `deletion-vectors.enabled = true` or `rowkind.field`, and tables containing any `TIMESTAMP(p > 6)` or `TIMESTAMP_LTZ` column are not supported.
-- `DELETE FROM <table_name> [WHERE <condition>]` deletes matching rows from a primary-key table. When `WHERE` is omitted, or when `WHERE` consists only of `AND`-connected `partition_col = literal` equality predicates (and `delete.force-produce-changelog` is not enabled), StarRocks truncates the table or matching partitions at the metadata level; otherwise it writes row-level delete records. `PARTITION (...)`, `USING`, `WITH`, and tables with `ignore-delete = true` are not supported. Row-level `DELETE` is also not supported when a primary-key or `sequence.field` column uses `TIMESTAMP(p > 6)` or `TIMESTAMP_LTZ` (metadata-level whole-table and partition deletes remain supported).
+- `DELETE FROM <table_name> [WHERE <condition>]` deletes matching rows from a primary-key table. When `WHERE` is omitted, or when `WHERE` consists only of `AND`-connected `partition_col = literal` equality predicates (and `delete.force-produce-changelog` is not enabled), StarRocks truncates the table or matching partitions at the metadata level; otherwise it writes row-level delete records. `PARTITION (...)`, `USING`, `WITH`, and tables with `ignore-delete = true` are not supported. Row-level `DELETE` is also not supported on tables with `deletion-vectors.enabled = true`, or when a primary-key or `sequence.field` column uses `TIMESTAMP(p > 6)` or `TIMESTAMP_LTZ` (metadata-level whole-table and partition deletes remain supported).
 
 ```sql
 UPDATE paimon_catalog_fs.ddl_demo.pk_demo
@@ -943,6 +943,44 @@ You can use one of the following syntaxes to view the schema of a Paimon table:
    ```SQL
    SELECT count(*) FROM <table_name> LIMIT 10;
    ```
+
+### Search a Paimon vector index
+
+StarRocks can use Paimon Lumina vector global indexes to accelerate single-table vector Top-N queries.
+
+#### Requirements
+
+- **Table properties**: An append-only (no primary key) Paimon table on the `main` branch with `'data-evolution.enabled' = 'true'` and `'row-tracking.enabled' = 'true'`.
+- **Column type**: The vector column must be a non-null `ARRAY<FLOAT>` with non-null elements.
+- **Index coverage**: The queried snapshot (or the selected partitions when partition filters are present) must be fully covered by `lumina` global indexes (`bruteforce` or `diskann` with `rawf32` encoding and no tag extensions) whose distance metric and vector dimension match the query.
+- **Query pattern**: The query must use a constant query vector, an explicit `LIMIT`, and one of the following sort orders:
+  - `APPROX_L2_DISTANCE(...) ASC`
+  - `APPROX_COSINE_SIMILARITY(...) DESC`
+  - `APPROX_INNER_PRODUCT(...) DESC`
+
+#### Example
+
+```SQL
+SELECT id, APPROX_L2_DISTANCE(embedding, CAST([1, 2, 3, 4] AS ARRAY<FLOAT>)) AS distance
+FROM documents
+ORDER BY distance
+LIMIT 10;
+```
+
+#### Filtered vector search
+
+You can add `WHERE` filters on **partition columns** or columns with **complete BTree global index coverage**, using comparison operators, `IN`, `IS [NOT] NULL`, and `AND` combinations of them:
+
+- Partition filters prune target partitions first.
+- BTree filters narrow candidate rows before vector search runs.
+- Queries with other unsupported predicates fall back to a regular scan.
+
+#### Execution modes
+
+Control index execution with the `paimon_global_index_mode` session variable:
+
+- `auto` (default): Falls back to a regular scan on the same snapshot when the index cannot be used or encounters a recoverable error.
+- `distributed`: Forces distributed index execution and returns an error on failure.
 
 ### Inspect the planned scan size
 

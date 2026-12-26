@@ -953,6 +953,18 @@ public class Config extends ConfigBase {
     public static boolean checkpoint_only_on_leader = false;
 
     /**
+     * An FE does not run the GlobalStateMgr checkpoint and the StarMgr checkpoint at the same time. A checkpoint
+     * that finds the FE busy with the other kind waits for it, and while it waits the leader starts no new
+     * checkpoint of the other kind. This is the longest time, in seconds, that a checkpoint waits. After that the
+     * leader sends it as it did before this limit existed, and an FE runs it together with the other kind.
+     * 0 or less turns the limit off. Whatever this value, a checkpoint stops waiting once the journals since the
+     * last image have doubled while it waited and are at least twice *edit_log_roll_num*, or twice
+     * *edit_log_roll_bytes* in size.
+     */
+    @ConfField(mutable = true)
+    public static long checkpoint_busy_wait_timeout_seconds = 3600;
+
+    /**
      * While an FE downloads a metadata image from another FE, it syncs the image file to disk each time this
      * many MB have been written, instead of only once when the download is complete. A single sync of a whole
      * image keeps the meta disk busy for as long as writing the image takes, and the BDB journal writes on the
@@ -2950,6 +2962,8 @@ public class Config extends ConfigBase {
      * Synchronization Behavior:
      * - DML statements (INSERT/INSERT OVERWRITE): sync=true, useLock=true
      *   Waits for statistics collection to complete (up to semi_sync_collect_statistic_await_seconds)
+     * - Incremental refresh of a materialized view that already has statistics: sync=false, useLock=true
+     *   Statistics collection runs asynchronously without blocking the refresh
      * - Stream load and broker load: sync=false, useLock=false
      *   Statistics collection runs asynchronously without blocking the load
      *
@@ -2965,7 +2979,8 @@ public class Config extends ConfigBase {
     /**
      * Max await time for semi-sync statistics collection during data loading (DML operations).
      * This applies to INSERT and INSERT OVERWRITE statements where sync=true.
-     * Stream load and broker load use async mode and are not affected by this setting.
+     * Stream load, broker load, and incremental refreshes of a materialized view that already has statistics use
+     * async mode and are not affected by this setting.
      * If statistics collection exceeds this timeout, the load continues without waiting.
      */
     @ConfField(mutable = true)
@@ -3039,6 +3054,19 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, comment = "Enable predicate columns collection for external (non-native) tables. " +
             "If disabled, external table predicate columns will not be recorded during query optimization")
     public static boolean enable_external_predicate_columns_collection = true;
+
+    @ConfField(mutable = true, comment = "Collect statistics of the STRUCT subfield paths (s.a) of external tables " +
+            "automatically: record the paths that queries filter or join on as predicate columns, collect them in " +
+            "ANALYZE ... PREDICATE COLUMNS, and let a query trigger the collection of the paths its scans filter on " +
+            "or project. VARIANT paths are collected this way only when enable_external_variant_path_statistics is " +
+            "also on. Statistics collected by an explicit ANALYZE TABLE t (s.a) are used either way")
+    public static boolean enable_external_subfield_statistics_auto_collection = false;
+
+    @ConfField(mutable = true, comment = "Allow statistics of the VARIANT paths (v.a) of external tables: an explicit " +
+            "ANALYZE TABLE t (v.a) collects them, and scans that read a path use them. With " +
+            "enable_external_subfield_statistics_auto_collection also on, a query may trigger their collection. " +
+            "Off by default: collecting a VARIANT path decodes the whole VARIANT value of every row")
+    public static boolean enable_external_variant_path_statistics = false;
 
     @ConfField(mutable = true, comment = "The TTL of external table predicate columns in hours; entries older " +
             "than this are removed by vacuum. A negative value (e.g. -1) disables vacuum. Defaults to a week " +
@@ -3360,6 +3388,31 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static long connector_table_query_trigger_task_schedule_interval = 30; // unit: second, default 30s
 
+    // Query-triggered histogram (MCV + buckets) collection for Iceberg and Delta Lake tables (not Hive yet: its
+    // statistics scans are not capped). A query whose statistics lookup finds a filtered or joined column without a
+    // fresh histogram queues a background ANALYZE ... UPDATE HISTOGRAM for it on the leader, in a queue separate from
+    // the column statistics one. Also needs the session's enable_query_trigger_analyze.
+    @ConfField(mutable = true, comment = "Collect MCV and histogram buckets of external table predicate columns in " +
+            "the background when a query uses them")
+    public static boolean enable_connector_query_trigger_histogram = false;
+
+    @ConfField(mutable = true, comment = "At most this many columns of a table per query-triggered histogram " +
+            "collection, the lowest NDV/rows first")
+    public static int connector_query_trigger_histogram_max_columns = 4;
+
+    @ConfField(mutable = true, comment = "A column whose NDV is above this fraction of its table's rows gets no " +
+            "query-triggered histogram: its values are nearly unique, so most common values tell nothing")
+    public static double connector_query_trigger_histogram_max_ndv_ratio = 0.1;
+
+    @ConfField(mutable = true, comment = "Seconds a query-triggered histogram is kept before it is collected again")
+    public static long connector_query_trigger_histogram_interval = 86400; // unit: second, default 1 day
+
+    @ConfField(mutable = true, comment = "Maximum number of query-triggered histogram collections running at once")
+    public static int connector_query_trigger_histogram_max_running_task_num = 2;
+
+    @ConfField(mutable = true, comment = "Maximum number of tables waiting for a query-triggered histogram collection")
+    public static int connector_query_trigger_histogram_max_pending_task_num = 100;
+
     // Bounded-cost external-table statistics collection (Iceberg first). Each per-(partition, column)
     // statistics scan carries these caps; a scan stops as soon as any positive cap is reached (soft cap:
     // the last split may overshoot). Small partitions/tables finish within budget and stay complete, while
@@ -3393,9 +3446,10 @@ public class Config extends ConfigBase {
     public static long connector_table_analyze_sample_enumeration_ratio = 100;
 
     // Small partitions are collected several to one query (grouped by partition) instead of one query each,
-    // as long as their metadata row counts fit the rows cap together. Iceberg only; 1 turns it off.
-    @ConfField(mutable = true, comment = "Max partitions collected by one external-table analyze query; " +
-            "1 means one query per partition.")
+    // as long as their metadata row counts fit the rows cap together. Iceberg only; 1 turns it off, and with it the
+    // queries that take several partitions to use statistic_collect_parallel, which this value does not bound.
+    @ConfField(mutable = true, comment = "Max small partitions collected by one scan of an external-table " +
+            "analyze query; 1 means one query per partition.")
     public static int connector_table_analyze_partitions_per_query = 16;
 
     // The most analyzed partitions of an external table column whose per-partition statistics the FE keeps one by
@@ -3414,22 +3468,23 @@ public class Config extends ConfigBase {
             "partition column above it (Iceberg identity partition columns).")
     public static long connector_partition_summary_mergeable_max_partitions = 20000;
 
+    // The per-partition statistics are read from the statistics table by queries of their own, on the threads that load
+    // the column statistics cache for every table. Without a ceiling of their own they inherit
+    // statistic_collect_query_timeout (an hour by default), so a stuck one would hold a loader thread, and the loads of
+    // other tables waiting on it, that long. They return in well under a second; a column whose read times out keeps
+    // its other statistics, as one over the partition limit does.
+    @ConfField(mutable = true, comment = "Timeout in seconds of the queries that read the per-partition statistics of " +
+            "an external table column into the statistics cache; <= 0 uses statistic_collect_query_timeout.")
+    public static long connector_partition_summary_load_timeout_second = 60;
+
     // "cte": one scan shared by one aggregation per column; "agg": one aggregation for all columns, unpivoted.
     @ConfField(mutable = true, comment = "SQL shape of external-table analyze collection queries: cte or agg.")
     public static String connector_table_analyze_collect_sql_shape = "agg";
 
-    // With the agg SQL shape on a single unbounded Iceberg partition (all scan caps disabled),
-    // statistic_collect_parallel may split the columns into parallel UNION ALL scan branches instead of
-    // scanning all columns in one aggregation. 0 derives the branch width from the parallelism
-    // (ceil(columns / statistic_collect_parallel)); a positive value is a lower bound on the number of columns
-    // per branch, capping the number of parallel branches.
-    @ConfField(mutable = true, comment = "Minimum number of columns per aggregation branch for external-table " +
-            "analyze with the agg SQL shape; 0 derives the width from statistic_collect_parallel.")
-    public static int connector_table_analyze_columns_per_branch = 0;
-
-    // Upper bound for pipeline_dop on a statistics query split into independent column scan branches. Split
-    // tasks get min(this, max(1, statistic_collect_parallel / branchCount)); single-scan tasks keep the
-    // configured parallelism. Values below 1 are treated as 1.
+    // Upper bound for pipeline_dop on a statistics query of several scan branches, whether they split the columns
+    // of one task or read several partitions. Such a query gets
+    // min(this, max(1, statistic_collect_parallel / branchCount)); a query of a single scan keeps the configured
+    // parallelism. Values below 1 are treated as 1.
     @ConfField(mutable = true, comment = "Maximum pipeline_dop for an external-table analyze query split into " +
             "column scan branches; the effective value is min(this, max(1, statistic_collect_parallel / branches)).")
     public static int connector_table_analyze_branch_pipeline_dop_limit = 4;
@@ -3616,6 +3671,16 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static int max_hive_partitions_per_rpc = 5000;
 
+    @ConfField(mutable = true, comment = "Enable pushing down Hive STRING partition filters (=, IN, AND, OR) " +
+            "to HMS via get_partitions_by_filter.")
+    public static boolean enable_hms_partition_filter_pushdown = false;
+
+    @ConfField(mutable = true, comment = "Maximum number of partitions that may be fetched via HMS " +
+            "get_partitions_by_filter before falling back to listPartitionNames (checked by requesting N + 1 " +
+            "partitions, clamped to 32766). Set to 0 to disable filter pushdown, or -1 to pass unlimited (-1) " +
+            "to HMS in environments using a server-side MetaStoreFilterHook that trims partitions after max_parts.")
+    public static int hms_partition_filter_pushdown_max_partitions = 1000;
+
     /**
      * The interval of lazy refreshing remote file's metadata cache
      */
@@ -3779,35 +3844,54 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static int iceberg_metadata_table_payload_mode = 1;
 
-    /** The default of {@link #iceberg_scan_stats_planning_budget_ms}, and the value that makes the legacy
-     * {@link #external_scan_stats_planning_budget_ms} apply. */
-    public static final long DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS = 500L;
-
     /**
-     * The planning time, in milliseconds, one Iceberg scan may spend reading table metadata for its file-level
-     * statistics (the manifest entries of a snapshot). The time is predicted before anything is read, from the
-     * manifests to open and the entries to decode: a scan predicted above it keeps the cheaper estimates (manifest
-     * list, ANALYZE, defaults), and a collection running past it by half again gives up. Only the manifest entries the
-     * scan planner keeps in memory are read, so a scan whose manifests are not in memory keeps the cheaper estimates
-     * until a query has cached them. 0 turns file-level statistics off; a negative value sets no limit and reads the
-     * manifests not in memory too (for tests that want stable file-level statistics).
-     * <p>
-     * It takes precedence over the legacy {@link #external_scan_stats_planning_budget_ms}, which still applies while
-     * this one is left at its default.
+     * The planning time, in milliseconds, one Iceberg scan may spend counting its rows from table metadata. Over the
+     * partition summary a count predicted above it is not started and one running past it by half again gives up, the
+     * scan then counting over the manifest list; over the manifest list a count predicted above it leaves its partition
+     * conjuncts to the optimizer. 0 counts over the manifest list only; a negative value sets no limit.
      */
     @ConfField(mutable = true)
-    public static long iceberg_scan_stats_planning_budget_ms = DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS;
+    public static long iceberg_scan_stats_planning_budget_ms = 500L;
 
     /**
-     * Deprecated: use {@link #iceberg_scan_stats_planning_budget_ms}. Kept for compatibility: a value set here still
-     * applies to Iceberg scans while the Iceberg-specific budget is left at its default, so existing configurations
-     * keep their meaning. It is also the default budget of any other format's file-level source.
+     * The most partitions the metadata summary of one external table may hold. A table with more is not summarized:
+     * its scans estimate without it.
      */
     @ConfField(mutable = true)
-    public static long external_scan_stats_planning_budget_ms = 500L;
+    public static long connector_metadata_summary_max_partitions_per_table = 200_000L;
 
     /**
-     * The planning time, in milliseconds, one Delta Lake scan may spend reading the add-files of its snapshot for its
+     * The most file entries one build of the metadata summary of an external table may read: from Iceberg and Paimon
+     * manifests (data and delete files, and those the manifests list as removed), counted from the manifest list before
+     * any manifest is read, and as the entries are read when it does not count them (Iceberg v1); the add files of a
+     * Delta Lake version, counted as they are read. A table with more is not
+     * summarized for an hour, or until this limit is raised: a build reads every entry, and one over millions of files
+     * would hold a build thread for minutes. 0 or less sets no limit.
+     */
+    @ConfField(mutable = true)
+    public static long connector_metadata_summary_max_data_files_per_build = 10_000_000L;
+
+    /**
+     * Share of the FE heap the metadata summaries of all external tables of this FE may take together, by their
+     * estimated size; the least recently used summaries are dropped past it.
+     */
+    @ConfField(mutable = true)
+    public static double connector_metadata_summary_memory_ratio = 0.05;
+
+    /**
+     * The threads building the metadata summaries of external tables in the background, apart from the pools that
+     * plan scans and from ANALYZE. Read when the pool is first used.
+     */
+    @ConfField
+    public static int connector_metadata_summary_build_threads = 2;
+
+    /** The metadata summary builds that may wait for a thread; a request past it is dropped. */
+    @ConfField
+    public static int connector_metadata_summary_build_queue_size = 256;
+
+    /**
+     * The planning time, in milliseconds, one Delta Lake scan may spend counting its rows over the partition summary of
+     * its version (built in the background) and, while there is none, reading the add-files of its snapshot for its
      * statistics when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is
      * kept; a collection running past the budget by half again gives up and the scan is planned with the default
      * statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log
@@ -3815,16 +3899,17 @@ public class Config extends ConfigBase {
      * off.
      */
     @ConfField(mutable = true)
-    public static long delta_lake_scan_stats_planning_budget_ms = -1L;
+    public static long delta_lake_scan_stats_planning_budget_ms = 500L;
 
     /**
-     * The planning time, in milliseconds, one Paimon scan may spend planning its splits for its row count when the
-     * table has no ANALYZE statistics (and no native table statistics are used). The SDK planning is not interrupted:
+     * The planning time, in milliseconds, one Paimon scan may spend counting its rows over the partition summary of its
+     * snapshot (built in the background; while there is none, the snapshot's total record count is used) and planning
+     * its splits for its row count when no count from metadata is available. The SDK planning is not interrupted:
      * a result finished past the budget by half again is dropped and the scan is planned with the default statistics.
      * A negative value sets no limit; 0 turns these statistics off.
      */
     @ConfField(mutable = true)
-    public static long paimon_scan_stats_planning_budget_ms = -1L;
+    public static long paimon_scan_stats_planning_budget_ms = 500L;
 
     /**
      * iceberg metadata cache dir
@@ -4907,6 +4992,19 @@ public class Config extends ConfigBase {
      **/
     @ConfField
     public static boolean ssl_force_secure_transport = false;
+
+    /**
+     * Comma-separated key exchange groups that the FE MySQL and HTTPS listeners accept, such as
+     * secp384r1,secp521r1. Empty keeps the JDK defaults. The list takes the groups that the JVM enables, except
+     * the finite field (ffdhe) groups: a list also refuses DHE, because the JDK TLS cannot limit DHE to selected
+     * groups.
+     * Static: the FE checks the list against the server certificate when it builds the TLS context at startup;
+     * a runtime change would skip that check.
+     */
+    @ConfField(comment = "Comma-separated key exchange groups that the FE MySQL and HTTPS listeners accept, " +
+            "such as secp384r1,secp521r1. Empty keeps the JDK defaults. Groups that the JVM enables, " +
+            "except ffdhe groups; a list also refuses DHE.")
+    public static String ssl_named_groups = "";
 
     /**
      * ignore check db status when show proc '/catalog/catalog_name'
