@@ -692,6 +692,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
   **Synchronization Behavior:**
   
   - For DML statements (INSERT INTO/INSERT OVERWRITE): Synchronous mode with table lock. The load operation waits for statistics collection to complete (up to `semi_sync_collect_statistic_await_seconds`).
+  - For incremental refreshes of a materialized view that already has statistics: Asynchronous mode with table lock. Statistics collection runs in background without blocking the refresh. Other materialized view refreshes wait in the same way as DML statements.
   - For Stream Load and Broker Load: Asynchronous mode without lock. Statistics collection runs in background without blocking the load operation.
   
   :::note
@@ -1170,7 +1171,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Int
 - Unit: Seconds
 - Is mutable: Yes
-- Description: Maximum wait time for semi-synchronous statistics collection during DML operations (INSERT INTO and INSERT OVERWRITE statements). Stream Load and Broker Load use asynchronous mode and are not affected by this configuration. If statistics collection time exceeds this value, the load operation continues without waiting for collection to complete. This configuration works in conjunction with `enable_statistic_collect_on_first_load`.
+- Description: Maximum wait time for semi-synchronous statistics collection during DML operations (INSERT INTO and INSERT OVERWRITE statements). Stream Load, Broker Load, and incremental refreshes of a materialized view that already has statistics use asynchronous mode and are not affected by this configuration. If statistics collection time exceeds this value, the load operation continues without waiting for collection to complete. This configuration works in conjunction with `enable_statistic_collect_on_first_load`.
 - Introduced in: v3.1
 
 ### `slow_query_analyze_threshold`

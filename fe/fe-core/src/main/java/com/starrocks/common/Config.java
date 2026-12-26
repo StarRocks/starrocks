@@ -2962,6 +2962,8 @@ public class Config extends ConfigBase {
      * Synchronization Behavior:
      * - DML statements (INSERT/INSERT OVERWRITE): sync=true, useLock=true
      *   Waits for statistics collection to complete (up to semi_sync_collect_statistic_await_seconds)
+     * - Incremental refresh of a materialized view that already has statistics: sync=false, useLock=true
+     *   Statistics collection runs asynchronously without blocking the refresh
      * - Stream load and broker load: sync=false, useLock=false
      *   Statistics collection runs asynchronously without blocking the load
      *
@@ -2977,7 +2979,8 @@ public class Config extends ConfigBase {
     /**
      * Max await time for semi-sync statistics collection during data loading (DML operations).
      * This applies to INSERT and INSERT OVERWRITE statements where sync=true.
-     * Stream load and broker load use async mode and are not affected by this setting.
+     * Stream load, broker load, and incremental refreshes of a materialized view that already has statistics use
+     * async mode and are not affected by this setting.
      * If statistics collection exceeds this timeout, the load continues without waiting.
      */
     @ConfField(mutable = true)
