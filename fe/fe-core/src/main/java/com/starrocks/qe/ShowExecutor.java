@@ -67,6 +67,7 @@ import com.starrocks.catalog.FunctionSearchDesc;
 import com.starrocks.catalog.GlobalFunctionMgr;
 import com.starrocks.catalog.Index;
 import com.starrocks.catalog.InternalCatalog;
+import com.starrocks.catalog.LanceTable;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedIndex.IndexExtState;
@@ -2831,6 +2832,14 @@ public class ShowExecutor {
             if (table == null) {
                 ErrorReport.reportSemanticException(ErrorCode.ERR_BAD_TABLE_ERROR,
                         db.getOriginName() + "." + tableName.toString());
+            }
+
+            if (table instanceof LanceTable lanceTable) {
+                for (var index : lanceTable.getLanceIndexes()) {
+                    rows.add(List.of(tableName.toString(), "", index.name(), "", String.join(",", index.columns()),
+                            "", "", "", "", "", index.type(), "segments=" + index.segments().size()));
+                }
+                return new ShowResultSet(showResultMetaFactory.getMetadata(statement), rows);
             }
 
             // Both halves of this lock -- the IS on the database and the READ on the table -- are taken on ids
