@@ -867,7 +867,7 @@ public class ColocateTableBalancer extends LeaderDaemon {
 
                 List<Long> partitionIds = globalStateMgr.getLocalMetastore()
                         .getPartitionsIncludeRecycleBin(ctx.olapTable)
-                        .stream().map(Partition::getId).collect(Collectors.toList());
+                        .stream().map(Partition::getId).toList();
                 PARTITION:
                 for (Long partitionId : partitionIds) {
                     if (shouldStopMatching()) {
@@ -1109,13 +1109,6 @@ public class ColocateTableBalancer extends LeaderDaemon {
     }
 
     private ColocateMatchResult matchOneGroupNonUrgent(GroupId groupId,
-                                        GlobalStateMgr globalStateMgr,
-                                        ColocateTableIndex colocateIndex,
-                                        TabletScheduler tabletScheduler) {
-        return doMatchOneGroup(groupId, false, globalStateMgr, colocateIndex, tabletScheduler);
-    }
-
-    private ColocateMatchResult matchOneGroupNonUrgent(GroupId groupId,
                                         long expectedGroupEpoch,
                                         GlobalStateMgr globalStateMgr,
                                         ColocateTableIndex colocateIndex,
@@ -1161,11 +1154,11 @@ public class ColocateTableBalancer extends LeaderDaemon {
 
                 if (urgentResult.status == Status.UNSTABLE || nonUrgentResult.status == Status.UNSTABLE) {
                     colocateIndex.markGroupUnstable(groupId, true);
-                } else if (urgentResult.status == Status.STABLE && nonUrgentResult.status == Status.STABLE) {
-                    if (!colocateIndex.markGroupStableIfUnchanged(groupId, expectedGroupEpoch, true)) {
-                        LOG.info("Skip marking colocate group {} stable because group state changed during matching",
-                                groupId);
-                    }
+                } else if (urgentResult.status == Status.STABLE
+                        && nonUrgentResult.status == Status.STABLE
+                        && !colocateIndex.markGroupStableIfUnchanged(groupId, expectedGroupEpoch, true)) {
+                    LOG.info("Skip marking colocate group {} stable because group state changed during matching",
+                            groupId);
                 }
             } catch (RuntimeException e) {
                 if (shouldStopMatching() || hasInterruptCause(e)) {

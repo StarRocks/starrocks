@@ -72,25 +72,29 @@ public class ColocateTableBalancerLockTest {
     private final int origLockTimePerCycleMs = Config.tablet_checker_lock_time_per_cycle_ms;
 
     @BeforeAll
-    public static void beforeClass() throws Exception {
+    public static void beforeClass() {
         new MockUp<ColocateTableBalancer>() {
             @Mock
             protected void runAfterLeaseValid() {
+                // Intentionally empty to prevent background daemon execution during lock tests.
             }
         };
         new MockUp<SystemHandler>() {
             @Mock
             protected void runAfterLeaseValid() {
+                // Intentionally empty to prevent background daemon execution during lock tests.
             }
         };
         new MockUp<RoutineLoadTaskScheduler>() {
             @Mock
             protected void runAfterLeaseValid() {
+                // Intentionally empty to prevent background daemon execution during lock tests.
             }
         };
         new MockUp<TabletChecker>() {
             @Mock
             protected void runAfterLeaseValid() {
+                // Intentionally empty to prevent background daemon execution during lock tests.
             }
         };
 

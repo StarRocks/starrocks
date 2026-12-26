@@ -750,8 +750,8 @@ public class ColocateTableIndex implements Writable {
             for (long tableId : allTableIds) {
                 Table tbl = GlobalStateMgr.getCurrentState().getLocalMetastore()
                         .getTable(db.getId(), tableId);
-                if (tbl instanceof OlapTable) {
-                    numOfTablets += ((OlapTable) tbl).getNumberOfPartitions();
+                if (tbl instanceof OlapTable olapTable) {
+                    numOfTablets += olapTable.getNumberOfPartitions();
                 }
             }
         }
