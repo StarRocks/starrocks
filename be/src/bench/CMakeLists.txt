@@ -71,3 +71,20 @@ ADD_BE_BENCH(${SRC_DIR}/bench/spinlock_bench)
 
 ADD_BE_BENCH(${SRC_DIR}/bench/maxmin_by_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/column_array_serde_bench)
+
+# Auto-discover drop-in SIMD microbenchmarks under be/src/bench/simd/*_bench.cpp and link them
+# into a single `simd_bench` executable so parallel SIMD PRs do not conflict on this file.
+file(GLOB SIMD_BENCH_SRCS CONFIGURE_DEPENDS "${SRC_DIR}/bench/simd/*_bench.cpp")
+list(SORT SIMD_BENCH_SRCS)
+if (SIMD_BENCH_SRCS)
+    message(STATUS "Add Be Bench: simd_bench")
+    find_package(benchmark REQUIRED)
+    add_executable(simd_bench ${SIMD_BENCH_SRCS})
+    target_link_libraries(simd_bench benchmark_main benchmark ${BENCH_LINK_LIBS})
+    STARROCKS_FORCE_LOAD_LIBS(simd_bench ${EXPR_FORCE_LOAD_LIBS})
+    set_target_properties(simd_bench PROPERTIES
+        COMPILE_FLAGS "-fno-access-control ${CXX_FLAGS_RELEASE}"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/output"
+    )
+    add_test(NAME simd_bench COMMAND "${CMAKE_CURRENT_BINARY_DIR}/output/simd_bench")
+endif()
