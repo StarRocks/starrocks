@@ -14,18 +14,11 @@
 
 package com.starrocks.alter;
 
-import com.starrocks.common.Config;
-import com.starrocks.pseudocluster.PseudoCluster;
 import org.junit.jupiter.api.BeforeAll;
 
 public class PseudoClusterAlterNewPublishTest extends PseudoClusterAlterTest {
     @BeforeAll
     public static void setUp() throws Exception {
-        Config.alter_scheduler_interval_millisecond = 10000;
-        System.out.println("enable new publish for PseudoClusterAlterNewPublishTest");
-        Config.enable_new_publish_mechanism = true;
-        PseudoCluster.getOrCreateWithRandomPort(true, 3);
-        PseudoCluster.getInstance().runSql(null, "create database test");
+        setUpCluster(true);
     }
-
 }
