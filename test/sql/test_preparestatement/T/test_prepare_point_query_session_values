@@ -1,0 +1,45 @@
+-- name: test_prepare_point_query_session_values
+create database db_${uuid0};
+use db_${uuid0};
+create table pk (id int not null, v varchar(20)) primary key(id) distributed by hash(id) buckets 1
+properties("replication_num" = "1");
+insert into pk values (1, "a"), (2, "b");
+
+-- A prepared point query on the primary key keeps its plan. What the plan computed for one EXECUTE is not in the next.
+function: execute_with_prepared_connection("use db_${uuid0}")
+function: execute_with_prepared_connection("set @s = 100, query_timeout = 100, time_zone = 'Asia/Shanghai'")
+function: execute_prepared_sql("select v, @s, @@query_timeout, unix_timestamp('2026-01-01 00:00:00') from pk where id = ?", ["1"])
+function: execute_with_prepared_connection("set @s = 200, query_timeout = 200, time_zone = 'UTC'")
+function: execute_prepared_sql_again(["1"])
+function: execute_prepared_sql_again(["2"])
+
+-- the string that arrives after the first EXECUTE is not in the global dictionary of that plan
+set always_collect_low_card_dict = true;
+function: execute_with_prepared_connection("set always_collect_low_card_dict = true")
+function: wait_global_dict_ready('v', 'pk')
+function: execute_prepared_sql("select id, concat(v, 'x') from pk where id = ?", ["1"])
+function: execute_prepared_sql_again(["2"])
+insert into pk values (2, "c");
+function: execute_prepared_sql_again(["2"])
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_prepare_point_query_dict_mapping @native
+create database db_${uuid0};
+use db_${uuid0};
+create table pk (id int not null, v varchar(20)) primary key(id) distributed by hash(id) buckets 1
+properties("replication_num" = "1");
+insert into pk values (1, "a"), (2, "b");
+create table dict (k varchar(20) not null, n bigint not null) primary key(k) distributed by hash(k) buckets 1
+properties("replication_num" = "1");
+insert into dict values ("a", 10), ("b", 20);
+
+-- the looked-up table has a new version at the second EXECUTE
+function: execute_with_prepared_connection("use db_${uuid0}")
+function: execute_prepared_sql("select dict_mapping('dict', v, 'n') from pk where id = ?", ["1"])
+insert into dict values ("a", 11);
+function: execute_prepared_sql_again(["1"])
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP

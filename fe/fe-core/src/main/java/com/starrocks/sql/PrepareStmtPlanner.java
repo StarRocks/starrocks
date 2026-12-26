@@ -14,6 +14,7 @@
 
 package com.starrocks.sql;
 
+import com.starrocks.catalog.Function;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.http.HttpConnectContext;
 import com.starrocks.qe.ConnectContext;
@@ -32,11 +33,17 @@ import com.starrocks.sql.ast.TableRelation;
 import com.starrocks.sql.ast.expression.BinaryPredicate;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.CompoundPredicate;
+import com.starrocks.sql.ast.expression.DictQueryExpr;
+import com.starrocks.sql.ast.expression.DictionaryGetExpr;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.InformationFunction;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.Parameter;
 import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.sql.ast.expression.UserVariableExpr;
+import com.starrocks.sql.ast.expression.VariableExpr;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Utils;
@@ -50,10 +57,12 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.OptDistributionPruner;
 import com.starrocks.sql.optimizer.rewrite.OptOlapPartitionPruner;
+import com.starrocks.sql.optimizer.rewrite.ScalarOperatorEvaluator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.sql.optimizer.transformer.LogicalPlan;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanFragmentBuilder;
+import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.thrift.TResultSinkType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -172,8 +181,12 @@ public class PrepareStmtPlanner {
         if (filter == null) {
             return rejectCaching(executeStmt, "logical plan is not a filter over an olap scan");
         }
-        if (!(execPlan.getPhysicalPlan().getOp() instanceof PhysicalOlapScanOperator)) {
+        if (!(execPlan.getPhysicalPlan().getOp() instanceof PhysicalOlapScanOperator scan)) {
             return rejectCaching(executeStmt, "physical plan root is not an olap scan");
+        }
+        // a hit reads the live versions, which may hold strings that the dictionary of this execution lacks
+        if (!scan.getGlobalDicts().isEmpty()) {
+            return rejectCaching(executeStmt, "the plan reads a string column through its global dictionary");
         }
 
         Map<String, Integer> slotByColumn = paramSlotByColumn(queryStmt);
@@ -200,7 +213,35 @@ public class PrepareStmtPlanner {
             return rejectCaching(executeStmt, "only " + boundSlots.size() + " of " + paramCount
                     + " parameters appear in the predicate");
         }
+
+        // a hit replaces the parameters only, the select list stays as it was planned
+        if (rebindableRelation(queryStmt).getOutputExpression().stream().anyMatch(PrepareStmtPlanner::holdsExecutionValue)) {
+            return rejectCaching(executeStmt, "the select list holds a value of this execution");
+        }
         return true;
+    }
+
+    // Whether planning leaves something in the expression that the next EXECUTE may not share:
+    // - a call the FE evaluates becomes a constant when it reads no column. It may depend on the clock, the session,
+    //   roles or metadata; which calls do is not recorded anywhere, so each of them counts
+    // - variables and information functions are replaced by their current value
+    // - a UDF is the one that this EXECUTE resolved, in the current database when the name is not qualified
+    // - the dictionary functions carry the version they look up
+    private static boolean holdsExecutionValue(Expr expr) {
+        if (expr instanceof VariableExpr || expr instanceof UserVariableExpr || expr instanceof InformationFunction
+                || expr instanceof DictQueryExpr || expr instanceof DictionaryGetExpr) {
+            return true;
+        }
+        if (expr instanceof FunctionCallExpr call) {
+            Function fn = call.getFn();
+            if (fn.getBinaryType() != TFunctionBinaryType.BUILTIN) {
+                return true;
+            }
+            if (call.isConstant() && ScalarOperatorEvaluator.INSTANCE.isFEConstantFunction(fn)) {
+                return true;
+            }
+        }
+        return expr.getChildren().stream().anyMatch(PrepareStmtPlanner::holdsExecutionValue);
     }
 
     // replace the cached predicate constants with this EXECUTE's parameters, located by column name, not by tree position
