@@ -591,6 +591,7 @@ set (DIRECT_CONNECTOR_LINK_LIBS
     ConnectorFile
     ConnectorHive
     ConnectorIceberg
+    ConnectorDeltaLake
     ConnectorCacheStats
 )
 if (WITH_CONNECTOR_BENCHMARK)

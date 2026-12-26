@@ -19,6 +19,7 @@
 #include "data_sink/dictionary_cache/dictionary_cache_sink.h"
 #include "data_sink/exchange/data_stream_sender.h"
 #include "data_sink/external/blackhole_table_sink.h"
+#include "data_sink/external/delta_lake_table_sink.h"
 #include "data_sink/external/export_sink.h"
 #include "data_sink/external/hive_table_sink.h"
 #include "data_sink/external/paimon_table_sink.h"
@@ -179,6 +180,13 @@ Status DataSink::create_data_sink(RuntimeState* state, const TDataSink& thrift_s
             return Status::InternalError("Missing hive table sink");
         }
         *sink = std::make_unique<HiveTableSink>(state->obj_pool(), output_exprs);
+        break;
+    }
+    case TDataSinkType::DELTA_LAKE_TABLE_SINK: {
+        if (!thrift_sink.__isset.delta_lake_table_sink) {
+            return Status::InternalError("Missing Delta Lake table sink");
+        }
+        *sink = std::make_unique<DeltaLakeTableSink>(state->obj_pool(), output_exprs);
         break;
     }
     case TDataSinkType::TABLE_FUNCTION_TABLE_SINK: {

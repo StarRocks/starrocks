@@ -1101,6 +1101,38 @@
       "remediation": "Keep ConnectorIceberg limited to Iceberg connector sinks and format-specific helpers over lower connector, runtime, format, and filesystem modules; keep registration in ModuleBootstrap and orchestration in Exec."
     },
     {
+      "id": "connectordeltalake",
+      "doc_label": "ConnectorDeltaLake",
+      "summary": "Concrete Delta Lake connector write implementation, the Parquet data-file sink that reports Delta add-file commit info, without registry composition or full Exec and Storage coupling.",
+      "agents_path": "be/src/connector/delta_lake/AGENTS.md",
+      "owned_targets": ["ConnectorDeltaLake"],
+      "owned_roots": ["be/src/connector/delta_lake"],
+      "allowed_include_prefixes": [
+        "connector/delta_lake/",
+        "connector/common/",
+        "connector_primitive/",
+        "formats/",
+        "exprs/",
+        "runtime/",
+        "fs/",
+        "column/",
+        "types/",
+        "common/",
+        "base/",
+        "gutil/",
+        "gen_cpp/"
+      ],
+      "forbidden_include_prefixes": ["connector/", "exec/", "storage/", "service/", "http/", "agent/", "script/", "tools/", "util/"],
+      "forbidden_includes": [
+        "connector/connector_registry.h",
+        "exec/exec_env.h"
+      ],
+      "allowed_target_deps": ["ConnectorCommon", "ConnectorPrimitive", "Expr", "Runtime", "FormatCore", "FormatParquet", "FileSystem", "ColumnSortCore", "ChunkCore", "ColumnCore", "Types", "Common", "Base", "Gutil", "StarRocksGen"],
+      "allowed_test_targets": ["connector_delta_lake_test"],
+      "allowed_test_link_deps": ["ConnectorDeltaLake", "ConnectorCommon", "ConnectorPrimitive", "Expr", "Runtime", "FormatCore", "FormatParquet", "FileSystem", "ColumnSortCore", "ChunkCore", "ColumnCore", "Types", "Common", "Base", "Gutil", "StarRocksGen"],
+      "remediation": "Keep ConnectorDeltaLake limited to Delta Lake connector sinks and format-specific helpers over lower connector, runtime, format, and filesystem modules; keep registration in ModuleBootstrap and orchestration in Exec."
+    },
+    {
       "id": "connectorfile",
       "doc_label": "ConnectorFile",
       "summary": "Concrete file connector read/write implementation, including file scanner formats, file scan metrics, and connector-native file chunk sink, without registry composition or full Exec coupling.",
