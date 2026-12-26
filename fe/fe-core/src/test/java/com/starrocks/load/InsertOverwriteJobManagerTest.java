@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.alter.reshard.presplit.Estimates;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.persist.CreateInsertOverwriteJobLog;
 import com.starrocks.persist.EditLog;
 import com.starrocks.persist.InsertOverwriteStateChangeInfo;
@@ -28,11 +29,14 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.InsertStmt;
 import mockit.Expectations;
 import mockit.Mocked;
+import mockit.VerificationsInOrder;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 
 public class InsertOverwriteJobManagerTest {
 
@@ -118,8 +122,28 @@ public class InsertOverwriteJobManagerTest {
 
         insertOverwriteJobManager.replayCreateInsertOverwrite(jobInfo);
         Assertions.assertEquals(1, insertOverwriteJobManager.getRunningJobSize());
-        insertOverwriteJobManager.cancelRunningJobs();
-        Thread.sleep(5000);
+        InsertOverwriteJob replayedJob = insertOverwriteJobManager.getInsertOverwriteJob(jobInfo.getJobId());
+        Assertions.assertNotNull(replayedJob);
+
+        ExecutorService cancelExecutor = Deencapsulation.getField(insertOverwriteJobManager, "cancelJobExecutorService");
+        try {
+            insertOverwriteJobManager.cancelRunningJobs();
+            // Queue a barrier behind cancellation on the same single-thread executor before reading runningJobs.
+            cancelExecutor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+        } finally {
+            cancelExecutor.shutdownNow();
+        }
+
+        new VerificationsInOrder() {
+            {
+                globalStateMgr.isReady();
+                new InsertOverwriteJobRunner(withSameInstance(replayedJob));
+                times = 1;
+                runner.cancel();
+                times = 1;
+            }
+        };
+        Assertions.assertNull(insertOverwriteJobManager.getInsertOverwriteJob(jobInfo.getJobId()));
         Assertions.assertEquals(0, insertOverwriteJobManager.getRunningJobSize());
 
         insertOverwriteJobManager.replayCreateInsertOverwrite(jobInfo);
