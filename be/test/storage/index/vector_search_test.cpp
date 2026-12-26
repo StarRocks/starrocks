@@ -2204,7 +2204,6 @@ protected:
         std::string metric = "l2_distance";
         std::vector<std::vector<float>> vecs; // empty -> default {i, 0, 0, 0}
         std::vector<float> query = {0.f, 0.f, 0.f, 0.f};
-<<<<<<< HEAD
         double vector_range = -1.0;       // >= 0 makes it a range query (l2: keep dist <= range)
         int result_order = 0;             // 0 = ascending (l2), 1 = descending (cosine)
         int min_filter_col = 4;           // every returned row must satisfy filter_col >= this
@@ -2216,23 +2215,7 @@ protected:
                                           // rewrites a delete predicate on tag into a global-dict-code predicate
         bool with_runtime_filter = false; // register an (unarrived) pushdown RF -> must route to BRUTE
         bool tag_gin_index = false;       // build a builtin GIN on tag and enable GIN filtering
-=======
-        double vector_range = -1.0;           // >= 0 makes it a range query (l2: keep dist <= range)
-        int result_order = 0;                 // 0 = ascending (l2), 1 = descending (cosine)
-        int min_filter_col = 4;               // every returned row must satisfy filter_col >= this
-        double k_factor = 1.0;                // multiplies k; fractional values can truncate k to 0 (must clamp to 1)
-        bool build_vi = true;                 // false: leave the .vi missing -> runtime brute-force fallback
-        bool shared_data = false;             // use the cloud-native .vi path and Segment FileSystem
-        bool with_tag_column = false;         // include the dict-encoded VARCHAR tag column in the read schema
-        bool tag_global_dict = false;         // activate a global dictionary on tag (cid 3) so _rewrite_predicates
-                                              // rewrites a delete predicate on tag into a global-dict-code predicate
-        bool with_runtime_filter = false;     // register an (unarrived) pushdown RF -> must route to BRUTE
-        bool tag_gin_index = false;           // build a builtin GIN on tag and enable GIN filtering for the scan
-        bool topk_underfill_rescan = false;   // the per-query count-gate switch (TVectorSearchOptions)
-        bool refine_distance = false;         // refine path: the TopN above the scan recomputes the distance
-        bool filter_col_bitmap_index = false; // build a bitmap index on filter_col
-        SparseRangePtr rowid_range; // when set, the scan reads only these rowids (seg_opts.rowid_range_option)
->>>>>>> e2b7b8cefed... [BugFix][RB-2745] Keep the exact vector paths for selective filters when refine is on (#75022)
+        bool refine_distance = false;     // refine path: the TopN above the scan recomputes the distance
         // Storage delete predicates (DELETE ... WHERE on a DUP table). When set, they must be pre-applied
         // before the ANN top-k narrowing, so the search ranks live rows only. Empty -> no delete.
         DisjunctivePredicates delete_predicates;
@@ -2391,12 +2374,7 @@ protected:
         vs->vector_distance_column_name = "__vector_approx_l2_distance";
         vs->vector_column_id = rschema->num_columns();
         vs->vector_slot_id = 100;
-<<<<<<< HEAD
-        vs->refine_distance = false;
-=======
         vs->refine_distance = cfg.refine_distance;
-        vs->topk_underfill_rescan = cfg.topk_underfill_rescan;
->>>>>>> e2b7b8cefed... [BugFix][RB-2745] Keep the exact vector paths for selective filters when refine is on (#75022)
         vs->vector_range = cfg.vector_range;
         vs->result_order = cfg.result_order;
         vs->pq_refine_factor = 1.0;
