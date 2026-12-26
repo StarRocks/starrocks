@@ -572,4 +572,61 @@ public class RecursiveCTETest extends PlanTestBase {
         String plan = getFragmentPlan(sql);
         assertContains(plan, "TABLE: t1");
     }
+
+    private static final String RECURSIVE_R = "r(n) as (select 1 union all select n + 1 from r where n < 3)";
+
+    /** The part of an explainRecursiveCte output that starts at {@code from} and ends before {@code to}. */
+    private static String section(String plan, String from, String to) {
+        int start = plan.indexOf(from);
+        Assertions.assertTrue(start >= 0, from + " not found in " + plan);
+        int end = plan.indexOf(to, start + from.length());
+        return end < 0 ? plan.substring(start) : plan.substring(start, end);
+    }
+
+    @Test
+    public void testOrdinaryCteReadingRecursiveCteIsRewritten() throws Exception {
+        // s reads r: once r is run into its temporary table, the r in the body of s has to read that table too,
+        // or planning the outer statement finds a recursive CTE. s is referenced twice: its body is rewritten once.
+        String sql = "with recursive " + RECURSIVE_R + ", s as (select n from r)"
+                + " select s.n from s join s as s2 on s.n = s2.n";
+        String plan = explainRecursiveCte(sql);
+        String outer = section(plan, "Outer Statement After Rewriting:", "\n\n");
+        assertContains(outer, "WITH `s`");
+        assertContains(outer, "FROM `test`.`r_");
+        assertNotContains(outer, "FROM `r`");
+    }
+
+    @Test
+    public void testUnionOwnWithReadingEarlierRecursiveCteIsRewritten() throws Exception {
+        // The UNION's own WITH clause of q reads the recursive CTE r defined before q. Both of q's split statements
+        // carry that clause, and r in it has to read r's temporary table, or planning q's anchor fails with
+        // "Recursive CTE is not supported".
+        String sql = "with recursive " + RECURSIVE_R + ","
+                + " q(m) as (with w as (select n from r) select n from w union all select m + 1 from q where m < 3)"
+                + " select * from q";
+        String plan = explainRecursiveCte(sql);
+        String q = section(plan, "Recursive CTE Name: q", "-----");
+        String start = section(q, "Start Statement: ", "Recursive Statement: ");
+        assertContains(start, "WITH `w`");
+        assertContains(start, "FROM `test`.`r_");
+        assertNotContains(start, "FROM `r`");
+        String recursive = section(q, "Recursive Statement: ", "-----");
+        assertContains(recursive, "WITH `w`");
+        assertNotContains(recursive, "FROM `r`");
+    }
+
+    @Test
+    public void testAnchorReadingOrdinaryCteOverRecursiveCteIsRewritten() throws Exception {
+        // q's anchor reads s, which reads r: the start statement of q carries s, whose body has to read r's
+        // temporary table.
+        String sql = "with recursive " + RECURSIVE_R + ", s as (select n from r),"
+                + " q(m) as (select n from s union all select m + 1 from q where m < 3)"
+                + " select * from q";
+        String plan = explainRecursiveCte(sql);
+        String start = section(section(plan, "Recursive CTE Name: q", "-----"),
+                "Start Statement: ", "Recursive Statement: ");
+        assertContains(start, "WITH `s`");
+        assertContains(start, "FROM `test`.`r_");
+        assertNotContains(start, "FROM `r`");
+    }
 }
