@@ -27,11 +27,14 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.connector.ConnectorTableVersion;
+import com.starrocks.connector.PointerType;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.StatisticsCalcUtils;
@@ -54,7 +57,7 @@ public class LanceMetadata implements ConnectorMetadata {
     private final String storageOptions;
     private final LanceDirectoryCatalog directory;
     // This metadata instance belongs to one query, including all aliases in a self-join.
-    private final Map<String, LanceTable> discoveredTables = new ConcurrentHashMap<>();
+    private final Map<SnapshotKey, LanceTable> discoveredTables = new ConcurrentHashMap<>();
     private Map<String, List<String>> tableNameIndex;
     private final Map<String, Database> databases = new ConcurrentHashMap<>();
     private final Map<String, List<Table>> tables = new ConcurrentHashMap<>();
@@ -150,10 +153,19 @@ public class LanceMetadata implements ConnectorMetadata {
     }
 
     @Override
-    public synchronized Table getTable(ConnectContext context, String dbName, String tblName) {
+    public Table getTable(ConnectContext context, String dbName, String tblName) {
+        return getTableAtVersion(context, dbName, tblName, null);
+    }
+
+    @Override
+    public synchronized Table getTableAtVersion(ConnectContext context, String dbName, String tblName,
+                                                 ConnectorTableVersion selector) {
         Table registered = tables.getOrDefault(dbName, List.of()).stream()
                 .filter(table -> table.getName().equalsIgnoreCase(tblName)).findFirst().orElse(null);
         if (registered != null || !rootDatabase.equals(dbName)) {
+            if (registered != null && selector != null) {
+                throw new StarRocksConnectorException("Historical metadata is unavailable for a registered Lance table");
+            }
             return registered;
         }
         List<String> matches = getTableNameIndex().getOrDefault(tblName, List.of());
@@ -163,16 +175,46 @@ public class LanceMetadata implements ConnectorMetadata {
         if (matches.size() != 1) {
             throw new StarRocksConnectorException("Ambiguous Lance table name: " + tblName);
         }
-        String name = matches.get(0);
-        return discoveredTables.computeIfAbsent(name, this::loadTable);
+        return discoveredTables.computeIfAbsent(snapshotKey(matches.get(0), selector), this::loadTable);
     }
 
-    private LanceTable loadTable(String name) {
-        JsonObject description = JsonParser.parseString(directory.describeTable(warehouse, storageOptions, name))
-                .getAsJsonObject();
+    // Keep numeric versions distinct from numeric-looking tags and preserve tag case.
+    private record SnapshotKey(String table, String version, String tag) {
+    }
+
+    private static SnapshotKey snapshotKey(String name, ConnectorTableVersion selector) {
+        if (selector == null) {
+            return new SnapshotKey(name, null, null);
+        }
+        ConstantOperator value = selector.getConstantOperator();
+        if (selector.getPointerType() == PointerType.VERSION && !value.isNull()) {
+            if (value.getType().isIntegerType()) {
+                try {
+                    long version = Long.parseLong(value.getValue().toString());
+                    if (version > 0) {
+                        return new SnapshotKey(name, Long.toString(version), null);
+                    }
+                } catch (NumberFormatException ignored) {
+                    // The native reader takes a positive signed 64-bit version.
+                }
+            } else if (value.getType().isStringType() && !value.getVarchar().isEmpty()) {
+                return new SnapshotKey(name, null, value.getVarchar());
+            }
+        }
+        throw new StarRocksConnectorException("Expected a positive Lance version or a non-empty tag");
+    }
+
+    private LanceTable loadTable(SnapshotKey key) {
+        String name = key.table();
+        String json = key.version() == null && key.tag() == null ? directory.describeTable(warehouse, storageOptions, name)
+                : directory.describeTable(warehouse, storageOptions, name, key.version(), key.tag());
+        JsonObject description = JsonParser.parseString(json).getAsJsonObject();
         List<Column> columns = LanceApiConverter.fromSchema(description.getAsJsonObject("schema"));
         if (!description.has("version") || description.get("version").getAsLong() <= 0) {
             throw new StarRocksConnectorException("Lance metadata must include a positive dataset version");
+        }
+        if (key.version() != null && !key.version().equals(description.get("version").getAsString())) {
+            throw new StarRocksConnectorException("Lance returned a different dataset version");
         }
         return new LanceTable(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalogName, rootDatabase, name,
                 columns, description.get("location").getAsString(), description.get("version").getAsLong(), cloudConfiguration);
