@@ -1573,8 +1573,8 @@ public class PartitionPruneTest extends PlanTestBase {
         try {
             FeConstants.runningUnitTest = false;
             OlapTable table = (OlapTable) starRocksAssert.getTable("test", "t_int_range");
-            setIntegerRangeStats(table, "p1", 2, 1);
-            setIntegerRangeStats(table, "p2", 2, 1);
+            setRangeStats(table, "p1", 2, 1);
+            setRangeStats(table, "p2", 2, 1);
             // p3 is untouched and still at the initial version.
             assertContains(getFragmentPlan("select min(k) from t_int_range"), "constant exprs: \n         20261220\n");
             String maxPlan = getFragmentPlan("select max(k) from t_int_range");
@@ -1585,7 +1585,7 @@ public class PartitionPruneTest extends PlanTestBase {
             assertNotContains(getFragmentPlan("select max(k) from t_int_range where v > 1"), "constant exprs");
             assertNotContains(getFragmentPlan("select /*+ SET_VAR(enable_rewrite_partition_column_minmax=false) */ " +
                     "max(k) from t_int_range"), "constant exprs");
-            setIntegerRangeStats(table, "p3", 2, 1);
+            setRangeStats(table, "p3", 2, 1);
             long p1 = table.getPartition("p1").getId();
             long p2 = table.getPartition("p2").getId();
             long p3 = table.getPartition("p3").getId();
@@ -1596,11 +1596,11 @@ public class PartitionPruneTest extends PlanTestBase {
                 assertNotContains(plan, "constant exprs", "TOP-N");
             }
             // Only p3 lacks current stats. Keep it and the proven p2, but discard p1.
-            setIntegerRangeStats(table, "p3", 1, 1);
+            setRangeStats(table, "p3", 1, 1);
             assertRangePartitions("select max(k) from t_int_range", Set.of(p2, p3));
             assertRangePartitions("select min(k), max(k) from t_int_range", Set.of(p1, p2, p3));
-            setIntegerRangeStats(table, "p3", 2, 1);
-            setIntegerRangeStats(table, "p1", 0, 1);
+            setRangeStats(table, "p3", 2, 1);
+            setRangeStats(table, "p1", 0, 1);
             assertRangePartitions("select min(k) from t_int_range", Set.of(p1, p2));
         } finally {
             FeConstants.runningUnitTest = runningUnitTest;
@@ -1613,7 +1613,7 @@ public class PartitionPruneTest extends PlanTestBase {
         Assertions.assertEquals(expected, Set.copyOf(scan.getSelectedPartitionIds()), sql);
     }
 
-    private void setIntegerRangeStats(OlapTable table, String name, long statsVersion, long rows) {
+    private void setRangeStats(OlapTable table, String name, long statsVersion, long rows) {
         PhysicalPartition physical = table.getPartition(name).getDefaultPhysicalPartition();
         physical.updateVisibleVersion(2);
         physical.setDataVersion(2);
@@ -1633,22 +1633,22 @@ public class PartitionPruneTest extends PlanTestBase {
         try {
             FeConstants.runningUnitTest = false;
             OlapTable table = (OlapTable) starRocksAssert.getTable("test", "t_range_stats");
-            setIntegerRangeStats(table, "p1", 2, 1);
+            setRangeStats(table, "p1", 2, 1);
             // Both versions advanced on p2, but it is empty. Unknown and mismatched stats
             // must also keep p1 in the scan, even when the reported row count is positive.
             for (long version : new long[] {2, 0, 1, 3}) {
-                setIntegerRangeStats(table, "p2", version, version == 2 ? 0 : 1);
+                setRangeStats(table, "p2", version, version == 2 ? 0 : 1);
                 String plan = getFragmentPlan("select max(k) from t_range_stats");
                 assertNotContains(plan, "constant exprs");
                 assertContains(plan, "partitions=2/2", "TOP-N");
                 assertNotContains(getFragmentPlan("select min(k), max(k) from t_range_stats"), "constant exprs");
             }
-            setIntegerRangeStats(table, "p2", 2, 1);
+            setRangeStats(table, "p2", 2, 1);
             assertContains(getFragmentPlan("select min(k), max(k) from t_range_stats"),
                     "constant exprs: \n         -1 | 0\n");
-            setIntegerRangeStats(table, "p1", 2, 0);
+            setRangeStats(table, "p1", 2, 0);
             assertContains(getFragmentPlan("select min(k) from t_range_stats"), "partitions=2/2");
-            setIntegerRangeStats(table, "p2", 2, 0);
+            setRangeStats(table, "p2", 2, 0);
             assertNotContains(getFragmentPlan("select min(k), max(k) from t_range_stats"), "constant exprs");
         } finally {
             FeConstants.runningUnitTest = runningUnitTest;
@@ -1679,7 +1679,7 @@ public class PartitionPruneTest extends PlanTestBase {
             FeConstants.runningUnitTest = false;
             OlapTable table = (OlapTable) starRocksAssert.getTable("test", "t_range_smv");
             // Only the source table's index has proven rows.
-            table.getPartitions().forEach(p -> setIntegerRangeStats(table, p.getName(), 2, 1));
+            table.getPartitions().forEach(p -> setRangeStats(table, p.getName(), 2, 1));
             // The MV's replicas are readable at the same version, without a row count.
             table.getPartitions().stream()
                     .flatMap(p -> p.getDefaultPhysicalPartition().getLatestMaterializedIndices(IndexExtState.VISIBLE).stream())
@@ -1720,7 +1720,7 @@ public class PartitionPruneTest extends PlanTestBase {
                 "distributed by hash(v) buckets 1 properties('replication_num'='1')");
         try {
             OlapTable table = (OlapTable) starRocksAssert.getTable("test", "t_range_fallback");
-            table.getPartitions().forEach(p -> setIntegerRangeStats(table, p.getName(), 2, 1));
+            table.getPartitions().forEach(p -> setRangeStats(table, p.getName(), 2, 1));
             String plan = getFragmentPlan("select max(k) from t_range_fallback");
             if (fold) {
                 assertContains(plan, "constant exprs: \n         1\n");
@@ -1730,7 +1730,7 @@ public class PartitionPruneTest extends PlanTestBase {
                 assertNotContains(plan, "constant exprs");
                 if (table.getPartition("p2") != null) {
                     // A wide range prevents folding but must not let an empty p2 hide rows in p1.
-                    setIntegerRangeStats(table, "p2", 2, 0);
+                    setRangeStats(table, "p2", 2, 0);
                     assertContains(getFragmentPlan("select max(k) from t_range_fallback"), "partitions=2/2");
                 }
             }
@@ -1740,8 +1740,42 @@ public class PartitionPruneTest extends PlanTestBase {
     }
 
     @Test
+    public void testDailyDateExtremaNeedNonNullRows() throws Exception {
+        starRocksAssert.withTable("create table t_daily_extrema (d date null, v int) duplicate key(d) " +
+                "partition by range(d) (partition p0 values [('0000-01-01'), ('0000-01-02')), " +
+                "partition p1 values [('2025-01-01'), ('2025-01-02')), " +
+                "partition p2 values [('2025-01-02'), ('2025-01-03'))) " +
+                "distributed by hash(v) buckets 1 properties('replication_num'='1')");
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        try {
+            FeConstants.runningUnitTest = false;
+            OlapTable table = (OlapTable) starRocksAssert.getTable("test", "t_daily_extrema");
+            long first = table.getPartition("p0").getId();
+            long middle = table.getPartition("p1").getId();
+            long last = table.getPartition("p2").getId();
+            String both = "select min(d), max(d) from t_daily_extrema";
+            String max = "select max(d) from t_daily_extrema";
+            setRangeStats(table, "p1", 2, 1);
+            // A zero count or a count at another version leaves the previous day in play.
+            setRangeStats(table, "p2", 2, 0);
+            assertRangePartitions(both, Set.of(middle, last));
+            setRangeStats(table, "p2", 1, 1);
+            assertRangePartitions(max, Set.of(middle, last));
+            setRangeStats(table, "p2", 2, 1);
+            assertContains(getFragmentPlan(both), "constant exprs: \n         '2025-01-01' | '2025-01-02'\n");
+
+            // p0 can hold only NULLs. Check that MIN reads the next day but need not read p2.
+            setRangeStats(table, "p0", 2, 1);
+            assertRangePartitions("select min(d) from t_daily_extrema", Set.of(first, middle));
+            assertContains(getFragmentPlan(max), "constant exprs: \n         '2025-01-02'\n");
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+            starRocksAssert.dropTable("t_daily_extrema");
+        }
+    }
+
+    @Test
     public void testMinMaxConstantWithRangePartition() throws Exception {
-        UtFrameUtils.mockDML();
         starRocksAssert.withTable("CREATE TABLE `t4_range_minmax2` (\n" +
                 "    `dt` date NULL COMMENT \"\",\n" +
                 "    `id` int(11) NULL COMMENT \"\",\n" +
@@ -1757,17 +1791,20 @@ public class PartitionPruneTest extends PlanTestBase {
                 "PROPERTIES (\n" +
                 "    \"replication_num\" = \"1\"\n" +
                 ");");
-        starRocksAssert.getCtx().executeSql("insert into t4_range_minmax2 partition(p20250429) values('2025-04-29', 1, 'bar')");
-        FeConstants.runningUnitTest = false;
-        starRocksAssert.query("select min(dt) from t4_range_minmax2")
-                .explainContains("     constant exprs: \n         '2025-04-29'\n");
-        FeConstants.runningUnitTest = true;
-
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        try {
+            setRangeStats((OlapTable) starRocksAssert.getTable("test", "t4_range_minmax2"), "p20250429", 2, 1);
+            FeConstants.runningUnitTest = false;
+            starRocksAssert.query("select min(dt) from t4_range_minmax2")
+                    .explainContains("     constant exprs: \n         '2025-04-29'\n");
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+            starRocksAssert.dropTable("t4_range_minmax2");
+        }
     }
 
     @Test
     public void testMinMaxConstantWithDateTruncPartition() throws Exception {
-        UtFrameUtils.mockDML();
         starRocksAssert.withTable("CREATE TABLE `t4_expr_range_minmax` (\n" +
                 "    `dt` date NULL COMMENT \"\",\n" +
                 "    `id` int(11) NULL COMMENT \"\",\n" +
@@ -1781,15 +1818,17 @@ public class PartitionPruneTest extends PlanTestBase {
                 "PROPERTIES (\n" +
                 "    \"replication_num\" = \"1\"\n" +
                 ");");
-        starRocksAssert.getCtx()
-                .executeSql("insert into t4_expr_range_minmax partition(p20250429) values('2025-04-29', 1, 'bar')");
-        FeConstants.runningUnitTest = false;
-        // there are 2 partitions: p20250428 and p20250429, p20250428 is empty
-        starRocksAssert.query("select min(dt) from t4_expr_range_minmax")
-                .explainContains("     constant exprs: \n         '2025-04-29'\n");
-        starRocksAssert.dropTable("t4_expr_range_minmax");
-        FeConstants.runningUnitTest = true;
-
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        try {
+            setRangeStats((OlapTable) starRocksAssert.getTable("test", "t4_expr_range_minmax"), "p20250429", 2, 1);
+            FeConstants.runningUnitTest = false;
+            // there are 2 partitions: p20250428 and p20250429, p20250428 is empty
+            starRocksAssert.query("select min(dt) from t4_expr_range_minmax")
+                    .explainContains("     constant exprs: \n         '2025-04-29'\n");
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+            starRocksAssert.dropTable("t4_expr_range_minmax");
+        }
     }
 
     @Test
@@ -1808,15 +1847,18 @@ public class PartitionPruneTest extends PlanTestBase {
                 "PROPERTIES (\n" +
                 "    \"replication_num\" = \"1\"\n" +
                 ");");
-        starRocksAssert.getCtx().executeSql("insert into t4_expr_range_minmax values('2025-04-29', 1, 'bar')");
-        FeConstants.runningUnitTest = false;
-        starRocksAssert.getTable("test", "t4_expr_range_minmax")
-                .getPartition("p202505").getDefaultPhysicalPartition().updateVisibleVersion(1);
-        // month partition should not produce constant result
-        starRocksAssert.query("select min(dt), max(dt) from t4_expr_range_minmax").explainContains("partitions=1/2");
-        FeConstants.runningUnitTest = true;
-        starRocksAssert.dropTable("t4_expr_range_minmax");
-
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        try {
+            starRocksAssert.getCtx().executeSql("insert into t4_expr_range_minmax values('2025-04-29', 1, 'bar')");
+            FeConstants.runningUnitTest = false;
+            starRocksAssert.getTable("test", "t4_expr_range_minmax")
+                    .getPartition("p202505").getDefaultPhysicalPartition().updateVisibleVersion(1);
+            // month partition should not produce constant result
+            starRocksAssert.query("select min(dt), max(dt) from t4_expr_range_minmax").explainContains("partitions=1/2");
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+            starRocksAssert.dropTable("t4_expr_range_minmax");
+        }
     }
 
     @Test
@@ -1835,13 +1877,16 @@ public class PartitionPruneTest extends PlanTestBase {
                 "PROPERTIES (\n" +
                 "    \"replication_num\" = \"1\"\n" +
                 ");");
-        starRocksAssert.getCtx()
-                .executeSql("insert into t4_expr_range_minmax partition(p20250429) values('2025-04-29', 1, 'bar')");
-        FeConstants.runningUnitTest = false;
-        // datetime partition column should not produce constant result
-        starRocksAssert.query("select min(dt), max(dt) from t4_expr_range_minmax").explainContains("partitions=1/2");
-        starRocksAssert.dropTable("t4_expr_range_minmax");
-        FeConstants.runningUnitTest = true;
-
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        try {
+            starRocksAssert.getCtx()
+                    .executeSql("insert into t4_expr_range_minmax partition(p20250429) values('2025-04-29', 1, 'bar')");
+            FeConstants.runningUnitTest = false;
+            // datetime partition column should not produce constant result
+            starRocksAssert.query("select min(dt), max(dt) from t4_expr_range_minmax").explainContains("partitions=1/2");
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+            starRocksAssert.dropTable("t4_expr_range_minmax");
+        }
     }
 }
