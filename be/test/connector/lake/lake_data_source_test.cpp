@@ -3057,5 +3057,6 @@ TEST_F(LakeDataSourceTest, query_use_page_cache_option_governs_lake_scan_page_ca
     EXPECT_FALSE(no_page_cache_state->use_page_cache());
     // Range still allows page cache (fill_data_cache=true, skip_page_cache=false); query option must win.
     EXPECT_FALSE(scan_use_page_cache(no_page_cache_state.get()));
+}
 
 } // namespace starrocks::lake
