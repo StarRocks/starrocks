@@ -2332,6 +2332,11 @@ CONF_mInt64(max_length_for_to_base64, "200000");
 // Used by bitmap functions
 CONF_mInt64(max_length_for_bitmap_function, "1000000");
 
+// Reuse a bounded number of version-pinned Lance datasets per worker. Disabled by default.
+CONF_Bool(lance_dataset_cache_enable, "false");
+CONF_Int32(lance_dataset_cache_max_entries, "64");
+CONF_Int32(lance_dataset_cache_ttl_seconds, "600");
+
 // Configuration items for datacache
 CONF_Bool(datacache_enable, "true");
 CONF_mString(datacache_mem_size, "20%");

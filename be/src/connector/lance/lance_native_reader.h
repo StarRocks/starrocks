@@ -46,6 +46,9 @@ public:
     virtual void close();
     int64_t cpu_time_spent() const { return _convert_time_ns; }
     int64_t io_time_spent() const { return _io_time_ns; }
+#ifdef SR_LANCE_HAS_READER_OPTIONS
+    int32_t dataset_cache_status() const { return _dataset_cache_status; }
+#endif
 
     // Used by the scan adapter and Arrow conversion tests; no load-style row rejection.
     static Status convert_batch(RuntimeState* state, const TupleDescriptor* tuple,
@@ -65,6 +68,9 @@ private:
     std::shared_ptr<MemTracker> _mem_tracker;
     int64_t _batch_bytes = 0;
     SrLanceReader* _reader = nullptr;
+#ifdef SR_LANCE_HAS_READER_OPTIONS
+    int32_t _dataset_cache_status = SR_LANCE_DATASET_BYPASS;
+#endif
     const TupleDescriptor* _tuple = nullptr;
     std::shared_ptr<arrow::RecordBatch> _arrow_batch;
     int64_t _batch_start_idx = 0;
