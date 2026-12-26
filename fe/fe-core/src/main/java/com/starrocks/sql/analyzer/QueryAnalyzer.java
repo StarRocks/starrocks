@@ -1384,6 +1384,14 @@ public class QueryAnalyzer {
                 // similarly, we can join on table_a.col_map['a'] = table_b.col_map['a'],
                 // and table_a.col_struct.a = table_b.col_struct.a
                 checkJoinEqual(joinEqual);
+<<<<<<< HEAD
+=======
+
+                if (HintNode.HINT_JOIN_SKEW.equals(join.getJoinHint()) &&
+                        session.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1()) {
+                    checkSkewColumnInJoinEquality(join, joinEqual, joinScope);
+                }
+>>>>>>> 6425672e8a5... [BugFix][RB-1064] Check the skew join column only for the salting skew join (#74293)
             } else {
                 if (!isFullOuterJoinUsing) {
                     if (join.getJoinOp().isOuterJoin() || join.getJoinOp().isSemiAntiJoin() || join.getJoinOp().isAsofJoin()) {
@@ -1606,6 +1614,43 @@ public class QueryAnalyzer {
             return resultType;
         }
 
+<<<<<<< HEAD
+=======
+        /**
+         * The salting skew join rewrite (enable_optimize_skew_join_v1) salts the join on the ON equality whose one
+         * side is the skew column, and fails in the optimizer when there is none. Check here that there is such an
+         * equality (a cast around the column is allowed), so that an unusable hint is reported the same way
+         * whatever the optimizer later does to the join. The broadcast-based skew join
+         * (enable_optimize_skew_join_v2) is not checked: it plans a plain shuffle join when the hint cannot be used.
+         */
+        private void checkSkewColumnInJoinEquality(JoinRelation join, Expr onPredicate, Scope joinScope) {
+            SlotRef skewColumn = (SlotRef) join.getSkewColumn();
+            for (Expr conjunct : AnalyzerUtils.extractConjuncts(onPredicate)) {
+                if (!(conjunct instanceof BinaryPredicate predicate) || !predicate.getOp().isEquivalence()) {
+                    continue;
+                }
+                for (Expr side : predicate.getChildren()) {
+                    while (side instanceof CastExpr) {
+                        side = side.getChild(0);
+                    }
+                    if (side instanceof SlotRef slot && isSameColumn(slot, skewColumn, joinScope)) {
+                        return;
+                    }
+                }
+            }
+            // name the column as written: the analyzed form is qualified with the database
+            String columnName = skewColumn.getQualifiedName() != null ?
+                    skewColumn.getQualifiedName().toString() : skewColumn.getColumnName();
+            throw new SemanticException(String.format("Skew join column %s must be one side of an equality in the " +
+                    "ON clause: the skew join is salted on that equality", columnName), skewColumn.getPos());
+        }
+
+        private boolean isSameColumn(SlotRef slot, SlotRef column, Scope scope) {
+            return scope.resolveField(slot).getField() == scope.resolveField(column).getField() &&
+                    Objects.equals(slot.getUsedStructFieldPos(), column.getUsedStructFieldPos());
+        }
+
+>>>>>>> 6425672e8a5... [BugFix][RB-1064] Check the skew join column only for the salting skew join (#74293)
         private void analyzeJoinHints(JoinRelation join, Scope leftScope, Scope rightScope) {
             if (HintNode.HINT_JOIN_BROADCAST.equals(join.getJoinHint())) {
                 if (join.getJoinOp() == JoinOperator.RIGHT_OUTER_JOIN
