@@ -49,6 +49,8 @@ public:
     static ValueType min_value();
     static ValueType max_value();
     void append_wkb(Slice wkb);
+    // Same as append_wkb(); the name ColumnBuilder<TYPE_GEOGRAPHY / TYPE_GEOMETRY> calls, as for BinaryColumn.
+    void append(const Slice& wkb) { append_wkb(wkb); }
     // Batch ingestion from external buffers (must not alias this column).
     void append_wkb_batch(const Slice* values, size_t count);
     // Byte-level batch appends, same as append_wkb_batch(). They let readers that hand over raw values as
