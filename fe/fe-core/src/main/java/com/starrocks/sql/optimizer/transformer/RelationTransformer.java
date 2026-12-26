@@ -1694,16 +1694,21 @@ public class RelationTransformer implements AstVisitorExtendInterface<LogicalPla
         boolean refRightNodeCols =
                 slotRefs.stream().anyMatch(slotRef -> !rightRelationFields.resolveFields(slotRef).isEmpty());
 
+        // Determine if correlated fields belong to the left or right side of the join.
+        // The FieldId's fieldIndex is the position of the field in the combined fields from the
+        // join's input relations, where left fields come first (indices 0 to leftFieldCount-1)
+        // followed by right fields.
+        int leftFieldCount = leftRelationFields.size();
         boolean correlatedLeftNode = false;
         boolean correlatedRightNode = false;
+
         for (FieldId correlatedFieldId : correlatedFieldIds) {
-            Field field = node.getRelationFields().getAllFields().get(correlatedFieldId.getFieldIndex());
-            if (Objects.equals(node.getLeft().getResolveTableName(), field.getRelationAlias())) {
+            int fieldIndex = correlatedFieldId.getFieldIndex();
+            // Check if the field index falls within the left or right field range
+            if (fieldIndex < leftFieldCount) {
                 correlatedLeftNode = true;
-            } else if (Objects.equals(node.getRight().getResolveTableName(), field.getRelationAlias())) {
-                correlatedRightNode = true;
             } else {
-                Preconditions.checkState(false, "Cannot find field %s in outer scope", field);
+                correlatedRightNode = true;
             }
         }
 
