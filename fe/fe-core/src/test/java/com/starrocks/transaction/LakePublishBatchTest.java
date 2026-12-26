@@ -861,39 +861,81 @@ public class LakePublishBatchTest {
         VisibleStateWaiter waiter5 = globalTransactionMgr.commitTransaction(db.getId(), transactionId5, transTablets1,
                 Lists.newArrayList(), null);
 
-        Config.lake_enable_batch_publish_version = false;
-        PublishVersionDaemon publishVersionDaemon = new PublishVersionDaemon();
-        awaitPublish(publishVersionDaemon, waiter5);
+        DatabaseTransactionMgr transactionMgr = globalTransactionMgr.getDatabaseTransactionMgr(db.getId());
+        boolean oldBatchPublish = Config.lake_enable_batch_publish_version;
+        PublishVersionDaemon daemon = new PublishVersionDaemon();
+        try {
+            Config.lake_enable_batch_publish_version = false;
+            awaitPublish(daemon, waiter5);
+            Assertions.assertEquals(TransactionStatus.VISIBLE,
+                    transactionMgr.getTransactionState(transactionId5).getTransactionStatus());
 
-        long transactionId6 = globalTransactionMgr.
-                beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
-                        "label6" + "_" + UUIDUtil.genUUID().toString(),
-                        transactionSource,
-                        TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
-        // commit a transaction
-        VisibleStateWaiter waiter6 = globalTransactionMgr.commitTransaction(db.getId(), transactionId6, transTablets2,
-                Lists.newArrayList(), null);
+            long transactionId6 = globalTransactionMgr.
+                    beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
+                            "label6" + "_" + UUIDUtil.genUUID().toString(),
+                            transactionSource,
+                            TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+            VisibleStateWaiter waiter6 = globalTransactionMgr.commitTransaction(db.getId(), transactionId6, transTablets2,
+                    Lists.newArrayList(), null);
 
-        long transactionId7 = globalTransactionMgr.
-                beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
-                        "label7" + "_" + UUIDUtil.genUUID().toString(),
-                        transactionSource,
-                        TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
-        // commit a transaction
-        VisibleStateWaiter waiter7 = globalTransactionMgr.commitTransaction(db.getId(), transactionId7, transTablets1,
-                Lists.newArrayList(), null);
+            long transactionId7 = globalTransactionMgr.
+                    beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
+                            "label7" + "_" + UUIDUtil.genUUID().toString(),
+                            transactionSource,
+                            TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+            VisibleStateWaiter waiter7 = globalTransactionMgr.commitTransaction(db.getId(), transactionId7, transTablets1,
+                    Lists.newArrayList(), null);
 
-        // mock the switch from single to batch by adding transactionId to publishingTransactionIds
-        publishVersionDaemon.publishingTransactionIds.clear();
-        publishVersionDaemon.publishingTransactionIds.add(transactionId6);
+            // Switch modes with a single publish still in flight for the head of this ready batch.
+            Assertions.assertTrue(daemon.publishingTransactionIds.add(transactionId6));
+            Config.lake_enable_batch_publish_version = true;
+            List<Long> txnIds = List.of(transactionId6, transactionId7);
+            TransactionStateBatch batch = globalTransactionMgr.getReadyPublishTransactionsBatch().stream()
+                    .filter(candidate -> candidate.getTxnIds().equals(txnIds))
+                    .findFirst().orElseThrow(() -> new AssertionError("No ready batch for " + txnIds));
+            Assertions.assertFalse(daemon.publishingLakeTransactionsBatchTableId.contains(table.getId()));
+            Assertions.assertTrue(PublishVersionDaemon.dropInFlightBatches(List.of(batch),
+                    daemon.publishingTransactionIds, daemon.publishingLakeTransactionsBatchTableId).isEmpty());
 
-        Config.lake_enable_batch_publish_version = true;
-        publishVersionDaemon.runAfterLeaseValid();
-        Assertions.assertFalse(waiter6.await(5, TimeUnit.SECONDS));
-        Assertions.assertFalse(waiter7.await(5, TimeUnit.SECONDS));
+            daemon.runAfterLeaseValid();
+            // Both lake paths stamp the running states on the scheduling thread before submitting any
+            // partition work. Even a queued publish that hasn't started yet would leave this stamp.
+            for (TransactionState state : batch.getTransactionStates()) {
+                Assertions.assertSame(state, transactionMgr.getTransactionState(state.getTransactionId()));
+                Assertions.assertEquals(-1L, state.getPublishVersionTime(),
+                        "Unexpected publish of " + state.getTransactionId());
+                Assertions.assertFalse(state.hasSendTask());
+                Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+            }
+            Assertions.assertFalse(daemon.publishingLakeTransactionsBatchTableId.contains(table.getId()));
+            Assertions.assertFalse(waiter6.await(0, TimeUnit.SECONDS));
+            Assertions.assertFalse(waiter7.await(0, TimeUnit.SECONDS));
 
-        publishVersionDaemon.publishingTransactionIds.clear();
-        awaitPublish(publishVersionDaemon, waiter6, waiter7);
+            // Positive control: the same round without the marker must start both transactions.
+            Assertions.assertTrue(daemon.publishingTransactionIds.remove(transactionId6));
+            daemon.runAfterLeaseValid();
+            for (TransactionState state : batch.getTransactionStates()) {
+                Assertions.assertTrue(state.getPublishVersionTime() > 0, "Missing publish of " + state.getTransactionId());
+            }
+            awaitPublish(daemon, waiter6, waiter7);
+            for (TransactionState state : batch.getTransactionStates()) {
+                Assertions.assertTrue(state.hasSendTask());
+                // Finishing a transaction can replace its state in the manager.
+                Assertions.assertEquals(TransactionStatus.VISIBLE,
+                        transactionMgr.getTransactionState(state.getTransactionId()).getTransactionStatus());
+            }
+
+            // Visibility can precede the finish callback submitting the delete-txn-log job.
+            daemon.taskExecutor.shutdown();
+            Assertions.assertTrue(daemon.taskExecutor.awaitTermination(60, TimeUnit.SECONDS));
+            if (daemon.deleteTxnLogExecutor != null) {
+                daemon.deleteTxnLogExecutor.shutdown();
+                Assertions.assertTrue(daemon.deleteTxnLogExecutor.awaitTermination(60, TimeUnit.SECONDS));
+            }
+        } finally {
+            Config.lake_enable_batch_publish_version = oldBatchPublish;
+            daemon.onStopped();
+        }
     }
 
     @ParameterizedTest
