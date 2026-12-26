@@ -18,6 +18,7 @@
 
 #include <boost/thread/future.hpp>
 #include <future>
+#include <unordered_map>
 
 #include "common/status.h"
 #include "common/thread/priority_thread_pool.hpp"
@@ -61,6 +62,8 @@ struct IcebergChunkSinkContext : public ConnectorSinkContext {
     std::string format;
     TCompressionType::type compression_type = TCompressionType::UNKNOWN_COMPRESSION;
     std::map<std::string, std::string> options;
+    std::unordered_map<std::string, bool> column_dictionary_enabled;
+    std::unordered_map<std::string, std::string> column_encoding;
     std::vector<formats::FileColumnId> parquet_field_ids;
     // Parallel to column_names / parquet_field_ids. Empty means all columns nullable.
     std::vector<bool> nullable;
