@@ -40,7 +40,6 @@ using OverlayMultiPoint = bg::model::multi_point<OverlayPoint>;
 using OverlayPolygon = PlanarModels<long double>::Polygon;
 using OverlayMultiPolygon = PlanarModels<long double>::MultiPolygon;
 constexpr auto kSemantics = WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
-constexpr size_t kMaxInputBytes = 256 * 1024;
 
 OverlayMultiPolygon to_overlay_model(const WkbGeometry& geometry, WkbCoordinate origin) {
     OverlayMultiPolygon result;
@@ -180,7 +179,6 @@ PreparedGeoPolygon::~PreparedGeoPolygon() = default;
 
 StatusOr<std::unique_ptr<PreparedGeoPolygon>> PreparedGeoPolygon::prepare(Slice wkb) {
     try {
-        if (wkb.size > kMaxInputBytes) return Status::InvalidArgument("Polygon overlay input exceeds 256 KiB");
         WkbGeometry geometry;
         RETURN_IF_ERROR(WkbCodec::parse_wkb(wkb, &geometry, kSemantics));
         if (geometry.type != WkbGeometryType::POLYGON && geometry.type != WkbGeometryType::MULTIPOLYGON) {

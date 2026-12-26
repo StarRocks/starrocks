@@ -24,7 +24,7 @@ Area parts return `POLYGON` or `MULTIPOLYGON`. Shared edges return `LINESTRING` 
 
 These are Cartesian operations even for EPSG:4326 (straight edges in degrees); EPSG:3857 uses metres. Coordinates are never implicitly transformed. Input preparation and precision follow the [polygon overlay contract](st_union.md): local floating-point arithmetic without integer rescaling or snapping, with double coordinates in WKB. Polygon topology is checked after operand translation and output rounding. Collapsed line segments, nonfinite output, or distinct isolated points rounding to the same WKB point cause an error. Ring orientation, start vertex, component order, and line segmentation can change.
 
-Each input is limited to 256 KiB WKB. Exceeding the limit produces an error. Query memory limits apply to preparation and temporary allocations. Cancellation is checked between rows and around the area, boundary-intersection, and clipping calls; a single Boost call has no cancellation callback. This limit is not a fixed peak-memory or wall-clock guarantee.
+Query memory limits apply to preparation and temporary allocations. Cancellation is checked between rows and around the area, boundary-intersection, and clipping calls; a single Boost call has no cancellation callback. There is no fixed peak-memory or wall-clock guarantee.
 
 ## Examples
 
