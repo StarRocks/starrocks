@@ -19,9 +19,8 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.JDBCResource;
 import com.starrocks.catalog.JDBCTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.Type;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.type.IntegerType;
-import com.starrocks.type.VarcharType;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.Assertions;
@@ -393,8 +392,8 @@ public class JDBCMetadataConnectionPoolTest {
 
         // After the pool is closed, listPartitionColumns(db, tbl, fullSchema) catches SQLException and returns empty.
         List<Column> fullSchema = Arrays.asList(
-                new Column("id", IntegerType.INT),
-                new Column("dt", VarcharType.VARCHAR));
+                new Column("id", Type.INT),
+                new Column("dt", Type.VARCHAR));
         List<Column> partitionCols = metadata.listPartitionColumns("test_db", "tbl1", fullSchema);
         Assertions.assertTrue(partitionCols.isEmpty());
     }

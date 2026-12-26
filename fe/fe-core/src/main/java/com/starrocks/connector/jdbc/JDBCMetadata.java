@@ -253,18 +253,13 @@ public class JDBCMetadata implements ConnectorMetadata {
                             return null;
                         }
 
-<<<<<<< HEAD
-                        Integer tableId = tableIdCache.getPersistentCache(jdbcTable,
-                                j -> ConnectorTableId.CONNECTOR_ID_GENERATOR.getNextId().asInt());
-=======
                         List<Column> partitionColumns = Lists.newArrayList();
                         if (schemaResolver.isSupportPartitionInformation()) {
                             partitionColumns = listPartitionColumns(connection, dbName, tblName, fullSchema);
                         }
 
-                        Long tableId = tableIdCache.getPersistentCache(jdbcTable,
-                                j -> ConnectorTableId.CONNECTOR_ID_GENERATOR.getNextId().asLong());
->>>>>>> 2adb366 ([BugFix] Fix HikariPool starvation deadlock in JDBCMetadata.getTable() (#88175))
+                        Integer tableId = tableIdCache.getPersistentCache(jdbcTable,
+                                j -> ConnectorTableId.CONNECTOR_ID_GENERATOR.getNextId().asInt());
                         Table table = schemaResolver.getTable(tableId, tblName, fullSchema,
                                 partitionColumns, dbName, catalogName, properties);
                         if (table != null) {
