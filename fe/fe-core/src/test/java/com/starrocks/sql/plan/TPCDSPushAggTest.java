@@ -25,6 +25,10 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 public class TPCDSPushAggTest extends TPCDS1TTestBase {
@@ -86,11 +90,26 @@ public class TPCDSPushAggTest extends TPCDS1TTestBase {
         connectContext.getSessionVariable().setCboPushDownAggregateMode(1);
         String sql = getTPCDS("Q58");
         String plan = getCostExplain(sql);
-        assertContains(plan, "  |----5:EXCHANGE\n" +
-                "  |       distribution type: BROADCAST\n" +
-                "  |       cardinality: 73049\n" +
-                "  |       probe runtime filters:\n" +
-                "  |       - filter_id = 3, probe_expr = (191: d_date)");
+        // Join order can swap the store, catalog and web sales branches. Each needs its own date filter.
+        Set<String> filters = new HashSet<>();
+        for (String sales : Arrays.asList("ss", "cs", "ws")) {
+            // Only consume detail lines of this join, stopping at its first child.
+            Pattern dateProbe = Pattern.compile("  \\|  equal join conjunct: \\[\\d+: " + sales +
+                    "_sold_date_sk, .* = \\[\\d+: d_date_sk, .*\n" +
+                    "(?:  \\| .*\n)*" +
+                    "  \\|  output columns: ([0-9, ]+)\n" +
+                    "(?:  \\| .*\n)*" +
+                    "  \\|----\\d+:EXCHANGE\n" +
+                    "  \\|       distribution type: BROADCAST\n" +
+                    "  \\|       cardinality: 73049\n" +
+                    "  \\|       probe runtime filters:\n" +
+                    "  \\|       - filter_id = (\\d+), probe_expr = \\((\\d+): d_date\\)");
+            Matcher probe = dateProbe.matcher(plan);
+            Assertions.assertTrue(probe.find(), sales + " missing date probe in " + plan);
+            Assertions.assertTrue(Arrays.asList(probe.group(1).split(", ")).contains(probe.group(3)),
+                    sales + " date probe must reference a column of this join in " + plan);
+            Assertions.assertTrue(filters.add(probe.group(2)), "Expected distinct date filters in " + plan);
+        }
     }
 
     @ParameterizedTest(name = "{0}")
