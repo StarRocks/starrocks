@@ -21,13 +21,15 @@ import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.Scan;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
-import org.apache.fluss.client.table.scanner.batch.LakeSnapshotAndLogSplitScanner;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.flink.lake.reader.LakeSnapshotScanner;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
+import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
+import org.apache.fluss.flink.source.split.HybridSnapshotLogSplit;
+import org.apache.fluss.flink.source.split.KvBatchSplit;
 import org.apache.fluss.flink.source.split.LogSplit;
+import org.apache.fluss.flink.source.split.SourceSplitBase;
 import org.apache.fluss.flink.source.split.SourceSplitSerializer;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
@@ -49,6 +51,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
@@ -153,12 +156,171 @@ public class FlussSplitScannerTest {
 
     @Test
     public void testEmptyBatch() throws Exception {
-        assertSkipsEmptyBatch(
-                new FlussSnapshotScanner(null, null),
-                mock(LakeSnapshotScanner.class));
-        assertSkipsEmptyBatch(
-                new FlussSnapshotAndLogScanner(null, null, null, null),
-                mock(LakeSnapshotAndLogSplitScanner.class));
+        InternalRow row = GenericRow.of(7);
+        BatchScanner batchScanner = mock(BatchScanner.class);
+        when(batchScanner.pollBatch(any(Duration.class)))
+                .thenReturn(CloseableIterator.emptyIterator())
+                .thenReturn(CloseableIterator.wrap(Collections.singletonList(row).iterator()))
+                .thenReturn(null);
+        FlussBatchScanner scanner = new FlussBatchScanner(batchScanner);
+        scanner.open();
+
+        Assertions.assertTrue(scanner.hasNext());
+        Assertions.assertSame(row, scanner.getNext());
+        Assertions.assertFalse(scanner.hasNext());
+        scanner.close();
+
+        verify(batchScanner, times(3)).pollBatch(any(Duration.class));
+        verify(batchScanner).close();
+    }
+
+    @Test
+    public void testOpenPrimaryKeyBucketScansItsLiveKvState() throws Exception {
+        TableBucket bucket = new TableBucket(1, 0);
+        BatchScanner kvScanner = mock(BatchScanner.class);
+        when(kvScanner.pollBatch(any(Duration.class)))
+                .thenReturn(CloseableIterator.wrap(List.<InternalRow>of(
+                        GenericRow.of(7, BinaryString.fromString("seven"))).iterator()))
+                .thenReturn(null);
+        Scan scan = mock(Scan.class);
+        when(scan.project(any(int[].class))).thenReturn(scan);
+        when(scan.createBatchScanner(bucket)).thenReturn(kvScanner);
+        Table table = primaryKeyTable(scan);
+        Connection connection = mock(Connection.class);
+        when(connection.getTable(TablePath.of("db", "table"))).thenReturn(table);
+
+        String runtimeConf = encode(new Configuration());
+        String catalogName = "test-catalog-pk";
+        String cacheKey = catalogName + ":" + Integer.toHexString(runtimeConf.hashCode());
+        connectionCache().put(cacheKey, connection);
+        ColumnValue[] values = new ColumnValue[2];
+        FlussSplitScanner scanner = new FlussSplitScanner(
+                2, params("id,name", "", encodeSplit(new KvBatchSplit(bucket, null)), runtimeConf, catalogName)) {
+            @Override
+            protected void appendData(int index, ColumnValue value) {
+                values[index] = value;
+            }
+        };
+
+        try {
+            scanner.open();
+            Assertions.assertEquals(1, scanner.getNext());
+            Assertions.assertEquals(7, values[0].getInt());
+            Assertions.assertEquals("seven", values[1].getString(ColumnType.TypeValue.STRING));
+            Assertions.assertEquals(0, scanner.getNext());
+        } finally {
+            scanner.close();
+            connectionCache().remove(cacheKey);
+        }
+
+        verify(scan).project(new int[] {0, 1});
+        verify(scan).createBatchScanner(bucket);
+        verify(kvScanner).close();
+    }
+
+    @Test
+    public void testCountWithoutAnyRequiredFieldStillReadsOneColumnAndCountsTheRows() throws Exception {
+        TableBucket bucket = new TableBucket(1, 0);
+        LogScanner logScanner = mock(LogScanner.class);
+        when(logScanner.poll(any(Duration.class))).thenReturn(new ScanRecords(Collections.singletonMap(bucket,
+                List.of(new ScanRecord(0, 0, ChangeType.INSERT, GenericRow.of(7, BinaryString.fromString("seven"))),
+                        new ScanRecord(1, 0, ChangeType.INSERT, GenericRow.of(8, BinaryString.fromString("eight")))))));
+        Scan scan = mock(Scan.class);
+        when(scan.project(any(int[].class))).thenReturn(scan);
+        when(scan.createLogScanner()).thenReturn(logScanner);
+        Table table = primaryKeyTable(scan);
+        Connection connection = mock(Connection.class);
+        when(connection.getTable(TablePath.of("db", "table"))).thenReturn(table);
+        String runtimeConf = encode(new Configuration());
+        String cacheKey = "test-catalog-count:" + Integer.toHexString(runtimeConf.hashCode());
+        connectionCache().put(cacheKey, connection);
+        FlussSplitScanner scanner = new FlussSplitScanner(2,
+                params("", "", encodeSplit(new LogSplit(bucket, null, 0, 2)), runtimeConf, "test-catalog-count")) {
+            @Override
+            protected void appendData(int index, ColumnValue value) {
+                Assertions.fail("count(*) has no column to append");
+            }
+        };
+
+        try {
+            scanner.open();
+            Assertions.assertEquals(2, scanner.getNext());
+        } finally {
+            scanner.close();
+            connectionCache().remove(cacheKey);
+        }
+
+        verify(scan).project(new int[] {0});
+    }
+
+    @Test
+    public void testKvBatchSplitOfAPartitionIsScannedByItsBucket() throws Exception {
+        TableBucket bucket = new TableBucket(1, 1001L, 2);
+        BatchScanner kvScanner = mock(BatchScanner.class);
+        when(kvScanner.pollBatch(any(Duration.class)))
+                .thenReturn(CloseableIterator.wrap(List.<InternalRow>of(
+                        GenericRow.of(1, BinaryString.fromString("one")),
+                        GenericRow.of(2, BinaryString.fromString("two"))).iterator()))
+                .thenReturn(null);
+        Scan scan = mock(Scan.class);
+        when(scan.project(any(int[].class))).thenReturn(scan);
+        when(scan.createBatchScanner(bucket)).thenReturn(kvScanner);
+        Table table = primaryKeyTable(scan);
+
+        ConnectorScannerProxy scanner = FlussSplitScanner.createScanner(table, null,
+                new KvBatchSplit(bucket, "2026-07-01"), new int[] {0, 1});
+        List<String> rows = new ArrayList<>();
+        try {
+            scanner.open();
+            while (scanner.hasNext()) {
+                InternalRow row = scanner.getNext();
+                rows.add(row.getInt(0) + ":" + row.getString(1));
+            }
+        } finally {
+            scanner.close();
+        }
+
+        Assertions.assertEquals(List.of("1:one", "2:two"), rows);
+        verify(scan).project(new int[] {0, 1});
+        verify(scan).createBatchScanner(bucket);
+        verify(kvScanner).close();
+    }
+
+    @Test
+    public void testLakeAndLogSplitRequiresStoppingOffset() {
+        TableBucket bucket = new TableBucket(1, 0);
+        SourceSplitBase split = new LakeSnapshotAndFlussLogSplit(bucket, null, null, 3, -1);
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> FlussSplitScanner.createScanner(null, null, split, null));
+        Assertions.assertTrue(error.getMessage().contains("Stopping offset is required"), error.getMessage());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testLakeSnapshotSplitIsReadThroughTheProjectedLakeSource() {
+        LakeSource<LakeSplit> lakeSource = mock(LakeSource.class);
+        LakeSnapshotSplit split = new LakeSnapshotSplit(new TableBucket(1, 0), null, mock(LakeSplit.class), 0);
+
+        ConnectorScannerProxy scanner = FlussSplitScanner.createScanner(null, lakeSource, split, new int[] {1});
+
+        Assertions.assertTrue(scanner instanceof FlussBatchScanner);
+        verify(lakeSource).withProject(argThat(fields -> Arrays.deepEquals(new int[][] { {1} }, fields)));
+    }
+
+    @Test
+    public void testUnsupportedSplitTypeIsRejected() {
+        UnsupportedOperationException error = Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> FlussSplitScanner.createScanner(null, null, mock(SourceSplitBase.class), null));
+        Assertions.assertTrue(error.getMessage().contains("Unsupported split type"), error.getMessage());
+    }
+
+    @Test
+    public void testKvSnapshotSplitIsRejectedBecauseItWouldLoadRocksDbInTheBe() {
+        // KvSnapshotAndLogBatchScanner loads frocksdbjni in the BE process, which crashes the BE.
+        SourceSplitBase split = new HybridSnapshotLogSplit(new TableBucket(1, 0), null, 5L, 0, false, 3L, 4L, true);
+        UnsupportedOperationException error = Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> FlussSplitScanner.createScanner(null, null, split, new int[] {0}));
+        Assertions.assertTrue(error.getMessage().contains("HybridSnapshotLogSplit"), error.getMessage());
     }
 
     @Test
@@ -181,7 +343,7 @@ public class FlussSplitScannerTest {
         when(table.newScan()).thenReturn(scan);
         LakeSource<LakeSplit> lakeSource = mock(LakeSource.class);
         LakeSnapshotAndFlussLogSplit split = new LakeSnapshotAndFlussLogSplit(bucket, null, null, 3, 4);
-        FlussSnapshotAndLogScanner scanner = new FlussSnapshotAndLogScanner(table, lakeSource, split, new int[] {1});
+        ConnectorScannerProxy scanner = FlussSplitScanner.createScanner(table, lakeSource, split, new int[] {1});
         try {
             scanner.open();
         } finally {
@@ -194,38 +356,17 @@ public class FlussSplitScannerTest {
         verify(logScanner).close();
     }
 
-    @Test
-    public void testSnapshotAndLogRequiresStoppingOffset() {
-        LakeSnapshotAndFlussLogSplit split = new LakeSnapshotAndFlussLogSplit(
-                new TableBucket(1, 0), null, null, 3, -1);
-        FlussSnapshotAndLogScanner scanner = new FlussSnapshotAndLogScanner(null, null, split, null);
-        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class, scanner::open);
-        Assertions.assertTrue(error.getMessage().contains("Stopping offset is required"));
-    }
-
-    private static void assertSkipsEmptyBatch(
-            ConnectorScannerProxy scanner, BatchScanner batchScanner) throws Exception {
-        InternalRow row = GenericRow.of(7);
-        when(batchScanner.pollBatch(any(Duration.class)))
-                .thenReturn(CloseableIterator.emptyIterator())
-                .thenReturn(CloseableIterator.wrap(Collections.singletonList(row).iterator()))
-                .thenReturn(null);
-        setBatchScanner(scanner, batchScanner);
-
-        Assertions.assertTrue(scanner.hasNext());
-        Assertions.assertSame(row, scanner.getNext());
-        Assertions.assertFalse(scanner.hasNext());
-        scanner.close();
-
-        verify(batchScanner, times(3)).pollBatch(any(Duration.class));
-        verify(batchScanner).close();
-    }
-
-    private static void setBatchScanner(
-            ConnectorScannerProxy scanner, BatchScanner batchScanner) throws Exception {
-        Field field = scanner.getClass().getDeclaredField("batchScanner");
-        field.setAccessible(true);
-        field.set(scanner, batchScanner);
+    private static Table primaryKeyTable(Scan scan) {
+        Schema schema = Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column("name", DataTypes.STRING())
+                .primaryKey("id")
+                .build();
+        Table table = mock(Table.class);
+        when(table.getTableInfo()).thenReturn(TableInfo.of(TablePath.of("db", "table"), 1, 1,
+                TableDescriptor.builder().schema(schema).distributedBy(1).build(), null, 0, 0));
+        when(table.newScan()).thenReturn(scan);
+        return table;
     }
 
     @SuppressWarnings("unchecked")
@@ -253,7 +394,7 @@ public class FlussSplitScannerTest {
         return Base64.getUrlEncoder().encodeToString(InstantiationUtil.serializeObject(value));
     }
 
-    private static String encodeSplit(LogSplit split) throws IOException {
+    private static String encodeSplit(SourceSplitBase split) throws IOException {
         return Base64.getUrlEncoder().encodeToString(
                 new SourceSplitSerializer(null).serialize(split));
     }

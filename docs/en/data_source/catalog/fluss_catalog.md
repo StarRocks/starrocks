@@ -15,7 +15,12 @@ A Fluss catalog is an external catalog that enables you to query Apache Fluss ta
 
 ## Usage notes
 
-In the current version, Fluss catalogs support querying only Fluss tables that have DataLake enabled and use Apache Paimon as the lake storage.
+In the current version:
+
+- A plain query on a table with DataLake enabled and Apache Paimon as the lake storage reads the lake snapshot plus the Fluss log after it (a union read). If the table has no lake snapshot yet, it reads Fluss alone, as a table without DataLake does.
+- A plain query that reads Fluss alone reads the retained log of a log table, or the current rows of a primary-key table: the BE scans the live KV state of each bucket on the tablet server. Each bucket is read as of the moment its scan starts. A primary-key table whose lake storage is not Paimon is always read this way.
+- A plain query on a log table with DataLake enabled and a lake storage other than Paimon reads Fluss alone until the lake has its first snapshot. After that it fails, because a Fluss-only read would miss the rows in the lake. Use `$rt` to read the Fluss log after the lake snapshot.
+- `$lake` and `$rt` apply only to log tables with DataLake enabled. `$lake` and union reads need Paimon as the lake storage. `$rt` works with any lake storage and does not need a lake snapshot.
 
 ## Create a Fluss catalog
 
@@ -156,12 +161,12 @@ You can use one of the following syntaxes to view the schema of a Fluss table:
 3. Use [SELECT](../../sql-reference/sql-statements/table_bucket_part_index/SELECT/SELECT.md) to query a Fluss table:
 
    ```SQL
-   -- Union read: historical data in the lake and real-time data in Fluss.
+   -- Plain read: a union read of the lake and Fluss when the lake storage is Paimon and has a snapshot. Otherwise, see Usage notes.
    SELECT * FROM <table_name>;
 
    -- Lake read: historical data in the lake only.
    SELECT * FROM <table_name>$lake;
 
-   -- Real-time read: real-time data in Fluss only.
+   -- Real-time read: the Fluss log after the lake snapshot.
    SELECT * FROM <table_name>$rt;
    ```
