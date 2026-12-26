@@ -34,9 +34,11 @@
 
 package com.starrocks.load.routineload;
 
+import com.google.common.base.Defaults;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.google.common.reflect.Reflection;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.DdlException;
@@ -52,12 +54,25 @@ import com.starrocks.thrift.TResourceInfo;
 import mockit.Expectations;
 import mockit.Injectable;
 import mockit.Mocked;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.async.AsyncLoggerConfig;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 public class RoutineLoadSchedulerTest {
 
@@ -132,7 +147,6 @@ public class RoutineLoadSchedulerTest {
 
     @Test
     public void testEmptyTaskQueue(@Injectable RoutineLoadMgr routineLoadManager) throws InterruptedException {
-        RoutineLoadTaskScheduler routineLoadTaskScheduler = new RoutineLoadTaskScheduler(routineLoadManager);
         new Expectations() {
             {
                 routineLoadManager.getClusterIdleSlotNum();
@@ -140,7 +154,103 @@ public class RoutineLoadSchedulerTest {
                 times = 1;
             }
         };
-        routineLoadTaskScheduler.runAfterLeaseValid();
+
+        // Return the empty-queue timeout result without waiting. Assert outside the scheduler's catch blocks.
+        class EmptyTaskQueue extends LinkedBlockingQueue<RoutineLoadTaskInfo> {
+            private int polls;
+            private long timeout;
+            private TimeUnit unit;
+
+            @Override
+            public RoutineLoadTaskInfo poll(long timeout, TimeUnit unit) {
+                polls++;
+                this.timeout = timeout;
+                this.unit = unit;
+                return null;
+            }
+        }
+
+        EmptyTaskQueue queue = new EmptyTaskQueue();
+        List<String> dispatchCalls = new CopyOnWriteArrayList<>();
+        List<String> scheduledCalls = new CopyOnWriteArrayList<>();
+        ExecutorService dispatch = Reflection.newProxy(ExecutorService.class, (proxy, method, args) -> {
+            dispatchCalls.add(method.getName());
+            return Defaults.defaultValue(method.getReturnType());
+        });
+        ScheduledExecutorService scheduled = Reflection.newProxy(ScheduledExecutorService.class, (proxy, method, args) -> {
+            scheduledCalls.add(method.getName());
+            return Defaults.defaultValue(method.getReturnType());
+        });
+
+        // Both process and runAfterLeaseValid can log a failure and return. Observe the existing
+        // synchronous configuration directly so other loggers keep their runtime levels.
+        Logger logger = (Logger) LogManager.getLogger(RoutineLoadTaskScheduler.class);
+        LoggerConfig config = logger.get();
+        Assertions.assertEquals(Logger.class, logger.getClass(), "Capture requires a synchronous logger");
+        Assertions.assertFalse(config instanceof AsyncLoggerConfig);
+        Assertions.assertNull(logger.getContext().getConfiguration().getFilter());
+        Assertions.assertNull(config.getFilter());
+        Assertions.assertTrue(logger.isWarnEnabled());
+
+        Thread caller = Thread.currentThread();
+        List<Level> warnings = new ArrayList<>();
+        AbstractAppender capture = new AbstractAppender("emptyQueue-" + UUID.randomUUID(), null, null,
+                true, Property.EMPTY_ARRAY) {
+            @Override
+            public void append(LogEvent event) {
+                if (Thread.currentThread() == caller && logger.getName().equals(event.getLoggerName())
+                        && event.getLevel().isMoreSpecificThan(Level.WARN)) {
+                    warnings.add(event.getLevel());
+                }
+            }
+        };
+
+        RoutineLoadTaskScheduler routineLoadTaskScheduler = new RoutineLoadTaskScheduler(routineLoadManager);
+        ExecutorService threadPool = Deencapsulation.getField(routineLoadTaskScheduler, "threadPool");
+        try {
+            ScheduledExecutorService scheduledPool =
+                    Deencapsulation.getField(routineLoadTaskScheduler, "scheduledExecutorService");
+            try {
+                Deencapsulation.setField(routineLoadTaskScheduler, "needScheduleTasksQueue", queue);
+                Deencapsulation.setField(routineLoadTaskScheduler, "threadPool", dispatch);
+                Deencapsulation.setField(routineLoadTaskScheduler, "scheduledExecutorService", scheduled);
+                try {
+                    capture.start();
+                    config.addAppender(capture, Level.WARN, null);
+                    Assertions.assertTrue(capture.isStarted());
+                    Assertions.assertSame(capture, logger.get().getAppenders().get(capture.getName()));
+
+                    routineLoadTaskScheduler.runAfterLeaseValid();
+
+                    Assertions.assertSame(capture, logger.get().getAppenders().get(capture.getName()));
+                    Assertions.assertTrue(capture.isStarted());
+                    Assertions.assertTrue(logger.isWarnEnabled());
+                } finally {
+                    try {
+                        if (config.getAppenders().get(capture.getName()) == capture) {
+                            config.removeAppender(capture.getName());
+                        }
+                    } finally {
+                        capture.stop();
+                    }
+                }
+            } finally {
+                scheduledPool.shutdown();
+                Assertions.assertTrue(scheduledPool.awaitTermination(1, TimeUnit.SECONDS));
+            }
+        } finally {
+            threadPool.shutdown();
+            Assertions.assertTrue(threadPool.awaitTermination(1, TimeUnit.SECONDS));
+        }
+
+        Assertions.assertFalse(config.getAppenders().containsKey(capture.getName()));
+        Assertions.assertTrue(capture.isStopped());
+        Assertions.assertEquals(1, queue.polls);
+        Assertions.assertEquals(10L, queue.timeout);
+        Assertions.assertSame(TimeUnit.SECONDS, queue.unit);
+        Assertions.assertEquals(List.of(), dispatchCalls, "Unexpected threadPool calls");
+        Assertions.assertEquals(List.of(), scheduledCalls, "Unexpected scheduledExecutorService calls");
+        Assertions.assertEquals(List.of(), warnings, "Unexpected scheduler warnings or errors");
     }
 
     public void functionTest(@Mocked GlobalStateMgr globalStateMgr,
