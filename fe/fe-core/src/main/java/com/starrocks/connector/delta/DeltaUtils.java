@@ -23,12 +23,17 @@ import com.starrocks.common.ErrorReport;
 import com.starrocks.connector.ColumnTypeConverter;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.RemoteFileInputFormat;
+import com.starrocks.connector.metastore.MetastoreTable;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.type.StringType;
 import com.starrocks.type.Type;
 import com.starrocks.type.UnknownType;
+import io.delta.kernel.Table;
 import io.delta.kernel.data.ArrayValue;
 import io.delta.kernel.data.ColumnVector;
+import io.delta.kernel.defaults.engine.DefaultEngine;
+import io.delta.kernel.exceptions.TableNotFoundException;
 import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.internal.actions.Protocol;
@@ -37,6 +42,7 @@ import io.delta.kernel.internal.util.Preconditions;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -141,5 +147,47 @@ public class DeltaUtils {
         } else {
             throw new StarRocksConnectorException("Unexpected file format: " + format);
         }
+    }
+
+    public static DeltaLakeTable convertDeltaToSRTable(String catalog, String dbName, String tblName, String path,
+                                                       Configuration configuration, long createTime) {
+        DefaultEngine deltaEngine = DefaultEngine.create(configuration);
+
+        Table deltaTable = null;
+        SnapshotImpl snapshot = null;
+        try {
+            deltaTable = Table.forPath(deltaEngine, path);
+            snapshot = (SnapshotImpl) deltaTable.getLatestSnapshot(deltaEngine);
+        } catch (TableNotFoundException e) {
+            LOG.error("Failed to find Delta table for {}.{}.{}, {}", catalog, dbName, tblName, e.getMessage());
+            throw new SemanticException("Failed to find Delta table for " + catalog + "." + dbName + "." + tblName);
+        } catch (Exception e) {
+            LOG.error("Failed to get latest snapshot for {}.{}.{}, {}", catalog, dbName, tblName, e.getMessage());
+            throw new SemanticException("Failed to get latest snapshot for " + catalog + "." + dbName + "." + tblName);
+        }
+
+        StructType deltaSchema = snapshot.getSchema();
+        if (deltaSchema == null) {
+            throw new IllegalArgumentException(String.format("Unable to find Schema information in Delta log for " +
+                    "%s.%s.%s", catalog, dbName, tblName));
+        }
+
+        List<Column> fullSchema = Lists.newArrayList();
+        for (StructField field : deltaSchema.fields()) {
+            DataType dataType = field.getDataType();
+            Type type;
+            try {
+                type = ColumnTypeConverter.fromDeltaLakeType(dataType, "");
+            } catch (InternalError | Exception e) {
+                LOG.error("Failed to convert delta type {} on {}.{}.{}", dataType.toString(), catalog, dbName, tblName, e);
+                type = UnknownType.UNKNOWN_TYPE;
+            }
+            Column column = new Column(field.getName(), type, true);
+            fullSchema.add(column);
+        }
+        MetastoreTable metastoreTable = new MetastoreTable(dbName, tblName, path, createTime);
+        return new DeltaLakeTable(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalog, dbName, tblName,
+                fullSchema, loadPartitionColumnNames(snapshot), snapshot,
+                deltaEngine, metastoreTable);
     }
 }

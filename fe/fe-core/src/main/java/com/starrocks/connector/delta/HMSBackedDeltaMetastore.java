@@ -14,12 +14,12 @@
 
 package com.starrocks.connector.delta;
 
-import com.starrocks.connector.hive.IHiveMetastore;
+import com.starrocks.connector.metastore.IMetastore;
 import com.starrocks.connector.metastore.MetastoreTable;
 import org.apache.hadoop.conf.Configuration;
 
 public class HMSBackedDeltaMetastore extends DeltaLakeMetastore {
-    public HMSBackedDeltaMetastore(String catalogName, IHiveMetastore metastore, Configuration hdfsConfiguration,
+    public HMSBackedDeltaMetastore(String catalogName, IMetastore metastore, Configuration hdfsConfiguration,
                                    DeltaLakeCatalogProperties deltaLakeCatalogProperties) {
         super(catalogName, metastore, hdfsConfiguration, deltaLakeCatalogProperties);
     }

@@ -114,6 +114,7 @@ under the License.
         <httpclient5.version>5.6.4</httpclient5.version>
         <httpcore5.version>5.4.3</httpcore5.version>
         <luben.zstd.jni.version>1.6.0-1</luben.zstd.jni.version>
+        <databricks-sdk.version>0.195.0</databricks-sdk.version>
     </properties>
 
     <profiles>
@@ -614,6 +615,12 @@ under the License.
                 <groupId>org.apache.logging.log4j</groupId>
                 <artifactId>log4j-layout-template-json</artifactId>
                 <version>${log4j.version}</version>
+            </dependency>
+
+            <dependency>
+                <groupId>com.databricks</groupId>
+                <artifactId>databricks-sdk-java</artifactId>
+                <version>${databricks-sdk.version}</version>
             </dependency>
 
             <!-- https://mvnrepository.com/artifact/org.apache.logging.log4j/log4j-1.2-api -->

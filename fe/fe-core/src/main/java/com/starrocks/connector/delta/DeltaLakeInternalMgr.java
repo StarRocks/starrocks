@@ -14,6 +14,9 @@
 
 package com.starrocks.connector.delta;
 
+import com.databricks.sdk.WorkspaceClient;
+import com.databricks.sdk.core.DatabricksConfig;
+import com.databricks.sdk.service.catalog.CatalogInfo;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
@@ -25,6 +28,8 @@ import com.starrocks.connector.hive.CachingHiveMetastoreConf;
 import com.starrocks.connector.hive.HiveMetaClient;
 import com.starrocks.connector.hive.HiveMetastore;
 import com.starrocks.connector.hive.IHiveMetastore;
+import com.starrocks.connector.metastore.IMetastore;
+import com.starrocks.connector.uc.UnityCatalogMetastore;
 import com.starrocks.sql.analyzer.SemanticException;
 
 import java.util.List;
@@ -37,18 +42,24 @@ import static com.starrocks.connector.delta.DeltaLakeCatalogProperties.DELTA_LAK
 import static com.starrocks.connector.delta.DeltaLakeCatalogProperties.ENABLE_CACHE_LIST_NAMES;
 import static com.starrocks.connector.hive.HiveConnector.HIVE_METASTORE_TYPE;
 import static com.starrocks.connector.hive.HiveConnector.HIVE_METASTORE_URIS;
+import static com.starrocks.connector.uc.UnityCatalogMetastore.UC_CATALOG_NAME;
+import static com.starrocks.connector.uc.UnityCatalogMetastore.UC_HOST;
+import static com.starrocks.connector.uc.UnityCatalogMetastore.UC_TOKEN;
 
 public class DeltaLakeInternalMgr {
-    public static final List<String> SUPPORTED_METASTORE_TYPE = ImmutableList.of("hive", "glue", "dlf", "filesystem");
+    public static final List<String> SUPPORTED_METASTORE_TYPE = ImmutableList.of("hive", "glue", "dlf", "unity",
+            "filesystem");
     protected final String catalogName;
     protected final DeltaLakeCatalogProperties deltaLakeCatalogProperties;
     protected final HdfsEnvironment hdfsEnvironment;
     private final CachingHiveMetastoreConf hmsConf;
     private ExecutorService refreshHiveMetastoreExecutor;
     protected final MetastoreType metastoreType;
+    private final Map<String, String> properties;
 
     public DeltaLakeInternalMgr(String catalogName, Map<String, String> properties, HdfsEnvironment hdfsEnvironment) {
         this.catalogName = catalogName;
+        this.properties = properties;
         this.deltaLakeCatalogProperties = new DeltaLakeCatalogProperties(properties);
         this.hmsConf = new CachingHiveMetastoreConf(properties, "delta lake");
         this.hdfsEnvironment = hdfsEnvironment;
@@ -76,6 +87,9 @@ public class DeltaLakeInternalMgr {
         if (metastoreType == MetastoreType.FILESYSTEM) {
             return createFileBasedDeltaLakeMetastore();
         }
+        if (metastoreType == MetastoreType.UNITY) {
+            return createUnityCatalogBackedMetastore();
+        }
         return createHMSBackedDeltaLakeMetastore();
     }
 
@@ -86,6 +100,27 @@ public class DeltaLakeInternalMgr {
         HMSBackedDeltaMetastore hmsBackedDeltaMetastore = new HMSBackedDeltaMetastore(catalogName, hiveMetastore,
                 hdfsEnvironment.getConfiguration(), deltaLakeCatalogProperties);
         return wrapWithCatalogLevelCache(hmsBackedDeltaMetastore);
+    }
+
+    public IDeltaLakeMetastore createUnityCatalogBackedMetastore() {
+        if (!properties.containsKey(UC_HOST) || !properties.containsKey(UC_TOKEN)) {
+            throw new IllegalArgumentException("UC host and token must be set");
+        }
+        if (!properties.containsKey(UC_CATALOG_NAME)) {
+            throw new IllegalArgumentException("UC catalog name must be set");
+        }
+        String host = properties.get(UC_HOST);
+        String token = properties.get(UC_TOKEN);
+        String ucCatalogName = properties.get(UC_CATALOG_NAME);
+        DatabricksConfig cfg = new DatabricksConfig().setHost(host).setToken(token);
+        WorkspaceClient client = new WorkspaceClient(cfg);
+        CatalogInfo catalogInfo = client.catalogs().get(ucCatalogName);
+        if (catalogInfo == null) {
+            throw new IllegalArgumentException("UC catalog not found: " + ucCatalogName);
+        }
+        IMetastore ucMetastore = new UnityCatalogMetastore(catalogName, ucCatalogName, client);
+        return new HMSBackedDeltaMetastore(catalogName, ucMetastore,
+                hdfsEnvironment.getConfiguration(), deltaLakeCatalogProperties);
     }
 
     public IDeltaLakeMetastore createFileBasedDeltaLakeMetastore() {
