@@ -97,6 +97,7 @@ struct ParquetWriterOptions : FileWriterOptions {
     bool collect_column_statistics_by_name = false;
     ::parquet::ParquetVersion::type version = ::parquet::ParquetVersion::PARQUET_2_6;
     ::parquet::ParquetDataPageVersion data_page_version = ::parquet::ParquetDataPageVersion::V1;
+    std::optional<int64_t> max_rows_per_page;
 
     // Column-level dictionary encoding configuration
     // key: column name, value: whether to enable dictionary encoding
@@ -122,6 +123,7 @@ struct ParquetWriterOptions : FileWriterOptions {
     inline static std::string ROW_GROUP_SIZE_BYTES = "write.parquet.row-group-size-bytes";
     inline static std::string COMPRESSION_LEVEL = "write.parquet.compression-level";
     inline static std::string DATA_PAGE_VERSION = "write.parquet.page-version";
+    inline static std::string PAGE_ROW_LIMIT = "write.parquet.page-row-limit";
 };
 
 class ParquetFileWriter final : public FileWriter {
