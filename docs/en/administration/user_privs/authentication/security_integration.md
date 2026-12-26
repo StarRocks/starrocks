@@ -34,7 +34,7 @@ StarRocks does not offer connectivity checks when you create a security integrat
 #### Syntax
 
 ```SQL
-CREATE SECURITY INTEGRATION <security_integration_name> 
+CREATE SECURITY INTEGRATION [IF NOT EXISTS] <security_integration_name> 
 PROPERTIES (
     "type" = "authentication_ldap_simple",
     "authentication_ldap_simple_server_host" = "",
@@ -183,7 +183,7 @@ For more details, see the DN matching mechanism in [Authenticate User Groups](..
 #### Syntax
 
 ```SQL
-CREATE SECURITY INTEGRATION <security_integration_name> 
+CREATE SECURITY INTEGRATION [IF NOT EXISTS] <security_integration_name> 
 PROPERTIES (
     "type" = "authentication_jwt",
     "jwks_url" = "",
@@ -255,7 +255,7 @@ PROPERTIES (
 #### Syntax
 
 ```SQL
-CREATE SECURITY INTEGRATION <security_integration_name> 
+CREATE SECURITY INTEGRATION [IF NOT EXISTS] <security_integration_name> 
 PROPERTIES (
     "type" = "authentication_oauth2",
     "auth_server_url" = "",

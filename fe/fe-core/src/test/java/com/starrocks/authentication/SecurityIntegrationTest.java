@@ -22,7 +22,10 @@ import com.starrocks.mysql.MysqlCodec;
 import com.starrocks.mysql.MysqlProto;
 import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.persist.NoOpEditLog;
+import com.starrocks.persist.SecurityIntegrationPersistInfo;
+import com.starrocks.persist.WALApplier;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.DDLStmtExecutor;
 import com.starrocks.qe.ShowExecutor;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.server.GlobalStateMgr;
@@ -61,6 +64,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class SecurityIntegrationTest {
     private final MockTokenUtils mockTokenUtils = new MockTokenUtils();
@@ -109,6 +113,70 @@ public class SecurityIntegrationTest {
         Analyzer.analyze(parseAlter("\"authentication_ldap_simple_group_source\" = \"BOTH\""), ctx);
         // ... and an ALTER that does not mention the property is not affected by the check.
         Analyzer.analyze(parseAlter("\"authentication_ldap_simple_server_host\" = \"ldap.example.com\""), ctx);
+    }
+
+    /**
+     * CREATE SECURITY INTEGRATION IF NOT EXISTS must be accepted by the analyzer when the integration
+     * already exists, while the plain form must still be rejected.
+     */
+    @Test
+    public void testCreateIfNotExists() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("type", "authentication_ldap_simple");
+        authenticationMgr.replayCreateSecurityIntegration("ldap_si", properties);
+
+        String props = " ldap_si PROPERTIES(\"type\" = \"authentication_jwt\", \"jwks_url\" = \"jwks.json\", "
+                + "\"principal_field\" = \"sub\")";
+        CreateSecurityIntegrationStatement plain = (CreateSecurityIntegrationStatement) SqlParser.parseSingleStatement(
+                "CREATE SECURITY INTEGRATION" + props, ctx.getSessionVariable().getSqlMode());
+        Assertions.assertFalse(plain.isIfNotExists());
+        SemanticException e = Assertions.assertThrows(SemanticException.class, () -> Analyzer.analyze(plain, ctx));
+        Assertions.assertTrue(e.getMessage().contains("already exists"), e.getMessage());
+
+        CreateSecurityIntegrationStatement ifNotExists =
+                (CreateSecurityIntegrationStatement) SqlParser.parseSingleStatement(
+                        "CREATE SECURITY INTEGRATION IF NOT EXISTS" + props, ctx.getSessionVariable().getSqlMode());
+        Assertions.assertTrue(ifNotExists.isIfNotExists());
+        Analyzer.analyze(ifNotExists, ctx);
+    }
+
+    /**
+     * Runs CREATE SECURITY INTEGRATION through {@link DDLStmtExecutor}: IF NOT EXISTS on an existing integration
+     * succeeds without writing an edit log entry, while the plain form still fails.
+     */
+    @Test
+    public void testCreateIfNotExistsExecutor() throws Exception {
+        AtomicInteger logged = new AtomicInteger();
+        GlobalStateMgr.getCurrentState().setEditLog(new NoOpEditLog() {
+            @Override
+            public void logCreateSecurityIntegration(SecurityIntegrationPersistInfo info, WALApplier walApplier) {
+                logged.incrementAndGet();
+                walApplier.apply(info);
+            }
+        });
+        String props = " exec_si PROPERTIES(\"type\" = \"authentication_ldap_simple\", "
+                + "\"authentication_ldap_simple_server_host\" = \"127.0.0.1\", "
+                + "\"authentication_ldap_simple_server_port\" = \"389\")";
+
+        // The first IF NOT EXISTS creates the integration and logs once.
+        DDLStmtExecutor.execute(parseCreate("CREATE SECURITY INTEGRATION IF NOT EXISTS" + props), ctx);
+        Assertions.assertNotNull(authenticationMgr.getSecurityIntegration("exec_si"));
+        Assertions.assertEquals(1, logged.get());
+
+        // IF NOT EXISTS on an existing integration succeeds and writes no edit log entry.
+        DDLStmtExecutor.execute(parseCreate("CREATE SECURITY INTEGRATION IF NOT EXISTS" + props), ctx);
+        Assertions.assertEquals(1, logged.get());
+
+        // The plain form still fails, and writes nothing either.
+        Exception e = Assertions.assertThrows(Exception.class,
+                () -> DDLStmtExecutor.execute(parseCreate("CREATE SECURITY INTEGRATION" + props), ctx));
+        Assertions.assertTrue(e.getMessage().contains("already exists"), e.getMessage());
+        Assertions.assertEquals(1, logged.get());
+    }
+
+    private CreateSecurityIntegrationStatement parseCreate(String sql) {
+        return (CreateSecurityIntegrationStatement) SqlParser.parseSingleStatement(
+                sql, ctx.getSessionVariable().getSqlMode());
     }
 
     private AlterSecurityIntegrationStatement parseAlter(String setClause) {

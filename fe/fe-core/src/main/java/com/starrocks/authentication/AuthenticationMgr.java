@@ -96,6 +96,12 @@ public class AuthenticationMgr {
      */
     private final Object groupProviderDdlLock = new Object();
 
+    /**
+     * Serializes create/alter/drop of security integrations, so the existence check, the edit log write and the
+     * publish into {@link #nameToSecurityIntegrationMap} are atomic with respect to each other.
+     */
+    private final Object securityIntegrationLock = new Object();
+
     @SerializedName("sim")
     protected Map<String, SecurityIntegration> nameToSecurityIntegrationMap = new ConcurrentHashMap<>();
 
@@ -662,15 +668,35 @@ public class AuthenticationMgr {
 
     public void createSecurityIntegration(String name,
                                           Map<String, String> propertyMap) throws DdlException {
-        if (nameToSecurityIntegrationMap.containsKey(name)) {
-            throw new DdlException("security integration '" + name + "' already exists");
+        createSecurityIntegration(name, propertyMap, false);
+    }
+
+    /**
+     * Creates a security integration. The existence check, the edit log write and the publish happen under
+     * {@link #securityIntegrationLock}, so concurrent create/alter/drop statements are serialized.
+     *
+     * @return true if the integration was created, false if it already existed and {@code ifNotExists} is set
+     * (nothing is logged in that case)
+     */
+    public boolean createSecurityIntegration(String name, Map<String, String> propertyMap, boolean ifNotExists)
+            throws DdlException {
+        synchronized (securityIntegrationLock) {
+            if (nameToSecurityIntegrationMap.containsKey(name)) {
+                if (ifNotExists) {
+                    LOG.info("security integration '{}' already exists, skip creating", name);
+                    return false;
+                }
+                throw new DdlException("security integration '" + name + "' already exists");
+            }
+            SecurityIntegration securityIntegration =
+                    SecurityIntegrationFactory.createSecurityIntegration(name, propertyMap);
+            EditLog editLog = GlobalStateMgr.getCurrentState().getEditLog();
+            editLog.logCreateSecurityIntegration(new SecurityIntegrationPersistInfo(name, propertyMap), wal -> {
+                nameToSecurityIntegrationMap.put(name, securityIntegration);
+            });
+            LOG.info("finished to create security integration '{}'", securityIntegration.toString());
+            return true;
         }
-        SecurityIntegration securityIntegration = SecurityIntegrationFactory.createSecurityIntegration(name, propertyMap);
-        EditLog editLog = GlobalStateMgr.getCurrentState().getEditLog();
-        editLog.logCreateSecurityIntegration(new SecurityIntegrationPersistInfo(name, propertyMap), wal -> {
-            nameToSecurityIntegrationMap.put(name, securityIntegration);
-        });
-        LOG.info("finished to create security integration '{}'", securityIntegration.toString());
     }
 
     public void replayCreateSecurityIntegration(String name, Map<String, String> propertyMap) {
@@ -679,6 +705,12 @@ public class AuthenticationMgr {
     }
 
     public void alterSecurityIntegration(String name, Map<String, String> alterProps) throws DdlException {
+        synchronized (securityIntegrationLock) {
+            alterSecurityIntegrationNoLock(name, alterProps);
+        }
+    }
+
+    private void alterSecurityIntegrationNoLock(String name, Map<String, String> alterProps) throws DdlException {
         SecurityIntegration securityIntegration = nameToSecurityIntegrationMap.get(name);
         if (securityIntegration == null) {
             throw new DdlException("security integration '" + name + "' not found");
@@ -701,6 +733,12 @@ public class AuthenticationMgr {
 
 
     public void dropSecurityIntegration(String name) throws DdlException {
+        synchronized (securityIntegrationLock) {
+            dropSecurityIntegrationNoLock(name);
+        }
+    }
+
+    private void dropSecurityIntegrationNoLock(String name) throws DdlException {
         if (!nameToSecurityIntegrationMap.containsKey(name)) {
             throw new DdlException("security integration '" + name + "' not found");
         }
