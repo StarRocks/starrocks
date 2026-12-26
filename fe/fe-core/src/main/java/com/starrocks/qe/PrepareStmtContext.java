@@ -24,6 +24,8 @@ import com.starrocks.sql.plan.ExecPlan;
 
 public class PrepareStmtContext {
     private final PrepareStmt stmt;
+    // what the last EXECUTE analyzed. stmt stays for the parameters: a client sends their types only once
+    private PreparedQuery queryToExecute;
     private final ConnectContext connectContext;
     private ExecPlan execPlan;
     private boolean isCached = false;
@@ -31,13 +33,29 @@ public class PrepareStmtContext {
     private long tableId = -1;
 
     public PrepareStmtContext(PrepareStmt stmt, ConnectContext connectContext, ExecPlan execPlan) {
+        this(stmt, connectContext, execPlan, PreparedQuery.ParserSettings.of(connectContext.getSessionVariable()));
+    }
+
+    // to be created before the first analysis of the statement, see PreparedQuery
+    PrepareStmtContext(PrepareStmt stmt, ConnectContext connectContext, ExecPlan execPlan,
+                       PreparedQuery.ParserSettings parserSettings) {
         this.stmt = stmt;
+        this.queryToExecute = new PreparedQuery(stmt, parserSettings);
         this.connectContext = connectContext;
         this.execPlan = execPlan;
     }
 
     public PrepareStmt getStmt() {
         return stmt;
+    }
+
+    // the statement for one EXECUTE to analyze, free of what the analysis of the last one may have left in it
+    public PrepareStmt getStmtToExecute(ConnectContext session) {
+        if (!queryToExecute.canAnalyzeAgain(session)) {
+            reset();
+            queryToExecute = queryToExecute.parseAgain(session.getSessionVariable());
+        }
+        return queryToExecute.getStmt();
     }
 
     public ConnectContext getConnectContext() {
