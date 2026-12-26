@@ -81,9 +81,12 @@ public class SPMUpdateExprVisitor<C> implements AstVisitorExtendInterface<ParseN
         return stmt;
     }
 
+    // A relation returns itself, as the other relations do: in WITH w AS (...) (SELECT ...) the parenthesized query
+    // is the statement's top relation, and the callers take what this returns for a QueryRelation.
     @Override
     public ParseNode visitSubqueryRelation(SubqueryRelation stmt, C context) {
-        return visit(stmt.getQueryStatement());
+        visit(stmt.getQueryStatement());
+        return stmt;
     }
 
     @Override
