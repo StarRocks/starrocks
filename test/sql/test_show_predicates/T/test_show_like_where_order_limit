@@ -1,0 +1,26 @@
+-- name: test_show_like_where_order_limit
+-- Test Point:
+--   A SHOW with a WHERE is answered by a SELECT on information_schema. That SELECT used to be built
+--   from the WHERE alone: SHOW DATABASES / TABLES dropped the WHERE when a LIKE was also given, the
+--   other rewritten SHOWs (COLUMNS, VARIABLES) dropped the LIKE, and all of them dropped ORDER BY and
+--   LIMIT. Every clause must apply.
+create database db_${uuid0};
+use db_${uuid0};
+CREATE TABLE t_a (k INT, c1 INT, c2 INT, c3 INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+CREATE TABLE t_c (k INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+CREATE TABLE t_b (k INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+
+-- LIKE + WHERE: both filters apply
+SHOW TABLES LIKE 't_%' WHERE Tables_in_db_${uuid0} = 't_a';
+SHOW TABLES LIKE 'x%' WHERE Tables_in_db_${uuid0} = 't_a';
+SHOW COLUMNS FROM t_a LIKE 'zz' WHERE Field = 'k';
+SHOW COLUMNS FROM t_a LIKE 'K' WHERE `Null` = 'YES';
+function: print_query_columns("SHOW VARIABLES LIKE 'sql_mode' WHERE Value IS NOT NULL", "Variable_name")
+function: print_query_columns("SHOW VARIABLES LIKE 'sql_mode' WHERE Value IS NULL", "Variable_name")
+
+-- WHERE + ORDER BY + LIMIT
+SHOW TABLES WHERE Tables_in_db_${uuid0} LIKE 't_%' ORDER BY Tables_in_db_${uuid0} DESC LIMIT 1;
+SHOW TABLES WHERE Tables_in_db_${uuid0} LIKE 't_%' ORDER BY Tables_in_db_${uuid0} LIMIT 1, 1;
+SHOW COLUMNS FROM t_a WHERE Field LIKE 'c%' ORDER BY Field DESC LIMIT 2;
+
+drop database db_${uuid0};
