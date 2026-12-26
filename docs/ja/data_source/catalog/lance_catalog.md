@@ -80,6 +80,19 @@ SAS トークンと一時的な S3 認証情報は静的な Catalog 構成です
 
 自己結合を含め、同一クエリ内で同じテーブルを参照する場合は一貫したデータセットのバージョンを使用します。そのバージョンが利用できなくなると、クエリは失敗します。後続のクエリでは新しいバージョンを検出します。
 
+## STRUCT のフィールドのプルーニング
+
+`profile` が NULL を許容しない `STRUCT` で、複合型のプルーニングが有効な場合、次のクエリでは Lance に `profile.city` と `profile.age` のみを要求します。フィルターは StarRocks で評価します。
+
+```sql
+EXPLAIN VERBOSE
+SELECT p.profile.city
+FROM lance_data.datasets.profiles AS p
+WHERE p.profile.age >= 18;
+```
+
+スキャン計画の `Pruned type` で、オプティマイザーが保持したフィールドを確認できます。読み取り時のプルーニングは NULL を許容しない構造体の直下のフィールドが対象です。NULL と配列の境界を保持するため、NULL を許容する構造体、配列、および選択された複合型の子フィールドは全体を読み取ります。
+
 ## デプロイ
 
 Lance は**デフォルトで無効**です。サポート対象の Linux ホストで、Lance を有効にした FE と BE/CN パッケージをビルドしてデプロイしてください。

@@ -22,9 +22,11 @@ import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.lance.LanceApiConverter;
 import com.starrocks.connector.lance.LanceMetadata;
 import com.starrocks.planner.LanceScanNode;
+import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.TCloudType;
 import com.starrocks.thrift.TPlanNode;
+import com.starrocks.thrift.TStructField;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -76,8 +78,26 @@ public class LancePlanTest extends PlanTestBase {
         metadata.addTable("db1", table);
         metadata.addTable("db1", new LanceTable(20002, catalogName, "db1", "events",
                 columns, "s3://bucket/events", 0, metadata.getCloudConfiguration()));
+        metadata.addTable("db1", new LanceTable(20004, catalogName, "db1", "profiles",
+                List.of(new Column("profile", LanceApiConverter.parseType("struct<city:int32,zip:int32,age:int32>"),
+                        false)), "s3://bucket/profiles", 0, metadata.getCloudConfiguration()));
 
         metadataMgr.registerMockedMetadata(catalogName, metadata);
+    }
+
+    @Test
+    public void testStructProjectionKeepsPredicateFieldsAndWholeStructReferences() throws Exception {
+        String from = " FROM lance_catalog.db1.profiles p";
+        assertProfileFields("SELECT p.profile.city" + from, List.of("city"));
+        assertProfileFields("SELECT p.profile.city" + from + " WHERE p.profile.age > 18", List.of("city", "age"));
+        assertProfileFields("SELECT p.profile" + from, List.of("city", "zip", "age"));
+    }
+
+    private void assertProfileFields(String sql, List<String> expected) throws Exception {
+        SlotDescriptor slot = getExecPlan(sql).getScanNodes().get(0).getDesc().getSlots().get(0);
+        Assertions.assertFalse(slot.getIsNullable());
+        Assertions.assertEquals(expected, slot.toThrift().getSlotType().getTypes().get(0).getStruct_fields().stream()
+                .map(TStructField::getName).toList());
     }
 
     @Test

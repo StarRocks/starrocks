@@ -14,6 +14,7 @@
 
 #include "connector/lance/lance_native_reader.h"
 
+#include <arrow/array/array_nested.h>
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
 #include <arrow/record_batch.h>
@@ -47,6 +48,46 @@ Status lance_error_status(char* error) {
     sr_lance_free_error(error);
     return Status::IOError(message);
 }
+
+// The SDK flattens a projected path into a column with the path as its literal alias.
+// A nullable struct needs its own validity bitmap, which cannot be inferred from its children.
+bool project_struct_fields(const SlotDescriptor& slot) {
+    return !slot.is_nullable() && slot.type().type == TYPE_STRUCT && !slot.type().field_names.empty();
+}
+
+std::string path_segment(std::string_view name) {
+    if (name != "*" && name.find_first_of(".`") == std::string_view::npos) return std::string(name);
+    std::string quoted = "`";
+    for (char c : name) {
+        if (c == '`') quoted += '`';
+        quoted += c;
+    }
+    return quoted + '`';
+}
+
+StatusOr<std::shared_ptr<arrow::Array>> projected_column(const arrow::RecordBatch& batch, const SlotDescriptor& slot) {
+    const auto name = path_segment(slot.col_name());
+    if (!project_struct_fields(slot)) {
+        auto array = batch.GetColumnByName(name);
+        if (array == nullptr) return Status::InternalError("Missing projected Lance column: " + name);
+        return array;
+    }
+    // Restore the slot shape without copying any values or discarding child nulls. Arrays and
+    // deeper structs are requested as a unit so they retain their own offsets and validity.
+    const auto& fields = slot.type().field_names;
+    std::vector<std::shared_ptr<arrow::Array>> children;
+    children.reserve(fields.size());
+    for (const auto& field : fields) {
+        const auto path = name + "." + path_segment(field);
+        auto child = batch.GetColumnByName(path);
+        if (child == nullptr) return Status::InternalError("Missing projected Lance field: " + path);
+        children.emplace_back(std::move(child));
+    }
+    auto result = arrow::StructArray::Make(children, fields);
+    if (!result.ok()) return Status::DataQualityError("Invalid projected Lance struct: " + result.status().ToString());
+    return std::shared_ptr<arrow::Array>(std::move(result).ValueOrDie());
+}
+
 // Build the conversion plan in descriptor order. The struct converter reads arrays
 // by field name, while the generic plan builder pairs the source types positionally.
 StatusOr<std::shared_ptr<arrow::DataType>> project_lance_type(const std::shared_ptr<arrow::DataType>& source,
@@ -340,21 +381,32 @@ Status LanceNativeReader::open(RuntimeState* state, const TupleDescriptor* tuple
     _mem_tracker = state->instance_mem_tracker_ptr();
     _state = state;
     _max_chunk_size = state->chunk_size();
-    _init_read_fields();
-    if (_field_names.empty()) return Status::NotSupported("Lance scan requires a materialized slot");
     return _open_reader(uri, cloud);
 }
 
-void LanceNativeReader::_init_read_fields() {
-    _field_names.clear();
-    _field_names.reserve(_tuple->slots().size());
-    for (const auto* slot : _tuple->slots()) _field_names.emplace_back(slot->col_name());
+std::vector<std::string> LanceNativeReader::projection_columns(const TupleDescriptor* tuple) {
+    std::vector<std::string> columns;
+    columns.reserve(tuple->slots().size());
+    for (const auto* slot : tuple->slots()) {
+        // The FE slot type already includes all fields used by projections and residual predicates.
+        auto name = path_segment(slot->col_name());
+        if (project_struct_fields(*slot)) {
+            for (const auto& field : slot->type().field_names) {
+                columns.emplace_back(name + "." + path_segment(field));
+            }
+        } else {
+            columns.emplace_back(std::move(name));
+        }
+    }
+    return columns;
 }
 
 Status LanceNativeReader::_open_reader(const std::string& dataset_uri, const TCloudConfiguration& cloud) {
+    const auto names = projection_columns(_tuple);
+    if (names.empty()) return Status::NotSupported("Lance scan requires a materialized slot");
     std::vector<SrLanceString> fields;
-    fields.reserve(_field_names.size());
-    for (const auto& name : _field_names) fields.emplace_back(to_lance_string(name));
+    fields.reserve(names.size());
+    for (const auto& name : names) fields.emplace_back(to_lance_string(name));
     // StarRocks cloud properties are normalized into SDK storage options in Rust.
     std::vector<SrLanceStringPair> properties;
     for (const auto& [key, value] : cloud.cloud_properties)
@@ -439,9 +491,7 @@ Status LanceNativeReader::convert_batch(RuntimeState* state, const TupleDescript
     conv_ctx.report_error_message = [&](const std::string&, const std::string&, int64_t) { conversion_error = true; };
     std::vector<Expr*> cast_exprs;
     for (const auto* slot_desc : tuple->slots()) {
-        auto array = batch->GetColumnByName(std::string(slot_desc->col_name()));
-        if (array == nullptr)
-            return Status::InternalError("Missing projected Lance column: " + std::string(slot_desc->col_name()));
+        ASSIGN_OR_RETURN(auto array, projected_column(*batch, *slot_desc));
         if (!slot_desc->is_nullable() && array->null_count() != 0) {
             return Status::DataQualityError("Null in non-nullable Lance column: " + std::string(slot_desc->col_name()));
         }

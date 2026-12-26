@@ -80,6 +80,19 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 
 A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. Later queries discover fresh versions.
 
+## Project fields from a STRUCT
+
+If `profile` is a non-nullable `STRUCT`, this scan requests only `profile.city` and `profile.age` from Lance when complex type pruning is enabled. The filter still runs in StarRocks.
+
+```sql
+EXPLAIN VERBOSE
+SELECT p.profile.city
+FROM lance_data.datasets.profiles AS p
+WHERE p.profile.age >= 18;
+```
+
+Check `Pruned type` in the scan plan for fields retained by the optimizer. The reader requests direct children of a non-nullable struct. It reads nullable structs, arrays, and each selected complex child in full to preserve nulls and array boundaries.
+
 ## Deployment
 
 Lance is **disabled by default**. Build and deploy Lance-enabled FE and BE/CN packages on supported Linux hosts:

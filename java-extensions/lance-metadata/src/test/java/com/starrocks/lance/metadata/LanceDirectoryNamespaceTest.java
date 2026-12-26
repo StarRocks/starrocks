@@ -17,6 +17,9 @@ package com.starrocks.lance.metadata;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
@@ -25,7 +28,10 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.lance.Dataset;
+import org.lance.Fragment;
 import org.lance.WriteParams;
+import org.lance.ipc.ScanOptions;
+import org.lance.operation.Append;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -39,6 +45,40 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class LanceDirectoryNamespaceTest {
     @TempDir
     Path warehouse;
+
+    @Test
+    void scannerReturnsLiteralPathAliasesForStructProjections() throws Exception {
+        Schema schema = new Schema(List.of(
+                new Field("profile", FieldType.notNullable(ArrowType.Struct.INSTANCE), List.of(
+                        Field.nullable("city", ArrowType.Utf8.INSTANCE),
+                        Field.nullable("house.id", new ArrowType.Int(32, true)),
+                        Field.nullable("quote`d", new ArrowType.Int(64, true)),
+                        Field.nullable("unused", ArrowType.Utf8.INSTANCE)))));
+        List<String> paths = List.of("profile.city", "profile.`house.id`", "profile.`quote``d`");
+        String uri = warehouse.resolve("profiles.lance").toString();
+        try (RootAllocator allocator = new RootAllocator();
+                Dataset dataset = Dataset.create(allocator, uri, schema, new WriteParams.Builder().build());
+                VectorSchemaRoot batch = VectorSchemaRoot.create(schema, allocator)) {
+            batch.allocateNew();
+            StructVector profile = (StructVector) batch.getVector("profile");
+            profile.setIndexDefined(0);
+            profile.getChild("house.id", IntVector.class).set(0, 42);
+            batch.setRowCount(1);
+            var fragments = Fragment.write().datasetUri(uri).allocator(allocator).data(batch).execute();
+            var append = Append.builder().fragments(fragments).build();
+            try (var transaction = dataset.newTransactionBuilder().operation(append).build();
+                    Dataset appended = transaction.commit();
+                    var scan = appended.newScan(new ScanOptions.Builder().columns(paths).build());
+                    var reader = scan.scanBatches()) {
+                assertTrue(reader.loadNextBatch());
+                VectorSchemaRoot result = reader.getVectorSchemaRoot();
+                assertEquals(paths, result.getSchema().getFields().stream().map(Field::getName).toList());
+                assertTrue(result.getVector(0).isNull(0));
+                assertEquals(42, ((IntVector) result.getVector(1)).get(0));
+                assertTrue(result.getVector(2).isNull(0));
+            }
+        }
+    }
 
     @Test
     void discoverDatasetsAndReadSchemaWithoutRegistration() throws Exception {

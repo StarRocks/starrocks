@@ -17,6 +17,7 @@
 #include <lance_rs_ffi.h>
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "column/vectorized_fwd.h"
@@ -48,6 +49,7 @@ public:
     int64_t io_time_spent() const { return _io_time_ns; }
 
     // Used by the scan adapter and Arrow conversion tests; no load-style row rejection.
+    static std::vector<std::string> projection_columns(const TupleDescriptor* tuple);
     static Status convert_batch(RuntimeState* state, const TupleDescriptor* tuple,
                                 const std::shared_ptr<arrow::RecordBatch>& batch, ChunkPtr* chunk);
 
@@ -55,13 +57,11 @@ private:
     Status _open_reader(const std::string& dataset_uri, const TCloudConfiguration& cloud);
     Status _next_batch();
     Status _append_batch_to_read_chunk(ChunkPtr* chunk);
-    void _init_read_fields();
     bool _batch_is_exhausted() const;
     void _release_batch();
 
     RuntimeState* _state = nullptr;
     int _max_chunk_size = 0;
-    std::vector<std::string> _field_names;
     std::shared_ptr<MemTracker> _mem_tracker;
     int64_t _batch_bytes = 0;
     SrLanceReader* _reader = nullptr;
