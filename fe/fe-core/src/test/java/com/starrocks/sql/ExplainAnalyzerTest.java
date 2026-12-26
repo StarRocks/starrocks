@@ -23,6 +23,9 @@ import com.starrocks.planner.JoinNode;
 import com.starrocks.planner.ResultSink;
 import com.starrocks.planner.ScanNode;
 import com.starrocks.planner.SortNode;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.scheduler.QueryRuntimeProfile;
+import com.starrocks.qe.scheduler.dag.JobSpec;
 import com.starrocks.thrift.TUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,7 +34,10 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Field;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class ExplainAnalyzerTest {
     private RuntimeProfile mockProfile;
@@ -59,7 +65,7 @@ public class ExplainAnalyzerTest {
         RuntimeProfile executionProfile = new RuntimeProfile("Execution");
         executionProfile.addCounter("FrontendProfileMergeTime", RuntimeProfile.ROOT_COUNTER,
                 new Counter(TUnit.TIME_NS, null, 1000));
-        executionProfile.addCounter("QueryPeakMemoryUsage", RuntimeProfile.ROOT_COUNTER,
+        executionProfile.addCounter("QueryPeakMemoryUsagePerNode", RuntimeProfile.ROOT_COUNTER,
                 new Counter(TUnit.BYTES, null, 1024 * 1024));
         executionProfile.addCounter("QueryAllocatedMemoryUsage", RuntimeProfile.ROOT_COUNTER,
                 new Counter(TUnit.BYTES, null, 512 * 1024));
@@ -521,4 +527,48 @@ public class ExplainAnalyzerTest {
         assertTrue(result.contains("SortMergeTime: "), result);
     }
 
+    // The summary looks up, by name, counters that QueryRuntimeProfile writes when it merges the reports of the BEs.
+    // The execution profile comes from a real merge here, so that a name changed on one side only is noticed.
+    @Test
+    public void testSummaryOfMergedProfile() throws NoSuchFieldException, IllegalAccessException {
+        JobSpec jobSpec = mock(JobSpec.class);
+        when(jobSpec.isEnablePipeline()).thenReturn(true);
+        QueryRuntimeProfile runtimeProfile = new QueryRuntimeProfile(new ConnectContext(), jobSpec, false);
+        runtimeProfile.initFragmentProfiles(1);
+        RuntimeProfile fragment = runtimeProfile.getFragmentProfiles().get(0);
+        fragment.addChild(instanceProfile("inst-1", "10.0.0.1:9060", 1024 * 1024));
+        fragment.addChild(instanceProfile("inst-2", "10.0.0.1:9060", 3 * 1024 * 1024));
+        fragment.addChild(instanceProfile("inst-3", "10.0.0.2:9060", 2 * 1024 * 1024));
+
+        RuntimeProfile summary = mockProfile.getChild("Summary");
+        summary.addInfoString("StarRocks Version", "main");
+        summary.addInfoString(ProfileManager.TOTAL_TIME, "1s");
+        RuntimeProfile profile = new RuntimeProfile("Query");
+        profile.addChild(summary);
+        profile.addChild(mockProfile.getChild("Planner"));
+        profile.addChild(runtimeProfile.buildQueryProfile(true));
+
+        ProfilingExecPlan plan = new ProfilingExecPlan();
+        Field level = ProfilingExecPlan.class.getDeclaredField("profileLevel");
+        level.setAccessible(true);
+        level.setInt(plan, 1);
+
+        String result = ExplainAnalyzer.analyze(plan, profile, List.of(), false);
+
+        // the highest value of one node
+        assertTrue(result.contains("QueryPeakMemoryUsage: 3.000 MB,"), result);
+        // without the wall time this line is left out
+        assertTrue(result.contains("ExecutionTime: 20ms [Scan: 0ns (0.00%)"), result);
+        // a counter that is not found is printed as "?"
+        assertFalse(result.contains("?"), result);
+    }
+
+    private static RuntimeProfile instanceProfile(String instanceId, String address, long peakMemory) {
+        RuntimeProfile instance = new RuntimeProfile("Instance " + instanceId + " (host=" + address + ")");
+        instance.addInfoString("Address", address);
+        instance.addInfoString("InstanceId", instanceId);
+        instance.addCounter("QueryPeakMemoryUsage", TUnit.BYTES, null).setValue(peakMemory);
+        instance.addCounter("QueryExecutionWallTime", TUnit.TIME_NS, null).setValue(20_000_000L);
+        return instance;
+    }
 }
