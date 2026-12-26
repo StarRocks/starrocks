@@ -109,6 +109,12 @@ public class JDBCMetadataConnectionPoolTest {
         return rs;
     }
 
+    private MockResultSet createCatalogsResultSet() {
+        MockResultSet rs = new MockResultSet("catalogs");
+        rs.addColumn("TABLE_CAT", Collections.singletonList("information_schema"));
+        return rs;
+    }
+
     @FunctionalInterface
     private interface ColumnResultSupplier {
         ResultSet get(String dbName, String tblName) throws SQLException;
@@ -134,6 +140,8 @@ public class JDBCMetadataConnectionPoolTest {
                         new Class<?>[] {DatabaseMetaData.class},
                         (proxy, method, args) -> {
                             switch (method.getName()) {
+                                case "getCatalogs":
+                                    return createCatalogsResultSet();
                                 case "getTables":
                                     return createPartitionInfoTablesResultSet();
                                 case "getColumns":
