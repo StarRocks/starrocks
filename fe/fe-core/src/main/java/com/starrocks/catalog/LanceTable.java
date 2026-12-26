@@ -14,6 +14,8 @@
 
 package com.starrocks.catalog;
 
+import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
 import com.starrocks.thrift.TCloudConfiguration;
@@ -21,13 +23,24 @@ import com.starrocks.thrift.TLanceTable;
 import com.starrocks.thrift.TTableDescriptor;
 import com.starrocks.thrift.TTableType;
 
+import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.List;
+import java.util.OptionalLong;
+import java.util.Set;
+import java.util.UUID;
 
 public class LanceTable extends Table {
 
     private final String uri;
 
     private final long datasetVersion;
+
+    // A missing list denotes a legacy metadata reader. An empty list denotes a known empty manifest.
+    private final List<Long> fragmentIds;
+    // Aligned with fragmentIds from the same manifest. Missing counts never imply zero rows.
+    private final List<Long> fragmentRowCounts;
+    private final OptionalLong liveRows;
 
     private final String catalogName;
 
@@ -54,7 +67,35 @@ public class LanceTable extends Table {
 
     public LanceTable(long id, String catalogName, String dbName, String name, List<Column> schema, String uri,
                       long datasetVersion, CloudConfiguration cloudConfiguration) {
+        this(id, catalogName, dbName, name, schema, uri, datasetVersion, cloudConfiguration, null);
+    }
+
+    public LanceTable(long id, String catalogName, String dbName, String name, List<Column> schema, String uri,
+                      long datasetVersion, CloudConfiguration cloudConfiguration, List<Long> fragmentIds) {
+        this(id, catalogName, dbName, name, schema, uri, datasetVersion, cloudConfiguration, fragmentIds, null);
+    }
+
+    public LanceTable(long id, String catalogName, String dbName, String name, List<Column> schema, String uri,
+                      long datasetVersion, CloudConfiguration cloudConfiguration, List<Long> fragmentIds,
+                      List<Long> fragmentRowCounts) {
         super(id, name, TableType.LANCE, schema);
+        if (fragmentIds != null) {
+            if (datasetVersion <= 0) {
+                throw new StarRocksConnectorException("Lance fragments require a pinned dataset version");
+            }
+            Set<Long> seen = new HashSet<>();
+            for (Long fragmentId : fragmentIds) {
+                if (fragmentId == null || fragmentId < 0 || !seen.add(fragmentId)) {
+                    throw new StarRocksConnectorException("Invalid or duplicate Lance fragment ID");
+                }
+            }
+        }
+        this.fragmentIds = fragmentIds == null ? null : List.copyOf(fragmentIds);
+        if (fragmentRowCounts != null && (fragmentIds == null || fragmentRowCounts.size() != fragmentIds.size())) {
+            throw new StarRocksConnectorException("Mismatched Lance fragment row counts");
+        }
+        this.fragmentRowCounts = fragmentRowCounts == null ? List.of() : List.copyOf(fragmentRowCounts);
+        this.liveRows = countRows();
         this.cloudConfiguration = new TCloudConfiguration();
         cloudConfiguration.toThrift(this.cloudConfiguration);
         this.datasetVersion = datasetVersion;
@@ -90,6 +131,47 @@ public class LanceTable extends Table {
         return datasetVersion;
     }
 
+    public boolean hasFragmentMetadata() {
+        return fragmentIds != null;
+    }
+
+    public List<Long> getFragmentIds() {
+        return fragmentIds == null ? List.of() : fragmentIds;
+    }
+
+    private OptionalLong countRows() {
+        if (fragmentIds == null || fragmentRowCounts.size() != fragmentIds.size()) {
+            return OptionalLong.empty();
+        }
+        long total = 0;
+        for (long rows : fragmentRowCounts) {
+            if (rows < 0 || rows > Long.MAX_VALUE - total) {
+                return OptionalLong.empty();
+            }
+            total += rows;
+        }
+        return OptionalLong.of(total);
+    }
+
+    public OptionalLong getLiveRows() {
+        return liveRows;
+    }
+
+    public List<Long> getFragmentRowCounts() {
+        return fragmentRowCounts;
+    }
+
+    @Override
+    public String getUUID() {
+        if (catalogName == null || getCatalogDBName().isEmpty() || uri == null) {
+            return super.getUUID();
+        }
+        // Connector IDs change on every query. Key ANALYZE by the logical table and its location,
+        // so a new version can reuse column statistics without putting the URI into statistics SQL.
+        String locationId = UUID.nameUUIDFromBytes(uri.getBytes(StandardCharsets.UTF_8)).toString();
+        return StatisticsUtils.buildEncodedTableUUID(catalogName, dbName, getName(), locationId);
+    }
+
     @Override
     public String getTableLocation() {
         return getUri();
@@ -98,6 +180,21 @@ public class LanceTable extends Table {
     @Override
     public boolean isSupported() {
         return true;
+    }
+
+    @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    @Override
+    public List<Column> getPartitionColumns() {
+        return List.of();
+    }
+
+    @Override
+    public List<String> getPartitionColumnNames() {
+        return List.of();
     }
 
     @Override

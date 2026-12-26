@@ -24,6 +24,7 @@ import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -69,8 +70,14 @@ public final class LanceDirectoryNamespace {
                     .readOptions(new ReadOptions.Builder().setStorageOptions(storage).build()).build()) {
                 // Namespace JSON types omit details such as decimal precision. Read the persisted schema instead.
                 // getLanceSchema does not allocate Arrow C Data buffers in the FE.
-                return JSON.writeValueAsString(Map.of("location", response.getLocation(), "version", dataset.version(), "schema",
-                        JSON.readTree(dataset.getLanceSchema().asArrowSchema().toJson())));
+                // Read IDs from the same manifest as the schema, without opening fragment files.
+                // The SDK exposes unsigned fragment IDs in a Java int array.
+                var fragments = dataset.getFragmentStatistics();
+                long[] fragmentIds = Arrays.stream(fragments.getIds())
+                        .mapToLong(Integer::toUnsignedLong).toArray();
+                return JSON.writeValueAsString(Map.of("location", response.getLocation(), "version", dataset.version(),
+                        "schema", JSON.readTree(dataset.getLanceSchema().asArrowSchema().toJson()),
+                        "fragmentIds", fragmentIds, "fragmentRowCounts", fragments.getRowCounts()));
             }
         }
     }
