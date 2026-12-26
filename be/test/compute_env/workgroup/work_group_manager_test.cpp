@@ -20,7 +20,7 @@
 #include <future>
 #include <limits>
 #include <optional>
-#include <thread>
+#include <shared_mutex>
 
 #include "base/metrics.h"
 #include "base/testutil/assert.h"
@@ -382,55 +382,22 @@ PARALLEL_TEST(WorkGroupManagerTest, test_if_unused_memory_pools_are_cleaned_up) 
 }
 
 namespace {
-// Runs MetricRegistry::trigger_hook() in a thread and keeps this thread in a hook until release() is called.
-// During this time, the thread holds the hooks lock of the registry, as the metrics collector does while it runs the
-// hooks.
-class BlockedMetricsCollector {
-public:
-    explicit BlockedMetricsCollector(MetricRegistry* registry) : _registry(registry) {
-        _registry->register_hook(kHookName, [this] {
-            _in_hook.set_value();
-            _released_future.wait();
-        });
-        auto in_hook = _in_hook.get_future();
-        _thread = std::thread([this] { _registry->trigger_hook(); });
-        in_hook.wait();
-    }
-
-    ~BlockedMetricsCollector() { release(); }
-
-    void release() {
-        if (_thread.joinable()) {
-            _released.set_value();
-            _thread.join();
-            _registry->deregister_hook(kHookName);
-        }
-    }
-
-private:
-    // This name sorts before the hook names of WorkGroupManager, thus the registry runs this hook first.
-    static constexpr const char* kHookName = "blocked_metrics_collector_hook";
-
-    MetricRegistry* _registry;
-    std::promise<void> _in_hook;
-    std::promise<void> _released;
-    std::future<void> _released_future = _released.get_future();
-    std::thread _thread;
-};
-
 // The metrics collector holds the hooks lock of the registry while it runs work_group_metrics_hook, and this hook
 // takes WorkGroupManager::_mutex. Thus add_workgroup() must not wait for the hooks lock while it holds _mutex.
 // Otherwise the two threads wait for each other.
+//
+// This test holds the hooks lock directly, as the collector does. It does not run the hooks, so that a failure cannot
+// become a deadlock in the test itself.
 void check_add_workgroup_does_not_wait_for_metrics_hooks(const TWorkGroup& twg) {
     MetricRegistry registry("test");
     PipelineExecutorSetConfig config{10, 1, 1, 1, CpuUtil::CpuIds{}, false, false, nullptr};
     WorkGroupManager manager(config, &registry, make_fake_driver_queue_factory(), unused_driver_executor_factory());
 
-    BlockedMetricsCollector collector(&registry);
+    std::shared_lock hooks_lock(registry._hooks_mutex);
     auto added = std::async(std::launch::async, [&] { manager.add_workgroup(std::make_shared<WorkGroup>(twg)); });
     const auto status = added.wait_for(std::chrono::seconds(10));
-    // Release the collector before the assertion, so that a failure does not block the test.
-    collector.release();
+    // Release the lock before the assertion, so that add_workgroup() can complete after a failure.
+    hooks_lock.unlock();
     added.wait();
     EXPECT_EQ(std::future_status::ready, status) << "add_workgroup() waited for the hooks lock of the registry";
 
