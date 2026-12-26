@@ -34,6 +34,7 @@ import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.UserVariable;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
 import com.starrocks.sql.ast.expression.Expr;
@@ -50,6 +51,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TAIProvider;
 import com.starrocks.thrift.TExplainLevel;
@@ -772,6 +774,27 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
     }
 
     @Test
+    public void testHintedUserVariableKeepsThePlanOutOfTheCache() throws Exception {
+        PreparedQuery prepared = prepare("select /*+ SET_USER_VARIABLE(@pq = 7) */ @pq, v from pq_dup3 "
+                + "where k1 = ? and k2 = ? and k3 = ?");
+        try {
+            // EXECUTE computes the hint and sets the variable before it plans.
+            setUserVariable("pq", intLit(7));
+            execute(prepared, intLit(1), intLit(2), intLit(3));
+            setUserVariable("pq", intLit(8));
+            ExecPlan second = execute(prepared, intLit(4), intLit(5), intLit(6));
+
+            Assertions.assertAll(
+                    () -> Assertions.assertFalse(prepared.context().isCached()),
+                    () -> Assertions.assertTrue(planConstants(second).contains("8"),
+                            "hinted variable stuck at its first value: " + planConstants(second)),
+                    () -> Assertions.assertEquals(Map.of("k1", "4", "k2", "5", "k3", "6"), scanBindings(second)));
+        } finally {
+            connectContext.getUserVariables().remove("pq");
+        }
+    }
+
+    @Test
     public void testRepeatedEqualityOnOneColumnIsNotAPointQuery() throws Exception {
         PreparedQuery prepared = prepare("select v from pq_dup3 where k1 = ? and k1 = ? and k2 = ? and k3 = ?");
         execute(prepared, List.of(intLit(1), intLit(1), intLit(2), intLit(3)));
@@ -896,6 +919,12 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
         Analyzer.analyze(executeStmt, connectContext);
         StatementBase assigned = prepared.statement().assignValues(params);
         return PrepareStmtPlanner.plan(executeStmt, assigned, connectContext);
+    }
+
+    private static void setUserVariable(String name, Expr value) {
+        UserVariable variable = new UserVariable(name, value, true, NodePosition.ZERO);
+        variable.setEvaluatedExpression(value);
+        connectContext.getUserVariables().put(name, variable);
     }
 
     private static IntLiteral bigint(long value) {

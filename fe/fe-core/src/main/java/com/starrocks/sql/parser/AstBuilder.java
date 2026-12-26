@@ -9791,6 +9791,11 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         StatementBase statement = null;
         if (context.prepareSql().statement() != null) {
             statement = (StatementBase) visitStatement(context.prepareSql().statement());
+            // PREPARE analyzes the statement with the hints that visitSingleStatement() gives to the PrepareStmt.
+            // EXECUTE runs the statement without that wrapper, so the statement needs them as well.
+            if (MapUtils.isNotEmpty(hintMap)) {
+                statement.setAllQueryScopeHints(extractQueryScopeHintNode());
+            }
             return new PrepareStmt(stmtName, statement, parameters);
         } else if (context.prepareSql().SINGLE_QUOTED_TEXT() != null) {
             String sql = context.prepareSql().SINGLE_QUOTED_TEXT().getText();

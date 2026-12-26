@@ -1722,6 +1722,10 @@ public class ExpressionAnalyzer {
 
         @Override
         public Void visitAnalyticExpr(AnalyticExpr node, Scope context) {
+            // Planning replaces an argument by its cast copy in the function call only, not in the children of this node.
+            // EXECUTE analyzes the same statement again, and the copy of a user variable needs its current value.
+            node.getFnCall().getChildren().stream().filter(UserVariableExpr.class::isInstance)
+                    .forEach(e -> visit(e, context));
             visit(node.getFnCall(), context);
             node.setType(node.getFnCall().getType());
             if (node.getWindow() != null) {
