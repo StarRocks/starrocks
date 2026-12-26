@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/coding.h"
 #include "base/hash/hash_util.hpp"
 #include "base/testutil/assert.h"
 #include "base/uid_util.h"
@@ -38,8 +39,11 @@
 #include "column/column_visitor_adapter.h"
 #include "column/const_column.h"
 #include "column/container_resource.h"
+#include "column/json_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
+#include "column/object_column.h"
+#include "column/serde/column_array_serde.h"
 #include "column/sorting/sorting.h"
 #include "column/struct_column.h"
 #include "column/vectorized_fwd.h"
@@ -1523,6 +1527,162 @@ TEST_F(SpillTest, aligned_buffer) {
     buffer.resize(1);
     ASSERT_EQ(buffer.data()[0], '@');
     ASSERT_TRUE(is_aligned(buffer.data(), 4096));
+}
+
+// Regression test: ColumnarSerde::deserialize must reject an attachment smaller than
+// columns.size() * sizeof(uint32_t) instead of advancing read_cursor past end and
+// triggering signed-to-unsigned wraparound OOB reads in check_remaining_size().
+TEST_F(SpillTest, columnar_serde_rejects_truncated_attachment) {
+    constexpr size_t kNumCols = 8;
+    spill::SpilledOptions opts;
+    opts.mem_table_pool_size = 1;
+    opts.spill_type = spill::SpillFormaterType::SPILL_BY_COLUMN;
+    opts.block_manager = dummy_block_mgr.get();
+
+    auto schema_chunk = std::make_shared<Chunk>();
+    for (size_t i = 0; i < kNumCols; ++i) {
+        schema_chunk->append_column(Int32Column::create(), static_cast<SlotId>(i));
+    }
+
+    auto spiller = spill::make_spilled_factory()->create(opts);
+    spiller->set_metrics(metrics);
+    ASSERT_OK(spiller->prepare(&dummy_rt_st));
+    spiller->_chunk_builder.chunk_schema()->set_schema(schema_chunk);
+    ASSERT_OK(spiller->serde()->prepare());
+
+    // Craft a block whose header claims magic=0xface and attachment_size=20 (< 8 * 4 = 32).
+    // 20 bytes exceeds std::string SSO so the payload is heap-allocated and ASAN catches OOB reads.
+    constexpr size_t kTruncatedAttachmentSize = 20;
+    std::string raw(12 + kTruncatedAttachmentSize, '\0');
+    encode_fixed32_le(reinterpret_cast<uint8_t*>(raw.data()), 0xface);
+    encode_fixed64_le(reinterpret_cast<uint8_t*>(raw.data() + 4), kTruncatedAttachmentSize);
+
+    spill::AcquireBlockOptions block_opts;
+    block_opts.query_id = dummy_rt_st.query_id();
+    block_opts.fragment_instance_id = dummy_rt_st.fragment_instance_id();
+    block_opts.plan_node_id = 1;
+    block_opts.name = "serde_bounds";
+    block_opts.block_size = raw.size();
+    ASSIGN_OR_ABORT(auto block, dummy_block_mgr->acquire_block(block_opts));
+    ASSERT_OK(block->append({Slice(raw)}));
+    ASSERT_OK(block->flush());
+    ASSERT_OK(dummy_block_mgr->release_block(block));
+
+    spill::BlockReaderOptions reader_opts;
+    reader_opts.read_io_timer = metrics.local_read_io_timer;
+    reader_opts.read_io_count = metrics.local_read_io_count;
+    reader_opts.read_io_bytes = metrics.local_restore_bytes;
+    auto reader = block->get_reader(reader_opts);
+    spill::SerdeContext serde_ctx;
+    auto res = spiller->serde()->deserialize(serde_ctx, reader.get());
+    ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+}
+
+// Regression test: check_remaining_size must handle current > end, and ObjectColumnSerde /
+// JsonColumnSerde must validate both object counts and per-object serialized_size before reading.
+TEST_F(SpillTest, column_array_serde_rejects_truncated_object_and_json) {
+    // 1. current > end must fail cleanly without unsigned wraparound.
+    {
+        uint8_t buf[8] = {};
+        auto col = Int32Column::create();
+        auto res = serde::ColumnArraySerde::deserialize(buf + 8, buf, col.get());
+        ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+    }
+
+    // 2. ObjectColumnSerde (BitmapColumn): huge num_objects and truncated serialized_size.
+    {
+        uint8_t huge_cnt[4];
+        encode_fixed32_le(huge_cnt, 1000000);
+        auto col = BitmapColumn::create();
+        auto res = serde::ColumnArraySerde::deserialize(huge_cnt, huge_cnt + sizeof(huge_cnt), col.get());
+        ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+
+        uint8_t trunc_payload[16] = {};
+        encode_fixed32_le(trunc_payload, 1);
+        encode_fixed64_le(trunc_payload + 4, 1024);
+        res = serde::ColumnArraySerde::deserialize(trunc_payload, trunc_payload + sizeof(trunc_payload), col.get());
+        ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+    }
+
+    // 3. JsonColumnSerde: huge num_objects and truncated serialized_size.
+    {
+        uint8_t huge_cnt[8];
+        encode_fixed32_le(huge_cnt, 1);
+        encode_fixed32_le(huge_cnt + 4, 1000000);
+        auto col = JsonColumn::create();
+        auto res = serde::ColumnArraySerde::deserialize(huge_cnt, huge_cnt + sizeof(huge_cnt), col.get());
+        ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+
+        uint8_t trunc_payload[20] = {};
+        encode_fixed32_le(trunc_payload, 1);
+        encode_fixed32_le(trunc_payload + 4, 1);
+        encode_fixed64_le(trunc_payload + 8, 1024);
+        res = serde::ColumnArraySerde::deserialize(trunc_payload, trunc_payload + sizeof(trunc_payload), col.get());
+        ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+    }
+}
+
+namespace {
+class SinkOnlyOutputStream final : public spill::SpillOutputDataStream {
+public:
+    Status append(RuntimeState* state, const std::vector<Slice>& data, size_t total_write_size,
+                  size_t write_num_rows) override {
+        return Status::OK();
+    }
+    Status flush() override { return Status::OK(); }
+    bool is_remote() const override { return false; }
+};
+} // namespace
+
+// Regression test: concurrent ColumnarSerde::serialize() calls across threads with adaptive
+// encode_level=7 must take a locked encode_levels snapshot for both sizing and serialization.
+TEST_F(SpillTest, columnar_serde_concurrent_serialize_is_race_free) {
+    constexpr size_t kNumCols = 4;
+    spill::SpilledOptions opts;
+    opts.mem_table_pool_size = 1;
+    opts.encode_level = 7;
+    opts.spill_type = spill::SpillFormaterType::SPILL_BY_COLUMN;
+    opts.block_manager = dummy_block_mgr.get();
+
+    auto chunk = std::make_shared<Chunk>();
+    for (size_t c = 0; c < kNumCols; ++c) {
+        auto col = Int32Column::create();
+        for (int32_t r = 0; r < 256; ++r) {
+            col->append(static_cast<int32_t>((r * 2654435761u) ^ (c * 97u)));
+        }
+        chunk->append_column(std::move(col), static_cast<SlotId>(c));
+    }
+
+    auto spiller = spill::make_spilled_factory()->create(opts);
+    spiller->set_metrics(metrics);
+    ASSERT_OK(spiller->prepare(&dummy_rt_st));
+    spiller->_chunk_builder.chunk_schema()->set_schema(chunk);
+    ASSERT_OK(spiller->serde()->prepare());
+
+    constexpr int kThreads = 4;
+    constexpr int kIters = 128;
+    std::vector<std::thread> threads;
+    std::vector<Status> results(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            spill::SerdeContext ctx;
+            auto output = std::make_shared<SinkOnlyOutputStream>();
+            for (int i = 0; i < kIters; ++i) {
+                auto st = spiller->serde()->serialize(&dummy_rt_st, ctx, chunk, output, false);
+                if (!st.ok()) {
+                    results[t] = st;
+                    return;
+                }
+            }
+            results[t] = Status::OK();
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    for (int t = 0; t < kThreads; ++t) {
+        ASSERT_OK(results[t]);
+    }
 }
 
 // Rejects exactly the O_DIRECT opens and forwards everything else, so the container's
