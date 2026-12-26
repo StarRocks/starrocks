@@ -35,9 +35,9 @@ public class OdpsColumnValue implements ColumnValue {
     private final Object fieldData;
     private final TypeInfo dataType;
 
-    private final String timezone;
+    private final ZoneId timezone;
 
-    public OdpsColumnValue(Object fieldData, TypeInfo dataType, String timeZone) {
+    public OdpsColumnValue(Object fieldData, TypeInfo dataType, ZoneId timeZone) {
         this.fieldData = fieldData;
         this.dataType = dataType;
         this.timezone = timeZone;
@@ -131,6 +131,6 @@ public class OdpsColumnValue implements ColumnValue {
     @Override
     public LocalDateTime getDateTime(ColumnType.TypeValue type) {
         Instant ts = (Instant) fieldData;
-        return LocalDateTime.ofInstant(ts, ZoneId.systemDefault());
+        return LocalDateTime.ofInstant(ts, timezone);
     }
 }

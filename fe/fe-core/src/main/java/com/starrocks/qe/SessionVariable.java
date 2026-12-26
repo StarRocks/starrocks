@@ -872,6 +872,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_FILE_METACACHE = "enable_file_metacache";
     public static final String ENABLE_FILE_PAGECACHE = "enable_file_pagecache";
     public static final String HUDI_MOR_FORCE_JNI_READER = "hudi_mor_force_jni_reader";
+    public static final String ENABLE_ODPS_JNI_READER = "enable_odps_jni_reader";
+    public static final String ENABLE_ODPS_DICT_ENCODING = "enable_odps_dict_encoding";
     public static final String PAIMON_FORCE_JNI_READER = "paimon_force_jni_reader";
     public static final String PAIMON_GLOBAL_INDEX_MODE = "paimon_global_index_mode";
     public static final String PAIMON_READER_MODE = "paimon_reader_mode";
@@ -3189,6 +3191,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = HUDI_MOR_FORCE_JNI_READER)
     private boolean hudiMORForceJNIReader = false;
 
+    @VariableMgr.VarAttr(name = ENABLE_ODPS_JNI_READER)
+    private boolean enableOdpsJniReader = false;
+
+    @VariableMgr.VarAttr(name = ENABLE_ODPS_DICT_ENCODING)
+    private boolean enableOdpsDictEncoding = true;
+
     @VariableMgr.VarAttr(name = PAIMON_FORCE_JNI_READER)
     private boolean paimonForceJNIReader = false;
 
@@ -4215,6 +4223,18 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setPaimonGlobalIndexMode(String mode) {
         paimonGlobalIndexMode = PaimonGlobalIndexMode.fromName(mode).modeName();
+    }
+
+    public boolean isEnableOdpsJniReader() {
+        return enableOdpsJniReader;
+    }
+
+    public void setEnableOdpsJniReader(boolean enabled) {
+        enableOdpsJniReader = enabled;
+    }
+
+    public boolean isEnableOdpsDictEncoding() {
+        return enableOdpsDictEncoding;
     }
 
     public boolean getPaimonForceJNIReader() {

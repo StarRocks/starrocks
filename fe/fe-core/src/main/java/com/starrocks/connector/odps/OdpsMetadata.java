@@ -19,17 +19,17 @@ import com.aliyun.odps.OdpsException;
 import com.aliyun.odps.Partition;
 import com.aliyun.odps.PartitionSpec;
 import com.aliyun.odps.Project;
+import com.aliyun.odps.rest.ResourceBuilder;
 import com.aliyun.odps.security.SecurityManager;
 import com.aliyun.odps.table.TableIdentifier;
 import com.aliyun.odps.table.configuration.SplitOptions;
 import com.aliyun.odps.table.enviroment.Credentials;
 import com.aliyun.odps.table.enviroment.EnvironmentSettings;
+import com.aliyun.odps.table.enviroment.RemoteEnvironment;
 import com.aliyun.odps.table.read.TableBatchReadSession;
 import com.aliyun.odps.table.read.TableReadSessionBuilder;
 import com.aliyun.odps.table.read.split.InputSplit;
 import com.aliyun.odps.table.read.split.InputSplitAssigner;
-import com.aliyun.odps.table.read.split.InputSplitWithRowRange;
-import com.aliyun.odps.table.read.split.impl.RowRangeInputSplitAssigner;
 import com.aliyun.odps.utils.StringUtils;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
@@ -61,6 +61,7 @@ import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.credential.aliyun.AliyunCloudConfiguration;
 import com.starrocks.credential.aliyun.AliyunCloudCredential;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -89,6 +90,7 @@ import static com.starrocks.connector.PartitionUtil.toHivePartitionName;
 import static java.util.concurrent.TimeUnit.HOURS;
 
 public class OdpsMetadata implements ConnectorMetadata {
+    private static final String TABLE_DATA_RESOURCE = "table_data_resource";
     private static final Logger LOG = LogManager.getLogger(OdpsMetadata.class);
     public static final long NEVER_CACHE = 0;
     private final Odps odps;
@@ -109,19 +111,23 @@ public class OdpsMetadata implements ConnectorMetadata {
         this.catalogName = catalogName;
         this.aliyunCloudCredential = aliyunCloudCredential;
         this.properties = properties;
+        settings = buildSettings(properties.get(OdpsProperties.TUNNEL_ENDPOINT));
+        initMetaCache();
+        this.cacheUpdateProcessor = Optional.of(new OdpsCacheUpdateProcessor(
+                catalogName, odps, tableNameCache, tableCache, partitionCache));
+    }
+
+    private EnvironmentSettings buildSettings(String tunnelEndpoint) {
         EnvironmentSettings.Builder settingsBuilder =
                 EnvironmentSettings.newBuilder().withServiceEndpoint(OdpsUtils.getEndpoint(odps))
                         .withCredentials(Credentials.newBuilder().withAccount(OdpsUtils.getAccount(odps)).build());
-        if (!StringUtils.isNullOrEmpty(properties.get(OdpsProperties.TUNNEL_ENDPOINT))) {
-            settingsBuilder.withTunnelEndpoint(properties.get(OdpsProperties.TUNNEL_ENDPOINT));
+        if (!StringUtils.isNullOrEmpty(tunnelEndpoint)) {
+            settingsBuilder.withTunnelEndpoint(tunnelEndpoint);
         }
         if (!StringUtils.isNullOrEmpty(properties.get(OdpsProperties.TUNNEL_QUOTA))) {
             settingsBuilder.withQuotaName(properties.get(OdpsProperties.TUNNEL_QUOTA));
         }
-        settings = settingsBuilder.build();
-        initMetaCache();
-        this.cacheUpdateProcessor = Optional.of(new OdpsCacheUpdateProcessor(
-                catalogName, odps, tableNameCache, tableCache, partitionCache));
+        return settingsBuilder.build();
     }
 
     public Optional<OdpsCacheUpdateProcessor> getCacheUpdateProcessor() {
@@ -381,86 +387,82 @@ public class OdpsMetadata implements ConnectorMetadata {
                     odpsTable.getCatalogTableName(), params.getFieldNames());
             TableReadSessionBuilder tableReadSessionBuilder =
                     scanBuilder.identifier(TableIdentifier.of(odpsTable.getCatalogDBName(), odpsTable.getCatalogTableName()))
-                            .withSettings(settings)
                             .requiredDataColumns(orderedColumnNames)
                             .requiredPartitions(partitionSpecs);
-            OdpsSplitsInfo odpsSplitsInfo;
-            switch (properties.get(OdpsProperties.SPLIT_POLICY)) {
-                case OdpsProperties.ROW_OFFSET:
-                    odpsSplitsInfo = callRowOffsetSplitsInfo(tableReadSessionBuilder, params.getLimit());
-                    break;
-                case OdpsProperties.SIZE:
-                    odpsSplitsInfo = callSizeSplitsInfo(tableReadSessionBuilder);
-                    break;
-                default:
-                    throw new StarRocksConnectorException(
-                            "unsupported split policy: " + properties.get(OdpsProperties.SPLIT_POLICY));
-            }
+            OdpsSplitsInfo odpsSplitsInfo = planSplits(tableReadSessionBuilder, params.getLimit());
             OdpsRemoteFileDesc odpsRemoteFileDesc = OdpsRemoteFileDesc.createOdpsRemoteFileDesc(odpsSplitsInfo);
             List<RemoteFileDesc> remoteFileDescs = ImmutableList.of(odpsRemoteFileDesc);
             remoteFileInfo.setFiles(remoteFileDescs);
             return Lists.newArrayList(remoteFileInfo);
         } catch (Exception e) {
-            // The doors are in the two split methods below, which only a valid policy reaches -- so an
-            // unrecognized one is still answered by the switch above without any report. In error mode the
-            // refusal has to come out as itself rather than as "Encounter error when try to split".
             LockInvariantViolationException.rethrowIfRefusal(e);
             LOG.error("getRemoteFileInfos error", e);
             throw new StarRocksConnectorException("Encounter error when try to split the maxcompute table: " + e.getMessage(), e);
         }
     }
 
-    private OdpsSplitsInfo callSizeSplitsInfo(TableReadSessionBuilder tableReadSessionBuilder)
-            throws IOException {
-        // Creating a batch read session is a request, and getInputSplitAssigner another. No cache in
-        // front of either: split planning runs on every scan. Reached only for a policy the switch in
-        // getRemoteFiles recognized, which is why the door is here and not before that switch.
+    private OdpsSplitsInfo planSplits(TableReadSessionBuilder builder, long limit) throws IOException {
+        String policy = properties.get(OdpsProperties.SPLIT_POLICY);
+        OdpsSplitsInfo.SplitPolicy splitPolicy = switch (policy) {
+            case OdpsProperties.SIZE -> OdpsSplitsInfo.SplitPolicy.SIZE;
+            case OdpsProperties.ROW_OFFSET -> OdpsSplitsInfo.SplitPolicy.ROW_OFFSET;
+            default -> throw new StarRocksConnectorException("unsupported split policy: " + policy);
+        };
+        // Both endpoint discovery and session creation can issue requests.
         BlockingCallValidator.validateNotUnderLock("odps", catalogName);
-        Map<String, String> splitProperties = new HashMap<>();
-        splitProperties.put("tunnel_endpoint", properties.get(OdpsProperties.TUNNEL_ENDPOINT));
-        splitProperties.put("quota_name", properties.get(OdpsProperties.TUNNEL_QUOTA));
-        OdpsSplitsInfo odpsSplitsInfo;
-        TableBatchReadSession sizeScan = tableReadSessionBuilder
-                .withSplitOptions(SplitOptions.createDefault())
+        boolean byRow = splitPolicy == OdpsSplitsInfo.SplitPolicy.ROW_OFFSET;
+        long rowsPerSplit = byRow ? Long.parseLong(properties.get(OdpsProperties.SPLIT_ROW_COUNT)) : 0;
+        if (byRow && rowsPerSplit <= 0) {
+            throw new StarRocksConnectorException(OdpsProperties.SPLIT_ROW_COUNT + " must be positive");
+        }
+        SessionVariable variables = ConnectContext.getSessionVariableOrDefault();
+        boolean useJniReader = variables.isEnableOdpsJniReader();
+        TableIdentifier identifier = builder.getIdentifier();
+        EnvironmentSettings scanSettings = useJniReader ? settings : resolveNativeSettings(identifier);
+        SplitOptions options = byRow ? SplitOptions.newBuilder().SplitByRowOffset().build() : SplitOptions.createDefault();
+        // Extended IPC allows Tunnel to choose dictionary encoding. JNI always requests standard IPC.
+        TableBatchReadSession session = builder.withSettings(scanSettings).withSplitOptions(options)
+                .enableExtendedArrowIPC(!useJniReader && variables.isEnableOdpsDictEncoding())
                 .buildBatchReadSession();
-        InputSplitAssigner assigner = sizeScan.getInputSplitAssigner();
-        odpsSplitsInfo = new OdpsSplitsInfo(Arrays.asList(assigner.getAllSplits()), sizeScan,
-                OdpsSplitsInfo.SplitPolicy.SIZE, splitProperties);
-        return odpsSplitsInfo;
+        InputSplitAssigner assigner = session.getInputSplitAssigner();
+        List<InputSplit> splits = byRow ? buildRowOffsetSplits(assigner, rowsPerSplit, limit)
+                : Arrays.asList(assigner.getAllSplits());
+
+        Map<String, String> splitProperties = new HashMap<>();
+        splitProperties.put("tunnel_endpoint", scanSettings.getTunnelEndpoint().orElse(""));
+        splitProperties.put("quota_name", properties.get(OdpsProperties.TUNNEL_QUOTA));
+        if (!useJniReader) {
+            splitProperties.put(TABLE_DATA_RESOURCE, ResourceBuilder.buildTableDataResource("v1",
+                    identifier.getProject(), identifier.getSchema(), identifier.getTable()));
+        }
+        return new OdpsSplitsInfo(splits, splitPolicy, splitProperties, useJniReader);
     }
 
-    private OdpsSplitsInfo callRowOffsetSplitsInfo(TableReadSessionBuilder tableReadSessionBuilder, long limit)
-            throws IOException {
-        // As above, plus getTotalRowCount and a getSplitByRowOffset per split.
-        BlockingCallValidator.validateNotUnderLock("odps", catalogName);
-        Map<String, String> splitProperties = new HashMap<>();
-        splitProperties.put("tunnel_endpoint", properties.get(OdpsProperties.TUNNEL_ENDPOINT));
-        splitProperties.put("quota_name", properties.get(OdpsProperties.TUNNEL_QUOTA));
-        OdpsSplitsInfo odpsSplitsInfo;
+    private EnvironmentSettings resolveNativeSettings(TableIdentifier identifier) {
+        if (settings.getTunnelEndpoint().isPresent()) {
+            return settings;
+        }
+        // Pin the session and all its splits to one endpoint without changing the catalog settings.
+        String endpoint = new RemoteEnvironment(settings).getTunnelEndpoint(identifier.getProject());
+        if (endpoint == null || endpoint.isBlank()) {
+            throw new StarRocksConnectorException("ODPS Tunnel endpoint discovery returned an empty endpoint");
+        }
+        return buildSettings(endpoint);
+    }
+
+    private static List<InputSplit> buildRowOffsetSplits(InputSplitAssigner assigner, long rowsPerSplit, long limit) {
         List<InputSplit> splits = new ArrayList<>();
-        TableBatchReadSession rowScan = tableReadSessionBuilder
-                .withSplitOptions(SplitOptions.newBuilder().SplitByRowOffset().build())
-                .buildBatchReadSession();
-        RowRangeInputSplitAssigner inputSplitAssigner =
-                (RowRangeInputSplitAssigner) rowScan.getInputSplitAssigner();
-        long rowsPerSplit = Long.parseLong(properties.get(OdpsProperties.SPLIT_ROW_COUNT));
-        long totalRowCount = inputSplitAssigner.getTotalRowCount();
-        if (limit != -1) {
-            totalRowCount = Math.min(inputSplitAssigner.getTotalRowCount(), limit);
+        long totalRowCount = assigner.getTotalRowCount();
+        if (limit >= 0) {
+            totalRowCount = Math.min(totalRowCount, limit);
         }
-        long numRecord = 0;
-        for (long i = rowsPerSplit; i < totalRowCount; i += rowsPerSplit) {
-            InputSplitWithRowRange splitByRowOffset =
-                    (InputSplitWithRowRange) inputSplitAssigner.getSplitByRowOffset(numRecord, rowsPerSplit);
-            splits.add(splitByRowOffset);
-            numRecord = i;
+        // Never send a zero-length range to Tunnel for an empty table or LIMIT 0.
+        for (long start = 0; start < totalRowCount; ) {
+            long count = Math.min(rowsPerSplit, totalRowCount - start);
+            splits.add(assigner.getSplitByRowOffset(start, count));
+            start += count;
         }
-        InputSplitWithRowRange splitByRowOffset =
-                (InputSplitWithRowRange) inputSplitAssigner.getSplitByRowOffset(numRecord, totalRowCount - numRecord);
-        splits.add(splitByRowOffset);
-        odpsSplitsInfo = new OdpsSplitsInfo(splits, rowScan,
-                OdpsSplitsInfo.SplitPolicy.ROW_OFFSET, splitProperties);
-        return odpsSplitsInfo;
+        return splits;
     }
 
     @Override

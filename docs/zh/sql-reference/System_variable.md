@@ -948,6 +948,18 @@ FROM test;
 * **数据类型**: boolean
 * **引入版本**: v3.2.0
 
+### enable_odps_dict_encoding
+
+* 描述：使用原生读取器查询 [MaxCompute Catalog](../data_source/catalog/maxcompute_catalog.md) 时，是否请求启用扩展 Arrow IPC。MaxCompute Tunnel 决定是否返回字典编码列。设为 `false` 后，StarRocks 不再请求启用扩展 Arrow IPC，原生读取器仍可解码收到的字典编码列。此变量对 JNI 读取器无效。
+* 默认值：`true`
+* 数据类型：Boolean
+
+### enable_odps_jni_reader
+
+* 描述：是否使用 JNI 读取器读取 [MaxCompute Catalog](../data_source/catalog/maxcompute_catalog.md) 中的数据。BE 和 CN 默认使用原生读取器，设为 `true` 后使用 JNI 读取器。
+* 默认值：`false`
+* 数据类型：Boolean
+
 ### enable_paimon_function_predicate_pruning
 
 * 描述：对 Paimon 表列取函数后的谓词，是否用于裁剪数据。对日期或日期时间列取函数、或对字符串列取前缀函数后的谓词，会转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，由 Paimon 据此跳过分区和文件。适用于 `enable_iceberg_function_predicate_pruning` 中列出的字符串函数及日期或日期时间列上的函数。其他只引用字符串、整数或日期类型分区列的确定性谓词，例如 `concat(y, m, d) = '20260901'`，会代入每个分区的值求值，只有确定不满足时才跳过该分区的 split。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。

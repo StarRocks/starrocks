@@ -191,6 +191,50 @@ You can use one of the following syntaxes to view the schema of a MaxCompute tab
    SELECT count(*) FROM <table_name> LIMIT 10;
    ```
 
+### Choose a MaxCompute reader
+
+StarRocks uses the native reader by default. The FE uses the MaxCompute Java SDK to plan splits. The BE or CN reads ZSTD-compressed Arrow data directly from MaxCompute Tunnel. The native reader supports both `size` and `row_offset` splits.
+
+During a rolling upgrade, upgrade all BEs and CNs before the FEs. To check the reader for a query, run `EXPLAIN` and look for `ODPS READER: NATIVE` or `ODPS READER: JNI` in the scan node.
+
+```SQL
+EXPLAIN SELECT * FROM <table_name>;
+```
+
+To use the JNI reader in the current session, set [enable_odps_jni_reader](../../sql-reference/System_variable.md#enable_odps_jni_reader) to `true`. Set it back to `false` to restore the native reader.
+
+```SQL
+SET enable_odps_jni_reader = true;
+```
+
+#### Dictionary encoding
+
+By default, StarRocks requests extended Arrow IPC for native scans. MaxCompute Tunnel decides whether to return dictionary-encoded columns. To stop requesting extended Arrow IPC while keeping the native reader, set [enable_odps_dict_encoding](../../sql-reference/System_variable.md#enable_odps_dict_encoding) to `false`.
+
+```SQL
+SET enable_odps_jni_reader = false;
+SET enable_odps_dict_encoding = false;
+```
+
+#### Native reader query profile
+
+| Counter | What it measures |
+| --- | --- |
+| `OdpsExtendedIpcSplits` | Splits that used extended Arrow IPC. |
+| `OdpsDictionaryBatches` | Arrow record batches with at least one dictionary-encoded column, including nested columns. |
+| `OdpsPeakArrowPoolBytes` | Peak bytes in the scanner's Arrow memory pool. This excludes output chunks. Check process RSS separately. |
+| `OdpsHttpRetries` | Total HTTP retries across splits, excluding the first request for each split. |
+| `OdpsServerProcessingSamples` | Valid server processing time samples reported by Tunnel. |
+| `OdpsRateLimitSamples` | Valid rate limit duration samples reported by Tunnel. |
+
+Both sample counters include explicit zeros and exclude missing or invalid values. The profile shows each timer only if it has valid samples.
+
+#### Data type considerations
+
+- To read columns mapped to StarRocks `DECIMAL`, the native reader requires [Fast DECIMAL](../../sql-reference/data-types/numeric/DECIMAL.md) (`enable_decimal_v3 = true`, the default).
+- Both readers convert MaxCompute `DATETIME` and `TIMESTAMP` values using the session time zone (`time_zone`). During a rolling upgrade, queries planned by an older FE still use the default JVM time zone on each BE or CN. Keep this setting consistent across workers until all FEs are upgraded.
+- The order of entries in a `MAP` can differ between readers. For repeated keys, the native reader keeps the last value. If two distinct timestamp keys convert to the same StarRocks `DATETIME` value, the query fails. This can happen when the keys differ only below microsecond precision.
+
 ## Load data from MaxCompute
 
 Suppose that there is an OLAP table named `olap_tbl` in your StarRock cluster and there is a table named `mc_table` in your MaxCompute cluster. You can transform and load the data from the MaxCompute table `mc_table` into the StarRocks table `olap_tbl` like below:

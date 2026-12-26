@@ -46,6 +46,7 @@ import org.apache.logging.log4j.Logger;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -55,6 +56,7 @@ import java.util.stream.Collectors;
 public class OdpsScanNode extends ScanNode {
     private static final Logger LOG = LogManager.getLogger(OdpsScanNode.class);
     private OdpsTable table;
+    private boolean useJniReader;
     private CloudConfiguration cloudConfiguration = null;
     private final HDFSScanNodePredicates scanNodePredicates = new HDFSScanNodePredicates();
 
@@ -92,16 +94,14 @@ public class OdpsScanNode extends ScanNode {
         List<RemoteFileInfo> fileInfos = GlobalStateMgr.getCurrentState().getMetadataMgr().getRemoteFiles(table, params);
         OdpsRemoteFileDesc remoteFileDesc = (OdpsRemoteFileDesc) fileInfos.get(0).getFiles().get(0);
         OdpsSplitsInfo splitsInfo = remoteFileDesc.getOdpsSplitsInfo();
+        useJniReader = splitsInfo.useJniReader();
         if (splitsInfo.isEmpty()) {
             LOG.warn("There is no odps splits on {}.{} and predicate: [{}]",
                     table.getCatalogDBName(), table.getCatalogTableName(), predicate);
             return;
         }
-        Map<String, String> commonSplitInfo = new HashMap<>();
-        String serializeSession = splitsInfo.getSerializeSession();
-        commonSplitInfo.put("read_session", serializeSession);
-        commonSplitInfo.putAll(splitsInfo.getProperties());
-        commonSplitInfo.put("split_policy", splitsInfo.getSplitPolicy().name().toLowerCase());
+        Map<String, String> commonSplitInfo = new HashMap<>(splitsInfo.getProperties());
+        commonSplitInfo.put("split_policy", splitsInfo.getSplitPolicy().name().toLowerCase(Locale.ROOT));
         for (InputSplit inputSplit : splitsInfo.getSplits()) {
             TScanRangeLocations scanRangeLocations = new TScanRangeLocations();
             THdfsScanRange hdfsScanRange = new THdfsScanRange();
@@ -124,7 +124,7 @@ public class OdpsScanNode extends ScanNode {
                             "unsupported split policy: " + splitsInfo.getSplitPolicy().name());
             }
             hdfsScanRange.setOdps_split_infos(splitInfo);
-            hdfsScanRange.setUse_odps_jni_reader(true);
+            hdfsScanRange.setUse_odps_jni_reader(useJniReader);
             hdfsScanRange.setFile_length(1);
             // backend selector use length to load balancing
             hdfsScanRange.setLength(1);
@@ -158,6 +158,7 @@ public class OdpsScanNode extends ScanNode {
         StringBuilder output = new StringBuilder();
         output.append(prefix).append("TABLE: ").append(table.getCatalogDBName()).append(".").append(table.getCatalogTableName())
                 .append("\n");
+        output.append(prefix).append("ODPS READER: ").append(useJniReader ? "JNI" : "NATIVE").append("\n");
         return output.toString();
     }
 

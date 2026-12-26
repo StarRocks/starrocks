@@ -191,6 +191,50 @@ DROP CATALOG odps_catalog;
    SELECT count(*) FROM <table_name> LIMIT 10;
    ```
 
+### 选择 MaxCompute 读取器
+
+StarRocks 默认使用原生读取器。FE 使用 MaxCompute Java SDK 划分数据分片，BE 或 CN 直接从 MaxCompute Tunnel 读取经过 ZSTD 压缩的 Arrow 数据。原生读取器支持 `size` 和 `row_offset` 两种分片策略。
+
+滚动升级时，请先升级所有 BE 和 CN，再升级 FE。执行 `EXPLAIN`，在扫描节点查看 `ODPS READER: NATIVE` 或 `ODPS READER: JNI`，即可确认查询使用的读取器。
+
+```SQL
+EXPLAIN SELECT * FROM <table_name>;
+```
+
+如需在当前会话中使用 JNI 读取器，请将 [enable_odps_jni_reader](../../sql-reference/System_variable.md#enable_odps_jni_reader) 设为 `true`。设回 `false` 即可恢复使用原生读取器。
+
+```SQL
+SET enable_odps_jni_reader = true;
+```
+
+#### 字典编码
+
+使用原生读取器时，StarRocks 默认请求启用扩展 Arrow IPC。MaxCompute Tunnel 决定是否返回字典编码列。将 [enable_odps_dict_encoding](../../sql-reference/System_variable.md#enable_odps_dict_encoding) 设为 `false` 可关闭扩展 Arrow IPC 协商，仍使用原生读取器。
+
+```SQL
+SET enable_odps_jni_reader = false;
+SET enable_odps_dict_encoding = false;
+```
+
+#### 原生读取器的 Query Profile
+
+| 指标 | 含义 |
+| --- | --- |
+| `OdpsExtendedIpcSplits` | 实际使用扩展 Arrow IPC 的分片数。 |
+| `OdpsDictionaryBatches` | 包含至少一个字典编码列（包括嵌套列）的 Arrow 数据批次数。 |
+| `OdpsPeakArrowPoolBytes` | 扫描器 Arrow 内存池的峰值字节数，不含输出 Chunk。进程常驻内存（RSS）需单独查看。 |
+| `OdpsHttpRetries` | 各分片的 HTTP 重试次数之和，不计每个分片的首次请求。 |
+| `OdpsServerProcessingSamples` | Tunnel 返回的有效服务端处理时长样本数。 |
+| `OdpsRateLimitSamples` | Tunnel 返回的有效限流时长样本数。 |
+
+两项样本数均计入显式零值，忽略缺失或无效的值。只有存在有效样本时，Query Profile 才显示对应的耗时。
+
+#### 数据类型注意事项
+
+- 读取映射为 StarRocks `DECIMAL` 的列时，原生读取器要求启用 [Fast DECIMAL](../../sql-reference/data-types/numeric/DECIMAL.md)（默认值为 `enable_decimal_v3 = true`）。
+- 两种读取器均使用会话时区（`time_zone`）转换 MaxCompute 的 `DATETIME` 和 `TIMESTAMP` 值。滚动升级期间，旧版 FE 规划的查询仍使用各 BE 或 CN 的 JVM 默认时区。所有 FE 升级完成前，请确保各执行节点的 JVM 默认时区一致。
+- 两种读取器返回的 `MAP` 元素顺序可能不同。对于重复的键，原生读取器保留最后一个值。如果两个不同的时间戳键转换为相同的 StarRocks `DATETIME` 值，查询会失败。例如，两个键可能仅在微秒以下的精度上有差异。
+
 ## 从 MaxCompute 导入数据
 
 假设您的 StarRocks 集群中有一个名为 `olap_tbl` 的 OLAP 表，并且您的 MaxCompute 集群中有一个名为 `mc_table` 的表。您可以将 MaxCompute 表 `mc_table` 中的数据转换并导入到 StarRocks 表 `olap_tbl` 中，如下所示：
