@@ -25,21 +25,30 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public class StateChangeExecutorTest {
     private static final Logger LOG = LogManager.getLogger(StateChangeExecutorTest.class);
 
     private class StateChangeExecutionTest implements StateChangeExecution {
+        private final CountDownLatch transferred = new CountDownLatch(1);
         private FrontendNodeType type;
+        private int leaderTransfers;
+        private int nonLeaderTransfers;
 
         @Override
         public void transferToLeader() {
             type = FrontendNodeType.LEADER;
+            leaderTransfers++;
+            transferred.countDown();
         }
 
         @Override
         public void transferToNonLeader(FrontendNodeType newType) {
             type = newType;
+            nonLeaderTransfers++;
+            transferred.countDown();
         }
 
         public FrontendNodeType getType() {
@@ -51,7 +60,7 @@ public class StateChangeExecutorTest {
         }
     }
 
-    private void runOne(String name, FrontendNodeType oldType, FrontendNodeType newType) {
+    private void runOne(String name, FrontendNodeType oldType, FrontendNodeType newType) throws InterruptedException {
         StateChangeExecutionTest execution = new StateChangeExecutionTest();
         execution.setType(oldType);
         Assertions.assertEquals(oldType, execution.getType());
@@ -68,23 +77,22 @@ public class StateChangeExecutorTest {
         executor.registerStateChangeExecution(execution);
         executor.start();
 
-        LOG.info("{}: notify new type {}.", name, newType);
-        executor.notifyNewFETypeTransfer(newType);
-        int i = 0;
-        for (; i < 4; ++i) {
-            try {
-                Thread.sleep(500 /* 0.5 second */);
-            } catch (InterruptedException e) {
-            }
-            if (execution.getType() == newType) {
-                break;
-            }
-        }
-        if (i != 4) { // it's possible that consumer thread is too slow
-            Assertions.assertEquals(newType, execution.getType());
+        try {
+            LOG.info("{}: notify new type {}.", name, newType);
+            executor.notifyNewFETypeTransfer(newType);
+            Assertions.assertTrue(execution.transferred.await(5, TimeUnit.SECONDS), name + ": missing state change callback");
+        } finally {
+            executor.setStop();
+            // Matching the mocked FE type lets runOneCycle return from its take loop. Interrupting it would exit the JVM.
+            executor.notifyNewFETypeTransfer(oldType);
+            executor.join(TimeUnit.SECONDS.toMillis(5));
+            Assertions.assertFalse(executor.isAlive(), name + ": executor did not stop");
         }
 
-        executor.setStop();
+        Assertions.assertEquals(newType, execution.getType(), name);
+        boolean toLeader = newType == FrontendNodeType.LEADER;
+        Assertions.assertEquals(toLeader ? 1 : 0, execution.leaderTransfers, name);
+        Assertions.assertEquals(toLeader ? 0 : 1, execution.nonLeaderTransfers, name);
     }
 
     @Test
@@ -119,7 +127,7 @@ public class StateChangeExecutorTest {
     }
 
     @Test
-    public void testStateChangeExecutor() {
+    public void testStateChangeExecutor() throws InterruptedException {
         // INIT -> LEADER
         runOne("StateChangeExecutor_initTOleader", FrontendNodeType.INIT, FrontendNodeType.LEADER);
 
