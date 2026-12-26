@@ -1179,6 +1179,7 @@ public class StmtExecutor {
                         new ExecuteExceptionHandler.RetryContext(0, execPlan, context, parsedStmt);
                 for (int i = 0; i < retryTime; i++) {
                     boolean needRetry = false;
+                    Throwable failure = null;
                     retryContext.setRetryTime(i);
                     // The plan this attempt actually runs. A previous iteration's
                     // ExecuteExceptionHandler.handle() may have replaced it via rebuildExecPlan(), so the
@@ -1205,12 +1206,17 @@ public class StmtExecutor {
                             LOG.info("transfer QueryId: {} to {}", DebugUtil.printId(context.getQueryId()),
                                     DebugUtil.printId(uuid));
                             context.setExecutionId(UUIDUtil.toTUniqueId(uuid));
+                            // The failed attempt left its error in the state, and the profile of this one reads it.
+                            boolean isQuery = context.getState().isQuery();
+                            context.getState().reset();
+                            context.getState().setIsQuery(isQuery);
                             retryContext.prepareRetry();
                         }
 
                         handleQueryStmt(attemptPlan);
                         break;
                     } catch (Exception e) {
+                        failure = e;
                         // For Arrow Flight SQL, FE doesn't know whether the client has already pull data from BE.
                         // So FE cannot decide whether it is able to retry.
                         if (i == retryTime - 1 || context.isArrowFlightSql()) {
@@ -1236,6 +1242,9 @@ public class StmtExecutor {
                         } else {
                             throw e;
                         }
+                    } catch (Error e) {
+                        failure = e;
+                        throw e;
                     } finally {
                         recordScanStatsAttempt(i, attemptStartMs, attemptPlan, needRetry);
                         boolean isAsync = false;
@@ -1248,6 +1257,13 @@ public class StmtExecutor {
                                 // reset compute resource
                                 context.ensureCurrentComputeResourceAvailable();
                             } else {
+                                if (failure != null) {
+                                    // The final profile is built below from the state, before the exception reaches
+                                    // the handlers of this method, and a failure that no BE reported, e.g. the client
+                                    // is gone, has not touched the state yet. Not for an attempt that is retried:
+                                    // MySQLReadListener stops the query of a client that left only while it is running.
+                                    context.getState().setError(LogUtil.getUnwoundExceptionMessage(failure));
+                                }
                                 // Release all resources after the query finish as soon as possible, as query profile is
                                 // asynchronous which can be delayed a long time.
                                 if (coord != null) {
@@ -2344,10 +2360,14 @@ public class StmtExecutor {
     public void processQueryStatisticsFromResult(RowBatch batch, ExecPlan execPlan, boolean isOutfileQuery) {
         if (batch != null && parsedStmt.getOrigStmt() != null && parsedStmt.getOrigStmt().getOrigStmt() != null) {
             statisticsForAuditLog = batch.getQueryStatistics();
-            if (!isOutfileQuery) {
-                context.getState().setEof();
-            } else {
-                context.getState().setOk(statisticsForAuditLog.returnedRows, 0, "");
+            // The batch that reports a failure carries statistics as well. Recording them must not turn the error
+            // in the state into a success.
+            if (batch.getInternalErrorCode() == null) {
+                if (!isOutfileQuery) {
+                    context.getState().setEof();
+                } else {
+                    context.getState().setOk(statisticsForAuditLog.returnedRows, 0, "");
+                }
             }
 
             // A failed batch is still passed here so its statistics reach the audit log, but its
