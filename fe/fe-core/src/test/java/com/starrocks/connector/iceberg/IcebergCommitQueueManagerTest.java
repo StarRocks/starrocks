@@ -38,6 +38,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -812,63 +813,101 @@ public class IcebergCommitQueueManagerTest {
         IcebergCommitQueueManager smallQueueManager =
                 new IcebergCommitQueueManager(smallQueueConfig);
 
+        CountDownLatch firstTaskStarted = new CountDownLatch(1);
+        CountDownLatch proceedWithFirst = new CountDownLatch(1);
+        CountDownLatch queueFillLatch = new CountDownLatch(10);
+        AtomicInteger tasksExecuted = new AtomicInteger(0);
+        AtomicReference<Thread> worker = new AtomicReference<>();
+        AtomicReference<Thread> extraSubmitter = new AtomicReference<>();
+        List<Future<IcebergCommitQueueManager.CommitResult>> submissions = new ArrayList<>();
+        // submitCommit waits for the result, so each outstanding commit needs its own caller.
+        ExecutorService submitters = Executors.newFixedThreadPool(12);
         try {
-            CountDownLatch firstTaskStarted = new CountDownLatch(1);
-            CountDownLatch proceedWithFirst = new CountDownLatch(1);
-            AtomicInteger tasksExecuted = new AtomicInteger(0);
-
-            // Submit first task that will block and occupy the worker thread
-            Thread firstThread = new Thread(() -> {
-                smallQueueManager.submitCommit("catalog", "db", "table", () -> {
-                    tasksExecuted.incrementAndGet();
-                    firstTaskStarted.countDown();
-                    try {
-                        proceedWithFirst.await(10, TimeUnit.SECONDS);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
-                });
-            });
-            firstThread.start();
-
-            // Wait for first task to start running
+            submissions.add(submitters.submit(() -> smallQueueManager.submitCommit("catalog", "db", "table", () -> {
+                worker.set(Thread.currentThread());
+                tasksExecuted.incrementAndGet();
+                firstTaskStarted.countDown();
+                assertTrue(proceedWithFirst.await(10, TimeUnit.SECONDS), "First task was not released");
+            })));
             assertTrue(firstTaskStarted.await(5, TimeUnit.SECONDS));
-            // Add delay to ensure the task is actually blocked on await()
-            Thread.sleep(200);
+            ThreadPoolExecutor executor = (ThreadPoolExecutor) getExecutorForKey(smallQueueManager,
+                    newTableCommitKey("catalog", "db", "table"));
 
-            // Submit tasks to fill the queue (size = 10)
-            CountDownLatch queueFillLatch = new CountDownLatch(10);
-            for (int i = 0; i < 10; i++) {
-                smallQueueManager.submitCommit("catalog", "db", "table", () -> {
-                    tasksExecuted.incrementAndGet();
+            // Observe each enqueue before starting the next caller so task IDs define the expected FIFO order.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            for (int i = 1; i <= 10; i++) {
+                int taskId = i;
+                submissions.add(submitters.submit(() -> smallQueueManager.submitCommit("catalog", "db", "table", () -> {
+                    int position = tasksExecuted.getAndIncrement();
                     queueFillLatch.countDown();
+                    assertSame(worker.get(), Thread.currentThread());
+                    assertEquals(taskId, position, "Unexpected execution order");
+                })));
+                awaitQueueCondition(() -> executor.getQueue().size() == taskId, deadline, "Not queued: task " + taskId);
+            }
+            assertEquals(0, executor.getQueue().remainingCapacity());
+
+            submissions.add(submitters.submit(() -> {
+                extraSubmitter.set(Thread.currentThread());
+                return smallQueueManager.submitCommit("catalog", "db", "table", () -> {
+                    assertSame(worker.get(), Thread.currentThread());
+                    assertEquals(11, tasksExecuted.getAndIncrement(), "Extra task must run last");
                 });
+            }));
+            awaitQueueCondition(() -> isWaitingForQueueCapacity(extraSubmitter.get(), executor), deadline,
+                    "Extra submitter did not block in the full queue policy");
+            assertEquals(10, executor.getQueue().size());
+            assertEquals(1, tasksExecuted.get(), "Only the first task should have started");
+            for (Future<?> submission : submissions) {
+                assertFalse(submission.isDone(), "No submitCommit should return before release");
             }
 
-            // Give some time for queue to be filled
-            Thread.sleep(100);
-
-            // Submit one more task - with BlockWhenQueueFullPolicy, this will wait
-            // for queue capacity via offer() with timeout
-            smallQueueManager.submitCommit("catalog", "db", "table", () -> {
-                tasksExecuted.incrementAndGet();
-            });
-
-            // Release the first blocking task, which allows all tasks to complete
             proceedWithFirst.countDown();
-
-            // Wait for all tasks to complete
             assertTrue(queueFillLatch.await(5, TimeUnit.SECONDS),
                     "Queue tasks should complete after first task is released");
-
-            firstThread.join(5000);
-
-            // All 12 tasks should have executed (no tasks lost despite queue being full)
+            for (Future<IcebergCommitQueueManager.CommitResult> submission : submissions) {
+                IcebergCommitQueueManager.CommitResult result = submission.get(5, TimeUnit.SECONDS);
+                result.rethrowIfFailed();
+                assertTrue(result.isSuccess());
+            }
             assertEquals(12, tasksExecuted.get(),
                     "All tasks should execute despite queue being full");
         } finally {
-            smallQueueManager.shutdownAll();
+            proceedWithFirst.countDown();
+            submitters.shutdownNow();
+            try {
+                assertTrue(submitters.awaitTermination(5, TimeUnit.SECONDS), "Commit submitters did not terminate");
+            } finally {
+                smallQueueManager.shutdownAll();
+            }
         }
+    }
+
+    private static void awaitQueueCondition(BooleanSupplier condition, long deadline, String message)
+            throws InterruptedException {
+        while (!condition.getAsBoolean()) {
+            assertTrue(System.nanoTime() - deadline < 0, message);
+            Thread.sleep(1);
+        }
+    }
+
+    private static boolean isWaitingForQueueCapacity(Thread submitter, ThreadPoolExecutor executor) {
+        // Both offer and Future.get use timed waits. Only offer inside the rejection handler proves backpressure.
+        if (submitter == null || submitter.getState() != Thread.State.TIMED_WAITING) {
+            return false;
+        }
+        String queueClass = executor.getQueue().getClass().getName();
+        String policyClass = executor.getRejectedExecutionHandler().getClass().getName();
+        boolean inOffer = false;
+        for (StackTraceElement frame : submitter.getStackTrace()) {
+            if (queueClass.equals(frame.getClassName()) && "offer".equals(frame.getMethodName())) {
+                inOffer = true;
+            }
+            if (policyClass.equals(frame.getClassName()) && "rejectedExecution".equals(frame.getMethodName())) {
+                return inOffer;
+            }
+        }
+        return false;
     }
 
     @Test
