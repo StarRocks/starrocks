@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer.rule.transformation.materialization.equivale
 
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.type.DecimalType;
 import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Test;
 
@@ -52,6 +53,20 @@ class ArrayRewriteEquivalentTest {
                 new CallOperator(MULTI_DISTINCT_COUNT, IntegerType.BIGINT, List.of(required))));
         assertTrue(equivalent.isSupportPushDownRewrite(
                 new CallOperator(MULTI_DISTINCT_SUM, IntegerType.BIGINT, List.of(nullable))));
+    }
+
+    @Test
+    void rejectsNullableDecimal256DistinctCounts() {
+        ColumnRefOperator decimal = new ColumnRefOperator(3, DecimalType.DEFAULT_DECIMAL256, "decimal", true);
+        assertRejected(new CallOperator(COUNT, IntegerType.BIGINT, List.of(decimal), null, true));
+        assertRejected(new CallOperator(MULTI_DISTINCT_COUNT, IntegerType.BIGINT, List.of(decimal)));
+    }
+
+    @Test
+    void supportsNonNullableDecimal256DistinctCounts() {
+        ColumnRefOperator decimal = new ColumnRefOperator(3, DecimalType.DEFAULT_DECIMAL256, "decimal", false);
+        assertTrue(equivalent.isSupportPushDownRewrite(
+                new CallOperator(COUNT, IntegerType.BIGINT, List.of(decimal), null, true)));
     }
 
     private void assertRejected(CallOperator call) {

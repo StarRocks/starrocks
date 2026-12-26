@@ -215,10 +215,7 @@ public class AggregatePushDownUtils {
             CallOperator projection = (CallOperator) newAggregate.clone();
             CallOperator parent = projection;
             for (int depth = 0; depth < aggregatePath.size() - 1; depth++) {
-                int childIndex = aggregatePath.get(depth);
-                CallOperator child = (CallOperator) parent.getChild(childIndex).clone();
-                parent.setChild(childIndex, child);
-                parent = child;
+                parent = (CallOperator) parent.getChild(aggregatePath.get(depth));
             }
             int aggregateIndex = aggregatePath.get(aggregatePath.size() - 1);
             realAggregate = replaceAggFuncArgument(mvRewriteContext, (CallOperator) parent.getChild(aggregateIndex),

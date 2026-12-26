@@ -88,10 +88,20 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
             COUNT, SUM, ARRAY_AGG
     );
 
+    private static boolean hasSupportedArgument(CallOperator call) {
+        if (call.getArguments().size() != 1) {
+            return false;
+        }
+        ScalarOperator argument = call.getChild(0);
+        // The backend's ARRAY_REMOVE does not support DECIMAL256 elements.
+        return !ARRAY_LENGTH.equals(MAPPING.get(call.getFnName()))
+                || !argument.isNullable() || !argument.getType().isDecimal256();
+    }
+
     @Override
     public boolean isSupportPushDownRewrite(CallOperator call) {
         String fn = call.getFnName();
-        return call.getArguments().size() == 1
+        return hasSupportedArgument(call)
                 && (call.isDistinct() ? SUPPORTED_PUSHDOWN_AGG_DISTINCT_FUNCTIONS.contains(fn)
                         : SUPPORTED_PUSHDOWN_AGG_FUNCTIONS.contains(fn));
     }
@@ -103,7 +113,7 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
                                   ScalarOperator newInput) {
         CallOperator call = (CallOperator) newInput;
         String fn = call.getFnName();
-        if (call.getArguments().size() != 1 || !call.getChild(0).equals(eqContext.getEquivalent())) {
+        if (!hasSupportedArgument(call) || !call.getChild(0).equals(eqContext.getEquivalent())) {
             return null;
         }
         if (call.isDistinct() && ARRAY_AGG.equalsIgnoreCase(fn)) {
