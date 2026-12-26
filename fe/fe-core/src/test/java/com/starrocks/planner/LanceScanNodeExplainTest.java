@@ -60,6 +60,16 @@ public class LanceScanNodeExplainTest {
 
     @ParameterizedTest
     @EnumSource(TExplainLevel.class)
+    public void testRawFilterIsNeverPrinted(TExplainLevel level) {
+        LanceScanNode scan = newScan();
+        scan.setLanceFilter("`id` = 12345");
+        String explain = scan.getNodeExplainString("  ", level);
+        Assertions.assertFalse(explain.contains("12345"));
+        Assertions.assertEquals(level == TExplainLevel.VERBOSE, explain.contains("LANCE FILTER: requested"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(TExplainLevel.class)
     public void testEmptyPredicatesPreserveExplainLayout(TExplainLevel level) {
         LanceScanNode scan = newScan();
         String expected = "  TABLE: vectors\n"
