@@ -15,17 +15,17 @@ use db_${uuid0};
 create table t (k int);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 0
 -- !result
 drop table t;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 [REGEX]^E: .*Unknown table
 -- !result
@@ -62,10 +62,10 @@ use db_${uuid0};
 create table t (k int);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 0
 -- !result
@@ -75,7 +75,7 @@ drop table t;
 create table t (k int, s string);
 -- result:
 -- !result
-other_fe: select k, s from t;
+observer: select k, s from t;
 -- result:
 -- !result
 drop table t;
@@ -117,23 +117,23 @@ create table t (id bigint not null, p varchar(32) not null, value varchar(64)) p
 insert into t values (1, 'a', 'one'), (2, 'a', 'two'), (3, 'b', 'three'), (4, 'c', 'four');
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 4
 -- !result
 delete from t where p = 'a' and id = 2;
 -- result:
 -- !result
-other_fe: [ORDER]select id, p, value from t order by id;
+observer: [ORDER]select id, p, value from t order by id;
 -- result:
 1	a	one
 3	b	three
 4	c	four
 -- !result
-other_fe: delete from t where p = 'b';
+observer: delete from t where p = 'b';
 -- result:
 -- !result
 [ORDER]select id, p, value from t order by id;
@@ -141,19 +141,19 @@ other_fe: delete from t where p = 'b';
 1	a	one
 4	c	four
 -- !result
-other_fe: [ORDER]select id, p, value from t order by id;
+observer: [ORDER]select id, p, value from t order by id;
 -- result:
 1	a	one
 4	c	four
 -- !result
-other_fe: delete from t;
+observer: delete from t;
 -- result:
 -- !result
 select count(*) from t;
 -- result:
 0
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 0
 -- !result
@@ -196,10 +196,10 @@ create table t (id bigint not null, p varchar(32) not null, value varchar(64)) p
 insert into t values (1, 'a', 'one'), (2, 'a', 'two'), (3, 'b', 'three');
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: [ORDER]select id, p, value from t order by id;
+observer: [ORDER]select id, p, value from t order by id;
 -- result:
 1	a	one
 2	a	two
@@ -208,13 +208,13 @@ other_fe: [ORDER]select id, p, value from t order by id;
 update t set value = 'one_v2' where p = 'a' and id = 1;
 -- result:
 -- !result
-other_fe: [ORDER]select id, p, value from t order by id;
+observer: [ORDER]select id, p, value from t order by id;
 -- result:
 1	a	one_v2
 2	a	two
 3	b	three
 -- !result
-other_fe: update t set value = 'three_v2' where p = 'b' and id = 3;
+observer: update t set value = 'three_v2' where p = 'b' and id = 3;
 -- result:
 -- !result
 [ORDER]select id, p, value from t order by id;
@@ -223,7 +223,7 @@ other_fe: update t set value = 'three_v2' where p = 'b' and id = 3;
 2	a	two
 3	b	three_v2
 -- !result
-other_fe: [ORDER]select id, p, value from t order by id;
+observer: [ORDER]select id, p, value from t order by id;
 -- result:
 1	a	one_v2
 2	a	two

@@ -86,20 +86,20 @@ create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) bucket
 insert into t0 values (1, 1), (2, 2), (3, 3);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: set enable_profile = true;
+observer: set enable_profile = true;
 -- result:
 -- !result
-other_fe: set enable_async_profile = false;
+observer: set enable_async_profile = false;
 -- result:
 -- !result
-other_fe: select count(*) from t0 where v2 > 0;
+observer: select count(*) from t0 where v2 > 0;
 -- result:
 3
 -- !result
-[UC]other_fe: qid_other=select last_query_id();
+[UC]observer: qid_other=select last_query_id();
 select get_query_profile('${qid_other}') like '%Summary%';
 -- result:
 1
@@ -121,7 +121,7 @@ select get_query_profile('${qid_mine}') like '%Summary%';
 -- !result
 LOOP {
   PROPERTY: {"timeout": 30, "interval": 1, "desc": "read the profile of the case's FE query on the other FE"}
-  other_fe: result=select get_query_profile('${qid_mine}') like '%Summary%';
+  observer: result=select get_query_profile('${qid_mine}') like '%Summary%';
   CHECK: int(${result}[-1][0]) == 1
 } END LOOP
 
