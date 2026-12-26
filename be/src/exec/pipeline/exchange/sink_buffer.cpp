@@ -50,6 +50,102 @@ void update_peak(std::atomic<T>& peak, T value) {
 }
 } // namespace
 
+// Tracks logical memory of a shared brpc attachment on the instance/query MemTracker hierarchy
+// (excluding the root process_mem_tracker, which already accounts for the physical butil::IOBuf
+// blocks via mem_hook). Shared across all broadcast channels and their in-flight bRPC closures so
+// the attachment is charged once on creation and released exactly once when the last reference
+// is dropped.
+class AttachmentMemGuard {
+public:
+    AttachmentMemGuard(std::weak_ptr<QueryContext> query_ctx_weak, std::weak_ptr<MemTracker> query_mem_tracker_weak,
+                       bool has_query_mem_tracker, std::weak_ptr<RuntimeProfile> profile_weak, bool has_profile,
+                       std::weak_ptr<MemTracker> mem_tracker_weak, int64_t bytes)
+            : _query_ctx_weak(std::move(query_ctx_weak)),
+              _query_mem_tracker_weak(std::move(query_mem_tracker_weak)),
+              _has_query_mem_tracker(has_query_mem_tracker),
+              _profile_weak(std::move(profile_weak)),
+              _has_profile(has_profile),
+              _mem_tracker_weak(std::move(mem_tracker_weak)),
+              _bytes(bytes) {
+        if (_bytes > 0) {
+            auto query_ctx_guard = _query_ctx_weak.lock();
+            auto query_tracker_guard = _query_mem_tracker_weak.lock();
+            auto profile_guard = _profile_weak.lock();
+            if (query_ctx_guard != nullptr && (!_has_query_mem_tracker || query_tracker_guard != nullptr) &&
+                (!_has_profile || profile_guard != nullptr)) {
+                if (auto tracker = _mem_tracker_weak.lock()) {
+                    tracker->consume_without_root(_bytes);
+                    _consumed = true;
+                }
+            }
+        }
+    }
+
+    ~AttachmentMemGuard() {
+        if (!_consumed) {
+            return;
+        }
+        // Keep QueryContext (ancestor trackers), query_mem_tracker, and RuntimeState's RuntimeProfile
+        // (which owns the HighWaterMarkCounter backing instance_mem_tracker::_consumption) alive while
+        // releasing from the instance tracker. Local guards destruct in reverse order:
+        // tracker -> profile_guard -> query_tracker_guard -> query_ctx_guard.
+        // If any of them has already been destroyed (e.g. during fragment/query teardown or graceful
+        // shutdown), MemTracker::~MemTracker() has already returned its consumption to ancestor trackers.
+        auto query_ctx_guard = _query_ctx_weak.lock();
+        if (query_ctx_guard == nullptr) {
+            return;
+        }
+        auto query_tracker_guard = _query_mem_tracker_weak.lock();
+        if (_has_query_mem_tracker && query_tracker_guard == nullptr) {
+            return;
+        }
+        auto profile_guard = _profile_weak.lock();
+        if (_has_profile && profile_guard == nullptr) {
+            return;
+        }
+        if (auto tracker = _mem_tracker_weak.lock()) {
+            tracker->release_without_root(_bytes);
+        }
+    }
+
+    AttachmentMemGuard(const AttachmentMemGuard&) = delete;
+    AttachmentMemGuard& operator=(const AttachmentMemGuard&) = delete;
+
+private:
+    std::weak_ptr<QueryContext> _query_ctx_weak;
+    std::weak_ptr<MemTracker> _query_mem_tracker_weak;
+    bool _has_query_mem_tracker = false;
+    std::weak_ptr<RuntimeProfile> _profile_weak;
+    bool _has_profile = false;
+    std::weak_ptr<MemTracker> _mem_tracker_weak;
+    int64_t _bytes = 0;
+    bool _consumed = false;
+};
+
+AttachmentMemGuardPtr SinkBuffer::create_attachment_mem_guard(RuntimeState* state, size_t bytes) {
+    if (bytes == 0 || state == nullptr) {
+        return nullptr;
+    }
+    auto* query_ctx = state->query_ctx();
+    auto tracker = state->instance_mem_tracker_ptr();
+    if (query_ctx == nullptr || tracker == nullptr) {
+        return nullptr;
+    }
+    auto query_ctx_weak = query_ctx->weak_from_this();
+    if (query_ctx_weak.expired()) {
+        return nullptr;
+    }
+    auto query_tracker = state->query_mem_tracker_ptr();
+    auto profile = state->runtime_profile_ptr();
+    // Allocate the control block under process_mem_tracker so destroying it on a bRPC bthread
+    // does not leave a small positive drift on instance_mem_tracker.
+    SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(nullptr);
+    return std::make_shared<AttachmentMemGuard>(std::move(query_ctx_weak), std::weak_ptr<MemTracker>(query_tracker),
+                                                query_tracker != nullptr, std::weak_ptr<RuntimeProfile>(profile),
+                                                profile != nullptr, std::weak_ptr<MemTracker>(tracker),
+                                                static_cast<int64_t>(bytes));
+}
+
 SinkBuffer::SinkBuffer(FragmentContext* fragment_ctx, const std::vector<TPlanFragmentDestination>& destinations,
                        bool is_dest_merge)
         : _fragment_ctx(fragment_ctx),
@@ -95,6 +191,18 @@ SinkBuffer::~SinkBuffer() {
 
     DCHECK(is_finished());
 
+    // Release queued brpc attachments and their accounting guards under process_mem_tracker so
+    // IOBuf blocks/BigView arrays are freed on the same tracker where they were allocated.
+    for (auto& [_, context] : _sink_ctxs) {
+        while (!context->buffer.empty()) {
+            {
+                SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(nullptr);
+                context->buffer.front().attachment.clear();
+                context->buffer.front().attachment_mem_guard.reset();
+            }
+            context->buffer.pop();
+        }
+    }
     _sink_ctxs.clear();
 }
 
@@ -117,7 +225,16 @@ void SinkBuffer::incr_sinker(RuntimeState* state) {
 Status SinkBuffer::add_request(TransmitChunkInfo& request) {
     DCHECK(_num_remaining_eos > 0);
     if (_is_finishing) {
+        if (!request.attachment.empty() || request.attachment_mem_guard != nullptr) {
+            SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(nullptr);
+            request.attachment.clear();
+            request.attachment_mem_guard.reset();
+        }
         return Status::OK();
+    }
+    if (request.attachment_mem_guard == nullptr && !request.attachment.empty()) {
+        request.attachment_mem_guard =
+                create_attachment_mem_guard(_fragment_ctx->runtime_state(), request.attachment.size());
     }
     _buffered_mem_usage->consume(request.request_byte_size);
     update_peak(_peak_buffered_requests, ++_num_buffered_requests);
@@ -141,7 +258,7 @@ Status SinkBuffer::add_request(TransmitChunkInfo& request) {
             }
         }
 
-        auto& instance_id = request.fragment_instance_id;
+        const TUniqueId instance_id = request.fragment_instance_id;
         auto& context = sink_ctx(instance_id.lo);
 
         // _num_sending_rpc is part of is_finished(), but _try_to_send_rpc() decreases it without notifying.
@@ -155,7 +272,24 @@ Status SinkBuffer::add_request(TransmitChunkInfo& request) {
                 _observable.notify_sink_observers();
             }
         });
-        RETURN_IF_ERROR(_try_to_send_rpc(instance_id, [&]() { context.buffer.push(request); }));
+        RETURN_IF_ERROR(_try_to_send_rpc(instance_id, [&]() {
+            // Swap the IOBuf and move the accounting guard around buffer.push() so:
+            // 1) pushing never copies a BigView IOBuf under instance_mem_tracker; and
+            // 2) the caller's stack TransmitChunkInfo does not retain a ref to the attachment or guard.
+            butil::IOBuf attachment;
+            attachment.swap(request.attachment);
+            AttachmentMemGuardPtr guard = std::move(request.attachment_mem_guard);
+            DeferOp clear_on_error([&]() {
+                if (!attachment.empty() || guard != nullptr) {
+                    SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(nullptr);
+                    attachment.clear();
+                    guard.reset();
+                }
+            });
+            context.buffer.push(request);
+            context.buffer.back().attachment.swap(attachment);
+            context.buffer.back().attachment_mem_guard = std::move(guard);
+        }));
     }
 
     return Status::OK();
@@ -408,6 +542,12 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
                 return;
             }
 
+            // Release the brpc attachment and its accounting guard under process_mem_tracker (active
+            // in _try_to_send_rpc) before switching to instance_mem_tracker for the queue node and
+            // protobuf params acquired by ExchangeSinkOperator.
+            buffer.front().attachment.clear();
+            buffer.front().attachment_mem_guard.reset();
+
             // The request memory is acquired by ExchangeSinkOperator,
             // so use the instance_mem_tracker passed from ExchangeSinkOperator to release memory.
             // This must be invoked before decrease_defer desctructed to avoid sink_buffer and fragment_ctx released.
@@ -477,7 +617,7 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
         request.params->set_sequence(++context.request_seq);
 
         auto* closure = new DisposableClosure<PTransmitChunkResult, ClosureContext>(
-                {instance_id, request.params->sequence(), MonotonicNanos()});
+                {instance_id, request.params->sequence(), MonotonicNanos(), std::move(request.attachment_mem_guard)});
         if (_first_send_time == -1) {
             _first_send_time = MonotonicNanos();
         }
@@ -496,6 +636,7 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
             ++context.num_finished_rpcs;
             --context.num_in_flight_rpcs;
             _buffered_mem_usage->release(request_byte_size);
+            ctx.attachment_mem_guard.reset();
             RuntimeEnv::GetInstance()->brpc_iobuf_mem_tracker()->set(butil::IOBuf::block_memory());
 
             const auto& dest_addr = context.dest_addrs;
@@ -519,6 +660,7 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
             ++context.num_finished_rpcs;
             --context.num_in_flight_rpcs;
             _buffered_mem_usage->release(request_byte_size);
+            ctx.attachment_mem_guard.reset();
             RuntimeEnv::GetInstance()->brpc_iobuf_mem_tracker()->set(butil::IOBuf::block_memory());
 
             if (!status.ok()) {
@@ -530,10 +672,19 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
                                             print_id(ctx.instance_id), dest_addr.hostname, dest_addr.port,
                                             status.message());
             } else {
-                static_cast<void>(_try_to_send_rpc(ctx.instance_id, [&]() {
+                Status st = _try_to_send_rpc(ctx.instance_id, [&]() {
                     _update_network_time(ctx.instance_id, ctx.send_timestamp, result.receiver_post_process_time());
                     _process_send_window(ctx.instance_id, ctx.sequence);
-                }));
+                });
+                if (UNLIKELY(!st.ok())) {
+                    _is_finishing = true;
+                    cancel_fragment_context(_fragment_ctx, st);
+
+                    const auto& dest_addr = context.dest_addrs;
+                    LOG(WARNING) << fmt::format("transmit chunk rpc failed [dest_instance_id={}] [dest={}:{}] [msg={}]",
+                                                print_id(ctx.instance_id), dest_addr.hostname, dest_addr.port,
+                                                st.message());
+                }
             }
         };
 
@@ -544,31 +695,50 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
         update_peak(_peak_request_bytes, static_cast<int64_t>(request.attachment.size()));
         ++context.num_in_flight_rpcs;
 
-        // Attachment will be released by process_mem_tracker in closure->Run() in bthread, when receiving the response,
-        // so decrease the memory usage of attachment from instance_mem_tracker immediately before sending the request.
-        _mem_tracker->release_without_root(request.attachment.size());
-
         closure->cntl.Reset();
         closure->cntl.set_timeout_ms(_brpc_timeout_ms);
         set_ignore_overcrowded_for_query(closure->cntl);
 
-        // The call id must be obtained before launching the RPC, as per bRPC doc.
-        const auto call_id = closure->cntl.call_id();
-        {
-            std::lock_guard cids_guard(context.in_flight_rpc_cids_mutex);
-            // Do not cancel eos request, because eos request is the last request to be sent, and it must be sent to the destination.
-            if (!request.params->eos()) {
-                bthread_id_list_add(&context.in_flight_rpc_cids, call_id);
-            }
+        bool is_launched = false;
+        Status st = _send_rpc(closure, request, &is_launched);
+        if (UNLIKELY(!is_launched)) {
+            delete closure;
+            --context.num_in_flight_rpcs;
+            --_total_in_flight_rpc;
+            _buffered_mem_usage->release(request_byte_size);
+            return st;
         }
-
-        RETURN_IF_ERROR(_send_rpc(closure, request));
+        RETURN_IF_ERROR(st);
     }
     return Status::OK();
 }
 
 Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureContext>* closure,
-                             const TransmitChunkInfo& request) {
+                             const TransmitChunkInfo& request, bool* is_launched) {
+    *is_launched = false;
+    auto register_in_flight_cid = [&]() -> bool {
+        // Do not cancel eos request, because eos request is the last request to be sent,
+        // and it must be sent to the destination.
+        if (request.params->eos()) {
+            return true;
+        }
+        // Synchronize late registration with cancel_one_sinker() (which sets _is_finishing before
+        // draining in_flight_rpc_cids under the same mutex):
+        // - If cancel_one_sinker() already drained the list, we observe _is_finishing == true and
+        //   abort before calling call_id() or launching the RPC.
+        // - Otherwise call_id is added before cancel_one_sinker() swaps the list and will be
+        //   cancelled with ECANCELED.
+        auto& context = sink_ctx(request.fragment_instance_id.lo);
+        std::lock_guard cids_guard(context.in_flight_rpc_cids_mutex);
+        if (_is_finishing) {
+            return false;
+        }
+        // The call id must be obtained before launching the RPC, as per bRPC doc.
+        const auto call_id = closure->cntl.call_id();
+        bthread_id_list_add(&context.in_flight_rpc_cids, call_id);
+        return true;
+    };
+
     auto expected_iobuf_size = request.attachment.size() + request.params->ByteSizeLong() + sizeof(size_t) * 2;
     if (UNLIKELY(expected_iobuf_size > _rpc_http_min_size)) {
         butil::IOBuf iobuf;
@@ -595,6 +765,10 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         if (!res.ok()) {
             return res.status();
         }
+        if (UNLIKELY(!register_in_flight_cid())) {
+            return Status::OK();
+        }
+        *is_launched = true;
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
@@ -603,6 +777,10 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         // is acceptable for a diagnostic counter.
         update_peak(_peak_connection_in_flight_rpc, stub->num_in_flight_rpcs());
         update_peak(_peak_connection_in_flight_bytes, stub->num_in_flight_payload_bytes());
+        if (UNLIKELY(!register_in_flight_cid())) {
+            return Status::OK();
+        }
+        *is_launched = true;
         stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
     }
     return Status::OK();
