@@ -29,11 +29,13 @@ public class SingleNodeSchedule extends AllAtOnceExecutionSchedule {
     public void schedule(Coordinator.ScheduleOption option) throws RpcException, StarRocksException {
         List<FragmentInstanceExecState> fragmentInstanceExecStateList = new ArrayList<>();
         for (List<ExecutionFragment> executionFragments : dag.getFragmentsInTopologicalOrderFromRoot()) {
+            deployer.checkCancellation();
             final DeployState deployState = deployer.createFragmentExecStates(executionFragments);
             deployState.getThreeStageExecutionsToDeploy()
                     .forEach(t -> t.forEach(a -> fragmentInstanceExecStateList.add(a)));
         }
 
+        deployer.checkCancellation();
         deployer.deployFragmentsForSingleNode(fragmentInstanceExecStateList);
     }
 

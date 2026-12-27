@@ -168,6 +168,7 @@ public class DefaultCoordinator extends Coordinator {
      * Protects all the fields below.
      */
     private final Lock lock = new ReentrantLock();
+    private final DeploymentCancellation deploymentCancellation = new DeploymentCancellation();
 
     /**
      * Overall status of the entire query.
@@ -201,7 +202,7 @@ public class DefaultCoordinator extends Coordinator {
      * (KILL, timeout, backend loss, scheduling failure) rather than by a fragment reporting an error.
      * Guards {@link #updateStatus} from letting a late fragment error revive such a query.
      */
-    private boolean explicitlyCancelled;
+    private volatile boolean explicitlyCancelled;
 
     private boolean thriftServerHighLoad;
 
@@ -216,7 +217,7 @@ public class DefaultCoordinator extends Coordinator {
     private final AtomicBoolean externalResourcesCleanupScheduled = new AtomicBoolean(false);
 
     private long estimatedMemCost;
-    private ExecutionSchedule scheduler;
+    private volatile ExecutionSchedule scheduler;
 
     public static class Factory implements Coordinator.Factory {
 
@@ -503,6 +504,9 @@ public class DefaultCoordinator extends Coordinator {
             executionDAG.resetExecutions();
             queryStatus.setStatus(new Status());
             queryProfile.clearExportStatus();
+            explicitlyCancelled = false;
+            deploymentCancellation.reset();
+            cancelledAtMs = -1;
         } finally {
             lock.unlock();
         }
@@ -691,9 +695,11 @@ public class DefaultCoordinator extends Coordinator {
 
     @Override
     public void startScheduling(ScheduleOption option) throws StarRocksException, InterruptedException, RpcException {
+        checkDeploymentCancellation();
         try (Timer timer = Tracers.watchScope(Tracers.Module.SCHEDULER, "Pending")) {
             QueryQueueManager.getInstance().maybeWait(connectContext, this);
         }
+        checkDeploymentCancellation();
         if (connectContext != null && connectContext.isMetadataContext()) {
             // Recheck both execution budgets after maybeWait() records the actual queue waiting time.
             setTimeoutSecond(SimpleExecutor.checkInternalQueryState(connectContext));
@@ -716,6 +722,17 @@ public class DefaultCoordinator extends Coordinator {
         }
 
         try {
+            if (deploymentCancellation.requested()) {
+                // Preparation may publish a receiver and instances after cancel() has run.
+                lock();
+                try {
+                    StatementCancellation.CancelRequest req = deploymentCancellation.getCancelRequest();
+                    cancelInternal(req != null ? req.cancelReason() : PPlanFragmentCancelReason.USER_CANCEL);
+                } finally {
+                    unlock();
+                }
+                checkDeploymentCancellation();
+            }
             if (connectContext != null && connectContext.isMetadataContext()) {
                 // Fragment preparation may also exhaust the deadline before anything has been dispatched.
                 setTimeoutSecond(SimpleExecutor.checkInternalQueryState(connectContext));
@@ -838,24 +855,72 @@ public class DefaultCoordinator extends Coordinator {
         }
     }
 
+    public boolean isCancelled() {
+        return deploymentCancellation.requested() || explicitlyCancelled;
+    }
+
+    private void checkDeploymentCancellation() throws StarRocksException {
+        StatementCancellation.CancelRequest req = deploymentCancellation.getCancelRequest();
+        if (req != null) {
+            if (req.cancelReason() == PPlanFragmentCancelReason.TIMEOUT) {
+                throw new StarRocksException(req.message());
+            }
+            throw new StarRocksException("Query has been cancelled: " + req.message());
+        }
+    }
+
+    private void cancelLateSubmittedInstances(List<FragmentInstanceExecState> submitted) {
+        lock();
+        try {
+            StatementCancellation.CancelRequest req = deploymentCancellation.getCancelRequest();
+            PPlanFragmentCancelReason cancelReason =
+                    req != null ? req.cancelReason() : PPlanFragmentCancelReason.USER_CANCEL;
+            for (FragmentInstanceExecState execState : submitted) {
+                if (!execState.cancelFragmentInstance(cancelReason, null)) {
+                    execState.cancelAfterUnknownDeployment(cancelReason, null);
+                }
+            }
+        } finally {
+            unlock();
+        }
+    }
+
     private void deliverExecFragments(ScheduleOption option) throws RpcException, StarRocksException {
         lock();
+        boolean owner = false;
         try (Timer ignored = Tracers.watchScope(Tracers.Module.SCHEDULER, "DeployLockInternalTime")) {
+            owner = deploymentCancellation.begin();
             if (!queryStatus.ok()) {
                 // Preparation may publish a receiver and instances after cancel() has run.
                 // Clean them up and reject deployment under the same lock used by cancellation.
                 cancelInternal(PPlanFragmentCancelReason.INTERNAL_ERROR);
-                dealStatusToTryRetry(queryStatus);
+                dealStatusToTryRetry(new Status(queryStatus));
+            }
+            if (!owner) {
+                StatementCancellation.CancelRequest req = deploymentCancellation.getCancelRequest();
+                cancelInternal(req != null ? req.cancelReason() : PPlanFragmentCancelReason.USER_CANCEL);
+                checkDeploymentCancellation();
             }
             Deployer deployer =
                     new Deployer(connectContext, jobSpec, executionDAG, coordinatorPreprocessor.getCoordAddress(),
                             this::handleErrorExecution, option.doDeploy);
+            deployer.setCancellationRequested(this::isCancelled);
+            deployer.setPostCancelHandler(this::cancelLateSubmittedInstances);
             scheduler.prepareSchedule(this, deployer, executionDAG);
             this.scheduler.schedule(option);
             MetricRepo.HISTO_DEPLOY_PLAN_FRAGMENTS_LATENCY.update(ignored.getTotalTime());
             queryProfile.attachExecutionProfiles(executionDAG.getExecutions());
         } finally {
-            unlock();
+            try {
+                // A KILL or TIMEOUT that observed an active owner never waits on the deployment lock.
+                // Complete its handoff on both normal and exceptional scheduling exits.
+                StatementCancellation.CancelRequest pending = owner ? deploymentCancellation.finish() : null;
+                if (pending != null) {
+                    cancelUnderCoordinatorLock(pending.cancelReason(), pending.message());
+                }
+            } finally {
+                unlock();
+            }
         }
     }
 
@@ -1243,6 +1308,17 @@ public class DefaultCoordinator extends Coordinator {
      */
     @Override
     public void cancel(PPlanFragmentCancelReason reason, String message) {
+        if ((reason == PPlanFragmentCancelReason.USER_CANCEL || reason == PPlanFragmentCancelReason.TIMEOUT)
+                && !jobSpec.isLoadType()) {
+            explicitlyCancelled = true;
+            if (deploymentCancellation.deferToOwner(reason, message)) {
+                return;
+            }
+        }
+        cancelUnderCoordinatorLock(reason, message);
+    }
+
+    private void cancelUnderCoordinatorLock(PPlanFragmentCancelReason reason, String message) {
         lock();
         try {
             // Record the deliberate stop before any early return below. A fragment may already have
@@ -1269,8 +1345,8 @@ public class DefaultCoordinator extends Coordinator {
             try {
                 // Disable count down profileDoneSignal for collect all backend's profile
                 // but if backend has crashed, we need count down profileDoneSignal since it will not report by itself
-                if (message.equals(FeConstants.BACKEND_NODE_NOT_FOUND_ERROR) ||
-                        message.startsWith(FeConstants.SCHEDULE_FRAGMENT_ERROR)) {
+                if (message != null && (message.equals(FeConstants.BACKEND_NODE_NOT_FOUND_ERROR) ||
+                        message.startsWith(FeConstants.SCHEDULE_FRAGMENT_ERROR))) {
                     queryProfile.finishAllInstances(Status.OK);
 
                 }
@@ -1286,6 +1362,11 @@ public class DefaultCoordinator extends Coordinator {
     }
 
     private void cancelInternal(PPlanFragmentCancelReason cancelReason) {
+        // Stop local scheduling for phased queries too, not only remote query contexts.
+        ExecutionSchedule currentScheduler = scheduler;
+        if (currentScheduler != null) {
+            currentScheduler.cancel();
+        }
         if (!isInternalCancel(cancelReason) && cancelledAtMs < 0) {
             cancelledAtMs = System.currentTimeMillis();
         }
@@ -1293,8 +1374,13 @@ public class DefaultCoordinator extends Coordinator {
         clearExternalResourcesAsync();
 
         if (!isInternalCancel(cancelReason) && StringUtils.isEmpty(connectContext.getState().getErrorMessage())) {
-            String errorMsg = String.format("[reason=%s] [msg=%s]", cancelReason, queryStatus.getErrorMsg());
-            connectContext.getState().setError(errorMsg);
+            if (cancelReason == PPlanFragmentCancelReason.TIMEOUT) {
+                connectContext.getState().setError(queryStatus.getErrorMsg());
+                connectContext.getState().setErrType(QueryState.ErrType.EXEC_TIME_OUT);
+            } else {
+                String errorMsg = String.format("[reason=%s] [msg=%s]", cancelReason, queryStatus.getErrorMsg());
+                connectContext.getState().setError(errorMsg);
+            }
         }
         if (null != receiver) {
             receiver.cancel();
@@ -1441,7 +1527,6 @@ public class DefaultCoordinator extends Coordinator {
     }
 
     private void cancelRemoteFragmentsAsync(PPlanFragmentCancelReason cancelReason) {
-        scheduler.cancel();
         // Get the actual error message to propagate to BEs
         String errorMessage = null;
         if (cancelReason == PPlanFragmentCancelReason.INTERNAL_ERROR && !queryStatus.ok()) {

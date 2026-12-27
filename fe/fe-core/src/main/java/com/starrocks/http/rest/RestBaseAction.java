@@ -222,6 +222,8 @@ public class RestBaseAction extends BaseAction {
         ctx.setRemoteIP(request.getHostString());
         try (var scope = ctx.bindScope()) {
             executeWithoutPassword(request, response);
+        } finally {
+            ctx.finishStatement();
         }
     }
 

@@ -1,0 +1,16 @@
+-- Verify that a forwarded DML cancelled by timeout on a non-leader FE (other_fe:) cleanly retires its
+-- forwarded cancellation handle and allows subsequent forwarded statements on the same connection to succeed.
+
+-- name: test_forwarded_insert_timeout_and_reuse_on_other_fe @multi_fe
+create database db_${uuid0};
+use db_${uuid0};
+create table t1(k1 int);
+other_fe: sync;
+other_fe: set insert_timeout = 2;
+other_fe: insert into t1 select sleep(10);
+other_fe: set insert_timeout = 300;
+other_fe: insert into t1 values (1);
+select * from t1 order by k1;
+other_fe: insert into t1 values (2);
+select * from t1 order by k1;
+drop database db_${uuid0} force;

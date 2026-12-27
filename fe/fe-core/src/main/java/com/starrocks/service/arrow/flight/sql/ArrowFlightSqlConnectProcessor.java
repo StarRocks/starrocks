@@ -29,6 +29,7 @@ import com.starrocks.qe.ConnectProcessor;
 import com.starrocks.qe.QueryState;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.ShowResultSet;
+import com.starrocks.qe.StatementCancellation;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.rpc.ThriftConnectionPool;
 import com.starrocks.rpc.ThriftRPCRequestExecutor;
@@ -150,10 +151,12 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
         ctx.setResourceGroup(null);
         ctx.resetErrorCode();
 
-        this.handleQuery();
-
-        ctx.setLastQueryId(ctx.getQueryId());
-        ctx.setQueryId(null);
+        try {
+            this.handleQuery();
+        } finally {
+            ctx.setLastQueryId(ctx.getQueryId());
+            ctx.finishStatement();
+        }
 
         // Set command as sleep, so timeCheck will close the connection.
         // When client's last query is long long ago (controlled by waitTimeout session variable).
@@ -183,6 +186,8 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
             LOG.warn("Process one query failed because IOException: ", e);
             ctx.getState().setError("StarRocks process failed");
             ctx.getState().setErrType(QueryState.ErrType.IO_ERR);
+        } catch (StatementCancellation.Cancelled e) {
+            e.applyTo(ctx.getState());
         } catch (StarRocksException e) {
             LOG.warn("Process one query failed. SQL: {}, because ", LogUtil.desensitizeText(originStmt), LogUtil.desensitize(e));
             ctx.getState().setError(e.getMessage());
@@ -220,7 +225,7 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
         }
 
         StmtExecutor executor = new StmtExecutor(ctx, statement, deploymentFinished);
-        ctx.setExecutor(executor);
+        ctx.installExecutor(executor);
         executor.setProxy();
         executor.addRunningQueryDetail(statement);
 
@@ -288,6 +293,10 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
         try {
             return executeQueryAttempt();
         } catch (LargeInPredicateException e) {
+            StatementCancellation active = ctx.getActiveStatement();
+            if (active != null) {
+                active.check();
+            }
             final boolean originalEnableLargeInPredicate = ctx.getSessionVariable().enableLargeInPredicate();
             try {
                 ctx.getSessionVariable().setEnableLargeInPredicate(false);
@@ -307,7 +316,7 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
 
         executor = new StmtExecutor(ctx, parsedStmt, deploymentFinished);
         ctx.setIsLastStmt(true);
-        ctx.setExecutor(executor);
+        ctx.installExecutor(executor);
 
         executor.addRunningQueryDetail(parsedStmt);
         executor.execute();

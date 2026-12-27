@@ -318,6 +318,9 @@ public class OptimizerContext {
      * Throw exception if reach optimizer timeout
      */
     public void checkTimeout() {
+        if (connectContext != null) {
+            connectContext.checkQueryCancelled();
+        }
         long timeout = getSessionVariable().getOptimizerExecuteTimeout();
         long now = optimizerTimer.elapsed(TimeUnit.MILLISECONDS);
         // Use MIN to inject failure, which would not be used by normal case

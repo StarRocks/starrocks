@@ -50,8 +50,9 @@ public class ProxyContextManager {
     }
 
     public ConnectContext getContextByQueryId(String queryId) {
-        return connectionMaps.values().stream().flatMap(item -> item.values().stream()).filter(ctx ->
-                ctx.getQueryId() != null && queryId.equals(ctx.getQueryId().toString())).findFirst().orElse(null);
+        return connectionMaps.values().stream().flatMap(item -> item.values().stream())
+                .filter(ctx -> ctx.matchesQueryId(queryId))
+                .findFirst().orElse(null);
     }
 
     public synchronized void remove(String hostname, Integer connectionId) {

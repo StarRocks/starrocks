@@ -204,6 +204,7 @@ public class PhasedExecutionSchedule implements ExecutionSchedule {
 
     // schedule next
     public void schedule(Coordinator.ScheduleOption option) throws RpcException, StarRocksException {
+        deployer.checkCancellation();
         buildDeployStates();
         final int oldTaskCnt = inputScheduleTaskNums.getAndIncrement();
         if (oldTaskCnt == 0) {
@@ -220,6 +221,7 @@ public class PhasedExecutionSchedule implements ExecutionSchedule {
     }
 
     private void doDeploy() throws RpcException, StarRocksException {
+        deployer.checkCancellation();
         if (deployStates.isEmpty()) {
             return;
         }
@@ -231,7 +233,9 @@ public class PhasedExecutionSchedule implements ExecutionSchedule {
         }
 
         while (true) {
+            deployer.checkCancellation();
             deployState = coordinator.assignIncrementalScanRangesToDeployStates(deployer, deployState);
+            deployer.checkCancellation();
             if (deployState.isEmpty()) {
                 break;
             }
@@ -247,6 +251,7 @@ public class PhasedExecutionSchedule implements ExecutionSchedule {
         if (cancelled) {
             return;
         }
+        deployer.checkCancellation();
         final FragmentInstance instance = dag.getInstanceByInstanceId(fragmentInstanceId);
         final PlanFragmentId fragmentId = instance.getFragmentId();
         final AtomicInteger countDowns = schedulingFragmentInstances.get(fragmentId);

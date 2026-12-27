@@ -31,6 +31,7 @@
 
 package com.starrocks.http;
 
+import com.starrocks.proto.PPlanFragmentCancelReason;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.sql.ast.StatementBase;
@@ -148,17 +149,22 @@ public class HttpConnectContext extends ConnectContext {
 
     @Override
     public void kill(boolean killConnection, String cancelledMessage) {
+        kill(killConnection, PPlanFragmentCancelReason.USER_CANCEL, cancelledMessage);
+    }
+
+    @Override
+    public void kill(boolean killConnection, PPlanFragmentCancelReason cancelReason, String cancelledMessage) {
         LOG.warn("kill query, {}, kill connection: {}", remoteAddress, killConnection);
         // Now, cancel running process.
         StmtExecutor executorRef = executor;
         if (killConnection) {
             isKilled = true;
         }
-        if (executorRef != null) {
-            executorRef.cancel(cancelledMessage);
+        if (!cancelActiveStatement(cancelReason, cancelledMessage) && executorRef != null) {
+            executorRef.cancel(cancelReason, cancelledMessage);
         }
 
-        if (killConnection) {
+        if (killConnection && nettyChannel != null) {
             nettyChannel.close().addListener((ChannelFutureListener) channelFuture -> {
                 if (channelFuture.isSuccess()) {
                     LOG.info("close the connection because someone kill the query");

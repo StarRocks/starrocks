@@ -21,6 +21,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.metric.IMaterializedViewMetricsEntity;
 import com.starrocks.metric.MaterializedViewMetricsRegistry;
+import com.starrocks.qe.StatementCancellation;
 import com.starrocks.sql.optimizer.MaterializationContext;
 import com.starrocks.sql.optimizer.MvRewriteContext;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -126,6 +127,8 @@ public abstract class BaseMaterializedViewRewriteRule extends TransformationRule
             BestMvSelector bestMvSelector = new BestMvSelector(expressions, context, queryExpression, this);
             boolean isConsiderQueryDataLayout = isChooseBestMVBasedDataLayout(queryExpression);
             return bestMvSelector.selectBest(isConsiderQueryDataLayout);
+        } catch (StatementCancellation.Cancelled e) {
+            throw e;
         } catch (Exception e) {
             String errMsg = ExceptionUtils.getStackTrace(e);
             // for mv rewrite rules, do not disturb query when exception.

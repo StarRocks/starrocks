@@ -37,11 +37,13 @@ import com.starrocks.authorization.SecurityPolicyRewriteRule;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.util.LogUtil;
+import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.mysql.MysqlCommand;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectProcessor;
 import com.starrocks.qe.QueryState;
+import com.starrocks.qe.StatementCancellation;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.sql.ast.KillStmt;
 import com.starrocks.sql.ast.StatementBase;
@@ -80,7 +82,7 @@ public class HttpConnectProcessor extends ConnectProcessor {
         String sql = parsedStmt.getOrigStmt().originStmt;
 
         executor = new StmtExecutor(ctx, parsedStmt);
-        ctx.setExecutor(executor);
+        ctx.installExecutor(executor);
 
         // http sql doesn't support multi stmt
         ctx.setIsLastStmt(true);
@@ -100,6 +102,8 @@ public class HttpConnectProcessor extends ConnectProcessor {
             LOG.warn("Process one query failed because IOException: ", e);
             ctx.getState().setError("StarRocks process failed");
             ctx.getState().setErrType(QueryState.ErrType.IO_ERR);
+        } catch (StatementCancellation.Cancelled e) {
+            e.applyTo(ctx.getState());
         } catch (StarRocksException e) {
             LOG.warn("Process one query failed. SQL: " + LogUtil.desensitizeText(sql) + ", because.", LogUtil.desensitize(e));
             ctx.getState().setError(e.getMessage());
@@ -148,7 +152,13 @@ public class HttpConnectProcessor extends ConnectProcessor {
         ctx.setUseConnectorMetadataCache(Optional.empty());
         ctx.setResourceGroup(null);
         ctx.resetErrorCode();
-        this.handleQuery();
+        ctx.beginStatement(ctx.getQueryId() != null ? ctx.getQueryId() : UUIDUtil.genUUID());
+        try {
+            this.handleQuery();
+        } finally {
+            // Detach the statement handle while retaining queryId for ExecuteSqlAction response headers.
+            ctx.detachActiveStatement();
+        }
         ctx.setStartTime();
 
         // finalize in ExecuteSqlAction, it's more convenient to send http response

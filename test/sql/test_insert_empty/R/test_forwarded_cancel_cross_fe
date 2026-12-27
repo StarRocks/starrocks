@@ -1,0 +1,41 @@
+-- name: test_forwarded_insert_timeout_and_reuse_on_other_fe @multi_fe
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t1(k1 int);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: set insert_timeout = 2;
+-- result:
+-- !result
+other_fe: insert into t1 select sleep(10);
+-- result:
+[REGEX]E: .*(reached its timeout of 2 seconds|time limit|cancel|Cancel).*
+-- !result
+other_fe: set insert_timeout = 300;
+-- result:
+-- !result
+other_fe: insert into t1 values (1);
+-- result:
+-- !result
+select * from t1 order by k1;
+-- result:
+1
+-- !result
+other_fe: insert into t1 values (2);
+-- result:
+-- !result
+select * from t1 order by k1;
+-- result:
+1
+2
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result

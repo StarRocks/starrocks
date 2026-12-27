@@ -106,7 +106,9 @@ public class AllAtOnceExecutionSchedule implements ExecutionSchedule {
 
         public void runOnce() {
             try (Timer timer = Tracers.watchScope(Tracers.Module.SCHEDULER, "DeployScanRanges")) {
+                deployer.checkCancellation();
                 states = coordinator.assignIncrementalScanRangesToDeployStates(deployer, states);
+                deployer.checkCancellation();
                 if (states.isEmpty()) {
                     return;
                 }
@@ -145,6 +147,7 @@ public class AllAtOnceExecutionSchedule implements ExecutionSchedule {
     public void schedule(Coordinator.ScheduleOption option) throws RpcException, StarRocksException {
         List<DeployState> states = new ArrayList<>();
         for (List<ExecutionFragment> executionFragments : dag.getFragmentsInTopologicalOrderFromRoot()) {
+            deployer.checkCancellation();
             final DeployState deployState = deployer.createFragmentExecStates(executionFragments);
             deployer.deployFragments(deployState);
             states.add(deployState);
@@ -161,6 +164,7 @@ public class AllAtOnceExecutionSchedule implements ExecutionSchedule {
 
     @Override
     public void continueSchedule(Coordinator.ScheduleOption option) throws RpcException, StarRocksException {
+        deployer.checkCancellation();
         deployScanRangesTask.start();
     }
 

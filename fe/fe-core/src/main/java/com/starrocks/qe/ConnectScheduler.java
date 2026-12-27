@@ -35,7 +35,6 @@
 package com.starrocks.qe;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Predicate;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.authentication.AuthenticationMgr;
@@ -294,17 +293,15 @@ public class ConnectScheduler {
     }
 
     public ConnectContext findContextByQueryId(String queryId) {
-        return connectionMap.values().stream().filter(
-                        (Predicate<ConnectContext>) c ->
-                                c.getQueryId() != null
-                                        && queryId.equals(c.getQueryId().toString())
-                )
+        return connectionMap.values().stream()
+                .filter(c -> c.matchesQueryId(queryId))
                 .findFirst().orElse(null);
     }
 
     public ConnectContext findContextByCustomQueryId(String customQueryId) {
-        return connectionMap.values().stream().filter(
-                (Predicate<ConnectContext>) c -> customQueryId.equals(c.getCustomQueryId())).findFirst().orElse(null);
+        return connectionMap.values().stream()
+                .filter(c -> c.matchesCustomQueryId(customQueryId))
+                .findFirst().orElse(null);
     }
 
     public int getConnectionNum() {

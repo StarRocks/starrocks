@@ -566,6 +566,10 @@ public class ConnectProcessor {
     }
 
     private void setStmtFailure(Throwable e, String auditSql, StatementBase parsedStmt) {
+        if (e instanceof StatementCancellation.Cancelled cancelled) {
+            cancelled.applyTo(ctx.getState());
+            return;
+        }
         if (e instanceof AnalysisException || e instanceof ErrorReportException
                 || e instanceof SemanticException
                 || (e instanceof StarRocksPlannerException
@@ -622,7 +626,7 @@ public class ConnectProcessor {
         ctx.setCurrentThreadAllocatedMemory(getThreadAllocatedBytes(Thread.currentThread().getId()));
         resetAuditEventBuilder();
         if (refreshQueryId) {
-            ctx.setQueryId(UUIDUtil.genUUID());
+            ctx.beginStatement(UUIDUtil.genUUID());
             // Keep executionId aligned with the current stmt before StmtExecutor.execute():
             // 1. StmtExecutor skips resetting executionId for cache-select.
             // 2. A stmt can fail before entering StmtExecutor.execute(), but we still need
@@ -698,7 +702,7 @@ public class ConnectProcessor {
     private void executeStmtWithAudit(StatementBase parsedStmt, String auditSql) throws Exception {
         try {
             executor = new StmtExecutor(ctx, parsedStmt);
-            ctx.setExecutor(executor);
+            ctx.installExecutor(executor);
 
             SecurityPolicyRewriteRule.markRelationsForRewrite(parsedStmt);
 
@@ -740,6 +744,10 @@ public class ConnectProcessor {
         try {
             executeStmtWithAudit(parsedStmt, getAuditSql(parsedStmt, originStmt));
         } catch (LargeInPredicateException e) {
+            StatementCancellation active = ctx.getActiveStatement();
+            if (active != null) {
+                active.check();
+            }
             boolean originalEnableLargeInPredicate = ctx.getSessionVariable().enableLargeInPredicate();
             try {
                 ctx.getSessionVariable().setEnableLargeInPredicate(false);
@@ -778,12 +786,22 @@ public class ConnectProcessor {
         boolean allStatementsAreSet = true;
         boolean parseSucceeded = false;
         try {
+            ctx.beginStatement(UUIDUtil.genUUID());
+            ctx.setExecutionId(UUIDUtil.toTUniqueId(ctx.getQueryId()));
             List<StatementBase> stmts = parseStatements(originStmt);
             parseSucceeded = true;
             QueryAttemptResult attemptResult = executeQueryAttempt(originStmt, stmts);
             allStatementsAreSet = attemptResult.allStatementsAreSet;
             if (attemptResult.shouldTerminate) {
                 return;
+            }
+        } catch (StatementCancellation.Cancelled e) {
+            e.applyTo(ctx.getState());
+            if (!executeInvoked) {
+                recordPreExecutionFailureDiagnostics();
+            }
+            if (!parseSucceeded) {
+                auditAfterExec(originStmt, null, null, null);
             }
         } catch (AnalysisException e) {
             if (!parseSucceeded) {
@@ -862,8 +880,10 @@ public class ConnectProcessor {
     private QueryAttemptResult executeQueryAttempt(String originStmt, List<StatementBase> stmts) throws Throwable {
         boolean allStatementsAreSet = true;
 
-        ctx.setQueryId(UUIDUtil.genUUID());
-        ctx.setExecutionId(UUIDUtil.toTUniqueId(ctx.getQueryId()));
+        if (ctx.getActiveStatement() == null) {
+            ctx.beginStatement(UUIDUtil.genUUID());
+            ctx.setExecutionId(UUIDUtil.toTUniqueId(ctx.getQueryId()));
+        }
         if (Config.enable_print_sql) {
             LOG.info("Begin to execute sql, type: query, query id:{}, sql:{}", ctx.getQueryId(), originStmt);
         }
@@ -1015,7 +1035,7 @@ public class ConnectProcessor {
         ExecuteStmt executeStmt = null;
         boolean needAddFinishQueryDetail = false;
         try {
-            ctx.setQueryId(UUIDUtil.genUUID());
+            ctx.beginStatement(UUIDUtil.genUUID());
             ctx.setExecutionId(UUIDUtil.toTUniqueId(ctx.getQueryId()));
 
             // new_params_bind_flag
@@ -1063,7 +1083,7 @@ public class ConnectProcessor {
             }
 
             executor = new StmtExecutor(ctx, executeStmt);
-            ctx.setExecutor(executor);
+            ctx.installExecutor(executor);
             if (enableAudit) {
                 resetAuditEventBuilder();
                 auditBeforeExec(originStmt, executeStmt);
@@ -1087,6 +1107,19 @@ public class ConnectProcessor {
             if (enableAudit) {
                 auditAfterExec(originStmt, executor.getParsedStmt(),
                               executor.getQueryStatisticsForAuditLog(), getDigestFromLeader(executor));
+            }
+        } catch (StatementCancellation.Cancelled e) {
+            e.applyTo(ctx.getState());
+            if (!executeInvoked) {
+                recordPreExecutionFailureDiagnostics();
+            }
+            if (enableAudit && executeStmt != null) {
+                if (needAddFinishQueryDetail && executor != null) {
+                    executor.addFinishedQueryDetail();
+                }
+                auditAfterExec(originStmt, executor == null ? executeStmt : executor.getParsedStmt(),
+                        executor == null ? null : executor.getQueryStatisticsForAuditLog(),
+                        getDigestFromLeader(executor));
             }
         } catch (Throwable e) {
             // Catch all throwable.
@@ -1313,7 +1346,7 @@ public class ConnectProcessor {
             if (!skipSetLastQueryId) {
                 ctx.setLastQueryId(ctx.getQueryId());
             }
-            ctx.setQueryId(null);
+            ctx.finishStatement();
         }
     }
 
@@ -1447,7 +1480,9 @@ public class ConnectProcessor {
         }
 
         if (request.isSetQueryId()) {
-            ctx.setQueryId(UUIDUtil.fromTUniqueid(request.getQueryId()));
+            ctx.beginStatement(UUIDUtil.fromTUniqueid(request.getQueryId()));
+        } else {
+            ctx.beginStatement(UUIDUtil.genUUID());
         }
 
         if (request.isSetWarehouse_id()) {
@@ -1471,102 +1506,108 @@ public class ConnectProcessor {
         TMasterOpResult result = new TMasterOpResult();
         StmtExecutor executor = null;
         try {
-            // set session variables first
-            if (request.isSetModified_variables_sql()) {
-                LOG.info("Set session variables first: {}", request.modified_variables_sql);
+            try {
+                // set session variables first
+                if (request.isSetModified_variables_sql()) {
+                    LOG.info("Set session variables first: {}", request.modified_variables_sql);
 
-                StatementBase statement = SqlParser.parseSingleStatement(request.modified_variables_sql,
-                        ctx.getSessionVariable().getSqlMode());
-                executor = StmtExecutor.newInternalExecutor(ctx, statement);
-                executor.setProxy();
-                executor.execute();
+                    StatementBase statement = SqlParser.parseSingleStatement(request.modified_variables_sql,
+                            ctx.getSessionVariable().getSqlMode());
+                    executor = StmtExecutor.newInternalExecutor(ctx, statement);
+                    executor.setProxy();
+                    executor.execute();
+                }
+                // 0 for compatibility.
+                int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;
+
+                List<StatementBase> stmts = SqlParser.parse(request.getSql(), ctx.getSessionVariable());
+                ctx.setMultiStmt(stmts.size() > 1);
+                StatementBase statement = stmts.get(idx);
+                SecurityPolicyRewriteRule.markRelationsForRewrite(statement);
+                statement.setOrigStmt(new OriginStatement(request.getSql(), idx));
+
+                executor = doProxyExecute(result, request, statement, requestFE);
+            } catch (StatementCancellation.Cancelled e) {
+                e.applyTo(ctx.getState());
+            } catch (IOException e) {
+                // Client failed.
+                LOG.warn("Process one query failed because IOException: ", e);
+                ctx.getState().setError("StarRocks process failed: " + e.getMessage());
+            } catch (Throwable e) {
+                // Catch all throwable.
+                // If reach here, maybe StarRocks bug.
+                LOG.warn("Process one query failed because unknown reason: ", e);
+                ctx.getState().setError(e.getMessage());
+            } finally {
+                if (executor != null) {
+                    executor.addFinishedQueryDetail();
+                }
             }
-            // 0 for compatibility.
-            int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;
 
-            List<StatementBase> stmts = SqlParser.parse(request.getSql(), ctx.getSessionVariable());
-            ctx.setMultiStmt(stmts.size() > 1);
-            StatementBase statement = stmts.get(idx);
-            SecurityPolicyRewriteRule.markRelationsForRewrite(statement);
-            statement.setOrigStmt(new OriginStatement(request.getSql(), idx));
+            // If stmt is also forwarded during execution, just return the forward result.
+            if (executor != null && executor.getIsForwardToLeaderOrInit(false)) {
+                return executor.getLeaderOpExecutor().getResult();
+            }
 
-            executor = doProxyExecute(result, request, statement, requestFE);
-        } catch (IOException e) {
-            // Client failed.
-            LOG.warn("Process one query failed because IOException: ", e);
-            ctx.getState().setError("StarRocks process failed: " + e.getMessage());
-        } catch (Throwable e) {
-            // Catch all throwable.
-            // If reach here, maybe StarRocks bug.
-            LOG.warn("Process one query failed because unknown reason: ", e);
-            ctx.getState().setError(e.getMessage());
-        } finally {
+            // no matter the master execute success or fail, the master must transfer the result to follower
+            // and tell the follower the current journalID.
+            result.setMaxJournalId(GlobalStateMgr.getCurrentState().getMaxJournalId());
+            if (RunMode.isSharedDataMode()) {
+                result.setMaxStarMgrJournalId(StarMgrServer.getCurrentState().getMaxJournalId());
+            }
+            // following stmt will not be executed, when current stmt is failed,
+            // so only set SERVER_MORE_RESULTS_EXISTS Flag when stmt executed successfully
+            if (!ctx.getIsLastStmt()
+                    && ctx.getState().getStateType() != QueryState.MysqlStateType.ERR) {
+                ctx.getState().serverStatus |= MysqlServerStatusFlag.SERVER_MORE_RESULTS_EXISTS;
+            }
+            result.setPacket(getResultPacket());
+            result.setState(ctx.getState().getStateType().toString());
+            result.setErrorMsg(ctx.getState().getErrorMessage());
+            //Put the txnId in connectContext into result and pass it back to the follower node
+            result.setTxn_id(ctx.getTxnId());
+
             if (executor != null) {
-                executor.addFinishedQueryDetail();
-            }
-        }
+                if (executor.getProxyResultSet() != null) {  // show statement
+                    result.setResultSet(executor.getProxyResultSet().tothrift());
+                } else if (executor.getProxyResultBuffer() != null) {  // query statement
+                    result.setChannelBufferList(executor.getProxyResultBuffer());
+                }
 
-        // If stmt is also forwarded during execution, just return the forward result.
-        if (executor != null && executor.getIsForwardToLeaderOrInit(false)) {
-            return executor.getLeaderOpExecutor().getResult();
-        }
+                String resourceGroupName = ctx.getAuditEventBuilder().build().resourceGroup;
+                if (StringUtils.isNotEmpty(resourceGroupName)) {
+                    result.setResource_group_name(resourceGroupName);
+                }
 
-        // no matter the master execute success or fail, the master must transfer the result to follower
-        // and tell the follower the current journalID.
-        result.setMaxJournalId(GlobalStateMgr.getCurrentState().getMaxJournalId());
-        if (RunMode.isSharedDataMode()) {
-            result.setMaxStarMgrJournalId(StarMgrServer.getCurrentState().getMaxJournalId());
-        }
-        // following stmt will not be executed, when current stmt is failed,
-        // so only set SERVER_MORE_RESULTS_EXISTS Flag when stmt executed successfully
-        if (!ctx.getIsLastStmt()
-                && ctx.getState().getStateType() != QueryState.MysqlStateType.ERR) {
-            ctx.getState().serverStatus |= MysqlServerStatusFlag.SERVER_MORE_RESULTS_EXISTS;
-        }
-        result.setPacket(getResultPacket());
-        result.setState(ctx.getState().getStateType().toString());
-        result.setErrorMsg(ctx.getState().getErrorMessage());
-        //Put the txnId in connectContext into result and pass it back to the follower node
-        result.setTxn_id(ctx.getTxnId());
-
-        if (executor != null) {
-            if (executor.getProxyResultSet() != null) {  // show statement
-                result.setResultSet(executor.getProxyResultSet().tothrift());
-            } else if (executor.getProxyResultBuffer() != null) {  // query statement
-                result.setChannelBufferList(executor.getProxyResultBuffer());
+                PQueryStatistics audit = executor.getQueryStatisticsForAuditLog();
+                if (audit != null) {
+                    result.setAudit_statistics(AuditStatisticsUtil.toThrift(audit));
+                }
             }
 
-            String resourceGroupName = ctx.getAuditEventBuilder().build().resourceGroup;
-            if (StringUtils.isNotEmpty(resourceGroupName)) {
-                result.setResource_group_name(resourceGroupName);
+            // Ship the relations the Leader resolved after analyze so the follower logs accurate
+            // QueriedRelations instead of falling back to its own unanalyzed parse tree (which still holds
+            // CTE aliases / unqualified names). Read from ctx.getExecutor() -- the executor that ran --
+            // rather than the local `executor`, which is null when doProxyExecute threw; this also covers
+            // ArrowFlightSql, which overrides doProxyExecute but reaches it only through this method.
+            // When an executor ran, set the field even if the relation list is empty (collectAll is
+            // null-safe) so an empty result means "leader resolved no relations", distinct from an unset
+            // field -- an older leader, or no executor at all -- which makes the follower fall back.
+            StmtExecutor executedStmt = ctx.getExecutor();
+            if (executedStmt != null) {
+                List<String> queriedRelations =
+                        AnalyzerUtils.collectAllTableAndViewRelationNamesForAudit(executedStmt.getParsedStmt());
+                result.setQueried_relations(queriedRelations);
+                String scanStats = scanStatsForAudit(executedStmt, executedStmt.getParsedStmt(),
+                        executedStmt.getQueryStatisticsForAuditLog(), queriedRelations);
+                if (scanStats != null) {
+                    result.setAudit_scan_stats(scanStats);
+                }
             }
-
-            PQueryStatistics audit = executor.getQueryStatisticsForAuditLog();
-            if (audit != null) {
-                result.setAudit_statistics(AuditStatisticsUtil.toThrift(audit));
-            }
+            return result;
+        } finally {
+            ctx.finishStatement();
         }
-
-        // Ship the relations the Leader resolved after analyze so the follower logs accurate
-        // QueriedRelations instead of falling back to its own unanalyzed parse tree (which still holds
-        // CTE aliases / unqualified names). Read from ctx.getExecutor() -- the executor that ran --
-        // rather than the local `executor`, which is null when doProxyExecute threw; this also covers
-        // ArrowFlightSql, which overrides doProxyExecute but reaches it only through this method.
-        // When an executor ran, set the field even if the relation list is empty (collectAll is
-        // null-safe) so an empty result means "leader resolved no relations", distinct from an unset
-        // field -- an older leader, or no executor at all -- which makes the follower fall back.
-        StmtExecutor executedStmt = ctx.getExecutor();
-        if (executedStmt != null) {
-            List<String> queriedRelations =
-                    AnalyzerUtils.collectAllTableAndViewRelationNamesForAudit(executedStmt.getParsedStmt());
-            result.setQueried_relations(queriedRelations);
-            String scanStats = scanStatsForAudit(executedStmt, executedStmt.getParsedStmt(),
-                    executedStmt.getQueryStatisticsForAuditLog(), queriedRelations);
-            if (scanStats != null) {
-                result.setAudit_scan_stats(scanStats);
-            }
-        }
-        return result;
     }
 
     protected StmtExecutor doProxyExecute(TMasterOpResult result, TMasterOpRequest request, StatementBase statement,
@@ -1578,7 +1619,7 @@ public class ConnectProcessor {
         } else {
             executor = new StmtExecutor(ctx, statement);
         }
-        ctx.setExecutor(executor);
+        ctx.installExecutor(executor);
         executor.addRunningQueryDetail(statement);
         executor.setProxy();
         executor.execute();
@@ -1613,9 +1654,13 @@ public class ConnectProcessor {
             channel.setCompressedSequenceId(req.compressedSequenceId() + 1);
         }
 
-        dispatch();
-
-        finalizeCommand();
+        try {
+            dispatch();
+            finalizeCommand();
+        } finally {
+            // Also clear statement identity on NOOP (e.g. COM_STMT_PREPARE) and channel write failures.
+            ctx.finishStatement();
+        }
 
         ctx.setCommand(MysqlCommand.COM_SLEEP);
         ctx.setEndTime();
@@ -1644,10 +1689,15 @@ public class ConnectProcessor {
             return;
         }
 
-        // dispatch
-        dispatch();
-        // finalize
-        finalizeCommand();
+        try {
+            // dispatch
+            dispatch();
+            // finalize
+            finalizeCommand();
+        } finally {
+            // Also clear statement identity on NOOP (e.g. COM_STMT_PREPARE) and channel write failures.
+            ctx.finishStatement();
+        }
 
         ctx.setCommand(MysqlCommand.COM_SLEEP);
         ctx.setEndTime();
