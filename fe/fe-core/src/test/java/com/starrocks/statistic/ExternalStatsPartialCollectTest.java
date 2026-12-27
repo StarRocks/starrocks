@@ -1106,6 +1106,16 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
     }
 
     @Test
+    public void testRemainingCountStandsInForABackendThatDoesNotReportPartitions() {
+        ColumnStatsMeta columnMeta = new ColumnStatsMeta("c1", StatsConstants.AnalyzeType.SAMPLE, LocalDateTime.now(),
+                new HashSet<>(), 300);
+        columnMeta.setRemainingPartitionCount(200);
+        putMeta(columnMeta);
+        Assertions.assertEquals(3000,
+                StatisticsUtils.estimateColumnStatistics(hiveTable, "c1", sampledStats(1000)).getRowCount());
+    }
+
+    @Test
     public void testFullMetaIsUsedAsIs() {
         putMeta(new ColumnStatsMeta("c1", StatsConstants.AnalyzeType.FULL, LocalDateTime.now()));
 

@@ -344,6 +344,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 调度器线程调度查询触发后台任务的间隔。此项旨在取代 v3.4.0 中引入的 `connector_table_query_trigger_analyze_schedule_interval`。在此处，后台任务指 v3.4 中的 `ANALYZE` 任务，以及 v3.4 之后版本中低基数列字典的收集任务。
 - 引入版本: v3.4.2
 
+### `enable_connector_query_trigger_extend_sample`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 查询触发的 `ANALYZE` 任务是否逐步补齐抽样收集的外部表（即分区数超过 `statistic_sample_collect_partition_size` 的表）的列统计信息。开启后，每次任务最多收集 `statistic_sample_collect_partition_size` 个尚无统计信息的分区，并保留已收集分区的统计信息，直到覆盖全部分区或 `connector_table_query_trigger_max_sample_partitions` 个分区。当统计信息的时间达到 `connector_table_query_trigger_analyze_small_table_interval` 或 `connector_table_query_trigger_analyze_large_table_interval` 时，优先刷新收集之后发生变更的分区。关闭后，表只抽样一次，之后仅按上述间隔重新抽样。
+- 引入版本: -
+
+### `connector_table_query_trigger_max_sample_partitions`
+
+- 默认值: 3000
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 查询触发的 `ANALYZE` 任务通过逐步补充分区，最多覆盖一张抽样收集的外部表的多少个分区。其余分区的统计信息由已收集的分区估算。小于或等于 0 表示不限制。仅当 `enable_connector_query_trigger_extend_sample` 为 `true` 时生效。
+- 引入版本: -
+
 ### `enable_connector_query_trigger_histogram`
 
 - 默认值: false
