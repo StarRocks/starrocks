@@ -1125,6 +1125,54 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsByLikePrefix) {
     }
 }
 
+// A LIKE without a literal prefix cannot be restated as a range: it is converted to the leaf type and handed to the
+// leaf reader, and the converted expression predicate must die with the filter's pool (the ASAN leak check covers it).
+TEST(VariantZoneMapTest, ZoneMapReaderDelegatesLikeWithoutPrefix) {
+    RuntimeState state{TQueryGlobals()};
+    ObjectPool pool;
+    const SlotDescriptor* slot = pool.add(new SlotDescriptor(1, "name", TYPE_VARCHAR_DESC));
+
+    TFunction function;
+    TFunctionName function_name;
+    function_name.__set_function_name("like");
+    function.__set_name(function_name);
+    function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+    function.__set_fid(60010);
+    function.__set_has_var_args(false);
+    function.__set_arg_types({gen_type_desc(TPrimitiveType::VARCHAR), gen_type_desc(TPrimitiveType::VARCHAR)});
+    function.__set_ret_type(gen_type_desc(TPrimitiveType::BOOLEAN));
+    TExprNode like_node;
+    like_node.node_type = TExprNodeType::FUNCTION_CALL;
+    like_node.num_children = 2;
+    like_node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+    like_node.__set_fn(function);
+    TExprNode slot_ref = ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, slot->id(), true);
+    TExprNode literal = ExprsTestHelper::create_literal<TYPE_VARCHAR, std::string>("%ana", false);
+    TExpr expr;
+    expr.nodes = {like_node, slot_ref, literal};
+    std::vector<ExprContext*> conjunct_ctxs;
+    ASSERT_OK(ExprFactory::create_expr_trees(&pool, {expr}, &conjunct_ctxs, nullptr));
+    ASSERT_OK(ExprExecutor::prepare(conjunct_ctxs, &state));
+    ASSERT_OK(ExprExecutor::open(conjunct_ctxs, &state));
+    ASSIGN_OR_ABORT(auto* predicate, ColumnExprPredicate::make_column_expr_predicate(
+                                             get_type_info(TYPE_VARCHAR_DESC), 0, &state, conjunct_ctxs[0], slot));
+    pool.add(predicate);
+
+    auto file_meta = make_minimal_file_meta();
+    ASSERT_NE(file_meta, nullptr);
+    tparquet::RowGroup rg;
+    ColumnReaderOptions opts;
+    opts.file_meta_data = file_meta.get();
+    ParquetField root_field;
+    ASSIGN_OR_ABORT(auto reader, make_shredded_string_reader(rg, opts, root_field, "banana", "cherry"));
+    auto* vr = down_cast<VariantColumnReader*>(reader.get());
+    VariantVirtualZoneMapReader zm_reader(vr, *VariantPathParser::parse_shredded_path(std::string_view("name")),
+                                          TYPE_VARCHAR_DESC);
+    auto result = zm_reader.row_group_zone_map_filter({predicate}, CompoundNodeType::AND, 0, 5);
+    ASSERT_OK(result);
+    EXPECT_FALSE(result.value());
+}
+
 TEST(VariantZoneMapTest, ZoneMapReaderDelegatesPredicatesWhenTypesMatch) {
     auto file_meta = make_minimal_file_meta();
     ASSERT_NE(file_meta, nullptr);
