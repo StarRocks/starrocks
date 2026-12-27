@@ -192,6 +192,11 @@ private:
         ChunkPB pchunk;
         // Time in nano of saving closure
         int64_t queue_enter_time = -1;
+        // The peak-buffer counter charged when this item was enqueued. A request's
+        // metrics are chosen round-robin per RPC, which may differ from the target
+        // driver_sequence; dequeue/short-circuit/cleanup must subtract from the same
+        // counter they charged.
+        RuntimeProfile::HighWaterMarkCounter* peak_buffer_mem_bytes = nullptr;
 
         ChunkItem() = default;
 
