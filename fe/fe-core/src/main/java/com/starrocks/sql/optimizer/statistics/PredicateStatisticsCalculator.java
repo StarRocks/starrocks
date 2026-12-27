@@ -279,9 +279,16 @@ public class PredicateStatisticsCalculator {
                 selectivity = predicate.isNotNull() ? 1 - isNullColumnStatistic.getNullsFraction() :
                         isNullColumnStatistic.getNullsFraction();
             }
-            // avoid estimate selectivity too small because of the error of null fraction
-            selectivity =
-                    Math.max(selectivity, StatisticsEstimateCoefficient.IS_NULL_PREDICATE_DEFAULT_FILTER_COEFFICIENT);
+            // The null fraction above an outer join is itself an estimate: avoid a selectivity too small because of its
+            // error. A scan reads it from its statistics, but 0 there may only mean that no null count was collected:
+            // connectors fill in 0 until the ANALYZE statistics are loaded. And it is the fraction of the column: an
+            // expression on it can add NULLs of its own (CAST(s AS INT) IS NULL).
+            if (!predicate.getChild(0).isColumnRef() || isNullColumnStatistic.isUnknown()
+                    || isNullColumnStatistic.getNullsFraction() == 0
+                    || statistics.getStatsSource() == Statistics.StatsSource.NONE) {
+                selectivity = Math.max(selectivity,
+                        StatisticsEstimateCoefficient.IS_NULL_PREDICATE_DEFAULT_FILTER_COEFFICIENT);
+            }
             double rowCount = statistics.getOutputRowCount() * selectivity;
             Statistics.Builder builder = Statistics.buildFrom(statistics).setOutputRowCount(rowCount);
             builder.addColumnStatistic(children.get(0), ColumnStatistic.buildFrom(isNullColumnStatistic)

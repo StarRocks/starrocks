@@ -38,6 +38,39 @@ import java.util.List;
 import java.util.Map;
 
 public class PredicateStatisticsCalculatorTest {
+    // A scan reads the null fraction from its statistics; above an outer join it is an estimate, which keeps a floor
+    @Test
+    public void testIsNullUsesNullFractionOfScan() {
+        ColumnRefOperator column = new ColumnRefOperator(0, IntegerType.INT, "a", true);
+        ScalarOperator isNull = new IsNullPredicateOperator(false, column);
+        Statistics.Builder builder = Statistics.builder().setOutputRowCount(1_000_000)
+                .addColumnStatistic(column, new ColumnStatistic(0, 100, 0.0001, 4, 100));
+
+        Statistics join = builder.build();
+        Assertions.assertEquals(100_000,
+                PredicateStatisticsCalculator.statisticsCalculate(isNull, join).getOutputRowCount(), 0.001);
+
+        Statistics scan = builder.setStatsSource(Statistics.StatsSource.ANALYZE).build();
+        Assertions.assertEquals(100,
+                PredicateStatisticsCalculator.statisticsCalculate(isNull, scan).getOutputRowCount(), 0.001);
+
+        // The cast adds NULLs the column does not have
+        ScalarOperator castIsNull = new IsNullPredicateOperator(false, new CastOperator(DateType.DATE, column));
+        Assertions.assertEquals(100_000,
+                PredicateStatisticsCalculator.statisticsCalculate(castIsNull, scan).getOutputRowCount(), 0.001);
+
+        Statistics unknownScan = Statistics.buildFrom(scan)
+                .addColumnStatistic(column, ColumnStatistic.unknown()).build();
+        Assertions.assertEquals(100_000,
+                PredicateStatisticsCalculator.statisticsCalculate(isNull, unknownScan).getOutputRowCount(), 0.001);
+
+        // Before the ANALYZE statistics are loaded, a connector reports 0 for a null fraction it does not know
+        Statistics metadataScan = Statistics.buildFrom(scan).setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                .addColumnStatistic(column, new ColumnStatistic(0, 100, 0, 4, 100)).build();
+        Assertions.assertEquals(100_000,
+                PredicateStatisticsCalculator.statisticsCalculate(isNull, metadataScan).getOutputRowCount(), 0.001);
+    }
+
     @Test
     public void testDateBinaryPredicate() {
         Statistics.Builder builder = Statistics.builder();

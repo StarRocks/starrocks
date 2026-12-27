@@ -122,12 +122,12 @@ public class TPCDSCTERatioTest extends TPCDS1TTestBase {
 
     @Test
     public void testRatioQ04() throws Exception {
-        testInline(Q04);
+        testCTE(Q04);
     }
 
     @Test
     public void testRatioQ11() throws Exception {
-        testInline(Q11);
+        testCTE(Q11);
     }
 
     @Test
@@ -202,7 +202,7 @@ public class TPCDSCTERatioTest extends TPCDS1TTestBase {
 
     @Test
     public void testRatioQ74() throws Exception {
-        testInline(Q74);
+        testCTE(Q74);
     }
 
     @Test
