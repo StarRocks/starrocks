@@ -125,6 +125,29 @@ Ranger クラスターを操作する権限がない場合や、この機能が�
 
    Ranger でビューおよびマテリアライズドビューに SELECT 権限を付与するには、.json ファイル内の `view` リソースと `materialized_view` リソースの `accessTypeRestrictions` に `"select"` が含まれている必要があります。含まれていない場合は、次の手順でサービス定義を追加または更新する前に追加してください。
 
+   `accessed-from-cluster` 条件でポリシー項目を特定の StarRocks クラスタに限定するには、.json ファイルの `policyConditions` にこの条件を追加します。このファイルに登録されている条件は `ip-range` のみで、Ranger は登録されていない条件を無視するため、このエントリがないと、特定のクラスタに限定したポリシー項目がすべてのクラスタからのリクエストに一致します。StarRocks のアップグレード後などにサービス定義を再度更新する場合は、このエントリを残してください。リクエストに `starrocks` 以外のクラスタ名が含まれるのは、FE ノードで有効にした後のみです。後述の「FE ノードで Ranger を有効にする」を参照してください。
+
+   ```JSON
+   "policyConditions": [
+     {
+       "itemId": 100,
+       "name": "ip-range",
+       "evaluator": "org.apache.ranger.plugin.conditionevaluator.RangerIpMatcher",
+       "evaluatorOptions": {},
+       "label": "IP Address Range",
+       "description": "IP Address Range"
+     },
+     {
+       "itemId": 101,
+       "name": "accessed-from-cluster",
+       "evaluator": "org.apache.ranger.plugin.conditionevaluator.RangerAccessedFromClusterCondition",
+       "evaluatorOptions": {},
+       "label": "Accessed From Cluster",
+       "description": "Accessed From Cluster"
+     }
+   ],
+   ```
+
 2. Ranger 管理者として次のコマンドを実行して StarRocks Service を追加します。
 
    ```Bash
@@ -198,6 +221,8 @@ Ranger クラスターを操作する権限がない場合や、この機能が�
        </property>   
    ...
    ```
+
+   同じ StarRocks Service を共有する複数の StarRocks クラスタを区別するには、`ranger.plugin.starrocks.access.cluster.name` にこのクラスタの名前を設定し、すべての FE で FE 設定項目 `ranger_plugin_cluster_name_enabled` を `true` に設定します。これによりアクセスリクエストにはこの名前が含まれ、Ranger の監査ログに表示されます。いずれかが設定されていない場合、リクエストには `starrocks` が含まれます。`accessed-from-cluster` 条件でポリシーにこの名前を照合するには、前述の「Ranger Admin で StarRocks Service を設定する」の説明に従って、先にサービス定義にこの条件を登録してください。Hive Service を再利用する External Catalog では、`ranger-hive-security.xml` で `ranger.plugin.hive.access.cluster.name` を設定し、Hive のサービス定義に同じ条件を登録します。このプロパティがすでに設定されているクラスタでは、この項目を有効にする前に `starrocks` を条件にしているポリシーを更新してください。リクエストに設定した名前が含まれるようになると、それらのポリシーは一致しなくなります。
 
 2. (オプション) Ranger の監査ログサービスを使用する場合は、各 FE マシンの `fe/conf` フォルダーに [ranger-starrocks-audit.xml](https://github.com/StarRocks/starrocks/blob/main/conf/ranger/ranger-starrocks-audit.xml) ファイルを作成します。内容をコピーし、**`xasecure.audit.solr.solr_url` の `solr_url` を自分の `solr_url` に置き換えて**、ファイルを保存します。
 
