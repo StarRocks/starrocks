@@ -19,22 +19,22 @@
 
 #include <memory>
 
-#include "base/testutil/assert.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
-#include "common/config_exec_flow_fwd.h"
-#include "common/runtime_profile.h"
-#include "compute_env/data_stream/data_stream_mgr.h"
-#include "compute_env/data_stream/data_stream_recvr.h"
+#include "column/datum.h"
+#include "common/config.h"
 #include "gen_cpp/internal_service.pb.h"
 #include "runtime/current_thread.h"
+#include "runtime/data_stream_mgr.h"
+#include "runtime/data_stream_recvr.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
+#include "runtime/exec_env.h"
 #include "runtime/mem_tracker.h"
-#include "runtime/runtime_env.h"
 #include "runtime/runtime_state.h"
-#include "runtime/serde/protobuf_chunk_serde.h"
-#include "types/datum.h"
+#include "serde/protobuf_serde.h"
+#include "testutil/assert.h"
+#include "util/runtime_profile.h"
 
 namespace starrocks {
 
@@ -69,7 +69,7 @@ protected:
     }
 
     std::shared_ptr<DataStreamRecvr> make_recvr(RuntimeState* state, int32_t dop = 1) {
-        auto recvr = _mgr->create_recvr(state, RecordDescriptor(_tuple_desc), _finst_id, _node_id,
+        auto recvr = _mgr->create_recvr(state, RowDescriptor(_tuple_desc), _finst_id, _node_id,
                                         /*num_senders*/ 1, config::exchg_node_buffer_size_bytes,
                                         /*is_merging*/ false, std::make_shared<QueryStatisticsRecvr>(),
                                         /*is_pipeline*/ true, dop, /*keep_order*/ false);
@@ -138,7 +138,7 @@ TEST_F(PipelineReceiverAccountingTest, short_circuit_keeps_peak_buffer_memory_ba
 // REGRESSION (E3): clean_buffer_queues() uses the process tracker while draining receiver queues,
 // but must restore the caller's TLS tracker (a driver thread's instance tracker) on return.
 TEST_F(PipelineReceiverAccountingTest, clean_buffer_queues_restores_caller_tls_tracker) {
-    MemTracker* process = RuntimeEnv::GetInstance()->process_mem_tracker();
+    MemTracker* process = GlobalEnv::GetInstance()->process_mem_tracker();
     auto query = std::make_shared<MemTracker>(MemTrackerType::QUERY, int64_t{1} << 40, "recvr_query", process);
     _runtime_state->init_mem_trackers(query);
     MemTracker* instance = _runtime_state->instance_mem_tracker();
