@@ -95,7 +95,8 @@ public:
     int64_t cpu_time_spent() const override;
     int64_t io_time_spent() const override;
     int64_t estimated_mem_usage() const override;
-    bool can_estimate_mem_usage() const override { return true; }
+    // Decided by the reader that is going to read the scan range, since it has to be known before open().
+    bool can_estimate_mem_usage() const override;
 
     void get_split_tasks(std::vector<pipeline::ScanSplitContextPtr>* split_tasks) override;
     Status _init_chunk_if_needed(ChunkPtr* chunk, size_t n) override;
