@@ -18,4 +18,7 @@ select count(*), sum(c) from (select k, s, sum(if(sleep(v), 1, 0)) c from t grou
 select get_query_profile(last_query_id()) regexp 'QueryPeakMemoryUsagePerNode: ([2-9][0-9]|[1-9][0-9][0-9]+)[.][0-9]+ MB';
 select count(*), sum(c) from (select k, s, sum(if(sleep(v), 1, 0)) c from t group by k, s) x;
 select get_query_profile(last_query_id()) regexp 'QueryPeakMemoryUsagePerNode: ([2-9][0-9]|[1-9][0-9][0-9]+)[.][0-9]+ MB';
-drop database db_${uuid0} force;
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
