@@ -149,11 +149,11 @@ For Parquet data files, the Iceberg table property `write.parquet.page-version` 
 
 ### Parquet dictionary encoding
 
-For Parquet data files, the Iceberg table property `write.parquet.dict-encoding-enabled.column.<col>` accepts `true` or `false` (case-insensitive). If absent, StarRocks uses dictionary encoding (falling back to PLAIN when the dictionary grows too large). An invalid value rejects the write. This property does not configure position-delete files.
+For Parquet data files, the Iceberg table property `write.parquet.dict-encoding-enabled.column.<col>` accepts `true` or `false` (case-insensitive). If absent, StarRocks uses dictionary encoding (falling back to PLAIN when the dictionary grows too large). An invalid value rejects the write. This property does not configure position-delete files. Nested Iceberg names such as `items.element` are mapped to the Parquet leaf path `items.list.element`.
 
 ### Parquet value encoding
 
-For Parquet data files, the StarRocks-specific table property `write.parquet.encoding.column.<col>` selects the non-dictionary value encoding for that column. Allowed values are `PLAIN`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT` (case-insensitive). Setting this property disables dictionary encoding for that column, because Arrow applies a chosen encoding only when the dictionary is off. An invalid encoding name, or an encoding that is not valid for the column's Parquet physical type, rejects the write. If absent, StarRocks keeps dictionary encoding with PLAIN as the fallback. This property does not configure position-delete files. Other engines ignore this property.
+For Parquet data files, the StarRocks-specific table property `write.parquet.encoding.column.<col>` selects the non-dictionary value encoding for that column. Allowed values are `PLAIN`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT` (case-insensitive). Setting this property disables dictionary encoding for that column, because Arrow applies a chosen encoding only when the dictionary is off. An invalid encoding name, or an encoding that is not valid for the column's Parquet physical type, rejects the write. If absent, StarRocks keeps dictionary encoding with PLAIN as the fallback. This property does not configure position-delete files. Other engines ignore this property. Nested Iceberg names such as `items.element` are mapped to the Parquet leaf path `items.list.element`.
 
 ## DELETE
 

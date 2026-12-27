@@ -36,6 +36,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "base/failpoint/fail_point.h"
@@ -169,11 +170,70 @@ bool encoding_supported_for_type(::parquet::Encoding::type encoding, LogicalType
     }
 }
 
-Status require_top_level_column(const std::vector<std::string>& column_names, const std::string& col_name,
-                                const char* prefix) {
-    if (std::find(column_names.begin(), column_names.end(), col_name) == column_names.end()) {
-        return Status::InvalidArgument(
-                fmt::format("{}{} refers to unknown or nested column: {}", prefix, col_name, col_name));
+StatusOr<LogicalType> parquet_path_leaf_type(const std::vector<std::string>& column_names,
+                                            const std::vector<TypeDescriptor>& types, const std::string& path) {
+    std::string_view rest = path;
+    auto take = [&]() {
+        auto dot = rest.find('.');
+        std::string_view part = rest.substr(0, dot);
+        rest = dot == std::string_view::npos ? std::string_view{} : rest.substr(dot + 1);
+        return part;
+    };
+    std::string top(take());
+    auto it = std::find(column_names.begin(), column_names.end(), top);
+    if (it == column_names.end()) {
+        return Status::InvalidArgument(fmt::format("unknown column: {}", path));
+    }
+    size_t idx = static_cast<size_t>(std::distance(column_names.begin(), it));
+    if (idx >= types.size()) {
+        return Status::InvalidArgument(fmt::format("unknown column: {}", path));
+    }
+    TypeDescriptor current = types[idx];
+    while (!rest.empty()) {
+        std::string_view part = take();
+        if (current.type == TYPE_ARRAY) {
+            if (part == "list") {
+                continue;
+            }
+            if (current.children.empty()) {
+                return Status::InvalidArgument(fmt::format("unknown column: {}", path));
+            }
+            current = current.children[0];
+        } else if (current.type == TYPE_MAP) {
+            if (part == "key_value") {
+                continue;
+            }
+            if (part == "key" && !current.children.empty()) {
+                current = current.children[0];
+            } else if (part == "value" && current.children.size() > 1) {
+                current = current.children[1];
+            } else {
+                return Status::InvalidArgument(fmt::format("unknown column: {}", path));
+            }
+        } else if (current.type == TYPE_STRUCT) {
+            bool found = false;
+            for (size_t i = 0; i < current.field_names.size() && i < current.children.size(); ++i) {
+                if (current.field_names[i] == part) {
+                    current = current.children[i];
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return Status::InvalidArgument(fmt::format("unknown column: {}", path));
+            }
+        } else {
+            return Status::InvalidArgument(fmt::format("unknown column: {}", path));
+        }
+    }
+    return current.type;
+}
+
+Status require_parquet_column_path(const std::vector<std::string>& column_names, const std::vector<TypeDescriptor>& types,
+                                   const std::string& col_name, const char* prefix) {
+    auto leaf = parquet_path_leaf_type(column_names, types, col_name);
+    if (!leaf.ok()) {
+        return Status::InvalidArgument(fmt::format("{}{} refers to unknown column: {}", prefix, col_name, col_name));
     }
     return Status::OK();
 }
@@ -182,20 +242,16 @@ Status check_column_encodings(const std::vector<std::string>& column_names, cons
                               const std::unordered_map<std::string, std::string>& encodings,
                               const std::unordered_map<std::string, bool>& dictionary_enabled) {
     for (const auto& [col_name, _] : dictionary_enabled) {
-        RETURN_IF_ERROR(require_top_level_column(column_names, col_name, "write.parquet.dict-encoding-enabled.column."));
+        RETURN_IF_ERROR(
+                require_parquet_column_path(column_names, types, col_name, "write.parquet.dict-encoding-enabled.column."));
     }
     for (const auto& [col_name, encoding_name] : encodings) {
-        RETURN_IF_ERROR(require_top_level_column(column_names, col_name, "write.parquet.encoding.column."));
+        RETURN_IF_ERROR(require_parquet_column_path(column_names, types, col_name, "write.parquet.encoding.column."));
         ASSIGN_OR_RETURN(auto encoding, parquet_value_encoding_from_name(encoding_name));
-        auto it = std::find(column_names.begin(), column_names.end(), col_name);
-        size_t idx = static_cast<size_t>(std::distance(column_names.begin(), it));
-        if (idx >= types.size()) {
-            return Status::InvalidArgument(fmt::format(
-                    "write.parquet.encoding.column.{} refers to unknown or nested column: {}", col_name, col_name));
-        }
-        if (!encoding_supported_for_type(encoding, types[idx].type)) {
+        ASSIGN_OR_RETURN(auto leaf_type, parquet_path_leaf_type(column_names, types, col_name));
+        if (!encoding_supported_for_type(encoding, leaf_type)) {
             return Status::InvalidArgument(fmt::format("write.parquet.encoding.column.{}={} is not valid for type {}",
-                                                       col_name, encoding_name, type_to_string(types[idx].type)));
+                                                       col_name, encoding_name, type_to_string(leaf_type)));
         }
     }
     return Status::OK();

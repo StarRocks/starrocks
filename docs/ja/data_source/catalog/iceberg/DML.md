@@ -138,11 +138,11 @@ Parquet データファイルでは、Iceberg テーブルプロパティ `write
 
 ### Parquet 辞書エンコーディング
 
-Parquet データファイルでは、Iceberg テーブルプロパティ `write.parquet.dict-encoding-enabled.column.<col>` に `true` または `false` を指定できます（大文字と小文字は区別されません）。未設定の場合、StarRocks は辞書エンコーディングを使用します（辞書が大きくなりすぎると PLAIN にフォールバックします）。無効な値の場合は書き込みが失敗します。このプロパティは位置削除ファイルには適用されません。
+Parquet データファイルでは、Iceberg テーブルプロパティ `write.parquet.dict-encoding-enabled.column.<col>` に `true` または `false` を指定できます（大文字と小文字は区別されません）。未設定の場合、StarRocks は辞書エンコーディングを使用します（辞書が大きくなりすぎると PLAIN にフォールバックします）。無効な値の場合は書き込みが失敗します。このプロパティは位置削除ファイルには適用されません。`items.element` のようなネストした Iceberg 名は、Parquet のリーフパス `items.list.element` に変換されます。
 
 ### Parquet 値エンコーディング
 
-Parquet データファイルでは、StarRocks 固有のテーブルプロパティ `write.parquet.encoding.column.<col>` で、辞書を使わない場合の値エンコーディングを列ごとに指定できます。使用できる値は `PLAIN`、`DELTA_BINARY_PACKED`、`DELTA_LENGTH_BYTE_ARRAY`、`DELTA_BYTE_ARRAY`、`BYTE_STREAM_SPLIT` です（大文字と小文字は区別されません）。このプロパティを設定すると、その列の辞書エンコーディングは無効になります。Arrow は辞書がオフのときだけ指定したエンコーディングを適用するためです。無効なエンコーディング名、またはその列の Parquet 物理型と互換性のないエンコーディングを指定すると、書き込みは失敗します。未設定の場合、StarRocks は辞書エンコーディングを維持し、フォールバックは PLAIN です。このプロパティは位置削除ファイルには適用されません。他のエンジンはこのプロパティを無視します。
+Parquet データファイルでは、StarRocks 固有のテーブルプロパティ `write.parquet.encoding.column.<col>` で、辞書を使わない場合の値エンコーディングを列ごとに指定できます。使用できる値は `PLAIN`、`DELTA_BINARY_PACKED`、`DELTA_LENGTH_BYTE_ARRAY`、`DELTA_BYTE_ARRAY`、`BYTE_STREAM_SPLIT` です（大文字と小文字は区別されません）。このプロパティを設定すると、その列の辞書エンコーディングは無効になります。Arrow は辞書がオフのときだけ指定したエンコーディングを適用するためです。無効なエンコーディング名、またはその列の Parquet 物理型と互換性のないエンコーディングを指定すると、書き込みは失敗します。未設定の場合、StarRocks は辞書エンコーディングを維持し、フォールバックは PLAIN です。このプロパティは位置削除ファイルには適用されません。他のエンジンはこのプロパティを無視します。`items.element` のようなネストした Iceberg 名は、Parquet のリーフパス `items.list.element` に変換されます。
 
 ## DELETE
 

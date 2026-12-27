@@ -365,14 +365,12 @@ public class IcebergTableSinkTest {
 
         Schema nestedSchema = new Schema(Types.NestedField.required(1, "items",
                 Types.ListType.ofRequired(2, Types.IntegerType.get())));
-        IllegalArgumentException nested = Assertions.assertThrows(IllegalArgumentException.class,
-                () -> IcebergUtil.getParquetColumnEncoding(
+        Assertions.assertEquals(Map.of("items.list.element", "DELTA_BINARY_PACKED"),
+                IcebergUtil.getParquetColumnEncoding(
                         Map.of("write.parquet.encoding.column.items.element", "DELTA_BINARY_PACKED"), nestedSchema));
-        Assertions.assertTrue(nested.getMessage().contains("nested"), nested.getMessage());
-        IllegalArgumentException nestedDict = Assertions.assertThrows(IllegalArgumentException.class,
-                () -> IcebergUtil.getParquetColumnDictEncodingEnabled(
+        Assertions.assertEquals(Map.of("items.list.element", false),
+                IcebergUtil.getParquetColumnDictEncodingEnabled(
                         Map.of("write.parquet.dict-encoding-enabled.column.items.element", "false"), nestedSchema));
-        Assertions.assertTrue(nestedDict.getMessage().contains("nested"), nestedDict.getMessage());
 
         Assertions.assertTrue(IcebergUtil.hasParquetColumnEncodingProperties(
                 Map.of("write.parquet.encoding.column.c1", "PLAIN")));

@@ -361,8 +361,8 @@ public final class IcebergUtil {
             String column = entry.getKey().substring(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX.length());
             Preconditions.checkArgument(!column.isEmpty(),
                     "write.parquet.dict-encoding-enabled.column. requires a column name");
-            rejectUnknownColumn(column, schema, entry.getKey());
-            result.put(column, parseTrueFalse(entry.getKey(), entry.getValue()));
+            String parquetPath = resolveParquetColumnPath(column, schema, entry.getKey());
+            result.put(parquetPath, parseTrueFalse(entry.getKey(), entry.getValue()));
         }
         return result.isEmpty() ? null : result;
     }
@@ -381,12 +381,12 @@ public final class IcebergUtil {
             String column = entry.getKey().substring(PARQUET_ENCODING_COLUMN_PREFIX.length());
             Preconditions.checkArgument(!column.isEmpty(),
                     "write.parquet.encoding.column. requires a column name");
-            rejectUnknownColumn(column, schema, entry.getKey());
+            String parquetPath = resolveParquetColumnPath(column, schema, entry.getKey());
             String encoding = parseParquetValueEncoding(entry.getKey(), entry.getValue());
             if (schema != null) {
                 checkEncodingCompatible(column, encoding, schema.findField(column));
             }
-            result.put(column, encoding);
+            result.put(parquetPath, encoding);
         }
         return result.isEmpty() ? null : result;
     }
@@ -434,20 +434,63 @@ public final class IcebergUtil {
         return encoding;
     }
 
-    private static void rejectUnknownColumn(String column, Schema schema, String key) {
+    private static String resolveParquetColumnPath(String column, Schema schema, String key) {
         if (schema == null || schema.columns() == null || schema.columns().isEmpty()) {
+            return column;
+        }
+        String parquetPath = parquetPathForIcebergColumn(schema, column);
+        if (parquetPath == null) {
+            throw new IllegalArgumentException(key + " refers to unknown or non-primitive column: " + column);
+        }
+        return parquetPath;
+    }
+
+    /**
+     * Maps an Iceberg column name ({@code items.element}, {@code attrs.value}) to the Parquet
+     * leaf path StarRocks writes ({@code items.list.element}, {@code attrs.key_value.value}).
+     */
+    static String parquetPathForIcebergColumn(Schema schema, String icebergColumn) {
+        if (icebergColumn == null || icebergColumn.isEmpty() || schema == null) {
+            return icebergColumn;
+        }
+        Map<String, String> paths = new HashMap<>();
+        collectParquetLeafPaths(schema.asStruct(), "", "", paths);
+        return paths.get(icebergColumn);
+    }
+
+    private static void collectParquetLeafPaths(Types.StructType struct, String icebergPrefix, String parquetPrefix,
+                                                Map<String, String> paths) {
+        for (Types.NestedField field : struct.fields()) {
+            String icebergPath = icebergPrefix.isEmpty() ? field.name() : icebergPrefix + "." + field.name();
+            String parquetPath = parquetPrefix.isEmpty() ? field.name() : parquetPrefix + "." + field.name();
+            collectParquetLeafPaths(field.type(), icebergPath, parquetPath, paths);
+        }
+    }
+
+    private static void collectParquetLeafPaths(Type type, String icebergPath, String parquetPath,
+                                                Map<String, String> paths) {
+        if (type.isPrimitiveType()) {
+            paths.put(icebergPath, parquetPath);
             return;
         }
-        for (Types.NestedField topLevel : schema.columns()) {
-            if (topLevel.name().equals(column)) {
-                return;
-            }
+        if (type.isStructType()) {
+            collectParquetLeafPaths(type.asStructType(), icebergPath, parquetPath, paths);
+            return;
         }
-        if (schema.findField(column) != null) {
-            throw new IllegalArgumentException(key + " refers to nested column " + column
-                    + "; nested columns are unsupported");
+        if (type.isListType()) {
+            Types.ListType list = type.asListType();
+            String elementName = list.fields().get(0).name();
+            collectParquetLeafPaths(list.elementType(), icebergPath + "." + elementName,
+                    parquetPath + ".list." + elementName, paths);
+            return;
         }
-        throw new IllegalArgumentException(key + " refers to unknown column: " + column);
+        if (type.isMapType()) {
+            Types.MapType map = type.asMapType();
+            collectParquetLeafPaths(map.keyType(), icebergPath + "." + map.fields().get(0).name(),
+                    parquetPath + ".key_value.key", paths);
+            collectParquetLeafPaths(map.valueType(), icebergPath + "." + map.fields().get(1).name(),
+                    parquetPath + ".key_value.value", paths);
+        }
     }
 
     private static void checkEncodingCompatible(String column, String encoding, Types.NestedField field) {

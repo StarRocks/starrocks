@@ -138,11 +138,11 @@ PARTITION (par_col1=<value> [, par_col2=<value>...])
 
 ### Parquet 字典编码
 
-对于 Parquet 数据文件，Iceberg 表属性 `write.parquet.dict-encoding-enabled.column.<col>` 支持 `true` 或 `false`（不区分大小写）。未设置时，StarRocks 使用字典编码（字典过大时回退到 PLAIN）。无效值会导致写入失败。此属性不用于配置位置删除文件。
+对于 Parquet 数据文件，Iceberg 表属性 `write.parquet.dict-encoding-enabled.column.<col>` 支持 `true` 或 `false`（不区分大小写）。未设置时，StarRocks 使用字典编码（字典过大时回退到 PLAIN）。无效值会导致写入失败。此属性不用于配置位置删除文件。`items.element` 等嵌套 Iceberg 名称会映射为 Parquet 叶子路径 `items.list.element`。
 
 ### Parquet 值编码
 
-对于 Parquet 数据文件，StarRocks 特有的表属性 `write.parquet.encoding.column.<col>` 用于指定该列在不使用字典时的值编码。可选值为 `PLAIN`、`DELTA_BINARY_PACKED`、`DELTA_LENGTH_BYTE_ARRAY`、`DELTA_BYTE_ARRAY` 和 `BYTE_STREAM_SPLIT`（不区分大小写）。设置该属性会禁用该列的字典编码，因为 Arrow 仅在字典关闭时才会应用所选编码。无效的编码名称，或与该列 Parquet 物理类型不兼容的编码，会导致写入失败。未设置时，StarRocks 保持字典编码并以 PLAIN 作为回退。此属性不用于配置位置删除文件。其他引擎会忽略该属性。
+对于 Parquet 数据文件，StarRocks 特有的表属性 `write.parquet.encoding.column.<col>` 用于指定该列在不使用字典时的值编码。可选值为 `PLAIN`、`DELTA_BINARY_PACKED`、`DELTA_LENGTH_BYTE_ARRAY`、`DELTA_BYTE_ARRAY` 和 `BYTE_STREAM_SPLIT`（不区分大小写）。设置该属性会禁用该列的字典编码，因为 Arrow 仅在字典关闭时才会应用所选编码。无效的编码名称，或与该列 Parquet 物理类型不兼容的编码，会导致写入失败。未设置时，StarRocks 保持字典编码并以 PLAIN 作为回退。此属性不用于配置位置删除文件。其他引擎会忽略该属性。`items.element` 等嵌套 Iceberg 名称会映射为 Parquet 叶子路径 `items.list.element`。
 
 ## DELETE
 
