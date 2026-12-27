@@ -1,0 +1,47 @@
+-- name: test_profile_of_finished_backend
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t(k int, v int, s varchar(64)) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t select 3, 0, concat(md5(cast(generate_series as varchar)), 'aaaaaaaaaaaaaaaa') from table(generate_series(1, 400000));
+-- result:
+-- !result
+insert into t select 1, if(generate_series % 4096 = 1, 1, 0), 'b' from table(generate_series(1, 16384));
+-- result:
+-- !result
+set enable_profile = true;
+-- result:
+-- !result
+set enable_async_profile = false;
+-- result:
+-- !result
+set pipeline_dop = 1;
+-- result:
+-- !result
+set runtime_profile_report_interval = 1;
+-- result:
+-- !result
+select count(*), sum(c) from (select k, s, sum(if(sleep(v), 1, 0)) c from t group by k, s) x;
+-- result:
+400001	416384
+-- !result
+select get_query_profile(last_query_id()) regexp 'QueryPeakMemoryUsagePerNode: ([2-9][0-9]|[1-9][0-9][0-9]+)[.][0-9]+ MB';
+-- result:
+1
+-- !result
+select count(*), sum(c) from (select k, s, sum(if(sleep(v), 1, 0)) c from t group by k, s) x;
+-- result:
+400001	416384
+-- !result
+select get_query_profile(last_query_id()) regexp 'QueryPeakMemoryUsagePerNode: ([2-9][0-9]|[1-9][0-9][0-9]+)[.][0-9]+ MB';
+-- result:
+1
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result

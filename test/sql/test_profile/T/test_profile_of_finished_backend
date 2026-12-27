@@ -1,0 +1,21 @@
+-- name: test_profile_of_finished_backend
+-- The FE also builds a profile while the query runs, here every second. That must not take anything away from the final
+-- profile: a BE that is done by then does not report again.
+create database db_${uuid0};
+use db_${uuid0};
+create table t(k int, v int, s varchar(64)) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+-- k = 3 and k = 1 are in different buckets. The first one needs about 80 MB and is done at once, the second one needs
+-- 1 MB and sleeps for 4 seconds.
+insert into t select 3, 0, concat(md5(cast(generate_series as varchar)), 'aaaaaaaaaaaaaaaa') from table(generate_series(1, 400000));
+insert into t select 1, if(generate_series % 4096 = 1, 1, 0), 'b' from table(generate_series(1, 16384));
+set enable_profile = true;
+set enable_async_profile = false;
+set pipeline_dop = 1;
+set runtime_profile_report_interval = 1;
+-- The peak has to be at least 20 MB. Twice, because the last fragment can be on the BE with the first bucket: that BE
+-- reports until the end, and nothing gets lost. With a single BE it is always there.
+select count(*), sum(c) from (select k, s, sum(if(sleep(v), 1, 0)) c from t group by k, s) x;
+select get_query_profile(last_query_id()) regexp 'QueryPeakMemoryUsagePerNode: ([2-9][0-9]|[1-9][0-9][0-9]+)[.][0-9]+ MB';
+select count(*), sum(c) from (select k, s, sum(if(sleep(v), 1, 0)) c from t group by k, s) x;
+select get_query_profile(last_query_id()) regexp 'QueryPeakMemoryUsagePerNode: ([2-9][0-9]|[1-9][0-9][0-9]+)[.][0-9]+ MB';
+drop database db_${uuid0} force;
