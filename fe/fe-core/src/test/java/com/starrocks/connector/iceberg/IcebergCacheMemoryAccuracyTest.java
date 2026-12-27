@@ -15,6 +15,7 @@
 package com.starrocks.connector.iceberg;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import com.google.common.collect.Iterables;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.connector.ConnectorMetadataCache;
 import com.starrocks.connector.PlanMode;
@@ -34,6 +35,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.hadoop.HadoopCatalog;
@@ -237,12 +239,10 @@ public class IcebergCacheMemoryAccuracyTest extends TableTestBase {
             TableIdentifier id = TableIdentifier.of("db", "t" + t);
             Table created = hadoopCatalog.createTable(id, schema, spec,
                     Map.of("format-version", "2", "commit.manifest-merge.enabled", "false"));
-            for (int s = 0; s < snapshots; s++) {
-                created.newAppend().appendFile(DataFiles.builder(created.spec()).withPath(path(r, "data"))
-                        .withFormat(FileFormat.PARQUET).withFileSizeInBytes(1000).withRecordCount(10)
-                        .withPartition(day(created.spec(), 20000 + s % 30)).build()).commit();
-            }
-            loaded.add(hadoopCatalog.loadTable(id));
+            appendSnapshotHistory(created, snapshots, r);
+            Table reloaded = hadoopCatalog.loadTable(id);
+            Assertions.assertEquals(snapshots, Iterables.size(reloaded.snapshots()), "Snapshot count for " + id);
+            loaded.add(reloaded);
         }
 
         CachingIcebergCatalog catalog = newCatalog(Map.of());
@@ -273,6 +273,19 @@ public class IcebergCacheMemoryAccuracyTest extends TableTestBase {
             check(label, "ledger", ledger(tables), actual, HIGH_TABLE);
         }
         check(label, "estimateSize()", catalog.estimateSize(), actual, HIGH_TABLE);
+    }
+
+    // Keep one snapshot per append, but publish the history once. This shortens the metadata file log
+    // without reducing the snapshot count or loading manifests on the table we later cache.
+    private static void appendSnapshotHistory(Table created, int snapshots, Random r) {
+        PartitionSpec spec = created.spec();
+        Transaction tx = created.newTransaction();
+        for (int s = 0; s < snapshots; s++) {
+            tx.newAppend().appendFile(DataFiles.builder(spec).withPath(path(r, "data"))
+                    .withFormat(FileFormat.PARQUET).withFileSizeInBytes(1000).withRecordCount(10)
+                    .withPartition(day(spec, 20000 + s % 30)).build()).commit();
+        }
+        tx.commitTransaction();
     }
 
     // What planning leaves in the table: the current snapshot caches its manifest list.
