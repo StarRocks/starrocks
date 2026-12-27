@@ -67,7 +67,6 @@ import java.util.Objects;
 public class EliminateImpliedSemiJoinRule implements TreeRewriteRule {
     private CTEContext cteContext;
     private OptimizerContext context;
-    private boolean enableJdbcJoinPushDown;
     private boolean canCommuteInnerJoin;
 
     // The reference counts in the CTEContext and the logical properties of the tree must be up to date.
@@ -75,7 +74,6 @@ public class EliminateImpliedSemiJoinRule implements TreeRewriteRule {
     public OptExpression rewrite(OptExpression root, TaskContext taskContext) {
         context = taskContext.getOptimizerContext();
         cteContext = context.getCteContext();
-        enableJdbcJoinPushDown = context.getSessionVariable().isEnableJdbcJoinPushDown();
         canCommuteInnerJoin = InnerToSemiRule.canCommuteInnerJoin(root, context);
         return visit(root);
     }
@@ -253,10 +251,6 @@ public class EliminateImpliedSemiJoinRule implements TreeRewriteRule {
                 || !join.getJoinHint().isEmpty() || join.getSkewColumn() != null
                 || Utils.extractConjuncts(join.getOnPredicate()).stream().noneMatch(
                 EliminateImpliedSemiJoinRule::isEquality)) {
-            return null;
-        }
-        // only inner joins are pushed down to a JDBC source
-        if (enableJdbcJoinPushDown && Utils.hasMultipleSameCatalogJDBCScans(expr)) {
             return null;
         }
         for (int i = 0; i < 2; i++) {
