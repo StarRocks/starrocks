@@ -14,7 +14,11 @@
 
 #include "exec/pipeline/exchange/exchange_sink_operator.h"
 
+#include <brpc/server.h>
 #include <gtest/gtest.h>
+
+#include <chrono>
+#include <thread>
 
 #include "column/binary_column.h"
 #include "column/json_column.h"
@@ -29,17 +33,15 @@
 #include "gen_cpp/Partitions_types.h"
 #include "gen_cpp/Types_types.h"
 #include "gutil/casts.h"
-<<<<<<< HEAD
-#include "runtime/exec_env.h"
-=======
 #include "runtime/current_thread.h"
-#include "runtime/runtime_env.h"
->>>>>>> 5e46a70 ([BugFix] Fix exchange sink attachment memory ownership and in-flight backpressure (#88392))
+#include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "service/backend_options.h"
 #include "testutil/assert.h"
 #include "testutil/exprs_test_helper.h"
+#include "util/countdown_latch.h"
 #include "util/defer_op.h"
+#include "util/internal_service_recoverable_stub.h"
 #include "util/json.h"
 
 namespace starrocks::pipeline {
@@ -82,64 +84,6 @@ protected:
     TPlanFragmentDestination _destination;
 };
 
-<<<<<<< HEAD
-=======
-// REGRESSION (#2): construct_brpc_attachment must account for the payload buffer it
-// explicitly allocates (including small payloads that do not allocate an IOBuf data block)
-// and must not clear protobuf payloads until all chunks were attached successfully.
-TEST_F(ExchangeSinkOperatorTest, construct_brpc_attachment_accounts_owned_payload_bytes) {
-    auto op = _factory->create(1, 0);
-    ASSERT_OK(op->prepare_local_state(_runtime_state.get()));
-    auto* sink = down_cast<ExchangeSinkOperator*>(op.get());
-
-    auto request = std::make_shared<PTransmitChunkParams>();
-    auto* small = request->add_chunks();
-    small->set_data(std::string(100, 'a'));
-    auto* large = request->add_chunks();
-    large->set_data(std::string(128 * 1024, 'b'));
-
-    butil::IOBuf attachment;
-    auto result = sink->construct_brpc_attachment(request, attachment);
-    ASSERT_OK(result.status());
-    ASSERT_NE(nullptr, result.value());
-    EXPECT_EQ(100 + 128 * 1024, attachment.size());
-    EXPECT_GT(result.value()->physical_bytes, 0);
-    EXPECT_GE(result.value()->physical_bytes, static_cast<int64_t>(attachment.size()));
-    EXPECT_FALSE(result.value()->released.load());
-    EXPECT_TRUE(request->chunks(0).data().empty());
-    EXPECT_TRUE(request->chunks(1).data().empty());
-
-    op->close(_runtime_state.get());
-}
-
-// When enable_rpc_compress_overflow_skip=true and the codec reports overflow,
-// serialize_chunk should succeed (skip compression rather than error).
-TEST_F(ExchangeSinkOperatorTest, serialize_chunk_overflow_skip_enabled) {
-    auto op = _factory->create(1, 0);
-    ASSERT_OK(op->prepare_local_state(_runtime_state.get()));
-
-    auto* sink = down_cast<ExchangeSinkOperator*>(op.get());
-    sink->set_compress_codec_for_testing(&_overflow_codec);
-
-    bool prev = config::enable_rpc_compress_overflow_skip;
-    DeferOp restore([&] { config::enable_rpc_compress_overflow_skip = prev; });
-    config::enable_rpc_compress_overflow_skip = true;
-
-    ChunkPB chunk_pb;
-    bool is_first = true;
-    EXPECT_OK(sink->serialize_chunk(make_chunk().get(), &chunk_pb, &is_first));
-    // No compression applied: compress_type stays at default (NO_COMPRESSION).
-    EXPECT_EQ(chunk_pb.compress_type(), CompressionTypePB::NO_COMPRESSION);
-    // The largest serialized chunk is recorded for the profile.
-    auto* peak_serialized = sink->unique_metrics()->get_counter("PeakSerializedChunkBytes");
-    ASSERT_NE(peak_serialized, nullptr);
-    EXPECT_EQ(COUNTER_VALUE(peak_serialized), static_cast<int64_t>(chunk_pb.uncompressed_size()));
-    EXPECT_GT(COUNTER_VALUE(peak_serialized), 0);
-
-    op->close(_runtime_state.get());
-}
-
->>>>>>> 5e46a70 ([BugFix] Fix exchange sink attachment memory ownership and in-flight backpressure (#88392))
 // Scaffolding for the hash-shuffle tests: a HASH_PARTITIONED sink with pipeline-level shuffle to one
 // destination with a real instance id (lo=-1 would be treated as an unused bucket-shuffle pseudo
 // destination and skipped by the hash-shuffle path), partitioned on the INT column at slot 0.
@@ -402,11 +346,35 @@ TEST_F(ExchangeSinkOperatorTest, shuffle_buffer_flush_disabled_by_session_variab
     EXPECT_EQ(sink->num_buffered_shuffle_rows_for_testing(), chunk_size * num_pushes);
 }
 
-<<<<<<< HEAD
-=======
+// REGRESSION (#2): construct_brpc_attachment must account for the payload buffer it
+// explicitly allocates (including small payloads that do not allocate an IOBuf data block)
+// and must not clear protobuf payloads until all chunks were attached successfully.
+TEST_F(ExchangeSinkOperatorTest, construct_brpc_attachment_accounts_owned_payload_bytes) {
+    const int32_t dest_dop = 2;
+    ShuffleSinkHarness harness(_runtime_state.get(), _fragment_context.get(), _destination, /*dest_lo*/ 6, dest_dop,
+                               /*enable_exchange_perf*/ false);
+    auto* sink = harness.sink();
+
+    auto request = std::make_shared<PTransmitChunkParams>();
+    auto* small = request->add_chunks();
+    small->set_data(std::string(100, 'a'));
+    auto* large = request->add_chunks();
+    large->set_data(std::string(128 * 1024, 'b'));
+
+    butil::IOBuf attachment;
+    auto result = sink->construct_brpc_attachment(request, attachment);
+    ASSERT_OK(result.status());
+    ASSERT_NE(nullptr, result.value());
+    EXPECT_EQ(100 + 128 * 1024, attachment.size());
+    EXPECT_GT(result.value()->physical_bytes, 0);
+    EXPECT_GE(result.value()->physical_bytes, static_cast<int64_t>(attachment.size()));
+    EXPECT_FALSE(result.value()->released.load());
+    EXPECT_TRUE(request->chunks(0).data().empty());
+    EXPECT_TRUE(request->chunks(1).data().empty());
+}
+
 // A brpc PInternalService whose transmit_chunk blocks until explicitly released, so the client-side
-// RPC stays in-flight. This lets us assert that cancel_one_sinker() aborts outstanding RPCs actively
-// rather than waiting for them to drain (which would otherwise take until the RPC timeout).
+// RPC stays in-flight.
 class HangingInternalService : public starrocks::PInternalService {
 public:
     using Latch = CountDownLatch;
@@ -429,646 +397,30 @@ public:
     Latch release{1};
 };
 
-class SinkBufferCancelTest : public ExchangeSinkOperatorTest {
-protected:
-    // Build a SinkBuffer with a single real remote destination pointing at the given brpc port.
-    std::shared_ptr<SinkBuffer> make_remote_sink_buffer(int port, const TUniqueId& dest_id) {
-        TNetworkAddress addr;
-        addr.__set_hostname("127.0.0.1");
-        addr.__set_port(port);
-
-        TPlanFragmentDestination dest;
-        dest.__set_fragment_instance_id(dest_id);
-        dest.__set_brpc_server(addr);
-
-        std::vector<TPlanFragmentDestination> destinations{dest};
-        return std::make_shared<SinkBuffer>(_fragment_context.get(), destinations, /*is_dest_merge*/ false);
-    }
-
-    static TUniqueId make_dest_id(int64_t lo) {
-        TUniqueId id;
-        id.__set_hi(0);
-        id.__set_lo(lo);
-        return id;
-    }
-
-    static TransmitChunkInfo make_request(const TUniqueId& dest_id, int port,
-                                          std::shared_ptr<PInternalService_RecoverableStub> stub) {
-        TNetworkAddress addr;
-        addr.__set_hostname("127.0.0.1");
-        addr.__set_port(port);
-
-        auto params = std::make_shared<PTransmitChunkParams>();
-        params->set_eos(false);
-        return TransmitChunkInfo{dest_id,        std::move(stub),           std::move(params),
-                                 butil::IOBuf(), /*request_byte_size*/ 128, addr};
-    }
-};
-
-// cancel_one_sinker() must actively cancel in-flight RPCs. We launch an RPC against a server that
-// never responds, then cancel and assert the buffer reaches the finished state quickly (i.e. the
-// failure callback fired with ECANCELED) rather than blocking until the RPC timeout.
-TEST_F(SinkBufferCancelTest, cancel_aborts_inflight_rpc) {
-    brpc::Server server;
-    HangingInternalService service;
-    brpc::ServerOptions options;
-    options.num_threads = 2;
-    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
-    ASSERT_EQ(server.Start(0, &options), 0);
-    const int port = server.listen_address().port;
-    DeferOp stop_server([&] {
-        // Release the blocked handler and shut down the server.
-        service.release.count_down();
-        server.Stop(0);
-        server.Join();
-    });
-
-    auto dest_id = make_dest_id(/*lo*/ 987654321);
-    auto buffer = make_remote_sink_buffer(port, dest_id);
-    buffer->incr_sinker(_runtime_state.get());
-
-    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address(), "");
-    ASSERT_OK(stub->reset_channel());
-
-    auto request = make_request(dest_id, port, stub);
-    request.attachment.append(std::string(1000, 'x'));
-    ASSERT_OK(buffer->add_request(request));
-
-    // Wait until the server has actually received the RPC, guaranteeing it is in-flight.
-    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
-    EXPECT_FALSE(buffer->is_finished());
-
-    // While the RPC is in flight, its memory is still accounted to the sink buffer and the profile
-    // reports the in-flight/queued peaks together with the limit that finally blocks the sinker.
-    {
-        RuntimeProfile profile("sink_buffer");
-        buffer->update_profile(&profile);
-        auto* peak_mem = profile.get_counter("SinkBufferPeakMemoryUsage");
-        auto* mem_limit = profile.get_counter("SinkBufferMemoryLimit");
-        auto* peak_in_flight = profile.get_counter("SinkBufferPeakInFlightRpcNum");
-        auto* peak_requests = profile.get_counter("SinkBufferPeakRequestNum");
-        auto* peak_request_bytes = profile.get_counter("PeakRequestBytes");
-        ASSERT_NE(peak_mem, nullptr);
-        ASSERT_NE(mem_limit, nullptr);
-        ASSERT_NE(peak_in_flight, nullptr);
-        ASSERT_NE(peak_requests, nullptr);
-        ASSERT_NE(peak_request_bytes, nullptr);
-        EXPECT_EQ(COUNTER_VALUE(peak_mem), 128);
-        EXPECT_EQ(COUNTER_VALUE(mem_limit), config::sink_buffer_mem_limit_per_driver);
-        EXPECT_EQ(COUNTER_VALUE(peak_in_flight), 1);
-        EXPECT_EQ(COUNTER_VALUE(peak_requests), 1);
-        EXPECT_EQ(COUNTER_VALUE(peak_request_bytes), 1000);
-    }
-
-    const auto cancel_start = std::chrono::steady_clock::now();
-    buffer->cancel_one_sinker(_runtime_state.get());
-
-    // The in-flight RPC should be aborted promptly. The query timeout is 300s, so if cancellation
-    // did not work this loop would time out here and fail rather than hanging for the full timeout.
-    const auto deadline = cancel_start + std::chrono::seconds(30);
-    while (!buffer->is_finished() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    EXPECT_TRUE(buffer->is_finished());
-
-    const auto elapsed =
-            std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - cancel_start);
-    EXPECT_LT(elapsed.count(), 30) << "cancellation did not abort the in-flight RPC promptly";
+static TUniqueId make_exchange_dest_id(int64_t lo) {
+    TUniqueId id;
+    id.__set_hi(0);
+    id.__set_lo(lo);
+    return id;
 }
 
-class SinkBufferConnectionLoadTest : public SinkBufferCancelTest {
-protected:
-    void SetUp() override {
-        SinkBufferCancelTest::SetUp();
-        _saved_connection_type = config::brpc_connection_type;
-        _saved_max_connections = config::brpc_max_connections_per_server;
-        _saved_selection_policy = config::brpc_stub_selection_policy.value();
-        _saved_max_stubs_per_channel = config::brpc_max_stubs_per_exchange_channel;
-    }
-
-    void TearDown() override {
-        config::brpc_connection_type = _saved_connection_type;
-        config::brpc_max_connections_per_server = _saved_max_connections;
-        config::brpc_stub_selection_policy = _saved_selection_policy;
-        config::brpc_max_stubs_per_exchange_channel = _saved_max_stubs_per_channel;
-        SinkBufferCancelTest::TearDown();
-    }
-
-    void cancel_and_wait(const std::vector<std::shared_ptr<SinkBuffer>>& buffers) {
-        for (const auto& buffer : buffers) {
-            buffer->cancel_one_sinker(_runtime_state.get());
-        }
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        for (const auto& buffer : buffers) {
-            while (!buffer->is_finished() && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            EXPECT_TRUE(buffer->is_finished());
-        }
-    }
-
-    std::string _saved_connection_type;
-    std::string _saved_selection_policy;
-    int32_t _saved_max_connections = 0;
-    int32_t _saved_max_stubs_per_channel = 0;
-};
-
-class SinkBufferStubLoadTest : public SinkBufferConnectionLoadTest,
-                               public testing::WithParamInterface<std::tuple<const char*, int32_t>> {};
-
-// Every RPC on the internal stub is counted as in flight on the stub until it completes, and an exchange reports the
-// RPCs already in flight when it sends, whatever the connection type and the number of connections per server.
-TEST_P(SinkBufferStubLoadTest, reports_peak_in_flight_on_stub) {
-    config::brpc_connection_type = std::get<0>(GetParam());
-    config::brpc_max_connections_per_server = std::get<1>(GetParam());
-
-    brpc::Server server;
-    HangingInternalService service(/*expected_requests*/ 2);
-    brpc::ServerOptions options;
-    options.num_threads = 4;
-    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
-    ASSERT_EQ(server.Start(0, &options), 0);
-    const int port = server.listen_address().port;
-    DeferOp stop_server([&] {
-        service.release.count_down();
-        server.Stop(0);
-        server.Join();
-    });
-
-    // Two exchanges (e.g. two queries) whose channels share one connection.
-    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address(), "");
-    ASSERT_OK(stub->reset_channel());
-
-    // The first exchange sends a 1000-byte chunk, the second a 3000-byte chunk behind it.
-    const std::vector<size_t> attachment_sizes{1000, 3000};
-    int64_t first_rpc_bytes = 0;
-    std::vector<std::shared_ptr<SinkBuffer>> buffers;
-    for (int i = 0; i < 2; ++i) {
-        auto dest_id = make_dest_id(/*lo*/ 3000 + i);
-        auto buffer = make_remote_sink_buffer(port, dest_id);
-        buffer->incr_sinker(_runtime_state.get());
-        auto request = make_request(dest_id, port, stub);
-        request.attachment.append(std::string(attachment_sizes[i], 'x'));
-        ASSERT_OK(buffer->add_request(request));
-        buffers.emplace_back(std::move(buffer));
-
-        // Make sure the first RPC is in flight before the second exchange sends.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (stub->num_in_flight_rpcs() < i + 1 && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        ASSERT_EQ(i + 1, stub->num_in_flight_rpcs());
-        if (i == 0) {
-            // Request params plus the attachment.
-            first_rpc_bytes = stub->num_in_flight_payload_bytes();
-            ASSERT_GE(first_rpc_bytes, 1000);
-            ASSERT_LT(first_rpc_bytes, 3000);
-        }
-    }
-    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
-    EXPECT_EQ(2, stub->num_in_flight_rpcs());
-    EXPECT_GE(stub->num_in_flight_payload_bytes(), first_rpc_bytes + 3000);
-
-    {
-        RuntimeProfile profile("first exchange");
-        buffers[0]->update_profile(&profile);
-        ASSERT_NE(nullptr, profile.get_counter("PeakConnectionInFlightRpcNum"));
-        ASSERT_NE(nullptr, profile.get_counter("PeakConnectionInFlightBytes"));
-        EXPECT_EQ(0, profile.get_counter("PeakConnectionInFlightRpcNum")->value());
-        EXPECT_EQ(0, profile.get_counter("PeakConnectionInFlightBytes")->value());
-    }
-    {
-        RuntimeProfile profile("second exchange");
-        buffers[1]->update_profile(&profile);
-        EXPECT_EQ(1, profile.get_counter("PeakConnectionInFlightRpcNum")->value());
-        // Only the first exchange's RPC was ahead of it, not its own.
-        EXPECT_EQ(first_rpc_bytes, profile.get_counter("PeakConnectionInFlightBytes")->value());
-    }
-
-    // Cancelling fails the in-flight RPCs on the client side, which releases their accounting.
-    cancel_and_wait(buffers);
-    EXPECT_EQ(0, stub->num_in_flight_rpcs());
-    EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
-}
-
-INSTANTIATE_TEST_SUITE_P(ConnectionTypes, SinkBufferStubLoadTest,
-                         testing::Combine(testing::Values("single", "pooled", "short"), testing::Values(1, 2)));
-
-TEST_F(SinkBufferConnectionLoadTest, least_loaded_selects_least_loaded_stub) {
-    config::brpc_connection_type = "single";
-    config::brpc_max_connections_per_server = 2;
-    config::brpc_stub_selection_policy = "least_loaded";
-
-    brpc::Server server;
-    HangingInternalService service(/*expected_requests*/ 3);
-    brpc::ServerOptions options;
-    options.num_threads = 4;
-    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
-    ASSERT_EQ(server.Start(0, &options), 0);
-    const int port = server.listen_address().port;
-    DeferOp stop_server([&] {
-        service.release.count_down();
-        server.Stop(0);
-        server.Join();
-    });
-
-    BthreadTimer timer;
-    ASSERT_OK(timer.start());
-    BrpcStubCache cache(&timer);
-    RpcServices rpc_services;
-    rpc_services.brpc_stub_cache = &cache;
-    QueryExecutionServices query_execution_services = _exec_env->query_execution_services();
-    query_execution_services.rpc = &rpc_services;
-    _runtime_state->set_query_execution_services(&query_execution_services);
-    DeferOp restore_services(
-            [&] { _runtime_state->set_query_execution_services(&_exec_env->query_execution_services()); });
-
-    auto initial_stub = cache.get_stub(server.listen_address());
-    ASSERT_NE(nullptr, initial_stub);
-
-    // Three exchanges send one RPC each, all of which stay in flight.
-    std::vector<std::shared_ptr<SinkBuffer>> buffers;
-    for (int i = 0; i < 3; ++i) {
-        auto dest_id = make_dest_id(/*lo*/ 1000 + i);
-        auto buffer = make_remote_sink_buffer(port, dest_id);
-        buffer->incr_sinker(_runtime_state.get());
-        auto request = make_request(dest_id, port, initial_stub);
-        ASSERT_OK(buffer->add_request(request));
-        buffers.emplace_back(std::move(buffer));
-    }
-    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
-
-    // The first two RPCs each get their own stub (an idle one, then a new one), and the third, at the
-    // connection limit, shares one of them.
-    auto pool = cache.get_or_create_pool(initial_stub->endpoint());
-    ASSERT_EQ(2, pool->_stubs.size());
-    const auto in_flight_0 = pool->_stubs[0]->num_in_flight_rpcs();
-    const auto in_flight_1 = pool->_stubs[1]->num_in_flight_rpcs();
-    EXPECT_EQ(1, std::min(in_flight_0, in_flight_1));
-    EXPECT_EQ(2, std::max(in_flight_0, in_flight_1));
-
-    // The first exchange takes the idle stub.
-    RuntimeProfile first_profile("first single exchange");
-    buffers[0]->update_profile(&first_profile);
-    EXPECT_EQ(0, first_profile.get_counter("PeakConnectionInFlightRpcNum")->value());
-
-    // The second finds it busy and creates another stub.
-    RuntimeProfile second_profile("second single exchange");
-    buffers[1]->update_profile(&second_profile);
-    EXPECT_EQ(0, second_profile.get_counter("PeakConnectionInFlightRpcNum")->value());
-
-    // The third is at the connection limit and shares a busy stub.
-    RuntimeProfile third_profile("third single exchange");
-    buffers[2]->update_profile(&third_profile);
-    EXPECT_EQ(1, third_profile.get_counter("PeakConnectionInFlightRpcNum")->value());
-    EXPECT_GT(third_profile.get_counter("PeakConnectionInFlightBytes")->value(), 0);
-
-    // Cancelling fails the in-flight RPCs on the client side, which releases their accounting.
-    cancel_and_wait(buffers);
-    EXPECT_EQ(0, pool->_stubs[0]->num_in_flight_rpcs());
-    EXPECT_EQ(0, pool->_stubs[1]->num_in_flight_rpcs());
-    EXPECT_EQ(0, pool->_stubs[0]->num_in_flight_payload_bytes());
-    EXPECT_EQ(0, pool->_stubs[1]->num_in_flight_payload_bytes());
-}
-
-TEST_F(SinkBufferConnectionLoadTest, least_loaded_keeps_request_stub_without_multiple_single_connections) {
-    config::brpc_stub_selection_policy = "least_loaded";
-
-    // A single connection per server, or pooled and short connections, keep the round-robin policy, which sends on
-    // the request's stub. The request's stub is not in the stub cache, so if the least-loaded policy took effect, it
-    // would send on a stub of the cache's pool instead, and the request's stub would have nothing in flight.
-    BthreadTimer timer;
-    ASSERT_OK(timer.start());
-    BrpcStubCache cache(&timer);
-    RpcServices rpc_services;
-    rpc_services.brpc_stub_cache = &cache;
-    QueryExecutionServices query_execution_services = _exec_env->query_execution_services();
-    query_execution_services.rpc = &rpc_services;
-    _runtime_state->set_query_execution_services(&query_execution_services);
-    DeferOp restore_services(
-            [&] { _runtime_state->set_query_execution_services(&_exec_env->query_execution_services()); });
-
-    int64_t dest_lo = 2000;
-    for (const auto& [connection_type, max_connections] :
-         {std::make_tuple("single", 1), std::make_tuple("pooled", 2), std::make_tuple("short", 2)}) {
-        SCOPED_TRACE(std::string(connection_type) + " x " + std::to_string(max_connections));
-        config::brpc_connection_type = connection_type;
-        config::brpc_max_connections_per_server = max_connections;
-
-        brpc::Server server;
-        HangingInternalService service;
-        brpc::ServerOptions options;
-        options.num_threads = 2;
-        ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
-        ASSERT_EQ(server.Start(0, &options), 0);
-        DeferOp stop_server([&] {
-            service.release.count_down();
-            server.Stop(0);
-            server.Join();
-        });
-
-        auto dest_id = make_dest_id(dest_lo++);
-        auto buffer = make_remote_sink_buffer(server.listen_address().port, dest_id);
-        buffer->incr_sinker(_runtime_state.get());
-        auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address());
-        ASSERT_OK(stub->reset_channel());
-
-        auto request = make_request(dest_id, server.listen_address().port, stub);
-        ASSERT_OK(buffer->add_request(request));
-        ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
-        EXPECT_EQ(1, stub->num_in_flight_rpcs());
-        // No stub was selected from, or created in, the cache's pool for this endpoint.
-        EXPECT_TRUE(cache.get_or_create_pool(stub->endpoint())->snapshot_stubs().empty());
-
-        cancel_and_wait({buffer});
-        EXPECT_EQ(0, stub->num_in_flight_rpcs());
-        EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
-    }
-}
-
-TEST_F(SinkBufferConnectionLoadTest, least_loaded_falls_back_to_request_stub_without_cache) {
-    config::brpc_connection_type = "single";
-    config::brpc_max_connections_per_server = 2;
-    config::brpc_stub_selection_policy = "least_loaded";
-
-    brpc::Server server;
-    HangingInternalService service;
-    brpc::ServerOptions options;
-    options.num_threads = 2;
-    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
-    ASSERT_EQ(server.Start(0, &options), 0);
-    DeferOp stop_server([&] {
-        service.release.count_down();
-        server.Stop(0);
-        server.Join();
-    });
-
-    RpcServices rpc_services;
-    QueryExecutionServices query_execution_services = _exec_env->query_execution_services();
-    query_execution_services.rpc = &rpc_services;
-    _runtime_state->set_query_execution_services(&query_execution_services);
-    DeferOp restore_services(
-            [&] { _runtime_state->set_query_execution_services(&_exec_env->query_execution_services()); });
-
-    auto dest_id = make_dest_id(/*lo*/ 3000);
-    auto buffer = make_remote_sink_buffer(server.listen_address().port, dest_id);
-    buffer->incr_sinker(_runtime_state.get());
-    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address());
-    ASSERT_OK(stub->reset_channel());
-
-    // The least-loaded policy is in effect, but there is no stub cache to select from, so the RPC is still sent, on
-    // the request's stub, and the buffer finishes once it is cancelled.
-    auto request = make_request(dest_id, server.listen_address().port, stub);
-    ASSERT_OK(buffer->add_request(request));
-    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
-    EXPECT_EQ(1, stub->num_in_flight_rpcs());
-
-    cancel_and_wait({buffer});
-    EXPECT_EQ(0, stub->num_in_flight_rpcs());
-    EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
-}
-
-// Replies to the first transmit_chunk at once and holds every later one until the test releases it. A sink buffer only
-// sends more than one RPC to a destination after the first one has finished, and then sends each request as it is
-// added; the success callback of a finished RPC sends at most one queued request.
-class FirstRepliesInternalService : public starrocks::PInternalService {
-public:
-    explicit FirstRepliesInternalService(int expected_held_requests) : held(expected_held_requests) {}
-
-    void transmit_chunk(google::protobuf::RpcController* /*controller*/,
-                        const starrocks::PTransmitChunkParams* /*request*/, starrocks::PTransmitChunkResult* response,
-                        google::protobuf::Closure* done) override {
-        if (num_requests.fetch_add(1) > 0) {
-            held.count_down();
-            release.wait();
-        }
-        if (response != nullptr) {
-            response->mutable_status()->set_status_code(0);
-        }
-        done->Run();
-    }
-
-    std::atomic<int> num_requests{0};
-    CountDownLatch held;
-    CountDownLatch release{1};
-};
-
-class SinkBufferStubLimitTest : public SinkBufferConnectionLoadTest,
-                                public testing::WithParamInterface<std::tuple<int32_t, size_t, size_t>> {};
-
-// One destination keeps several RPCs in flight. With a limit on the stubs per channel, it takes another stub from the
-// pool only up to the limit and then shares its own; without one, every RPC that finds all stubs busy takes another.
-TEST_P(SinkBufferStubLimitTest, least_loaded_limits_stubs_per_channel) {
-    const auto [max_stubs_per_channel, min_expected_stubs, max_expected_stubs] = GetParam();
-    config::brpc_connection_type = "single";
-    config::brpc_max_connections_per_server = 8;
-    config::brpc_stub_selection_policy = "least_loaded";
-    config::brpc_max_stubs_per_exchange_channel = max_stubs_per_channel;
-
-    constexpr int kHeldRequests = 4;
-    brpc::Server server;
-    FirstRepliesInternalService service(kHeldRequests);
-    brpc::ServerOptions options;
-    options.num_threads = kHeldRequests + 2;
-    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
-    ASSERT_EQ(server.Start(0, &options), 0);
-    const int port = server.listen_address().port;
-    DeferOp stop_server([&] {
-        service.release.count_down();
-        server.Stop(0);
-        server.Join();
-    });
-
-    BthreadTimer timer;
-    ASSERT_OK(timer.start());
-    BrpcStubCache cache(&timer);
-    RpcServices rpc_services;
-    rpc_services.brpc_stub_cache = &cache;
-    QueryExecutionServices query_execution_services = _exec_env->query_execution_services();
-    query_execution_services.rpc = &rpc_services;
-    _runtime_state->set_query_execution_services(&query_execution_services);
-    DeferOp restore_services(
-            [&] { _runtime_state->set_query_execution_services(&_exec_env->query_execution_services()); });
-
-    // The request's stub is not in the cache, so every stub of the pool was selected by the sink buffer.
-    auto request_stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address());
-    ASSERT_OK(request_stub->reset_channel());
-
-    auto dest_id = make_dest_id(/*lo*/ 4000);
-    auto buffer = make_remote_sink_buffer(port, dest_id);
-    buffer->incr_sinker(_runtime_state.get());
-    auto first = make_request(dest_id, port, request_stub);
-    ASSERT_OK(buffer->add_request(first));
-    // The first RPC is replied at once. Wait until its success callback has finished, so that the sink buffer sends
-    // each later request as it is added instead of queuing it behind the first one.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (buffer->_total_in_flight_rpc.load() > 0 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_EQ(0, buffer->_total_in_flight_rpc.load());
-    ASSERT_EQ(1, service.num_requests.load());
-
-    for (int i = 0; i < kHeldRequests; ++i) {
-        auto request = make_request(dest_id, port, request_stub);
-        ASSERT_OK(buffer->add_request(request));
-    }
-    ASSERT_TRUE(service.held.wait_for(std::chrono::seconds(10)));
-    EXPECT_EQ(0, request_stub->num_in_flight_rpcs());
-
-    auto stubs = cache.get_or_create_pool(server.listen_address())->snapshot_stubs();
-    EXPECT_GE(stubs.size(), min_expected_stubs);
-    EXPECT_LE(stubs.size(), max_expected_stubs);
-    int64_t in_flight = 0;
-    for (const auto& stub : stubs) {
-        in_flight += stub->num_in_flight_rpcs();
-    }
-    EXPECT_EQ(kHeldRequests, in_flight);
-
-    cancel_and_wait({buffer});
-    for (const auto& stub : stubs) {
-        EXPECT_EQ(0, stub->num_in_flight_rpcs());
-        EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
-    }
-}
-
-// A limit of 2 keeps the destination on 2 stubs. Without a limit, each of the 4 held RPCs finds every stub it could
-// share busy and goes to a stub of its own: the first, replied RPC's stub if it is idle again, or a new one.
-INSTANTIATE_TEST_SUITE_P(StubLimits, SinkBufferStubLimitTest,
-                         testing::Values(std::make_tuple(2, size_t{2}, size_t{2}),
-                                         std::make_tuple(0, size_t{4}, size_t{5})));
-
-// cancel_one_sinker() must be safe when there are no in-flight RPCs registered (the swap-and-reset
-// runs against a freshly initialized, empty bthread_id_list).
-TEST_F(SinkBufferCancelTest, cancel_with_no_inflight_rpc_is_safe) {
-    auto dest_id = make_dest_id(/*lo*/ 123456789);
-    // Any port works; no RPC is ever sent in this test.
-    auto buffer = make_remote_sink_buffer(/*port*/ 1, dest_id);
-    buffer->incr_sinker(_runtime_state.get());
-
-    buffer->cancel_one_sinker(_runtime_state.get());
-    EXPECT_TRUE(buffer->is_finished());
-}
-
-// Records whether a sink notification arrived while the buffer was already finished, which is what
-// the event scheduler needs to move a PENDING_FINISH driver forward.
-class FinishedNotifyObserver final : public PipelineObserver {
-public:
-    explicit FinishedNotifyObserver(const SinkBuffer* buffer) : _buffer(buffer) {}
-
-    void source_trigger() override {}
-    void sink_trigger() override {
-        if (_buffer->is_finished()) {
-            notified_finished = true;
-        }
-    }
-    void cancel_trigger() override {}
-    void all_trigger() override {}
-    void runtime_filter_timeout_trigger() override {}
-    std::string debug_string() const override { return "FinishedNotifyObserver"; }
-
-    std::atomic<bool> notified_finished{false};
-
-private:
-    const SinkBuffer* _buffer;
-};
-
-// Driver 0 cancels the buffer while another sinker is still inside _try_to_send_rpc(). The cancel
-// notification sees that sinker as sending, so the buffer becomes finished only when the sinker leaves.
-// That transition must be notified too, otherwise driver 0 stays PENDING_FINISH until the query timeout.
-TEST_F(SinkBufferCancelTest, notify_when_last_sender_leaves_after_cancel) {
-    auto dest_id = make_dest_id(/*lo*/ 135792468);
-    // No RPC is sent: the sinker sees _is_finishing before issuing one.
-    auto buffer = make_remote_sink_buffer(/*port*/ 1, dest_id);
-    buffer->incr_sinker(_runtime_state.get());
-    buffer->incr_sinker(_runtime_state.get());
-
-    _runtime_state->set_enable_event_scheduler(true);
-    FinishedNotifyObserver observer(buffer.get());
-    buffer->attach_observer(_runtime_state.get(), &observer);
-
-    CountDownLatch entered(1);
-    CountDownLatch release(1);
-    SyncPoint::GetInstance()->EnableProcessing();
-    DeferOp clear_sync_point([]() {
-        SyncPoint::GetInstance()->ClearCallBack("SinkBuffer::_try_to_send_rpc:after_incr_sending");
-        SyncPoint::GetInstance()->DisableProcessing();
-    });
-    SyncPoint::GetInstance()->SetCallBack("SinkBuffer::_try_to_send_rpc:after_incr_sending", [&](void*) {
-        entered.count_down();
-        release.wait();
-    });
-
-    std::thread sender([&]() {
-        auto request = make_request(dest_id, /*port*/ 1, /*stub*/ nullptr);
-        EXPECT_OK(buffer->add_request(request));
-    });
-    DeferOp join_sender([&]() {
-        release.count_down();
-        if (sender.joinable()) {
-            sender.join();
-        }
-    });
-    ASSERT_TRUE(entered.wait_for(std::chrono::seconds(10)));
-
-    buffer->cancel_one_sinker(_runtime_state.get());
-    EXPECT_FALSE(buffer->is_finished());
-    EXPECT_FALSE(observer.notified_finished);
-
-    release.count_down();
-    sender.join();
-
-    EXPECT_TRUE(buffer->is_finished());
-    EXPECT_TRUE(observer.notified_finished);
-}
-
-// REGRESSION (E2): _buffered_mem_usage covers queued requests and in-flight RPCs. Once a request
-// has been sent the queue can be empty while the in-flight bytes still exceed the limit; is_full()
-// must stay true so the upstream operator remains backpressured.
-TEST_F(SinkBufferCancelTest, is_full_checks_in_flight_memory_when_queue_empty) {
-    brpc::Server server;
-    HangingInternalService service(/*expected_requests*/ 1);
-    brpc::ServerOptions options;
-    options.num_threads = 2;
-    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
-    ASSERT_EQ(server.Start(0, &options), 0);
-    DeferOp stop_server([&] {
-        service.release.count_down();
-        server.Stop(0);
-        server.Join();
-    });
-
-    auto dest_id = make_dest_id(/*lo*/ 1001);
-    auto buffer = make_remote_sink_buffer(server.listen_address().port, dest_id);
-    buffer->incr_sinker(_runtime_state.get());
-    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address(), "");
-    ASSERT_OK(stub->reset_channel());
-
-    constexpr size_t kLimit = 512;
-    constexpr size_t kRequestBytes = 1024;
-    auto request = make_request(dest_id, server.listen_address().port, stub);
-    request.request_byte_size = kRequestBytes;
-    request.attachment.append(std::string(100, 'x'));
-    buffer->update_memory_limit(kLimit);
-    ASSERT_OK(buffer->add_request(request));
-    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
-
-    ASSERT_EQ(static_cast<int64_t>(kRequestBytes), buffer->_buffered_mem_usage->consumption());
-    ASSERT_EQ(kLimit, buffer->_memory_limit);
-    EXPECT_TRUE(buffer->is_full());
-
-    buffer->cancel_one_sinker(_runtime_state.get());
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (!buffer->is_finished() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    EXPECT_TRUE(buffer->is_finished());
+static TransmitChunkInfo make_exchange_request(const TUniqueId& dest_id, int port,
+                                               std::shared_ptr<PInternalService_RecoverableStub> stub) {
+    TNetworkAddress addr;
+    addr.__set_hostname("127.0.0.1");
+    addr.__set_port(port);
+
+    auto params = std::make_shared<PTransmitChunkParams>();
+    params->set_eos(false);
+    return TransmitChunkInfo{dest_id,        std::move(stub),           std::move(params),
+                             butil::IOBuf(), /*request_byte_size*/ 128, addr};
 }
 
 // REGRESSION (E1): a broadcast/UNPARTITIONED exchange builds one physical attachment and copies the
 // IOBuf into several channel requests. Those copies share the underlying blocks, so the allocator
 // charged the attachment physical bytes once. Sending it to two destinations must release that
 // single physical charge once from the sender chain (not attachment.size() once per request).
-TEST_F(SinkBufferCancelTest, shared_attachment_is_released_once_by_physical_bytes) {
+TEST_F(ExchangeSinkOperatorTest, shared_attachment_is_released_once_by_physical_bytes) {
     brpc::Server server;
     HangingInternalService service(/*expected_requests*/ 2);
     brpc::ServerOptions options;
@@ -1081,7 +433,7 @@ TEST_F(SinkBufferCancelTest, shared_attachment_is_released_once_by_physical_byte
         server.Join();
     });
 
-    MemTracker* process = RuntimeEnv::GetInstance()->process_mem_tracker();
+    MemTracker* process = _exec_env->process_mem_tracker();
     CurrentThread::current().mem_tracker_ctx_shift();
     const int64_t process_before = process->consumption();
     auto query = std::make_shared<MemTracker>(MemTrackerType::QUERY, int64_t{1} << 40, "acct_query", process);
@@ -1094,7 +446,7 @@ TEST_F(SinkBufferCancelTest, shared_attachment_is_released_once_by_physical_byte
     std::vector<TPlanFragmentDestination> destinations;
     for (int i = 0; i < 2; i++) {
         TPlanFragmentDestination dest;
-        dest.__set_fragment_instance_id(make_dest_id(2000 + i));
+        dest.__set_fragment_instance_id(make_exchange_dest_id(2000 + i));
         dest.__set_brpc_server(addr);
         destinations.push_back(dest);
     }
@@ -1116,7 +468,7 @@ TEST_F(SinkBufferCancelTest, shared_attachment_is_released_once_by_physical_byte
     // Simulates the physical bytes returned by construct_brpc_attachment once per attachment.
     auto attachment_mem = std::make_shared<AttachmentMemAccounting>(kPhysicalBytes);
     auto make = [&](int64_t lo) {
-        auto request = make_request(make_dest_id(lo), server.listen_address().port, stub);
+        auto request = make_exchange_request(make_exchange_dest_id(lo), server.listen_address().port, stub);
         request.attachment = shared_attachment;
         request.request_byte_size = kLogicalBytes;
         request.attachment_mem = attachment_mem;
@@ -1146,5 +498,4 @@ TEST_F(SinkBufferCancelTest, shared_attachment_is_released_once_by_physical_byte
     EXPECT_EQ(process_before, process->consumption());
 }
 
->>>>>>> 5e46a70 ([BugFix] Fix exchange sink attachment memory ownership and in-flight backpressure (#88392))
 } // namespace starrocks::pipeline

@@ -17,11 +17,8 @@
 #include <arpa/inet.h>
 #include <malloc.h>
 
-<<<<<<< HEAD
-#include <functional>
-=======
 #include <cstring>
->>>>>>> 5e46a70 ([BugFix] Fix exchange sink attachment memory ownership and in-flight backpressure (#88392))
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -389,17 +386,11 @@ Status ExchangeSinkOperator::Channel::send_one_chunk(RuntimeState* state, const 
         _chunk_request->set_eos(eos);
         _chunk_request->set_use_pass_through(_use_pass_through);
         butil::IOBuf attachment;
-<<<<<<< HEAD
-        _parent->construct_brpc_attachment(_chunk_request, attachment);
-        TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,     std::move(_chunk_request), attachment,
-                                  _current_request_bytes,      _brpc_dest_addr};
-=======
         StatusOr<AttachmentMemAccountingPtr> attachment_mem = Status::OK();
         TRY_CATCH_BAD_ALLOC(attachment_mem = _parent->construct_brpc_attachment(_chunk_request, attachment));
         RETURN_IF_ERROR(attachment_mem.status());
         TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,      std::move(_chunk_request), attachment,
                                   _current_request_bytes,      _brpc_dest_addr, attachment_mem.value()};
->>>>>>> 5e46a70 ([BugFix] Fix exchange sink attachment memory ownership and in-flight backpressure (#88392))
         RETURN_IF_ERROR(_parent->_buffer->add_request(info));
         _current_request_bytes = 0;
         _chunk_request.reset();

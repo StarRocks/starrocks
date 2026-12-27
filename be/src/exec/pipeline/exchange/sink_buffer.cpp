@@ -138,16 +138,11 @@ bool SinkBuffer::is_full() const {
     }
     bool is_full = buffer_size > max_buffer_size;
 
-<<<<<<< HEAD
+    // _buffered_mem_usage covers both queued requests and in-flight RPCs; it is checked even when
+    // the queue is empty, otherwise a slow receiver lets in-flight bytes exceed the memory limit unchecked.
     const int64_t mem_limit_per_driver = config::sink_buffer_mem_limit_per_driver;
     if (!is_full && mem_limit_per_driver > 0) {
         is_full = _buffered_mem_usage->consumption() > mem_limit_per_driver * static_cast<int64_t>(_sink_ctxs.size());
-=======
-    // _buffered_mem_usage covers both queued requests and in-flight RPCs; it must be checked even when
-    // the queue is empty, otherwise a slow receiver lets in-flight bytes exceed the memory limit unchecked.
-    if (!is_full) {
-        is_full = _buffered_mem_usage->consumption() > _memory_limit;
->>>>>>> 5e46a70 ([BugFix] Fix exchange sink attachment memory ownership and in-flight backpressure (#88392))
     }
 
     int64_t last_full_timestamp = _last_full_timestamp;
