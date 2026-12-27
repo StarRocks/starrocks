@@ -139,7 +139,8 @@ public class IcebergRowDeltaSink extends DataSink {
         this.parquetColumnCompressionLevel = IcebergUtil.getParquetColumnCompressionLevels(
                 nativeTable.properties(), dataCodec, parquetCompressionLevel, schema);
         this.parquetDataPageVersion = IcebergUtil.getParquetDataPageVersion(nativeTable.properties());
-        Schema schema = nativeTable.schema();
+        Schema schema = IcebergUtil.hasParquetColumnEncodingProperties(nativeTable.properties())
+                ? nativeTable.schema() : null;
         this.parquetColumnEncoding = IcebergUtil.getParquetColumnEncoding(nativeTable.properties(), schema);
         this.parquetColumnDictEncodingEnabled = IcebergUtil.mergeParquetColumnDictEncodingEnabled(
                 IcebergUtil.getParquetColumnDictEncodingEnabled(nativeTable.properties(), schema),

@@ -332,6 +332,20 @@ public final class IcebergUtil {
             "DELTA_BYTE_ARRAY",
             "BYTE_STREAM_SPLIT");
 
+    /** True when properties override Parquet dictionary or value encoding for any column. */
+    public static boolean hasParquetColumnEncodingProperties(Map<String, String> properties) {
+        if (properties == null || properties.isEmpty()) {
+            return false;
+        }
+        for (String key : properties.keySet()) {
+            if (key.startsWith(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX)
+                    || key.startsWith(PARQUET_ENCODING_COLUMN_PREFIX)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Returns per-column dictionary flags, or null when none are set. */
     public static Map<String, Boolean> getParquetColumnDictEncodingEnabled(Map<String, String> properties) {
         return getParquetColumnDictEncodingEnabled(properties, null);
@@ -424,9 +438,16 @@ public final class IcebergUtil {
         if (schema == null || schema.columns() == null || schema.columns().isEmpty()) {
             return;
         }
-        if (schema.findField(column) == null) {
-            throw new IllegalArgumentException(key + " refers to unknown column: " + column);
+        for (Types.NestedField topLevel : schema.columns()) {
+            if (topLevel.name().equals(column)) {
+                return;
+            }
         }
+        if (schema.findField(column) != null) {
+            throw new IllegalArgumentException(key + " refers to nested column " + column
+                    + "; nested columns are unsupported");
+        }
+        throw new IllegalArgumentException(key + " refers to unknown column: " + column);
     }
 
     private static void checkEncodingCompatible(String column, String encoding, Types.NestedField field) {
@@ -443,7 +464,8 @@ public final class IcebergUtil {
             case "PLAIN" -> true;
             case "DELTA_BINARY_PACKED" -> id == Type.TypeID.INTEGER || id == Type.TypeID.LONG
                     || id == Type.TypeID.DATE || id == Type.TypeID.TIME
-                    || id == Type.TypeID.TIMESTAMP || id == Type.TypeID.TIMESTAMP_NANO;
+                    || id == Type.TypeID.TIMESTAMP || id == Type.TypeID.TIMESTAMP_NANO
+                    || (id == Type.TypeID.DECIMAL && ((Types.DecimalType) type).precision() <= 18);
             case "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY" ->
                     id == Type.TypeID.STRING || id == Type.TypeID.BINARY;
             case "BYTE_STREAM_SPLIT" -> id == Type.TypeID.FLOAT || id == Type.TypeID.DOUBLE;

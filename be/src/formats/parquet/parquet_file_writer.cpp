@@ -169,20 +169,29 @@ bool encoding_supported_for_type(::parquet::Encoding::type encoding, LogicalType
     }
 }
 
+Status require_top_level_column(const std::vector<std::string>& column_names, const std::string& col_name,
+                                const char* prefix) {
+    if (std::find(column_names.begin(), column_names.end(), col_name) == column_names.end()) {
+        return Status::InvalidArgument(
+                fmt::format("{}{} refers to unknown or nested column: {}", prefix, col_name, col_name));
+    }
+    return Status::OK();
+}
+
 Status check_column_encodings(const std::vector<std::string>& column_names, const std::vector<TypeDescriptor>& types,
-                              const std::unordered_map<std::string, std::string>& encodings) {
-    if (encodings.empty()) {
-        return Status::OK();
+                              const std::unordered_map<std::string, std::string>& encodings,
+                              const std::unordered_map<std::string, bool>& dictionary_enabled) {
+    for (const auto& [col_name, _] : dictionary_enabled) {
+        RETURN_IF_ERROR(require_top_level_column(column_names, col_name, "write.parquet.dict-encoding-enabled.column."));
     }
     for (const auto& [col_name, encoding_name] : encodings) {
+        RETURN_IF_ERROR(require_top_level_column(column_names, col_name, "write.parquet.encoding.column."));
         ASSIGN_OR_RETURN(auto encoding, parquet_value_encoding_from_name(encoding_name));
         auto it = std::find(column_names.begin(), column_names.end(), col_name);
-        if (it == column_names.end()) {
-            continue;
-        }
         size_t idx = static_cast<size_t>(std::distance(column_names.begin(), it));
         if (idx >= types.size()) {
-            continue;
+            return Status::InvalidArgument(fmt::format(
+                    "write.parquet.encoding.column.{} refers to unknown or nested column: {}", col_name, col_name));
         }
         if (!encoding_supported_for_type(encoding, types[idx].type)) {
             return Status::InvalidArgument(fmt::format("write.parquet.encoding.column.{}={} is not valid for type {}",
@@ -490,7 +499,8 @@ Status ParquetFileWriter::init() {
     }
 
     RETURN_IF_ERROR(check_data_page_version(_writer_options->data_page_version, _type_descs));
-    RETURN_IF_ERROR(check_column_encodings(_column_names, _type_descs, _writer_options->column_encoding));
+    RETURN_IF_ERROR(check_column_encodings(_column_names, _type_descs, _writer_options->column_encoding,
+                                           _writer_options->column_dictionary_enabled));
 
     ASSIGN_OR_RETURN(auto compression, parquet::ParquetBuildHelper::convert_compression_type(_compression_type));
 
@@ -726,7 +736,8 @@ StatusOr<WriterAndStream> ParquetFileWriterFactory::create(const std::string& pa
     // Reject an unsupported schema before the file exists: a writer that fails init() is never committed, so
     // its rollback action would not run and the empty file would be left behind.
     RETURN_IF_ERROR(check_data_page_version(_parsed_options->data_page_version, types));
-    RETURN_IF_ERROR(check_column_encodings(_column_names, types, _parsed_options->column_encoding));
+    RETURN_IF_ERROR(check_column_encodings(_column_names, types, _parsed_options->column_encoding,
+                                           _parsed_options->column_dictionary_enabled));
     auto mode = overwrite_existing() ? FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE : FileSystem::MUST_CREATE;
     ASSIGN_OR_RETURN(auto file, _fs->new_writable_file(WritableFileOptions{.direct_write = true,
                                                                            .mode = mode,
