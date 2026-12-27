@@ -53,13 +53,16 @@ PageCacheMetrics* PageCacheMetrics::instance() {
 }
 
 void PageCacheMetrics::install(MetricRegistry* registry, StoragePageCache* cache) {
-    if (_registry != nullptr) {
-        DCHECK_EQ(_registry, registry);
+    {
+        std::lock_guard<std::mutex> lock(_cache_mutex);
         _set_cache(cache);
+    }
+    std::lock_guard<std::mutex> install_lock(_install_mutex);
+    if (_registry != nullptr && page_cache_capacity.registry() == _registry) {
+        DCHECK_EQ(_registry, registry);
         return;
     }
     _registry = registry;
-    _set_cache(cache);
 
     registry->register_metric("page_cache_lookup_count", &page_cache_lookup_count);
     registry->register_hook("page_cache_lookup_count", [] { PageCacheMetrics::instance()->_update_lookup_count(); });
@@ -85,37 +88,58 @@ void PageCacheMetrics::install(MetricRegistry* registry, StoragePageCache* cache
     registry->register_hook("page_cache_pinned_count", [] { PageCacheMetrics::instance()->_update_pinned_count(); });
 }
 
+void PageCacheMetrics::detach(const StoragePageCache* cache) {
+    std::lock_guard<std::mutex> lock(_cache_mutex);
+    if (_cache == cache) {
+        _cache = nullptr;
+    }
+}
+
 void PageCacheMetrics::_update_lookup_count() {
+    std::lock_guard<std::mutex> lock(_cache_mutex);
     page_cache_lookup_count.set_value(_cache == nullptr ? 0 : _cache->get_lookup_count());
 }
 
 void PageCacheMetrics::_update_hit_count() {
+    std::lock_guard<std::mutex> lock(_cache_mutex);
     page_cache_hit_count.set_value(_cache == nullptr ? 0 : _cache->get_hit_count());
 }
 
 void PageCacheMetrics::_update_insert_count() {
+    std::lock_guard<std::mutex> lock(_cache_mutex);
     page_cache_insert_count.set_value(_cache == nullptr ? 0 : _cache->get_insert_count());
 }
 
 void PageCacheMetrics::_update_insert_evict_count() {
+    std::lock_guard<std::mutex> lock(_cache_mutex);
     page_cache_insert_evict_count.set_value(_cache == nullptr ? 0 : _cache->get_insert_evict_count());
 }
 
 void PageCacheMetrics::_update_release_evict_count() {
+    std::lock_guard<std::mutex> lock(_cache_mutex);
     page_cache_release_evict_count.set_value(_cache == nullptr ? 0 : _cache->get_release_evict_count());
 }
 
 void PageCacheMetrics::_update_capacity() {
+    std::lock_guard<std::mutex> lock(_cache_mutex);
     page_cache_capacity.set_value(_cache == nullptr ? 0 : _cache->get_capacity());
 }
 
 void PageCacheMetrics::_update_pinned_count() {
+    std::lock_guard<std::mutex> lock(_cache_mutex);
     page_cache_pinned_count.set_value(_cache == nullptr ? 0 : _cache->get_pinned_count());
+}
+
+StoragePageCache::~StoragePageCache() {
+    if (_metrics_registered) {
+        PageCacheMetrics::instance()->detach(this);
+    }
 }
 
 void StoragePageCache::init_metrics(MetricRegistry* metrics) {
     if (metrics != nullptr) {
         PageCacheMetrics::instance()->install(metrics, this);
+        _metrics_registered = true;
     }
 }
 
