@@ -44,6 +44,7 @@ import io.trino.hive.$internal.org.apache.commons.lang3.tuple.Triple;
 import mockit.Mock;
 import mockit.MockUp;
 import org.apache.thrift.TException;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -67,6 +68,13 @@ public class ConnectorAnalyzeTaskTest {
         UtFrameUtils.createMinStarRocksCluster();
         ctx = UtFrameUtils.createDefaultCtx();
         ConnectorPlanTestBase.mockHiveCatalog(ctx);
+        // one sample per interval; adding partitions query by query is covered by ExternalSampleBatchTest
+        Config.enable_connector_query_trigger_extend_sample = false;
+    }
+
+    @AfterAll
+    public static void afterClass() {
+        Config.enable_connector_query_trigger_extend_sample = true;
     }
 
     @AfterEach

@@ -3377,6 +3377,18 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static long connector_table_query_trigger_task_schedule_interval = 30; // unit: second, default 30s
 
+    // A sampled external table (more partitions than statistic_sample_collect_partition_size) keeps being collected
+    // by the queries that use it: each query-triggered collection adds up to that many partitions that have no
+    // statistics yet, until every partition, or the limit below, is covered. Stale partitions are refreshed at the
+    // usual intervals, the oldest statistics first.
+    @ConfField(mutable = true, comment = "Whether query-triggered collections of a sampled external table add " +
+            "partitions that have no statistics yet, instead of sampling the same partitions again")
+    public static boolean enable_connector_query_trigger_extend_sample = true;
+
+    @ConfField(mutable = true, comment = "At most this many partitions of a sampled external table are covered by " +
+            "adding partitions in query-triggered collections; the rest is estimated. <= 0 means no limit")
+    public static int connector_table_query_trigger_max_sample_partitions = 3000;
+
     // Query-triggered histogram (MCV + buckets) collection for Iceberg and Delta Lake tables (not Hive yet: its
     // statistics scans are not capped). A query whose statistics lookup finds a filtered or joined column without a
     // fresh histogram queues a background ANALYZE ... UPDATE HISTOGRAM for it on the leader, in a queue separate from
