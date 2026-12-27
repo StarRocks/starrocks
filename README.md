@@ -1,9 +1,7 @@
 
  <img referrerpolicy="no-referrer-when-downgrade" src="https://static.scarf.sh/a.png?x-pxid=e8355b6b-a9fc-4d4e-8ed8-b3157aa1827d" />
  <p align="center">
- <a href="https://starrocks.io/index">
-    <img  width="900" src="https://cdn.starrocks.io/static/github/starrocks.png?t=12234">
-   </a>
+ <img  width="900" src="https://cdn.starrocks.io/static/github/starrocks.png?t=12234">
 </p>
 <p align="center">
   <a href="https://starrocks.io/download/community">Download</a> | <a href="https://docs.starrocks.io/">Docs</a> | <a href="https://starrocks.io/blog/benchmark-test">Benchmarks</a> | <a href="https://github.com/StarRocks/demo">Demo</a>
@@ -18,9 +16,7 @@
     <img src="https://img.shields.io/github/issues-raw/StarRocks/starrocks" alt="Open Issues">
   </a>
   </a>
-   <a href="https://starrocks.io/index">
-    <img src="https://img.shields.io/badge/Visit%20StarRocks-Website-green" alt="Website">
-  </a>
+   <img src="https://img.shields.io/badge/Visit%20StarRocks-Website-green" alt="Website">
   </a>
    <a href="https://try.starrocks.com/join-starrocks-on-slack">
     <img src="https://img.shields.io/badge/Join-Slack-ff69b4" alt="Slack">
