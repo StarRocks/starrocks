@@ -27,11 +27,8 @@ import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.statistic.ColumnStatsMeta;
 import com.starrocks.statistic.ExternalBasicStatsMeta;
-<<<<<<< HEAD
-import com.starrocks.statistic.StatisticExecutor;
-=======
 import com.starrocks.statistic.ExternalSampleBatchPlanner;
->>>>>>> d65d0a8 ([Enhancement] Complete the sampled statistics of external tables over query-triggered collections (#88399))
+import com.starrocks.statistic.StatisticExecutor;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TTriggerExternalAnalyzeRequest;
