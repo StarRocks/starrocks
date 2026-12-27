@@ -278,12 +278,19 @@ public class IcebergCacheMemoryAccuracyTest extends TableTestBase {
         // What an entry retains on its own: the part of its graph no other table reaches. The tables share the
         // catalog's Configuration and FileIO, plus whatever gets lazily attached to only some of them, so
         // subtracting a single table's graph is not stable; subtracting all the others is.
+        List<GraphLayout> graphs = new ArrayList<>(loaded.size());
+        for (Table table : loaded) {
+            graphs.add(GraphLayout.parseInstance(table));
+        }
         long actual = 0;
-        for (int t = 0; t < tableCount; t++) {
-            List<Table> others = new ArrayList<>(loaded);
-            others.remove(t);
-            actual += GraphLayout.parseInstance(loaded.get(t))
-                    .subtract(GraphLayout.parseInstance(others.toArray())).totalSize();
+        for (int t = 0; t < graphs.size(); t++) {
+            GraphLayout exclusive = graphs.get(t);
+            for (int j = 0; j < graphs.size(); j++) {
+                if (j != t) {
+                    exclusive = exclusive.subtract(graphs.get(j));
+                }
+            }
+            actual += exclusive.totalSize();
         }
         if (planAfterCaching) {
             System.out.printf("MEMACC %s | ledger (not checked) estimated=%d actual=%d ratio=%.3f%n", label,
