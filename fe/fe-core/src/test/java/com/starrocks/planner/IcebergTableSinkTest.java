@@ -588,7 +588,16 @@ public class IcebergTableSinkTest {
                 Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "gzip",
                         PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "items.element", "snappy"),
                 nested);
-        Assertions.assertEquals(Map.of("c1", TCompressionType.GZIP), nestedCodecs);
+        Assertions.assertEquals(TCompressionType.GZIP, nestedCodecs.get("c1"));
+        Assertions.assertEquals(TCompressionType.SNAPPY, nestedCodecs.get("items.list.element"));
+        Assertions.assertEquals("items.list.element",
+                IcebergUtil.parquetPathForIcebergColumn(nested, "items.element"));
+        Schema mapSchema = new Schema(Types.NestedField.required(1, "attrs",
+                Types.MapType.ofRequired(2, 3, Types.StringType.get(), Types.IntegerType.get())));
+        Assertions.assertEquals("attrs.key_value.value",
+                IcebergUtil.parquetPathForIcebergColumn(mapSchema, "attrs.value"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnCompressionCodecs(
+                Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "zlib")));
 
         Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnCompressionCodecs(
                 Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "lz4raw")));

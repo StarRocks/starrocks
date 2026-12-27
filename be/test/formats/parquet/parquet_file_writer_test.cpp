@@ -1427,6 +1427,34 @@ TEST_F(ParquetFileWriterTest, TestColumnCompressionLevel) {
     EXPECT_EQ(row_group->ColumnChunk(0)->compression(), ::parquet::Compression::ZSTD);
 }
 
+TEST_F(ParquetFileWriterTest, TestNestedListColumnCompression) {
+    std::vector type_descs{TYPE_ARRAY_INT_DESC};
+    std::vector<std::string> column_names{"items"};
+    _compression_type = TCompressionType::ZSTD;
+    _writer_options->column_compression_codec["items.list.element"] = TCompressionType::SNAPPY;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, column_names));
+
+    auto chunk = std::make_shared<Chunk>();
+    auto elements_col = ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 3}, {0, 0, 0});
+    auto offsets_col = ColumnTestHelper::build_column<uint32_t>({0, 1, 3});
+    auto array_col = ArrayColumn::create(std::move(elements_col), std::move(offsets_col));
+    auto null_col = ColumnTestHelper::build_column<uint8_t>({0, 0});
+    chunk->append_column(NullableColumn::create(std::move(array_col), std::move(null_col)), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto row_group = parquet_reader->metadata()->RowGroup(0);
+    ASSERT_EQ(row_group->num_columns(), 1);
+    EXPECT_EQ(row_group->ColumnChunk(0)->path_in_schema()->ToDotString(), "items.list.element");
+    EXPECT_EQ(row_group->ColumnChunk(0)->compression(), ::parquet::Compression::SNAPPY);
+}
+
 TEST_F(ParquetFileWriterTest, TestDataPageVersionFactoryValidation) {
     std::vector type_descs{TYPE_INT_DESC};
     auto column_evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(

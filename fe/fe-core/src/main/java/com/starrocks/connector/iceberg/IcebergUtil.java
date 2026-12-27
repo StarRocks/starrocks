@@ -120,8 +120,8 @@ public final class IcebergUtil {
     }
 
     /**
-     * Per-column Iceberg codec overrides keyed by Iceberg field name (used as the Parquet path).
-     * Unknown column names are skipped with a warning, matching Iceberg's writer.
+     * Per-column Iceberg codec overrides keyed by the Parquet leaf path StarRocks writes.
+     * Unknown or non-primitive names are skipped with a warning, matching Iceberg's writer.
      */
     public static Map<String, TCompressionType> getParquetColumnCompressionCodecs(Map<String, String> properties) {
         return getParquetColumnCompressionCodecs(properties, null);
@@ -136,15 +136,16 @@ public final class IcebergUtil {
         for (Map.Entry<String, String> entry :
                 PropertyUtil.propertiesWithPrefix(properties, PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX).entrySet()) {
             String column = entry.getKey();
-            if (shouldSkipColumnCompressionOverride(schema, column)) {
+            String parquetPath = parquetPathForColumnOverride(schema, column, "compression");
+            if (parquetPath == null) {
                 continue;
             }
             String value = entry.getValue();
             TCompressionType codec = value == null ? null
                     : PARQUET_COMPRESSION_TYPE_MAP.get(value.toLowerCase(Locale.ROOT));
-            Preconditions.checkArgument(codec != null,
+            Preconditions.checkArgument(codec != null && codec != TCompressionType.ZLIB,
                     "write.parquet.compression-codec.column.%s has unsupported codec: %s", column, value);
-            result.put(column, codec);
+            result.put(parquetPath, codec);
         }
         return result;
     }
@@ -173,12 +174,13 @@ public final class IcebergUtil {
         for (Map.Entry<String, String> entry :
                 PropertyUtil.propertiesWithPrefix(properties, PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX).entrySet()) {
             String column = entry.getKey();
-            if (shouldSkipColumnCompressionOverride(schema, column)) {
+            String parquetPath = parquetPathForColumnOverride(schema, column, "compression");
+            if (parquetPath == null) {
                 continue;
             }
-            TCompressionType effective = columnCodecs.getOrDefault(column, tableCompression);
+            TCompressionType effective = columnCodecs.getOrDefault(parquetPath, tableCompression);
             String effectiveCodecName = effective != null ? parquetCompressionCodecName(effective) : tableCodec;
-            result.put(column, parseParquetCompressionLevel(
+            result.put(parquetPath, parseParquetCompressionLevel(
                     PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX + column, entry.getValue(), effectiveCodecName));
         }
         if (tableLevel == null || tableCompression == null) {
@@ -232,25 +234,68 @@ public final class IcebergUtil {
         return level;
     }
 
-    private static boolean shouldSkipColumnCompressionOverride(Schema schema, String column) {
-        if (column == null || column.isEmpty()) {
-            return true;
+    /**
+     * Maps an Iceberg column name ({@code items.element}, {@code attrs.value}) to the Parquet
+     * leaf path StarRocks writes ({@code items.list.element}, {@code attrs.key_value.value}).
+     * Returns null when the name is empty, unknown, or not a primitive leaf.
+     */
+    @VisibleForTesting
+    public static String parquetPathForIcebergColumn(Schema schema, String icebergColumn) {
+        if (icebergColumn == null || icebergColumn.isEmpty()) {
+            return null;
         }
         if (schema == null) {
-            return false;
+            return icebergColumn;
         }
-        Types.NestedField field = schema.findField(column);
-        if (field == null) {
-            LOG.warn("Skipping per-column Parquet compression config for missing field: {}", column);
-            return true;
+        Map<String, String> paths = new HashMap<>();
+        collectParquetLeafPaths(schema.asStruct(), "", "", paths);
+        return paths.get(icebergColumn);
+    }
+
+    private static String parquetPathForColumnOverride(Schema schema, String column, String kind) {
+        if (column == null || column.isEmpty()) {
+            return null;
         }
-        // Arrow applies these overrides to top-level Parquet paths. Nested list/map/struct
-        // leaves (e.g. items.element) are skipped so they do not silently no-op at write time.
-        if (schema.asStruct().field(field.fieldId()) == null) {
-            LOG.warn("Skipping per-column Parquet compression config for nested field: {}", column);
-            return true;
+        String parquetPath = parquetPathForIcebergColumn(schema, column);
+        if (parquetPath == null) {
+            LOG.warn("Skipping per-column Parquet {} config for missing or non-primitive field: {}", kind, column);
         }
-        return false;
+        return parquetPath;
+    }
+
+    private static void collectParquetLeafPaths(Types.StructType struct, String icebergPrefix, String parquetPrefix,
+                                                Map<String, String> paths) {
+        for (Types.NestedField field : struct.fields()) {
+            String icebergPath = icebergPrefix.isEmpty() ? field.name() : icebergPrefix + "." + field.name();
+            String parquetPath = parquetPrefix.isEmpty() ? field.name() : parquetPrefix + "." + field.name();
+            collectParquetLeafPaths(field.type(), icebergPath, parquetPath, paths);
+        }
+    }
+
+    private static void collectParquetLeafPaths(Type type, String icebergPath, String parquetPath,
+                                                Map<String, String> paths) {
+        if (type.isPrimitiveType()) {
+            paths.put(icebergPath, parquetPath);
+            return;
+        }
+        if (type.isStructType()) {
+            collectParquetLeafPaths(type.asStructType(), icebergPath, parquetPath, paths);
+            return;
+        }
+        if (type.isListType()) {
+            Types.ListType list = type.asListType();
+            String elementName = list.fields().get(0).name();
+            collectParquetLeafPaths(list.elementType(), icebergPath + "." + elementName,
+                    parquetPath + ".list." + elementName, paths);
+            return;
+        }
+        if (type.isMapType()) {
+            Types.MapType map = type.asMapType();
+            collectParquetLeafPaths(map.keyType(), icebergPath + "." + map.fields().get(0).name(),
+                    parquetPath + ".key_value.key", paths);
+            collectParquetLeafPaths(map.valueType(), icebergPath + "." + map.fields().get(1).name(),
+                    parquetPath + ".key_value.value", paths);
+        }
     }
 
     private static String parquetCompressionCodecName(TCompressionType codec) {
