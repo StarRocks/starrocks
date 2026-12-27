@@ -263,7 +263,7 @@ Status ColumnChunkReader::_load_deferred_dict_page() {
     const uint64_t start_offset =
             metadata().__isset.dictionary_page_offset ? metadata().dictionary_page_offset : metadata().data_page_offset;
     PageReader reader(_stream, start_offset, metadata().total_compressed_size, metadata().num_values, _opts,
-                      metadata().codec, _column_ordinal);
+                      metadata().codec);
     RETURN_IF_ERROR(reader.seek_to_offset(start_offset));
     RETURN_IF_ERROR(reader.next_header());
     if (UNLIKELY(reader.current_header()->type != tparquet::PageType::DICTIONARY_PAGE)) {
@@ -274,11 +274,6 @@ Status ColumnChunkReader::_load_deferred_dict_page() {
 }
 
 Status ColumnChunkReader::defer_dictionary_page() {
-    // The page reader of an encrypted chunk derives the decryption context of the first page from its position, so
-    // the dictionary page has to be read first.
-    if (_opts.file_meta_data != nullptr && _opts.file_meta_data->is_encrypted()) {
-        return load_dictionary_page();
-    }
     _dict_page_deferred = true;
     return Status::OK();
 }
