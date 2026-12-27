@@ -135,16 +135,12 @@ public:
 
     bool get_encode_level() const { return _encode_level; }
 
-<<<<<<< HEAD:be/src/runtime/data_stream_recvr.h
-    void attach_query_ctx(pipeline::QueryContext* query_ctx);
-=======
 #ifdef BE_TEST
     size_t num_buffered_bytes_for_test() const;
     RuntimeProfile::HighWaterMarkCounter* peak_buffer_mem_counter_for_test(int32_t driver_sequence);
 #endif
 
-    void attach_query_ctx(const pipeline::QueryContextPtr& query_ctx);
->>>>>>> 63368db ([BugFix] Fix receiver queue peak memory accounting and TLS tracker restore (#88391)):be/src/compute_env/data_stream/data_stream_recvr.h
+    void attach_query_ctx(pipeline::QueryContext* query_ctx);
     void attach_observer(RuntimeState* state, pipeline::PipelineObserver* observer) {
         _observable.add_observer(state, observer);
     }

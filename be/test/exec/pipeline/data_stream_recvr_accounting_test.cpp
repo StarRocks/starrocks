@@ -19,22 +19,21 @@
 
 #include <memory>
 
-#include "base/testutil/assert.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
-#include "common/config_exec_flow_fwd.h"
-#include "common/runtime_profile.h"
-#include "compute_env/data_stream/data_stream_mgr.h"
-#include "compute_env/data_stream/data_stream_recvr.h"
+#include "column/datum.h"
+#include "common/config.h"
 #include "gen_cpp/internal_service.pb.h"
 #include "runtime/current_thread.h"
+#include "runtime/data_stream_mgr.h"
+#include "runtime/data_stream_recvr.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
+#include "runtime/exec_env.h"
 #include "runtime/mem_tracker.h"
-#include "runtime/runtime_env.h"
 #include "runtime/runtime_state.h"
-#include "runtime/serde/protobuf_chunk_serde.h"
-#include "types/datum.h"
+#include "serde/protobuf_serde.h"
+#include "testutil/assert.h"
 
 namespace starrocks {
 
@@ -69,7 +68,7 @@ protected:
     }
 
     std::shared_ptr<DataStreamRecvr> make_recvr(RuntimeState* state, int32_t dop = 1) {
-        auto recvr = _mgr->create_recvr(state, RecordDescriptor(_tuple_desc), _finst_id, _node_id,
+        auto recvr = _mgr->create_recvr(state, RowDescriptor(_tuple_desc), _finst_id, _node_id,
                                         /*num_senders*/ 1, config::exchg_node_buffer_size_bytes,
                                         /*is_merging*/ false, std::make_shared<QueryStatisticsRecvr>(),
                                         /*is_pipeline*/ true, dop, /*keep_order*/ false);
@@ -126,19 +125,19 @@ TEST_F(PipelineReceiverAccountingTest, short_circuit_keeps_peak_buffer_memory_ba
     auto* peak = recvr->peak_buffer_mem_counter_for_test(0);
     ASSERT_NE(nullptr, peak);
     EXPECT_EQ(static_cast<int64_t>(chunk_bytes), peak->current_value());
-    EXPECT_EQ(static_cast<int64_t>(chunk_bytes), COUNTER_VALUE(peak));
+    EXPECT_EQ(static_cast<int64_t>(chunk_bytes), peak->value());
 
     recvr->short_circuit_for_pipeline(0);
     EXPECT_EQ(0u, recvr->num_buffered_bytes_for_test());
     EXPECT_EQ(0, peak->current_value());
-    EXPECT_EQ(static_cast<int64_t>(chunk_bytes), COUNTER_VALUE(peak));
+    EXPECT_EQ(static_cast<int64_t>(chunk_bytes), peak->value());
     recvr->close();
 }
 
 // REGRESSION (E3): clean_buffer_queues() uses the process tracker while draining receiver queues,
 // but must restore the caller's TLS tracker (a driver thread's instance tracker) on return.
 TEST_F(PipelineReceiverAccountingTest, clean_buffer_queues_restores_caller_tls_tracker) {
-    MemTracker* process = RuntimeEnv::GetInstance()->process_mem_tracker();
+    MemTracker* process = GlobalEnv::GetInstance()->process_mem_tracker();
     auto query = std::make_shared<MemTracker>(MemTrackerType::QUERY, int64_t{1} << 40, "recvr_query", process);
     _runtime_state->init_mem_trackers(query);
     MemTracker* instance = _runtime_state->instance_mem_tracker();
@@ -171,16 +170,16 @@ TEST_F(PipelineReceiverAccountingTest, short_circuit_deducts_from_enqueue_metric
     ASSERT_NE(nullptr, metrics1);
     // The first RPC uses round-robin metrics[0] while the chunk goes to driver 1's queue.
     EXPECT_EQ(static_cast<int64_t>(chunk_bytes), metrics0->current_value());
-    EXPECT_EQ(static_cast<int64_t>(chunk_bytes), COUNTER_VALUE(metrics0));
+    EXPECT_EQ(static_cast<int64_t>(chunk_bytes), metrics0->value());
     EXPECT_EQ(0, metrics1->current_value());
-    EXPECT_EQ(0, COUNTER_VALUE(metrics1));
+    EXPECT_EQ(0, metrics1->value());
 
     recvr->short_circuit_for_pipeline(1);
     EXPECT_EQ(0u, recvr->num_buffered_bytes_for_test());
     EXPECT_EQ(0, metrics0->current_value());
-    EXPECT_EQ(static_cast<int64_t>(chunk_bytes), COUNTER_VALUE(metrics0));
+    EXPECT_EQ(static_cast<int64_t>(chunk_bytes), metrics0->value());
     EXPECT_EQ(0, metrics1->current_value());
-    EXPECT_EQ(0, COUNTER_VALUE(metrics1));
+    EXPECT_EQ(0, metrics1->value());
     recvr->close();
 }
 
