@@ -242,14 +242,16 @@ class StructuredType(UserDefinedType):
         raise NotImplementedError("get_sub_item_types is not implemented for this pure Structuredtype")
 
     def result_processor(self, dialect: Dialect, coltype: object):
+        # Build the element converters once per column, not once per value.
+        convert = _structured_converter(self, dialect)
+        decode = _complex_value_decoder(self, dialect)
+
         def process(value):
             if value is None:
                 return None
             if isinstance(value, (str, bytes, bytearray)):
-                value = parse_complex_value(value)
-            elif isinstance(value, dict):
-                value = list(value.items())
-            return _convert_structured(self, value, dialect)
+                value = decode(value)
+            return convert(value)
 
         return process
 
@@ -551,51 +553,129 @@ def parse_complex_value(text: Union[str, bytes]) -> Any:
     return _ComplexValueParser(text).parse()
 
 
+def _identity(value: Any) -> Any:
+    return value
+
+
+def _to_bool(value: Any) -> bool:
+    return value if isinstance(value, bool) else bool(value)
+
+
+def _to_decimal(value: Any) -> Decimal:
+    return value if isinstance(value, Decimal) else Decimal(str(value))
+
+
+def _from_hex(value: Any) -> bytes:
+    return value if isinstance(value, bytes) else bytes.fromhex(value)
+
+
 def _element_converter(type_: Any, dialect: Dialect) -> Callable[[Any], Any]:
+    """Return a converter for one non-null element of the given declared type."""
     type_ = StructuredType._check_subtype(type_)
     if isinstance(type_, StructuredType):
-        return lambda value: _convert_structured(type_, value, dialect)
+        return _structured_converter(type_, dialect)
     impl = type_.dialect_impl(dialect)
     if isinstance(impl, sqltypes.Boolean):
-        return lambda value: value if isinstance(value, bool) else bool(value)
+        return _to_bool
     if isinstance(impl, sqltypes.Integer):
         return int
     if isinstance(impl, sqltypes.Float):
         return float
     if isinstance(impl, sqltypes.Numeric):
-        return (lambda value: Decimal(str(value))) if impl.asdecimal else float
+        return _to_decimal if impl.asdecimal else float
     if isinstance(impl, sqltypes._Binary):
         # Binary values nested in a complex value are rendered as hex.
-        return lambda value: value if isinstance(value, bytes) else bytes.fromhex(value)
+        return _from_hex
     if isinstance(impl, sqltypes.String):
         return str
     processor = impl.result_processor(dialect, None)
-    return processor if processor is not None else (lambda value: value)
+    return processor if processor is not None else _identity
 
 
 def _nullable(convert: Callable[[Any], Any]) -> Callable[[Any], Any]:
     return lambda value: None if value is None else convert(value)
 
 
-def _convert_structured(type_: StructuredType, value: Any, dialect: Dialect) -> Any:
-    if value is None:
-        return None
-    if isinstance(type_, ARRAY):
-        if not isinstance(value, list):
-            raise ValueError("expected an ARRAY value, got %r" % (value,))
-        item = _nullable(_element_converter(type_.item_type, dialect))
-        return [item(element) for element in value]
+def _pairs(type_: StructuredType, value: Any) -> Any:
+    if isinstance(value, dict):
+        return value.items()
     if not isinstance(value, list) or any(not isinstance(pair, tuple) for pair in value):
         raise ValueError("expected a %s value, got %r" % (type_.__visit_name__, value))
+    return value
+
+
+def _structured_converter(type_: StructuredType, dialect: Dialect) -> Callable[[Any], Any]:
+    """Return a converter from a decoded (non-null) value to the Python value of ``type_``."""
+    if isinstance(type_, ARRAY):
+        item = _nullable(_element_converter(type_.item_type, dialect))
+
+        def convert_array(value: Any) -> List[Any]:
+            if not isinstance(value, list):
+                raise ValueError("expected an ARRAY value, got %r" % (value,))
+            return [item(element) for element in value]
+
+        return convert_array
     if isinstance(type_, MAP):
         key = _nullable(_element_converter(type_.key_type, dialect))
         val = _nullable(_element_converter(type_.value_type, dialect))
-        return {key(k): val(v) for k, v in value}
+
+        def convert_map(value: Any) -> Dict[Any, Any]:
+            return {key(k): val(v) for k, v in _pairs(type_, value)}
+
+        return convert_map
     fields = {
         name.lower(): _nullable(_element_converter(field_type, dialect))
         for name, field_type in type_.field_tuples
     }
-    return {
-        k: fields[k.lower()](v) if isinstance(k, str) and k.lower() in fields else v
-        for k, v in value
-    }
+
+    def convert_struct(value: Any) -> Dict[Any, Any]:
+        return {
+            k: fields[k.lower()](v) if isinstance(k, str) and k.lower() in fields else v
+            for k, v in _pairs(type_, value)
+        }
+
+    return convert_struct
+
+
+def _renders_as_json(type_: Any, dialect: Dialect) -> bool:
+    """Whether the server's rendering of a value of ``type_`` is valid JSON.
+
+    It is not when a map key is not a string (``{1:"a"}``) or a JSON value is
+    nested (single-quoted), so those skip straight to the full parser.
+    """
+    type_ = StructuredType._check_subtype(type_)
+    if isinstance(type_, ARRAY):
+        return _renders_as_json(type_.item_type, dialect)
+    if isinstance(type_, MAP):
+        key_type = StructuredType._check_subtype(type_.key_type)
+        return (
+            not isinstance(key_type, StructuredType)
+            and isinstance(key_type.dialect_impl(dialect), sqltypes.String)
+            and _renders_as_json(type_.value_type, dialect)
+        )
+    if isinstance(type_, STRUCT):
+        return all(_renders_as_json(field_type, dialect) for _, field_type in type_.field_tuples)
+    return not isinstance(type_.dialect_impl(dialect), (sqltypes.JSON, VARIANT))
+
+
+# Same output shape as parse_complex_value: (key, value) pairs and int or Decimal
+# numbers. strict=False accepts the raw control characters the server leaves in strings.
+_JSON_DECODER = json.JSONDecoder(parse_float=Decimal, object_pairs_hook=_identity, strict=False)
+
+
+def _complex_value_decoder(type_: StructuredType, dialect: Dialect) -> Callable[[Any], Any]:
+    """Return a decoder for the text of a value of ``type_``: ``json`` when it can apply, else the full parser."""
+    if not _renders_as_json(type_, dialect):
+        return parse_complex_value
+
+    def decode(text: Union[str, bytes, bytearray]) -> Any:
+        if isinstance(text, (bytes, bytearray)):
+            text = text.decode("utf-8")
+        try:
+            return _JSON_DECODER.decode(text)
+        except ValueError:
+            pass
+        # Outside the handler, so a parse error is not chained to the JSON error.
+        return parse_complex_value(text)
+
+    return decode

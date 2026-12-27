@@ -21,11 +21,14 @@ The raw strings are what StarRocks 4.1.4 returns over the MySQL protocol.
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-import pytest
+from unittest import mock
+
+from sqlalchemy.testing import expect_raises_message, fixtures
 
 from starrocks import datatype
 from starrocks.dialect import StarRocksDialect
 from starrocks.drivers.parsers import parse_data_type
+
 
 _DIALECT = StarRocksDialect()
 
@@ -34,7 +37,7 @@ def _process(type_, raw):
     return type_._cached_result_processor(_DIALECT, None)(raw)
 
 
-class TestComplexValueDecoding:
+class ComplexValueDecodingTest(fixtures.TestBase):
     def test_map_with_unquoted_integer_keys(self):
         assert _process(datatype.MAP(datatype.INTEGER, datatype.VARCHAR(20)),
                         '{1:"a\\"b",2:null}') == {1: 'a"b', 2: None}
@@ -69,21 +72,67 @@ class TestComplexValueDecoding:
         assert _process(datatype.ARRAY(datatype.VARBINARY), '["616263"]') == [b"abc"]
 
     def test_malformed_value_raises(self):
-        with pytest.raises(ValueError, match="could not parse complex value"):
+        with expect_raises_message(ValueError, "could not parse complex value"):
             _process(datatype.ARRAY(datatype.INTEGER), "[1,2")
 
     def test_single_quote_escapes(self):
         assert datatype.parse_complex_value(r"['it\'s \\ é']") == ["it's \\ é"]
 
 
-class TestScalarProcessors:
+class DecodingCostTest(fixtures.TestBase):
+    """A result set decodes many values of one column, so per-value work must stay small."""
+
+    def test_element_converters_are_built_once_per_column(self):
+        type_ = datatype.ARRAY(datatype.STRUCT(a=datatype.INTEGER, b=datatype.VARCHAR(10),
+                                               c=datatype.DATETIME))
+        with mock.patch.object(datatype, "_element_converter",
+                               wraps=datatype._element_converter) as built:
+            process = type_._cached_result_processor(_DIALECT, None)
+            built_for_column = built.call_count
+            for _ in range(50):
+                assert process('[{"a":1,"b":"x","c":"2026-01-02 03:04:05"}]') == [
+                    {"a": 1, "b": "x", "c": datetime(2026, 1, 2, 3, 4, 5)}]
+        assert built.call_count == built_for_column
+
+    def test_valid_json_takes_the_json_fast_path(self):
+        type_ = datatype.ARRAY(datatype.STRUCT(a=datatype.INTEGER, b=datatype.DOUBLE,
+                                               m=datatype.MAP(datatype.VARCHAR(5), datatype.DECIMAL(10, 2))))
+        process = type_._cached_result_processor(_DIALECT, None)
+        with mock.patch.object(datatype, "_ComplexValueParser", side_effect=AssertionError("slow path")):
+            got = process('[{"a":1,"b":1.5,"m":{"k":"1.25","n":2.50}},null]')
+        assert got == [{"a": 1, "b": 1.5, "m": {"k": Decimal("1.25"), "n": Decimal("2.50")}}, None]
+        assert type(got[0]["b"]) is float
+
+    def test_json_fast_path_keeps_raw_control_characters(self):
+        process = datatype.ARRAY(datatype.VARCHAR(9))._cached_result_processor(_DIALECT, None)
+        with mock.patch.object(datatype, "_ComplexValueParser", side_effect=AssertionError("slow path")):
+            assert process('["nl\nx"]') == ["nl\nx"]
+
+    def test_invalid_json_falls_back_to_the_parser(self):
+        # A string-keyed map is tried as JSON first; single-quoted text is not JSON.
+        process = datatype.MAP(datatype.VARCHAR(5), datatype.INTEGER)._cached_result_processor(_DIALECT, None)
+        assert process("{'a':1}") == {"a": 1}
+
+    def test_non_json_renderings_skip_the_json_attempt(self):
+        for type_ in (datatype.MAP(datatype.INTEGER, datatype.VARCHAR(5)),
+                      datatype.ARRAY(datatype.JSON()),
+                      datatype.STRUCT(m=datatype.MAP(datatype.BOOLEAN, datatype.INTEGER))):
+            assert datatype._complex_value_decoder(type_, _DIALECT) is datatype.parse_complex_value
+
+    def test_driver_supplied_dicts_are_converted(self):
+        process = datatype.MAP(datatype.VARCHAR(5), datatype.MAP(datatype.VARCHAR(5), datatype.INTEGER)) \
+            ._cached_result_processor(_DIALECT, None)
+        assert process({"a": {"b": "1"}}) == {"a": {"b": 1}}
+
+
+class ScalarProcessorsTest(fixtures.TestBase):
     def test_datetime_fraction_is_scaled_to_microseconds(self):
         proc = datatype.DATETIME().result_processor(_DIALECT, None)
         assert proc("2026-01-02 03:04:05.5") == datetime(2026, 1, 2, 3, 4, 5, 500000)
 
     def test_datetime_rejects_aware_bind(self):
         bind = datatype.DATETIME().bind_processor(_DIALECT)
-        with pytest.raises(ValueError, match="no time zone"):
+        with expect_raises_message(ValueError, "no time zone"):
             bind(datetime(2026, 1, 1, tzinfo=timezone.utc))
 
     def test_largeint_text_becomes_int(self):
@@ -91,7 +140,7 @@ class TestScalarProcessors:
         assert proc("-170141183460469231731687303715884105728") == -(2 ** 127)
 
 
-class TestReflection:
+class ReflectionTest(fixtures.TestBase):
     def test_struct_with_backquoted_field_names(self):
         t = parse_data_type("struct<`k` map<boolean,double>, `a b` varchar(50), `c``d` int(11)>")
         assert [n for n, _ in t.field_tuples] == ["k", "a b", "c`d"]
