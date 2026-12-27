@@ -24,11 +24,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <functional>
-<<<<<<< HEAD
-=======
-#include <limits>
 #include <map>
->>>>>>> 657d3bf ([Enhancement] Read only the needed pages in Iceberg v3 late materialization lookups (#88401))
 #include <random>
 #include <set>
 
