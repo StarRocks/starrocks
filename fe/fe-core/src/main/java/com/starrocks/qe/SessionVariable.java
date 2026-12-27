@@ -643,6 +643,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_USE_HISTOGRAM_EVALUDATE_LIST_PARTITION = "cbo_use_histogram_evaluate_list_partition";
     public static final String ENABLE_OPTIMIZER_REWRITE_GROUPINGSETS_TO_UNION_ALL =
             "enable_rewrite_groupingsets_to_union_all";
+    public static final String ENABLE_CTE_SEMI_JOIN_REDUCTION = "enable_cte_semi_join_reduction";
     public static final String ENABLE_OUTER_JOIN_SEMI_JOIN_REDUCTION = "enable_outer_join_semi_join_reduction";
     public static final String OUTER_JOIN_SEMI_JOIN_REDUCTION_MIN_AGG_ROWS =
             "outer_join_semi_join_reduction_min_agg_rows";
@@ -2158,6 +2159,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VariableMgr.VarAttr(name = ENABLE_OPTIMIZER_REWRITE_GROUPINGSETS_TO_UNION_ALL)
     private boolean enableRewriteGroupingSetsToUnionAll = false;
+
+    // Every consumer of a shared CTE joins a group key of it with a small filtered table: pre-filter the CTE's
+    // aggregation with a semi join on the keys the consumers can match. See CTESemiJoinReductionRule.
+    @VariableMgr.VarAttr(name = ENABLE_CTE_SEMI_JOIN_REDUCTION, flag = VariableMgr.INVISIBLE)
+    private boolean enableCteSemiJoinReduction = true;
 
     // A LEFT JOIN B LEFT JOIN C WHERE (pred on B) OR (pred on C): pre-filter A's aggregation with a
     // semi join on the join keys that can satisfy the OR. See OuterJoinSemiJoinReductionRule.
@@ -5728,6 +5734,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableRewriteGroupingSetsToUnionAll(boolean enableRewriteGroupingSetsToUnionAll) {
         this.enableRewriteGroupingSetsToUnionAll = enableRewriteGroupingSetsToUnionAll;
+    }
+
+    public boolean isEnableCteSemiJoinReduction() {
+        return enableCteSemiJoinReduction;
+    }
+
+    public void setEnableCteSemiJoinReduction(boolean enableCteSemiJoinReduction) {
+        this.enableCteSemiJoinReduction = enableCteSemiJoinReduction;
     }
 
     public boolean isEnableOuterJoinSemiJoinReduction() {
