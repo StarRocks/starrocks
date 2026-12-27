@@ -74,6 +74,13 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+<<<<<<< HEAD
+=======
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+>>>>>>> 6ef6317 ([BugFix] Fix unsigned prepared statement parameters, a BE shutdown crash and two other small bugs (#88411))
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -114,6 +121,9 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     protected List<String> partitionNames;
     private final List<String> sqlBuffer = Lists.newArrayList();
     private final List<List<Expr>> rowsBuffer = Lists.newArrayList();
+    // Where a buffered row keeps the stored partition and column name (see collectStatisticSync).
+    private static final int ROW_PARTITION_NAME_INDEX = 1;
+    private static final int ROW_COLUMN_NAME_INDEX = 2;
     // Per-partition total row count from connector metadata (Iceberg PARTITIONS table), used to extrapolate a
     // bounded-cost truncated sample back to the full partition. Empty when no scan budget is active or the
     // connector cannot supply per-partition row counts - then statistics are stored as raw sample values.
@@ -529,8 +539,20 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     // not have metadata committed for it at all (its rows cover an unknown - possibly empty - set of
     // partitions, and a zero denominator cannot scale anything).
     public Map<String, Set<Long>> getCollectedPartitionsHashByColumn() {
+        // The rows still buffered are those no write succeeded for: the job ended on a failed write. Their partitions
+        // were queried but have nothing on disk, so counting them would claim coverage the table does not have.
+        Map<String, Set<String>> unwritten = Maps.newHashMap();
+        for (List<Expr> row : rowsBuffer) {
+            unwritten.computeIfAbsent(((StringLiteral) row.get(ROW_COLUMN_NAME_INDEX)).getStringValue(),
+                    k -> new HashSet<>()).add(((StringLiteral) row.get(ROW_PARTITION_NAME_INDEX)).getStringValue());
+        }
         Map<String, Set<Long>> result = Maps.newHashMap();
-        collectedPartitionsByColumn.forEach((column, partitions) -> result.put(column, hashPartitionNames(partitions)));
+        collectedPartitionsByColumn.forEach((column, partitions) -> {
+            Set<String> lost = unwritten.getOrDefault(StatisticUtils.toStoredExternalColumnName(column),
+                    Collections.emptySet());
+            result.put(column, hashPartitionNames(lost.isEmpty() ? partitions : partitions.stream()
+                    .filter(p -> !lost.contains(StatisticUtils.toStoredPartitionName(p))).collect(Collectors.toList())));
+        });
         return result;
     }
 
