@@ -19,13 +19,14 @@ import com.aliyun.odps.Odps;
 import com.aliyun.odps.TableSchema;
 import com.aliyun.odps.account.Account;
 import com.aliyun.odps.account.AliyunAccount;
+import com.aliyun.odps.table.TableIdentifier;
 import com.aliyun.odps.table.arrow.accessor.ArrowVectorAccessor;
 import com.aliyun.odps.table.configuration.CompressionCodec;
 import com.aliyun.odps.table.configuration.ReaderOptions;
 import com.aliyun.odps.table.enviroment.Credentials;
 import com.aliyun.odps.table.enviroment.EnvironmentSettings;
 import com.aliyun.odps.table.read.SplitReader;
-import com.aliyun.odps.table.read.TableBatchReadSession;
+import com.aliyun.odps.table.read.impl.batch.SplitArrowReaderImpl;
 import com.aliyun.odps.table.read.split.InputSplit;
 import com.aliyun.odps.table.read.split.impl.IndexedInputSplit;
 import com.aliyun.odps.table.read.split.impl.RowRangeInputSplit;
@@ -40,11 +41,9 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.ObjectInputStream;
+import java.time.ZoneId;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -56,7 +55,6 @@ public class OdpsSplitScanner extends ConnectorScanner {
 
     private final String projectName;
     private final String tableName;
-    private final String endpoint;
     private final InputSplit inputSplit;
     private final String[] requiredFields;
     private final Column[] requireColumns;
@@ -64,11 +62,10 @@ public class OdpsSplitScanner extends ConnectorScanner {
     private final int fetchSize;
     private final ClassLoader classLoader;
     private final EnvironmentSettings settings;
-    private final TableBatchReadSession scan;
     private SplitReader<VectorSchemaRoot> reader;
     private Map<String, Integer> nameIndexMap;
 
-    private final String timezone;
+    private final ZoneId timezone;
 
     public OdpsSplitScanner(int fetchSize, Map<String, String> params) {
         this.fetchSize = fetchSize;
@@ -88,10 +85,12 @@ public class OdpsSplitScanner extends ConnectorScanner {
             default:
                 throw new RuntimeException("unknown split policy: " + splitPolicy);
         }
-        this.endpoint = params.get("endpoint");
-        String serializedScan = params.get("read_session");
+        // Only legacy FEs send read_session. Match old workers during a BE-first upgrade
+        // without deserializing the SDK-specific session object.
+        this.timezone = params.containsKey("read_session")
+                ? ZoneId.systemDefault() : parseTimeZone(params.get("time_zone"));
+        String endpoint = params.get("endpoint");
         this.classLoader = this.getClass().getClassLoader();
-        this.scan = (TableBatchReadSession) deserialize(serializedScan);
         Account account = new AliyunAccount(params.get("access_id"), params.get("access_key"));
         Odps odps = new Odps(account);
         odps.setEndpoint(endpoint);
@@ -117,14 +116,18 @@ public class OdpsSplitScanner extends ConnectorScanner {
             builder.withQuotaName(params.get("quota_name"));
         }
         settings = builder.build();
+    }
 
-        this.timezone = params.get("time_zone");
+    static ZoneId parseTimeZone(String timeZone) {
+        return StringUtils.isNullOrEmpty(timeZone) ? ZoneId.systemDefault() : ZoneId.of(timeZone);
     }
 
     @Override
     public void open() throws IOException {
         try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(classLoader)) {
-            reader = scan.createArrowReader(this.inputSplit,
+            // The V1 reader only needs the session ID in the split. Avoid deserializing a
+            // version-specific Java session when FE and BE use different SDKs during upgrades.
+            reader = new SplitArrowReaderImpl(TableIdentifier.of(projectName, tableName), inputSplit,
                     ReaderOptions.newBuilder().withMaxBatchRowCount(fetchSize)
                             .withCompressionCodec(CompressionCodec.ZSTD)
                             .withSettings(settings).build());
@@ -214,16 +217,5 @@ public class OdpsSplitScanner extends ConnectorScanner {
         sb.append(fetchSize);
         sb.append("\n");
         return sb.toString();
-    }
-
-    private Object deserialize(String serializedString) {
-        try {
-            byte[] serializedBytes = Base64.getDecoder().decode(serializedString);
-            ByteArrayInputStream byteArrayInputStream = new ByteArrayInputStream(serializedBytes);
-            ObjectInputStream objectInputStream = new ObjectInputStream(byteArrayInputStream);
-            return objectInputStream.readObject();
-        } catch (Exception e) {
-            throw new RuntimeException("deserialize error", e);
-        }
     }
 }

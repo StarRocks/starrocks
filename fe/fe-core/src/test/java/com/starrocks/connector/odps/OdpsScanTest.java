@@ -15,7 +15,6 @@
 package com.starrocks.connector.odps;
 
 import com.aliyun.odps.OdpsException;
-import com.aliyun.odps.table.read.TableBatchReadSession;
 import com.aliyun.odps.table.read.split.InputSplit;
 import com.aliyun.odps.table.read.split.impl.IndexedInputSplit;
 import com.aliyun.odps.table.read.split.impl.RowRangeInputSplit;
@@ -23,6 +22,11 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.OdpsTable;
+import com.starrocks.planner.OdpsScanNode;
+import com.starrocks.planner.PlanNodeId;
+import com.starrocks.planner.TupleDescriptor;
+import com.starrocks.planner.TupleId;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -37,6 +41,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.rule.implementation.OdpsScanImplementationRule;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanFragmentBuilder;
+import com.starrocks.thrift.THdfsScanRange;
 import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StringType;
@@ -96,7 +101,7 @@ public class OdpsScanTest extends MockedBase {
     }
 
     @Test
-    public void testPlanFragmentBuilder(@Mocked com.starrocks.qe.ConnectContext connectContext,
+    public void testPlanFragmentBuilder(@Mocked ConnectContext connectContext,
                                         @Mocked ColumnRefFactory columnRefFactory) {
         when(odpsSplitsInfo.getSplits()).thenReturn(ImmutableList.of(new RowRangeInputSplit("sessionId", 0, 2)));
         when(odpsSplitsInfo.getSplitPolicy()).thenReturn(OdpsSplitsInfo.SplitPolicy.ROW_OFFSET);
@@ -116,15 +121,70 @@ public class OdpsScanTest extends MockedBase {
     }
 
     @Test
-    public void testOdpsSplitsInfo(@Mocked TableBatchReadSession session) {
-        OdpsSplitsInfo splitsInfo =
-                new OdpsSplitsInfo(ImmutableList.of(new IndexedInputSplit("sessionId", 1)), session,
-                        OdpsSplitsInfo.SplitPolicy.SIZE, null);
-        OdpsSplitsInfo.SplitPolicy splitPolicy = splitsInfo.getSplitPolicy();
-        String serializeSession = splitsInfo.getSerializeSession();
-        List<InputSplit> splits = splitsInfo.getSplits();
-        Assertions.assertEquals(OdpsSplitsInfo.SplitPolicy.SIZE, splitPolicy);
-        Assertions.assertEquals(1, splits.size());
-        Assertions.assertNotNull(serializeSession);
+    public void testOdpsSplitsInfo() {
+        OdpsSplitsInfo splitsInfo = new OdpsSplitsInfo(List.of(new IndexedInputSplit("sessionId", 1)),
+                OdpsSplitsInfo.SplitPolicy.SIZE, Map.of(), false);
+        Assertions.assertEquals(OdpsSplitsInfo.SplitPolicy.SIZE, splitsInfo.getSplitPolicy());
+        Assertions.assertFalse(splitsInfo.useJniReader());
+        Assertions.assertEquals("sessionId", splitsInfo.getSplits().get(0).getSessionId());
+    }
+
+    @Test
+    public void testReaderSelectionIsIndependentOfTableDataResource() {
+        OdpsSplitsInfo jni = new OdpsSplitsInfo(List.of(), OdpsSplitsInfo.SplitPolicy.SIZE,
+                Map.of("table_data_resource", "/api/storage/v1/test"), true);
+        OdpsSplitsInfo nativeScan = new OdpsSplitsInfo(List.of(), OdpsSplitsInfo.SplitPolicy.SIZE, Map.of(), false);
+        Assertions.assertTrue(jni.useJniReader());
+        Assertions.assertFalse(nativeScan.useJniReader());
+    }
+
+    @Test
+    public void testTimeZoneIsCanonicalizedPerSessionForBothReaders() {
+        ConnectContext ctx = new ConnectContext();
+        try (var ignored = ctx.bindScope()) {
+            Map<String, String> zones = Map.of("CST", "Asia/Shanghai", "PRC", "Asia/Shanghai",
+                    "America/Los_Angeles", "America/Los_Angeles", "UTC+8", "+08:00",
+                    "UTC", "Z", "-0530", "-05:30", "+08:30:15", "+08:30:15");
+            for (boolean useJni : new boolean[] {false, true}) {
+                ctx.getSessionVariable().setEnableOdpsJniReader(useJni);
+                zones.forEach((input, expected) -> {
+                    ctx.getSessionVariable().setTimeZone(input);
+                    var descriptor = odpsTable.toThrift(List.of()).getHdfsTable();
+                    Assertions.assertEquals(expected, descriptor.getTime_zone(), input);
+                    Assertions.assertEquals(input, ctx.getSessionVariable().getTimeZone());
+                });
+            }
+        }
+    }
+
+    @Test
+    public void testPlannedReaderIsUsedForBothSplitPolicies() {
+        TupleDescriptor tuple = new TupleDescriptor(new TupleId(0));
+        tuple.setTable(odpsTable);
+        for (boolean useJni : new boolean[] {false, true}) {
+            when(odpsSplitsInfo.useJniReader()).thenReturn(useJni);
+            when(odpsSplitsInfo.getProperties()).thenReturn(
+                    useJni ? Map.of() : Map.of("table_data_resource", "/api/storage/v1/test"));
+            for (OdpsSplitsInfo.SplitPolicy policy : OdpsSplitsInfo.SplitPolicy.values()) {
+                boolean size = policy == OdpsSplitsInfo.SplitPolicy.SIZE;
+                InputSplit split = size ? new IndexedInputSplit("id", 7) : new RowRangeInputSplit("id", 7, 13);
+                when(odpsSplitsInfo.getSplits()).thenReturn(List.of(split));
+                when(odpsSplitsInfo.getSplitPolicy()).thenReturn(policy);
+                OdpsScanNode node = new OdpsScanNode(new PlanNodeId(1), tuple, "ODPS");
+                node.setupScanRangeLocations(tuple, null, List.of());
+                THdfsScanRange range = node.getScanRangeLocations(0).get(0).getScan_range().getHdfs_scan_range();
+                Assertions.assertTrue(node.getExplainString().contains("ODPS READER: " + (useJni ? "JNI" : "NATIVE")));
+                Assertions.assertTrue(range.isSetUse_odps_jni_reader());
+                Assertions.assertEquals(useJni, range.isUse_odps_jni_reader());
+                Map<String, String> params = range.getOdps_split_infos();
+                Assertions.assertFalse(params.containsKey("time_zone"));
+                Assertions.assertEquals(!useJni, params.containsKey("table_data_resource"));
+                Assertions.assertFalse(params.containsKey("read_session"));
+                Assertions.assertEquals(size ? "size" : "row_offset", params.get("split_policy"));
+                Assertions.assertEquals("id", params.get("session_id"));
+                Assertions.assertEquals("7", params.get(size ? "split_index" : "start_index"));
+                Assertions.assertEquals(size ? null : "13", params.get("num_record"));
+            }
+        }
     }
 }
