@@ -15,6 +15,8 @@
 #include "runtime/sender_queue.h"
 
 #include <atomic>
+#include <iterator>
+#include <vector>
 
 #include "column/chunk.h"
 #include "gen_cpp/data.pb.h"
@@ -483,7 +485,9 @@ Status DataStreamRecvr::PipelineSenderQueue::get_chunk(Chunk** chunk, const int3
 
     _total_chunks--;
     _recvr->_num_buffered_bytes -= item.chunk_bytes;
-    COUNTER_ADD(metrics.peak_buffer_mem_bytes, -item.chunk_bytes);
+    auto* peak_counter =
+            item.peak_buffer_mem_bytes != nullptr ? item.peak_buffer_mem_bytes : metrics.peak_buffer_mem_bytes;
+    COUNTER_ADD(peak_counter, -static_cast<int64_t>(item.chunk_bytes));
     return Status::OK();
 }
 
@@ -519,7 +523,9 @@ bool DataStreamRecvr::PipelineSenderQueue::try_get_chunk(Chunk** chunk) {
     }
     _total_chunks--;
     _recvr->_num_buffered_bytes -= item.chunk_bytes;
-    COUNTER_ADD(metrics.peak_buffer_mem_bytes, -item.chunk_bytes);
+    auto* peak_counter =
+            item.peak_buffer_mem_bytes != nullptr ? item.peak_buffer_mem_bytes : metrics.peak_buffer_mem_bytes;
+    COUNTER_ADD(peak_counter, -static_cast<int64_t>(item.chunk_bytes));
     return true;
 }
 
@@ -565,11 +571,15 @@ struct ClosureDeleter {
 };
 
 void DataStreamRecvr::PipelineSenderQueue::clean_buffer_queues() {
-    // avoid run closure in lock scope
+    // Closures are run with the process tracker (as they come from bRPC context), but the caller's
+    // TLS tracker must be restored after this function returns.
+    MemTracker* prev_tracker = tls_thread_status.set_mem_tracker(nullptr);
+    DeferOp restore_tracker([&] { tls_thread_status.set_mem_tracker(prev_tracker); });
+    // avoid run closure in lock scope; closures are declared after restore_tracker so they are
+    // destroyed (Run) while the process tracker is active, before the caller's tracker is restored.
     std::vector<std::unique_ptr<google::protobuf::Closure, ClosureDeleter>> closures;
 
     std::lock_guard<Mutex> l(_lock);
-    tls_thread_status.set_mem_tracker(nullptr);
     auto& metrics = _recvr->_metrics[0];
     for (size_t i = 0; i < _chunk_queues.size(); i++) {
         auto& chunk_queue = _chunk_queues[i];
@@ -584,7 +594,9 @@ void DataStreamRecvr::PipelineSenderQueue::clean_buffer_queues() {
                 }
                 --_total_chunks;
                 _recvr->_num_buffered_bytes -= item.chunk_bytes;
-                COUNTER_ADD(metrics.peak_buffer_mem_bytes, -item.chunk_bytes);
+                auto* peak_counter = item.peak_buffer_mem_bytes != nullptr ? item.peak_buffer_mem_bytes
+                                                                           : metrics.peak_buffer_mem_bytes;
+                COUNTER_ADD(peak_counter, -static_cast<int64_t>(item.chunk_bytes));
             }
         }
     }
@@ -750,57 +762,119 @@ Status DataStreamRecvr::PipelineSenderQueue::add_chunks(const PTransmitChunkPara
     if (keep_order) {
         const int32_t be_number = request.be_number();
         const int32_t sequence = request.sequence();
-        ScopedTimer<MonotonicStopWatch> wait_timer(metrics.wait_lock_timer);
-        std::lock_guard<Mutex> l(_lock);
-        wait_timer.stop();
+        Status failure_status = Status::OK();
+        std::vector<google::protobuf::Closure*> closures_to_run;
+        {
+            ScopedTimer<MonotonicStopWatch> wait_timer(metrics.wait_lock_timer);
+            std::lock_guard<Mutex> l(_lock);
+            wait_timer.stop();
 
-        if (_is_cancelled) {
-            LOG(ERROR) << "Cancelled receiver cannot add_chunk for keep order!";
-            return Status::OK();
-        }
-
-        _max_processed_sequences.lazy_emplace(be_number, [be_number](const auto& ctor) { ctor(be_number, -1); });
-
-        _buffered_chunk_queues.lazy_emplace(be_number, [be_number](const auto& ctor) {
-            ctor(be_number, phmap::flat_hash_map<int64_t, ChunkList>());
-        });
-
-        auto& chunk_queues = _buffered_chunk_queues[be_number];
-
-        if (!chunks.empty() && done != nullptr && _recvr->exceeds_limit(total_chunk_bytes)) {
-            chunks.back().closure = *done;
-            chunks.back().queue_enter_time = MonotonicNanos();
-            COUNTER_UPDATE(metrics.closure_block_counter, 1);
-            *done = nullptr;
-        }
-
-        // The queue in chunk_queues cannot be changed, so it must be
-        // assigned to chunk_queues after local_chunk_queue is initialized
-        // Otherwise, other threads may see the intermediate state because
-        // the initialization of local_chunk_queue is beyond mutex
-        chunk_queues[sequence] = std::move(chunks);
-
-        phmap::flat_hash_map<int64_t, ChunkList>::iterator it;
-        int64_t& max_processed_sequence = _max_processed_sequences[be_number];
-
-        // max_processed_sequence + 1 means the first unprocessed sequence
-        while ((it = chunk_queues.find(max_processed_sequence + 1)) != chunk_queues.end()) {
-            ChunkList& unprocessed_chunk_queue = (*it).second;
-
-            // Now, all the packets with sequance <= unprocessed_sequence have been received
-            // so chunks of unprocessed_sequence can be flushed to ready queue
-            for (auto& item : unprocessed_chunk_queue) {
-                size_t chunk_bytes = item.chunk_bytes;
-                auto* closure = item.closure;
-                _chunk_queues[0].enqueue(*_producer_token, std::move(item));
-                _chunk_queue_states[0].blocked_closure_num += closure != nullptr;
-                _total_chunks++;
-                _recvr->_num_buffered_bytes += chunk_bytes;
-                COUNTER_ADD(metrics.peak_buffer_mem_bytes, chunk_bytes);
+            if (_is_cancelled) {
+                LOG(ERROR) << "Cancelled receiver cannot add_chunk for keep order!";
+                return Status::OK();
             }
 
-            chunk_queues.erase(it);
-            ++max_processed_sequence;
+            _max_processed_sequences.lazy_emplace(be_number, [be_number](const auto& ctor) { ctor(be_number, -1); });
+
+            _buffered_chunk_queues.lazy_emplace(be_number, [be_number](const auto& ctor) {
+                ctor(be_number, phmap::flat_hash_map<int64_t, ChunkList>());
+            });
+
+            auto& chunk_queues = _buffered_chunk_queues[be_number];
+
+            if (!chunks.empty() && done != nullptr && _recvr->exceeds_limit(total_chunk_bytes)) {
+                chunks.back().closure = *done;
+                chunks.back().queue_enter_time = MonotonicNanos();
+                COUNTER_UPDATE(metrics.closure_block_counter, 1);
+                *done = nullptr;
+            }
+
+            // The queue in chunk_queues cannot be changed, so it must be
+            // assigned to chunk_queues after local_chunk_queue is initialized
+            // Otherwise, other threads may see the intermediate state because
+            // the initialization of local_chunk_queue is beyond mutex
+            chunk_queues[sequence] = std::move(chunks);
+
+            phmap::flat_hash_map<int64_t, ChunkList>::iterator it;
+            int64_t& max_processed_sequence = _max_processed_sequences[be_number];
+
+            // max_processed_sequence + 1 means the first unprocessed sequence
+            while ((it = chunk_queues.find(max_processed_sequence + 1)) != chunk_queues.end()) {
+                ChunkList& unprocessed_chunk_queue = (*it).second;
+                bool failed = false;
+
+                // Now, all the packets with sequance <= unprocessed_sequence have been received
+                // so chunks of unprocessed_sequence can be flushed to ready queue
+                for (auto item_it = unprocessed_chunk_queue.begin(); item_it != unprocessed_chunk_queue.end();
+                     ++item_it) {
+                    auto& item = *item_it;
+                    size_t chunk_bytes = item.chunk_bytes;
+                    auto* closure = item.closure;
+                    item.peak_buffer_mem_bytes = metrics.peak_buffer_mem_bytes;
+                    // Charge before publishing: short_circuit/cleanup can observe the item as
+                    // soon as it is enqueued and must subtract the same counter it was charged to.
+                    _recvr->_num_buffered_bytes += chunk_bytes;
+                    COUNTER_ADD(metrics.peak_buffer_mem_bytes, chunk_bytes);
+                    if (UNLIKELY(!_chunk_queues[0].enqueue(*_producer_token, std::move(item)))) {
+                        _recvr->_num_buffered_bytes -= chunk_bytes;
+                        COUNTER_ADD(metrics.peak_buffer_mem_bytes, -static_cast<int64_t>(chunk_bytes));
+                        auto take_closures = [&](ChunkList& pending_queue, ChunkList::iterator first,
+                                                 bool is_current_request) {
+                            for (auto next = first; next != pending_queue.end(); ++next) {
+                                auto* undelivered = next->closure;
+                                next->closure = nullptr;
+                                if (undelivered == nullptr) {
+                                    continue;
+                                }
+                                if (is_current_request && done != nullptr && *done == nullptr) {
+                                    *done = undelivered;
+                                } else {
+                                    closures_to_run.push_back(undelivered);
+                                }
+                            }
+                        };
+
+                        // Items from item_it onward were not published. Move their closures
+                        // out and clear the item pointers so cleanup cannot run them again.
+                        bool is_current_sequence = sequence == it->first;
+                        take_closures(unprocessed_chunk_queue, item_it, is_current_sequence);
+
+                        // If a previously buffered sequence failed first, the current
+                        // request's batch was not published either; reject it as a whole.
+                        if (!is_current_sequence) {
+                            auto cur_it = chunk_queues.find(sequence);
+                            if (cur_it != chunk_queues.end()) {
+                                take_closures(cur_it->second, cur_it->second.begin(), true);
+                                chunk_queues.erase(cur_it);
+                            }
+                        }
+
+                        // Do not leave the partially published batch in the sorted map: a later
+                        // request must not replay moved-from entries.
+                        chunk_queues.erase(it);
+                        failure_status = Status::InternalError("failed to enqueue chunk into pipeline sender queue");
+                        failed = true;
+                        break;
+                    }
+                    _chunk_queue_states[0].blocked_closure_num += closure != nullptr;
+                    _total_chunks++;
+                }
+                if (failed) {
+                    break;
+                }
+                chunk_queues.erase(it);
+                ++max_processed_sequence;
+            }
+        }
+        if (!closures_to_run.empty()) {
+            MemTracker* prev_tracker = tls_thread_status.set_mem_tracker(nullptr);
+            DeferOp restore_tracker([&] { tls_thread_status.set_mem_tracker(prev_tracker); });
+            for (auto* closure : closures_to_run) {
+                closure->Run();
+            }
+        }
+        if (!failure_status.ok()) {
+            return failure_status;
         }
     } else {
         // NOTICE: The enqueue process use a lock-free approach to avoid lock contention,
@@ -826,22 +900,42 @@ Status DataStreamRecvr::PipelineSenderQueue::add_chunks(const PTransmitChunkPara
             *done = nullptr;
         }
 
-        for (auto& chunk : chunks) {
+        for (auto chunk_it = chunks.begin(); chunk_it != chunks.end(); ++chunk_it) {
+            auto& chunk = *chunk_it;
             int index = _is_pipeline_level_shuffle ? chunk.driver_sequence : 0;
             size_t chunk_bytes = chunk.chunk_bytes;
             auto* closure = chunk.closure;
-            _chunk_queues[index].enqueue(std::move(chunk));
+            chunk.peak_buffer_mem_bytes = metrics.peak_buffer_mem_bytes;
+            // Charge before publishing: short_circuit/cleanup can observe the item as
+            // soon as it is enqueued and must subtract the same counter it was charged to.
+            _recvr->_num_buffered_bytes += chunk_bytes;
+            COUNTER_ADD(metrics.peak_buffer_mem_bytes, chunk_bytes);
+            if (UNLIKELY(!_chunk_queues[index].enqueue(std::move(chunk)))) {
+                _recvr->_num_buffered_bytes -= chunk_bytes;
+                COUNTER_ADD(metrics.peak_buffer_mem_bytes, -static_cast<int64_t>(chunk_bytes));
+                google::protobuf::Closure* undelivered_closure = closure;
+                for (auto next = std::next(chunk_it); undelivered_closure == nullptr && next != chunks.end(); ++next) {
+                    undelivered_closure = next->closure;
+                }
+                if (undelivered_closure != nullptr) {
+                    if (done != nullptr && *done == nullptr) {
+                        *done = undelivered_closure;
+                    } else {
+                        undelivered_closure->Run();
+                    }
+                }
+                return Status::InternalError("failed to enqueue chunk into pipeline sender queue");
+            }
             _chunk_queue_states[index].blocked_closure_num += closure != nullptr;
             _total_chunks++;
             // Double check here for short circuit compatibility without introducing a critical section
             if (_chunk_queue_states[index].is_short_circuited.load(std::memory_order_relaxed)) {
-                tls_thread_status.set_mem_tracker(nullptr);
+                MemTracker* prev_tracker = tls_thread_status.set_mem_tracker(nullptr);
+                DeferOp restore_tracker([&] { tls_thread_status.set_mem_tracker(prev_tracker); });
                 short_circuit(index);
                 // We cannot early-return for short circuit, it may occur for parts of parallelism,
                 // and the other parallelism may need to proceed.
             }
-            _recvr->_num_buffered_bytes += chunk_bytes;
-            COUNTER_ADD(metrics.peak_buffer_mem_bytes, chunk_bytes);
         }
     }
 
@@ -869,7 +963,9 @@ void DataStreamRecvr::PipelineSenderQueue::short_circuit(const int32_t driver_se
                 }
                 --_total_chunks;
                 _recvr->_num_buffered_bytes -= item.chunk_bytes;
-                COUNTER_ADD(metrics.peak_buffer_mem_bytes, item.chunk_bytes);
+                auto* peak_counter = item.peak_buffer_mem_bytes != nullptr ? item.peak_buffer_mem_bytes
+                                                                           : metrics.peak_buffer_mem_bytes;
+                COUNTER_ADD(peak_counter, -static_cast<int64_t>(item.chunk_bytes));
             }
         }
     }
