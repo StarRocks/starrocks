@@ -34,12 +34,8 @@
 #include "gen_cpp/data.pb.h"
 #include "gen_cpp/internal_service.pb.h"
 #include "gutil/casts.h"
-<<<<<<< HEAD
-#include "runtime/exec_env.h"
-=======
 #include "runtime/current_thread.h"
-#include "runtime/runtime_env.h"
->>>>>>> 5e46a70 ([BugFix] Fix exchange sink attachment memory ownership and in-flight backpressure (#88392))
+#include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "service/backend_options.h"
 #include "testutil/assert.h"
@@ -126,8 +122,6 @@ protected:
     TPlanFragmentDestination _destination;
 };
 
-<<<<<<< HEAD
-=======
 // REGRESSION (#2): construct_brpc_attachment must account for the payload buffer it
 // explicitly allocates (including small payloads that do not allocate an IOBuf data block)
 // and must not clear protobuf payloads until all chunks were attached successfully.
@@ -156,34 +150,6 @@ TEST_F(ExchangeSinkOperatorTest, construct_brpc_attachment_accounts_owned_payloa
     op->close(_runtime_state.get());
 }
 
-// When enable_rpc_compress_overflow_skip=true and the codec reports overflow,
-// serialize_chunk should succeed (skip compression rather than error).
-TEST_F(ExchangeSinkOperatorTest, serialize_chunk_overflow_skip_enabled) {
-    auto op = _factory->create(1, 0);
-    ASSERT_OK(op->prepare_local_state(_runtime_state.get()));
-
-    auto* sink = down_cast<ExchangeSinkOperator*>(op.get());
-    sink->set_compress_codec_for_testing(&_overflow_codec);
-
-    bool prev = config::enable_rpc_compress_overflow_skip;
-    DeferOp restore([&] { config::enable_rpc_compress_overflow_skip = prev; });
-    config::enable_rpc_compress_overflow_skip = true;
-
-    ChunkPB chunk_pb;
-    bool is_first = true;
-    EXPECT_OK(sink->serialize_chunk(make_chunk().get(), &chunk_pb, &is_first));
-    // No compression applied: compress_type stays at default (NO_COMPRESSION).
-    EXPECT_EQ(chunk_pb.compress_type(), CompressionTypePB::NO_COMPRESSION);
-    // The largest serialized chunk is recorded for the profile.
-    auto* peak_serialized = sink->unique_metrics()->get_counter("PeakSerializedChunkBytes");
-    ASSERT_NE(peak_serialized, nullptr);
-    EXPECT_EQ(COUNTER_VALUE(peak_serialized), static_cast<int64_t>(chunk_pb.uncompressed_size()));
-    EXPECT_GT(COUNTER_VALUE(peak_serialized), 0);
-
-    op->close(_runtime_state.get());
-}
-
->>>>>>> 5e46a70 ([BugFix] Fix exchange sink attachment memory ownership and in-flight backpressure (#88392))
 // Scaffolding for the hash-shuffle tests: a HASH_PARTITIONED sink with pipeline-level shuffle to one
 // real destination (the fixture destination uses lo=-1, which the hash-shuffle path treats as an unused
 // bucket-shuffle pseudo destination and skips), partitioned on the INT column at slot 0.
@@ -508,6 +474,8 @@ class HangingInternalService : public starrocks::PInternalService {
 public:
     using Latch = CountDownLatch;
 
+    explicit HangingInternalService(int expected_requests = 1) : received(expected_requests) {}
+
     void transmit_chunk(google::protobuf::RpcController* /*controller*/,
                         const starrocks::PTransmitChunkParams* /*request*/, starrocks::PTransmitChunkResult* response,
                         google::protobuf::Closure* done) override {
@@ -520,7 +488,7 @@ public:
         done->Run();
     }
 
-    Latch received{1};
+    Latch received;
     Latch release{1};
 };
 
@@ -734,7 +702,7 @@ TEST_F(SinkBufferCancelTest, shared_attachment_is_released_once_by_physical_byte
         server.Join();
     });
 
-    MemTracker* process = RuntimeEnv::GetInstance()->process_mem_tracker();
+    MemTracker* process = GlobalEnv::GetInstance()->process_mem_tracker();
     CurrentThread::current().mem_tracker_ctx_shift();
     const int64_t process_before = process->consumption();
     auto query = std::make_shared<MemTracker>(MemTrackerType::QUERY, int64_t{1} << 40, "acct_query", process);

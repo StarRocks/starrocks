@@ -154,13 +154,10 @@ bool SinkBuffer::is_full() const {
     }
     bool is_full = buffer_size > max_buffer_size;
 
-<<<<<<< HEAD
-    if (!is_full && buffer_size > 0 && _memory_limit > 0) {
-=======
     // _buffered_mem_usage covers both queued requests and in-flight RPCs; it must be checked even when
     // the queue is empty, otherwise a slow receiver lets in-flight bytes exceed the memory limit unchecked.
-    if (!is_full) {
->>>>>>> 5e46a70 ([BugFix] Fix exchange sink attachment memory ownership and in-flight backpressure (#88392))
+    // Keep the branch-specific `_memory_limit > 0` guard: a limit of 0 means the limit is disabled.
+    if (!is_full && _memory_limit > 0) {
         is_full = _buffered_mem_usage->consumption() > _memory_limit;
     }
     int64_t last_full_timestamp = _last_full_timestamp;
