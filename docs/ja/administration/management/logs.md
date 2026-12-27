@@ -315,11 +315,12 @@ enable_query_cost_prediction = false  // デフォルトでは無効
 
 ### `jni.INFO.log`
 
-このログは、BE/CN ノードが JNI 経由で外部データソースにアクセスしたり Java UDF を実行したりする際に、組み込み JVM によって生成される実行時ログを記録します。`${STARROCKS_HOME}/conf/log4j2.properties` で設定します（変更を反映するには BE/CN の再起動が必要です）。
+このログは、BE/CN ノードが JNI 経由で外部データソースにアクセスしたり Java UDF を実行したりする際に、組み込み JVM によって生成される実行時ログを記録します。`${STARROCKS_HOME}/conf/log4j2.properties` で設定します（`be.conf`/`cn.conf` の `sys_log_dir` は適用されず、変更を反映するには BE/CN の再起動が必要です）。
 
 #### 設定
 
-- `appender.rolling.fileName`: アクティブなログファイルのパス。デフォルトは `${env:STARROCKS_HOME:-/tmp}/log/jni.INFO.log` です。
-- `appender.rolling.filePattern`: ローテーションされたログファイルのパターン。デフォルトは `${env:STARROCKS_HOME:-/tmp}/log/jni.INFO.log.%d{yyyyMMdd}`（日次ローテーション）です。
+- `property.log_dir`: `appender.rolling.fileName`、`appender.rolling.filePattern`、`appender.rolling.strategy.delete.basePath` で共有されるログディレクトリ変数。デフォルトは `${env:STARROCKS_HOME:-/tmp}/log` です。ログ出力先を変更する場合は、書き込み先と削除対象ディレクトリを一致させるためこのプロパティを変更してください。
+- `appender.rolling.fileName`: アクティブなログファイルのパス。デフォルトは `${log_dir}/jni.INFO.log` です。
+- `appender.rolling.filePattern`: ローテーションされたログファイルのパターン。デフォルトは `${log_dir}/jni.INFO.log.%d{yyyyMMdd}`（日次ローテーション）です。
 - `rootLogger`: ルートロガーのログレベルと appender。デフォルトは `INFO, rollingFileAppender` です（ログレベルを変更する際は `, rollingFileAppender` を残してください）。
-- `appender.rolling.strategy.delete.*`: ログローテーション（rollover）時に実行されるクリーンアップポリシー。デフォルトでは、次回のローテーション時に 7 日より古い（`ifLastModified.age = 7d`）または最新の 7 ファイルを超える（`ifAccumulatedFileCount.exceeds = 7`）`jni.INFO.log.*` アーカイブファイルが自動的に削除されます。
+- `appender.rolling.strategy.delete.*`: ログローテーション（rollover）時に実行されるクリーンアップポリシー（`followLinks = true` が有効）。デフォルトでは、次回のローテーション時に 7 日より古い（`appender.rolling.strategy.delete.ifFileName.ifAny.ifLastModified.age = 7d`）または最新の 7 ファイルを超える（`appender.rolling.strategy.delete.ifFileName.ifAny.ifAccumulatedFileCount.exceeds = 7`）`jni.INFO.log.<yyyyMMdd>` アーカイブファイルが自動的に削除されます。ファイル名プレフィックスを変更する場合は `appender.rolling.strategy.delete.ifFileName.regex` も合わせて更新してください。
