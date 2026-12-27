@@ -14,7 +14,11 @@
 
 #include "exec/pipeline/exchange/exchange_sink_operator.h"
 
+#include <brpc/server.h>
 #include <gtest/gtest.h>
+
+#include <chrono>
+#include <thread>
 
 #include "column/binary_column.h"
 #include "column/json_column.h"
@@ -29,12 +33,15 @@
 #include "gen_cpp/Partitions_types.h"
 #include "gen_cpp/Types_types.h"
 #include "gutil/casts.h"
+#include "runtime/current_thread.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "service/backend_options.h"
 #include "testutil/assert.h"
 #include "testutil/exprs_test_helper.h"
+#include "util/countdown_latch.h"
 #include "util/defer_op.h"
+#include "util/internal_service_recoverable_stub.h"
 #include "util/json.h"
 
 namespace starrocks::pipeline {
@@ -337,6 +344,161 @@ TEST_F(ExchangeSinkOperatorTest, shuffle_buffer_flush_disabled_by_session_variab
     EXPECT_EQ(harness.counter("ShuffleBufferFlushCount")->value(), 0);
     EXPECT_EQ(harness.counter("ShuffleBufferFlushRows")->value(), 0);
     EXPECT_EQ(sink->num_buffered_shuffle_rows_for_testing(), chunk_size * num_pushes);
+}
+
+// REGRESSION (#2): construct_brpc_attachment must account for the payload buffer it
+// explicitly allocates (including small payloads that do not allocate an IOBuf data block)
+// and must not clear protobuf payloads until all chunks were attached successfully.
+TEST_F(ExchangeSinkOperatorTest, construct_brpc_attachment_accounts_owned_payload_bytes) {
+    const int32_t dest_dop = 2;
+    ShuffleSinkHarness harness(_runtime_state.get(), _fragment_context.get(), _destination, /*dest_lo*/ 6, dest_dop,
+                               /*enable_exchange_perf*/ false);
+    auto* sink = harness.sink();
+
+    auto request = std::make_shared<PTransmitChunkParams>();
+    auto* small = request->add_chunks();
+    small->set_data(std::string(100, 'a'));
+    auto* large = request->add_chunks();
+    large->set_data(std::string(128 * 1024, 'b'));
+
+    butil::IOBuf attachment;
+    auto result = sink->construct_brpc_attachment(request, attachment);
+    ASSERT_OK(result.status());
+    ASSERT_NE(nullptr, result.value());
+    EXPECT_EQ(100 + 128 * 1024, attachment.size());
+    EXPECT_GT(result.value()->physical_bytes, 0);
+    EXPECT_GE(result.value()->physical_bytes, static_cast<int64_t>(attachment.size()));
+    EXPECT_FALSE(result.value()->released.load());
+    EXPECT_TRUE(request->chunks(0).data().empty());
+    EXPECT_TRUE(request->chunks(1).data().empty());
+}
+
+// A brpc PInternalService whose transmit_chunk blocks until explicitly released, so the client-side
+// RPC stays in-flight.
+class HangingInternalService : public starrocks::PInternalService {
+public:
+    using Latch = CountDownLatch;
+
+    explicit HangingInternalService(int expected_requests = 1) : received(expected_requests) {}
+
+    void transmit_chunk(google::protobuf::RpcController* /*controller*/,
+                        const starrocks::PTransmitChunkParams* /*request*/, starrocks::PTransmitChunkResult* response,
+                        google::protobuf::Closure* done) override {
+        received.count_down();
+        // Block the handler until the test tears down, keeping the client RPC pending.
+        release.wait();
+        if (response != nullptr) {
+            response->mutable_status()->set_status_code(0);
+        }
+        done->Run();
+    }
+
+    Latch received;
+    Latch release{1};
+};
+
+static TUniqueId make_exchange_dest_id(int64_t lo) {
+    TUniqueId id;
+    id.__set_hi(0);
+    id.__set_lo(lo);
+    return id;
+}
+
+static TransmitChunkInfo make_exchange_request(const TUniqueId& dest_id, int port,
+                                               std::shared_ptr<PInternalService_RecoverableStub> stub) {
+    TNetworkAddress addr;
+    addr.__set_hostname("127.0.0.1");
+    addr.__set_port(port);
+
+    auto params = std::make_shared<PTransmitChunkParams>();
+    params->set_eos(false);
+    return TransmitChunkInfo{dest_id,        std::move(stub),           std::move(params),
+                             butil::IOBuf(), /*request_byte_size*/ 128, addr};
+}
+
+// REGRESSION (E1): a broadcast/UNPARTITIONED exchange builds one physical attachment and copies the
+// IOBuf into several channel requests. Those copies share the underlying blocks, so the allocator
+// charged the attachment physical bytes once. Sending it to two destinations must release that
+// single physical charge once from the sender chain (not attachment.size() once per request).
+TEST_F(ExchangeSinkOperatorTest, shared_attachment_is_released_once_by_physical_bytes) {
+    brpc::Server server;
+    HangingInternalService service(/*expected_requests*/ 2);
+    brpc::ServerOptions options;
+    options.num_threads = 4;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start(0, &options), 0);
+    DeferOp stop_server([&] {
+        service.release.count_down();
+        server.Stop(0);
+        server.Join();
+    });
+
+    MemTracker* process = GlobalEnv::GetInstance()->process_mem_tracker();
+    CurrentThread::current().mem_tracker_ctx_shift();
+    const int64_t process_before = process->consumption();
+    auto query = std::make_shared<MemTracker>(MemTrackerType::QUERY, int64_t{1} << 40, "acct_query", process);
+    _runtime_state->init_mem_trackers(query);
+    MemTracker* instance = _runtime_state->instance_mem_tracker();
+
+    TNetworkAddress addr;
+    addr.__set_hostname("127.0.0.1");
+    addr.__set_port(server.listen_address().port);
+    std::vector<TPlanFragmentDestination> destinations;
+    for (int i = 0; i < 2; i++) {
+        TPlanFragmentDestination dest;
+        dest.__set_fragment_instance_id(make_exchange_dest_id(2000 + i));
+        dest.__set_brpc_server(addr);
+        destinations.push_back(dest);
+    }
+    auto buffer = std::make_shared<SinkBuffer>(_fragment_context.get(), destinations, /*is_dest_merge*/ false);
+    buffer->incr_sinker(_runtime_state.get());
+    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address(), "");
+    ASSERT_OK(stub->reset_channel());
+
+    constexpr int64_t kLogicalBytes = 4096;
+    constexpr int64_t kPhysicalBytes = 4608; // IOBuf block overhead, as the malloc hook would measure
+    {
+        // Simulate the malloc hook charging the one shared IOBuf attachment to the sender's TLS tracker.
+        CurrentThreadMemTrackerSetter setter(instance);
+        CurrentThread::current().mem_consume(kPhysicalBytes);
+        CurrentThread::current().mem_tracker_ctx_shift();
+    }
+    butil::IOBuf shared_attachment;
+    shared_attachment.append(std::string(kLogicalBytes, 'x'));
+    // Simulates the physical bytes returned by construct_brpc_attachment once per attachment.
+    auto attachment_mem = std::make_shared<AttachmentMemAccounting>(kPhysicalBytes);
+    auto make = [&](int64_t lo) {
+        auto request = make_exchange_request(make_exchange_dest_id(lo), server.listen_address().port, stub);
+        request.attachment = shared_attachment;
+        request.request_byte_size = kLogicalBytes;
+        request.attachment_mem = attachment_mem;
+        return request;
+    };
+    auto request_a = make(2000);
+    auto request_b = make(2001);
+    ASSERT_OK(buffer->add_request(request_a));
+    ASSERT_OK(buffer->add_request(request_b));
+    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
+
+    // The single physical charge is moved out of the sender chain once; the process root keeps it
+    // while both RPCs are in flight. (Before the fix this was kPhysicalBytes - 2 * kLogicalBytes.)
+    EXPECT_TRUE(attachment_mem->released.load());
+    EXPECT_EQ(0, instance->consumption());
+    EXPECT_EQ(0, query->consumption());
+    EXPECT_EQ(process_before + kPhysicalBytes, process->consumption());
+
+    buffer->cancel_one_sinker(_runtime_state.get());
+    // branch-4.0's cancel_one_sinker() does not abort in-flight RPCs, so let the hanging handlers
+    // complete before waiting for the buffer to finish.
+    service.release.count_down();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!buffer->is_finished() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(buffer->is_finished());
+    // Rewind the simulated hook charge on the shared process root so other tests start clean.
+    process->release(kPhysicalBytes);
+    EXPECT_EQ(process_before, process->consumption());
 }
 
 } // namespace starrocks::pipeline
