@@ -644,6 +644,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_USE_HISTOGRAM_EVALUDATE_LIST_PARTITION = "cbo_use_histogram_evaluate_list_partition";
     public static final String ENABLE_OPTIMIZER_REWRITE_GROUPINGSETS_TO_UNION_ALL =
             "enable_rewrite_groupingsets_to_union_all";
+    public static final String ENABLE_ELIMINATE_IMPLIED_SEMI_JOIN = "enable_eliminate_implied_semi_join";
     public static final String ENABLE_CTE_SEMI_JOIN_REDUCTION = "enable_cte_semi_join_reduction";
     public static final String ENABLE_OUTER_JOIN_SEMI_JOIN_REDUCTION = "enable_outer_join_semi_join_reduction";
     public static final String OUTER_JOIN_SEMI_JOIN_REDUCTION_MIN_AGG_ROWS =
@@ -2174,6 +2175,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // semi join on the join keys that can satisfy the OR. See OuterJoinSemiJoinReductionRule.
     @VariableMgr.VarAttr(name = ENABLE_OUTER_JOIN_SEMI_JOIN_REDUCTION, flag = VariableMgr.INVISIBLE)
     private boolean enableOuterJoinSemiJoinReduction = true;
+
+    // Remove a semi join on a CTE that another semi join on the same column implies. See EliminateImpliedSemiJoinRule.
+    @VariableMgr.VarAttr(name = ENABLE_ELIMINATE_IMPLIED_SEMI_JOIN, flag = VariableMgr.INVISIBLE)
+    private boolean enableEliminateImpliedSemiJoin = true;
 
     // The rewrite only pays off when the aggregation it filters is large: below this estimated group count it is
     // skipped. <= 0 removes the limit.
@@ -5747,6 +5752,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableRewriteGroupingSetsToUnionAll(boolean enableRewriteGroupingSetsToUnionAll) {
         this.enableRewriteGroupingSetsToUnionAll = enableRewriteGroupingSetsToUnionAll;
+    }
+
+    public boolean isEnableEliminateImpliedSemiJoin() {
+        return enableEliminateImpliedSemiJoin;
+    }
+
+    public void setEnableEliminateImpliedSemiJoin(boolean enableEliminateImpliedSemiJoin) {
+        this.enableEliminateImpliedSemiJoin = enableEliminateImpliedSemiJoin;
     }
 
     public boolean isEnableCteSemiJoinReduction() {
