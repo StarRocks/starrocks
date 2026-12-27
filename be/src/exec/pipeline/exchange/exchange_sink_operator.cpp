@@ -15,8 +15,13 @@
 #include "exec/pipeline/exchange/exchange_sink_operator.h"
 
 #include <arpa/inet.h>
+#include <malloc.h>
 
+<<<<<<< HEAD
 #include <functional>
+=======
+#include <cstring>
+>>>>>>> 5e46a70 ([BugFix] Fix exchange sink attachment memory ownership and in-flight backpressure (#88392))
 #include <iostream>
 #include <memory>
 #include <random>
@@ -40,6 +45,20 @@
 #include "util/internal_service_recoverable_stub.h"
 
 namespace starrocks::pipeline {
+
+namespace {
+
+Status attachment_alloc_failed_status(size_t data_size) {
+    MemTracker* exceed_tracker = tls_exceed_mem_tracker;
+    if (exceed_tracker != nullptr) {
+        tls_exceed_mem_tracker = nullptr;
+        return Status::MemoryLimitExceeded(exceed_tracker->err_msg(
+                fmt::format("try consume:{}", CurrentThread::current().try_consume_mem_size())));
+    }
+    return Status::MemoryAllocFailed(fmt::format("failed to allocate {} bytes for exchange attachment", data_size));
+}
+
+} // namespace
 
 class ExchangeSinkOperator::Channel {
 public:
@@ -78,7 +97,8 @@ public:
     // This function is only used when broadcast, because request can be reused
     // by all the channels.
     Status send_chunk_request(RuntimeState* state, PTransmitChunkParamsPtr chunk_request,
-                              const butil::IOBuf& attachment, size_t request_byte_size);
+                              const butil::IOBuf& attachment, size_t request_byte_size,
+                              AttachmentMemAccountingPtr attachment_mem = nullptr);
 
     // Used when doing shuffle.
     // This function will copy selective rows in chunks to batch.
@@ -369,9 +389,17 @@ Status ExchangeSinkOperator::Channel::send_one_chunk(RuntimeState* state, const 
         _chunk_request->set_eos(eos);
         _chunk_request->set_use_pass_through(_use_pass_through);
         butil::IOBuf attachment;
+<<<<<<< HEAD
         _parent->construct_brpc_attachment(_chunk_request, attachment);
         TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,     std::move(_chunk_request), attachment,
                                   _current_request_bytes,      _brpc_dest_addr};
+=======
+        StatusOr<AttachmentMemAccountingPtr> attachment_mem = Status::OK();
+        TRY_CATCH_BAD_ALLOC(attachment_mem = _parent->construct_brpc_attachment(_chunk_request, attachment));
+        RETURN_IF_ERROR(attachment_mem.status());
+        TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,      std::move(_chunk_request), attachment,
+                                  _current_request_bytes,      _brpc_dest_addr, attachment_mem.value()};
+>>>>>>> 5e46a70 ([BugFix] Fix exchange sink attachment memory ownership and in-flight backpressure (#88392))
         RETURN_IF_ERROR(_parent->_buffer->add_request(info));
         _current_request_bytes = 0;
         _chunk_request.reset();
@@ -382,7 +410,8 @@ Status ExchangeSinkOperator::Channel::send_one_chunk(RuntimeState* state, const 
 }
 
 Status ExchangeSinkOperator::Channel::send_chunk_request(RuntimeState* state, PTransmitChunkParamsPtr chunk_request,
-                                                         const butil::IOBuf& attachment, size_t request_byte_size) {
+                                                         const butil::IOBuf& attachment, size_t request_byte_size,
+                                                         AttachmentMemAccountingPtr attachment_mem) {
     if (_ignore_local_data) {
         return Status::OK();
     }
@@ -391,8 +420,8 @@ Status ExchangeSinkOperator::Channel::send_chunk_request(RuntimeState* state, PT
     chunk_request->set_be_number(_parent->_be_number);
     chunk_request->set_eos(false);
     chunk_request->set_use_pass_through(_use_pass_through);
-    TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,     std::move(chunk_request), attachment,
-                              request_byte_size,           _brpc_dest_addr};
+    TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,      std::move(chunk_request), attachment,
+                              request_byte_size,           _brpc_dest_addr, std::move(attachment_mem)};
     RETURN_IF_ERROR(_parent->_buffer->add_request(info));
 
     return Status::OK();
@@ -660,12 +689,16 @@ Status ExchangeSinkOperator::push_chunk(RuntimeState* state, const ChunkPtr& chu
             // 3. if request bytes exceede the threshold, send current request
             if (_current_request_bytes > config::max_transmit_batched_bytes) {
                 butil::IOBuf attachment;
-                construct_brpc_attachment(_chunk_request, attachment);
+                StatusOr<AttachmentMemAccountingPtr> attachment_mem = Status::OK();
+                TRY_CATCH_BAD_ALLOC(attachment_mem = construct_brpc_attachment(_chunk_request, attachment));
+                RETURN_IF_ERROR(attachment_mem.status());
+                // The same attachment is sent to every non-pass-through channel; charge/release it once.
+                auto attachment_mem_ptr = attachment_mem.value();
                 for (auto idx : _channel_indices) {
                     if (!_channels[idx]->use_pass_through()) {
                         PTransmitChunkParamsPtr copy = std::make_shared<PTransmitChunkParams>(*_chunk_request);
-                        RETURN_IF_ERROR(
-                                _channels[idx]->send_chunk_request(state, copy, attachment, _current_request_bytes));
+                        RETURN_IF_ERROR(_channels[idx]->send_chunk_request(state, copy, attachment,
+                                                                           _current_request_bytes, attachment_mem_ptr));
                     }
                 }
                 _current_request_bytes = 0;
@@ -825,10 +858,14 @@ Status ExchangeSinkOperator::set_finishing(RuntimeState* state) {
 
     if (_chunk_request != nullptr) {
         butil::IOBuf attachment;
-        construct_brpc_attachment(_chunk_request, attachment);
+        StatusOr<AttachmentMemAccountingPtr> attachment_mem = Status::OK();
+        TRY_CATCH_BAD_ALLOC(attachment_mem = construct_brpc_attachment(_chunk_request, attachment));
+        RETURN_IF_ERROR(attachment_mem.status());
+        auto attachment_mem_ptr = attachment_mem.value();
         for (const auto& [_, channel] : _instance_id2channel) {
             PTransmitChunkParamsPtr copy = std::make_shared<PTransmitChunkParams>(*_chunk_request);
-            RETURN_IF_ERROR(channel->send_chunk_request(state, copy, attachment, _current_request_bytes));
+            RETURN_IF_ERROR(
+                    channel->send_chunk_request(state, copy, attachment, _current_request_bytes, attachment_mem_ptr));
         }
         _current_request_bytes = 0;
         _chunk_request.reset();
@@ -936,17 +973,61 @@ Status ExchangeSinkOperator::serialize_chunk(const Chunk* src, ChunkPB* dst, boo
     return Status::OK();
 }
 
-int64_t ExchangeSinkOperator::construct_brpc_attachment(const PTransmitChunkParamsPtr& chunk_request,
-                                                        butil::IOBuf& attachment) {
+StatusOr<AttachmentMemAccountingPtr> ExchangeSinkOperator::construct_brpc_attachment(
+        const PTransmitChunkParamsPtr& chunk_request, butil::IOBuf& attachment) {
+    auto accounting = std::make_shared<AttachmentMemAccounting>();
     int64_t attachment_physical_bytes = 0;
     for (int i = 0; i < chunk_request->chunks().size(); ++i) {
-        auto chunk = chunk_request->mutable_chunks(i);
-        chunk->set_data_size(chunk->data().size());
+        auto* chunk = chunk_request->mutable_chunks(i);
+        const size_t data_size = chunk->data().size();
+        chunk->set_data_size(data_size);
+        if (data_size == 0) {
+            continue;
+        }
 
-        int64_t before_bytes = CurrentThread::current().get_consumed_bytes();
-        attachment.append(chunk->data());
-        attachment_physical_bytes += CurrentThread::current().get_consumed_bytes() - before_bytes;
+        // Use our own buffer instead of IOBuf's internal block allocation: then the
+        // bytes we account for are exactly the payload bytes, not IOBuf BlockRef
+        // metadata that is separately allocated and released by IOBuf copies. The
+        // malloc hook charges this buffer to the sender tracker; the deleter frees it
+        // when the last IOBuf reference goes away. Once the accounting token has been
+        // released from the sender chain, the payload belongs to the process root, so
+        // the deleter must free under the process tracker even if the last reference is
+        // dropped on a driver/teardown thread.
+        struct FreeDeleter {
+            void operator()(void* ptr) const { ::free(ptr); }
+        };
+        std::unique_ptr<void, FreeDeleter> data_guard(::malloc(data_size));
+        if (UNLIKELY(data_guard == nullptr)) {
+            return attachment_alloc_failed_status(data_size);
+        }
+        void* data = data_guard.get();
+        std::memcpy(data, chunk->data().data(), data_size);
+        try {
+            auto payload_deleter = [accounting](void* ptr) {
+                if (accounting->released.load(std::memory_order_acquire)) {
+                    CurrentThreadMemTrackerSetter setter(nullptr);
+                    ::free(ptr);
+                } else {
+                    ::free(ptr);
+                }
+            };
+            if (UNLIKELY(attachment.append_user_data(data, data_size, std::move(payload_deleter)) != 0)) {
+                // append_user_data does not take ownership on failure; data_guard frees it on return.
+                return Status::MemoryAllocFailed(
+                        fmt::format("failed to append {} bytes to exchange attachment", data_size));
+            }
+        } catch (const std::bad_alloc&) {
+            // std::function conversion can allocate; data_guard still owns and frees the payload.
+            return attachment_alloc_failed_status(data_size);
+        }
+        data_guard.release();
+        attachment_physical_bytes += static_cast<int64_t>(malloc_usable_size(data));
+    }
 
+    // Clear payloads only after all chunks were attached successfully, so a failure
+    // cannot leave a half-cleared request that looks sendable.
+    for (int i = 0; i < chunk_request->chunks().size(); ++i) {
+        auto* chunk = chunk_request->mutable_chunks(i);
         chunk->clear_data();
         // If the request is too big, free the memory in order to avoid OOM
         if (_is_large_chunk(chunk->data_size())) {
@@ -954,7 +1035,11 @@ int64_t ExchangeSinkOperator::construct_brpc_attachment(const PTransmitChunkPara
         }
     }
 
-    return attachment_physical_bytes;
+    if (attachment_physical_bytes == 0) {
+        return AttachmentMemAccountingPtr{};
+    }
+    accounting->physical_bytes = attachment_physical_bytes;
+    return accounting;
 }
 
 std::string ExchangeSinkOperator::get_name() const {
