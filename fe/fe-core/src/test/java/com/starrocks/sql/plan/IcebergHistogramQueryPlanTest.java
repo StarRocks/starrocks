@@ -20,7 +20,7 @@ import org.junit.jupiter.api.Test;
  * The histogram() aggregate reads its input in order, so the top-n under it must end in a merging exchange. A
  * statistics connection reads no statistics for the table it collects from: its scan must still get a row count.
  */
-public class IcebergHistogramQueryPlanTest extends ConnectorPlanTestBase {
+public class IcebergHistogramQueryPlanTest extends IcebergOnlyPlanTestBase {
     private static final String SQL = "SELECT histogram(`column_key`, cast(64 as int), cast(0.1 as double)) " +
             "FROM (SELECT column_key FROM (SELECT if(id in (1,2), NULL, id) as column_key " +
             "FROM iceberg0.unpartitioned_db.t0 where rand() <= 0.1 and id is not null) s " +
