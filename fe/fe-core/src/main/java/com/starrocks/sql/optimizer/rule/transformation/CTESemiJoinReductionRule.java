@@ -444,7 +444,7 @@ public class CTESemiJoinReductionRule extends TransformationRule {
                     required.union(join.getPredicate().getUsedColumns());
                 }
                 // a hint may pin the key's side as the probe side
-                boolean canBuild = keySide == 1 || JoinCommutativityRule.isCommutableByHint(join.getJoinHint());
+                boolean canBuild = keySide == 1 || join.getJoinHint().isEmpty();
                 if (inner && canBuild && estimatePreAggRows(node.inputAt(1 - keySide), required)
                         > ratio * node.inputAt(keySide).getStatistics().getOutputRowCount()) {
                     return true;
