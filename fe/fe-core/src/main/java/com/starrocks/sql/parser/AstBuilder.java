@@ -762,13 +762,11 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             catalog = normalizeName(dbName.toString());
         }
 
-        ShowDbStmt stmt = null;
+        String pattern = null;
         if (context.pattern != null) {
-            StringLiteral stringLiteral = (StringLiteral) visit(context.pattern);
-            stmt = new ShowDbStmt(stringLiteral.getValue(), null, catalog, pos);
-        } else {
-            stmt = new ShowDbStmt(null, getWhereFrom(context.showPredicateClauses()), catalog, pos);
+            pattern = ((StringLiteral) visit(context.pattern)).getValue();
         }
+        ShowDbStmt stmt = new ShowDbStmt(pattern, getWhereFrom(context.showPredicateClauses()), catalog, pos);
 
         stmt.markSelfPredicate();
         visitShowPredicateClauses(context.showPredicateClauses(), stmt);
@@ -1571,14 +1569,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
         NodePosition pos = createPos(context);
 
-        ShowTableStmt showTableStmt;
+        String pattern = null;
         if (context.pattern != null) {
-            StringLiteral stringLiteral = (StringLiteral) visit(context.pattern);
-            showTableStmt = new ShowTableStmt(database, isVerbose, stringLiteral.getValue(), null, catalog, pos);
-        } else {
-            showTableStmt = new ShowTableStmt(database, isVerbose, null,
-                    getWhereFrom(context.showPredicateClauses()), catalog, pos);
+            pattern = ((StringLiteral) visit(context.pattern)).getValue();
         }
+        ShowTableStmt showTableStmt = new ShowTableStmt(database, isVerbose, pattern,
+                getWhereFrom(context.showPredicateClauses()), catalog, pos);
         showTableStmt.markSelfPredicate();
         visitShowPredicateClauses(context.showPredicateClauses(), showTableStmt);
         return showTableStmt;
