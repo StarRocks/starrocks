@@ -48,6 +48,7 @@ import com.starrocks.sql.optimizer.rule.transformation.AIFunctionExtractor;
 import com.starrocks.sql.optimizer.rule.transformation.ApplyExceptionRule;
 import com.starrocks.sql.optimizer.rule.transformation.ArrayDistinctAfterAggRule;
 import com.starrocks.sql.optimizer.rule.transformation.CTEProduceAddProjectionRule;
+import com.starrocks.sql.optimizer.rule.transformation.CTESemiJoinReductionRule;
 import com.starrocks.sql.optimizer.rule.transformation.ConvertToEqualForNullRule;
 import com.starrocks.sql.optimizer.rule.transformation.DeriveRangeJoinPredicateRule;
 import com.starrocks.sql.optimizer.rule.transformation.DistinctAggregationOverWindowRule;
@@ -676,6 +677,10 @@ public class QueryOptimizer extends Optimizer {
             // After predicate pushdown and column pruning, before the CTE phase re-collects the CTEs it adds.
             deriveLogicalProperty(tree);
             scheduler.rewriteOnce(tree, rootTaskContext, new OuterJoinSemiJoinReductionRule());
+        }
+        if (sessionVariable.isEnableCteSemiJoinReduction() && cteContext.needOptimizeCTE()) {
+            deriveLogicalProperty(tree);
+            scheduler.rewriteOnce(tree, rootTaskContext, new CTESemiJoinReductionRule());
         }
 
         // Apply merge-sort execution to window operators with skewed composite partition keys.
