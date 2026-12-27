@@ -63,8 +63,9 @@ public class IcebergPartitionRowCountTest {
         // the real total larger, and extrapolation never scales above the bound.
         Assertions.assertEquals(800, IcebergPartitionTraits.liveRowCountForExtrapolation(1000, 200, 0));
         Assertions.assertEquals(50, IcebergPartitionTraits.liveRowCountForExtrapolation(1000, 950, 0));
-        // Over-counted deletes (more delete records than rows) clamp to 1.
-        Assertions.assertEquals(1, IcebergPartitionTraits.liveRowCountForExtrapolation(1000, 2000, 0));
+        // Deletes that may cover every row leave no lower bound: the partition may be empty.
+        Assertions.assertEquals(-1, IcebergPartitionTraits.liveRowCountForExtrapolation(1000, 1000, 0));
+        Assertions.assertEquals(-1, IcebergPartitionTraits.liveRowCountForExtrapolation(1000, 2000, 0));
     }
 
     @Test

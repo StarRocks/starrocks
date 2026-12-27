@@ -344,6 +344,24 @@ This topic introduces the following types of FE configurations:
 - Description: The interval at which the Scheduler thread schedules the query-trigger background tasks. This item is to replace `connector_table_query_trigger_analyze_schedule_interval` introduced in v3.4.0. Here, the background tasks refer `ANALYZE` tasks in v3.4，and the collection task of low-cardinality columns' dictionary in versions later than v3.4.  
 - Introduced in: v3.4.2
 
+### `enable_connector_query_trigger_extend_sample`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether query-triggered `ANALYZE` tasks gradually complete the column statistics of an external table that is sampled, that is, one with more partitions than `statistic_sample_collect_partition_size`. When enabled, each task collects at most `statistic_sample_collect_partition_size` partitions that have no statistics yet and keeps the statistics of the partitions already collected, until all partitions or `connector_table_query_trigger_max_sample_partitions` partitions are covered. When the statistics reach `connector_table_query_trigger_analyze_small_table_interval` or `connector_table_query_trigger_analyze_large_table_interval`, the partitions changed since they were collected are refreshed first. When disabled, the table is sampled once and sampled again only at these intervals.
+- Introduced in: -
+
+### `connector_table_query_trigger_max_sample_partitions`
+
+- Default: 3000
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of partitions of a sampled external table that query-triggered `ANALYZE` tasks cover by adding partitions. The statistics of the remaining partitions are estimated from the collected ones. A value less than or equal to 0 indicates no limit. Takes effect only when `enable_connector_query_trigger_extend_sample` is `true`.
+- Introduced in: -
+
 ### `enable_connector_query_trigger_histogram`
 
 - Default: false

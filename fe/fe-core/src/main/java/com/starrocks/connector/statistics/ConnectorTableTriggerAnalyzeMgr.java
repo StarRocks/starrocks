@@ -27,7 +27,11 @@ import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.statistic.ColumnStatsMeta;
 import com.starrocks.statistic.ExternalBasicStatsMeta;
+<<<<<<< HEAD
 import com.starrocks.statistic.StatisticExecutor;
+=======
+import com.starrocks.statistic.ExternalSampleBatchPlanner;
+>>>>>>> d65d0a8 ([Enhancement] Complete the sampled statistics of external tables over query-triggered collections (#88399))
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TTriggerExternalAnalyzeRequest;
@@ -178,11 +182,15 @@ public class ConnectorTableTriggerAnalyzeMgr {
                     analyzeColumns.add(columnKey.column);
                     continue;
                 }
-                long rowCount = columnStatsValue.getRowCount();
-                long timeInterval = rowCount < Config.connector_table_query_trigger_analyze_small_table_rows ?
-                        Config.connector_table_query_trigger_analyze_small_table_interval :
-                        Config.connector_table_query_trigger_analyze_large_table_interval;
-                if (!lastUpdateTime.plusSeconds(timeInterval).isAfter(now)) {
+                double rowCount = columnStatsValue.getRowCount();
+                boolean extendable = false;
+                ColumnStatsMeta columnMeta = statsMeta == null ? null : statsMeta.getColumnStatsMeta(columnKey.column);
+                if (Config.enable_connector_query_trigger_extend_sample && columnMeta != null) {
+                    // a sample still short of partitions does not wait for the interval to get more of them
+                    extendable = columnMeta.isSampleExtendable(Config.connector_table_query_trigger_max_sample_partitions);
+                    rowCount = Math.max(rowCount, columnMeta.getSampleRowCountEstimate());
+                }
+                if (extendable || ExternalSampleBatchPlanner.isRefreshDue(lastUpdateTime, rowCount, now)) {
                     analyzeColumns.add(columnKey.column);
                 }
             }

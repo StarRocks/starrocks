@@ -176,7 +176,9 @@ public class IcebergPartitionTraits extends DefaultTraits {
     // Returns -1 when:
     //  - record_count is unknown; or
     //  - any equality deletes are present: equality_delete_record_count counts delete predicates, not rows
-    //    removed - one predicate can match many rows - so record_count minus deletes is not a lower bound.
+    //    removed - one predicate can match many rows - so record_count minus deletes is not a lower bound; or
+    //  - the position deletes may remove every row: a read that returns none is then no contradiction, and
+    //    the partition is recorded with zero rows instead of failing every time it is collected.
     static long liveRowCountForExtrapolation(long recordCount, long positionDeleteRecordCount,
                                              long equalityDeleteRecordCount) {
         if (recordCount <= 0) {
@@ -186,6 +188,9 @@ public class IcebergPartitionTraits extends DefaultTraits {
             return -1;
         }
         long posDelete = Math.max(0, positionDeleteRecordCount);
+        if (posDelete >= recordCount) {
+            return -1;
+        }
         return Math.max(1, recordCount - posDelete);
     }
 
