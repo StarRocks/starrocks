@@ -166,7 +166,9 @@ bool SinkBuffer::is_full() const {
     }
     bool is_full = buffer_size > max_buffer_size;
 
-    if (!is_full && buffer_size > 0) {
+    // _buffered_mem_usage covers both queued requests and in-flight RPCs; it must be checked even when
+    // the queue is empty, otherwise a slow receiver lets in-flight bytes exceed the memory limit unchecked.
+    if (!is_full) {
         is_full = _buffered_mem_usage->consumption() > _memory_limit;
     }
     int64_t last_full_timestamp = _last_full_timestamp;
@@ -525,9 +527,13 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
         update_peak(_peak_request_bytes, static_cast<int64_t>(request.attachment.size()));
         ++context.num_in_flight_rpcs;
 
-        // Attachment will be released by process_mem_tracker in closure->Run() in bthread, when receiving the response,
-        // so decrease the memory usage of attachment from instance_mem_tracker immediately before sending the request.
-        _mem_tracker->release_without_root(request.attachment.size());
+        // The physical attachment stays charged to the process root until closure->Run() in bthread frees it.
+        // Decrease it from the sender chain immediately before sending, but only once for a shared broadcast
+        // attachment and by the physical bytes that were actually charged (not logical attachment.size()).
+        if (request.attachment_mem != nullptr &&
+            !request.attachment_mem->released.exchange(true, std::memory_order_acq_rel)) {
+            _mem_tracker->release_without_root(request.attachment_mem->physical_bytes);
+        }
 
         closure->cntl.Reset();
         closure->cntl.set_timeout_ms(_brpc_timeout_ms);
