@@ -39,6 +39,7 @@
 #include "formats/utils.h"
 #include "gen_cpp/Exprs_types.h"
 #include "runtime/descriptors.h"
+#include "storage_primitive/range.h"
 
 namespace starrocks {
 
@@ -305,6 +306,9 @@ struct FormatScanContext {
     std::unordered_map<int32_t, size_t> min_max_value_cursors;
     std::map<int32_t, TExpr> extended_column_exprs;
     std::optional<int64_t> first_row_id;
+    // Set by the global late materialization lookup: the ascending, non-overlapping _row_id ranges to fetch. The
+    // Parquet reader locates these rows first and then reads only the pages holding them. Not owned.
+    const SparseRange<int64_t>* lookup_row_id_ranges = nullptr;
     int64_t file_record_count = 0;
     bool has_file_record_count = false;
     bool is_first_split = false;

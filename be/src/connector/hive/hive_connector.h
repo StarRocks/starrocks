@@ -82,6 +82,9 @@ public:
     const std::string get_custom_coredump_msg() const override;
     int32_t scan_range_indicate_const_column_index(SlotId id) const;
     int32_t extended_column_index(SlotId id) const;
+    void set_lookup_row_id_ranges(const SparseRange<int64_t>* ranges) {
+        _scanner_ctx.format_scan_context.lookup_row_id_ranges = ranges;
+    }
 
     int64_t raw_rows_read() const override;
     int64_t num_rows_read() const override;
