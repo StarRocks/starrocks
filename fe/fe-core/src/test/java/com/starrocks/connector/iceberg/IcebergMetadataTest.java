@@ -1328,8 +1328,11 @@ public class IcebergMetadataTest extends TableTestBase {
 
     @Test
     public void testDropDbFailed() {
-        Config.hive_meta_store_timeout_s = 1;
-        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
+        HiveCatalog hiveCatalog = Mockito.mock(HiveCatalog.class);
+        Mockito.when(hiveCatalog.name()).thenReturn(CATALOG_NAME);
+        Mockito.when(hiveCatalog.loadNamespaceMetadata(Namespace.of("iceberg_db")))
+                .thenThrow(new RuntimeException("Hive metastore unavailable"));
+        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(hiveCatalog, new Configuration());
         IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
                 Executors.newSingleThreadExecutor(), null);
 
@@ -1348,6 +1351,7 @@ public class IcebergMetadataTest extends TableTestBase {
             Assertions.assertTrue(e instanceof MetaNotFoundException);
             Assertions.assertTrue(e.getMessage().contains("Failed to access database"));
         }
+        Mockito.verify(hiveCatalog).loadNamespaceMetadata(Namespace.of("iceberg_db"));
 
         new Expectations(icebergHiveCatalog) {
             {
