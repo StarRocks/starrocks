@@ -1,0 +1,60 @@
+-- name: test_skew_join_column_must_be_join_key
+CREATE TABLE t_left (
+  k INT NOT NULL,
+  v INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE t_right (
+  k INT NOT NULL,
+  v INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_left VALUES (1, 1), (2, 2), (3, 3);
+-- result:
+-- !result
+INSERT INTO t_right VALUES (1, 1), (2, 2), (4, 4);
+-- result:
+-- !result
+SELECT t_left.k FROM t_left FULL OUTER JOIN [skew|t_left.k(1,2)] t_right ON t_left.v < t_right.v ORDER BY 1;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 50 to line 1, column 57. Detail message: Skew join column t_left.k must be one side of an equality in the ON clause: the skew join is salted on that equality.')
+-- !result
+SELECT k FROM (SELECT t_left.k AS k FROM t_left FULL OUTER JOIN [skew|t_left.k(1,2)] t_right ON t_left.v < t_right.v) x WHERE k IS NOT NULL ORDER BY k;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 70 to line 1, column 77. Detail message: Skew join column t_left.k must be one side of an equality in the ON clause: the skew join is salted on that equality.')
+-- !result
+SELECT t_left.k FROM t_left LEFT JOIN [skew|t_left.k(1,2)] t_right ON t_left.v < t_right.v ORDER BY 1;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 44 to line 1, column 51. Detail message: Skew join column t_left.k must be one side of an equality in the ON clause: the skew join is salted on that equality.')
+-- !result
+SELECT t_left.k FROM t_left LEFT JOIN [skew|t_left.v(1,2)] t_right ON t_left.k = t_right.k ORDER BY 1;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 44 to line 1, column 51. Detail message: Skew join column t_left.v must be one side of an equality in the ON clause: the skew join is salted on that equality.')
+-- !result
+SELECT t_left.k FROM t_left JOIN [skew|t_left.v(1,2)] t_right ON abs(t_left.v) = abs(t_right.v) ORDER BY 1;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 39 to line 1, column 46. Detail message: Skew join column t_left.v must be one side of an equality in the ON clause: the skew join is salted on that equality.')
+-- !result
+SELECT t_left.k FROM t_left LEFT JOIN [skew|t_left.k(1,2)] t_right ON t_left.v IS NULL ORDER BY 1;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 44 to line 1, column 51. Detail message: Skew join column t_left.k must be one side of an equality in the ON clause: the skew join is salted on that equality.')
+-- !result
+SELECT t_left.k FROM t_left LEFT JOIN [skew|t_left.k(1,2)] t_right ON t_left.k = t_right.k ORDER BY 1;
+-- result:
+1
+2
+3
+-- !result
+SELECT t_left.k, t_right.v FROM t_left JOIN [skew|t_left.k(1,2)] t_right ON t_right.k = t_left.k AND t_left.v = t_right.v ORDER BY 1;
+-- result:
+1	1
+2	2
+-- !result
+DROP TABLE t_left;
+-- result:
+-- !result
+DROP TABLE t_right;
+-- result:
+-- !result
