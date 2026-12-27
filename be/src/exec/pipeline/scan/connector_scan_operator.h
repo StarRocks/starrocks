@@ -66,6 +66,12 @@ public:
         bool val = true;
         return _active_inputs_empty.compare_exchange_strong(val, false);
     }
+    // Set when the last split source morsel is reported, consumed by the operator that wakes the other drivers.
+    void set_split_sources_finished_event() { _split_sources_finished = true; }
+    bool split_sources_finished_event() {
+        bool val = true;
+        return _split_sources_finished.compare_exchange_strong(val, false);
+    }
 
 private:
     // TODO: refactor the OlapScanContext, move them into the context
@@ -73,6 +79,7 @@ private:
     ActiveInputSet _active_inputs;
     std::atomic_int _num_active_inputs{};
     std::atomic_bool _active_inputs_empty{};
+    std::atomic_bool _split_sources_finished{};
 
 public:
     ConnectorScanOperatorIOTasksMemLimiter* _io_tasks_mem_limiter = nullptr;
@@ -90,6 +97,7 @@ public:
     Status do_prepare(RuntimeState* state) override;
     void do_close(RuntimeState* state) override;
     ChunkSourcePtr create_chunk_source(MorselPtr morsel, int32_t chunk_source_index) override;
+    Status set_finishing(RuntimeState* state) override;
 
     connector::ConnectorType connector_type() const;
 

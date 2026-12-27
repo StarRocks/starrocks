@@ -370,9 +370,13 @@ void ConnectorScanOperator::do_close(RuntimeState* state) {
             reusable_chunk_source = nullptr;
         }
     }
+    // ScanOperator::close() closed the chunk sources, which may have reported the last split source.
+    auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
+    if (factory->split_sources_finished_event()) {
+        _source_factory()->observes().notify_source_observers();
+    }
 
     // As the last closing scan operator, it will update the scan mem limit.
-    auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
     ConnectorScanOperatorIOTasksMemLimiter* L = factory->_io_tasks_mem_limiter;
     int64_t c = L->update_open_scan_operator_count(-1);
     if (c == 1) {
@@ -728,7 +732,56 @@ bool ConnectorScanOperator::need_notify_all() {
     // Edge-triggered fan-out wakeups only (see OlapScanOperator::need_notify_all). The
     // per-chunk producer->consumer wakeup is handled by a targeted notify in ChunkSource.
     auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
-    return factory->active_inputs_empty_event() || has_full_events();
+    // Consume both events: one notify to every driver serves both.
+    const bool active_inputs_empty = factory->active_inputs_empty_event();
+    const bool split_sources_finished = factory->split_sources_finished_event();
+    return active_inputs_empty || split_sources_finished || has_full_events();
+}
+
+// With random-append split morsels, a driver whose morsel queue is empty is not finished until every split
+// source morsel of the scan is reported as finished, which a chunk source does at EOF or when it is closed.
+// A finishing operator (e.g. a shared LIMIT is reached) reads none of its split sources anymore, but it closes an
+// idle chunk source only when the driver is finalized, and never picks up the morsels left in its queue. Driver 0
+// is finalized only after the other drivers send EOS, so the split sources must be finished here, or the drivers
+// wait for each other. The defer wakes the other drivers after the last report (see mark_split_source_morsel_finished()).
+Status ConnectorScanOperator::set_finishing(RuntimeState* state) {
+    auto notify = scan_defer_notify(this);
+    RETURN_IF_ERROR(ScanOperator::set_finishing(state));
+    auto* morsel_queue_factory = _source_factory()->morsel_queue_factory();
+    if (state == nullptr || _morsel_queue == nullptr || morsel_queue_factory == nullptr ||
+        !morsel_queue_factory->enable_random_append_split_morsel()) {
+        return Status::OK();
+    }
+
+    {
+        // As in close(): a running IO task closes its chunk source when it ends, because this operator is finished.
+        std::lock_guard guard(_task_mutex);
+        for (size_t i = 0; i < _chunk_sources.size(); ++i) {
+            if (!_is_io_task_running[i]) {
+                _close_chunk_source_unlocked(state, i);
+            }
+        }
+    }
+
+    // Decide for every morsel before reporting any of them: has_more_from_split() turns false after the last one.
+    int64_t num_unread_split_sources = 0;
+    while (!_morsel_queue->empty()) {
+        auto maybe_morsel = _morsel_queue->try_get();
+        if (!maybe_morsel.ok() || maybe_morsel.value() == nullptr) {
+            LOG_IF(WARNING, !maybe_morsel.ok())
+                    << "drain morsel queue failed, fragment_instance_id=" << print_id(state->fragment_instance_id())
+                    << ", error=" << maybe_morsel.status().to_string();
+            break;
+        }
+        auto* scan_morsel = down_cast<ScanMorsel*>(maybe_morsel.value().get());
+        num_unread_split_sources += can_generate_split_tasks(scan_morsel, _morsel_queue) ? 1 : 0;
+    }
+    for (int64_t i = 0; i < num_unread_split_sources; ++i) {
+        Status status = mark_split_source_morsel_finished();
+        LOG_IF(WARNING, !status.ok()) << "mark split source morsel finished failed, fragment_instance_id="
+                                      << print_id(state->fragment_instance_id()) << ", error=" << status.to_string();
+    }
+    return Status::OK();
 }
 
 Status ConnectorScanOperator::append_morsels(std::vector<MorselPtr>&& morsels) {
@@ -774,11 +827,11 @@ Status ConnectorScanOperator::mark_split_source_morsel_finished() {
     const bool had_more_from_split = _morsel_queue->has_more_from_split();
     RETURN_IF_ERROR(factory->mark_split_source_morsel_finished());
     // The last report clears has_more_from_split of every queue, which finishes the scan of a sibling driver that
-    // only waited for it. When LIMIT finishes this driver, set_finishing() detaches its split sources and sends its
-    // wake-up before they report on close or at the end of a running IO task, so nothing else wakes a sibling that
-    // is parked in the event scheduler.
+    // only waited for it, and nothing else wakes a sibling that is parked in the event scheduler. A report may run
+    // under _task_mutex, so it only records the event; the operator wakes the other drivers after releasing its
+    // locks (see need_notify_all()).
     if (had_more_from_split && !_morsel_queue->has_more_from_split() && !_destroying) {
-        _source_factory()->observes().notify_source_observers();
+        factory->set_split_sources_finished_event();
     }
     return Status::OK();
 }

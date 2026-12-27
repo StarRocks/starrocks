@@ -287,7 +287,7 @@ protected:
 
     bool _is_finished = false;
     // Set by ~ScanOperator: the sibling drivers and their observers may already be destroyed, so closing a chunk
-    // source must not wake them.
+    // source must not leave a wake-up for them.
     bool _destroying = false;
 
     std::atomic<int> _num_running_io_tasks = 0;

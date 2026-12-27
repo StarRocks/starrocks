@@ -854,9 +854,9 @@ protected:
 };
 } // namespace
 
-// LIMIT finishes the sibling driver before its split source reaches EOS. Its set_finishing() wakes the other drivers
-// while has_more_from_split still holds them; its close() then reports the split source and clears it. The parked
-// driver's scan is finished from then on, so close() must wake it, or the query waits until it times out.
+// LIMIT finishes the sibling driver before its split source reaches EOS. Its set_finishing() closes the idle split
+// source, which reports it and clears has_more_from_split. The parked driver's scan is finished from then on, so
+// closing the last split source must wake it, or the query waits until it times out.
 TEST_F(ConnectorInputScopeTest, ClosingLastSplitSourceWakesParkedSibling) {
     init(false, false, true);
     ASSERT_FALSE(HasFatalFailure());
@@ -870,6 +870,34 @@ TEST_F(ConnectorInputScopeTest, ClosingLastSplitSourceWakesParkedSibling) {
     ASSERT_OK(sibling->prepare(state.get()));
     sibling->_chunk_sources[0] = std::make_shared<ReportOnCloseSplitSource>(
             sibling.get(), sibling->_unique_metrics.get(), factory->get_chunk_buffer());
+
+    CountingSourceObserver parked;
+    state->set_enable_event_scheduler(true);
+    factory->observes().add_observer(state.get(), &parked);
+    DeferOp detach([&] { factory->observes().detach_observers(); });
+    ASSERT_OK(sibling->set_finishing(state.get()));
+
+    EXPECT_TRUE(op->is_finished());
+    EXPECT_EQ(1, parked.source_triggers);
+    sibling->close(state.get());
+}
+
+// As above, but an IO task is still running on the split source when LIMIT finishes the sibling driver, so the split
+// source reports only when it is closed. The report runs under _task_mutex; the wake-up follows it after the lock.
+TEST_F(ConnectorInputScopeTest, ClosingLastSplitSourceOnCloseWakesParkedSibling) {
+    init(false, false, true);
+    ASSERT_FALSE(HasFatalFailure());
+    queues->add_split_source_morsels(1);
+    ASSERT_FALSE(op->is_finished());
+
+    auto sibling = std::static_pointer_cast<pipeline::ConnectorScanOperator>(factory->create(2, 0));
+    sibling->add_morsel_queue(queues->create(0));
+    sibling->set_scan_executor(executor.get());
+    sibling->set_query_ctx(query);
+    ASSERT_OK(sibling->prepare(state.get()));
+    sibling->_chunk_sources[0] = std::make_shared<ReportOnCloseSplitSource>(
+            sibling.get(), sibling->_unique_metrics.get(), factory->get_chunk_buffer());
+    sibling->_is_io_task_running[0] = true;
     ASSERT_OK(sibling->set_finishing(state.get()));
     ASSERT_FALSE(op->is_finished());
 
@@ -877,6 +905,7 @@ TEST_F(ConnectorInputScopeTest, ClosingLastSplitSourceWakesParkedSibling) {
     state->set_enable_event_scheduler(true);
     factory->observes().add_observer(state.get(), &parked);
     DeferOp detach([&] { factory->observes().detach_observers(); });
+    sibling->_is_io_task_running[0] = false;
     sibling->close(state.get());
 
     EXPECT_TRUE(op->is_finished());
@@ -1518,6 +1547,255 @@ TEST_F(GroupedConnectorLifecycleTest, GroupedLimitFinishesWithQueuedChildren) {
     EXPECT_TRUE(factory->get_active_inputs().empty());
     EXPECT_TRUE(factory->get_chunk_buffer().empty(0));
     EXPECT_EQ(1, io->opened);
+}
+
+namespace {
+// Endless rows of one BIGINT column; nothing here finishes a root morsel early.
+struct EndlessLeafIO {
+    std::mutex mutex;
+    int opened = 0;
+    int closed = 0;
+};
+
+class EndlessLeafDataSource final : public connector::DataSource {
+public:
+    explicit EndlessLeafDataSource(std::shared_ptr<EndlessLeafIO> io) : _io(std::move(io)) {}
+    std::string name() const override { return "EndlessLeaf"; }
+    Status open(RuntimeState*) override {
+        std::lock_guard lock(_io->mutex);
+        ++_io->opened;
+        return Status::OK();
+    }
+    Status get_next(RuntimeState*, ChunkPtr* chunk) override {
+        auto column = Int64Column::create();
+        column->append(++_rows);
+        *chunk = std::make_shared<Chunk>();
+        (*chunk)->append_column(std::move(column), 0);
+        return Status::OK();
+    }
+    void close(RuntimeState*) override {
+        std::lock_guard lock(_io->mutex);
+        ++_io->closed;
+    }
+    int64_t raw_rows_read() const override { return _rows; }
+    int64_t num_rows_read() const override { return _rows; }
+    int64_t num_bytes_read() const override { return _rows * sizeof(int64_t); }
+    int64_t cpu_time_spent() const override { return 0; }
+
+private:
+    std::shared_ptr<EndlessLeafIO> _io;
+    int64_t _rows = 0;
+};
+
+class EndlessLeafProvider final : public connector::DataSourceProvider {
+public:
+    explicit EndlessLeafProvider(std::shared_ptr<EndlessLeafIO> io) : _io(std::move(io)) {}
+    connector::DataSourcePtr create_data_source(const TScanRange&) override {
+        return std::make_unique<EndlessLeafDataSource>(_io);
+    }
+    const TupleDescriptor* tuple_descriptor(RuntimeState* state) const override {
+        return state->desc_tbl().get_tuple_descriptor(0);
+    }
+    bool always_shared_scan() const override { return false; }
+
+private:
+    std::shared_ptr<EndlessLeafIO> _io;
+};
+
+class EndlessLeafConnector final : public connector::Connector {
+public:
+    explicit EndlessLeafConnector(std::shared_ptr<EndlessLeafIO> io) : _io(std::move(io)) {}
+    connector::ConnectorType connector_type() const override { return connector::LAKE; }
+    connector::DataSourceProviderPtr create_data_source_provider(ConnectorScanNode*, const TPlanNode&) const override {
+        return std::make_unique<EndlessLeafProvider>(_io);
+    }
+
+private:
+    std::shared_ptr<EndlessLeafIO> _io;
+};
+} // namespace
+
+// Root morsels are tablets that may be split; the split morsels are appended to the queue of any driver, so a
+// driver with an empty queue is not finished until every root morsel is reported as finished. A finishing
+// operator (e.g. a shared LIMIT is reached) never reads its roots to EOF, so it must report them itself.
+class RandomSplitFinishingTest : public ConnectorScanNodeTest {
+protected:
+    static constexpr int kDop = 3;
+
+    // `roots[driver]` root morsels are put into the queue of each driver.
+    void init(const std::vector<int>& roots) {
+        ASSERT_EQ(kDop, roots.size());
+        TQueryOptions options;
+        options.__set_connector_io_tasks_per_scan_operator(1);
+        state = create_runtime_state(options);
+        state->set_chunk_size(1);
+        query = std::make_shared<pipeline::QueryContext>();
+        _mem_tracker = std::make_shared<MemTracker>(2L << 30, "random split finishing parent");
+        query->init_mem_tracker(1L << 30, _mem_tracker.get());
+        query->query_runtime_state().extend_query_lifetime();
+        query->attach_to_runtime_state(state.get());
+        auto* desc = create_table_desc(state.get(), {TypeDescriptor(TYPE_BIGINT)});
+        io = std::make_shared<EndlessLeafIO>();
+        static std::atomic<int> sequence = 0;
+        auto connector_name = "random_split_finishing_" + std::to_string(sequence++);
+        connector::ConnectorRegistry::default_instance()->put(connector_name,
+                                                              std::make_unique<EndlessLeafConnector>(io));
+        auto plan = create_tplan_node_cloud();
+        plan->connector_scan_node.__set_connector_name(connector_name);
+        node = std::make_shared<ConnectorScanNode>(state->obj_pool(), *plan, *desc);
+        ASSERT_OK(node->init(*plan, state.get()));
+
+        std::map<int, pipeline::MorselQueuePtr> queue_per_driver;
+        int64_t tablet_id = 0;
+        for (int driver = 0; driver < kDop; ++driver) {
+            pipeline::Morsels morsels;
+            for (const auto& range : create_scan_ranges_cloud(roots[driver])) {
+                auto tablet_range = range;
+                tablet_range.scan_range.internal_scan_range.__set_tablet_id(++tablet_id);
+                morsels.emplace_back(std::make_unique<pipeline::ScanMorsel>(node->id(), tablet_range));
+            }
+            auto queue = std::make_unique<pipeline::DynamicMorselQueue>(std::move(morsels), false);
+            queue->set_has_more_from_split(true);
+            queue_per_driver.emplace(driver, std::move(queue));
+        }
+        queues = std::make_unique<pipeline::IndividualMorselQueueFactory>(std::move(queue_per_driver), true, true);
+        ASSERT_TRUE(queues->enable_random_append_split_morsel());
+
+        // A single buffer token: an IO task stops after one chunk and leaves its chunk source idle, not at EOF.
+        factory = std::make_shared<pipeline::ConnectorScanOperatorFactory>(
+                1, node.get(), state.get(), kDop,
+                std::make_unique<pipeline::DynamicChunkBufferLimiter>(1, 1, 1L << 26, 1));
+        factory->set_morsel_queue_factory(queues.get());
+        factory->set_degree_of_parallelism(kDop);
+        auto* arb = query->query_runtime_state().connector_scan_operator_mem_share_arbitrator();
+        factory->set_mem_share_arb(arb);
+        factory->set_scan_mem_limit(arb->scan_mem_limit);
+        factory->set_data_source_mem_bytes(connector::DataSourceProvider::MIN_DATA_SOURCE_MEM_BYTES);
+        factory->set_chunk_source_mem_bytes(connector::DataSourceProvider::MIN_DATA_SOURCE_MEM_BYTES + sizeof(int64_t));
+        ASSERT_OK(factory->prepare(state.get()));
+        std::unique_ptr<ThreadPool> pool;
+        ASSERT_OK(ThreadPoolBuilder("random_split_finishing").set_min_threads(0).set_max_threads(2).build(&pool));
+        executor = std::make_unique<workgroup::ScanExecutor>(
+                std::move(pool), std::make_unique<workgroup::PriorityScanTaskQueue>(100), &metrics);
+        executor->initialize(2);
+        for (int driver = 0; driver < kDop; ++driver) {
+            auto op = std::static_pointer_cast<pipeline::ConnectorScanOperator>(factory->create(kDop, driver));
+            op->add_morsel_queue(queues->create(driver));
+            op->set_scan_executor(executor.get());
+            op->set_query_ctx(query);
+            ASSERT_OK(op->prepare(state.get()));
+            ops.emplace_back(std::move(op));
+        }
+    }
+    void TearDown() override {
+        if (executor != nullptr) executor->close(); // Join every real I/O task before destroying its operator.
+        for (auto& op : ops) {
+            ASSERT_OK(op->set_finishing(state.get()));
+            op->close(state.get());
+        }
+        ops.clear();
+        if (factory != nullptr) factory->close(state.get());
+        if (io != nullptr) {
+            EXPECT_EQ(io->opened, io->closed);
+        }
+        factory.reset();
+        queues.reset();
+        ConnectorScanNodeTest::TearDown();
+    }
+    // The executor metrics drop before the operator finishes the IO task, so wait for the operator itself.
+    bool wait_idle(int driver) {
+        auto& op = ops[driver];
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            bool idle = op->_num_running_io_tasks.load() == 0;
+            for (const auto& running : op->_is_io_task_running) {
+                idle = idle && !running.load();
+            }
+            if (idle) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+    // Start the root morsel of `driver` and let its IO task stop after one chunk, keeping the chunk source idle.
+    void read_one_chunk(int driver) {
+        ASSERT_TRUE(ops[driver]->pull_chunk(state.get()).ok());
+        ASSERT_TRUE(wait_idle(driver));
+        ASSERT_TRUE(ops[driver]->_get_scan_status().ok());
+        ASSERT_EQ(1, factory->get_chunk_buffer().size(driver));
+        auto result = ops[driver]->pull_chunk(state.get());
+        ASSERT_TRUE(result.ok()) << result.status();
+        ASSERT_NE(nullptr, result.value());
+        ASSERT_EQ(1, result.value()->num_rows());
+        ASSERT_TRUE(wait_idle(driver));
+    }
+
+    std::shared_ptr<RuntimeState> state;
+    pipeline::QueryContextPtr query;
+    std::shared_ptr<EndlessLeafIO> io;
+    std::shared_ptr<ConnectorScanNode> node;
+    pipeline::MorselQueueFactoryPtr queues;
+    std::shared_ptr<pipeline::ConnectorScanOperatorFactory> factory;
+    pipeline::ScanExecutorMetrics metrics;
+    std::unique_ptr<workgroup::ScanExecutor> executor;
+    std::vector<std::shared_ptr<pipeline::ConnectorScanOperator>> ops;
+};
+
+TEST_F(RandomSplitFinishingTest, FinishingReportsIdleSplitSources) {
+    init({1, 1, 0});
+    ASSERT_FALSE(HasFatalFailure());
+    read_one_chunk(0);
+    ASSERT_FALSE(HasFatalFailure());
+    read_one_chunk(1);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(queues->create(0)->empty());
+    EXPECT_TRUE(queues->create(1)->empty());
+    EXPECT_EQ(2, io->opened);
+    EXPECT_EQ(0, io->closed);
+    EXPECT_FALSE(ops[2]->is_finished());
+
+    // Driver 0 stops reading its root, as when the LIMIT shared by the drivers is reached. Its idle chunk source
+    // is closed now, not when the driver is finalized, which may wait for the EOS of the other drivers.
+    ASSERT_OK(ops[0]->set_finishing(state.get()));
+    EXPECT_TRUE(ops[0]->is_finished());
+    EXPECT_EQ(1, io->closed);
+    // The root of driver 1 is still being read, so the split morsels it may produce must still be waited for.
+    EXPECT_TRUE(queues->create(2)->has_more_from_split());
+    EXPECT_FALSE(ops[2]->is_finished());
+
+    ASSERT_OK(ops[1]->set_finishing(state.get()));
+    EXPECT_EQ(2, io->closed);
+    EXPECT_FALSE(queues->create(2)->has_more_from_split());
+    EXPECT_TRUE(ops[2]->is_finished());
+}
+
+TEST_F(RandomSplitFinishingTest, FinishingReportsSplitSourcesNeverPickedUp) {
+    init({2, 0, 0});
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_FALSE(ops[1]->is_finished());
+    EXPECT_FALSE(ops[2]->is_finished());
+
+    ASSERT_OK(ops[0]->set_finishing(state.get()));
+    EXPECT_EQ(0, io->opened);
+    EXPECT_TRUE(queues->create(0)->empty());
+    EXPECT_FALSE(queues->create(1)->has_more_from_split());
+    EXPECT_TRUE(ops[1]->is_finished());
+    EXPECT_TRUE(ops[2]->is_finished());
+}
+
+TEST_F(RandomSplitFinishingTest, FinishingReportsBothIdleAndUnpickedSplitSources) {
+    init({2, 0, 0});
+    ASSERT_FALSE(HasFatalFailure());
+    read_one_chunk(0);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_FALSE(queues->create(0)->empty());
+    EXPECT_FALSE(ops[2]->is_finished());
+
+    ASSERT_OK(ops[0]->set_finishing(state.get()));
+    EXPECT_EQ(1, io->opened);
+    EXPECT_EQ(1, io->closed);
+    EXPECT_FALSE(queues->create(2)->has_more_from_split());
+    EXPECT_TRUE(ops[1]->is_finished());
+    EXPECT_TRUE(ops[2]->is_finished());
 }
 
 } // namespace starrocks
