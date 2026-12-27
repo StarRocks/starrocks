@@ -492,6 +492,62 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
     }
 
     @Test
+    public void testPartitionsWhoseRowsWereNotWrittenAreNotReportedAsCollected() throws Exception {
+        // Every query succeeds and the buffer is written after each partition. The write of the 4th partition
+        // fails for good, and so does the last attempt made when the job gives up: only 3 partitions are on disk.
+        AtomicInteger queries = new AtomicInteger();
+        new MockUp<StatisticExecutor>() {
+            @Mock
+            public List<TStatisticData> executeStatisticDQL(ConnectContext context, String sql) {
+                int partition = queries.getAndIncrement();
+                List<TStatisticData> rows = Lists.newArrayList();
+                for (String column : columns()) {
+                    TStatisticData data = new TStatisticData();
+                    data.setPartitionName("par_col=" + partition);
+                    data.setColumnName(column);
+                    data.setRowCount(10);
+                    data.setDataSize(80);
+                    data.setNullCount(0);
+                    data.setHll("AA".getBytes(StandardCharsets.UTF_8));
+                    data.setMax("9");
+                    data.setMin("0");
+                    rows.add(data);
+                }
+                return rows;
+            }
+        };
+        AtomicInteger inserts = new AtomicInteger();
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public void execute() {
+                if (inserts.incrementAndGet() <= 3) {
+                    connectContext.getState().setOk();
+                } else {
+                    connectContext.getState().setError("disk is full");
+                }
+            }
+        };
+        ExternalFullStatisticsCollectJob job = new ExternalFullStatisticsCollectJob(CATALOG, hiveDb, hiveTable,
+                partitions(10), columns(), columnTypes(), StatsConstants.AnalyzeType.FULL,
+                StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+
+        long savedBuffer = Config.statistic_full_collect_buffer;
+        Config.statistic_full_collect_buffer = 1;
+        try {
+            Exception e = Assertions.assertThrows(Exception.class,
+                    () -> job.runCollectPhases(connectContext, newAnalyzeStatus(), 1L));
+            Assertions.assertTrue(e.getMessage().contains("disk is full"), e.getMessage());
+        } finally {
+            Config.statistic_full_collect_buffer = savedBuffer;
+        }
+
+        Assertions.assertEquals(4, queries.get());
+        Set<Long> written = Set.of(hash("par_col=0"), hash("par_col=1"), hash("par_col=2"));
+        Assertions.assertEquals(written, job.getCollectedPartitionsHashByColumn().get("c1"));
+        Assertions.assertEquals(written, job.getCollectedPartitionsHashByColumn().get("c2"));
+    }
+
+    @Test
     public void testStatisticsInsertWaitsOutBackendOutOfMemory() throws Exception {
         // The collected rows only reach storage after every partition has been read, so this is the worst
         // possible moment to give up: a backend momentarily out of memory here throws away the whole job's
