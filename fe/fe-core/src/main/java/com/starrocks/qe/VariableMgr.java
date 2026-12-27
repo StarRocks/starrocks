@@ -289,12 +289,23 @@ public class VariableMgr {
         return defaultSessionVariable.clone();
     }
 
+    public static final String RANGER_ACCESS_CLUSTER_NAME_SET_ONLY_BY_SET = SessionVariable.RANGER_ACCESS_CLUSTER_NAME
+            + " can only be set with a SET statement, once per session, by a login user listed in"
+            + " the FE config ranger_access_cluster_name_setters";
+
+    private static boolean isRangerAccessClusterName(String name) {
+        return SessionVariable.RANGER_ACCESS_CLUSTER_NAME.equalsIgnoreCase(name);
+    }
+
     public void applyWarehouseVariable(SessionVariable sv) {
         final String warehouseName = sv.getWarehouseName();
         final Map<String, String> warehouseVariables = getWarehouseVariables(warehouseName);
         if (!warehouseVariables.isEmpty()) {
             try {
                 for (Map.Entry<String, String> vars : warehouseVariables.entrySet()) {
+                    if (isRangerAccessClusterName(vars.getKey())) {
+                        continue;
+                    }
                     final SystemVariable systemVariable =
                             new SystemVariable(vars.getKey(), new StringLiteral(vars.getValue()));
                     setSystemVariable(sv, systemVariable, true);
@@ -306,7 +317,8 @@ public class VariableMgr {
     }
     public void applySessionVariable(Map<String, String> modifiedVariables, SessionVariable sv) throws DdlException {
         for (Map.Entry<String, String> entry : modifiedVariables.entrySet()) {
-            if (entry.getKey().equalsIgnoreCase(SessionVariable.WAREHOUSE_NAME)) {
+            if (entry.getKey().equalsIgnoreCase(SessionVariable.WAREHOUSE_NAME)
+                    || isRangerAccessClusterName(entry.getKey())) {
                 continue;
             }
             SystemVariable variable = new SystemVariable(entry.getKey(), new StringLiteral(entry.getValue()));
@@ -317,7 +329,9 @@ public class VariableMgr {
         // apply modified session variable
         try {
             for (Map.Entry<String, SystemVariable> entry : modifiedVariables.entrySet()) {
-                if (entry.getKey().equalsIgnoreCase(SessionVariable.WAREHOUSE_NAME)) {
+                // the Ranger cluster name is carried over by the caller (ConnectContext#setCurrentWarehouse)
+                if (entry.getKey().equalsIgnoreCase(SessionVariable.WAREHOUSE_NAME)
+                        || isRangerAccessClusterName(entry.getKey())) {
                     continue;
                 }
                 setSystemVariable(sv, entry.getValue(), true);
@@ -395,6 +409,16 @@ public class VariableMgr {
             if (value == null) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_NO_DEFAULT, attr.name());
             }
+        }
+
+        // Warehouse variables, user properties, hints, HTTP session variables and re-applied variables
+        // all end here, but none of them may choose the Ranger cluster name: only a SET statement by an
+        // allowed login user can (ConnectContext#modifySystemVariable). Re-applying the current value is a no-op.
+        if (isRangerAccessClusterName(attr.name())) {
+            if (!value.equals(sessionVariable.getRangerAccessClusterName())) {
+                throw new DdlException(RANGER_ACCESS_CLUSTER_NAME_SET_ONLY_BY_SET);
+            }
+            return;
         }
 
         Object parsedVal = parseValue(ctx.getField().getType(), getVarName(ctx.getField()), value);

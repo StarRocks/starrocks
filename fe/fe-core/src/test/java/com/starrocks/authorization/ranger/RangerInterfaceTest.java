@@ -929,6 +929,12 @@ public class RangerInterfaceTest {
         }
 
         @Override
+        protected void hasPermission(RangerAccessResourceImpl resource, ConnectContext context,
+                                     PrivilegeType privilegeType) {
+            resources.add(resource);
+        }
+
+        @Override
         public Expr getColumnMaskingExpression(RangerAccessResourceImpl resource, Column column, ConnectContext context) {
             resources.add(resource);
             return null;

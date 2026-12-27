@@ -23,7 +23,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -241,6 +243,42 @@ public class TaskRunTest {
             assertEquals(Math.min(259200, Config.task_runs_ttl_second), taskRun.getExecuteTimeoutS());
         } finally {
             Config.task_ttl_second = oldTtl;
+        }
+    }
+
+    @Test
+    public void testRangerAccessClusterNameIsNotTakenFromTaskProperties() {
+        // A task or MV refresh runs in its own context: neither its stored properties nor the submitting
+        // session's pin may set ranger_access_cluster_name; other session properties still apply.
+        Task task = new Task("ranger-task");
+        task.setSource(Constants.TaskSource.INSERT);
+        task.setCatalogName("internal");
+        task.setDbName("db1");
+        task.setDefinition("INSERT INTO t SELECT 1");
+
+        ConnectContext submitter = new ConnectContext(null);
+        submitter.getSessionVariable().setRangerAccessClusterName("pinned");
+
+        Map<String, String> props = new HashMap<>();
+        String prefix = PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX;
+        props.put(prefix + SessionVariable.RANGER_ACCESS_CLUSTER_NAME, "from-task");
+        props.put(prefix + "RANGER_ACCESS_CLUSTER_NAME", "upper");
+        props.put(SessionVariable.RANGER_ACCESS_CLUSTER_NAME, "bare");
+        props.put(prefix + SessionVariable.QUERY_TIMEOUT, "77");
+
+        TaskRun run = new TaskRun();
+        run.setTask(task);
+        run.setConnectContext(submitter);
+        run.setProperties(props);
+        run.initStatus(UUID.randomUUID().toString(), System.currentTimeMillis());
+        try {
+            TaskRunContext trc = run.buildTaskRunContext();
+            assertEquals("", trc.getCtx().getSessionVariable().getRangerAccessClusterName());
+            assertEquals(77, trc.getCtx().getSessionVariable().getQueryTimeoutS());
+            assertTrue(trc.getProperties().keySet().stream()
+                    .noneMatch(k -> k.toLowerCase(Locale.ROOT).contains(SessionVariable.RANGER_ACCESS_CLUSTER_NAME)));
+        } finally {
+            ConnectContext.remove();
         }
     }
 }

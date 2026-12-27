@@ -175,6 +175,8 @@ Ranger クラスターを操作する権限がない場合や、この機能が�
 
    他の設定を変更する必要がある場合は、Apache Ranger の公式ドキュメントを参照してください。たとえば、`ranger.plugin.starrocks.policy.pollIntervalMs` を変更してポリシー変更の取得間隔を変更できます。
 
+   同じ StarRocks Service を共有する複数の StarRocks クラスタを区別するには、`ranger.plugin.starrocks.access.cluster.name` にこのクラスタの名前を設定します。アクセスリクエストにはこの名前が含まれるため、Ranger の監査ログに表示され、`accessed-from-cluster` などのポリシー条件でも照合できます。設定しない場合、リクエストには `starrocks` が含まれます。Hive Service を再利用する External Catalog では、`ranger-hive-security.xml` の同名のプロパティ `ranger.plugin.hive.access.cluster.name` を設定します。信頼できるゲートウェイは、セッション変数 `ranger_access_cluster_name` でそのセッションのクラスタ名を上書きできます（FE パラメータ `ranger_access_cluster_name_setters` を参照）。この値は `COM_RESET_CONNECTION` の後も保持されるため、接続プール内の接続はこの値を使い続けます。別の名前を使うには、ゲートウェイは新しい接続を開く必要があります。BE が FE を呼び出して結果を返す `information_schema` テーブルへのクエリは、セッション変数ではなく、プラグインに設定された名前でチェックされます。
+
    ```SQL
    vim ranger-starrocks-security.xml
 
