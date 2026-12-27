@@ -14,6 +14,9 @@
 
 #include "storage/lake/load_spill_pipeline_merge_iterator.h"
 
+#include <algorithm>
+
+#include "base/testutil/sync_point.h"
 #include "common/config_ingest_fwd.h"
 #include "compute_env/load_spill/load_chunk_spiller.h"
 #include "compute_env/spill/spiller.h"
@@ -22,15 +25,15 @@
 
 namespace starrocks {
 
-LoadSpillPipelineMergeIterator::LoadSpillPipelineMergeIterator(LoadChunkSpiller* spiller,
-                                                               lake::TabletWriter* parent_writer,
-                                                               std::atomic<bool>* quit_flag, bool final_round,
-                                                               bool op_aware)
+LoadSpillPipelineMergeIterator::LoadSpillPipelineMergeIterator(
+        LoadChunkSpiller* spiller, lake::TabletWriter* parent_writer, std::atomic<bool>* quit_flag, bool final_round,
+        bool op_aware, std::optional<lake::AdaptiveLoadSpillMerge> adaptive_merge)
         : _spiller(spiller),
           _parent_writer(parent_writer),
           _quit_flag(quit_flag),
           _final_round(final_round),
-          _op_aware(op_aware) {
+          _op_aware(op_aware),
+          _adaptive_merge(adaptive_merge) {
     SchemaPtr schema = _spiller->schema();
 
     // PERFORMANCE OPTIMIZATION: DUP_KEYS tables don't require sorting or aggregation
@@ -59,17 +62,30 @@ void LoadSpillPipelineMergeIterator::_next() {
     _status = _generate_next_task();
 }
 
+size_t LoadSpillPipelineMergeIterator::merge_target_bytes(
+        size_t spilled_bytes, const std::optional<lake::AdaptiveLoadSpillMerge>& adaptive_merge) {
+    const size_t max_bytes = config::load_spill_max_merge_bytes;
+    if (!adaptive_merge.has_value()) {
+        return max_bytes;
+    }
+    const size_t min_bytes = std::max<int64_t>(adaptive_merge->min_bytes, 1);
+    const size_t tasks = std::max(adaptive_merge->tasks, 1);
+    return std::clamp(spilled_bytes / tasks, std::min(min_bytes, max_bytes), max_bytes);
+}
+
 Status LoadSpillPipelineMergeIterator::_generate_next_task() {
     // Pull next batch of block groups from spiller and create merge task.
     // PARAMETERS EXPLAINED:
-    // - config::load_spill_max_merge_bytes: Max total bytes per task (load balancing)
+    // - target_bytes: Max total bytes per task (load balancing)
     // - config::load_spill_memory_usage_per_merge: Memory budget for merge operation
     // - true (sort): Whether to sort during merge (always true for correctness)
     // - _do_agg: Whether to perform aggregation (depends on table keys type)
     // - _final_round: Whether this merges to final tablet vs intermediate blocks
-    ASSIGN_OR_RETURN(auto batch, _spiller->generate_merge_input_batch(
-                                         config::load_spill_max_merge_bytes, config::load_spill_memory_usage_per_merge,
-                                         true /*sort*/, _do_agg, _final_round, _need_rssid_rowids));
+    size_t target_bytes = merge_target_bytes(_spiller->total_bytes(), _adaptive_merge);
+    TEST_SYNC_POINT_CALLBACK("LoadSpillPipelineMergeIterator::target_bytes", &target_bytes);
+    ASSIGN_OR_RETURN(auto batch,
+                     _spiller->generate_merge_input_batch(target_bytes, config::load_spill_memory_usage_per_merge,
+                                                          true /*sort*/, _do_agg, _final_round, _need_rssid_rowids));
 
     // nullptr merge_itr indicates no more block groups available - iteration complete
     if (batch.merge_itr != nullptr) {

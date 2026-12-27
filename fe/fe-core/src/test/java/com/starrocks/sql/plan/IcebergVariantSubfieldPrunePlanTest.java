@@ -25,7 +25,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
-public class IcebergVariantSubfieldPrunePlanTest extends ConnectorPlanTestBase {
+public class IcebergVariantSubfieldPrunePlanTest extends IcebergOnlyPlanTestBase {
     private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
 
     @Test

@@ -1,0 +1,67 @@
+-- name: test_agg_topn_runtime_filter_nulls_last
+CREATE TABLE t (k BIGINT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t SELECT CASE generate_series % 3 WHEN 0 THEN NULL ELSE generate_series % 3 END FROM TABLE(generate_series(1, 90000));
+-- result:
+-- !result
+INSERT INTO t SELECT generate_series FROM TABLE(generate_series(5, 100004));
+-- result:
+-- !result
+CREATE TABLE o (id BIGINT NOT NULL) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE i (p1 BIGINT) DUPLICATE KEY(p1) DISTRIBUTED BY HASH(p1) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO i SELECT generate_series FROM TABLE(generate_series(1, 100000));
+-- result:
+-- !result
+INSERT INTO o SELECT CASE generate_series % 3 WHEN 0 THEN 300000 ELSE generate_series % 3 END FROM TABLE(generate_series(1, 90000));
+-- result:
+-- !result
+INSERT INTO o SELECT generate_series FROM TABLE(generate_series(300001, 400000));
+-- result:
+-- !result
+set new_planner_agg_stage = 2;
+-- result:
+-- !result
+set pipeline_dop = 1;
+-- result:
+-- !result
+SELECT k, count(*) FROM t GROUP BY k ORDER BY k NULLS LAST LIMIT 3;
+-- result:
+1	30000
+2	30000
+5	1
+-- !result
+SELECT k, count(*) FROM t GROUP BY k ORDER BY k NULLS FIRST LIMIT 3;
+-- result:
+None	30000
+1	30000
+2	30000
+-- !result
+SELECT k, count(*) FROM t GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 3;
+-- result:
+100004	1
+100003	1
+100002	1
+-- !result
+SELECT i.p1, count(*) FROM o LEFT JOIN [broadcast] i ON o.id = i.p1 GROUP BY i.p1 ORDER BY i.p1 NULLS LAST LIMIT 3;
+-- result:
+1	30000
+2	30000
+None	130000
+-- !result
+SELECT [k], count(*) FROM t WHERE k IS NOT NULL GROUP BY [k] ORDER BY [k] LIMIT 3;
+-- result:
+[1]	30000
+[2]	30000
+[5]	1
+-- !result
+SELECT row(k), count(*) FROM t WHERE k IS NOT NULL GROUP BY row(k) ORDER BY row(k) DESC LIMIT 3;
+-- result:
+{"col1":100004}	1
+{"col1":100003}	1
+{"col1":100002}	1
+-- !result

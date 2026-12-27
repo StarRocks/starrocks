@@ -87,6 +87,16 @@ Usage: $0 <options>
      --with-arm-pmull               build ARM64 Backend with PMULL instructions
      -j                             build parallel
 
+  Suite grouping (starrocks_test and starrocks_dw_test):
+    CI uses one group per worker from GTEST_PARALLEL_OPTIONS by default.
+    Local runs execute the binary directly unless GTEST_PARALLEL_OPTIONS is nonempty
+    or grouping is requested with STARROCKS_TEST_LANES or STARROCKS_DW_TEST_LANES.
+    Use auto or a positive group count, or off to run that binary directly even in CI.
+    GTEST_PARALLEL_OPTIONS='-w 18' $0 --module starrocks_test
+    Use a fixed lane count to reproduce the same grouping with fewer workers.
+    STARROCKS_DW_TEST_LANES=18 GTEST_PARALLEL_OPTIONS='-w 1 --lane 3' $0 --module starrocks_dw_test
+    Use the same build and filter when replaying a lane. Lane numbers start at 1.
+
   Eg.
     $0                              run all unit tests
     $0 --test CompactionUtilsTest   run compaction test
@@ -533,18 +543,52 @@ cp -r ${STARROCKS_HOME}/be/test/util/test_data ${STARROCKS_TEST_BINARY_DIR}/util
 echo "[INFO] gtest_filter: $TEST_NAME"
 
 run_test_module() {
-    TARGET=$1
-    # run cases in gunit test in parallel if has gtest-parallel script.
-    # reference: https://github.com/google/gtest-parallel
+    local TARGET=$1
     if [[ $TEST_MODULE == '.*'  || $TEST_MODULE == $TARGET ]]; then
         echo "Run test: ${STARROCKS_TEST_BINARY_DIR}/$TARGET"
         if [ ${DRY_RUN} -eq 0 ]; then
-            if [ -x "${GTEST_PARALLEL}" ]; then
-                ${GTEST_PARALLEL} ${STARROCKS_TEST_BINARY_DIR}/$TARGET \
-                    --gtest_filter=${TEST_NAME} \
-                    --serialize_test_cases ${GTEST_PARALLEL_OPTIONS}
+            local lanes
+            case "$TARGET" in
+                starrocks_test) lanes=${STARROCKS_TEST_LANES:-} ;;
+                starrocks_dw_test) lanes=${STARROCKS_DW_TEST_LANES:-} ;;
+                *) lanes=off ;;
+            esac
+            # The elastic BE UT container exports its report path even when CI is not forwarded.
+            if [[ -z $lanes && ( ${CI:-} == true || ${CI:-} == 1 || -n ${OSS_UT_REPORT_PATH:-} ||
+                    -n ${GTEST_PARALLEL_OPTIONS:-} ) ]]; then
+                lanes=auto
+            fi
+            if [[ -n $lanes && $lanes != off ]]; then
+                if [[ -n ${GTEST_OPTIONS:-} ]]; then
+                    echo "$TARGET lanes do not support GTEST_OPTIONS" >&2
+                    return 2
+                fi
+                if [[ ${GTEST_PARALLEL_OPTIONS:-} == *$'\n'* || ${GTEST_PARALLEL_OPTIONS:-} == *$'\r'* ]]; then
+                    echo "$TARGET lane options must be a single line" >&2
+                    return 2
+                fi
+                local -a lane_options=()
+                read -r -a lane_options <<< "${GTEST_PARALLEL_OPTIONS:-}"
+                local option
+                for option in "${lane_options[@]}"; do
+                    case "$option" in
+                        --lane|--lane=*)
+                            if [[ $TEST_MODULE != "$TARGET" ]]; then
+                                echo "Use --module to replay a lane for one binary" >&2
+                                return 2
+                            fi
+                            ;;
+                        --gtest_filter|--gtest_filter=*|--lanes|--lanes=*)
+                            echo "Set the filter and lane count through run-be-ut.sh" >&2
+                            return 2
+                            ;;
+                    esac
+                done
+                python3 "${STARROCKS_HOME}/build-support/run_dw_lanes.py" \
+                    "${STARROCKS_TEST_BINARY_DIR}/$TARGET" "--gtest_filter=$TEST_NAME" \
+                    --lanes "$lanes" "${lane_options[@]}"
             else
-                ${STARROCKS_TEST_BINARY_DIR}/$TARGET $GTEST_OPTIONS --gtest_filter=${TEST_NAME}
+                "${STARROCKS_TEST_BINARY_DIR}/$TARGET" $GTEST_OPTIONS "--gtest_filter=$TEST_NAME"
             fi
         fi
     fi

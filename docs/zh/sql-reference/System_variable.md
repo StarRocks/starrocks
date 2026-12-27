@@ -430,6 +430,13 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * 类型：Int
 * 引入版本：v2.5
 
+### connector_scan_use_query_mem_ratio
+
+* 描述：外表查询时 Scan 算子最多可以使用的内存占查询内存上限的比例。I/O 任务在读取文件之前，会按照估算的内存用量预留内存。如果预留失败，该 I/O 任务会等待其他 I/O 任务释放内存。对于 Parquet、ORC 的 Native Reader 以及 Paimon 的 Native Reader，无论变量 `enable_connector_adaptive_io_tasks` 是否开启，该限制都生效。对于其他 Reader，仅在该变量为 `true` 时生效。设置为 `0` 表示关闭该检查，此时 I/O 任务的并发数按照整个查询的内存上限计算。
+* 默认值：0.3
+* 类型：Double
+* 引入版本：v2.5
+
 ### connector_sink_compression_codec
 
 * 描述：用于指定写入 Hive 表或 Iceberg 表时以及使用 Files() 导出数据时的压缩算法。有效值：`uncompressed`、`snappy`、`lz4`、`zstd`、`gzip`。该参数只在以下情况生效：

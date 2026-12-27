@@ -14,13 +14,12 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.common.FeConstants;
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.sql.analyzer.CyclicViewException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-
-import java.io.File;
 
 /**
  * Verifies that a cycle through Iceberg connector views (cyc_a -> cyc_b -> cyc_a) is detected and
@@ -31,13 +30,12 @@ import java.io.File;
  * twice and the guard would never fire. The fix keys connector views by their stable, fully
  * qualified name; this test would StackOverflow without it.
  */
-public class IcebergCyclicViewTest extends ConnectorPlanTestBase {
-    @TempDir
-    public static File temp;
-
+public class IcebergCyclicViewTest extends PlanTestBase {
     @BeforeAll
     public static void beforeClass() throws Exception {
-        ConnectorPlanTestBase.doInit(newFolder(temp, "junit").toURI().toString());
+        PlanTestBase.beforeClass();
+        FeConstants.runningUnitTest = true;
+        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
     }
 
     @Test

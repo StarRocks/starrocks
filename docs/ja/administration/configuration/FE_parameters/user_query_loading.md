@@ -335,6 +335,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：スケジューラースレッドがクエリトリガーバックグラウンドタスクをスケジュールする間隔。この項目は v3.4.0 で導入された `connector_table_query_trigger_analyze_schedule_interval` を置き換えるものです。ここで、バックグラウンドタスクとは v3.4 の `ANALYZE` タスクと、v3.4 以降の低カーディナリティ列の辞書収集タスクを指します。
 - 導入時期：v3.4.2
 
+### `enable_connector_query_trigger_extend_sample`
+
+- デフォルト：true
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：クエリトリガーの `ANALYZE` タスクが、サンプリング収集される外部テーブル（パーティション数が `statistic_sample_collect_partition_size` を超えるテーブル）の列統計情報を段階的に補完するかどうか。有効にすると、各タスクは統計情報がまだないパーティションを最大 `statistic_sample_collect_partition_size` 個収集し、収集済みパーティションの統計情報は保持します。これは、すべてのパーティション、または `connector_table_query_trigger_max_sample_partitions` 個のパーティションがカバーされるまで続きます。統計情報の経過時間が `connector_table_query_trigger_analyze_small_table_interval` または `connector_table_query_trigger_analyze_large_table_interval` に達すると、収集後に変更されたパーティションを優先して更新します。無効にすると、テーブルは一度だけサンプリングされ、その後は上記の間隔でのみ再サンプリングされます。
+- 導入時期：-
+
+### `connector_table_query_trigger_max_sample_partitions`
+
+- デフォルト：3000
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：クエリトリガーの `ANALYZE` タスクがパーティションを追加していくことでカバーする、サンプリング収集される外部テーブルのパーティションの最大数。残りのパーティションの統計情報は、収集済みのパーティションから推定されます。0 以下の値は無制限を示します。`enable_connector_query_trigger_extend_sample` が `true` の場合にのみ有効です。
+- 導入時期：-
+
 ### `enable_connector_query_trigger_histogram`
 
 - デフォルト：false
@@ -683,6 +701,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
   **同期動作:**
   
   - DML ステートメント (INSERT INTO/INSERT OVERWRITE) の場合: テーブルロックを使用した同期モード。ロード操作は統計収集が完了するまで待機します (最大 `semi_sync_collect_statistic_await_seconds` まで)。
+  - 統計情報を既に持つマテリアライズドビューの増分リフレッシュの場合: テーブルロックを使用した非同期モード。統計収集はバックグラウンドで実行され、リフレッシュをブロックしません。その他のマテリアライズドビューのリフレッシュは、DML ステートメントと同様に待機します。
   - ストリームロードとブローカーロードの場合: ロックなしの非同期モード。統計収集はバックグラウンドで実行され、ロード操作をブロックしません。
   
   :::note
@@ -1151,7 +1170,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：Seconds
 - 変更可能：Yes
-- 説明：DML 操作 (INSERT INTO および INSERT OVERWRITE ステートメント) 中の半同期統計収集の最大待機時間。ストリームロードおよびブローカーロードは非同期モードを使用するため、この設定の影響を受けません。統計収集時間がこの値を超えると、ロード操作は収集完了を待たずに続行します。この設定は `enable_statistic_collect_on_first_load` と連携して機能します。
+- 説明：DML 操作 (INSERT INTO および INSERT OVERWRITE ステートメント) 中の半同期統計収集の最大待機時間。ストリームロード、ブローカーロード、および統計情報を既に持つマテリアライズドビューの増分リフレッシュは非同期モードを使用するため、この設定の影響を受けません。統計収集時間がこの値を超えると、ロード操作は収集完了を待たずに続行します。この設定は `enable_statistic_collect_on_first_load` と連携して機能します。
 - 導入時期：v3.1
 
 ### `slow_query_analyze_threshold`

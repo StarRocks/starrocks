@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.optimizer.rule.transformation;
 
+import com.fasterxml.jackson.core.io.NumberInput;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.common.VectorIndexParams;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -23,6 +24,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.FloatType;
+import com.starrocks.type.Type;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -80,8 +82,11 @@ public final class VectorPlanRewriteUtils {
                 && child.getType().isStringType();
     }
 
-    /** Parse {@code "[f1, f2, ..., fN]"} into N decimal-string tokens appended to {@code out}. */
-    public static void parseStringAsFloatList(String literal, List<String> out) {
+    /**
+     * Parse vector elements as the BE casts them: straight to float for ARRAY<FLOAT>, or through
+     * double for ARRAY<DOUBLE>. Append float32 decimal strings for the native vector plan.
+     */
+    public static void parseStringAsFloatList(String literal, Type elementType, List<String> out) {
         if (literal == null) {
             throw new SemanticException("Vector array literal cannot be null");
         }
@@ -110,19 +115,21 @@ public final class VectorPlanRewriteUtils {
             if (tok.isEmpty()) {
                 throw new SemanticException("Empty element in vector array literal: " + literal);
             }
-            double parsed;
+            float parsed;
             try {
-                parsed = Double.parseDouble(tok);
+                // Avoid the JDK parser's BigInteger slow path for long client decimal literals.
+                parsed = elementType.isDouble()
+                        ? (float) NumberInput.parseDouble(tok, true) : NumberInput.parseFloat(tok, true);
             } catch (NumberFormatException e) {
                 throw new SemanticException("Invalid float in vector array literal: '" + tok + "'");
             }
             // BE cast_expr rejects NaN/Inf when casting string to float; mirror that here so
             // `CAST(? AS ARRAY<FLOAT>)` has identical semantics regardless of whether the
             // rewrite rule fires (cf. be/src/exprs/cast_expr.cpp string -> float).
-            if (!Double.isFinite(parsed)) {
+            if (!Float.isFinite(parsed)) {
                 throw new SemanticException("Non-finite float in vector array literal: '" + tok + "'");
             }
-            out.add(tok);
+            out.add(Float.toString(parsed));
             if (i < n && body.charAt(i) == ',') {
                 i++;
                 expectAnother = true;
@@ -145,7 +152,7 @@ public final class VectorPlanRewriteUtils {
             ConstantOperator stringConst = (ConstantOperator) literal.getChild(0);
             List<String> tokens = new ArrayList<>();
             try {
-                parseStringAsFloatList(String.valueOf(stringConst.getValue()), tokens);
+                parseStringAsFloatList(String.valueOf(stringConst.getValue()), targetType.getItemType(), tokens);
             } catch (SemanticException e) {
                 return null;
             }
@@ -154,15 +161,7 @@ public final class VectorPlanRewriteUtils {
             }
             List<Float> vector = new ArrayList<>(tokens.size());
             for (String token : tokens) {
-                double parsed = Double.parseDouble(token);
-                if (!Double.isFinite(parsed) || Math.abs(parsed) > Float.MAX_VALUE) {
-                    return null;
-                }
-                float f32 = (float) parsed;
-                if (!Float.isFinite(f32)) {
-                    return null;
-                }
-                vector.add(f32);
+                vector.add(Float.parseFloat(token));
             }
             return vector;
         }

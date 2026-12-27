@@ -91,6 +91,11 @@ public class Statistics {
     // here.
     private final double outputRowCountBeforePredicate;
 
+    // The columns each scan below outputs, and the rows it outputs. However many times joins repeat those rows, the
+    // columns of one scan never take more distinct combinations than the scan has rows, which bounds a GROUP BY on
+    // several of them. Never null; empty above operators that do not keep it (UNION, CTE consumers).
+    private final Map<ColumnRefSet, Double> scanOutputRows;
+
     /**
      * An NDV read for the table version scanned, and when it was computed (epoch millis): {@link #EXACT} when it
      * counts the very rows scanned (identity partition values of the counted files), so it is never older than
@@ -128,6 +133,7 @@ public class Statistics {
         this.versionDistinctValues = Collections.unmodifiableMap(builder.versionDistinctValues);
         this.subfieldStatistics = builder.subfieldStatistics;
         this.outputRowCountBeforePredicate = builder.outputRowCountBeforePredicate;
+        this.scanOutputRows = Collections.unmodifiableMap(builder.scanOutputRows);
     }
 
     private Statistics(double outputRowCount,
@@ -141,7 +147,8 @@ public class Statistics {
                        Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats,
                        Map<ColumnRefOperator, VersionNdv> versionDistinctValues,
                        Map<SubfieldOperator, ColumnStatistic> subfieldStatistics,
-                       double outputRowCountBeforePredicate) {
+                       double outputRowCountBeforePredicate,
+                       Map<ColumnRefSet, Double> scanOutputRows) {
         this.outputRowCount = outputRowCount;
         this.columnStatistics = Collections.unmodifiableMap(columnStatistics);
         this.tableRowCountMayInaccurate = tableRowCountMayInaccurate;
@@ -154,6 +161,7 @@ public class Statistics {
         this.versionDistinctValues = versionDistinctValues;
         this.subfieldStatistics = subfieldStatistics;
         this.outputRowCountBeforePredicate = outputRowCountBeforePredicate;
+        this.scanOutputRows = scanOutputRows;
     }
 
     public double getOutputRowCount() {
@@ -167,7 +175,11 @@ public class Statistics {
         }
         return new Statistics(clamped, columnStatistics, tableRowCountMayInaccurate, shadowColumns, statsSource,
                 appliedConjuncts, estimatedConjuncts, rowCountGranularity, multiColumnCombinedStats,
-                versionDistinctValues, subfieldStatistics, outputRowCountBeforePredicate);
+                versionDistinctValues, subfieldStatistics, outputRowCountBeforePredicate, scanOutputRows);
+    }
+
+    public Map<ColumnRefSet, Double> getScanOutputRows() {
+        return scanOutputRows;
     }
 
     public double getOutputSize(ColumnRefSet outputColumns) {
@@ -377,7 +389,8 @@ public class Statistics {
                 other.multiColumnCombinedStats,
                 other.versionDistinctValues,
                 other.subfieldStatistics,
-                other.outputRowCountBeforePredicate);
+                other.outputRowCountBeforePredicate,
+                other.scanOutputRows);
     }
 
     public static Builder builder() {
@@ -399,7 +412,7 @@ public class Statistics {
         private Map<ColumnRefOperator, VersionNdv> versionDistinctValues = Map.of();
         private Map<SubfieldOperator, ColumnStatistic> subfieldStatistics = Map.of();
         private double outputRowCountBeforePredicate = NaN;
-
+        private final Map<ColumnRefSet, Double> scanOutputRows;
 
         public Builder() {
             this(NaN, new HashMap<>(), false);
@@ -413,7 +426,8 @@ public class Statistics {
                         Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats,
                         Map<ColumnRefOperator, VersionNdv> versionDistinctValues,
                         Map<SubfieldOperator, ColumnStatistic> subfieldStatistics,
-                        double outputRowCountBeforePredicate) {
+                        double outputRowCountBeforePredicate,
+                        Map<ColumnRefSet, Double> scanOutputRows) {
             this.outputRowCount = outputRowCount;
             this.columnStatistics = new HashMap<>(columnStatistics);
             this.tableRowCountMayInaccurate = tableRowCountMayInaccurate;
@@ -427,13 +441,14 @@ public class Statistics {
             this.versionDistinctValues = versionDistinctValues;
             this.subfieldStatistics = subfieldStatistics;
             this.outputRowCountBeforePredicate = outputRowCountBeforePredicate;
+            this.scanOutputRows = new HashMap<>(scanOutputRows);
         }
 
         private Builder(double outputRowCount, Map<ColumnRefOperator, ColumnStatistic> columnStatistics,
                         boolean tableRowCountMayInaccurate) {
             this(outputRowCount, columnStatistics, tableRowCountMayInaccurate, Lists.newArrayList(),
                     StatsSource.NONE, null, List.of(), RowCountGranularity.TABLE, new HashMap<>(), Map.of(), Map.of(),
-                    NaN);
+                    NaN, Map.of());
         }
 
         public Builder setOutputRowCount(double outputRowCount) {
@@ -523,6 +538,11 @@ public class Statistics {
         /** The scan's row count before its predicate; see {@link #getOutputRowCountBeforePredicate}. */
         public Builder setOutputRowCountBeforePredicate(double outputRowCountBeforePredicate) {
             this.outputRowCountBeforePredicate = outputRowCountBeforePredicate;
+            return this;
+        }
+
+        public Builder addScanOutputRows(Map<ColumnRefSet, Double> scanOutputRows) {
+            this.scanOutputRows.putAll(scanOutputRows);
             return this;
         }
 

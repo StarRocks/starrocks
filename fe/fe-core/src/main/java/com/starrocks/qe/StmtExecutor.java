@@ -366,6 +366,8 @@ public class StmtExecutor {
     private final ConnectContext context;
     private final MysqlSerializer serializer;
     private final OriginStatement originStmt;
+    // originStmt with its credentials redacted, computed on first use; the same string when it has none
+    private String redactedOriginStmt;
     private StatementBase parsedStmt;
     private RuntimeProfile profile;
     private volatile Coordinator coord = null;
@@ -4511,11 +4513,10 @@ public class StmtExecutor {
 
     @VisibleForTesting
     String getRedactedOriginStmtInString() {
-        String sql = getOriginStmtInString();
-        if (!SqlCredentialRedactor.mayNeedCredentialRedaction(sql)) {
-            return sql;
+        if (redactedOriginStmt == null) {
+            redactedOriginStmt = SqlCredentialRedactor.redact(getOriginStmtInString());
         }
-        return SqlCredentialRedactor.redact(sql);
+        return redactedOriginStmt;
     }
 
     public Pair<List<TResultBatch>, Status> executeStmtWithExecPlan(ConnectContext context, ExecPlan plan) {
