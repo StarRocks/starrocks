@@ -233,6 +233,18 @@ Status DataStreamRecvr::get_next_for_pipeline(ChunkPtr* chunk, std::atomic<bool>
     return Status::OK();
 }
 
+#ifdef BE_TEST
+size_t DataStreamRecvr::num_buffered_bytes_for_test() const {
+    return _num_buffered_bytes.load();
+}
+
+RuntimeProfile::HighWaterMarkCounter* DataStreamRecvr::peak_buffer_mem_counter_for_test(int32_t driver_sequence) {
+    DCHECK_GE(driver_sequence, 0);
+    DCHECK_LT(driver_sequence, _metrics.size());
+    return _metrics[driver_sequence].peak_buffer_mem_bytes;
+}
+#endif
+
 bool DataStreamRecvr::is_data_ready() {
     if (_chunks_merger) {
         return _chunks_merger->is_data_ready();
