@@ -82,11 +82,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalKuduScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalMetadataScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
-<<<<<<< HEAD
-=======
 import com.starrocks.sql.optimizer.operator.logical.LogicalRepeatOperator;
-import com.starrocks.sql.optimizer.operator.logical.LogicalStarRocksScanOperator;
->>>>>>> cd491768231... [Enhancement][RB-3123] Bound GROUP BY and IS NULL estimates by scan statistics (#75548)
 import com.starrocks.sql.optimizer.operator.logical.LogicalUnionOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalValuesOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalWindowOperator;
@@ -331,18 +327,33 @@ public class StatisticsCalculatorTest {
     // A connector without a row count reports the default one, which must not cap a GROUP BY above a join
     @Test
     public void testNoScanOutputRowsForDefaultRowCount() throws Exception {
-        Assertions.assertTrue(scanOutputRows(Config.default_statistics_output_row_count).isEmpty());
-        Assertions.assertEquals(List.of(100.0), List.copyOf(scanOutputRows(100).values()));
+        ColumnRefOperator ref = columnRefFactory.create("a", IntegerType.INT, true);
+        JDBCTable defaultTable = jdbcTable("t_default");
+        JDBCTable smallTable = jdbcTable("t_small");
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
+                                                 Map<ColumnRefOperator, Column> columns, List<PartitionKey> partitionKeys,
+                                                 ScalarOperator predicate) {
+                long rows = "t_default".equals(table.getName()) ? Config.default_statistics_output_row_count : 100;
+                return Statistics.builder().setOutputRowCount(rows)
+                        .addColumnStatistic(ref, ColumnStatistic.unknown()).build();
+            }
+        };
+        new MockUp<StatisticsCalcUtils>() {
+            @Mock
+            public Statistics.Builder estimateScanColumns(Table table,
+                                                          Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
+                                                          OptimizerContext ctx) {
+                return Statistics.builder();
+            }
+        };
+        Assertions.assertTrue(scanOutputRows(defaultTable, ref).isEmpty());
+        Assertions.assertEquals(List.of(100.0), List.copyOf(scanOutputRows(smallTable, ref).values()));
     }
 
-    private Map<ColumnRefSet, Double> scanOutputRows(long tableRows) throws Exception {
-        ColumnRefOperator ref = columnRefFactory.create("a", IntegerType.INT, true);
+    private Map<ColumnRefSet, Double> scanOutputRows(JDBCTable table, ColumnRefOperator ref) {
         Column column = new Column("a", IntegerType.INT);
-        JDBCTable table = new JDBCTable(1, "t", List.of(column), Map.of("user", "user", "password", "password",
-                "jdbc_uri", "jdbc:mysql://localhost:3306/db", "driver_url", "driver_url", "checksum", "checksum",
-                "driver_class", "driver_class"));
-        table.setPushDownStatistics(Statistics.builder().setOutputRowCount(tableRows)
-                .addColumnStatistic(ref, ColumnStatistic.unknown()).build());
         LogicalJDBCScanOperator scan = new LogicalJDBCScanOperator(table, Map.of(ref, column), Map.of(column, ref),
                 Operator.DEFAULT_LIMIT, null, null);
         GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
@@ -350,6 +361,13 @@ public class StatisticsCalculatorTest {
         ExpressionContext expressionContext = new ExpressionContext(groupExpression);
         new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
         return expressionContext.getStatistics().getScanOutputRows();
+    }
+
+    private static JDBCTable jdbcTable(String name) throws Exception {
+        Column column = new Column("a", IntegerType.INT);
+        return new JDBCTable(1, name, List.of(column), Map.of("user", "user", "password", "password",
+                "jdbc_uri", "jdbc:mysql://localhost:3306/db", "driver_url", "driver_url", "checksum", "checksum",
+                "driver_class", "driver_class"));
     }
 
     private static double groupByRows(Statistics input, ColumnRefOperator... groupBys) {
