@@ -79,6 +79,15 @@ public class GlobalLateMaterializationIcebergTest extends PlanTestBase {
     }
 
     @Test
+    public void testFileConstantColumnIsNotDeferred() throws Exception {
+        // The FE sends _file with a scan range only when the scan outputs it, so a lookup cannot fetch it.
+        String plan = getFragmentPlan("select _file, data, date from iceberg0.unpartitioned_db.t0 order by id limit 10");
+        assertContains(plan, ":FETCH");
+        assertContains(plan, "=> data");
+        assertNotContains(plan, "=> _file");
+    }
+
+    @Test
     public void testProjection() throws Exception {
         String sql;
         String plan;
