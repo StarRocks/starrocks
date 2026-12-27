@@ -74,13 +74,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-<<<<<<< HEAD
-=======
-import java.util.Comparator;
-import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
->>>>>>> 6ef6317 ([BugFix] Fix unsigned prepared statement parameters, a BE shutdown crash and two other small bugs (#88411))
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -121,7 +115,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     protected List<String> partitionNames;
     private final List<String> sqlBuffer = Lists.newArrayList();
     private final List<List<Expr>> rowsBuffer = Lists.newArrayList();
-    // Where a buffered row keeps the stored partition and column name (see collectStatisticSync).
+    // Where a buffered row keeps the partition and column name (see collectStatisticSync).
     private static final int ROW_PARTITION_NAME_INDEX = 1;
     private static final int ROW_COLUMN_NAME_INDEX = 2;
     // Per-partition total row count from connector metadata (Iceberg PARTITIONS table), used to extrapolate a
@@ -548,10 +542,9 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         }
         Map<String, Set<Long>> result = Maps.newHashMap();
         collectedPartitionsByColumn.forEach((column, partitions) -> {
-            Set<String> lost = unwritten.getOrDefault(StatisticUtils.toStoredExternalColumnName(column),
-                    Collections.emptySet());
+            Set<String> lost = unwritten.getOrDefault(column, Collections.emptySet());
             result.put(column, hashPartitionNames(lost.isEmpty() ? partitions : partitions.stream()
-                    .filter(p -> !lost.contains(StatisticUtils.toStoredPartitionName(p))).collect(Collectors.toList())));
+                    .filter(p -> !lost.contains(p)).collect(Collectors.toList())));
         });
         return result;
     }

@@ -118,13 +118,6 @@ public class PlannerMetaLocker implements AutoCloseable {
     private record WalkedView(TableName name, View view, String inlineViewDef, long sqlMode) {
     }
 
-<<<<<<< HEAD
-=======
-    /** A dict_mapping dictionary table, as it resolved for the lock set; null if it did not. */
-    private record WalkedDict(TableName name, Table table) {
-    }
-
->>>>>>> 6ef6317 ([BugFix] Fix unsigned prepared statement parameters, a BE shutdown crash and two other small bugs (#88411))
     /** A [_SYNC_MV_] relation, with the ids of the tables its index name resolved to for the lock set. */
     private record WalkedSyncMV(TableName indexName, Set<Long> baseTableIds) {
     }
@@ -206,19 +199,6 @@ public class PlannerMetaLocker implements AutoCloseable {
                         ErrorType.INTERNAL_ERROR);
             }
         }
-<<<<<<< HEAD
-=======
-        // The analyzer looks a dict_mapping dictionary up by name again, under the lock: a table dropped and
-        // recreated, or first created, under that name between the walk and this lock would be read without it.
-        for (WalkedDict walked : walkedDicts) {
-            Pair<Database, Table> current = resolveTable(session, walked.name());
-            if ((current == null ? null : current.second) != walked.table()) {
-                unlock();
-                throw new StarRocksPlannerException(String.format("Dictionary table %s was changed while the "
-                        + "statement was being planned, please retry", walked.name()), ErrorType.INTERNAL_ERROR);
-            }
-        }
->>>>>>> 6ef6317 ([BugFix] Fix unsigned prepared statement parameters, a BE shutdown crash and two other small bugs (#88411))
     }
 
     /**
@@ -889,58 +869,6 @@ public class PlannerMetaLocker implements AutoCloseable {
             }
         }
 
-<<<<<<< HEAD
-=======
-        /**
-         * dict_mapping names its dictionary table in a string literal, which the analyzer resolves and reads (the
-         * versions of all its partitions) under the lock: lock it too. The analyzer always looks it up in the
-         * internal catalog, the database defaulting to the session's. It is a lock dependency only: the database
-         * the statement reads, used to classify it into a resource group, does not change.
-         */
-        @Override
-        public Void visitDictQueryExpr(DictQueryExpr node, Void context) {
-            List<Expr> params = node.getParams() == null ? List.of() : node.getParams().exprs();
-            if (!params.isEmpty() && params.get(0) instanceof StringLiteral literal) {
-                String[] parts = literal.getStringValue().split("\\.");
-                TableName name = null;
-                if (parts.length == 1) {
-                    name = new TableName(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, null, parts[0]);
-                } else if (parts.length == 2) {
-                    name = new TableName(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, parts[0], parts[1]);
-                }
-                if (name != null) {
-                    Pair<Database, Table> dict = resolveTable(session, name);
-                    put(dict, false);
-                    walkedDicts.add(new WalkedDict(name, dict == null ? null : dict.second));
-                }
-            }
-            return visitExpression(node, context);
-        }
-
-        /**
-         * The analyzer analyzes the generated-column expressions of a table it scans or writes, and one may call
-         * dict_mapping: walk them for the tables they read. Their names resolve as the analyzer resolves them.
-         */
-        private void visitGeneratedColumns(Pair<Database, Table> dbAndTable) {
-            if (dbAndTable == null || !(dbAndTable.second instanceof OlapTable table) || !table.hasGeneratedColumn()) {
-                return;
-            }
-            visitGeneratedColumns(table.getBaseSchema());
-        }
-
-        private void visitGeneratedColumns(List<Column> columns) {
-            // Only the dictionary names, string literals, matter here: walk the stored expressions as they are. No lock
-            // is held, and getGeneratedColumnExpr would write the current column names into the table's own copy. Do
-            // not lock the table instead: this walk has no wait bound, and may run with other tables locked.
-            for (Column column : columns) {
-                Expr expr = column.getStoredGeneratedColumnExpr();
-                if (expr != null) {
-                    visitOutsideTheStatement(false, () -> visit(expr));
-                }
-            }
-        }
-
->>>>>>> 6ef6317 ([BugFix] Fix unsigned prepared statement parameters, a BE shutdown crash and two other small bugs (#88411))
         @Override
         public Void visitView(ViewRelation node, Void context) {
             Pair<Database, Table> dbAndTable = resolveTable(session, node.getName());
