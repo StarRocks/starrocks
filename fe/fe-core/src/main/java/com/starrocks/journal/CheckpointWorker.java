@@ -33,10 +33,21 @@ import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
 
 import java.io.IOException;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 public abstract class CheckpointWorker extends FrontendDaemon {
     public static final Logger LOG = LogManager.getLogger(CheckpointWorker.class);
+
+    // A checkpoint builds a second copy of the metadata in this JVM. So that the copy of the GlobalStateMgr and the
+    // copy of the StarMgr are not in memory together, a node does one kind of checkpoint at a time. BUSY_WORKERS
+    // holds the workers that hold the node, each from the time it accepts a checkpoint until it has none left,
+    // running or pending; empty if the node is free. A checkpoint that the leader sends with ignoreNodeBusy is
+    // accepted as it was before this limit existed, so both workers can hold the node, and it is free again when
+    // both are done. Guarded by BUSY_LOCK.
+    private static final Object BUSY_LOCK = new Object();
+    private static final Set<CheckpointWorker> BUSY_WORKERS = new HashSet<>();
 
     protected final Journal journal;
 
@@ -55,8 +66,15 @@ public abstract class CheckpointWorker extends FrontendDaemon {
     abstract CheckpointController getCheckpointController();
     abstract boolean isBelongToGlobalStateMgr();
 
-    public void setNextCheckpoint(long epoch, long journalId,
-                                  boolean needClusterSnapshotInfo) throws CheckpointException {
+    /**
+     * Takes a checkpoint to do. A later one replaces a pending one of this worker.
+     *
+     * @param ignoreNodeBusy take the checkpoint even if the other kind of checkpoint holds this node
+     * @throws CheckpointException if the request is invalid, or, with {@link CheckpointException#isNodeBusy()}
+     *                             set, if the other kind of checkpoint holds this node
+     */
+    public void setNextCheckpoint(long epoch, long journalId, boolean needClusterSnapshotInfo,
+                                  boolean ignoreNodeBusy) throws CheckpointException {
         if (servingGlobalState == null) {
             throw new CheckpointException("worker not initialize");
         }
@@ -69,9 +87,34 @@ public abstract class CheckpointWorker extends FrontendDaemon {
                     journalId, journal.getMaxJournalId()));
         }
 
-        nextPoint.set(new NextPoint(epoch, journalId, needClusterSnapshotInfo));
+        synchronized (BUSY_LOCK) {
+            for (CheckpointWorker worker : BUSY_WORKERS) {
+                if (worker == this) {
+                    continue;
+                }
+                if (!ignoreNodeBusy) {
+                    throw new CheckpointException(
+                            String.format("%s has a checkpoint running or pending on this node", worker.getName()),
+                            true);
+                }
+                LOG.info("take the checkpoint although {} has a checkpoint running or pending on this node",
+                        worker.getName());
+            }
+            BUSY_WORKERS.add(this);
+            nextPoint.set(new NextPoint(epoch, journalId, needClusterSnapshotInfo));
+        }
         LOG.info("set next point to epoch:{}, journalId:{}, need cluster snapshot info:{} ",
                  epoch, journalId, needClusterSnapshotInfo);
+    }
+
+    // This worker no longer holds the node once it is done with a checkpoint, unless a later one is already pending
+    // for it.
+    private void releaseNode() {
+        synchronized (BUSY_LOCK) {
+            if (nextPoint.get() == null) {
+                BUSY_WORKERS.remove(this);
+            }
+        }
     }
 
     @Override
@@ -83,7 +126,13 @@ public abstract class CheckpointWorker extends FrontendDaemon {
             return;
         }
 
-        createImage(np);
+        try {
+            createImage(np);
+        } finally {
+            // finishCheckpoint has freed the node on the exits that report to the leader. This covers the ones
+            // that do not, such as an Error thrown by doCheckpoint.
+            releaseNode();
+        }
     }
 
     protected void init() {
@@ -136,6 +185,10 @@ public abstract class CheckpointWorker extends FrontendDaemon {
     }
 
     private void finishCheckpoint(long epoch, long journalId, boolean isSuccess, String message) {
+        // Free the node before reporting: the leader may send the other kind of checkpoint as soon as it hears of
+        // the result, and the report itself can block on the RPC.
+        releaseNode();
+
         if (epoch != servingGlobalState.getEpoch()) {
             LOG.warn("epoch outdated, do not finish checkpoint");
             return;
