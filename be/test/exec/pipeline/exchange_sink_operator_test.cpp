@@ -488,6 +488,9 @@ TEST_F(ExchangeSinkOperatorTest, shared_attachment_is_released_once_by_physical_
     EXPECT_EQ(process_before + kPhysicalBytes, process->consumption());
 
     buffer->cancel_one_sinker(_runtime_state.get());
+    // branch-4.0's cancel_one_sinker() does not abort in-flight RPCs, so let the hanging handlers
+    // complete before waiting for the buffer to finish.
+    service.release.count_down();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (!buffer->is_finished() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
