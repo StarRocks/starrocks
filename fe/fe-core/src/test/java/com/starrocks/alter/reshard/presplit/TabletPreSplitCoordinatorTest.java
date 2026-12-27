@@ -45,6 +45,7 @@ import java.util.Optional;
 import java.util.function.Consumer;
 
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.DUMMY_CONTEXT;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -95,6 +96,7 @@ public class TabletPreSplitCoordinatorTest {
         connectContext.setThreadLocalInfo();
 
         database = mock(Database.class);
+        when(database.getId()).thenReturn(100L);
         baseIndex = mock(MaterializedIndex.class);
         when(baseIndex.getMetaId()).thenReturn(BASE_INDEX_META_ID);
         when(baseIndex.getTablets()).thenReturn(List.of(mock(Tablet.class)));
@@ -108,6 +110,7 @@ public class TabletPreSplitCoordinatorTest {
                 .thenReturn(List.of(baseIndex));
 
         table = mock(OlapTable.class);
+        when(table.getId()).thenReturn(101L);
         when(table.isRangeDistribution()).thenReturn(true);
         when(table.getState()).thenReturn(OlapTable.OlapTableState.NORMAL);
         when(table.getVisibleIndexMetas()).thenReturn(List.of(mock(MaterializedIndexMeta.class)));
@@ -413,7 +416,7 @@ public class TabletPreSplitCoordinatorTest {
 
     private static int selectTabletCount(long totalBytes, int activeComputeNodeCount) {
         return TabletPreSplitCoordinator.selectTabletCount(
-                new Estimates(totalBytes, /*totalRows*/ 0L), activeComputeNodeCount);
+                new Estimates(totalBytes, /*totalRows*/ 0L), activeComputeNodeCount, Config.tablet_reshard_target_size);
     }
 
     @Test
@@ -517,9 +520,11 @@ public class TabletPreSplitCoordinatorTest {
     public void testTabletCountRejectsNonPositiveComputeNodeCount() {
         Estimates anyEstimates = new Estimates(DebugUtil.GIGABYTE, 0L);
         Assertions.assertThrows(IllegalArgumentException.class,
-                () -> TabletPreSplitCoordinator.selectTabletCount(anyEstimates, 0));
+                () -> TabletPreSplitCoordinator.selectTabletCount(anyEstimates, 0,
+                        Config.tablet_reshard_target_size));
         Assertions.assertThrows(IllegalArgumentException.class,
-                () -> TabletPreSplitCoordinator.selectTabletCount(anyEstimates, -1));
+                () -> TabletPreSplitCoordinator.selectTabletCount(anyEstimates, -1,
+                        Config.tablet_reshard_target_size));
     }
 
     @Test
@@ -527,10 +532,12 @@ public class TabletPreSplitCoordinatorTest {
         Estimates anyEstimates = new Estimates(DebugUtil.GIGABYTE, 0L);
         Config.tablet_reshard_target_size = 0L;
         Assertions.assertThrows(IllegalStateException.class,
-                () -> TabletPreSplitCoordinator.selectTabletCount(anyEstimates, 3));
+                () -> TabletPreSplitCoordinator.selectTabletCount(anyEstimates, 3,
+                        Config.tablet_reshard_target_size));
         Config.tablet_reshard_target_size = -1L;
         Assertions.assertThrows(IllegalStateException.class,
-                () -> TabletPreSplitCoordinator.selectTabletCount(anyEstimates, 3));
+                () -> TabletPreSplitCoordinator.selectTabletCount(anyEstimates, 3,
+                        Config.tablet_reshard_target_size));
     }
 
     @Test
@@ -538,14 +545,168 @@ public class TabletPreSplitCoordinatorTest {
         Estimates anyEstimates = new Estimates(DebugUtil.GIGABYTE, 0L);
         Config.tablet_reshard_max_split_count = 1;
         Assertions.assertThrows(IllegalStateException.class,
-                () -> TabletPreSplitCoordinator.selectTabletCount(anyEstimates, 3));
+                () -> TabletPreSplitCoordinator.selectTabletCount(anyEstimates, 3,
+                        Config.tablet_reshard_target_size));
     }
 
     // ---- selectPreSplitTabletCount / tablet_pre_split_target_size ----
 
     private static int selectPreSplitTabletCount(long totalBytes, int activeComputeNodeCount) {
         return TabletPreSplitCoordinator.selectPreSplitTabletCount(
-                new Estimates(totalBytes, /*totalRows*/ 0L), activeComputeNodeCount);
+                new Estimates(totalBytes, /*totalRows*/ 0L), activeComputeNodeCount, tableWithoutOverride());
+    }
+
+    /** A table whose own target size is not in force (a hash or random table, or a range table without one). */
+    private static OlapTable tableWithoutOverride() {
+        OlapTable table = mock(OlapTable.class);
+        when(table.getTabletReshardTargetSizeOverride(anyLong())).thenReturn(0L);
+        return table;
+    }
+
+    /** A range table with a 1 GiB target size, which is in force only while the cluster target is positive. */
+    private static OlapTable tableWithTargetSize() {
+        OlapTable table = mock(OlapTable.class);
+        when(table.getTabletReshardTargetSizeOverride(anyLong()))
+                .thenAnswer(invocation -> (long) invocation.getArgument(0) > 0 ? DebugUtil.GIGABYTE : 0L);
+        return table;
+    }
+
+    @Test
+    public void preSplitFloorIsTwiceTheSmallerOfMinSplitAndTargetSize() {
+        Config.tablet_pre_split_target_size = 0L;
+        Assertions.assertEquals(4L * DebugUtil.GIGABYTE,
+                TabletPreSplitCoordinator.preSplitFloorBytes(tableWithoutOverride()));
+
+        Config.tablet_pre_split_target_size = 512L * DebugUtil.MEGABYTE;
+        Assertions.assertEquals(DebugUtil.GIGABYTE,
+                TabletPreSplitCoordinator.preSplitFloorBytes(tableWithoutOverride()));
+
+        Assertions.assertEquals(2L * DebugUtil.GIGABYTE,
+                TabletPreSplitCoordinator.preSplitFloorBytes(tableWithTargetSize()));
+    }
+
+    @Test
+    public void preSplitFloorSaturates() {
+        Config.tablet_reshard_min_split_size = Long.MAX_VALUE;
+        Config.tablet_reshard_target_size = Long.MAX_VALUE;
+        Config.tablet_pre_split_target_size = 0L;
+        Assertions.assertEquals(Long.MAX_VALUE,
+                TabletPreSplitCoordinator.preSplitFloorBytes(tableWithoutOverride()));
+    }
+
+    @Test
+    public void aNonPositiveSizeTurnsTheFloorOff() {
+        OlapTable plain = tableWithoutOverride();
+        Config.tablet_pre_split_target_size = 0L;
+
+        Config.tablet_reshard_min_split_size = 0L;
+        assertFloorOff(plain);
+
+        Config.tablet_reshard_min_split_size = -1L;
+        assertFloorOff(plain);
+
+        Config.tablet_reshard_min_split_size = 2L * DebugUtil.GIGABYTE;
+        Config.tablet_reshard_target_size = 0L;
+        assertFloorOff(plain);
+    }
+
+    private static void assertFloorOff(OlapTable table) {
+        Assertions.assertEquals(0L, TabletPreSplitCoordinator.preSplitFloorBytes(table));
+        Assertions.assertFalse(TabletPreSplitCoordinator.skipBelowPreSplitFloor(table, 1L, "test"));
+    }
+
+    @Test
+    public void skipBelowPreSplitFloorIsStrictAndTreatsZeroAsUnknown() {
+        Config.tablet_pre_split_target_size = 0L;
+        OlapTable plain = tableWithoutOverride();
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(plain);
+        boolean savedHasInit = MetricRepo.hasInit;
+        MetricRepo.hasInit = true;
+        PreSplitProfile profile = new PreSplitProfile();
+        try (PreSplitProfile.Scope ignored = PreSplitProfile.startAttempt(profile, LoadKind.INSERT_FROM_FILES)) {
+            long baseline = MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED
+                    .getMetric("input_too_small").getValue();
+
+            Assertions.assertTrue(TabletPreSplitCoordinator.skipBelowPreSplitFloor(plain, floor - 1, "test"));
+            Assertions.assertFalse(TabletPreSplitCoordinator.skipBelowPreSplitFloor(plain, floor, "test"));
+            Assertions.assertFalse(TabletPreSplitCoordinator.skipBelowPreSplitFloor(plain, 0L, "test"));
+
+            Assertions.assertEquals(baseline + 1L, MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED
+                    .getMetric("input_too_small").getValue().longValue());
+            Assertions.assertEquals("SKIPPED: INPUT_TOO_SMALL", profile.toRuntimeProfile().getInfoString("Outcomes"));
+        } finally {
+            MetricRepo.hasInit = savedHasInit;
+        }
+    }
+
+    @Test
+    public void testPreSplitPrefersTableTarget() {
+        OlapTable overriding = tableWithTargetSize();
+        OlapTable plain = tableWithoutOverride();
+        Config.tablet_pre_split_target_size = 512L * DebugUtil.MEGABYTE;
+        Assertions.assertEquals(DebugUtil.GIGABYTE, TabletPreSplitCoordinator.preSplitTargetSize(overriding));
+        Assertions.assertEquals(512L * DebugUtil.MEGABYTE, TabletPreSplitCoordinator.preSplitTargetSize(plain));
+
+        // With the cluster target off the table target is not in force, so the pre-split config applies.
+        Config.tablet_reshard_target_size = 0L;
+        Assertions.assertEquals(512L * DebugUtil.MEGABYTE, TabletPreSplitCoordinator.preSplitTargetSize(overriding));
+    }
+
+    @Test
+    public void testPreSplitTabletCountUsesTableTarget() {
+        Config.tablet_pre_split_target_size = 0L;
+        Config.tablet_reshard_target_size = 10L * DebugUtil.GIGABYTE;
+        Estimates estimates = new Estimates(10L * DebugUtil.GIGABYTE, 0L);
+        Assertions.assertEquals(12,
+                TabletPreSplitCoordinator.selectPreSplitTabletCount(estimates, 3, tableWithTargetSize()));
+        Assertions.assertEquals(3,
+                TabletPreSplitCoordinator.selectPreSplitTabletCount(estimates, 3, tableWithoutOverride()));
+    }
+
+    private static int selectPreSplitTabletBudget(long totalBytes, int activeComputeNodeCount) {
+        return TabletPreSplitCoordinator.selectPreSplitTabletBudget(
+                new Estimates(totalBytes, /*totalRows*/ 0L), activeComputeNodeCount, tableWithoutOverride());
+    }
+
+    @Test
+    public void testPreSplitTabletBudgetIsNotCappedByMaxSplitCount() {
+        Config.tablet_pre_split_target_size = 0L;
+        Config.tablet_reshard_max_split_count = 2;
+        Assertions.assertEquals(12, selectPreSplitTabletBudget(100L * DebugUtil.GIGABYTE, 3));
+        Assertions.assertEquals(2, selectPreSplitTabletCount(100L * DebugUtil.GIGABYTE, 3));
+    }
+
+    @Test
+    public void testPreSplitTabletBudgetUsesTableTarget() {
+        Config.tablet_pre_split_target_size = 0L;
+        Config.tablet_reshard_target_size = 10L * DebugUtil.GIGABYTE;
+        Estimates estimates = new Estimates(10L * DebugUtil.GIGABYTE, 0L);
+        Assertions.assertEquals(12,
+                TabletPreSplitCoordinator.selectPreSplitTabletBudget(estimates, 3, tableWithTargetSize()));
+        Assertions.assertEquals(3,
+                TabletPreSplitCoordinator.selectPreSplitTabletBudget(estimates, 3, tableWithoutOverride()));
+    }
+
+    @Test
+    public void testPreSplitTabletBudgetMatchesTheCappedCountBelowTheCap() {
+        Config.tablet_pre_split_target_size = 0L;
+        assertBudgetMatchesCount(1, 3, 2);
+        assertBudgetMatchesCount(70, 3, 9);
+        assertBudgetMatchesCount(30, 100, 15);
+        Assertions.assertEquals(2, selectPreSplitTabletCount(0L, 1));
+        Assertions.assertEquals(2, selectPreSplitTabletBudget(0L, 1));
+    }
+
+    private static void assertBudgetMatchesCount(long gib, int activeComputeNodeCount, int expected) {
+        long bytes = gib * DebugUtil.GIGABYTE;
+        Assertions.assertEquals(expected, selectPreSplitTabletCount(bytes, activeComputeNodeCount));
+        Assertions.assertEquals(expected, selectPreSplitTabletBudget(bytes, activeComputeNodeCount));
+    }
+
+    @Test
+    public void testPreSplitTabletBudgetSaturatesWithoutOverflow() {
+        Config.tablet_pre_split_target_size = 1L;
+        Assertions.assertEquals(Integer.MAX_VALUE, selectPreSplitTabletBudget(Long.MAX_VALUE, 3));
     }
 
     @Test
@@ -553,7 +714,7 @@ public class TabletPreSplitCoordinatorTest {
         // Zero is the default: pre-split must size exactly as it did before the config existed.
         Config.tablet_pre_split_target_size = 0L;
         Assertions.assertEquals(Config.tablet_reshard_target_size,
-                TabletPreSplitCoordinator.preSplitTargetSize());
+                TabletPreSplitCoordinator.preSplitTargetSize(tableWithoutOverride()));
         Assertions.assertEquals(selectTabletCount(100L * DebugUtil.GIGABYTE, 3),
                 selectPreSplitTabletCount(100L * DebugUtil.GIGABYTE, 3));
     }
@@ -561,7 +722,7 @@ public class TabletPreSplitCoordinatorTest {
     @Test
     public void testPreSplitTargetSizeOverridesReshardTargetSize() {
         Config.tablet_pre_split_target_size = DebugUtil.GIGABYTE;
-        Assertions.assertEquals(DebugUtil.GIGABYTE, TabletPreSplitCoordinator.preSplitTargetSize());
+        Assertions.assertEquals(DebugUtil.GIGABYTE, TabletPreSplitCoordinator.preSplitTargetSize(tableWithoutOverride()));
     }
 
     @Test
@@ -571,7 +732,7 @@ public class TabletPreSplitCoordinatorTest {
         // IllegalStateException instead of falling back.
         Config.tablet_pre_split_target_size = -1L;
         Assertions.assertEquals(Config.tablet_reshard_target_size,
-                TabletPreSplitCoordinator.preSplitTargetSize());
+                TabletPreSplitCoordinator.preSplitTargetSize(tableWithoutOverride()));
         Assertions.assertEquals(12, selectPreSplitTabletCount(100L * DebugUtil.GIGABYTE, 3));
     }
 
@@ -907,6 +1068,37 @@ public class TabletPreSplitCoordinatorTest {
             Assertions.assertEquals(samplerFailedBaseline,
                     MetricRepo.COUNTER_TABLET_PRE_SPLIT_SAMPLER_FAILED.getMetric(label).getValue().longValue(),
                     "derived admission rejection must not bump the sampler-failed family");
+        });
+    }
+
+    @Test
+    public void testUnsupportedSourceIsRecordedInTheEligibilityFamily() {
+        withCoordinatorMetricsWired(ignoredHardCapCounter -> {
+            String label = SkipReason.UNSUPPORTED_LOAD_SOURCE.name().toLowerCase();
+            long eligibilityBaseline = MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED
+                    .getMetric(label).getValue();
+            String failedLabel = SkipReason.SAMPLE_FAILED.name().toLowerCase();
+            long sampleFailedBaseline = MetricRepo.COUNTER_TABLET_PRE_SPLIT_SAMPLER_FAILED
+                    .getMetric(failedLabel).getValue();
+
+            FakePipeline pipeline = new FakePipeline();
+            pipeline.preSubmitThrow =
+                    new PreSplitSourceUnsupportedException(SkipReason.UNSUPPORTED_LOAD_SOURCE, "broker-backed");
+            PreSplitOutcome outcome;
+            try {
+                outcome = invokeRunPreSplit(pipeline);
+            } catch (PreSplitPostSubmitTimeoutException impossible) {
+                throw new AssertionError("post-submit timeout cannot fire before submit", impossible);
+            }
+
+            assertSkipped(outcome, SkipReason.UNSUPPORTED_LOAD_SOURCE);
+            Assertions.assertEquals(eligibilityBaseline + 1L,
+                    MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED.getMetric(label).getValue().longValue(),
+                    "an unsupported source belongs to the eligibility family");
+            Assertions.assertEquals(sampleFailedBaseline,
+                    MetricRepo.COUNTER_TABLET_PRE_SPLIT_SAMPLER_FAILED.getMetric(failedLabel).getValue().longValue(),
+                    "an unsupported source is not a sampler failure");
+            Assertions.assertEquals(0, pipeline.submitCalls);
         });
     }
 

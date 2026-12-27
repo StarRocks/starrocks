@@ -6,7 +6,7 @@
 --         on dt; refresh; REPLACE the identity dt with month(dt); insert new
 --         rows; refresh MV; assert.
 -- Scope: Iceberg partition evolution (REPLACE) × MV (M3-3).
-function: create_iceberg_catalog("mv_iceberg_${uuid0}", "${iceberg_sql_test_catalog_type}")
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 set catalog mv_iceberg_${uuid0};
 create database mv_ice_db_${uuid0};

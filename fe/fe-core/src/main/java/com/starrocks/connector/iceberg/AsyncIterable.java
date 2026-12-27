@@ -22,6 +22,8 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 public class AsyncIterable<T> extends CloseableGroup implements CloseableIterable<T> {
     private static final Logger LOG = LogManager.getLogger(AsyncIterable.class);
@@ -41,6 +43,8 @@ public class AsyncIterable<T> extends CloseableGroup implements CloseableIterabl
     }
 
     private static class AsyncIterator<T> implements CloseableIterator<T> {
+        private static final long WAIT_NANOS = TimeUnit.MICROSECONDS.toNanos(200);
+
         private final ConcurrentLinkedQueue<T> queue;
         private final MetadataParser context;
 
@@ -56,16 +60,29 @@ public class AsyncIterable<T> extends CloseableGroup implements CloseableIterabl
 
         @Override
         public boolean hasNext() {
-            while (queue.isEmpty()) {
-                if (isParserError()) {
-                    throw context.getMetadataParserException();
-                }
+            // Wait for the parser with a short pause between checks instead of spinning: several scans of a query can
+            // wait here at the same time. An interrupt does not end the wait, as before; it is kept for the caller.
+            boolean interrupted = false;
+            try {
+                while (queue.isEmpty()) {
+                    if (isParserError()) {
+                        throw context.getMetadataParserException();
+                    }
 
-                if (isParserFinished()) {
-                    return false;
+                    if (isParserFinished()) {
+                        return false;
+                    }
+                    LockSupport.parkNanos(WAIT_NANOS);
+                    if (Thread.interrupted()) {
+                        interrupted = true;
+                    }
+                }
+                return true;
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
                 }
             }
-            return true;
         }
 
         @Override

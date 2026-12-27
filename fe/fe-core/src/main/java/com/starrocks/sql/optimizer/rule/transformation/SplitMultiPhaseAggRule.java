@@ -143,23 +143,23 @@ public class SplitMultiPhaseAggRule extends SplitAggregateRule {
                 .build();
         OptExpression distinctLocalExpression = OptExpression.create(distinctLocal, distinctGlobalExpression);
 
-        // in DISTINCT_LOCAL phase, may rewrite the aggregate function, we use the rewrite function in GLOBAL phase
-        Map<ColumnRefOperator, CallOperator> reRewriteAggregate = Maps.newHashMap(oldAgg.getAggregations());
-        Map<ColumnRefOperator, CallOperator> countDistinctMap = oldAgg.getAggregations().entrySet().stream().
-                filter(entry -> entry.getValue().isDistinct() &&
-                        entry.getValue().getFnName().equalsIgnoreCase(FunctionSet.COUNT)).
-                collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-        if (!countDistinctMap.isEmpty()) {
-            for (Map.Entry<ColumnRefOperator, CallOperator> entry : countDistinctMap.entrySet()) {
-                reRewriteAggregate.put(entry.getKey(), distinctLocal.getAggregations().get(entry.getKey()));
-            }
-        }
+        // DISTINCT_LOCAL has consumed input DISTINCT and may have changed the function (multi-argument count).
+        // Its call type is an intermediate state, so retain the original final type when preparing the merge.
+        Map<ColumnRefOperator, CallOperator> finalDefinitions = Maps.newHashMap();
+        oldAgg.getAggregations().forEach((column, original) -> {
+            CallOperator resolved = distinctLocal.getAggregations().get(column);
+            CallOperator definition = new CallOperator(resolved.getFnName(), original.getType(), resolved.getChildren(),
+                    resolved.getFunction(), resolved.isDistinct(), resolved.isRemovedDistinct());
+            definition.setIgnoreNulls(original.getIgnoreNulls());
+            finalDefinitions.put(column, definition);
+        });
+        AggregationStages stages = prepareAggregationStages(finalDefinitions);
 
         LogicalAggregationOperator.Builder builder = new LogicalAggregationOperator.Builder();
         LogicalAggregationOperator global = builder.withOperator(oldAgg)
                 .setType(AggType.GLOBAL)
                 .setGroupingKeys(Lists.newArrayList())
-                .setAggregations(createNormalAgg(AggType.GLOBAL, reRewriteAggregate))
+                .setAggregations(stages.mergeAggregations())
                 .setSplit()
                 .build();
 

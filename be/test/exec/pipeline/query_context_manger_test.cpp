@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <barrier>
 #include <chrono>
 #include <memory>
 #include <random>
+#include <thread>
+#include <vector>
 
+#include "base/concurrency/await.h"
 #include "base/testutil/assert.h"
 #include "compute_env/workgroup/work_group.h"
 #include "exec/runtime/query_context.h"
@@ -28,6 +32,62 @@
 #include "runtime/service_contexts.h"
 
 namespace starrocks::pipeline {
+
+TEST(QueryContextManagerTest, CleanerCanVisitSlotsAfterClear) {
+    QueryContextManager manager(2);
+    manager.clear();
+    ASSERT_EQ(4, manager._context_maps.size());
+    ASSERT_EQ(4, manager._second_chance_maps.size());
+    // Reproduce the next sweep after clear releases the slot locks, without a sleep.
+    manager._clean_query_contexts();
+    EXPECT_EQ(0, manager.size());
+    manager.clear();
+    EXPECT_EQ(0, manager.size());
+}
+
+TEST(QueryContextManagerTest, ClearDetachesActiveAndSecondChanceContexts) {
+    MetricRegistry metrics("test");
+    QueryContextManager manager(2);
+    ASSERT_OK(manager.init(&metrics));
+    TUniqueId active_id;
+    active_id.hi = 1;
+    TUniqueId waiting_id;
+    waiting_id.hi = 2;
+    ASSIGN_OR_ASSERT_FAIL(auto* active, manager.get_or_register(active_id));
+    auto active_ref = manager.get(active_id);
+    ASSERT_EQ(active, active_ref.get());
+    ASSIGN_OR_ASSERT_FAIL(auto* waiting, manager.get_or_register(waiting_id));
+    auto waiting_ref = manager.get(waiting_id);
+    ASSERT_EQ(waiting, waiting_ref.get());
+    waiting->set_total_fragments(2);
+    waiting->query_runtime_state().set_delivery_expire_seconds(60);
+    waiting->count_down_fragment();
+    ASSERT_FALSE(waiting->is_dead());
+    ASSERT_TRUE(waiting->has_no_active_instances());
+    {
+        auto slot = manager._slot_idx(waiting_id);
+        std::shared_lock lock(manager._mutexes[slot]);
+        ASSERT_EQ(1, manager._second_chance_maps[slot].count(waiting_id));
+    }
+    metrics.trigger_hook();
+    ASSERT_EQ(2, manager._query_ctx_cnt->value());
+
+    manager.clear();
+    ASSERT_EQ(4, manager._context_maps.size());
+    ASSERT_EQ(4, manager._second_chance_maps.size());
+    metrics.trigger_hook();
+    EXPECT_EQ(0, manager._query_ctx_cnt->value());
+    EXPECT_EQ(nullptr, active_ref->_query_lifecycle.load());
+    EXPECT_EQ(nullptr, waiting_ref->_query_lifecycle.load());
+    EXPECT_EQ(0, manager.size());
+    EXPECT_FALSE(manager.get(active_id));
+    EXPECT_FALSE(manager.get(waiting_id));
+    ASSIGN_OR_ASSERT_FAIL(auto* replacement, manager.get_or_register(active_id));
+    active_ref->count_down_fragment();
+    EXPECT_EQ(replacement, manager.get(active_id).get());
+    manager.clear();
+    EXPECT_EQ(0, manager.size());
+}
 
 TEST(QueryContextManagerTest, QueryCancelReleasesRunningQueryTokenOnce) {
     auto query_ctx = QueryContext::create();
@@ -47,6 +107,46 @@ TEST(QueryContextManagerTest, QueryCancelReleasesRunningQueryTokenOnce) {
 
     query_ctx->cancel(Status::Cancelled("duplicate cancel"), true);
     EXPECT_EQ(0, workgroup->num_running_queries());
+}
+
+TEST(QueryContextManagerTest, LateFragmentReceivesQueryCancellationCause) {
+    QueryContextManager manager(6);
+    ASSERT_OK(manager.init());
+    std::vector<QueryContext*> queries;
+    for (int i = 0; i < 256; ++i) {
+        TUniqueId id;
+        id.hi = 100;
+        id.lo = i;
+        ASSIGN_OR_ASSERT_FAIL(auto* query, manager.get_or_register(id));
+        queries.push_back(query);
+    }
+
+    const auto cause = Status::BigQueryCpuSecondLimitExceeded("exceed big query cpu limit");
+    std::barrier start_cancel(2);
+    std::thread canceller([&] {
+        for (auto* query : queries) {
+            start_cancel.arrive_and_wait();
+            query->cancel(cause, false);
+        }
+    });
+    for (auto* query : queries) {
+        start_cancel.arrive_and_wait();
+        while (!query->is_cancelled()) {
+            std::this_thread::yield();
+        }
+        auto late_fragment = manager.get_or_register(query->query_id());
+        EXPECT_EQ(cause.code(), late_fragment.status().code());
+        EXPECT_EQ(cause.message(), late_fragment.status().message());
+        EXPECT_EQ(1, query->num_active_fragments());
+    }
+    canceller.join();
+
+    auto* query = queries.front();
+    query->cancel(Status::Cancelled("cancelled by FE"), true);
+    EXPECT_TRUE(query->is_cancelled_by_fe());
+    auto late_fragment = manager.get_or_register(query->query_id());
+    EXPECT_EQ(cause.code(), late_fragment.status().code());
+    EXPECT_EQ(cause.message(), late_fragment.status().message());
 }
 
 TEST(QueryContextManagerTest, testSingleThreadOperations) {
@@ -199,7 +299,9 @@ TEST(QueryContextManagerTest, testSingleThreadOperations) {
         query_ctx->query_runtime_state().set_delivery_expire_seconds(1);
         query_ctx->query_runtime_state().extend_delivery_lifetime();
         query_ctx->query_runtime_state().extend_query_lifetime();
-        sleep(2);
+        // Wait out the real delivery lifetime. Only the background cleaner can remove this idle query.
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        Awaitility().timeout(1000 * 1000).until([&] { return query_ctx_mgr->get(query_id) == nullptr; });
         ASSERT_TRUE(query_ctx_mgr->get(query_id) == nullptr);
     }
 

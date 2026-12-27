@@ -30,6 +30,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AstVisitorExtendInterface;
 import com.starrocks.sql.ast.BackupStmt;
@@ -83,10 +84,10 @@ public class BackupRestoreAnalyzer {
 
                 if (backupStmt.allExternalCatalog()) {
                     backupStmt.getExternalCatalogRefs().clear();
-                    // get all catalog from CatalogMgr
+                    // get all catalog from CatalogMgr, except the hidden ones that belong to resources
                     backupStmt.getExternalCatalogRefs().addAll(
                             GlobalStateMgr.getCurrentState().getCatalogMgr().getCatalogs().keySet()
-                                    .stream().filter(x -> !x.equalsIgnoreCase(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME))
+                                    .stream().filter(CatalogMgr::isExternalCatalog)
                                     .map(x -> new CatalogRef(x)).collect(Collectors.toList()));
                 }
 
@@ -121,6 +122,11 @@ public class BackupRestoreAnalyzer {
                     if (!Config.enable_backup_materialized_view && tbl.isMaterializedView()) {
                         LOG.info("Skip backup materialized view: {} because " +
                                 "`Config.enable_backup_materialized_view=false`", tbl.getName());
+                        continue;
+                    }
+                    if (isIncrementalOrAutoMv(tbl)) {
+                        LOG.info("Skip backup materialized view: {} because its refresh mode is {}", tbl.getName(),
+                                ((MaterializedView) tbl).getCurrentRefreshMode());
                         continue;
                     }
                     if (tbl.isTemporaryTable()) {
@@ -192,6 +198,11 @@ public class BackupRestoreAnalyzer {
                 if (catalogName.equalsIgnoreCase(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME)) {
                     ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
                             "Do not support Backup/Restore the entire default catalog");
+                }
+
+                if (CatalogMgr.ResourceMappingCatalog.isResourceMappingCatalog(catalogName)) {
+                    ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                            "Can not back up catalog " + catalogName + ", it belongs to an external resource");
                 }
 
                 if (!GlobalStateMgr.getCurrentState().getCatalogMgr().catalogExists(catalogName)) {
@@ -487,6 +498,11 @@ public class BackupRestoreAnalyzer {
         tableIdToTableRefMap.put(tbl.getId(), tableRef);
         if (tbl.isMaterializedView()) {
             MaterializedView mv = (MaterializedView) tbl;
+            if (isIncrementalOrAutoMv(mv)) {
+                throw new SemanticException(String.format("Materialized view %s can not be backed up because its " +
+                        "refresh_mode is %s. Recreate it after restoring its base tables", mv.getName(),
+                        mv.getCurrentRefreshMode()), tableRef.getPos());
+            }
             // check its base tables exist for materialized view.
             List<BaseTableInfo> baseTableInfos = mv.getBaseTableInfos();
             for (BaseTableInfo baseTableInfo : baseTableInfos) {
@@ -520,6 +536,12 @@ public class BackupRestoreAnalyzer {
         } else {
             throw new SemanticException("Duplicated table: " + tableName, tableRef.getPos());
         }
+    }
+
+    /** RESTORE cannot line an incremental MV's TVR baseline up with the restored data, so these MVs stay out. */
+    public static boolean isIncrementalOrAutoMv(Table table) {
+        return table != null && table.isMaterializedView()
+                && ((MaterializedView) table).getCurrentRefreshMode().isIncrementalOrAuto();
     }
 
     public static long setPropTimeout(String value, long defaultTimeout) {

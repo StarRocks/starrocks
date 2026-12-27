@@ -39,14 +39,21 @@ public class LikePredicate extends Predicate {
     }
 
     private final Operator op;
+    // Retain the Trino syntax boundary even though custom ESCAPE evaluation is not supported here.
+    private final boolean hasExplicitEscape;
 
     public LikePredicate(Operator op, Expr e1, Expr e2) {
         this(op, e1, e2, NodePosition.ZERO);
     }
 
     public LikePredicate(Operator op, Expr e1, Expr e2, NodePosition pos) {
+        this(op, e1, e2, pos, false);
+    }
+
+    public LikePredicate(Operator op, Expr e1, Expr e2, NodePosition pos, boolean hasExplicitEscape) {
         super(pos);
         this.op = op;
+        this.hasExplicitEscape = hasExplicitEscape;
         Preconditions.checkNotNull(e1);
         children.add(e1);
         Preconditions.checkNotNull(e2);
@@ -56,6 +63,7 @@ public class LikePredicate extends Predicate {
     protected LikePredicate(LikePredicate other) {
         super(other);
         op = other.op;
+        hasExplicitEscape = other.hasExplicitEscape;
     }
 
     @Override
@@ -67,18 +75,23 @@ public class LikePredicate extends Predicate {
         return this.op;
     }
 
+    public boolean hasExplicitEscape() {
+        return hasExplicitEscape;
+    }
+
     @Override
     public boolean equalsWithoutChild(Object obj) {
         if (!super.equalsWithoutChild(obj)) {
             return false;
         }
-        return ((LikePredicate) obj).op == op;
+        LikePredicate other = (LikePredicate) obj;
+        return other.op == op && other.hasExplicitEscape == hasExplicitEscape;
     }
 
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), op);
+        return Objects.hash(super.hashCode(), op, hasExplicitEscape);
     }
 
     @Override

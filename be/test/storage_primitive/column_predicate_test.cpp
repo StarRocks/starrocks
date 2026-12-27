@@ -12,15 +12,56 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
+#include <optional>
+#include <stdexcept>
 #include <vector>
 
 #include "base/testutil/assert.h"
 #include "column/chunk_factory.h"
+#include "common/object_pool.h"
 #include "gtest/gtest.h"
+#include "runtime/descriptors.h"
 #include "runtime/runtime_filter.h"
+#include "runtime/runtime_state.h"
+#include "storage_primitive/column_expr_predicate.h"
 #include "storage_primitive/column_predicate_factory.h"
+#include "types/geo_type_info.h"
+#include "types/type_descriptor.h"
 
 namespace starrocks {
+
+TEST(GeoStorageFieldTest, rejects_comparison_predicates_and_zone_maps) {
+    const TypeDescriptor inputs[] = {
+            TypeDescriptor::create_geo_type(TYPE_GEOGRAPHY, {GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL,
+                                                             "OGC:CRS84", std::nullopt}),
+            TypeDescriptor::create_geo_type(TYPE_GEOMETRY,
+                                            {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857}),
+    };
+    for (const auto& input : inputs) {
+        SCOPED_TRACE(input.type);
+        auto result = get_geo_type_info(input);
+        ASSERT_TRUE(result.ok()) << result.status();
+        const auto& info = *result;
+        ASSERT_NE(nullptr, info);
+        EXPECT_EQ(nullptr, new_column_eq_predicate(info, 0, Slice("value")));
+        EXPECT_EQ(nullptr, new_column_lt_predicate(info, 0, Slice("value")));
+        EXPECT_FALSE(is_zone_map_key_type(info->type()));
+        Slice value("value");
+        Slice output;
+        EXPECT_TRUE(info->from_string(&output, "value").is_not_supported());
+        EXPECT_THROW(info->to_string(&value), std::runtime_error);
+        EXPECT_EQ(sizeof(Slice), info->size());
+        EXPECT_THROW(info->deep_copy(&output, &value, nullptr), std::runtime_error);
+        EXPECT_THROW(info->direct_copy(&output, &value), std::runtime_error);
+        EXPECT_THROW(info->set_to_max(&output), std::runtime_error);
+        EXPECT_THROW(info->set_to_min(&output), std::runtime_error);
+        EXPECT_THROW(info->cmp(Datum(value), Datum(value)), std::runtime_error);
+        EXPECT_EQ(0, info->cmp(Datum(), Datum()));
+        EXPECT_EQ(-1, info->cmp(Datum(), Datum(value)));
+        EXPECT_EQ(1, info->cmp(Datum(value), Datum()));
+    }
+}
 
 // to string of boolean values, e.g,
 //   [1,2,3] => "1,1,1"
@@ -2357,6 +2398,30 @@ TEST(ColumnPredicateTest, test_convert_cmp_binary_predicate) {
 
         ASSERT_OK(p->convert_to(&new_p, new_type, &op));
         EXPECT_EQ(new_p->type(), p->type());
+    }
+}
+
+// The caller of convert_to() only borrows the converted predicate, so obj_pool has to own it.
+// NOLINTNEXTLINE
+TEST(ColumnPredicateTest, test_convert_expr_predicate_owned_by_pool) {
+    RuntimeState state{TQueryGlobals()};
+    SlotDescriptor slot(0, "c0", TYPE_BIGINT_DESC);
+    ObjectPool pool;
+    ASSIGN_OR_ABORT(auto* predicate, ColumnExprPredicate::make_column_expr_predicate(get_type_info(TYPE_BIGINT), 0,
+                                                                                     &state, nullptr, &slot));
+    pool.add(predicate);
+
+    // The second conversion clones the cast that the first one added.
+    const ColumnPredicate* source = predicate;
+    for (LogicalType target_type : {TYPE_INT, TYPE_SMALLINT}) {
+        const ColumnPredicate* converted = nullptr;
+        ASSERT_OK(source->convert_to(&converted, get_type_info(target_type), &pool));
+        ASSERT_NE(converted, nullptr);
+        EXPECT_NE(converted, source);
+        EXPECT_EQ(converted->type(), PredicateType::kExpr);
+        EXPECT_TRUE(std::any_of(pool._objects.begin(), pool._objects.end(),
+                                [&](const auto& element) { return element.obj == converted; }));
+        source = converted;
     }
 }
 } // namespace starrocks

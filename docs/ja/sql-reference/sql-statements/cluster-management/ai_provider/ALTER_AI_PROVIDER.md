@@ -1,12 +1,17 @@
 ---
 displayed_sidebar: docs
 description: "既存の AI プロバイダーのプロパティを更新します。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # ALTER AI PROVIDER
 
 既存の AI プロバイダーの `PROPERTIES` を更新します。指定したキーはプロバイダーの現在のプロパティにマージされます
 (既存のキーは上書きされ、指定されなかったキーは保持されます)。プロバイダーの `TYPE` は変更できません。
+
+## 権限
+
+対象の `AI PROVIDER`（または `ALL AI PROVIDERS`）に対する `ALTER` 権限が必要です。
 
 ## 構文
 

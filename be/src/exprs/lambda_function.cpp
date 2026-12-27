@@ -86,14 +86,18 @@ Status LambdaFunction::extract_outer_common_exprs(RuntimeState* state, ExprConte
                    ctx->current_common_sub_expr_ids.find(id) == ctx->current_common_sub_expr_ids.end();
         });
 
-        if (is_independent) {
+        // An extracted expression is evaluated for every row of the chunk before the lambda, including rows whose
+        // array is empty or NULL and never run the lambda. With ALLOW_THROW_EXCEPTION it could then fail the query
+        // on such a row, so it stays inside the lambda. The traversal still runs: callers use the collected
+        // lambda argument and common sub expression ids.
+        if (is_independent && !state->query_options().allow_throw_exception) {
             SlotId slot_id = ctx->next_slot_id++;
 #ifdef DEBUG
             expr_ctx->root()->for_each_slot_id([new_slot_id = slot_id](SlotId slot_id) {
                 DCHECK_NE(new_slot_id, slot_id) << "slot_id " << new_slot_id << " already exists in expr_ctx";
             });
 #endif
-            ColumnRef* column_ref = state->obj_pool()->add(new ColumnRef(child->type(), slot_id));
+            ColumnRef* column_ref = ctx->column_ref_pool->add(new ColumnRef(child->type(), slot_id));
             VLOG(2) << "add new common expr, slot_id: " << slot_id << ", new expr: " << column_ref->debug_string()
                     << ", old expr: " << child->debug_string();
             expr->_children[i] = column_ref;
@@ -105,6 +109,7 @@ Status LambdaFunction::extract_outer_common_exprs(RuntimeState* state, ExprConte
 }
 
 Status LambdaFunction::extract_outer_common_exprs(RuntimeState* state, ExprContext* expr_ctx, ExtractContext* ctx) {
+    DCHECK(ctx->column_ref_pool != nullptr);
     RETURN_IF_ERROR(extract_outer_common_exprs(state, expr_ctx, this, ctx));
     return Status::OK();
 }

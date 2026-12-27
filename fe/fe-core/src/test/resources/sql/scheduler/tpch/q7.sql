@@ -275,7 +275,7 @@ PLAN FRAGMENT 2
   |  <slot 43> : 43: n_name
   |  <slot 47> : 47: n_name
   |  <slot 50> : year(18: L_SHIPDATE)
-  |  <slot 51> : 13: L_EXTENDEDPRICE * 1.0 - 14: L_DISCOUNT
+  |  <slot 51> : 13: L_EXTENDEDPRICE * (1.0 - 14: L_DISCOUNT)
   |  
   22:HASH JOIN
   |  join op: INNER JOIN (PARTITIONED)

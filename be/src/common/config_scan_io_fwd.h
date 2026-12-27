@@ -33,6 +33,16 @@ CONF_mInt32(shared_scan_output_chunk_batch_size, "8");
 // Number of max hdfs scanners.
 CONF_Int32(max_hdfs_scanner_num, "50");
 
+// Timeout of the RPC with which a scan asks its coordinator for renewed vended credentials (Iceberg REST)
+// once they are due. Not retried: on failure the scan keeps its current credentials and asks
+// again a minute later. A value <= 0 turns the refresh off for scans that start afterwards.
+CONF_mInt32(scan_credential_refresh_rpc_timeout_ms, "10000");
+
+// Max number of idle deserialized Iceberg tables the JNI metadata scanner keeps on one BE/CN. The scan tasks
+// of one Iceberg metadata table query share one deserialized table instead of each deserializing its own copy.
+// A value <= 0 turns the sharing off for scans that start afterwards.
+CONF_mInt32(iceberg_metadata_table_cache_capacity, "128");
+
 // Number of max scan keys.
 CONF_mInt32(max_scan_key_num, "1024");
 
@@ -41,6 +51,24 @@ CONF_mInt32(max_scan_key_num, "1024");
 CONF_mInt32(max_pushdown_conditions_per_column, "1024");
 
 CONF_Bool(enable_check_string_lengths, "true");
+
+// Whether a load rejects a row whose CHAR value holds a byte other than NUL after a NUL byte, such as 'b\0x'. A CHAR
+// value ends at its first NUL. When false, the load keeps the bytes before the first NUL and drops the others. NUL bytes
+// alone after the first NUL are accepted and dropped either way. Covers the loads that write through the table sink
+// (INSERT, Stream Load, Broker Load, Routine Load, FILES() and pipes), not Spark Load. The sink reads the value once per
+// chunk, so a change applies to the chunks validated after it, including chunks of loads that are running.
+CONF_mBool(enable_check_char_bytes_after_nul, "false");
+
+// Whether the CSV reader uses SIMD compares to split rows into fields: to find the column delimiters of a row when the
+// column delimiter is one character, and, when an enclose or escape character is set, to skip the bytes of a field that
+// are none of the delimiter, enclose and escape characters. When false it uses one memchr per field, or looks at one
+// byte at a time when an enclose or escape character is set. Rows of long fields, 256 bytes a field and more, are split
+// with one memchr per field whatever the value: that is the faster way for them. Only the speed differs: the parsed
+// rows are the same either way. This covers CSV data in loading and in queries on files, and Hive text files that set
+// neither an enclose nor an escape character (with one set, Hive text files are split by other code, which this does
+// not change). A change applies to readers created after it, that is, to files and Stream Load pipes opened from then
+// on.
+CONF_mBool(enable_simd_csv, "true");
 
 // es index max result window, and this value affects batch size.
 // if request batch size exceeds this value, ES will return bad request(400)
@@ -120,6 +148,8 @@ CONF_Bool(parquet_page_index_enable, "true");
 
 CONF_mBool(parquet_reader_bloom_filter_enable, "true");
 
+// Deprecated and ignored: the exact time zone conversion of parquet timestamps is as fast now (one offset per
+// batch that does not cross an offset change), so the fixed-offset shortcut that could be wrong is gone.
 CONF_mBool(parquet_fast_timezone_conversion, "false");
 
 CONF_mBool(parquet_push_down_filter_to_decoder_enable, "true");
@@ -160,6 +190,23 @@ CONF_mDouble(scan_use_query_mem_ratio, "0.25");
 
 CONF_Double(connector_scan_use_query_mem_ratio, "0.3");
 
+#ifdef USE_STAROS
+CONF_Int32(starlet_star_cache_block_size_bytes, "1048576");
+
+// Cache blocks a query's segment reader keeps asked for ahead of what it is consuming -- queued, in flight, or filled
+// and not read yet -- while the remote I/O scheduler is enabled. It bounds how far a reader runs ahead of itself;
+// when the blocks are fetched is the scheduler's decision. Loads and other background reads do not read ahead;
+// compaction reads ahead under lake_compaction_prefetch_window_blocks. 0 turns the read-ahead off. Applies to the
+// segment readers opened afterwards.
+CONF_mInt32(remote_prefetch_window_blocks, "128");
+
+// With late materialization, the columns read only for the rows that pass the predicates are fetched per chunk once
+// those rows are known. From the fourth chunk of a segment reader on, once those rows have touched at least this
+// share of the pages they span, these columns are read ahead like the predicate columns. Above 1, never. Applies to
+// the segment readers opened afterwards; only used while the remote I/O scheduler is enabled.
+CONF_mDouble(remote_prefetch_late_read_ahead_ratio, "0.5");
+
+#endif
 // If your sort key cardinality is very high,
 // You could enable this config to speed up the point lookup query,
 // otherwise, StarRocks will use zone map for one column filter

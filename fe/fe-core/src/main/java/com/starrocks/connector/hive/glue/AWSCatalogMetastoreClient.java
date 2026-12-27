@@ -128,7 +128,6 @@ import org.apache.hadoop.hive.metastore.utils.MetaStoreUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
-import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.glue.GlueClient;
 import software.amazon.awssdk.services.glue.model.EntityNotFoundException;
 import software.amazon.awssdk.services.glue.model.GetDatabaseRequest;
@@ -185,12 +184,21 @@ public class AWSCatalogMetastoreClient implements IMetaStoreClient {
 
         snapshotActiveConf();
         catalogId = MetastoreClientUtils.getCatalogId(conf);
-        if (!doesDefaultDBExist()) {
-            createDefaultDatabase();
+        ensureDefaultDatabase();
+    }
+
+    // A Hive convention StarRocks does not rely on, so failing here (e.g. no permission on `default`) must not fail the client.
+    private void ensureDefaultDatabase() {
+        try {
+            if (!doesDefaultDBExist()) {
+                createDefaultDatabase();
+            }
+        } catch (Exception e) {
+            LOGGER.warn("Skipped checking the default database in Glue catalog {}: {}", catalogId, e.getMessage());
         }
     }
 
-    private boolean doesDefaultDBExist() throws MetaException {
+    private boolean doesDefaultDBExist() {
         try {
             GetDatabaseRequest.Builder getDatabaseRequest =
                     GetDatabaseRequest.builder().name(DEFAULT_DATABASE_NAME).catalogId(
@@ -198,10 +206,6 @@ public class AWSCatalogMetastoreClient implements IMetaStoreClient {
             glueClient.getDatabase(getDatabaseRequest.build());
         } catch (EntityNotFoundException e) {
             return false;
-        } catch (SdkException e) {
-            String msg = "Unable to verify existence of default database: ";
-            LOGGER.error(msg, e);
-            throw new MetaException(msg + e.getMessage());
         }
         return true;
     }

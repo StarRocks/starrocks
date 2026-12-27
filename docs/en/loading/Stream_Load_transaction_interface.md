@@ -3,6 +3,7 @@ sidebar_position: 90
 displayed_sidebar: docs
 keywords: ['Stream Load']
 description: "How to use the Stream Load transaction interface (two-phase commit) in StarRocks for highly concurrent stream loads from Flink or Kafka with multi-table..."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Load data using Stream Load transaction interface
@@ -276,7 +277,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "FAILED",
-      "Message": "Transcation State Invalid"
+      "Message": "Transaction State Invalid"
   }
   ```
 
@@ -352,7 +353,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "FAILED",
-      "Message": "Transcation Not Exist"
+      "Message": "Transaction Not Exist"
   }
   ```
 
@@ -433,7 +434,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "OK",
-      "Message": "Transaction already commited",
+      "Message": "Transaction already committed",
   }
   ```
 
@@ -444,7 +445,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "FAILED",
-      "Message": "Transcation Not Exist"
+      "Message": "Transaction Not Exist"
   }
   ```
 
@@ -527,7 +528,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "FAILED",
-      "Message": "Transcation Not Exist"
+      "Message": "Transaction Not Exist"
   }
   ```
 

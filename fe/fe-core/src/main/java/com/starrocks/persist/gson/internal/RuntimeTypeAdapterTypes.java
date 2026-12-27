@@ -48,6 +48,8 @@ import com.starrocks.authentication.OAuth2SecurityIntegration;
 import com.starrocks.authentication.SecurityIntegration;
 import com.starrocks.authentication.SimpleLDAPSecurityIntegration;
 import com.starrocks.authentication.UnixGroupProvider;
+import com.starrocks.authorization.AIFunctionPEntryObject;
+import com.starrocks.authorization.AIProviderPEntryObject;
 import com.starrocks.authorization.CatalogPEntryObject;
 import com.starrocks.authorization.DbPEntryObject;
 import com.starrocks.authorization.FunctionPEntryObject;
@@ -174,6 +176,7 @@ import com.starrocks.transaction.TxnCommitAttachment;
 import com.starrocks.type.AnyArrayType;
 import com.starrocks.type.AnyElementType;
 import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.PseudoType;
@@ -199,6 +202,7 @@ public class RuntimeTypeAdapterTypes {
                 RuntimeTypeAdapterFactory
                         .of(com.starrocks.type.Type.class, "clazz")
                         .registerSubtype(ScalarType.class, "ScalarType", true)
+                        .registerSubtype(GeoType.class, "GeoType")
                         .registerSubtype(ArrayType.class, "ArrayType")
                         .registerSubtype(MapType.class, "MapType")
                         .registerSubtype(StructType.class, "StructType")
@@ -327,6 +331,8 @@ public class RuntimeTypeAdapterTypes {
 
         final RuntimeTypeAdapterFactory<PEntryObject> p_entry_object_runtime_type_adapter_factory =
                 RuntimeTypeAdapterFactory.of(PEntryObject.class, "clazz")
+                        .registerSubtype(AIFunctionPEntryObject.class, "AIFunctionPEntryObject")
+                        .registerSubtype(AIProviderPEntryObject.class, "AIProviderPEntryObject")
                         .registerSubtype(DbPEntryObject.class, "DbPEntryObject")
                         .registerSubtype(TablePEntryObject.class, "TablePEntryObject")
                         .registerSubtype(UserPEntryObject.class, "UserPEntryObject")

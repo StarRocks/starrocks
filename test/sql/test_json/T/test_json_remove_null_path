@@ -1,0 +1,14 @@
+-- name: test_json_remove_null_path
+-- A NULL in a nullable path column was skipped and the document came back unchanged, while a path column that is
+-- only NULL made the result NULL. Every row with a NULL document or path is NULL now, like MySQL.
+CREATE DATABASE test_json_remove_null_path_${uuid0};
+USE test_json_remove_null_path_${uuid0};
+CREATE TABLE t (id INT, j JSON, p VARCHAR(64)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num"="1", "flat_json.enable"="false");
+INSERT INTO t VALUES (1, parse_json('{"a":1,"b":2}'), '$.a'), (2, parse_json('{"a":1,"b":2}'), NULL), (3, NULL, '$.a'), (4, parse_json('{"a":1,"b":2}'), '$.b');
+SELECT id, json_remove(j, p) FROM t ORDER BY id;
+SELECT id, json_remove(j, '$.a', p) FROM t ORDER BY id;
+SELECT id, json_remove(j, NULL) FROM t ORDER BY id;
+SELECT json_remove(parse_json('{"a":1,"b":2}'), NULL), json_remove(parse_json('{"a":1,"b":2}'), '$.a', NULL);
+SELECT id, json_remove(j, nullif(p, p)), json_remove(j, nullif(p, p), '$.a') FROM t ORDER BY id;
+SELECT count(*) FROM t WHERE json_remove(j, p) IS NULL;
+DROP DATABASE test_json_remove_null_path_${uuid0} FORCE;

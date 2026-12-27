@@ -21,8 +21,13 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Range;
+import com.starrocks.planner.PartitionColumnFilter;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.ast.expression.NullLiteral;
+import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
@@ -52,8 +57,110 @@ import java.util.stream.Collectors;
 
 public class StatisticsCalcUtils {
 
+    // Only relax the gate on an oversized tablet for a slice small enough to fit in one
+    // default BE scan split (tablet_internal_parallel_max_splitted_scan_rows). Multi-million
+    // row ranges can already benefit from parallel aggregation below the whole-tablet limit.
+    private static final long MAX_SINGLE_TABLET_RANGE_ROWS = 1L << 20;
+
     private StatisticsCalcUtils() {
 
+    }
+
+    public static boolean isSmallSingleTabletRange(LogicalOlapScanOperator scan, long maxTabletRows) {
+        // The current histogram cannot bound the rows visible at a historical GTID.
+        if (maxTabletRows <= 0 || !(scan.getTable() instanceof OlapTable table) || !table.isRangeDistribution()
+                || scan.getGtid() != 0 || scan.getColumnFilters().isEmpty()) {
+            return false;
+        }
+        // Only the leading routing column bounds the scan independently. A residual filter,
+        // a later key or a LIMIT can shrink the output without making the tenant small.
+        List<Column> keys = MetaUtils.getRangeDistributionColumns(table, scan.getSelectedIndexMetaId());
+        if (keys.isEmpty()) {
+            return false;
+        }
+        Column key = keys.get(0);
+        // A primary-key table can route by tenant but sort by a different column. Pruning
+        // to one tablet then says nothing about how much of its physical scan can be skipped.
+        List<Column> sortKeys = MetaUtils.getPhysicalSortKeyColumns(table, scan.getSelectedIndexMetaId());
+        if (sortKeys.isEmpty() || !key.getColumnId().equals(sortKeys.get(0).getColumnId())) {
+            return false;
+        }
+        PartitionColumnFilter filter = scan.getColumnFilters().get(key.getName());
+        if (filter == null || filter.isFromFunctionCall() || filter.isMappedThroughPartitionExpr()
+                || filter.getLowerBound() instanceof NullLiteral || filter.getUpperBound() instanceof NullLiteral
+                || (filter.getLowerBound() == null && filter.getUpperBound() == null)) {
+            return false;
+        }
+        // Histogram frequencies are table-wide row estimates. Applying their selectivity to
+        // just this tablet would discount pruning twice. NDV alone hides skew between tenants.
+        Histogram histogram = GlobalStateMgr.getCurrentState().getStatisticStorage()
+                .getHistogramStatistics(table, List.of(key.getName())).get(key.getName());
+        if (histogram == null) {
+            return false;
+        }
+        long rows = estimateRangeRows(histogram, key, filter);
+        return rows > 0 && rows <= Math.min(maxTabletRows, MAX_SINGLE_TABLET_RANGE_ROWS);
+    }
+
+    private static long estimateRangeRows(Histogram histogram, Column key, PartitionColumnFilter filter) {
+        LiteralExpr lower = filter.getLowerBound();
+        LiteralExpr upper = filter.getUpperBound();
+        if (filter.isPoint()) {
+            Long frequency = histogram.getMCV().get(lower.getStringValue());
+            if (frequency != null) {
+                return frequency;
+            }
+        }
+
+        double low = lower == null ? Double.NEGATIVE_INFINITY :
+                StatisticUtils.convertStatisticsToDouble(key.getType(), lower.getStringValue()).orElse(Double.NaN);
+        double high = upper == null ? Double.POSITIVE_INFINITY :
+                StatisticUtils.convertStatisticsToDouble(key.getType(), upper.getStringValue()).orElse(Double.NaN);
+        if (Double.isNaN(low) || Double.isNaN(high) || low > high) {
+            return 0;
+        }
+        // A value inside an open interval can round to its endpoint in the histogram.
+        // Include ties at lossy boundaries for both MCVs and already-rounded buckets.
+        Range<Double> range = Range.of(low, high,
+                filter.lowerBoundInclusive || mayRoundHistogramBound(key, low),
+                filter.upperBoundInclusive || mayRoundHistogramBound(key, high));
+        // Charge every intersecting bucket in full. Interpolating across sparse keys could
+        // turn a hot key into a one-row estimate. Bucket counts are cumulative, excluding MCVs.
+        long rows = 0;
+        long previous = 0;
+        for (Bucket bucket : histogram.getBuckets()) {
+            if (!Double.isFinite(bucket.getLower()) || !Double.isFinite(bucket.getUpper()) || bucket.getCount() < previous) {
+                return 0;
+            }
+            if (!range.isGreaterThan(bucket.getUpper()) && !range.isLessThan(bucket.getLower())) {
+                rows += bucket.getCount() - previous;
+            }
+            previous = bucket.getCount();
+        }
+        for (Map.Entry<String, Long> entry : histogram.getMCV().entrySet()) {
+            double value = StatisticUtils.convertStatisticsToDouble(key.getType(), entry.getKey()).orElse(Double.NaN);
+            if (!Double.isFinite(value)) {
+                return 0;
+            }
+            if (range.contains(value)) {
+                rows += entry.getValue();
+            }
+        }
+        return rows;
+    }
+
+    private static boolean mayRoundHistogramBound(Column key, double bound) {
+        // Doubles distinguish adjacent integers only below 2^53. Statistics also convert
+        // decimals to doubles and timestamps to whole seconds.
+        return Math.abs(bound) >= (1L << 53) || key.getType().isDecimalOfAnyVersion() || key.getType().isDatetime();
+    }
+
+    /**
+     * A scan can also read synthetic columns, such as JSON paths introduced by cbo_json_v2_rewrite. They have
+     * no collected statistics and must not enter the storage's batch load, which resolves table column types.
+     */
+    public static boolean hasCollectableStatistics(Table table, Column column) {
+        return table.getColumn(column.getName()) != null;
     }
 
     public static Statistics.Builder estimateScanColumns(Table table,
@@ -68,24 +175,31 @@ public class StatisticsCalcUtils {
         List<ColumnRefOperator> requiredColumnRefs = new ArrayList<>(colRefToColumnMetaMap.keySet());
         List<String> columns = new ArrayList<>(colRefToColumnMetaMap.values())
                 .stream().map(Column::getName).collect(Collectors.toList());
-        List<ColumnStatistic> columnStatisticList =
-                GlobalStateMgr.getCurrentState().getStatisticStorage().getColumnStatistics(table, columns);
+        List<String> tableColumns = colRefToColumnMetaMap.values().stream()
+                .filter(column -> hasCollectableStatistics(table, column)).map(Column::getName).distinct()
+                .collect(Collectors.toList());
+        List<ColumnStatistic> tableColumnStatistics =
+                GlobalStateMgr.getCurrentState().getStatisticStorage().getColumnStatistics(table, tableColumns);
+        Map<String, ColumnStatistic> storedStatistics = new HashMap<>();
+        for (int i = 0; i < tableColumns.size(); ++i) {
+            storedStatistics.put(tableColumns.get(i), tableColumnStatistics.get(i));
+        }
 
         Map<String, Histogram> histogramStatistics =
-                GlobalStateMgr.getCurrentState().getStatisticStorage().getHistogramStatistics(table, columns);
+                GlobalStateMgr.getCurrentState().getStatisticStorage().getHistogramStatistics(table, tableColumns);
 
         for (int i = 0; i < requiredColumnRefs.size(); ++i) {
+            ColumnStatistic storedStatistic = storedStatistics.getOrDefault(columns.get(i), ColumnStatistic.unknown());
             ColumnStatistic columnStatistic;
             if (histogramStatistics.containsKey(requiredColumnRefs.get(i).getName())) {
-                columnStatistic = ColumnStatistic.buildFrom(columnStatisticList.get(i)).setHistogram(
+                columnStatistic = ColumnStatistic.buildFrom(storedStatistic).setHistogram(
                         histogramStatistics.get(requiredColumnRefs.get(i).getName())).build();
             } else {
-                columnStatistic = columnStatisticList.get(i);
+                columnStatistic = storedStatistic;
             }
             builder.addColumnStatistic(requiredColumnRefs.get(i), columnStatistic);
             if (optimizerContext != null && optimizerContext.getDumpInfo() != null) {
-                // Dump the histogram-merged statistic (not the base columnStatisticList entry), so the
-                // histogram is captured in the query dump and can be replayed. See QueryDumpSerializer.
+                // Dump the histogram-merged statistic so it can be replayed. See QueryDumpSerializer.
                 optimizerContext.getDumpInfo()
                         .addTableStatistics(table, requiredColumnRefs.get(i).getName(), columnStatistic);
             }
@@ -169,7 +283,8 @@ public class StatisticsCalcUtils {
         List<Long> partitionIdList = selectedPartitions.stream().map(Partition::getId).collect(Collectors.toList());
 
         // column stats
-        List<String> columnNames = columns.values().stream().map(Column::getName).collect(Collectors.toList());
+        List<String> columnNames = columns.values().stream().filter(column -> hasCollectableStatistics(table, column))
+                .map(Column::getName).collect(Collectors.toList());
         Map<Long, List<ColumnStatistic>> columnStatistics =
                 GlobalStateMgr.getCurrentState().getStatisticStorage().getColumnStatisticsOfPartitionLevel(table,
                         partitionIdList, columnNames);
@@ -201,6 +316,13 @@ public class StatisticsCalcUtils {
                 }
                 builder.addColumnStatistic(ref, columnStatistic);
             }
+            // Synthetic columns retain their table-level fallback in each partition.
+            columns.forEach((ref, column) -> {
+                if (!hasCollectableStatistics(table, column)) {
+                    ColumnStatistic tableLevel = statistics.getColumnStatistics(ref);
+                    builder.addColumnStatistic(ref, tableLevel != null ? tableLevel : ColumnStatistic.unknown());
+                }
+            });
             long partitionRow = partitionRows.get(entry.getKey());
             if (partitionRow == 1) {
                 builder.setTableRowCountMayInaccurate(true);

@@ -5,19 +5,16 @@ create database db_${uuid0};
 use db_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 cp --force ./sql/test_files/csv_format/basic1.csv oss://${oss_bucket}/test_files/csv_format/${uuid0}/wide/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic1.csv ${storage_root}/test_files/csv_format/${uuid0}/wide/ > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 52. OK num: 1(upload 1 files).
 -- !result
 select a, b from files(
-    "path" = "oss://${oss_bucket}/test_files/csv_format/${uuid0}/wide/*",
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/wide/*",
     "format" = "csv",
     "csv.column_separator" = ",",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}",
+    ${storage_props},
     "schema" = "a BIGINT, b VARCHAR(64)")
 order by a limit 3;
 -- result:
@@ -25,19 +22,16 @@ order by a limit 3;
 2	Andy
 3	Joke
 -- !result
-shell: ossutil64 cp --force ./sql/test_files/csv_format/basic0_column_mismatch.csv oss://${oss_bucket}/test_files/csv_format/${uuid0}/narrow/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic0_column_mismatch.csv ${storage_root}/test_files/csv_format/${uuid0}/narrow/ > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 34. OK num: 1(upload 1 files).
 -- !result
 select a, b, c, d, e from files(
-    "path" = "oss://${oss_bucket}/test_files/csv_format/${uuid0}/narrow/*",
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/narrow/*",
     "format" = "csv",
     "csv.column_separator" = ",",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}",
+    ${storage_props},
     "fill_mismatch_column_with" = "null",
     "schema" = "a BIGINT, b VARCHAR(32), c DOUBLE, d VARCHAR(32), e VARCHAR(32)")
 order by a;
@@ -45,18 +39,15 @@ order by a;
 4	Tom	30.4	None	None
 5	Jerry	40.8	false	xxx
 -- !result
-shell: ossutil64 cp --force ./sql/test_files/parquet_format/basic_type.parquet oss://${oss_bucket}/test_files/parquet_format/${uuid0}/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 2,281. OK num: 1(upload 1 files).
 -- !result
 select `K2` from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}",
+    ${storage_props},
     "fill_mismatch_column_with" = "null",
     "schema" = "`K2` BIGINT")
 limit 3;
@@ -64,12 +55,12 @@ limit 3;
 None
 None
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/csv_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/parquet_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
 -- result:
 0
 

@@ -42,6 +42,12 @@ struct FileChunkSinkContext : public ConnectorSinkContext {
     ~FileChunkSinkContext() override = default;
 
     std::string path;
+    // when non-empty, starts the file names instead of the query id, see LocationProvider::with_user_prefix
+    std::string file_name_prefix;
+    // whether a single sink driver writes all the files of the query
+    bool write_single_file = false;
+    // whether the files may replace files that already have their names, set only with file_name_prefix
+    bool allow_overwrite = false;
     std::vector<std::string> column_names;
     std::vector<std::unique_ptr<ColumnEvaluator>> column_evaluators;
     std::vector<int32_t> partition_column_indices;

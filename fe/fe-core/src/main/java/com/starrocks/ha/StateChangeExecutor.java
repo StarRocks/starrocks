@@ -15,8 +15,10 @@
 
 package com.starrocks.ha;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Queues;
+import com.starrocks.common.Config;
 import com.starrocks.common.util.Daemon;
 import com.starrocks.common.util.Util;
 import com.starrocks.server.GlobalStateMgr;
@@ -105,7 +107,8 @@ public class StateChangeExecutor extends Daemon {
         }
     } // end runOneCycle
 
-    private void dispatchStateChange(FrontendNodeType feType, FrontendNodeType newType) {
+    @VisibleForTesting
+    void dispatchStateChange(FrontendNodeType feType, FrontendNodeType newType) {
         /*
          * INIT -> LEADER: transferToLeader
          * INIT -> FOLLOWER/OBSERVER: transferToNonLeader
@@ -189,14 +192,12 @@ public class StateChangeExecutor extends Daemon {
                     case FOLLOWER:
                     case OBSERVER:
                     case UNKNOWN: {
-                        if (RunMode.isSharedDataMode()) {
-                            // Graceful in-place leader demotion is not supported in shared-data mode yet:
-                            // StarMgr writes its own journal (StarOSBDBJEJournalSystem) with no WALApplier,
-                            // so its in-flight state is not fenced/drained by the demotion. Exit for a clean
-                            // restart as a non-leader (the pre-graceful-demotion behavior): the new process
-                            // re-initializes StarMgr and replays the journal.
-                            String msg = "graceful leader demotion is not supported in shared-data mode; "
-                                    + "exit to restart as " + newType.name();
+                        // Shared-data demotion cannot fence StarMgr's separate journal.
+                        boolean sharedData = RunMode.isSharedDataMode();
+                        if (sharedData || !Config.enable_graceful_leader_transfer) {
+                            String reason = sharedData ? "is not supported in shared-data mode"
+                                    : "is disabled by enable_graceful_leader_transfer=false";
+                            String msg = "graceful leader demotion " + reason + "; exit to restart as " + newType.name();
                             LOG.warn(msg);
                             Util.stdoutWithTime(msg);
                             System.exit(-1);

@@ -38,6 +38,8 @@
 
 #include <fstream>
 #include <iostream>
+#include <string>
+#include <vector>
 
 #include "column/chunk_factory.h"
 #include "column/column.h"
@@ -49,6 +51,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/binary_plain_page.h"
+#include "storage/rowset/common.h"
 #include "storage/rowset/page_decoder.h"
 #include "storage/rowset/storage_page_decoder.h"
 #include "storage/types.h"
@@ -145,12 +148,7 @@ public:
         read_range.add(Range<>(4, 7));
         status = page_decoder.next_batch(read_range, column.get());
         ASSERT_TRUE(status.ok());
-        ASSERT_EQ(5, column->size());
-        ASSERT_EQ("Individual", column->get(0).get_slice().to_string());
-        ASSERT_EQ("Lifetime", column->get(1).get_slice().to_string());
-        ASSERT_EQ("Evolution", column->get(2).get_slice().to_string());
-        ASSERT_EQ("Nature", column->get(3).get_slice().to_string());
-        ASSERT_EQ("Captain", column->get(4).get_slice().to_string());
+        ASSERT_EQ("['Individual', 'Lifetime', 'Evolution', 'Nature', 'Captain']", column->debug_string());
     }
 
     void test_with_large_data_size(const std::vector<Slice>& contents) {
@@ -368,10 +366,7 @@ TEST_F(BinaryDictPageTest, TestNextBatchWithFilter) {
         ASSERT_EQ(1, selection[3]);
         ASSERT_EQ(1, selection[4]);
 
-        ASSERT_EQ(3, column->size());
-        ASSERT_EQ("c_300", column->get(0).get_slice().to_string());
-        ASSERT_EQ("d_400", column->get(1).get_slice().to_string());
-        ASSERT_EQ("e_500", column->get(2).get_slice().to_string());
+        ASSERT_EQ("['c_300', 'd_400', 'e_500']", column->debug_string());
     }
 
     // Reset decoder state
@@ -529,12 +524,7 @@ TEST_F(BinaryDictPageTest, TestReadByRowids) {
     st = page_decoder.read_by_rowids(0, rowids, &num_read, column.get());
     ASSERT_TRUE(st.ok());
     ASSERT_EQ(4, num_read);
-    ASSERT_EQ(4, column->size());
-
-    ASSERT_EQ("val_1", column->get(0).get_slice().to_string());
-    ASSERT_EQ("val_3", column->get(1).get_slice().to_string());
-    ASSERT_EQ("val_5", column->get(2).get_slice().to_string());
-    ASSERT_EQ("val_8", column->get(3).get_slice().to_string());
+    ASSERT_EQ("['val_1', 'val_3', 'val_5', 'val_8']", column->debug_string());
 }
 
 // A predicate that rejects every dictionary entry used to make next_batch_with_filter return before consuming the
@@ -603,6 +593,106 @@ TEST_F(BinaryDictPageTest, TestNextBatchWithFilterAllDictRejectedAdvancesCursor)
     ASSERT_TRUE(st.ok()) << st.to_string();
     ASSERT_EQ(0, column->size());
     ASSERT_EQ(8, page_decoder.current_index());
+}
+
+// The column writer reserves the dictionary page for the distinct values its encoding speculation saw, before it adds
+// them. A dictionary built into a reservation smaller than it, into one of its size, and into one far larger than the
+// dictionary page decodes back to the values added. Reserved at its size, the dictionary page is allocated once and
+// never grows; a reservation larger than the dictionary page is capped at the page.
+TEST_F(BinaryDictPageTest, TestReserveDictionary) {
+    std::vector<std::string> strings;
+    for (int i = 0; i < 3000; i++) {
+        strings.emplace_back("value-" + std::to_string(i % 1000));
+    }
+    std::vector<Slice> slices(strings.begin(), strings.end());
+    // The size estimate of the dictionary page: the 1000 distinct values, an offset each and the count.
+    size_t dict_bytes = sizeof(uint32_t);
+    for (int i = 0; i < 1000; i++) {
+        dict_bytes += strings[i].size() + sizeof(uint32_t);
+    }
+    for (size_t reserve_bytes : {size_t(4096), dict_bytes, size_t(1) << 30}) {
+        PageBuilderOptions options;
+        options.data_page_size = 256 * 1024;
+        options.dict_page_size = 256 * 1024;
+        BinaryDictPageBuilder page_builder(options);
+        page_builder.reserve_dictionary(reserve_bytes);
+        ASSERT_EQ(slices.size(), page_builder.add(reinterpret_cast<const uint8_t*>(slices.data()), slices.size()));
+        OwnedSlice data = page_builder.finish()->build();
+
+        faststring* dict_page = page_builder.get_dictionary_page();
+        ASSERT_EQ(dict_bytes, dict_page->size());
+        if (reserve_bytes == dict_bytes) {
+            ASSERT_EQ(dict_bytes, dict_page->capacity());
+        } else if (reserve_bytes > options.dict_page_size) {
+            ASSERT_EQ(options.dict_page_size, dict_page->capacity());
+        }
+        ASSERT_LE(dict_page->capacity(), options.dict_page_size);
+        OwnedSlice dict_slice = dict_page->build();
+        auto dict_decoder = std::make_unique<BinaryPlainPageDecoder<TYPE_VARCHAR>>(dict_slice.slice());
+        ASSERT_TRUE(dict_decoder->init().ok());
+        ASSERT_EQ(1000u, dict_decoder->count());
+
+        Slice encoded_data = data.slice();
+        PageFooterPB footer;
+        footer.set_type(DATA_PAGE);
+        footer.mutable_data_page_footer()->set_nullmap_size(0);
+        std::unique_ptr<std::vector<uint8_t>> page = nullptr;
+        ASSERT_TRUE(StoragePageDecoder::decode_page(&footer, 0, starrocks::DICT_ENCODING, &page, &encoded_data).ok());
+        BinaryDictPageDecoder<TYPE_VARCHAR> page_decoder(encoded_data);
+        page_decoder.set_dict_decoder(dict_decoder.get());
+        ASSERT_TRUE(page_decoder.init().ok());
+        ASSERT_EQ(slices.size(), page_decoder.count());
+
+        auto column = ChunkFactory::column_from_field_type(TYPE_VARCHAR, false);
+        size_t size = slices.size();
+        ASSERT_TRUE(page_decoder.next_batch(&size, column.get()).ok());
+        ASSERT_EQ(slices.size(), size);
+        auto values = GetStorageContainer<TYPE_VARCHAR>::get_data(column);
+        for (size_t i = 0; i < slices.size(); i++) {
+            ASSERT_EQ(slices[i], values[i]) << "reserve " << reserve_bytes << " index " << i;
+        }
+    }
+}
+
+// The column writer asks the builder of a page it stores uncompressed whether shrinking the page saves an allocator
+// size class. A bitshuffle page of dictionary codes leaves it to the column writer's own rule; a plain page, once the
+// dictionary gives way to plain encoding, answers for its buffer: a page of exactly 1.25 MB, the end of a jemalloc size
+// class, gets 1/16 more and takes the next class, 1.5 MB, until it is shrunk.
+TEST_F(BinaryDictPageTest, TestShrinkingSavesASizeClass) {
+    PageBuilderOptions options;
+    options.data_page_size = 64 * 1024;
+    options.dict_page_size = 64 * 1024;
+    {
+        std::vector<std::string> strings;
+        for (int i = 0; i < 100; i++) {
+            strings.emplace_back("value-" + std::to_string(i));
+        }
+        std::vector<Slice> slices(strings.begin(), strings.end());
+        BinaryDictPageBuilder builder(options);
+        ASSERT_EQ(slices.size(), builder.add(reinterpret_cast<const uint8_t*>(slices.data()), slices.size()));
+        ASSERT_TRUE(builder.all_dict_encoded());
+        faststring* encoded = builder.finish();
+        ASSERT_FALSE(builder.shrinking_saves_a_size_class(*encoded));
+    }
+    {
+        // The value fills the dictionary page, so the builder gives way to plain encoding at the next page. With the
+        // 4-byte header of the page, its offset and the count, the plain page is 1.25 MB.
+        const size_t page_bytes = 1280 * 1024;
+        std::string large(page_bytes - BINARY_DICT_PAGE_HEADER_SIZE - 2 * sizeof(uint32_t), 'l');
+        Slice s(large);
+        BinaryDictPageBuilder builder(options);
+        ASSERT_EQ(1, builder.add(reinterpret_cast<const uint8_t*>(&s), 1));
+        ASSERT_TRUE(builder.all_dict_encoded());
+        builder.finish();
+        builder.reset();
+        ASSERT_EQ(1, builder.add(reinterpret_cast<const uint8_t*>(&s), 1));
+        ASSERT_FALSE(builder.all_dict_encoded());
+        faststring* encoded = builder.finish();
+        ASSERT_EQ(page_bytes, encoded->size());
+        ASSERT_TRUE(builder.shrinking_saves_a_size_class(*encoded));
+        encoded->shrink_to_fit();
+        ASSERT_FALSE(builder.shrinking_saves_a_size_class(*encoded));
+    }
 }
 
 } // namespace starrocks

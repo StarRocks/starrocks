@@ -75,6 +75,7 @@ starrocks_set_default_packages() {
         librdkafka
         pulsar
         s2
+        h3
         bitshuffle
         croaringbitmap
         cctz
@@ -108,6 +109,10 @@ starrocks_set_default_packages() {
         icu
         libxml2
         azure
+        prometheus_cpp
+        crc32c
+        nlohmann_json
+        google_cloud_cpp
         libdivide
         flamegraph
         tenann
@@ -117,10 +122,21 @@ starrocks_set_default_packages() {
         benchgen
         paimon_cpp
         libdeflate
+        libnl
+        nsjail
     )
 
     if [[ "${machine_type}" != "aarch64" ]]; then
         STARROCKS_THIRDPARTY_ALL_PACKAGES+=(breakpad)
+    fi
+
+    # Installing a verified binary does not enable the optional BE connector.
+    if [[ "${LANCE_SUPPORTED:-0}" == "1" ]]; then
+        STARROCKS_THIRDPARTY_ALL_PACKAGES+=(lance)
+    fi
+    # Likewise, installing wasmtime does not enable WebAssembly UDFs (WITH_WASM_UDF).
+    if [[ "${WASMTIME_SUPPORTED:-0}" == "1" ]]; then
+        STARROCKS_THIRDPARTY_ALL_PACKAGES+=(wasmtime)
     fi
 
     if [[ "$(uname -s)" == "Darwin" ]]; then

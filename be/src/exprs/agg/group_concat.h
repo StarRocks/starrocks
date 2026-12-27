@@ -58,7 +58,7 @@ public:
 
     void update(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
                 size_t row_num) const override {
-        DCHECK(columns[0]->is_binary() || columns[0]->is_large_binary());
+        DCHECK(columns[0]->is_binary());
         if (ctx->get_num_args() > 1) {
             if (!ctx->is_notnull_constant_column(1)) {
                 const auto val = GetContainer<LT>::get_data(columns[0], row_num);
@@ -737,15 +737,7 @@ public:
                     offset += str.get_size();
                     overflow = offset == limit;
                 } else { // make the last utf8 character valid
-                    std::vector<size_t> index;
-                    get_utf8_index(str, &index);
-                    size_t end = 0;
-                    for (auto id : index) {
-                        if (offset + id > limit) {
-                            break;
-                        }
-                        end = id;
-                    }
+                    size_t end = utf8_prefix_size_within(str, limit - offset);
                     memcpy(bytes.data() + offset, str.get_data(), end);
                     offset += end;
                     overflow = true;

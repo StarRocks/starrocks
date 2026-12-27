@@ -44,6 +44,8 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.load.routineload.KafkaProgress;
 import com.starrocks.load.routineload.LoadDataSourceType;
+import com.starrocks.load.routineload.RoutineLoadExecutionMode;
+import com.starrocks.load.routineload.RoutineLoadPropertyNames;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.AstToStringBuilder;
 import com.starrocks.sql.analyzer.CreateRoutineLoadAnalyzer;
@@ -301,6 +303,118 @@ public class CreateRoutineLoadStmtTest {
             Assertions.assertEquals(20, createRoutineLoadStmt.getTaskTimeoutSecond());
             Assertions.assertEquals(5, createRoutineLoadStmt.getTaskConsumeSecond());
         }
+    }
+
+    @Test
+    public void testDescriptivePropertyNames() {
+        {
+            CreateRoutineLoadStmt stmt = analyzeWithProperties("\"max_concurrency\" = \"3\", "
+                    + "\"load_interval\" = \"6500ms\", "
+                    + "\"max_consume_duration\" = \"5s\", "
+                    + "\"load_timeout\" = \"15s\", "
+                    + "\"max_error_rows\" = \"10\", "
+                    + "\"error_window_rows\" = \"3000000\"");
+            Assertions.assertEquals(3, stmt.getDesiredConcurrentNum());
+            Assertions.assertEquals(7, stmt.getMaxBatchIntervalS());
+            Assertions.assertEquals(5, stmt.getTaskConsumeSecond());
+            Assertions.assertEquals(15, stmt.getTaskTimeoutSecond());
+            Assertions.assertEquals(10, stmt.getMaxErrorNum());
+            Assertions.assertEquals(300000, stmt.getMaxBatchRows());
+            Assertions.assertEquals(6, stmt.getDescriptivePropertyValues().size());
+            Assertions.assertEquals("6500ms",
+                    stmt.getDescriptivePropertyValues().get(RoutineLoadPropertyNames.LOAD_INTERVAL));
+        }
+
+        {
+            // the timeout is derived from the consume duration, as it is for task_consume_second
+            CreateRoutineLoadStmt stmt = analyzeWithProperties("\"max_consume_duration\" = \"1500ms\"");
+            Assertions.assertEquals(2, stmt.getTaskConsumeSecond());
+            Assertions.assertEquals(8, stmt.getTaskTimeoutSecond());
+            Assertions.assertEquals(Map.of(RoutineLoadPropertyNames.MAX_CONSUME_DURATION, "1500ms"),
+                    stmt.getDescriptivePropertyValues());
+        }
+
+        {
+            CreateRoutineLoadStmt stmt = analyzeWithProperties("\"max_batch_interval\" = \"10\"");
+            Assertions.assertEquals(10, stmt.getMaxBatchIntervalS());
+            Assertions.assertTrue(stmt.getDescriptivePropertyValues().isEmpty());
+        }
+
+        SemanticException e = Assertions.assertThrows(SemanticException.class,
+                () -> analyzeWithProperties("\"load_interval\" = \"10s\", \"max_batch_interval\" = \"10\""));
+        Assertions.assertTrue(e.getMessage().contains("cannot be set together"), e.getMessage());
+
+        e = Assertions.assertThrows(SemanticException.class,
+                () -> analyzeWithProperties("\"load_interval\" = \"10\""));
+        Assertions.assertTrue(e.getMessage().contains("with a unit"), e.getMessage());
+    }
+
+    @Test
+    public void testExecutionMode() throws StarRocksException {
+        String savedDefault = Config.routine_load_default_execution_mode;
+        try {
+            Config.routine_load_default_execution_mode = "coordinated";
+            CreateRoutineLoadStmt stmt = analyzeWithProperties("\"desired_concurrent_number\" = \"3\"");
+            Assertions.assertEquals(RoutineLoadExecutionMode.COORDINATED, stmt.getExecutionMode());
+            // the default interval of the coordinated mode, and its minimum
+            Assertions.assertEquals(1, stmt.getMaxBatchIntervalS());
+            stmt = analyzeWithProperties("\"load_interval\" = \"200ms\"");
+            Assertions.assertEquals(1, stmt.getMaxBatchIntervalS());
+            Assertions.assertEquals("200ms",
+                    stmt.getDescriptivePropertyValues().get(RoutineLoadPropertyNames.LOAD_INTERVAL));
+            Assertions.assertEquals(1, analyzeWithProperties("\"max_batch_interval\" = \"1\"").getMaxBatchIntervalS());
+            SemanticException e = Assertions.assertThrows(SemanticException.class,
+                    () -> analyzeWithProperties("\"load_interval\" = \"100ms\""));
+            Assertions.assertTrue(e.getMessage().contains("at least 200ms"), e.getMessage());
+
+            Config.routine_load_default_execution_mode = "classic";
+            stmt = analyzeWithProperties("\"desired_concurrent_number\" = \"3\"");
+            Assertions.assertEquals(RoutineLoadExecutionMode.CLASSIC, stmt.getExecutionMode());
+            Assertions.assertEquals(10, stmt.getMaxBatchIntervalS());
+            Assertions.assertEquals(RoutineLoadExecutionMode.COORDINATED,
+                    analyzeWithProperties("\"execution_mode\" = \"coordinated\"").getExecutionMode());
+            e = Assertions.assertThrows(SemanticException.class,
+                    () -> analyzeWithProperties("\"max_batch_interval\" = \"2\""));
+            Assertions.assertTrue(e.getMessage().contains("should >= 5"), e.getMessage());
+            e = Assertions.assertThrows(SemanticException.class,
+                    () -> analyzeWithProperties("\"load_interval\" = \"1s\""));
+            Assertions.assertTrue(e.getMessage().contains("at least 5s"), e.getMessage());
+            e = Assertions.assertThrows(SemanticException.class,
+                    () -> analyzeWithProperties("\"execution_mode\" = \"fast\""));
+            Assertions.assertTrue(e.getMessage().contains("classic or coordinated"), e.getMessage());
+        } finally {
+            Config.routine_load_default_execution_mode = savedDefault;
+        }
+    }
+
+    @Test
+    public void testOnlyKafkaJobsRunCoordinated() throws StarRocksException {
+        String savedDefault = Config.routine_load_default_execution_mode;
+        try {
+            Config.routine_load_default_execution_mode = "coordinated";
+            String sql = "CREATE ROUTINE LOAD testdb.routine_name ON table1 PROPERTIES(%s) FROM PULSAR "
+                    + "(\"pulsar_service_url\" = \"pulsar://localhost:6650\", \"pulsar_topic\" = \"t\", "
+                    + "\"pulsar_subscription\" = \"s\")";
+            CreateRoutineLoadStmt stmt = (CreateRoutineLoadStmt) SqlParser.parse(
+                    String.format(sql, "\"desired_concurrent_number\" = \"1\""), 32).get(0);
+            stmt.checkJobProperties();
+            Assertions.assertEquals(RoutineLoadExecutionMode.CLASSIC, stmt.getExecutionMode());
+
+            CreateRoutineLoadStmt coordinated = (CreateRoutineLoadStmt) SqlParser.parse(
+                    String.format(sql, "\"execution_mode\" = \"coordinated\""), 32).get(0);
+            StarRocksException e = Assertions.assertThrows(StarRocksException.class, coordinated::checkJobProperties);
+            Assertions.assertTrue(e.getMessage().contains("supports only Kafka"), e.getMessage());
+        } finally {
+            Config.routine_load_default_execution_mode = savedDefault;
+        }
+    }
+
+    private static CreateRoutineLoadStmt analyzeWithProperties(String properties) {
+        String sql = "CREATE ROUTINE LOAD testdb.routine_name ON table1 PROPERTIES(" + properties + ") "
+                + "FROM KAFKA (\"kafka_broker_list\" = \"kafkahost1:9092\", \"kafka_topic\" = \"topictest\")";
+        CreateRoutineLoadStmt stmt = (CreateRoutineLoadStmt) SqlParser.parse(sql, 32).get(0);
+        CreateRoutineLoadAnalyzer.analyze(stmt, connectContext);
+        return stmt;
     }
 
     @Test

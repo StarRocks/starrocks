@@ -15,8 +15,10 @@
 package com.starrocks.alter.reshard;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedIndex;
@@ -27,6 +29,7 @@ import com.starrocks.catalog.NullVariant;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
+import com.starrocks.catalog.StringVariant;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletRange;
@@ -39,8 +42,15 @@ import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.type.Type;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -50,15 +60,18 @@ import java.util.Objects;
 
 /** ADMIN-script bridge used by the cross-cluster migration tool for range-distributed tables. */
 public class RangeDistributionMigrationService {
-    /** A complete external range. A null endpoint is infinity; a null tuple cell is SQL NULL. */
-    public record RangeSpec(List<String> lowerBound, boolean lowerIncluded,
-                            List<String> upperBound, boolean upperIncluded) {
+    /**
+     * A complete external range. A null endpoint is infinity; a null tuple cell is SQL NULL. A non-null cell is a
+     * {@code String} (parsed as text) or a {@code byte[]} (the exact bytes of a string-family value).
+     */
+    public record RangeSpec(List<?> lowerBound, boolean lowerIncluded,
+                            List<?> upperBound, boolean upperIncluded) {
         public RangeSpec {
             lowerBound = immutableNullableTuple(lowerBound);
             upperBound = immutableNullableTuple(upperBound);
         }
 
-        private static List<String> immutableNullableTuple(List<String> tuple) {
+        private static List<?> immutableNullableTuple(List<?> tuple) {
             return tuple == null ? null : Collections.unmodifiableList(new ArrayList<>(tuple));
         }
     }
@@ -78,6 +91,7 @@ public class RangeDistributionMigrationService {
             topology.addProperty("databaseName", database.getFullName());
             topology.addProperty("tableName", table.getName());
             topology.addProperty("tableId", table.getId());
+            topology.addProperty("exactRangeValues", true);
             JsonArray partitionsJson = new JsonArray();
 
             List<Partition> partitions = new ArrayList<>(table.getPartitions());
@@ -201,7 +215,7 @@ public class RangeDistributionMigrationService {
         return result;
     }
 
-    private static com.google.gson.JsonElement tupleToJson(Tuple tuple) {
+    private static JsonElement tupleToJson(Tuple tuple) {
         if (tuple == null) {
             return JsonNull.INSTANCE;
         }
@@ -212,10 +226,29 @@ public class RangeDistributionMigrationService {
             } else if (value instanceof MinVariant || value instanceof MaxVariant) {
                 throw new IllegalStateException("MINIMUM/MAXIMUM variants cannot be emitted as finite range values");
             } else {
-                values.add(value.getStringValue());
+                values.add(cellToJson(value));
             }
         }
         return values;
+    }
+
+    // A string cell holding valid UTF-8 is a JSON string; any other string cell is {"bytes": base64}, the same
+    // shape StringVariant uses when it is persisted.
+    private static JsonElement cellToJson(Variant value) {
+        if (!(value instanceof StringVariant)) {
+            return new JsonPrimitive(value.getStringValue());
+        }
+        byte[] bytes = value.getBytesValue();
+        try {
+            return new JsonPrimitive(StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes)).toString());
+        } catch (CharacterCodingException e) {
+            JsonObject exact = new JsonObject();
+            exact.addProperty("bytes", Base64.getEncoder().encodeToString(bytes));
+            return exact;
+        }
     }
 
     private static List<TabletRange> convertAndValidateRanges(long tabletId, TabletRange parentTabletRange,
@@ -279,7 +312,11 @@ public class RangeDistributionMigrationService {
         }
     }
 
-    private static Tuple toTuple(List<String> values, List<Column> columns, long tabletId, int rangeIndex,
+    /**
+     * Converts the cells of one endpoint. A byte[] cell is accepted only for CHAR, VARCHAR and VARBINARY columns, and
+     * only if the column type holds it byte for byte (a CHAR value ends at its first NUL), otherwise it is rejected.
+     */
+    private static Tuple toTuple(List<?> values, List<Column> columns, long tabletId, int rangeIndex,
                                  String endpointName) {
         if (values == null) {
             return null;
@@ -292,10 +329,26 @@ public class RangeDistributionMigrationService {
         List<Variant> variants = new ArrayList<>(values.size());
         try {
             for (int i = 0; i < values.size(); i++) {
-                String value = values.get(i);
-                variants.add(value == null
-                        ? Variant.nullVariant(columns.get(i).getType())
-                        : Variant.of(columns.get(i).getType(), value));
+                Type type = columns.get(i).getType();
+                Object value = values.get(i);
+                if (value == null) {
+                    variants.add(Variant.nullVariant(type));
+                } else if (value instanceof String text) {
+                    variants.add(Variant.of(type, text));
+                } else if (value instanceof byte[] bytes) {
+                    // Only CHAR, VARCHAR and VARBINARY bounds are exported as bytes; refuse bytes for any other
+                    // type instead of parsing them as text.
+                    if (!type.isStringType() && !type.isBinaryType()) {
+                        throw new IllegalArgumentException("Bytes are not accepted for type " + type);
+                    }
+                    Variant variant = Variant.of(type, bytes);
+                    if (!Arrays.equals(bytes, variant.getBytesValue())) {
+                        throw new IllegalArgumentException("Bytes cannot be held exactly by type " + type);
+                    }
+                    variants.add(variant);
+                } else {
+                    throw new IllegalArgumentException("Unsupported cell type " + value.getClass().getName());
+                }
             }
         } catch (RuntimeException e) {
             throw new IllegalArgumentException("Invalid " + endpointName + " endpoint of child range "

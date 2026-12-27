@@ -52,6 +52,7 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTableFunctionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTopNOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CloneOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnDict;
@@ -256,6 +257,11 @@ public class GlobalLateMaterializationRewriter {
                 // Push projection into child and replace this PROJECT node with the child.
                 childOp.setProjection(new Projection(
                         projectOp.getColumnRefMap(), projectOp.getCommonSubOperatorMap()));
+                if (childOp instanceof PhysicalScanOperator scanOp) {
+                    // The scan's output columns were taken before it had a projection, so they still hold the
+                    // predicate-only columns; without this the BE keeps reading them as scan outputs.
+                    scanOp.updateOutputColumns();
+                }
                 // Carry the project's logical property forward so callers see the correct
                 // output column set (the projected columns, not the raw child columns).
                 childExpr.setLogicalProperty(optExpression.getLogicalProperty());
@@ -500,11 +506,22 @@ public class GlobalLateMaterializationRewriter {
         }
 
         Map<ColumnRefOperator, ColumnRefOperator> buildUnMaterializedAlias(CollectorContext context,
-                                                                           AliasResolver resolver) {
+                                                                           AliasResolver resolver,
+                                                                           ColumnRefSet childDeferred) {
             Map<ColumnRefOperator, ColumnRefOperator> alias = Maps.newHashMap();
             resolver.resolved.forEach((k, v) -> {
-                if (!k.equals(v) && context.columnSources.containsKey(v)) {
-                    alias.put(k, v);
+                // `resolver` only knows this projection, so `v` is the column as the child names it, which is a
+                // scan column only when the child is the scan. A deferred column renamed more than once on its way
+                // up (scan col -> a -> b) reaches the second rename as another projection's output; resolve it
+                // through the aliases collected below to land back on the scan column. Without that the second
+                // rename is dropped: `b` never becomes deferred here, while the Rewriter, which follows the rename
+                // at every projection, still defers the column and strips it, leaving the consumer above reading a
+                // column nothing produces.
+                //
+                // Only a column the child still defers gets an alias; one materialized below is just a value.
+                final ColumnRefOperator origin = context.getOriginColumnRef(v);
+                if (!k.equals(origin) && childDeferred.contains(v) && context.columnSources.containsKey(origin)) {
+                    alias.put(k, origin);
                 }
             });
             return alias;
@@ -514,6 +531,10 @@ public class GlobalLateMaterializationRewriter {
         public Void visitPhysicalProject(OptExpression optExpression, CollectorContext context) {
             visitChildren(optExpression, context);
             PhysicalProjectOperator op = (PhysicalProjectOperator) optExpression.getOp();
+
+            // the columns the child hands up still deferred
+            final ColumnRefSet childDeferred = new ColumnRefSet();
+            context.unMaterializedColumns.values().forEach(childDeferred::union);
 
             AliasResolver resolver = new AliasResolver();
             resolver.addProjection(op.getCommonSubOperatorMap());
@@ -525,15 +546,23 @@ public class GlobalLateMaterializationRewriter {
             collectEarlyMaterialized(context, resolver, op.getColumnRefMap(), earlyMaterializedColumns);
 
             // collect un-materialized columns
-            final Map<ColumnRefOperator, ColumnRefOperator> alias = buildUnMaterializedAlias(context, resolver);
+            final Map<ColumnRefOperator, ColumnRefOperator> alias =
+                    buildUnMaterializedAlias(context, resolver, childDeferred);
             context.alias.putAll(alias);
 
             recordMaterializedBefore(earlyMaterializedColumns, op, context);
 
-            // remove un-projected un-materialized columns
+            // An output stays deferred only when the column it reads, as the child names it, is still deferred
+            // by the child. Matching the id against columnSources alone is not enough: an aggregate outputs its
+            // group key under the scan column's id, and above it that id can be a different value.
+            final ColumnRefSet childUnMaterialized = new ColumnRefSet();
+            context.unMaterializedColumns.values().forEach(childUnMaterialized::union);
             context.unMaterializedColumns.clear();
 
             for (ColumnRefOperator columnRefOperator : op.getColumnRefMap().keySet()) {
+                if (!childUnMaterialized.contains(resolver.resolve(columnRefOperator))) {
+                    continue;
+                }
                 final ColumnRefOperator origin = context.getOriginColumnRef(columnRefOperator);
                 if (context.columnSources.containsKey(origin)) {
                     final IdentifyOperator identifyOperator = context.columnSources.get(origin);
@@ -578,8 +607,10 @@ public class GlobalLateMaterializationRewriter {
             }
             context.needLookupSources.add(identifyOperator);
 
-            final ColumnRefSet predicateUsedColumns = handler.predicateUsedColumns(scanOperator);
-            recordMaterializedBefore(predicateUsedColumns, scanOperator, context);
+            final ColumnRefSet scanReadColumns = new ColumnRefSet();
+            scanReadColumns.union(handler.predicateUsedColumns(scanOperator));
+            scanReadColumns.union(handler.nonFetchableColumns(scanOperator));
+            recordMaterializedBefore(scanReadColumns, scanOperator, context);
 
             return null;
         }
@@ -1076,7 +1107,12 @@ public class GlobalLateMaterializationRewriter {
 
     private static void rewriteProperties(OptExpression optExpression, RewriteContext context,
                                           ColumnRefFactory columnRefFactory) {
-        LogicalProperty logicalProperty = optExpression.getLogicalProperty();
+        // Rewrite a copy. Operators of one memo group share one LogicalProperty object, e.g. the exchange and the
+        // sort enforced below a window. Rewriting the exchange in place also stripped the columns it still defers
+        // from the sort's output, so a FETCH introduced above the sort dropped the window's ORDER BY column that a
+        // FETCH below the sort had already materialized.
+        LogicalProperty logicalProperty = new LogicalProperty(optExpression.getLogicalProperty());
+        optExpression.setLogicalProperty(logicalProperty);
         List<ColumnRefOperator> outputColumns
                 = logicalProperty.getOutputColumns().getColumnRefOperators(columnRefFactory);
         Set<RowLocator> usedRowLocators = Sets.newHashSet();
@@ -1345,7 +1381,10 @@ public class GlobalLateMaterializationRewriter {
                     final ColumnRefOperator mapped =
                             columnRefFactory.create(column, column.getType(), column.isNullable());
                     newRowIdColumns.add(mapped);
-                    columnRefMap.put(mapped, column);
+                    // The locator can be a column the query reads itself (the scan re-uses the query's own
+                    // _tablet_id_ ref), so the projection may already pass it through. Copy it then: two outputs
+                    // must not share one input column (see CloneDuplicateColRefRule, which already ran).
+                    columnRefMap.put(mapped, columnRefMap.containsValue(column) ? new CloneOperator(column) : column);
                     context.resolver.addProjection(mapped, column);
                 }
 
@@ -1389,7 +1428,8 @@ public class GlobalLateMaterializationRewriter {
             context.rowIds = rowIds;
             optExpression = OptExpression.builder().with(optExpression).setInputs(inputs).build();
 
-            optExpression.setLogicalProperty(new LogicalProperty());
+            // This projection may be folded back into a scan. Keep its one-tablet decision.
+            optExpression.setLogicalProperty(new LogicalProperty(optExpression.getLogicalProperty()));
             optExpression.getLogicalProperty().setOutputColumns(new ColumnRefSet(columnRefMap.keySet()));
 
             optExpression = introduceFetch(requiredColumns, optExpression, context);

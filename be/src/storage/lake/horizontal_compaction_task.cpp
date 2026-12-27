@@ -26,13 +26,13 @@
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/compaction_utils.h"
+#include "storage/lake/primary_key_manager.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/tablet_range_helper.h"
 #include "storage/lake/tablet_reader.h"
 #include "storage/lake/tablet_write_log_manager.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/txn_log.h"
-#include "storage/lake/update_manager.h"
 #include "storage/rows_mapper.h"
 #include "storage/rowset/column_reader.h"
 #include "storage/storage_engine.h"
@@ -94,9 +94,11 @@ Status HorizontalCompactionTask::execute(CancelFunc cancel_func, ThreadPool* flu
     // caching off.
     const bool reuse_via_shared_cache = !_hold_input_segments;
     reader_params.lake_io_opts = {.fill_data_cache = config::lake_enable_horizontal_compaction_fill_data_cache,
-                                  .buffer_size = config::lake_compaction_stream_buffer_size_bytes,
+                                  .buffer_size = _stream_buffer_size,
                                   .fill_metadata_cache = reuse_via_shared_cache,
-                                  .hold_segments = _hold_input_segments};
+                                  .hold_segments = _hold_input_segments,
+                                  .remote_read = remote_read_context(),
+                                  .compaction_prefetch_blocks = prefetch_blocks_per_segment()};
     reader_params.column_access_paths = &_column_access_paths;
 
     // Apply range filter for range-split parallel compaction. TabletReader requires
@@ -150,11 +152,12 @@ Status HorizontalCompactionTask::execute(CancelFunc cancel_func, ThreadPool* flu
 
     // Built once: only the encode-and-compare depends on the chunk.
     std::optional<PrimaryKeyRangeFilter> pk_range_filter;
-    if (_context->is_unshare && _tablet_schema->has_separate_sort_key()) {
+    if (_context->is_unshare && _tablet_schema->keys_type() == KeysType::PRIMARY_KEYS &&
+        _tablet_schema->has_separate_sort_key()) {
         ASSIGN_OR_RETURN(pk_range_filter, PrimaryKeyRangeFilter::create(_tablet.metadata()->range(), _tablet_schema));
     }
 
-    const bool enable_light_pk_compaction_publish = StorageEngine::instance()->enable_light_pk_compaction_publish();
+    const bool is_pk = _tablet_schema->keys_type() == KeysType::PRIMARY_KEYS;
     while (true) {
         if (UNLIKELY(StorageEngine::instance()->bg_worker_stopped())) {
             return Status::Aborted("background worker stopped");
@@ -169,7 +172,7 @@ Status HorizontalCompactionTask::execute(CancelFunc cancel_func, ThreadPool* flu
             auto st = Status::OK();
             {
                 SCOPED_RAW_TIMER(&_context->stats->reader_get_next_ns);
-                if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && enable_light_pk_compaction_publish) {
+                if (is_pk) {
                     st = reader.get_next(chunk.get(), &rssid_rowids);
                 } else {
                     st = reader.get_next(chunk.get());
@@ -222,10 +225,11 @@ Status HorizontalCompactionTask::execute(CancelFunc cancel_func, ThreadPool* flu
         chunk->reset();
         rssid_rowids.clear();
 
+        const auto& read_stats = reader.compaction_stats();
         if (total_num_rows > 0) {
-            _context->progress.update(100 * reader.stats().raw_rows_read / total_num_rows);
+            _context->progress.update(100 * read_stats.raw_rows_read / total_num_rows);
         }
-        _context->stats->collect(reader.stats());
+        _context->stats->collect(read_stats);
     }
 
     {
@@ -266,14 +270,7 @@ Status HorizontalCompactionTask::execute(CancelFunc cancel_func, ThreadPool* flu
         SCOPED_RAW_TIMER(&_context->stats->txn_log_write_ns);
         RETURN_IF_ERROR(_tablet.tablet_manager()->put_txn_log(txn_log));
     }
-    if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS) {
-        // preload primary key table's compaction state
-        SCOPED_RAW_TIMER(&_context->stats->preload_compaction_state_ns);
-        Tablet t(_tablet.tablet_manager(), _tablet.id());
-        _tablet.tablet_manager()->update_mgr()->preload_compaction_state(*txn_log, t, _tablet_schema);
-    }
-
-    if (config::enable_tablet_write_log) {
+    if (config::enable_tablet_write_log || _context->enable_tablet_write_log) {
         SCOPED_RAW_TIMER(&_context->stats->tablet_write_log_ns);
         int64_t begin_time = _context->start_time.load(std::memory_order_relaxed) * 1000; // Convert to ms
         int64_t finish_time = UnixMillis();
@@ -289,6 +286,13 @@ Status HorizontalCompactionTask::execute(CancelFunc cancel_func, ThreadPool* flu
 }
 
 StatusOr<int32_t> HorizontalCompactionTask::calculate_chunk_size() {
+    // The single read pass opens one buffered stream per column for every input source, all at once.
+    int64_t total_input_segs = 0;
+    for (const auto& rowset : _input_rowsets) {
+        total_input_segs += rowset->is_overlapped() ? rowset->num_segments() : 1;
+    }
+    const int64_t num_streams = total_input_segs * static_cast<int64_t>(_tablet_schema->num_columns());
+    _stream_buffer_size = stream_buffer_size_for_pass(num_streams);
     if (_input_rowsets.size() > 0 && _input_rowsets.back()->partial_segments_compaction()) {
         // can not call `get_read_chunk_size`, for example, if `total_input_segs` is shrinked to half,
         // read_chunk_size might be doubled, in this case, this optimization will not take effect
@@ -296,12 +300,9 @@ StatusOr<int32_t> HorizontalCompactionTask::calculate_chunk_size() {
     }
 
     int64_t total_num_rows = 0;
-    int64_t total_input_segs = 0;
     int64_t total_mem_footprint = 0;
     int64_t held_segments_bytes = 0;
     for (auto& rowset : _input_rowsets) {
-        total_num_rows += rowset->num_rows();
-        total_input_segs += rowset->is_overlapped() ? rowset->num_segments() : 1;
         // This pass only touches segment footers and column indexes, never column data, so the
         // data cache stays off. With hold_segments the read pass in execute() reuses the Segment
         // objects held on the Rowset instance, so the shared metadata cache is not filled — that
@@ -312,10 +313,12 @@ StatusOr<int32_t> HorizontalCompactionTask::calculate_chunk_size() {
         // same reasoning as in execute().
         const bool reuse_via_shared_cache = !_hold_input_segments;
         LakeIOOptions lake_io_opts{.fill_data_cache = false,
-                                   .buffer_size = config::lake_compaction_stream_buffer_size_bytes,
+                                   .buffer_size = _stream_buffer_size,
                                    .fill_metadata_cache = reuse_via_shared_cache,
-                                   .hold_segments = _hold_input_segments};
+                                   .hold_segments = _hold_input_segments,
+                                   .remote_read = remote_read_context()};
         ASSIGN_OR_RETURN(auto segments, rowset->segments(lake_io_opts));
+        total_num_rows += num_rows_for_chunk_size(*rowset, segments);
         // Ask the rowset what it actually pins rather than re-measuring the vector: a rowset that
         // could not hold (segment-range / partial compaction) or that has given holding up reports
         // zero, and one whose held set is still pinned by the get_segments_checked() memo after a
@@ -330,9 +333,11 @@ StatusOr<int32_t> HorizontalCompactionTask::calculate_chunk_size() {
                              << _tablet.id() << ", rowset: " << rowset->id();
                 continue;
             }
-            for (size_t i = 0; i < segment->num_columns(); ++i) {
-                auto uid = _tablet_schema->column(i).unique_id();
-                const auto* column_reader = segment->column_with_uid(uid);
+            // Walk the output schema and look each column's reader up by unique id. The segment's readers
+            // follow its rowset's own schema, so after a fast DROP COLUMN an older segment has more readers
+            // than the output schema has columns.
+            for (const auto& column : _tablet_schema->columns()) {
+                const auto* column_reader = segment->column_with_uid(column.unique_id());
                 if (column_reader == nullptr) {
                     continue;
                 }
@@ -344,7 +349,8 @@ StatusOr<int32_t> HorizontalCompactionTask::calculate_chunk_size() {
     // The held input set stays resident for the whole task, so it comes out of the same per-worker
     // budget the read buffers are sized from; charging it is what keeps the chunk sizing honest.
     // When holding would starve that budget the task stops holding instead -- see there.
-    return chunk_size_with_held_segments(held_segments_bytes, total_num_rows, total_mem_footprint, total_input_segs);
+    return chunk_size_with_held_segments(held_segments_bytes, total_num_rows, total_mem_footprint, total_input_segs,
+                                         num_streams * _stream_buffer_size);
 }
 
 } // namespace starrocks::lake

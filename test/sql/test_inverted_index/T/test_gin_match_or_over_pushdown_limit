@@ -1,0 +1,19 @@
+-- name: test_gin_match_or_over_pushdown_limit
+-- An OR of more MATCHes than max_pushdown_or_predicates (32) is still pushed down to the inverted index: only the index
+-- evaluates a MATCH, so left above the scan the query would fail. 40 MATCHes here, compared with the regexp count.
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE t_match_or_limit (
+  k int NOT NULL,
+  v varchar(128) NULL,
+  INDEX gin_v (v) USING GIN("imp_lib" = "builtin", "parser" = "english")
+) ENGINE=OLAP
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 2
+PROPERTIES ("replication_num" = "1");
+INSERT INTO t_match_or_limit SELECT g, concat('x', substr('abcdefghijklmnopqrst', g % 20 + 1, 1), substr('abc', (g DIV 20) % 3 + 1, 1)) FROM TABLE(generate_series(1, 1200)) AS t(g);
+SELECT count(*) FROM t_match_or_limit WHERE regexp(v, '^x[a-t][ab]$');
+SELECT count(*) FROM t_match_or_limit WHERE v MATCH 'xaa' OR v MATCH 'xba' OR v MATCH 'xca' OR v MATCH 'xda' OR v MATCH 'xea' OR v MATCH 'xfa' OR v MATCH 'xga' OR v MATCH 'xha' OR v MATCH 'xia' OR v MATCH 'xja' OR v MATCH 'xka' OR v MATCH 'xla' OR v MATCH 'xma' OR v MATCH 'xna' OR v MATCH 'xoa' OR v MATCH 'xpa' OR v MATCH 'xqa' OR v MATCH 'xra' OR v MATCH 'xsa' OR v MATCH 'xta' OR v MATCH 'xab' OR v MATCH 'xbb' OR v MATCH 'xcb' OR v MATCH 'xdb' OR v MATCH 'xeb' OR v MATCH 'xfb' OR v MATCH 'xgb' OR v MATCH 'xhb' OR v MATCH 'xib' OR v MATCH 'xjb' OR v MATCH 'xkb' OR v MATCH 'xlb' OR v MATCH 'xmb' OR v MATCH 'xnb' OR v MATCH 'xob' OR v MATCH 'xpb' OR v MATCH 'xqb' OR v MATCH 'xrb' OR v MATCH 'xsb' OR v MATCH 'xtb';
+SELECT count(*) FROM t_match_or_limit WHERE k > 600 AND (v MATCH 'xaa' OR v MATCH 'xba' OR v MATCH 'xca' OR v MATCH 'xda' OR v MATCH 'xea' OR v MATCH 'xfa' OR v MATCH 'xga' OR v MATCH 'xha' OR v MATCH 'xia' OR v MATCH 'xja' OR v MATCH 'xka' OR v MATCH 'xla' OR v MATCH 'xma' OR v MATCH 'xna' OR v MATCH 'xoa' OR v MATCH 'xpa' OR v MATCH 'xqa' OR v MATCH 'xra' OR v MATCH 'xsa' OR v MATCH 'xta' OR v MATCH 'xab' OR v MATCH 'xbb' OR v MATCH 'xcb' OR v MATCH 'xdb' OR v MATCH 'xeb' OR v MATCH 'xfb' OR v MATCH 'xgb' OR v MATCH 'xhb' OR v MATCH 'xib' OR v MATCH 'xjb' OR v MATCH 'xkb' OR v MATCH 'xlb' OR v MATCH 'xmb' OR v MATCH 'xnb' OR v MATCH 'xob' OR v MATCH 'xpb' OR v MATCH 'xqb' OR v MATCH 'xrb' OR v MATCH 'xsb' OR v MATCH 'xtb');
+SELECT count(*) FROM t_match_or_limit WHERE (v MATCH 'xaa' OR v MATCH 'xba' OR v MATCH 'xca' OR v MATCH 'xda' OR v MATCH 'xea' OR v MATCH 'xfa' OR v MATCH 'xga' OR v MATCH 'xha' OR v MATCH 'xia' OR v MATCH 'xja' OR v MATCH 'xka' OR v MATCH 'xla' OR v MATCH 'xma' OR v MATCH 'xna' OR v MATCH 'xoa' OR v MATCH 'xpa' OR v MATCH 'xqa' OR v MATCH 'xra' OR v MATCH 'xsa' OR v MATCH 'xta' OR v MATCH 'xab' OR v MATCH 'xbb' OR v MATCH 'xcb' OR v MATCH 'xdb' OR v MATCH 'xeb' OR v MATCH 'xfb' OR v MATCH 'xgb' OR v MATCH 'xhb' OR v MATCH 'xib' OR v MATCH 'xjb' OR v MATCH 'xkb' OR v MATCH 'xlb' OR v MATCH 'xmb' OR v MATCH 'xnb' OR v MATCH 'xob' OR v MATCH 'xpb' OR v MATCH 'xqb' OR v MATCH 'xrb' OR v MATCH 'xsb' OR v MATCH 'xtb') OR k <= 10;
+DROP DATABASE db_${uuid0};

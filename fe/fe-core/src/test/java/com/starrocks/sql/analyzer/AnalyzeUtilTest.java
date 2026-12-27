@@ -46,6 +46,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.analyzer.AnalyzeTestUtil.DB_NAME;
@@ -505,6 +506,44 @@ public class AnalyzeUtilTest {
             Assertions.assertTrue(!Strings.isNullOrEmpty(result.second));
         }
     }
+
+    @Test
+    public void testUnixTimestampWithStableArguments() {
+        String[] sqls = {
+                "select unix_timestamp(cast('2024-08-06 00:00:00' as datetime))",
+                "select UNIX_TIMESTAMP(cast('2024-08-06' as date))",
+                "select unix_timestamp('2024-08-06', '%Y-%m-%d')",
+                "select unix_timestamp(null)",
+                "select coalesce(unix_timestamp(cast('2024-08-06' as datetime)), 0)",
+                "select a.v1 from db1.t0 a where unix_timestamp(cast('2024-08-06' as datetime)) > 0",
+                "select a.v1, max(cast('2024-08-06' as datetime)) as ts from db1.t0 a " +
+                        "group by a.v1 having unix_timestamp(ts) > 0",
+        };
+        for (String sql : sqls) {
+            Pair<Boolean, String> result = AnalyzerUtils.containsNonDeterministicFunction(analyzeSuccess(sql));
+            Assertions.assertFalse(result.first, sql);
+            Assertions.assertNull(result.second, sql);
+        }
+    }
+
+    @Test
+    public void testUnixTimestampWithNonDeterministicArguments() {
+        String[][] cases = {
+                {"select unix_timestamp()", "unix_timestamp"},
+                {"select unix_timestamp() + 1", "unix_timestamp"},
+                {"select unix_timestamp(now())", "now"},
+                {"select unix_timestamp(current_timestamp())", "current_timestamp"},
+                {"select unix_timestamp('2024-08-06', if(rand() > 0.5, '%Y-%m-%d', '%Y-%d-%m'))", "rand"},
+                {"select a.v1 from db1.t0 a where unix_timestamp(now()) > 0", "now"},
+                {"select a.v1, max(now()) as ts from db1.t0 a group by a.v1 having unix_timestamp(ts) > 0", "now"},
+        };
+        for (String[] testCase : cases) {
+            Pair<Boolean, String> result = AnalyzerUtils.containsNonDeterministicFunction(analyzeSuccess(testCase[0]));
+            Assertions.assertTrue(result.first, testCase[0]);
+            Assertions.assertEquals(testCase[1], result.second, testCase[0]);
+        }
+    }
+
     @Test
     public void testCalculateStringDiff() throws Exception {
         OlapTable t1 = (OlapTable) starRocksAssert.getTable(DB_NAME, "auto_tbl1");
@@ -660,6 +699,31 @@ public class AnalyzeUtilTest {
             Assertions.assertTrue(!values.contains(v));
             values.add(v);
         }
+    }
+
+    @Test
+    public void testCollectTableKeepsParenthesizedQueryWithClauseWithoutAnalyze() {
+        // The tables a parsed, unanalyzed statement reads, as collectAllTable reports them (SPM auto capture uses so).
+        Function<String, Set<String>> tablesRead = sql -> AnalyzerUtils.collectAllTable(SqlParser.parse(sql, 0L).get(0))
+                .keySet().stream().map(TableName::toString).collect(Collectors.toSet());
+
+        // WITH w AS (...) (SELECT ...): the with clause is on the parenthesized query, and w is that CTE.
+        Assertions.assertEquals(Set.of("t1", "t2"),
+                tablesRead.apply("with w as (select v1 from t1) (select w.v1 from w join t2 on w.v1 = t2.v1)"));
+        // A CTE no one reads still has its table collected.
+        Assertions.assertEquals(Set.of("t0", "t1"),
+                tablesRead.apply("with x as (select v1 from t1) (select v1 from t0)"));
+        // A CTE shadows a same-named table.
+        Assertions.assertEquals(Set.of("t1"),
+                tablesRead.apply("with t0 as (select v1 from t1) (select v1 from t0)"));
+        // Nested in FROM: the CTE is in scope inside the subquery only.
+        Assertions.assertEquals(Set.of("t1", "w"),
+                tablesRead.apply("select * from (with w as (select v1 from t1) (select v1 from w)) s " +
+                        "join w on s.v1 = w.v1"));
+        // WITH RECURSIVE on a parenthesized query: the self-reference is the CTE.
+        Assertions.assertEquals(Set.of("t0"),
+                tablesRead.apply("with recursive q(n) as (select v1 from t0 union all select n + 1 from q where n < 3) " +
+                        "(select n from q)"));
     }
 
     public static List<String> generateCaseCombinations(String input) {

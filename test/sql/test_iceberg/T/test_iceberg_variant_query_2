@@ -2,10 +2,9 @@
 
 -- iceberg catalog on hive does not variant yet.
 
-create external catalog iceberg_sql_test_${uuid0}
-PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hadoop", "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_variant_query_2/${uuid0}/warehouse/");
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_query_2/${uuid0}/warehouse/"})
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_variant_query_2/${uuid0}/warehouse/iceberg_variant > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_query_2/${uuid0}/warehouse/iceberg_variant > /dev/null
 
 use iceberg_sql_test_${uuid0}.iceberg_variant;
 
@@ -41,13 +40,13 @@ properties(
 );
 
 
-shell: ossutil64 cp ./sql/test_iceberg/data/variant_boundary_arrays_test/data/00000-24-674b8b26-6472-4128-8c32-9d66ef01aaef-0-00001.parquet oss://${oss_bucket}/test_iceberg_variant_query_2/${uuid0}/variant_boundary_arrays_test/data/00000-24-674b8b26-6472-4128-8c32-9d66ef01aaef-0-00001.parquet > /dev/null
-shell: ossutil64 cp ./sql/test_iceberg/data/variant_boundary_nesting_test/data/00000-3259-51ac14b0-15f6-4c29-97c4-a01fcf3682e7-0-00001.parquet oss://${oss_bucket}/test_iceberg_variant_query_2/${uuid0}/variant_boundary_nesting_test/data/00000-3259-51ac14b0-15f6-4c29-97c4-a01fcf3682e7-0-00001.parquet > /dev/null
-shell: ossutil64 cp ./sql/test_iceberg/data/variant_boundary_numeric_test/data/00000-3870-872c970a-5f72-465f-8b93-54fde4db0ffa-0-00001.parquet oss://${oss_bucket}/test_iceberg_variant_query_2/${uuid0}/variant_boundary_numeric_test/data/00000-3870-872c970a-5f72-465f-8b93-54fde4db0ffa-0-00001.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_iceberg/data/variant_boundary_arrays_test/data/00000-24-674b8b26-6472-4128-8c32-9d66ef01aaef-0-00001.parquet ${storage_root}/test_iceberg_variant_query_2/${uuid0}/variant_boundary_arrays_test/data/00000-24-674b8b26-6472-4128-8c32-9d66ef01aaef-0-00001.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_iceberg/data/variant_boundary_nesting_test/data/00000-3259-51ac14b0-15f6-4c29-97c4-a01fcf3682e7-0-00001.parquet ${storage_root}/test_iceberg_variant_query_2/${uuid0}/variant_boundary_nesting_test/data/00000-3259-51ac14b0-15f6-4c29-97c4-a01fcf3682e7-0-00001.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_iceberg/data/variant_boundary_numeric_test/data/00000-3870-872c970a-5f72-465f-8b93-54fde4db0ffa-0-00001.parquet ${storage_root}/test_iceberg_variant_query_2/${uuid0}/variant_boundary_numeric_test/data/00000-3870-872c970a-5f72-465f-8b93-54fde4db0ffa-0-00001.parquet > /dev/null
 
-alter table variant_boundary_arrays_test execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_query_2/${uuid0}/variant_boundary_arrays_test/data/00000-24-674b8b26-6472-4128-8c32-9d66ef01aaef-0-00001.parquet', file_format='parquet');
-alter table variant_boundary_nesting_test execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_query_2/${uuid0}/variant_boundary_nesting_test/data/00000-3259-51ac14b0-15f6-4c29-97c4-a01fcf3682e7-0-00001.parquet', file_format='parquet');
-alter table variant_boundary_numeric_test execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_query_2/${uuid0}/variant_boundary_numeric_test/data/00000-3870-872c970a-5f72-465f-8b93-54fde4db0ffa-0-00001.parquet', file_format='parquet');
+alter table variant_boundary_arrays_test execute add_files(location='${storage_root}/test_iceberg_variant_query_2/${uuid0}/variant_boundary_arrays_test/data/00000-24-674b8b26-6472-4128-8c32-9d66ef01aaef-0-00001.parquet', file_format='parquet');
+alter table variant_boundary_nesting_test execute add_files(location='${storage_root}/test_iceberg_variant_query_2/${uuid0}/variant_boundary_nesting_test/data/00000-3259-51ac14b0-15f6-4c29-97c4-a01fcf3682e7-0-00001.parquet', file_format='parquet');
+alter table variant_boundary_numeric_test execute add_files(location='${storage_root}/test_iceberg_variant_query_2/${uuid0}/variant_boundary_numeric_test/data/00000-3870-872c970a-5f72-465f-8b93-54fde4db0ffa-0-00001.parquet', file_format='parquet');
 
 
 -- ========================================
@@ -312,7 +311,7 @@ drop table variant_boundary_numeric_test force;
 set catalog default_catalog;
 drop catalog iceberg_sql_test_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_query_2/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_query_2/${uuid0}/ > /dev/null
 
 -- use spark to generate those data files
 

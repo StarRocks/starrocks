@@ -72,7 +72,7 @@ public class ShowPipeStmt extends ShowStmt {
                 .map(tableName -> tableName.toString())
                 .orElse(""));
         row.add(pipe.getLoadStatus().toJson());
-        row.add(pipe.getLastErrorInfo().toJson());
+        row.add(pipe.getLastErrorJson());
         row.add(DateUtils.formatTimestampInSeconds(pipe.getCreatedTime()));
     }
 

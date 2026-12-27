@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <rapidjson/document.h>
+#include <rapidjson/pointer.h>
 #include <thrift/protocol/TBinaryProtocol.h>
 #include <thrift/transport/TBufferTransports.h>
 
@@ -36,6 +38,10 @@
 #include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/column_builder.h"
+#include "column/column_helper.h"
+#include "column/const_column.h"
+#include "column/file_column.h"
+#include "column/json_column.h"
 #include "column/nullable_column.h"
 #include "common/config_exec_fwd.h"
 #include "compute_env/workgroup/pipeline_executor_set.h"
@@ -54,19 +60,23 @@
 #include "exec/runtime/query_context.h"
 #include "exec_primitive/pipeline/operator_factory.h"
 #include "exec_primitive/pipeline/source_operator.h"
+#include "exprs/column_ref.h"
 #include "exprs/expr_context.h"
 #include "exprs/expr_factory.h"
+#include "exprs/literal.h"
 #include "gen_cpp/Exprs_types.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "platform/llm/ai_admission_controller.h"
 #include "platform/llm/ai_http_client.h"
 #include "platform/llm/ai_metrics.h"
+#include "platform/llm/ai_provider.h"
 #include "platform/llm/ai_runtime.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_state.h"
 #include "runtime/service_contexts.h"
+#include "testutil/type_test_helper.h"
 #include "types/type_descriptor.h"
 
 namespace starrocks {
@@ -81,30 +91,30 @@ public:
 namespace pipeline {
 namespace {
 
-constexpr int64_t kAICompletePromptFid = 200100;
-constexpr int64_t kAICompleteModelPromptFid = 200102;
+constexpr int64_t kAICompletePromptFid = 200000;
 constexpr TSlotId kPromptSlotId = 1;
 constexpr TSlotId kCommonSlotId = 2;
 constexpr TSlotId kAnswerSlotId = 3;
+constexpr TSlotId kFileSlotId = 6;
 constexpr int64_t kLimit = 5;
 constexpr size_t kUpstreamDop = 6;
 constexpr size_t kBuilderDop = 9;
-constexpr std::string_view kSystemChatConfigId = "__system_chat__";
-constexpr std::string_view kApiKeyEnvironment = "AI_FUNCTION_MODEL_API_KEY";
-constexpr std::string_view kEndpointEnvironment = "AI_FUNCTION_MODEL_ENDPOINT";
+constexpr std::string_view kDefaultChatConfigId = "provider:default_chat";
 constexpr std::string_view kEndpointSentinel = "https://127.0.0.1/v1/chat/completions";
+constexpr char kLinkLocalEndpoint[] = "https://169.254.169.254/v1/chat/completions";
 constexpr std::string_view kModelSentinel = "unit-test-model";
 constexpr std::string_view kSecretSentinel = "unit-test-secret-must-not-leak";
 constexpr size_t kMiB = 1024UL * 1024;
 
-AIProjectModelConfigs system_model_configs(std::string model = std::string(kModelSentinel),
-                                           std::string endpoint = std::string(kEndpointSentinel)) {
-    return {{std::string(kSystemChatConfigId),
-             AIProjectModelConfig{.endpoint = std::move(endpoint), .model = std::move(model)}}};
+AIProviderConfigs provider_configs(std::string model = std::string(kModelSentinel),
+                                   std::string endpoint = std::string(kEndpointSentinel)) {
+    return {{std::string(kDefaultChatConfigId), AIProviderConfig{.endpoint = std::move(endpoint),
+                                                                 .model = std::move(model),
+                                                                 .api_key = std::string(kSecretSentinel)}}};
 }
 
 TypeDescriptor varchar_type() {
-    return TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
+    return TYPE_VARCHAR_DESC;
 }
 
 TExpr make_slot_ref(TTupleId tuple_id, TSlotId slot_id) {
@@ -124,6 +134,18 @@ TExpr make_slot_ref(TTupleId tuple_id, TSlotId slot_id) {
     return expression;
 }
 
+TExprNode make_selector(std::string value) {
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::STRING_LITERAL);
+    node.__set_num_children(0);
+    node.__set_type(varchar_type().to_thrift());
+    node.__set_is_nullable(false);
+    TStringLiteral literal;
+    literal.__set_value(std::move(value));
+    node.__set_string_literal(std::move(literal));
+    return node;
+}
+
 TExpr make_ai_complete(TTupleId tuple_id, TSlotId prompt_slot) {
     TFunctionName name;
     name.__set_function_name("ai_complete");
@@ -131,71 +153,72 @@ TExpr make_ai_complete(TTupleId tuple_id, TSlotId prompt_slot) {
     TFunction function;
     function.__set_name(name);
     function.__set_binary_type(TFunctionBinaryType::AI);
-    function.__set_arg_types({varchar_type().to_thrift()});
+    function.__set_arg_types({varchar_type().to_thrift(), varchar_type().to_thrift(), varchar_type().to_thrift(),
+                              TypeDescriptor(TYPE_JSON).to_thrift()});
     function.__set_ret_type(varchar_type().to_thrift());
     function.__set_has_var_args(false);
     function.__set_fid(kAICompletePromptFid);
-    function.__set_ai_model_source(TAIModelSource::SYSTEM);
 
     TExprNode call;
     call.__set_node_type(TExprNodeType::FUNCTION_CALL);
-    call.__set_num_children(1);
+    call.__set_num_children(4);
     call.__set_type(varchar_type().to_thrift());
     call.__set_is_nullable(true);
     call.__set_fn(function);
-    call.__set_ai_model_config_id(std::string(kSystemChatConfigId));
+    call.__set_ai_provider_id(std::string(kDefaultChatConfigId));
 
     TExpr expression;
     expression.nodes.emplace_back(std::move(call));
     expression.nodes.emplace_back(make_slot_ref(tuple_id, prompt_slot).nodes.front());
+    expression.nodes.emplace_back(make_selector(""));
+    expression.nodes.emplace_back(make_selector(""));
+    TExprNode options;
+    options.__set_node_type(TExprNodeType::NULL_LITERAL);
+    options.__set_num_children(0);
+    options.__set_type(TypeDescriptor(TYPE_JSON).to_thrift());
+    options.__set_is_nullable(true);
+    expression.nodes.emplace_back(std::move(options));
     return expression;
 }
 
 TExpr make_ai_complete_with_explicit_model(TTupleId tuple_id, TSlotId prompt_slot) {
-    TFunctionName name;
-    name.__set_function_name("ai_complete");
+    auto expression = make_ai_complete(tuple_id, prompt_slot);
+    expression.nodes[3] = make_selector("explicit-model");
+    return expression;
+}
 
-    TFunction function;
-    function.__set_name(name);
-    function.__set_binary_type(TFunctionBinaryType::AI);
-    function.__set_arg_types({varchar_type().to_thrift(), varchar_type().to_thrift()});
-    function.__set_ret_type(varchar_type().to_thrift());
-    function.__set_has_var_args(false);
-    function.__set_fid(kAICompleteModelPromptFid);
-    function.__set_ai_model_source(TAIModelSource::SYSTEM);
-
-    TExprNode call;
-    call.__set_node_type(TExprNodeType::FUNCTION_CALL);
-    call.__set_num_children(2);
-    call.__set_type(varchar_type().to_thrift());
-    call.__set_is_nullable(true);
-    call.__set_fn(function);
-    call.__set_ai_model_config_id(std::string(kSystemChatConfigId));
-
-    TExprNode model;
-    model.__set_node_type(TExprNodeType::STRING_LITERAL);
-    model.__set_num_children(0);
-    model.__set_type(varchar_type().to_thrift());
-    model.__set_is_nullable(false);
-    TStringLiteral literal;
-    literal.__set_value("explicit-model");
-    model.__set_string_literal(std::move(literal));
-
-    TExpr expression;
-    expression.nodes.emplace_back(std::move(call));
-    expression.nodes.emplace_back(std::move(model));
-    expression.nodes.emplace_back(make_slot_ref(tuple_id, prompt_slot).nodes.front());
+TExpr make_ai_file_call(TTupleId tuple_id, bool embedding) {
+    auto expression = make_ai_complete(tuple_id, kPromptSlotId);
+    const auto file_type = TypeDescriptor(TYPE_FILE).to_thrift();
+    auto file = make_slot_ref(tuple_id, kFileSlotId).nodes.front();
+    file.__set_type(file_type);
+    auto& call = expression.nodes.front();
+    if (embedding) {
+        const auto result_type = TYPE_ARRAY_FLOAT_DESC.to_thrift();
+        call.fn.name.__set_function_name("ai_embed");
+        call.fn.__set_fid(200003);
+        call.fn.__set_arg_types({file_type, varchar_type().to_thrift(), varchar_type().to_thrift(),
+                                 TypeDescriptor(TYPE_JSON).to_thrift()});
+        call.fn.__set_ret_type(result_type);
+        call.__set_type(result_type);
+        call.__set_ai_provider_id("provider:default_embedding");
+        expression.nodes[1] = std::move(file);
+    } else {
+        call.fn.__set_fid(200001);
+        call.fn.__set_arg_types({varchar_type().to_thrift(), file_type, varchar_type().to_thrift(),
+                                 varchar_type().to_thrift(), TypeDescriptor(TYPE_JSON).to_thrift()});
+        call.__set_num_children(5);
+        expression.nodes.insert(expression.nodes.begin() + 2, std::move(file));
+    }
     return expression;
 }
 
 TPlanNode make_ai_node(TTupleId tuple_id) {
-    TAIEndpointConfig endpoint;
-    endpoint.__set_endpoint(std::string(kEndpointSentinel));
-    endpoint.__set_model(std::string(kModelSentinel));
-    endpoint.__set_provider("openai_compatible");
-
-    TAIModelConfiguration model;
-    model.__set_chat(std::move(endpoint));
+    TAIProvider model;
+    model.__set_id(std::string(kDefaultChatConfigId));
+    model.__set_type(TAIProviderType::CHAT);
+    model.__set_protocol(TAIProviderProtocol::OPENAI);
+    model.__set_params({{"endpoint", std::string(kEndpointSentinel)}, {"model", std::string(kModelSentinel)}});
 
     TAIProjectNode project;
     project.__set_slot_map({
@@ -205,8 +228,8 @@ TPlanNode make_ai_node(TTupleId tuple_id) {
     project.__set_common_slot_map({
             {kCommonSlotId, make_slot_ref(tuple_id, kPromptSlotId)},
     });
-    project.__set_ai_model_configs({
-            {std::string(kSystemChatConfigId), std::move(model)},
+    project.__set_ai_provider_mapping({
+            {std::string(kDefaultChatConfigId), std::move(model)},
     });
 
     TPlanNode node;
@@ -228,33 +251,6 @@ TPlanNode make_child_node(TTupleId tuple_id) {
     node.row_tuples.emplace_back(tuple_id);
     return node;
 }
-
-class ScopedEnvironment {
-public:
-    ScopedEnvironment(std::string name, std::optional<std::string> value) : _name(std::move(name)) {
-        const char* previous = std::getenv(_name.c_str());
-        if (previous != nullptr) {
-            _previous = previous;
-        }
-        if (value.has_value()) {
-            (void)setenv(_name.c_str(), value->c_str(), 1);
-        } else {
-            (void)unsetenv(_name.c_str());
-        }
-    }
-
-    ~ScopedEnvironment() {
-        if (_previous.has_value()) {
-            (void)setenv(_name.c_str(), _previous->c_str(), 1);
-        } else {
-            (void)unsetenv(_name.c_str());
-        }
-    }
-
-private:
-    std::string _name;
-    std::optional<std::string> _previous;
-};
 
 class NeverYieldWorkGroupSchedulePolicy final : public workgroup::WorkGroupSchedulePolicy {
 public:
@@ -600,6 +596,12 @@ protected:
                                .nullable(true)
                                .column_name("answer")
                                .build());
+        tuple.add_slot(TSlotDescriptorBuilder()
+                               .id(kFileSlotId)
+                               .type(TypeDescriptor(TYPE_FILE))
+                               .nullable(true)
+                               .column_name("file")
+                               .build());
         tuple.build(&table);
 
         auto config = AIRuntimeConfigSource::create();
@@ -644,8 +646,6 @@ protected:
         _fragment_context.set_workgroup(_workgroup);
         _fragment_context.attach_to_runtime_state(_runtime_state.get());
         _fragment_context.set_runtime_state(std::shared_ptr<RuntimeState>(_runtime_state));
-        _endpoint_binding =
-                std::make_unique<ScopedEnvironment>(std::string(kEndpointEnvironment), std::string(kEndpointSentinel));
     }
 
     void TearDown() override {
@@ -654,7 +654,6 @@ protected:
         _http.shutdown();
         _completion.run_until_idle();
         _control.run_until_idle();
-        _endpoint_binding.reset();
     }
 
     StatusOr<ExprContext*> create_expr_context(TExpr expression) {
@@ -694,7 +693,42 @@ protected:
                                              },
                                      },
                                      {AIProjectCommonSpec{.slot_id = kCommonSlotId, .expr_ctx = common}},
-                                     system_model_configs(std::move(default_model)));
+                                     provider_configs(std::move(default_model)));
+        return AIProjectExpressionProjection::create(std::move(spec));
+    }
+
+    StatusOr<std::shared_ptr<AIProjectExpressionProjection>> create_embedding_projection(
+            const AIProviderConfigs& configs, const std::vector<std::string>& options) {
+        auto* pool = _runtime_state->obj_pool();
+        std::vector<AIProjectOutputSpec> outputs;
+        for (size_t index = 0; index < options.size(); ++index) {
+            auto call = make_ai_complete(_tuple_id, kPromptSlotId).nodes.front();
+            const auto result_type = TYPE_ARRAY_FLOAT_DESC.to_thrift();
+            call.__set_num_children(4);
+            call.__set_type(result_type);
+            call.__set_ai_provider_id("provider:embedding");
+            call.fn.name.__set_function_name("ai_embed");
+            call.fn.__set_fid(200002);
+            call.fn.__set_arg_types({varchar_type().to_thrift(), varchar_type().to_thrift(), varchar_type().to_thrift(),
+                                     TypeDescriptor(TYPE_JSON).to_thrift()});
+            call.fn.__set_ret_type(result_type);
+            ASSIGN_OR_RETURN(auto* expression, AIFunctionCallExpr::create(pool, call));
+            expression->add_child(pool->add(new ColumnRef(make_slot_ref(_tuple_id, kPromptSlotId).nodes.front())));
+            for (int selector = 0; selector < 2; ++selector) {
+                expression->add_child(pool->add(
+                        new VectorizedLiteral(ColumnHelper::create_const_column<TYPE_VARCHAR>("", 1), varchar_type())));
+            }
+            auto json = JsonColumn::create();
+            ASSIGN_OR_RETURN(auto value, JsonValue::parse(options[index]));
+            json->append(value);
+            expression->add_child(pool->add(
+                    new VectorizedLiteral(ConstColumn::create(std::move(json), 1), TypeDescriptor(TYPE_JSON))));
+            outputs.emplace_back(AIProjectOutputSpec{.slot_id = static_cast<SlotId>(kAnswerSlotId + index),
+                                                     .expr_ctx = pool->add(new ExprContext(expression)),
+                                                     .nullable = true,
+                                                     .kind = AIProjectOutputKind::AI});
+        }
+        AIProjectProjectionSpec spec(_runtime_state.get(), std::move(outputs), {}, configs);
         return AIProjectExpressionProjection::create(std::move(spec));
     }
 
@@ -703,11 +737,12 @@ protected:
         const auto result_type = TypeDescriptor(TYPE_JSON).to_thrift();
         auto expression = make_ai_complete(_tuple_id, kPromptSlotId);
         auto& call = expression.nodes.front();
-        call.__set_num_children(2);
+        call.__set_num_children(4);
         call.__set_type(result_type);
         call.fn.name.__set_function_name("ai_classify");
-        call.fn.__set_fid(200112);
-        call.fn.__set_arg_types({varchar_type().to_thrift(), array_type});
+        call.fn.__set_fid(200005);
+        call.fn.__set_arg_types(
+                {varchar_type().to_thrift(), array_type, varchar_type().to_thrift(), varchar_type().to_thrift()});
         call.fn.__set_ret_type(result_type);
 
         TExprNode cast;
@@ -716,6 +751,7 @@ protected:
         cast.__set_type(array_type);
         cast.__set_child_type(TPrimitiveType::VARCHAR);
         cast.__set_is_nullable(true);
+        expression.nodes.resize(2);
         expression.nodes.emplace_back(std::move(cast));
 
         TExprNode literal;
@@ -727,13 +763,24 @@ protected:
         value.__set_value(std::move(categories));
         literal.__set_string_literal(std::move(value));
         expression.nodes.emplace_back(std::move(literal));
+        expression.nodes.emplace_back(make_selector(""));
+        expression.nodes.emplace_back(make_selector(""));
 
         ASSIGN_OR_RETURN(ExprContext * ai, create_expr_context(std::move(expression)));
         AIProjectProjectionSpec spec(
                 _runtime_state.get(),
                 {{.slot_id = kAnswerSlotId, .expr_ctx = ai, .nullable = true, .kind = AIProjectOutputKind::AI}}, {},
-                system_model_configs());
+                provider_configs());
         return AIProjectExpressionProjection::create(std::move(spec));
+    }
+
+    StatusOr<std::shared_ptr<AIProjectExpressionProjection>> create_file_projection(size_t max_input_file_bytes) {
+        ASSIGN_OR_RETURN(ExprContext * ai, create_expr_context(make_ai_file_call(_tuple_id, false)));
+        AIProjectProjectionSpec spec(
+                _runtime_state.get(),
+                {{.slot_id = kAnswerSlotId, .expr_ctx = ai, .nullable = true, .kind = AIProjectOutputKind::AI}}, {},
+                provider_configs());
+        return AIProjectExpressionProjection::create(std::move(spec), max_input_file_bytes);
     }
 
     void set_query_deadline_ns(int64_t deadline_ns) {
@@ -764,12 +811,11 @@ protected:
     std::shared_ptr<RuntimeState> _runtime_state;
     QueryContextPtr _query_context;
     FragmentContext _fragment_context;
-    std::unique_ptr<ScopedEnvironment> _endpoint_binding;
 };
 
 class AIProjectNodeProviderRoutesTest : public ::testing::Test {
 protected:
-    static constexpr TSlotId kSystemEmbeddingSlotId = 4;
+    static constexpr TSlotId kDefaultEmbeddingSlotId = 4;
     static constexpr TSlotId kProviderChatSlotId = 5;
     static constexpr TSlotId kProviderEmbeddingSlotId = 6;
 
@@ -777,12 +823,11 @@ protected:
         TDescriptorTableBuilder table;
         TTupleDescriptorBuilder tuple;
         for (const auto slot_id :
-             {kPromptSlotId, kAnswerSlotId, kSystemEmbeddingSlotId, kProviderChatSlotId, kProviderEmbeddingSlotId}) {
-            const bool embedding = slot_id == kSystemEmbeddingSlotId || slot_id == kProviderEmbeddingSlotId;
+             {kPromptSlotId, kAnswerSlotId, kDefaultEmbeddingSlotId, kProviderChatSlotId, kProviderEmbeddingSlotId}) {
+            const bool embedding = slot_id == kDefaultEmbeddingSlotId || slot_id == kProviderEmbeddingSlotId;
             tuple.add_slot(TSlotDescriptorBuilder()
                                    .id(slot_id)
-                                   .type(embedding ? TypeDescriptor::create_array_type(TypeDescriptor(TYPE_FLOAT))
-                                                   : varchar_type())
+                                   .type(embedding ? TYPE_ARRAY_FLOAT_DESC : varchar_type())
                                    .nullable(true)
                                    .build());
         }
@@ -802,18 +847,17 @@ protected:
                                    : make_ai_complete(_tuple_id, kCommonSlotId);
         auto& call = expression.nodes.front();
         if (provider) {
-            call.fn.__set_fid(embedding ? 200142 : 200140);
-            call.fn.name.__set_function_name(embedding ? "ai_custom_embedding" : "ai_custom_query");
-            call.fn.__set_ai_model_source(TAIModelSource::PROVIDER);
-            call.__set_ai_model_config_id(embedding ? "provider:embedding" : "provider:chat");
-            expression.nodes[1].string_literal.__set_value(std::move(provider_name));
+            call.fn.__set_fid(embedding ? 200002 : 200000);
+            call.fn.name.__set_function_name(embedding ? "ai_embed" : "ai_complete");
+            call.__set_ai_provider_id(embedding ? "provider:embedding" : "provider:chat");
+            expression.nodes[2].string_literal.__set_value(std::move(provider_name));
         } else if (embedding) {
-            call.fn.__set_fid(200130);
+            call.fn.__set_fid(200002);
             call.fn.name.__set_function_name("ai_embed");
-            call.__set_ai_model_config_id("__system_embedding__");
+            call.__set_ai_provider_id("provider:default_embedding");
         }
         if (embedding) {
-            const auto type = TypeDescriptor::create_array_type(TypeDescriptor(TYPE_FLOAT)).to_thrift();
+            const auto type = TYPE_ARRAY_FLOAT_DESC.to_thrift();
             call.__set_type(type);
             call.fn.__set_ret_type(type);
         }
@@ -823,23 +867,22 @@ protected:
     TPlanNode make_mixed_route_node() const {
         auto node = make_ai_node(_tuple_id);
         auto& project = node.ai_project_node;
-        project.slot_map.emplace(kSystemEmbeddingSlotId, make_model_call(true));
+        project.slot_map.emplace(kDefaultEmbeddingSlotId, make_model_call(true));
         project.slot_map.emplace(kProviderChatSlotId, make_model_call(false, "chat"));
         project.slot_map.emplace(kProviderEmbeddingSlotId, make_model_call(true, "embed"));
 
-        auto endpoint = project.ai_model_configs.at(std::string(kSystemChatConfigId)).chat;
-        TAIModelConfiguration embedding;
-        embedding.__set_embedding(endpoint);
-        project.ai_model_configs.emplace("__system_embedding__", embedding);
-        endpoint.__set_api_key("chat-provider-secret");
-        TAIModelConfiguration provider_chat;
-        provider_chat.__set_chat(endpoint);
-        provider_chat.__set_source(TAIModelSource::PROVIDER);
-        project.ai_model_configs.emplace("provider:chat", std::move(provider_chat));
-        endpoint.__set_api_key("embed-provider-secret");
-        embedding.__set_embedding(endpoint);
-        embedding.__set_source(TAIModelSource::PROVIDER);
-        project.ai_model_configs.emplace("provider:embedding", std::move(embedding));
+        auto provider = project.ai_provider_mapping.at(std::string(kDefaultChatConfigId));
+        provider.__set_type(TAIProviderType::EMBEDDING);
+        provider.__set_id("provider:default_embedding");
+        project.ai_provider_mapping.emplace(provider.id, provider);
+        provider.__set_type(TAIProviderType::CHAT);
+        provider.__set_id("provider:chat");
+        provider.params["api_key"] = "chat-provider-secret";
+        project.ai_provider_mapping.emplace(provider.id, provider);
+        provider.__set_type(TAIProviderType::EMBEDDING);
+        provider.__set_id("provider:embedding");
+        provider.params["api_key"] = "embed-provider-secret";
+        project.ai_provider_mapping.emplace(provider.id, provider);
         return node;
     }
 
@@ -866,94 +909,54 @@ protected:
     TTupleId _tuple_id = 0;
 };
 
-TEST_F(AIProjectNodeProviderRoutesTest, AcceptsSystemAndProviderRoutesWithMatchingOutputDescriptors) {
+TEST_F(AIProjectNodeProviderRoutesTest, AcceptsDefaultAndExplicitProviderRoutesWithMatchingOutputDescriptors) {
     ASSERT_OK(initialize_after_wire_round_trip(make_mixed_route_node()));
 }
 
-TEST_F(AIProjectNodeProviderRoutesTest, PreservesLegacyAICompleteWireContract) {
+TEST_F(AIProjectNodeProviderRoutesTest, PropagatesUnsupportedProtocolFromProviderConfig) {
+    auto node = make_mixed_route_node();
+    node.ai_project_node.ai_provider_mapping.at("provider:default_chat").__set_protocol(TAIProviderProtocol::ANTHROPIC);
+    EXPECT_TRUE(initialize_after_wire_round_trip(node).is_not_supported());
+}
+
+TEST_F(AIProjectNodeProviderRoutesTest, AcceptsImplicitProviderAICompleteWireContract) {
     ASSERT_OK(initialize_after_wire_round_trip(make_ai_node(_tuple_id)));
 }
 
-TEST_F(AIProjectNodeProviderRoutesTest, CorrelationKeysDoNotDetermineModelSources) {
+TEST_F(AIProjectNodeProviderRoutesTest, CorrelationKeysAreOpaque) {
     auto node = make_mixed_route_node();
     auto& project = node.ai_project_node;
-    auto config = project.ai_model_configs.extract("provider:chat");
+    auto config = project.ai_provider_mapping.extract("provider:chat");
     config.key() = "opaque-correlation-key";
-    project.ai_model_configs.insert(std::move(config));
-    project.slot_map.at(kProviderChatSlotId).nodes.front().__set_ai_model_config_id("opaque-correlation-key");
+    config.mapped().__set_id("opaque-correlation-key");
+    project.ai_provider_mapping.insert(std::move(config));
+    project.slot_map.at(kProviderChatSlotId).nodes.front().__set_ai_provider_id("opaque-correlation-key");
     ASSERT_OK(initialize_after_wire_round_trip(node));
-
-    auto legacy = make_ai_node(_tuple_id);
-    legacy.ai_project_node.ai_model_configs.at(std::string(kSystemChatConfigId)).__set_source(TAIModelSource::SYSTEM);
-    ASSERT_OK(initialize_after_wire_round_trip(legacy));
 }
 
-TEST_F(AIProjectNodeProviderRoutesTest, RejectsInvalidModelRouteWireContracts) {
+TEST_F(AIProjectNodeProviderRoutesTest, RejectsInvalidProviderRouteWireContracts) {
     struct Case {
         const char* name;
         std::function<void(TAIProjectNode&)> mutate;
     };
     const std::vector<Case> cases = {
-            {"provider source missing",
-             [](auto& project) { project.ai_model_configs.at("provider:chat").__isset.source = false; }},
-            {"unknown source 2",
-             [](auto& project) {
-                 project.ai_model_configs.at("provider:chat").__set_source(static_cast<TAIModelSource::type>(2));
-             }},
-            {"unknown source 99",
-             [](auto& project) {
-                 project.ai_model_configs.at("provider:chat").__set_source(static_cast<TAIModelSource::type>(99));
-             }},
-            {"system unknown source",
-             [](auto& project) {
-                 project.ai_model_configs.at("__system_chat__").__set_source(static_cast<TAIModelSource::type>(99));
-             }},
-            {"source mismatch",
-             [](auto& project) {
-                 project.slot_map.at(kProviderChatSlotId)
-                         .nodes.front()
-                         .fn.__set_ai_model_source(TAIModelSource::SYSTEM);
-             }},
-            {"unknown provider",
-             [](auto& project) { project.ai_model_configs.at("provider:chat").chat.__set_provider("unknown"); }},
-            {"blank provider model",
-             [](auto& project) { project.ai_model_configs.at("provider:chat").chat.__set_model(" \t"); }},
-            {"api key with newline",
-             [](auto& project) { project.ai_model_configs.at("provider:chat").chat.__set_api_key("key\n"); }},
-            {"api key with NUL",
-             [](auto& project) {
-                 project.ai_model_configs.at("provider:chat").chat.__set_api_key(std::string("key\0tail", 8));
-             }},
-            {"missing referenced route", [](auto& project) { project.ai_model_configs.erase("provider:embedding"); }},
+            {"missing referenced route",
+             [](auto& project) { project.ai_provider_mapping.erase("provider:embedding"); }},
             {"capability mismatch",
              [](auto& project) {
-                 auto& config = project.ai_model_configs.at("provider:embedding");
-                 config.__set_chat(config.embedding);
-                 config.__isset.embedding = false;
-             }},
-            {"ambiguous capability",
-             [](auto& project) {
-                 auto& config = project.ai_model_configs.at("provider:embedding");
-                 config.__set_chat(config.embedding);
+                 auto& config = project.ai_provider_mapping.at("provider:embedding");
+                 config.__set_type(TAIProviderType::CHAT);
              }},
             {"unused route",
              [](auto& project) {
-                 project.ai_model_configs.emplace("provider:unused", project.ai_model_configs.at("provider:chat"));
+                 auto unused = project.ai_provider_mapping.at("provider:chat");
+                 unused.__set_id("provider:unused");
+                 project.ai_provider_mapping.emplace(unused.id, std::move(unused));
              }},
             {"output descriptor type mismatch",
              [](auto& project) {
-                 std::swap(project.slot_map.at(kAnswerSlotId), project.slot_map.at(kSystemEmbeddingSlotId));
+                 std::swap(project.slot_map.at(kAnswerSlotId), project.slot_map.at(kDefaultEmbeddingSlotId));
              }},
-            {"nonpositive provider timeout",
-             [](auto& project) { project.ai_model_configs.at("provider:chat").chat.__set_timeout_ms(0); }},
-            {"nonpositive embedding dimensions",
-             [](auto& project) { project.ai_model_configs.at("provider:embedding").embedding.__set_dimensions(0); }},
-            {"chat dimensions",
-             [](auto& project) { project.ai_model_configs.at("provider:chat").chat.__set_dimensions(3); }},
-            {"system timeout",
-             [](auto& project) { project.ai_model_configs.at("__system_chat__").chat.__set_timeout_ms(3); }},
-            {"system api key forbidden",
-             [](auto& project) { project.ai_model_configs.at("__system_embedding__").embedding.__set_api_key("key"); }},
     };
     for (const auto& test_case : cases) {
         SCOPED_TRACE(test_case.name);
@@ -967,8 +970,6 @@ TEST_F(AIProjectNodeProviderRoutesTest, RejectsInvalidModelRouteWireContracts) {
 }
 
 TEST_F(AIProjectPipelineTest, SplitsPipelinesAndPreservesDopSkewBucketAndLimitOrder) {
-    ScopedEnvironment api_key(std::string(kApiKeyEnvironment), "unit-test-secret");
-
     ObjectPool node_pool;
     TPlanNode child_thrift = make_child_node(_tuple_id);
     auto* child = node_pool.add(new TestSourceNode(&node_pool, child_thrift, *_descriptors));
@@ -1019,8 +1020,6 @@ TEST_F(AIProjectPipelineTest, SplitsPipelinesAndPreservesDopSkewBucketAndLimitOr
 }
 
 TEST_F(AIProjectPipelineTest, FactoryFailureClosesPairedProjectionContextsWithoutPublishingFactories) {
-    ScopedEnvironment missing_credential(std::string(kApiKeyEnvironment), std::nullopt);
-
     auto identity_or = create_expr_context(make_slot_ref(_tuple_id, kPromptSlotId));
     ASSERT_TRUE(identity_or.ok()) << identity_or.status();
     ExprContext* identity = std::move(identity_or).value();
@@ -1033,6 +1032,7 @@ TEST_F(AIProjectPipelineTest, FactoryFailureClosesPairedProjectionContextsWithou
     ASSERT_OK(identity->prepare(_runtime_state.get()));
     ASSERT_OK(common->prepare(_runtime_state.get()));
     ASSERT_OK(ai->prepare(_runtime_state.get()));
+    auto configs = provider_configs(std::string(kModelSentinel), kLinkLocalEndpoint);
     AIProjectProjectionSpec spec(_runtime_state.get(),
                                  {
                                          AIProjectOutputSpec{.slot_id = kPromptSlotId,
@@ -1045,7 +1045,7 @@ TEST_F(AIProjectPipelineTest, FactoryFailureClosesPairedProjectionContextsWithou
                                                              .kind = AIProjectOutputKind::AI},
                                  },
                                  {AIProjectCommonSpec{.slot_id = kCommonSlotId, .expr_ctx = common}},
-                                 system_model_configs());
+                                 std::move(configs));
 
     PipelineBuilderContext context(&_fragment_context, kBuilderDop, 1);
     auto factories = AIProjectFactory::create(&context, 10, kUpstreamDop, std::move(spec));
@@ -1058,63 +1058,21 @@ TEST_F(AIProjectPipelineTest, FactoryFailureClosesPairedProjectionContextsWithou
     EXPECT_TRUE(context._pipelines.empty());
 }
 
-TEST_F(AIProjectPipelineTest, FixedBeLocalCredentialRejectsMissingEmptyAndControlCharactersWithoutLeaks) {
-    struct Case {
-        const char* name;
-        std::optional<std::string> value;
-    };
-    const std::vector<Case> cases{
-            {"missing", std::nullopt},
-            {"empty", std::string()},
-            {"newline", "bad\ncredential"},
-            {"delete", std::string("bad\x7f"
-                                   "credential")},
-    };
-
-    for (const Case& test_case : cases) {
-        SCOPED_TRACE(test_case.name);
-        ScopedEnvironment credential(std::string(kApiKeyEnvironment), test_case.value);
-        auto submitter = AIProjectDispatcherSubmitter::create(_runtime_state.get(), system_model_configs(),
-                                                              _config_source->snapshot());
-        ASSERT_FALSE(submitter.ok());
-        EXPECT_TRUE(submitter.status().is_invalid_argument()) << submitter.status();
-        EXPECT_EQ(std::string::npos, submitter.status().to_string().find(kEndpointSentinel));
-        EXPECT_EQ(std::string::npos, submitter.status().to_string().find(kModelSentinel));
-        if (test_case.value.has_value() && !test_case.value->empty()) {
-            EXPECT_EQ(std::string::npos, submitter.status().to_string().find(*test_case.value));
-        }
-    }
-
-    ScopedEnvironment credential{std::string(kApiKeyEnvironment), std::string(kSecretSentinel)};
-    auto submitter = AIProjectDispatcherSubmitter::create(_runtime_state.get(), system_model_configs(),
-                                                          _config_source->snapshot());
-    ASSERT_TRUE(submitter.ok()) << submitter.status();
-    const auto& route = submitter.value()->_routes.at(std::string(kSystemChatConfigId));
-    EXPECT_TRUE(route.api_key == kSecretSentinel);
-    EXPECT_TRUE(route.endpoint == kEndpointSentinel);
-    ASSERT_NE(nullptr, route.resolved_endpoint);
-    EXPECT_EQ("127.0.0.1", route.resolved_endpoint->host);
-    EXPECT_EQ(443, route.resolved_endpoint->port);
-    EXPECT_EQ((std::vector<std::string>{"127.0.0.1"}), route.resolved_endpoint->addresses);
-}
-
-TEST_F(AIProjectPipelineTest, ProviderCredentialsComeFromSnapshotAndNeverFallBackToSystem) {
-    ScopedEnvironment system_key{std::string(kApiKeyEnvironment), std::string(kSecretSentinel)};
-    AIProjectModelConfigs configs{{"provider:embedding", AIProjectModelConfig{
-                                                                 .endpoint = "https://127.0.0.1/v1/embeddings",
-                                                                 .model = "embedding-model",
-                                                                 .api_key = "provider-only-secret",
-                                                                 .capability = AICapability::TEXT_EMBEDDING,
-                                                                 .source = TAIModelSource::PROVIDER,
-                                                                 .timeout_ms = 75,
-                                                                 .dimensions = 3,
-                                                         }}};
+TEST_F(AIProjectPipelineTest, ProviderCredentialsComeFromSnapshot) {
+    AIProviderConfigs configs{{"provider:embedding", AIProviderConfig{
+                                                             .endpoint = "https://127.0.0.1/v1/embeddings",
+                                                             .model = "embedding-model",
+                                                             .api_key = "provider-only-secret",
+                                                             .capability = AICapability::EMBEDDING,
+                                                             .timeout_ms = 75,
+                                                             .dimensions = 3,
+                                                     }}};
     auto submitter = AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot());
     ASSERT_TRUE(submitter.ok()) << submitter.status();
     const auto& route = submitter.value()->_routes.at("provider:embedding");
     EXPECT_EQ("provider-only-secret", route.api_key);
     EXPECT_EQ(75, route.attempt_timeout_ms);
-    EXPECT_EQ(AICapability::TEXT_EMBEDDING, route.capability);
+    EXPECT_EQ(AICapability::EMBEDDING, route.capability);
 
     auto opaque_configs = configs;
     auto opaque_config = opaque_configs.extract("provider:embedding");
@@ -1122,22 +1080,6 @@ TEST_F(AIProjectPipelineTest, ProviderCredentialsComeFromSnapshotAndNeverFallBac
     opaque_configs.insert(std::move(opaque_config));
     EXPECT_TRUE(AIProjectDispatcherSubmitter::create(_runtime_state.get(), opaque_configs, _config_source->snapshot())
                         .ok());
-    for (const std::string key : {"", " ", "key\n", "__system_chat__", "__system_embedding__"}) {
-        AIProjectModelConfigs invalid_configs{{key, configs.at("provider:embedding")}};
-        auto invalid =
-                AIProjectDispatcherSubmitter::create(_runtime_state.get(), invalid_configs, _config_source->snapshot());
-        ASSERT_FALSE(invalid.ok());
-        EXPECT_EQ(std::string::npos, invalid.status().to_string().find("provider-only-secret"));
-    }
-    for (const std::string model : {"", " ", "model\n"}) {
-        configs.at("provider:embedding").model = model;
-        EXPECT_FALSE(
-                AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot()).ok());
-    }
-    configs.at("provider:embedding").model = "embedding-model";
-    configs.at("provider:embedding").capability = static_cast<AICapability>(99);
-    EXPECT_FALSE(AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot()).ok());
-    configs.at("provider:embedding").capability = AICapability::TEXT_EMBEDDING;
 
     configs.at("provider:embedding").api_key.clear();
     configs.at("provider:embedding").endpoint = "http://127.0.0.1/v1/embeddings";
@@ -1147,150 +1089,223 @@ TEST_F(AIProjectPipelineTest, ProviderCredentialsComeFromSnapshotAndNeverFallBac
     EXPECT_EQ("http://127.0.0.1/v1/embeddings", keyless.value()->_routes.at("provider:embedding").endpoint);
 
     configs.at("provider:embedding").api_key = "provider-only-secret";
-    EXPECT_FALSE(AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot()).ok());
+    EXPECT_TRUE(AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot()).ok());
     configs.at("provider:embedding").endpoint = "https://127.0.0.1/v1/embeddings";
-    for (const std::string key : {"bad\nkey", "bad\rkey"}) {
-        configs.at("provider:embedding").api_key = key;
-        EXPECT_FALSE(
-                AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot()).ok());
-    }
     configs.at("provider:embedding").api_key.clear();
-    for (const auto source :
-         {TAIModelSource::SYSTEM, static_cast<TAIModelSource::type>(2), static_cast<TAIModelSource::type>(99)}) {
-        configs.at("provider:embedding").source = source;
-        EXPECT_FALSE(
-                AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot()).ok());
-    }
-    configs.at("provider:embedding").source = TAIModelSource::PROVIDER;
     auto duplicate = configs;
     duplicate.emplace("second-route", configs.at("provider:embedding"));
     EXPECT_TRUE(AIProjectDispatcherSubmitter::create(_runtime_state.get(), duplicate, _config_source->snapshot()).ok());
-    for (const int64_t timeout : {-1, 0}) {
-        configs.at("provider:embedding").timeout_ms = timeout;
-        EXPECT_FALSE(
-                AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot()).ok());
-    }
-    configs.at("provider:embedding").timeout_ms = 75;
-    configs.at("provider:embedding").dimensions = 0;
-    EXPECT_FALSE(AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot()).ok());
     EXPECT_EQ(0, _http.pending_count());
 }
 
-TEST_F(AIProjectPipelineTest, SystemEmbeddingUsesItsOwnEndpointAndCredential) {
-    const std::string endpoint = "https://127.0.0.1:443/v1/embeddings";
-    ScopedEnvironment endpoint_binding{"AI_FUNCTION_EMBEDDING_ENDPOINT", endpoint};
-    ScopedEnvironment credential{"AI_FUNCTION_EMBEDDING_API_KEY", "embedding-only-secret"};
-    AIProjectModelConfigs configs{{"__system_embedding__", AIProjectModelConfig{
-                                                                   .endpoint = endpoint,
-                                                                   .model = "embedding-model",
-                                                                   .capability = AICapability::TEXT_EMBEDDING,
-                                                           }}};
-    auto submitter = AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot());
-    ASSERT_TRUE(submitter.ok()) << submitter.status();
-    EXPECT_EQ("embedding-only-secret", submitter.value()->_routes.at("__system_embedding__").api_key);
-    configs.at("__system_embedding__").api_key = "embed-provider-secret";
-    EXPECT_FALSE(AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot()).ok());
-}
-
-TEST_F(AIProjectPipelineTest, ProviderDimensionsDefaultDoesNotOverrideExplicitOptions) {
+TEST_F(AIProjectPipelineTest, HttpAndHttpsCarryOptionalCredentialsAndExplicitModel) {
     set_query_deadline_ns(120'000'000'000);
-    AIProjectModelConfigs configs{{"provider:embedding", AIProjectModelConfig{
-                                                                 .endpoint = "http://127.0.0.1/v1/embeddings",
-                                                                 .model = "embedding-model",
-                                                                 .capability = AICapability::TEXT_EMBEDDING,
-                                                                 .source = TAIModelSource::PROVIDER,
-                                                                 .timeout_ms = 75,
-                                                                 .dimensions = 3,
-                                                         }}};
-    auto submitter = AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot());
-    ASSERT_TRUE(submitter.ok()) << submitter.status();
-    auto other_options = AIProviderOptions::create(
-            {{.key = "user", .serialized_json = "\"user-a\"", .kind = AIProviderOptionKind::STRING}});
-    auto explicit_options = AIProviderOptions::create(
-            {{.key = "dimensions", .serialized_json = "2", .kind = AIProviderOptionKind::NUMBER}});
-    ASSERT_TRUE(other_options.ok());
-    ASSERT_TRUE(explicit_options.ok());
-    const AIProviderOptions* cases[] = {nullptr, &other_options.value(), &explicit_options.value()};
-    for (size_t index = 0; index < std::size(cases); ++index) {
-        auto handle = submitter.value()->submit(AIProjectTaskRequest{.task_id = index,
-                                                                     .model = "embedding-model",
-                                                                     .prompt = "input",
-                                                                     .options = cases[index],
-                                                                     .model_config_id = "provider:embedding",
-                                                                     .capability = AICapability::TEXT_EMBEDDING},
-                                                [](AITaskResult, const AIExecutionStatistics&) {});
-        ASSERT_TRUE(handle.ok()) << handle.status();
-        _control.run_until_idle();
-        ASSERT_EQ(1, _http.pending_count());
-        const auto& request = _http.request();
-        EXPECT_EQ(75, request.attempt_timeout_ms);
-        EXPECT_NE(std::string::npos, request.body.find(index == 2 ? "\"dimensions\":2" : "\"dimensions\":3"));
-        EXPECT_TRUE(std::none_of(request.headers.begin(), request.headers.end(),
-                                 [](const auto& header) { return header.name == "Authorization"; }));
-        if (index == 1) {
-            EXPECT_NE(std::string::npos, request.body.find("\"user\":\"user-a\""));
+    for (const std::string scheme : {"http", "https"}) {
+        for (const bool with_key : {false, true}) {
+            SCOPED_TRACE(scheme + (with_key ? " authenticated" : " keyless"));
+            auto configs = provider_configs();
+            auto& config = configs.begin()->second;
+            config.endpoint = scheme + "://127.0.0.1/v1/chat/completions";
+            config.api_key = with_key ? "request-test-key" : "";
+            auto submitter =
+                    AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot());
+            ASSERT_TRUE(submitter.ok()) << submitter.status();
+            auto handle = submitter.value()->submit(
+                    AIProjectTaskRequest{
+                            .task_id = 1, .model = "row-model", .prompt = "hello", .provider_id = kDefaultChatConfigId},
+                    [](AITaskResult, const AIExecutionStatistics&) {});
+            ASSERT_TRUE(handle.ok()) << handle.status();
+            _control.run_until_idle();
+            ASSERT_EQ(1, _http.pending_count());
+            const auto& request = _http.request();
+            EXPECT_EQ(config.endpoint, request.url);
+            EXPECT_NE(std::string::npos, request.body.find("\"model\":\"row-model\""));
+            auto authorization = std::find_if(request.headers.begin(), request.headers.end(),
+                                              [](const auto& header) { return header.name == "Authorization"; });
+            EXPECT_EQ(with_key, authorization != request.headers.end());
+            if (with_key && authorization != request.headers.end()) {
+                EXPECT_EQ("Bearer request-test-key", authorization->value);
+            }
+            _http.complete_next(R"({"choices":[{"message":{"content":"answer"}}]})");
+            _completion.run_until_idle();
+            _control.run_until_idle();
         }
-        _http.complete_next(AIHttpNoResponseCode::SHUTDOWN);
-        _completion.run_until_idle();
-        _control.run_until_idle();
     }
 }
 
-TEST_F(AIProjectPipelineTest, CredentialBindingRequiresHttpsEndpoint) {
-    ScopedEnvironment credential{std::string(kApiKeyEnvironment), std::string(kSecretSentinel)};
-    const std::string insecure_endpoint = "http://unit.test.invalid/v1/chat/completions";
-
-    auto submitter = AIProjectDispatcherSubmitter::create(
-            _runtime_state.get(), system_model_configs(std::string(kModelSentinel), insecure_endpoint),
-            _config_source->snapshot());
-
-    ASSERT_FALSE(submitter.ok());
-    EXPECT_TRUE(submitter.status().is_invalid_argument()) << submitter.status();
-    EXPECT_EQ(std::string::npos, submitter.status().to_string().find(insecure_endpoint));
-    EXPECT_EQ(std::string::npos, submitter.status().to_string().find(kSecretSentinel));
+TEST_F(AIProjectPipelineTest, EmbeddingProvidersApplyDimensionDefaultsToHttpRequests) {
+    set_query_deadline_ns(120'000'000'000);
+    for (auto protocol : {AIProviderProtocol::OPENAI, AIProviderProtocol::DASHSCOPE}) {
+        const bool dashscope = protocol == AIProviderProtocol::DASHSCOPE;
+        const std::vector<std::string> options = {dashscope ? R"({"dimension":2})" : R"({"dimensions":2})",
+                                                  dashscope ? R"({"dimension":null})" : R"({"dimensions":null})",
+                                                  R"({"user":"user-a"})", "{}"};
+        const char* endpoint =
+                dashscope ? "http://127.0.0.1/text-embedding/text-embedding" : "http://127.0.0.1/v1/embeddings";
+        const rapidjson::Pointer dimension_path(dashscope ? "/parameters/dimension" : "/dimensions");
+        const rapidjson::Pointer user_path(dashscope ? "/parameters/user" : "/user");
+        SCOPED_TRACE(endpoint);
+        for (bool has_default : {true, false}) {
+            SCOPED_TRACE(has_default);
+            AIProviderConfig config{.endpoint = endpoint,
+                                    .model = "embedding-model",
+                                    .capability = AICapability::EMBEDDING,
+                                    .timeout_ms = 75,
+                                    .protocol = protocol};
+            if (has_default) config.dimensions = 3;
+            AIProviderConfigs configs{{"provider:embedding", config}};
+            auto projection = create_embedding_projection(configs, options);
+            ASSERT_TRUE(projection.ok()) << projection.status();
+            ASSERT_OK((*projection)->prepare(_runtime_state.get(), 1));
+            auto submitter =
+                    AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot());
+            ASSERT_TRUE(submitter.ok()) << submitter.status();
+            auto prepared = (*projection)->prepare_subchunk(_runtime_state.get(), 0, make_prompt_chunk(0, 1));
+            ASSERT_TRUE(prepared.ok()) << prepared.status();
+            ASSERT_EQ(options.size(), prepared->ai_outputs.size());
+            for (size_t index = 0; index < options.size(); ++index) {
+                SCOPED_TRACE(options[index]);
+                const auto& output = prepared->ai_outputs[index];
+                const auto& batch = output.input;
+                ASSERT_EQ(1, batch.rows.size());
+                ASSERT_NE(nullptr, batch.options);
+                if (options[index] == "{}") {
+                    EXPECT_TRUE(batch.options->members().empty());
+                }
+                const auto& row = batch.rows.front();
+                ASSERT_EQ(AIFunctionRowAction::DISPATCH, row.action);
+                auto handle = submitter.value()->submit(AIProjectTaskRequest{.task_id = index + 1,
+                                                                             .model = row.model,
+                                                                             .prompt = row.prompt,
+                                                                             .options = batch.options,
+                                                                             .provider_id = output.provider_id,
+                                                                             .capability = output.capability},
+                                                        [](AITaskResult, const AIExecutionStatistics&) {});
+                ASSERT_TRUE(handle.ok()) << handle.status();
+                _control.run_until_idle();
+                ASSERT_EQ(1, _http.pending_count());
+                const auto& request = _http.request();
+                EXPECT_EQ(75, request.attempt_timeout_ms);
+                EXPECT_TRUE(std::none_of(request.headers.begin(), request.headers.end(),
+                                         [](const auto& header) { return header.name == "Authorization"; }));
+                rapidjson::Document body;
+                body.Parse(request.body.c_str());
+                ASSERT_TRUE(body.IsObject());
+                const auto* dimension = dimension_path.Get(body);
+                if (index == 1) {
+                    ASSERT_NE(nullptr, dimension);
+                    EXPECT_TRUE(dimension->IsNull());
+                } else if (index == 0 || has_default) {
+                    ASSERT_NE(nullptr, dimension);
+                    ASSERT_TRUE(dimension->IsInt());
+                    EXPECT_EQ(index == 0 ? 2 : 3, dimension->GetInt());
+                } else {
+                    EXPECT_EQ(nullptr, dimension);
+                }
+                if (index == 2) {
+                    const auto* user = user_path.Get(body);
+                    ASSERT_NE(nullptr, user);
+                    ASSERT_TRUE(user->IsString());
+                    EXPECT_STREQ("user-a", user->GetString());
+                }
+                _http.complete_next(AIHttpNoResponseCode::SHUTDOWN);
+                _completion.run_until_idle();
+                _control.run_until_idle();
+            }
+            (*projection)->close(_runtime_state.get());
+        }
+    }
 }
 
-TEST_F(AIProjectPipelineTest, CredentialBindingRejectsEndpointNotAllowedByThisBe) {
-    ScopedEnvironment credential{std::string(kApiKeyEnvironment), std::string(kSecretSentinel)};
-    const std::string unbound_endpoint = "https://127.0.0.2:444/v1/chat/completions";
+TEST_F(AIProjectPipelineTest, DashScopeEmbeddingAppliesDimensionDefaultsAndRecordsUsage) {
+    set_query_deadline_ns(120'000'000'000);
+    AIProviderConfigs configs{
+            {"provider:embedding", AIProviderConfig{.endpoint = "http://127.0.0.1/text-embedding/text-embedding",
+                                                    .model = "text-model",
+                                                    .capability = AICapability::EMBEDDING,
+                                                    .dimensions = 3,
+                                                    .protocol = AIProviderProtocol::DASHSCOPE}}};
+    auto projection = create_embedding_projection(configs, {"{}", R"({"dimension":2})", R"({"dimension":1})"});
+    ASSERT_TRUE(projection.ok()) << projection.status();
+    ASSERT_OK((*projection)->prepare(_runtime_state.get(), 1));
+    auto submitter = AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, _config_source->snapshot());
+    ASSERT_TRUE(submitter.ok()) << submitter.status();
+    auto prepared = (*projection)->prepare_subchunk(_runtime_state.get(), 0, make_prompt_chunk(0, 1));
+    ASSERT_TRUE(prepared.ok()) << prepared.status();
+    ASSERT_EQ(3, prepared->ai_outputs.size());
+    const char* replies[] = {
+            R"({"output":{"embeddings":[{"text_index":0,"embedding":[1,2,3]}]},"usage":{"total_tokens":4}})",
+            R"({"code":"InvalidParameter","usage":{"total_tokens":4}})",
+            R"({"output":{"embeddings":[]},"usage":{"total_tokens":4}})"};
+    for (size_t i = 0; i < prepared->ai_outputs.size(); ++i) {
+        auto& output = prepared->ai_outputs[i];
+        const auto& row = output.input.rows.front();
+        bool completed = false;
+        auto handle = (*submitter)
+                              ->submit({.task_id = i + 1,
+                                        .model = row.model,
+                                        .prompt = row.prompt,
+                                        .options = output.input.options,
+                                        .provider_id = output.provider_id,
+                                        .capability = output.capability},
+                                       [&](AITaskResult result, const AIExecutionStatistics& stats) {
+                                           completed = true;
+                                           EXPECT_EQ(i == 0, std::holds_alternative<AITaskSuccess>(result));
+                                           EXPECT_EQ(1, stats.request_count);
+                                           EXPECT_EQ(4, stats.total_tokens);
+                                           EXPECT_EQ(1, stats.total_usage_count);
+                                       });
+        ASSERT_TRUE(handle.ok()) << handle.status();
+        _control.run_until_idle();
+        ASSERT_EQ(1, _http.pending_count());
+        const auto& body = _http.request().body;
+        EXPECT_NE(std::string::npos, body.find(R"("parameters":{"dimension":)" + std::to_string(3 - i) + "}"));
+        _http.complete_next(replies[i]);
+        _completion.run_until_idle();
+        _control.run_until_idle();
+        ASSERT_TRUE(completed);
+    }
+    (*projection)->close(_runtime_state.get());
+}
 
-    auto submitter = AIProjectDispatcherSubmitter::create(
-            _runtime_state.get(), system_model_configs(std::string(kModelSentinel), unbound_endpoint),
-            _config_source->snapshot());
+TEST_F(AIProjectPipelineTest, EmptyAndNullBatchesPreserveSqlOptions) {
+    AIProviderConfigs configs{{"provider:embedding", AIProviderConfig{
+                                                             .endpoint = "http://127.0.0.1/v1/embeddings",
+                                                             .model = "embedding-model",
+                                                             .capability = AICapability::EMBEDDING,
+                                                             .dimensions = 3,
+                                                     }}};
+    auto projection = create_embedding_projection(configs, {"{}"});
+    ASSERT_TRUE(projection.ok()) << projection.status();
+    ASSERT_OK(projection.value()->prepare(_runtime_state.get(), 1));
+    auto empty = projection.value()->prepare_subchunk(_runtime_state.get(), 0, make_prompt_chunk(0, 0));
+    ASSERT_TRUE(empty.ok()) << empty.status();
+    ASSERT_EQ(1, empty->ai_outputs.size());
+    EXPECT_TRUE(empty->ai_outputs.front().input.rows.empty());
+    EXPECT_EQ(nullptr, empty->ai_outputs.front().input.options);
 
-    ASSERT_FALSE(submitter.ok());
-    EXPECT_TRUE(submitter.status().is_invalid_argument()) << submitter.status();
-    EXPECT_EQ(std::string::npos, submitter.status().to_string().find(unbound_endpoint));
-    EXPECT_EQ(std::string::npos, submitter.status().to_string().find(kSecretSentinel));
+    auto nulls = projection.value()->prepare_subchunk(_runtime_state.get(), 0, make_prompt_chunk(0, 1, 0));
+    ASSERT_TRUE(nulls.ok()) << nulls.status();
+    ASSERT_EQ(1, nulls->ai_outputs.size());
+    const auto& batch = nulls->ai_outputs.front().input;
+    ASSERT_EQ(1, batch.rows.size());
+    EXPECT_EQ(AIFunctionRowAction::SQL_NULL, batch.rows.front().action);
+    ASSERT_NE(nullptr, batch.options);
+    EXPECT_TRUE(batch.options->members().empty());
+    EXPECT_EQ(0, _http.pending_count());
+    projection.value()->close(_runtime_state.get());
 }
 
 TEST_F(AIProjectPipelineTest, CredentialBindingRejectsLinkLocalResolvedEndpoint) {
-    ScopedEnvironment credential{std::string(kApiKeyEnvironment), std::string(kSecretSentinel)};
-    const std::string link_local_endpoint = "https://169.254.169.254/v1/chat/completions";
-    ScopedEnvironment endpoint_binding{std::string(kEndpointEnvironment), link_local_endpoint};
-
     auto submitter = AIProjectDispatcherSubmitter::create(
-            _runtime_state.get(), system_model_configs(std::string(kModelSentinel), link_local_endpoint),
+            _runtime_state.get(), provider_configs(std::string(kModelSentinel), kLinkLocalEndpoint),
             _config_source->snapshot());
 
     ASSERT_FALSE(submitter.ok());
     EXPECT_TRUE(submitter.status().is_invalid_argument()) << submitter.status();
-    EXPECT_EQ(std::string::npos, submitter.status().to_string().find(link_local_endpoint));
+    EXPECT_EQ(std::string::npos, submitter.status().to_string().find(kLinkLocalEndpoint));
     EXPECT_EQ(std::string::npos, submitter.status().to_string().find(kSecretSentinel));
-}
-
-TEST_F(AIProjectPipelineTest, ProjectionRejectsModelSourceMismatch) {
-    auto ai = create_expr_context(make_ai_complete(_tuple_id, kPromptSlotId));
-    ASSERT_TRUE(ai.ok()) << ai.status();
-    auto configs = system_model_configs();
-    configs.at(std::string(kSystemChatConfigId)).source = TAIModelSource::PROVIDER;
-    AIProjectProjectionSpec spec(_runtime_state.get(),
-                                 {AIProjectOutputSpec{.slot_id = kAnswerSlotId,
-                                                      .expr_ctx = ai.value(),
-                                                      .nullable = true,
-                                                      .kind = AIProjectOutputKind::AI}},
-                                 {}, std::move(configs));
-    EXPECT_FALSE(AIProjectExpressionProjection::create(std::move(spec)).ok());
+    EXPECT_EQ(0, _http.pending_count());
 }
 
 TEST_F(AIProjectPipelineTest, ProductionProjectionEvaluatesCommonBeforeAiAndPreservesIdentityNullabilityAndOwner) {
@@ -1342,9 +1357,9 @@ TEST_F(AIProjectPipelineTest, ProductionProjectionEvaluatesCommonBeforeAiAndPres
     projection->close(_runtime_state.get());
 }
 
-TEST_F(AIProjectPipelineTest, ExplicitModelProjectionAllowsBlankDefaultModel) {
+TEST_F(AIProjectPipelineTest, ExplicitModelProjectionRejectsBlankProviderDefaultModel) {
     auto projection = create_expression_projection(true, "");
-    ASSERT_TRUE(projection.ok()) << projection.status();
+    ASSERT_FALSE(projection.ok()) << projection.status();
 }
 
 TEST_F(AIProjectPipelineTest, ZeroRowLastChunkSkipsExpressionEvaluationAndProducesNullableOutputSchema) {
@@ -1377,7 +1392,7 @@ TEST_F(AIProjectPipelineTest, ZeroRowLastChunkSkipsExpressionEvaluationAndProduc
 }
 
 TEST_F(AIProjectPipelineTest, InvalidConstantArrayFailsPreparationBeforeAnyInput) {
-    for (const std::string& categories : {"[]", "['  ']", "not-an-array"}) {
+    for (const char* categories : {"[]", "['  ']", "not-an-array"}) {
         SCOPED_TRACE(categories);
         auto projection_or = create_classify_projection(categories);
         ASSERT_TRUE(projection_or.ok()) << projection_or.status();
@@ -1483,7 +1498,6 @@ TEST_F(AIProjectPipelineTest, ProductionProjectionAndProcessorKeepStableRowsAcro
 }
 
 TEST_F(AIProjectPipelineTest, TypedResponseFailuresPreserveTaskUsageAndReachProfileAndQueryStatistics) {
-    ScopedEnvironment credential{std::string(kApiKeyEnvironment), std::string(kSecretSentinel)};
     set_query_deadline_ns(120'000'000'000);
     int64_t completed_tasks = 0;
     for (const std::string on_error : {"ignore", "fail"}) {
@@ -1492,7 +1506,7 @@ TEST_F(AIProjectPipelineTest, TypedResponseFailuresPreserveTaskUsageAndReachProf
         ASSERT_TRUE(projection.ok()) << projection.status();
         auto config = _config_source->snapshot();
         config.on_error = on_error;
-        auto submitter = AIProjectDispatcherSubmitter::create(_runtime_state.get(), system_model_configs(), config);
+        auto submitter = AIProjectDispatcherSubmitter::create(_runtime_state.get(), provider_configs(), config);
         ASSERT_TRUE(submitter.ok()) << submitter.status();
         auto buffer = AIChunkBuffer::create(2, 32 * kMiB);
         ASSERT_TRUE(buffer.ok()) << buffer.status();
@@ -1558,46 +1572,43 @@ TEST_F(AIProjectPipelineTest, TypedResponseFailuresPreserveTaskUsageAndReachProf
     }
 }
 
-TEST_F(AIProjectPipelineTest, MixedSystemAndProviderRoutesKeepCredentialsAndTypedResultsSeparate) {
+TEST_F(AIProjectPipelineTest, MixedDefaultAndExplicitProviderRoutesKeepCredentialsAndTypedResultsSeparate) {
     set_query_deadline_ns(120'000'000'000);
-    ScopedEnvironment system_key{std::string(kApiKeyEnvironment), std::string(kSecretSentinel)};
     const std::string chat_endpoint = "https://127.0.0.1/provider/chat";
     const std::string embed_endpoint = "https://127.0.0.1/provider/embeddings";
 
-    auto configs = system_model_configs();
-    configs.emplace("provider:chat", AIProjectModelConfig{.endpoint = chat_endpoint,
-                                                          .model = "provider-chat-model",
-                                                          .api_key = "chat-provider-secret",
-                                                          .source = TAIModelSource::PROVIDER});
-    configs.emplace("provider:embedding", AIProjectModelConfig{.endpoint = embed_endpoint,
-                                                               .model = "provider-embed-model",
-                                                               .api_key = "embed-provider-secret",
-                                                               .capability = AICapability::TEXT_EMBEDDING,
-                                                               .source = TAIModelSource::PROVIDER});
+    auto configs = provider_configs();
+    configs.emplace("provider:chat", AIProviderConfig{.endpoint = chat_endpoint,
+                                                      .model = "provider-chat-model",
+                                                      .api_key = "chat-provider-secret"});
+    configs.emplace("provider:embedding", AIProviderConfig{.endpoint = embed_endpoint,
+                                                           .model = "provider-embed-model",
+                                                           .api_key = "embed-provider-secret",
+                                                           .capability = AICapability::EMBEDDING});
     auto make_provider_call = [&](bool embedding) {
         auto expression = make_ai_complete_with_explicit_model(_tuple_id, kPromptSlotId);
         auto& call = expression.nodes.front();
-        call.fn.__set_fid(embedding ? 200142 : 200140);
-        call.fn.name.__set_function_name(embedding ? "ai_custom_embedding" : "ai_custom_query");
-        call.fn.__set_ai_model_source(TAIModelSource::PROVIDER);
-        call.__set_ai_model_config_id(embedding ? "provider:embedding" : "provider:chat");
-        expression.nodes[1].string_literal.__set_value(embedding ? "embed" : "chat");
+        call.fn.__set_fid(embedding ? 200002 : 200000);
+        call.fn.name.__set_function_name(embedding ? "ai_embed" : "ai_complete");
+        call.__set_ai_provider_id(embedding ? "provider:embedding" : "provider:chat");
+        expression.nodes[2].string_literal.__set_value(embedding ? "embed" : "chat");
+        expression.nodes[3].string_literal.__set_value(embedding ? "explicit-embed-model" : "explicit-chat-model");
         if (embedding) {
-            const auto type = TypeDescriptor::create_array_type(TypeDescriptor(TYPE_FLOAT)).to_thrift();
+            const auto type = TYPE_ARRAY_FLOAT_DESC.to_thrift();
             call.__set_type(type);
             call.fn.__set_ret_type(type);
         }
         return expression;
     };
-    auto system_expr = create_expr_context(make_ai_complete(_tuple_id, kPromptSlotId));
+    auto default_expr = create_expr_context(make_ai_complete(_tuple_id, kPromptSlotId));
     auto chat_expr = create_expr_context(make_provider_call(false));
     auto embed_expr = create_expr_context(make_provider_call(true));
-    ASSERT_TRUE(system_expr.ok()) << system_expr.status();
+    ASSERT_TRUE(default_expr.ok()) << default_expr.status();
     ASSERT_TRUE(chat_expr.ok()) << chat_expr.status();
     ASSERT_TRUE(embed_expr.ok()) << embed_expr.status();
     AIProjectProjectionSpec spec(
             _runtime_state.get(),
-            {{.slot_id = 3, .expr_ctx = system_expr.value(), .nullable = true, .kind = AIProjectOutputKind::AI},
+            {{.slot_id = 3, .expr_ctx = default_expr.value(), .nullable = true, .kind = AIProjectOutputKind::AI},
              {.slot_id = 4, .expr_ctx = chat_expr.value(), .nullable = true, .kind = AIProjectOutputKind::AI},
              {.slot_id = 5, .expr_ctx = embed_expr.value(), .nullable = true, .kind = AIProjectOutputKind::AI}},
             {}, configs);
@@ -1625,17 +1636,17 @@ TEST_F(AIProjectPipelineTest, MixedSystemAndProviderRoutesKeepCredentialsAndType
     for (size_t index = 0; index < 3; ++index) {
         const auto& request = _http.request(index);
         const bool embedding = request.url == embed_endpoint;
-        const bool custom_chat = request.url == chat_endpoint;
-        EXPECT_TRUE(embedding || custom_chat || request.url == kEndpointSentinel);
+        const bool explicit_chat = request.url == chat_endpoint;
+        EXPECT_TRUE(embedding || explicit_chat || request.url == kEndpointSentinel);
         const std::string key = embedding ? "embed-provider-secret"
-                                          : custom_chat ? "chat-provider-secret" : std::string(kSecretSentinel);
+                                          : explicit_chat ? "chat-provider-secret" : std::string(kSecretSentinel);
         EXPECT_NE(request.headers.end(),
                   std::find_if(request.headers.begin(), request.headers.end(), [&](const AIHttpHeader& header) {
                       return header.name == "Authorization" && header.value == "Bearer " + key;
                   }));
         EXPECT_NE(std::string::npos,
-                  request.body.find(embedding ? "provider-embed-model"
-                                              : custom_chat ? "provider-chat-model" : kModelSentinel));
+                  request.body.find(embedding ? "explicit-embed-model"
+                                              : explicit_chat ? "explicit-chat-model" : kModelSentinel));
         EXPECT_NE(std::string::npos, request.body.find(embedding ? "\"input\"" : "\"messages\""));
     }
     while (_http.pending_count() != 0) {
@@ -1666,6 +1677,126 @@ TEST_F(AIProjectPipelineTest, MixedSystemAndProviderRoutesKeepCredentialsAndType
     EXPECT_FLOAT_EQ(0.25f, array.elements_column()->get(0).get_float());
     EXPECT_FLOAT_EQ(-0.5f, array.elements_column()->get(1).get_float());
     processor->close(_runtime_state.get());
+}
+
+TEST_F(AIProjectPipelineTest, OpenAITextAndImageRequestsSucceedAndVideoReturnsNullOnIgnore) {
+    set_query_deadline_ns(120'000'000'000);
+    auto configs = provider_configs();
+    auto text = create_expr_context(make_ai_complete(_tuple_id, kPromptSlotId));
+    auto media = create_expr_context(make_ai_file_call(_tuple_id, false));
+    ASSERT_TRUE(text.ok()) << text.status();
+    ASSERT_TRUE(media.ok()) << media.status();
+    AIProjectProjectionSpec spec(
+            _runtime_state.get(),
+            {{.slot_id = 3, .expr_ctx = text.value(), .nullable = true, .kind = AIProjectOutputKind::AI},
+             {.slot_id = 4, .expr_ctx = media.value(), .nullable = true, .kind = AIProjectOutputKind::AI}},
+            {}, configs);
+    auto config = _config_source->snapshot();
+    config.on_error = "ignore";
+    auto projection = AIProjectExpressionProjection::create(std::move(spec), config.max_input_file_bytes);
+    auto submitter = AIProjectDispatcherSubmitter::create(_runtime_state.get(), configs, config);
+    auto buffer = AIChunkBuffer::create(2, 32 * kMiB);
+    ASSERT_TRUE(projection.ok()) << projection.status();
+    ASSERT_TRUE(submitter.ok()) << submitter.status();
+    ASSERT_TRUE(buffer.ok()) << buffer.status();
+    auto processor_or = AIProjectProcessor::create(buffer.value(), projection.value(), submitter.value(), config);
+    ASSERT_TRUE(processor_or.ok()) << processor_or.status();
+    auto processor = std::move(processor_or).value();
+    ASSERT_OK(processor->prepare(_runtime_state.get(), 1));
+    const std::string png("\x89PNG\r\n\x1a\n", 8);
+    constexpr std::string_view video_url = "https://bucket.example/clip.mp4?sig=a%2Fb&expires=123";
+    auto input = make_prompt_chunk(0, 3, 2);
+    auto files = NullableColumn::create(FileColumn::create(), NullColumn::create());
+    files->append_datum(FileDatumBuilder::make({}, {}, {}, Slice("image/png"), {}, Slice(png)));
+    files->append_datum(FileDatumBuilder::make(Slice(video_url), {}, {}, {}, {}, {}));
+    files->append_nulls(1);
+    input->append_column(std::move(files), kFileSlotId);
+    auto admitted = buffer.value()->try_put(0, input);
+    ASSERT_TRUE(admitted.ok()) << admitted.status();
+    ASSERT_TRUE(admitted.value());
+    ASSERT_OK(buffer.value()->set_sink_eos(0));
+    ASSERT_OK(processor->try_process(_runtime_state.get(), 0));
+    input.reset();
+    _control.run_until_idle();
+    size_t image_requests = 0;
+    size_t text_requests = 0;
+    while (_http.pending_count() != 0) {
+        const auto& request = _http.request();
+        EXPECT_EQ(kEndpointSentinel, request.url);
+        if (request.body.find("\"image_url\"") != std::string::npos) {
+            ++image_requests;
+            EXPECT_NE(std::string::npos, request.body.find("data:image/png;base64,iVBORw0KGgo="));
+            EXPECT_NE(std::string::npos, request.body.find("prompt-0"));
+            _http.complete_next(R"({"choices":[{"message":{"content":"image answer"}}]})");
+        } else {
+            ++text_requests;
+            EXPECT_NE(std::string::npos, request.body.find(R"("content":"prompt-)"));
+            _http.complete_next(R"({"choices":[{"message":{"content":"text answer"}}]})");
+        }
+        _completion.run_until_idle();
+        _control.run_until_idle();
+    }
+    EXPECT_EQ(1, image_requests);
+    EXPECT_EQ(2, text_requests);
+    auto output = processor->pull_chunk(_runtime_state.get(), 0);
+    ASSERT_TRUE(output.ok()) << output.status();
+    ASSERT_NE(nullptr, output.value());
+    ASSERT_EQ(3, output.value()->num_rows());
+    EXPECT_EQ("text answer", nullable_string(output.value(), 3, 0));
+    EXPECT_EQ("image answer", nullable_string(output.value(), 4, 0));
+    EXPECT_EQ("text answer", nullable_string(output.value(), 3, 1));
+    EXPECT_EQ(std::nullopt, nullable_string(output.value(), 4, 1));
+    EXPECT_EQ(std::nullopt, nullable_string(output.value(), 3, 2));
+    EXPECT_EQ(std::nullopt, nullable_string(output.value(), 4, 2));
+    EXPECT_EQ(4, processor->statistics(0).task_count);
+    EXPECT_EQ(3, processor->statistics(0).request_count);
+    EXPECT_EQ(1, processor->statistics(0).error_count);
+    processor->close(_runtime_state.get());
+}
+
+TEST_F(AIProjectPipelineTest, FileProjectionKeepsCapturedInputLimitAcrossRuntimeUpdate) {
+    const std::string png("\x89PNG\r\n\x1a\n", 8);
+    constexpr std::string_view url = "https://files.example/image.png?signature=secret";
+    auto config = _config_source->snapshot();
+    config.max_input_file_bytes = png.size();
+    ASSERT_OK(_config_source->update(config));
+    auto original = create_file_projection(_config_source->snapshot().max_input_file_bytes);
+    ASSERT_TRUE(original.ok()) << original.status();
+    config.max_input_file_bytes = png.size() - 1;
+    ASSERT_OK(_config_source->update(config));
+    auto updated = create_file_projection(_config_source->snapshot().max_input_file_bytes);
+    ASSERT_TRUE(updated.ok()) << updated.status();
+    ASSERT_OK(original.value()->prepare(_runtime_state.get(), 1));
+    ASSERT_OK(updated.value()->prepare(_runtime_state.get(), 1));
+    auto input = make_prompt_chunk(0, 2);
+    auto files = FileColumn::create();
+    files->append_datum(FileDatumBuilder::make({}, {}, {}, {}, {}, Slice(png)));
+    files->append_datum(FileDatumBuilder::make(Slice(url), {}, {}, {}, {}, {}));
+    input->append_column(std::move(files), kFileSlotId);
+    auto accepted = original.value()->prepare_subchunk(_runtime_state.get(), 0, input);
+    ASSERT_TRUE(accepted.ok()) << accepted.status();
+    ASSERT_EQ(1, accepted->ai_outputs.size());
+    {
+        auto limited = updated.value()->prepare_subchunk(_runtime_state.get(), 0, input);
+        ASSERT_TRUE(limited.ok()) << limited.status();
+        ASSERT_EQ(1, limited->ai_outputs.size());
+        const auto& rows = limited->ai_outputs.front().input.rows;
+        ASSERT_EQ(2, rows.size());
+        EXPECT_EQ(AIFunctionRowAction::TERMINAL_ROW_FAILURE, rows[0].action);
+        EXPECT_FALSE(rows[0].media);
+        EXPECT_EQ(AIFunctionRowAction::DISPATCH, rows[1].action);
+    }
+    input.reset();
+    const auto& batch = accepted->ai_outputs.front().input;
+    ASSERT_EQ(2, batch.rows.size());
+    EXPECT_EQ(AIFunctionRowAction::DISPATCH, batch.rows[0].action);
+    ASSERT_TRUE(batch.rows[0].media);
+    EXPECT_EQ(png, batch.rows[0].media->inline_bytes);
+    EXPECT_EQ(AIFunctionRowAction::DISPATCH, batch.rows[1].action);
+    ASSERT_TRUE(batch.rows[1].media);
+    EXPECT_EQ(url, batch.rows[1].media->referenced_url);
+    original.value()->close(_runtime_state.get());
+    updated.value()->close(_runtime_state.get());
 }
 
 TEST_F(AIProjectPipelineTest, OperatorCreateIsAllocationOnlyAndPrepareConfiguresFinalDopOnce) {
@@ -1760,7 +1891,6 @@ TEST_F(AIProjectPipelineTest, ProcessorCloseReleasesUnpreparedProjectionExactlyO
 }
 
 TEST_F(AIProjectPipelineTest, DispatcherSnapshotsConfigAndSeparatesLiveQueryFromImmutableRequestDeadline) {
-    ScopedEnvironment credential{std::string(kApiKeyEnvironment), std::string(kSecretSentinel)};
     const AIRuntimeConfig baseline = _config_source->snapshot();
     struct Case {
         const char* name;
@@ -1783,8 +1913,7 @@ TEST_F(AIProjectPipelineTest, DispatcherSnapshotsConfigAndSeparatesLiveQueryFrom
         snapshot.connect_timeout_ms = 0;
         snapshot.max_response_bytes = 12'345;
 
-        auto submitter_or =
-                AIProjectDispatcherSubmitter::create(_runtime_state.get(), system_model_configs(), snapshot);
+        auto submitter_or = AIProjectDispatcherSubmitter::create(_runtime_state.get(), provider_configs(), snapshot);
         ASSERT_TRUE(submitter_or.ok()) << submitter_or.status();
         auto submitter = std::move(submitter_or).value();
 
@@ -1802,6 +1931,7 @@ TEST_F(AIProjectPipelineTest, DispatcherSnapshotsConfigAndSeparatesLiveQueryFrom
                         .task_id = 11,
                         .model = kModelSentinel,
                         .prompt = "deadline-prompt",
+                        .provider_id = kDefaultChatConfigId,
                 },
                 [&](AITaskResult result, const AIExecutionStatistics&) { results.emplace_back(std::move(result)); });
         ASSERT_TRUE(handle_or.ok()) << handle_or.status();
@@ -1847,13 +1977,12 @@ TEST_F(AIProjectPipelineTest, DispatcherSnapshotsConfigAndSeparatesLiveQueryFrom
 }
 
 TEST_F(AIProjectPipelineTest, QueryCancellationRemainsLifecycleCancelledAndDoesNotBecomeIgnoredNull) {
-    ScopedEnvironment credential{std::string(kApiKeyEnvironment), std::string(kSecretSentinel)};
     set_query_deadline_ns(120'000'000'000);
     AIRuntimeConfig config = _config_source->snapshot();
     config.request_timeout_ms = 5'000;
     config.connect_timeout_ms = 0;
     config.on_error = "ignore";
-    auto submitter_or = AIProjectDispatcherSubmitter::create(_runtime_state.get(), system_model_configs(), config);
+    auto submitter_or = AIProjectDispatcherSubmitter::create(_runtime_state.get(), provider_configs(), config);
     ASSERT_TRUE(submitter_or.ok()) << submitter_or.status();
     auto submitter = std::move(submitter_or).value();
 
@@ -1863,6 +1992,7 @@ TEST_F(AIProjectPipelineTest, QueryCancellationRemainsLifecycleCancelledAndDoesN
                     .task_id = 17,
                     .model = kModelSentinel,
                     .prompt = "cancel-prompt",
+                    .provider_id = kDefaultChatConfigId,
             },
             [&](AITaskResult result, const AIExecutionStatistics& statistics) {
                 const auto query_statistics = _query_context->query_runtime_state().ai_statistics();
@@ -1898,7 +2028,6 @@ TEST_F(AIProjectPipelineTest, QueryCancellationRemainsLifecycleCancelledAndDoesN
 }
 
 TEST_F(AIProjectPipelineTest, FragmentCancellationCancelsSourceRequestAndDrainsPendingFinish) {
-    ScopedEnvironment credential{std::string(kApiKeyEnvironment), std::string(kSecretSentinel)};
     set_query_deadline_ns(120'000'000'000);
     AIRuntimeConfig config = _config_source->snapshot();
     config.request_timeout_ms = 5'000;
@@ -1908,7 +2037,7 @@ TEST_F(AIProjectPipelineTest, FragmentCancellationCancelsSourceRequestAndDrainsP
     auto projection_or = create_expression_projection();
     ASSERT_TRUE(projection_or.ok()) << projection_or.status();
     auto production_submitter_or =
-            AIProjectDispatcherSubmitter::create(_runtime_state.get(), system_model_configs(), config);
+            AIProjectDispatcherSubmitter::create(_runtime_state.get(), provider_configs(), config);
     ASSERT_TRUE(production_submitter_or.ok()) << production_submitter_or.status();
     auto submitter = std::make_shared<RecordingTaskSubmitter>(std::move(production_submitter_or).value());
     auto buffer_or = AIChunkBuffer::create(2, 32 * kMiB);

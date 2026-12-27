@@ -52,6 +52,18 @@ on:
       IS_ARM:
         type: string
         default: "false"
+      MULTI_FE:
+        description: "Deploy a second FE, an OBSERVER, for the SQL-tester's @multi_fe cases"
+        type: string
+        default: "false"
+      RANDOM_SETTINGS:
+        # "true": SQL-tester alone, with random result-invariant session variables (run.py
+        # --random-settings, seeded by ci-tool's lib/random_settings.sh). Its conf file, report,
+        # log artifact and OSS results are kept apart from the default-settings job on the same
+        # BUILD_TYPE / LINUX_DISTRO / SYSTEM_TEST_MODE, no coverage restart or admit runs, and a
+        # failure does not fail the inspection.
+        type: string
+        default: "false"
 
     outputs:
       CONF_FILE:
@@ -89,11 +101,15 @@ env:
   INCLUDE_ADMIT: ${{ inputs.INCLUDE_ADMIT }}
   WITH_FEATURE_COV: ${{ inputs.WITH_FEATURE_COV }}
   IS_ARM: ${{ inputs.IS_ARM }}
+  RANDOM_SETTINGS: ${{ inputs.RANDOM_SETTINGS }}
 
 jobs:
   deploy:
     runs-on: [self-hosted, normal]
     name: DEPLOY SR
+    env:
+      # ci-tool's elastic-cluster.sh and deploy-cluster.sh read it (lib/multi_fe.sh)
+      MULTI_FE: ${{ inputs.MULTI_FE }}
     outputs:
       fe: ${{steps.deploy_sr.outputs.fe}}
       be: ${{steps.deploy_sr.outputs.be}}
@@ -109,7 +125,8 @@ jobs:
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
           [[ "${IS_ARM}" == "true" ]] && arm_arg="--arm"
           ./bin/elastic-cluster.sh --template ci-admit --linuxdistro ${LINUX_DISTRO} ${arm_arg}
-          conf_name=/var/local/env/${PR_NUMBER}-${BUILD_TYPE}-${LINUX_DISTRO}-${SYSTEM_TEST_MODE}-starrocks_deploy.conf
+          [[ "${RANDOM_SETTINGS}" == "true" ]] && conf_suffix="-random"
+          conf_name=/var/local/env/${PR_NUMBER}-${BUILD_TYPE}-${LINUX_DISTRO}-${SYSTEM_TEST_MODE}${conf_suffix}-starrocks_deploy.conf
           cp conf/starrocks_deploy.conf ${conf_name}
           echo "deploy_conf_file=${conf_name}" >> $GITHUB_OUTPUT
 
@@ -121,6 +138,7 @@ jobs:
           echo "##### Package(BE): ${BE_OUTPUT_TAR}" >> $GITHUB_STEP_SUMMARY
           echo "##### Package(FE): ${FE_OUTPUT_TAR}" >> $GITHUB_STEP_SUMMARY
           echo "##### System Test Mode: ${SYSTEM_TEST_MODE}" >> $GITHUB_STEP_SUMMARY
+          echo "##### Multi-FE: ${MULTI_FE}" >> $GITHUB_STEP_SUMMARY
           [[ "${IS_ARM}" == "true" ]] && arm_arg="--arm"
           ./bin/deploy-cluster.sh -c ${CLUSTER_NAME} --with-coverage ${arm_arg}
 
@@ -134,6 +152,7 @@ jobs:
     name: SQL-Tester
     needs:
       - deploy
+    continue-on-error: ${{ inputs.RANDOM_SETTINGS == 'true' }}
     env:
       FE_NODE: ${{ needs.deploy.outputs.fe }}
       BE_NODE: ${{ needs.deploy.outputs.be }}
@@ -172,8 +191,8 @@ jobs:
         uses: ./.actions/nose-report-action
         if: "!cancelled() && steps.prepare-tools.outcome == 'success'"
         with:
-          check_name: SQL-Tester Report (${{ env.BUILD_TYPE }} ${{ env.LINUX_DISTRO }} ${{ env.SYSTEM_TEST_MODE }})
-          fail_on_failure: true
+          check_name: SQL-Tester Report (${{ env.BUILD_TYPE }} ${{ env.LINUX_DISTRO }} ${{ env.SYSTEM_TEST_MODE }}${{ inputs.RANDOM_SETTINGS == 'true' && ' random settings' || '' }})
+          fail_on_failure: ${{ inputs.RANDOM_SETTINGS != 'true' }}
           detailed_summary: true
           token: ${{ secrets.GITHUB_TOKEN }}
           report_paths: "test/*.xml"
@@ -182,7 +201,7 @@ jobs:
         uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: SQL-Tester Log (${{ env.BUILD_TYPE }} ${{ env.LINUX_DISTRO }} ${{ env.SYSTEM_TEST_MODE }})
+          name: SQL-Tester Log (${{ env.BUILD_TYPE }} ${{ env.LINUX_DISTRO }} ${{ env.SYSTEM_TEST_MODE }}${{ inputs.RANDOM_SETTINGS == 'true' && ' random settings' || '' }})
           path: |
             test/log/
             test/crash_logs/
@@ -201,7 +220,7 @@ jobs:
     needs:
       - deploy
       - SQL-Tester
-    if: "!cancelled() && needs.deploy.result == 'success'"
+    if: "!cancelled() && needs.deploy.result == 'success' && inputs.RANDOM_SETTINGS != 'true'"
     env:
       FE_NODE: ${{ needs.deploy.outputs.fe }}
     steps:
@@ -225,7 +244,7 @@ jobs:
     needs:
       - deploy
       - SQL-Tester
-    if: "!cancelled() && needs.deploy.result == 'success'"
+    if: "!cancelled() && needs.deploy.result == 'success' && inputs.RANDOM_SETTINGS != 'true'"
     timeout-minutes: 20
     env:
       FE_NODE: ${{ needs.deploy.outputs.fe }}

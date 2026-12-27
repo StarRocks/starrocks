@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <bit>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -66,6 +68,36 @@ struct DataTypeTraits<TYPE_SMALLINT> {
     static const LogicalType type = TYPE_UNSIGNED_SMALLINT;
 };
 
+// The hash and equality that decide whether two values share a dictionary entry. DictPageBuilder looks its
+// dictionary up with them, and DictColumnWriter::speculate_encoding() counts distinct values with them.
+// A row reads back the bytes of its entry, so two values may share an entry only when their bytes are equal.
+// FLOAT and DOUBLE therefore compare their bit patterns. The default phmap::Hash and phmap::EqualTo follow
+// IEEE-754 equality instead: +0.0 == -0.0, so the rows of whichever zero came second would read back as the
+// other one, and NaN != NaN, so every NaN row would take a dictionary entry of its own. For the other types,
+// equal values have equal bytes, so they keep the defaults.
+template <typename T>
+struct DictKeyTraits {
+    using Hash = phmap::priv::hash_default_hash<T>;
+    using Eq = phmap::priv::hash_default_eq<T>;
+};
+
+template <typename T, typename Bits>
+struct BitwiseDictKeyTraits {
+    static_assert(sizeof(T) == sizeof(Bits));
+    struct Hash {
+        size_t operator()(T value) const { return phmap::Hash<Bits>()(std::bit_cast<Bits>(value)); }
+    };
+    struct Eq {
+        bool operator()(T lhs, T rhs) const { return std::bit_cast<Bits>(lhs) == std::bit_cast<Bits>(rhs); }
+    };
+};
+
+template <>
+struct DictKeyTraits<float> : public BitwiseDictKeyTraits<float, uint32_t> {};
+
+template <>
+struct DictKeyTraits<double> : public BitwiseDictKeyTraits<double, uint64_t> {};
+
 template <LogicalType Type>
 class DictPageBuilder final : public PageBuilder {
     using ValueType = StorageCppType<Type>;
@@ -111,7 +143,9 @@ private:
 
     EncodingTypePB _encoding_type{DICT_ENCODING};
     // query for dict item -> dict id
-    phmap::flat_hash_map<ValueType, ValueCodeType> _dictionary;
+    phmap::flat_hash_map<ValueType, ValueCodeType, typename DictKeyTraits<ValueType>::Hash,
+                         typename DictKeyTraits<ValueType>::Eq>
+            _dictionary;
     ValueType _first_value;
 };
 

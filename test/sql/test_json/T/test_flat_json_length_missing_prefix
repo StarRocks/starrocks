@@ -1,0 +1,57 @@
+-- name: test_flat_json_length_missing_prefix
+-- Read the same original literals with and without flattening. Missing prefixes must return 0,
+-- while a SQL NULL document remains NULL. Keep the original JSON out of the pruned projection.
+create table flat_${uuid0} (id int, j json, nn json not null) duplicate key(id)
+distributed by hash(id) buckets 1 properties("replication_num"="1", "flat_json.enable"="true");
+create table plain_${uuid0} (id int, j json, nn json not null) duplicate key(id)
+distributed by hash(id) buckets 1 properties("replication_num"="1", "flat_json.enable"="false");
+insert into flat_${uuid0}
+select n, v, coalesce(v, parse_json('{}')) from (
+select n, case n
+when 13 then parse_json('{"k":1}')
+when 14 then NULL
+when 15 then parse_json('{"k":1,"a":[]}')
+when 16 then parse_json('{"k":1,"a":[null]}')
+when 17 then parse_json('{"k":1,"a":3}')
+when 18 then parse_json('{"k":1,"a":null}')
+when 19 then parse_json('{"k":1,"a":[[]]}')
+when 20 then parse_json('{}')
+else parse_json('{"k":1,"a":[{"x":1,"y":2}]}') end v
+from table(generate_series(1,20)) g(n)) s;
+insert into plain_${uuid0}
+select n, v, coalesce(v, parse_json('{}')) from (
+select n, case n
+when 13 then parse_json('{"k":1}')
+when 14 then NULL
+when 15 then parse_json('{"k":1,"a":[]}')
+when 16 then parse_json('{"k":1,"a":[null]}')
+when 17 then parse_json('{"k":1,"a":3}')
+when 18 then parse_json('{"k":1,"a":null}')
+when 19 then parse_json('{"k":1,"a":[[]]}')
+when 20 then parse_json('{}')
+else parse_json('{"k":1,"a":[{"x":1,"y":2}]}') end v
+from table(generate_series(1,20)) g(n)) s;
+select flat_json_meta(j), flat_json_meta(nn) from flat_${uuid0} [_META_];
+select flat_json_meta(j), flat_json_meta(nn) from plain_${uuid0} [_META_];
+set cbo_json_v2_rewrite = true;
+set cbo_prune_json_subfield = true;
+select id, json_length(j,'$.a[0]'), json_length(nn,'$.a[0]') from flat_${uuid0} order by id;
+select id, json_length(j,'$.a[0]'), json_length(nn,'$.a[0]') from plain_${uuid0} order by id;
+select id from flat_${uuid0} where json_length(j,'$.a[0]')=0 order by id;
+select id from plain_${uuid0} where json_length(j,'$.a[0]')=0 order by id;
+select id, json_length(j,'$.a[1]') from flat_${uuid0} where id>=13 order by id;
+select id, json_length(j,'$.a[1]') from plain_${uuid0} where id>=13 order by id;
+select id, json_length(j,'$.missing') from flat_${uuid0} where id>=13 order by id;
+select id, json_length(j,'$.missing') from plain_${uuid0} where id>=13 order by id;
+set cbo_prune_json_subfield = false;
+select id, json_length(j,'$.a[0]'), json_length(nn,'$.a[0]') from flat_${uuid0} where id>=13 order by id;
+select id from flat_${uuid0} where json_length(j,'$.a[0]')=0 order by id;
+set cbo_json_v2_rewrite = false;
+set cbo_prune_json_subfield = true;
+select id, json_length(j,'$.a[0]'), json_length(nn,'$.a[0]') from flat_${uuid0} where id>=13 order by id;
+select id from flat_${uuid0} where json_length(j,'$.a[0]')=0 order by id;
+set cbo_prune_json_subfield = false;
+select id, json_length(j,'$.a[0]'), json_length(nn,'$.a[0]') from flat_${uuid0} where id>=13 order by id;
+select id from flat_${uuid0} where json_length(j,'$.a[0]')=0 order by id;
+drop table flat_${uuid0};
+drop table plain_${uuid0};

@@ -570,7 +570,8 @@ class PercentileDiscAggregateFunction final : public PercentileContDiscAggregate
             result.from_unix_second(new_vector[index].to_unix_second());
         } else if constexpr (lt_is_date<LT>) {
             result._julian = new_vector[index]._julian;
-        } else if constexpr (lt_is_arithmetic<LT> || lt_is_string<LT> || lt_is_decimal_of_any_version<LT>) {
+        } else if constexpr (lt_is_arithmetic<LT> || lt_is_string<LT> || lt_is_decimal_of_any_version<LT> ||
+                             lt_is_decimal<LT>) {
             result = new_vector[index];
         } else {
             // won't go there if percentile_disc is registered correctly

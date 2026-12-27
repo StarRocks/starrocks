@@ -177,40 +177,50 @@ StatusOr<ColumnPtr> HashFunctions::xx_hash3_128(FunctionContext* context, const 
 
     size_t row_size = columns[0]->size();
     const uint64_t default_xxhash_seed = HashUtil::XXHASH3_64_SEED;
-    std::vector<XXH3_state_t> states(row_size);
-    std::vector<bool> is_null_vec(row_size, false);
+    ColumnBuilder<TYPE_LARGEINT> builder(row_size);
+    auto append_hash = [&builder](XXH128_hash_t value) {
+        builder.append(((int128_t)value.high64 << 64) | (uint64_t)value.low64);
+    };
 
-    for (size_t i = 0; i < row_size; i++) {
-        XXH_errorcode code = XXH3_128bits_reset_withSeed(&(states[i]), default_xxhash_seed);
-        if (code != XXH_OK) {
-            return Status::InternalError("init xxh3 state failed");
+    if (column_viewers.size() == 1) {
+        // One-shot hashing returns the same value as the streaming API over the same bytes.
+        const auto& viewer = column_viewers[0];
+        for (size_t row = 0; row < row_size; ++row) {
+            if (viewer.is_null(row)) {
+                builder.append_null();
+                continue;
+            }
+            auto slice = viewer.value(row);
+            append_hash(XXH3_128bits_withSeed(slice.data, slice.size, default_xxhash_seed));
         }
+        return builder.build(ColumnHelper::is_all_const(columns));
     }
 
-    for (const auto& viewer : column_viewers) {
-        for (size_t row = 0; row < row_size; ++row) {
-            if (is_null_vec[row]) {
-                continue;
-            }
-
+    // Several arguments hash the concatenation of the row's values; reuse one streaming state for all rows.
+    XXH3_state_t state;
+    XXH3_INITSTATE(&state);
+    for (size_t row = 0; row < row_size; ++row) {
+        bool is_null = false;
+        for (const auto& viewer : column_viewers) {
             if (viewer.is_null(row)) {
-                is_null_vec[row] = true;
-                continue;
+                is_null = true;
+                break;
             }
-
+        }
+        if (is_null) {
+            builder.append_null();
+            continue;
+        }
+        if (XXH3_128bits_reset_withSeed(&state, default_xxhash_seed) != XXH_OK) {
+            return Status::InternalError("init xxh3 state failed");
+        }
+        for (const auto& viewer : column_viewers) {
             auto slice = viewer.value(row);
-            XXH_errorcode code = XXH3_128bits_update(&(states[row]), slice.data, slice.size);
-            if (code != XXH_OK) {
+            if (XXH3_128bits_update(&state, slice.data, slice.size) != XXH_OK) {
                 return Status::InternalError("update xxh3 state failed");
             }
         }
-    }
-
-    ColumnBuilder<TYPE_LARGEINT> builder(row_size);
-    for (int row = 0; row < row_size; ++row) {
-        XXH128_hash_t value = XXH3_128bits_digest(&states[row]);
-        int128_t res = ((int128_t)value.high64 << 64) | (uint64_t)value.low64;
-        builder.append(res, is_null_vec[row]);
+        append_hash(XXH3_128bits_digest(&state));
     }
 
     return builder.build(ColumnHelper::is_all_const(columns));

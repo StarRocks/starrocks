@@ -25,38 +25,57 @@ import com.starrocks.scheduler.TaskRunBuilder;
 import com.starrocks.scheduler.TaskRunScheduler;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
-import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Disabled;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
+import org.openjdk.jmh.annotations.Level;
 import org.openjdk.jmh.annotations.Measurement;
 import org.openjdk.jmh.annotations.Mode;
 import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
+import org.openjdk.jmh.runner.RunnerException;
 
+/**
+ * JMH benchmark of the task run scheduler: submit {@code TASK_NUM} task runs, with different or the same task ids,
+ * mergeable or not, and wait until none is pending or running. Run {@link #main} from the IDE with the fe-core test
+ * classpath.
+ *
+ * <p>This is not a unit test and must not get {@code @Test} methods: JMH generates subclasses of this class, and the
+ * FE UT run would execute every one of them.
+ */
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.AverageTime)
 @Fork(1)
 @Warmup(iterations = 1)
 @Measurement(iterations = 1)
-@Disabled
 public class TaskSchedulerBench extends MVTestBase {
 
     // private static final int TASK_NUM = Config.task_runs_queue_length;
     private static final int TASK_NUM = 10;
 
-    @BeforeAll
-    public static void beforeClass() throws Exception {
+    public static void main(String[] args) throws RunnerException {
+        MockedClusterBenchRunner.run(TaskSchedulerBench.class);
+    }
+
+    @Setup(Level.Trial)
+    public void setUpTrial() throws Exception {
+        // The FE's own async-profiler sampling would add to the measured time, and it can crash the forked JVM on macOS
+        Config.proc_profile_cpu_enable = false;
         MVTestBase.beforeClass();
         Config.task_runs_concurrency = TASK_NUM;
         LOG.info("prepared {} tasks", TASK_NUM);
     }
 
-    @BeforeEach
-    public void before() {
+    @TearDown(Level.Trial)
+    public void tearDownTrial() throws Exception {
+        MVTestBase.tearDown();
+    }
+
+    @Setup(Level.Iteration)
+    public void setUpIteration() {
         starRocksAssert.getCtx().getSessionVariable().setEnableQueryDump(false);
     }
 

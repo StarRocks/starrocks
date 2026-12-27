@@ -190,7 +190,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
     public void testTPCDS54() throws Exception {
         Pair<QueryDumpInfo, String> replayPair = getCostPlanFragment(getDumpInfoFromFile("query_dump/tpcds54"));
         // Check the size of the left and right tables
-        Assertions.assertTrue(replayPair.second.contains("51:NESTLOOP JOIN\n" +
+        Assertions.assertTrue(replayPair.second.contains("52:NESTLOOP JOIN\n" +
                 "  |  join op: INNER JOIN\n" +
                 "  |  other join predicates: cast([208: d_month_seq, INT, true] as BIGINT) <= [291: expr, BIGINT, " +
                 "true]\n" +
@@ -199,12 +199,12 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                 "  |  * d_date_sk-->[2415022.0, 2488070.0, 0.0, 4.0, 18262.25] ESTIMATE\n" +
                 "  |  * d_month_seq-->[0.0, 2400.0, 0.0, 4.0, 2398.0] ESTIMATE\n" +
                 "  |  * expr-->[3.0, 2403.0, 0.0, 8.0, 30.135726072607262] ESTIMATE\n"), replayPair.second);
-        Assertions.assertTrue(replayPair.second.contains("  |----18:EXCHANGE\n" +
+        Assertions.assertTrue(replayPair.second.contains("  |----17:EXCHANGE\n" +
                 "  |       distribution type: SHUFFLE\n" +
                 "  |       partition exprs: [70: cs_bill_customer_sk, INT, true]\n" +
                 "  |       cardinality: 6304\n" +
                 "  |    \n" +
-                "  2:OlapScanNode"), replayPair.second);
+                "  1:OlapScanNode"), replayPair.second);
     }
 
     @Test
@@ -245,21 +245,25 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
     public void testTPCDS78() throws Exception {
         // check outer join with isNull predicate on inner table
         // The estimate cardinality of join should not be 0.
-        Pair<QueryDumpInfo, String> replayPair = getCostPlanFragment(getDumpInfoFromFile("query_dump/tpcds78"), SV);
+        // Checked with OuterJoinSemiJoinReductionRule off: its CTEs renumber the nodes and columns asserted below.
+        SessionVariable sv = new SessionVariable();
+        sv.setEnableGlobalLateMaterialization(false);
+        sv.setEnableOuterJoinSemiJoinReduction(false);
+        Pair<QueryDumpInfo, String> replayPair = getCostPlanFragment(getDumpInfoFromFile("query_dump/tpcds78"), sv);
         Assertions.assertTrue(replayPair.second.contains("3:HASH JOIN\n"
                 + "  |  join op: LEFT OUTER JOIN (BUCKET_SHUFFLE)\n"
                 + "  |  equal join conjunct: [2: ss_ticket_number, INT, false] = [25: sr_ticket_number, INT, true]\n"
                 + "  |  equal join conjunct: [1: ss_item_sk, INT, false] = [24: sr_item_sk, INT, true]\n"
                 + "  |  other predicates: [25: sr_ticket_number, INT, true] IS NULL\n"
                 + "  |  output columns: 1, 3, 5, 11, 12, 14\n"
-                + "  |  cardinality: 37372757"), replayPair.second);
+                + "  |  cardinality: 246180159"), replayPair.second);
         Assertions.assertTrue(replayPair.second.contains("15:HASH JOIN\n"
                 + "  |  join op: LEFT OUTER JOIN (BUCKET_SHUFFLE)\n"
                 + "  |  equal join conjunct: [76: ws_order_number, INT, false] = [110: wr_order_number, INT, true]\n"
                 + "  |  equal join conjunct: [75: ws_item_sk, INT, false] = [109: wr_item_sk, INT, true]\n"
                 + "  |  other predicates: [110: wr_order_number, INT, true] IS NULL\n"
                 + "  |  output columns: 75, 77, 80, 93, 94, 96\n"
-                + "  |  cardinality: 7914602"), replayPair.second);
+                + "  |  cardinality: 64702010"), replayPair.second);
     }
 
     @Test
@@ -307,7 +311,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
     public void testTPCDS64() throws Exception {
         Pair<QueryDumpInfo, String> replayPair =
                 getPlanFragment(getDumpInfoFromFile("query_dump/tpcds64"), null, TExplainLevel.NORMAL);
-        Assertions.assertTrue(replayPair.second.contains("  86:SELECT\n" +
+        Assertions.assertTrue(replayPair.second.contains("  85:SELECT\n" +
                 "  |  predicates: 457: d_year = 1999"), replayPair.second);
     }
 
@@ -348,7 +352,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
         Assertions.assertTrue(replayPair.second.contains("  |  <slot 40> : CAST(15: id_smallint AS INT)\n" +
                         "  |  <slot 41> : CAST(23: id_date AS DATETIME)\n" +
                         "  |  \n" +
-                        "  6:OlapScanNode\n" +
+                        "  8:OlapScanNode\n" +
                         "     TABLE: external_es_table_without_null"),
                 replayPair.second);
     }
@@ -857,6 +861,9 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
         QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(dumpInfo);
         SessionVariable sessionVariable = queryDumpInfo.getSessionVariable();
         sessionVariable.setEnableCBOViewBasedMvRewrite(true);
+        // The dump's session variables replace the test context's, so its default 1s MV rewrite budget applies:
+        // trying 14 view-based MVs can exceed it on a loaded CI host, and the rule then gives up without the MV.
+        sessionVariable.setOptimizerMaterializedViewTimeLimitMillis(120 * 1000);
         Pair<QueryDumpInfo, String> replayPair = getCostPlanFragment(dumpInfo, sessionVariable);
         Assertions.assertTrue(replayPair.second.contains("mv_LEAF_ACC_CUBE_SHADOW_VIEW_fb70da80"), replayPair.second);
         sessionVariable.setEnableCBOViewBasedMvRewrite(false);
@@ -1066,7 +1073,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                     "  |----28:EXCHANGE\n" +
                     "  |    \n" +
                     "  18:Project\n" +
-                    "  |  <slot 621> : 621: mock_189\n" +
+                    "  |  <slot 622> : 622: mock_189\n" +
                     "  |  \n" +
                     "  17:HASH JOIN\n" +
                     "  |  join op: INNER JOIN (PARTITIONED)\n" +
@@ -1086,10 +1093,10 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                     "    UNPARTITIONED\n" +
                     "\n" +
                     "  27:Project\n" +
-                    "  |  <slot 603> : array_contains(625: array_agg, dict_encode('asdfasdfasdf', 625))\n" +
+                    "  |  <slot 603> : array_contains(626: array_agg, dict_encode('asdfasdfasdf', 626))\n" +
                     "  |  \n" +
                     "  26:AGGREGATE (merge finalize)\n" +
-                    "  |  output: array_agg(625: array_agg)\n" +
+                    "  |  output: array_agg(626: array_agg)\n" +
                     "  |  group by: \n" +
                     "  |  \n" +
                     "  25:EXCHANGE"), replayPair.second);

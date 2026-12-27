@@ -1,12 +1,7 @@
 -- name: test_external_catalog_information_schema_pattern
-shell: ossutil64 mkdir oss://${oss_bucket}/test_external_catalog_information_schema_pattern/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_external_catalog_information_schema_pattern/${uuid0} > /dev/null
 
-create external catalog `ice_hadoop${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_external_catalog_information_schema_pattern/${uuid0}"
-);
+function: create_catalog("ice_hadoop${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_external_catalog_information_schema_pattern/${uuid0}"})
 
 set catalog ice_hadoop${uuid0};
 
@@ -37,4 +32,4 @@ select TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE from information_schem
 set catalog default_catalog;
 drop catalog ice_hadoop${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_external_catalog_information_schema/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_external_catalog_information_schema/${uuid0} >/dev/null || echo "exit 0" >/dev/null

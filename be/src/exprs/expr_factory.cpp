@@ -17,6 +17,7 @@
 #include <thrift/protocol/TDebugProtocol.h>
 
 #include <algorithm>
+#include <unordered_map>
 #include <vector>
 
 #include "base/failpoint/fail_point.h"
@@ -67,18 +68,34 @@ ExprFactory::ExprCreateHook& non_core_create_post_hook() {
     return hook;
 }
 
-bool has_explicit_ai_marker(const TExprNode& node) {
-    if (node.__isset.ai_model_config_id) {
-        return true;
-    }
-    if (!node.__isset.fn) {
-        return false;
-    }
-    return node.fn.binary_type == TFunctionBinaryType::AI || node.fn.__isset.ai_model_source;
+ExprFactory::MatchExprCreator& match_expr_creator() {
+    static ExprFactory::MatchExprCreator creator = nullptr;
+    return creator;
 }
 
-bool contains_explicit_ai_marker(const TExpr& expression) {
-    return std::any_of(expression.nodes.begin(), expression.nodes.end(), has_explicit_ai_marker);
+std::unordered_map<int, ExprFactory::ExprCreateHook>& ext_expr_creators() {
+    static std::unordered_map<int, ExprFactory::ExprCreateHook> creators;
+    return creators;
+}
+
+Status create_ext_expr(ObjectPool* pool, const TExprNode& texpr_node, Expr** expr, RuntimeState* state) {
+    if (!texpr_node.__isset.ext_type) {
+        return Status::InternalError("Extension expression type not set in thrift node");
+    }
+    const int type = texpr_node.ext_type;
+    auto it = ext_expr_creators().find(type);
+    if (it == ext_expr_creators().end()) {
+        return Status::InternalError(fmt::format("Extension expression is not supported, type: {}", type));
+    }
+    return it->second(pool, texpr_node, expr, state);
+}
+
+bool has_ai_function(const TExprNode& node) {
+    return node.__isset.fn && node.fn.binary_type == TFunctionBinaryType::AI;
+}
+
+bool contains_ai_function(const TExpr& expression) {
+    return std::any_of(expression.nodes.begin(), expression.nodes.end(), has_ai_function);
 }
 
 Status invalid_ai_expression() {
@@ -97,9 +114,7 @@ Status create_vectorized_expr(ObjectPool* pool, const TExprNode& texpr_node, Exp
     FAIL_POINT_TRIGGER_RETURN_ERROR(random_error);
     const bool is_function_call = texpr_node.node_type == TExprNodeType::FUNCTION_CALL ||
                                   texpr_node.node_type == TExprNodeType::COMPUTE_FUNCTION_CALL;
-    const bool is_ai_function =
-            is_function_call && texpr_node.__isset.fn && texpr_node.fn.binary_type == TFunctionBinaryType::AI;
-    if (has_explicit_ai_marker(texpr_node) && !is_ai_function) {
+    if (has_ai_function(texpr_node) && !is_function_call) {
         return invalid_ai_expression();
     }
     switch (texpr_node.node_type) {
@@ -170,8 +185,6 @@ Status create_vectorized_expr(ObjectPool* pool, const TExprNode& texpr_node, Exp
                 return ai_expr.status();
             }
             *expr = ai_expr.value();
-        } else if (has_explicit_ai_marker(texpr_node)) {
-            return invalid_ai_expression();
         }
         if (*expr != nullptr) {
             break;
@@ -259,7 +272,15 @@ Status create_vectorized_expr(ObjectPool* pool, const TExprNode& texpr_node, Exp
         RETURN_IF_ERROR(try_non_core_create_post_hook(pool, texpr_node, expr, state));
         break;
     case TExprNodeType::MATCH_EXPR:
-        *expr = pool->add(new MatchExpr(texpr_node));
+        if (texpr_node.__isset.match_gin_properties && match_expr_creator() != nullptr) {
+            *expr = match_expr_creator()(pool, texpr_node);
+        }
+        if (*expr == nullptr) {
+            *expr = pool->add(new MatchExpr(texpr_node));
+        }
+        break;
+    case TExprNodeType::EXT_EXPR:
+        RETURN_IF_ERROR(create_ext_expr(pool, texpr_node, expr, state));
         break;
     case TExprNodeType::ARRAY_SLICE_EXPR:
     case TExprNodeType::AGG_EXPR:
@@ -336,13 +357,26 @@ void ExprFactory::set_non_core_create_post_hook(ExprCreateHook hook) {
     non_core_create_post_hook() = hook;
 }
 
+void ExprFactory::set_match_expr_creator(MatchExprCreator creator) {
+    match_expr_creator() = creator;
+}
+
+void ExprFactory::set_ext_expr_creator(TExprEnumExt::type type, ExprCreateHook creator) {
+    if (creator == nullptr) {
+        ext_expr_creators().erase(type);
+        return;
+    }
+    const bool inserted = ext_expr_creators().emplace(type, creator).second;
+    CHECK(inserted) << "Duplicate creator for extension expression type " << static_cast<int>(type);
+}
+
 Status ExprFactory::create_expr_tree(ObjectPool* pool, const TExpr& texpr, Expr** root_expr, RuntimeState* state,
                                      bool can_jit) {
     if (texpr.nodes.empty()) {
         *root_expr = nullptr;
         return Status::OK();
     }
-    const bool contains_ai = contains_explicit_ai_marker(texpr);
+    const bool contains_ai = contains_ai_function(texpr);
     int node_idx = 0;
     Status status = create_expr_from_thrift_nodes(pool, texpr.nodes, &node_idx, root_expr, state, can_jit);
     if (status.ok() && node_idx + 1 != texpr.nodes.size()) {
@@ -384,7 +418,7 @@ Status ExprFactory::create_expr_from_thrift_nodes(ObjectPool* pool, const std::v
 
 Status ExprFactory::create_expr_tree(ObjectPool* pool, const TExpr& texpr, ExprContext** ctx, RuntimeState* state,
                                      bool can_jit) {
-    if (contains_explicit_ai_marker(texpr)) {
+    if (contains_ai_function(texpr)) {
         *ctx = nullptr;
     }
     Expr* root_expr = nullptr;

@@ -15,7 +15,9 @@
 #include "exec/pipeline/exchange/exchange_sink_operator.h"
 
 #include <arpa/inet.h>
+#include <malloc.h>
 
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -23,6 +25,8 @@
 
 #include "base/compression/block_compression.h"
 #include "base/compression/compression_utils.h"
+#include "column/column_helper.h"
+#include "column/json_column.h"
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc/internal_service_recoverable_stub.h"
 #include "common/config_compression_fwd.h"
@@ -47,6 +51,20 @@
 
 namespace starrocks::pipeline {
 
+namespace {
+
+Status attachment_alloc_failed_status(size_t data_size) {
+    MemTracker* exceed_tracker = tls_exceed_mem_tracker;
+    if (exceed_tracker != nullptr) {
+        tls_exceed_mem_tracker = nullptr;
+        return Status::MemoryLimitExceeded(exceed_tracker->err_msg(
+                fmt::format("try consume:{}", CurrentThread::current().try_consume_mem_size())));
+    }
+    return Status::MemoryAllocFailed(fmt::format("failed to allocate {} bytes for exchange attachment", data_size));
+}
+
+} // namespace
+
 class ExchangeSinkOperator::Channel {
 public:
     // Create channel to send data to particular ipaddress/port/query/node
@@ -63,7 +81,9 @@ public:
               _enable_exchange_pass_through(enable_exchange_pass_through),
               _enable_exchange_perf(enable_exchange_perf),
               _pass_through_context(pass_through_chunk_buffer, fragment_instance_id, dest_node_id),
-              _chunks(num_shuffles) {}
+              _chunks(num_shuffles),
+              _chunk_container_usages(num_shuffles, 0),
+              _chunk_reference_usages(num_shuffles, 0) {}
 
     // Initialize channel.
     // Returns OK if successful, error indication otherwise.
@@ -82,7 +102,8 @@ public:
     // This function is only used when broadcast, because request can be reused
     // by all the channels.
     Status send_chunk_request(RuntimeState* state, PTransmitChunkParamsPtr chunk_request,
-                              const butil::IOBuf& attachment, size_t request_byte_size);
+                              const butil::IOBuf& attachment, size_t request_byte_size,
+                              AttachmentMemAccountingPtr attachment_mem = nullptr);
 
     // Used when doing shuffle.
     // This function will copy selective rows in chunks to batch.
@@ -90,6 +111,16 @@ public:
     // 'from' and copy 'size' rows
     Status add_rows_selective(Chunk* chunk, int32_t driver_sequence, const uint32_t* row_indexes, uint32_t from,
                               uint32_t size, RuntimeState* state);
+
+    // Send every non-empty partial chunk and clear it (set_num_rows(0), which frees the referenced objects
+    // but keeps the containers' capacity), adding the number of rows sent to *num_rows.
+    Status flush_buffered_chunks(RuntimeState* state, size_t* num_rows);
+
+    // Free the (cleared) partial chunks in order, capacity included, until the bytes retained by the
+    // parent's partial chunks drop to `low_watermark`; a freed chunk is re-created on the next rows for it.
+    void release_buffered_chunks(int64_t low_watermark, int64_t* num_released);
+
+    size_t num_buffered_rows() const;
 
     // Flush buffered rows and close channel. This function don't wait the response
     // of close operation, client should call close_wait() to finish channel's close.
@@ -112,7 +143,15 @@ private:
     Status _close_internal(RuntimeState* state, FragmentContext* fragment_ctx);
 
     bool _check_use_pass_through();
-    void _prepare_pass_through();
+    void _prepare_pass_through(RuntimeState* state);
+    // Account the memory retained by _chunks[driver_sequence] into the parent's profile counter.
+    // Container (capacity) usage is re-read each time, which is O(#columns); memory referenced by
+    // out-of-line objects (JSON, bitmap, HLL, ...) is only measured for the rows just appended and
+    // accumulated, so the cost stays proportional to the rows copied instead of O(rows) per append.
+    void _on_chunk_buffer_appended(int32_t driver_sequence, size_t from, size_t size, bool recount_reference);
+    void _on_chunk_buffer_reset(int32_t driver_sequence);
+    void _on_chunk_buffer_released(int32_t driver_sequence);
+    void _account_chunk_buffer(int64_t delta);
 
     ExchangeSinkOperator* _parent;
 
@@ -134,6 +173,10 @@ private:
     // If pipeline level shuffle is disable, the size of _chunks
     // always be 1
     std::vector<ChunkUniquePtr> _chunks;
+    // Last accounted container_memory_usage() and the accumulated reference_memory_usage() of the rows
+    // buffered in each entry of _chunks, so only the delta is applied to the counter.
+    std::vector<size_t> _chunk_container_usages;
+    std::vector<size_t> _chunk_reference_usages;
     PTransmitChunkParamsPtr _chunk_request;
     size_t _current_request_bytes = 0;
 
@@ -160,7 +203,7 @@ bool ExchangeSinkOperator::Channel::_check_use_pass_through() {
     return is_local();
 }
 
-void ExchangeSinkOperator::Channel::_prepare_pass_through() {
+void ExchangeSinkOperator::Channel::_prepare_pass_through(RuntimeState* state) {
     _pass_through_context.init();
     _use_pass_through = _check_use_pass_through();
 }
@@ -191,30 +234,133 @@ Status ExchangeSinkOperator::Channel::init(RuntimeState* state) {
         return Status::InternalError(msg);
     }
 
-    _prepare_pass_through();
+    _prepare_pass_through(state);
     _ignore_local_data = _enable_exchange_perf && is_local();
 
     _is_inited = true;
     return Status::OK();
 }
 
+// Number of JSON columns of the chunk that are in the flat representation.
+static size_t num_flat_json_columns(const Chunk& chunk) {
+    size_t num = 0;
+    for (const auto& column : chunk.columns()) {
+        const Column* data_column = ColumnHelper::get_data_column(column.get());
+        if (data_column->is_json() && down_cast<const JsonColumn*>(data_column)->is_flat_json()) {
+            ++num;
+        }
+    }
+    return num;
+}
+
+void ExchangeSinkOperator::Channel::_on_chunk_buffer_appended(int32_t driver_sequence, size_t from, size_t size,
+                                                              bool recount_reference) {
+    const Chunk& chunk = *_chunks[driver_sequence];
+    const size_t container = chunk.container_memory_usage();
+    // The append rewrote the rows already buffered (e.g. flat JSON degraded to plain JSON), so their
+    // referenced memory changed too: recount it for the whole chunk instead of adding the appended rows'.
+    const size_t reference =
+            recount_reference ? chunk.reference_memory_usage()
+                              : _chunk_reference_usages[driver_sequence] + chunk.reference_memory_usage(from, size);
+    const int64_t delta =
+            static_cast<int64_t>(container) - static_cast<int64_t>(_chunk_container_usages[driver_sequence]) +
+            static_cast<int64_t>(reference) - static_cast<int64_t>(_chunk_reference_usages[driver_sequence]);
+    _chunk_container_usages[driver_sequence] = container;
+    _chunk_reference_usages[driver_sequence] = reference;
+    _account_chunk_buffer(delta);
+}
+
+void ExchangeSinkOperator::Channel::_on_chunk_buffer_reset(int32_t driver_sequence) {
+    // set_num_rows(0) destroys the referenced objects but keeps the containers' capacity.
+    const size_t container = _chunks[driver_sequence]->container_memory_usage();
+    const int64_t delta = static_cast<int64_t>(container) -
+                          static_cast<int64_t>(_chunk_container_usages[driver_sequence]) -
+                          static_cast<int64_t>(_chunk_reference_usages[driver_sequence]);
+    _chunk_container_usages[driver_sequence] = container;
+    _chunk_reference_usages[driver_sequence] = 0;
+    _account_chunk_buffer(delta);
+}
+
+void ExchangeSinkOperator::Channel::_on_chunk_buffer_released(int32_t driver_sequence) {
+    const int64_t delta = -static_cast<int64_t>(_chunk_container_usages[driver_sequence]) -
+                          static_cast<int64_t>(_chunk_reference_usages[driver_sequence]);
+    _chunk_container_usages[driver_sequence] = 0;
+    _chunk_reference_usages[driver_sequence] = 0;
+    _account_chunk_buffer(delta);
+}
+
+void ExchangeSinkOperator::Channel::_account_chunk_buffer(int64_t delta) {
+    if (delta == 0) {
+        return;
+    }
+    COUNTER_ADD(_parent->_shuffle_chunk_buffer_peak_mem_usage, delta);
+    _parent->_shuffle_buffered_bytes += delta;
+}
+
+Status ExchangeSinkOperator::Channel::flush_buffered_chunks(RuntimeState* state, size_t* num_rows) {
+    for (int32_t driver_sequence = 0; driver_sequence < _chunks.size(); ++driver_sequence) {
+        auto& chunk = _chunks[driver_sequence];
+        if (chunk == nullptr || chunk->num_rows() == 0) {
+            continue;
+        }
+        *num_rows += chunk->num_rows();
+        RETURN_IF_ERROR(send_one_chunk(state, chunk.get(), driver_sequence, false));
+        chunk->set_num_rows(0);
+        _on_chunk_buffer_reset(driver_sequence);
+    }
+    return Status::OK();
+}
+
+void ExchangeSinkOperator::Channel::release_buffered_chunks(int64_t low_watermark, int64_t* num_released) {
+    for (int32_t driver_sequence = 0; driver_sequence < _chunks.size(); ++driver_sequence) {
+        if (_parent->_shuffle_buffered_bytes <= low_watermark) {
+            return;
+        }
+        auto& chunk = _chunks[driver_sequence];
+        if (chunk == nullptr) {
+            continue;
+        }
+        DCHECK_EQ(chunk->num_rows(), 0);
+        _on_chunk_buffer_released(driver_sequence);
+        chunk.reset();
+        ++*num_released;
+    }
+}
+
+size_t ExchangeSinkOperator::Channel::num_buffered_rows() const {
+    size_t num_rows = 0;
+    for (const auto& chunk : _chunks) {
+        if (chunk != nullptr) {
+            num_rows += chunk->num_rows();
+        }
+    }
+    return num_rows;
+}
+
 Status ExchangeSinkOperator::Channel::add_rows_selective(Chunk* chunk, int32_t driver_sequence, const uint32_t* indexes,
                                                          uint32_t from, uint32_t size, RuntimeState* state) {
     if (UNLIKELY(_chunks[driver_sequence] == nullptr)) {
         _chunks[driver_sequence] = chunk->clone_empty_with_slot(size);
+        COUNTER_UPDATE(_parent->_shuffle_chunk_buffer_num_counter, 1);
     }
 
     if (_chunks[driver_sequence]->num_rows() + size > state->chunk_size()) {
         RETURN_IF_ERROR(send_one_chunk(state, _chunks[driver_sequence].get(), driver_sequence, false));
         // we only clear column data, because we need to reuse column schema
         _chunks[driver_sequence]->set_num_rows(0);
+        _on_chunk_buffer_reset(driver_sequence);
     }
 
+    const size_t num_buffered_rows = _chunks[driver_sequence]->num_rows();
+    const size_t num_flat_json = num_buffered_rows > 0 ? num_flat_json_columns(*_chunks[driver_sequence]) : 0;
     {
         SCOPED_TIMER(_parent->_shuffle_chunk_append_timer);
         _chunks[driver_sequence]->append_selective(*chunk, indexes, from, size);
         COUNTER_UPDATE(_parent->_shuffle_chunk_append_counter, 1);
     }
+    const bool recount_reference =
+            num_flat_json > 0 && num_flat_json_columns(*_chunks[driver_sequence]) < num_flat_json;
+    _on_chunk_buffer_appended(driver_sequence, num_buffered_rows, size, recount_reference);
     return Status::OK();
 }
 
@@ -269,9 +415,11 @@ Status ExchangeSinkOperator::Channel::send_one_chunk(RuntimeState* state, const 
         _chunk_request->set_eos(eos);
         _chunk_request->set_use_pass_through(_use_pass_through);
         butil::IOBuf attachment;
-        TRY_CATCH_BAD_ALLOC(_parent->construct_brpc_attachment(_chunk_request, attachment));
-        TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,     std::move(_chunk_request), attachment,
-                                  _current_request_bytes,      _brpc_dest_addr};
+        StatusOr<AttachmentMemAccountingPtr> attachment_mem = Status::OK();
+        TRY_CATCH_BAD_ALLOC(attachment_mem = _parent->construct_brpc_attachment(_chunk_request, attachment));
+        RETURN_IF_ERROR(attachment_mem.status());
+        TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,      std::move(_chunk_request), attachment,
+                                  _current_request_bytes,      _brpc_dest_addr, attachment_mem.value()};
         RETURN_IF_ERROR(_parent->_buffer->add_request(info));
         _current_request_bytes = 0;
         _chunk_request.reset();
@@ -282,7 +430,8 @@ Status ExchangeSinkOperator::Channel::send_one_chunk(RuntimeState* state, const 
 }
 
 Status ExchangeSinkOperator::Channel::send_chunk_request(RuntimeState* state, PTransmitChunkParamsPtr chunk_request,
-                                                         const butil::IOBuf& attachment, size_t request_byte_size) {
+                                                         const butil::IOBuf& attachment, size_t request_byte_size,
+                                                         AttachmentMemAccountingPtr attachment_mem) {
     if (_ignore_local_data) {
         return Status::OK();
     }
@@ -291,8 +440,8 @@ Status ExchangeSinkOperator::Channel::send_chunk_request(RuntimeState* state, PT
     chunk_request->set_be_number(_parent->_be_number);
     chunk_request->set_eos(false);
     chunk_request->set_use_pass_through(_use_pass_through);
-    TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,     std::move(chunk_request), attachment,
-                              request_byte_size,           _brpc_dest_addr};
+    TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,      std::move(chunk_request), attachment,
+                              request_byte_size,           _brpc_dest_addr, std::move(attachment_mem)};
     RETURN_IF_ERROR(_parent->_buffer->add_request(info));
 
     return Status::OK();
@@ -410,6 +559,9 @@ Status ExchangeSinkOperator::prepare_local_state(RuntimeState* state) {
     RETURN_IF_ERROR(Operator::prepare_local_state(state));
 
     _be_number = state->be_number();
+    if (state->query_options().__isset.enable_exchange_sink_buffer_flush) {
+        _enable_shuffle_buffer_flush = state->query_options().enable_exchange_sink_buffer_flush;
+    }
     if (state->query_options().__isset.transmission_encode_level) {
         _encode_level = state->query_options().transmission_encode_level;
     }
@@ -478,6 +630,15 @@ Status ExchangeSinkOperator::prepare_local_state(RuntimeState* state) {
     _pass_through_buffer_peak_mem_usage = _unique_metrics->AddHighWaterMarkCounter(
             "PassThroughBufferPeakMemoryUsage", TUnit::BYTES,
             RuntimeProfile::Counter::create_strategy(TUnit::BYTES, TCounterMergeType::SKIP_FIRST_MERGE));
+    _shuffle_chunk_buffer_peak_mem_usage = _unique_metrics->AddHighWaterMarkCounter(
+            "ShuffleChunkBufferPeakMemoryUsage", TUnit::BYTES, RuntimeProfile::Counter::create_strategy(TUnit::BYTES));
+    _shuffle_chunk_buffer_num_counter = ADD_COUNTER(_unique_metrics, "ShuffleChunkBufferNum", TUnit::UNIT);
+    _peak_serialized_chunk_bytes = _unique_metrics->AddHighWaterMarkCounter(
+            "PeakSerializedChunkBytes", TUnit::BYTES,
+            RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    _shuffle_buffer_flush_counter = ADD_COUNTER(_unique_metrics, "ShuffleBufferFlushCount", TUnit::UNIT);
+    _shuffle_buffer_flush_rows_counter = ADD_COUNTER(_unique_metrics, "ShuffleBufferFlushRows", TUnit::UNIT);
+    _shuffle_buffer_release_counter = ADD_COUNTER(_unique_metrics, "ShuffleBufferReleasedChunks", TUnit::UNIT);
 
     for (auto& [_, channel] : _instance_id2channel) {
         RETURN_IF_ERROR(channel->init(state));
@@ -556,12 +717,16 @@ Status ExchangeSinkOperator::push_chunk(RuntimeState* state, const ChunkPtr& chu
             // 3. if request bytes exceede the threshold, send current request
             if (_current_request_bytes > config::max_transmit_batched_bytes) {
                 butil::IOBuf attachment;
-                construct_brpc_attachment(_chunk_request, attachment);
+                StatusOr<AttachmentMemAccountingPtr> attachment_mem = Status::OK();
+                TRY_CATCH_BAD_ALLOC(attachment_mem = construct_brpc_attachment(_chunk_request, attachment));
+                RETURN_IF_ERROR(attachment_mem.status());
+                // The same attachment is sent to every non-pass-through channel; charge/release it once.
+                auto attachment_mem_ptr = attachment_mem.value();
                 for (auto idx : _channel_indices) {
                     if (!_channels[idx]->use_pass_through()) {
                         PTransmitChunkParamsPtr copy = std::make_shared<PTransmitChunkParams>(*_chunk_request);
-                        RETURN_IF_ERROR(
-                                _channels[idx]->send_chunk_request(state, copy, attachment, _current_request_bytes));
+                        RETURN_IF_ERROR(_channels[idx]->send_chunk_request(state, copy, attachment,
+                                                                           _current_request_bytes, attachment_mem_ptr));
                     }
                 }
                 _current_request_bytes = 0;
@@ -622,7 +787,7 @@ Status ExchangeSinkOperator::push_chunk(RuntimeState* state, const ChunkPtr& chu
                     column->crc32_hash(&_hash_values[0], 0, num_rows);
                 }
             } else {
-                _calc_hash_values_and_bucket_ids();
+                _compute_hash_values_and_bucket_ids();
             }
 
             // Compute row indexes for each channel's each shuffle
@@ -665,11 +830,51 @@ Status ExchangeSinkOperator::push_chunk(RuntimeState* state, const ChunkPtr& chu
                                                                           _row_indexes.data(), from, size, state));
             }
         }
+
+        const int64_t buffer_mem_limit = config::exchange_sink_buffer_flush_threshold_bytes;
+        if (_enable_shuffle_buffer_flush && buffer_mem_limit > 0 && _shuffle_buffered_bytes > buffer_mem_limit) {
+            RETURN_IF_ERROR(_flush_shuffle_buffers(state, buffer_mem_limit));
+        }
     }
     return Status::OK();
 }
 
-void ExchangeSinkOperator::_calc_hash_values_and_bucket_ids() {
+Status ExchangeSinkOperator::_flush_shuffle_buffers(RuntimeState* state, int64_t buffer_mem_limit) {
+    size_t num_rows = 0;
+    // Iterate the channels themselves rather than _channels: with bucket shuffle several destinations
+    // share one channel and it must be flushed once.
+    for (auto& [_, channel] : _instance_id2channel) {
+        RETURN_IF_ERROR(channel->flush_buffered_chunks(state, &num_rows));
+    }
+    COUNTER_UPDATE(_shuffle_buffer_flush_counter, 1);
+    COUNTER_UPDATE(_shuffle_buffer_flush_rows_counter, num_rows);
+
+    // Clearing the chunks only frees the memory referenced by their rows; their capacity is kept so the
+    // next rows do not reallocate. That is enough when out-of-line objects dominate. Only if the retained
+    // capacity is still above the low watermark, release chunks in order until it is not.
+    const int64_t low_watermark = buffer_mem_limit / 2;
+    int64_t num_released = 0;
+    for (auto& [_, channel] : _instance_id2channel) {
+        if (_shuffle_buffered_bytes <= low_watermark) {
+            break;
+        }
+        channel->release_buffered_chunks(low_watermark, &num_released);
+    }
+    COUNTER_UPDATE(_shuffle_buffer_release_counter, num_released);
+    return Status::OK();
+}
+
+#ifdef BE_TEST
+size_t ExchangeSinkOperator::num_buffered_shuffle_rows_for_testing() const {
+    size_t num_rows = 0;
+    for (const auto& [_, channel] : _instance_id2channel) {
+        num_rows += channel->num_buffered_rows();
+    }
+    return num_rows;
+}
+#endif
+
+void ExchangeSinkOperator::_compute_hash_values_and_bucket_ids() {
     std::vector<const Column*> partitions_columns;
     partitions_columns.reserve(_partitions_columns.size());
     for (size_t i = 0; i < _partitions_columns.size(); i++) {
@@ -677,7 +882,7 @@ void ExchangeSinkOperator::_calc_hash_values_and_bucket_ids() {
     }
 
     BucketAwarePartitionCtx bctx(_bucket_properties, _hash_values, _round_hashes, _bucket_ids, _round_ids);
-    calc_hash_values_and_bucket_ids(partitions_columns, bctx);
+    compute_hash_values_and_bucket_ids(partitions_columns, bctx);
 }
 
 void ExchangeSinkOperator::update_metrics(RuntimeState* state) {
@@ -691,10 +896,14 @@ Status ExchangeSinkOperator::set_finishing(RuntimeState* state) {
 
     if (_chunk_request != nullptr) {
         butil::IOBuf attachment;
-        construct_brpc_attachment(_chunk_request, attachment);
+        StatusOr<AttachmentMemAccountingPtr> attachment_mem = Status::OK();
+        TRY_CATCH_BAD_ALLOC(attachment_mem = construct_brpc_attachment(_chunk_request, attachment));
+        RETURN_IF_ERROR(attachment_mem.status());
+        auto attachment_mem_ptr = attachment_mem.value();
         for (const auto& [_, channel] : _instance_id2channel) {
             PTransmitChunkParamsPtr copy = std::make_shared<PTransmitChunkParams>(*_chunk_request);
-            RETURN_IF_ERROR(channel->send_chunk_request(state, copy, attachment, _current_request_bytes));
+            RETURN_IF_ERROR(
+                    channel->send_chunk_request(state, copy, attachment, _current_request_bytes, attachment_mem_ptr));
         }
         _current_request_bytes = 0;
         _chunk_request.reset();
@@ -751,6 +960,7 @@ Status ExchangeSinkOperator::serialize_chunk(const Chunk* src, ChunkPB* dst, boo
     DCHECK_EQ(dst->uncompressed_size(), dst->data().size());
     const size_t serialized_size = dst->uncompressed_size();
     COUNTER_UPDATE(_serialized_bytes_counter, serialized_size * num_receivers);
+    COUNTER_SET(_peak_serialized_chunk_bytes, static_cast<int64_t>(serialized_size));
 
     bool use_compression = true;
     // TODO: Better split the large chunk to smaller size and then compress.
@@ -810,17 +1020,61 @@ Status ExchangeSinkOperator::serialize_chunk(const Chunk* src, ChunkPB* dst, boo
     return Status::OK();
 }
 
-int64_t ExchangeSinkOperator::construct_brpc_attachment(const PTransmitChunkParamsPtr& chunk_request,
-                                                        butil::IOBuf& attachment) {
+StatusOr<AttachmentMemAccountingPtr> ExchangeSinkOperator::construct_brpc_attachment(
+        const PTransmitChunkParamsPtr& chunk_request, butil::IOBuf& attachment) {
+    auto accounting = std::make_shared<AttachmentMemAccounting>();
     int64_t attachment_physical_bytes = 0;
     for (int i = 0; i < chunk_request->chunks().size(); ++i) {
-        auto chunk = chunk_request->mutable_chunks(i);
-        chunk->set_data_size(chunk->data().size());
+        auto* chunk = chunk_request->mutable_chunks(i);
+        const size_t data_size = chunk->data().size();
+        chunk->set_data_size(data_size);
+        if (data_size == 0) {
+            continue;
+        }
 
-        int64_t before_bytes = CurrentThread::current().get_consumed_bytes();
-        attachment.append(chunk->data());
-        attachment_physical_bytes += CurrentThread::current().get_consumed_bytes() - before_bytes;
+        // Use our own buffer instead of IOBuf's internal block allocation: then the
+        // bytes we account for are exactly the payload bytes, not IOBuf BlockRef
+        // metadata that is separately allocated and released by IOBuf copies. The
+        // malloc hook charges this buffer to the sender tracker; the deleter frees it
+        // when the last IOBuf reference goes away. Once the accounting token has been
+        // released from the sender chain, the payload belongs to the process root, so
+        // the deleter must free under the process tracker even if the last reference is
+        // dropped on a driver/teardown thread.
+        struct FreeDeleter {
+            void operator()(void* ptr) const { ::free(ptr); }
+        };
+        std::unique_ptr<void, FreeDeleter> data_guard(::malloc(data_size));
+        if (UNLIKELY(data_guard == nullptr)) {
+            return attachment_alloc_failed_status(data_size);
+        }
+        void* data = data_guard.get();
+        std::memcpy(data, chunk->data().data(), data_size);
+        try {
+            auto payload_deleter = [accounting](void* ptr) {
+                if (accounting->released.load(std::memory_order_acquire)) {
+                    CurrentThreadMemTrackerSetter setter(nullptr);
+                    ::free(ptr);
+                } else {
+                    ::free(ptr);
+                }
+            };
+            if (UNLIKELY(attachment.append_user_data(data, data_size, std::move(payload_deleter)) != 0)) {
+                // append_user_data does not take ownership on failure; data_guard frees it on return.
+                return Status::MemoryAllocFailed(
+                        fmt::format("failed to append {} bytes to exchange attachment", data_size));
+            }
+        } catch (const std::bad_alloc&) {
+            // std::function conversion can allocate; data_guard still owns and frees the payload.
+            return attachment_alloc_failed_status(data_size);
+        }
+        data_guard.release();
+        attachment_physical_bytes += static_cast<int64_t>(malloc_usable_size(data));
+    }
 
+    // Clear payloads only after all chunks were attached successfully, so a failure
+    // cannot leave a half-cleared request that looks sendable.
+    for (int i = 0; i < chunk_request->chunks().size(); ++i) {
+        auto* chunk = chunk_request->mutable_chunks(i);
         chunk->clear_data();
         // If the request is too big, free the memory in order to avoid OOM
         if (_is_large_chunk(chunk->data_size())) {
@@ -828,7 +1082,11 @@ int64_t ExchangeSinkOperator::construct_brpc_attachment(const PTransmitChunkPara
         }
     }
 
-    return attachment_physical_bytes;
+    if (attachment_physical_bytes == 0) {
+        return AttachmentMemAccountingPtr{};
+    }
+    accounting->physical_bytes = attachment_physical_bytes;
+    return accounting;
 }
 
 std::string ExchangeSinkOperator::get_name() const {

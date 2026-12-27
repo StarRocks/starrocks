@@ -83,6 +83,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -172,6 +173,70 @@ public class RoutineLoadMgr implements Writable, MemoryTrackable {
                 }
             }
             return nodeId;
+        } finally {
+            slotLock.unlock();
+        }
+    }
+
+    /**
+     * Takes task slots for the instances of a coordinated round, one slot per instance. Instance i takes a slot on
+     * {@code preferredNodeIds.get(i)} when it is not -1 and has room, so an instance stays on the node of its
+     * previous round; the others take the node with the fewest tasks. Only {@code eligibleNodeIds} are used.
+     * Returns the node of each instance in order, -1 for an instance that found no slot.
+     */
+    public List<Long> takeNodeSlots(long warehouseId, long jobId, List<Long> preferredNodeIds,
+                                    Set<Long> eligibleNodeIds) {
+        slotLock.lock();
+        try {
+            List<Long> taken = Lists.newArrayList(Collections.nCopies(preferredNodeIds.size(), -1L));
+            Map<Long, Integer> nodeMap = warehouseNodeTasksNum.get(warehouseId);
+            Map<Long, Set<Long>> nodeToJobs = warehouseNodeToJobs.get(warehouseId);
+            if (nodeMap == null || nodeToJobs == null) {
+                return taken;
+            }
+            for (int i = 0; i < preferredNodeIds.size(); i++) {
+                long nodeId = preferredNodeIds.get(i);
+                Integer taskNum = nodeMap.get(nodeId);
+                if (nodeId != -1L && eligibleNodeIds.contains(nodeId) && taskNum != null
+                        && taskNum < Config.max_routine_load_task_num_per_be) {
+                    nodeMap.put(nodeId, taskNum + 1);
+                    nodeToJobs.computeIfAbsent(nodeId, k -> Sets.newHashSet()).add(jobId);
+                    taken.set(i, nodeId);
+                }
+            }
+            for (int i = 0; i < taken.size(); i++) {
+                if (taken.get(i) != -1L) {
+                    continue;
+                }
+                long nodeId = -1L;
+                int minTasksNum = Integer.MAX_VALUE;
+                for (Map.Entry<Long, Integer> entry : nodeMap.entrySet()) {
+                    if (eligibleNodeIds.contains(entry.getKey())
+                            && entry.getValue() < Config.max_routine_load_task_num_per_be
+                            && entry.getValue() < minTasksNum) {
+                        nodeId = entry.getKey();
+                        minTasksNum = entry.getValue();
+                    }
+                }
+                if (nodeId == -1L) {
+                    break;
+                }
+                nodeMap.put(nodeId, minTasksNum + 1);
+                nodeToJobs.computeIfAbsent(nodeId, k -> Sets.newHashSet()).add(jobId);
+                taken.set(i, nodeId);
+            }
+            return taken;
+        } finally {
+            slotLock.unlock();
+        }
+    }
+
+    // the nodes that take routine load tasks of a warehouse
+    public Set<Long> getSlotNodeIds(long warehouseId) {
+        slotLock.lock();
+        try {
+            Map<Long, Integer> nodeMap = warehouseNodeTasksNum.get(warehouseId);
+            return nodeMap == null ? Sets.newHashSet() : Sets.newHashSet(nodeMap.keySet());
         } finally {
             slotLock.unlock();
         }

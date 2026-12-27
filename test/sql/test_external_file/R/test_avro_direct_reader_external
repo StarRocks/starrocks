@@ -1,14 +1,13 @@
 -- name: testAvroDirectReaderExternalFile
-shell: ossutil64 mkdir oss://${oss_bucket}/test_avro_direct_reader_external/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_avro_direct_reader_external/${uuid0}/ > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/formats/test_data/avro/cpp/multiblock.avro oss://${oss_bucket}/test_avro_direct_reader_external/${uuid0}/multiblock.avro | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/formats/test_data/avro/cpp/multiblock.avro ${storage_root}/test_avro_direct_reader_external/${uuid0}/multiblock.avro > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 1,292. OK num: 1(upload 1 files).
 -- !result
 CREATE EXTERNAL TABLE avro_multiblock_direct
 (
@@ -18,8 +17,9 @@ CREATE EXTERNAL TABLE avro_multiblock_direct
 ENGINE=file
 PROPERTIES
 (
-    "path" = "oss://${oss_bucket}/test_avro_direct_reader_external/${uuid0}/multiblock.avro",
-    "format" = "avro"
+    "path" = "${storage_root}/test_avro_direct_reader_external/${uuid0}/multiblock.avro",
+    "format" = "avro",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -49,7 +49,7 @@ name_42
 drop table avro_multiblock_direct;
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_avro_direct_reader_external/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_avro_direct_reader_external/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

@@ -15,6 +15,7 @@
 package com.starrocks.sql.analyzer;
 
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.HintNode;
 import com.starrocks.sql.ast.JoinRelation;
@@ -28,12 +29,9 @@ import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.io.File;
 import java.util.List;
 
-import static com.starrocks.sql.plan.ConnectorPlanTestBase.newFolder;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -46,16 +44,13 @@ public class MergeIntoAnalyzerIcebergTest {
     private static ConnectContext connectContext;
     private static StarRocksAssert starRocksAssert;
 
-    @TempDir
-    public static File temp;
-
     @BeforeAll
     public static void beforeClass() throws Exception {
         UtFrameUtils.createMinStarRocksCluster();
         connectContext = UtFrameUtils.createDefaultCtx();
         starRocksAssert = new StarRocksAssert(connectContext);
 
-        ConnectorPlanTestBase.mockAllCatalogs(connectContext, newFolder(temp, "junit").toURI().toString());
+        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
     }
 
     private static MergeIntoStmt parseMerge(String sql) {
@@ -71,6 +66,22 @@ public class MergeIntoAnalyzerIcebergTest {
     }
 
     // ---- Error cases ----
+
+    @Test
+    public void testMergeIntoBranch() {
+        String sql = "MERGE INTO iceberg0.unpartitioned_db.t0_v2 FOR VERSION AS OF no_such_branch AS t " +
+                "USING (SELECT 1 AS id, 'x' AS data) AS s " +
+                "ON t.id = s.id " +
+                "WHEN MATCHED THEN UPDATE SET data = s.data";
+        MergeIntoStmt stmt = parseMerge(sql);
+        assertEquals("no_such_branch", stmt.getTargetBranch());
+        assertEquals("t", stmt.getTargetAlias());
+
+        SemanticException exception = assertThrows(SemanticException.class,
+                () -> MergeIntoAnalyzer.analyze(stmt, connectContext));
+        assertTrue(exception.getMessage().contains("Cannot find snapshot with reference name: no_such_branch"),
+                exception.getMessage());
+    }
 
     @Test
     public void testMergeIntoNonV2Table() {

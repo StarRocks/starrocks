@@ -1,0 +1,39 @@
+-- name: test_hive_partition_expression_prune
+-- description: A deterministic predicate over partition columns that the partition value maps cannot evaluate,
+-- such as concat(y, m, d) = ... or p % 2 = 0, is folded per partition value to prune partitions, and the predicate
+-- is still evaluated on the rows. (The Hive sink rejects a NULL partition value; NULL partitions are covered by the
+-- Paimon case and the FE unit tests.)
+function: create_catalog("hive_expr_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+create database hive_expr_${uuid0}.hive_db_${uuid0} properties (
+    "location" = "${storage_root}/test_hive_partition_expression_prune/${uuid0}"
+);
+create table hive_expr_${uuid0}.hive_db_${uuid0}.t1 (k int, y string, m string, d string) partition by (y, m, d);
+insert into hive_expr_${uuid0}.hive_db_${uuid0}.t1 values (1, '2026', '09', '01'), (2, '2026', '09', '02'), (3, '2026', '10', '01'), (4, '2025', '09', '01');
+create table hive_expr_${uuid0}.hive_db_${uuid0}.t2 (k int, p int) partition by (p);
+insert into hive_expr_${uuid0}.hive_db_${uuid0}.t2 values (1, 0), (2, 1), (3, 2), (4, 3);
+
+select k from hive_expr_${uuid0}.hive_db_${uuid0}.t1 where cast(concat(y, m, d) as int) = 20260901 order by k;
+function: assert_explain_verbose_contains("select * from hive_expr_${uuid0}.hive_db_${uuid0}.t1 where cast(concat(y, m, d) as int) = 20260901", "partitions=1/4")
+select k from hive_expr_${uuid0}.hive_db_${uuid0}.t1 where concat(y, '-', m, '-', d) in ('2026-09-02', '2025-09-01') order by k;
+function: assert_explain_verbose_contains("select * from hive_expr_${uuid0}.hive_db_${uuid0}.t1 where concat(y, '-', m, '-', d) in ('2026-09-02', '2025-09-01')", "partitions=2/4")
+select k from hive_expr_${uuid0}.hive_db_${uuid0}.t2 where p % 2 = 0 order by k;
+function: assert_explain_verbose_contains("select * from hive_expr_${uuid0}.hive_db_${uuid0}.t2 where p % 2 = 0", "partitions=2/4")
+select k from hive_expr_${uuid0}.hive_db_${uuid0}.t2 where p + 1 = 2 order by k;
+function: assert_explain_verbose_contains("select * from hive_expr_${uuid0}.hive_db_${uuid0}.t2 where p + 1 = 2", "partitions=1/4")
+
+-- control: without function predicate pruning every partition is read, and the result is the same
+set enable_hive_function_predicate_pruning = false;
+select k from hive_expr_${uuid0}.hive_db_${uuid0}.t1 where cast(concat(y, m, d) as int) = 20260901 order by k;
+function: assert_explain_verbose_contains("select * from hive_expr_${uuid0}.hive_db_${uuid0}.t1 where cast(concat(y, m, d) as int) = 20260901", "partitions=4/4")
+select k from hive_expr_${uuid0}.hive_db_${uuid0}.t2 where p % 2 = 0 order by k;
+function: assert_explain_verbose_contains("select * from hive_expr_${uuid0}.hive_db_${uuid0}.t2 where p % 2 = 0", "partitions=4/4")
+set enable_hive_function_predicate_pruning = true;
+
+CLEANUP {
+  set enable_hive_function_predicate_pruning = true;
+  drop table if exists hive_expr_${uuid0}.hive_db_${uuid0}.t1 force;
+  drop table if exists hive_expr_${uuid0}.hive_db_${uuid0}.t2 force;
+  drop database if exists hive_expr_${uuid0}.hive_db_${uuid0};
+  drop catalog if exists hive_expr_${uuid0};
+  shell: ${storage_cli} rm -rf ${storage_root}/test_hive_partition_expression_prune/${uuid0}/ > /dev/null
+} END CLEANUP

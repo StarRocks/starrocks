@@ -17,6 +17,7 @@ package com.starrocks.sql.optimizer.rule.transformation;
 import com.google.common.collect.Lists;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.Operator;
@@ -24,6 +25,7 @@ import com.starrocks.sql.optimizer.operator.OperatorBuilderFactory;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
@@ -63,6 +65,14 @@ public class PullUpScanPredicateRule extends TransformationRule {
 
     private ScalarOperator replaceScalarOperator(ScalarOperator root,
                                                  Map<ScalarOperator, ColumnRefOperator> columnRefMap) {
+        // Never replace a constant with a column. Reading a column is no cheaper than a literal, and some
+        // positions only accept constants: the value list of a const IN-predicate is evaluated without a
+        // chunk on the BE, so `x IN (0, 1)` rewritten to `x IN (0, auto_fill_col)` (the scan projection of
+        // a count(*) carries `auto_fill_col := TINYINT 1`) crashes VectorizedInConstPredicate::open().
+        if (root.isConstant()) {
+            return root;
+        }
+
         if (columnRefMap.containsKey(root)) {
             return columnRefMap.get(root);
         }
@@ -70,9 +80,7 @@ public class PullUpScanPredicateRule extends TransformationRule {
         // Do not rewrite anything inside a lambda function body. A lambda body is evaluated in the
         // lambda's local context, where only the lambda arguments and captured columns exist. Replacing
         // a sub-expression there with a reference to an outer (scan projection) column produces a column
-        // ref that cannot be resolved in the lambda's local chunk at runtime. For a constant that lives
-        // inside a const IN-predicate (e.g. `x IN (CAST(1 AS BIGINT), 2)`), this rewrites a literal into a
-        // ColumnRef, which crashes VectorizedInConstPredicate::open() on the BE. This mirrors
+        // ref that cannot be resolved in the lambda's local chunk at runtime. This mirrors
         // SubfieldCollector#visitLambdaFunctionOperator, which likewise never descends into lambdas.
         if (root instanceof LambdaFunctionOperator) {
             return root;
@@ -91,12 +99,30 @@ public class PullUpScanPredicateRule extends TransformationRule {
         ScalarOperator predicates = logicalScanOperator.getPredicate();
         TableScanPredicateExtractor tableScanPredicateExtractor =
                 new TableScanPredicateExtractor(logicalScanOperator.getColRefToColumnMetaMap());
+        // The conjuncts the partition pruning applied exactly stay in the scan: its row count estimate leaves them out,
+        // while a filter above it would apply their selectivity to the pruned partitions' rows again.
+        List<ScalarOperator> fullyApplied = logicalScanOperator instanceof LogicalOlapScanOperator olapScan
+                ? olapScan.getFullyAppliedPartitionConjuncts() : List.of();
+        List<ScalarOperator> scanConjuncts = Lists.newArrayList();
+        if (!fullyApplied.isEmpty()) {
+            List<ScalarOperator> rest = Utils.extractConjuncts(predicates);
+            rest.stream().filter(fullyApplied::contains).forEach(scanConjuncts::add);
+            predicates = Utils.compoundAnd(rest.stream().filter(c -> !fullyApplied.contains(c)).toList());
+            if (predicates == null) {
+                return Lists.newArrayList();
+            }
+        }
         tableScanPredicateExtractor.extract(predicates);
         ScalarOperator pushedPredicates = tableScanPredicateExtractor.getPushedPredicates();
         ScalarOperator reservedPredicates = tableScanPredicateExtractor.getReservedPredicates();
         boolean newScanPredicateIsSame = Objects.equals(pushedPredicates, predicates);
         if (newScanPredicateIsSame || reservedPredicates == null) {
             return Lists.newArrayList();
+        }
+
+        if (!scanConjuncts.isEmpty()) {
+            scanConjuncts.addAll(Utils.extractConjuncts(pushedPredicates));
+            pushedPredicates = Utils.compoundAnd(scanConjuncts);
         }
 
         Operator.Builder builder = OperatorBuilderFactory.build(logicalScanOperator);
@@ -165,13 +191,10 @@ public class PullUpScanPredicateRule extends TransformationRule {
 
         Map<ColumnRefOperator, ScalarOperator> scanProjectionMap;
         if (newScanOperator.getProjection() != null) {
-            // since pulled-up predicates must use some columns, we no longer need auto fill column.
-            scanProjectionMap = newScanOperator.getProjection().getColumnRefMap();
-            scanProjectionMap.keySet().removeIf(columnRefOperator -> columnRefOperator.getName().equals("auto_fill_col"));
-            if (scanProjectionMap.isEmpty()) {
-                scanProjectionMap = null;
-                newScanOperator.setProjection(null);
-            }
+            // Parent operators can refer to generated constant columns in the scan outputs.
+            Projection projection = newScanOperator.getProjection();
+            newScanOperator.setProjection(new Projection(new HashMap<>(projection.getColumnRefMap()),
+                    new HashMap<>(projection.getCommonSubOperatorMap()), projection.needReuseLambdaDependentExpr()));
         }
 
         if (newScanOperator.getProjection() == null && newProjections.isEmpty() && allPredicatesColumnFromTableColumn) {

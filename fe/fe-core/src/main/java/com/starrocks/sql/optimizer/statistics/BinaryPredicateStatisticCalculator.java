@@ -109,11 +109,13 @@ public class BinaryPredicateStatisticCalculator {
             double max = StatisticUtils.convertStatisticsToDouble(constantOperator.getType(), constantOperator.toString())
                     .orElse(POSITIVE_INFINITY);
 
+            // After col = constant the column holds one distinct value. Keeping the input NDV made a join on this
+            // column divide by it again.
             ColumnStatistic.Builder estimatedColumnStatisticBuilder = ColumnStatistic.buildFrom(columnStatistic)
                     .setNullsFraction(0)
                     .setMinValue(min)
                     .setMaxValue(max)
-                    .setDistinctValuesCount(columnStatistic.getDistinctValuesCount());
+                    .setDistinctValuesCount(1);
 
             double rows;
             Histogram columnHist = columnStatistic.getHistogram();
@@ -145,12 +147,22 @@ public class BinaryPredicateStatisticCalculator {
                     double predicateFactor = remainingHistogramRows * f / columnHist.getTotalRows();
                     rows = statistics.getOutputRowCount() * (1 - columnStatistic.getNullsFraction()) * predicateFactor;
                 }
+                // The input histogram describes other values only. Keep the constant as the one value left, as
+                // the branch above does, so a later `col = other` on this output finds no rows.
+                estimatedColumnStatisticBuilder.setHistogram(singleValueHistogram(constantOperator, rows));
             }
 
             return columnRefOperator.map(operator -> Statistics.buildFrom(statistics).setOutputRowCount(rows)
                             .addColumnStatistic(operator, estimatedColumnStatisticBuilder.build()).build())
                     .orElseGet(() -> statistics.withOutputRowCount(rows));
         }
+    }
+
+    // the histogram of a column that holds only the constant, in about `rows` rows
+    public static Histogram singleValueHistogram(ConstantOperator constant, double rows) {
+        String key = constant.getType() == BooleanType.BOOLEAN
+                ? (constant.getBoolean() ? "1" : "0") : constant.toString();
+        return new Histogram(new ArrayList<>(), Map.of(key, Math.max(1L, Math.round(rows))));
     }
 
     public static Optional<Histogram> updateHistWithEqual(ColumnStatistic columnStatistic,
@@ -458,6 +470,11 @@ public class BinaryPredicateStatisticCalculator {
         if (hasOnlyNonFiniteBuckets(leftHistogram) || hasOnlyNonFiniteBuckets(rightHistogram)) {
             return Optional.empty();
         }
+        // The estimate multiplies a count of one side by a count of the other (both at most the side's total rows):
+        // past Long.MAX_VALUE the product wraps negative, so large inputs fall back to the NDV estimate.
+        if (leftHistogram.getTotalRows() > Long.MAX_VALUE / rightHistogram.getTotalRows()) {
+            return Optional.empty();
+        }
 
         double leftColumnDistinctCount = min(leftHistogram.getTotalRows(), leftColumnStatistic.getDistinctValuesCount());
         double rightColumnDistinctCount = min(rightHistogram.getTotalRows(), rightColumnStatistic.getDistinctValuesCount());
@@ -659,14 +676,37 @@ public class BinaryPredicateStatisticCalculator {
         // so the predicate factor :
         //          pf = 1.0 / distinct_val.
         double predicateFactor = columnRange.overlapPercentWith(intersectRange);
+        // `col = c` on a column already narrowed to exactly c (e.g. by an earlier `col = c`, whose NDV is kept)
+        // keeps every row; 1 / NDV would apply the earlier filter again. Only a point predicate qualifies: `<` / `>`
+        // are encoded with c included and must still drop the row, and a string constant has no finite bounds while
+        // string columns carry a placeholder min = max.
+        if (!intersectRange.isEmpty() && columnRange.getLow() == columnRange.getHigh()
+                && predicateRange.getLow() == predicateRange.getHigh() && !predicateRange.isBothInfinite()) {
+            predicateFactor = 1.0;
+        }
         double rowCount = statistics.getOutputRowCount() * (1 - columnStatistic.getNullsFraction()) * predicateFactor;
+        // The kept values are as many as the kept fraction of the distinct ones, and one for a point predicate.
+        // The factor is a kept fraction only for a real overlap of a numeric range; a string column (placeholder
+        // min = max) or an infinite range gets a fallback coefficient, which says nothing about the kept values.
+        double distinctValues = columnStatistic.getDistinctValuesCount();
+        boolean factorIsKeptFraction = Double.isFinite(columnRange.getLow()) && Double.isFinite(columnRange.getHigh())
+                && columnRange.getLow() < columnRange.getHigh()
+                && intersectRange.getHigh() > intersectRange.getLow();
+        if (Double.isFinite(distinctValues) && distinctValues > 0) {
+            if (factorIsKeptFraction) {
+                distinctValues = Math.max(1, Math.min(distinctValues, distinctValues * predicateFactor));
+            }
+            if (predicateRange.getDistinctValues() == 1) {
+                distinctValues = 1;
+            }
+        }
 
         ColumnStatistic newEstimateColumnStatistics = ColumnStatistic.builder().
                 setAverageRowSize(columnStatistic.getAverageRowSize()).
                 setMaxValue(intersectRange.getHigh()).
                 setMinValue(intersectRange.getLow()).
                 setNullsFraction(0).
-                setDistinctValuesCount(columnStatistic.getDistinctValuesCount()).
+                setDistinctValuesCount(distinctValues).
                 setType(columnStatistic.getType()).
                 build();
         return columnRefOperator.map(operator -> Statistics.buildFrom(statistics).setOutputRowCount(rowCount).

@@ -36,6 +36,7 @@ import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LeaderLease;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.logging.log4j.LogManager;
@@ -120,35 +121,47 @@ public final class TabletPreSplitCoordinator {
         if (gateReason != null) {
             return skipEligibility(gateReason);
         }
-        if (!table.isRangeDistribution()) {
-            return skipEligibility(SkipReason.NOT_RANGE_DISTRIBUTION);
-        }
-        if (table.getState() != OlapTable.OlapTableState.NORMAL) {
-            return skipEligibility(SkipReason.TABLE_NOT_NORMAL);
-        }
-        if (!areSortKeyColumnsSupported(table)) {
-            return skipEligibility(SkipReason.UNSUPPORTED_SORT_KEY);
-        }
+        Locker locker = new Locker();
+        locker.lockTableWithIntensiveDbLock(database.getId(), table.getId(), LockType.READ);
+        try {
+            if (!table.isRangeDistribution()) {
+                return skipEligibility(SkipReason.NOT_RANGE_DISTRIBUTION);
+            }
+            if (table.getState() != OlapTable.OlapTableState.NORMAL
+                    && table.getState() != OlapTable.OlapTableState.TABLET_RESHARD) {
+                return skipEligibility(SkipReason.TABLE_NOT_NORMAL);
+            }
+            if (!areSortKeyColumnsSupported(table)) {
+                return skipEligibility(SkipReason.UNSUPPORTED_SORT_KEY);
+            }
 
-        PhysicalPartition partition = table.getPhysicalPartition(physicalPartitionId);
-        if (partition == null) {
-            return skipEligibility(SkipReason.METADATA_NOT_RESOLVED);
-        }
-        MaterializedIndex baseIndex = partition.getIndex(table.getBaseIndexMetaId());
-        if (baseIndex == null) {
-            return skipEligibility(SkipReason.METADATA_NOT_RESOLVED);
-        }
-        if (baseIndex.getTablets().size() != 1) {
-            return skipEligibility(SkipReason.MULTIPLE_BASE_INDEX_TABLETS);
-        }
-        if (!PreSplitTargets.isEmptyPartition(partition, baseIndex)) {
-            return skipEligibility(SkipReason.PARTITION_NOT_EMPTY);
-        }
-        if (PreSplitTargets.resolveVisibleIndexTargets(table, partition) == null) {
-            return skipEligibility(SkipReason.HAS_MATERIALIZED_VIEW_OR_ROLLUP);
-        }
+            PhysicalPartition partition = table.getPhysicalPartition(physicalPartitionId);
+            if (partition == null) {
+                return skipEligibility(SkipReason.METADATA_NOT_RESOLVED);
+            }
+            if (table.getState() == OlapTable.OlapTableState.TABLET_RESHARD
+                    && GlobalStateMgr.getCurrentState().getTabletReshardJobMgr()
+                            .isPhysicalPartitionReshardingLocked(table, partition.getId())) {
+                return skipEligibility(SkipReason.TABLE_NOT_NORMAL);
+            }
+            MaterializedIndex baseIndex = partition.getIndex(table.getBaseIndexMetaId());
+            if (baseIndex == null) {
+                return skipEligibility(SkipReason.METADATA_NOT_RESOLVED);
+            }
+            if (baseIndex.getTablets().size() != 1) {
+                return skipEligibility(SkipReason.MULTIPLE_BASE_INDEX_TABLETS);
+            }
+            if (!PreSplitTargets.isEmptyPartition(partition, baseIndex)) {
+                return skipEligibility(SkipReason.PARTITION_NOT_EMPTY);
+            }
+            if (PreSplitTargets.resolveVisibleIndexTargets(table, partition) == null) {
+                return skipEligibility(SkipReason.HAS_MATERIALIZED_VIEW_OR_ROLLUP);
+            }
 
-        return new PreSplitOutcome.Eligible();
+            return new PreSplitOutcome.Eligible();
+        } finally {
+            locker.unLockTableWithIntensiveDbLock(database.getId(), table.getId(), LockType.READ);
+        }
     }
 
     /** Build a {@code Skipped} outcome and record the eligibility-skipped counter for the given reason. */
@@ -234,7 +247,9 @@ public final class TabletPreSplitCoordinator {
      * <p>Failures are mapped to {@link PreSplitOutcome.Skipped} with a specific
      * {@link SkipReason} so the load proceeds against the original single tablet:
      * {@link SkipReason#TIMEOUT_PRE_SUBMIT}, {@link SkipReason#SAMPLE_FAILED},
-     * {@link SkipReason#NO_USEFUL_CUTS}, {@link SkipReason#SUBMIT_FAILED}.
+     * {@link SkipReason#NO_USEFUL_CUTS}, {@link SkipReason#SUBMIT_FAILED}. An input smaller than
+     * twice the smaller of {@code tablet_reshard_min_split_size} and the pre-split target size
+     * is skipped as {@link SkipReason#INPUT_TOO_SMALL}.
      *
      * @param activeComputeNodeCount total provisioned compute nodes in the load's warehouse
      *                               (passed to the pipeline's internal tablet-count selector).
@@ -275,6 +290,10 @@ public final class TabletPreSplitCoordinator {
             LOG.info("Pre-split skipped for table {}: pre-submit phase exceeded {}s — {}",
                     table.getName(), preSubmitTimeout.toSeconds(), timeout.getMessage());
             return skipPostEligibility(SkipReason.TIMEOUT_PRE_SUBMIT);
+        } catch (PreSplitSourceUnsupportedException unsupported) {
+            LOG.info("Pre-split skipped for table {}: source unsupported — {}",
+                    table.getName(), unsupported.getMessage());
+            return skipEligibility(unsupported.reason());
         } catch (StarRocksException sampleFailure) {
             LOG.warn("Pre-split skipped for table {}: sampling/planning failed — {}",
                     table.getName(), sampleFailure.getMessage());
@@ -286,8 +305,9 @@ public final class TabletPreSplitCoordinator {
             }
         }
         if (prepared.isEmpty()) {
-            LOG.info("Pre-split skipped for table {}: planner found no useful cuts", table.getName());
-            return new PreSplitOutcome.Skipped(SkipReason.NO_USEFUL_CUTS);
+            SkipReason reason = pipeline.emptyPreSubmitReason();
+            LOG.info("Pre-split skipped for table {}: no job prepared ({})", table.getName(), reason);
+            return new PreSplitOutcome.Skipped(reason);
         }
 
         PreSplitPipeline.PreparedReshardJob preparedJob = prepared.get();
@@ -400,13 +420,9 @@ public final class TabletPreSplitCoordinator {
      * the inner helper still updates the latency histogram and bumps the
      * hard-cap counter on timeout.
      *
-     * <p>Used by both load-kind hooks ({@link InsertPreSplitHook} for INSERT and
-     * {@link BrokerLoadPreSplitHook} for Broker Load). Sync-await is deadlock-safe in both
-     * cases — INSERT runs the hook before {@code StatementPlanner.plan()}
-     * begins the load txn; Broker Load defers {@code BrokerLoadJob.beginTxn}
-     * until after the hook returns. In neither case can the reshard daemon's
-     * cleanup-phase {@code isPreviousTransactionsFinished} wait include the
-     * not-yet-allocated load txn.
+     * <p>Used by the INSERT hook ({@link InsertPreSplitHook}), which runs before
+     * {@code StatementPlanner.plan()} begins the load txn. Broker Load waits only for the
+     * layout, through {@link #awaitCombinedJobLayoutReadyAllowingFallback}.
      *
      * @param loadKind      which integration path is calling — supplies the
      *                      operator-facing display name for log messages.
@@ -463,16 +479,50 @@ public final class TabletPreSplitCoordinator {
     public static void awaitCombinedJobAllowingFallback(
             LoadKind loadKind, OlapTable olapTable, TabletReshardJob combinedJob,
             BooleanSupplier shouldAbort) {
+        awaitCombinedJob(loadKind, olapTable, combinedJob, shouldAbort, false, null);
+    }
+
+    /**
+     * Wait only for the job's durable writable layout, not for the end of CLEANING. Dynamic overwrite
+     * calls it because it already owns a transaction, so callers on disjoint partitions cannot wait for
+     * each other's idle transaction in CLEANING. Broker Load calls it because it begins its transaction
+     * only after this returns, and needs nothing from CLEANING.
+     * The lease must be the original submitted job's admission lease, never one captured at wait start.
+     * Every exit revokes the idle transaction's cleanup exclusion (if any) before the caller replans and writes.
+     */
+    public static void awaitCombinedJobLayoutReadyAllowingFallback(
+            LoadKind loadKind, OlapTable olapTable, TabletReshardJob combinedJob,
+            BooleanSupplier shouldAbort, LeaderLease expectedLease) {
+        try {
+            awaitCombinedJob(loadKind, olapTable, combinedJob, shouldAbort, true, expectedLease);
+        } catch (RuntimeException failure) {
+            PreSplitProfile.recordOutcome("RESHARD_WAIT_FAILED_FALLBACK");
+            LOG.warn("Pre-split layout wait failed for {} on table {}, job {}",
+                    loadKind.displayName(), olapTable.getName(), combinedJob.getJobId(), failure);
+        } finally {
+            combinedJob.clearCleanupExcludedTransactionIds();
+        }
+    }
+
+    private static void awaitCombinedJob(
+            LoadKind loadKind, OlapTable olapTable, TabletReshardJob combinedJob,
+            BooleanSupplier shouldAbort, boolean waitForLayoutReady, LeaderLease expectedLease) {
         Duration postSubmitTimeout = Duration.ofSeconds(Config.tablet_pre_split_post_submit_wait_seconds);
         long jobId = combinedJob.getJobId();
-        TabletReshardJobMgr tabletReshardJobManager =
-                GlobalStateMgr.getCurrentState().getTabletReshardJobMgr();
+        GlobalStateMgr globalState = GlobalStateMgr.getCurrentState();
+        TabletReshardJobMgr tabletReshardJobManager = globalState.getTabletReshardJobMgr();
         Instant deadline = Instant.now().plus(postSubmitTimeout);
         long postSubmitStartMillis = System.currentTimeMillis();
         String loadKindLabel = loadKind.displayName();
         try (PreSplitProfile.Scope ignored = PreSplitProfile.startPhase(
                 PreSplitProfile.Phase.RESHARD_WAIT)) {
             while (true) {
+                if (waitForLayoutReady && !globalState.isLeaderLeaseValid(expectedLease)) {
+                    PreSplitProfile.recordOutcome("RESHARD_LEADER_CHANGED_FALLBACK");
+                    LOG.warn("Pre-split layout wait lost admission lease for {} on table {}, job {}",
+                            loadKindLabel, olapTable.getName(), jobId);
+                    return;
+                }
                 if (shouldAbort.getAsBoolean()) {
                     PreSplitProfile.recordOutcome("RESHARD_WAIT_ABORTED_FALLBACK");
                     LOG.info("Pre-split combined-job await abandoned for {} on table {} (caller " +
@@ -489,15 +539,20 @@ public final class TabletPreSplitCoordinator {
                     return;
                 }
                 TabletReshardJob.JobState state = latest.getJobState();
-                if (state == TabletReshardJob.JobState.FINISHED) {
-                    PreSplitProfile.recordOutcome("FINISHED");
-                    return;
-                }
-                if (state.isFinalState()) {
+                if ((state.isFinalState() && state != TabletReshardJob.JobState.FINISHED)
+                        || (waitForLayoutReady && state == TabletReshardJob.JobState.ABORTING)) {
                     PreSplitProfile.recordOutcome("RESHARD_JOB_FAILED_FALLBACK");
                     LOG.warn("Pre-split combined job {} aborted for {} on table {}: {}; "
                                     + "load will proceed against the currently visible layout",
                             jobId, loadKindLabel, olapTable.getName(), latest.getErrorMessage());
+                    return;
+                }
+                if (waitForLayoutReady ? latest.isLayoutReady() : state == TabletReshardJob.JobState.FINISHED) {
+                    if (waitForLayoutReady && !globalState.isLeaderLeaseValid(expectedLease)) {
+                        PreSplitProfile.recordOutcome("RESHARD_LEADER_CHANGED_FALLBACK");
+                        return;
+                    }
+                    PreSplitProfile.recordOutcome(waitForLayoutReady ? "LAYOUT_READY" : "FINISHED");
                     return;
                 }
                 if (Instant.now().isAfter(deadline)) {
@@ -505,9 +560,10 @@ public final class TabletPreSplitCoordinator {
                     if (MetricRepo.hasInit) {
                         MetricRepo.COUNTER_TABLET_PRE_SPLIT_POST_SUBMIT_HARD_CAP.increase(1L);
                     }
-                    LOG.warn("Pre-split combined job {} did not finish in {}s for {} on table {}; "
+                    LOG.warn("Pre-split combined job {} did not {} in {}s for {} on table {}; "
                                     + "load will proceed without abort against the currently visible layout",
-                            jobId, postSubmitTimeout.toSeconds(), loadKindLabel, olapTable.getName());
+                            jobId, waitForLayoutReady ? "reach durable layout readiness" : "finish",
+                            postSubmitTimeout.toSeconds(), loadKindLabel, olapTable.getName());
                     return;
                 }
                 try {
@@ -530,13 +586,97 @@ public final class TabletPreSplitCoordinator {
     }
 
     /**
-     * Choose how many tablets to split into, sized against {@code tablet_reshard_target_size}.
-     * Load-time pre-split calls {@link #selectPreSplitTabletCount} instead, which sizes against
-     * {@code tablet_pre_split_target_size}; this form serves the non-load callers that reshape an
-     * index outside a load (range-rewrite schema change, range rollup).
+     * Pre-split variant of {@link #selectTabletCount(Estimates, int, long)}, sized against
+     * {@link #preSplitTargetSize(OlapTable)}.
      *
-     * <p>Takes the byte-volume estimate
-     * ({@code ceil(estimatedTotalBytes / tablet_reshard_target_size)}), rounds it up
+     * <p>Every load-time pre-split path routes here so one config controls how finely a load's
+     * target partitions are carved, independently of the size the background split/merge daemon
+     * maintains for the rest of the cluster. Non-load callers (range-rewrite schema change,
+     * range rollup) call {@link #selectTabletCount(Estimates, int, long)} with the table's own target
+     * instead: they reshape an index that is not being written by a load, so the size the daemon
+     * maintains for that table is the right size for them.
+     */
+    public static int selectPreSplitTabletCount(Estimates estimates, int activeComputeNodeCount, OlapTable table) {
+        return selectTabletCount(estimates, activeComputeNodeCount, preSplitTargetSize(table));
+    }
+
+    /**
+     * Sizing for a load that carves several old tablets with one estimate: the same arithmetic as
+     * {@link #selectPreSplitTabletCount} without the {@code tablet_reshard_max_split_count} bound, which limits how many
+     * tablets ONE old tablet may split into, not how many a whole load may produce. The caller shares the budget across
+     * its tablets and caps each share itself. Saturates at {@link Integer#MAX_VALUE}, which also keeps the compute-node
+     * rounding free of overflow. Below the cap the result equals {@link #selectPreSplitTabletCount}.
+     */
+    static int selectPreSplitTabletBudget(Estimates estimates, int activeComputeNodeCount, OlapTable table) {
+        return (int) sizeTabletCount(estimates, activeComputeNodeCount, preSplitTargetSize(table), Integer.MAX_VALUE);
+    }
+
+    /**
+     * The target tablet size load-time pre-split sizes against: the table's own target when its
+     * {@code tablet_reshard_target_size} property is in force, else {@code tablet_pre_split_target_size}
+     * when set to a positive value, else the {@code tablet_reshard_target_size} configuration.
+     *
+     * <p>A load that starts from one catch-all range tablet is bottlenecked on a single writer, and
+     * the split count that fixes that is driven by write parallelism, not by the steady-state
+     * tablet size the cluster wants to keep. Splitting below {@code tablet_reshard_target_size}
+     * is therefore deliberate and self-correcting: the background merge daemon measures against the
+     * table's target (its {@code tablet_reshard_target_size} property when in force, else the configuration,
+     * which is the case whenever this fallback applies) and merges the finer tablets back after the load.
+     */
+    @VisibleForTesting
+    static long preSplitTargetSize(OlapTable table) {
+        long reshardTargetSize = Config.tablet_reshard_target_size;
+        long tableTarget = table.getTabletReshardTargetSizeOverride(reshardTargetSize);
+        if (tableTarget > 0) {
+            return tableTarget;
+        }
+        long preSplitTargetSize = Config.tablet_pre_split_target_size;
+        return preSplitTargetSize > 0 ? preSplitTargetSize : reshardTargetSize;
+    }
+
+    /**
+     * The input a load needs before pre-split is worth doing: enough to fill two tablets of the size the
+     * sizer aligns to ({@code effectiveMinSize}), that is twice the smaller of
+     * {@code tablet_reshard_min_split_size} and {@link #preSplitTargetSize}. Returns 0 when that size is not
+     * positive, which turns the check off, and saturates at {@code Long.MAX_VALUE}.
+     */
+    @VisibleForTesting
+    static long preSplitFloorBytes(OlapTable table) {
+        long smaller = Math.min(Config.tablet_reshard_min_split_size, preSplitTargetSize(table));
+        if (smaller <= 0) {
+            return 0L;
+        }
+        return smaller > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : 2 * smaller;
+    }
+
+    /**
+     * Whether {@code estimatedBytes} is known and below {@link #preSplitFloorBytes}. An estimate of 0 means
+     * unknown and never skips. When it returns true the skip has already been recorded in the metrics, the
+     * profile and the log.
+     */
+    static boolean skipBelowPreSplitFloor(OlapTable table, long estimatedBytes, String scope) {
+        long floor = preSplitFloorBytes(table);
+        if (floor <= 0 || estimatedBytes <= 0 || estimatedBytes >= floor) {
+            return false;
+        }
+        PreSplitMetrics.recordEligibilitySkip(SkipReason.INPUT_TOO_SMALL);
+        PreSplitProfile.recordOutcome("SKIPPED: " + SkipReason.INPUT_TOO_SMALL);
+        PreSplitProfile.recordEstimatedInputBytes(estimatedBytes);
+        LOG.info("Sample-Based Tablet Pre-Split skipped for table {} ({}): estimated input of {} bytes is below "
+                + "the pre-split floor of {} bytes", table.getName(), scope, estimatedBytes, floor);
+        return true;
+    }
+
+    /**
+     * Choose how many tablets to split into, sized against a caller-supplied target-size snapshot:
+     * load-time pre-split passes {@link #preSplitTargetSize(OlapTable)} through
+     * {@link #selectPreSplitTabletCount}, and the non-load callers that reshape an index outside a load
+     * (range-rewrite schema change, range rollup) pass {@link OlapTable#getTabletReshardTargetSize()}.
+     * Callers that branch on the mutable target config must capture it once and pass the same value
+     * here so one sizing decision cannot mix config generations. Every other bound still comes from the
+     * {@code tablet_reshard_*} configs.
+     *
+     * <p>Takes the byte-volume estimate ({@code ceil(estimatedTotalBytes / targetSize)}), rounds it up
      * to a whole multiple of the active compute-node count so tablets spread evenly
      * across nodes, floors it at the node count (so every node gets at least one
      * tablet), and clamps to {@code [2, tablet_reshard_max_split_count]}. Two is the
@@ -555,61 +695,29 @@ public final class TabletPreSplitCoordinator {
      *                               {@link Estimates#totalBytes} is read.
      * @param activeComputeNodeCount total provisioned compute nodes in the load's warehouse.
      *                               Must be {@code >= 1}.
-     */
-    public static int selectTabletCount(Estimates estimates, int activeComputeNodeCount) {
-        return selectTabletCount(estimates, activeComputeNodeCount, Config.tablet_reshard_target_size);
-    }
-
-    /**
-     * Pre-split variant of {@link #selectTabletCount(Estimates, int)}, sized against
-     * {@link #preSplitTargetSize()} instead of {@code tablet_reshard_target_size}.
-     *
-     * <p>Every load-time pre-split path routes here so one config controls how finely a load's
-     * target partitions are carved, independently of the size the background split/merge daemon
-     * maintains for the rest of the cluster. Non-load callers (range-rewrite schema change,
-     * range rollup) keep using the two-argument form: they reshape an index that is not being
-     * written by a load, so the daemon's steady-state target is the right size for them.
-     */
-    public static int selectPreSplitTabletCount(Estimates estimates, int activeComputeNodeCount) {
-        return selectTabletCount(estimates, activeComputeNodeCount, preSplitTargetSize());
-    }
-
-    /**
-     * The target tablet size load-time pre-split sizes against: {@code tablet_pre_split_target_size}
-     * when set to a positive value, otherwise {@code tablet_reshard_target_size}.
-     *
-     * <p>A load that starts from one catch-all range tablet is bottlenecked on a single writer, and
-     * the split count that fixes that is driven by write parallelism, not by the steady-state
-     * tablet size the cluster wants to keep. Splitting below {@code tablet_reshard_target_size}
-     * is therefore deliberate and self-correcting: the background merge daemon still measures
-     * against {@code tablet_reshard_target_size} and merges the finer tablets back after the load.
-     */
-    @VisibleForTesting
-    static long preSplitTargetSize() {
-        long preSplitTargetSize = Config.tablet_pre_split_target_size;
-        return preSplitTargetSize > 0 ? preSplitTargetSize : Config.tablet_reshard_target_size;
-    }
-
-    /**
-     * Shared sizing implementation against a caller-supplied target-size snapshot. Callers that
-     * branch on the mutable target config must capture it once and pass the same value here so one
-     * sizing decision cannot mix config generations. Every other bound still comes from the
-     * {@code tablet_reshard_*} configs.
-     *
-     * @param targetSize target tablet size in bytes the byte-volume estimate is divided by.
-     *                   Must be {@code > 0}.
+     * @param targetSize             target tablet size in bytes the byte-volume estimate is divided by.
+     *                               Must be {@code > 0}.
      */
     public static int selectTabletCount(Estimates estimates, int activeComputeNodeCount, long targetSize) {
+        int maxSplitCount = Config.tablet_reshard_max_split_count;
+        Preconditions.checkState(maxSplitCount >= 2,
+                "tablet_reshard_max_split_count must be >= 2, was %s", maxSplitCount);
+        return (int) sizeTabletCount(estimates, activeComputeNodeCount, targetSize, maxSplitCount);
+    }
+
+    /**
+     * The sizing arithmetic shared by {@link #selectTabletCount(Estimates, int, long)} and
+     * {@link #selectPreSplitTabletBudget}; {@code upperBound} is the largest count it may return.
+     */
+    private static long sizeTabletCount(Estimates estimates, int activeComputeNodeCount, long targetSize,
+                                        long upperBound) {
         Objects.requireNonNull(estimates, "estimates");
         Preconditions.checkArgument(activeComputeNodeCount >= 1,
                 "activeComputeNodeCount must be >= 1, was %s", activeComputeNodeCount);
 
-        int maxSplitCount = Config.tablet_reshard_max_split_count;
         long minSplitSize = Config.tablet_reshard_min_split_size;
         Preconditions.checkState(targetSize > 0,
                 "target tablet size must be > 0, was %s", targetSize);
-        Preconditions.checkState(maxSplitCount >= 2,
-                "tablet_reshard_max_split_count must be >= 2, was %s", maxSplitCount);
         Preconditions.checkState(minSplitSize > 0,
                 "tablet_reshard_min_split_size must be > 0, was %s", minSplitSize);
 
@@ -617,11 +725,11 @@ public final class TabletPreSplitCoordinator {
         // does not overflow when totalBytes is near Long.MAX_VALUE.
         long totalBytes = estimates.totalBytes();
         long byteTargetTabletCount = totalBytes == 0L ? 0L : ((totalBytes - 1) / targetSize) + 1;
-        // Clamp to maxSplitCount before the node-count rounding. The final result is
-        // capped at maxSplitCount anyway, and clamping first keeps the rounding
+        // Clamp to upperBound before the node-count rounding. The final result is
+        // capped at upperBound anyway, and clamping first keeps the rounding
         // arithmetic (+ activeComputeNodeCount) from overflowing on a near-
         // Long.MAX_VALUE estimate (tiny target_size + huge input).
-        long boundedByteTarget = Math.min(byteTargetTabletCount, maxSplitCount);
+        long boundedByteTarget = Math.min(byteTargetTabletCount, upperBound);
         // Bound the node count we align to by how many min-split-size tablets the input can
         // fill (totalBytes / tablet_reshard_min_split_size). Without this, the rounding and
         // node-count floor below would split a small load into one tiny tablet per node on a
@@ -639,8 +747,7 @@ public final class TabletPreSplitCoordinator {
                 ((boundedByteTarget + alignmentNodeCount - 1) / alignmentNodeCount)
                         * alignmentNodeCount;
         long proposed = Math.max(alignmentNodeCount, nodeAlignedCount);
-        long clamped = Math.max(2L, Math.min(proposed, maxSplitCount));
-        return (int) clamped;
+        return Math.max(2L, Math.min(proposed, upperBound));
     }
 
     /**
@@ -650,6 +757,11 @@ public final class TabletPreSplitCoordinator {
      *
      * <p>For each {@link PartitionSamples} entry:
      * <ul>
+     *   <li>If the partition's estimated input is positive but below the floor (twice the smaller of
+     *       {@code tablet_reshard_min_split_size} and the pre-split target size), it is skipped as
+     *       {@link SkipReason#INPUT_TOO_SMALL} before pre-create, unless the estimate may be stale
+     *       ({@link PartitionSamples#estimateMayBeStale}). A load whose every partition is below the floor
+     *       ends as {@link SkipReason#INPUT_TOO_SMALL}.</li>
      *   <li>If {@code !existsInCatalog}, call
      *       {@link com.starrocks.server.LocalMetastore#addPartitions} to
      *       pre-create. If the partition raced into the catalog after the
@@ -722,8 +834,7 @@ public final class TabletPreSplitCoordinator {
      * phase. A load whose transaction opens after this wait times out can therefore still fall below it
      * and be waited on by CLEANING. Excluding that transaction would not be sound — by then it is
      * writing to the very tablets CLEANING is about to unregister, which is why dynamic overwrite
-     * revokes its own exclusion at the same point and shares the same window. See the note on
-     * {@code InsertOverwriteJobRunner#lockForCommitWaitingOutReshard}.
+     * revokes its own exclusion at the same point and shares the same window.
      */
     public static PreSplitOutcome submitForExistingTemporaryPartitionsCombined(
             Database database, OlapTable table, List<PartitionSamples> partitionSamplesList,
@@ -771,7 +882,10 @@ public final class TabletPreSplitCoordinator {
         }
 
         if (oldTabletIdToRanges.isEmpty()) {
-            return new PreSplitOutcome.Skipped(SkipReason.NO_USEFUL_CUTS);
+            boolean allBelowFloor = !perPartitionResults.isEmpty() && perPartitionResults.stream().allMatch(
+                    result -> result instanceof PreSplitOutcome.Skipped skipped
+                            && skipped.reason() == SkipReason.INPUT_TOO_SMALL);
+            return new PreSplitOutcome.Skipped(allBelowFloor ? SkipReason.INPUT_TOO_SMALL : SkipReason.NO_USEFUL_CUTS);
         }
 
         // Phase 3: single combined submit. Any synchronous failure here surfaces as
@@ -791,8 +905,19 @@ public final class TabletPreSplitCoordinator {
             if (cleanupExcludedTransactionId > 0) {
                 combinedJob.addCleanupExcludedTransactionId(cleanupExcludedTransactionId);
             }
-            GlobalStateMgr.getCurrentState().getTabletReshardJobMgr().addTabletReshardJob(combinedJob);
-            return new PreSplitOutcome.SubmittedCombined(combinedJob, perPartitionResults);
+            boolean handedOff = false;
+            try {
+                GlobalStateMgr.getCurrentState().getTabletReshardJobMgr().addTabletReshardJob(combinedJob);
+                PreSplitOutcome outcome = new PreSplitOutcome.SubmittedCombined(combinedJob, perPartitionResults);
+                handedOff = true;
+                return outcome;
+            } finally {
+                // Admission can be durable even when a stale-lease check prevents returning the job.
+                // The waiting flow cannot revoke that idle transaction's exclusion on a failed handoff.
+                if (!handedOff) {
+                    combinedJob.clearCleanupExcludedTransactionIds();
+                }
+            }
         } catch (StarRocksException submitFailure) {
             LOG.warn("Pre-split combined submit failed for table {}: {}",
                     table.getName(), submitFailure.getMessage());
@@ -830,6 +955,10 @@ public final class TabletPreSplitCoordinator {
             boolean temporaryPartition,
             Map<Long, List<TabletRange>> oldTabletIdToRanges) {
         try {
+            if (!entry.estimateMayBeStale()
+                    && skipBelowPreSplitFloor(table, entry.estimatedBytes(), "partition " + entry.partitionName())) {
+                return new PreSplitOutcome.Skipped(SkipReason.INPUT_TOO_SMALL);
+            }
             if (!entry.existsInCatalog()) {
                 // Cheap pre-check: if the partition raced into the catalog since the grouper
                 // snapshot, skip the addPartitions call and record ALREADY_EXISTS. addPartitions
@@ -871,7 +1000,7 @@ public final class TabletPreSplitCoordinator {
             }
 
             int requestedTabletCount = selectPreSplitTabletCount(
-                    new Estimates(entry.estimatedBytes(), 0L), activeComputeNodeCount);
+                    new Estimates(entry.estimatedBytes(), 0L), activeComputeNodeCount, table);
             // Plan every index into a LOCAL map first; merge only on full success so a throw
             // mid-way never leaves a base-only remnant in the combined map. targets.get(0) is the
             // base (resolveVisibleIndexTargets returns base first); the rest are rollups matched
@@ -938,6 +1067,15 @@ public final class TabletPreSplitCoordinator {
             }
             PhysicalPartition physicalPartition = partition.getDefaultPhysicalPartition();
             if (physicalPartition == null) {
+                return null;
+            }
+            if (table.getState() != OlapTable.OlapTableState.NORMAL
+                    && table.getState() != OlapTable.OlapTableState.TABLET_RESHARD) {
+                return null;
+            }
+            if (table.getState() == OlapTable.OlapTableState.TABLET_RESHARD
+                    && GlobalStateMgr.getCurrentState().getTabletReshardJobMgr()
+                            .isPhysicalPartitionReshardingLocked(table, physicalPartition.getId())) {
                 return null;
             }
             MaterializedIndex baseIndex = physicalPartition.getIndex(table.getBaseIndexMetaId());

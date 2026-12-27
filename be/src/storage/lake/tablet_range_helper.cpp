@@ -305,6 +305,14 @@ StatusOr<SeekRange> TabletRangeHelper::create_seek_range_from(const TabletRangeP
     return tablet_range;
 }
 
+bool TabletRangeHelper::needs_current_schema(const TabletRangePB& tablet_range_pb, const TabletSchema& tablet_schema) {
+    // Mirrors build_bound() in create_seek_range_from(): only a bound wider than the sort key is projected, and
+    // only the projection reads the current schema.
+    const auto seg_arity = static_cast<int>(tablet_schema.sort_key_idxes().size());
+    return (tablet_range_pb.has_lower_bound() && tablet_range_pb.lower_bound().values_size() > seg_arity) ||
+           (tablet_range_pb.has_upper_bound() && tablet_range_pb.upper_bound().values_size() > seg_arity);
+}
+
 // TabletRangePB should always be [lower_bound, upper_bound) which is consistent with the SstSeekRange.
 StatusOr<SstSeekRange> TabletRangeHelper::create_sst_seek_range_from(const TabletRangePB& tablet_range_pb,
                                                                      const TabletSchemaCSPtr& tablet_schema) {

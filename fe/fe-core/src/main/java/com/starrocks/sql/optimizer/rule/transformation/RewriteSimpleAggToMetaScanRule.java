@@ -57,6 +57,7 @@ import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
+import org.apache.commons.collections4.CollectionUtils;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -78,11 +79,19 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
     }
 
     private List<String> calculatePartitionNames(LogicalOlapScanOperator scanOperator) {
-        Set<String> partitionNames = scanOperator.getPartitionNames() != null ?
-                new HashSet<>(scanOperator.getPartitionNames().getPartitionNames()) : new HashSet<>();
+        // Partition lookup ignores case. One partition must be named once, or MetaScan reads it twice.
+        Set<String> partitionNames = new HashSet<>();
+        Table table = scanOperator.getTable();
+        // The selected partitions already honor the PARTITION clause, and a predicate may have pruned some it names.
+        if (scanOperator.getPartitionNames() != null && CollectionUtils.isEmpty(scanOperator.getSelectedPartitionId())) {
+            boolean temporary = scanOperator.getPartitionNames().isTemp();
+            for (String requested : scanOperator.getPartitionNames().getPartitionNames()) {
+                Partition partition = table.getPartition(requested, temporary);
+                partitionNames.add(partition != null ? partition.getName() : requested);
+            }
+        }
         List<Long> selectedPartitionIds = scanOperator.getSelectedPartitionId() != null ?
                 scanOperator.getSelectedPartitionId() : new ArrayList<>();
-        Table table = scanOperator.getTable();
         for (Long selectedPartitionId : selectedPartitionIds) {
             String partitionName = table.getPartition(selectedPartitionId).getName();
             partitionNames.add(partitionName);
@@ -122,7 +131,10 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
             } else {
                 usedColumn = scanOperator.getOutputColumns().get(0);
                 // for count, distinguish between count(*) and count(column)
-                if (aggCall.getUsedColumns().isEmpty()) {
+                // After a tablet split of a range distribution table, only "rows" is limited to the rows each tablet
+                // owns. It also answers count(column), which check() only allows on a NOT NULL column.
+                if (aggCall.getUsedColumns().isEmpty()
+                        || ((OlapTable) scanOperator.getTable()).isRangeDistribution()) {
                     // count(*) - should count all rows including NULLs, use "rows" as field name
                     aggFuncName = "rows";
                     metaColumnName = "rows_" + usedColumn.getName();
@@ -200,6 +212,12 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         LogicalOlapScanOperator scanOperator =
                 (LogicalOlapScanOperator) input.getInputs().get(0).getInputs().get(0).getOp();
         OlapTable table = (OlapTable) scanOperator.getTable();
+        // Direct synchronous-MV query copies retain the source table ID/name, but change their base index.
+        // Table-level statistics and row counts describe the original base index, not a filtered/aggregated MV.
+        Long catalogBaseIndexMetaId = table.getIndexMetaIdByName(table.getName());
+        if (catalogBaseIndexMetaId == null || catalogBaseIndexMetaId != scanOperator.getSelectedIndexMetaId()) {
+            return false;
+        }
         // we can only apply this rule to the queries met all the following conditions:
         // 1. query on DUPLICATE_KEY table
         // 2. no group by key
@@ -211,7 +229,6 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         // 8. all agg columns have zonemap index and are not null
         // 9. no deletion happens
         // 10. no partition pruning happens
-        // 11. for range distribution table, disable COUNT(*) fast path because row count statistics may be inaccurate
         if (table.getKeysType() != KeysType.DUP_KEYS) {
             return false;
         }
@@ -227,6 +244,10 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         if (scanOperator.getPredicate() != null) {
             return false;
         }
+        // no sample, segment metadata covers all the rows
+        if (scanOperator.getSample() != null) {
+            return false;
+        }
         List<ColumnRefOperator> groupingKeys = aggregationOperator.getGroupingKeys();
         if (groupingKeys != null && !groupingKeys.isEmpty()) {
             return false;
@@ -234,15 +255,9 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         if (aggregationOperator.getPredicate() != null) {
             return false;
         }
-        if (table.isRangeDistribution()) {
-            boolean hasCountStar = aggregationOperator.getAggregations().values().stream().anyMatch(aggregator -> {
-                AggregateFunction aggregateFunction = (AggregateFunction) aggregator.getFunction();
-                return aggregateFunction.functionName().equals(FunctionSet.COUNT) && aggregator.getUsedColumns().isEmpty();
-            });
-            // range distribution table may not have accurate row count statistics, which can lead to incorrect COUNT(*)
-            if (hasCountStar) {
-                return false;
-            }
+        // After a tablet split, the min/max of a segment can come from a tablet that the TABLET clause leaves out.
+        if (table.isRangeDistribution() && CollectionUtils.isNotEmpty(scanOperator.getHintsTabletIds())) {
+            return false;
         }
         MaterializedIndexMeta currentIndexMeta = table.getIndexMetaByMetaId(table.getBaseIndexMetaId());
         boolean hasSchemaChange = currentIndexMeta.getSchemaVersion() > 0;
@@ -294,7 +309,11 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
                                 // count()/count(*)
                                 return true;
                             } else {
-                                return arguments.size() == 1 && !arguments.get(0).isConstantNull();
+                                // Only a literal is known not to be NULL. An argument that reads no column but
+                                // is not a literal, such as nullif(upper('a'), 'A'), can be NULL on every row,
+                                // and the row count would then be wrong.
+                                return arguments.size() == 1 && arguments.get(0) instanceof ConstantOperator &&
+                                        !arguments.get(0).isConstantNull();
                             }
                         }
                         return false;
@@ -348,7 +367,12 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         long total = 0L;
         for (Partition partition : table.getVisiblePartitions()) {
             for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
-                long visibleVersion = physicalPartition.getVisibleVersion();
+                // Moved since the planning copy: the recheck may re-read the plan's scans at the new version, which a
+                // folded count would not follow. A meta scan is re-read with them.
+                if (table.isPlanningVisibleVersionMoved(physicalPartition)) {
+                    return Optional.empty();
+                }
+                long visibleVersion = table.getVisibleVersionForQuery(physicalPartition);
                 for (Tablet tablet : physicalPartition.getQueryableBaseIndex().getTablets()) {
                     long rowCount = tablet.getRowCountAtVersion(visibleVersion);
                     if (rowCount < 0) {
@@ -369,6 +393,16 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         LogicalAggregationOperator aggregationOperator = input.getOp().cast();
         LogicalOlapScanOperator scanOperator = input.inputAt(0).inputAt(0).getOp().cast();
         OlapTable table = (OlapTable) scanOperator.getTable();
+        // The folded constant covers whole partitions, but TABLET(...) reads only some of their tablets.
+        List<Long> hintsTabletIds = scanOperator.getHintsTabletIds();
+        if (hintsTabletIds != null && !hintsTabletIds.isEmpty()) {
+            return Optional.empty();
+        }
+        // Before partition prune, PARTITION(...) leaves selectedPartitionId null, which
+        // containsAllPartitions reads as all partitions.
+        if (scanOperator.getSelectedPartitionId() == null && scanOperator.getPartitionNames() != null) {
+            return Optional.empty();
+        }
         if (!containsAllPartitions(table, scanOperator.getSelectedPartitionId())) {
             return Optional.empty();
         }
@@ -416,6 +450,8 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
                 Optional<ConstantOperator> re = mm.castTo(call.getType());
                 re.ifPresent(cc -> constantMap.put(entry.getKey(), cc));
             } else if (call.getFnName().equals(FunctionSet.COUNT) && !call.isDistinct()
+                    // A tablet split estimates the row counts of the new tablets.
+                    && !table.isRangeDistribution()
                     && call.getUsedColumns().size() <= 1 && provenRowCount.get().isPresent()) {
                 constantMap.put(entry.getKey(), ConstantOperator.createBigint(provenRowCount.get().get()));
             } else {
@@ -428,7 +464,6 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         }
 
         aggregationOperator.getGroupingKeys().forEach(c -> constantMap.put(c, c));
-        LogicalProjectOperator project = new LogicalProjectOperator(constantMap);
 
         if (constantMap.size() == aggregationOperator.getAggregations().size()) {
             // all aggregations can be replaced
@@ -436,10 +471,13 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
             ColumnRefOperator dummy = factory.create("dummy", IntegerType.BIGINT, true);
             LogicalValuesOperator row = new LogicalValuesOperator(List.of(dummy),
                     List.of(List.of(ConstantOperator.createExampleValueByType(IntegerType.BIGINT))));
-            return Optional.of(OptExpression.create(project, OptExpression.create(row)));
+            return Optional.of(OptExpression.create(new LogicalProjectOperator(constantMap), OptExpression.create(row)));
         }
 
-        // some aggregations can be replaced, but not all
+        // some aggregations can be replaced, but not all: the project above the remaining aggregation must still
+        // output the aggregations it keeps, a sort or window above may read them
+        newAggCalls.keySet().forEach(c -> constantMap.put(c, c));
+        LogicalProjectOperator project = new LogicalProjectOperator(constantMap);
         LogicalAggregationOperator newAgg = LogicalAggregationOperator.builder()
                 .withOperator(aggregationOperator)
                 .setAggregations(newAggCalls)

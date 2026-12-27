@@ -18,6 +18,7 @@ package com.starrocks.alter;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Index;
+import com.starrocks.catalog.SyncMvDefinitionRecord;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.KeysType;
@@ -49,6 +50,9 @@ public abstract class AlterJobV2Builder {
     protected Map<Long, Short> newIndexMetaIdToShortKeyCount = new HashMap<>();
     protected List<Integer> sortKeyIdxes;
     protected List<Integer> sortKeyUniqueIds;
+    // origin index meta id -> sort key of a non-base index that keeps its own sort key
+    protected Map<Long, List<Integer>> indexSortKeyIdxes = new HashMap<>();
+    protected Map<Long, List<Integer>> indexSortKeyUniqueIds = new HashMap<>();
     protected ComputeResource computeResource = WarehouseManager.DEFAULT_RESOURCE;
     protected boolean disableReplicatedStorageForGIN = false;
 
@@ -63,6 +67,7 @@ public abstract class AlterJobV2Builder {
     short rollupShortKeyColumnCount;
     protected OriginStatement origStmt;
     protected String viewDefineSql;
+    protected SyncMvDefinitionRecord syncMvRecord;
     protected boolean isColocateMVIndex;
 
 
@@ -116,6 +121,11 @@ public abstract class AlterJobV2Builder {
 
     public AlterJobV2Builder withViewDefineSql(String viewDefineSql) {
         this.viewDefineSql = viewDefineSql;
+        return this;
+    }
+
+    public AlterJobV2Builder withSyncMvRecord(SyncMvDefinitionRecord syncMvRecord) {
+        this.syncMvRecord = syncMvRecord;
         return this;
     }
 
@@ -208,6 +218,13 @@ public abstract class AlterJobV2Builder {
 
     public AlterJobV2Builder withSortKeyUniqueIds(@Nullable List<Integer> sortKeyUniqueIds) {
         this.sortKeyUniqueIds = sortKeyUniqueIds;
+        return this;
+    }
+
+    public AlterJobV2Builder withIndexSortKeys(@NotNull Map<Long, List<Integer>> indexSortKeyIdxes,
+                                               @NotNull Map<Long, List<Integer>> indexSortKeyUniqueIds) {
+        this.indexSortKeyIdxes.putAll(indexSortKeyIdxes);
+        this.indexSortKeyUniqueIds.putAll(indexSortKeyUniqueIds);
         return this;
     }
 

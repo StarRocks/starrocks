@@ -74,10 +74,12 @@ public class TestTables {
             throw new AlreadyExistsException("Table %s already exists at location: %s", name, temp);
         }
 
+        // Format v4 requires the table location to carry a URI scheme.
+        String location = formatVersion >= 4 ? "file:" + temp : temp.toString();
         ops.commit(
                 null,
                 newTableMetadata(
-                        schema, spec, sortOrder, temp.toString(),
+                        schema, spec, sortOrder, location,
                         ImmutableMap.of(FORMAT_VERSION, String.valueOf(formatVersion))));
 
         return new TestTable(ops, name);
@@ -181,6 +183,17 @@ public class TestTables {
                 throw new CommitStateUnknownException(new RuntimeException("datacenter on fire"));
             }
         };
+    }
+
+    // Lands the commit, then throws what the caller gets instead of the result, e.g. a lost REST response
+    public static TestTable tableWithCommitSucceedButThrowing(File temp, String name, RuntimeException failure) {
+        return new TestTable(new TestTableOperations(name, temp) {
+            @Override
+            public void commit(TableMetadata base, TableMetadata updatedMetadata) {
+                super.commit(base, updatedMetadata);
+                throw failure;
+            }
+        }, name);
     }
 
     public static class TestTable extends BaseTable {

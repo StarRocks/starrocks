@@ -1,0 +1,11 @@
+-- name: test_paimon_map_size_native
+function: create_catalog("paimon_coverage_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
+set paimon_reader_mode = 'native';
+set enable_prune_complex_types = true;
+[ORDER]select id, map_size(attrs) from paimon_coverage_${uuid0}.paimon_test.nested_types_v1 order by id;
+[ORDER]select id, array_sort(map_keys(attrs)) from paimon_coverage_${uuid0}.paimon_test.nested_types_v1 order by id;
+[ORDER]select id, array_sort(map_values(attrs)) from paimon_coverage_${uuid0}.paimon_test.nested_types_v1 order by id;
+[ORDER]select id, map_size(attrs), attrs["a"] from paimon_coverage_${uuid0}.paimon_test.nested_types_v1 order by id;
+[ORDER]select id, detail.score from paimon_coverage_${uuid0}.paimon_test.nested_types_v1 order by id;
+set catalog default_catalog;
+drop catalog paimon_coverage_${uuid0};

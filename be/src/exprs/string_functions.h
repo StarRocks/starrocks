@@ -131,6 +131,16 @@ public:
     DEFINE_VECTORIZED_FN(left);
 
     /**
+     * Internal: group_concat's result over a single row, given max_len and the row's output expressions.
+     * Concatenates the strings and stops at max_len bytes without cutting a UTF-8 character, as group_concat
+     * does; NULL if any string is NULL.
+     * @param: [max_len, string_value, ...]
+     * @paramType: [Int64Column, BinaryColumn, ...]
+     * @return: BinaryColumn
+     */
+    DEFINE_VECTORIZED_FN(group_concat_truncate);
+
+    /**
      * @param: [string_value, length]
      * @paramType: [BinaryColumn, IntColumn]
      * @return: BinaryColumn
@@ -643,6 +653,9 @@ public:
     DEFINE_VECTORIZED_FN(url_decode);
     static std::string url_decode_func(const std::string& value);
 
+    // Like url_decode, but malformed percent-encoding produces NULL for that row.
+    DEFINE_VECTORIZED_FN(try_url_decode);
+
     static inline char _DUMMY_STRING_FOR_EMPTY_PATTERN = 'A';
 
     DEFINE_VECTORIZED_FN(crc32);
@@ -866,6 +879,11 @@ StatusOr<ColumnPtr> StringFunctions::field(FunctionContext* context, const Colum
         } else if (state->list_all_const) {
             const auto viewer = ColumnViewer<Type>(columns[0]);
             for (int i = 0; i < size; i++) {
+                // A NULL first argument matches nothing; the value under its null flag must not be looked up.
+                if (viewer.is_null(i)) {
+                    result.append(0);
+                    continue;
+                }
                 const auto& list_val = viewer.value(i);
                 auto it = state->mp.find(list_val);
                 if (it != state->mp.end()) {
@@ -885,6 +903,10 @@ StatusOr<ColumnPtr> StringFunctions::field(FunctionContext* context, const Colum
     }
 
     for (int row = 0; row < size; row++) {
+        if (list[0].is_null(row)) {
+            result.append(0);
+            continue;
+        }
         auto value = list[0].value(row);
         int res = 0, id = 1;
         for (auto it = std::next(list.begin()); it != list.end(); it++) {

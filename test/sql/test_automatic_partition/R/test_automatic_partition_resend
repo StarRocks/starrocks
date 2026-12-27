@@ -1,0 +1,64 @@
+-- name: test_automatic_partition_resend_keeps_null_filtered
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_key (k1 BIGINT NOT NULL, dt DATETIME NOT NULL, v1 BIGINT NOT NULL, v2 VARCHAR(32) NULL) PRIMARY KEY (k1, dt) PARTITION BY date_trunc('day', dt) DISTRIBUTED BY HASH(k1) BUCKETS 2 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE t_strict (k1 BIGINT NOT NULL, dt DATETIME NOT NULL, v1 BIGINT NOT NULL, v2 VARCHAR(32) NULL) PRIMARY KEY (k1, dt) PARTITION BY date_trunc('day', dt) DISTRIBUTED BY HASH(k1) BUCKETS 2 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE t_val (k1 BIGINT NOT NULL, dt DATETIME NOT NULL, v1 BIGINT NOT NULL, v2 VARCHAR(32) NULL) PRIMARY KEY (k1, dt) PARTITION BY date_trunc('day', dt) DISTRIBUTED BY HASH(k1) BUCKETS 2 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_key VALUES (0, '2026-12-02 00:00:00', 999, 'orig');
+-- result:
+-- !result
+INSERT INTO t_strict VALUES (0, '2026-12-02 00:00:00', 999, 'orig');
+-- result:
+-- !result
+shell: { r=$(printf '1,2026-12-03 00:00:00,10,a\n\\N,2026-12-02 00:00:00,20,b\n2,2026-12-02 00:00:00,30,c' | curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "enable_merge_commit:true" -H "merge_commit_async:false" -H "merge_commit_interval_ms:1000" -H "merge_commit_parallel:1" -H "max_filter_ratio:1" -H "column_separator:," --data-binary @- ${url}/api/db_${uuid0}/t_key/_stream_load); printf '%s' "$r" | jq -r '.Status'; l=$(printf '%s' "$r" | jq -r '.Label'); for i in $(seq 1 30); do s=$(${mysql_cmd} -Ne "select STATE, SCAN_ROWS, SINK_ROWS, FILTERED_ROWS from information_schema.loads where LABEL = '$l'"); case "$s" in FINISHED*|CANCELLED*) break;; esac; sleep 1; done; printf '%s\n' "$s"; }
+-- result:
+0
+Success
+FINISHED	3	2	1
+-- !result
+select * from t_key order by dt, k1;
+-- result:
+0	2026-12-02 00:00:00	999	orig
+2	2026-12-02 00:00:00	30	c
+1	2026-12-03 00:00:00	10	a
+-- !result
+function: print_query_columns("show partitions from t_key", "PartitionName")
+-- result:
+p20261202
+p20261203
+-- !result
+shell: { r=$(printf '1,2026-12-03 00:00:00,10,a\n\\N,2026-12-02 00:00:00,20,b\n2,2026-12-02 00:00:00,30,c' | curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "enable_merge_commit:true" -H "merge_commit_async:false" -H "merge_commit_interval_ms:1000" -H "merge_commit_parallel:1" -H "column_separator:," --data-binary @- ${url}/api/db_${uuid0}/t_strict/_stream_load); printf '%s' "$r" | jq -r '.Status, (.Message | contains("data quality issue"))'; l=$(printf '%s' "$r" | jq -r '.Label'); for i in $(seq 1 30); do s=$(${mysql_cmd} -Ne "select STATE, SCAN_ROWS, SINK_ROWS, FILTERED_ROWS from information_schema.loads where LABEL = '$l'"); case "$s" in FINISHED*|CANCELLED*) break;; esac; sleep 1; done; printf '%s\n' "$s"; }
+-- result:
+0
+Fail
+true
+CANCELLED	3	2	1
+-- !result
+select * from t_strict order by dt, k1;
+-- result:
+0	2026-12-02 00:00:00	999	orig
+-- !result
+shell: { r=$(printf '1,2026-12-03 00:00:00,10,a\n2,2026-12-03 00:00:00,\\N,b\n3,2026-12-03 00:00:00,30,c' | curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "enable_merge_commit:true" -H "merge_commit_async:false" -H "merge_commit_interval_ms:1000" -H "merge_commit_parallel:1" -H "max_filter_ratio:1" -H "column_separator:," --data-binary @- ${url}/api/db_${uuid0}/t_val/_stream_load); printf '%s' "$r" | jq -r '.Status'; l=$(printf '%s' "$r" | jq -r '.Label'); for i in $(seq 1 30); do s=$(${mysql_cmd} -Ne "select STATE, SCAN_ROWS, SINK_ROWS, FILTERED_ROWS from information_schema.loads where LABEL = '$l'"); case "$s" in FINISHED*|CANCELLED*) break;; esac; sleep 1; done; printf '%s\n' "$s"; }
+-- result:
+0
+Success
+FINISHED	3	2	1
+-- !result
+select * from t_val order by dt, k1;
+-- result:
+1	2026-12-03 00:00:00	10	a
+3	2026-12-03 00:00:00	30	c
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result

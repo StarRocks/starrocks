@@ -215,6 +215,7 @@ set(PIPELINE_EXTENSIONS_SRCS
     pipeline/nljoin/spillable_nljoin_build_operator.cpp
     pipeline/nljoin/spillable_nljoin_probe_operator.cpp
     pipeline/sort/spillable_partition_sort_sink_operator.cpp
+    pipeline/hashjoin/hash_join_build_chunk_slicer.cpp
     pipeline/hashjoin/spillable_hash_join_build_operator.cpp
     pipeline/hashjoin/spillable_hash_join_probe_operator.cpp
     pipeline/adaptive/collect_stats_sink_operator.cpp
@@ -299,6 +300,7 @@ set(EXEC_DATA_SINK_COMPAT_FILES
     data_sinks/data_sink_pipeline.cpp
     data_sinks/pipeline_sink_builder.cpp
     data_sinks/hive_table_sink_pipeline_builder.cpp
+    data_sinks/paimon_table_sink_pipeline_builder.cpp
     data_sinks/table_function_table_sink_pipeline_builder.cpp
     data_sinks/iceberg_table_sink_pipeline_builder.cpp
 )

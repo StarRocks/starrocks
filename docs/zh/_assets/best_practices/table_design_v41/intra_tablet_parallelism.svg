@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="285" viewBox="0 0 900 285" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Hiragino Sans', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">
+<rect width="900" height="285" fill="#ffffff"/>
+<text x="225" y="32" font-size="17" fill="#5f6b7a" text-anchor="middle" font-weight="bold">v4.0</text>
+<rect x="30" y="48" width="390" height="165" rx="10" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="46" y="74" font-size="14" fill="#5f6b7a" text-anchor="start" font-weight="bold">CN</text>
+<rect x="60" y="90" width="26" height="26" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="94" y="90" width="26" height="26" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="128" y="90" width="26" height="26" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="162" y="90" width="26" height="26" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="60" y="124" width="26" height="26" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="94" y="124" width="26" height="26" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="128" y="124" width="26" height="26" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="162" y="124" width="26" height="26" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<text x="60" y="175" font-size="12" fill="#5f6b7a" text-anchor="start" font-weight="normal">CPU 核</text>
+<rect x="230" y="90" width="170" height="70" rx="8" fill="#f2f4f7" stroke="#5f6b7a" stroke-width="1.5"/>
+<text x="315" y="120" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">Tablet</text>
+<text x="315" y="145" font-size="11" fill="#5f6b7a" text-anchor="middle" font-weight="normal">导入 · Publish · Compaction</text>
+<rect x="230" y="180" width="14" height="14" rx="3" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="250" y="192" font-size="12" fill="#5f6b7a" text-anchor="start" font-weight="normal">繁忙</text>
+<rect x="310" y="180" width="14" height="14" rx="3" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1"/>
+<text x="330" y="192" font-size="12" fill="#5f6b7a" text-anchor="start" font-weight="normal">空闲</text>
+<text x="225" y="242" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">单个 Tablet 的任务只能单线程执行</text>
+<text x="225" y="267" font-size="13" fill="#5f6b7a" text-anchor="middle" font-weight="normal">Tablet 一大，导入就明显变慢</text>
+<text x="675" y="32" font-size="17" fill="#2f6fd6" text-anchor="middle" font-weight="bold">v4.1 及以后</text>
+<rect x="480" y="48" width="390" height="165" rx="10" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="496" y="74" font-size="14" fill="#5f6b7a" text-anchor="start" font-weight="bold">CN</text>
+<rect x="510" y="90" width="26" height="26" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="544" y="90" width="26" height="26" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="578" y="90" width="26" height="26" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="612" y="90" width="26" height="26" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="510" y="124" width="26" height="26" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="544" y="124" width="26" height="26" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="578" y="124" width="26" height="26" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="612" y="124" width="26" height="26" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<text x="510" y="175" font-size="12" fill="#5f6b7a" text-anchor="start" font-weight="normal">CPU 核</text>
+<rect x="680" y="90" width="170" height="70" rx="8" fill="#dbe7fb" stroke="#2f6fd6" stroke-width="1.5"/>
+<text x="765" y="120" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">Tablet</text>
+<text x="765" y="145" font-size="11" fill="#5f6b7a" text-anchor="middle" font-weight="normal">导入 · Publish · Compaction</text>
+<rect x="680" y="180" width="14" height="14" rx="3" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="700" y="192" font-size="12" fill="#5f6b7a" text-anchor="start" font-weight="normal">繁忙</text>
+<rect x="760" y="180" width="14" height="14" rx="3" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1"/>
+<text x="780" y="192" font-size="12" fill="#5f6b7a" text-anchor="start" font-weight="normal">空闲</text>
+<text x="675" y="242" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">单个 Tablet 的任务可多线程并行</text>
+<text x="675" y="267" font-size="13" fill="#5f6b7a" text-anchor="middle" font-weight="normal">一个 Tablet 即可用满整台机器</text>
+</svg>

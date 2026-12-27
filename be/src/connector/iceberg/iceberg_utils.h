@@ -21,6 +21,7 @@
 #include "formats/column_evaluator.h"
 #include "formats/parquet/parquet_file_writer.h"
 #include "gen_cpp/Descriptors_types.h"
+#include "gen_cpp/Types_types.h"
 #include "types/type_descriptor.h"
 
 namespace starrocks::connector {
@@ -39,6 +40,9 @@ public:
 
     static std::vector<formats::FileColumnId> generate_parquet_field_ids(
             const std::vector<TIcebergSchemaField>& fields);
+
+    // The column statistics of a written file in the form the FE commits to the Iceberg metadata.
+    static TIcebergColumnStats column_stats(const formats::FileStatistics& file_statistics);
 
     inline const static std::string DATA_DIRECTORY = "/data";
 };

@@ -23,6 +23,7 @@
 
 #include "column/arrow/arrow_to_starrocks_converter.h"
 #include "common/object_pool.h"
+#include "connector/hive/paimon/paimon_sdk_compat.h"
 #include "connector/hive/scanner/hdfs_scanner.h"
 
 namespace starrocks {
@@ -43,6 +44,7 @@ public:
     int64_t estimated_mem_usage() const override;
 
 private:
+    Status _init_read_chunk();
     Status _next_arrow_record_batch();
     Status _append_arrow_record_batch_to_chunk(ChunkPtr& chunk);
     Status _fill_dst_chunk(ChunkPtr& chunk);
@@ -54,6 +56,8 @@ private:
 
     std::shared_ptr<paimon::MemoryPool> _memory_pool;
     std::shared_ptr<PaimonFileSystem> _paimon_file_system;
+    // Registered before _reader is constructed and kept alive until _reader closes.
+    paimon_compat::ScopedBlobViewFsRegistration _blob_view_fs_registration;
     std::unique_ptr<paimon::BatchReader> _reader;
     std::shared_ptr<arrow::RecordBatch> _arrow_record_batch;
 

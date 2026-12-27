@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Show the full configuration of a single AI provider."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # DESC AI PROVIDER
@@ -9,6 +10,10 @@ Shows the full configuration of a single AI provider as `Name` / `Value` rows, i
 property. The `api_key` value is masked.
 
 `DESCRIBE` is accepted as a synonym for `DESC`.
+
+## Privileges
+
+Requires any privilege (`USAGE`, `ALTER`, or `DROP`) on the target `AI PROVIDER` (or on `ALL AI PROVIDERS`).
 
 ## Syntax
 

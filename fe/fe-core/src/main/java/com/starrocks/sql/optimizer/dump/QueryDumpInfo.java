@@ -76,6 +76,15 @@ public class QueryDumpInfo implements DumpInfo {
     // record it (unlike hive's hms scanRowCount), and without it replay falls back to a tiny default that
     // clamps every column NDV and cardinality. Only emitted by newer dumps.
     private final Map<String, Long> externalTableRowCountMap = new LinkedHashMap<>();
+    // db.table -> column -> row count of that column's ANALYZE statistics (ConnectorTableColumnStats), for the
+    // external tables whose scan statistics came from ANALYZE rather than from the connector. On that path the
+    // scan row count is the max over the scanned columns, each SAMPLE-analyzed column extrapolated from its own
+    // sampled partitions, so no single table-level count can reproduce it. Presence also tells replay that the
+    // statistics came from ANALYZE. Only emitted by newer dumps.
+    private final Map<String, Map<String, Long>> externalColumnRowCountMap = new LinkedHashMap<>();
+    // db.table -> iceberg table format version. Replay rebuilds the table with it, since some rewrites depend on
+    // it (e.g. global late materialization needs V3). Only emitted by newer dumps; replay defaults to V1.
+    private final Map<String, Integer> externalTableFormatVersionMap = new LinkedHashMap<>();
     // db.table -> iceberg partition-spec transforms (e.g. "lo_orderdate" for identity, "day(dt)"), so replay
     // rebuilds a real PartitionSpec instead of an empty (unpartitioned) one.
     private final Map<String, List<String>> externalTablePartitionSpecMap = new LinkedHashMap<>();
@@ -83,6 +92,8 @@ public class QueryDumpInfo implements DumpInfo {
     // partition pruning (partitions=X/Y). Only emitted by newer dumps for partitioned iceberg tables.
     private final Map<String, List<String>> externalTablePartitionNameMap = new LinkedHashMap<>();
     // tableName->createTableStmt
+    // db.table -> what the statistics sources answered for each scan of it (see ExternalScanStatsRecord)
+    private final Map<String, List<ExternalScanStatsRecord>> externalScanStatisticsMap = new LinkedHashMap<>();
     private final Map<String, String> createTableStmtMap = new LinkedHashMap<>();
     // viewName->createViewStmt
     private final Map<String, String> createViewStmtMap = new LinkedHashMap<>();
@@ -91,6 +102,8 @@ public class QueryDumpInfo implements DumpInfo {
 
     private final List<String> exceptionList = new ArrayList<>();
     private int beNum;
+    // Alive execution nodes the query could run on, only recorded for shared-data clusters. 0 if not recorded.
+    private int execNodeNumber;
 
     // Be core stat
     private int cachedAvgNumCores = -1;
@@ -241,6 +254,7 @@ public class QueryDumpInfo implements DumpInfo {
         this.resourceSet.clear();
         this.hmsTableMap.clear();
         this.exceptionList.clear();
+        this.externalScanStatisticsMap.clear();
     }
 
     public void addPartitionRowCount(String tableName, String partition, long rowCount) {
@@ -321,8 +335,8 @@ public class QueryDumpInfo implements DumpInfo {
     // dumped -- gated on a real QueryDumpInfo (also covers the failure/virtual dump), inert otherwise.
     public static void captureColumnMinMax(ConnectContext connectContext, Table table, String column,
                                            IMinMaxStatsMgr.ColumnMinMax minMax) {
-        // Only internal OLAP tables are supported (replay seeds ColumnMinMaxMgr). External/iceberg min/max
-        // (IcebergColumnMinMaxMgr) is not captured, so a non-OlapTable is skipped here rather than dumped.
+        // Only internal OLAP tables are supported (replay seeds ColumnMinMaxMgr), so a non-OlapTable
+        // is skipped here rather than dumped.
         if (table instanceof OlapTable && connectContext != null
                 && connectContext.getDumpInfo() instanceof QueryDumpInfo dumpInfo) {
             dumpInfo.addColumnMinMax(table, column, minMax);
@@ -369,6 +383,32 @@ public class QueryDumpInfo implements DumpInfo {
         return externalTableRowCountMap;
     }
 
+    @Override
+    public void addExternalColumnRowCount(Table table, String column, long rowCount) {
+        addExternalColumnRowCount(getTableName(table.getId()), column, rowCount);
+    }
+
+    public void addExternalColumnRowCount(String dbAndTable, String column, long rowCount) {
+        externalColumnRowCountMap.computeIfAbsent(dbAndTable, k -> new LinkedHashMap<>()).put(column, rowCount);
+    }
+
+    public Map<String, Map<String, Long>> getExternalColumnRowCountMap() {
+        return externalColumnRowCountMap;
+    }
+
+    @Override
+    public void addExternalTableFormatVersion(Table table, int formatVersion) {
+        externalTableFormatVersionMap.put(getTableName(table.getId()), formatVersion);
+    }
+
+    public void addExternalTableFormatVersion(String dbAndTable, int formatVersion) {
+        externalTableFormatVersionMap.put(dbAndTable, formatVersion);
+    }
+
+    public Map<String, Integer> getExternalTableFormatVersionMap() {
+        return externalTableFormatVersionMap;
+    }
+
     public void addExternalTablePartitions(Table table, List<String> partitionSpec, List<String> partitionNames) {
         addExternalTablePartitions(getTableName(table.getId()), partitionSpec, partitionNames);
     }
@@ -385,6 +425,23 @@ public class QueryDumpInfo implements DumpInfo {
 
     public Map<String, List<String>> getExternalTablePartitionNameMap() {
         return externalTablePartitionNameMap;
+    }
+
+    @Override
+    public void addExternalScanStatistics(Table table, ExternalScanStatsRecord record) {
+        addExternalScanStatistics(getTableName(table.getId()), record);
+    }
+
+    // A scan estimated again (the same scan derived more than once) keeps the latest answers.
+    public void addExternalScanStatistics(String dbAndTable, ExternalScanStatsRecord record) {
+        List<ExternalScanStatsRecord> records =
+                externalScanStatisticsMap.computeIfAbsent(dbAndTable, k -> new ArrayList<>());
+        records.removeIf(existing -> existing.scanKey().equals(record.scanKey()));
+        records.add(record);
+    }
+
+    public Map<String, List<ExternalScanStatsRecord>> getExternalScanStatisticsMap() {
+        return externalScanStatisticsMap;
     }
 
     public Map<String, String> getCreateTableStmtMap() {
@@ -433,6 +490,14 @@ public class QueryDumpInfo implements DumpInfo {
 
     public int getBeNum() {
         return this.beNum;
+    }
+
+    public void setExecNodeNumber(int execNodeNumber) {
+        this.execNodeNumber = execNodeNumber;
+    }
+
+    public int getExecNodeNumber() {
+        return this.execNodeNumber;
     }
 
     public boolean isDesensitizedInfo() {

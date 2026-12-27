@@ -575,27 +575,6 @@ DataDir* StorageEngine::get_store(int64_t path_hash) {
     return nullptr;
 }
 
-bool StorageEngine::enable_light_pk_compaction_publish() {
-    if (!config::enable_light_pk_compaction_publish) {
-        return false;
-    }
-    // Skip light pk compaction if there is no local disk to store temp rows mapper files.
-    auto stores = get_stores<false>();
-    if (stores.empty()) {
-        return false;
-    }
-    return true;
-}
-
-// maybe nullptr if as cn
-DataDir* StorageEngine::get_persistent_index_store(int64_t tablet_id) {
-    auto stores = get_stores<false>();
-    if (stores.empty()) {
-        return nullptr;
-    }
-    return stores[tablet_id % stores.size()];
-}
-
 static bool too_many_disks_are_failed(uint32_t unused_num, uint32_t total_num) {
     return total_num == 0 || unused_num * 100 / total_num > config::max_percentage_of_error_disk;
 }
@@ -658,6 +637,7 @@ void StorageEngine::stop() {
 
     JOIN_THREAD(_update_cache_expire_thread)
     JOIN_THREAD(_update_cache_evict_thread)
+    JOIN_THREAD(_lake_metacache_adjust_thread)
     JOIN_THREAD(_unused_rowset_monitor_thread)
     JOIN_THREAD(_garbage_sweeper_thread)
     JOIN_THREAD(_disk_stat_monitor_thread)
@@ -676,10 +656,6 @@ void StorageEngine::stop() {
     JOIN_THREAD(_pk_index_major_compaction_thread)
 
     JOIN_THREAD(_pk_dump_thread);
-
-#ifdef USE_STAROS
-    JOIN_THREAD(_local_pk_index_shared_data_gc_evict_thread)
-#endif
 
     JOIN_THREAD(_fd_cache_clean_thread)
 

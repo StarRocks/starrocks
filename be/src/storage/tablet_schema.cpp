@@ -171,14 +171,16 @@ TabletSchemaSPtr TabletSchema::copy(const TabletSchema& src_schema, const std::v
     return dst_schema;
 }
 
-TabletSchemaCSPtr TabletSchema::copy(const TabletSchema& src_schema, const std::vector<TColumn>& cols) {
+StatusOr<TabletSchemaCSPtr> TabletSchema::copy(const TabletSchema& src_schema, const std::vector<TColumn>& cols) {
     auto dst_schema = std::make_unique<TabletSchema>(src_schema);
     dst_schema->_clear_columns();
     for (const auto& col : cols) {
-        dst_schema->append_column(TabletColumn(col));
+        TabletColumn column;
+        RETURN_IF_ERROR(column.init_from_thrift(col));
+        dst_schema->append_column(std::move(column));
     }
     dst_schema->_generate_sort_key_idxes();
-    return dst_schema;
+    return TabletSchemaCSPtr(std::move(dst_schema));
 }
 
 void TabletSchema::_fill_index_map(const TabletIndex& index) {

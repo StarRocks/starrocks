@@ -38,6 +38,8 @@ public:
 
     void add(float value, int64_t weight) { _tdigest.add(value, static_cast<float>(weight)); }
 
+    void add_batch(const double* values, size_t count) { _tdigest.add_batch(values, count); }
+
     void merge(const PercentileValue* other) { _tdigest.merge(&other->_tdigest); }
 
     uint64_t serialize_size() const {

@@ -14,6 +14,7 @@
 
 #include "storage/lake/compaction_policy.h"
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
 #include <ctime>
@@ -25,6 +26,7 @@
 #include "exec/exec_env.h"
 #include "fs/fs_util.h"
 #include "storage/lake/join_path.h"
+#include "storage/lake/primary_key_compaction_policy.h"
 #include "storage/lake/tablet.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/tablet_schema.h"
@@ -227,7 +229,7 @@ TEST_F(LakeCompactionPolicyTest, test_base_respects_window_and_interval) {
 
 // ------ SizeTieredCompactionPolicy ------
 
-// 1 rowset with 2 overlap segments
+// 1 rowset with 2 overlap segments, below the 3 segments a level needs here
 //
 // rowsets:      [1]
 // rowsets size: [327680]
@@ -240,13 +242,65 @@ TEST_F(LakeCompactionPolicyTest, test_size_tiered_min_compaction) {
     _tablet_metadata->set_version(2);
     CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
 
-    ASSERT_EQ(2, compaction_score(_tablet_mgr.get(), _tablet_metadata));
+    // Nothing is picked, so the tablet reports no work.
+    ASSERT_EQ(0, compaction_score(_tablet_mgr.get(), _tablet_metadata));
 
     ASSIGN_OR_ABORT(auto compaction_policy,
                     CompactionPolicy::create(_tablet_mgr.get(), _tablet_metadata, false /* force_base_compaction */));
     ASSIGN_OR_ABORT(auto input_rowsets, compaction_policy->pick_rowsets());
     // compaction input rowsets: []
     ASSERT_TRUE(input_rowsets.empty());
+}
+
+// The score of a size-tiered tablet must be zero whenever an automatic compaction would pick nothing.
+// Otherwise a lake_compaction_score_selector_min_score below the minimum segment count of a level lets FE
+// schedule the tablet over and over, and each compaction commits a version with no input rowsets.
+// With the default min_cumulative_compaction_num_singleton_deltas a level needs 5 segments.
+//
+// rowsets:      [1] with 3 overlapped segments, as written by one load that spills
+//               then [1, 2, 3, 4], then [1, 2, 3, 4, 5]
+// rowsets size: [393216], then 327680 each
+TEST_F(LakeCompactionPolicyTest, test_size_tiered_score_matches_pick) {
+    config::enable_size_tiered_compaction_strategy = true;
+    config::min_cumulative_compaction_num_singleton_deltas = 5;
+
+    auto check_score_and_pick = [&](double expected_score, size_t expected_input_rowsets) {
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+        EXPECT_EQ(expected_score, compaction_score(_tablet_mgr.get(), _tablet_metadata));
+        ASSIGN_OR_ABORT(auto policy, CompactionPolicy::create(_tablet_mgr.get(), _tablet_metadata,
+                                                              false /* force_base_compaction */));
+        ASSIGN_OR_ABORT(auto input_rowsets, policy->pick_rowsets());
+        EXPECT_EQ(expected_input_rowsets, input_rowsets.size());
+    };
+
+    auto* spilled = _tablet_metadata->mutable_rowsets()->Add();
+    for (int i = 0; i < 3; ++i) {
+        spilled->add_segment_metas()->set_filename("segment" + std::to_string(i));
+    }
+    spilled->set_overlapped(true);
+    spilled->set_num_rows(3);
+    spilled->set_data_size(3 * config::size_tiered_min_level_size);
+    spilled->set_id(1);
+    _tablet_metadata->set_version(2);
+    check_score_and_pick(0, 0);
+
+    // A manual compaction still merges the 3 segments.
+    ASSIGN_OR_ABORT(auto manual,
+                    CompactionPolicy::create(_tablet_mgr.get(), _tablet_metadata, true /* force_base_compaction */));
+    ASSIGN_OR_ABORT(auto manual_rowsets, manual->pick_rowsets());
+    ASSERT_EQ(1, manual_rowsets.size());
+    EXPECT_EQ(1, manual_rowsets[0]->id());
+
+    _tablet_metadata->clear_rowsets();
+    for (uint32 id = 1; id <= 4; ++id) {
+        add_data_rowset(id, false, 2);
+    }
+    _tablet_metadata->set_version(3);
+    check_score_and_pick(0, 0);
+
+    add_data_rowset(5, false, 2);
+    _tablet_metadata->set_version(4);
+    check_score_and_pick(5, 5);
 }
 
 // 6 rowsets in level 2
@@ -496,7 +550,8 @@ TEST_F(LakeCompactionPolicyTest, test_size_tiered_descending_order_level_size) {
     _tablet_metadata->set_version(2);
     CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
 
-    ASSERT_EQ(2, compaction_score(_tablet_mgr.get(), _tablet_metadata));
+    // The selected level holds 2 segments, below the 3 a level needs here: nothing is picked and the score is 0.
+    ASSERT_EQ(0, compaction_score(_tablet_mgr.get(), _tablet_metadata));
 
     ASSIGN_OR_ABORT(auto compaction_policy,
                     CompactionPolicy::create(_tablet_mgr.get(), _tablet_metadata, false /* force_base_compaction */));
@@ -774,15 +829,18 @@ TEST_F(LakeCompactionPolicyTest, test_size_tiered_backtrace_base_compaction_cont
 // Build a primary-key tablet whose rowsets carry explicit num_dels (so the policy does not need
 // real delete-vector files) and verify PrimaryCompactionPolicy switches to base compaction --
 // reclaiming the delete-bearing rowsets, most deleted rows first -- when the tablet's delete ratio
-// or absolute delete-row count crosses its threshold, or a base compaction is forced, while
-// leaving the clean small rowsets alone.
+// or absolute delete-row count crosses its threshold while
+// lake_pk_compaction_base_enable_delete_trigger is on, or when a base compaction is forced even
+// with the switch off, while leaving the clean small rowsets alone.
 TEST_F(LakeCompactionPolicyTest, test_pk_base_compaction_triggers) {
     // Restore the base-compaction configs on every exit path, including a mid-test ASSERT failure,
     // so modified values don't leak into other tests.
     struct ConfigGuard {
+        bool enable_delete_trigger = config::lake_pk_compaction_base_enable_delete_trigger;
         double ratio = config::lake_pk_compaction_base_delete_ratio_threshold;
         int64_t rows = config::lake_pk_compaction_base_delete_rows_threshold;
         ~ConfigGuard() {
+            config::lake_pk_compaction_base_enable_delete_trigger = enable_delete_trigger;
             config::lake_pk_compaction_base_delete_ratio_threshold = ratio;
             config::lake_pk_compaction_base_delete_rows_threshold = rows;
         }
@@ -831,6 +889,7 @@ TEST_F(LakeCompactionPolicyTest, test_pk_base_compaction_triggers) {
     };
 
     // Case A: ratio trigger. Aggregate ratio (0.64) >= ratio threshold (0.5); count trigger off.
+    config::lake_pk_compaction_base_enable_delete_trigger = true;
     config::lake_pk_compaction_base_delete_ratio_threshold = 0.5;
     config::lake_pk_compaction_base_delete_rows_threshold = kDisabledRows;
     ASSIGN_OR_ABORT(auto ratio_policy,
@@ -856,6 +915,7 @@ TEST_F(LakeCompactionPolicyTest, test_pk_base_compaction_triggers) {
     // (0.99) so the ratio does NOT trigger, but sum(num_dels)=5.2M >= count threshold (1M) does --
     // this is exactly the account case where a low aggregate ratio hides a large absolute delete
     // volume.
+    config::lake_pk_compaction_base_enable_delete_trigger = true;
     config::lake_pk_compaction_base_delete_ratio_threshold = kDisabledRatio;
     config::lake_pk_compaction_base_delete_rows_threshold = 1000000;
     ASSIGN_OR_ABORT(auto count_policy,
@@ -863,8 +923,9 @@ TEST_F(LakeCompactionPolicyTest, test_pk_base_compaction_triggers) {
     ASSIGN_OR_ABORT(auto count_rowsets, count_policy->pick_rowsets());
     expect_base_pick(count_rowsets);
 
-    // Case C: force_base_compaction (from ALTER ... COMPACT) triggers base even with both
-    // thresholds disabled and the automatic window/interval closed.
+    // Case C: force_base_compaction (from ALTER ... COMPACT) triggers base even with the delete
+    // trigger switched off, both thresholds disabled, and the automatic window/interval closed.
+    config::lake_pk_compaction_base_enable_delete_trigger = false;
     config::lake_pk_compaction_base_delete_ratio_threshold = kDisabledRatio;
     config::lake_pk_compaction_base_delete_rows_threshold = kDisabledRows;
     metadata->set_last_base_compaction_time(time(nullptr));
@@ -876,16 +937,28 @@ TEST_F(LakeCompactionPolicyTest, test_pk_base_compaction_triggers) {
     EXPECT_TRUE(forced_policy->picked_base_compaction());
     metadata->clear_last_base_compaction_time();
 
-    // Case D: neither trigger met and no force -> cumulative (size-tiered) selection, which does
-    // NOT force-pick the delete-heavy rowsets. With only 4 non-overlapped segments
-    // (< lake_pk_compaction_min_input_segments), size-tiered declines to compact, so the result is
-    // empty -- proving the base pick was not taken.
+    // Case D: delete trigger on but neither threshold met, and no force -> cumulative (size-tiered)
+    // selection, which does NOT force-pick the delete-heavy rowsets. With only 4 non-overlapped
+    // segments (< lake_pk_compaction_min_input_segments), size-tiered declines to compact, so the
+    // result is empty -- proving the base pick was not taken.
+    config::lake_pk_compaction_base_enable_delete_trigger = true;
     config::lake_pk_compaction_base_delete_ratio_threshold = kDisabledRatio;
     config::lake_pk_compaction_base_delete_rows_threshold = kDisabledRows;
     ASSIGN_OR_ABORT(auto cumulative_policy,
                     CompactionPolicy::create(_tablet_mgr.get(), metadata, false /* force_base_compaction */));
     ASSIGN_OR_ABORT(auto cumulative_rowsets, cumulative_policy->pick_rowsets());
     EXPECT_TRUE(cumulative_rowsets.empty());
+
+    // Case E: delete trigger switched off. Both thresholds are met (ratio 0.64 >= 0.5 and
+    // sum(num_dels)=5.2M >= 1M), yet without a forced base compaction the policy stays on
+    // cumulative selection, whose result is empty here as in case D.
+    config::lake_pk_compaction_base_enable_delete_trigger = false;
+    config::lake_pk_compaction_base_delete_ratio_threshold = 0.5;
+    config::lake_pk_compaction_base_delete_rows_threshold = 1000000;
+    ASSIGN_OR_ABORT(auto trigger_off_policy,
+                    CompactionPolicy::create(_tablet_mgr.get(), metadata, false /* force_base_compaction */));
+    ASSIGN_OR_ABORT(auto trigger_off_rowsets, trigger_off_policy->pick_rowsets());
+    EXPECT_TRUE(trigger_off_rowsets.empty());
 }
 
 TEST_F(LakeCompactionPolicyTest, test_unshare_picks_complete_shared_rowsets_only) {
@@ -921,27 +994,191 @@ TEST_F(LakeCompactionPolicyTest, test_unshare_picks_complete_shared_rowsets_only
     EXPECT_EQ(3, rowsets[1]->num_segments());
 }
 
+// Fills `metadata` with rowsets that hold different kinds of files. Rowset 1 is private; 2 has a
+// shared del file; 3 holds nothing but a shared del file; 4 and 5 are private segments whose
+// rssid carries a shared DCG / IDG sidecar; 6 is private with a private del file.
+static void add_rowsets_holding_shared_files(TabletMetadataPB* metadata) {
+    auto add_rowset = [&](uint32_t id, bool with_segment, std::initializer_list<bool> shared_dels) {
+        auto* rowset = metadata->add_rowsets();
+        rowset->set_id(id);
+        rowset->set_num_rows(10);
+        rowset->set_data_size(100);
+        if (with_segment) {
+            auto* segment = rowset->add_segment_metas();
+            segment->set_filename("rowset_" + std::to_string(id) + "_segment_0");
+            segment->set_shared(false);
+        }
+        for (bool shared : shared_dels) {
+            auto* del = rowset->add_del_files();
+            del->set_name("rowset_" + std::to_string(id) + "_del_" + std::to_string(rowset->del_files_size()));
+            del->set_shared(shared);
+        }
+    };
+    add_rowset(1, true, {});
+    add_rowset(2, true, {true});
+    add_rowset(3, false, {true});
+    add_rowset(4, true, {});
+    add_rowset(5, true, {});
+    add_rowset(6, true, {false});
+
+    auto& dcg = (*metadata->mutable_dcg_meta()->mutable_dcgs())[4];
+    dcg.add_column_files("dcg.cols");
+    dcg.add_shared_files(true);
+    (*metadata->mutable_idg_meta()->mutable_idgs())[5].add_entries()->set_shared_file(true);
+}
+
+TEST_F(LakeCompactionPolicyTest, test_unshare_picks_rowsets_holding_any_shared_file) {
+    auto metadata = generate_simple_tablet_metadata(PRIMARY_KEYS);
+    metadata->set_version(2);
+    metadata->mutable_range();
+    add_rowsets_holding_shared_files(metadata.get());
+
+    UnshareCompactionPolicy policy(_tablet_mgr.get(), metadata);
+    ASSIGN_OR_ABORT(auto rowsets, policy.pick_rowsets());
+    std::vector<uint32_t> ids;
+    for (const auto& rowset : rowsets) {
+        ids.push_back(rowset->id());
+    }
+    EXPECT_EQ((std::vector<uint32_t>{2, 3, 4, 5}), ids);
+}
+
+TEST_F(LakeCompactionPolicyTest, test_unshare_with_separate_sort_key_picks_shared_segments_only) {
+    auto metadata = generate_simple_tablet_metadata(PRIMARY_KEYS);
+    metadata->set_version(2);
+    metadata->mutable_range();
+    // Column 1 is a value column, so the sort key differs from the primary key.
+    metadata->mutable_schema()->add_sort_key_idxes(1);
+    add_rowsets_holding_shared_files(metadata.get());
+    auto* rowset = metadata->add_rowsets();
+    rowset->set_id(7);
+    rowset->set_num_rows(10);
+    rowset->set_data_size(100);
+    auto* segment = rowset->add_segment_metas();
+    segment->set_filename("rowset_7_segment_0");
+    segment->set_shared(true);
+
+    UnshareCompactionPolicy policy(_tablet_mgr.get(), metadata);
+    ASSIGN_OR_ABORT(auto rowsets, policy.pick_rowsets());
+    ASSERT_EQ(1, rowsets.size());
+    EXPECT_EQ(7, rowsets[0]->id());
+}
+
+// Outside primary-key tablets the input rowsets of a compaction have to be adjacent, and a delete predicate may only be
+// dropped together with every rowset before it. `layout` has one letter per rowset: s(hared), p(rivate) or d(elete).
+TEST_F(LakeCompactionPolicyTest, test_unshare_of_non_primary_key_tablets_picks_one_run) {
+    auto picked = [&](KeysType keys_type, const std::string& layout) {
+        auto metadata = generate_simple_tablet_metadata(keys_type);
+        metadata->set_version(2);
+        metadata->mutable_range();
+        for (size_t i = 0; i < layout.size(); ++i) {
+            auto* rowset = metadata->add_rowsets();
+            rowset->set_id(100 - i); // the array order counts, not the ids
+            if (layout[i] == 'd') {
+                rowset->mutable_delete_predicate()->set_version(1);
+                continue;
+            }
+            rowset->set_num_rows(10);
+            rowset->set_data_size(100);
+            auto* segment = rowset->add_segment_metas();
+            segment->set_filename(fmt::format("segment_{}", i));
+            segment->set_shared(layout[i] == 's');
+        }
+        std::string result(layout.size(), '-');
+        auto policy = CompactionPolicy::create(_tablet_mgr.get(), metadata, false, true);
+        EXPECT_OK(policy.status());
+        if (!policy.ok()) return result;
+        auto rowsets = (*policy)->pick_rowsets();
+        EXPECT_OK(rowsets.status());
+        for (size_t i = 0; i < rowsets->size(); ++i) {
+            result[(*rowsets)[i]->index()] = '+';
+            EXPECT_EQ((*rowsets)[0]->index() + i, (*rowsets)[i]->index());
+        }
+        auto runs_as_unshare = CompactionPolicy::runs_as_unshare(*metadata, true, true /* force_base_compaction */);
+        EXPECT_OK(runs_as_unshare.status());
+        EXPECT_EQ(!rowsets->empty(), *runs_as_unshare);
+        return result;
+    };
+    for (auto keys_type : {DUP_KEYS, AGG_KEYS, UNIQUE_KEYS}) {
+        SCOPED_TRACE(KeysType_Name(keys_type));
+        EXPECT_EQ("-+++-", picked(keys_type, "pspsp"));
+        EXPECT_EQ("+", picked(keys_type, "s"));
+        EXPECT_EQ("---", picked(keys_type, "pdp"));
+        // Every predicate goes, together with everything before it.
+        EXPECT_EQ("++-", picked(keys_type, "dsp"));
+        EXPECT_EQ("+++-", picked(keys_type, "pdsp"));
+        EXPECT_EQ("++++-", picked(keys_type, "psdsp"));
+        EXPECT_EQ("+++++-", picked(keys_type, "pspddp"));
+        EXPECT_EQ("+++", picked(keys_type, "sds"));
+    }
+}
+
+// Rowsets of the maximum size count as compacted, so no ordinary compaction picks them, not even a forced one.
+TEST_F(LakeCompactionPolicyTest, test_unshare_picks_large_shared_rowsets) {
+    auto metadata = generate_simple_tablet_metadata(DUP_KEYS);
+    metadata->set_version(2);
+    metadata->mutable_range();
+    for (int i = 0; i < 2; ++i) {
+        auto* rowset = metadata->add_rowsets();
+        rowset->set_id(i + 1);
+        rowset->set_num_rows(10);
+        rowset->set_data_size(config::lake_compaction_max_rowset_size);
+        auto* segment = rowset->add_segment_metas();
+        segment->set_filename(fmt::format("segment_{}", i));
+        segment->set_shared(true);
+    }
+    ASSIGN_OR_ABORT(auto forced, CompactionPolicy::create(_tablet_mgr.get(), metadata, true, false));
+    ASSIGN_OR_ABORT(auto forced_rowsets, forced->pick_rowsets());
+    EXPECT_TRUE(forced_rowsets.empty());
+    ASSIGN_OR_ABORT(auto unshare, CompactionPolicy::create(_tablet_mgr.get(), metadata, true, true));
+    ASSIGN_OR_ABORT(auto unshare_rowsets, unshare->pick_rowsets());
+    EXPECT_EQ(2, unshare_rowsets.size());
+}
+
 TEST_F(LakeCompactionPolicyTest, test_unshare_rejects_unsupported_metadata) {
-    auto non_pk = generate_simple_tablet_metadata(DUP_KEYS);
-    non_pk->mutable_range();
-    EXPECT_FALSE(CompactionPolicy::create(_tablet_mgr.get(), non_pk, false, true).ok());
+    for (auto keys_type : {PRIMARY_KEYS, DUP_KEYS}) {
+        auto no_range = generate_simple_tablet_metadata(keys_type);
+        EXPECT_FALSE(CompactionPolicy::create(_tablet_mgr.get(), no_range, false, true).ok());
+    }
 
-    auto no_range = generate_simple_tablet_metadata(PRIMARY_KEYS);
-    EXPECT_FALSE(CompactionPolicy::create(_tablet_mgr.get(), no_range, false, true).ok());
+    // The sort key of a duplicate key table does not limit UNSHARE, and a shared index file alone is work for it.
+    auto dup_idg = generate_simple_tablet_metadata(DUP_KEYS);
+    dup_idg->mutable_range();
+    dup_idg->mutable_schema()->add_sort_key_idxes(1);
+    auto* rowset = dup_idg->add_rowsets();
+    rowset->set_id(1);
+    rowset->add_segment_metas()->set_filename("private.dat");
+    (*dup_idg->mutable_idg_meta()->mutable_idgs())[1].add_entries()->set_shared_file(true);
+    ASSIGN_OR_ABORT(auto has_work, UnshareCompactionPolicy::has_work(*dup_idg));
+    EXPECT_TRUE(has_work);
+    ASSIGN_OR_ABORT(auto dup_policy, CompactionPolicy::create(_tablet_mgr.get(), dup_idg, false, true));
+    ASSIGN_OR_ABORT(auto dup_rowsets, dup_policy->pick_rowsets());
+    EXPECT_EQ(1, dup_rowsets.size());
 
-    auto dcg = generate_simple_tablet_metadata(PRIMARY_KEYS);
-    dcg->mutable_range();
-    (*dcg->mutable_dcg_meta()->mutable_dcgs())[1].add_column_files("dcg.cols");
-    auto dcg_status = CompactionPolicy::create(_tablet_mgr.get(), dcg, false, true);
-    ASSERT_FALSE(dcg_status.ok());
-    EXPECT_TRUE(dcg_status.status().is_not_supported());
-
-    auto idg = generate_simple_tablet_metadata(PRIMARY_KEYS);
-    idg->mutable_range();
-    (*idg->mutable_idg_meta()->mutable_idgs())[1].add_entries()->set_index_file("idg.idx");
-    auto idg_status = CompactionPolicy::create(_tablet_mgr.get(), idg, false, true);
-    ASSERT_FALSE(idg_status.ok());
-    EXPECT_TRUE(idg_status.status().is_not_supported());
+    // DCG and IDG metadata are accepted when ORDER BY is the primary key, and still refused when the
+    // tablet has a separate sort key.
+    for (bool separate_sort_key : {false, true}) {
+        SCOPED_TRACE(separate_sort_key);
+        auto dcg = generate_simple_tablet_metadata(PRIMARY_KEYS);
+        dcg->mutable_range();
+        (*dcg->mutable_dcg_meta()->mutable_dcgs())[1].add_column_files("dcg.cols");
+        auto idg = generate_simple_tablet_metadata(PRIMARY_KEYS);
+        idg->mutable_range();
+        (*idg->mutable_idg_meta()->mutable_idgs())[1].add_entries()->set_index_file("idg.idx");
+        if (separate_sort_key) {
+            // Column 1 is a value column, so the sort key differs from the primary key.
+            dcg->mutable_schema()->add_sort_key_idxes(1);
+            idg->mutable_schema()->add_sort_key_idxes(1);
+        }
+        for (const auto& metadata : {dcg, idg}) {
+            auto status = CompactionPolicy::create(_tablet_mgr.get(), metadata, false, true);
+            if (separate_sort_key) {
+                ASSERT_FALSE(status.ok());
+                EXPECT_TRUE(status.status().is_not_supported()) << status.status();
+            } else {
+                EXPECT_OK(status.status());
+            }
+        }
+    }
 }
 
 // The guard that keeps everyday compaction off a split's inherited files. Without it an ordinary

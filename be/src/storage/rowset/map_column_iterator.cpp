@@ -15,10 +15,10 @@
 #include "storage/rowset/map_column_iterator.h"
 
 #include "column/column_access_path.h"
-#include "column/const_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
 #include "storage/rowset/scalar_column_iterator.h"
+#include "storage/rowset/unread_column.h"
 
 namespace starrocks {
 
@@ -40,28 +40,9 @@ Status MapColumnIterator::init(const ColumnIteratorOptions& opts) {
     RETURN_IF_ERROR(_keys->init(opts));
     RETURN_IF_ERROR(_values->init(opts));
 
-    if (_path == nullptr || _path->children().empty()) {
-        _access_keys = true;
-        _access_values = true;
-        return Status::OK();
-    }
-
-    _access_keys = false;
-    _access_values = false;
-
-    // KEY: read key & offset
-    // OFFSET: read offset
-    // ALL/INDEX: read key & value & offset
-    for (const auto& p : _path->children()) {
-        if (p->is_key()) {
-            _access_keys |= true;
-        }
-
-        if (p->is_all() || p->is_index()) {
-            _access_values |= true;
-            _access_keys |= true;
-        }
-    }
+    auto access = map_access(_path);
+    _access_keys = access.keys;
+    _access_values = access.values;
 
     return Status::OK();
 }
@@ -107,23 +88,13 @@ Status MapColumnIterator::next_batch(size_t* n, Column* dst) {
     if (_access_keys) {
         RETURN_IF_ERROR(_keys->next_batch(&num_to_read, map_column->keys_column_raw_ptr()));
     } else {
-        if (!map_column->keys_column()->is_constant()) {
-            map_column->keys_column_raw_ptr()->append_default(1);
-            map_column->keys_column() = ConstColumn::create(map_column->keys_column(), num_to_read);
-        } else {
-            map_column->keys_column_raw_ptr()->append_default(num_to_read);
-        }
+        append_unread_rows(map_column->keys_column(), num_to_read);
     }
 
     if (_access_values) {
         RETURN_IF_ERROR(_values->next_batch(&num_to_read, map_column->values_column_raw_ptr()));
     } else {
-        if (!map_column->values_column()->is_constant()) {
-            map_column->values_column_raw_ptr()->append_default(1);
-            map_column->values_column() = ConstColumn::create(map_column->values_column(), num_to_read);
-        } else {
-            map_column->values_column_raw_ptr()->append_default(num_to_read);
-        }
+        append_unread_rows(map_column->values_column(), num_to_read);
     }
 
     return Status::OK();
@@ -158,23 +129,13 @@ Status MapColumnIterator::next_batch(const SparseRange<>& range, Column* dst) {
     if (_access_keys) {
         RETURN_IF_ERROR(_keys->next_batch(element_read_range, map_column->keys_column_raw_ptr()));
     } else {
-        if (!map_column->keys_column()->is_constant()) {
-            map_column->keys_column_raw_ptr()->append_default(1);
-            map_column->keys_column() = ConstColumn::create(map_column->keys_column(), read_rows);
-        } else {
-            map_column->keys_column_raw_ptr()->append_default(read_rows);
-        }
+        append_unread_rows(map_column->keys_column(), read_rows);
     }
 
     if (_access_values) {
         RETURN_IF_ERROR(_values->next_batch(element_read_range, map_column->values_column_raw_ptr()));
     } else {
-        if (!map_column->values_column()->is_constant()) {
-            map_column->values_column_raw_ptr()->append_default(1);
-            map_column->values_column() = ConstColumn::create(map_column->values_column(), read_rows);
-        } else {
-            map_column->values_column_raw_ptr()->append_default(read_rows);
-        }
+        append_unread_rows(map_column->values_column(), read_rows);
     }
 
     return Status::OK();
@@ -229,21 +190,11 @@ Status MapColumnIterator::fetch_values_by_rowid(const rowid_t* rowids, size_t si
     }
 
     if (!_access_keys) {
-        if (!map_column->keys_column()->is_constant()) {
-            map_column->keys_column_raw_ptr()->append_default(1);
-            map_column->keys_column() = ConstColumn::create(map_column->keys_column(), offset - start);
-        } else {
-            map_column->keys_column_raw_ptr()->append_default(offset - start);
-        }
+        append_unread_rows(map_column->keys_column(), offset - start);
     }
 
     if (!_access_values) {
-        if (!map_column->values_column()->is_constant()) {
-            map_column->values_column_raw_ptr()->append_default(1);
-            map_column->values_column() = ConstColumn::create(map_column->values_column(), offset - start);
-        } else {
-            map_column->values_column_raw_ptr()->append_default(offset - start);
-        }
+        append_unread_rows(map_column->values_column(), offset - start);
     }
 
     return Status::OK();
@@ -319,13 +270,24 @@ Status MapColumnIterator::get_element_range_vec(const SparseRange<>& range, MapC
 
 StatusOr<std::vector<std::pair<int64_t, int64_t>>> MapColumnIterator::get_io_range_vec(const SparseRange<>& range,
                                                                                        Column* dst) {
+    // `dst` is nullptr when the ranges are collected for IO coalescing; the offsets then go to a scratch column, and
+    // the keys and values iterators get nullptr too.
     MapColumn* map_column = nullptr;
-    if (dst->is_nullable()) {
+    MapColumn::MutablePtr scratch;
+    if (dst == nullptr) {
+        // MapColumn requires nullable keys and values; only the offsets are filled here.
+        scratch = MapColumn::create(NullableColumn::create(UInt8Column::create(), NullColumn::create()),
+                                    NullableColumn::create(UInt8Column::create(), NullColumn::create()),
+                                    UInt32Column::create());
+        map_column = scratch.get();
+    } else if (dst->is_nullable()) {
         auto* nullable_column = down_cast<NullableColumn*>(dst);
         map_column = down_cast<MapColumn*>(nullable_column->data_column_raw_ptr());
     } else {
         map_column = down_cast<MapColumn*>(dst);
     }
+    Column* keys = dst != nullptr ? map_column->keys_column_raw_ptr() : nullptr;
+    Column* values = dst != nullptr ? map_column->values_column_raw_ptr() : nullptr;
 
     std::vector<std::pair<int64_t, int64_t>> res;
     if (_nulls != nullptr) {
@@ -337,11 +299,11 @@ StatusOr<std::vector<std::pair<int64_t, int64_t>>> MapColumnIterator::get_io_ran
     size_t read_rows = 0;
     RETURN_IF_ERROR(get_element_range_vec(range, map_column, false /* seek */, element_read_range, read_rows));
     if (_access_keys) {
-        ASSIGN_OR_RETURN(auto vec, _keys->get_io_range_vec(element_read_range, dst));
+        ASSIGN_OR_RETURN(auto vec, _keys->get_io_range_vec(element_read_range, keys));
         res.insert(res.end(), vec.begin(), vec.end());
     }
     if (_access_values) {
-        ASSIGN_OR_RETURN(auto vec, _values->get_io_range_vec(element_read_range, dst));
+        ASSIGN_OR_RETURN(auto vec, _values->get_io_range_vec(element_read_range, values));
         res.insert(res.end(), vec.begin(), vec.end());
     }
     return res;

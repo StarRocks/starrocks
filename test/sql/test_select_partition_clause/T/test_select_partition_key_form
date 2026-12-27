@@ -1,0 +1,27 @@
+-- name: test_select_partition_key_form
+create database db_${uuid0};
+use db_${uuid0};
+create table t_range (d date not null, k int null) duplicate key(d)
+partition by range (d) (
+    partition p2024_01 values [('2024-01-01'), ('2024-02-01')),
+    partition p2024_02 values [('2024-02-01'), ('2024-03-01'))
+) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+insert into t_range values ('2024-01-15', 1), ('2024-01-20', 2), ('2024-02-15', 3);
+create table t_list (k int null, v int null) duplicate key(k)
+partition by list (k) (partition p1 values in ("1", "2"), partition p2 values in ("3"))
+distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+insert into t_list values (1, 10), (3, 30);
+create table t_plain (k int null) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+insert into t_plain values (1), (2), (3);
+-- the partition-name form selects the partitions
+select count(*) from t_range partition (p2024_01);
+select count(*) from t_list partition (p1);
+select count(*) from t_range where d = '2024-01-15';
+-- PARTITION (column = value) is rejected instead of reading no partition, or every row of an unpartitioned table
+select count(*) from t_range partition (d = '2024-01-15');
+select count(*) from t_range partition (no_such_col = 1);
+select count(*) from t_range partition (d = '1999-01-01');
+select count(*) from t_range partition (k = 'notanint');
+select count(*) from t_list partition (k = 1);
+select count(*) from t_plain partition (k = 1);
+select count(*) from t_plain p join t_list partition (k = 1) l on p.k = l.k;

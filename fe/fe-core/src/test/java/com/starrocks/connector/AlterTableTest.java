@@ -37,6 +37,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 public class AlterTableTest extends TableTestBase {
     private static ConnectContext connectContext;
     private static StarRocksAssert starRocksAssert;
@@ -324,6 +326,35 @@ public class AlterTableTest extends TableTestBase {
         Assertions.assertNotNull(schema.findField("multi_col_a"));
         Assertions.assertNotNull(schema.findField("multi_col_b"));
         Assertions.assertNull(schema.findField("k5"));
+    }
+
+    @Test
+    public void testAddColumnIfNotExistsIsRejected() throws Exception {
+        new MockUp<IcebergHiveCatalog>() {
+            @Mock
+            Database getDB(ConnectContext context, String dbName) {
+                return new Database(1, "db");
+            }
+
+            @Mock
+            org.apache.iceberg.Table getTable(ConnectContext context, String dbName, String tblName) {
+                return mockedNativeTableB;
+            }
+
+            @Mock
+            boolean tableExists(ConnectContext context, String dbName, String tblName) {
+                return true;
+            }
+        };
+
+        // The Iceberg executor adds every column as written, so IF NOT EXISTS must not reach it.
+        for (String clause : List.of("add column if not exists new_col int",
+                "add column if not exists (new_col int, another_col int)")) {
+            String sql = "alter table iceberg_catalog.db.addColumnIfNotExistsTable " + clause;
+            ExceptionChecker.expectThrowsWithMsg(AnalysisException.class,
+                    "ADD COLUMN IF NOT EXISTS is only supported for native tables",
+                    () -> UtFrameUtils.parseStmtWithNewParser(sql, starRocksAssert.getCtx()));
+        }
     }
 
     @Test

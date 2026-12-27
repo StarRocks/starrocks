@@ -36,6 +36,7 @@ import com.starrocks.thrift.TInPredicate;
 import com.starrocks.thrift.TInfoFunc;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
+import com.starrocks.type.CharType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
@@ -56,6 +57,74 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 public class ExprToThriftTest {
+
+    @Test
+    public void testOnlyExplicitBoundedCharCastRequestsTruncation() {
+        SlotRef source = new SlotRef(new SlotDescriptor(new SlotId(0), "n", IntegerType.BIGINT, true));
+        CastExpr assignment = new CastExpr(new CharType(10), source);
+        Assertions.assertFalse(convert(assignment).isSetCast_char_truncate());
+
+        CastExpr explicit = new CastExpr(new CharType(10), source);
+        explicit.setImplicit(false);
+        Assertions.assertTrue(convert(explicit).isCast_char_truncate());
+        Assertions.assertTrue(convert(explicit.clone()).isCast_char_truncate());
+
+        for (Type target : List.of(CharType.CHAR, new VarcharType(10))) {
+            CastExpr cast = new CastExpr(target, source);
+            cast.setImplicit(false);
+            Assertions.assertFalse(convert(cast).isSetCast_char_truncate());
+        }
+    }
+
+    @Test
+    public void testOnlyExplicitDecimalCastThatMayGiveNullChecksPrecision() {
+        Type decimal52 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 5, 2);
+        SlotRef source = new SlotRef(new SlotDescriptor(new SlotId(0), "n", IntegerType.BIGINT, true));
+        CastExpr assignment = new CastExpr(decimal52, source);
+        Assertions.assertFalse(convert(assignment).isSetCast_decimal_check_precision());
+
+        CastExpr explicit = new CastExpr(decimal52, source);
+        explicit.setImplicit(false);
+        Assertions.assertTrue(convert(explicit).isCast_decimal_check_precision());
+
+        // The BE checks the elements of an ARRAY as the outer cast says
+        SlotRef array = new SlotRef(new SlotDescriptor(new SlotId(1), "a", new ArrayType(IntegerType.BIGINT), true));
+        CastExpr explicitArray = new CastExpr(new ArrayType(decimal52), array);
+        explicitArray.setImplicit(false);
+        Assertions.assertTrue(convert(explicitArray).isCast_decimal_check_precision());
+
+        // The planner takes a cast between fully compatible types for one that gives no NULL
+        SlotRef decimal = new SlotRef(new SlotDescriptor(new SlotId(2), "d", decimal52, true));
+        CastExpr widening = new CastExpr(TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL64, 10, 2), decimal);
+        widening.setImplicit(false);
+        Assertions.assertFalse(convert(widening).isSetCast_decimal_check_precision());
+
+        CastExpr toInt = new CastExpr(IntegerType.INT, source);
+        toInt.setImplicit(false);
+        Assertions.assertFalse(convert(toInt).isSetCast_decimal_check_precision());
+
+        // A complex type without a DECIMAL in it has no precision to check
+        SlotRef strings = new SlotRef(new SlotDescriptor(new SlotId(3), "s", new ArrayType(VarcharType.VARCHAR), true));
+        CastExpr toIntArray = new CastExpr(new ArrayType(IntegerType.INT), strings);
+        toIntArray.setImplicit(false);
+        Assertions.assertFalse(convert(toIntArray).isSetCast_decimal_check_precision());
+
+        // A DECIMAL nested deeper is checked
+        SlotRef map = new SlotRef(new SlotDescriptor(new SlotId(4), "m",
+                new MapType(VarcharType.VARCHAR, new ArrayType(VarcharType.VARCHAR)), true));
+        CastExpr toDecimalMap = new CastExpr(new MapType(VarcharType.VARCHAR, new ArrayType(decimal52)), map);
+        toDecimalMap.setImplicit(false);
+        Assertions.assertTrue(convert(toDecimalMap).isCast_decimal_check_precision());
+    }
+
+    @Test
+    public void testLoadSlotConversionPreservesAssignmentSemantics() throws Exception {
+        SlotRef source = new SlotRef(new SlotDescriptor(new SlotId(0), "n", IntegerType.BIGINT, true));
+        // ScanNode.castToSlot uses the same helper for file and stream load destination columns.
+        Expr cast = ExprCastFunction.castTo(source, new CharType(10));
+        Assertions.assertTrue(((CastExpr) cast).isImplicit());
+        Assertions.assertFalse(convert(cast).isSetCast_char_truncate());
+    }
 
     @Test
     public void testDateTruncMonotonicity() {

@@ -12,9 +12,10 @@
     <artifactId>fluss-reader</artifactId>
 
     <properties>
+        <dependency.output.dirname>fluss-reader-lib</dependency.output.dirname>
         <java-extensions.home>${basedir}/../</java-extensions.home>
-        <fluss.version>0.9.1-incubating</fluss.version>
-        <paimon.version>1.3.1</paimon.version>
+        <fluss.version>1.0.0</fluss.version>
+        <paimon.version>2.0.0</paimon.version>
     </properties>
 
     <dependencies>
@@ -84,6 +85,19 @@
             <version>${fluss.version}</version>
         </dependency>
 
+        <!-- The Fluss client reads log segments that Fluss has moved to remote storage itself. -->
+        <dependency>
+            <groupId>org.apache.fluss</groupId>
+            <artifactId>fluss-fs-s3</artifactId>
+            <version>${fluss.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.apache.fluss</groupId>
+            <artifactId>fluss-fs-oss</artifactId>
+            <version>${fluss.version}</version>
+        </dependency>
+
         <dependency>
             <groupId>org.apache.flink</groupId>
             <artifactId>flink-core</artifactId>
@@ -126,6 +140,11 @@
     <build>
         <finalName>starrocks-fluss-reader</finalName>
         <plugins>
+            <!-- empties the copy-dependencies output dir before it is filled, see java-extensions/pom.xml -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-dependency-plugin</artifactId>
@@ -138,7 +157,7 @@
                             <goal>copy-dependencies</goal>
                         </goals>
                         <configuration>
-                            <outputDirectory>${project.build.directory}/fluss-reader-lib</outputDirectory>
+                            <outputDirectory>${project.build.directory}/${dependency.output.dirname}</outputDirectory>
                             <overWriteIfNewer>true</overWriteIfNewer>
                             <includeScope>runtime</includeScope>
                         </configuration>

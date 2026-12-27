@@ -70,6 +70,9 @@ public:
     // Use to filter the data by range distribution key
     std::optional<SeekRange> tablet_range;
 
+    // Independent AND of query ranges and physical tablet ownership.
+    std::optional<SeekRange> task_range;
+
     PredicateTree pred_tree;
     PredicateTree pred_tree_for_zone_map;
     RuntimeFilterPredicates runtime_filter_preds;
@@ -81,8 +84,8 @@ public:
     bool is_primary_keys = false;
     uint64_t tablet_id = 0;
     // Per-segment vector index uid for this segment's .vi path (see SegmentMetadataPB.segment_vector_index_uid);
-    // filled by lake Rowset::read() for vector-indexed segments. -1 = unset (non-lake or no vector
-    // index); the cloud-native ANN read path requires it set.
+    // filled by lake Rowset::read() for vector-indexed segments. -1 (lake::kLegacyVectorIndexUid) = no
+    // recorded uid: a segment written before the uid existed, whose .vi carries the pre-uid name.
     int64_t segment_vector_index_uid = -1;
     // rowset base segment id
     uint32_t rowset_id = 0;
@@ -156,8 +159,6 @@ public:
     bool has_predicate_above_iterator = false;
 
 public:
-    Status convert_to(SegmentReadOptions* dst, const std::vector<LogicalType>& new_types, ObjectPool* obj_pool) const;
-
     // Only used for debugging
     std::string debug_string() const;
 };

@@ -33,6 +33,8 @@ public class HistogramStatisticsUtils {
 
     private static class MatchedConstantsInfo {
         long totalMatchedRows;
+        // rows of string constants outside the MCV, capped at the rows outside the MCV once all are counted
+        long stringTailRows;
         int matchedConstantsCount;
         List<Double> validMatchedConstants;
         Map<String, Long> matchedMcv;
@@ -132,7 +134,7 @@ public class HistogramStatisticsUtils {
                     } else {
                         long estimatedRows = estimateNonHistogramValueCardinality(
                                 columnRefOperator, columnStatistic, constant, histogram);
-                        info.totalMatchedRows += estimatedRows;
+                        addNonHistogramRows(info, estimatedRows, isCharFamily);
 
                         if (estimatedRows > 0) {
                             info.matchedConstantsCount++;
@@ -141,7 +143,7 @@ public class HistogramStatisticsUtils {
                 } else {
                     long estimatedRows = estimateNonHistogramValueCardinality(
                             columnRefOperator, columnStatistic, constant, histogram);
-                    info.totalMatchedRows += estimatedRows;
+                    addNonHistogramRows(info, estimatedRows, isCharFamily);
 
                     if (estimatedRows > 0) {
                         info.matchedConstantsCount++;
@@ -156,7 +158,21 @@ public class HistogramStatisticsUtils {
             }
         }
 
+        if (info.stringTailRows > 0) {
+            // each string outside the MCV gets the average of the rows outside it, so several of them together
+            // can hold no more than those rows
+            long mcvRows = mcv.values().stream().mapToLong(Long::longValue).sum();
+            info.totalMatchedRows += Math.min(info.stringTailRows, Math.max(0, histogram.getTotalRows() - mcvRows));
+        }
         return info;
+    }
+
+    private static void addNonHistogramRows(MatchedConstantsInfo info, long estimatedRows, boolean isCharFamily) {
+        if (isCharFamily) {
+            info.stringTailRows += estimatedRows;
+        } else {
+            info.totalMatchedRows += estimatedRows;
+        }
     }
 
     private static double calculateSelectivity(long totalMatchedRows, long histogramTotalRows, boolean isNotIn) {
@@ -382,8 +398,11 @@ public class HistogramStatisticsUtils {
         double mcvCount = histogram.getMCV().size();
 
         if (columnRefOperator.getType().getPrimitiveType().isCharFamily()) {
-            double avgRowsPerValue = totalRows / ndv;
-            return Math.max(1, Math.round(avgRowsPerValue * HISTOGRAM_UNREPRESENTED_VALUE_COEFFICIENT));
+            // A string histogram has no usable buckets, so every value outside the MCV lands here: share the rows
+            // outside the MCV evenly, as col = 'x' does. Dividing all rows by the NDV counted the MCV rows again.
+            long nonMcvRows = totalRows - mcvRowCount;
+            double nonMcvNdv = Math.max(1.0, ndv - mcvCount);
+            return Math.max(1, Math.round(nonMcvRows / nonMcvNdv));
         } else {
             Optional<Double> constantValueOpt = StatisticUtils.convertStatisticsToDouble(
                     constant.getType(), constant.toString());

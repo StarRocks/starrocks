@@ -1,0 +1,61 @@
+-- name: test_large_in_predicate_position
+CREATE DATABASE test_large_in_predicate_position_${uuid0};
+-- result:
+-- !result
+USE test_large_in_predicate_position_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t1 (k INT, v VARCHAR(16)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 VALUES (1, 'a'), (2, 'b'), (3, 'c');
+-- result:
+-- !result
+SET large_in_predicate_threshold = 2;
+-- result:
+-- !result
+SELECT count(*) FROM t1 WHERE (v IN ('a','b')) IS NULL;
+-- result:
+0
+-- !result
+SELECT count(*) FROM t1 WHERE coalesce(v IN ('a','b'), FALSE);
+-- result:
+2
+-- !result
+SELECT count(*) FROM t1 WHERE CAST(v IN ('a','b') AS INT) = 1;
+-- result:
+2
+-- !result
+SELECT k FROM t1 WHERE CASE WHEN k > 0 THEN v IN ('a','b') ELSE false END ORDER BY k;
+-- result:
+1
+2
+-- !result
+SELECT k FROM t1 WHERE IF(k > 0, v IN ('a','b'), false) ORDER BY k;
+-- result:
+1
+2
+-- !result
+SELECT count(*) FROM t1 WHERE 'z' IN ('a','b');
+-- result:
+0
+-- !result
+SELECT count(*) FROM t1 WHERE 'z' NOT IN ('a','b');
+-- result:
+3
+-- !result
+SELECT count(*) FROM t1 HAVING 'n2' IN ('n2','n3');
+-- result:
+3
+-- !result
+SELECT k FROM t1 WHERE v IN ('a','b') ORDER BY k;
+-- result:
+1
+2
+-- !result
+SET large_in_predicate_threshold = 100000;
+-- result:
+-- !result
+DROP DATABASE test_large_in_predicate_position_${uuid0} FORCE;
+-- result:
+-- !result

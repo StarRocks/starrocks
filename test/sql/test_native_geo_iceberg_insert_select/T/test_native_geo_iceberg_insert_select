@@ -1,0 +1,66 @@
+-- name: test_native_geo_iceberg_insert_select
+shell: python3 sql/test_native_geo_iceberg_insert_select/stage_fixture.py ${storage_cli} "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}"
+function: create_catalog("ice_geo_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/warehouse"})
+CALL ice_geo_${uuid0}.system.register_table("fixtures", "mixed", "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/bootstrap/mixed.metadata.json");
+CALL ice_geo_${uuid0}.system.register_table("fixtures", "defaults", "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/bootstrap/defaults.metadata.json");
+CALL ice_geo_${uuid0}.system.register_table("fixtures", "explicit_g", "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/bootstrap/explicit_g.metadata.json");
+CALL ice_geo_${uuid0}.system.register_table("fixtures", "custom_crs", "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/bootstrap/custom_crs.metadata.json");
+CALL ice_geo_${uuid0}.system.register_table("fixtures", "rollback", "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/bootstrap/rollback.metadata.json");
+SELECT COUNT(*) FROM ice_geo_${uuid0}.fixtures.mixed;
+ALTER TABLE ice_geo_${uuid0}.fixtures.mixed EXECUTE add_files(location="${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/data/mixed", file_format="parquet");
+ALTER TABLE ice_geo_${uuid0}.fixtures.defaults EXECUTE add_files(location="${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/data/defaults", file_format="parquet");
+ALTER TABLE ice_geo_${uuid0}.fixtures.explicit_g EXECUTE add_files(location="${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/data/explicit_g", file_format="parquet");
+ALTER TABLE ice_geo_${uuid0}.fixtures.custom_crs EXECUTE add_files(location="${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/data/custom_crs", file_format="parquet");
+ALTER TABLE ice_geo_${uuid0}.fixtures.rollback EXECUTE add_files(location="${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/data/rollback", file_format="parquet");
+
+CREATE DATABASE olap_geo_${uuid0};
+USE default_catalog.olap_geo_${uuid0};
+CREATE TABLE dst (
+    id BIGINT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('EPSG:3857') NULL,
+    z GEOMETRY('EPSG:03857') NULL, omitted GEOGRAPHY NULL, crs84 GEOMETRY('OGC:CRS84') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+
+function: assert_explain_verbose_contains("INSERT INTO dst SELECT id,g,p,z,all_null,CAST(NULL AS GEOMETRY('OGC:CRS84')) FROM ice_geo_${uuid0}.fixtures.mixed", "IcebergScanNode", "OLAP TABLE SINK")
+INSERT INTO dst SELECT id,g,p,z,all_null,CAST(NULL AS GEOMETRY('OGC:CRS84')) FROM ice_geo_${uuid0}.fixtures.mixed;
+INSERT INTO dst (p,id,g) SELECT p,id+100,g FROM ice_geo_${uuid0}.fixtures.mixed WHERE id IN (1,8,15);
+INSERT INTO dst (id,g) SELECT id+200,g FROM ice_geo_${uuid0}.fixtures.explicit_g;
+INSERT INTO dst (id,crs84) SELECT id+300,p FROM ice_geo_${uuid0}.fixtures.defaults;
+
+[ORDER]SELECT id, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), HEX(ST_AsBinary(z)), HEX(ST_AsBinary(crs84)), omitted IS NULL
+FROM dst ORDER BY id;
+SELECT ST_X(g), ST_Y(g), ST_X(p), ST_Y(p), ST_SRID(p), ST_SRID(z) FROM dst WHERE id=1;
+SELECT ST_SRID(crs84) FROM dst WHERE id=301;
+[ORDER]SELECT column_name,column_type,is_nullable FROM information_schema.columns
+WHERE table_schema=DATABASE() AND table_name='dst' ORDER BY ordinal_position;
+
+function: assert_query_error_contains("INSERT INTO dst (id,p) SELECT id+400,z FROM ice_geo_${uuid0}.fixtures.mixed", "GEOMETRY('EPSG:03857')", "GEOMETRY('EPSG:3857')", "native geo assignments require identical types")
+function: assert_query_error_contains("INSERT INTO dst (id,g) SELECT id+400,p FROM ice_geo_${uuid0}.fixtures.mixed", "native geo assignments require identical types")
+function: assert_query_error_contains("INSERT INTO dst (id,p) SELECT id+400,g FROM ice_geo_${uuid0}.fixtures.mixed", "native geo assignments require identical types")
+SELECT COUNT(*), COUNT(IF(id>=400, 1, NULL)) FROM dst;
+
+CREATE TABLE aux (id BIGINT NOT NULL, g GEOGRAPHY NULL, x DOUBLE NULL,
+    same_crs GEOMETRY('LOCAL:CITY') NULL, other_crs GEOMETRY('LOCAL:OTHER') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+SELECT id FROM ice_geo_${uuid0}.fixtures.custom_crs;
+function: assert_query_error_contains("INSERT INTO aux (id,same_crs) SELECT id,p FROM ice_geo_${uuid0}.fixtures.custom_crs", "Datatype of external table column [p] is not supported")
+function: assert_query_error_contains("INSERT INTO aux (id,other_crs) SELECT id,p FROM ice_geo_${uuid0}.fixtures.custom_crs", "Datatype of external table column [p] is not supported")
+
+SET chunk_size=128;
+SET pipeline_dop=1;
+INSERT INTO aux (id,g,x) SELECT id,g,ST_X(g) FROM ice_geo_${uuid0}.fixtures.rollback WHERE id=1;
+function: assert_query_error_contains("INSERT INTO aux WITH LABEL geo_pr2b_abort_${uuid0} (id,g,x) SELECT id+10000,g,ST_X(g) FROM ice_geo_${uuid0}.fixtures.rollback", "ST_X requires a non-empty POINT GEOGRAPHY")
+[ORDER]SELECT id, HEX(ST_AsBinary(g)), x FROM aux ORDER BY id;
+INSERT INTO aux (id,g,x) SELECT id+1,g,ST_X(g) FROM ice_geo_${uuid0}.fixtures.rollback WHERE id=1;
+[ORDER]SELECT id, HEX(ST_AsBinary(g)), x FROM aux ORDER BY id;
+
+CLEANUP {
+    DROP TABLE IF EXISTS ice_geo_${uuid0}.fixtures.mixed FORCE;
+    DROP TABLE IF EXISTS ice_geo_${uuid0}.fixtures.defaults FORCE;
+    DROP TABLE IF EXISTS ice_geo_${uuid0}.fixtures.explicit_g FORCE;
+    DROP TABLE IF EXISTS ice_geo_${uuid0}.fixtures.custom_crs FORCE;
+    DROP TABLE IF EXISTS ice_geo_${uuid0}.fixtures.rollback FORCE;
+    SET CATALOG default_catalog;
+    DROP DATABASE IF EXISTS default_catalog.olap_geo_${uuid0} FORCE;
+    DROP CATALOG IF EXISTS ice_geo_${uuid0};
+    shell: ${storage_cli} rm -rf ${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/ > /dev/null
+} END CLEANUP

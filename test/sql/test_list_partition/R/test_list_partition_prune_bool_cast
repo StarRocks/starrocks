@@ -1,0 +1,70 @@
+-- name: test_list_partition_prune_bool_cast
+CREATE DATABASE db_list_bool_${uuid0};
+-- result:
+-- !result
+USE db_list_bool_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_auto_${uuid0} (k INT NOT NULL, dt DATE NOT NULL, flag BOOLEAN NOT NULL) DUPLICATE KEY(k) PARTITION BY (dt, flag) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_auto_${uuid0} VALUES (1, '2026-01-01', true), (2, '2026-01-01', false), (3, '2026-01-02', true);
+-- result:
+-- !result
+SELECT k FROM t_auto_${uuid0} WHERE flag = 1 ORDER BY k;
+-- result:
+1
+3
+-- !result
+SELECT k FROM t_auto_${uuid0} WHERE flag = 0 ORDER BY k;
+-- result:
+2
+-- !result
+SELECT k FROM t_auto_${uuid0} WHERE flag IN (1) ORDER BY k;
+-- result:
+1
+3
+-- !result
+SELECT k FROM t_auto_${uuid0} WHERE flag > 0 ORDER BY k;
+-- result:
+1
+3
+-- !result
+SELECT k FROM t_auto_${uuid0} WHERE flag = '1' ORDER BY k;
+-- result:
+1
+3
+-- !result
+SELECT k FROM t_auto_${uuid0} WHERE dt = '2026-01-01' AND flag = 1 ORDER BY k;
+-- result:
+1
+-- !result
+CREATE TABLE t_manual_${uuid0} (k INT NOT NULL, flag BOOLEAN NOT NULL) DUPLICATE KEY(k) PARTITION BY LIST(flag) (PARTITION pt VALUES IN ('true'), PARTITION pf VALUES IN ('false')) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_manual_${uuid0} VALUES (1, true), (2, false), (3, true);
+-- result:
+-- !result
+SELECT k FROM t_manual_${uuid0} WHERE flag = 1 ORDER BY k;
+-- result:
+1
+3
+-- !result
+SELECT k FROM t_manual_${uuid0} WHERE flag = 2 ORDER BY k;
+-- result:
+-- !result
+SELECT k FROM t_manual_${uuid0} WHERE CAST(flag AS VARCHAR) = '1' ORDER BY k;
+-- result:
+1
+3
+-- !result
+SELECT k FROM t_manual_${uuid0} WHERE CAST(flag AS VARCHAR) = '0' ORDER BY k;
+-- result:
+2
+-- !result
+SELECT k FROM t_manual_${uuid0} WHERE CAST(flag AS VARCHAR) = 'TRUE' ORDER BY k;
+-- result:
+-- !result
+DROP DATABASE db_list_bool_${uuid0} FORCE;
+-- result:
+-- !result

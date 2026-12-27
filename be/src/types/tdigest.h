@@ -165,6 +165,7 @@ public:
     Value quantileProcessed(Value q) const;
     Value compression() const;
     void add(Value x);
+    void add_batch(const double* values, size_t count);
     void compress();
     // add a single centroid to the unprocessed vector, processing previously unprocessed sorted if our limit has
     // been reached.
@@ -192,6 +193,8 @@ private:
     Weight weight(int i) const noexcept;
     // append all unprocessed centroids into current unprocessed vector
     void mergeUnprocessed(const std::vector<const TDigest*>& tdigests);
+    // append the unprocessed centroids of a single tdigest
+    void appendUnprocessed(const TDigest& other);
     // merge all processed centroids together into a single sorted vector
     void mergeProcessed(const std::vector<const TDigest*>& tdigests);
     void processIfNecessary();

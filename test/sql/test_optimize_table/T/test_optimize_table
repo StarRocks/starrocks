@@ -285,6 +285,48 @@ CLEANUP {
     admin set frontend config ('enable_online_optimize_table'='false');
 } END CLEANUP
 
+-- name: test_online_optimize_table_stream_load_filtered_rows @sequential @native @slow
+-- A stream load that runs while a partition is rewritten writes each row twice, to the partition and to the one that
+-- replaces it, and the rows it filters must reach neither. Whether a load lands in that window depends on timing, so
+-- this case is a smoke check; the BE unit tests of OlapTableSink cover the double write itself.
+admin set frontend config ('enable_online_optimize_table'='true');
+create database db_${uuid0};
+use db_${uuid0};
+create table t(k int, k1 date, v int not null, c char(4)) PARTITION BY RANGE(`k1`)
+(
+    PARTITION `p202006` VALUES LESS THAN ("2020-07-01"),
+    PARTITION `p202007` VALUES LESS THAN ("2020-08-01"),
+    PARTITION `p202008` VALUES LESS THAN ("2020-09-01")
+) distributed by hash(k) buckets 10;
+insert into t values(1, '2020-06-01', 1, 'a'),(2, '2020-07-01', 2, 'b'),(3, '2020-08-01', 3, 'c');
+alter table t distributed by hash(k);
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 11, "k1": "2020-06-01", "v": 11, "c": "a"}, {"k": 12, "k1": "2020-07-01", "v": 12, "c": "bb"}, {"k": 13, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+select sleep(1);
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 21, "k1": "2020-06-01", "v": 21, "c": "a"}, {"k": 22, "k1": "2020-07-01", "v": 22, "c": "bb"}, {"k": 23, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+select sleep(1);
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 31, "k1": "2020-06-01", "v": 31, "c": "a"}, {"k": 32, "k1": "2020-07-01", "v": 32, "c": "bb"}, {"k": 33, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+select sleep(1);
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 41, "k1": "2020-06-01", "v": 41, "c": "a"}, {"k": 42, "k1": "2020-07-01", "v": 42, "c": "bb"}, {"k": 43, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+select sleep(1);
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 51, "k1": "2020-06-01", "v": 51, "c": "a"}, {"k": 52, "k1": "2020-07-01", "v": 52, "c": "bb"}, {"k": 53, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+select sleep(1);
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 61, "k1": "2020-06-01", "v": 61, "c": "a"}, {"k": 62, "k1": "2020-07-01", "v": 62, "c": "bb"}, {"k": 63, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+select sleep(1);
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 71, "k1": "2020-06-01", "v": 71, "c": "a"}, {"k": 72, "k1": "2020-07-01", "v": 72, "c": "bb"}, {"k": 73, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+select sleep(1);
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 81, "k1": "2020-06-01", "v": 81, "c": "a"}, {"k": 82, "k1": "2020-07-01", "v": 82, "c": "bb"}, {"k": 83, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+select sleep(1);
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 91, "k1": "2020-06-01", "v": 91, "c": "a"}, {"k": 92, "k1": "2020-07-01", "v": 92, "c": "bb"}, {"k": 93, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+select sleep(1);
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 101, "k1": "2020-06-01", "v": 101, "c": "a"}, {"k": 102, "k1": "2020-07-01", "v": 102, "c": "bb"}, {"k": 103, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+select sleep(1);
+function: wait_optimize_table_finish()
+select count(*) from t where k >= 10 and k % 10 = 3;
+select k, k1, v, c from t order by k;
+CLEANUP {
+    admin set frontend config ('enable_online_optimize_table'='false');
+} END CLEANUP
+
 -- name: test_optimize_table_with_special_characters @sequential @native
 admin set frontend config ('enable_online_optimize_table'='true');
 create table `t#t`(k int) distributed by hash(k) buckets 10;

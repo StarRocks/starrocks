@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "CREATE STORAGE VOLUME は、リモートストレージシステム用のストレージボリュームを作成します。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # CREATE STORAGE VOLUME
@@ -14,6 +15,8 @@ description: "CREATE STORAGE VOLUME は、リモートストレージシステ�
 > **注意**
 >
 > SYSTEM レベルで CREATE STORAGE VOLUME 権限を持つユーザーのみがこの操作を実行できます。
+>
+> 共有データモードでは、FE 設定項目 `enable_storage_volume_access_check` が有効な場合（デフォルトで有効）、StarRocks は `CREATE STORAGE VOLUME` の実行時に各 `LOCATION` に対してストレージのアクセス可能性チェックを実行します。このチェックが有効で、認証情報、エンドポイント、またはネットワークアクセスが無効な場合、ステートメントは即座に失敗します。チェックでは各 `LOCATION` に一時ファイルを書き込んでから削除するため、認証情報でオブジェクトを書き込めても削除できない場合もステートメントは失敗します。`enable_storage_volume_access_check` を無効にすると、このチェックをオフにできます。
 
 ## 構文
 

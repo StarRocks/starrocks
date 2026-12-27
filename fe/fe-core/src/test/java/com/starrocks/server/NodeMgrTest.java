@@ -16,19 +16,30 @@ package com.starrocks.server;
 
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
+import com.starrocks.common.util.NetUtils;
 import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.ha.HAProtocol;
 import com.starrocks.leader.CheckpointController;
+import com.starrocks.leader.MetaHelper;
+import com.starrocks.persist.ImageFormatVersion;
 import com.starrocks.system.Frontend;
 import com.starrocks.system.FrontendHbResponse;
+import com.starrocks.utframe.MockImageSource;
 import com.starrocks.utframe.UtFrameUtils;
+import org.apache.commons.io.FileUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.io.File;
+import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -69,6 +80,30 @@ public class NodeMgrTest {
         Assertions.assertTrue(nodeMgr.checkFeExistByRPCPort("10.0.0.3", 9020));
         Assertions.assertFalse(nodeMgr.checkFeExistByRPCPort("10.0.0.3", 9030));
         Assertions.assertFalse(nodeMgr.checkFeExistByRPCPort("10.0.0.2", 9020));
+    }
+
+    // An FE given by the host it was added with is that FE, e.g. for ALTER SYSTEM MODIFY FRONTEND HOST, even when
+    // another FE's hostname still resolves to the IP this one has now.
+    @Test
+    public void testGetFeByHostPrefersRegisteredHost() throws UnknownHostException {
+        NodeMgr nodeMgr = new NodeMgr();
+        nodeMgr.replayAddFrontend(new Frontend(FrontendNodeType.FOLLOWER, "fe-a", "fe-a.starrocks.invalid", 9010));
+        nodeMgr.replayAddFrontend(new Frontend(FrontendNodeType.FOLLOWER, "fe-b", "fe-b.starrocks.invalid", 9010));
+
+        try (MockedStatic<NetUtils> netUtils = Mockito.mockStatic(NetUtils.class)) {
+            netUtils.when(() -> NetUtils.isSameIP(Mockito.anyString(), Mockito.anyString())).thenCallRealMethod();
+            netUtils.when(() -> NetUtils.getIpAndFqdnByHost("fe-a.starrocks.invalid"))
+                    .thenReturn(new Pair<>("10.0.0.7", "fe-a.starrocks.invalid"));
+            netUtils.when(() -> NetUtils.getIpAndFqdnByHost("fe-b.starrocks.invalid"))
+                    .thenReturn(new Pair<>("10.0.0.7", "fe-b.starrocks.invalid"));
+            Assertions.assertEquals("fe-a", nodeMgr.getFeByHost("fe-a.starrocks.invalid").getNodeName());
+            Assertions.assertEquals("fe-b", nodeMgr.getFeByHost("fe-b.starrocks.invalid").getNodeName());
+
+            // an FE given by its registered host exists even while DNS cannot resolve it
+            netUtils.when(() -> NetUtils.getIpAndFqdnByHost(Mockito.anyString())).thenThrow(new UnknownHostException());
+            Assertions.assertTrue(nodeMgr.checkFeExistByIpOrFqdn("fe-a.starrocks.invalid"));
+            Assertions.assertEquals("fe-b", nodeMgr.getFeByHost("fe-b.starrocks.invalid").getNodeName());
+        }
     }
 
     @Test
@@ -144,6 +179,45 @@ public class NodeMgrTest {
         // "journaled=true" means the record was already written and applied when the call was made
         Assertions.assertEquals(
                 List.of("removeElectableNode(journaled=true)", "removeUnstableNode(journaled=true)"), calls);
+    }
+
+    /**
+     * A new FE takes its first image from its helper. That download is checked like the others: a damaged
+     * image is refused, so the FE does not start from it, and a good one is stored.
+     */
+    @Test
+    public void testNewImageOnStartupIsCheckedAgainstItsChecksum() throws Exception {
+        String savedMetaDir = Config.meta_dir;
+        int savedHttpPort = Config.http_port;
+        String metaDir = "meta_dir_test_" + UUID.randomUUID();
+        Config.meta_dir = metaDir;
+        File imageDir = new File(MetaHelper.getImageFileDir(true));
+        Assertions.assertTrue(imageDir.mkdirs());
+        Method getNewImageOnStartup =
+                NodeMgr.class.getDeclaredMethod("getNewImageOnStartup", Pair.class, String.class);
+        getNewImageOnStartup.setAccessible(true);
+        byte[] image = MockImageSource.imageBytes();
+        try {
+            NodeMgr nodeMgr = new NodeMgr();
+            try (MockImageSource helper = new MockImageSource(MockImageSource.damaged(image),
+                    MockImageSource.checksum(image), 100, ImageFormatVersion.v2)) {
+                Config.http_port = helper.port();
+                InvocationTargetException e = assertThrows(InvocationTargetException.class,
+                        () -> getNewImageOnStartup.invoke(nodeMgr, Pair.create(helper.host(), 9010), ""));
+                Assertions.assertInstanceOf(IOException.class, e.getCause());
+                Assertions.assertFalse(new File(imageDir, "image.100").exists());
+            }
+            try (MockImageSource helper = new MockImageSource(image, MockImageSource.checksum(image), 100,
+                    ImageFormatVersion.v2)) {
+                Config.http_port = helper.port();
+                getNewImageOnStartup.invoke(nodeMgr, Pair.create(helper.host(), 9010), "");
+                Assertions.assertArrayEquals(image, Files.readAllBytes(new File(imageDir, "image.100").toPath()));
+            }
+        } finally {
+            Config.meta_dir = savedMetaDir;
+            Config.http_port = savedHttpPort;
+            FileUtils.deleteQuietly(new File(metaDir));
+        }
     }
 
     private static class RecordingHAProtocol implements HAProtocol {

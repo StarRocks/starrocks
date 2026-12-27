@@ -112,6 +112,8 @@ public abstract class LoadJob extends AbstractTxnStateChangeCallback
     public static final String DPP_ABNORMAL_ALL = "dpp.abnorm.ALL";
     public static final String UNSELECTED_ROWS = "unselected.rows";
     public static final String LOADED_BYTES = "loaded.bytes";
+    // bytes a load received through stream load pipes; only reported by a load that reads them
+    public static final String RECEIVED_BYTES = "received.bytes";
 
     private static final int TASK_SUBMIT_RETRY_NUM = 2;
 
@@ -434,6 +436,11 @@ public abstract class LoadJob extends AbstractTxnStateChangeCallback
      * @return
      */
     public abstract Set<String> getTableNames(boolean noThrow) throws MetaNotFoundException;
+
+    /**
+     * Ids of the tables this job loads into, whether or not they still exist.
+     */
+    public abstract Set<Long> getTableIds();
 
     protected abstract List<TabletCommitInfo> getTabletCommitInfos();
 
@@ -888,6 +895,10 @@ public abstract class LoadJob extends AbstractTxnStateChangeCallback
      */
     public void unprotectUpdateFailMsg(FailMsg failMsg) {
         this.failMsg = failMsg;
+    }
+
+    public FailMsg getFailMsg() {
+        return failMsg;
     }
 
     public List<Comparable> getShowInfo() throws DdlException {

@@ -1,0 +1,10 @@
+-- name: test_nullif_shared_lhs
+create table t (a int not null, b int null) duplicate key(a)
+distributed by hash(a) buckets 1 properties("replication_num"="1");
+insert into t select generate_series, null from table(generate_series(1, 30000));
+-- With b all null, nullif(a, b) is a. The project outputs a and nullif(a, b), and the filter above it changes the
+-- projected chunk in place, so the two must not share one column.
+select count(*), sum(a), sum(n) from (select a, nullif(a, b) n from t) s where s.n % 3 = 0;
+select count(*), sum(a), sum(n) from (
+    select a, n, row_number() over (partition by a order by a) rn from (select a, nullif(a, b) n from t) x
+) y where rn = 1 and n % 3 = 0;

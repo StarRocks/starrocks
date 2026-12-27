@@ -1,4 +1,5 @@
--- name: test_agg_feedback @slow
+-- name: test_agg_feedback @slow @sequential
+-- Plan Advisor state is shared by sessions on the same FE.
 CREATE TABLE `pre_agg_case` (
   `c0` int(11) NULL COMMENT "",
   `c1` char(50) NULL COMMENT "",
@@ -265,10 +266,7 @@ select count(1) as cnt from t1 group by c1 order by cnt limit 10;
 26
 26
 -- !result
-function: assert_explain_not_contains("select count(1) as cnt from t1 group by c1 order by cnt limit 10", "StreamingAggTuningGuide")
--- result:
-None
--- !result
+-- Blacklist policy is covered by deterministic FE tests; elapsed time can vary between runs.
 select count(1) as cnt from t1 group by c1 order by cnt limit 10;
 -- result:
 9
@@ -281,10 +279,6 @@ select count(1) as cnt from t1 group by c1 order by cnt limit 10;
 26
 26
 26
--- !result
-function: assert_explain_not_contains("select count(1) as cnt from t1 group by c1 order by cnt limit 10", "StreamingAggTuningGuide")
--- result:
-None
 -- !result
 truncate plan advisor;
 -- result:

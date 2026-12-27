@@ -15,6 +15,7 @@
 #pragma once
 
 #include <atomic>
+#include <mutex>
 #include <utility>
 
 #include "base/time/time.h"
@@ -58,13 +59,23 @@ public:
     const workgroup::WorkGroupPtr& workgroup() const { return _workgroup; }
 
     Status final_status() const {
-        auto* status = _final_status.load();
-        return status == nullptr ? Status::OK() : *status;
+        return _has_final_status.load(std::memory_order_acquire) ? _final_status : Status::OK();
     }
 
     int64_t last_report_exec_state_ns() const { return _last_report_exec_state_ns.load(); }
 
 private:
+    const Status* try_publish_final_status(const Status& status) {
+        const Status* published_status = nullptr;
+        // A competing setter (including finish()) waits for the winning status to be published.
+        std::call_once(_final_status_once, [&] {
+            _final_status = status;
+            _has_final_status.store(true, std::memory_order_release);
+            published_status = &_final_status;
+        });
+        return published_status;
+    }
+
     TUniqueId _fragment_instance_id;
     RuntimeFilterHub _runtime_filter_hub;
     bool _enable_cache = false;
@@ -73,8 +84,9 @@ private:
     PredicateTreeParams _pred_tree_params;
     workgroup::WorkGroupPtr _workgroup = nullptr;
     std::atomic<int64_t> _last_report_exec_state_ns = MonotonicNanos();
-    std::atomic<Status*> _final_status = nullptr;
-    Status _s_status;
+    std::once_flag _final_status_once;
+    std::atomic<bool> _has_final_status = false;
+    Status _final_status;
 };
 
 } // namespace starrocks::pipeline

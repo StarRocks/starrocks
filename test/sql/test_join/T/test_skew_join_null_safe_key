@@ -1,0 +1,17 @@
+-- name: test_skew_join_null_safe_key
+-- The skew join rewrite salted a null-safe (<=>) key like a plain =: a NULL key got a random salt on the skew side and
+-- 0 on the other side, so NULL-keyed rows that must match were lost. A null-safe key is not salted now.
+CREATE DATABASE test_skew_join_null_safe_key_${uuid0};
+USE test_skew_join_null_safe_key_${uuid0};
+CREATE TABLE t_fact (fact_id INT NOT NULL, dim_id INT NULL, ts DATETIME NULL) DUPLICATE KEY(fact_id) DISTRIBUTED BY HASH(fact_id) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_fact SELECT generate_series, CASE WHEN generate_series % 2 = 0 THEN NULL ELSE generate_series % 5 END, CASE WHEN generate_series = 1 THEN NULL ELSE '2024-01-01 00:00:00' END FROM TABLE(generate_series(1, 100));
+CREATE TABLE t_dim (dim_id INT NULL, name VARCHAR(16)) DUPLICATE KEY(dim_id) DISTRIBUTED BY HASH(dim_id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_dim VALUES (NULL, 'none'), (1, 'one'), (3, 'three');
+SELECT count(*), count(d.name), sum(f.dim_id IS NULL) FROM t_fact f JOIN [skew|f.dim_id(1, NULL)] t_dim d ON f.dim_id <=> d.dim_id;
+SELECT count(*), sum(d.name = 'none') FROM t_fact f LEFT JOIN [skew|f.dim_id(1)] t_dim d ON f.dim_id <=> d.dim_id;
+SELECT count(*), sum(f.dim_id IS NULL) FROM t_fact f JOIN [skew|f.dim_id(1, NULL)] t_dim d ON f.dim_id = d.dim_id;
+SET enable_stats_to_optimize_skew_join = true;
+SELECT count(*), min(c), max(c) FROM (SELECT SUM(DISTINCT fact_id) OVER (ORDER BY dim_id NOT IN (SELECT ts FROM t_fact) DESC NULLS FIRST) AS c FROM t_fact) x;
+SET enable_stats_to_optimize_skew_join = false;
+SELECT count(*), min(c), max(c) FROM (SELECT SUM(DISTINCT fact_id) OVER (ORDER BY dim_id NOT IN (SELECT ts FROM t_fact) DESC NULLS FIRST) AS c FROM t_fact) x;
+DROP DATABASE test_skew_join_null_safe_key_${uuid0} FORCE;

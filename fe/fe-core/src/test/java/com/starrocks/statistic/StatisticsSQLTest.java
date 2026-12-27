@@ -23,6 +23,7 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
+import com.starrocks.connector.hive.MockedHiveMetadata;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
@@ -46,25 +47,19 @@ import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.io.File;
-import java.io.IOException;
 import java.util.List;
 import java.util.stream.Collectors;
 
 public class StatisticsSQLTest extends PlanTestBase {
     private static long t0StatsTableId = 0;
 
-    @TempDir
-    public static File temp;
-
     @BeforeAll
     public static void beforeClass() throws Exception {
 
         PlanTestBase.beforeClass();
         GlobalStateMgr globalStateMgr = connectContext.getGlobalStateMgr();
-        ConnectorPlanTestBase.mockAllCatalogs(connectContext, newFolder(temp, "junit").toURI().toString());
+        ConnectorPlanTestBase.mockCatalog(connectContext, MockedHiveMetadata.MOCKED_HIVE_CATALOG_NAME);
 
         StatisticsMetaManager m = new StatisticsMetaManager();
         m.createStatisticsTablesForTest();
@@ -456,6 +451,53 @@ public class StatisticsSQLTest extends PlanTestBase {
     }
 
     @Test
+    public void testExternalQueryReportsItsOwnCoverage() {
+        // The read path sizes and scales the aggregate from these two, so they have to be part of the
+        // same aggregate over the same rows as everything else - not fetched separately.
+        String sql = StatisticSQLBuilder.buildQueryExternalFullStatisticsSQL("a", Lists.newArrayList("col1"),
+                Lists.newArrayList(IntegerType.INT));
+        assertContains(sql, "cast(count(distinct partition_name) as bigint)");
+        assertContains(sql, "cast(sum(hll_cardinality(ndv)) as bigint)");
+        // The version tells the backend which result shape to serialize; it must move with the shape.
+        assertContains(sql, "cast(" + StatsConstants.STATISTIC_EXTERNAL_QUERY_V4_VERSION + " as INT)");
+    }
+
+    @Test
+    public void testExternalQueryReportsTheGrowthSubsets() {
+        // Two nested subsets picked by a hash of the partition name, each with its merged distinct count and
+        // its partition count, inside the same aggregate over the deduplicated rows - no further window.
+        String sql = StatisticSQLBuilder.buildQueryExternalFullStatisticsSQL("a", Lists.newArrayList("col1"),
+                Lists.newArrayList(IntegerType.INT));
+        String subset = "abs(cast(murmur_hash3_32(partition_name) as bigint)) % 3";
+        assertContains(sql, "hll_union_agg(if(" + subset + " < 1, ndv, NULL)),"
+                + " hll_union_agg(if(" + subset + " < 2, ndv, NULL)),"
+                + " cast(sum(if(" + subset + " < 1, 1, 0)) as bigint),"
+                + " cast(sum(if(" + subset + " < 2, 1, 0)) as bigint)");
+        assertContains(sql, ") dedup_t WHERE rn = 1 GROUP BY column_name");
+        Assertions.assertEquals(1, StringUtils.countMatches(sql, "over ("), sql);
+    }
+
+    @Test
+    public void testTheCoverageOnlyResultShapeIsStillAvailable() {
+        String sql = StatisticSQLBuilder.buildQueryExternalFullStatisticsSQL("a", Lists.newArrayList("col1"),
+                Lists.newArrayList(IntegerType.INT), StatsConstants.STATISTIC_EXTERNAL_QUERY_V3_VERSION);
+        assertContains(sql, "cast(" + StatsConstants.STATISTIC_EXTERNAL_QUERY_V3_VERSION + " as INT)");
+        assertContains(sql, "cast(count(distinct partition_name) as bigint)");
+        Assertions.assertFalse(sql.contains("murmur_hash3_32"), sql);
+    }
+
+    @Test
+    public void testTheOlderResultShapeIsStillAvailable() {
+        // A backend that cannot serialize the coverage counts is asked the old way instead, so a rolling
+        // upgrade costs the sharper estimate for a few minutes rather than the statistics themselves.
+        String sql = StatisticSQLBuilder.buildQueryExternalFullStatisticsSQL("a", Lists.newArrayList("col1"),
+                Lists.newArrayList(IntegerType.INT), StatsConstants.STATISTIC_EXTERNAL_QUERY_V2_VERSION);
+        assertContains(sql, "cast(" + StatsConstants.STATISTIC_EXTERNAL_QUERY_V2_VERSION + " as INT)");
+        Assertions.assertFalse(sql.contains("count(distinct partition_name)"), sql);
+        Assertions.assertFalse(sql.contains("hll_cardinality"), sql);
+    }
+
+    @Test
     public void testExternalTableCollectionStatsType() {
         String sql = StatisticSQLBuilder.buildQueryExternalFullStatisticsSQL("a", Lists.newArrayList("col1", "col2"),
                 Lists.newArrayList(ArrayType.ARRAY_INT, new MapType(IntegerType.INT, StringType.STRING)));
@@ -475,14 +517,5 @@ public class StatisticsSQLTest extends PlanTestBase {
                 "`struct_a.c3.d3`.`struct_d.f4`.`struct_e`");
         assertContains(StatisticUtils.quoting(t0, "struct_a.c3.d3.struct_d.f4.struct_g.h"),
                 "`struct_a.c3.d3`.`struct_d.f4`.`struct_g.h`");
-    }
-
-    private static File newFolder(File root, String... subDirs) throws IOException {
-        String subFolder = String.join("/", subDirs);
-        File result = new File(root, subFolder);
-        if (!result.mkdirs()) {
-            throw new IOException("Couldn't create folders " + root);
-        }
-        return result;
     }
 }

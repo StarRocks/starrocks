@@ -153,7 +153,7 @@ public final class MVPCTRefreshListPartitioner extends MVPCTRefreshPartitioner {
         final DistributionDesc distributionDesc = MvUtils.getDistributionDesc(mv);
         final PCellSortedSet adds = partitionDiff.getAdds();
         // filter by partition ttl
-        filterPartitionsByTTL(adds, true);
+        filterAddsByRetention(partitionDiff, adds);
         // add partitions for mv
         addListPartitions(db, mv, adds, partitionProperties, distributionDesc);
         logger.info("The process of synchronizing materialized view [{}] add partitions list [{}]",
@@ -197,6 +197,11 @@ public final class MVPCTRefreshListPartitioner extends MVPCTRefreshPartitioner {
         if (mvRefreshParams.isForce() || needsRefreshBasedOnNonRefTables(snapshotBaseTables)) {
             if (mvRefreshParams.isCompleteRefresh()) {
                 // if non-partition table changed, should refresh all partitions of materialized view
+                return mvListPartitionNames;
+            } else if (isAutoRefresh) {
+                // A batch after the first one of an automatic refresh carries partition values, so it is not a
+                // complete refresh, but it still has to refresh its partitions for the non-ref change: their ref
+                // table partitions did not change. See the same branch in MVPCTRefreshRangePartitioner.
                 return mvListPartitionNames;
             } else {
                 // If the user specifies the start and end ranges, and the non-partitioned table still changes,

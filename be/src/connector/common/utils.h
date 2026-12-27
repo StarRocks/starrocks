@@ -62,24 +62,35 @@ StatusOr<std::string> build_canonical_file_suffix(const std::string& format, TCo
 // Location provider provides file location for every output file. The name format depends on if the write is partitioned or not.
 class LocationProvider {
 public:
-    // file_name_prefix = {query_id}_{be_number}_{driver_id}
-    // or {query_id}_{be_number}_{writer_tag}_{driver_id} when writer_tag is non-empty
+    // file_name_stem = {query_id}_{be_number}_{driver_id}_
+    // or {query_id}_{be_number}_{writer_tag}_{driver_id}_ when writer_tag is non-empty
     LocationProvider(const std::string& base_path, const std::string& query_id, int be_number, int driver_id,
                      std::string file_suffix, std::string writer_tag = "")
-            : _base_path(PathUtils::remove_trailing_slash(base_path)),
-              _file_name_prefix(writer_tag.empty()
-                                        ? fmt::format("{}_{}_{}", query_id, be_number, driver_id)
-                                        : fmt::format("{}_{}_{}_{}", query_id, be_number, writer_tag, driver_id)),
-              _file_name_suffix(std::move(file_suffix)) {}
+            : LocationProvider(base_path,
+                               writer_tag.empty()
+                                       ? fmt::format("{}_{}_{}_", query_id, be_number, driver_id)
+                                       : fmt::format("{}_{}_{}_{}_", query_id, be_number, writer_tag, driver_id),
+                               std::move(file_suffix)) {}
 
-    // location = base_path/partition/{query_id}_{be_number}_{driver_id}_index.file_suffix
+    // Names the files after a prefix chosen by the user instead of the query id:
+    // file_name_stem = {user_prefix} when this provider is the only writer under base_path,
+    // and {user_prefix}{be_number}_{driver_id}_ otherwise.
+    static LocationProvider with_user_prefix(const std::string& base_path, const std::string& user_prefix,
+                                             bool single_writer, int be_number, int driver_id,
+                                             std::string file_suffix) {
+        return LocationProvider(
+                base_path, single_writer ? user_prefix : fmt::format("{}{}_{}_", user_prefix, be_number, driver_id),
+                std::move(file_suffix));
+    }
+
+    // location = base_path/partition/{file_name_stem}{index}.file_suffix
     std::string get(const std::string& partition) {
-        return fmt::format("{}/{}/{}_{}.{}", _base_path, PathUtils::remove_trailing_slash(partition), _file_name_prefix,
+        return fmt::format("{}/{}/{}{}.{}", _base_path, PathUtils::remove_trailing_slash(partition), _file_name_stem,
                            _partition2index[partition]++, _file_name_suffix);
     }
 
-    // location = base_path/{query_id}_{be_number}_{driver_id}_index.file_suffix
-    std::string get() { return fmt::format("{}/{}_{}.{}", _base_path, _file_name_prefix, _index++, _file_name_suffix); }
+    // location = base_path/{file_name_stem}{index}.file_suffix
+    std::string get() { return fmt::format("{}/{}{}.{}", _base_path, _file_name_stem, _index++, _file_name_suffix); }
 
     std::string root_location(const std::string& partition) {
         return fmt::format("{}/{}", _base_path, PathUtils::remove_trailing_slash(partition));
@@ -88,8 +99,14 @@ public:
     std::string root_location() { return fmt::format("{}", PathUtils::remove_trailing_slash(_base_path)); }
 
 private:
+    // file_name_stem is the part of every file name before its index
+    LocationProvider(const std::string& base_path, std::string file_name_stem, std::string file_suffix)
+            : _base_path(PathUtils::remove_trailing_slash(base_path)),
+              _file_name_stem(std::move(file_name_stem)),
+              _file_name_suffix(std::move(file_suffix)) {}
+
     const std::string _base_path;
-    const std::string _file_name_prefix;
+    const std::string _file_name_stem;
     const std::string _file_name_suffix;
     int _index = 0;
     std::map<std::string, int> _partition2index;

@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "自 v3.4.0 起，StarRocks 支持创建 Python UDF，目前仅支持标量 UDF。"
 sidebar_position: 0.91
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Experimental from '../../_assets/commonMarkdown/_experimental.mdx'
@@ -24,6 +25,8 @@ import Experimental from '../../_assets/commonMarkdown/_experimental.mdx'
 - 在 StarRocks 中通过在 FE 配置文件 **fe/conf/fe.conf** 中设置 `enable_udf` 为 `true` 来启用 UDF，然后重启 FE 节点以使配置生效。更多信息请参见 [FE configuration - enable_udf](../../administration/configuration/FE_parameters/FE_parameters.md#enable_udf)。
 - Python UDF 需要以下包： pyarrow
 - 使用环境变量在 BE 实例中设置 Python 解释器环境的位置。添加变量项 `python_envs` 并将其设置为 Python 解释器安装的位置，例如 `/opt/Python-3.8/`。
+
+可选（自 v4.2.1 起）：通过 BE 配置项 `python_worker_max_per_driver`（默认值：`3`）设置单个 Pipeline Driver 最多使用的本地 Python worker 进程数。每个 worker 独立运行 Python，因此调大该值可以让同一个 Driver 的更多 UDF 调用并行执行（例如 UDF 在 Scan 中求值时），代价是 worker 进程更多。修改该配置无需重启 BE。
 
 ## 开发和使用 Python UDF
 
@@ -53,6 +56,7 @@ RETURNS return_type
 | symbol    | 是       | UDF 所属的 Python 项目的类名。此参数的值格式为 `<package_name>.<class_name>`。 |
 | input     | 否       | 输入类型。有效值：`scalar`（默认）和 `arrow`（矢量化输入）。         |
 | file      | 否       | 可从中下载包含 UDF 代码的 Python 包文件的 HTTP URL。此参数的值格式为 `http://<http_server_ip>:<http_server_port>/<python_package_name>`。注意包名必须以 `.py.zip` 结尾。默认值：`inline`，表示创建内联 UDF。 |
+| strict        | 否           | 设为 `true` 时，任一参数为 NULL 的行直接返回 NULL，不调用函数，因此函数不会收到 NULL（即 SQL 标准中的 `RETURNS NULL ON NULL INPUT`）。默认值：`false`，每一行都会调用函数，NULL 参数照常传给函数。只有标量 UDF 支持设为 `true`。 |
 | service_url | 否     | 运行 UDF 的外部 Arrow Flight worker 服务的 URL，例如 `grpc+tcp://<host>:<port>`。设置后，BE 将连接该 worker 服务，而不是在本地启动 Python worker，此时需由您自行运行和隔离该 worker 服务。不设置（默认）则使用内置的本地 worker。参见[使用外部 worker 服务](#使用外部-worker-服务)。 |
 
 ### 使用 Python 创建内联标量输入 UDF

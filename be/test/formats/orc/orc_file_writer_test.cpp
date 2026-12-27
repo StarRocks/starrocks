@@ -35,6 +35,7 @@
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "testutil/column_test_helper.h"
+#include "testutil/type_test_helper.h"
 
 namespace starrocks::formats {
 
@@ -210,6 +211,30 @@ TEST_F(OrcFileWriterTest, TestWriteIntergersNotNull) {
     ASSERT_OK(_read_chunk(read_chunk, column_names, type_descs, false));
     // verify correctness
     assert_equal_chunk(chunk.get(), read_chunk.get());
+}
+
+// TINYINT min/max must be signed even where plain char is unsigned (aarch64).
+TEST_F(OrcFileWriterTest, TestWriteTinyintStatistics) {
+    std::vector<TypeDescriptor> type_descs{TYPE_TINYINT_DESC};
+    auto column_names = _make_type_names(type_descs);
+    auto column_evaluators = ColumnSlotIdEvaluator::from_types(type_descs);
+    auto writer = std::make_unique<formats::ORCFileWriter>(_file_path, std::move(_orc_stream), column_names, type_descs,
+                                                           std::move(column_evaluators),
+                                                           TCompressionType::NO_COMPRESSION, _write_options, []() {});
+    ASSERT_OK(writer->init());
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_column<int8_t>({5, -1, INT8_MIN, -99}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto reader = orc::createReader(orc::readLocalFile(_file_path), orc::ReaderOptions());
+    auto file_stats = reader->getColumnStatistics(1);
+    auto* int_stats = dynamic_cast<const orc::IntegerColumnStatistics*>(file_stats.get());
+    ASSERT_NE(int_stats, nullptr);
+    EXPECT_EQ(INT8_MIN, int_stats->getMinimum());
+    EXPECT_EQ(5, int_stats->getMaximum());
+    EXPECT_EQ(5 - 1 + INT8_MIN - 99, int_stats->getSum());
 }
 
 TEST_F(OrcFileWriterTest, TestWriteFloat) {
@@ -810,7 +835,7 @@ TEST_F(OrcFileWriterTest, TestWriteArrayNotNull) {
 TEST_F(OrcFileWriterTest, TestWriteNestedArray) {
     std::vector<TypeDescriptor> type_descs;
     auto type_int_array_array = TypeDescriptor::from_logical_type(TYPE_ARRAY);
-    type_int_array_array.children.push_back(TYPE_INT_ARRAY_DESC);
+    type_int_array_array.children.push_back(TYPE_ARRAY_INT_DESC);
     type_descs.push_back(type_int_array_array);
 
     auto column_names = _make_type_names(type_descs);
@@ -845,6 +870,35 @@ TEST_F(OrcFileWriterTest, TestFactory) {
     ASSERT_OK(maybe_writer.status());
 }
 
+// By default a file that already has the name is kept and creating the writer fails, as file systems that can tell
+// (HDFS, local disks) enforce; with overwrite_existing, which allow_overwrite sets, the file is truncated instead.
+TEST_F(OrcFileWriterTest, TestFactoryOverwriteExisting) {
+    std::vector<TypeDescriptor> type_descs{TYPE_BOOLEAN_DESC};
+    auto column_names = _make_type_names(type_descs);
+    auto fs = std::make_shared<MemoryFileSystem>();
+    const std::string earlier_content = "earlier unload";
+    {
+        ASSIGN_OR_ABORT(auto file, fs->new_writable_file("/orders_0.orc"));
+        ASSERT_OK(file->append(earlier_content));
+        ASSERT_OK(file->close());
+    }
+
+    auto keeping = formats::ORCFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, {}, column_names,
+                                                 ColumnSlotIdEvaluator::from_types(type_descs), nullptr, nullptr);
+    ASSERT_OK(keeping.init());
+    ASSERT_TRUE(keeping.create("/orders_0.orc").status().is_already_exist());
+    ASSIGN_OR_ABORT(auto kept_size, fs->get_file_size("/orders_0.orc"));
+    ASSERT_EQ(earlier_content.size(), kept_size);
+
+    auto overwriting = formats::ORCFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, {}, column_names,
+                                                     ColumnSlotIdEvaluator::from_types(type_descs), nullptr, nullptr);
+    overwriting.set_overwrite_existing(true);
+    ASSERT_OK(overwriting.init());
+    ASSERT_OK(overwriting.create("/orders_0.orc").status());
+    ASSIGN_OR_ABORT(auto truncated_size, fs->get_file_size("/orders_0.orc"));
+    ASSERT_EQ(uint64_t{0}, truncated_size);
+}
+
 TEST_F(OrcFileWriterTest, TestOrcPatchedBaseWrongBaseWidth) {
     std::vector<TypeDescriptor> type_descs{TYPE_BIGINT_DESC};
     auto column_names = _make_type_names(type_descs);
@@ -871,6 +925,101 @@ TEST_F(OrcFileWriterTest, TestOrcPatchedBaseWrongBaseWidth) {
     ChunkPtr read_chunk;
     ASSERT_OK(_read_chunk(read_chunk, column_names, type_descs, false));
     assert_equal_chunk(chunk.get(), read_chunk.get());
+}
+
+namespace {
+
+class GrowingOrcOutputStream : public orc::OutputStream {
+public:
+    uint64_t getLength() const override { return _data.size(); }
+    uint64_t getNaturalWriteSize() const override { return 128 * 1024; }
+    void write(const void* buf, size_t length) override { _data.append(static_cast<const char*>(buf), length); }
+    const std::string& getName() const override { return _name; }
+    void close() override {}
+    const std::string& data() const { return _data; }
+
+private:
+    std::string _data;
+    std::string _name{"GrowingOrcOutputStream"};
+};
+
+class StringOrcInputStream : public orc::InputStream {
+public:
+    explicit StringOrcInputStream(const std::string& data) : _data(data) {}
+    uint64_t getLength() const override { return _data.size(); }
+    uint64_t getNaturalReadSize() const override { return 128 * 1024; }
+    void read(void* buf, uint64_t length, uint64_t offset) override { memcpy(buf, _data.data() + offset, length); }
+    const std::string& getName() const override { return _name; }
+
+private:
+    const std::string& _data;
+    std::string _name{"StringOrcInputStream"};
+};
+
+// Port of ORC-1288: once the PRESENT stream of a column is suppressed in a stripe without nulls, the compression
+// stream state must be reset, otherwise a later stripe that has nulls fails with "Can't backup that much!".
+void write_and_check_suppressed_present_stream(orc::CompressionKind kind) {
+    GrowingOrcOutputStream out;
+    auto type = orc::Type::buildTypeFromString("struct<c0:int>");
+    orc::WriterOptions options;
+    options.setStripeSize(1024).setCompressionBlockSize(1024).setCompression(kind);
+
+    const uint64_t batch_size = 10000;
+    const uint64_t num_batches = 40;
+    uint64_t expected_nulls = 0;
+    {
+        auto writer = orc::createWriter(*type, &out, options);
+        auto batch = writer->createRowBatch(batch_size);
+        auto& struct_batch = dynamic_cast<orc::StructVectorBatch&>(*batch);
+        auto& long_batch = dynamic_cast<orc::LongVectorBatch&>(*struct_batch.fields[0]);
+        for (uint64_t b = 0; b < num_batches; ++b) {
+            // The first half of the stripes have no nulls, so their PRESENT streams are suppressed.
+            bool with_nulls = b >= num_batches / 2;
+            long_batch.hasNulls = with_nulls;
+            for (uint64_t i = 0; i < batch_size; ++i) {
+                long_batch.data[i] = static_cast<int64_t>(b * batch_size + i);
+                bool is_null = with_nulls && i % 7 == 0;
+                long_batch.notNull[i] = is_null ? 0 : 1;
+                expected_nulls += is_null;
+            }
+            struct_batch.numElements = batch_size;
+            long_batch.numElements = batch_size;
+            ASSERT_NO_THROW(writer->add(*batch));
+        }
+        ASSERT_NO_THROW(writer->close());
+    }
+
+    auto reader = orc::createReader(std::make_unique<StringOrcInputStream>(out.data()), orc::ReaderOptions());
+    ASSERT_EQ(batch_size * num_batches, reader->getNumberOfRows());
+    ASSERT_GT(reader->getNumberOfStripes(), 1);
+    auto row_reader = reader->createRowReader();
+    auto batch = row_reader->createRowBatch(batch_size);
+    uint64_t rows = 0;
+    uint64_t nulls = 0;
+    while (row_reader->next(*batch)) {
+        auto& struct_batch = dynamic_cast<orc::StructVectorBatch&>(*batch);
+        auto& long_batch = dynamic_cast<orc::LongVectorBatch&>(*struct_batch.fields[0]);
+        for (uint64_t i = 0; i < long_batch.numElements; ++i) {
+            if (long_batch.hasNulls && !long_batch.notNull[i]) {
+                ++nulls;
+            } else {
+                ASSERT_EQ(static_cast<int64_t>(rows + i), long_batch.data[i]);
+            }
+        }
+        rows += long_batch.numElements;
+    }
+    ASSERT_EQ(batch_size * num_batches, rows);
+    ASSERT_EQ(expected_nulls, nulls);
+}
+
+} // namespace
+
+TEST(OrcSuppressPresentStreamTest, TestSuppressPresentStreamWithCompressionKinds) {
+    for (auto kind : {orc::CompressionKind_ZLIB, orc::CompressionKind_ZSTD, orc::CompressionKind_LZ4,
+                      orc::CompressionKind_SNAPPY}) {
+        SCOPED_TRACE(orc::compressionKindToString(kind));
+        write_and_check_suppressed_present_stream(kind);
+    }
 }
 
 } // namespace starrocks::formats

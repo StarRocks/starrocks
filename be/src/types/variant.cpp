@@ -18,12 +18,15 @@
 #include <fmt/format.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <charconv>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <iomanip>
+#include <limits>
 #include <string_view>
 
 #include "absl/container/inlined_vector.h"
@@ -124,30 +127,45 @@ static inline uint32_t inline_read_little_endian_unsigned32(const char* data, si
 }
 
 Status VariantMetadata::_build_lookup_index() const {
-    uint32_t dict_sz = dict_size();
-    if (_lookup_index.has_built || dict_sz == 0) {
+    if (_lookup_index.has_built) {
+        return Status::OK();
+    }
+    if (_metadata.empty()) {
+        return Status::VariantError("Variant metadata is empty");
+    }
+    const uint8_t offset_sz = offset_size();
+    if (_metadata.size() < kHeaderSizeBytes + offset_sz) {
+        return Status::VariantError("Variant metadata is shorter than its header");
+    }
+    const uint32_t dict_sz = dict_size();
+    if (dict_sz == 0) {
         return Status::OK();
     }
 
-    std::vector<std::string_view>& dict_strings = _lookup_index.dict_strings;
-    dict_strings.reserve(dict_sz);
+    // The offset table has one entry per dictionary entry plus the terminator. Validate the table and the string
+    // region before reading any entry: this metadata can come from an external file that was not checked on read.
+    const uint64_t table_size = static_cast<uint64_t>(offset_sz) * (static_cast<uint64_t>(dict_sz) + 2);
+    if (kHeaderSizeBytes + table_size > _metadata.size()) {
+        return Status::VariantError("Variant metadata is shorter than its offset table");
+    }
+    const uint64_t string_region_size = _metadata.size() - kHeaderSizeBytes - table_size;
 
-    uint8_t offset_sz = offset_size();
+    auto dict_strings = std::make_shared<std::vector<std::string_view>>();
+    dict_strings->reserve(dict_sz);
+
     const char* offset_base = _metadata.data() + kHeaderSizeBytes + offset_sz;
-    const char* string_base = _metadata.data() + kHeaderSizeBytes + offset_sz * (dict_sz + 2);
+    const char* string_base = _metadata.data() + kHeaderSizeBytes + table_size;
 
 #define DECODE_VALUE_OFFSET(sz)                                                                                    \
     case sz: {                                                                                                     \
         uint32_t offset = inline_read_little_endian_unsigned32_fixed_size<sz>(offset_base);                        \
         for (uint32_t i = 0; i < dict_sz; i++) {                                                                   \
             uint32_t next_offset = inline_read_little_endian_unsigned32_fixed_size<sz>(offset_base + i * sz + sz); \
-            std::string_view field_key(string_base + offset, next_offset - offset);                                \
-            dict_strings.emplace_back(field_key);                                                                  \
+            if (next_offset < offset || static_cast<uint64_t>(next_offset) > string_region_size) {                 \
+                return Status::VariantError("Variant string out of range");                                        \
+            }                                                                                                      \
+            dict_strings->emplace_back(std::string_view(string_base + offset, next_offset - offset));              \
             offset = next_offset;                                                                                  \
-        }                                                                                                          \
-        _lookup_index.has_built = true;                                                                            \
-        if (string_base + offset > _metadata.data() + _metadata.size()) {                                          \
-            return Status::VariantError("Variant string out of range");                                            \
         }                                                                                                          \
         break;                                                                                                     \
     }
@@ -158,6 +176,9 @@ Status VariantMetadata::_build_lookup_index() const {
         DECODE_VALUE_OFFSET(3);
         DECODE_VALUE_OFFSET(4);
     }
+    // Publish the decoded dictionary and the flag together: copies of the metadata made afterwards share it.
+    _lookup_index.dict_strings = std::move(dict_strings);
+    _lookup_index.has_built = true;
     return Status::OK();
 }
 
@@ -169,6 +190,10 @@ StatusOr<std::string_view> VariantMetadata::get_key(uint32_t index) const {
                                     " >= " + std::to_string(dict_sz));
     }
 
+    // The offset table has dict_sz + 1 entries after the dictionary size field; a truncated metadata must not be read past.
+    if (kHeaderSizeBytes + static_cast<size_t>(offset_sz) * (static_cast<size_t>(dict_sz) + 2) > _metadata.size()) {
+        return Status::VariantError("Variant metadata is shorter than its offset table");
+    }
     size_t offset_start_pos = kHeaderSizeBytes + offset_sz + (index * offset_sz);
     uint32_t value_offset = inline_read_little_endian_unsigned32(_metadata.data() + offset_start_pos, offset_sz);
     uint32_t value_next_offset =
@@ -194,7 +219,7 @@ Status VariantMetadata::_get_index(std::string_view key, void* _indexes, int hin
     KeyIndexVector& indexes = *static_cast<KeyIndexVector*>(_indexes);
     bool is_sorted_unique = is_sorted_and_unique();
     RETURN_IF_ERROR(_build_lookup_index());
-    const std::vector<std::string_view>& dict_strings = _lookup_index.dict_strings;
+    const std::vector<std::string_view>& dict_strings = *_lookup_index.dict_strings;
 
     if (is_sorted_unique) {
         if (dict_sz > kBinarySearchThreshold) {
@@ -687,8 +712,120 @@ StatusOr<VariantValue> VariantValue::get_object_by_key(const VariantMetadata& me
         return VariantValue();
     }
 
+    return get_object_field_at_index(static_cast<uint32_t>(field_index));
+}
+
+// Objects with at most this many fields are cheaper to look up key by key than to index against the dictionary.
+static constexpr uint32_t kSmallObjectScanLimit = 4;
+
+bool VariantValue::get_object_field_values(const VariantMetadata& metadata, const std::vector<std::string_view>& keys,
+                                           std::vector<VariantValue>* values) const {
+    const size_t num_keys = keys.size();
+    values->assign(num_keys, VariantValue());
+
+    auto info_status = get_object_info();
+    if (!info_status.ok()) {
+        return false;
+    }
+    const VariantObjectInfo& info = info_status.value();
+    if (info.num_elements == 0) {
+        // No fields at all: every key is absent.
+        return true;
+    }
+    const uint32_t dict_sz = metadata.dict_size();
+    // The position table is sized by the dictionary, so it lives on the stack and stays small. A small object, a
+    // narrow projection, or a large dictionary takes the per-key lookup instead: it maps missing keys and lookup
+    // errors to the same empty value as the batched path.
+    constexpr size_t kMaxStackDictionary = 256;
+    if (info.num_elements <= kSmallObjectScanLimit || num_keys <= kSmallObjectScanLimit || dict_sz == 0 ||
+        dict_sz > kMaxStackDictionary) {
+        for (size_t k = 0; k < num_keys; k++) {
+            auto value = get_object_by_key(metadata, keys[k]);
+            if (value.ok()) {
+                (*values)[k] = std::move(value).value();
+            }
+        }
+        return true;
+    }
+
+    // Map a dictionary index to the first object field that carries it. Scanning the field ids once here replaces a
+    // full field-id scan for every key.
+    constexpr uint32_t kNoPosition = std::numeric_limits<uint32_t>::max();
+    uint32_t id_to_position[kMaxStackDictionary];
+    std::fill(id_to_position, id_to_position + dict_sz, kNoPosition);
+    {
+        const char* id_base = _value.data() + info.id_start_offset;
+#define INDEX_FIELD_IDS(sz)                                                                            \
+    case sz: {                                                                                         \
+        for (uint32_t i = 0; i < info.num_elements; i++) {                                             \
+            uint32_t field_id = inline_read_little_endian_unsigned32_fixed_size<sz>(id_base + i * sz); \
+            if (field_id < dict_sz && id_to_position[field_id] == kNoPosition) {                       \
+                id_to_position[field_id] = i;                                                          \
+            }                                                                                          \
+        }                                                                                              \
+        break;                                                                                         \
+    }
+        switch (info.id_size) {
+            INDEX_FIELD_IDS(1);
+            INDEX_FIELD_IDS(2);
+            INDEX_FIELD_IDS(3);
+            INDEX_FIELD_IDS(4);
+        }
+#undef INDEX_FIELD_IDS
+    }
+
+    const bool sorted_unique = metadata.is_sorted_and_unique();
+    KeyIndexVector indexes;
+    KeyIndexVector more_indexes;
+    for (size_t k = 0; k < num_keys; k++) {
+        indexes.clear();
+        if (!metadata._get_index(keys[k], &indexes, 0).ok() || indexes.empty()) {
+            continue;
+        }
+        uint32_t position = indexes[0] < dict_sz ? id_to_position[indexes[0]] : kNoPosition;
+        if (position == kNoPosition && !sorted_unique) {
+            // A non-unique dictionary can hold the same key under several indexes; the field may be carried by any
+            // of the later ones. The original per-key lookup retried from the next index when the first one missed.
+            more_indexes.clear();
+            if (metadata._get_index(keys[k], &more_indexes, indexes[0] + 1).ok()) {
+                for (uint32_t index : more_indexes) {
+                    if (index >= dict_sz || id_to_position[index] == kNoPosition) {
+                        continue;
+                    }
+                    position = std::min(position, id_to_position[index]);
+                }
+            }
+        }
+        if (position == kNoPosition) {
+            continue;
+        }
+
+        const uint32_t offset = inline_read_little_endian_unsigned32(
+                _value.data() + info.offset_start_offset + position * info.offset_size, info.offset_size);
+        const uint32_t final_offset = inline_read_little_endian_unsigned32(
+                _value.data() + info.offset_start_offset + info.num_elements * info.offset_size, info.offset_size);
+        if (offset >= final_offset) {
+            continue;
+        }
+        // Object offsets follow field-name order, not necessarily physical value order: read the value's own
+        // encoded size instead of subtracting the next field's offset.
+        VariantValue field(_value.substr(info.data_start_offset + offset, final_offset - offset));
+        auto size_status = field._encoded_size();
+        if (!size_status.ok()) {
+            continue;
+        }
+        (*values)[k] = VariantValue(field.raw().substr(0, size_status.value()));
+    }
+    return true;
+}
+
+StatusOr<VariantValue> VariantValue::get_object_field_at_index(uint32_t index) const {
+    ASSIGN_OR_RETURN(const auto info, get_object_info());
+    if (index >= info.num_elements) {
+        return Status::VariantError("Variant object field index is out of bounds");
+    }
     const uint32_t offset = inline_read_little_endian_unsigned32(
-            _value.data() + info.offset_start_offset + field_index * info.offset_size, info.offset_size);
+            _value.data() + info.offset_start_offset + index * info.offset_size, info.offset_size);
     const uint32_t final_offset = inline_read_little_endian_unsigned32(
             _value.data() + info.offset_start_offset + info.num_elements * info.offset_size, info.offset_size);
     if (offset >= final_offset) {
@@ -808,22 +945,53 @@ static std::string float_to_json_string_impl(FloatType value) {
         return "null";
     }
 
-    char buffer[32];
-    int precision = std::is_same_v<FloatType, float> ? std::numeric_limits<float>::max_digits10
-                                                     : std::numeric_limits<double>::max_digits10;
-
-    auto [ptr, ec] = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general, precision);
-    if (ec != std::errc()) {
+    // Print the shortest digits that parse back to the same value: a fixed max_digits10 precision prints digits the
+    // value never had, such as 1.0000000000000001e+300 for 1e300. Choose between fixed and scientific notation as
+    // "%.{max_digits10}g" does, so 2^64 stays 1.8446744073709552e+19 and 100 stays 100.0.
+    constexpr int kMaxDigits = std::is_same_v<FloatType, float> ? std::numeric_limits<float>::max_digits10
+                                                                : std::numeric_limits<double>::max_digits10;
+    char buffer[64];
+    auto [sci_end, sci_ec] = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::scientific);
+    if (sci_ec != std::errc()) {
         return "null";
     }
-
-    std::string result(buffer, ptr - buffer);
+    std::string result(buffer, sci_end - buffer);
+    const size_t e_pos = result.find('e');
+    const int exponent = e_pos == std::string::npos ? 0 : std::atoi(result.c_str() + e_pos + 1);
+    if (exponent >= -4 && exponent < kMaxDigits) {
+        auto [fixed_end, fixed_ec] = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::fixed);
+        if (fixed_ec != std::errc()) {
+            return "null";
+        }
+        result.assign(buffer, fixed_end - buffer);
+    }
     if (result.find('.') == std::string::npos && result.find('e') == std::string::npos &&
         result.find('E') == std::string::npos) {
         result += ".0";
     }
 
     return result;
+}
+
+// Splits microseconds since the epoch into whole seconds and a non-negative microsecond part, so that instants
+// before 1970 keep their value: -1 us is (-1 s, 999999 us), not (0 s, -1 us).
+static TimestampValue timestamp_from_epoch_micros(int64_t micros) {
+    int64_t seconds = micros / 1000000;
+    int64_t microseconds = micros % 1000000;
+    if (microseconds < 0) {
+        seconds -= 1;
+        microseconds += 1000000;
+    }
+    TimestampValue tsv{};
+    tsv.from_unix_second(seconds, microseconds);
+    return tsv;
+}
+
+// Formats an instant given in nanoseconds since the epoch; the fraction keeps up to nine digits, without trailing zeros.
+static std::string format_timestamp_nanos(int64_t nanos, const char* format, const cctz::time_zone& zone) {
+    const std::chrono::time_point<std::chrono::system_clock, std::chrono::nanoseconds> instant{
+            std::chrono::nanoseconds(nanos)};
+    return cctz::format(format, instant, zone);
 }
 
 Status VariantUtil::variant_to_json(const VariantMetadata& metadata, const VariantValue& variant,
@@ -913,18 +1081,43 @@ Status VariantUtil::variant_to_json(const VariantMetadata& metadata, const Varia
     }
     case VariantType::TIMESTAMP_TZ: {
         ASSIGN_OR_RETURN(const int64_t timestamp_micros, variant.get_timestamp_micros());
-        TimestampValue tsv{};
-        tsv.from_unix_second(timestamp_micros / 1000000, timestamp_micros % 1000000);
+        const TimestampValue tsv = timestamp_from_epoch_micros(timestamp_micros);
         std::string timestamp_str = timestamp::to_string_with_timezone<false, false>(tsv.timestamp(), timezone);
         append_quoted_string(json_str, timestamp_str);
         break;
     }
     case VariantType::TIMESTAMP_NTZ: {
         ASSIGN_OR_RETURN(const int64_t timestamp_micros, variant.get_timestamp_micros_ntz());
-        TimestampValue tsv{};
-        tsv.from_unix_second(timestamp_micros / 1000000, timestamp_micros % 1000000);
+        const TimestampValue tsv = timestamp_from_epoch_micros(timestamp_micros);
         std::string timestamp_str = tsv.to_string(false);
         append_quoted_string(json_str, timestamp_str);
+        break;
+    }
+    case VariantType::TIMESTAMP_TZ_NANOS: {
+        ASSIGN_OR_RETURN(const int64_t timestamp_nanos, variant.get_timestamp_nanos_tz());
+        append_quoted_string(json_str, format_timestamp_nanos(timestamp_nanos, "%Y-%m-%d %H:%M:%E*S%Ez", timezone));
+        break;
+    }
+    case VariantType::TIMESTAMP_NTZ_NANOS: {
+        ASSIGN_OR_RETURN(const int64_t timestamp_nanos, variant.get_timestamp_nanos_ntz());
+        append_quoted_string(json_str,
+                             format_timestamp_nanos(timestamp_nanos, "%Y-%m-%d %H:%M:%E*S", cctz::utc_time_zone()));
+        break;
+    }
+    case VariantType::TIME_NTZ: {
+        ASSIGN_OR_RETURN(const int64_t time_micros, variant.get_time_micros_ntz());
+        if (time_micros < 0 || time_micros >= 86400LL * 1000000) {
+            return Status::VariantError("Variant TIME is out of range: " + std::to_string(time_micros));
+        }
+        const int64_t seconds = time_micros / 1000000;
+        std::string time_str = fmt::format("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        if (const int64_t micros = time_micros % 1000000; micros != 0) {
+            // the fraction keeps up to six digits, without trailing zeros
+            std::string fraction = fmt::format("{:06}", micros);
+            fraction.erase(fraction.find_last_not_of('0') + 1);
+            time_str += "." + fraction;
+        }
+        append_quoted_string(json_str, time_str);
         break;
     }
     case VariantType::OBJECT: {

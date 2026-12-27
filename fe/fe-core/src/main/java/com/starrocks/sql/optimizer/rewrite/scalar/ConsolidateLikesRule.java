@@ -147,7 +147,8 @@ public class ConsolidateLikesRule extends TopDownScalarOperatorRewriteRule {
         ConstantOperator regexPattern = ConstantOperator.createVarchar("^(" + regexp + ")$");
 
         ScalarOperator regexOp =
-                new LikePredicateOperator(LikePredicateOperator.LikeType.REGEXP, columnRef, regexPattern);
+                LikePredicateOperator.consolidatedLikes(columnRef, regexPattern,
+                        regexList.stream().map(pair -> pair.first).toList());
         List<ScalarOperator> newDisjuncts = Stream.concat(
                 Stream.of(regexOp),
                 likeAndRegexGroups.get(false).stream().map(p -> p.first)

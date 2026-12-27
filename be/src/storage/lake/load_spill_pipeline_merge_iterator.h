@@ -16,8 +16,10 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 
 #include "common/status.h"
+#include "storage/lake/adaptive_load_spill_merge.h"
 
 namespace starrocks {
 
@@ -54,7 +56,8 @@ public:
     // @param op_aware - forwarded to each TabletInternalParallelMergeTask: whether the merge input carries
     //                   a trailing hidden __op column (set by the sink, not inferred from the schema).
     LoadSpillPipelineMergeIterator(LoadChunkSpiller* spiller, lake::TabletWriter* parent_writer,
-                                   std::atomic<bool>* quit_flag, bool final_round, bool op_aware);
+                                   std::atomic<bool>* quit_flag, bool final_round, bool op_aware,
+                                   std::optional<lake::AdaptiveLoadSpillMerge> adaptive_merge = std::nullopt);
     ~LoadSpillPipelineMergeIterator() = default;
 
     // Returns current merge task, or nullptr if iteration exhausted
@@ -72,6 +75,12 @@ public:
     // Returns error status if task generation failed (e.g., OOM, I/O error)
     const Status& status() const { return _status; }
 
+    // Input bytes at which a merge task is cut. A task runs in one thread and writes its own segments: |adaptive_merge|
+    // gives a tablet that spilled about load_spill_max_merge_bytes several tasks, and a larger one no flood of small
+    // segments.
+    static size_t merge_target_bytes(size_t spilled_bytes,
+                                     const std::optional<lake::AdaptiveLoadSpillMerge>& adaptive_merge);
+
 private:
     void _next();
 
@@ -79,7 +88,7 @@ private:
      * Generates next merge task by pulling block groups from spiller.
      *
      * BATCHING STRATEGY: Groups multiple block groups into single task based on
-     * config::load_spill_max_merge_bytes to balance parallelism vs merge efficiency.
+     * merge_target_bytes() to balance parallelism vs merge efficiency.
      * Too small = excessive overhead; too large = poor load balancing.
      */
     Status _generate_next_task();
@@ -96,6 +105,8 @@ private:
 
     // Whether the merge input carries a trailing hidden __op column (forwarded to each task).
     bool _op_aware = false;
+
+    const std::optional<lake::AdaptiveLoadSpillMerge> _adaptive_merge;
 
     // WHY NEEDED: Determines merge iterator type. DUP_KEYS tables use union iterator
     // (simple concatenation), while AGG/UNIQUE keys use merge iterator (sorted merge

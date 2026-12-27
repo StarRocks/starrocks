@@ -3,6 +3,7 @@ displayed_sidebar: docs
 description: "Reference for partitioning and bucketing feature support in StarRocks: expression, range, list partitioning, and random bucketing capabilities."
 sidebar_label: "能力边界"
 sidebar_position: 50
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 功能边界：数据分布
@@ -59,7 +60,7 @@ sidebar_position: 50
 </table>
 
 :::note
-从 v4.1 版本开始，Tablet 的最大容量已调整为 100 GB。
+从 v4.1 版本开始，存算分离集群支持大容量 Tablet，单个 Tablet 建议不超过 50 GB，参见 [v4.1 存算分离建表最佳实践](../../best_practices/table_design_v41.md)。
 :::
 
 ## 分区

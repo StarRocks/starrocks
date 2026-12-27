@@ -63,6 +63,18 @@ public:
         _offset = position;
         return _stream->seek(position);
     }
+
+    // The stream underneath may be one slice of a bundle file, and every offset this class
+    // reports is relative to that slice while filename() names the physical file. A reader
+    // translating between the two -- the cache dump narrowing itself to the blocks that
+    // failed -- has to see the slice base, so pass it through rather than inheriting 0.
+    int64_t bundle_offset() const override { return _stream->bundle_offset(); }
+    // Name a page by its absolute position in the physical file, the same key RandomAccessFile and
+    // BundleSeekableInputStream produce for it. With the slice-relative offset, a page of one slice
+    // and the page at the same relative offset of the slice at the start of the file share a key.
+    std::string page_cache_key(int64_t stream_offset) const override {
+        return io::SeekableInputStream::page_cache_key(bundle_offset() + stream_offset);
+    }
     StatusOr<int64_t> position() override { return _offset; }
     StatusOr<int64_t> read(void* data, int64_t count) override;
     Status read_at_fully(int64_t offset, void* out, int64_t count) override;
@@ -86,6 +98,8 @@ public:
     Status set_io_ranges(const std::vector<IORange>& ranges, bool coalesce_lazy_column = true);
     void release_to_offset(int64_t offset);
     void release();
+    // Drop the buffers serving |ranges|, so that ranges planned later do not overlap them.
+    void release_io_ranges(const std::vector<IORange>& ranges);
     void set_coalesce_options(const CoalesceOptions& options) { _options = options; }
     void set_align_size(int64_t size) { _align_size = size; }
 

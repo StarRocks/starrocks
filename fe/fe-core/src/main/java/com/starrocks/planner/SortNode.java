@@ -160,6 +160,13 @@ public class SortNode extends PlanNode implements RuntimeFilterBuildNode {
         this.perPipeline = perPipeline;
     }
 
+    // A per-pipeline top-n applies its limit in every driver and does not merge them, so an instance emits up to
+    // dop * limit rows: its limit is no bound on its output.
+    @Override
+    public long getOutputLimit() {
+        return perPipeline ? -1 : limit;
+    }
+
     @Override
     protected void computeStats() {
     }

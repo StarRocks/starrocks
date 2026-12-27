@@ -88,6 +88,54 @@ TEST_F(VectorizedFunctionCallExprTest, mathPiExprTest) {
     ExprExecutor::close(expr_ctxs, &_runtime_state);
 }
 
+// rand() returns a new value per call: a conjunct holding it anywhere must be evaluated per row (see
+// HiveDataSource::_decompose_conjunct_ctxs), while a deterministic call over the same children must not be flagged.
+TEST_F(VectorizedFunctionCallExprTest, containsRandomValue) {
+    auto make_fn = [](const std::string& name, int64_t fid) {
+        TFunction function;
+        TFunctionName functionName;
+        functionName.__set_db_name("db");
+        functionName.__set_function_name(name);
+        function.__set_name(functionName);
+        function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+        function.__set_arg_types(std::vector<TTypeDesc>{});
+        function.__set_has_var_args(false);
+        function.__set_fid(fid);
+        return function;
+    };
+
+    TExprNode rand_node = expr_node;
+    rand_node.__set_fn(make_fn("rand", 10300));
+    VectorizedFunctionCallExpr rand_expr(rand_node);
+
+    TExprNode mod_node = expr_node;
+    mod_node.__set_fn(make_fn("mod", 10252));
+    VectorizedFunctionCallExpr with_rand(mod_node);
+    MockVectorizedExpr<TYPE_INT> col1(expr_node, 5, 10);
+    with_rand.add_child(&col1);
+    with_rand.add_child(&rand_expr);
+
+    VectorizedFunctionCallExpr without_rand(mod_node);
+    MockVectorizedExpr<TYPE_INT> col2(expr_node, 5, 10);
+    MockVectorizedExpr<TYPE_INT> col3(expr_node, 5, 3);
+    without_rand.add_child(&col2);
+    without_rand.add_child(&col3);
+
+    ExprContext with_rand_ctx(&with_rand);
+    ExprContext without_rand_ctx(&without_rand);
+    std::vector<ExprContext*> expr_ctxs = {&with_rand_ctx, &without_rand_ctx};
+    ASSERT_OK(ExprExecutor::prepare(expr_ctxs, &_runtime_state));
+
+    ASSERT_TRUE(rand_expr.returns_random_value());
+    ASSERT_TRUE(rand_expr.contains_random_value());
+    ASSERT_FALSE(with_rand.returns_random_value());
+    ASSERT_TRUE(with_rand.contains_random_value());
+    ASSERT_FALSE(without_rand.contains_random_value());
+    ASSERT_FALSE(col1.contains_random_value());
+
+    ExprExecutor::close(expr_ctxs, &_runtime_state);
+}
+
 TEST_F(VectorizedFunctionCallExprTest, mathModExprTest) {
     TFunction function;
     TFunctionName functionName;
@@ -309,6 +357,55 @@ TEST_F(VectorizedFunctionCallExprTest, prepare_close) {
     st = expr_context.open(&_runtime_state);
     ASSERT_TRUE(st.ok());
     expr_context.close(&_runtime_state);
+}
+
+// BE has no min that takes CHAR and returns VARCHAR, so open() must fail before any row reaches the missing function.
+TEST_F(VectorizedFunctionCallExprTest, openRejectsAggStateFunctionWithoutNestedFunction) {
+    auto open_min_state_function = [&](const std::string& func_name, int num_args,
+                                       const TypeDescriptor& min_arg_type) -> Status {
+        TAggStateDesc agg_state_desc;
+        agg_state_desc.__set_agg_func_name("min");
+        agg_state_desc.__set_arg_types({min_arg_type.to_thrift()});
+        agg_state_desc.__set_ret_type(TYPE_VARCHAR_DESC.to_thrift());
+        agg_state_desc.__set_result_nullable(true);
+        agg_state_desc.__set_func_version(1);
+
+        TFunctionName function_name;
+        function_name.__set_function_name(func_name);
+        TFunction function;
+        function.__set_name(function_name);
+        function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+        function.__set_agg_state_desc(agg_state_desc);
+
+        TExprNode call_node;
+        call_node.__set_node_type(TExprNodeType::FUNCTION_CALL);
+        call_node.__set_num_children(num_args);
+        call_node.__set_type(TYPE_VARCHAR_DESC.to_thrift());
+        call_node.__set_fn(function);
+
+        VectorizedFunctionCallExpr call(call_node);
+        ColumnRef arg(min_arg_type, 1);
+        for (int i = 0; i < num_args; ++i) {
+            call.add_child(&arg);
+        }
+
+        ExprContext context(&call);
+        RETURN_IF_ERROR(context.prepare(&_runtime_state));
+        Status status = context.open(&_runtime_state);
+        context.close(&_runtime_state);
+        return status;
+    };
+
+    const std::vector<std::pair<std::string, int>> state_functions = {
+            {"min_state", 1}, {"min_state_union", 2}, {"min_state_merge", 1}};
+    for (const auto& [func_name, num_args] : state_functions) {
+        SCOPED_TRACE(func_name);
+        ASSERT_OK(open_min_state_function(func_name, num_args, TYPE_VARCHAR_DESC));
+
+        Status status = open_min_state_function(func_name, num_args, TypeDescriptor::create_char_type(8));
+        ASSERT_TRUE(status.is_internal_error()) << status;
+        ASSERT_NE(std::string::npos, status.to_string().find("fails to get the nested agg func")) << status;
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Removes data from a JSON document at one or more specified JSON paths and returns the modified JSON document."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # json_remove
@@ -30,6 +31,7 @@ Returns a JSON document with the specified paths removed.
 > - If a path does not exist in the JSON document, it is ignored.
 > - If an invalid path is provided, it is ignored.
 > - If all paths are invalid or non-existent, the original JSON document is returned unchanged.
+> - If the JSON document or any path is NULL, NULL is returned.
 
 ## Examples
 

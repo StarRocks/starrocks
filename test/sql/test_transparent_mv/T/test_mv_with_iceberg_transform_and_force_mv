@@ -4,13 +4,7 @@
 create database db_${uuid0};
 use db_${uuid0};
 
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 -------------------------------- DAYS WITH PARTITION TTL --------------------------------
 CREATE MATERIALIZED VIEW test_days

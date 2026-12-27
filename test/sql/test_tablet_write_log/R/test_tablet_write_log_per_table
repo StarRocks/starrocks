@@ -1,0 +1,79 @@
+-- name: test_tablet_write_log_per_table @cloud
+create database test_tablet_write_log_per_table_${uuid0};
+-- result:
+-- !result
+use test_tablet_write_log_per_table_${uuid0};
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'false' WHERE name = 'enable_tablet_write_log';
+-- result:
+-- !result
+CREATE TABLE t_on (k1 INT, v1 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1
+PROPERTIES ("enable_tablet_write_log" = "true");
+-- result:
+-- !result
+CREATE TABLE t_off (k1 INT, v1 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1;
+-- result:
+-- !result
+[UC]tid_on=select TABLE_ID from information_schema.tables_config where TABLE_NAME='t_on' and TABLE_SCHEMA='test_tablet_write_log_per_table_${uuid0}';
+[UC]tid_off=select TABLE_ID from information_schema.tables_config where TABLE_NAME='t_off' and TABLE_SCHEMA='test_tablet_write_log_per_table_${uuid0}';
+ADMIN SET FRONTEND CONFIG ("lake_compaction_disable_ids" = "${tid_on}");
+-- result:
+-- !result
+INSERT INTO t_on VALUES (1, 1), (2, 2);
+-- result:
+-- !result
+INSERT INTO t_on VALUES (3, 3), (4, 4);
+-- result:
+-- !result
+INSERT INTO t_off VALUES (1, 1), (2, 2);
+-- result:
+-- !result
+SELECT COUNT(*) FROM information_schema.be_tablet_write_log WHERE TABLE_ID = ${tid_on} AND LOG_TYPE = 'LOAD';
+-- result:
+2
+-- !result
+SELECT COUNT(*) FROM information_schema.be_tablet_write_log WHERE TABLE_ID = ${tid_off};
+-- result:
+0
+-- !result
+ALTER TABLE t_off SET ("enable_tablet_write_log" = "true");
+-- result:
+-- !result
+INSERT INTO t_off VALUES (3, 3), (4, 4);
+-- result:
+-- !result
+SELECT COUNT(*) FROM information_schema.be_tablet_write_log WHERE TABLE_ID = ${tid_off} AND LOG_TYPE = 'LOAD';
+-- result:
+1
+-- !result
+[UC]version_before=SELECT MAX_VERSION FROM information_schema.be_tablets t, information_schema.tables_config c WHERE t.TABLE_ID = c.TABLE_ID AND c.TABLE_NAME = 't_on' AND c.TABLE_SCHEMA = 'test_tablet_write_log_per_table_${uuid0}';
+ADMIN SET FRONTEND CONFIG ("lake_compaction_disable_ids" = "");
+-- result:
+-- !result
+[UC]ALTER TABLE t_on COMPACT;
+function: wait_compaction_committed("t_on", ${version_before})
+-- result:
+None
+-- !result
+SELECT COUNT(*) > 0 FROM information_schema.be_tablet_write_log WHERE TABLE_ID = ${tid_on} AND LOG_TYPE = 'COMPACTION';
+-- result:
+1
+-- !result
+ALTER TABLE t_on SET ("enable_tablet_write_log" = "false");
+-- result:
+-- !result
+INSERT INTO t_on VALUES (5, 5), (6, 6);
+-- result:
+-- !result
+SELECT COUNT(*) FROM information_schema.be_tablet_write_log WHERE TABLE_ID = ${tid_on} AND LOG_TYPE = 'LOAD';
+-- result:
+2
+-- !result
+SELECT COUNT(*) FROM t_on;
+-- result:
+6
+-- !result
+drop database test_tablet_write_log_per_table_${uuid0} force;
+-- result:
+-- !result

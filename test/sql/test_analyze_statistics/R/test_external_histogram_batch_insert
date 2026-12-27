@@ -1,12 +1,7 @@
 -- name: test_external_histogram_batch_insert @sequential
-CREATE EXTERNAL CATALOG analyze_hive_batch_${uuid0} PROPERTIES (
-    'type' = 'hive',
-    'hive.metastore.uris' = '${hive_metastore_uris}',
-    'aws.s3.access_key' = '${oss_ak}',
-    'aws.s3.secret_key' = '${oss_sk}',
-    'aws.s3.endpoint' = '${oss_endpoint}'
-);
+function: create_catalog("analyze_hive_batch_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 ADMIN SET FRONTEND CONFIG ('histogram_batch_insert_buffer_size' = '20971520');
 -- result:

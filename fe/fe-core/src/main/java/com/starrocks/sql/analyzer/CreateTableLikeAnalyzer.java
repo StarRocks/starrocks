@@ -15,6 +15,8 @@
 package com.starrocks.sql.analyzer;
 
 import com.google.common.collect.Lists;
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
@@ -53,6 +55,9 @@ public class CreateTableLikeAnalyzer {
             throw new SemanticException("Table %s is not found", existedTableName.getTbl());
         }
         MetaUtils.checkNotSupportCatalog(table, TableOperation.CREATE_TABLE_LIKE, existedTableName.getCatalog());
+        if (table.getBaseSchema().stream().map(Column::getType).anyMatch(type -> type.isGeoType() || type.hasNestedGeoType())) {
+            throw new SemanticException("CREATE TABLE LIKE does not support native GEO columns");
+        }
 
         List<String> createTableStmt = Lists.newArrayList();
 
@@ -88,6 +93,13 @@ public class CreateTableLikeAnalyzer {
             }
             if (stmt.getPartitionDesc() != null) {
                 parsedCreateTableStmt.setPartitionDesc(stmt.getPartitionDesc());
+            } else if (table instanceof HiveTable hiveTable && !hiveTable.getPartitionColumnNames().isEmpty()) {
+                // The DDL of a Hive table carries no PARTITION BY: take the partition columns of the source table
+                // resolved here, in its own catalog, not by its name in the catalog of the new table. Keep them
+                // outside the parsed DDL: they are cloned metadata, not a user-written PARTITION BY, and need not
+                // pass the clause's checks (Hive allows decimal or floating partition keys, legacy tables can order
+                // their columns differently).
+                stmt.setInheritedPartitionColumns(hiveTable.getPartitionColumns());
             }
 
             com.starrocks.sql.analyzer.Analyzer.analyze(parsedCreateTableStmt, context);

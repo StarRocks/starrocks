@@ -21,6 +21,7 @@ import com.starrocks.common.util.DebugUtil;
 import com.starrocks.qe.DmlType;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
+import com.starrocks.statistic.BasicStatsMeta;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.transaction.InsertOverwriteJobStats;
 import com.starrocks.transaction.TransactionState;
@@ -41,20 +42,22 @@ public class LoadJobStatsListener implements LoadJobListener {
 
     @Override
     public void onStreamLoadTransactionFinish(TransactionState transactionState) {
-        onTransactionFinish(transactionState, false);
+        // Stream-load callbacks run after the publisher releases its table and transaction locks.
+        onTransactionFinish(transactionState, false, true);
     }
 
     @Override
     public void onLoadJobTransactionFinish(TransactionState transactionState) {
         // For compatibility reasons, broker load still uses async collect.
-        onTransactionFinish(transactionState, false);
+        // Its afterVisible callback already holds the publisher's table WRITE lock.
+        onTransactionFinish(transactionState, false, false);
     }
 
     @Override
     public void onDMLStmtJobTransactionFinish(TransactionState transactionState, Database db, Table table,
                                               DmlType dmlType) {
         if (dmlType != DmlType.INSERT_OVERWRITE && needTrigger()) {
-            StatisticUtils.triggerCollectionOnFirstLoad(transactionState, db, table, true, true, dmlType);
+            StatisticUtils.triggerCollectionOnFirstLoad(transactionState, db, table, needWaitOnInsert(table), true, dmlType);
         }
     }
 
@@ -63,6 +66,18 @@ public class LoadJobStatsListener implements LoadJobListener {
         if (needTrigger()) {
             StatisticUtils.triggerCollectionOnInsertOverwrite(stats, db, table, true, true);
         }
+    }
+
+    /**
+     * Only an incremental refresh inserts into a materialized view; other refreshes overwrite partitions. It still
+     * waits for the first statistics: until columns have statistics, the optimizer does not reorder joins.
+     */
+    private static boolean needWaitOnInsert(Table table) {
+        if (!table.isMaterializedView()) {
+            return true;
+        }
+        BasicStatsMeta statsMeta = GlobalStateMgr.getCurrentState().getAnalyzeMgr().getTableBasicStatsMeta(table.getId());
+        return statsMeta == null || statsMeta.getAnalyzedColumns().isEmpty();
     }
 
     /**
@@ -79,7 +94,7 @@ public class LoadJobStatsListener implements LoadJobListener {
         return true;
     }
 
-    private void onTransactionFinish(TransactionState transactionState, boolean sync) {
+    private void onTransactionFinish(TransactionState transactionState, boolean sync, boolean useLock) {
         if (!needTrigger()) {
             return;
         }
@@ -105,8 +120,7 @@ public class LoadJobStatsListener implements LoadJobListener {
                     .filter(t -> !t.isMaterializedView()) // skip mvs since its stats will be triggered after refresh
                     .collect(Collectors.toList());
             for (Table table : tables) {
-                // stream load and broker load do not need lock
-                StatisticUtils.triggerCollectionOnFirstLoad(transactionState, db, table, sync, false,
+                StatisticUtils.triggerCollectionOnFirstLoad(transactionState, db, table, sync, useLock,
                         DmlType.INSERT_INTO);
             }
         } catch (Exception t) {

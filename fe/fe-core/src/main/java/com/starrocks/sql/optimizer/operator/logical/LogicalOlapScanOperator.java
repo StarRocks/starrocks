@@ -37,6 +37,9 @@ import java.util.Objects;
 
 public final class LogicalOlapScanOperator extends LogicalScanOperator {
     private DistributionSpec distributionSpec;
+    private boolean parallelRangeScan;
+    private boolean groupedRangeScan;
+    private List<Integer> orderedPhysicalCUniqueIds = List.of();
     private long selectedIndexMetaId;
     private List<Long> selectedPartitionId;
     private PartitionNames partitionNames;
@@ -46,6 +49,9 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
     private List<Long> hintsReplicaIds;
 
     private List<ScalarOperator> prunedPartitionPredicates;
+    // The partition expression conjuncts (e.g. concat(y, m) = '202609') the LIST partition pruner applied exactly: the
+    // selected partitions hold exactly their rows. They stay in the predicate; the row count estimate leaves them out.
+    private List<ScalarOperator> fullyAppliedPartitionConjuncts = List.of();
     private boolean usePkIndex;
     private TableSampleClause sample;
 
@@ -115,6 +121,18 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
         this.prunedPartitionPredicates = ImmutableList.of();
     }
 
+    public boolean isGroupedRangeScan() {
+        return groupedRangeScan;
+    }
+
+    public List<Integer> getOrderedPhysicalCUniqueIds() {
+        return orderedPhysicalCUniqueIds;
+    }
+
+    public boolean isParallelRangeScan() {
+        return parallelRangeScan;
+    }
+
     public DistributionSpec getDistributionSpec() {
         return distributionSpec;
     }
@@ -165,6 +183,10 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
         return prunedPartitionPredicates;
     }
 
+    public List<ScalarOperator> getFullyAppliedPartitionConjuncts() {
+        return fullyAppliedPartitionConjuncts;
+    }
+
     public boolean isFromSplitOR() {
         return fromSplitOR;
     }
@@ -205,7 +227,10 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
         }
 
         LogicalOlapScanOperator that = (LogicalOlapScanOperator) o;
-        return selectedIndexMetaId == that.selectedIndexMetaId &&
+        return groupedRangeScan == that.groupedRangeScan
+                && orderedPhysicalCUniqueIds.equals(that.orderedPhysicalCUniqueIds)
+                && parallelRangeScan == that.parallelRangeScan &&
+                selectedIndexMetaId == that.selectedIndexMetaId &&
                 gtid == that.gtid &&
                 Objects.equals(distributionSpec, that.distributionSpec) &&
                 Objects.equals(selectedPartitionId, that.selectedPartitionId) &&
@@ -218,7 +243,8 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), selectedIndexMetaId, gtid, selectedPartitionId,
+        return Objects.hash(super.hashCode(), parallelRangeScan, groupedRangeScan, orderedPhysicalCUniqueIds,
+                selectedIndexMetaId, gtid, selectedPartitionId,
                 selectedTabletId, hintsTabletIds, hintsReplicaIds, sample);
     }
 
@@ -238,6 +264,9 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
             super.withOperator(scanOperator);
 
             builder.distributionSpec = scanOperator.distributionSpec;
+            builder.parallelRangeScan = scanOperator.parallelRangeScan;
+            builder.groupedRangeScan = scanOperator.groupedRangeScan;
+            builder.orderedPhysicalCUniqueIds = scanOperator.orderedPhysicalCUniqueIds;
             builder.selectedIndexMetaId = scanOperator.selectedIndexMetaId;
             builder.gtid = scanOperator.gtid;
             builder.selectedPartitionId = scanOperator.selectedPartitionId;
@@ -247,10 +276,26 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
             builder.hintsTabletIds = scanOperator.hintsTabletIds;
             builder.hintsReplicaIds = scanOperator.hintsReplicaIds;
             builder.prunedPartitionPredicates = scanOperator.prunedPartitionPredicates;
+            builder.fullyAppliedPartitionConjuncts = scanOperator.fullyAppliedPartitionConjuncts;
             builder.usePkIndex = scanOperator.usePkIndex;
             builder.fromSplitOR = scanOperator.fromSplitOR;
             builder.vectorSearchOptions = scanOperator.vectorSearchOptions;
             builder.sample = scanOperator.getSample();
+            return this;
+        }
+
+        public Builder setGroupedRangeScan(boolean groupedRangeScan) {
+            builder.groupedRangeScan = groupedRangeScan;
+            return this;
+        }
+
+        public Builder setOrderedPhysicalCUniqueIds(List<Integer> ids) {
+            builder.orderedPhysicalCUniqueIds = List.copyOf(ids);
+            return this;
+        }
+
+        public Builder setParallelRangeScan(boolean parallelRangeScan) {
+            builder.parallelRangeScan = parallelRangeScan;
             return this;
         }
 
@@ -280,6 +325,11 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
 
         public Builder setPrunedPartitionPredicates(List<ScalarOperator> prunedPartitionPredicates) {
             builder.prunedPartitionPredicates = ImmutableList.copyOf(prunedPartitionPredicates);
+            return this;
+        }
+
+        public Builder setFullyAppliedPartitionConjuncts(List<ScalarOperator> conjuncts) {
+            builder.fullyAppliedPartitionConjuncts = ImmutableList.copyOf(conjuncts);
             return this;
         }
 

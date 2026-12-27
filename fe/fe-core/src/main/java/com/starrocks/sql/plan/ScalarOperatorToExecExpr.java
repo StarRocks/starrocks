@@ -325,7 +325,7 @@ public class ScalarOperatorToExecExpr {
         public ExecExpr visitMatchExprOperator(MatchExprOperator operator, FormatterContext context) {
             ExecExpr child0 = buildExpr.build(operator.getChild(0), context);
             ExecExpr child1 = buildExpr.build(operator.getChild(1), context);
-            return new ExecMatchExpr(operator.getMatchOperator(), List.of(child0, child1));
+            return new ExecMatchExpr(operator.getMatchOperator(), operator.getGinProperties(), List.of(child0, child1));
         }
 
         @Override

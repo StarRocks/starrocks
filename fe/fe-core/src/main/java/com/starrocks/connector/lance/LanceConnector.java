@@ -17,23 +17,29 @@ package com.starrocks.connector.lance;
 import com.starrocks.connector.Connector;
 import com.starrocks.connector.ConnectorContext;
 import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.qe.ConnectContext;
 
 import java.util.Map;
 
 public class LanceConnector implements Connector {
     private final String catalogName;
     private final Map<String, String> properties;
-    private final LanceMetadata metadata;
 
     public LanceConnector(ConnectorContext context) {
         this.catalogName = context.getCatalogName();
-        this.properties = context.getProperties();
-        this.metadata = new LanceMetadata(catalogName, properties);
+        this.properties = Map.copyOf(context.getProperties());
+        // Validate configuration before publishing the connector.
+        new LanceMetadata(catalogName, properties);
     }
 
     @Override
     public ConnectorMetadata getMetadata() {
-        return metadata;
+        ConnectContext context = ConnectContext.get();
+        if (context == null) {
+            return new LanceMetadata(catalogName, properties);
+        }
+        // Cache eviction or ALTER CATALOG must not replace a statement's pinned snapshots.
+        return context.getOrCreateLanceMetadata(catalogName, () -> new LanceMetadata(catalogName, properties));
     }
 
     @Override

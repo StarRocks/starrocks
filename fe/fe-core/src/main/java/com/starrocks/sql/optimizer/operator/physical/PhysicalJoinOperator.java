@@ -14,7 +14,6 @@
 
 package com.starrocks.sql.optimizer.operator.physical;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -29,7 +28,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 public abstract class PhysicalJoinOperator extends PhysicalOperator {
     protected final JoinOperator joinType;
@@ -132,32 +130,6 @@ public abstract class PhysicalJoinOperator extends PhysicalOperator {
     @Override
     public int hashCode() {
         return Objects.hash(super.hashCode(), joinType, onPredicate);
-    }
-
-    @Override
-    public boolean couldApplyStringDict(Set<Integer> childDictColumns) {
-        Preconditions.checkState(!childDictColumns.isEmpty());
-        ColumnRefSet dictSet = ColumnRefSet.createByIds(childDictColumns);
-
-        if (predicate != null && predicate.getUsedColumns().isIntersect(dictSet)) {
-            return false;
-        }
-
-        if (onPredicate != null && onPredicate.getUsedColumns().isIntersect(dictSet)) {
-            return false;
-        }
-
-        return true;
-    }
-
-    public void fillDisableDictOptimizeColumns(ColumnRefSet columnRefSet) {
-        if (predicate != null) {
-            columnRefSet.union(predicate.getUsedColumns());
-        }
-
-        if (onPredicate != null) {
-            columnRefSet.union(onPredicate.getUsedColumns());
-        }
     }
 
     public void setOutputRequireHashPartition(boolean v) {

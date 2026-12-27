@@ -27,6 +27,7 @@ import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rule.RuleType;
 
 import java.util.List;
@@ -45,6 +46,11 @@ public class RewriteDuplicateAggregateFnRule extends TransformationRule {
     @Override
     public boolean check(OptExpression input, OptimizerContext context) {
         LogicalAggregationOperator aggregation = (LogicalAggregationOperator) input.getOp();
+        // The new project above the aggregation restores the dropped outputs, which an existing projection on the
+        // aggregation would bypass
+        if (aggregation.getProjection() != null) {
+            return false;
+        }
         Set<CallOperator> duplicateCheck = Sets.newHashSet();
         duplicateCheck.addAll(aggregation.getAggregations().values());
         return duplicateCheck.size() != aggregation.getAggregations().size();
@@ -73,8 +79,19 @@ public class RewriteDuplicateAggregateFnRule extends TransformationRule {
         Map<ColumnRefOperator, CallOperator> newAggMap = Maps.newHashMap();
         revertAggMap.forEach((key, value) -> newAggMap.put(value, key));
 
-        LogicalAggregationOperator newAggregation =
-                new LogicalAggregationOperator(aggregation.getType(), aggregation.getGroupingKeys(), newAggMap);
+        // Keep the predicate (HAVING) and limit of the aggregation; the predicate may read a dropped duplicate, so
+        // point it at the aggregate that is kept
+        Map<ColumnRefOperator, ScalarOperator> duplicateToKept = Maps.newHashMap();
+        projectMap.forEach((key, value) -> {
+            if (!key.equals(value)) {
+                duplicateToKept.put(key, value);
+            }
+        });
+        LogicalAggregationOperator newAggregation = LogicalAggregationOperator.builder()
+                .withOperator(aggregation)
+                .setAggregations(newAggMap)
+                .setPredicate(new ReplaceColumnRefRewriter(duplicateToKept).rewrite(aggregation.getPredicate()))
+                .build();
 
         return Lists.newArrayList(OptExpression.create(projectOperator,
                 OptExpression.create(newAggregation, input.getInputs())));

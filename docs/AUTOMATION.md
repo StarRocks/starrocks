@@ -10,8 +10,8 @@ Three sources of truth define documented behavior:
 
 | Source file | What it controls | Doc target |
 |---|---|---|
-| `fe/fe-core/src/main/java/com/starrocks/common/Config.java` | FE configuration parameters (`@ConfField`) | `docs/en/administration/management/FE_parameters/` |
-| `be/src/common/config.h` | BE configuration parameters (`CONF_*` macros) | `docs/en/administration/management/BE_parameters/` |
+| `fe/fe-core/src/main/java/com/starrocks/common/Config.java` | FE configuration parameters (`@ConfField`) | `docs/en/administration/configuration/FE_parameters/` |
+| `be/src/common/config.h` | BE configuration parameters (`CONF_*` macros) | `docs/en/administration/configuration/BE_parameters/` |
 | `fe/fe-core/src/main/java/com/starrocks/qe/SessionVariable.java` + `GlobalVariable.java` | Session and global variables (`@VarAttr`) | `docs/en/sql-reference/System_variable.md` |
 
 All three are hand-documented Markdown. These tools detect when code and docs have diverged.
@@ -197,7 +197,7 @@ The JSON structure is:
     "missing_from_docs": [
       { "name": "audit_stmt_before_execute", "code_type": "boolean",
         "default": "false", "mutable": true, "description": "",
-        "suggested_doc": "docs/en/administration/management/FE_parameters/" }
+        "suggested_doc": "docs/en/administration/configuration/FE_parameters/" }
     ],
     "stale_in_docs": ["dump_log_dir", "insert_load_default_timeout_second"]
   },

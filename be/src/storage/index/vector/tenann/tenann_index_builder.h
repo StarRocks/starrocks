@@ -43,8 +43,9 @@ public:
               _omp_threads(omp_threads),
               _file_writer(file_writer) {}
 
-    // proxy should not clean index builder resource
-    ~TenAnnIndexBuilderProxy() override { (void)close(); };
+    // Does not close(): the .vi is committed only by close() once flush() has written the whole index; closing it
+    // here would also commit the empty or partial index of a build that failed.
+    ~TenAnnIndexBuilderProxy() override = default;
 
     Status init() override;
 

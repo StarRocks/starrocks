@@ -269,7 +269,7 @@ add_library(zstd STATIC IMPORTED)
 set_target_properties(zstd PROPERTIES IMPORTED_LOCATION ${ZSTD_LIBRARY})
 
 add_library(streamvbyte STATIC IMPORTED)
-set_target_properties(streamvbyte PROPERTIES IMPORTED_LOCATION ${THIRDPARTY_DIR}/lib/libstreamvbyte_static.a)
+set_target_properties(streamvbyte PROPERTIES IMPORTED_LOCATION ${THIRDPARTY_DIR}/lib/libstreamvbyte.a)
 
 starrocks_resolve_thirdparty_library(ARROW_LIBRARY libarrow.a)
 add_library(arrow STATIC IMPORTED)
@@ -519,6 +519,7 @@ if (${WITH_PAIMON_CPP} STREQUAL "ON")
         paimon_blob_file_format
         paimon_file_index
         paimon_global_index
+        paimon_lumina_index
         paimon_local_file_system)
     foreach(PAIMON_PLUGIN ${PAIMON_CPP_PLUGINS})
         find_library(${PAIMON_PLUGIN}_SHARED_LIBRARY NAMES ${PAIMON_PLUGIN}

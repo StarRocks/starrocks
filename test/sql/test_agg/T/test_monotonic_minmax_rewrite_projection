@@ -1,0 +1,20 @@
+-- name: test_monotonic_minmax_rewrite_projection
+-- min/max over a monotonic function is rewritten to the function over min/max once the column has MinMax
+-- stats. Expressions around the rewritten min/max must still read the rewritten output: compare every query
+-- with the rewrite on and off.
+create table t (k int, v varchar(20), ts bigint) duplicate key(k) distributed by hash(k) buckets 1 properties("replication_num" = "1");
+insert into t values (1, "a", 1700000000), (1, "b", 1700090000), (2, "c", 1700180000), (3, "d", 1700270000), (3, "e", 1700001234);
+set time_zone = "Asia/Shanghai";
+set cbo_rewrite_monotonic_minmax_aggregation = true;
+function: wait_plan_contains("select max(from_unixtime(ts)) from t", "max(3: ts)")
+select k, concat(max(from_unixtime(ts)), "!"), count(*) + 1 from t group by k order by k;
+select k, date(max(from_unixtime(ts))) from t group by k order by k;
+select concat(max(from_unixtime(ts)), "!"), max(from_unixtime(ts)) from t;
+select k, date_diff("millisecond", min(to_datetime(ts)), max(to_datetime(ts))) from t group by k order by k;
+select k, max(from_unixtime(ts)), count(*) from t group by k order by k;
+set cbo_rewrite_monotonic_minmax_aggregation = false;
+select k, concat(max(from_unixtime(ts)), "!"), count(*) + 1 from t group by k order by k;
+select k, date(max(from_unixtime(ts))) from t group by k order by k;
+select concat(max(from_unixtime(ts)), "!"), max(from_unixtime(ts)) from t;
+select k, date_diff("millisecond", min(to_datetime(ts)), max(to_datetime(ts))) from t group by k order by k;
+select k, max(from_unixtime(ts)), count(*) from t group by k order by k;

@@ -18,6 +18,7 @@
 #include <mutex>
 
 #include "common/status.h"
+#include "fs/remote_read_context.h"
 
 namespace starrocks {
 class ThreadPoolToken;
@@ -40,24 +41,34 @@ namespace starrocks::lake {
 //     inherit, so a counter incremented inside a submitted task is silently dropped (the macro is a
 //     no-op with no current trace). Only two of the nine copies adopted the caller's trace. This
 //     always does, which is why counters such as `multi_get_us` now survive a parallel PK-index read.
+//   * Remote read attribution. The caller's remote read context (a publish's LOAD scope) is just as
+//     thread-local, so each submitted task adopts it too; without it the files a task opens -- the
+//     source segments a column-mode partial update reads, say -- were read with no attribution.
 //
 // `token == nullptr` means run everything inline on the caller thread. That is how every caller
 // degrades when the work is too small to be worth a pool round-trip, so it is a first-class mode
 // rather than an error.
 //
+// A task the token accepted but never ran fails join(). ThreadPool::shutdown() and
+// ThreadPoolToken::shutdown() discard queued tasks without running them and end the token's wait;
+// the token counts those tasks and its wait() then returns Aborted, which join() reports.
+//
 // A task that fails does not cancel the tasks after it: several callers depend on side effects --
 // releasing per-segment state, accumulating IO stats -- that must still happen on a publish that is
 // going to fail. The first error is kept and returned from join().
 //
-// Not thread-safe: run() and join() belong to the single thread driving the loop. The runner must
-// outlive its tasks, so join() before letting it go out of scope -- the destructor does that anyway,
-// because a task that outlived the runner would write into a destroyed mutex.
+// run() may be called concurrently by multiple producers. Finish all producers before calling
+// join() or destroying the runner; otherwise a new task could be submitted after the wait returns.
+// When producers and their tasks share a pool, join from outside that pool after the producers
+// finish, so no worker waits for queued work in its own pool. The runner must outlive its tasks;
+// the destructor waits for them to keep them from writing into a destroyed mutex.
 class ParallelTaskRunner {
 public:
     // `token` may be null (inline mode). When non-null it must outlive this runner.
     explicit ParallelTaskRunner(ThreadPoolToken* token);
 
-    // Joins any still-running task. Prefer calling join() explicitly so the error is observed.
+    // Waits for any still-running task (wait(), not join()). Prefer calling join() explicitly so the
+    // error is observed.
     ~ParallelTaskRunner();
 
     ParallelTaskRunner(const ParallelTaskRunner&) = delete;
@@ -67,8 +78,15 @@ public:
     // until join() returns.
     void run(std::function<Status()> task);
 
-    // Wait for every task submitted so far and return the first error, or OK. Idempotent.
+    // Wait for every task submitted so far and return the first error, or OK. Idempotent. Returns
+    // Aborted when a shutdown of the pool or the token dropped a queued task without running it.
     Status join();
+
+    // Wait for every task submitted so far, and nothing else: it ignores the dropped-task error, does not
+    // copy the first error, and never throws. For cleanup that only needs the tasks gone before their captured
+    // state is destroyed (the destructor, scope guards that run while unwinding); callers that use the results
+    // call join().
+    void wait();
 
 private:
     void record(const Status& st);
@@ -77,6 +95,8 @@ private:
     // The caller thread's trace, re-adopted inside each submitted task. Null when the caller is not
     // tracing, which ScopedAdoptTrace handles.
     Trace* _trace;
+    // The caller thread's remote read context, likewise; unset when the caller has none.
+    RemoteReadContext _remote_read;
     std::mutex _mutex;
     Status _status;
 };

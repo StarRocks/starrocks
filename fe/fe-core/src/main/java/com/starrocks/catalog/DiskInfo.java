@@ -37,6 +37,8 @@ package com.starrocks.catalog;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.Config;
 import com.starrocks.common.io.Writable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.DiskInfoPB;
 import com.starrocks.thrift.TStorageMedium;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -191,6 +193,26 @@ public class DiskInfo implements Writable {
     }
 
 
+    // ---- image v3 -------------------------------------------------------------------------------
 
+    public DiskInfoPB toProto() {
+        DiskInfoPB.Builder builder = DiskInfoPB.newBuilder();
+        if (state != null) {
+            builder.setState(ProtoEnums.toProto(state, DiskInfoPB.State.class));
+        }
+        if (rootPath != null) {
+            builder.setRootPath(rootPath);
+        }
+        return builder.build();
+    }
 
+    public static DiskInfo fromProto(DiskInfoPB pb) {
+        // same constructor GSON uses, so the non-persisted fields start out identically
+        DiskInfo disk = new DiskInfo();
+        disk.rootPath = pb.getRootPath();
+        if (pb.hasState()) {
+            disk.state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(), DiskState.class, disk.state);
+        }
+        return disk;
+    }
 }

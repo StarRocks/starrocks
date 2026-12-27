@@ -1,0 +1,73 @@
+-- name: test_substr_left_right_const
+create table t_str_${uuid0} (k int, s varchar(50), c char(10), u varchar(50)) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_str_${uuid0} values (1, '', '', ''), (2, NULL, NULL, NULL), (3, 'a', 'a', '壹'), (4, 'abcdef', 'abcdef', '壹贰叁肆伍'), (5, 'abcdefghijklmnopqrstuvwxyz', 'abcdefghij', 'a壹b贰c叁');
+-- result:
+-- !result
+select k, left(s, 3), right(s, 3), left(s, 0), right(s, 0), left(s, -1), right(s, -1), left(s, 100), right(s, 100) from t_str_${uuid0} order by k;
+-- result:
+1								
+2	None	None	None	None	None	None	None	None
+3	a	a					a	a
+4	abc	def					abcdef	abcdef
+5	abc	xyz					abcdefghijklmnopqrstuvwxyz	abcdefghijklmnopqrstuvwxyz
+-- !result
+select k, left(u, 2), right(u, 2), left(u, 100), right(u, 100) from t_str_${uuid0} order by k;
+-- result:
+1				
+2	None	None	None	None
+3	壹	壹	壹	壹
+4	壹贰	肆伍	壹贰叁肆伍	壹贰叁肆伍
+5	a壹	c叁	a壹b贰c叁	a壹b贰c叁
+-- !result
+select k, left(c, 2), right(c, 2) from t_str_${uuid0} order by k;
+-- result:
+1		
+2	None	None
+3	a	a
+4	ab	ef
+5	ab	ij
+-- !result
+select k, left(s, NULL), right(s, NULL) from t_str_${uuid0} order by k;
+-- result:
+1	None	None
+2	None	None
+3	None	None
+4	None	None
+5	None	None
+-- !result
+select k, left(s, k), right(s, k) from t_str_${uuid0} order by k;
+-- result:
+1		
+2	None	None
+3	a	a
+4	abcd	cdef
+5	abcde	vwxyz
+-- !result
+select k, substr(s, 2, 3), substr(s, -3, 2), substr(s, -100, 2), substr(s, 3), substr(s, 1, 2147483647) from t_str_${uuid0} order by k;
+-- result:
+1					
+2	None	None	None	None	None
+3					a
+4	bcd	de		cdef	abcdef
+5	bcd	xy		cdefghijklmnopqrstuvwxyz	abcdefghijklmnopqrstuvwxyz
+-- !result
+select k, substr(u, 2, 2), substr(u, -2, 1) from t_str_${uuid0} order by k;
+-- result:
+1		
+2	None	None
+3		
+4	贰叁	肆
+5	壹b	c
+-- !result
+create table t_many_${uuid0} (k int, s varchar(64)) duplicate key(k) distributed by hash(k) buckets 3 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_many_${uuid0} select generate_series, if(generate_series % 11 = 0, NULL, concat(repeat('x', generate_series % 37), generate_series)) from TABLE(generate_series(1, 20000));
+-- result:
+-- !result
+select sum(murmur_hash3_32(left(s, 5))), sum(murmur_hash3_32(right(s, 5))), sum(murmur_hash3_32(substr(s, 3, 4))), sum(murmur_hash3_32(substr(s, -4, 3))), count(right(s, 5)) from t_many_${uuid0};
+-- result:
+1997325785794	-157989201061	4648607245995	82927311053	18182
+-- !result

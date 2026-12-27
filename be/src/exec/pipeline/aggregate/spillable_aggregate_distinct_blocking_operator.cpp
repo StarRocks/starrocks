@@ -89,6 +89,10 @@ Status SpillableAggregateDistinctBlockingSinkOperator::prepare(RuntimeState* sta
     }
     _peak_revocable_mem_bytes = _unique_metrics->AddHighWaterMarkCounter(
             "PeakRevocableMemoryBytes", TUnit::BYTES, RuntimeProfile::Counter::create_strategy(TUnit::BYTES));
+    // Spilling resets the hash set after every chunk, so the same key would be counted against the
+    // LIMIT again for each chunk it shows up in, and the sink would stop reading while fewer than
+    // LIMIT distinct keys exist. The sibling aggregate sinks turn the shortcut off for the same reason.
+    _aggregator->params()->enable_pipeline_share_limit = false;
     return Status::OK();
 }
 
@@ -170,7 +174,8 @@ OperatorPtr SpillableAggregateDistinctBlockingSinkOperatorFactory::create(int32_
     auto aggregator = _aggregator_factory->get_or_create(driver_sequence);
 
     auto op = std::make_shared<SpillableAggregateDistinctBlockingSinkOperator>(
-            aggregator, this, _id, _plan_node_id, driver_sequence, _aggregator_factory->get_shared_limit_countdown());
+            aggregator, this, _id, _plan_node_id, driver_sequence, _aggregator_factory->get_shared_limit_countdown(),
+            _aggregator_factory->shared_limit_observable());
     // create spiller
     auto spiller = _spill_factory->create(*_spill_options);
     // create spill process channel

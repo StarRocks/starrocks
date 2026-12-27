@@ -1,0 +1,19 @@
+-- name: test_window_skew_column_reference
+CREATE TABLE t_ws (
+  k INT NOT NULL,
+  c INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_ws VALUES (1, 1), (2, 2), (3, 1), (4, NULL);
+
+-- the window skew column must be a column reference, like the join skew column
+SELECT k, sum(k) OVER ([skew | abs(c) (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+SELECT k, sum(k) OVER ([skew | array_length([c]) (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+SELECT k, sum(k) OVER ([skew | array_map(x -> x + 1, [c]) (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+SELECT k, sum(k) OVER ([skew | !(-c) (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+SELECT k, sum(k) OVER ([skew | ARRAY<VARCHAR>[(NOT c = 1), (c <=> 2)] (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+SELECT k, sum(k) OVER ([skew | (c IN (SELECT k FROM t_ws)) (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+
+-- a column still works
+SELECT k, sum(k) OVER ([skew | c (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+SELECT k, sum(k) OVER ([skew | t_ws.c (NULL)] PARTITION BY c ORDER BY k) FROM t_ws ORDER BY k;
+DROP TABLE t_ws;

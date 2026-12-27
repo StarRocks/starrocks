@@ -21,6 +21,7 @@ import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.catalog.Database;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.DdlException;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.OrderByPair;
 import com.starrocks.sql.ast.expression.BinaryPredicate;
 import com.starrocks.sql.ast.expression.BinaryType;
@@ -158,7 +159,8 @@ public class OptimizeProcDirTest {
 
     @Test
     public void testFetchResultByFilterNull() throws AnalysisException {
-        BaseProcResult result = (BaseProcResult) optimizeProcDir.fetchResultByFilter(null, null, null);
+        BaseProcResult result = (BaseProcResult) optimizeProcDir.fetchResultByFilter(new ConnectContext(null),
+                null, null, null);
         List<List<String>> rows = result.getRows();
         List<String> list1 = rows.get(0);
         Assertions.assertEquals(list1.size(), OptimizeProcDir.TITLE_NAMES.size());
@@ -219,7 +221,7 @@ public class OptimizeProcDirTest {
         LimitElement limitElement = new LimitElement(0, 1);
 
         BaseProcResult result = (BaseProcResult) optimizeProcDir.fetchResultByFilter(
-                filter, orderByPairs, limitElement);
+                new ConnectContext(null), filter, orderByPairs, limitElement);
 
         List<List<String>> rows = result.getRows();
         List<String> list1 = rows.get(0);

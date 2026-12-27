@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -35,6 +36,7 @@
 #include "exprs/lambda_function.h"
 #include "exprs/mock_vectorized_expr.h"
 #include "runtime/runtime_state.h"
+#include "testutil/column_test_helper.h"
 #include "types/datum.h"
 #include "types/logical_type.h"
 #include "types/type_descriptor.h"
@@ -50,14 +52,14 @@ protected:
     // An array<int> column with kNumRows rows of [4, 1, 3]. Non-nullable, so evaluation never
     // has to touch the shared column in place.
     Expr* make_array_expr() {
-        auto array = ColumnHelper::create_column(TYPE_INT_ARRAY_DESC, false);
+        auto array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, false);
         for (size_t i = 0; i < kNumRows; ++i) {
             array->append_datum(DatumArray{Datum((int32_t)4), Datum((int32_t)1), Datum((int32_t)3)});
         }
         TExprNode node;
         node.__set_node_type(TExprNodeType::INT_LITERAL);
         node.__set_num_children(0);
-        node.__set_type(TYPE_INT_ARRAY_DESC.to_thrift());
+        node.__set_type(TYPE_ARRAY_INT_DESC.to_thrift());
         auto* expr = _pool.add(new FakeConstExpr(node));
         expr->_column = std::move(array);
         return expr;
@@ -102,7 +104,7 @@ protected:
 
     // array_sort(array, (x, y) -> x <op> y)
     ArraySortLambdaExpr* make_array_sort(TExprOpcode::type op) {
-        auto* expr = _pool.add(new ArraySortLambdaExpr(TYPE_INT_ARRAY_DESC));
+        auto* expr = _pool.add(new ArraySortLambdaExpr(TYPE_ARRAY_INT_DESC));
         expr->add_child(make_array_expr());
         expr->add_child(make_comparator(op));
         return expr;
@@ -224,9 +226,8 @@ TEST_F(ArraySortLambdaExprTest, invalid_comparator_error_is_not_cached) {
 //   array_sort(arr_of_arrays, (x, y) -> array_length(array_map(z -> array_length(x) + z, x)) < array_length(y))
 // Must not crash.
 TEST_F(ArraySortLambdaExprTest, nested_array_map_in_comparator_captures_arg) {
-    const SlotId kZ = 100002;                         // inner array_map argument
-    TypeDescriptor int_arr = array_type(TYPE_INT);    // array<int>  (comparator element type: x, y)
-    TypeDescriptor int_arr_arr = array_type(int_arr); // array<array<int>> (sorted array)
+    const SlotId kZ = 100002;                                     // inner array_map argument
+    TypeDescriptor int_arr_arr = array_type(TYPE_ARRAY_INT_DESC); // array<array<int>> (sorted array)
 
     // Sorted array column: 2 rows, each an array<array<int>> = [[4,4],[1],[3,3,3]].
     auto array = ColumnHelper::create_column(int_arr_arr, false);
@@ -278,8 +279,8 @@ TEST_F(ArraySortLambdaExprTest, nested_array_map_in_comparator_captures_arg) {
     add_node.__isset.child_type = true;
     add_node.type = gen_type_desc(TPrimitiveType::INT);
     auto* add_expr = _pool.add(VectorizedArithmeticExprFactory::from_thrift(add_node));
-    add_expr->add_child(array_length(slot_ref(kArgX, int_arr)));
-    add_expr->add_child(slot_ref(kZ, TypeDescriptor(TYPE_INT)));
+    add_expr->add_child(array_length(slot_ref(kArgX, TYPE_ARRAY_INT_DESC)));
+    add_expr->add_child(slot_ref(kZ, TYPE_INT_DESC));
 
     TExprNode tlambda_inner;
     tlambda_inner.opcode = TExprOpcode::ADD;
@@ -291,12 +292,12 @@ TEST_F(ArraySortLambdaExprTest, nested_array_map_in_comparator_captures_arg) {
     tlambda_inner.type = gen_type_desc(TPrimitiveType::INT);
     auto* inner_lambda = _pool.add(new LambdaFunction(tlambda_inner));
     inner_lambda->add_child(add_expr);
-    inner_lambda->add_child(slot_ref(kZ, TypeDescriptor(TYPE_INT)));
+    inner_lambda->add_child(slot_ref(kZ, TYPE_INT_DESC));
 
-    auto* inner_map = _pool.add(new ArrayMapExpr(int_arr));
+    auto* inner_map = _pool.add(new ArrayMapExpr(TYPE_ARRAY_INT_DESC));
     inner_map->clear_children();
     inner_map->add_child(inner_lambda);
-    inner_map->add_child(slot_ref(kArgX, int_arr));
+    inner_map->add_child(slot_ref(kArgX, TYPE_ARRAY_INT_DESC));
 
     // comparator body: array_length(inner_map) < array_length(y)
     TExprNode lt_node;
@@ -309,7 +310,7 @@ TEST_F(ArraySortLambdaExprTest, nested_array_map_in_comparator_captures_arg) {
     lt_node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
     auto* lt = _pool.add(VectorizedBinaryPredicateFactory::from_thrift(lt_node));
     lt->add_child(array_length(inner_map));
-    lt->add_child(array_length(slot_ref(kArgY, int_arr)));
+    lt->add_child(array_length(slot_ref(kArgY, TYPE_ARRAY_INT_DESC)));
 
     TExprNode lambda_node;
     lambda_node.node_type = TExprNodeType::LAMBDA_FUNCTION_EXPR;
@@ -317,8 +318,8 @@ TEST_F(ArraySortLambdaExprTest, nested_array_map_in_comparator_captures_arg) {
     lambda_node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
     auto* comparator = _pool.add(new LambdaFunction(lambda_node));
     comparator->add_child(lt);
-    comparator->add_child(slot_ref(kArgX, int_arr));
-    comparator->add_child(slot_ref(kArgY, int_arr));
+    comparator->add_child(slot_ref(kArgX, TYPE_ARRAY_INT_DESC));
+    comparator->add_child(slot_ref(kArgY, TYPE_ARRAY_INT_DESC));
 
     auto* expr = _pool.add(new ArraySortLambdaExpr(int_arr_arr));
     expr->add_child(array_expr);
@@ -330,14 +331,60 @@ TEST_F(ArraySortLambdaExprTest, nested_array_map_in_comparator_captures_arg) {
     ASSERT_OK(ExprExecutor::open(ctxs, &_runtime_state));
 
     auto chunk = std::make_shared<Chunk>();
-    auto rows = Int32Column::create();
-    rows->append(0);
-    rows->append(1);
+    auto rows = ColumnTestHelper::build_column<int32_t>({0, 1});
     chunk->append_column(std::move(rows), 1);
     ColumnPtr result = expr->evaluate(&ctx, chunk.get()); // must not crash
     ASSERT_EQ(2, result->size());
 
     ExprExecutor::close(ctxs, &_runtime_state);
+}
+
+// Same destruction-order hazard as VectorizedLambdaFunctionExprTest.unclosed_ctx_destroyed_with_runtime_state_pool,
+// for ArraySortLambdaExpr: the ColumnRef that replaces the hoisted length(z) in the comparator must outlive an
+// ExprContext that nobody closed and that closes itself while the RuntimeState pool is being cleared.
+TEST_F(ArraySortLambdaExprTest, unclosed_ctx_destroyed_with_runtime_state_pool) {
+    auto state = std::make_unique<RuntimeState>();
+    ObjectPool* state_pool = state->obj_pool();
+
+    // (x, y) -> x < length(z). Only the lifecycle is exercised, so the comparator does not have to be a valid order.
+    LambdaFunction* comparator = make_comparator(TExprOpcode::LT);
+    Expr* pred = comparator->get_child(0);
+
+    TExprNode slot_node;
+    slot_node.node_type = TExprNodeType::SLOT_REF;
+    slot_node.type = gen_type_desc(TPrimitiveType::VARCHAR);
+    slot_node.num_children = 0;
+    slot_node.__isset.slot_ref = true;
+    slot_node.slot_ref.slot_id = 2;
+    slot_node.slot_ref.tuple_id = 0;
+    slot_node.__set_is_nullable(true);
+
+    TExprNode length_node;
+    length_node.node_type = TExprNodeType::FUNCTION_CALL;
+    length_node.type = gen_type_desc(TPrimitiveType::INT);
+    length_node.num_children = 1;
+    length_node.__isset.fn = true;
+    length_node.fn.name.function_name = "length";
+    length_node.fn.fid = 30120;
+    length_node.fn.__isset.fid = true;
+    length_node.fn.binary_type = TFunctionBinaryType::BUILTIN;
+    auto* length_expr = _pool.add(new VectorizedFunctionCallExpr(length_node));
+    length_expr->add_child(_pool.add(new ColumnRef(slot_node)));
+    pred->_children[1] = length_expr;
+
+    auto* expr = _pool.add(new ArraySortLambdaExpr(TYPE_ARRAY_INT_DESC));
+    expr->add_child(make_array_expr());
+    expr->add_child(comparator);
+
+    // The context enters the RuntimeState pool before prepare() runs, as in create_tree_from_thrift.
+    ExprContext* ctx = state_pool->add(new ExprContext(expr));
+    ASSERT_OK(ctx->prepare(state.get()));
+    ASSERT_OK(ctx->open(state.get()));
+    // length(z) was hoisted out of the comparator.
+    ASSERT_NE(length_expr, pred->get_child(1));
+
+    // Deliberately do not close ctx: ~ExprContext closes it while the pool is being cleared.
+    state.reset();
 }
 
 } // namespace starrocks

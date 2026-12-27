@@ -12,6 +12,7 @@
     <artifactId>hudi-reader</artifactId>
 
     <properties>
+        <dependency.output.dirname>hudi-reader-lib</dependency.output.dirname>
         <java-extensions.home>${basedir}/../</java-extensions.home>
         <hudi.version>1.0.2</hudi.version>
     </properties>
@@ -166,6 +167,11 @@
     <build>
         <finalName>starrocks-hudi-reader</finalName>
         <plugins>
+            <!-- empties the copy-dependencies output dir before it is filled, see java-extensions/pom.xml -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+            </plugin>
             <!-- copy all dependency libs to target lib dir -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -179,7 +185,7 @@
                             <goal>copy-dependencies</goal>
                         </goals>
                         <configuration>
-                            <outputDirectory>${project.build.directory}/hudi-reader-lib</outputDirectory>
+                            <outputDirectory>${project.build.directory}/${dependency.output.dirname}</outputDirectory>
                             <overWriteIfNewer>true</overWriteIfNewer>
                             <includeScope>runtime</includeScope>
                         </configuration>

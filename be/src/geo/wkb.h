@@ -21,19 +21,10 @@
 
 #include "base/string/slice.h"
 #include "common/status.h"
+#include "geo/geo_common.h"
+#include "types/geo_wkb.h"
 
 namespace starrocks {
-
-// Values match the OGC Simple Features WKB geometry type numbers.
-enum class WkbGeometryType : uint32_t {
-    POINT = 1,
-    LINESTRING = 2,
-    POLYGON = 3,
-    MULTIPOINT = 4,
-    MULTILINESTRING = 5,
-    MULTIPOLYGON = 6,
-    GEOMETRYCOLLECTION = 7,
-};
 
 struct WkbCoordinate {
     double x = 0;
@@ -73,6 +64,11 @@ public:
     // constructor argument at the SQL boundary.
     static Status parse_wkb(const Slice& input, WkbGeometry* output,
                             WkbCoordinateSemantics semantics = WkbCoordinateSemantics::GEOGRAPHY_CRS84);
+
+    // A compute kernel may lower the existing element/allocation limit before
+    // decoding. The limit counts geometry nodes, rings and coordinates together.
+    static Status parse_wkb_bounded(const Slice& input, WkbGeometry* output, size_t max_elements,
+                                    WkbCoordinateSemantics semantics);
 
     // Emit canonical little-endian OGC WKB.
     static Status to_wkb(const WkbGeometry& geometry, std::string* output,

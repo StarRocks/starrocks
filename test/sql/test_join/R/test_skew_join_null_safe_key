@@ -1,0 +1,48 @@
+-- name: test_skew_join_null_safe_key
+CREATE DATABASE test_skew_join_null_safe_key_${uuid0};
+-- result:
+-- !result
+USE test_skew_join_null_safe_key_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_fact (fact_id INT NOT NULL, dim_id INT NULL, ts DATETIME NULL) DUPLICATE KEY(fact_id) DISTRIBUTED BY HASH(fact_id) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_fact SELECT generate_series, CASE WHEN generate_series % 2 = 0 THEN NULL ELSE generate_series % 5 END, CASE WHEN generate_series = 1 THEN NULL ELSE '2024-01-01 00:00:00' END FROM TABLE(generate_series(1, 100));
+-- result:
+-- !result
+CREATE TABLE t_dim (dim_id INT NULL, name VARCHAR(16)) DUPLICATE KEY(dim_id) DISTRIBUTED BY HASH(dim_id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_dim VALUES (NULL, 'none'), (1, 'one'), (3, 'three');
+-- result:
+-- !result
+SELECT count(*), count(d.name), sum(f.dim_id IS NULL) FROM t_fact f JOIN [skew|f.dim_id(1, NULL)] t_dim d ON f.dim_id <=> d.dim_id;
+-- result:
+70	70	50
+-- !result
+SELECT count(*), sum(d.name = 'none') FROM t_fact f LEFT JOIN [skew|f.dim_id(1)] t_dim d ON f.dim_id <=> d.dim_id;
+-- result:
+100	50
+-- !result
+SELECT count(*), sum(f.dim_id IS NULL) FROM t_fact f JOIN [skew|f.dim_id(1, NULL)] t_dim d ON f.dim_id = d.dim_id;
+-- result:
+20	0
+-- !result
+SET enable_stats_to_optimize_skew_join = true;
+-- result:
+-- !result
+SELECT count(*), min(c), max(c) FROM (SELECT SUM(DISTINCT fact_id) OVER (ORDER BY dim_id NOT IN (SELECT ts FROM t_fact) DESC NULLS FIRST) AS c FROM t_fact) x;
+-- result:
+100	5050	5050
+-- !result
+SET enable_stats_to_optimize_skew_join = false;
+-- result:
+-- !result
+SELECT count(*), min(c), max(c) FROM (SELECT SUM(DISTINCT fact_id) OVER (ORDER BY dim_id NOT IN (SELECT ts FROM t_fact) DESC NULLS FIRST) AS c FROM t_fact) x;
+-- result:
+100	5050	5050
+-- !result
+DROP DATABASE test_skew_join_null_safe_key_${uuid0} FORCE;
+-- result:
+-- !result

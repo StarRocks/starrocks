@@ -45,6 +45,7 @@ import com.starrocks.alter.reshard.presplit.PreSplitProfile;
 import com.starrocks.authentication.AccessControlContext;
 import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.authentication.AuthenticationProvider;
+import com.starrocks.authentication.OAuth2AuthenticationProvider;
 import com.starrocks.authentication.UserProperty;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.ObjectType;
@@ -58,6 +59,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.util.SqlUtils;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.iceberg.IcebergRewriteDataJob.FinishSinkHandler;
 import com.starrocks.http.HttpConnectContext;
 import com.starrocks.mysql.MysqlCapability;
@@ -76,9 +78,9 @@ import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlConnectContext;
 import com.starrocks.sql.analyzer.Authorizer;
-import com.starrocks.sql.analyzer.PreResolvedViewBodies;
-import com.starrocks.sql.analyzer.PreResolvedWriteTargets;
+import com.starrocks.sql.analyzer.PreResolvedState;
 import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.ast.CTERelation;
 import com.starrocks.sql.ast.CleanTemporaryTableStmt;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.OriginStatement;
@@ -96,6 +98,7 @@ import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.statistics.StatisticsLoadBudget;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.spm.SQLPlanStorage;
+import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TPipelineProfileLevel;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.thrift.TWorkGroup;
@@ -114,12 +117,14 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 import static com.starrocks.common.util.Util.normalizeName;
 
@@ -175,7 +180,9 @@ public class ConnectContext {
     protected String currentDb = "";
 
     // Unified access control context holding authentication and authorization information
-    protected AccessControlContext accessControlContext = new AccessControlContext();
+    // volatile: the HTTP SQL API replaces it per request (setAccessControlContext) from whichever
+    // executor thread handles that request, and later requests on the same channel read it.
+    protected volatile AccessControlContext accessControlContext = new AccessControlContext();
 
     // Serializer used to pack MySQL packet.
     protected MysqlSerializer serializer;
@@ -223,6 +230,7 @@ public class ConnectContext {
     protected boolean isStatisticsContext = false;
 
     protected boolean isMetadataContext = false;
+    private MetadataRequestBinding metadataRequest;
     protected boolean needQueued = true;
 
     protected DumpInfo dumpInfo;
@@ -231,6 +239,10 @@ public class ConnectContext {
     protected Set<Long> currentSqlDbIds = Sets.newHashSet();
 
     protected StatementBase.ExplainLevel explainLevel;
+
+    // Set while the finished query's plan is rendered into its profile; scan nodes skip explain lines that read
+    // remote metadata, since nothing bounds that read after the query has ended.
+    protected boolean explainForProfile = false;
 
     protected TWorkGroup resourceGroup;
 
@@ -241,6 +253,9 @@ public class ConnectContext {
     private ConnectContext parent;
 
     private boolean relationAliasCaseInsensitive = false;
+    // Alias mode of the query outside the outermost connector view being expanded; null when no connector
+    // view is being expanded. A native view nested in a connector view switches back to it.
+    private Boolean relationAliasCaseInsensitiveOutsideConnectorView = null;
 
     // Keys of the views currently being expanded on the analysis path, used to detect cyclic view
     // definitions. It lives on the session (not on a single QueryAnalyzer.Visitor) so the path is
@@ -248,14 +263,26 @@ public class ConnectContext {
     // cycle routed through a subquery would otherwise reset the per-Visitor set on every hop.
     private final Set<String> viewExpansionPath = Sets.newHashSet();
 
-    // Names of the recursive CTEs whose recursive member is currently being analyzed. Like
+    // The recursive CTE definitions whose recursive member is currently being analyzed, matched by identity
+    // so a same-named CTE that shadows one is not taken for it. Like
     // viewExpansionPath it lives on the session (not on a single QueryAnalyzer.Visitor) so it is
     // shared across the fresh QueryAnalyzer instances spawned for scalar/IN/EXISTS subqueries; a
     // recursive reference routed through such a subquery would otherwise not see the enclosing
     // recursive CTE, fall through to the optimizer and expand without end (StackOverflowError).
-    private final Set<String> recursiveCteAnalysisPath = Sets.newHashSet();
+    private final Set<CTERelation> recursiveCteAnalysisPath = Sets.newIdentityHashSet();
 
     private final Map<String, PrepareStmtContext> preparedStmtCtxs = Maps.newHashMap();
+
+    // Correctness state for Lance snapshots, independent of MetadataMgr's evictable cache.
+    private final Map<String, ConnectorMetadata> lanceQueryMetadata = Maps.newHashMap();
+
+    public synchronized ConnectorMetadata getOrCreateLanceMetadata(String catalog, Supplier<ConnectorMetadata> factory) {
+        return queryId == null ? factory.get() : lanceQueryMetadata.computeIfAbsent(catalog, ignored -> factory.get());
+    }
+
+    public synchronized void clearLanceQueryMetadata() {
+        lanceQueryMetadata.clear();
+    }
 
     // Control whether to read Iceberg caches without populating/updating them for the current execution.
     private boolean onlyReadIcebergCache = false;
@@ -270,13 +297,9 @@ public class ConnectContext {
     private QueryMaterializationContext queryMVContext;
     private StatisticsLoadBudget statisticsLoadBudget;
 
-    // View bodies the unlocked pre-pass resolved for the statement being planned, handed to the locked
-    // analyzer when it expands those views. Scoped to one statement: StatementPlanner clears it.
-    private final PreResolvedViewBodies preResolvedViewBodies = new PreResolvedViewBodies();
-
-    // The DML write target the same pre-pass resolved, when it lives in an external catalog and so is not
-    // an object the meta lock covers. Scoped to one statement, cleared alongside the view bodies.
-    private final PreResolvedWriteTargets preResolvedWriteTargets = new PreResolvedWriteTargets();
+    // What the unlocked pre-pass resolved for the statement being planned, handed to the locked analyzer.
+    // Scoped to one statement: StatementPlanner clears it.
+    private final PreResolvedState preResolvedState = new PreResolvedState();
 
     // FE-side Sample-Based Tablet Pre-Split runs before the load coordinator exists. INSERT keeps
     // its per-statement timings here so the eventual profile can attach them. Broker Load instead
@@ -346,12 +369,49 @@ public class ConnectContext {
         return scanVersionOverride;
     }
 
+    // Start task run id of the incremental MV refresh whose staged TVR window this connection's insert commits;
+    // see IVMInsertLoadTxnCallback.
+    private String tvrStagingOwner = null;
+
+    public void setTvrStagingOwner(String tvrStagingOwner) {
+        this.tvrStagingOwner = tvrStagingOwner;
+    }
+
+    public String getTvrStagingOwner() {
+        return tvrStagingOwner;
+    }
+
     public void setOptimizeRewrite(boolean optimizeRewrite) {
         this.optimizeRewrite = optimizeRewrite;
     }
 
     public boolean isOptimizeRewrite() {
         return optimizeRewrite;
+    }
+
+    // Set on the context that analyzes synchronous materialized view definitions. FE metadata functions and
+    // presigned functions fail to resolve in it, so an analyzer that folds constant arguments never runs them.
+    private boolean syncMvDefinitionContext = false;
+
+    public void setSyncMvDefinitionContext(boolean syncMvDefinitionContext) {
+        this.syncMvDefinitionContext = syncMvDefinitionContext;
+    }
+
+    public boolean isSyncMvDefinitionContext() {
+        return syncMvDefinitionContext;
+    }
+
+    // Set while the definition of an existing synchronous materialized view is derived again: its dictionaries may
+    // not be refreshed yet, for example when the image loads, so dictionary_get does not check their state, also in
+    // the body of a SQL function.
+    private boolean skipDictionaryStateCheck = false;
+
+    public void setSkipDictionaryStateCheck(boolean skipDictionaryStateCheck) {
+        this.skipDictionaryStateCheck = skipDictionaryStateCheck;
+    }
+
+    public boolean isSkipDictionaryStateCheck() {
+        return skipDictionaryStateCheck;
     }
 
     public void setTxnId(long txnId) {
@@ -640,6 +700,15 @@ public class ConnectContext {
 
     public void setSecurityIntegration(String securityIntegration) {
         accessControlContext.setSecurityIntegration(securityIntegration);
+    }
+
+    /**
+     * Replace the access-control context wholesale. The HTTP SQL API authenticates each request
+     * onto a fresh one and installs it here only once the attempt has succeeded, so a refused
+     * attempt leaves nothing of itself on a context that outlives the request.
+     */
+    public void setAccessControlContext(AccessControlContext accessControlContext) {
+        this.accessControlContext = accessControlContext;
     }
 
     /**
@@ -1044,7 +1113,10 @@ public class ConnectContext {
         return queryId;
     }
 
-    public void setQueryId(UUID queryId) {
+    public synchronized void setQueryId(UUID queryId) {
+        if (!Objects.equals(this.queryId, queryId)) {
+            clearLanceQueryMetadata();
+        }
         this.queryId = queryId;
     }
 
@@ -1123,6 +1195,14 @@ public class ConnectContext {
 
     public void setExplainLevel(StatementBase.ExplainLevel explainLevel) {
         this.explainLevel = explainLevel;
+    }
+
+    public boolean isExplainForProfile() {
+        return explainForProfile;
+    }
+
+    public void setExplainForProfile(boolean explainForProfile) {
+        this.explainForProfile = explainForProfile;
     }
 
     public TWorkGroup getResourceGroup() {
@@ -1349,6 +1429,11 @@ public class ConnectContext {
         isStatisticsJob = statisticsJob;
     }
 
+    // Unlike isStatisticsJob(), never true for a user query, not even one that reads the statistics tables.
+    public boolean isStatisticsContext() {
+        return isStatisticsContext;
+    }
+
     public void setStatisticsContext(boolean isStatisticsContext) {
         this.isStatisticsContext = isStatisticsContext;
     }
@@ -1359,6 +1444,32 @@ public class ConnectContext {
 
     public void setMetadataContext(boolean metadataContext) {
         isMetadataContext = metadataContext;
+    }
+
+    private record MetadataRequestBinding(String token, Object request) {
+    }
+
+    // The internal SQL carries only the token. A request belongs to this child, never its parent.
+    public AutoCloseable bindMetadataRequest(String token, Object request) {
+        Preconditions.checkState(isMetadataContext() && metadataRequest == null,
+                "Metadata request requires an unbound metadata context");
+        Preconditions.checkArgument(!Strings.isNullOrEmpty(token) && request != null);
+        var binding = new MetadataRequestBinding(token, request);
+        metadataRequest = binding;
+        return () -> {
+            if (metadataRequest == binding) {
+                metadataRequest = null;
+            }
+        };
+    }
+
+    public <T> T requireMetadataRequest(String token, Class<T> type) {
+        var binding = metadataRequest;
+        if (!isMetadataContext() || binding == null || !binding.token().equals(token)
+                || !type.isInstance(binding.request())) {
+            throw new IllegalArgumentException("Missing or mismatched internal metadata request");
+        }
+        return type.cast(binding.request());
     }
 
     public boolean isNeedQueued() {
@@ -1389,11 +1500,19 @@ public class ConnectContext {
         return relationAliasCaseInsensitive;
     }
 
+    public Boolean getRelationAliasCaseInsensitiveOutsideConnectorView() {
+        return relationAliasCaseInsensitiveOutsideConnectorView;
+    }
+
+    public void setRelationAliasCaseInsensitiveOutsideConnectorView(Boolean value) {
+        this.relationAliasCaseInsensitiveOutsideConnectorView = value;
+    }
+
     public Set<String> getViewExpansionPath() {
         return viewExpansionPath;
     }
 
-    public Set<String> getRecursiveCteAnalysisPath() {
+    public Set<CTERelation> getRecursiveCteAnalysisPath() {
         return recursiveCteAnalysisPath;
     }
 
@@ -1421,12 +1540,8 @@ public class ConnectContext {
         this.queryMVContext = queryMVContext;
     }
 
-    public PreResolvedViewBodies getPreResolvedViewBodies() {
-        return preResolvedViewBodies;
-    }
-
-    public PreResolvedWriteTargets getPreResolvedWriteTargets() {
-        return preResolvedWriteTargets;
+    public PreResolvedState getPreResolvedState() {
+        return preResolvedState;
     }
 
     public StatisticsLoadBudget getStatisticsLoadBudget() {
@@ -1583,12 +1698,36 @@ public class ConnectContext {
     }
 
     /**
+     * A connection whose handshake was answered before the user finished the IdP login - an
+     * OAuth2 user on a client that cannot speak the OAuth2 plugin - is not logged in until the
+     * browser callback deposits the token, and until then {@code ConnectProcessor} refuses every
+     * command. Bound how long it may stay that way by the integration's {@code
+     * connect_wait_timeout}, the same bound the plugin-aware client's handshake waits for;
+     * otherwise any name could hold a connection open for the whole {@code wait_timeout} without
+     * ever logging in.
+     */
+    private boolean isLoginPendingPastTimeout(long now) {
+        AuthenticationProvider provider = accessControlContext.getAuthenticationProvider();
+        if (!(provider instanceof OAuth2AuthenticationProvider oauth2) || accessControlContext.getAuthToken() != null) {
+            return false;
+        }
+        return now - connectionStartTime > oauth2.getoAuth2Context().connectWaitTimeout() * 1000L;
+    }
+
+    /**
      * Check the connect context is timeout or not. If true, kill the connection, otherwise, return false.
      *
      * @param now : current time in milliseconds
      * @return true if timeout, false otherwise
      */
     public boolean checkTimeout(long now) {
+        if (isLoginPendingPastTimeout(now)) {
+            LOG.warn("kill connection whose OAuth2 login never completed, remote: {}, user: {}",
+                    getRemoteIP(), getQualifiedUser());
+            kill(true, "Connection closed: the OAuth2 login was not completed within connect_wait_timeout");
+            return true;
+        }
+
         long startTimeMillis = getStartTime();
         if (startTimeMillis <= 0) {
             return false;
@@ -1670,6 +1809,48 @@ public class ConnectContext {
 
     public int getAliveComputeNumber() {
         return globalStateMgr.getNodeMgr().getClusterInfo().getAliveComputeNodeNumber();
+    }
+
+    /**
+     * Whether the planner counts the alive execution nodes of the query's warehouse
+     * ({@link #getQueryExecNodeNumber()}) instead of the alive backends. It only applies in shared-data mode, where a
+     * cluster usually has no backends at all, and session variable enable_cbo_warehouse_exec_nodes can turn it off.
+     */
+    public boolean isUseWarehouseExecNodes() {
+        return RunMode.isSharedDataMode() && sessionVariable.isEnableCboWarehouseExecNodes();
+    }
+
+    /**
+     * The number of alive execution nodes that can run the current query. In shared-data mode these are the alive
+     * backends and compute nodes of the session's warehouse, whatever compute node groups it has. In shared-nothing mode
+     * these are the alive backends. A positive cbo_debug_alive_backend_number replaces the result.
+     *
+     * <p>It only reads node states kept in FE memory and never calls StarMgr, because the optimizer asks for it while
+     * it costs every join.
+     */
+    public int getQueryExecNodeNumber() {
+        int debugNodeNumber = sessionVariable.getCboDebugAliveBackendNumber();
+        if (debugNodeNumber > 0) {
+            return debugNodeNumber;
+        }
+        SystemInfoService clusterInfo = globalStateMgr.getNodeMgr().getClusterInfo();
+        if (!RunMode.isSharedDataMode()) {
+            return Math.max(1, clusterInfo.getAliveBackendNumber());
+        }
+
+        long nodeNumber = 0;
+        Long warehouseId = getCurrentWarehouseIdAllowNull();
+        if (warehouseId != null) {
+            long warehouse = warehouseId;
+            nodeNumber = clusterInfo.backendAndComputeNodeStream()
+                    .filter(node -> node.isAlive() && node.getWarehouseId() == warehouse)
+                    .count();
+        }
+        if (nodeNumber == 0) {
+            // The warehouse has no alive node this FE knows of; fall back to every alive compute node.
+            nodeNumber = clusterInfo.getAliveComputeNodeNumber() + clusterInfo.getAliveBackendNumber();
+        }
+        return (int) Math.max(1, nodeNumber);
     }
 
     /**

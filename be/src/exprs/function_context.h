@@ -30,6 +30,7 @@ namespace starrocks {
 
 class MemPool;
 class RuntimeState;
+class TCloudConfiguration;
 
 struct NgramBloomFilterState;
 
@@ -141,6 +142,13 @@ public:
 
     void set_constant_columns(Columns columns) { _constant_columns = std::move(columns); }
 
+    // Cloud configuration the FE bound to this call (TFunction.cloud_configuration), e.g. the storage volume
+    // credentials GET_PRESIGNED_URL signs with. Read-only and shared with clones; null when the FE sent none.
+    void set_cloud_configuration(std::shared_ptr<const TCloudConfiguration> cloud_configuration) {
+        _cloud_configuration = std::move(cloud_configuration);
+    }
+    const std::shared_ptr<const TCloudConfiguration>& cloud_configuration() const { return _cloud_configuration; }
+
     MemPool* mem_pool() { return _mem_pool; }
 
     void set_mem_usage_counter(int64_t* mem_usage_counter) { _mem_usage_counter = mem_usage_counter; }
@@ -160,7 +168,8 @@ public:
 
     ssize_t get_group_concat_max_len() { return group_concat_max_len; }
     // min value is 4, default is 1024
-    void set_group_concat_max_len(ssize_t len) { group_concat_max_len = len < 4 ? 4 : len; }
+    static ssize_t normalize_group_concat_max_len(ssize_t len) { return len < 4 ? 4 : len; }
+    void set_group_concat_max_len(ssize_t len) { group_concat_max_len = normalize_group_concat_max_len(len); }
 
     // Max number of elements in an array produced by an array function; <= 0 means unlimited.
     ssize_t get_max_array_length() const { return _max_array_length; }
@@ -220,6 +229,8 @@ private:
     std::vector<FunctionContext::TypeDesc> _arg_types;
 
     Columns _constant_columns;
+
+    std::shared_ptr<const TCloudConfiguration> _cloud_configuration;
 
     // Indicates whether this context has been closed. Used for verification/debugging.
     bool _is_udf = false;

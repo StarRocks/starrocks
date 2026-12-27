@@ -62,7 +62,7 @@ public:
 
         if (col->is_constant()) {
             CppType value = ColumnHelper::get_const_value<Type>(col);
-            if (!(value >= _min_value && value <= _max_value)) {
+            if (!_in_range(value, _min_value, _max_value)) {
                 memset(res, 0x0, size);
             }
             return result;
@@ -79,7 +79,7 @@ public:
         auto check_range = [](uint8_t* __restrict__ local_res, ImmutableContainer local_values, const size_t local_size,
                               const CppType min_value, const CppType max_value) {
             for (int i = 0; i < local_size; i++) {
-                local_res[i] = (local_values[i] >= min_value) & (local_values[i] <= max_value);
+                local_res[i] = _in_range(local_values[i], min_value, max_value);
             }
         };
         auto merge_null = [](uint8_t* __restrict__ local_res, const uint8_t* __restrict__ local_null_data,
@@ -136,6 +136,15 @@ public:
     }
 
 private:
+    // As in MinMaxRuntimeFilter, a NaN row always passes.
+    static bool _in_range(const CppType& value, const CppType& min_value, const CppType& max_value) {
+        if constexpr (std::is_floating_point_v<CppType>) {
+            return ((value >= min_value) & (value <= max_value)) | (value != value);
+        } else {
+            return (value >= min_value) & (value <= max_value);
+        }
+    }
+
     SlotId _slot_id;
     const CppType _min_value;
     const CppType _max_value;

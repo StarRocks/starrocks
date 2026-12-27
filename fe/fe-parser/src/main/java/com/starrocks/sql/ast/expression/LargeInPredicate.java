@@ -62,6 +62,15 @@ public class LargeInPredicate extends InPredicate {
         this.constantCount = constantCount;
     }
     
+    private LargeInPredicate(LargeInPredicate other) {
+        // keep the analyzed state (type, isAnalyzed, ...) and the constant type, like InPredicate.clone() does
+        super(other);
+        this.rawText = other.rawText;
+        this.rawConstantList = other.rawConstantList;
+        this.constantCount = other.constantCount;
+        this.constantType = other.constantType;
+    }
+
     private static String trimParentheses(String rawText) {
         if (rawText == null) {
             return null;
@@ -111,8 +120,7 @@ public class LargeInPredicate extends InPredicate {
 
     @Override
     public Expr clone() {
-        return new LargeInPredicate(getChild(0).clone(), rawText, rawConstantList, constantCount,
-                                   isNotIn(), getListChildren(), pos);
+        return new LargeInPredicate(this);
     }
 
     @Override

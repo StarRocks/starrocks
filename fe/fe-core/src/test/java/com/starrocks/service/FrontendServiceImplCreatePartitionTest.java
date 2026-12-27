@@ -29,12 +29,14 @@ import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LeaderLease;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.thrift.TCreatePartitionRequest;
 import com.starrocks.thrift.TCreatePartitionResult;
 import com.starrocks.thrift.TOlapTablePartition;
+import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.TransactionState;
@@ -42,6 +44,7 @@ import com.starrocks.type.PrimitiveType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import com.starrocks.warehouse.cngroup.ComputeResource;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
@@ -949,6 +952,53 @@ public class FrontendServiceImplCreatePartitionTest {
             table.setState(originalState);
             scheduler.shutdownNow();
         }
+    }
+
+    @Test
+    public void testRefusesCreatePartitionWithoutTheLeaderLeaseBeforeTheThrottle() throws TException {
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        Database db = state.getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) state.getLocalMetastore().getTable(db.getFullName(), "test_table");
+        FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
+        // Saturated: past the leader check, this request would be answered "Too many create partition requests".
+        long saturated = Config.thrift_server_max_worker_threads / 4;
+        impl.partitionRequestNum.set(saturated);
+
+        refuseLeaderLeaseOnThisThread();
+        TCreatePartitionResult result = impl.createPartition(newPartitionRequest(db, table, 3001L, "2025-09-01"));
+
+        assertNotLeaderRefusal(result.getStatus(), 3001L);
+        Assertions.assertFalse(result.isSetPartitions());
+        Assertions.assertEquals(saturated, impl.partitionRequestNum.get());
+        Assertions.assertNull(table.getPartition("p20250901"));
+    }
+
+    // This FE holds no valid leader lease, as a follower or a newly elected leader that has not opened leader work yet,
+    // but only on the test thread: the leader daemons of the test cluster check the same lease, and one that saw it
+    // invalid would stop for good.
+    static void refuseLeaderLeaseOnThisThread() {
+        Thread testThread = Thread.currentThread();
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public boolean isLeaderLeaseValid(Invocation invocation, LeaderLease lease) {
+                return Thread.currentThread() != testThread && invocation.<Boolean>proceed(lease);
+            }
+        };
+    }
+
+    private static TCreatePartitionRequest newPartitionRequest(Database db, Table table, long txnId, String value) {
+        TCreatePartitionRequest request = new TCreatePartitionRequest();
+        request.setDb_id(db.getId());
+        request.setTable_id(table.getId());
+        request.setTxn_id(txnId);
+        request.setPartition_values(List.of(List.of(value)));
+        return request;
+    }
+
+    static void assertNotLeaderRefusal(TStatus status, long txnId) {
+        Assertions.assertEquals(TStatusCode.LEADER_TRANSFERRED, status.getStatus_code(), () -> "" + status);
+        String message = String.join(" ", status.getError_msgs());
+        Assertions.assertTrue(message.contains("txn_id=" + txnId) && message.contains("not the leader"), message);
     }
 
     private static void addYearlyPartition(OlapTable table, String name,

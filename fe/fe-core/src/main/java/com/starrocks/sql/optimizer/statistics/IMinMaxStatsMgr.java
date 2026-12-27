@@ -49,8 +49,4 @@ public interface IMinMaxStatsMgr {
     static IMinMaxStatsMgr internalInstance() {
         return ColumnMinMaxMgr.getInstance();
     }
-
-    static IMinMaxStatsMgr icebergInstance() {
-        return IcebergColumnMinMaxMgr.getInstance();
-    }
 }

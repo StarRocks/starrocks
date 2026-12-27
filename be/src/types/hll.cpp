@@ -223,7 +223,7 @@ void HyperLogLog::_convert_explicit_to_register() {
 
 // Change HLL_DATA_EXPLICIT to HLL_DATA_FULL directly, because HLL_DATA_SPARSE
 // is implemented in the same way in memory with HLL_DATA_FULL.
-void HyperLogLog::update(uint64_t hash_value) {
+void HyperLogLog::_update_hash_set(uint64_t hash_value) {
     switch (_type) {
     case HLL_DATA_EMPTY:
         _hash_set.insert(hash_value);
@@ -232,6 +232,9 @@ void HyperLogLog::update(uint64_t hash_value) {
     case HLL_DATA_EXPLICIT:
         if (_hash_set.size() < HLL_EXPLICLIT_INT64_NUM) {
             _hash_set.insert(hash_value);
+            break;
+        }
+        if (_hash_set.size() == HLL_EXPLICLIT_INT64_NUM && _hash_set.contains(hash_value)) {
             break;
         }
         _convert_explicit_to_register();
@@ -353,19 +356,6 @@ void HyperLogLog::merge(const HyperLogLog& other) {
         }
         break;
     }
-    }
-}
-
-size_t HyperLogLog::max_serialized_size() const {
-    switch (_type) {
-    case HLL_DATA_EMPTY:
-    default:
-        return 1;
-    case HLL_DATA_EXPLICIT:
-        return 2 + _hash_set.size() * 8;
-    case HLL_DATA_SPARSE:
-    case HLL_DATA_FULL:
-        return 1 + HLL_REGISTERS_COUNT;
     }
 }
 

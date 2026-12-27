@@ -109,10 +109,8 @@ public:
 
     explicit TabletMeta();
     TabletMeta(int64_t table_id, int64_t partition_id, int64_t tablet_id, int32_t schema_hash, uint64_t shard_id,
-               const TTabletSchema& tablet_schema, uint32_t next_unique_id, bool enable_persistent_index,
-               const std::unordered_map<uint32_t, uint32_t>& col_ordinal_to_unique_id, const TabletUid& tablet_uid,
-               TTabletType::type tabletType, TCompressionType::type compression_type,
-               int32_t primary_index_cache_expire_sec, TStorageType::type storage_type, int compression_level);
+               TabletSchemaPB&& schema, bool enable_persistent_index, const TabletUid& tablet_uid,
+               TTabletType::type tabletType, int32_t primary_index_cache_expire_sec, TStorageType::type storage_type);
 
     virtual ~TabletMeta();
 

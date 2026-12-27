@@ -28,6 +28,11 @@
 #include "storage/tablet_schema.h"
 #include "storage_primitive/primary_key_encoding_types.h"
 
+namespace starrocks {
+class FlatJsonConfig;
+struct RewriteVectorIndexOptions;
+} // namespace starrocks
+
 namespace starrocks::lake {
 
 using CrossPublishRowSelectorPtr = std::unique_ptr<CrossPublishRowSelector>;
@@ -88,6 +93,12 @@ struct RowsetUpdateStateParams {
     const Tablet* tablet;
     const RssidFileInfoContainer& container;
 };
+
+// The table-level flat JSON config any segment written during this publish must carry. It is read from
+// the version-pinned publish metadata, not from TabletManager's metadata cache: a cache miss there would
+// silently fall back to the be.conf globals and undo the table's own flat_json properties. Returns
+// nullptr for a table that carries no config, which is what SegmentWriter reads as "use the globals".
+std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateStateParams& params);
 
 class RowsetUpdateState {
 public:
@@ -210,6 +221,15 @@ private:
     Status _resolve_conflict_auto_increment(const RowsetUpdateStateParams& params,
                                             const std::vector<uint64_t>& new_rss_rowids, uint32_t segment_id,
                                             size_t& total_conflicts);
+
+    // Flexible partial update in row mode: merges the update file of segment |segment_id| into the current
+    // values of |value_column_ids| (already in the partial update state) through each row's column set,
+    // and writes the complete rows as a new segment described by |file_info|.
+    // |flat_json_config| is the table's own flat JSON config, as for the other rewrites.
+    Status _rewrite_flexible_segment(uint32_t segment_id, const RowsetUpdateStateParams& params, const FileInfo& src,
+                                     const std::shared_ptr<FlatJsonConfig>& flat_json_config,
+                                     const std::vector<ColumnId>& value_column_ids,
+                                     RewriteVectorIndexOptions vector_index_opts, SegmentFileInfo* file_info);
 
     void _reset();
 

@@ -16,6 +16,7 @@
 
 #include "column/column_helper.h"
 #include "column/column_viewer.h"
+#include "testutil/column_test_helper.h"
 
 namespace starrocks {
 
@@ -32,10 +33,7 @@ TEST(ColumnViewerCoreTest, ConstColumnMaskExpansion) {
 }
 
 TEST(ColumnViewerCoreTest, NullableColumnUsesNullBitmap) {
-    auto data = Int32Column::create();
-    data->append(10);
-    data->append(20);
-    data->append(30);
+    auto data = ColumnTestHelper::build_column<int32_t>({10, 20, 30});
 
     auto nulls = NullColumn::create();
     nulls->append(0);
@@ -54,10 +52,7 @@ TEST(ColumnViewerCoreTest, NullableColumnUsesNullBitmap) {
 }
 
 TEST(ColumnViewerCoreTest, NonNullableColumnNoNulls) {
-    auto col = Int32Column::create();
-    col->append(7);
-    col->append(8);
-    col->append(9);
+    auto col = ColumnTestHelper::build_column<int32_t>({7, 8, 9});
 
     ColumnViewer<TYPE_INT> viewer(col);
 
@@ -80,6 +75,16 @@ TEST(ColumnViewerCoreTest, OnlyNullColumnUsesSingletonMask) {
         EXPECT_TRUE(viewer.is_null(i));
         EXPECT_EQ(0, viewer.value(i));
     }
+}
+
+TEST(ColumnViewerCoreTest, IsConstantReportsWhetherRowsReadRowZero) {
+    EXPECT_TRUE(ColumnViewer<TYPE_INT>(ColumnHelper::create_const_column<TYPE_INT>(42, 4)).is_constant());
+    EXPECT_TRUE(ColumnViewer<TYPE_INT>(ColumnHelper::create_const_null_column(4)).is_constant());
+    EXPECT_FALSE(ColumnViewer<TYPE_INT>(ColumnTestHelper::build_column<int32_t>({7, 8, 9})).is_constant());
+
+    auto nulls = NullColumn::create(2, 0);
+    ColumnPtr nullable = NullableColumn::create(ColumnTestHelper::build_column<int32_t>({1, 2}), std::move(nulls));
+    EXPECT_FALSE(ColumnViewer<TYPE_INT>(nullable).is_constant());
 }
 
 } // namespace starrocks

@@ -14,37 +14,37 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateTableAsSelectStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
+import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
-import java.io.File;
 import java.util.List;
 
-import static com.starrocks.sql.plan.ConnectorPlanTestBase.newFolder;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class CTASAnalyzerIcebergTest {
     private static ConnectContext connectContext;
-
-    @TempDir
-    public static File temp;
 
     @BeforeAll
     public static void beforeClass() throws Exception {
         UtFrameUtils.createMinStarRocksCluster();
         connectContext = UtFrameUtils.createDefaultCtx();
         new StarRocksAssert(connectContext);
-        ConnectorPlanTestBase.mockAllCatalogs(connectContext, newFolder(temp, "junit").toURI().toString());
+        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
     }
 
     private static List<ColumnDef> analyzeCtasColumnDefs(String sql) throws Exception {
@@ -77,5 +77,17 @@ public class CTASAnalyzerIcebergTest {
         assertFalse(columnDefs.get(0).isAllowNull());
         assertTrue(columnDefs.get(1).isAllowNull());
         assertFalse(columnDefs.get(2).isAllowNull());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "GEOGRAPHY | GEOGRAPHY",
+            "ARRAY<GEOMETRY('EPSG:3857')> | array<GEOMETRY('EPSG:3857')>"
+    })
+    public void testIcebergCtasRejectsGeoColumns(String typeSql, String expectedType) {
+        String sql = "CREATE TABLE iceberg0.partitioned_db.geo_ctas AS SELECT CAST(NULL AS " + typeSql + ") AS g";
+        StatementBase stmt = SqlParser.parseSingleStatement(sql, connectContext.getSessionVariable().getSqlMode());
+        SemanticException error = assertThrows(SemanticException.class, () -> Analyzer.analyze(stmt, connectContext));
+        assertEquals("Unsupported data type: " + expectedType, error.getDetailMsg());
     }
 }

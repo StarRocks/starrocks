@@ -21,21 +21,30 @@ import com.starrocks.thrift.TExprNodeType;
 import com.starrocks.type.BooleanType;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * Execution-plan MATCH expression (full-text search).
  */
 public class ExecMatchExpr extends ExecExpr {
     private final MatchExpr.MatchOperator matchOp;
+    // Properties of the GIN index on the matched column, or null; see TExprNode.match_gin_properties.
+    private final Map<String, String> ginProperties;
 
     public ExecMatchExpr(MatchExpr.MatchOperator matchOp, List<ExecExpr> children) {
+        this(matchOp, null, children);
+    }
+
+    public ExecMatchExpr(MatchExpr.MatchOperator matchOp, Map<String, String> ginProperties, List<ExecExpr> children) {
         super(BooleanType.BOOLEAN, children);
         this.matchOp = matchOp;
+        this.ginProperties = ginProperties;
     }
 
     private ExecMatchExpr(ExecMatchExpr other) {
         super(other.type, other.cloneChildren());
         this.matchOp = other.matchOp;
+        this.ginProperties = other.ginProperties;
         this.originType = other.originType;
         this.isIndexOnlyFilter = other.isIndexOnlyFilter;
     }
@@ -57,6 +66,9 @@ public class ExecMatchExpr extends ExecExpr {
     @Override
     public void toThrift(TExprNode node) {
         node.setOpcode(ExprOpcodeRegistry.getMatchOpcode(matchOp));
+        if (ginProperties != null) {
+            node.setMatch_gin_properties(ginProperties);
+        }
     }
 
     @Override

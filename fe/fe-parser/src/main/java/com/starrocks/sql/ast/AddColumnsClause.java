@@ -23,6 +23,7 @@ import java.util.Map;
 // add some columns to one index.
 public class AddColumnsClause extends AlterTableColumnClause {
     private final List<ColumnDef> columnDefs;
+    private final boolean ifNotExists;
 
     private ColumnPosition generatedColumnPos = null;
     private String rollupName;
@@ -45,9 +46,24 @@ public class AddColumnsClause extends AlterTableColumnClause {
 
     public AddColumnsClause(List<ColumnDef> columnDefs, String rollupName, Map<String, String> properties,
                             NodePosition pos) {
+        this(columnDefs, rollupName, properties, false, pos);
+    }
+
+    public AddColumnsClause(List<ColumnDef> columnDefs, String rollupName, Map<String, String> properties,
+                            boolean ifNotExists) {
+        this(columnDefs, rollupName, properties, ifNotExists, NodePosition.ZERO);
+    }
+
+    public AddColumnsClause(List<ColumnDef> columnDefs, String rollupName, Map<String, String> properties,
+                            boolean ifNotExists, NodePosition pos) {
         super(properties, pos);
         this.columnDefs = columnDefs;
+        this.ifNotExists = ifNotExists;
         this.rollupName = rollupName;
+    }
+
+    public boolean isIfNotExists() {
+        return ifNotExists;
     }
 
     @Override

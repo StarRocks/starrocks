@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 public class Locker {
     private static final Logger LOG = LogManager.getLogger(Locker.class);
@@ -146,6 +147,7 @@ public class Locker {
      * Acquire the database lock and return whether the database still exists after the lock is held.
      */
     public boolean lockDatabaseAndCheckExist(Database database, LockType lockType) {
+        LockTargetValidator.validateDatabase(database);
         lockDatabase(database.getId(), lockType);
         return checkExistenceInLock(database, lockType);
     }
@@ -154,6 +156,7 @@ public class Locker {
      * Lock table with intensive db lock and check db's existence.
      */
     public boolean lockTableAndCheckDbExist(Database database, long tableId, LockType lockType) {
+        LockTargetValidator.validateDatabase(database);
         lockTableWithIntensiveDbLock(database.getId(), tableId, lockType);
         return checkExistenceInLock(database, tableId, lockType);
     }
@@ -168,12 +171,24 @@ public class Locker {
     }
 
     /**
+     * Convert a (timeout, unit) pair into the millisecond timeout {@link LockManager#lock} expects.
+     * A positive timeout never rounds down to 0, which {@link LockManager} reads as "wait forever";
+     * 0 and negative values are passed through unchanged so their existing meaning is kept.
+     */
+    private static long toLockTimeoutMs(long timeout, TimeUnit unit) {
+        if (timeout <= 0) {
+            return timeout;
+        }
+        return Math.max(1L, unit.toMillis(timeout));
+    }
+
+    /**
      * Try to acquire the database lock of the given type through {@link LockManager} within the timeout.
      */
     public boolean tryLockDatabase(Long dbId, LockType lockType, long timeout, TimeUnit unit) {
         Preconditions.checkState(dbId != null);
         try {
-            lock(dbId, lockType, timeout);
+            lock(dbId, lockType, toLockTimeoutMs(timeout, unit));
             return true;
         } catch (LockTimeoutException e) {
             return false;
@@ -214,6 +229,8 @@ public class Locker {
      */
     public void lockTablesWithIntensiveDbLock(Long dbId, List<Long> tableList, LockType lockType) {
         Preconditions.checkState(lockType.equals(LockType.READ) || lockType.equals(LockType.WRITE));
+        // Validate before anything is acquired, so a refusal cannot strand a lock.
+        LockTargetValidator.validateTableIds(tableList);
         List<Long> tableListClone = new ArrayList<>(tableList);
         LockType intentionType = (lockType == LockType.WRITE)
                 ? LockType.INTENTION_EXCLUSIVE
@@ -275,7 +292,25 @@ public class Locker {
      */
     public boolean tryLockTablesWithIntensiveDbLock(Long dbId, List<Long> tableList, LockType lockType,
                                                     long timeout, TimeUnit unit) {
+        long timeoutMs = toLockTimeoutMs(timeout, unit);
+        return tryLockTablesWithIntensiveDbLock(dbId, tableList, lockType, () -> timeoutMs);
+    }
+
+    /**
+     * As above, but all the acquisitions together wait until {@code deadlineNs}, a {@link System#nanoTime} value,
+     * instead of each for the whole timeout.
+     */
+    public boolean tryLockTablesWithIntensiveDbLockUntil(Long dbId, List<Long> tableList, LockType lockType,
+                                                         long deadlineNs) {
+        // At least 1 ms: 0 would wait without bound, and a lock that is free is taken even at the deadline.
+        return tryLockTablesWithIntensiveDbLock(dbId, tableList, lockType,
+                () -> Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())));
+    }
+
+    private boolean tryLockTablesWithIntensiveDbLock(Long dbId, List<Long> tableList, LockType lockType,
+                                                     LongSupplier timeoutMs) {
         Preconditions.checkState(lockType.equals(LockType.READ) || lockType.equals(LockType.WRITE));
+        LockTargetValidator.validateTableIds(tableList);
         List<Long> tableListClone = new ArrayList<>(tableList);
         LockType intentionType = (lockType == LockType.WRITE)
                 ? LockType.INTENTION_EXCLUSIVE
@@ -284,12 +319,12 @@ public class Locker {
         List<Long> ridLockedList = new ArrayList<>();
         boolean success = false;
         try {
-            this.lock(dbId, intentionType, timeout);
+            this.lock(dbId, intentionType, timeoutMs.getAsLong());
             dbLockHeld = true;
 
             Collections.sort(tableListClone);
             for (Long rid : tableListClone) {
-                this.lock(rid, lockType, timeout);
+                this.lock(rid, lockType, timeoutMs.getAsLong());
                 ridLockedList.add(rid);
             }
             success = true;
@@ -342,6 +377,7 @@ public class Locker {
      */
     public void lockTableWithIntensiveDbLock(Long dbId, Long tableId, LockType lockType) {
         Preconditions.checkState(lockType.equals(LockType.READ) || lockType.equals(LockType.WRITE));
+        LockTargetValidator.validateTableId(tableId);
         LockType intentionType = (lockType == LockType.WRITE)
                 ? LockType.INTENTION_EXCLUSIVE
                 : LockType.INTENTION_SHARED;

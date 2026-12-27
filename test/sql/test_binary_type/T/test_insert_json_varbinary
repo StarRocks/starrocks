@@ -1,0 +1,44 @@
+-- name: test_insert_json_varbinary
+create database db_${uuid0};
+use db_${uuid0};
+
+create table t (
+    id int not null,
+    v varchar(100) null default 'x'
+) duplicate key(id)
+distributed by hash(id) buckets 1
+properties ('replication_num'='1');
+
+insert into t values (1, parse_json('42')), (2, to_binary('410042', 'hex'));
+select count(*) from t;
+insert into t values (3, to_binary('410042', 'hex')), (4, parse_json('42'));
+select count(*) from t;
+
+insert into t values
+    (1, cast(parse_json('42') as varchar(100))),
+    (2, cast(to_binary('410042', 'hex') as varchar(100)));
+select id, length(v), hex(v) from t order by id;
+
+truncate table t;
+insert into t values (1, default), (2, parse_json('42')), (3, to_binary('410042', 'hex'));
+select count(*) from t;
+insert into t values (1, default), (3, to_binary('410042', 'hex')), (2, parse_json('42'));
+select count(*) from t;
+insert into t values (2, parse_json('42')), (1, default), (3, to_binary('410042', 'hex'));
+select count(*) from t;
+insert into t values (2, parse_json('42')), (3, to_binary('410042', 'hex')), (1, default);
+select count(*) from t;
+insert into t values (3, to_binary('410042', 'hex')), (1, default), (2, parse_json('42'));
+select count(*) from t;
+insert into t values (3, to_binary('410042', 'hex')), (2, parse_json('42')), (1, default);
+select count(*) from t;
+
+insert into t values
+    (1, default),
+    (2, cast(parse_json('42') as varchar(100))),
+    (3, cast(to_binary('410042', 'hex') as varchar(100)));
+select id, length(v), hex(v) from t order by id;
+
+CLEANUP {
+    drop database if exists db_${uuid0} force;
+} END CLEANUP

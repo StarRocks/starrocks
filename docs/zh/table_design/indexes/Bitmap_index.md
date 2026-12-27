@@ -3,6 +3,7 @@ displayed_sidebar: docs
 description: "How to create and manage bitmap indexes in StarRocks to accelerate equality and range queries on low-cardinality columns."
 keywords: ['suoyin']
 sidebar_position: 20
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Bitmap 索引
@@ -60,7 +61,7 @@ StarRocks 判断是否使用 Bitmap 索引的逻辑：因为一般情况下查�
 
 ### 支持优化的查询
 
-Bitmap 索引适用于优化等值 `=` 查询、`[NOT] IN` 范围查询、`>`，`>=`，`<`，`<=` 查询、 `IS NULL` 查询。不适用于优化 `!=`，`[NOT] LIKE` 查询。
+Bitmap 索引适用于优化等值 `=` 查询、`IN` 范围查询、`>`，`>=`，`<`，`<=` 查询、 `IS NULL` 查询。不适用于优化 `!=`，`NOT IN`，`[NOT] LIKE` 查询。
 
 ### 支持的列和列的数据类型
 
@@ -267,7 +268,7 @@ IOTaskExecTime: 914ms // Scan 数据的总时间。
 
 :::info
 
-为了强制使用 Bitmap 索引，因此根据 Starrocks的配置，必须在各个 BE 节点的  **be.conf** 文件中设置 `bitmap_max_filter_ratio=1000`，然后重启 BE 节点。
+为了强制使用 Bitmap 索引，因此根据 StarRocks 的配置，必须在各个 BE 节点的  **be.conf** 文件中设置 `bitmap_max_filter_ratio=1000`，然后重启 BE 节点。
 
 :::
 
@@ -352,7 +353,7 @@ IOTaskExecTime: 1s761ms // Scan 数据的总时间
 
 :::info
 
-为了强制使用 Bitmap 索引，因此根据 Starrocks的配置，必须在各个 BE 节点的  **be.conf** 文件中设置 `bitmap_max_filter_ratio=1000`，然后重启 BE 节点。
+为了强制使用 Bitmap 索引，因此根据 StarRocks 的配置，必须在各个 BE 节点的  **be.conf** 文件中设置 `bitmap_max_filter_ratio=1000`，然后重启 BE 节点。
 
 :::
 
@@ -429,7 +430,7 @@ IOTaskExecTime: 428.258ms // Scan 数据的总时间。
 
 :::info
 
-为了强制使用 Bitmap 索引，因此根据 Starrocks的配置，必须在各个 BE 节点的  **be.conf** 文件中设置 `bitmap_max_filter_ratio=1000`，然后重启 BE 节点。
+为了强制使用 Bitmap 索引，因此根据 StarRocks 的配置，必须在各个 BE 节点的  **be.conf** 文件中设置 `bitmap_max_filter_ratio=1000`，然后重启 BE 节点。
 
 :::
 

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="330" viewBox="0 0 900 330" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Hiragino Sans', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">
+<rect width="900" height="330" fill="#ffffff"/>
+<text x="225" y="28" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">Hash bucketing by tenant_id</text>
+<line x1="30" y1="230" x2="420" y2="230" stroke="#c9ced6" stroke-width="1.5"/>
+<rect x="63.2" y="70.0" width="56" height="160.0" rx="0" fill="#2f6fd6" stroke="#ffffff" stroke-width="1"/>
+<text x="91.2" y="155.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="bold">A</text>
+<text x="91.2" y="248" font-size="12" fill="#1f2933" text-anchor="middle" font-weight="normal">40 GB</text>
+<rect x="152.4" y="206.0" width="56" height="24.0" rx="0" fill="#2e9d5b" stroke="#ffffff" stroke-width="1"/>
+<text x="180.4" y="223.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="bold">B</text>
+<text x="180.4" y="248" font-size="12" fill="#1f2933" text-anchor="middle" font-weight="normal">6 GB</text>
+<rect x="241.60000000000002" y="218.0" width="56" height="12.0" rx="0" fill="#e0a020" stroke="#ffffff" stroke-width="1"/>
+<text x="269.6" y="248" font-size="12" fill="#1f2933" text-anchor="middle" font-weight="normal">3 GB</text>
+<rect x="330.8" y="226.0" width="56" height="4.0" rx="0" fill="#8a63d2" stroke="#ffffff" stroke-width="1"/>
+<text x="358.8" y="248" font-size="12" fill="#1f2933" text-anchor="middle" font-weight="normal">1 GB</text>
+<text x="225" y="280" font-size="13" fill="#d64545" text-anchor="middle" font-weight="bold">A large tenant lands in one tablet: sizes are badly skewed</text>
+<text x="675" y="28" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">Range bucketing (auto split)</text>
+<line x1="480" y1="230" x2="870" y2="230" stroke="#c9ced6" stroke-width="1.5"/>
+<rect x="498.3333333333333" y="190.0" width="56" height="40.0" rx="0" fill="#2f6fd6" stroke="#ffffff" stroke-width="1"/>
+<text x="526.3333333333333" y="215.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="bold">A</text>
+<text x="526.3333333333333" y="248" font-size="12" fill="#1f2933" text-anchor="middle" font-weight="normal">10 GB</text>
+<rect x="572.6666666666666" y="190.0" width="56" height="40.0" rx="0" fill="#2f6fd6" stroke="#ffffff" stroke-width="1"/>
+<text x="600.6666666666666" y="215.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="bold">A</text>
+<text x="600.6666666666666" y="248" font-size="12" fill="#1f2933" text-anchor="middle" font-weight="normal">10 GB</text>
+<rect x="647.0" y="190.0" width="56" height="40.0" rx="0" fill="#2f6fd6" stroke="#ffffff" stroke-width="1"/>
+<text x="675.0" y="215.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="bold">A</text>
+<text x="675.0" y="248" font-size="12" fill="#1f2933" text-anchor="middle" font-weight="normal">10 GB</text>
+<rect x="721.3333333333333" y="190.0" width="56" height="40.0" rx="0" fill="#2f6fd6" stroke="#ffffff" stroke-width="1"/>
+<text x="749.3333333333333" y="215.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="bold">A</text>
+<text x="749.3333333333333" y="248" font-size="12" fill="#1f2933" text-anchor="middle" font-weight="normal">10 GB</text>
+<rect x="795.6666666666666" y="206.0" width="56" height="24.0" rx="0" fill="#2e9d5b" stroke="#ffffff" stroke-width="1"/>
+<text x="823.6666666666666" y="223.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="bold">B</text>
+<rect x="795.6666666666666" y="194.0" width="56" height="12.0" rx="0" fill="#e0a020" stroke="#ffffff" stroke-width="1"/>
+<rect x="795.6666666666666" y="190.0" width="56" height="4.0" rx="0" fill="#8a63d2" stroke="#ffffff" stroke-width="1"/>
+<text x="823.6666666666666" y="248" font-size="12" fill="#1f2933" text-anchor="middle" font-weight="normal">10 GB</text>
+<text x="675" y="280" font-size="13" fill="#2e9d5b" text-anchor="middle" font-weight="bold">Large tenant split into several tablets; small tenants share one</text>
+<text x="450" y="315" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">Tenant data: A 40 GB · B 6 GB · C 3 GB · D 1 GB</text>
+</svg>

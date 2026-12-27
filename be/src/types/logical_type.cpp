@@ -67,6 +67,8 @@ LogicalType string_to_logical_type(const std::string& type_str) {
     if (upper_type_str == "ANY_MAP") return TYPE_MAP;
     if (upper_type_str == "VARIANT") return TYPE_VARIANT;
     if (upper_type_str == "FILE") return TYPE_FILE;
+    if (upper_type_str == "GEOGRAPHY") return TYPE_GEOGRAPHY;
+    if (upper_type_str == "GEOMETRY") return TYPE_GEOMETRY;
     LOG(WARNING) << "invalid type string. [type='" << type_str << "']";
     return TYPE_UNKNOWN;
 }
@@ -313,10 +315,10 @@ LogicalType scalar_field_type_to_logical_type(LogicalType field_type) {
 }
 
 const std::vector<LogicalType>& sortable_types() {
-    const static std::vector<LogicalType> kTypes{TYPE_BOOLEAN,   TYPE_TINYINT,   TYPE_SMALLINT,  TYPE_INT,
-                                                 TYPE_BIGINT,    TYPE_LARGEINT,  TYPE_FLOAT,     TYPE_DOUBLE,
-                                                 TYPE_VARCHAR,   TYPE_CHAR,      TYPE_DATE,      TYPE_DATETIME,
-                                                 TYPE_DECIMALV2, TYPE_DECIMAL32, TYPE_DECIMAL64, TYPE_DECIMAL128};
+    const static std::vector<LogicalType> kTypes{
+            TYPE_BOOLEAN,   TYPE_TINYINT,   TYPE_SMALLINT,  TYPE_INT,        TYPE_BIGINT,    TYPE_LARGEINT,
+            TYPE_FLOAT,     TYPE_DOUBLE,    TYPE_VARCHAR,   TYPE_CHAR,       TYPE_DATE,      TYPE_DATETIME,
+            TYPE_DECIMALV2, TYPE_DECIMAL32, TYPE_DECIMAL64, TYPE_DECIMAL128, TYPE_DECIMAL256};
     return kTypes;
 }
 

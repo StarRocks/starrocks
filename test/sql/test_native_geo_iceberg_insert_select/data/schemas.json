@@ -1,0 +1,7 @@
+{
+  "mixed": {"g": "geography", "p": "geometry(EpSg:3857)", "z": "geometry(ePsG:03857)", "all_null": "geography"},
+  "defaults": {"g": "geography", "p": "geometry"},
+  "explicit_g": {"g": "geography(oGc:CrS84, spherical)"},
+  "custom_crs": {"p": "geometry(LOCAL:CITY)"},
+  "rollback": {"g": "geography(oGc:CrS84, spherical)"}
+}

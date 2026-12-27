@@ -53,6 +53,7 @@
 #include <mutex>
 #include <string>
 
+#include "base/testutil/sync_point.h"
 #include "base/utility/scoped_cleanup.h"
 #include "common/logging.h"
 #include "gutil/atomicops.h"
@@ -352,7 +353,15 @@ Status Thread::start_thread(const std::string& category, const std::string& name
     t->_joinable = true;
     cleanup.cancel();
 
-    VLOG(3) << "Started thread " << t->tid() << " - " << category << ":" << name;
+    // The thread is running from here on, so report success whatever happens next: a caller that sees an error
+    // gives back what it set aside for the thread while the thread uses it too (ThreadPool counts a pending
+    // thread down twice). Logging can throw std::bad_alloc, so a failure to log is dropped.
+    try {
+        // Lets a test throw here, which is what running out of memory while logging looks like.
+        TEST_SYNC_POINT("Thread::start_thread:started");
+        VLOG(3) << "Started thread " << t->tid() << " - " << category << ":" << name;
+    } catch (...) {
+    }
     return Status::OK();
 }
 

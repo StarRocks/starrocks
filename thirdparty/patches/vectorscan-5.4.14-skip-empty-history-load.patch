@@ -1,0 +1,15 @@
+--- a/src/fdr/teddy_runtime_common.h
++++ b/src/fdr/teddy_runtime_common.h
+@@ -408,8 +408,10 @@
+         uintptr_t need = MIN((uintptr_t)(lo - ptr),
+                              MIN(hlen, nMasks - 1));
+         uintptr_t start = (uintptr_t)(lo - ptr);
+-        u64a j = 0x7fffffffffffffffULL >> (63 - need) << (start - need);
+-        val = loadu_maskz_m512(j, &hbuf[hlen - start]);
++        if (need) {
++            u64a j = 0x7fffffffffffffffULL >> (63 - need) << (start - need);
++            val = loadu_maskz_m512(j, &hbuf[hlen - start]);
++        }
+         uintptr_t end = MIN(64, (uintptr_t)(hi - ptr));
+         assert(start + start_offset <= end);
+         u64a k = ones_u64a << (64 - end + start + start_offset) >> (64 - end);

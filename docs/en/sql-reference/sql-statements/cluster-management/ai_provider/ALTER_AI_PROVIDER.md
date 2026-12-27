@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Update the properties of an existing AI provider."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # ALTER AI PROVIDER
@@ -8,6 +9,10 @@ description: "Update the properties of an existing AI provider."
 Updates the `PROPERTIES` of an existing AI provider. Supplied keys are merged into the provider's
 current properties (existing keys are overwritten, unmentioned keys are kept). The provider `TYPE`
 cannot be changed.
+
+## Privileges
+
+Requires the `ALTER` privilege on the target `AI PROVIDER` (or on `ALL AI PROVIDERS`).
 
 ## Syntax
 

@@ -482,6 +482,11 @@ public class ScalarOperatorFunctions {
         return ConstantOperator.createDatetimeOrNull(date.getDatetime().plus(millisecond.getInt(), ChronoUnit.MILLIS));
     }
 
+    @ConstantFunction(name = "microseconds_add", argTypes = {DATETIME, INT}, returnType = DATETIME, isMonotonic = true)
+    public static ConstantOperator microsecondsAdd(ConstantOperator date, ConstantOperator microsecond) {
+        return ConstantOperator.createDatetimeOrNull(date.getDatetime().plus(microsecond.getInt(), ChronoUnit.MICROS));
+    }
+
     @ConstantFunction.List(list = {
             @ConstantFunction(name = "date_trunc", argTypes = {VARCHAR, DATETIME}, returnType = DATETIME, isMonotonic = true),
             @ConstantFunction(name = "date_trunc", argTypes = {VARCHAR, DATE}, returnType = DATE, isMonotonic = true)
@@ -743,6 +748,11 @@ public class ScalarOperatorFunctions {
     @ConstantFunction(name = "milliseconds_sub", argTypes = {DATETIME, INT}, returnType = DATETIME, isMonotonic = true)
     public static ConstantOperator millisecondsSub(ConstantOperator date, ConstantOperator millisecond) {
         return ConstantOperator.createDatetimeOrNull(date.getDatetime().minus(millisecond.getInt(), ChronoUnit.MILLIS));
+    }
+
+    @ConstantFunction(name = "microseconds_sub", argTypes = {DATETIME, INT}, returnType = DATETIME, isMonotonic = true)
+    public static ConstantOperator microsecondsSub(ConstantOperator date, ConstantOperator microsecond) {
+        return ConstantOperator.createDatetimeOrNull(date.getDatetime().minus(microsecond.getInt(), ChronoUnit.MICROS));
     }
 
     @ConstantFunction.List(list = {
@@ -1648,14 +1658,17 @@ public class ScalarOperatorFunctions {
         /// otherwise, the Constant Evaluation will fail.
         /// Besides, the implementation of `substring` function in starrocks includes beginIndex and length,
         /// and the index is start from 1 and can negative, so we need carefully handle it.
-        int beginIndex = index[0].getInt() >= 0 ? index[0].getInt() - 1 : string.length() + index[0].getInt();
-        int endIndex =
-                (index.length == 2) ? Math.min(beginIndex + index[1].getInt(), string.length()) : string.length();
+        /// Positions and lengths count characters (code points), as in the BE, not UTF-16 code units.
+        int length = string.codePointCount(0, string.length());
+        int beginIndex = index[0].getInt() >= 0 ? index[0].getInt() - 1 : length + index[0].getInt();
+        int endIndex = (index.length == 2) ? (int) Math.min((long) beginIndex + index[1].getInt(), length) : length;
 
         if (beginIndex < 0 || beginIndex > endIndex) {
             return ConstantOperator.createVarchar("");
         }
-        return ConstantOperator.createVarchar(string.substring(beginIndex, endIndex));
+        int begin = string.offsetByCodePoints(0, beginIndex);
+        return ConstantOperator.createVarchar(
+                string.substring(begin, string.offsetByCodePoints(begin, endIndex - beginIndex)));
     }
 
     @ConstantFunction(name = "lower", argTypes = {VARCHAR}, returnType = VARCHAR)

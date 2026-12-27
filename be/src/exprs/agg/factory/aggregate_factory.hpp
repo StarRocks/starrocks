@@ -30,6 +30,7 @@
 #include "exprs/agg/bitmap_union_int.h"
 #include "exprs/agg/count.h"
 #include "exprs/agg/covariance.h"
+#include "exprs/agg/coverage_window.h"
 #include "exprs/agg/distinct.h"
 #include "exprs/agg/ds_hll_count_distinct.h"
 #include "exprs/agg/ds_theta_combine.h"
@@ -98,13 +99,14 @@ public:
     template <LogicalType LT>
     static AggregateFunctionPtr MakeIntersectCountAggregateFunction();
 
+    template <LogicalType LT, BitmapIntersectResult Result>
+    static AggregateFunctionPtr MakeKeyedBitmapIntersectAggregateFunction();
+
     template <bool IsWindowFunc>
     static AggregateFunctionPtr MakeCountAggregateFunction();
 
     template <LogicalType LT>
     static auto MakeCountDistinctAggregateFunction();
-    template <LogicalType LT>
-    static auto MakeCountDistinctAggregateFunctionV2();
 
     template <LogicalType LT>
     static AggregateFunctionPtr MakeGroupConcatAggregateFunction();
@@ -180,8 +182,6 @@ public:
     template <LogicalType LT>
     static auto MakeSumDistinctAggregateFunction();
     template <LogicalType LT>
-    static auto MakeSumDistinctAggregateFunctionV2();
-    template <LogicalType LT>
     static auto MakeDecimalSumDistinctAggregateFunction();
     template <LogicalType LT, int compute_bits>
     static auto MakeFusedMultiDistinctAggregateFunction();
@@ -195,7 +195,7 @@ public:
     static AggregateFunctionPtr MakeHllUnionCountAggregateFunction();
 
     template <LogicalType T>
-    static AggregateFunctionPtr MakeHllNdvAggregateFunction();
+    static auto MakeHllNdvAggregateFunction();
 
     template <LogicalType T>
     static AggregateFunctionPtr MakeHllSketchAggregateFunction();
@@ -234,6 +234,7 @@ public:
 
     // Windows functions:
     static AggregateFunctionPtr MakeDenseRankWindowFunction();
+    static AggregateFunctionPtr MakeCoverageWindowFunction();
 
     static AggregateFunctionPtr MakeRankWindowFunction();
 
@@ -276,7 +277,7 @@ public:
     }
 
     template <LogicalType LT>
-    static AggregateFunctionPtr MakeHistogramHllNdvAggregationFunction() {
+    static auto MakeHistogramHllNdvAggregationFunction() {
         return new HistogramHllNdvAggregateFunction<LT>();
     }
 
@@ -295,6 +296,11 @@ AggregateFunctionPtr AggregateFactory::MakeIntersectCountAggregateFunction() {
     return new IntersectCountAggregateFunction<LT>();
 }
 
+template <LogicalType LT, BitmapIntersectResult Result>
+AggregateFunctionPtr AggregateFactory::MakeKeyedBitmapIntersectAggregateFunction() {
+    return new KeyedBitmapIntersectAggregateFunction<LT, Result>();
+}
+
 template <bool IsWindowFunc>
 AggregateFunctionPtr AggregateFactory::MakeCountAggregateFunction() {
     return new CountAggregateFunction<IsWindowFunc>();
@@ -308,11 +314,6 @@ AggregateFunctionPtr AggregateFactory::MakeWindowfunnelAggregateFunction() {
 template <LogicalType LT>
 auto AggregateFactory::MakeCountDistinctAggregateFunction() {
     return new DistinctAggregateFunction<LT, AggDistinctType::COUNT>();
-}
-
-template <LogicalType LT>
-auto AggregateFactory::MakeCountDistinctAggregateFunctionV2() {
-    return new DistinctAggregateFunctionV2<LT, AggDistinctType::COUNT>();
 }
 
 template <LogicalType LT>
@@ -416,11 +417,6 @@ auto AggregateFactory::MakeSumDistinctAggregateFunction() {
 }
 
 template <LogicalType LT>
-auto AggregateFactory::MakeSumDistinctAggregateFunctionV2() {
-    return new DistinctAggregateFunctionV2<LT, AggDistinctType::SUM>();
-}
-
-template <LogicalType LT>
 auto AggregateFactory::MakeDecimalSumDistinctAggregateFunction() {
     return new DecimalDistinctAggregateFunction<LT, AggDistinctType::SUM>();
 }
@@ -431,7 +427,7 @@ auto AggregateFactory::MakeFusedMultiDistinctAggregateFunction() {
 }
 
 template <LogicalType LT>
-AggregateFunctionPtr AggregateFactory::MakeHllNdvAggregateFunction() {
+auto AggregateFactory::MakeHllNdvAggregateFunction() {
     return new HllNdvAggregateFunction<LT, false>();
 }
 

@@ -70,6 +70,7 @@ public:
 
     void add_dict_filter_column(int col_idx, std::vector<std::string>& sub_field_path);
     void add_post_read_conjunct(SlotId slot_id, ExprContext* ctx);
+    void clear_post_read_conjuncts(SlotId slot_id) { _post_read_conjuncts_by_slot.erase(slot_id); }
     bool has_predicate_filter() const { return !_dict_column_indices.empty() || !_post_read_conjuncts_by_slot.empty(); }
     size_t dict_filter_column_count() const { return _dict_column_indices.size(); }
     const std::vector<int>& dict_column_indices() const { return _dict_column_indices; }
@@ -220,11 +221,11 @@ private:
     //           caller to either hold it for dict-filter or finalize
     //           before expression evaluation.
     //
-    // LOGICAL:  StarRocks native column type (e.g. LowCardDictColumn,
-    //           BinaryColumn).  Once a column is logical it MUST NOT
+    // LOGICAL:  StarRocks native column type (e.g. BinaryColumn).
+    //           Once a column is logical it MUST NOT
     //           re-enter fill_dst_column() — that path expects a
     //           physical source and will either double-decode or reject
-    //           the column (e.g. LowCardColumnReader checks _is_dict_code_column).
+    //           the column (e.g. ScalarColumnReader checks _is_dict_code_column).
     //
     // Per-chunk processing order (get_next() iteration):
     //

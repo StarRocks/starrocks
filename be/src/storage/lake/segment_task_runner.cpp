@@ -68,11 +68,15 @@ Status SegmentTaskRunner::submit(std::function<Status()> task) {
 }
 
 Status SegmentTaskRunner::wait() {
+    Status dropped;
     if (_token != nullptr) {
-        _token->wait();
+        // A task that a pool shutdown dropped never ran and recorded nothing, so the error has to come from
+        // the token.
+        dropped = _token->wait();
     }
     std::lock_guard<std::mutex> lg(_err_mtx);
-    return _first_error;
+    RETURN_IF_ERROR(_first_error);
+    return dropped;
 }
 
 void SegmentTaskRunner::record_error(const Status& s) {

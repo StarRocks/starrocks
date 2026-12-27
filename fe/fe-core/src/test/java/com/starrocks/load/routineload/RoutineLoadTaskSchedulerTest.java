@@ -57,8 +57,11 @@ import org.junit.jupiter.api.Test;
 import java.util.Map;
 import java.util.Queue;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
@@ -177,6 +180,9 @@ public class RoutineLoadTaskSchedulerTest {
         KafkaTaskInfo routineLoadTaskInfo1 = new KafkaTaskInfo(new UUID(1, 1), routineLoadJob, 20000,
                 System.currentTimeMillis(), partitionIdToOffset, Config.routine_load_task_timeout_second * 1000);
         routineLoadTaskInfoQueue.add(routineLoadTaskInfo1);
+        // the scheduler hands a slot only to a task that is still in its job
+        routineLoadJob.state = RoutineLoadJob.JobState.RUNNING;
+        routineLoadJob.routineLoadTaskInfoList.add(routineLoadTaskInfo1);
 
         Map<Long, RoutineLoadTaskInfo> idToRoutineLoadTask = Maps.newHashMap();
         idToRoutineLoadTask.put(1L, routineLoadTaskInfo1);
@@ -230,13 +236,10 @@ public class RoutineLoadTaskSchedulerTest {
         RoutineLoadTaskScheduler routineLoadTaskScheduler = new RoutineLoadTaskScheduler();
 
         Deencapsulation.setField(routineLoadTaskScheduler, "needScheduleTasksQueue", routineLoadTaskInfoQueue);
-        try {
-            routineLoadTaskScheduler.scheduleOneTask(routineLoadTaskInfo1);
-        } catch (Exception e) {
-            Assertions.assertTrue(e instanceof StarRocksException);
-            Assertions.assertEquals("txn does not exist: 1", e.getMessage());
-            Assertions.assertEquals(RoutineLoadJob.JobState.PAUSED, routineLoadJob.state);
-        }
+        StarRocksException e = Assertions.assertThrows(StarRocksException.class,
+                () -> routineLoadTaskScheduler.scheduleOneTask(routineLoadTaskInfo1));
+        Assertions.assertEquals("txn does not exist: 1", e.getMessage());
+        Assertions.assertEquals(RoutineLoadJob.JobState.PAUSED, routineLoadJob.state);
     }
 
     @Test
@@ -254,6 +257,9 @@ public class RoutineLoadTaskSchedulerTest {
         KafkaTaskInfo routineLoadTaskInfo1 = new KafkaTaskInfo(new UUID(1, 1), routineLoadJob, 20000,
                 System.currentTimeMillis(), partitionIdToOffset, Config.routine_load_task_timeout_second * 1000);
         routineLoadTaskInfoQueue.add(routineLoadTaskInfo1);
+        // the scheduler hands a slot only to a task that is still in its job
+        routineLoadJob.state = RoutineLoadJob.JobState.RUNNING;
+        routineLoadJob.routineLoadTaskInfoList.add(routineLoadTaskInfo1);
 
         Map<Long, RoutineLoadTaskInfo> idToRoutineLoadTask = Maps.newHashMap();
         idToRoutineLoadTask.put(1L, routineLoadTaskInfo1);
@@ -307,13 +313,10 @@ public class RoutineLoadTaskSchedulerTest {
         RoutineLoadTaskScheduler routineLoadTaskScheduler = new RoutineLoadTaskScheduler();
 
         Deencapsulation.setField(routineLoadTaskScheduler, "needScheduleTasksQueue", routineLoadTaskInfoQueue);
-        try {
-            routineLoadTaskScheduler.scheduleOneTask(routineLoadTaskInfo1);
-        } catch (Exception e) {
-            Assertions.assertTrue(e instanceof MetaNotFoundException);
-            Assertions.assertEquals("database 1 does not exist", e.getMessage());
-            Assertions.assertEquals(RoutineLoadJob.JobState.CANCELLED, routineLoadJob.state);
-        }
+        MetaNotFoundException e = Assertions.assertThrows(MetaNotFoundException.class,
+                () -> routineLoadTaskScheduler.scheduleOneTask(routineLoadTaskInfo1));
+        Assertions.assertEquals("database 1 does not exist", e.getMessage());
+        Assertions.assertEquals(RoutineLoadJob.JobState.CANCELLED, routineLoadJob.state);
     }
 
     @Test
@@ -416,5 +419,46 @@ public class RoutineLoadTaskSchedulerTest {
                 System.currentTimeMillis(), Maps.newHashMap(), Config.routine_load_task_timeout_second * 1000);
 
         Deencapsulation.invoke(scheduler, "submitToSchedule", taskInfo);
+    }
+
+    @Test
+    public void testSupplyAsyncFailsOnceTheSchedulerStopped() throws Exception {
+        RoutineLoadTaskScheduler scheduler = new RoutineLoadTaskScheduler();
+        Assertions.assertEquals(Integer.valueOf(7), scheduler.supplyAsync(() -> 7).get(5, TimeUnit.SECONDS));
+
+        ExecutorService originalThreadPool = Deencapsulation.getField(scheduler, "threadPool");
+        Deencapsulation.invoke(scheduler, "onStopped");
+        Awaitility.await().timeout(5, TimeUnit.SECONDS).until(originalThreadPool::isTerminated);
+
+        // the caller gets a failed future instead of an exception
+        CompletableFuture<Integer> rejected = scheduler.supplyAsync(() -> 7);
+        Assertions.assertTrue(rejected.isCompletedExceptionally());
+        ExecutionException e = Assertions.assertThrows(ExecutionException.class, rejected::get);
+        Assertions.assertInstanceOf(RejectedExecutionException.class, e.getCause());
+    }
+
+    @Test
+    public void testATaskScheduledTooRecentlyIsPutBackLater() throws Exception {
+        new Expectations() {
+            {
+                routineLoadManager.getClusterIdleSlotNum();
+                minTimes = 0;
+                result = 1;
+            }
+        };
+        RoutineLoadTaskScheduler scheduler = new RoutineLoadTaskScheduler(routineLoadManager);
+        KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "job1", 1L, 1L, null, "topic1");
+        KafkaTaskInfo taskInfo = new KafkaTaskInfo(new UUID(1, 1), job, 20000,
+                System.currentTimeMillis() - 1, Maps.newHashMap(), Config.routine_load_task_timeout_second * 1000);
+        long lastScheduledMs = System.currentTimeMillis();
+        taskInfo.setLastScheduledTime(lastScheduledMs);
+        LinkedBlockingQueue<RoutineLoadTaskInfo> queue = Deencapsulation.getField(scheduler, "needScheduleTasksQueue");
+        queue.put(taskInfo);
+
+        scheduler.process();
+
+        // it is not scheduled, and waits for the rest of its schedule interval before it is queued again
+        Assertions.assertTrue(queue.isEmpty());
+        Assertions.assertEquals(lastScheduledMs, taskInfo.getLastScheduledTime());
     }
 }

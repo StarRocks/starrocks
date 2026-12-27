@@ -40,6 +40,9 @@ import com.google.common.collect.Maps;
 import com.starrocks.alter.AlterJobV2;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
+import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
+import com.starrocks.common.util.concurrent.lock.LockType;
+import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DDLStmtExecutor;
 import com.starrocks.qe.ShowExecutor;
@@ -59,6 +62,7 @@ import com.starrocks.utframe.StarRocksTestBase;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -66,6 +70,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -223,6 +228,26 @@ public class TempPartitionTest extends StarRocksTestBase {
 
         // show temp partition
         checkShowPartitionsResultNum("db1.tbl1", true, 0);
+    }
+
+    @Test
+    public void testAddedTempPartitionNamedLikeOverwriteCannotShareRange() throws Exception {
+        // Only the temporary partition the FE creates for a dynamic overwrite (txn<id>_<name>) may share a range with
+        // another one. One added by hand never does, whatever its name: a non-strict REPLACE PARTITION would promote
+        // both and leave two formal partitions over one range.
+        starRocksAssert.withDatabase("db_txn_name").useDatabase("db_txn_name").withTable(
+                "create table db_txn_name.tbl (k1 int, k2 int)\n" +
+                        "partition by range(k1)\n" +
+                        "(\n" +
+                        "partition p0 values [('10'), ('20'))\n" +
+                        ")\n" +
+                        "distributed by hash(k2) buckets 1\n" +
+                        "properties('replication_num' = '1');");
+        alterTableWithNewAnalyzer(
+                "alter table db_txn_name.tbl add temporary partition tmp_a values [('10'), ('20'));", false);
+        alterTableWithNewAnalyzer(
+                "alter table db_txn_name.tbl add temporary partition txn1002_tmp_b values [('10'), ('20'));", true);
+        checkShowPartitionsResultNum("db_txn_name.tbl", true, 1);
     }
 
     @Test
@@ -616,27 +641,36 @@ public class TempPartitionTest extends StarRocksTestBase {
         stmtStr = "alter table db2.tbl2 add temporary partition p2 values less than('20');";
         alterTableWithNewAnalyzer(stmtStr, true);
 
-        // wait rollup finish
-        Map<Long, AlterJobV2> alterJobs = GlobalStateMgr.getCurrentState().getRollupHandler().getAlterJobsV2();
-        for (AlterJobV2 alterJobV2 : alterJobs.values()) {
-            while (!alterJobV2.getJobState().isFinalState()) {
-                logSysInfo(
-                        "alter job " + alterJobV2.getDbId() + " is running. state: " + alterJobV2.getJobState());
-                Thread.sleep(5000);
-            }
-            logSysInfo("alter job " + alterJobV2.getDbId() + " is done. state: " + alterJobV2.getJobState());
-            Assertions.assertEquals(AlterJobV2.JobState.FINISHED, alterJobV2.getJobState());
+        long dbId = db2.getId();
+        long tableId = tbl2.getId();
+        List<AlterJobV2> jobs = List.copyOf(GlobalStateMgr.getCurrentState().getRollupHandler().getAlterJobsV2().values());
+        Assertions.assertTrue(jobs.stream().anyMatch(job -> job.getDbId() == dbId && job.getTableId() == tableId),
+                "Missing rollup job for db2.tbl2");
+        for (AlterJobV2 job : jobs) {
+            String description = "Rollup job " + job.getJobId();
+            AlterJobV2.JobState state = Awaitility.await(description).pollInSameThread()
+                    .pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(100)).atMost(Duration.ofSeconds(60))
+                    .until(() -> {
+                        // run() and cancel() publish the final state under the job monitor.
+                        synchronized (job) {
+                            return job.getJobState();
+                        }
+                    }, AlterJobV2.JobState::isFinalState);
+            Assertions.assertEquals(AlterJobV2.JobState.FINISHED, state, description);
         }
 
-        OlapTable olapTable =
-                (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("db2").getTable("tbl2");
-
-        // waiting table state to normal
-        int retryTimes = 5;
-        while (olapTable.getState() != OlapTable.OlapTableState.NORMAL && retryTimes > 0) {
-            Thread.sleep(5000);
-            retryTimes--;
-        }
+        // The handler restores NORMAL separately after the last job finishes.
+        Awaitility.await("db2.tbl2 (id " + tableId + ") to return to NORMAL").pollInSameThread()
+                .pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(100)).atMost(Duration.ofSeconds(30))
+                .until(() -> {
+                    try (AutoCloseableLock ignored =
+                            new AutoCloseableLock(new Locker(), dbId, List.of(tableId), LockType.READ)) {
+                        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                                .getTable(dbId, tableId);
+                        Assertions.assertSame(tbl2, table, "Expected the original db2.tbl2");
+                        return table.getState();
+                    }
+                }, OlapTable.OlapTableState.NORMAL::equals);
 
         stmtStr = "alter table db2.tbl2 add temporary partition p2 values less than('20') distributed by hash(k2) buckets 1";
         alterTableWithNewAnalyzer(stmtStr, false);
@@ -754,7 +788,7 @@ public class TempPartitionTest extends StarRocksTestBase {
                         "DISTRIBUTED BY HASH(k1) BUCKETS 1\n" +
                         "PROPERTIES('replication_num' = '1');")
                 .withMaterializedView("CREATE MATERIALIZED VIEW db_mv_replace.mv_base\n" +
-                        "REFRESH ASYNC AS\n" +
+                        "REFRESH ON_CHANGE AS\n" +
                         "SELECT k1, v1 FROM db_mv_replace.base_tbl;");
 
         ctx.setDatabase("db_mv_replace");
@@ -794,7 +828,7 @@ public class TempPartitionTest extends StarRocksTestBase {
                         "DISTRIBUTED BY HASH(k1) BUCKETS 1\n" +
                         "PROPERTIES('replication_num' = '1');")
                 .withMaterializedView("CREATE MATERIALIZED VIEW db_mv_exclude.mv_excluded\n" +
-                        "REFRESH ASYNC\n" +
+                        "REFRESH ON_CHANGE\n" +
                         "PROPERTIES (\n" +
                         "\"excluded_trigger_tables\" = \"base_tbl\"\n" +
                         ")\n" +

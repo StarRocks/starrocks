@@ -16,6 +16,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <random>
+
 #include "base/testutil/assert.h"
 #include "storage/lake/persistent_index_sstable.h"
 
@@ -165,6 +168,89 @@ TEST(PersistentIndexMemtableTest, test_memory_usage) {
         ASSERT_OK(memtable->insert(N, key_slices.data(), values.data(), -1));
     }
     ASSERT_TRUE(memtable->memory_usage() < 100000 && memtable->memory_usage() > 0);
+}
+
+// memory_usage() takes the btree's node bytes from the counter its allocator keeps instead of walking the tree with
+// bytes_used(). Check that both agree exactly after every batch, for every mutating path and for key orders that
+// pack leaves (ascending, descending), half-fill them (random), and split packed leaves (ascending even keys, then
+// odd keys in random order), and after clear().
+TEST(PersistentIndexMemtableTest, test_memory_usage_matches_bytes_used) {
+    const size_t N = 100000;
+    const size_t kBatch = 4096;
+    auto make_key = [](size_t i) {
+        // 20 bytes, so the keys are heap allocated and _keys_heap_size is exercised as well.
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%020zu", i);
+        return std::string(buf);
+    };
+    for (int order = 0; order < 4; order++) {
+        std::vector<std::string> keys;
+        if (order == 3) {
+            for (size_t i = 0; i < N; i++) {
+                keys.emplace_back(make_key(2 * i));
+            }
+            std::vector<std::string> odd;
+            for (size_t i = 0; i < N; i++) {
+                odd.emplace_back(make_key(2 * i + 1));
+            }
+            std::mt19937_64 rng(1);
+            std::shuffle(odd.begin(), odd.end(), rng);
+            keys.insert(keys.end(), odd.begin(), odd.end());
+        } else {
+            for (size_t i = 0; i < N; i++) {
+                keys.emplace_back(make_key(i));
+            }
+            if (order == 1) {
+                std::reverse(keys.begin(), keys.end());
+            } else if (order == 2) {
+                std::mt19937_64 rng(42);
+                std::shuffle(keys.begin(), keys.end(), rng);
+            }
+        }
+        std::vector<Slice> key_slices;
+        std::vector<IndexValue> values;
+        key_slices.reserve(keys.size());
+        values.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); i++) {
+            key_slices.emplace_back(keys[i]);
+            values.emplace_back(i);
+        }
+
+        auto memtable = std::make_unique<PersistentIndexMemtable>();
+        auto exact = [&]() -> size_t { return memtable->_keys_heap_size + memtable->_map.bytes_used(); };
+        ASSERT_EQ(exact(), memtable->memory_usage());
+        int64_t batch = 0;
+        for (size_t start = 0; start < keys.size(); start += kBatch, batch++) {
+            const size_t n = std::min(kBatch, keys.size() - start);
+            std::vector<IndexValue> old_values(n);
+            KeyIndexSet not_founds;
+            size_t num_found = 0;
+            if (batch % 5 == 4) {
+                ASSERT_OK(memtable->upsert(n, key_slices.data() + start, values.data() + start, old_values.data(),
+                                           &not_founds, &num_found, 1));
+            } else if (batch % 5 == 3) {
+                ASSERT_OK(memtable->erase(n, key_slices.data() + start, old_values.data(), &not_founds, &num_found, 1,
+                                          0));
+            } else if (batch % 5 == 2) {
+                ASSERT_OK(memtable->erase_with_filter(n, key_slices.data() + start, std::vector<bool>(n, false), 1, 0));
+            } else if (batch % 5 == 1) {
+                std::vector<size_t> idxes(n);
+                for (size_t i = 0; i < n; i++) {
+                    idxes[i] = start + i;
+                }
+                ASSERT_OK(memtable->replace(key_slices.data(), values.data(), idxes, 1));
+            } else {
+                ASSERT_OK(memtable->insert(n, key_slices.data() + start, values.data() + start, 1));
+            }
+            ASSERT_EQ(exact(), memtable->memory_usage()) << "order " << order << " batch " << batch;
+        }
+
+        memtable->clear();
+        ASSERT_EQ(exact(), memtable->memory_usage());
+        ASSERT_EQ(0, memtable->_node_bytes);
+        ASSERT_OK(memtable->insert(10, key_slices.data(), values.data(), 2));
+        ASSERT_EQ(exact(), memtable->memory_usage());
+    }
 }
 
 } // namespace starrocks::lake

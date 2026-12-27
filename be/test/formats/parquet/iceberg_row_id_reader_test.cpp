@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include "base/testutil/assert.h"
 #include "column/column_helper.h"
 #include "common/object_pool.h"
 #include "formats/parquet/column_reader.h"
@@ -84,6 +85,19 @@ public:
     void select_offset_index(const SparseRange<uint64_t>& range, const uint64_t rg_first_row) override {}
 };
 
+class MockPhysicalReaderWithNullCount final : public MockPredicatePhysicalReader {
+public:
+    explicit MockPhysicalReaderWithNullCount(int64_t null_count) {
+        _chunk.meta_data.statistics.__set_null_count(null_count);
+        _chunk.meta_data.__isset.statistics = true;
+    }
+
+    const tparquet::ColumnChunk* get_chunk_metadata() const override { return &_chunk; }
+
+private:
+    tparquet::ColumnChunk _chunk;
+};
+
 // ==================== Basic read_range tests ====================
 
 TEST_F(IcebergRowIdReaderTest, TestReadRangeWithoutFilter) {
@@ -91,7 +105,7 @@ TEST_F(IcebergRowIdReaderTest, TestReadRangeWithoutFilter) {
     ASSERT_TRUE(reader.prepare().ok());
 
     Range<uint64_t> range(0, 5);
-    ColumnPtr column = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), false);
+    ColumnPtr column = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
 
     ASSERT_TRUE(reader.read_range(range, nullptr, column).ok());
     ASSERT_EQ(column->size(), 5);
@@ -109,7 +123,7 @@ TEST_F(IcebergRowIdReaderTest, TestReadRangeIgnoresFilter) {
     Range<uint64_t> range(0, 5);
     Filter filter = {true, false, true, false, true};
 
-    ColumnPtr column = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), false);
+    ColumnPtr column = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
 
     ASSERT_TRUE(reader.read_range(range, &filter, column).ok());
     // All 5 rows should be output regardless of filter
@@ -126,7 +140,7 @@ TEST_F(IcebergRowIdReaderTest, TestReadRangeWithOffset) {
 
     // Range [10, 15) means rows 10..14 within the row group
     Range<uint64_t> range(10, 15);
-    ColumnPtr column = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), false);
+    ColumnPtr column = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
 
     ASSERT_TRUE(reader.read_range(range, nullptr, column).ok());
     ASSERT_EQ(column->size(), 5);
@@ -140,7 +154,7 @@ TEST_F(IcebergRowIdReaderTest, TestReadEmptyRange) {
     ASSERT_TRUE(reader.prepare().ok());
 
     Range<uint64_t> range(5, 5);
-    ColumnPtr column = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), false);
+    ColumnPtr column = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
 
     ASSERT_TRUE(reader.read_range(range, nullptr, column).ok());
     ASSERT_EQ(column->size(), 0);
@@ -151,15 +165,12 @@ TEST_F(IcebergRowIdReaderTest, TestFillDstColumn) {
     ASSERT_TRUE(reader.prepare().ok());
 
     Range<uint64_t> range(0, 3);
-    ColumnPtr src = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), false);
+    ColumnPtr src = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
     ASSERT_TRUE(reader.read_range(range, nullptr, src).ok());
 
-    ColumnPtr dst = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), false);
+    ColumnPtr dst = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
     ASSERT_TRUE(reader.fill_dst_column(dst, src).ok());
-    ASSERT_EQ(dst->size(), 3);
-    ASSERT_EQ(dst->get(0).get_int64(), 100);
-    ASSERT_EQ(dst->get(1).get_int64(), 101);
-    ASSERT_EQ(dst->get(2).get_int64(), 102);
+    ASSERT_EQ("[100, 101, 102]", dst->debug_string());
 }
 
 // ==================== No-op method tests ====================
@@ -384,7 +395,7 @@ TEST_F(IcebergRowIdReaderTest, TestRowIdReaderWithoutFirstRowIdReturnsNull) {
     ASSERT_TRUE(reader.prepare().ok());
 
     Range<uint64_t> range(0, 5);
-    ColumnPtr column = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), true);
+    ColumnPtr column = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
 
     ASSERT_TRUE(reader.read_range(range, nullptr, column).ok());
     ASSERT_EQ(column->size(), 5);
@@ -435,12 +446,37 @@ TEST_F(IcebergRowIdReaderTest, TestRowIdPredicateFiltersStayConservativeWhenFall
     ASSERT_TRUE(row_ranges.empty());
 }
 
+TEST_F(IcebergRowIdReaderTest, TestPredicateFiltersDelegateOnlyWhenPhysicalColumnHasNoNull) {
+    TypeInfoPtr type_info = get_type_info(LogicalType::TYPE_BIGINT);
+    Datum eq_val(static_cast<int64_t>(10));
+    ColumnPredicate* eq_pred = _pool.add(new_column_eq_predicate_from_datum(type_info, 0, eq_val));
+    std::vector<const ColumnPredicate*> predicates = {eq_pred};
+
+    for (int64_t null_count : {0, 1}) {
+        const bool can_prune = null_count == 0;
+        IcebergRowIdReader row_id_reader(std::make_unique<MockPhysicalReaderWithNullCount>(null_count), 100);
+        IcebergLastUpdatedSequenceNumberReader seq_reader(std::make_unique<MockPhysicalReaderWithNullCount>(null_count),
+                                                          true, Datum(static_cast<int64_t>(42)));
+        for (ColumnReader* reader : std::vector<ColumnReader*>{&row_id_reader, &seq_reader}) {
+            auto row_group = reader->row_group_zone_map_filter(predicates, CompoundNodeType::AND, 0, 10);
+            ASSERT_TRUE(row_group.ok());
+            ASSERT_EQ(can_prune, row_group.value());
+
+            SparseRange<uint64_t> row_ranges;
+            auto page_index = reader->page_index_zone_map_filter(predicates, &row_ranges, CompoundNodeType::AND, 0, 10);
+            ASSERT_TRUE(page_index.ok());
+            ASSERT_EQ(can_prune, page_index.value());
+            ASSERT_EQ(can_prune, !row_ranges.empty());
+        }
+    }
+}
+
 TEST_F(IcebergRowIdReaderTest, TestSequenceNumberReaderWithoutPhysicalColumnUsesFallbackValue) {
     IcebergLastUpdatedSequenceNumberReader reader(Datum(static_cast<int64_t>(42)));
     ASSERT_TRUE(reader.prepare().ok());
 
     Range<uint64_t> range(0, 5);
-    ColumnPtr column = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), true);
+    ColumnPtr column = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
 
     ASSERT_TRUE(reader.read_range(range, nullptr, column).ok());
     ASSERT_EQ(column->size(), 5);
@@ -454,7 +490,7 @@ TEST_F(IcebergRowIdReaderTest, TestSequenceNumberReaderWithoutFallbackReturnsNul
     ASSERT_TRUE(reader.prepare().ok());
 
     Range<uint64_t> range(0, 4);
-    ColumnPtr column = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), true);
+    ColumnPtr column = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
 
     ASSERT_TRUE(reader.read_range(range, nullptr, column).ok());
     ASSERT_EQ(column->size(), 4);
@@ -513,7 +549,7 @@ TEST_F(IcebergRowIdReaderTest, TestSequenceNumberReaderWithFilter) {
     Range<uint64_t> range(0, 4);
     Filter filter = {true, false, true, false};
 
-    ColumnPtr column = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), true);
+    ColumnPtr column = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
 
     ASSERT_TRUE(reader.read_range(range, &filter, column).ok());
     // Reserved field readers fill all rows in range; caller applies filter afterwards.
@@ -535,15 +571,14 @@ TEST_F(IcebergRowIdReaderTest, TestRowIdReaderVsFixedValueDifferentBehavior) {
     ASSERT_TRUE(row_id_reader.prepare().ok());
 
     Range<uint64_t> range(0, 3);
-    ColumnPtr row_id_col =
-            ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), false);
+    ColumnPtr row_id_col = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
     ASSERT_TRUE(row_id_reader.read_range(range, nullptr, row_id_col).ok());
 
     // FixedValueColumnReader: returns the same value for every row
     auto seq_reader = std::make_unique<FixedValueColumnReader>(Datum(static_cast<int64_t>(10)));
     ASSERT_TRUE(seq_reader->prepare().ok());
 
-    ColumnPtr seq_col = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), true);
+    ColumnPtr seq_col = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
     ASSERT_TRUE(seq_reader->read_range(range, nullptr, seq_col).ok());
 
     ASSERT_EQ(row_id_col->size(), 3);
@@ -569,7 +604,7 @@ TEST_F(IcebergRowIdReaderTest, TestLargeFirstRowId) {
     ASSERT_TRUE(reader.prepare().ok());
 
     Range<uint64_t> range(0, 3);
-    ColumnPtr column = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), false);
+    ColumnPtr column = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
     ASSERT_TRUE(reader.read_range(range, nullptr, column).ok());
 
     ASSERT_EQ(column->size(), 3);
@@ -583,13 +618,10 @@ TEST_F(IcebergRowIdReaderTest, TestNullPhysicalRowIdFallsBackToInheritance) {
     ASSERT_TRUE(reader.prepare().ok());
 
     Range<uint64_t> range(0, 3);
-    ColumnPtr column = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), true);
+    ColumnPtr column = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
     ASSERT_TRUE(reader.read_range(range, nullptr, column).ok());
 
-    ASSERT_EQ(column->size(), 3);
-    ASSERT_EQ(column->get(0).get_int64(), 500);
-    ASSERT_EQ(column->get(1).get_int64(), 501);
-    ASSERT_EQ(column->get(2).get_int64(), 502);
+    ASSERT_EQ("[500, 501, 502]", column->debug_string());
 }
 
 TEST_F(IcebergRowIdReaderTest, TestNullPhysicalSequenceNumberFallsBackToInheritance) {
@@ -598,13 +630,54 @@ TEST_F(IcebergRowIdReaderTest, TestNullPhysicalSequenceNumberFallsBackToInherita
     ASSERT_TRUE(reader.prepare().ok());
 
     Range<uint64_t> range(0, 3);
-    ColumnPtr column = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), true);
+    ColumnPtr column = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
     ASSERT_TRUE(reader.read_range(range, nullptr, column).ok());
 
-    ASSERT_EQ(column->size(), 3);
-    ASSERT_EQ(column->get(0).get_int64(), 42);
-    ASSERT_EQ(column->get(1).get_int64(), 42);
-    ASSERT_EQ(column->get(2).get_int64(), 42);
+    ASSERT_EQ("[42, 42, 42]", column->debug_string());
+}
+
+TEST_F(IcebergRowIdReaderTest, TestLocateRowsWithoutPhysicalColumn) {
+    IcebergRowIdReader reader(std::optional<int64_t>(100));
+    SparseRange<int64_t> wanted;
+    wanted.add(Range<int64_t>(90, 102));
+    wanted.add(Range<int64_t>(105, 106));
+    wanted.add(Range<int64_t>(108, 200));
+    SparseRange<uint64_t> rows;
+    rows.add(Range<uint64_t>(1, 6));
+    rows.add(Range<uint64_t>(7, 10));
+
+    ASSIGN_OR_ASSERT_FAIL(auto located, reader.locate_rows(wanted, rows, 4));
+    ASSERT_EQ("([1,2), [5,6), [8,10))", located.to_string());
+
+    ColumnPtr column = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
+    ASSERT_OK(reader.read_range(Range<uint64_t>(8, 10), nullptr, column));
+    ASSERT_EQ("[108, 109]", column->debug_string());
+    // A row that was not located is an error, not a wrong value.
+    ASSERT_FALSE(reader.read_range(Range<uint64_t>(5, 7), nullptr, column).ok());
+}
+
+TEST_F(IcebergRowIdReaderTest, TestLocateRowsWithNullPhysicalColumn) {
+    SparseRange<int64_t> wanted(501, 503);
+    SparseRange<uint64_t> rows(0, 10);
+    {
+        IcebergRowIdReader reader(std::make_unique<MockNullPhysicalReader>(), std::optional<int64_t>(500));
+        ASSIGN_OR_ASSERT_FAIL(auto located, reader.locate_rows(wanted, rows, 4));
+        ASSERT_EQ("([1,3))", located.to_string());
+    }
+    {
+        // Too wide for the bitmap: the binary search must agree.
+        SparseRange<int64_t> wide = wanted;
+        wide.add(Range<int64_t>(1LL << 40, (1LL << 40) + 1));
+        IcebergRowIdReader reader(std::make_unique<MockNullPhysicalReader>(), std::optional<int64_t>(500));
+        ASSIGN_OR_ASSERT_FAIL(auto located, reader.locate_rows(wide, rows, 4));
+        ASSERT_EQ("([1,3))", located.to_string());
+    }
+    {
+        // No id can be inherited, so a NULL matches nothing.
+        IcebergRowIdReader reader(std::make_unique<MockNullPhysicalReader>(), std::nullopt);
+        ASSIGN_OR_ASSERT_FAIL(auto located, reader.locate_rows(wanted, rows, 4));
+        ASSERT_TRUE(located.empty());
+    }
 }
 
 } // namespace starrocks::parquet

@@ -5,13 +5,7 @@ create database db_${uuid0};
 use db_${uuid0};
 
 -- admin set frontend config("enable_mv_list_partition_for_external_table"="false");
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 CREATE MATERIALIZED VIEW test_mv1
 PARTITION BY (date_trunc('month', prcdate))

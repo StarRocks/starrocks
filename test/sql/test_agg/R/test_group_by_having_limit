@@ -1,0 +1,66 @@
+-- name: test_group_by_having_limit
+CREATE DATABASE test_group_by_having_limit_${uuid0};
+-- result:
+-- !result
+USE test_group_by_having_limit_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (k_int INT, k_varchar VARCHAR(20), k_date DATE) DUPLICATE KEY(k_int, k_varchar, k_date) DISTRIBUTED BY HASH(k_int) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t SELECT x, concat('k', lpad(cast(x as varchar), 2, '0')), '2024-01-01' FROM (SELECT generate_series AS x FROM TABLE(generate_series(1, 30))) s;
+-- result:
+-- !result
+SELECT k_varchar FROM t GROUP BY k_varchar HAVING max(k_varchar) = 'k02' LIMIT 1;
+-- result:
+k02
+-- !result
+SELECT k_varchar FROM t GROUP BY k_varchar HAVING max(k_varchar) LIKE '%2' ORDER BY k_varchar LIMIT 5;
+-- result:
+k02
+k12
+k22
+-- !result
+SELECT count(*) FROM (SELECT k_varchar FROM t GROUP BY k_varchar HAVING max(k_varchar) LIKE '%2' LIMIT 5) x;
+-- result:
+3
+-- !result
+SELECT EXISTS (SELECT 1 FROM t GROUP BY k_varchar HAVING max(k_varchar) LIKE '%2');
+-- result:
+1
+-- !result
+SELECT count(*) FROM (SELECT k_varchar, k_date FROM t GROUP BY k_varchar, k_date HAVING max(k_varchar) > 'k28' LIMIT 1) x;
+-- result:
+1
+-- !result
+SET new_planner_agg_stage = 1;
+-- result:
+-- !result
+SELECT k_varchar FROM t GROUP BY k_varchar HAVING max(k_varchar) = 'k02' LIMIT 1;
+-- result:
+k02
+-- !result
+SET new_planner_agg_stage = 2;
+-- result:
+-- !result
+SELECT k_varchar FROM t GROUP BY k_varchar HAVING max(k_varchar) = 'k02' LIMIT 1;
+-- result:
+k02
+-- !result
+SELECT k_varchar FROM t GROUP BY k_varchar HAVING max(k_varchar) = 'k02' LIMIT 100;
+-- result:
+k02
+-- !result
+CREATE TABLE big (k_int INT, k_varchar VARCHAR(20)) DUPLICATE KEY(k_int) DISTRIBUTED BY HASH(k_int) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO big SELECT x, concat('k', lpad(cast(x as varchar), 5, '0')) FROM TABLE(generate_series(1, 10000)) t(x);
+-- result:
+-- !result
+SELECT k_varchar FROM big GROUP BY k_varchar HAVING max(k_varchar) LIKE '%9999' LIMIT 1;
+-- result:
+k09999
+-- !result
+DROP DATABASE test_group_by_having_limit_${uuid0} FORCE;
+-- result:
+-- !result

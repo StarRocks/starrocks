@@ -247,7 +247,7 @@ public class ShowStmtMetaTest {
     public void testShowFrontendsStmt() {
         ShowFrontendsStmt stmt = new ShowFrontendsStmt();
         ShowResultSetMetaData metaData = new ShowResultMetaFactory().getMetadata(stmt);
-        Assertions.assertEquals(17, metaData.getColumnCount());
+        Assertions.assertEquals(18, metaData.getColumnCount());
         Assertions.assertEquals("Id", metaData.getColumn(0).getName());
         Assertions.assertEquals("Name", metaData.getColumn(1).getName());
         Assertions.assertEquals("IP", metaData.getColumn(2).getName());
@@ -265,6 +265,7 @@ public class ShowStmtMetaTest {
         Assertions.assertEquals("ErrMsg", metaData.getColumn(14).getName());
         Assertions.assertEquals("StartTime", metaData.getColumn(15).getName());
         Assertions.assertEquals("Version", metaData.getColumn(16).getName());
+        Assertions.assertEquals("HeapMemoryRatio", metaData.getColumn(17).getName());
     }
 
     @Test

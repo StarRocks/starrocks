@@ -20,6 +20,7 @@
 #include "column/column_helper.h"
 #include "column/map_column.h"
 #include "exprs/mock_vectorized_expr.h"
+#include "testutil/column_test_helper.h"
 
 namespace starrocks {
 
@@ -232,20 +233,7 @@ PARALLEL_TEST(MapFunctionsTest, test_map_function) {
     //   NULL
 
     auto result = MapFunctions::map_size(nullptr, {column}).value();
-    EXPECT_EQ(6, result->size());
-
-    ASSERT_FALSE(result->get(0).is_null());
-    ASSERT_FALSE(result->get(1).is_null());
-    ASSERT_FALSE(result->get(2).is_null());
-    ASSERT_FALSE(result->get(3).is_null());
-    ASSERT_FALSE(result->get(4).is_null());
-    ASSERT_TRUE(result->get(5).is_null());
-
-    EXPECT_EQ(3, result->get(0).get_int32());
-    EXPECT_EQ(3, result->get(1).get_int32());
-    EXPECT_EQ(2, result->get(2).get_int32());
-    EXPECT_EQ(1, result->get(3).get_int32());
-    EXPECT_EQ(0, result->get(4).get_int32());
+    ASSERT_EQ("[3, 3, 2, 1, 0, NULL]", result->debug_string());
 
     // Inputs:
     //   c0
@@ -375,31 +363,22 @@ PARALLEL_TEST(MapFunctionsTest, test_map_filter_int_nullable) {
         map_column_not_nullable->append_datum(DatumMap());
     }
 
-    TypeDescriptor TYPE_ARRAY_BOOLEAN = array_type(TYPE_BOOLEAN);
-
     // [null, true, false]
     // []
     // [false]
     // [NULL]
     // [true]
-    MutableColumnPtr bool_array_not_nullable = ColumnHelper::create_column(TYPE_ARRAY_BOOLEAN, false);
-    bool_array_not_nullable->append_datum(DatumArray{Datum(), true, false});
-    bool_array_not_nullable->append_datum(DatumArray{});
-    bool_array_not_nullable->append_datum(DatumArray{false});
-    bool_array_not_nullable->append_datum(DatumArray{Datum()});
-    bool_array_not_nullable->append_datum(DatumArray{true});
+    MutableColumnPtr bool_array_not_nullable = ColumnTestHelper::build_array_column<int8_t>(
+            TYPE_ARRAY_BOOLEAN_DESC, false, {{std::nullopt, true, false}, {}, {false}, {std::nullopt}, {true}});
 
     // [null, true, false]
     // NULL
     // [false]
     // [null]
     // [false, null]
-    MutableColumnPtr bool_array_nullable = ColumnHelper::create_column(TYPE_ARRAY_BOOLEAN, true);
-    bool_array_nullable->append_datum(DatumArray{Datum(), true, false});
-    bool_array_nullable->append_datum(Datum{});
-    bool_array_nullable->append_datum(DatumArray{false});
-    bool_array_nullable->append_datum(DatumArray{Datum()});
-    bool_array_nullable->append_datum(DatumArray{false, Datum()});
+    MutableColumnPtr bool_array_nullable = ColumnTestHelper::build_array_column<int8_t>(
+            TYPE_ARRAY_BOOLEAN_DESC, true,
+            {{std::nullopt, true, false}, NullArrayRow{}, {false}, {std::nullopt}, {false, std::nullopt}});
 
     {
         auto result = MapFunctions::map_filter(nullptr, {map_column_nullable, bool_array_not_nullable}).value();
@@ -436,6 +415,79 @@ PARALLEL_TEST(MapFunctionsTest, test_map_filter_int_nullable) {
         auto result = MapFunctions::map_filter(nullptr, {only_null_column, only_null_column}).value();
         EXPECT_TRUE(result->is_nullable());
         EXPECT_STREQ(result->debug_string().c_str(), "CONST: NULL Size : 1");
+    }
+}
+
+// _filter_map_items() walks the filter's ARRAY<BOOLEAN> elements through raw pointers rather than
+// per-entry is_null()/get(). The shapes that decide which pointer is live - a filter column with no
+// nulls at all, a filter whose elements carry nulls, and a filter row shorter than the map row -
+// have to keep producing what the per-entry accessors produced.
+PARALLEL_TEST(MapFunctionsTest, test_map_filter_element_shapes) {
+    TypeDescriptor type_map_int_int = map_type(TYPE_INT, TYPE_INT);
+    TypeDescriptor type_array_boolean = array_type(TYPE_BOOLEAN);
+
+    //   [1->11, 2->22, 3->33]
+    //   [4->44, 5->55]
+    //   []
+    MutableColumnPtr map_column = ColumnHelper::create_column(type_map_int_int, false);
+    {
+        DatumMap map1;
+        map1[(int32_t)1] = (int32_t)11;
+        map1[(int32_t)2] = (int32_t)22;
+        map1[(int32_t)3] = (int32_t)33;
+        map_column->append_datum(map1);
+
+        DatumMap map2;
+        map2[(int32_t)4] = (int32_t)44;
+        map2[(int32_t)5] = (int32_t)55;
+        map_column->append_datum(map2);
+
+        map_column->append_datum(DatumMap());
+    }
+
+    // No null anywhere: the elements' null column is absent, so the fast path runs without one.
+    {
+        MutableColumnPtr filter = ColumnHelper::create_column(type_array_boolean, false);
+        filter->append_datum(DatumArray{true, false, true});
+        filter->append_datum(DatumArray{false, true});
+        filter->append_datum(DatumArray{});
+
+        auto result = MapFunctions::map_filter(nullptr, {map_column->clone(), std::move(filter)}).value();
+        EXPECT_FALSE(result->is_nullable());
+        EXPECT_STREQ(result->debug_string().c_str(), "{1:11,3:33}, {5:55}, {}");
+    }
+
+    // Null elements are dropped, exactly like false.
+    {
+        MutableColumnPtr filter = ColumnHelper::create_column(type_array_boolean, false);
+        filter->append_datum(DatumArray{Datum(), true, Datum()});
+        filter->append_datum(DatumArray{true, Datum()});
+        filter->append_datum(DatumArray{});
+
+        auto result = MapFunctions::map_filter(nullptr, {map_column->clone(), std::move(filter)}).value();
+        EXPECT_STREQ(result->debug_string().c_str(), "{2:22}, {4:44}, {}");
+    }
+
+    // A filter row shorter than the map row: the entries past its end are dropped, not read.
+    {
+        MutableColumnPtr filter = ColumnHelper::create_column(type_array_boolean, false);
+        filter->append_datum(DatumArray{true});
+        filter->append_datum(DatumArray{});
+        filter->append_datum(DatumArray{});
+
+        auto result = MapFunctions::map_filter(nullptr, {map_column->clone(), std::move(filter)}).value();
+        EXPECT_STREQ(result->debug_string().c_str(), "{1:11}, {}, {}");
+    }
+
+    // Nothing survives: the shared index buffer stays empty and the offsets still advance per row.
+    {
+        MutableColumnPtr filter = ColumnHelper::create_column(type_array_boolean, false);
+        filter->append_datum(DatumArray{false, false, false});
+        filter->append_datum(DatumArray{false, false});
+        filter->append_datum(DatumArray{});
+
+        auto result = MapFunctions::map_filter(nullptr, {map_column->clone(), std::move(filter)}).value();
+        EXPECT_STREQ(result->debug_string().c_str(), "{}, {}, {}");
     }
 }
 
@@ -916,6 +968,98 @@ PARALLEL_TEST(MapFunctionsTest, test_map_entries_nested_types) {
     EXPECT_EQ(3, struct2_0[0].get_int32());
     auto value_array2_0 = struct2_0[1].get_array();
     EXPECT_EQ(0, value_array2_0.size());
+}
+
+static TypeDescriptor entries_type(LogicalType key, LogicalType value) {
+    return TypeDescriptor::create_array_type(TypeDescriptor::create_struct_type(
+            {"k", "v"}, {TypeDescriptor::from_logical_type(key), TypeDescriptor::from_logical_type(value)}));
+}
+
+static Datum entry(Datum key, Datum value) {
+    return DatumStruct{std::move(key), std::move(value)};
+}
+
+PARALLEL_TEST(MapFunctionsTest, test_map_from_entries) {
+    MutableColumnPtr column = ColumnHelper::create_column(entries_type(TYPE_INT, TYPE_VARCHAR), true);
+    column->append_datum(DatumArray{entry((int32_t)1, Slice("a")), entry((int32_t)2, Slice("b"))});
+    // a duplicated key keeps its last value, as in map_from_arrays
+    column->append_datum(DatumArray{entry((int32_t)1, Slice("a")), entry((int32_t)1, Slice("b"))});
+    column->append_datum(DatumArray{});
+    column->append_default(); // NULL array
+    // a NULL key and a NULL value are kept
+    column->append_datum(DatumArray{entry(Datum(), Slice("x")), entry((int32_t)3, Datum())});
+    column->append_default(); // NULL array
+    column->append_datum(DatumArray{entry((int32_t)4, Slice("d"))});
+
+    auto result = MapFunctions::map_from_entries(nullptr, {column}).value();
+    ASSERT_EQ(7, result->size());
+    ASSERT_TRUE(result->is_nullable());
+    EXPECT_EQ("{1:'a',2:'b'}", result->debug_item(0));
+    EXPECT_EQ("{1:'b'}", result->debug_item(1));
+    EXPECT_EQ("{}", result->debug_item(2));
+    EXPECT_TRUE(result->is_null(3));
+    EXPECT_EQ("{NULL:'x',3:NULL}", result->debug_item(4));
+    EXPECT_TRUE(result->is_null(5));
+    EXPECT_EQ("{4:'d'}", result->debug_item(6));
+}
+
+PARALLEL_TEST(MapFunctionsTest, test_map_from_entries_not_nullable) {
+    MutableColumnPtr column = ColumnHelper::create_column(entries_type(TYPE_INT, TYPE_INT), false);
+    column->append_datum(DatumArray{entry((int32_t)1, (int32_t)10), entry((int32_t)2, (int32_t)20)});
+    column->append_datum(DatumArray{entry((int32_t)3, (int32_t)30)});
+
+    auto result = MapFunctions::map_from_entries(nullptr, {column}).value();
+    ASSERT_EQ(2, result->size());
+    EXPECT_FALSE(result->is_nullable());
+    EXPECT_EQ("{1:10,2:20}", result->debug_item(0));
+    EXPECT_EQ("{3:30}", result->debug_item(1));
+}
+
+PARALLEL_TEST(MapFunctionsTest, test_map_from_entries_null_entry) {
+    MutableColumnPtr column = ColumnHelper::create_column(entries_type(TYPE_INT, TYPE_INT), true);
+    column->append_datum(DatumArray{entry((int32_t)1, (int32_t)10)});
+    column->append_datum(DatumArray{entry((int32_t)2, (int32_t)20), Datum()});
+
+    auto result = MapFunctions::map_from_entries(nullptr, {column});
+    ASSERT_FALSE(result.ok());
+    EXPECT_TRUE(result.status().is_invalid_argument()) << result.status();
+}
+
+// An array of the NULL type, such as map_from_entries([]), reaches the BE with BOOLEAN elements instead of entries.
+PARALLEL_TEST(MapFunctionsTest, test_map_from_entries_null_typed_array) {
+    MutableColumnPtr column = ColumnHelper::create_column(
+            TypeDescriptor::create_array_type(TypeDescriptor::from_logical_type(TYPE_BOOLEAN)), true);
+    column->append_datum(DatumArray{});
+    column->append_default();
+    column->append_datum(DatumArray{});
+
+    auto result = MapFunctions::map_from_entries(nullptr, {column}).value();
+    ASSERT_EQ(3, result->size());
+    EXPECT_EQ("{}", result->debug_item(0));
+    EXPECT_TRUE(result->is_null(1));
+    EXPECT_EQ("{}", result->debug_item(2));
+
+    MutableColumnPtr null_entries = ColumnHelper::create_column(
+            TypeDescriptor::create_array_type(TypeDescriptor::from_logical_type(TYPE_BOOLEAN)), true);
+    null_entries->append_datum(DatumArray{Datum()});
+    EXPECT_FALSE(MapFunctions::map_from_entries(nullptr, {null_entries}).ok());
+}
+
+PARALLEL_TEST(MapFunctionsTest, test_map_from_entries_const_and_only_null) {
+    MutableColumnPtr data = ColumnHelper::create_column(entries_type(TYPE_INT, TYPE_INT), false);
+    data->append_datum(DatumArray{entry((int32_t)1, (int32_t)10), entry((int32_t)1, (int32_t)11)});
+    ColumnPtr const_column = ConstColumn::create(std::move(data), 3);
+
+    auto result = MapFunctions::map_from_entries(nullptr, {const_column}).value();
+    ASSERT_EQ(3, result->size());
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ("{1:11}", result->debug_item(i));
+    }
+
+    ColumnPtr only_null = ColumnHelper::create_const_null_column(4);
+    auto null_result = MapFunctions::map_from_entries(nullptr, {only_null}).value();
+    EXPECT_EQ(4, null_result->size());
+    EXPECT_TRUE(null_result->only_null());
 }
 
 } // namespace starrocks

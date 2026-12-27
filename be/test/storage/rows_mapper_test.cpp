@@ -14,10 +14,15 @@
 
 #include "storage/rows_mapper.h"
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
 #include "base/testutil/assert.h"
 #include "base/utility/defer_op.h"
 #include "common/config_primary_key_fwd.h"
 #include "common/config_storage_fwd.h"
+#include "common/thread/threadpool.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
@@ -536,6 +541,56 @@ TEST_F(RowsMapperTest, test_pipelined_destructor_drains_without_consume) {
         ASSERT_OK(iterator.open(info));
         ASSERT_OK(iterator.prepare_segments({64}));
         // Leave with in-flight chunks; destructor must drain cleanly.
+    }
+}
+
+TEST_F(RowsMapperTest, test_pipelined_reads_dropped_by_pool_shutdown) {
+    // ThreadPool::shutdown() drops queued reads without running them. Each dropped read must resolve
+    // its future with an error: next_values() returns it as a Status and the destructor drains
+    // without std::future_error (broken promise).
+    const int64_t saved_sub_chunk = config::lake_rows_mapper_sub_chunk_bytes;
+    const int32_t saved_parallelism = config::lake_rows_mapper_read_parallelism;
+    config::lake_rows_mapper_sub_chunk_bytes = 16;
+    config::lake_rows_mapper_read_parallelism = 8;
+    DeferOp restore([&]() {
+        config::lake_rows_mapper_sub_chunk_bytes = saved_sub_chunk;
+        config::lake_rows_mapper_read_parallelism = saved_parallelism;
+    });
+
+    const std::string filename = std::string(kTestDirectory) + "pipelined_pool_shutdown.crm";
+    FileInfo info = build_rows_mapper_file(filename, {64}, /*rssid_base=*/11);
+
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_OK(ThreadPoolBuilder("rows_mapper_shutdown_test").set_min_threads(1).set_max_threads(1).build(&pool));
+
+    // Occupy the only worker so every read stays queued until shutdown() has dropped the queue.
+    // shutdown() turns the pool status to an error under the same lock hold that empties the queue.
+    std::atomic<bool> blocker_started{false};
+    ASSERT_OK(pool->submit_func([&]() {
+        blocker_started = true;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (pool->is_pool_status_ok() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }));
+    while (!blocker_started) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    {
+        RowsMapperIterator iterator;
+        iterator.TEST_set_read_pool(pool.get());
+        ASSERT_OK(iterator.open(info));
+        ASSERT_OK(iterator.prepare_segments({64}));
+        ASSERT_EQ(8, pool->num_queued_tasks());
+
+        pool->shutdown();
+        ASSERT_EQ(0, pool->num_queued_tasks());
+
+        std::vector<uint64_t> values;
+        auto st = iterator.next_values(64, &values);
+        ASSERT_TRUE(st.is_aborted()) << st;
+        // Leave with dropped reads still in flight; the destructor must drain them.
     }
 }
 

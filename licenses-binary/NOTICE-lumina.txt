@@ -1,0 +1,54 @@
+Lumina
+Copyright 2025-present Alibaba Inc.
+
+Lumina is licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0).
+
+This release includes software developed by third parties, as
+described below. It lists the components bundled in, or linked by,
+the distributed artifacts; the source repository's NOTICE also covers
+build- and test-only tooling not shipped here.
+
+=====================================================================
+
+async_simple
+Copyright (c) Alibaba Group
+Licensed under the Apache License, Version 2.0
+Upstream: https://github.com/alibaba/async_simple
+Bundled (vendored snapshot) and statically linked for its coroutine
+executors.
+
+---------------------------------------------------------------------
+
+Eigen
+Copyright (C) Eigen developers
+Licensed under the Mozilla Public License 2.0
+Upstream: https://gitlab.com/libeigen/eigen
+Bundled as a header-only dependency for linear algebra kernels.
+
+---------------------------------------------------------------------
+
+CRoaring (v4.3.1)
+Copyright The CRoaring Authors
+Licensed under the Apache License, Version 2.0
+Upstream: https://github.com/RoaringBitmap/CRoaring
+Statically linked for roaring bitmap support.
+
+---------------------------------------------------------------------
+
+RapidJSON (v1.1.0)
+Copyright (C) 2015 THL A29 Limited, a Tencent company, and Milo Yip
+Licensed under the MIT License
+Upstream: https://github.com/Tencent/rapidjson
+Statically linked for JSON parsing. Lumina applies a local patch
+(rapidjson-1.1.0-immutable-string-ref.patch); no other modifications.
+
+---------------------------------------------------------------------
+
+pybind11 (v2.13.6)
+Copyright (c) 2016 Wenzel Jakob <wenzel.jakob@epfl.ch>
+Licensed under the BSD 3-Clause License
+Upstream: https://github.com/pybind/pybind11
+Used to build the Python wheel. The accompanying pybind11_bazel glue
+is Copyright (c) 2019 The Pybind Development Team, BSD 3-Clause
+License.

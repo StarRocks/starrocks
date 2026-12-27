@@ -65,10 +65,14 @@ Usage: $0 <options>
      --without-connector-elasticsearch
                                     build without the Elasticsearch connector
      --without-connector-jdbc       build without the JDBC connector
+     --with-connector-kudu          build with Kudu support (default)
+     --without-connector-kudu       build without Kudu support
      --without-connector-mysql
                                     build without the MySQL connector
+     --with-connector-lance         build the Lance Rust connector (disabled by default)
+     --without-connector-lance      build without the Lance Rust connector
      --excluding-test-suit          don't run cases of specific suit
-     --module                       module to run uts
+     --module                       module to run uts (exact binary for a matching --build-target)
      --build-target TARGET          only build the specified target (e.g. base_test)
      --enable-shared-data           enable to build with shared-data feature support
      --without-starcache            build without starcache library
@@ -77,7 +81,21 @@ Usage: $0 <options>
                                     of loading binary into memory and start execution.
      --without-tenann               build without tenann (vector index library); default is ON on Linux
      --without-paimon-cpp           build without paimon-cpp library; default is ON on Linux, not supported on macOS
+     --without-arm-crc32            build ARM64 Backend without CRC32 instructions
+     --with-arm-crc32               build ARM64 Backend with CRC32 instructions
+     --without-arm-pmull            build ARM64 Backend without PMULL instructions
+     --with-arm-pmull               build ARM64 Backend with PMULL instructions
      -j                             build parallel
+
+  Suite grouping (starrocks_test and starrocks_dw_test):
+    CI uses one group per worker from GTEST_PARALLEL_OPTIONS by default.
+    Local runs execute the binary directly unless GTEST_PARALLEL_OPTIONS is nonempty
+    or grouping is requested with STARROCKS_TEST_LANES or STARROCKS_DW_TEST_LANES.
+    Use auto or a positive group count, or off to run that binary directly even in CI.
+    GTEST_PARALLEL_OPTIONS='-w 18' $0 --module starrocks_test
+    Use a fixed lane count to reproduce the same grouping with fewer workers.
+    STARROCKS_DW_TEST_LANES=18 GTEST_PARALLEL_OPTIONS='-w 1 --lane 3' $0 --module starrocks_dw_test
+    Use the same build and filter when replaying a lane. Lane numbers start at 1.
 
   Eg.
     $0                              run all unit tests
@@ -124,7 +142,11 @@ OPTS=$(${GETOPT_BIN} \
   -l 'without-connector-benchmark' \
   -l 'without-connector-elasticsearch' \
   -l 'without-connector-jdbc' \
+  -l 'with-connector-kudu' \
+  -l 'without-connector-kudu' \
   -l 'without-connector-mysql' \
+  -l 'with-connector-lance' \
+  -l 'without-connector-lance' \
   -l 'excluding-test-suit:' \
   -l 'use-staros' \
   -l 'enable-shared-data' \
@@ -136,6 +158,8 @@ OPTS=$(${GETOPT_BIN} \
   -l 'without-paimon-cpp' \
   -l 'without-arm-crc32' \
   -l 'with-arm-crc32' \
+  -l 'without-arm-pmull' \
+  -l 'with-arm-pmull' \
   -o 'j:' \
   -l 'help' \
   -l 'run' \
@@ -160,7 +184,9 @@ WITH_GCOV=OFF
 WITH_CONNECTOR_BENCHMARK=ON
 WITH_CONNECTOR_ELASTICSEARCH=ON
 WITH_CONNECTOR_JDBC=ON
+WITH_CONNECTOR_KUDU=ON
 WITH_CONNECTOR_MYSQL=ON
+WITH_CONNECTOR_LANCE=${WITH_CONNECTOR_LANCE:-OFF}
 if starrocks_is_darwin; then
     WITH_STARCACHE=OFF
 else
@@ -196,6 +222,9 @@ if [[ -z ${USE_AVX512} ]]; then
 fi
 if [[ -z ${USE_ARM_CRC32} ]]; then
     USE_ARM_CRC32=ON
+fi
+if [[ -z ${USE_ARM_PMULL} ]]; then
+    USE_ARM_PMULL=ON
 fi
 if [ -e /proc/cpuinfo ] ; then
     # detect cpuinfo
@@ -237,7 +266,11 @@ while true; do
         --without-connector-benchmark) WITH_CONNECTOR_BENCHMARK=OFF; shift ;;
         --without-connector-elasticsearch) WITH_CONNECTOR_ELASTICSEARCH=OFF; shift ;;
         --without-connector-jdbc) WITH_CONNECTOR_JDBC=OFF; shift ;;
+        --with-connector-kudu) WITH_CONNECTOR_KUDU=ON; shift ;;
+        --without-connector-kudu) WITH_CONNECTOR_KUDU=OFF; shift ;;
         --without-connector-mysql) WITH_CONNECTOR_MYSQL=OFF; shift ;;
+        --with-connector-lance) WITH_CONNECTOR_LANCE=ON; shift ;;
+        --without-connector-lance) WITH_CONNECTOR_LANCE=OFF; shift ;;
         --without-starcache) WITH_STARCACHE=OFF; shift ;;
         --excluding-test-suit) EXCLUDING_TEST_SUIT=$2; shift 2;;
         --enable-shared-data|--use-staros) USE_STAROS=ON; shift ;;
@@ -248,6 +281,8 @@ while true; do
         --without-paimon-cpp) WITH_PAIMON_CPP=OFF; shift ;;
         --without-arm-crc32) USE_ARM_CRC32=OFF; shift ;;
         --with-arm-crc32) USE_ARM_CRC32=ON; shift ;;
+        --without-arm-pmull) USE_ARM_PMULL=OFF; shift ;;
+        --with-arm-pmull) USE_ARM_PMULL=ON; shift ;;
         -j) PARALLEL=$2; shift 2 ;;
         --) shift ;  break ;;
         *) echo "Internal error" ; exit 1 ;;
@@ -259,9 +294,10 @@ if [[ "${BUILD_TYPE}" == "ASAN" && "${WITH_GCOV}" == "ON" ]]; then
     exit 1
 fi
 
-# paimon-cpp is not supported on macOS
+# paimon-cpp and Lance are not supported on macOS
 if starrocks_is_darwin; then
     WITH_PAIMON_CPP=OFF
+    WITH_CONNECTOR_LANCE=OFF
 fi
 
 if [ ${HELP} -eq 1 ]; then
@@ -340,13 +376,16 @@ ${CMAKE_CMD}  -G "${CMAKE_GENERATOR}" \
             -DMAKE_TEST=ON -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} \
             -DUSE_AVX2=$USE_AVX2 -DUSE_AVX512=$USE_AVX512 -DUSE_SSE4_2=$USE_SSE4_2 -DUSE_BMI_2=$USE_BMI_2 \
             -DUSE_ARM_CRC32=$USE_ARM_CRC32 \
+            -DUSE_ARM_PMULL=$USE_ARM_PMULL \
             -DUSE_STAROS=${USE_STAROS} \
             -DSTARLET_INSTALL_DIR=${STARLET_INSTALL_DIR}          \
             -DWITH_GCOV=${WITH_GCOV} \
             -DWITH_CONNECTOR_BENCHMARK=${WITH_CONNECTOR_BENCHMARK} \
             -DWITH_CONNECTOR_ELASTICSEARCH=${WITH_CONNECTOR_ELASTICSEARCH} \
             -DWITH_CONNECTOR_JDBC=${WITH_CONNECTOR_JDBC} \
+            -DWITH_CONNECTOR_KUDU=${WITH_CONNECTOR_KUDU} \
             -DWITH_CONNECTOR_MYSQL=${WITH_CONNECTOR_MYSQL} \
+            -DWITH_CONNECTOR_LANCE=${WITH_CONNECTOR_LANCE} \
             -DWITH_STARCACHE=${WITH_STARCACHE} \
             -DWITH_TENANN=${WITH_TENANN} \
             -DWITH_PAIMON_CPP=${WITH_PAIMON_CPP} \
@@ -411,6 +450,7 @@ append_runtime_library_path "${STARROCKS_THIRDPARTY}/installed/lib"
 append_runtime_library_path "${STARROCKS_THIRDPARTY}/installed/lib64"
 append_runtime_library_path "${STARROCKS_THIRDPARTY}/installed/llvm/lib"
 append_runtime_library_path "${STARROCKS_THIRDPARTY}/installed/paimon-cpp/lib"
+append_runtime_library_path "${STARROCKS_THIRDPARTY}/installed/lance/lib"
 
 while IFS= read -r runtime_lib_dir; do
     append_runtime_library_path "${runtime_lib_dir}"
@@ -500,27 +540,79 @@ if [ -d ${STARROCKS_TEST_BINARY_DIR}/util/test_data ]; then
 fi
 cp -r ${STARROCKS_HOME}/be/test/util/test_data ${STARROCKS_TEST_BINARY_DIR}/util/
 
-test_files=$(starrocks_collect_test_binaries "${STARROCKS_TEST_BINARY_DIR}" "${TEST_MODULE}")
-
 echo "[INFO] gtest_filter: $TEST_NAME"
 
 run_test_module() {
-    TARGET=$1
-    # run cases in gunit test in parallel if has gtest-parallel script.
-    # reference: https://github.com/google/gtest-parallel
+    local TARGET=$1
     if [[ $TEST_MODULE == '.*'  || $TEST_MODULE == $TARGET ]]; then
         echo "Run test: ${STARROCKS_TEST_BINARY_DIR}/$TARGET"
         if [ ${DRY_RUN} -eq 0 ]; then
-            if [ -x "${GTEST_PARALLEL}" ]; then
-                ${GTEST_PARALLEL} ${STARROCKS_TEST_BINARY_DIR}/$TARGET \
-                    --gtest_filter=${TEST_NAME} \
-                    --serialize_test_cases ${GTEST_PARALLEL_OPTIONS}
+            local lanes
+            case "$TARGET" in
+                starrocks_test) lanes=${STARROCKS_TEST_LANES:-} ;;
+                starrocks_dw_test) lanes=${STARROCKS_DW_TEST_LANES:-} ;;
+                *) lanes=off ;;
+            esac
+            # The elastic BE UT container exports its report path even when CI is not forwarded.
+            if [[ -z $lanes && ( ${CI:-} == true || ${CI:-} == 1 || -n ${OSS_UT_REPORT_PATH:-} ||
+                    -n ${GTEST_PARALLEL_OPTIONS:-} ) ]]; then
+                lanes=auto
+            fi
+            if [[ -n $lanes && $lanes != off ]]; then
+                if [[ -n ${GTEST_OPTIONS:-} ]]; then
+                    echo "$TARGET lanes do not support GTEST_OPTIONS" >&2
+                    return 2
+                fi
+                if [[ ${GTEST_PARALLEL_OPTIONS:-} == *$'\n'* || ${GTEST_PARALLEL_OPTIONS:-} == *$'\r'* ]]; then
+                    echo "$TARGET lane options must be a single line" >&2
+                    return 2
+                fi
+                local -a lane_options=()
+                read -r -a lane_options <<< "${GTEST_PARALLEL_OPTIONS:-}"
+                local option
+                for option in "${lane_options[@]}"; do
+                    case "$option" in
+                        --lane|--lane=*)
+                            if [[ $TEST_MODULE != "$TARGET" ]]; then
+                                echo "Use --module to replay a lane for one binary" >&2
+                                return 2
+                            fi
+                            ;;
+                        --gtest_filter|--gtest_filter=*|--lanes|--lanes=*)
+                            echo "Set the filter and lane count through run-be-ut.sh" >&2
+                            return 2
+                            ;;
+                    esac
+                done
+                python3 "${STARROCKS_HOME}/build-support/run_dw_lanes.py" \
+                    "${STARROCKS_TEST_BINARY_DIR}/$TARGET" "--gtest_filter=$TEST_NAME" \
+                    --lanes "$lanes" "${lane_options[@]}"
             else
-                ${STARROCKS_TEST_BINARY_DIR}/$TARGET $GTEST_OPTIONS --gtest_filter=${TEST_NAME}
+                "${STARROCKS_TEST_BINARY_DIR}/$TARGET" $GTEST_OPTIONS "--gtest_filter=$TEST_NAME"
             fi
         fi
     fi
 }
+
+# A focused build of base_test must not pick up storage_base_test.
+if [[ $DRY_RUN == 0 && $BUILD_TARGET == "$TEST_MODULE" && $TEST_MODULE =~ ^[[:alnum:]_]+$ ]]; then
+    test_bin=$(find "$STARROCKS_TEST_BINARY_DIR" -type f -name "$TEST_MODULE")
+    if [[ $TEST_MODULE != *test || ! -x $test_bin || $test_bin == *$'\n'* || ${RUN_FILE:-$TEST_MODULE} != "$TEST_MODULE" ]]; then
+        echo "Expected one executable for --module $TEST_MODULE" >&2
+        exit 1
+    fi
+    case "$TEST_MODULE" in
+        starrocks_test|starrocks_dw_test) run_test_module "$TEST_MODULE" ;;
+        *bench_test*|*builtin_functions_fuzzy_test*|*starrocks_test*|*starrocks_dw_test*) exit 1 ;;
+        *)
+            echo "Run test: $test_bin"
+            "$test_bin" $GTEST_OPTIONS "--gtest_filter=$TEST_NAME"
+            ;;
+    esac
+    exit 0
+fi
+
+test_files=$(starrocks_collect_test_binaries "${STARROCKS_TEST_BINARY_DIR}" "${TEST_MODULE}")
 
 run_test_module starrocks_test
 run_test_module starrocks_dw_test

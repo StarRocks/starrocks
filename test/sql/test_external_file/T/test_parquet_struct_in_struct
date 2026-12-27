@@ -1,7 +1,7 @@
 -- name: testParquetStructInStruct
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_parquet_struct_in_struct/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
-shell: ossutil64 cp --force ../be/test/formats/parquet/test_data/test_parquet_struct_in_struct.parquet oss://${oss_bucket}/test_parquet_struct_in_struct/${uuid0}/test_parquet_struct_in_struct.parquet | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_struct_in_struct/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ../be/test/formats/parquet/test_data/test_parquet_struct_in_struct.parquet ${storage_root}/test_parquet_struct_in_struct/${uuid0}/test_parquet_struct_in_struct.parquet > /dev/null
 
 CREATE EXTERNAL TABLE struct_in_struct (
 c0 int,
@@ -12,8 +12,9 @@ c_struct_struct struct<c0 string, c_struct struct<c0 string, c1 string>>
 ENGINE=file
 PROPERTIES
 (
-    "path" = "oss://${oss_bucket}/test_parquet_struct_in_struct/${uuid0}/test_parquet_struct_in_struct.parquet",
-    "format" = "parquet"
+    "path" = "${storage_root}/test_parquet_struct_in_struct/${uuid0}/test_parquet_struct_in_struct.parquet",
+    "format" = "parquet",
+    ${storage_props}
 );
 
 select c_struct_struct from struct_in_struct where c_struct_struct.c_struct.c0 = '55' and c0 = 155;
@@ -44,4 +45,4 @@ select * from struct_in_struct where (c0 in (101, 1000)) or (c0 > 5000 and c0 < 
 -- one subfield appears in two predicates
 select count(*) from struct_in_struct where c_struct_struct.c_struct.c0 < '55' and (c_struct_struct.c_struct.c0 > '15' or c_struct_struct.c_struct.c1 = '90');
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_parquet_struct_in_struct/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_parquet_struct_in_struct/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null

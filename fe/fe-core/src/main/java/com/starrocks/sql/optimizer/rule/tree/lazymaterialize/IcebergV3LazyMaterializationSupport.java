@@ -26,6 +26,7 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnDict;
 import com.starrocks.type.IntegerType;
+import org.apache.iceberg.Schema;
 
 import java.util.List;
 import java.util.Map;
@@ -61,6 +62,23 @@ public class IcebergV3LazyMaterializationSupport implements LazyMaterializationS
     }
 
     @Override
+    public ColumnRefSet nonFetchableColumns(PhysicalScanOperator scanOperator) {
+        // Columns that are not in the file (_file, $spec_id, ...) are per-file constants the FE attaches to a scan
+        // range only when the scan outputs them, so a lookup would read NULL for a deferred one. _pos is the
+        // exception: the reader computes it.
+        // The schema of the snapshot being read: a time travel read may output a column that is dropped by now.
+        Schema schema = ((IcebergTable) scanOperator.getTable()).getReadSchema();
+        ColumnRefSet columns = new ColumnRefSet();
+        scanOperator.getColRefToColumnMetaMap().forEach((ref, column) -> {
+            String name = column.getName();
+            if (!name.equalsIgnoreCase(IcebergTable.ROW_POSITION) && schema.caseInsensitiveFindField(name) == null) {
+                columns.union(ref);
+            }
+        });
+        return columns;
+    }
+
+    @Override
     public List<ColumnRefOperator> addRowIdColumns(PhysicalScanOperator scanOperator, ColumnRefFactory columnRefFactory) {
         ColumnRefOperator rowIdColumnRef = null;
         for (Map.Entry<ColumnRefOperator, Column> entry : scanOperator.getColRefToColumnMetaMap().entrySet()) {
@@ -93,12 +111,7 @@ public class IcebergV3LazyMaterializationSupport implements LazyMaterializationS
 
     @Override
     public Pair<Integer, ColumnDict> getGlobalDict(PhysicalScanOperator scan, ColumnRefOperator column) {
-        PhysicalIcebergScanOperator spec = (PhysicalIcebergScanOperator) scan;
-        for (Pair<Integer, ColumnDict> globalDict : spec.getGlobalDicts()) {
-            if (globalDict.first.equals(column.getId())) {
-                return globalDict;
-            }
-        }
+        // Iceberg scans never carry a global dict.
         return null;
     }
 

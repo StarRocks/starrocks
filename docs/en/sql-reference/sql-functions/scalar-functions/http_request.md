@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Executes an HTTP request and returns the response as a JSON string."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # http_request
@@ -12,7 +13,7 @@ Executes an HTTP request and returns the response as a JSON string. Supports bot
 | Limit | Value |
 |-------|-------|
 | Maximum response size | 1 MB |
-| Maximum redirects | 20 |
+| Redirects | Not followed |
 | Minimum timeout | 1 ms |
 | Maximum timeout | 300,000 ms (5 minutes) |
 | Supported protocols | HTTP, HTTPS only |
@@ -168,11 +169,13 @@ SELECT http_request(
 );
 ```
 
-> **Note:** If `http_request_ssl_verification_required` is set to `true` by the administrator, this option will be ignored.
+:::note
+`http_request_ssl_verification_required` is `true` by default. In this case, setting `ssl_verify` to `false` returns an error response whose `status` is `-1`. This example succeeds only after an administrator sets `http_request_ssl_verification_required` to `false`.
+:::
 
 ## Security configuration
 
-This function includes built-in SSRF (Server-Side Request Forgery) protection with DNS rebinding prevention and redirect limits (max 20 hops).
+This function includes built-in SSRF (Server-Side Request Forgery) protection with DNS rebinding prevention, and it does not follow redirects.
 
 ### Security levels
 

@@ -56,7 +56,15 @@ using MasterInfoPtr = butil::DoublyBufferedData<TMasterInfo>::ScopedPtr;
 
 [[nodiscard]] std::optional<int64_t> get_backend_id();
 
+// A random id that this process draws once. FE tells the transactions that a process began from those of a later
+// process on the same node by it.
+[[nodiscard]] const TUniqueId& get_process_uid();
+
 // Returns the value of current FE's run mode.
 [[nodiscard]] std::optional<TRunMode::type> get_master_run_mode();
+
+// Returns true if the current FE leader declared in its heartbeat flags that it ignores the finish report of an
+// ALTER task answering another job than the queued task's. False if the flags are absent.
+[[nodiscard]] bool master_matches_alter_finish_by_job_id();
 
 } // namespace starrocks

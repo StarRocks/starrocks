@@ -1,5 +1,5 @@
 -- name: test_sink_parquet @slow
-shell: ossutil64 cp ./sql/test_across_engine/data/tpch_lineitem.parquet oss://${oss_bucket}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_across_engine/data/tpch_lineitem.parquet ${storage_root}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet > /dev/null
 -- result:
 0
 
@@ -14,8 +14,9 @@ create table hive_sink_${uuid0}.hive_sink_db_${uuid0}.hive_sink_table_${uuid0} p
     "file_format" = "parquet"
 )
 as select * from files (
-    "path" = "oss://${oss_bucket}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet",
-    "format" = "parquet"
+    "path" = "${storage_root}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet",
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -84,13 +85,13 @@ drop database hive_sink_${uuid0}.hive_sink_db_${uuid0};
 drop catalog hive_sink_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet > /dev/null
 -- result:
 0
 
 -- !result
 -- name: test_sink_orc @slow
-shell: ossutil64 cp ./sql/test_across_engine/data/tpch_lineitem.parquet oss://${oss_bucket}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_across_engine/data/tpch_lineitem.parquet ${storage_root}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet > /dev/null
 -- result:
 0
 
@@ -105,8 +106,9 @@ create table hive_sink_${uuid0}.hive_sink_db_${uuid0}.hive_sink_table_${uuid0} p
     "file_format" = "orc"
 )
 as select * from files (
-    "path" = "oss://${oss_bucket}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet",
-    "format" = "parquet"
+    "path" = "${storage_root}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet",
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -175,13 +177,13 @@ drop database hive_sink_${uuid0}.hive_sink_db_${uuid0};
 drop catalog hive_sink_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet > /dev/null
 -- result:
 0
 
 -- !result
 -- name: test_sink_textfile @slow
-shell: ossutil64 cp ./sql/test_across_engine/data/tpch_lineitem.parquet oss://${oss_bucket}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_across_engine/data/tpch_lineitem.parquet ${storage_root}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet > /dev/null
 -- result:
 0
 
@@ -196,8 +198,9 @@ create table hive_sink_${uuid0}.hive_sink_db_${uuid0}.hive_sink_table_${uuid0} p
     "file_format" = "textfile"
 )
 as select * from files (
-    "path" = "oss://${oss_bucket}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet",
-    "format" = "parquet"
+    "path" = "${storage_root}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet",
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -266,7 +269,7 @@ drop database hive_sink_${uuid0}.hive_sink_db_${uuid0};
 drop catalog hive_sink_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_across_engine/test_sink/${uuid0}/tpch_lineitem.parquet > /dev/null
 -- result:
 0
 

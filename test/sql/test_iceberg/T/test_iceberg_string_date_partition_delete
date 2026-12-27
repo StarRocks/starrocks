@@ -7,7 +7,7 @@
 -- StarRocks now evaluates such cast-on-string-partition conjuncts against each partition's real value in the
 -- DATETIME domain and metadata-deletes only the definitely-matching partitions.
 
-create external catalog ice_cat_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}");
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database ice_cat_${uuid0}.ice_db_${uuid0};
 set catalog ice_cat_${uuid0};
 use ice_cat_${uuid0}.ice_db_${uuid0};

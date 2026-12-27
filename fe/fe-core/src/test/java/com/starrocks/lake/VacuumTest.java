@@ -16,6 +16,7 @@ package com.starrocks.lake;
 
 import com.starrocks.alter.MaterializedViewHandler;
 import com.starrocks.alter.SchemaChangeHandler;
+import com.starrocks.alter.reshard.TabletReshardJobMgr;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.GlobalStateMgrTestUtil;
 import com.starrocks.catalog.MaterializedIndex;
@@ -23,6 +24,7 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.VacuumState;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.jmockit.Deencapsulation;
@@ -34,6 +36,7 @@ import com.starrocks.proto.VacuumFullRequest;
 import com.starrocks.proto.VacuumFullResponse;
 import com.starrocks.proto.VacuumRequest;
 import com.starrocks.proto.VacuumResponse;
+import com.starrocks.proto.VacuumStatePB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.rpc.BrpcProxy;
 import com.starrocks.rpc.LakeService;
@@ -158,6 +161,18 @@ public class VacuumTest {
         db.dropTable(olapTable7.getName());
     }
 
+    // A BE response state for a drained fresh round: the incremental coordinator advances the
+    // lastSuccVacuumVersion watermark (and clears a crossed metadataSwitchVersion) to the pass retain
+    // floor reported via passStartVersion, rather than the legacy vacuumedVersion field.
+    private static VacuumStatePB drainedStateAtFloor(long floor) {
+        VacuumStatePB state = new VacuumStatePB();
+        state.toDeleteLow = 0L;
+        state.toDeleteHigh = 0L;
+        state.nextProposeStartVersion = 0L;
+        state.passStartVersion = floor;
+        return state;
+    }
+
     @Test
     public void testLastSuccVacuumVersionUpdate() throws Exception {
         partition = olapTable.getPhysicalPartitions().stream().findFirst().orElse(null);
@@ -177,6 +192,7 @@ public class VacuumTest {
         mockResponse.vacuumedVersion = 5L;
         mockResponse.extraFileSize = 1024L;
         mockResponse.tabletInfos = new ArrayList<>();
+        mockResponse.vacuumState = drainedStateAtFloor(5L);
 
         Future<VacuumResponse> mockFuture = mock(Future.class);
         when(mockFuture.get()).thenReturn(mockResponse);
@@ -191,12 +207,48 @@ public class VacuumTest {
         Assertions.assertEquals(5L, partition.getLastSuccVacuumVersion());
 
         mockResponse.vacuumedVersion = 7L;
+        mockResponse.vacuumState = drainedStateAtFloor(7L);
         try (MockedStatic<BrpcProxy> mockBrpcProxyStatic = mockStatic(BrpcProxy.class)) {
             mockBrpcProxyStatic.when(() -> BrpcProxy.getLakeService(anyString(), anyInt())).thenReturn(lakeService);
             autovacuumDaemon.testVacuumPartitionImpl(db, olapTable, partition);
         }
         Assertions.assertEquals(7L, partition.getLastSuccVacuumVersion());
         Assertions.assertEquals(0L, partition.getMetadataSwitchVersion());
+    }
+
+    // The lake_vacuum_reset_partition_ids escape hatch: when a listed partition is processed,
+    // vacuumPartitionImpl must force-reset its VacuumState -- discarding the in-flight proposal / resume cursor
+    // / pass generation while preserving minRetainedVersion (the already-vacuumed walk floor) -- consume the id
+    // exactly once, and skip the round (returning before any BE RPC, so none is mocked here).
+    @Test
+    public void testForceResetPartitionVacuumState() throws Exception {
+        PhysicalPartition part = olapTable7.getPhysicalPartitions().stream().findFirst().orElse(null);
+
+        // Seed an in-flight pass whose retain floor must survive the reset.
+        VacuumState state = part.getVacuumState();
+        state.setMinRetainedVersion(8L);
+        state.advance(10L, 15L, 12L, true, 8L, new HashSet<>(Arrays.asList(100L)));
+        Assertions.assertTrue(state.isInFlight());
+
+        String saved = Config.lake_vacuum_reset_partition_ids;
+        try {
+            Config.lake_vacuum_reset_partition_ids = String.valueOf(part.getId());
+            AutovacuumDaemon daemon = new AutovacuumDaemon();
+            daemon.testVacuumPartitionImpl(db, olapTable7, part);
+
+            // The id is consumed exactly once.
+            Assertions.assertEquals("", Config.lake_vacuum_reset_partition_ids);
+            // The in-flight pass is discarded...
+            VacuumState after = part.getVacuumState();
+            Assertions.assertFalse(after.isInFlight());
+            Assertions.assertEquals(0L, after.getNextProposeStartVersion());
+            Assertions.assertEquals(0L, after.getPassStartVersion());
+            Assertions.assertTrue(after.getPassStartIndexIds().isEmpty());
+            // ...but the already-vacuumed floor is preserved.
+            Assertions.assertEquals(8L, after.getMinRetainedVersion());
+        } finally {
+            Config.lake_vacuum_reset_partition_ids = saved;
+        }
     }
 
     @Test
@@ -409,6 +461,7 @@ public class VacuumTest {
         mockResponse.vacuumedVersion = 5L;
         mockResponse.extraFileSize = 1024L;
         mockResponse.tabletInfos = new ArrayList<>();
+        mockResponse.vacuumState = drainedStateAtFloor(5L);
 
         Future<VacuumResponse> mockFuture = mock(Future.class);
         when(mockFuture.get()).thenReturn(mockResponse);
@@ -423,6 +476,7 @@ public class VacuumTest {
         Assertions.assertEquals(5L, partition.getLastSuccVacuumVersion());
 
         mockResponse.vacuumedVersion = 7L;
+        mockResponse.vacuumState = drainedStateAtFloor(7L);
         try (MockedStatic<BrpcProxy> mockBrpcProxyStatic = mockStatic(BrpcProxy.class)) {
             mockBrpcProxyStatic.when(() -> BrpcProxy.getLakeService(anyString(), anyInt())).thenReturn(lakeService);
             autovacuumDaemon.testVacuumPartitionImpl(db, olapTable2, partition);
@@ -449,6 +503,7 @@ public class VacuumTest {
         mockResponse.vacuumedVersion = 5L;
         mockResponse.extraFileSize = 1024L;
         mockResponse.tabletInfos = new ArrayList<>();
+        mockResponse.vacuumState = drainedStateAtFloor(5L);
 
         Future<VacuumResponse> mockFuture = mock(Future.class);
         when(mockFuture.get()).thenReturn(mockResponse);
@@ -464,6 +519,7 @@ public class VacuumTest {
         Assertions.assertEquals(6L, partition.getMetadataSwitchVersion());
 
         mockResponse.vacuumedVersion = 7L;
+        mockResponse.vacuumState = drainedStateAtFloor(7L);
         try (MockedStatic<BrpcProxy> mockBrpcProxyStatic = mockStatic(BrpcProxy.class)) {
             mockBrpcProxyStatic.when(() -> BrpcProxy.getLakeService(anyString(), anyInt())).thenReturn(lakeService);
             autovacuumDaemon.testVacuumPartitionImpl(db, olapTable2, partition);
@@ -834,6 +890,7 @@ public class VacuumTest {
      * 1. Database-level minimum active transaction ID
      * 2. Schema change handler's active transaction ID
      * 3. Rollup handler's active transaction ID
+     * 4. Tablet reshard jobs' active transaction ID
      */
     @Test
     public void testLakeTableHelperComputeMinActiveTxnId() throws Exception {
@@ -852,10 +909,14 @@ public class VacuumTest {
         MaterializedViewHandler rollupHandler = mock(MaterializedViewHandler.class);
         when(rollupHandler.getActiveTxnIdOfTable(tableId)).thenReturn(java.util.Optional.of(rollupTxnId));
 
+        TabletReshardJobMgr tabletReshardJobMgr = mock(TabletReshardJobMgr.class);
+        when(tabletReshardJobMgr.getActiveTxnIdOfTable(tableId)).thenReturn(java.util.Optional.empty());
+
         GlobalStateMgr globalStateMgr = mock(GlobalStateMgr.class);
         when(globalStateMgr.getGlobalTransactionMgr()).thenReturn(globalTransactionMgr);
         when(globalStateMgr.getSchemaChangeHandler()).thenReturn(schemaChangeHandler);
         when(globalStateMgr.getRollupHandler()).thenReturn(rollupHandler);
+        when(globalStateMgr.getTabletReshardJobMgr()).thenReturn(tabletReshardJobMgr);
 
         try (MockedStatic<GlobalStateMgr> mockGlobalStateMgr = mockStatic(GlobalStateMgr.class)) {
             mockGlobalStateMgr.when(GlobalStateMgr::getCurrentState).thenReturn(globalStateMgr);
@@ -886,16 +947,21 @@ public class VacuumTest {
             result = LakeTableHelper.computeMinActiveTxnId(dbId, tableId);
             Assertions.assertEquals(50L, result);
 
+            // Case 6: the tablet reshard job's transaction ID is smallest
+            when(tabletReshardJobMgr.getActiveTxnIdOfTable(tableId)).thenReturn(java.util.Optional.of(40L));
+            result = LakeTableHelper.computeMinActiveTxnId(dbId, tableId);
+            Assertions.assertEquals(40L, result);
+
             // Verify that AutovacuumDaemon and FullVacuumDaemon delegate to LakeTableHelper correctly
             // by calling their methods and checking results are consistent
             java.lang.reflect.Method autovacuumMethod = AutovacuumDaemon.class.getDeclaredMethod(
                     "computeMinActiveTxnId", Database.class, Table.class);
             autovacuumMethod.setAccessible(true);
             long autovacuumResult = (long) autovacuumMethod.invoke(null, db, olapTable);
-            Assertions.assertEquals(50L, autovacuumResult);
+            Assertions.assertEquals(40L, autovacuumResult);
 
             long fullVacuumResult = FullVacuumDaemon.computeMinActiveTxnId(db, olapTable);
-            Assertions.assertEquals(50L, fullVacuumResult);
+            Assertions.assertEquals(40L, fullVacuumResult);
         }
     }
 

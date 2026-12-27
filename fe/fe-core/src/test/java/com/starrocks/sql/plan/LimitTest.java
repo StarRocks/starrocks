@@ -29,6 +29,8 @@ import mockit.Expectations;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.regex.Pattern;
+
 public class LimitTest extends PlanTestBase {
 
     @Test
@@ -1153,4 +1155,35 @@ public class LimitTest extends PlanTestBase {
         }
     }
 
+    // The top-n PushDownTopNToPreAggRule puts on the pre-aggregation is per pipeline: an instance sends up to
+    // dop * limit rows. The exchange above it must not stop at the limit, also when its sender is a single
+    // (UNPARTITIONED) instance, or groups are lost.
+    @Test
+    public void testNoLimitAtExchangeAbovePerPipelineTopN() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE topn_pre_agg_t (k INT, a INT) DUPLICATE KEY(k) " +
+                "DISTRIBUTED BY HASH(k) BUCKETS 4 PROPERTIES('replication_num'='1')");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable("test", "topn_pre_agg_t");
+        setTableStatistics(table, 100000);
+        String[] sqls = {
+                // the pre-aggregation and its top-n run in an UNPARTITIONED fragment
+                "WITH w AS (SELECT k FROM topn_pre_agg_t ORDER BY k) SELECT DISTINCT x.a FROM w " +
+                        "CROSS JOIN [BROADCAST] topn_pre_agg_t AS x ORDER BY 1 LIMIT 3",
+                "SELECT a, count(*) FROM topn_pre_agg_t GROUP BY a ORDER BY 1 LIMIT 3",
+        };
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = true;
+        try {
+            for (String sql : sqls) {
+                String plan = getFragmentPlan(sql);
+                assertContains(plan, "AGGREGATE (update serialize)");
+                // the top-n on the pre-aggregation and the one on the merge
+                Assertions.assertEquals(2, plan.split("TOP-N", -1).length - 1, plan);
+                Assertions.assertFalse(Pattern.compile("\\d+:EXCHANGE\n\\s+limit:").matcher(plan).find(), plan);
+            }
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+            starRocksAssert.dropTable("topn_pre_agg_t");
+        }
+    }
 }

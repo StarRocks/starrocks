@@ -15,18 +15,20 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.common.FeConstants;
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.qe.SessionVariable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-public class GlobalLateMaterializationIcebergTest extends ConnectorPlanTestBase {
+public class GlobalLateMaterializationIcebergTest extends PlanTestBase {
 
     @BeforeAll
     public static void beforeClass() throws Exception {
-        ConnectorPlanTestBase.beforeClass();
-
+        PlanTestBase.beforeClass();
         FeConstants.runningUnitTest = true;
+        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
+
         connectContext.getSessionVariable().setEnableGlobalLateMaterialization(true);
         connectContext.getSessionVariable().setEnableGlobalLateMaterializationCostBased(false);
         connectContext.getSessionVariable().setCboCTERuseRatio(0);
@@ -74,6 +76,15 @@ public class GlobalLateMaterializationIcebergTest extends ConnectorPlanTestBase 
                   |    <slot 3> => date
                   |  limit: 10\
                 """);
+    }
+
+    @Test
+    public void testFileConstantColumnIsNotDeferred() throws Exception {
+        // The FE sends _file with a scan range only when the scan outputs it, so a lookup cannot fetch it.
+        String plan = getFragmentPlan("select _file, data, date from iceberg0.unpartitioned_db.t0 order by id limit 10");
+        assertContains(plan, ":FETCH");
+        assertContains(plan, "=> data");
+        assertNotContains(plan, "=> _file");
     }
 
     @Test

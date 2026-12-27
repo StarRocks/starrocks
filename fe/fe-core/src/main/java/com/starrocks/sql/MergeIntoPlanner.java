@@ -146,6 +146,8 @@ public class MergeIntoPlanner {
                                      OptExpression logicalRoot, ColumnRefFactory columnRefFactory,
                                      List<ColumnRefOperator> outputColumns, List<String> colNames,
                                      IcebergTable icebergTable, PhysicalPropertySet requiredProperty) {
+        // Before planning, so the optimizer and the fragments see spill on.
+        IcebergPlannerUtils.enableConnectorSinkSpill(session);
         boolean prevIsEnableLocalShuffleAgg = session.getSessionVariable().isEnableLocalShuffleAgg();
         boolean prevSkewJoinOptimizeV1 = session.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1();
         boolean prevSkewJoinOptimizeV2 = session.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV2();
@@ -207,8 +209,11 @@ public class MergeIntoPlanner {
         IcebergRowDeltaSink dataSink = new IcebergRowDeltaSink(
                 icebergTable, rowDeltaTuple, session.getSessionVariable(), TIcebergWriteMode.ROW_DELTA_MIXED);
         dataSink.init();
+        dataSink.setTargetBranch(mergeIntoStmt.getTargetBranch());
 
         IcebergMetadata.IcebergSinkExtra icebergSinkExtra = new IcebergMetadata.IcebergSinkExtra();
+        // The BE partitions the output by the spec of the table descriptor built now.
+        icebergSinkExtra.setWriteSpecId(icebergTable.getReadSpec().specId());
         icebergSinkExtra.setOperationType(IcebergMetadata.IcebergSinkExtra.OperationType.MERGE);
         // For MERGE, the plan has source LEFT JOIN target — there may be multiple
         // IcebergScanNodes (e.g., self-merge or USING another Iceberg table).

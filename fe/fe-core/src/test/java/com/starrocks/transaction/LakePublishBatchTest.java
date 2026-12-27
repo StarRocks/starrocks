@@ -16,6 +16,7 @@
 package com.starrocks.transaction;
 
 import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 import com.starrocks.alter.AlterJobV2;
 import com.starrocks.alter.LakeTableSchemaChangeJob;
 import com.starrocks.catalog.Database;
@@ -25,14 +26,21 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.TabletRange;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.NoAliveBackendException;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.lake.LakeTablet;
+import com.starrocks.lake.PartitionPublishVersionData;
 import com.starrocks.lake.Utils;
+import com.starrocks.metric.MetricRepo;
 import com.starrocks.proto.PublishLogVersionBatchRequest;
+import com.starrocks.proto.PublishVersionRequest;
+import com.starrocks.proto.PublishVersionResponse;
+import com.starrocks.proto.TabletStatPB;
 import com.starrocks.proto.TxnInfoPB;
+import com.starrocks.proto.VectorIndexBuildInfoPB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.rpc.BrpcProxy;
 import com.starrocks.rpc.LakeService;
@@ -54,6 +62,7 @@ import mockit.MockUp;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.awaitility.Awaitility;
+import org.awaitility.core.ConditionFactory;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -63,9 +72,17 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.validation.constraints.NotNull;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -87,7 +104,6 @@ public class LakePublishBatchTest {
             new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "localfe");
 
     private static boolean enable_batch_publish_version;
-    private static int batch_publish_min_version_num;
     private static int alterSchedulerIntervalMs;
 
     private void generateSimpleTabletCommitInfo(Database db, Table table,
@@ -128,13 +144,19 @@ public class LakePublishBatchTest {
         }
     }
 
+    private static ConditionFactory publishAwait() {
+        // The first poll drives publication, so only retries need to wait for the daemon interval.
+        return Awaitility.await().atMost(60, TimeUnit.SECONDS)
+                .pollDelay(0, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS);
+    }
+
     /**
      * Simulates the real PublishVersionDaemon's periodic behavior by retrying runAfterLeaseValid()
      * until all waiters are satisfied. This prevents flakiness caused by transient RPC failures or
      * thread pool scheduling delays under CI load.
      */
     private void awaitPublish(PublishVersionDaemon daemon, VisibleStateWaiter... waiters) {
-        Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until(() -> {
+        publishAwait().until(() -> {
             daemon.runAfterLeaseValid();
             for (VisibleStateWaiter waiter : waiters) {
                 if (!waiter.await(500, TimeUnit.MILLISECONDS)) {
@@ -149,10 +171,8 @@ public class LakePublishBatchTest {
     public static void setUp() throws Exception {
         FeConstants.runningUnitTest = true;
         enable_batch_publish_version = Config.lake_enable_batch_publish_version;
-        batch_publish_min_version_num = Config.lake_batch_publish_min_version_num;
         alterSchedulerIntervalMs = Config.alter_scheduler_interval_millisecond;
         Config.lake_enable_batch_publish_version = true;
-        Config.lake_batch_publish_min_version_num = 2;
         Config.alter_scheduler_interval_millisecond = 100;
 
         new MockUp<PublishVersionDaemon>() {
@@ -219,7 +239,6 @@ public class LakePublishBatchTest {
     @AfterAll
     public static void afterClass() {
         Config.lake_enable_batch_publish_version = enable_batch_publish_version;
-        Config.lake_batch_publish_min_version_num = batch_publish_min_version_num;
         Config.alter_scheduler_interval_millisecond = alterSchedulerIntervalMs;
         FeConstants.runningUnitTest = false;
     }
@@ -348,6 +367,127 @@ public class LakePublishBatchTest {
             awaitPublish(publishVersionDaemon, waiter1, waiter2, waiter3, waiter4);
         } finally {
             Config.lake_enable_batch_publish_multi_table = oldMultiTable;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @SuppressWarnings("deprecation")
+    public void testPublishIgnoresMinVersionNum(boolean multiTable) throws Exception {
+        // txn1 and txn2 are dependency-free heads on one table each, and txn3 writes both tables, so no
+        // batch can grow past its head: txn3 depends on a txn outside either batch, and after both have
+        // published it is a head with no successor. A minimum of 2 used to drop all of these batches in
+        // every round and leave the txns COMMITTED forever. The deprecated setting must be ignored.
+        int oldMinVersionNum = Config.lake_batch_publish_min_version_num;
+        boolean oldMultiTable = Config.lake_enable_batch_publish_multi_table;
+        Config.lake_batch_publish_min_version_num = 2;
+        Config.lake_enable_batch_publish_multi_table = multiTable;
+        try {
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB);
+            Table table1 = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .getTable(db.getFullName(), TABLE_AGG_OFF);
+            Table table2 = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .getTable(db.getFullName(), TABLE_AGG_ON);
+
+            List<TabletCommitInfo> table1Tablets = Lists.newArrayList();
+            for (Partition partition : table1.getPartitions()) {
+                table1Tablets.addAll(getPartitionTabletCommitInfos(partition));
+            }
+            List<TabletCommitInfo> table2Tablets = Lists.newArrayList();
+            for (Partition partition : table2.getPartitions()) {
+                table2Tablets.addAll(getPartitionTabletCommitInfos(partition));
+            }
+            List<TabletCommitInfo> bothTableTablets = Lists.newArrayList(table1Tablets);
+            bothTableTablets.addAll(table2Tablets);
+
+            GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+
+            long txnId1 = globalTransactionMgr.beginTransaction(db.getId(), Lists.newArrayList(table1.getId()),
+                    "min_version_1_" + UUIDUtil.genUUID(), transactionSource,
+                    TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+            VisibleStateWaiter waiter1 = globalTransactionMgr.commitTransaction(
+                    db.getId(), txnId1, table1Tablets, Lists.newArrayList(), null);
+
+            long txnId2 = globalTransactionMgr.beginTransaction(db.getId(), Lists.newArrayList(table2.getId()),
+                    "min_version_2_" + UUIDUtil.genUUID(), transactionSource,
+                    TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+            VisibleStateWaiter waiter2 = globalTransactionMgr.commitTransaction(
+                    db.getId(), txnId2, table2Tablets, Lists.newArrayList(), null);
+
+            long txnId3 = globalTransactionMgr.beginTransaction(db.getId(),
+                    Lists.newArrayList(table1.getId(), table2.getId()),
+                    "min_version_3_" + UUIDUtil.genUUID(), transactionSource,
+                    TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+            VisibleStateWaiter waiter3 = globalTransactionMgr.commitTransaction(
+                    db.getId(), txnId3, bothTableTablets, Lists.newArrayList(), null);
+
+            List<TransactionStateBatch> batches = globalTransactionMgr.getReadyPublishTransactionsBatch();
+            for (long headTxnId : Lists.newArrayList(txnId1, txnId2)) {
+                TransactionStateBatch headBatch = batches.stream()
+                        .filter(batch -> batch.getTxnIds().contains(headTxnId))
+                        .findFirst().orElse(null);
+                assertNotNull(headBatch, "no ready batch for head txn " + headTxnId);
+                assertEquals(Lists.newArrayList(headTxnId), headBatch.getTxnIds());
+            }
+
+            PublishVersionDaemon publishVersionDaemon = new PublishVersionDaemon();
+            awaitPublish(publishVersionDaemon, waiter1, waiter2, waiter3);
+        } finally {
+            Config.lake_batch_publish_min_version_num = oldMinVersionNum;
+            Config.lake_enable_batch_publish_multi_table = oldMultiTable;
+        }
+    }
+
+    @Test
+    public void testMultiTableBatchPublishDisabled() throws Exception {
+        // lake_enable_batch_publish_multi_table = false keeps an FE that cannot replay a
+        // multi-table batch safe: every multi-table txn is published on its own.
+        boolean oldMultiTable = Config.lake_enable_batch_publish_multi_table;
+        int oldMinVersionNum = Config.lake_batch_publish_min_version_num;
+        Config.lake_enable_batch_publish_multi_table = false;
+        // a single-txn batch is below the class-wide minimum of 2 and would never publish
+        Config.lake_batch_publish_min_version_num = 1;
+        try {
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB);
+            Table table1 = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .getTable(db.getFullName(), TABLE_AGG_OFF);
+            Table table2 = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .getTable(db.getFullName(), TABLE_AGG_ON);
+            List<Long> bothTableIds = Lists.newArrayList(table1.getId(), table2.getId());
+
+            List<TabletCommitInfo> bothTableTablets = Lists.newArrayList();
+            for (Table table : Lists.newArrayList(table1, table2)) {
+                for (Partition partition : table.getPartitions()) {
+                    bothTableTablets.addAll(getPartitionTabletCommitInfos(partition));
+                }
+            }
+
+            GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+
+            long txnId1 = globalTransactionMgr.beginTransaction(db.getId(), bothTableIds,
+                    "mt_disabled_1_" + UUIDUtil.genUUID(), transactionSource,
+                    TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+            VisibleStateWaiter waiter1 = globalTransactionMgr.commitTransaction(
+                    db.getId(), txnId1, bothTableTablets, Lists.newArrayList(), null);
+
+            long txnId2 = globalTransactionMgr.beginTransaction(db.getId(), bothTableIds,
+                    "mt_disabled_2_" + UUIDUtil.genUUID(), transactionSource,
+                    TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+            VisibleStateWaiter waiter2 = globalTransactionMgr.commitTransaction(
+                    db.getId(), txnId2, bothTableTablets, Lists.newArrayList(), null);
+
+            List<TransactionStateBatch> batches = globalTransactionMgr.getReadyPublishTransactionsBatch();
+            TransactionStateBatch headBatch = batches.stream()
+                    .filter(batch -> batch.getTxnIds().contains(txnId1))
+                    .findFirst().orElse(null);
+            assertNotNull(headBatch);
+            assertEquals(Lists.newArrayList(txnId1), headBatch.getTxnIds());
+
+            PublishVersionDaemon publishVersionDaemon = new PublishVersionDaemon();
+            awaitPublish(publishVersionDaemon, waiter1, waiter2);
+        } finally {
+            Config.lake_enable_batch_publish_multi_table = oldMultiTable;
+            Config.lake_batch_publish_min_version_num = oldMinVersionNum;
         }
     }
 
@@ -502,7 +642,6 @@ public class LakePublishBatchTest {
 
         // test publish transactionStateBatch which size is one
         GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
-        Config.lake_batch_publish_min_version_num = 1;
         long transactionId9 = globalTransactionMgr.
                 beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
                         GlobalStateMgrTestUtil.testTxnLable9 + "_" + UUIDUtil.genUUID().toString(),
@@ -729,39 +868,81 @@ public class LakePublishBatchTest {
         VisibleStateWaiter waiter5 = globalTransactionMgr.commitTransaction(db.getId(), transactionId5, transTablets1,
                 Lists.newArrayList(), null);
 
-        Config.lake_enable_batch_publish_version = false;
-        PublishVersionDaemon publishVersionDaemon = new PublishVersionDaemon();
-        awaitPublish(publishVersionDaemon, waiter5);
+        DatabaseTransactionMgr transactionMgr = globalTransactionMgr.getDatabaseTransactionMgr(db.getId());
+        boolean oldBatchPublish = Config.lake_enable_batch_publish_version;
+        PublishVersionDaemon daemon = new PublishVersionDaemon();
+        try {
+            Config.lake_enable_batch_publish_version = false;
+            awaitPublish(daemon, waiter5);
+            Assertions.assertEquals(TransactionStatus.VISIBLE,
+                    transactionMgr.getTransactionState(transactionId5).getTransactionStatus());
 
-        long transactionId6 = globalTransactionMgr.
-                beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
-                        "label6" + "_" + UUIDUtil.genUUID().toString(),
-                        transactionSource,
-                        TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
-        // commit a transaction
-        VisibleStateWaiter waiter6 = globalTransactionMgr.commitTransaction(db.getId(), transactionId6, transTablets2,
-                Lists.newArrayList(), null);
+            long transactionId6 = globalTransactionMgr.
+                    beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
+                            "label6" + "_" + UUIDUtil.genUUID().toString(),
+                            transactionSource,
+                            TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+            VisibleStateWaiter waiter6 = globalTransactionMgr.commitTransaction(db.getId(), transactionId6, transTablets2,
+                    Lists.newArrayList(), null);
 
-        long transactionId7 = globalTransactionMgr.
-                beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
-                        "label7" + "_" + UUIDUtil.genUUID().toString(),
-                        transactionSource,
-                        TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
-        // commit a transaction
-        VisibleStateWaiter waiter7 = globalTransactionMgr.commitTransaction(db.getId(), transactionId7, transTablets1,
-                Lists.newArrayList(), null);
+            long transactionId7 = globalTransactionMgr.
+                    beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
+                            "label7" + "_" + UUIDUtil.genUUID().toString(),
+                            transactionSource,
+                            TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+            VisibleStateWaiter waiter7 = globalTransactionMgr.commitTransaction(db.getId(), transactionId7, transTablets1,
+                    Lists.newArrayList(), null);
 
-        // mock the switch from single to batch by adding transactionId to publishingTransactionIds
-        publishVersionDaemon.publishingTransactionIds.clear();
-        publishVersionDaemon.publishingTransactionIds.add(transactionId6);
+            // Switch modes with a single publish still in flight for the head of this ready batch.
+            Assertions.assertTrue(daemon.publishingTransactionIds.add(transactionId6));
+            Config.lake_enable_batch_publish_version = true;
+            List<Long> txnIds = List.of(transactionId6, transactionId7);
+            TransactionStateBatch batch = globalTransactionMgr.getReadyPublishTransactionsBatch().stream()
+                    .filter(candidate -> candidate.getTxnIds().equals(txnIds))
+                    .findFirst().orElseThrow(() -> new AssertionError("No ready batch for " + txnIds));
+            Assertions.assertFalse(daemon.publishingLakeTransactionsBatchTableId.contains(table.getId()));
+            Assertions.assertTrue(PublishVersionDaemon.dropInFlightBatches(List.of(batch),
+                    daemon.publishingTransactionIds, daemon.publishingLakeTransactionsBatchTableId).isEmpty());
 
-        Config.lake_enable_batch_publish_version = true;
-        publishVersionDaemon.runAfterLeaseValid();
-        Assertions.assertFalse(waiter6.await(5, TimeUnit.SECONDS));
-        Assertions.assertFalse(waiter7.await(5, TimeUnit.SECONDS));
+            daemon.runAfterLeaseValid();
+            // Both lake paths stamp the running states on the scheduling thread before submitting any
+            // partition work. Even a queued publish that hasn't started yet would leave this stamp.
+            for (TransactionState state : batch.getTransactionStates()) {
+                Assertions.assertSame(state, transactionMgr.getTransactionState(state.getTransactionId()));
+                Assertions.assertEquals(-1L, state.getPublishVersionTime(),
+                        "Unexpected publish of " + state.getTransactionId());
+                Assertions.assertFalse(state.hasSendTask());
+                Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+            }
+            Assertions.assertFalse(daemon.publishingLakeTransactionsBatchTableId.contains(table.getId()));
+            Assertions.assertFalse(waiter6.await(0, TimeUnit.SECONDS));
+            Assertions.assertFalse(waiter7.await(0, TimeUnit.SECONDS));
 
-        publishVersionDaemon.publishingTransactionIds.clear();
-        awaitPublish(publishVersionDaemon, waiter6, waiter7);
+            // Positive control: the same round without the marker must start both transactions.
+            Assertions.assertTrue(daemon.publishingTransactionIds.remove(transactionId6));
+            daemon.runAfterLeaseValid();
+            for (TransactionState state : batch.getTransactionStates()) {
+                Assertions.assertTrue(state.getPublishVersionTime() > 0, "Missing publish of " + state.getTransactionId());
+            }
+            awaitPublish(daemon, waiter6, waiter7);
+            for (TransactionState state : batch.getTransactionStates()) {
+                Assertions.assertTrue(state.hasSendTask());
+                // Finishing a transaction can replace its state in the manager.
+                Assertions.assertEquals(TransactionStatus.VISIBLE,
+                        transactionMgr.getTransactionState(state.getTransactionId()).getTransactionStatus());
+            }
+
+            // Visibility can precede the finish callback submitting the delete-txn-log job.
+            daemon.taskExecutor.shutdown();
+            Assertions.assertTrue(daemon.taskExecutor.awaitTermination(60, TimeUnit.SECONDS));
+            if (daemon.deleteTxnLogExecutor != null) {
+                daemon.deleteTxnLogExecutor.shutdown();
+                Assertions.assertTrue(daemon.deleteTxnLogExecutor.awaitTermination(60, TimeUnit.SECONDS));
+            }
+        } finally {
+            Config.lake_enable_batch_publish_version = oldBatchPublish;
+            daemon.onStopped();
+        }
     }
 
     @ParameterizedTest
@@ -864,21 +1045,6 @@ public class LakePublishBatchTest {
 
     @Test
     public void testBatchPublishShadowIndex() throws Exception {
-        // Strict cut on diverging loaded-index snapshots (see
-        // DatabaseTransactionMgr.getReadyToPublishTxnListBatch) breaks this scenario into
-        // single-txn batches per snapshot, but TransactionGraph.getTxnsWithTxnDependencyBatch
-        // refuses to return chains smaller than min_version_num. Production default is 1; the
-        // class-level setUp raises it to 2 to stress batching. Lower it back for this one
-        // test so the post-cut single-txn batches actually publish.
-        Config.lake_batch_publish_min_version_num = 1;
-        try {
-            doTestBatchPublishShadowIndex();
-        } finally {
-            Config.lake_batch_publish_min_version_num = 2;
-        }
-    }
-
-    private void doTestBatchPublishShadowIndex() throws Exception {
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB);
         Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
                 .getTable(db.getFullName(), TABLE_SCHEMA_CHANGE);
@@ -1169,5 +1335,483 @@ public class LakePublishBatchTest {
             }
         }
         awaitPublish(daemon, waiter1, waiter2);
+    }
+
+    @Test
+    public void testBatchSnapshottedWhileItsTableIsInFlightIsNotRepublished() throws Exception {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB);
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), TABLE_AGG_OFF);
+        Partition partition = Lists.newArrayList(table.getPartitions()).get(0);
+        List<TabletCommitInfo> tablets = getPartitionTabletCommitInfos(partition);
+        GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        long txnId1 = globalTransactionMgr.beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
+                "in_flight_1_" + UUIDUtil.genUUID(), transactionSource,
+                TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+        VisibleStateWaiter waiter1 = globalTransactionMgr.commitTransaction(
+                db.getId(), txnId1, tablets, Lists.newArrayList(), null);
+        long txnId2 = globalTransactionMgr.beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
+                "in_flight_2_" + UUIDUtil.genUUID(), transactionSource,
+                TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+        VisibleStateWaiter waiter2 = globalTransactionMgr.commitTransaction(
+                db.getId(), txnId2, tablets, Lists.newArrayList(), null);
+
+        // A previous round left a batch of this table in flight.
+        PublishVersionDaemon daemon = new PublishVersionDaemon();
+        daemon.publishingLakeTransactionsBatchTableId = Sets.newConcurrentHashSet();
+        daemon.publishingLakeTransactionsBatchTableId.add(table.getId());
+        // That batch finishes right after the daemon takes its snapshot, so its marker is gone by the time
+        // the daemon reaches the batch: this is the window that used to publish the transactions again.
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public List<TransactionStateBatch> getReadyPublishTransactionsBatch(Invocation invocation) {
+                List<TransactionStateBatch> ready = invocation.proceed();
+                daemon.publishingLakeTransactionsBatchTableId.remove(table.getId());
+                return ready;
+            }
+        };
+        List<Long> publishedTableIds = Lists.newArrayList();
+        new MockUp<PublishVersionDaemon>() {
+            @Mock
+            void publishVersionForLakeTableBatch(Invocation invocation, List<TransactionStateBatch> batches) {
+                for (TransactionStateBatch batch : batches) {
+                    publishedTableIds.addAll(batch.getTableIdList());
+                }
+                invocation.proceed();
+            }
+        };
+
+        daemon.runAfterLeaseValid();
+        assertFalse(publishedTableIds.contains(table.getId()));
+        DatabaseTransactionMgr dbTxnMgr = globalTransactionMgr.getDatabaseTransactionMgr(db.getId());
+        assertFalse(dbTxnMgr.getTransactionState(txnId1).hasSendTask());
+        assertFalse(dbTxnMgr.getTransactionState(txnId2).hasSendTask());
+
+        // Nothing is in flight when the next snapshot is taken, so the batch publishes and finishes.
+        awaitPublish(daemon, waiter1, waiter2);
+        Assertions.assertTrue(publishedTableIds.contains(table.getId()));
+    }
+
+    private VisibleStateWaiter commitOnPartition(Database db, Table table, Partition partition, String labelPrefix,
+                                                 List<Long> txnIds) throws Exception {
+        GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        long txnId = globalTransactionMgr.beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
+                labelPrefix + UUIDUtil.genUUID(), transactionSource,
+                TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+        txnIds.add(txnId);
+        return globalTransactionMgr.commitTransaction(db.getId(), txnId, getPartitionTabletCommitInfos(partition),
+                Lists.newArrayList(), null);
+    }
+
+    // While failPublish is set every publish request is sent and then fails, counted in failedRequests; otherwise
+    // it publishes for real. Records the txns of every batch that reaches publishPartitionBatch.
+    private void failPublishRequests(AtomicBoolean failPublish, AtomicInteger failedRequests,
+                                     List<List<Long>> publishedBatches) {
+        new MockUp<PublishVersionDaemon>() {
+            @Mock
+            public PublishVersionDaemon.BatchPublishResult publishPartitionBatch(Invocation invocation, Database db,
+                    long tableId, PartitionPublishVersionData publishVersionData, TransactionStateBatch stateBatch) {
+                publishedBatches.add(stateBatch.getTxnIds());
+                return invocation.proceed();
+            }
+        };
+        new MockUp<MockedBackend.MockLakeService>() {
+            @Mock
+            public Future<PublishVersionResponse> publishVersion(Invocation invocation, PublishVersionRequest request) {
+                if (failPublish.get()) {
+                    failedRequests.incrementAndGet();
+                    CompletableFuture<PublishVersionResponse> failed = new CompletableFuture<>();
+                    failed.completeExceptionally(new RuntimeException("injected publish failure"));
+                    return failed;
+                }
+                return invocation.proceed();
+            }
+        };
+    }
+
+    @Test
+    public void testFailedBatchIsRetriedWithTheSameTxns() throws Exception {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB);
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), TABLE_AGG_OFF);
+        Partition partition = Lists.newArrayList(table.getPartitions()).get(0);
+        GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        List<Long> txnIds = Lists.newArrayList();
+        VisibleStateWaiter waiter1 = commitOnPartition(db, table, partition, "frozen_retry_1_", txnIds);
+        VisibleStateWaiter waiter2 = commitOnPartition(db, table, partition, "frozen_retry_2_", txnIds);
+        List<Long> failedBatch = Lists.newArrayList(txnIds);
+        long headTxnId = txnIds.get(0);
+
+        AtomicBoolean failPublish = new AtomicBoolean(true);
+        AtomicInteger failedRequests = new AtomicInteger();
+        List<List<Long>> publishedBatches = new CopyOnWriteArrayList<>();
+        failPublishRequests(failPublish, failedRequests, publishedBatches);
+        PublishVersionDaemon daemon = new PublishVersionDaemon();
+        publishAwait().until(() -> {
+            daemon.runAfterLeaseValid();
+            return failedRequests.get() > 0;
+        });
+        assertEquals(failedBatch, publishedBatches.get(0));
+        long retriesBefore = MetricRepo.COUNTER_LAKE_PUBLISH_BATCH_RETRY.getValue();
+
+        // Two more txns commit while the failed batch waits for its retry; they must not join it.
+        VisibleStateWaiter waiter3 = commitOnPartition(db, table, partition, "frozen_retry_3_", txnIds);
+        VisibleStateWaiter waiter4 = commitOnPartition(db, table, partition, "frozen_retry_4_", txnIds);
+        TransactionStateBatch retryBatch = globalTransactionMgr.getReadyPublishTransactionsBatch().stream()
+                .filter(batch -> batch.getTxnIds().contains(headTxnId))
+                .findFirst().orElse(null);
+        assertNotNull(retryBatch);
+        assertEquals(failedBatch, retryBatch.getTxnIds());
+
+        failPublish.set(false);
+        awaitPublish(daemon, waiter1, waiter2, waiter3, waiter4);
+        Assertions.assertTrue(MetricRepo.COUNTER_LAKE_PUBLISH_BATCH_RETRY.getValue() > retriesBefore);
+        for (List<Long> batch : publishedBatches) {
+            if (batch.contains(headTxnId)) {
+                assertEquals(failedBatch, batch);
+            }
+        }
+        Assertions.assertTrue(publishedBatches.contains(txnIds.subList(2, 4)));
+    }
+
+    @Test
+    public void testFailedBatchTakesInNewTxnsWhenRetryFreezeIsOff() throws Exception {
+        boolean oldRetryFreeze = Config.lake_enable_batch_publish_retry_freeze;
+        Config.lake_enable_batch_publish_retry_freeze = false;
+        try {
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB);
+            Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(),
+                    TABLE_AGG_OFF);
+            Partition partition = Lists.newArrayList(table.getPartitions()).get(0);
+            GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+            List<Long> txnIds = Lists.newArrayList();
+            VisibleStateWaiter waiter1 = commitOnPartition(db, table, partition, "unfrozen_retry_1_", txnIds);
+            VisibleStateWaiter waiter2 = commitOnPartition(db, table, partition, "unfrozen_retry_2_", txnIds);
+            long headTxnId = txnIds.get(0);
+
+            AtomicBoolean failPublish = new AtomicBoolean(true);
+            AtomicInteger failedRequests = new AtomicInteger();
+            List<List<Long>> publishedBatches = new CopyOnWriteArrayList<>();
+            failPublishRequests(failPublish, failedRequests, publishedBatches);
+            PublishVersionDaemon daemon = new PublishVersionDaemon();
+            publishAwait().until(() -> {
+                daemon.runAfterLeaseValid();
+                return failedRequests.get() > 0;
+            });
+
+            // Two more txns commit while the failed batch waits for its retry: with the policy off they join it.
+            VisibleStateWaiter waiter3 = commitOnPartition(db, table, partition, "unfrozen_retry_3_", txnIds);
+            VisibleStateWaiter waiter4 = commitOnPartition(db, table, partition, "unfrozen_retry_4_", txnIds);
+            TransactionStateBatch retryBatch = globalTransactionMgr.getReadyPublishTransactionsBatch().stream()
+                    .filter(batch -> batch.getTxnIds().contains(headTxnId))
+                    .findFirst().orElse(null);
+            assertNotNull(retryBatch);
+            assertEquals(txnIds, retryBatch.getTxnIds());
+
+            failPublish.set(false);
+            awaitPublish(daemon, waiter1, waiter2, waiter3, waiter4);
+        } finally {
+            Config.lake_enable_batch_publish_retry_freeze = oldRetryFreeze;
+        }
+    }
+
+    @Test
+    public void testFailedSingleTxnBatchIsRetriedAlone() throws Exception {
+        // A one-transaction attempt must stay alone when it is retried.
+        int oldMinVersionNum = Config.lake_batch_publish_min_version_num;
+        Config.lake_batch_publish_min_version_num = 1;
+        try {
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB);
+            Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(),
+                    TABLE_AGG_OFF);
+            Partition partition = Lists.newArrayList(table.getPartitions()).get(0);
+            GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+            List<Long> txnIds = Lists.newArrayList();
+            VisibleStateWaiter waiter1 = commitOnPartition(db, table, partition, "frozen_single_1_", txnIds);
+            long headTxnId = txnIds.get(0);
+
+            // A one-txn batch publishes through publishLakeTransactionAsync, which reaches Utils.publishVersion.
+            AtomicBoolean failPublish = new AtomicBoolean(true);
+            AtomicInteger injectedFailures = new AtomicInteger();
+            Set<Long> partitionTablets = tabletIds(partition);
+            List<Boolean> retryFlags = new CopyOnWriteArrayList<>();
+            new MockUp<Utils>() {
+                @Mock
+                public void publishVersion(Invocation invocation, @NotNull List<Tablet> tablets, TxnInfoPB txnInfo,
+                                           long baseVersion, long newVersion, Map<Long, Double> compactionScores,
+                                           Map<Long, TabletRange> tabletRanges, ComputeResource computeResource,
+                                           Map<Long, TabletStatPB> tabletStats, boolean useAggregatePublish,
+                                           List<VectorIndexBuildInfoPB> vectorIndexBuildInfos,
+                                           boolean preferSharedInitialMetadata, boolean isRetryPublish)
+                        throws RpcException {
+                    if (tablets.stream().anyMatch(tablet -> partitionTablets.contains(tablet.getId()))) {
+                        retryFlags.add(isRetryPublish);
+                    }
+                    if (failPublish.get()) {
+                        injectedFailures.incrementAndGet();
+                        throw new RpcException("injected publish failure");
+                    }
+                    invocation.proceed();
+                }
+            };
+            PublishVersionDaemon daemon = new PublishVersionDaemon();
+            // Wait for a request that actually failed, not just for the txn to be picked up.
+            publishAwait().until(() -> {
+                daemon.runAfterLeaseValid();
+                return injectedFailures.get() > 0;
+            });
+
+            // Txns committed after the failure must not turn the retry into a bigger batch.
+            VisibleStateWaiter waiter2 = commitOnPartition(db, table, partition, "frozen_single_2_", txnIds);
+            VisibleStateWaiter waiter3 = commitOnPartition(db, table, partition, "frozen_single_3_", txnIds);
+            TransactionStateBatch retryBatch = globalTransactionMgr.getReadyPublishTransactionsBatch().stream()
+                    .filter(batch -> batch.getTxnIds().contains(headTxnId))
+                    .findFirst().orElse(null);
+            assertNotNull(retryBatch);
+            assertEquals(List.of(headTxnId), retryBatch.getTxnIds());
+
+            failPublish.set(false);
+            awaitPublish(daemon, waiter1, waiter2, waiter3);
+            // Only the first attempt of the txn is not a retry publish.
+            assertFalse(retryFlags.get(0));
+            Assertions.assertTrue(retryFlags.size() > 1);
+            Assertions.assertTrue(retryFlags.subList(1, retryFlags.size()).stream().allMatch(flag -> flag),
+                    retryFlags.toString());
+        } finally {
+            Config.lake_batch_publish_min_version_num = oldMinVersionNum;
+        }
+    }
+
+    private static Set<Long> tabletIds(Partition partition) {
+        return new HashSet<>(partition.getDefaultPhysicalPartition().getLatestBaseIndex().getTabletIdsInOrder());
+    }
+
+    // A batch whose earlier attempt did not finish is a retry publish on every partition, including one that
+    // succeeded in that attempt; the first attempt is not.
+    @Test
+    public void testRetriedBatchIsRetryPublishOnEveryPartition() throws Exception {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB);
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), TABLE_AGG_OFF);
+        List<Partition> partitions = Lists.newArrayList(table.getPartitions());
+        Partition failing = partitions.get(2);
+        Partition succeeding = partitions.get(3);
+        Set<Long> failingTablets = tabletIds(failing);
+        GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        List<VisibleStateWaiter> waiters = Lists.newArrayList();
+        for (int i = 0; i < 2; i++) {
+            long txnId = globalTransactionMgr.beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
+                    "retry_publish_flag_" + i + "_" + UUIDUtil.genUUID(), transactionSource,
+                    TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+            List<TabletCommitInfo> commitInfos = getPartitionTabletCommitInfos(failing);
+            commitInfos.addAll(getPartitionTabletCommitInfos(succeeding));
+            waiters.add(globalTransactionMgr.commitTransaction(db.getId(), txnId, commitInfos, Lists.newArrayList(),
+                    null));
+        }
+
+        AtomicBoolean failPublish = new AtomicBoolean(true);
+        AtomicInteger injectedFailures = new AtomicInteger();
+        List<Boolean> failingFlags = new CopyOnWriteArrayList<>();
+        List<Boolean> succeedingFlags = new CopyOnWriteArrayList<>();
+        new MockUp<Utils>() {
+            @Mock
+            public void publishVersionBatch(Invocation invocation, @NotNull List<Tablet> tablets,
+                                            List<TxnInfoPB> txnInfos, long baseVersion, long newVersion,
+                                            Map<Long, Double> compactionScores, Map<Long, TabletRange> tabletRanges,
+                                            Map<ComputeNode, List<Long>> nodeToTablets,
+                                            ComputeResource computeResource, Map<Long, TabletStatPB> tabletStats,
+                                            List<VectorIndexBuildInfoPB> vectorIndexBuildInfos,
+                                            boolean isRetryPublish) throws RpcException {
+                if (failingTablets.contains(tablets.get(0).getId())) {
+                    failingFlags.add(isRetryPublish);
+                    if (failPublish.get()) {
+                        injectedFailures.incrementAndGet();
+                        throw new RpcException("injected publish failure");
+                    }
+                } else {
+                    succeedingFlags.add(isRetryPublish);
+                }
+                invocation.proceed();
+            }
+        };
+        PublishVersionDaemon daemon = new PublishVersionDaemon();
+        publishAwait().until(() -> {
+            daemon.runAfterLeaseValid();
+            return injectedFailures.get() > 0 && !succeedingFlags.isEmpty();
+        });
+        failPublish.set(false);
+        awaitPublish(daemon, waiters.toArray(new VisibleStateWaiter[0]));
+
+        assertFalse(failingFlags.get(0));
+        assertFalse(succeedingFlags.get(0));
+        Assertions.assertTrue(succeedingFlags.size() > 1, succeedingFlags.toString());
+        Assertions.assertTrue(succeedingFlags.subList(1, succeedingFlags.size()).stream().allMatch(flag -> flag),
+                succeedingFlags.toString());
+        Assertions.assertTrue(failingFlags.subList(1, failingFlags.size()).stream().allMatch(flag -> flag),
+                failingFlags.toString());
+    }
+
+    // A txn that waits for the publish of an earlier version has not sent anything yet: its first request is not a
+    // retry publish.
+    @Test
+    public void testWaitForEarlierVersionIsNotRetryPublish() throws Exception {
+        boolean oldBatchPublish = Config.lake_enable_batch_publish_version;
+        boolean oldNewPublishMechanism = Config.enable_new_publish_mechanism;
+        // Publish each txn alone and pick up a txn whose earlier version is not visible yet.
+        Config.lake_enable_batch_publish_version = false;
+        Config.enable_new_publish_mechanism = false;
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        try {
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB);
+            Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(),
+                    TABLE_AGG_OFF);
+            Partition partition = Lists.newArrayList(table.getPartitions()).get(1);
+            DatabaseTransactionMgr dbTxnMgr =
+                    GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getDatabaseTransactionMgr(db.getId());
+            List<Long> txnIds = Lists.newArrayList();
+            VisibleStateWaiter waiter1 = commitOnPartition(db, table, partition, "order_wait_1_", txnIds);
+            VisibleStateWaiter waiter2 = commitOnPartition(db, table, partition, "order_wait_2_", txnIds);
+            long firstTxnId = txnIds.get(0);
+            long secondTxnId = txnIds.get(1);
+            PartitionCommitInfo secondCommitInfo = dbTxnMgr.getTransactionState(secondTxnId)
+                    .getTableCommitInfo(table.getId())
+                    .getPartitionCommitInfo(partition.getDefaultPhysicalPartition().getId());
+
+            List<Boolean> secondFlags = new CopyOnWriteArrayList<>();
+            new MockUp<Utils>() {
+                @Mock
+                public void publishVersion(Invocation invocation, @NotNull List<Tablet> tablets, TxnInfoPB txnInfo,
+                                           long baseVersion, long newVersion, Map<Long, Double> compactionScores,
+                                           Map<Long, TabletRange> tabletRanges, ComputeResource computeResource,
+                                           Map<Long, TabletStatPB> tabletStats, boolean useAggregatePublish,
+                                           List<VectorIndexBuildInfoPB> vectorIndexBuildInfos,
+                                           boolean preferSharedInitialMetadata, boolean isRetryPublish)
+                        throws Exception {
+                    if (txnInfo.txnId == firstTxnId) {
+                        Assertions.assertTrue(releaseFirst.await(60, TimeUnit.SECONDS));
+                    } else if (txnInfo.txnId == secondTxnId) {
+                        secondFlags.add(isRetryPublish);
+                    }
+                    invocation.proceed();
+                }
+            };
+            PublishVersionDaemon daemon = new PublishVersionDaemon();
+            // The first txn is held in its request, so the second one can only wait for its version.
+            publishAwait().until(() -> {
+                daemon.runAfterLeaseValid();
+                return secondCommitInfo.getLastPublishFailureTime() > 0;
+            });
+            Assertions.assertTrue(secondFlags.isEmpty(), secondFlags.toString());
+
+            releaseFirst.countDown();
+            awaitPublish(daemon, waiter1, waiter2);
+            Assertions.assertFalse(secondFlags.isEmpty());
+            assertFalse(secondFlags.get(0), secondFlags.toString());
+        } finally {
+            releaseFirst.countDown();
+            Config.lake_enable_batch_publish_version = oldBatchPublish;
+            Config.enable_new_publish_mechanism = oldNewPublishMechanism;
+        }
+    }
+
+    // A txn that only waited for the publish of an earlier version sent no request, so it is not marked as sent.
+    @Test
+    public void testVersionOrderWaitIsNotMarkedSent() throws Exception {
+        boolean oldBatchPublish = Config.lake_enable_batch_publish_version;
+        boolean oldNewPublishMechanism = Config.enable_new_publish_mechanism;
+        // Publish each txn alone and pick up a txn whose earlier version is not visible yet.
+        Config.lake_enable_batch_publish_version = false;
+        Config.enable_new_publish_mechanism = false;
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        try {
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB);
+            Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(),
+                    TABLE_AGG_OFF);
+            Partition partition = Lists.newArrayList(table.getPartitions()).get(1);
+            DatabaseTransactionMgr dbTxnMgr =
+                    GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getDatabaseTransactionMgr(db.getId());
+            List<Long> txnIds = Lists.newArrayList();
+            VisibleStateWaiter waiter1 = commitOnPartition(db, table, partition, "order_wait_1_", txnIds);
+            VisibleStateWaiter waiter2 = commitOnPartition(db, table, partition, "order_wait_2_", txnIds);
+            long firstTxnId = txnIds.get(0);
+            TransactionState second = dbTxnMgr.getTransactionState(txnIds.get(1));
+            PartitionCommitInfo secondCommitInfo = second.getTableCommitInfo(table.getId())
+                    .getPartitionCommitInfo(partition.getDefaultPhysicalPartition().getId());
+
+            new MockUp<MockedBackend.MockLakeService>() {
+                @Mock
+                public Future<PublishVersionResponse> publishVersion(Invocation invocation,
+                                                                     PublishVersionRequest request)
+                        throws InterruptedException {
+                    if (request.txnInfos != null && request.txnInfos.get(0).txnId == firstTxnId) {
+                        Assertions.assertTrue(releaseFirst.await(60, TimeUnit.SECONDS));
+                    }
+                    return invocation.proceed();
+                }
+            };
+            PublishVersionDaemon daemon = new PublishVersionDaemon();
+            // The first txn is held in its request, so the second one can only wait for its version.
+            publishAwait().until(() -> {
+                daemon.runAfterLeaseValid();
+                return secondCommitInfo.getLastPublishFailureTime() > 0;
+            });
+            assertFalse(second.hasSendTask());
+            // The attempt still counts as started for the publish latency metrics.
+            Assertions.assertTrue(second.getPublishVersionTime() > 0);
+            assertEquals(-1, second.getPublishRequestSentTime());
+
+            releaseFirst.countDown();
+            awaitPublish(daemon, waiter1, waiter2);
+            // Its request went out in the attempt that published it.
+            Assertions.assertTrue(second.hasSendTask());
+            Assertions.assertTrue(second.getPublishRequestSentTime() >= second.getPublishVersionTime());
+        } finally {
+            releaseFirst.countDown();
+            Config.lake_enable_batch_publish_version = oldBatchPublish;
+            Config.enable_new_publish_mechanism = oldNewPublishMechanism;
+        }
+    }
+
+    // Once any request of a batch goes out, every txn of the batch is marked as sent, but a txn's request time is
+    // recorded only when a request carrying it goes out.
+    @Test
+    public void testRequestTimeRecordedOnlyForTxnsInTheRequest() throws Exception {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB);
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), TABLE_AGG_OFF);
+        List<Partition> partitions = Lists.newArrayList(table.getPartitions());
+        DatabaseTransactionMgr dbTxnMgr =
+                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getDatabaseTransactionMgr(db.getId());
+        List<Long> txnIds = Lists.newArrayList();
+        VisibleStateWaiter waiter1 = commitOnPartition(db, table, partitions.get(2), "request_time_1_", txnIds);
+        VisibleStateWaiter waiter2 = commitOnPartition(db, table, partitions.get(3), "request_time_2_", txnIds);
+        TransactionState first = dbTxnMgr.getTransactionState(txnIds.get(0));
+        TransactionState second = dbTxnMgr.getTransactionState(txnIds.get(1));
+        long heldPartitionId = partitions.get(3).getDefaultPhysicalPartition().getId();
+
+        CountDownLatch release = new CountDownLatch(1);
+        new MockUp<PublishVersionDaemon>() {
+            @Mock
+            public PublishVersionDaemon.BatchPublishResult publishPartitionBatch(Invocation invocation, Database db,
+                    long tableId, PartitionPublishVersionData publishVersionData, TransactionStateBatch stateBatch)
+                    throws InterruptedException {
+                if (publishVersionData.getPartitionId() == heldPartitionId) {
+                    Assertions.assertTrue(release.await(60, TimeUnit.SECONDS));
+                }
+                return invocation.proceed();
+            }
+        };
+        try {
+            PublishVersionDaemon daemon = new PublishVersionDaemon();
+            publishAwait().until(() -> {
+                daemon.runAfterLeaseValid();
+                return first.getPublishRequestSentTime() > 0;
+            });
+            // The request of the second txn's partition is held before it goes out.
+            Assertions.assertTrue(second.hasSendTask());
+            assertEquals(-1, second.getPublishRequestSentTime());
+
+            release.countDown();
+            awaitPublish(daemon, waiter1, waiter2);
+            Assertions.assertTrue(second.getPublishRequestSentTime() >= first.getPublishRequestSentTime());
+        } finally {
+            release.countDown();
+        }
     }
 }

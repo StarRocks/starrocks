@@ -1,0 +1,22 @@
+-- name: testTrinoDateOnlyUtc
+set sql_dialect='trino';
+-- result:
+-- !result
+set time_zone='UTC';
+-- result:
+-- !result
+select cast('2026-10-27 UTC' as timestamp) = timestamp '2026-10-27 00:00:00', cast('2000-02-29 UTC' as timestamp(6)) = timestamp '2000-02-29 00:00:00';
+-- result:
+1	1
+-- !result
+select id, cast(raw as timestamp) = cast('2026-10-27 UTC' as timestamp) from (values (1, '2026-10-27 UTC'), (2, '2026-10-28 UTC'), (3, cast(null as varchar))) t(id, raw) order by id;
+-- result:
+1	1
+2	0
+3	None
+-- !result
+select id from (values (1, timestamp '2026-10-26 23:59:59.999999'), (2, timestamp '2026-10-27 00:00:00'), (3, timestamp '2026-11-02 23:59:59.999999'), (4, timestamp '2026-11-03 00:00:00')) t(id, event_timestamp) where event_timestamp >= cast('2026-10-27 UTC' as timestamp) and event_timestamp < cast('2026-11-03 UTC' as timestamp) order by id;
+-- result:
+2
+3
+-- !result

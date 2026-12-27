@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 sidebar_position: 0.9
 description: "From v2.2.0 onwards, you can compile user-defined functions (UDFs) to suit your specific business needs by using the Java programming language."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Java UDF
@@ -406,6 +407,7 @@ PROPERTIES (
 | file      | The HTTP URL from which you can download the JAR file that contains the code for the UDF. The value of this parameter is in the `http://<http_server_ip>:<http_server_port>/<jar_package_name>` format. |
 | isolation | (Optional) To share function instances across UDF executions and support static variables, set this to "shared". |
 | input     | (Optional) Input format. Valid values: `scalar` (default, one boxed Java object per row) and `arrow` (vectorized — one Apache Arrow `FieldVector` per argument for the whole batch). See [Vectorized (Arrow) input](#vectorized-arrow-input). |
+| strict    | (Optional) Set to `true` to return NULL for a row with any NULL argument without calling the function, so the function never receives NULL (`RETURNS NULL ON NULL INPUT` in the SQL standard). Default: `false`, which calls the function for every row and passes NULL arguments to it. Only scalar UDFs support `true`. |
 
 #### Vectorized (Arrow) input
 

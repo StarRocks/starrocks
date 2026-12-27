@@ -1,0 +1,104 @@
+-- name: test_distinct_array_native_fallback
+create database db_array_native_${uuid0};
+-- result:
+-- !result
+use db_array_native_${uuid0};
+-- result:
+-- !result
+set enable_constant_execute_in_fe = false;
+-- result:
+-- !result
+set streaming_preaggregation_mode = 'force_preaggregation';
+-- result:
+-- !result
+create table t (k int, x int, y int, a array<int>, b varbinary)
+duplicate key(k) distributed by hash(k) buckets 3 properties("replication_num"="1");
+-- result:
+-- !result
+insert into t values
+  (1, 1, 10, [1,2], to_binary('a', 'utf8')),
+  (2, 1, 10, [1,2], to_binary('a', 'utf8')),
+  (3, 2, 20, [2,3], to_binary('b', 'utf8')),
+  (4, null, 30, null, null);
+-- result:
+-- !result
+set new_planner_agg_stage = 1;
+-- result:
+-- !result
+select array_length(array_agg(distinct x order by y)), array_length(array_agg(x order by y)) from t;
+-- result:
+3	4
+-- !result
+select array_length(array_agg(distinct x order by y)), array_length(array_agg(distinct y order by x)) from t;
+-- result:
+3	3
+-- !result
+select array_length(array_agg(distinct a)) from t;
+-- result:
+3
+-- !result
+select array_length(array_agg(distinct a)), array_length(array_agg(distinct reverse(a))) from t;
+-- result:
+3	3
+-- !result
+select array_length(array_agg(distinct b)), array_length(array_agg(distinct b order by y)) from t;
+-- result:
+3	3
+-- !result
+select array_sort(array_map(x -> hex(x), array_agg(distinct b))) from t;
+-- result:
+[null,"61","62"]
+-- !result
+select array_length(array_agg(distinct named_struct('x', x))), array_length(array_agg(distinct named_struct('y', y))) from t;
+-- result:
+3	3
+-- !result
+set new_planner_agg_stage = 0;
+-- result:
+-- !result
+select array_length(array_agg(distinct map(2,3))), array_length(array_agg(distinct to_binary('a', 'utf8'))) from t;
+-- result:
+1	1
+-- !result
+set new_planner_agg_stage = 1;
+-- result:
+-- !result
+select array_length(array_agg(distinct map(2,3))), array_length(array_agg(distinct to_binary('a', 'utf8'))) from t;
+-- result:
+1	1
+-- !result
+set new_planner_agg_stage = 2;
+-- result:
+-- !result
+select array_length(array_agg(distinct map(2,3))), array_length(array_agg(distinct to_binary('a', 'utf8'))) from t;
+-- result:
+1	1
+-- !result
+set new_planner_agg_stage = 3;
+-- result:
+-- !result
+select array_length(array_agg(distinct map(2,3))), array_length(array_agg(distinct to_binary('a', 'utf8'))) from t;
+-- result:
+1	1
+-- !result
+set new_planner_agg_stage = 4;
+-- result:
+-- !result
+select array_length(array_agg(distinct map(2,3))), array_length(array_agg(distinct to_binary('a', 'utf8'))) from t;
+-- result:
+1	1
+-- !result
+set new_planner_agg_stage = 0;
+-- result:
+-- !result
+set streaming_preaggregation_mode = 'auto';
+-- result:
+-- !result
+set enable_constant_execute_in_fe = true;
+-- result:
+-- !result
+
+CLEANUP {
+drop table if exists default_catalog.db_array_native_${uuid0}.t force;
+drop database if exists default_catalog.db_array_native_${uuid0} force;
+} END CLEANUP

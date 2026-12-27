@@ -121,10 +121,8 @@ public class OptimizerTraceUtil {
      * Safe log for MV module, ignore any exception during logging.
      */
     private static void traceLogMVSafe(Tracers tracers, Function<Object[], String> func, Object... args) {
-        if (!Tracers.isSetTraceModule(Tracers.Module.MV)) {
-            return;
-        }
         try {
+            // Filter using the caller's tracer, since async MV preparation workers have their own thread-local tracer.
             Tracers.log(tracers, Tracers.Module.MV, func, args);
         } catch (Exception e) {
             // ignore log exception
@@ -141,6 +139,12 @@ public class OptimizerTraceUtil {
         String str = MessageFormatter.arrayFormat(format, objects).getMessage();
         Tracers.reasoning(Tracers.Module.MV, "MV rewrite fail for {}: {} ", mvName, str);
         logMVRewrite(mvName, format, objects);
+    }
+
+    // Records on the caller's tracer, since async MV preparation workers have their own thread-local tracer.
+    public static void logMVRewriteFailReason(Tracers tracers, String mvName, String format, Object... objects) {
+        String str = MessageFormatter.arrayFormat(format, objects).getMessage();
+        Tracers.reasoning(tracers, Tracers.Module.MV, "MV rewrite fail for {}: {} ", mvName, str);
     }
 
     /**

@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Use REVOKE to remove specific privileges or roles from a user or a role."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # REVOKE
@@ -24,10 +25,24 @@ The privileges that can be revoked are object-specific. The following part descr
 
 ```SQL
 REVOKE
-    { CREATE RESOURCE GROUP | CREATE RESOURCE | CREATE EXTERNAL CATALOG | REPOSITORY | BLACKLIST | FILE | OPERATE } 
+    { CREATE RESOURCE GROUP | CREATE RESOURCE | CREATE EXTERNAL CATALOG | REPOSITORY | BLACKLIST | FILE | OPERATE | CREATE STORAGE VOLUME | CREATE AI PROVIDER } 
     ON SYSTEM
     FROM { ROLE | USER} {<role_name>|<user_identity>}
 ```
+
+#### AI functions and providers
+
+```sql
+REVOKE USAGE
+    ON { AI FUNCTION <function_name> [, <function_name>, ...] | ALL AI FUNCTIONS }
+    FROM { ROLE <role_name> | USER <user_identity> };
+
+REVOKE { USAGE | ALTER | DROP | ALL [PRIVILEGES] }
+    ON { AI PROVIDER <provider_name> [, <provider_name>, ...] | ALL AI PROVIDERS }
+    FROM { ROLE <role_name> | USER <user_identity> };
+```
+
+Revocation applies to subsequent executions and replanning, including prepared EXECUTE. It does not cancel an in-flight query. This feature adds native authorization checks; external access controllers that do not implement AI checks deny these operations.
 
 #### Resource group
 
@@ -114,7 +129,7 @@ REVOKE
 
 ```SQL
 REVOKE  
-    { ALTER | DROP | SELECT | ALL [PRIVILEGES]} 
+    { ALTER | DROP | SELECT | EXPORT | ALL [PRIVILEGES]}
     ON { VIEW <view_name> [, < view_name >,...]
        ｜ ALL VIEWS} IN 
            { { DATABASE <database_name> [, <database_name>,...]}  | ALL DATABASES }
@@ -123,6 +138,7 @@ REVOKE
 
 * You must first run SET CATALOG before you run this command.
 * You can also use db.view to represent a view.
+* For the EXPORT privilege, only grant and revoke are supported. Exporting the view via `EXPORT TABLE` is not supported.
 
   ```SQL
   REVOKE <priv> ON VIEW db.view FROM {ROLE <role_name> | USER <user_identity>}
@@ -132,7 +148,7 @@ REVOKE
 
 ```SQL
 REVOKE
-    { SELECT | ALTER | REFRESH | DROP | ALL [PRIVILEGES]} 
+    { SELECT | ALTER | REFRESH | DROP | EXPORT | ALL [PRIVILEGES]}
     ON { MATERIALIZED VIEW <mv_name> [, < mv_name >,...]
        ｜ ALL MATERIALIZED VIEWS} IN 
            { { DATABASE <database_name> [, <database_name>,...] } | ALL [DATABASES] }
@@ -141,6 +157,7 @@ REVOKE
 
 * You must first run SET CATALOG before you run this command.
 * You can also use db.mv to represent an mv.
+* For the EXPORT privilege, only grant and revoke are supported. Exporting the materialized view via `EXPORT TABLE` is not supported.
 
   ```SQL
   REVOKE <priv> ON MATERIALIZED VIEW db.mv FROM {ROLE <role_name> | USER <user_identity>}

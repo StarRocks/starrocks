@@ -187,6 +187,7 @@ Status SegmentMetaCollecter::init(const SegmentMetaCollecterParams* params, cons
     _params = params;
     _tablet_id = options.tablet_id;
     _rss_id = options.rss_id;
+    _owned_num_rows = options.owned_num_rows;
     if (options.dcg_loader != nullptr) {
         if (options.is_primary_keys) {
             TabletSegmentId tsid;
@@ -218,7 +219,11 @@ StatusOr<std::shared_ptr<Segment>> SegmentMetaCollecter::_get_dcg_segment(uint32
         if (idx.first >= 0) {
             ASSIGN_OR_RETURN(auto column_file, dcg->column_file_by_idx(parent_name(_segment->file_name()), idx.first));
             if (_dcg_segments.count(column_file) == 0) {
-                ASSIGN_OR_RETURN(auto dcg_segment, _segment->new_dcg_segment(*dcg, idx.first, _params->tablet_schema));
+                // A `.cols` segment is opened again by every metadata scan, so its footer read has to fill the
+                // local data cache like the other reads of this scan do, and count towards its statistics.
+                ASSIGN_OR_RETURN(auto dcg_segment,
+                                 _segment->new_dcg_segment(*dcg, idx.first, _params->tablet_schema,
+                                                           LakeIOOptions{.fill_data_cache = true}, &_stats));
                 _dcg_segments[column_file] = dcg_segment;
             }
             return _dcg_segments[column_file];
@@ -618,7 +623,7 @@ Status SegmentMetaCollecter::__collect_max_or_min(ColumnId cid, Column* column, 
 }
 
 Status SegmentMetaCollecter::_collect_rows(Column* column, LogicalType type) {
-    uint32_t num_rows = _segment->num_rows();
+    uint32_t num_rows = _owned_num_rows.value_or(_segment->num_rows());
     column->append_datum(int64_t(num_rows));
     return Status::OK();
 }

@@ -59,6 +59,9 @@ class MetricRegistry;
 constexpr int TIMER_TASK_RUNNING = 1;
 
 template <typename StubCacheT>
+class FailedChannelResetTask;
+
+template <typename StubCacheT>
 class EndpointCleanupTask : public BthreadTimerTask {
 public:
     // ttl_seconds is the cache-wide expire window (config::brpc_stub_expire_s).
@@ -80,10 +83,17 @@ public:
         }
         int64_t now_us = butil::gettimeofday_us();
         if (now_us >= _deadline) {
-            LOG(INFO) << "cleanup brpc stub, endpoint:" << _endpoint << ", idle for " << (now_us - _deadline) / 1000
-                      << "ms past deadline";
-            _cache->_stub_map.erase(_endpoint);
-            return;
+            // Only evict once no caller outside the cache still references the entry. A caller may hold the
+            // StubPool for a long time without going through the cache again; evicting it then would let a later
+            // lookup create a second pool, and a second set of connections, for the same endpoint. While it is
+            // still referenced, extend the window and reschedule instead of evicting.
+            if (!_cache->is_cached_entry_in_use_locked(_endpoint)) {
+                LOG(INFO) << "cleanup brpc stub, endpoint:" << _endpoint << ", idle for " << (now_us - _deadline) / 1000
+                          << "ms past deadline";
+                _cache->_stub_map.erase(_endpoint);
+                return;
+            }
+            _deadline = now_us + _ttl_seconds * 1000 * 1000;
         }
         auto new_task = std::make_shared<EndpointCleanupTask<StubCacheT>>(_cache, _endpoint, _ttl_seconds);
         new_task->_deadline = _deadline;
@@ -117,15 +127,48 @@ private:
 
 class BrpcStubCache {
 public:
+    // StubPool stores all stubs of one endpoint. The client in a BE process keeps up to
+    // brpc_max_connections_per_server single connections to each server; they are created by the first few
+    // accesses and reused afterwards.
+    struct StubPool {
+        StubPool();
+        ~StubPool();
+        std::shared_ptr<PInternalService_RecoverableStub> get_or_create(const butil::EndPoint& endpoint);
+        StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> acquire_least_loaded(
+                const butil::EndPoint& endpoint);
+        std::vector<std::shared_ptr<PInternalService_RecoverableStub>> snapshot_stubs();
+
+        std::shared_ptr<PInternalService_RecoverableStub> _create_stub_locked(const butil::EndPoint& endpoint);
+
+        // Protects _stubs and the cursors. A caller can hold the pool outside the cache, so the cache lock, which
+        // only protects the map and the cleanup tasks, does not cover them.
+        std::mutex _mutex;
+        std::vector<std::shared_ptr<PInternalService_RecoverableStub>> _stubs;
+        int64_t _idx{-1};
+        // Rotation cursor for acquire_least_loaded(), used to break ties between idle stubs. It is kept apart from
+        // _idx, the round-robin cursor of get_or_create(), so that least-loaded selection does not change which
+        // stubs get_or_create() hands out.
+        int64_t _last_least_loaded_idx = -1;
+        std::shared_ptr<EndpointCleanupTask<BrpcStubCache>> _cleanup_task;
+    };
+
     explicit BrpcStubCache(BthreadTimer* timer, MetricRegistry* metrics = nullptr);
     ~BrpcStubCache();
 
     std::shared_ptr<PInternalService_RecoverableStub> get_stub(const butil::EndPoint& endpoint);
     std::shared_ptr<PInternalService_RecoverableStub> get_stub(const TNetworkAddress& taddr);
     std::shared_ptr<PInternalService_RecoverableStub> get_stub(const std::string& host, int port);
+    StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> acquire_least_loaded_stub(
+            const butil::EndPoint& endpoint);
+
+    // Returns the StubPool of an endpoint, creating it and scheduling its cleanup task if absent, and renews its
+    // expiry deadline. Takes the cache lock. A caller that sends many RPCs to the same endpoint can hold the pool
+    // and pick stubs from it directly, without taking the cache lock for each RPC.
+    std::shared_ptr<StubPool> get_or_create_pool(const butil::EndPoint& endpoint);
 
 private:
     friend class EndpointCleanupTask<BrpcStubCache>;
+    friend class FailedChannelResetTask<BrpcStubCache>;
 
     template <typename CacheT, typename ExtractFn>
     friend void wait_clean_tasks_terminate(CacheT* cache, ExtractFn extract);
@@ -139,25 +182,27 @@ private:
         return pool != nullptr && (*pool)->_cleanup_task.get() == task;
     }
 
+    // True while a caller outside the cache still holds the StubPool (the map itself holds one reference). The
+    // cleanup task keeps such a pool in the map, so callers to the same endpoint keep sharing it, and evicts it only
+    // after the last outside reference is dropped.
+    bool is_cached_entry_in_use_locked(const butil::EndPoint& endpoint) const {
+        auto pool = _stub_map.seek(endpoint);
+        return pool != nullptr && pool->use_count() > 1;
+    }
+
     bool replace_cleanup_task_locked(const butil::EndPoint& endpoint,
                                      std::shared_ptr<EndpointCleanupTask<BrpcStubCache>> task);
 
-    struct Metrics;
-    struct StubPool {
-        StubPool();
-        ~StubPool();
-        std::shared_ptr<PInternalService_RecoverableStub> get_or_create(const butil::EndPoint& endpoint);
+    void reset_failed_channels();
 
-        std::vector<std::shared_ptr<PInternalService_RecoverableStub>> _stubs;
-        int64_t _idx{-1};
-        std::shared_ptr<EndpointCleanupTask<BrpcStubCache>> _cleanup_task;
-    };
+    struct Metrics;
 
     SpinLock _lock;
     butil::FlatMap<butil::EndPoint, std::shared_ptr<StubPool>> _stub_map;
     BthreadTimer* _timer;
     std::unique_ptr<Metrics> _metrics;
     bool _stopping{false};
+    std::shared_ptr<FailedChannelResetTask<BrpcStubCache>> _channel_reset_task;
 };
 
 class HttpBrpcStubCache {
@@ -187,6 +232,9 @@ private:
         auto entry = _stub_map.seek(endpoint);
         return entry != nullptr && entry->cleanup_task.get() == task;
     }
+
+    // HTTP stub entries are never held outside the map, so they follow pure idle-TTL eviction.
+    bool is_cached_entry_in_use_locked(const butil::EndPoint&) const { return false; }
 
     bool replace_cleanup_task_locked(const butil::EndPoint& endpoint,
                                      std::shared_ptr<EndpointCleanupTask<HttpBrpcStubCache>> task);
@@ -218,6 +266,7 @@ private:
     ~LakeServiceBrpcStubCache();
     void bind_timer(BthreadTimer* timer);
     friend class EndpointCleanupTask<LakeServiceBrpcStubCache>;
+    friend class FailedChannelResetTask<LakeServiceBrpcStubCache>;
 
     template <typename CacheT, typename ExtractFn>
     friend void wait_clean_tasks_terminate(CacheT* cache, ExtractFn extract);
@@ -231,8 +280,13 @@ private:
         return entry != nullptr && entry->cleanup_task.get() == task;
     }
 
+    // Lake stub entries are never held outside the map, so they follow pure idle-TTL eviction.
+    bool is_cached_entry_in_use_locked(const butil::EndPoint&) const { return false; }
+
     bool replace_cleanup_task_locked(const butil::EndPoint& endpoint,
                                      std::shared_ptr<EndpointCleanupTask<LakeServiceBrpcStubCache>> task);
+
+    void reset_failed_channels();
 
     struct StubEntry {
         std::shared_ptr<LakeService_RecoverableStub> stub;
@@ -243,6 +297,7 @@ private:
     butil::FlatMap<butil::EndPoint, StubEntry> _stub_map;
     BthreadTimer* _timer;
     bool _stopping{false};
+    std::shared_ptr<FailedChannelResetTask<LakeServiceBrpcStubCache>> _channel_reset_task;
 };
 #endif
 

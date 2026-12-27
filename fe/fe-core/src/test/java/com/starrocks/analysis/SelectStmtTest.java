@@ -571,6 +571,9 @@ public class SelectStmtTest {
         {
             String sql = "select c0, sum(c2/(1+c1)) as a, sum(c2/(1+c1)) as b from t0 group by c0;";
             String plan = UtFrameUtils.getVerboseFragmentPlan(starRocksAssert.getCtx(), sql);
+            // TODO: 1 + c1 is still printed without parentheses. It sits under a DECIMAL cast that only widens the
+            // precision; the verbose printer omits that cast as a no-op (matchesType ignores the precision), and the
+            // arithmetic grouping does not look through omitted casts yet.
             Assertions.assertTrue(plan.contains("PLAN FRAGMENT 0(F00)\n" +
                     "  Output Exprs:1: c0 | 5: sum | 5: sum\n" +
                     "  Input Partition: RANDOM\n" +

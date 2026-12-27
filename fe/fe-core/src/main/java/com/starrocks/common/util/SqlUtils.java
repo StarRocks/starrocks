@@ -31,6 +31,7 @@ import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.InformationFunction;
 import com.starrocks.sql.ast.expression.VariableExpr;
 import com.starrocks.statistic.StatsConstants;
+import com.starrocks.type.SqlStringEscaper;
 import org.apache.commons.lang3.StringUtils;
 
 public class SqlUtils {
@@ -60,7 +61,7 @@ public class SqlUtils {
      *
      * <p>The StarRocks lexer decodes both backslash escape sequences ({@code \'}) and doubled quotes
      * ({@code ''}) inside string literals (see {@code StarRocksLex.g4} SINGLE_QUOTED_TEXT and
-     * {@code AstBuilder.escapeBackSlash}). Doubling single quotes alone (e.g.
+     * {@code AstBuilderUtils.decodeStringLiteral}). Doubling single quotes alone (e.g.
      * {@code StringEscapeUtils.escapeSql}) is therefore insufficient: a value carrying a backslash can
      * neutralize the doubling and re-open the literal, enabling SQL injection. Escape backslashes first,
      * then single quotes.
@@ -70,7 +71,7 @@ public class SqlUtils {
      * {@link #getIdentSql(String)} instead.
      */
     public static String escapeSqlString(String value) {
-        return value.replace("\\", "\\\\").replace("'", "''");
+        return SqlStringEscaper.escapeSingleQuoted(value);
     }
 
     /**

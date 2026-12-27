@@ -1,0 +1,36 @@
+-- name: test_json_remove_path_identity
+CREATE DATABASE test_json_remove_path_identity_${uuid0};
+USE test_json_remove_path_identity_${uuid0};
+
+-- Constant paths must preserve the distinction between literal keys and nested paths.
+SELECT json_remove(parse_json('{"a.b":1,"keep":9}'), '$.a.b');
+SELECT json_remove(parse_json('{"a.b":{"x":1},"a":{"b":{"y":2}},"keep":9}'), '$.a.b');
+SELECT json_remove(parse_json('{"a.b":{"x":1},"a":{"b":{"y":2}},"keep":9}'), '$."a.b"');
+SELECT json_remove(parse_json('{"a[0]":1,"a":[2,3]}'), '$.a[0]');
+SELECT json_remove(parse_json('{"a.b":1,"a":{"b":2},"arr":[0,1,2,3]}'), '$."a.b"', '$.a.b', '$.arr[0]', '$.arr[1]', '$.a.b');
+
+-- Persist paths as a column so each row is parsed separately, without flat JSON projection.
+CREATE TABLE cases (
+    id INT,
+    j JSON,
+    p VARCHAR(100),
+    expected JSON
+) DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num"="1", "flat_json.enable"="false");
+INSERT INTO cases VALUES
+(1, parse_json('{"a.b":1,"keep":9}'), '$.a.b', parse_json('{"a.b":1,"keep":9}')),
+(2, parse_json('{"a.b":{"x":1},"a":{"b":{"y":2}},"keep":9}'), '$.a.b', parse_json('{"a.b":{"x":1},"a":{},"keep":9}')),
+(3, parse_json('{"a.b":{"x":1},"a":{"b":{"y":2}},"keep":9}'), '$."a.b"', parse_json('{"a":{"b":{"y":2}},"keep":9}')),
+(4, parse_json('{"a.b":{"x":1,"keep":2},"a":{"b":{"x":3}}}'), '$."a.b".x', parse_json('{"a.b":{"keep":2},"a":{"b":{"x":3}}}')),
+(5, parse_json('{"a.b":[1,2],"a":{"b":[3,4]}}'), '$."a.b"[0]', parse_json('{"a.b":[2],"a":{"b":[3,4]}}')),
+(6, parse_json('{"a[0]":1,"a":[2,3]}'), '$.a[0]', parse_json('{"a[0]":1,"a":[3]}')),
+(7, parse_json('{"a[0]":{"x":1},"a":[{"x":2,"keep":3}]}'), '$.a[0].x', parse_json('{"a[0]":{"x":1},"a":[{"keep":3}]}')),
+(8, parse_json('[{"a.b":1,"a":{"b":2}},{"a.b":3}]'), '$[0].a.b', parse_json('[{"a.b":1,"a":{}},{"a.b":3}]')),
+(9, parse_json('{"a/1:b":1,"a":{"b":2}}'), '$.a.b', parse_json('{"a/1:b":1,"a":{}}')),
+(10, parse_json('{"中文.键":1,"中文":{"键":2}}'), '$."中文.键"', parse_json('{"中文":{"键":2}}')),
+(11, NULL, '$.a.b', NULL);
+[ORDER]SELECT id, json_remove(j, p) <=> expected FROM cases ORDER BY id;
+-- Mixed constant and per-row paths must use the same lookup encoding.
+[ORDER]SELECT id, json_remove(j, p, '$.keep') <=> json_remove(expected, '$.keep') FROM cases ORDER BY id;
+DROP DATABASE test_json_remove_path_identity_${uuid0};

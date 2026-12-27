@@ -1,17 +1,10 @@
 -- name: test_iceberg_partition_transform_sink
-create external catalog iceberg_sink_${uuid0} PROPERTIES (
-    "type"  =  "iceberg",
-    "iceberg.catalog.type"  =  "hive",
-    "iceberg.catalog.hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"  =  "${oss_ak}",
-    "aws.s3.secret_key"  =  "${oss_sk}",
-    "aws.s3.endpoint"  =  "${oss_endpoint}",
-    "enable_iceberg_metadata_cache" = "false"
-);
+function: create_catalog("iceberg_sink_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
 -- result:
+None
 -- !result
 create database iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/iceberg_sink_db_${uuid0}/test_iceberg_partition_transform_sink/${uuid0}"
+    "location" = "${storage_root}/iceberg_sink_db_${uuid0}/test_iceberg_partition_transform_sink/${uuid0}"
 );
 -- result:
 -- !result
@@ -130,6 +123,9 @@ None
 function: assert_explain_verbose_contains('select * from iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t2 where c1=1 and c2=2 and c3="2022-06-06" and c4 = 11.090', 'partitions=0/1')
 -- result:
 None
+-- !result
+select * from iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t2 where c1=1 and c2=2 and c3='2022-01-01' and c4 = 11.090;
+-- result:
 -- !result
 function: assert_explain_verbose_contains('select * from iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t2 where c1=1 and c2=2 and c3="2022-06-06" and c4 = 10.700', 'partitions=1/1')
 -- result:
@@ -429,7 +425,7 @@ drop database iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0};
 drop catalog iceberg_sink_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/iceberg_sink_db_${uuid0}/test_iceberg_partition_transform_sink/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/iceberg_sink_db_${uuid0}/test_iceberg_partition_transform_sink/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

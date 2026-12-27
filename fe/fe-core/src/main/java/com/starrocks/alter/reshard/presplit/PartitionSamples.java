@@ -31,6 +31,9 @@ import java.util.List;
  *   <li>{@code !existsInCatalog} implies {@code analyzedClause != null}
  *       (caller pre-creates via {@code LocalMetastore.addPartitions}).</li>
  * </ul>
+ *
+ * <p>{@code estimateMayBeStale} marks an {@code estimatedBytes} apportioned from a source size that may
+ * predate the source's latest load: it still sizes the split, but the pre-split floor treats it as unknown.
  */
 public record PartitionSamples(
         List<String> partitionValues,
@@ -40,7 +43,15 @@ public record PartitionSamples(
         long oldTabletIdIfExists,
         AddPartitionClause analyzedClause,
         List<SampleRow> samples,
-        long estimatedBytes) {
+        long estimatedBytes,
+        boolean estimateMayBeStale) {
+
+    public PartitionSamples(List<String> partitionValues, String partitionName, boolean existsInCatalog,
+                            long partitionIdIfExists, long oldTabletIdIfExists, AddPartitionClause analyzedClause,
+                            List<SampleRow> samples, long estimatedBytes) {
+        this(partitionValues, partitionName, existsInCatalog, partitionIdIfExists, oldTabletIdIfExists,
+                analyzedClause, samples, estimatedBytes, false);
+    }
 
     public PartitionSamples {
         if (existsInCatalog) {
@@ -59,5 +70,10 @@ public record PartitionSamples(
                         "non-existing partition requires analyzedClause");
             }
         }
+    }
+
+    PartitionSamples withEstimateMayBeStale() {
+        return new PartitionSamples(partitionValues, partitionName, existsInCatalog, partitionIdIfExists,
+                oldTabletIdIfExists, analyzedClause, samples, estimatedBytes, true);
     }
 }

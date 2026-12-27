@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Remove an AI provider from the cluster."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # DROP AI PROVIDER
@@ -9,6 +10,10 @@ Removes an AI provider from the cluster.
 
 A provider that is currently the default for its type cannot be dropped — set another provider as the
 default for that type first (see [`SET DEFAULT AI PROVIDER`](./SET_DEFAULT_AI_PROVIDER.md)).
+
+## Privileges
+
+Requires the `DROP` privilege on the target `AI PROVIDER` (or on `ALL AI PROVIDERS`).
 
 ## Syntax
 
@@ -27,7 +32,7 @@ DROP AI PROVIDER [IF EXISTS] <provider_name>
 
 ```sql
 DROP AI PROVIDER openai;
-DROP AI PROVIDER IF EXISTS cohere_rerank;
+DROP AI PROVIDER IF EXISTS dashscope_chat;
 ```
 
 ## See also

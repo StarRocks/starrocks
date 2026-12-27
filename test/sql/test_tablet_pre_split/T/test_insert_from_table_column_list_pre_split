@@ -5,20 +5,28 @@
 -- SELECT actually feeds it. This covers the two newly admitted shapes: a partial list (the omitted
 -- column is nullable) and a reordered list.
 --
--- The source's two columns hold different values (v = k * 10), so the reordered load visibly swaps
+-- The source's k and v hold different values (v = k * 10), so the reordered load visibly swaps
 -- them: dst_reordered.k receives src.v. Its sort key is therefore sampled from src.v, and the
 -- content check below proves the columns landed crosswise.
 --
 -- As in test_static_insert_overwrite_pre_split, the sampled tier's tablet count follows the
 -- cluster's compute-node count, so only the widening is asserted, right after each load returns
 -- and before the background split/merge daemon (minutes cadence) could have split anything.
+--
+-- Pre-split skips an input smaller than twice the lesser of tablet_reshard_min_split_size and the
+-- pre-split target size, measured here by the source's stored size. The integer columns compress to a
+-- few KB, so src also carries pad, about 3 MB of incompressible md5 text that no statement below reads,
+-- and the minimum is lowered to 64 KiB.
+[UC]function: original_pre_split_target_size=execute_sql("admin show frontend config like 'tablet_pre_split_target_size'", True)["result"][0][2]
+[UC]function: original_min_split_size=execute_sql("admin show frontend config like 'tablet_reshard_min_split_size'", True)["result"][0][2]
 admin set frontend config ("tablet_pre_split_target_size" = "1048576");
+admin set frontend config ("tablet_reshard_min_split_size" = "65536");
 
 create database db_${uuid0};
 use db_${uuid0};
 
-create table src (k int, v bigint) properties('replication_num' = '1');
-insert into src select x, x * 10 from table(generate_series(1, 100000)) as g(x);
+create table src (k int, v bigint, pad varchar(32)) properties('replication_num' = '1');
+insert into src select x, x * 10, md5(cast(x as varchar)) from table(generate_series(1, 100000)) as g(x);
 select count(*), sum(k), sum(v) from src;
 
 set enable_range_distribution = true;
@@ -52,8 +60,14 @@ SELECT max(t.NUM_ROW) * 10 < sum(t.NUM_ROW) * 8 AS no_tablet_holds_80_percent
 FROM information_schema.be_tablets t, information_schema.tables_config c
 WHERE t.TABLE_ID = c.TABLE_ID AND c.TABLE_SCHEMA = 'db_${uuid0}' AND c.TABLE_NAME = 'dst_reordered';
 
-admin set frontend config ("tablet_pre_split_target_size" = "0");
 drop table dst_reordered;
 drop table dst_partial;
 drop table src;
 drop database db_${uuid0};
+
+-- CLEANUP restores the values captured at the top, so they come back even when an assertion above
+-- fails; otherwise the lowered sizes would leak into every later sequential case.
+CLEANUP {
+    admin set frontend config ("tablet_pre_split_target_size" = "${original_pre_split_target_size}");
+    admin set frontend config ("tablet_reshard_min_split_size" = "${original_min_split_size}");
+} END CLEANUP

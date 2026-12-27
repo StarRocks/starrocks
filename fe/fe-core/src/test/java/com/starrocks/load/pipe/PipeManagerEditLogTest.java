@@ -25,6 +25,8 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.SinglePartitionInfo;
+import com.starrocks.load.pipe.filelist.FileListRepo;
+import com.starrocks.load.pipe.filelist.RepoAccessor;
 import com.starrocks.persist.AlterPipeLog;
 import com.starrocks.persist.EditLog;
 import com.starrocks.persist.OperationType;
@@ -45,16 +47,25 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
 
 public class PipeManagerEditLogTest {
+    private final List<Long> expectedCleanupIds = Lists.newArrayList();
+    private final ArgumentCaptor<PipeOpEntry> failedPipeOps = ArgumentCaptor.forClass(PipeOpEntry.class);
     private PipeManager masterPipeManager;
     private ConnectContext ctx;
     private StarRocksAssert starRocksAssert;
@@ -122,15 +133,77 @@ public class PipeManagerEditLogTest {
     }
 
     @AfterEach
-    public void tearDown() {
-        // Clean up pipes
+    public void tearDown() throws Exception {
         try {
-            long dbId = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(PIPE_TEST_DB).getId();
-            masterPipeManager.dropPipesOfDb(PIPE_TEST_DB, dbId);
-        } catch (Exception e) {
-            // Ignore cleanup errors
+            List<Pipe> pipes = masterPipeManager == null ? List.of() : masterPipeManager.getAllPipesOfDb(testDbId);
+            int previousAttempts = failedPipeOps.getAllValues().size();
+            FileListDeletes deletes = new FileListDeletes(pipes);
+            deletes.run(() -> {
+                try {
+                    long dbId = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(PIPE_TEST_DB).getId();
+                    masterPipeManager.dropPipesOfDb(PIPE_TEST_DB, dbId);
+                } catch (Exception e) {
+                    // Ignore cleanup errors
+                }
+            });
+
+            // Check the test's expectations even if the batch caught an error before reaching destroy.
+            for (long id : expectedCleanupIds) {
+                Assertions.assertTrue(deletes.ids.contains(id), "Missing file list cleanup for pipe " + id);
+            }
+            if (previousAttempts > 0) {
+                // A failing logPipeOp stops the batch after destroy, before the pipe is removed.
+                List<PipeOpEntry> drops = failedPipeOps.getAllValues().stream().skip(previousAttempts).toList();
+                if (!pipes.isEmpty()) {
+                    Assertions.assertFalse(drops.isEmpty(), "No DROP attempt during cleanup");
+                    Assertions.assertFalse(deletes.ids.isEmpty(), "No file list deletion during cleanup");
+                }
+                deletes.assertFailedDrops(drops);
+            }
+        } finally {
+            UtFrameUtils.tearDownForPersisTest();
         }
-        UtFrameUtils.tearDownForPersisTest();
+    }
+
+    @FunctionalInterface
+    private interface DropAction {
+        void run() throws Exception;
+    }
+
+    // Keep both destroy methods real. FileListRepoTest.testRepo checks the DELETE SQL separately.
+    private static class FileListDeletes {
+        private final RepoAccessor original = RepoAccessor.getInstance();
+        private final RepoAccessor accessor = spy(original);
+        private final List<Long> ids = Lists.newArrayList();
+
+        FileListDeletes(List<Pipe> pipes) {
+            for (Pipe pipe : pipes) {
+                long id = pipe.getPipeId().getId();
+                doAnswer(call -> {
+                    ids.add(id);
+                    return null;
+                }).when(accessor).deleteByPipe(id);
+            }
+        }
+
+        void run(DropAction drop) throws Exception {
+            // Open on the calling thread, including when JUnit runs tearDown on a separate thread.
+            try (MockedStatic<RepoAccessor> repo = mockStatic(RepoAccessor.class, CALLS_REAL_METHODS)) {
+                repo.when(RepoAccessor::getInstance).thenReturn(accessor);
+                drop.run();
+            } finally {
+                Assertions.assertSame(original, RepoAccessor.getInstance());
+            }
+        }
+
+        void assertFailedDrops(List<PipeOpEntry> attempts) {
+            List<Long> attemptedIds = Lists.newArrayList();
+            for (PipeOpEntry entry : attempts) {
+                Assertions.assertEquals(PipeOpEntry.PipeOpType.PIPE_OP_DROP, entry.getPipeOp());
+                attemptedIds.add(Pipe.fromJson(entry.getPipeJson()).getPipeId().getId());
+            }
+            Assertions.assertEquals(attemptedIds, ids);
+        }
     }
 
     // Helper method to create a pipe statement
@@ -152,12 +225,13 @@ public class PipeManagerEditLogTest {
         Assertions.assertFalse(pipeOpt.isPresent());
 
         // 3. Execute createPipe operation (master side)
-        masterPipeManager.createPipe(stmt);
+        masterPipeManager.createPipe(ctx, stmt);
 
         // 4. Verify master state
         pipeOpt = masterPipeManager.mayGetPipe(pipeNameObj);
         Assertions.assertTrue(pipeOpt.isPresent());
         Pipe pipe = pipeOpt.get();
+        expectedCleanupIds.add(pipe.getPipeId().getId());
         Assertions.assertEquals(pipeName, pipe.getName());
 
         // 5. Test follower replay functionality
@@ -195,7 +269,7 @@ public class PipeManagerEditLogTest {
 
         // 3. Mock EditLog.logPipeOp to throw exception
         doThrow(new RuntimeException("EditLog write failed"))
-            .when(spyEditLog).logPipeOp(any(PipeOpEntry.class), any());
+            .when(spyEditLog).logPipeOp(failedPipeOps.capture(), any());
 
         GlobalStateMgr.getCurrentState().setEditLog(spyEditLog);
 
@@ -205,9 +279,10 @@ public class PipeManagerEditLogTest {
 
         // 4. Execute createPipe operation and expect exception
         RuntimeException exception = Assertions.assertThrows(RuntimeException.class, () -> {
-            exceptionPipeManager.createPipe(stmt);
+            exceptionPipeManager.createPipe(ctx, stmt);
         });
         Assertions.assertEquals("EditLog write failed", exception.getMessage());
+        Assertions.assertEquals(PipeOpEntry.PipeOpType.PIPE_OP_CREATE, failedPipeOps.getValue().getPipeOp());
 
         // 5. Verify leader memory state remains unchanged after exception
         pipeOpt = exceptionPipeManager.mayGetPipe(pipeNameObj);
@@ -219,7 +294,7 @@ public class PipeManagerEditLogTest {
         // 1. Prepare test data - first create a pipe
         String pipeName = "test_drop_pipe";
         CreatePipeStmt createStmt = createPipeStmt(pipeName);
-        masterPipeManager.createPipe(createStmt);
+        masterPipeManager.createPipe(ctx, createStmt);
 
         PipeName pipeNameObj = new PipeName(PIPE_TEST_DB, pipeName);
         // Verify pipe exists
@@ -231,7 +306,18 @@ public class PipeManagerEditLogTest {
         DropPipeStmt dropStmt = (DropPipeStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx);
 
         // 3. Execute dropPipe operation (master side)
-        masterPipeManager.dropPipe(dropStmt);
+        FileListDeletes deletes = new FileListDeletes(List.of(pipeOpt.get()));
+        deletes.run(() -> {
+            RepoAccessor local = RepoAccessor.getInstance();
+            Assertions.assertSame(deletes.accessor, local);
+            CompletableFuture<RepoAccessor> otherThread = CompletableFuture.supplyAsync(RepoAccessor::getInstance);
+            Assertions.assertSame(deletes.original, otherThread.get(10, TimeUnit.SECONDS));
+            FileListRepo.PipeFileState state = FileListRepo.PipeFileState.LOADING;
+            Assertions.assertEquals(deletes.original.buildSqlStartLoad(List.of(), state, "label"),
+                    local.buildSqlStartLoad(List.of(), state, "label"));
+            masterPipeManager.dropPipe(dropStmt);
+        });
+        Assertions.assertEquals(List.of(pipeOpt.get().getPipeId().getId()), deletes.ids);
 
         // 4. Verify master state
         pipeOpt = masterPipeManager.mayGetPipe(pipeNameObj);
@@ -263,7 +349,7 @@ public class PipeManagerEditLogTest {
         String pipeName = "exception_drop_pipe";
         CreatePipeStmt createStmt = createPipeStmt(pipeName);
         PipeManager exceptionPipeManager = GlobalStateMgr.getCurrentState().getPipeManager();
-        exceptionPipeManager.createPipe(createStmt);
+        exceptionPipeManager.createPipe(ctx, createStmt);
 
         PipeName pipeNameObj = new PipeName(PIPE_TEST_DB, pipeName);
         // Verify pipe exists
@@ -278,15 +364,19 @@ public class PipeManagerEditLogTest {
         EditLog currentEditLog = GlobalStateMgr.getCurrentState().getEditLog();
         EditLog spyEditLog = spy(currentEditLog);
         doThrow(new RuntimeException("EditLog write failed"))
-            .when(spyEditLog).logPipeOp(any(PipeOpEntry.class), any());
+            .when(spyEditLog).logPipeOp(failedPipeOps.capture(), any());
 
         GlobalStateMgr.getCurrentState().setEditLog(spyEditLog);
 
         // 4. Execute dropPipe operation and expect exception
+        FileListDeletes deletes = new FileListDeletes(List.of(pipeOpt.get()));
         RuntimeException exception = Assertions.assertThrows(RuntimeException.class, () -> {
-            exceptionPipeManager.dropPipe(dropStmt);
+            deletes.run(() -> exceptionPipeManager.dropPipe(dropStmt));
         });
         Assertions.assertEquals("EditLog write failed", exception.getMessage());
+        Assertions.assertEquals(0, exception.getSuppressed().length);
+        Assertions.assertEquals(List.of(pipeOpt.get().getPipeId().getId()), deletes.ids);
+        deletes.assertFailedDrops(failedPipeOps.getAllValues());
 
         // 5. Verify leader memory state remains unchanged after exception
         pipeOpt = exceptionPipeManager.mayGetPipe(pipeNameObj);
@@ -300,8 +390,8 @@ public class PipeManagerEditLogTest {
         String pipeName2 = "test_drop_db_pipe2";
         CreatePipeStmt createStmt1 = createPipeStmt(pipeName1);
         CreatePipeStmt createStmt2 = createPipeStmt(pipeName2);
-        masterPipeManager.createPipe(createStmt1);
-        masterPipeManager.createPipe(createStmt2);
+        masterPipeManager.createPipe(ctx, createStmt1);
+        masterPipeManager.createPipe(ctx, createStmt2);
 
         // Verify pipes exist
         Optional<Pipe> pipeOpt1 = masterPipeManager.mayGetPipe(new PipeName(PIPE_TEST_DB, pipeName1));
@@ -311,7 +401,10 @@ public class PipeManagerEditLogTest {
 
         // 2. Execute dropPipesOfDb operation (master side)
         long dbId = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(PIPE_TEST_DB).getId();
-        masterPipeManager.dropPipesOfDb(PIPE_TEST_DB, dbId);
+        FileListDeletes deletes = new FileListDeletes(masterPipeManager.getAllPipesOfDb(dbId));
+        deletes.run(() -> masterPipeManager.dropPipesOfDb(PIPE_TEST_DB, dbId));
+        Assertions.assertTrue(deletes.ids.contains(pipeOpt1.get().getPipeId().getId()));
+        Assertions.assertTrue(deletes.ids.contains(pipeOpt2.get().getPipeId().getId()));
 
         // 3. Verify master state
         pipeOpt1 = masterPipeManager.mayGetPipe(new PipeName(PIPE_TEST_DB, pipeName1));
@@ -353,8 +446,8 @@ public class PipeManagerEditLogTest {
         CreatePipeStmt createStmt1 = createPipeStmt(pipeName1);
         CreatePipeStmt createStmt2 = createPipeStmt(pipeName2);
         PipeManager exceptionPipeManager = GlobalStateMgr.getCurrentState().getPipeManager();
-        exceptionPipeManager.createPipe(createStmt1);
-        exceptionPipeManager.createPipe(createStmt2);
+        exceptionPipeManager.createPipe(ctx, createStmt1);
+        exceptionPipeManager.createPipe(ctx, createStmt2);
 
         // Verify pipes exist
         Optional<Pipe> pipeOpt1 = exceptionPipeManager.mayGetPipe(new PipeName(PIPE_TEST_DB, pipeName1));
@@ -366,14 +459,17 @@ public class PipeManagerEditLogTest {
         EditLog currentEditLog = GlobalStateMgr.getCurrentState().getEditLog();
         EditLog spyEditLog = spy(currentEditLog);
         doThrow(new RuntimeException("EditLog write failed"))
-            .when(spyEditLog).logPipeOp(any(PipeOpEntry.class), any());
+            .when(spyEditLog).logPipeOp(failedPipeOps.capture(), any());
 
         GlobalStateMgr.getCurrentState().setEditLog(spyEditLog);
 
         // 3. Execute dropPipesOfDb operation
         // Note: dropPipesOfDb catches exceptions internally, so it won't throw
         long dbId = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(PIPE_TEST_DB).getId();
-        exceptionPipeManager.dropPipesOfDb(PIPE_TEST_DB, dbId);
+        FileListDeletes deletes = new FileListDeletes(exceptionPipeManager.getAllPipesOfDb(dbId));
+        deletes.run(() -> exceptionPipeManager.dropPipesOfDb(PIPE_TEST_DB, dbId));
+        Assertions.assertEquals(1, failedPipeOps.getAllValues().size());
+        deletes.assertFailedDrops(failedPipeOps.getAllValues());
 
         // 4. Verify leader memory state remains unchanged after exception
         // Since dropPipesOfDb catches exceptions, pipes should still exist
@@ -388,10 +484,11 @@ public class PipeManagerEditLogTest {
         // 1. Prepare test data - first create a pipe
         String pipeName = "test_alter_suspend_pipe";
         CreatePipeStmt createStmt = createPipeStmt(pipeName);
-        masterPipeManager.createPipe(createStmt);
+        masterPipeManager.createPipe(ctx, createStmt);
 
         PipeName pipeNameObj = new PipeName(PIPE_TEST_DB, pipeName);
         Pipe pipe = masterPipeManager.mayGetPipe(pipeNameObj).get();
+        expectedCleanupIds.add(pipe.getPipeId().getId());
         // Verify initial state
         Assertions.assertNotEquals(Pipe.State.SUSPEND, pipe.getState());
 
@@ -432,10 +529,11 @@ public class PipeManagerEditLogTest {
         String pipeName = "exception_alter_suspend_pipe";
         CreatePipeStmt createStmt = createPipeStmt(pipeName);
         PipeManager exceptionPipeManager = GlobalStateMgr.getCurrentState().getPipeManager();
-        exceptionPipeManager.createPipe(createStmt);
+        exceptionPipeManager.createPipe(ctx, createStmt);
 
         PipeName pipeNameObj = new PipeName(PIPE_TEST_DB, pipeName);
         Pipe pipe = exceptionPipeManager.mayGetPipe(pipeNameObj).get();
+        expectedCleanupIds.add(pipe.getPipeId().getId());
         // Verify initial state
         Pipe.State initialState = pipe.getState();
         Assertions.assertNotEquals(Pipe.State.SUSPEND, initialState);
@@ -468,7 +566,7 @@ public class PipeManagerEditLogTest {
         // 1. Prepare test data - first create and suspend a pipe
         String pipeName = "test_alter_resume_pipe";
         CreatePipeStmt createStmt = createPipeStmt(pipeName);
-        masterPipeManager.createPipe(createStmt);
+        masterPipeManager.createPipe(ctx, createStmt);
 
         PipeName pipeNameObj = new PipeName(PIPE_TEST_DB, pipeName);
         // Suspend first
@@ -477,6 +575,7 @@ public class PipeManagerEditLogTest {
         masterPipeManager.alterPipe(suspendStmt);
 
         Pipe pipe = masterPipeManager.mayGetPipe(pipeNameObj).get();
+        expectedCleanupIds.add(pipe.getPipeId().getId());
         Assertions.assertEquals(Pipe.State.SUSPEND, pipe.getState());
 
         // 2. Prepare AlterPipeStmt with Resume
@@ -521,7 +620,7 @@ public class PipeManagerEditLogTest {
         String pipeName = "exception_alter_resume_pipe";
         CreatePipeStmt createStmt = createPipeStmt(pipeName);
         PipeManager exceptionPipeManager = GlobalStateMgr.getCurrentState().getPipeManager();
-        exceptionPipeManager.createPipe(createStmt);
+        exceptionPipeManager.createPipe(ctx, createStmt);
 
         PipeName pipeNameObj = new PipeName(PIPE_TEST_DB, pipeName);
         // Suspend first
@@ -530,6 +629,7 @@ public class PipeManagerEditLogTest {
         exceptionPipeManager.alterPipe(suspendStmt);
 
         Pipe pipe = exceptionPipeManager.mayGetPipe(pipeNameObj).get();
+        expectedCleanupIds.add(pipe.getPipeId().getId());
         Assertions.assertEquals(Pipe.State.SUSPEND, pipe.getState());
 
         // 2. Prepare AlterPipeStmt with Resume
@@ -560,7 +660,7 @@ public class PipeManagerEditLogTest {
         // 1. Prepare test data - first create a pipe
         String pipeName = "test_alter_set_property_pipe";
         CreatePipeStmt createStmt = createPipeStmt(pipeName);
-        masterPipeManager.createPipe(createStmt);
+        masterPipeManager.createPipe(ctx, createStmt);
 
         PipeName pipeNameObj = new PipeName(PIPE_TEST_DB, pipeName);
         // 2. Prepare AlterPipeStmt with SetProperty - test all alterable properties
@@ -582,6 +682,7 @@ public class PipeManagerEditLogTest {
 
         // 4. Verify master state - check all modified properties
         Pipe pipe = masterPipeManager.mayGetPipe(pipeNameObj).get();
+        expectedCleanupIds.add(pipe.getPipeId().getId());
         Assertions.assertEquals(60, pipe.getPollIntervalSecond());
         Assertions.assertFalse(pipe.getPipeSource().getAutoIngest());
         Assertions.assertEquals(2L << 30, pipe.getPipeSource().getBatchSize()); // 2GB
@@ -631,10 +732,11 @@ public class PipeManagerEditLogTest {
         String pipeName = "exception_alter_set_property_pipe";
         CreatePipeStmt createStmt = createPipeStmt(pipeName);
         PipeManager exceptionPipeManager = GlobalStateMgr.getCurrentState().getPipeManager();
-        exceptionPipeManager.createPipe(createStmt);
+        exceptionPipeManager.createPipe(ctx, createStmt);
 
         PipeName pipeNameObj = new PipeName(PIPE_TEST_DB, pipeName);
         Pipe pipe = exceptionPipeManager.mayGetPipe(pipeNameObj).get();
+        expectedCleanupIds.add(pipe.getPipeId().getId());
 
         // 2. Prepare AlterPipeStmt with SetProperty
         String sql = "alter pipe " + pipeName + " set ('auto_ingest'='false')";

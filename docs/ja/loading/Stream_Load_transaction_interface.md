@@ -3,6 +3,7 @@ sidebar_position: 90
 displayed_sidebar: docs
 description: "Flink または Kafka からのデータロード用に Stream Load トランザクションインターフェース（2 フェーズコミット）で複数テーブルトランザクションを実装する方法。"
 keywords: ['Stream Load']
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Stream Load トランザクションインターフェースを使用したデータのロード
@@ -275,7 +276,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "FAILED",
-      "Message": "Transcation State Invalid"
+      "Message": "Transaction State Invalid"
   }
   ```
 
@@ -351,7 +352,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "FAILED",
-      "Message": "Transcation Not Exist"
+      "Message": "Transaction Not Exist"
   }
   ```
 
@@ -432,7 +433,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "OK",
-      "Message": "Transaction already commited",
+      "Message": "Transaction already committed",
   }
   ```
 
@@ -443,7 +444,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "FAILED",
-      "Message": "Transcation Not Exist"
+      "Message": "Transaction Not Exist"
   }
   ```
 
@@ -526,7 +527,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "FAILED",
-      "Message": "Transcation Not Exist"
+      "Message": "Transaction Not Exist"
   }
   ```
 

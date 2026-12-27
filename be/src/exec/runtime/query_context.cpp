@@ -135,20 +135,21 @@ void QueryContext::attach_to_runtime_state(RuntimeState* state) {
 }
 
 void QueryContext::cancel(const Status& status, bool cancelled_by_fe) {
-    _is_cancelled = true;
     if (cancelled_by_fe) {
         // only update when confirm cancelled from fe
         set_cancelled_by_fe();
     }
-    if (_cancelled_status.load() != nullptr) {
-        return;
-    }
-    Status* old_status = nullptr;
-    if (_cancelled_status.compare_exchange_strong(old_status, &_s_status)) {
-        _s_status = status;
-        if (!status.ok()) {
-            release_workgroup_token_once();
+    {
+        std::lock_guard lock(_cancel_mutex);
+        if (is_cancelled()) {
+            return;
         }
+        _cancel_status = status;
+        // A fragment that observes cancellation must see the first cancellation cause.
+        _is_cancelled.store(true, std::memory_order_release);
+    }
+    if (!status.ok()) {
+        release_workgroup_token_once();
     }
     _fragment_mgr->cancel(status);
 }
@@ -295,6 +296,7 @@ std::shared_ptr<QueryStatistics> QueryContext::intermediate_query_statistic(int6
     query_statistic->add_read_stats(_query_runtime_state.consume_delta_read_local_cnt(),
                                     _query_runtime_state.consume_delta_read_remote_cnt());
     _query_runtime_state.consume_delta_scan_stats(query_statistic.get());
+    _query_runtime_state.consume_delta_per_scan_stats(query_statistic.get());
     query_statistic->add_ai_statistics(_query_runtime_state.consume_delta_ai_statistics());
     for (const auto& [node_id, exec_stats] : _query_runtime_state.node_exec_stats()) {
         query_statistic->add_exec_stats_item(
@@ -316,6 +318,7 @@ std::shared_ptr<QueryStatistics> QueryContext::final_query_statistic() {
     res->add_transmitted_bytes(get_transmitted_bytes());
 
     _query_runtime_state.add_total_scan_stats(res.get());
+    _query_runtime_state.add_total_per_scan_stats(res.get());
     res->add_ai_statistics(_query_runtime_state.ai_statistics());
 
     for (const auto& [node_id, exec_stats] : _query_runtime_state.node_exec_stats()) {
@@ -338,6 +341,7 @@ std::shared_ptr<QueryStatistics> QueryContext::snapshot_query_statistic() {
     res->add_transmitted_bytes(get_transmitted_bytes());
 
     _query_runtime_state.add_total_scan_stats(res.get());
+    _query_runtime_state.add_total_per_scan_stats(res.get());
     res->add_ai_statistics(_query_runtime_state.ai_statistics());
 
     for (const auto& [node_id, exec_stats] : _query_runtime_state.node_exec_stats()) {

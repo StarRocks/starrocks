@@ -1,0 +1,20 @@
+-- name: test_array_fn_shared_columns
+CREATE TABLE t (
+a int not null,
+x array<json> null,
+arr array<int> not null
+) ENGINE=OLAP
+DUPLICATE KEY(`a`)
+DISTRIBUTED BY HASH(`a`) BUCKETS 1
+PROPERTIES (
+"replication_num" = "1"
+);
+
+insert into t select g, if(g % 5 = 0, null, [parse_json(cast(g as varchar)), parse_json(cast(g as varchar))]), array_repeat(g, g % 4) from table(generate_series(1, 30000)) s(g);
+
+select a, x, d from (select a, x, array_distinct(x) d from t) s where a <= 60 and (a + coalesce(cast(array_contains(d, parse_json('"1"')) as int), 0)) % 3 = 1 order by a;
+select a, x, c from (select a, x, arrays_overlap(x, [parse_json('"1"')]) c from t) s where a <= 60 and (a + coalesce(cast(c as int), 0)) % 3 = 1 order by a;
+select a, x, c from (select a, x, array_contains_all(x, [parse_json('"1"')]) c from t) s where a <= 60 and (a + coalesce(cast(c as int), 0)) % 3 = 1 order by a;
+select a, arr, s from (select a, arr, array_sortby(arr, cast(null as array<int>)) s from t) x where a <= 60 and (coalesce(array_sum(s), 0) + a) % 3 = 0 order by a;
+select a, array_top_n(arr, if(a % 3 = 0, null, 1)) from t where a <= 12 order by a;
+select a, array_top_n([3, 1, 2], if(a % 3 = 0, null, 2)) from t where a <= 6 order by a;

@@ -1,13 +1,7 @@
 -- name: testDeltaLakeCollectStats
-create external catalog delta_test_${uuid0} PROPERTIES (
-    "type"="deltalake",
-    "hive.metastore.uris"="${deltalake_catalog_hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}",
-    "enable_get_stats_from_external_metadata"="true"
-);
+function: create_catalog("delta_test_${uuid0}", {"type": "deltalake", "hive.metastore.uris": "${deltalake_catalog_hive_metastore_uris}", "enable_get_stats_from_external_metadata": "true"})
 -- result:
+None
 -- !result
 set time_zone="Asia/Shanghai";
 -- result:

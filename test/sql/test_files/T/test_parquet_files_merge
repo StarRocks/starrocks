@@ -3,70 +3,54 @@
 create database db_${uuid0};
 use db_${uuid0};
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_files/parquet_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} > /dev/null
 
-shell: ossutil64 cp --force ./sql/test_files/parquet_format/basic_type.parquet oss://${oss_bucket}/test_files/parquet_format/${uuid0}/ | grep -Pv "(average|elapsed)"
-shell: ossutil64 cp --force ./sql/test_files/parquet_format/basic_type_k2k5k7.parquet oss://${oss_bucket}/test_files/parquet_format/${uuid0}/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type_k2k5k7.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
 
 desc files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/basic_type.parquet",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/basic_type.parquet",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 desc files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/basic_type_k2k5k7.parquet",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/basic_type_k2k5k7.parquet",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/basic_type.parquet",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/basic_type.parquet",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/basic_type_k2k5k7.parquet",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/basic_type_k2k5k7.parquet",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
     "fill_mismatch_column_with" = "null",
     "auto_detect_sample_files" = "2",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 select k2, k5, k7 from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
     "fill_mismatch_column_with" = "null",
     "auto_detect_sample_files" = "2",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 select k1, k3, k8 from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
     "fill_mismatch_column_with" = "null",
     "auto_detect_sample_files" = "2",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 
 -- column mismatch
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
     "fill_mismatch_column_with" = "none",
     "auto_detect_sample_files" = "2",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/parquet_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

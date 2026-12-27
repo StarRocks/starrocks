@@ -28,6 +28,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet_manager.h"
 #include "storage/tablet_schema.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -72,13 +73,13 @@ protected:
         TColumn c0;
         c0.column_name = "c0";
         c0.__set_is_key(true);
-        c0.column_type.type = TPrimitiveType::INT;
+        c0.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(c0);
 
         TColumn c1;
         c1.column_name = "c1";
         c1.__set_is_key(false);
-        c1.column_type.type = TPrimitiveType::INT;
+        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(c1);
 
         auto st = StorageEngine::instance()->create_tablet(request);
@@ -165,8 +166,9 @@ TEST_F(LoadChannelMgrTest, async_open_success) {
     PTabletWriterOpenRequest request = create_open_request(load_id, rand());
     PTabletWriterOpenResult result;
     _load_channel_mgr->open(&cntl, request, &result, &closure);
-    ASSERT_TRUE(Awaitility().timeout(60000).until(
-            [&] { return _load_channel_mgr->async_rpc_pool()->total_executed_tasks() == 1; }));
+    ASSERT_TRUE(Awaitility().timeout(60 * 1000 * 1000).until([&] {
+        return _load_channel_mgr->async_rpc_pool()->total_executed_tasks() == 1;
+    }));
     ASSERT_TRUE(closure.has_run());
     ASSERT_TRUE(result.status().status_code() == TStatusCode::OK);
     auto load_channel = _load_channel_mgr->TEST_get_load_channel(UniqueId(load_id));

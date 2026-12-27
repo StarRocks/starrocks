@@ -19,13 +19,16 @@
 
 #include <limits>
 #include <map>
+#include <numeric>
 #include <random>
+#include <set>
 #include <tuple>
 
 #include "base/string/string_util.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
 #include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
@@ -43,15 +46,21 @@
 #include "storage/chunk_helper.h"
 #include "storage/lake/compaction_task.h"
 #include "storage/lake/delta_writer.h"
+#include "storage/lake/filenames.h"
 #include "storage/lake/fixed_location_provider.h"
 #include "storage/lake/join_path.h"
+#include "storage/lake/location_provider.h"
 #include "storage/lake/pk_tablet_unsort_sst_writer.h"
 #include "storage/lake/pk_tablet_writer.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reader.h"
+#include "storage/lake/transactions.h"
 #include "storage/lake/txn_log.h"
+#include "storage/lake/vacuum_full.h"
+#include "storage/lake/vacuum_test_util.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_options.h"
+#include "storage/storage_engine.h"
 #include "storage/storage_env.h"
 #include "storage/tablet_schema.h"
 #include "test_util.h"
@@ -155,6 +164,31 @@ protected:
         return chunk->num_rows();
     }
 
+    // Writes three 100-row chunks of distinct keys in `txn_id`. The caller turns on enable_load_spill and sets a 1-byte
+    // write_buffer_size and pk_index_eager_build_threshold_bytes, so every chunk spills and the spill merge in
+    // finish() builds the persistent index sstables: a load builds them only on that path.
+    std::unique_ptr<DeltaWriter> write_spilled_load(int64_t tablet_id, int64_t txn_id) {
+        std::vector<uint32_t> indexes(100);
+        for (uint32_t i = 0; i < indexes.size(); i++) {
+            indexes[i] = i;
+        }
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        CHECK_OK(delta_writer->open());
+        for (int i = 0; i < 3; i++) {
+            auto chunk = generate_data(indexes.size(), i * indexes.size());
+            CHECK_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
+        }
+        return delta_writer;
+    }
+
     constexpr static const char* const kTestDirectory = "test_pk_tablet_sst_writer";
 
     std::shared_ptr<TabletMetadata> _tablet_metadata;
@@ -169,7 +203,7 @@ TEST_F(PkTabletSSTWriterTest, test_pk_tablet_sst_writer_basic_operations) {
     const int64_t tablet_id = 12345;
 
     // Create PkTabletSSTWriter
-    auto pk_sst_writer = std::make_unique<PkTabletSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto pk_sst_writer = std::make_unique<PkTabletSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
 
     // Test reset_sst_writer
     auto location_provider = std::make_shared<FixedLocationProvider>(kTestDirectory);
@@ -199,7 +233,7 @@ TEST_F(PkTabletSSTWriterTest, test_pk_tablet_sst_writer_basic_operations) {
 TEST_F(PkTabletSSTWriterTest, test_pk_tablet_sst_writer_multiple_chunks) {
     const int64_t tablet_id = 67890;
 
-    auto pk_sst_writer = std::make_unique<PkTabletSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto pk_sst_writer = std::make_unique<PkTabletSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
 
     // Reset writer
     auto location_provider = std::make_shared<FixedLocationProvider>(kTestDirectory);
@@ -226,7 +260,7 @@ TEST_F(PkTabletSSTWriterTest, test_pk_tablet_sst_writer_multiple_chunks) {
 TEST_F(PkTabletSSTWriterTest, test_pk_tablet_sst_writer_error_handling) {
     const int64_t tablet_id = 11111;
 
-    auto pk_sst_writer = std::make_unique<PkTabletSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto pk_sst_writer = std::make_unique<PkTabletSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
 
     // Test append_sst_record before reset - should fail
     auto chunk = generate_data(10);
@@ -249,7 +283,7 @@ TEST_F(PkTabletSSTWriterTest, test_pk_tablet_sst_writer_error_handling) {
 TEST_F(PkTabletSSTWriterTest, test_pk_tablet_sst_writer_empty_chunk) {
     const int64_t tablet_id = 22222;
 
-    auto pk_sst_writer = std::make_unique<PkTabletSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto pk_sst_writer = std::make_unique<PkTabletSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
 
     // Reset writer
     auto location_provider = std::make_shared<FixedLocationProvider>(kTestDirectory);
@@ -273,7 +307,7 @@ TEST_F(PkTabletSSTWriterTest, test_pk_tablet_sst_writer_empty_chunk) {
 TEST_F(PkTabletSSTWriterTest, test_pk_tablet_sst_writer_reuse) {
     const int64_t tablet_id = 33333;
 
-    auto pk_sst_writer = std::make_unique<PkTabletSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto pk_sst_writer = std::make_unique<PkTabletSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
 
     // First use
     auto location_provider = std::make_shared<FixedLocationProvider>(kTestDirectory);
@@ -334,7 +368,7 @@ TEST_F(PkTabletSSTWriterTest, test_publish_multi_segments_with_sst) {
         EXPECT_EQ(txn_log->op_write().ssts_size(), 1);
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
     }
     // Compaction
@@ -351,6 +385,147 @@ TEST_F(PkTabletSSTWriterTest, test_publish_multi_segments_with_sst) {
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
         version++;
     }
+}
+
+// A load that wrote its txn log and was then aborted with cleanup (some other tablet had already committed):
+// abort_txn must delete the persistent index sstables the load built, not only its segments.
+TEST_F(PkTabletSSTWriterTest, test_abort_txn_deletes_eager_built_sst) {
+    ConfigResetGuard<bool> guard0(&config::enable_load_spill, true);
+    ConfigResetGuard<int64_t> guard1(&config::write_buffer_size, 1);
+    ConfigResetGuard<int64_t> guard2(&config::pk_index_eager_build_threshold_bytes, 1);
+    const int64_t tablet_id = _tablet_metadata->id();
+    const int64_t txn_id = next_id();
+    auto delta_writer = write_spilled_load(tablet_id, txn_id);
+    ASSERT_OK(delta_writer->finish_with_txnlog());
+    delta_writer->close();
+
+    ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+    ASSERT_GT(txn_log->op_write().ssts_size(), 0);
+    for (const auto& sst : txn_log->op_write().ssts()) {
+        EXPECT_EQ(txn_id, extract_txn_id_prefix(sst.name()).value_or(0)) << sst.name();
+        ASSERT_TRUE(fs::path_exist(_tablet_mgr->sst_location(tablet_id, sst.name())));
+    }
+
+    TxnInfoPB txn_info;
+    txn_info.set_txn_id(txn_id);
+    txn_info.set_combined_txn_log(false);
+    abort_txn(_tablet_mgr.get(), tablet_id, std::span<const TxnInfoPB>(&txn_info, 1));
+    StorageEngine::instance()->wait_storage_cleanup_tasks();
+
+    for (const auto& sst : txn_log->op_write().ssts()) {
+        EXPECT_FALSE(fs::path_exist(_tablet_mgr->sst_location(tablet_id, sst.name()))) << sst.name();
+    }
+    for (const auto& segment : txn_log->op_write().rowset().segment_metas()) {
+        EXPECT_FALSE(fs::path_exist(_tablet_mgr->segment_location(tablet_id, segment.filename())));
+    }
+}
+
+// A load whose writers finished but whose txn log was never persisted (the load was cancelled before the sender
+// wrote it) leaves its sstables with nothing that references them, and abort_txn has no txn log to clean up from.
+// The sstables carry the load's txn id, so full vacuum keeps them while the transaction may still be active and
+// reclaims them once it has finished. An sstable the persistent index built for itself carries no txn id and is
+// never deleted by full vacuum.
+TEST_F(PkTabletSSTWriterTest, test_full_vacuum_reclaims_sst_of_cancelled_load) {
+    ConfigResetGuard<bool> guard0(&config::enable_load_spill, true);
+    ConfigResetGuard<int64_t> guard1(&config::write_buffer_size, 1);
+    ConfigResetGuard<int64_t> guard2(&config::pk_index_eager_build_threshold_bytes, 1);
+    const int64_t tablet_id = _tablet_metadata->id();
+    const int64_t txn_id = next_id();
+    auto delta_writer = write_spilled_load(tablet_id, txn_id);
+    ASSIGN_OR_ABORT(auto txn_log, delta_writer->finish_with_txnlog(kDontWriteTxnLog));
+    delta_writer->close();
+    ASSERT_FALSE(fs::path_exist(_tablet_mgr->txn_log_location(tablet_id, txn_id)));
+    ASSERT_GT(txn_log->op_write().ssts_size(), 0);
+
+    const auto index_sst_path = _tablet_mgr->sst_location(tablet_id, gen_sst_filename());
+    {
+        ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(index_sst_path));
+        ASSERT_OK(wf->append("index sstable"));
+        ASSERT_OK(wf->close());
+    }
+
+    // Only transaction IDs should distinguish active, abandoned and index-owned files.
+    ASSERT_NO_FATAL_FAILURE(set_vacuum_test_file_mtime(index_sst_path));
+    for (const auto& sst : txn_log->op_write().ssts()) {
+        ASSERT_NO_FATAL_FAILURE(set_vacuum_test_file_mtime(_tablet_mgr->sst_location(tablet_id, sst.name())));
+    }
+    for (const auto& segment : txn_log->op_write().rowset().segment_metas()) {
+        ASSERT_NO_FATAL_FAILURE(
+                set_vacuum_test_file_mtime(_tablet_mgr->segment_location(tablet_id, segment.filename())));
+    }
+
+    auto full_vacuum = [&](int64_t min_active_txn_id) {
+        VacuumFullRequest request;
+        request.set_partition_id(_partition_id);
+        request.set_tablet_id(tablet_id);
+        request.set_min_active_txn_id(min_active_txn_id);
+        request.set_grace_timestamp(0);
+        request.set_min_check_version(0);
+        request.set_max_check_version(0);
+        VacuumFullResponse response;
+        vacuum_full(_tablet_mgr.get(), request, &response);
+        ASSERT_EQ(0, response.status().status_code()) << response.status().DebugString();
+    };
+
+    // The transaction may still be active: keep its sstables.
+    full_vacuum(txn_id);
+    for (const auto& sst : txn_log->op_write().ssts()) {
+        EXPECT_TRUE(fs::path_exist(_tablet_mgr->sst_location(tablet_id, sst.name()))) << sst.name();
+    }
+
+    // The transaction has finished: its unreferenced sstables and segments are orphans.
+    full_vacuum(txn_id + 1);
+    for (const auto& sst : txn_log->op_write().ssts()) {
+        EXPECT_FALSE(fs::path_exist(_tablet_mgr->sst_location(tablet_id, sst.name()))) << sst.name();
+    }
+    for (const auto& segment : txn_log->op_write().rowset().segment_metas()) {
+        EXPECT_FALSE(fs::path_exist(_tablet_mgr->segment_location(tablet_id, segment.filename())));
+    }
+    EXPECT_TRUE(fs::path_exist(index_sst_path));
+}
+
+// A load that spilled is cancelled (KILL QUERY) while its spilled blocks are being merged. The merge does not observe
+// the cancel and still writes the load's segments and sstables. finish() must then fail instead of marking the tablet
+// writer finished, so close() deletes those files: FE aborts such a load without cleanup (no tablet has committed)
+// and the txn log that would name them is never persisted.
+TEST_F(PkTabletSSTWriterTest, test_cancel_during_spill_merge_deletes_sst) {
+    ConfigResetGuard<bool> guard0(&config::enable_load_spill, true);
+    ConfigResetGuard<int64_t> guard1(&config::write_buffer_size, 1);
+    ConfigResetGuard<int64_t> guard2(&config::pk_index_eager_build_threshold_bytes, 1);
+    const int64_t tablet_id = _tablet_metadata->id();
+    const int64_t txn_id = next_id();
+    auto delta_writer = write_spilled_load(tablet_id, txn_id);
+
+    SyncPoint::GetInstance()->SetCallBack("SpillMemTableSink::merge_blocks_to_segments", [&](void*) {
+        delta_writer->cancel(Status::Cancelled("cancelled while merging spilled blocks"));
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("SpillMemTableSink::merge_blocks_to_segments");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    auto res = delta_writer->finish_with_txnlog();
+    ASSERT_TRUE(res.status().is_cancelled()) << res.status();
+
+    // The load's files this txn wrote to the data directory.
+    auto list_txn_files = [&]() {
+        std::vector<std::string> names;
+        auto data_dir = join_path(_tablet_mgr->tablet_root_location(tablet_id), kSegmentDirectoryName);
+        CHECK_OK(_fs->iterate_dir(data_dir, [&](std::string_view name) {
+            if (extract_txn_id_prefix(name).value_or(0) == txn_id) {
+                names.emplace_back(name);
+            }
+            return true;
+        }));
+        return names;
+    };
+    auto written = list_txn_files();
+    ASSERT_TRUE(std::any_of(written.begin(), written.end(), [](const auto& name) { return is_sst(name); }));
+
+    delta_writer->close();
+    StorageEngine::instance()->wait_storage_cleanup_tasks();
+    EXPECT_TRUE(list_txn_files().empty());
+    EXPECT_FALSE(fs::path_exist(_tablet_mgr->txn_log_location(tablet_id, txn_id)));
 }
 
 TEST_F(PkTabletSSTWriterTest, test_parallel_execution_data_import) {
@@ -390,7 +565,7 @@ TEST_F(PkTabletSSTWriterTest, test_parallel_execution_data_import) {
     EXPECT_GT(txn_log->op_write().ssts_size(), 0);
 
     ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-    EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+    EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
 
     // Verify the imported data by reading rows
     int64_t expected_rows = 300; // chunk0(100) + chunk1(100) + chunk2(100)
@@ -695,7 +870,7 @@ TEST_F(PkTabletSSTWriterTest, test_publish_with_parallel_index_get) {
         EXPECT_EQ(txn_log->op_write().ssts_size(), 1);
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
     }
     // Compaction
@@ -766,7 +941,7 @@ TEST_F(PkTabletSSTWriterTest, test_publish_early_sst_compact) {
         // Publish version - this is where early_sst_compact should be triggered
         // when the number of filesets exceeds pk_index_early_sst_compaction_threshold
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
     }
 
@@ -904,7 +1079,7 @@ TEST_P(PkTabletSSTWriterBigintKeyTest, test_try_enable_pk_index_eager_build_sing
 TEST_P(PkTabletSSTWriterBigintKeyTest, test_sst_build_single_bigint_pk_ascending_data) {
     auto tablet_id = _tablet_metadata->id();
 
-    auto pk_sst_writer = std::make_unique<PkTabletSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto pk_sst_writer = std::make_unique<PkTabletSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
     auto location_provider = std::make_shared<FixedLocationProvider>(kTestDirectory);
     ASSERT_OK(pk_sst_writer->reset_sst_writer(location_provider, _fs));
 
@@ -1021,7 +1196,7 @@ TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_memory_usage) {
     const int64_t tablet_id = _tablet_metadata->id();
     ConfigResetGuard<int64_t> max_mem_guard(&config::l0_max_mem_usage, std::numeric_limits<int64_t>::max());
     auto lp = std::make_shared<FixedLocationProvider>(kTestDirectory);
-    auto w = std::make_unique<TestPkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto w = std::make_unique<TestPkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
     ASSERT_OK(w->reset_sst_writer(lp, _fs));
 
     std::vector<std::pair<std::string, int>> rows;
@@ -1073,7 +1248,8 @@ TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_memory_usage) {
 
     // The exact map footprint is also the spill boundary: reaching it must clear the in-memory map.
     config::l0_max_mem_usage = static_cast<int64_t>(expected_map_usage);
-    auto spill_writer = std::make_unique<TestPkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto spill_writer =
+            std::make_unique<TestPkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
     ASSERT_OK(spill_writer->reset_sst_writer(lp, _fs));
     ASSERT_OK(spill_writer->append_sst_record(chunk, &order));
     EXPECT_LT(spill_writer->memory_usage(), expected_map_usage);
@@ -1115,7 +1291,8 @@ TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_memory_usage_across_spills)
     size_t one_round_usage = 0;
     {
         ConfigResetGuard<int64_t> no_spill_guard(&config::l0_max_mem_usage, std::numeric_limits<int64_t>::max());
-        auto probe = std::make_unique<TestPkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+        auto probe =
+                std::make_unique<TestPkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
         ASSERT_OK(probe->reset_sst_writer(lp, _fs));
         empty_usage = probe->memory_usage();
         auto chunk = round_chunk(0);
@@ -1128,7 +1305,7 @@ TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_memory_usage_across_spills)
 
     // One round now reaches the bound exactly, so every round fills the map and spills it.
     ConfigResetGuard<int64_t> spill_guard(&config::l0_max_mem_usage, static_cast<int64_t>(one_round_usage));
-    auto w = std::make_unique<TestPkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto w = std::make_unique<TestPkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
     ASSERT_OK(w->reset_sst_writer(lp, _fs));
     for (int round = 0; round < kRounds; ++round) {
         auto chunk = round_chunk(round);
@@ -1145,7 +1322,7 @@ TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_memory_usage_across_spills)
 
 TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_basic_no_dup) {
     const int64_t tablet_id = _tablet_metadata->id();
-    auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
     auto lp = std::make_shared<FixedLocationProvider>(kTestDirectory);
     ASSERT_OK(w->reset_sst_writer(lp, _fs));
 
@@ -1166,7 +1343,7 @@ TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_basic_no_dup) {
 
 TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_requires_order) {
     const int64_t tablet_id = _tablet_metadata->id();
-    auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
     auto lp = std::make_shared<FixedLocationProvider>(kTestDirectory);
     ASSERT_OK(w->reset_sst_writer(lp, _fs));
 
@@ -1186,7 +1363,7 @@ TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_dedup_last_flushed_wins) {
     // and the loser's rowid is recorded for the delete vector.
     // Case A: row 1 has the larger order -> loser is rowid 0.
     {
-        auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+        auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
         ASSERT_OK(w->reset_sst_writer(lp, _fs));
         auto chunk = make_kv_chunk(_schema, {{"dup_key", 10}, {"dup_key", 20}});
         std::vector<uint64_t> order = {(static_cast<uint64_t>(1) << 32) | 0, (static_cast<uint64_t>(2) << 32) | 1};
@@ -1198,7 +1375,7 @@ TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_dedup_last_flushed_wins) {
     }
     // Case B: row 0 has the larger order -> loser is rowid 1.
     {
-        auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+        auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
         ASSERT_OK(w->reset_sst_writer(lp, _fs));
         auto chunk = make_kv_chunk(_schema, {{"dup_key", 10}, {"dup_key", 20}});
         std::vector<uint64_t> order = {(static_cast<uint64_t>(2) << 32) | 0, (static_cast<uint64_t>(1) << 32) | 1};
@@ -1216,7 +1393,7 @@ TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_overflow_merge_dedup) {
     // split across two intermediate SSTs and must be resolved by the finish-time k-way merge.
     ConfigResetGuard<int64_t> guard(&config::l0_max_mem_usage, 1);
     auto lp = std::make_shared<FixedLocationProvider>(kTestDirectory);
-    auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
     ASSERT_OK(w->reset_sst_writer(lp, _fs));
 
     // append 1: key "A" at segment rowid 0, slot_idx 1 -> spilled to intermediate SST #1.
@@ -1245,7 +1422,7 @@ TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_overflow_merge_dedup) {
 TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_op_aware_reconcile) {
     const int64_t tablet_id = _tablet_metadata->id();
     auto lp = std::make_shared<FixedLocationProvider>(kTestDirectory);
-    auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
     ASSERT_OK(w->reset_sst_writer(lp, _fs));
     auto order = [](uint32_t slot, uint32_t rowid) { return (static_cast<uint64_t>(slot) << 32) | rowid; };
 
@@ -1289,7 +1466,7 @@ TEST_F(PkTabletSSTWriterTest, test_unsort_sst_writer_overflow_merge_delete_wins)
     const int64_t tablet_id = _tablet_metadata->id();
     ConfigResetGuard<int64_t> guard(&config::l0_max_mem_usage, 1);
     auto lp = std::make_shared<FixedLocationProvider>(kTestDirectory);
-    auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id);
+    auto w = std::make_unique<PkTabletUnsortSSTWriter>(_tablet_schema, _tablet_mgr.get(), tablet_id, next_id());
     ASSERT_OK(w->reset_sst_writer(lp, _fs));
     auto order = [](uint32_t slot, uint32_t rowid) { return (static_cast<uint64_t>(slot) << 32) | rowid; };
 
@@ -1574,9 +1751,9 @@ TEST_F(PkTabletUnsortWriterE2ETest, test_load_spill_op_aware_delete) {
     auto key_of = [](int64_t pk) { return fmt::format("key_{:10d}", pk); };
 
     std::vector<SlotDescriptor> op_slots;
-    op_slots.emplace_back(0, "c0", TypeDescriptor{LogicalType::TYPE_VARCHAR});
-    op_slots.emplace_back(1, "c1", TypeDescriptor{LogicalType::TYPE_INT});
-    op_slots.emplace_back(2, "__op", TypeDescriptor{LogicalType::TYPE_TINYINT});
+    op_slots.emplace_back(0, "c0", TYPE_VARCHAR_DESC);
+    op_slots.emplace_back(1, "c1", TYPE_INT_DESC);
+    op_slots.emplace_back(2, "__op", TYPE_TINYINT_DESC);
     std::vector<SlotDescriptor*> op_slot_ptrs{&op_slots[0], &op_slots[1], &op_slots[2]};
 
     // rows: (pk, sort_key, op). The chunk carries c0, c1 and the trailing __op column.
@@ -1781,6 +1958,265 @@ TEST_F(PkTabletUnsortWriterE2ETest, test_horizontal_compaction_orderby_eager_sst
     ASSERT_OK(publish_single_version(tablet_id, version + 1, reupsert_txn_id).status());
     version++;
     EXPECT_EQ(300, read_rows(tablet_id, version));
+}
+
+// A primary key table whose value column is AUTO_INCREMENT:
+//   CREATE TABLE t (c0 VARCHAR(20), c1 BIGINT AUTO_INCREMENT) PRIMARY KEY(c0)
+// A load that leaves out c1 has the writer fill the id of every new key, and publishes as an auto-increment partial
+// update. The VARCHAR key lets a load build its index sstables while writing.
+class PkTabletSSTAutoIncrementTest : public TestBase {
+public:
+    PkTabletSSTAutoIncrementTest() : TestBase(kTestDirectory) {
+        _tablet_metadata = generate_tablet_metadata(PRIMARY_KEYS);
+        auto* c1 = _tablet_metadata->mutable_schema()->mutable_column(1);
+        c1->set_type("BIGINT");
+        c1->set_is_auto_increment(true);
+        _tablet_schema = TabletSchema::create(_tablet_metadata->schema());
+        _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+    }
+
+protected:
+    void SetUp() override {
+        clear_and_init_test_dir();
+        StorageEnv::GetInstance()->parallel_compact_mgr()->TEST_set_tablet_mgr(_tablet_mgr.get());
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    }
+
+    void TearDown() override { remove_test_dir_ignore_error(); }
+
+    static std::string key(int64_t i) { return fmt::format("key_{:10d}", i); }
+
+    // Hands out ids from |first_id| on, in place of the interval a load asks FE for.
+    void start_auto_increment_ids_at(int64_t first_id) {
+        _next_first_id = first_id;
+        SyncPoint::GetInstance()->SetCallBack("StorageEngine::get_next_increment_id_interval.1", [this](void* arg) {
+            auto& meta = *static_cast<std::shared_ptr<AutoIncrementMeta>*>(arg);
+            if (_next_first_id >= 0) {
+                meta->min = _next_first_id;
+                meta->max = _next_first_id + 1000000;
+                _next_first_id = -1;
+            }
+        });
+        SyncPoint::GetInstance()->EnableProcessing();
+    }
+
+    // Loads |num_chunks| chunks of kRowsPerChunk keys, from key |start| on, without c1. With load spill on and a
+    // 1-byte write_buffer_size and pk_index_eager_build_threshold_bytes, every chunk spills and the spill merge
+    // builds the index sstables; a load of one chunk is written as a plain segment.
+    void load_without_auto_increment_column(int64_t txn_id, int64_t start, int num_chunks) {
+        std::vector<uint32_t> indexes(kRowsPerChunk);
+        std::iota(indexes.begin(), indexes.end(), 0);
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(_tablet_metadata->id())
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_miss_auto_increment_column(true)
+                                                   .set_table_id(_table_id)
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        for (int i = 0; i < num_chunks; i++) {
+            auto c0 = BinaryColumn::create();
+            for (int64_t row = 0; row < kRowsPerChunk; row++) {
+                c0->append(key(start + i * kRowsPerChunk + row));
+            }
+            auto c1 = Int64Column::create();
+            c1->append_default(kRowsPerChunk);
+            Chunk chunk({std::move(c0), std::move(c1)}, _schema);
+            ASSERT_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
+        }
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+    }
+
+    // The table at |version| as c0 -> c1. |num_rows| counts the rows read, which the map would hide duplicates of.
+    std::map<std::string, int64_t> read_ids(int64_t version, int64_t* num_rows) {
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_metadata->id(), version));
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), metadata, *_schema);
+        CHECK_OK(reader->prepare());
+        CHECK_OK(reader->open(TabletReaderParams()));
+        std::map<std::string, int64_t> ids;
+        *num_rows = 0;
+        while (true) {
+            auto chunk = ChunkFactory::new_chunk(*_schema, 128);
+            auto st = reader->get_next(chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            *num_rows += chunk->num_rows();
+            auto cols = chunk->columns();
+            for (size_t i = 0; i < chunk->num_rows(); i++) {
+                ids[cols[0]->get(i).get_slice().to_string()] = cols[1]->get(i).get_int64();
+            }
+        }
+        return ids;
+    }
+
+    constexpr static const char* const kTestDirectory = "test_pk_tablet_sst_auto_increment";
+    constexpr static int64_t kRowsPerChunk = 100;
+
+    std::shared_ptr<TabletMetadata> _tablet_metadata;
+    std::shared_ptr<TabletSchema> _tablet_schema;
+    std::shared_ptr<Schema> _schema;
+    int64_t _partition_id = 456;
+    int64_t _table_id = next_id();
+    int64_t _next_first_id = -1;
+    RuntimeProfile _dummy_runtime_profile{"dummy"};
+};
+
+// A bulk load that leaves out the auto-increment column, published while the index memtable holds rows: here the
+// rows of an earlier small load, which a cold index replays into its memtable, as every retry of a failed publish
+// does. Publish used to erase the load's 0-id keys (none here) before ingesting its sstable, and the erase moved the
+// memtable's max_rss_rowid to rssid<<32|UINT32_MAX even with no key to erase. ingest_sst flushed that memtable first,
+// so the flushed sstable came ahead of the ingested one at rssid<<32|(UINT32_MAX-1), and commit failed with
+// "sstables are not ordered", again on every retry.
+TEST_F(PkTabletSSTAutoIncrementTest, test_publish_prebuilt_sst_over_rows_in_memtable) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    start_auto_increment_ids_at(1);
+    // A load of one chunk is a plain segment, whose rows the index keeps in its memtable.
+    const int64_t small_txn_id = next_id();
+    load_without_auto_increment_column(small_txn_id, 0, 1);
+    ASSERT_OK(publish_single_version(tablet_id, 2, small_txn_id).status());
+
+    const int64_t bulk_txn_id = next_id();
+    {
+        ConfigResetGuard<bool> guard0(&config::enable_load_spill, true);
+        ConfigResetGuard<int64_t> guard1(&config::write_buffer_size, 1);
+        ConfigResetGuard<int64_t> guard2(&config::pk_index_eager_build_threshold_bytes, 1);
+        load_without_auto_increment_column(bulk_txn_id, kRowsPerChunk, 3);
+    }
+    ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, bulk_txn_id));
+    ASSERT_GT(txn_log->op_write().ssts_size(), 0);
+    ASSERT_TRUE(txn_log->op_write().txn_meta().has_auto_increment_partial_update_column_id());
+
+    _primary_key_mgr->unload_primary_index(tablet_id);
+    ASSERT_OK(publish_single_version(tablet_id, 3, bulk_txn_id).status());
+
+    int64_t num_rows = 0;
+    auto ids = read_ids(3, &num_rows);
+    ASSERT_EQ(4 * kRowsPerChunk, num_rows);
+    ASSERT_EQ(static_cast<size_t>(4 * kRowsPerChunk), ids.size());
+    std::set<int64_t> distinct_ids;
+    for (const auto& [k, id] : ids) {
+        EXPECT_GT(id, 0) << k;
+        distinct_ids.insert(id);
+    }
+    EXPECT_EQ(ids.size(), distinct_ids.size());
+    // The small load was one memtable, filled in key order.
+    for (int64_t i = 0; i < kRowsPerChunk; i++) {
+        EXPECT_EQ(i + 1, ids[key(i)]) << key(i);
+    }
+
+    // Load keys of both loads again and publish on a cold index: each replaces its row and keeps its id.
+    const int64_t again_txn_id = next_id();
+    load_without_auto_increment_column(again_txn_id, kRowsPerChunk / 2, 1);
+    _primary_key_mgr->unload_primary_index(tablet_id);
+    ASSERT_OK(publish_single_version(tablet_id, 4, again_txn_id).status());
+    int64_t num_rows_again = 0;
+    EXPECT_EQ(ids, read_ids(4, &num_rows_again));
+    EXPECT_EQ(num_rows, num_rows_again);
+}
+
+// The auto-increment fill gives a new key the id 0 only when its row conflicts with a delete, and publish erases such
+// a key. With prebuilt sstables the erase ran before the segment's sstable was in the index, so it found no row to
+// delete, and it used the rssid of the last segment, so its tombstone outranked the sstables of the later segments.
+// Here every chunk is merged into a segment and an sstable of its own, and the first key of the first chunk gets the
+// id 0.
+TEST_F(PkTabletSSTAutoIncrementTest, test_publish_prebuilt_ssts_erases_zero_id_key) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    start_auto_increment_ids_at(0);
+    const int64_t txn_id = next_id();
+    {
+        ConfigResetGuard<bool> guard0(&config::enable_load_spill, true);
+        ConfigResetGuard<bool> guard1(&config::enable_load_spill_parallel_merge, false);
+        ConfigResetGuard<int64_t> guard2(&config::load_spill_max_merge_bytes, 1);
+        ConfigResetGuard<int64_t> guard3(&config::write_buffer_size, 1);
+        ConfigResetGuard<int64_t> guard4(&config::pk_index_eager_build_threshold_bytes, 1);
+        load_without_auto_increment_column(txn_id, 0, 3);
+    }
+    ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+    const auto& op_write = txn_log->op_write();
+    ASSERT_GE(op_write.rowset().segment_metas_size(), 2);
+    ASSERT_EQ(op_write.rowset().segment_metas_size(), op_write.ssts_size());
+    ASSERT_OK(publish_single_version(tablet_id, 2, txn_id).status());
+
+    int64_t num_rows = 0;
+    auto ids = read_ids(2, &num_rows);
+    EXPECT_EQ(3 * kRowsPerChunk - 1, num_rows);
+    EXPECT_FALSE(ids.contains(key(0)));
+    for (const auto& [k, id] : ids) {
+        EXPECT_GT(id, 0) << k;
+    }
+
+    // The erased key loads again as a new row with a new id, and no other row changes.
+    const int64_t again_txn_id = next_id();
+    load_without_auto_increment_column(again_txn_id, 0, 1);
+    _primary_key_mgr->unload_primary_index(tablet_id);
+    ASSERT_OK(publish_single_version(tablet_id, 3, again_txn_id).status());
+    int64_t num_rows_again = 0;
+    auto ids_again = read_ids(3, &num_rows_again);
+    EXPECT_EQ(3 * kRowsPerChunk, num_rows_again);
+    ASSERT_TRUE(ids_again.contains(key(0)));
+    EXPECT_GT(ids_again[key(0)], 0);
+    ids_again.erase(key(0));
+    EXPECT_EQ(ids, ids_again);
+}
+
+// A 0-id key in the last segment of a load with a prebuilt sstable, into a tablet whose index already has sstables in
+// its metadata, so commit does not flush the memtable. No del file records the erase, and a cold rebuild does not
+// replay the segment because the ingested sstable covers it. Unless the tombstone reaches an sstable in the same
+// publish, the reloaded index finds the key again, at the row its delete vector deletes, and the next load of the key
+// fails with "delvec inconsistent".
+TEST_F(PkTabletSSTAutoIncrementTest, test_publish_prebuilt_sst_persists_zero_id_erase) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    start_auto_increment_ids_at(1);
+    const int64_t first_txn_id = next_id();
+    {
+        ConfigResetGuard<bool> guard0(&config::enable_load_spill, true);
+        ConfigResetGuard<int64_t> guard1(&config::write_buffer_size, 1);
+        ConfigResetGuard<int64_t> guard2(&config::pk_index_eager_build_threshold_bytes, 1);
+        load_without_auto_increment_column(first_txn_id, 0, 3);
+    }
+    ASSERT_OK(publish_single_version(tablet_id, 2, first_txn_id).status());
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, 2));
+    ASSERT_GT(metadata->sstable_meta().sstables_size(), 0);
+
+    // The next id handed out is 0, so the first key of this load gets it.
+    start_auto_increment_ids_at(0);
+    const int64_t txn_id = next_id();
+    {
+        ConfigResetGuard<bool> guard0(&config::enable_load_spill, true);
+        ConfigResetGuard<int64_t> guard1(&config::write_buffer_size, 1);
+        ConfigResetGuard<int64_t> guard2(&config::pk_index_eager_build_threshold_bytes, 1);
+        load_without_auto_increment_column(txn_id, 10 * kRowsPerChunk, 3);
+    }
+    ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+    // One segment, so the 0-id key is in the last one.
+    ASSERT_EQ(1, txn_log->op_write().rowset().segment_metas_size());
+    ASSERT_EQ(1, txn_log->op_write().ssts_size());
+    ASSERT_OK(publish_single_version(tablet_id, 3, txn_id).status());
+    int64_t num_rows = 0;
+    auto ids = read_ids(3, &num_rows);
+    EXPECT_EQ(6 * kRowsPerChunk - 1, num_rows);
+    EXPECT_FALSE(ids.contains(key(10 * kRowsPerChunk)));
+
+    // Load the erased key again on an index loaded from the metadata alone.
+    _primary_key_mgr->unload_primary_index(tablet_id);
+    const int64_t again_txn_id = next_id();
+    load_without_auto_increment_column(again_txn_id, 10 * kRowsPerChunk, 1);
+    _primary_key_mgr->unload_primary_index(tablet_id);
+    ASSERT_OK(publish_single_version(tablet_id, 4, again_txn_id).status());
+    int64_t num_rows_again = 0;
+    auto ids_again = read_ids(4, &num_rows_again);
+    EXPECT_EQ(6 * kRowsPerChunk, num_rows_again);
+    ASSERT_TRUE(ids_again.contains(key(10 * kRowsPerChunk)));
+    EXPECT_GT(ids_again[key(10 * kRowsPerChunk)], 0);
+    ids_again.erase(key(10 * kRowsPerChunk));
+    EXPECT_EQ(ids, ids_again);
 }
 
 } // namespace starrocks::lake

@@ -24,8 +24,15 @@ import java.util.List;
  * the produced sample. Used by the downstream coordinator's tablet-count
  * selection.
  *
- * <p>{@code partitionSourceBytes} is the input's exact byte count per partition-source tuple when
- * the sampler knows it without reading the data, and empty otherwise.
+ * <p>{@code partitionSourceBytes} is the input's byte count per partition-source tuple when the sampler
+ * knows it without reading the data, and empty otherwise. It is exact for an unfiltered sample. For a
+ * hit-flag sample it is the filtered estimate, and a stratum that returned no row is imputed at the
+ * global ratio.
+ *
+ * <p>{@code totalBytes} also counts the bytes of path values that no sampled row carries, and of values
+ * left out of the breakdown. The per-partition sizes built from {@code partitionSourceBytes} count such a
+ * path value only toward a partition that sampled rows reach, and leave out values outside the breakdown,
+ * so {@code totalBytes} can exceed their sum.
  */
 public record Estimates(long totalBytes, long totalRows, List<PartitionSourceBytes> partitionSourceBytes) {
 

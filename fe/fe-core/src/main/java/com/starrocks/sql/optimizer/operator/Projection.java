@@ -17,14 +17,12 @@ package com.starrocks.sql.optimizer.operator;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-import com.starrocks.sql.optimizer.rule.tree.AddDecodeNodeForDictStringRule;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 public class Projection {
     // output column ref -> expression
@@ -104,52 +102,6 @@ public class Projection {
             twoMaps.putAll(commonSubOperatorMap);
         }
         return twoMaps;
-    }
-
-    // For sql: select *, to_bitmap(S_SUPPKEY) from table, we needn't apply global dict optimization
-    // This method differ from `couldApplyStringDict` method is for ColumnRefOperator, we return false.
-    public boolean needApplyStringDict(Set<Integer> childDictColumns) {
-        ColumnRefSet dictSet = ColumnRefSet.createByIds(childDictColumns);
-
-        for (ScalarOperator operator : columnRefMap.values()) {
-            if (!operator.isColumnRef() && couldApplyStringDict(operator, dictSet, childDictColumns)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    public static boolean couldApplyDictOptimize(ScalarOperator operator, Set<Integer> sids) {
-        return AddDecodeNodeForDictStringRule.DecodeVisitor.couldApplyDictOptimize(operator, sids);
-    }
-
-    public static boolean cannotApplyDictOptimize(ScalarOperator operator, Set<Integer> sids) {
-        return AddDecodeNodeForDictStringRule.DecodeVisitor.cannotApplyDictOptimize(operator, sids);
-    }
-
-    private boolean couldApplyStringDict(ScalarOperator operator, ColumnRefSet dictSet, Set<Integer> sids) {
-        ColumnRefSet usedColumns = operator.getUsedColumns();
-        if (usedColumns.isIntersect(dictSet)) {
-            return couldApplyDictOptimize(operator, sids);
-        }
-        return false;
-    }
-
-    public void fillDisableDictOptimizeColumns(ColumnRefSet columnRefSet, Set<Integer> sids) {
-        columnRefMap.forEach((k, v) -> {
-            if (columnRefSet.contains(k.getId())) {
-                columnRefSet.union(v.getUsedColumns());
-            } else {
-                fillDisableDictOptimizeColumns(v, columnRefSet, sids);
-            }
-        });
-    }
-
-    private void fillDisableDictOptimizeColumns(ScalarOperator operator, ColumnRefSet columnRefSet, Set<Integer> sids) {
-        if (cannotApplyDictOptimize(operator, sids)) {
-            columnRefSet.union(operator.getUsedColumns());
-        }
     }
 
     @Override

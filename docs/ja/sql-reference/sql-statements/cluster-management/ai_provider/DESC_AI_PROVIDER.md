@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "1 つの AI プロバイダーの完全な設定を表示します。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # DESC AI PROVIDER
@@ -9,6 +10,10 @@ description: "1 つの AI プロバイダーの完全な設定を表示します
 `api_key` の値はマスクされます。
 
 `DESCRIBE` は `DESC` の同義語として使用できます。
+
+## 権限
+
+対象の `AI PROVIDER`（または `ALL AI PROVIDERS`）に対するいずれかの権限（`USAGE`、`ALTER`、または `DROP`）が必要です。
 
 ## 構文
 

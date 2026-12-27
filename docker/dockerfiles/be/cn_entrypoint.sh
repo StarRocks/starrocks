@@ -4,6 +4,15 @@
 # COREDUMP_ENABLED=true enables coredump collection and restarts the CN process after a crash.
 # DEBUG_MODE=true restarts the CN process after every exit.
 # CN_RESTART_WAIT_SECONDS sets the restart delay in seconds and defaults to 5.
+# Without COREDUMP_ENABLED and DEBUG_MODE (production mode), this script replaces itself with the CN process.
+
+# Kubernetes and `docker stop` send SIGTERM to the container's PID 1 only, and a PID 1 that has no handler for it
+# drops it. When an init launched this script (the tini ENTRYPOINT of the image, `docker run --init`), the init is
+# PID 1 and passes SIGTERM on, so nothing is done here. The StarRocks operator, however, runs this script as the
+# container command, which bypasses the ENTRYPOINT and leaves this script as PID 1: restart it under tini then.
+if [[ $$ -eq 1 && -x /usr/bin/tini-static ]] ; then
+    exec /usr/bin/tini-static -- /bin/bash "$0" "$@"
+fi
 
 HOST_TYPE=${HOST_TYPE:-"IP"}
 FE_QUERY_PORT=${FE_QUERY_PORT:-9030}
@@ -200,6 +209,13 @@ if [[ "x$LOG_CONSOLE" == "x1" ]] ; then
     addition_args="--logconsole"
 fi
 
+if [[ "$DEBUG_MODE" != "true" && "$COREDUMP_ENABLED" != "true" ]]; then
+    # Production mode: replace this script with the CN process (start_cn.sh execs starrocks_be), so that the
+    # SIGTERM sent to the container reaches starrocks_be and stops it gracefully.
+    exec $STARROCKS_HOME/bin/start_cn.sh $addition_args
+fi
+
+# Debug and troubleshooting mode: keep this script running to restart the CN process.
 while true; do
     $STARROCKS_HOME/bin/start_cn.sh $addition_args
     ret=$?

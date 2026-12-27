@@ -1,0 +1,50 @@
+-- name: test_hive_cast_is_not_null_partition_prune
+function: create_catalog("hive_cast_nn_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database hive_cast_nn_${uuid0}.hive_db_${uuid0} properties (
+    "location" = "${storage_root}/test_hive_cast_is_not_null_partition_prune/${uuid0}"
+);
+-- result:
+-- !result
+create table hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} (k int, p string) partition by (p);
+-- result:
+-- !result
+insert into hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} values (1, '1'), (2, '2'), (3, 'abc');
+-- result:
+-- !result
+select k, p from hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} where cast(p as int) is not null order by k;
+-- result:
+1	1
+2	2
+-- !result
+select k, p from hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} where cast(p as int) is not null and k > 1 order by k;
+-- result:
+2	2
+-- !result
+select k, p from hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} where cast(p as int) is not null or p = '2' order by k;
+-- result:
+1	1
+2	2
+-- !result
+select k, p from hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} where p is not null order by k;
+-- result:
+1	1
+2	2
+3	abc
+-- !result
+select count(*) from hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} where cast(p as int) is not null;
+-- result:
+2
+-- !result
+function: assert_explain_verbose_contains("select * from hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} where cast(p as int) is not null", "partitions=3/3")
+-- result:
+None
+-- !result
+CLEANUP {
+drop table if exists hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} force;
+drop database if exists hive_cast_nn_${uuid0}.hive_db_${uuid0} force;
+drop catalog if exists hive_cast_nn_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_hive_cast_is_not_null_partition_prune/${uuid0}/ > /dev/null
+} END CLEANUP

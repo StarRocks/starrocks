@@ -1,0 +1,42 @@
+-- name: test_distinct_array_native_fallback
+create database db_array_native_${uuid0};
+use db_array_native_${uuid0};
+set enable_constant_execute_in_fe = false;
+set streaming_preaggregation_mode = 'force_preaggregation';
+create table t (k int, x int, y int, a array<int>, b varbinary)
+duplicate key(k) distributed by hash(k) buckets 3 properties("replication_num"="1");
+insert into t values
+  (1, 1, 10, [1,2], to_binary('a', 'utf8')),
+  (2, 1, 10, [1,2], to_binary('a', 'utf8')),
+  (3, 2, 20, [2,3], to_binary('b', 'utf8')),
+  (4, null, 30, null, null);
+
+set new_planner_agg_stage = 1;
+select array_length(array_agg(distinct x order by y)), array_length(array_agg(x order by y)) from t;
+select array_length(array_agg(distinct x order by y)), array_length(array_agg(distinct y order by x)) from t;
+select array_length(array_agg(distinct a)) from t;
+select array_length(array_agg(distinct a)), array_length(array_agg(distinct reverse(a))) from t;
+select array_length(array_agg(distinct b)), array_length(array_agg(distinct b order by y)) from t;
+select array_sort(array_map(x -> hex(x), array_agg(distinct b))) from t;
+select array_length(array_agg(distinct named_struct('x', x))), array_length(array_agg(distinct named_struct('y', y))) from t;
+
+-- Constants have no distinct column to group by: the native state must be selected before splitting.
+set new_planner_agg_stage = 0;
+select array_length(array_agg(distinct map(2,3))), array_length(array_agg(distinct to_binary('a', 'utf8'))) from t;
+set new_planner_agg_stage = 1;
+select array_length(array_agg(distinct map(2,3))), array_length(array_agg(distinct to_binary('a', 'utf8'))) from t;
+set new_planner_agg_stage = 2;
+select array_length(array_agg(distinct map(2,3))), array_length(array_agg(distinct to_binary('a', 'utf8'))) from t;
+set new_planner_agg_stage = 3;
+select array_length(array_agg(distinct map(2,3))), array_length(array_agg(distinct to_binary('a', 'utf8'))) from t;
+set new_planner_agg_stage = 4;
+select array_length(array_agg(distinct map(2,3))), array_length(array_agg(distinct to_binary('a', 'utf8'))) from t;
+
+set new_planner_agg_stage = 0;
+set streaming_preaggregation_mode = 'auto';
+set enable_constant_execute_in_fe = true;
+
+CLEANUP {
+drop table if exists default_catalog.db_array_native_${uuid0}.t force;
+drop database if exists default_catalog.db_array_native_${uuid0} force;
+} END CLEANUP

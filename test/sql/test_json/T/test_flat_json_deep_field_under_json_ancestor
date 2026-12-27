@@ -1,0 +1,54 @@
+-- name: test_flat_json_deep_field_under_json_ancestor
+-- Regression for reading a JSON subfield two or more levels below an INTERMEDIATE node that the
+-- flattener stored as a single JSON sub-column.
+-- One batch that mixes `{"a":{"b":{"c":i,"d":2i}}}` with a few `{"a":i}` rows makes the flattener
+-- collapse the whole "a" subtree into one sub-column "a" of type JSON (JsonPathDeriver marks it as a
+-- type conflict). "a.b.c"/"a.b.d" are then no sub-columns of their own and the remain bloom filter
+-- only learns the direct child "b", never the leaves -- so the segment reader used to conclude the
+-- field is absent and return NULL for every row, while `select j` still shows the value. The wrong
+-- NULLs are not confined to projection: the same iterator feeds WHERE, ORDER BY, aggregates and
+-- DELETE.
+set cbo_prune_json_subfield = true;
+set cbo_json_v2_rewrite = true;
+create table t1(id int, j json) duplicate key(id)
+  distributed by hash(id) buckets 1
+  properties("replication_num"="1","flat_json.enable"="true");
+insert into t1 select generate_series,
+  case when generate_series % 20 = 0
+       then parse_json(concat('{"a":', generate_series, ',"k":', generate_series % 7, '}'))
+       else parse_json(concat('{"a":{"b":{"c":', generate_series, ',"d":', generate_series * 2, '}},"k":', generate_series % 7, '}'))
+  end
+  from table(generate_series(1,200));
+-- the value is on disk, intact
+select j from t1 where id = 1;
+-- projection: used to be NULL
+select cast(j->'$.a.b.d' as bigint) from t1 where id = 1;
+select get_json_int(j, '$.a.b.c') from t1 where id = 3;
+-- predicate: used to return 0 rows
+select count(*) from t1 where cast(j->'$.a.b.d' as bigint) > 30;
+-- aggregate: count(*) stayed right while sum() silently lost the rows
+select sum(cast(j->'$.a.b.c' as bigint)), count(cast(j->'$.a.b.c' as bigint)), count(*) from t1;
+-- sort key
+select id from t1 where cast(j->'$.a.b.d' as bigint) is not null order by cast(j->'$.a.b.d' as bigint) desc limit 3;
+-- json_exists over the same path
+select count(*) from t1 where json_exists(j, '$.a.b.c');
+-- the intermediate object itself, and a scalar-valued "a" row
+select cast(j->'$.a.b' as string) from t1 where id = 1;
+select cast(j->'$.a' as string) from t1 where id = 20;
+-- a leaf that really is absent under the same JSON ancestor stays NULL
+select count(*) from t1 where cast(j->'$.a.b.zz' as bigint) is not null;
+-- the same read through a subquery must agree
+select count(*) from (select /*+ SET_VAR(cbo_prune_json_subfield=false) */ j from t1) x where cast(j->'$.a.b.d' as bigint) > 30;
+-- DELETE driven by the same read: it used to report success and leave the rows behind
+create table t2(id int, j json) primary key(id)
+  distributed by hash(id) buckets 1
+  properties("replication_num"="1","flat_json.enable"="true");
+insert into t2 select generate_series,
+  case when generate_series % 20 = 0
+       then parse_json(concat('{"a":', generate_series, ',"k":', generate_series % 7, '}'))
+       else parse_json(concat('{"a":{"b":{"c":', generate_series, ',"d":', generate_series * 2, '}},"k":', generate_series % 7, '}'))
+  end
+  from table(generate_series(1,200));
+delete from t2 where cast(j->'$.a.b.d' as bigint) > 100;
+select count(*) from t2;
+select count(*) from t2 where cast(j->'$.a.b.d' as bigint) > 100;

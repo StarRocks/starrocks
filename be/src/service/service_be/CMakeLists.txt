@@ -24,8 +24,10 @@ set(SERVICE_BE_FILES
     http_service.cpp
     internal_service.cpp
     starrocks_be.cpp
+    start_failure.cpp
     arrow_flight_sql_service.cpp
     arrow_flight_auth_server_middleware.cpp
+    arrow_flight_call_header_utils.cpp
 )
 
 if (NOT APPLE)

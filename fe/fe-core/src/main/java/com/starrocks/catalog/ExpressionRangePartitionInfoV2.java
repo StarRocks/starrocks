@@ -18,10 +18,13 @@ import com.google.common.base.Joiner;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Range;
 import com.google.gson.annotations.SerializedName;
-import com.starrocks.common.util.RangeUtils;
 import com.starrocks.persist.ColumnIdExpr;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonPreProcessable;
+import com.starrocks.persist.proto.ExpressionRangePartitionInfoV2PB;
+import com.starrocks.persist.proto.PartitionInfoPB;
+import com.starrocks.persist.proto.TypeListPB;
+import com.starrocks.persist.proto.TypePB;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.PartitionExprAnalyzer;
@@ -33,6 +36,7 @@ import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.Type;
+import com.starrocks.type.TypeProtoConverter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -88,8 +92,17 @@ public class ExpressionRangePartitionInfoV2 extends RangePartitionInfo
     @Override
     public void gsonPostProcess() throws IOException {
         super.gsonPostProcess();
+        restorePartitionExprs(serializedPartitionExprs);
+        serializedPartitionExprs = null;
+    }
+
+    /**
+     * Re-parses and analyzes the partition expressions from their SQL form. Shared by the GSON hook and
+     * {@link #fillFromVariantProto}.
+     */
+    private void restorePartitionExprs(List<String> expressionSqls) {
         partitionExprs = Lists.newArrayList();
-        for (String expressionSql : serializedPartitionExprs) {
+        for (String expressionSql : expressionSqls) {
             partitionExprs.add(ColumnIdExpr.fromSql(expressionSql));
         }
         // Analyze partition expr
@@ -115,7 +128,43 @@ public class ExpressionRangePartitionInfoV2 extends RangePartitionInfo
                 LOG.warn("Failed to analyze partition expr: {}", ExprToSql.toSql(expr), ex);
             }
         }
-        serializedPartitionExprs = null;
+    }
+
+    @Override
+    protected void fillProtoVariant(PartitionInfoPB.Builder builder) throws IOException {
+        ExpressionRangePartitionInfoV2PB.Builder expression = ExpressionRangePartitionInfoV2PB.newBuilder()
+                .setRange(toRangeCoreProto());
+        // Same conversion as gsonPreProcess.
+        if (partitionExprs != null) {
+            for (ColumnIdExpr partitionExpr : partitionExprs) {
+                expression.addPartitionExprs(partitionExpr.toSql());
+            }
+        }
+        if (automaticPartition != null) {
+            expression.setAutomaticPartition(automaticPartition);
+        }
+        if (sourcePartitionTypes != null) {
+            TypeListPB.Builder types = TypeListPB.newBuilder();
+            for (Type type : sourcePartitionTypes) {
+                types.addValues(TypeProtoConverter.toProto(type));
+            }
+            expression.setSourcePartitionTypes(types);
+        }
+        builder.setKind(PartitionInfoPB.Kind.KIND_EXPRESSION_RANGE_V2).setExpressionRangeV2(expression);
+    }
+
+    void fillFromVariantProto(ExpressionRangePartitionInfoV2PB pb) throws IOException {
+        fillFromRangeCoreProto(pb.getRange());
+        if (pb.hasAutomaticPartition()) {
+            automaticPartition = pb.getAutomaticPartition();
+        }
+        if (pb.hasSourcePartitionTypes()) {
+            sourcePartitionTypes = new ArrayList<>(pb.getSourcePartitionTypes().getValuesCount());
+            for (TypePB type : pb.getSourcePartitionTypes().getValuesList()) {
+                sourcePartitionTypes.add(TypeProtoConverter.fromProto(type));
+            }
+        }
+        restorePartitionExprs(pb.getPartitionExprsList());
     }
 
     @Override
@@ -162,8 +211,7 @@ public class ExpressionRangePartitionInfoV2 extends RangePartitionInfo
         if (!automaticPartition) {
             sb.append(")\n(");
             // sort range
-            List<Map.Entry<Long, Range<PartitionKey>>> entries = new ArrayList<>(this.idToRange.entrySet());
-            entries.sort(RangeUtils.RANGE_MAP_ENTRY_COMPARATOR);
+            List<Map.Entry<Long, Range<PartitionKey>>> entries = getSortedRangeMap(false);
 
             int idx = 0;
             PartitionInfo tblPartitionInfo = table.getPartitionInfo();

@@ -38,56 +38,6 @@ PARALLEL_TEST(ArrayColumnTest, test_create) {
 }
 
 // NOLINTNEXTLINE
-PARALLEL_TEST(ArrayColumnTest, test_array_column_update_if_overflow) {
-    // normal
-    auto offsets = UInt32Column::create();
-    auto elements = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
-    auto column = ArrayColumn::create(std::move(elements), std::move(offsets));
-
-    column->elements_column_raw_ptr()->append_datum("1");
-    column->elements_column_raw_ptr()->append_datum("2");
-    column->offsets_column_raw_ptr()->append(2);
-    auto ret = column->upgrade_if_overflow();
-    ASSERT_TRUE(ret.ok());
-    ASSERT_TRUE(ret.value() == nullptr);
-    ASSERT_EQ(column->size(), 1);
-    auto array = column->get(0).get_array();
-    ASSERT_EQ(array[0].get_slice(), Slice("1"));
-    ASSERT_EQ(array[1].get_slice(), Slice("2"));
-}
-
-// NOLINTNEXTLINE
-PARALLEL_TEST(ArrayColumnTest, test_array_column_downgrade) {
-    auto offsets = UInt32Column::create();
-    auto elements = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
-    elements->append_datum("1");
-    elements->append_datum("2");
-    offsets->append(2);
-    auto column = ArrayColumn::create(std::move(elements), std::move(offsets));
-    ASSERT_FALSE(column->has_large_column());
-    auto ret = column->downgrade();
-    ASSERT_TRUE(ret.ok());
-    ASSERT_TRUE(ret.value() == nullptr);
-
-    offsets = UInt32Column::create();
-    auto large_elements = NullableColumn::create(LargeBinaryColumn::create(), NullColumn::create());
-    column = ArrayColumn::create(std::move(large_elements), std::move(offsets));
-    for (size_t i = 0; i < 10; i++) {
-        column->elements_column_raw_ptr()->append_datum(Slice(std::to_string(i)));
-        column->offsets_column_raw_ptr()->append(i + 1);
-    }
-    ASSERT_TRUE(column->has_large_column());
-    ret = column->downgrade();
-    ASSERT_TRUE(ret.ok());
-    ASSERT_TRUE(ret.value() == nullptr);
-    ASSERT_FALSE(column->has_large_column());
-    ASSERT_EQ(column->size(), 10);
-    for (size_t i = 0; i < 10; i++) {
-        ASSERT_EQ(column->get(i).get_array()[0].get_slice(), Slice(std::to_string(i)));
-    }
-}
-
-// NOLINTNEXTLINE
 PARALLEL_TEST(ArrayColumnTest, test_get_elements) {
     auto offsets = UInt32Column::create();
     auto elements = NullableColumn::create(Int32Column::create(), NullColumn::create());
@@ -386,6 +336,177 @@ PARALLEL_TEST(ArrayColumnTest, test_filter) {
         ASSERT_EQ(0, column->size());
         ASSERT_EQ(1, column->offsets_column()->size());
         ASSERT_EQ(0, column->elements_column()->size());
+    }
+}
+
+// NOLINTNEXTLINE
+PARALLEL_TEST(ArrayColumnTest, test_filter_noncanonical_bytes) {
+    const std::vector<uint8_t> non_zero_bytes = {0x01, 0x02, 0x7f, 0x80, 0xff};
+    for (size_t n : {size_t(16), size_t(32), size_t(48), size_t(64), size_t(65), size_t(97)}) {
+        auto column = ArrayColumn::create(NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                          UInt32Column::create());
+        Filter filter(n, 0);
+        std::vector<int32_t> expected_first_elem;
+        for (size_t i = 0; i < n; ++i) {
+            column->append_datum(DatumArray{static_cast<int32_t>(i), static_cast<int32_t>(i * 10)});
+            bool select_row = ((n == 64 || n == 97) && i >= 32 && i < 64) ? true : (i % 2 == 0);
+            if (select_row) {
+                filter[i] = non_zero_bytes[expected_first_elem.size() % non_zero_bytes.size()];
+                expected_first_elem.push_back(static_cast<int32_t>(i));
+            }
+        }
+        size_t ret = column->filter_range(filter, 0, n);
+        ASSERT_EQ(expected_first_elem.size(), ret) << "n=" << n;
+        ASSERT_EQ(expected_first_elem.size(), column->size()) << "n=" << n;
+        for (size_t i = 0; i < expected_first_elem.size(); ++i) {
+            auto arr = column->get(i).get_array();
+            ASSERT_EQ(2u, arr.size()) << "n=" << n << " i=" << i;
+            ASSERT_EQ(expected_first_elem[i], arr[0].get_int32()) << "n=" << n << " i=" << i;
+            ASSERT_EQ(expected_first_elem[i] * 10, arr[1].get_int32()) << "n=" << n << " i=" << i;
+        }
+    }
+    // Exact multiples of AVX2 batch width (N = 32 and N = 64) across all-zero, all-nonzero
+    // (including non-canonical truthy bytes 0x02, 0x80, 0xFF), single-winner, and mixed patterns.
+    {
+        const uint8_t non_canonical_truthy[3] = {0x02, 0x80, 0xff};
+        // Pattern 0: all-zero
+        // Pattern 1: all-nonzero cycling {0x02, 0x80, 0xff}
+        // Pattern 2: all-nonzero uniform 0x80
+        // Pattern 3: all-nonzero uniform 0xff
+        // Pattern 4: single-winner at first lane (index 0)
+        // Pattern 5: single-winner at last lane of final 32-row batch (index n - 1)
+        // Pattern 6: single-winner per 32-row batch (lane 0 in batch 0, lane 31 in batch 1)
+        // Pattern 7: mixed (for N = 64: batch 0 sparse/all-zero -> batch 1 all-nonzero memmove fast path on final batch)
+        for (size_t n : {size_t(32), size_t(64)}) {
+            for (int pat : {0, 1, 2, 3, 4, 5, 6, 7}) {
+                auto column = ArrayColumn::create(NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                                  UInt32Column::create());
+                Filter filter(n, 0);
+                std::vector<int32_t> expected_first_elem;
+                for (size_t i = 0; i < n; ++i) {
+                    column->append_datum(DatumArray{static_cast<int32_t>(i), static_cast<int32_t>(i * 10)});
+                    uint8_t f_byte = 0;
+                    switch (pat) {
+                    case 0:
+                        f_byte = 0x00;
+                        break;
+                    case 1:
+                        f_byte = non_canonical_truthy[i % 3];
+                        break;
+                    case 2:
+                        f_byte = 0x80;
+                        break;
+                    case 3:
+                        f_byte = 0xff;
+                        break;
+                    case 4:
+                        f_byte = (i == 0) ? 0x02 : 0x00;
+                        break;
+                    case 5:
+                        f_byte = (i == n - 1) ? 0x80 : 0x00;
+                        break;
+                    case 6: {
+                        size_t batch = i / 32;
+                        size_t lane = i % 32;
+                        size_t target_lane = (batch == 0) ? 0 : 31;
+                        f_byte = (lane == target_lane) ? non_canonical_truthy[batch % 3] : 0x00;
+                        break;
+                    }
+                    case 7:
+                        if (n == 64) {
+                            // Batch 0 has 2 hits so result_offset != check_offset when batch 1 (all-nonzero)
+                            // executes the memmove fast path on the final 32-row batch (check_offset + 32 == to).
+                            if (i < 32) {
+                                f_byte = (i == 3 || i == 19) ? 0x02 : 0x00;
+                            } else {
+                                f_byte = non_canonical_truthy[i % 3];
+                            }
+                        } else {
+                            f_byte = ((i % 3) == 1) ? non_canonical_truthy[i % 3] : 0x00;
+                        }
+                        break;
+                    }
+                    filter[i] = f_byte;
+                    if (f_byte != 0) {
+                        expected_first_elem.push_back(static_cast<int32_t>(i));
+                    }
+                }
+                size_t ret = column->filter_range(filter, 0, n);
+                ASSERT_EQ(expected_first_elem.size(), ret) << "n=" << n << " pat=" << pat;
+                ASSERT_EQ(expected_first_elem.size(), column->size()) << "n=" << n << " pat=" << pat;
+                for (size_t i = 0; i < expected_first_elem.size(); ++i) {
+                    auto arr = column->get(i).get_array();
+                    ASSERT_EQ(2u, arr.size()) << "n=" << n << " pat=" << pat << " i=" << i;
+                    ASSERT_EQ(expected_first_elem[i], arr[0].get_int32()) << "n=" << n << " pat=" << pat << " i=" << i;
+                    ASSERT_EQ(expected_first_elem[i] * 10, arr[1].get_int32())
+                            << "n=" << n << " pat=" << pat << " i=" << i;
+                }
+            }
+        }
+    }
+    // All-empty column (elements_end == 0): exercises empty element_filter (data() == nullptr)
+    // across all-hit SIMD batch, mixed-hit SIMD batch, and scalar tail.
+    {
+        constexpr size_t n = 97;
+        auto col = ArrayColumn::create(NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                       UInt32Column::create());
+        Filter filter(n, 0);
+        size_t expected_kept = 0;
+        for (size_t i = 0; i < n; ++i) {
+            col->append_datum(DatumArray{});
+            bool select_row = (i >= 32 && i < 64) ? true : (i % 2 == 0);
+            if (select_row) {
+                filter[i] = non_zero_bytes[expected_kept % non_zero_bytes.size()];
+                ++expected_kept;
+            }
+        }
+        ASSERT_EQ(0u, col->elements_column()->size());
+        size_t ret = col->filter_range(filter, 0, n);
+        ASSERT_EQ(expected_kept, ret);
+        ASSERT_EQ(expected_kept, col->size());
+        ASSERT_EQ(0u, col->elements_column()->size());
+        for (size_t i = 0; i < expected_kept; ++i) {
+            ASSERT_EQ(0u, col->get(i).get_array().size()) << "i=" << i;
+        }
+    }
+    // Non-empty prefix [0, from) followed by all-empty sub-range [from, to) (elements_end == elements_start > 0),
+    // plus empty range (from == to).
+    {
+        constexpr size_t from = 4;
+        constexpr size_t to = 69;
+        const std::vector<uint8_t> sub_non_zero_bytes = {0x01, 0x80, 0xff};
+        auto col = ArrayColumn::create(NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                       UInt32Column::create());
+        for (size_t i = 0; i < from; ++i) {
+            col->append_datum(DatumArray{static_cast<int32_t>(i + 100)});
+        }
+        for (size_t i = from; i < to; ++i) {
+            col->append_datum(DatumArray{});
+        }
+        Filter filter(to, 0);
+        size_t expected_kept = 0;
+        for (size_t i = from; i < to; ++i) {
+            bool select_row = (i >= 36 && i < 68) ? true : ((i - from) % 2 == 0);
+            if (select_row) {
+                filter[i] = sub_non_zero_bytes[expected_kept % sub_non_zero_bytes.size()];
+                ++expected_kept;
+            }
+        }
+        ASSERT_EQ(to, col->filter_range(filter, to, to));
+        ASSERT_EQ(to, col->size());
+
+        size_t ret = col->filter_range(filter, from, to);
+        ASSERT_EQ(from + expected_kept, ret);
+        ASSERT_EQ(from + expected_kept, col->size());
+        ASSERT_EQ(from, col->elements_column()->size());
+        for (size_t i = 0; i < from; ++i) {
+            auto arr = col->get(i).get_array();
+            ASSERT_EQ(1u, arr.size()) << "i=" << i;
+            ASSERT_EQ(static_cast<int32_t>(i + 100), arr[0].get_int32()) << "i=" << i;
+        }
+        for (size_t i = from; i < col->size(); ++i) {
+            ASSERT_EQ(0u, col->get(i).get_array().size()) << "i=" << i;
+        }
     }
 }
 
@@ -1008,11 +1129,7 @@ PARALLEL_TEST(ArrayColumnTest, test_update_rows) {
     std::vector<uint32_t> replace_idxes = {1, 3};
     column->update_rows(*replace_col1.get(), replace_idxes.data());
 
-    ASSERT_EQ(4, column->size());
-    ASSERT_EQ("[1,2,3]", column->debug_item(0));
-    ASSERT_EQ("[101,102]", column->debug_item(1));
-    ASSERT_EQ("[7,8,9]", column->debug_item(2));
-    ASSERT_EQ("[103,104]", column->debug_item(3));
+    ASSERT_EQ("[[1,2,3], [101,102], [7,8,9], [103,104]]", column->debug_string());
 
     auto offset_col2 = UInt32Column::create();
     auto element_col2 = NullableColumn::create(Int32Column::create(), NullColumn::create());
@@ -1029,11 +1146,7 @@ PARALLEL_TEST(ArrayColumnTest, test_update_rows) {
 
     column->update_rows(*replace_col2.get(), replace_idxes.data());
 
-    ASSERT_EQ(4, column->size());
-    ASSERT_EQ("[1,2,3]", column->debug_item(0));
-    ASSERT_EQ("[201,202]", column->debug_item(1));
-    ASSERT_EQ("[7,8,9]", column->debug_item(2));
-    ASSERT_EQ("[203,204]", column->debug_item(3));
+    ASSERT_EQ("[[1,2,3], [201,202], [7,8,9], [203,204]]", column->debug_string());
 }
 
 PARALLEL_TEST(ArrayColumnTest, test_assign) {
@@ -1055,11 +1168,7 @@ PARALLEL_TEST(ArrayColumnTest, test_assign) {
 
     // assign
     column->assign(4, 0);
-    ASSERT_EQ(4, column->size());
-    ASSERT_EQ("[1,2,3]", column->debug_item(0));
-    ASSERT_EQ("[1,2,3]", column->debug_item(1));
-    ASSERT_EQ("[1,2,3]", column->debug_item(2));
-    ASSERT_EQ("[1,2,3]", column->debug_item(3));
+    ASSERT_EQ("[[1,2,3], [1,2,3], [1,2,3], [1,2,3]]", column->debug_string());
 
     /// test assign [null]
     offsets = UInt32Column::create();
@@ -1111,24 +1220,18 @@ PARALLEL_TEST(ArrayColumnTest, test_empty_null_array) {
     auto res = column->empty_null_in_complex_column(null_map->immutable_data(),
                                                     column->offsets_column()->immutable_data());
     ASSERT_FALSE(res);
-    ASSERT_EQ(2, column->size());
-    ASSERT_EQ("[1,2,3]", column->debug_item(0));
-    ASSERT_EQ("[4,5,6]", column->debug_item(1));
+    ASSERT_EQ("[[1,2,3], [4,5,6]]", column->debug_string());
 
     auto mutable_null_map = NullColumn::static_pointer_cast(null_map->as_mutable_ptr());
     mutable_null_map->get_data()[0] = 1;
     res = column->empty_null_in_complex_column(null_map->immutable_data(), column->offsets_column()->immutable_data());
     ASSERT_TRUE(res);
-    ASSERT_EQ(2, column->size());
-    ASSERT_EQ("[]", column->debug_item(0));
-    ASSERT_EQ("[4,5,6]", column->debug_item(1));
+    ASSERT_EQ("[[], [4,5,6]]", column->debug_string());
 
     mutable_null_map->get_data()[1] = 1;
     res = column->empty_null_in_complex_column(null_map->immutable_data(), column->offsets_column()->immutable_data());
     ASSERT_TRUE(res);
-    ASSERT_EQ(2, column->size());
-    ASSERT_EQ("[]", column->debug_item(0));
-    ASSERT_EQ("[]", column->debug_item(1));
+    ASSERT_EQ("[[], []]", column->debug_string());
 }
 
 PARALLEL_TEST(ArrayColumnTest, test_replicate) {
@@ -1295,6 +1398,42 @@ PARALLEL_TEST(ArrayColumnTest, test_null_rows_are_empty) {
     {
         auto column = make_array_column({});
         ASSERT_TRUE(column->null_rows_are_empty(nullptr, 0));
+    }
+}
+
+// The predicate behind null_rows_are_empty() is hand-vectorized eight rows at a time, so the cases
+// above - all shorter than one vector step - only ever reach the scalar tail. Walk a dirty row
+// across a column long enough to cover both, including the boundaries where a vector step ends.
+// NOLINTNEXTLINE
+PARALLEL_TEST(ArrayColumnTest, test_null_rows_are_empty_across_vector_steps) {
+    constexpr size_t kRows = 40;
+    std::vector<std::vector<int32_t>> rows(kRows, std::vector<int32_t>{1});
+
+    // Every row carries an element, but none of them is marked NULL.
+    {
+        auto column = make_array_column(rows);
+        Filter nulls(kRows, 0);
+        ASSERT_TRUE(column->null_rows_are_empty(nulls.data(), nulls.size()));
+    }
+    // Every row is marked NULL and every payload was cleared.
+    {
+        auto column = make_array_column(std::vector<std::vector<int32_t>>(kRows));
+        Filter nulls(kRows, 1);
+        ASSERT_TRUE(column->null_rows_are_empty(nulls.data(), nulls.size()));
+    }
+    // One NULL row still carrying its element, at each interesting position: inside the first
+    // vector step, on both sides of a step boundary, and in the scalar tail.
+    for (size_t dirty : {size_t{0}, size_t{7}, size_t{8}, size_t{15}, size_t{16}, size_t{31}, size_t{32}, size_t{39}}) {
+        auto column = make_array_column(rows);
+        Filter nulls(kRows, 0);
+        nulls[dirty] = 1;
+        ASSERT_FALSE(column->null_rows_are_empty(nulls.data(), nulls.size())) << "dirty row " << dirty;
+
+        // The same row marked NULL after its payload was cleared is clean again.
+        auto cleared_rows = rows;
+        cleared_rows[dirty].clear();
+        auto cleared = make_array_column(cleared_rows);
+        ASSERT_TRUE(cleared->null_rows_are_empty(nulls.data(), nulls.size())) << "dirty row " << dirty;
     }
 }
 
