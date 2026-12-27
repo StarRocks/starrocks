@@ -103,6 +103,12 @@ Status GroupReader::init() {
 
 Status GroupReader::prepare() {
     RETURN_IF_ERROR(_prepare_column_readers());
+    RETURN_IF_ERROR(_locate_lookup_rows());
+    if (_is_group_filtered) {
+        // None of the requested rows is here: plan no IO at all.
+        _has_prepared = true;
+        return Status::OK();
+    }
 
     if (_range.span_size() != get_row_group_metadata()->num_rows) {
         for (const auto& pair : _column_readers) {
@@ -139,6 +145,39 @@ Status GroupReader::prepare() {
     }
 
     _has_prepared = true;
+    return Status::OK();
+}
+
+Status GroupReader::_locate_lookup_rows() {
+    const auto* wanted = _param.scan_ctx->lookup_row_id_ranges;
+    if (wanted == nullptr) {
+        return Status::OK();
+    }
+    const auto& reserved_slots = _param.scan_ctx->reserved_field_slots;
+    auto slot = std::find_if(reserved_slots.begin(), reserved_slots.end(),
+                             [](const SlotDescriptor* s) { return s->col_name() == formats::kIcebergRowIdColumnName; });
+    if (slot == reserved_slots.end()) {
+        return Status::OK();
+    }
+    auto* reader = down_cast<IcebergRowIdReader*>(_column_readers.at((*slot)->id()).get());
+
+    if (_range.span_size() != get_row_group_metadata()->num_rows) {
+        reader->select_offset_index(_range, _row_group_first_row);
+    }
+    std::vector<SharedBufferedInputStream::IORange> ranges;
+    if (config::parquet_coalesce_read_enable && _param.sb_stream != nullptr) {
+        int64_t end_offset = 0;
+        reader->collect_column_io_range(&ranges, &end_offset, ColumnIOType::PAGES, true);
+        RETURN_IF_ERROR(_param.sb_stream->set_io_ranges(ranges, true));
+    }
+    ASSIGN_OR_RETURN(_range, reader->locate_rows(*wanted, _range, _param.chunk_size));
+    if (!ranges.empty()) {
+        _param.sb_stream->release_io_ranges(ranges);
+    }
+    // The located rows satisfy the _row_id predicate by construction. Evaluating it again would cost one expression
+    // tree walk per located run.
+    _column_materializer->clear_post_read_conjuncts((*slot)->id());
+    _is_group_filtered = _range.empty();
     return Status::OK();
 }
 
