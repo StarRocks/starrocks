@@ -40,6 +40,7 @@ import org.apache.commons.lang.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -50,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.zip.CRC32;
 
 public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCollectJob {
     private static final Logger LOG = LogManager.getLogger(ExternalSampleStatisticsCollectJob.class);
@@ -386,6 +388,26 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
         this.partitionSizes = sizes;
     }
 
+    // Set when this job is one of several query-triggered collections that add up (see ExternalSampleBatchPlanner).
+    private ExternalSampleBatch batch;
+
+    public void setBatch(ExternalSampleBatch batch) {
+        this.batch = batch;
+        setStrata(batch.getOutliers(), batch.getSizes());
+    }
+
+    public ExternalSampleBatch getBatch() {
+        return batch;
+    }
+
+    // A batch names exactly the partitions to read: what is already collected was left out when it was planned.
+    @Override
+    protected void resolveResumableCollectedPartitions() {
+        if (batch == null) {
+            super.resolveResumableCollectedPartitions();
+        }
+    }
+
     public List<String> getOutlierPartitions() {
         return outlierPartitions;
     }
@@ -448,12 +470,21 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
                     "jobId={} table={}", jobId, table.getName());
             return;
         }
+        // A batch estimates from every collected partition, by leaving out the names that are none of the table's.
+        if (batch != null && batch.getInvalidStoredNames().size() > ExternalSampleBatch.NAMES_PER_QUERY) {
+            LOG.info("[ExternalStats] stratified sample estimate skipped, too many stale partition names | " +
+                    "jobId={} table={} names={}", jobId, table.getName(), batch.getInvalidStoredNames().size());
+            return;
+        }
+        List<String> sampled = batch == null ? partitionNames : batch.coveredPartitions();
+        int tablePartitions = batch == null ? allPartitionNames.size() : batch.getCollectableCount();
         // Cancellation and the job deadline propagate; only the estimate itself is best effort.
         checkCancelled(analyzeStatus);
         calculateAndSetRemainingTimeout(context, analyzeStatus);
         try {
             List<JsonArray> rows = executeRepoDQL(context, buildStrataSQL(statable));
             Map<String, String> storedToReal = StatisticUtils.externalStoredToRealColumnNames(statable);
+            long sampledChecksum = batch == null ? 0 : partitionChecksum(table, sampled);
             Map<String, double[]> rowEstimates = new HashMap<>();
             Map<String, Double> ndvEstimates = new HashMap<>(sampleNdvEstimates);
             for (JsonArray row : rows) {
@@ -461,12 +492,11 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
                 // The strata need what was planned for them: every outlier (they are subtracted from the
                 // metadata totals) and, when sized by bytes, every sampled partition (their bytes scale the
                 // rows read). A tolerated failure that lost one leaves the column on the old extrapolation.
-                Set<String> collected = collectedPartitionsByColumn.getOrDefault(column, Collections.emptySet());
-                if (!collected.containsAll(partitionSizes.rows() ? outlierPartitions : partitionNames)) {
+                if (!coversStrata(column, row, sampled.size(), sampledChecksum)) {
                     continue;
                 }
-                double[] estimate = estimateFromStrataRow(row, partitionSizes, partitionNames, outlierPartitions,
-                        allPartitionNames.size());
+                double[] estimate = estimateFromStrataRow(row, partitionSizes, sampled, outlierPartitions,
+                        tablePartitions);
                 if (estimate != null) {
                     rowEstimates.put(column, new double[] {estimate[0], estimate[1]});
                     ndvEstimates.put(column, estimate[2]);
@@ -483,19 +513,51 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
         }
     }
 
+    private boolean coversStrata(String column, JsonArray row, int sampledCount, long sampledChecksum) {
+        if (batch == null) {
+            return collectedPartitionsByColumn.getOrDefault(column, Collections.emptySet())
+                    .containsAll(partitionSizes.rows() ? outlierPartitions : partitionNames);
+        }
+        // Rows of earlier batches count too, so this is told from the rows themselves. Columns may have been collected
+        // over different partitions, as many as they are, and the sampled bytes are those of one set.
+        int outliers = row.get(13).getAsInt();
+        return outliers == outlierPartitions.size()
+                && (partitionSizes.rows() || (row.get(3).getAsInt() + outliers == sampledCount
+                && row.get(14).getAsLong() == sampledChecksum));
+    }
+
+    // The same as sum(crc32(partition_name)) over the rows of `partitions`.
+    @VisibleForTesting
+    static long partitionChecksum(Table table, List<String> partitions) {
+        long sum = 0;
+        for (String partition : partitions) {
+            CRC32 crc = new CRC32();
+            crc.update(partitionNameKey(table, partition).getBytes(StandardCharsets.UTF_8));
+            sum += crc.getValue();
+        }
+        return sum;
+    }
+
     private static final String SUBSET = "abs(cast(murmur_hash3_32(partition_name) as bigint)) % 3";
 
     // Per column: the regular stratum's rows, nulls, partitions, merged and per-partition distinct counts and the
     // nested-subset ones the read path's extrapolation takes; the outliers' rows and nulls; and the distinct count
-    // over the whole sample. Only this run's partitions, latest row of each.
+    // over the whole sample. Only this run's partitions, latest row of each; for a batch, every collected partition of
+    // the table, and also the number of outliers among them and a checksum of their names.
     @VisibleForTesting
     String buildStrataSQL(List<String> columns) {
         // The rows of this run's partitions, which it has just written under their keys (a NULL partition value
         // spelled out, a long name hashed). Unhashed rows from before the hashing are left out: this run has
         // written each of these partitions again.
-        String partitionsIn = partitionNames.stream()
-                .map(p -> "'" + SqlUtils.escapeSqlString(partitionNameKey(table, p)) + "'")
-                .collect(Collectors.joining(", "));
+        String partitionPredicate;
+        if (batch == null) {
+            partitionPredicate = " AND partition_name IN (" + partitionNames.stream()
+                    .map(p -> "'" + SqlUtils.escapeSqlString(partitionNameKey(table, p)) + "'")
+                    .collect(Collectors.joining(", ")) + ")";
+        } else {
+            partitionPredicate = batch.getInvalidStoredNames().isEmpty() ? ""
+                    : " AND partition_name NOT IN (" + ExternalSampleBatch.quoted(batch.getInvalidStoredNames()) + ")";
+        }
         String outlier = outlierPartitions.isEmpty() ? "false" : "partition_name IN (" + outlierPartitions.stream()
                 .map(p -> "'" + SqlUtils.escapeSqlString(partitionNameKey(table, p)) + "'")
                 .collect(Collectors.joining(", ")) + ")";
@@ -507,11 +569,12 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
                 + " hll_cardinality(hll_union_agg(if(NOT o AND s < 1, ndv, NULL))), sum(if(NOT o AND s < 1, 1, 0)),"
                 + " hll_cardinality(hll_union_agg(if(NOT o AND s < 2, ndv, NULL))), sum(if(NOT o AND s < 2, 1, 0)),"
                 + " sum(if(o, row_count, 0)), sum(if(o, null_count, 0)), hll_cardinality(hll_union_agg(ndv))"
+                + (batch == null ? "" : ", sum(if(o, 1, 0)), sum(crc32(partition_name))")
                 + " FROM (SELECT *, " + outlier + " AS o, " + SUBSET + " AS s, row_number() over ("
                 + " partition by partition_name, column_name order by update_time desc) AS rn"
                 + " FROM " + StatsConstants.EXTERNAL_FULL_STATISTICS_TABLE_NAME
                 + " WHERE " + StatisticSQLBuilder.buildTableUUIDInPredicate(table.getUUID())
-                + " AND column_name IN (" + columnsIn + ") AND partition_name IN (" + partitionsIn + ")) t"
+                + " AND column_name IN (" + columnsIn + ")" + partitionPredicate + ") t"
                 + " WHERE rn = 1 GROUP BY column_name";
     }
 
