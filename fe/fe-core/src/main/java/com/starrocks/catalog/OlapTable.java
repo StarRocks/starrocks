@@ -313,6 +313,8 @@ public class OlapTable extends Table {
     // Record the alter, schema change, MV update time
     public AtomicLong lastSchemaUpdateTime = new AtomicLong(-1);
 
+    private final AtomicLong partitionLayoutVersion = new AtomicLong(0);
+
     private Map<String, Lock> createPartitionLocks = Maps.newHashMap();
 
     protected Map<Long, Long> doubleWritePartitions = new HashMap<>();
@@ -469,6 +471,8 @@ public class OlapTable extends Table {
         if (this.foreignKeyConstraints != null) {
             olapTable.foreignKeyConstraints = Lists.newArrayList(this.foreignKeyConstraints);
         }
+        long layoutVersionBeforeCopyingPartitions = this.partitionLayoutVersion.get();
+        olapTable.partitionLayoutVersion.set(layoutVersionBeforeCopyingPartitions);
         if (this.partitionInfo != null) {
             olapTable.partitionInfo = (PartitionInfo) this.partitionInfo.clone();
         }
@@ -815,6 +819,7 @@ public class OlapTable extends Table {
                 partition.setName(newName);
                 nameToPartition.clear();
                 nameToPartition.put(newName, partition);
+                partitionLayoutVersion.incrementAndGet();
             }
         }
 
@@ -1572,6 +1577,15 @@ public class OlapTable extends Table {
             partition.setName(newPartitionName);
             nameToPartition.put(newPartitionName, partition);
         }
+        partitionLayoutVersion.incrementAndGet();
+    }
+
+    /**
+     * Goes up with each change of the partitions, temporary and physical ones and their names included. If a table and
+     * its {@link #copyOnlyForQuery} copy have the same value, they have the same partitions.
+     */
+    public long getPartitionLayoutVersion() {
+        return partitionLayoutVersion.get();
     }
 
     /**
@@ -1621,14 +1635,17 @@ public class OlapTable extends Table {
         for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
             physicalPartitionIdToPartitionId.put(physicalPartition.getId(), partition.getId());
         }
+        partitionLayoutVersion.incrementAndGet();
     }
 
     public void removePhysicalPartition(PhysicalPartition physicalPartition) {
         physicalPartitionIdToPartitionId.remove(physicalPartition.getId());
+        partitionLayoutVersion.incrementAndGet();
     }
 
     public void addPhysicalPartition(PhysicalPartition physicalPartition) {
         physicalPartitionIdToPartitionId.put(physicalPartition.getId(), physicalPartition.getParentId());
+        partitionLayoutVersion.incrementAndGet();
     }
 
     // This is a private method.
@@ -1653,6 +1670,7 @@ public class OlapTable extends Table {
         physicalPartitionIdToPartitionId.keySet().removeAll(partition.getSubPartitions()
                 .stream().map(PhysicalPartition::getId)
                 .collect(Collectors.toList()));
+        partitionLayoutVersion.incrementAndGet();
         invalidateMinMaxStats();
     }
 
@@ -2510,7 +2528,8 @@ public class OlapTable extends Table {
         }
 
         // This swaps the partition maps directly instead of going through addPartition() /
-        // removePartitionFromInnerState(), so it needs its own call.
+        // removePartitionFromInnerState(), so it needs its own calls.
+        partitionLayoutVersion.incrementAndGet();
         invalidateMinMaxStats();
 
         return oldPartition;
@@ -3137,6 +3156,7 @@ public class OlapTable extends Table {
             for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
                 physicalPartitionIdToPartitionId.remove(physicalPartition.getId());
             }
+            partitionLayoutVersion.incrementAndGet();
         }
     }
 
@@ -3380,6 +3400,7 @@ public class OlapTable extends Table {
         for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
             physicalPartitionIdToPartitionId.put(physicalPartition.getId(), partition.getId());
         }
+        partitionLayoutVersion.incrementAndGet();
     }
 
     public void dropAllTempPartitions() {
@@ -3390,6 +3411,7 @@ public class OlapTable extends Table {
             }
         }
         tempPartitions.dropAll();
+        partitionLayoutVersion.incrementAndGet();
     }
 
     public boolean existTempPartitions() {

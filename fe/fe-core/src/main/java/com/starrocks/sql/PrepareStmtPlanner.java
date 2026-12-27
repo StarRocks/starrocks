@@ -115,7 +115,6 @@ public class PrepareStmtPlanner {
 
                     TResultSinkType resultSinkType = session instanceof HttpConnectContext ? TResultSinkType.HTTP_PROTOCAL :
                             TResultSinkType.MYSQL_PROTOCAL;
-                    resultSinkType = queryStmt.hasOutFileClause() ? TResultSinkType.FILE : resultSinkType;
 
                     OptExpression physicalPlan = execPlan.getPhysicalPlan();
                     LogicalPlan logicalPlan = execPlan.getLogicalPlan();
@@ -138,6 +137,7 @@ public class PrepareStmtPlanner {
 
     private static ExecPlan planAndCacheExecPlan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session,
                                                  PrepareStmtContext prepareStmtContext) {
+        long planStartTime = OptimisticVersion.generate();
         ExecPlan execPlan = StatementPlanner.plan(stmt, session);
         if (execPlan == null) {
             return null;
@@ -151,7 +151,8 @@ public class PrepareStmtPlanner {
         }
         // isRebindable guarantees the physical plan root is an olap scan
         OlapTable plannedTable = (OlapTable) ((PhysicalOlapScanOperator) execPlan.getPhysicalPlan().getOp()).getTable();
-        if (prepareStmtContext.isPlannedOnLiveTable(queryStmt, session, plannedTable)) {
+        // a hit prunes partitions and tablets of this table without any lock, so it must be a private copy
+        if (!plannedTable.isPlanningSnapshot()) {
             rejectCaching(executeStmt, "the plan scans the live table");
             prepareStmtContext.reset();
             return execPlan;
@@ -161,8 +162,7 @@ public class PrepareStmtPlanner {
         plannedTable.forgetPlanningVisibleVersions();
 
         prepareStmtContext.setExecPlan(execPlan);
-        prepareStmtContext.updateLastSchemaUpdateTime(queryStmt, session);
-        prepareStmtContext.cachePlan(execPlan);
+        prepareStmtContext.cachePlan(execPlan, plannedTable, planStartTime);
         return execPlan;
     }
 
@@ -176,10 +176,26 @@ public class PrepareStmtPlanner {
             return rejectCaching(executeStmt, "physical plan root is not an olap scan");
         }
 
+        LogicalOlapScanOperator logicalScan = scanOfRebindablePlan(execPlan.getLogicalPlan());
+        PhysicalOlapScanOperator physicalScan = (PhysicalOlapScanOperator) execPlan.getPhysicalPlan().getOp();
+        if (logicalScan.getSelectedIndexMetaId() != physicalScan.getSelectedIndexMetaId()) {
+            return rejectCaching(executeStmt,
+                    "a hit selects tablets of the base index, but the plan reads a rollup or a materialized view");
+        }
+        if (!logicalScan.getHintsTabletIds().isEmpty()) {
+            return rejectCaching(executeStmt, "a hit ignores the tablets that the query names");
+        }
+        if (queryStmt.hasOutFileClause()) {
+            return rejectCaching(executeStmt, "a hit does not set the options of the file sink");
+        }
+
         Map<String, Integer> slotByColumn = paramSlotByColumn(queryStmt);
         if (slotByColumn == null) {
             return rejectCaching(executeStmt,
                     "query is not a single-table select whose where clause is a conjunction of column = parameter");
+        }
+        if (((TableRelation) rebindableRelation(queryStmt).getRelation()).isSyncMVQuery()) {
+            return rejectCaching(executeStmt, "a hit takes no lock when it looks up the rollup that the query names");
         }
 
         int paramCount = executeStmt.getParamsExpr().size();
@@ -284,6 +300,10 @@ public class PrepareStmtPlanner {
         return (LogicalFilterOperator) filter.getOp();
     }
 
+    private static LogicalOlapScanOperator scanOfRebindablePlan(LogicalPlan logicalPlan) {
+        return (LogicalOlapScanOperator) logicalPlan.getRoot().inputAt(0).inputAt(0).inputAt(0).getOp();
+    }
+
     private static ColumnRefOperator equalityColumn(ScalarOperator conjunct) {
         if (!(conjunct instanceof BinaryPredicateOperator)
                 || ((BinaryPredicateOperator) conjunct).getBinaryType() != BinaryType.EQ) {
@@ -352,11 +372,8 @@ public class PrepareStmtPlanner {
         ScalarOperator predicate = logicalPlan.getRoot().getInputs().get(0).getOp().getPredicate();
 
         // process logical scan operator
-        LogicalOlapScanOperator logicalScanOperator =
-                (LogicalOlapScanOperator) logicalPlan.getRoot().getInputs().get(0).getInputs().get(0)
-                        .getInputs().get(0).getOp();
         LogicalOlapScanOperator logicalOlapScanOperator =
-                OptOlapPartitionPruner.prunePartitions(logicalScanOperator);
+                OptOlapPartitionPruner.prunePartitions(scanOfRebindablePlan(logicalPlan));
         logicalOlapScanOperator
                 .buildColumnFilters(predicate);
 

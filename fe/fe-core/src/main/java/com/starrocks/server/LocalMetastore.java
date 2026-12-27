@@ -4401,6 +4401,7 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         try (AutoCloseableLock ignore = new AutoCloseableLock(db.getId(), tableId, LockType.WRITE)) {
             OlapTable olapTable = (OlapTable) getTable(db.getId(), tableId);
             olapTable.renameColumn(colName, newColName);
+            olapTable.lastSchemaUpdateTime.set(System.nanoTime());
             LOG.info("replay rename column[{}] to {}", colName, newColName);
         }
     }

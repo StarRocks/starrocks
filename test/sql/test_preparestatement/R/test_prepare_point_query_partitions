@@ -1,0 +1,159 @@
+-- name: test_prepare_point_query_partitions
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table daily (d date not null, id int not null, v varchar(20)) duplicate key(d, id)
+partition by date_trunc("day", d) distributed by hash(id) buckets 2 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into daily values ("2026-01-01", 1, "first");
+-- result:
+-- !result
+function: execute_with_prepared_connection("use db_${uuid0}")
+-- result:
+None
+-- !result
+function: execute_prepared_sql("select v from daily where d = ? and id = ?", ["2026-01-01", "1"])
+-- result:
+first
+-- !result
+insert into daily values ("2026-01-02", 1, "second");
+-- result:
+-- !result
+function: execute_prepared_sql_again(["2026-01-02", "1"])
+-- result:
+second
+-- !result
+truncate table daily partition(p20260101);
+-- result:
+-- !result
+insert into daily values ("2026-01-01", 1, "third");
+-- result:
+-- !result
+function: execute_prepared_sql_again(["2026-01-01", "1"])
+-- result:
+third
+-- !result
+truncate table daily;
+-- result:
+-- !result
+insert into daily values ("2026-01-01", 1, "fourth");
+-- result:
+-- !result
+function: execute_prepared_sql_again(["2026-01-01", "1"])
+-- result:
+fourth
+-- !result
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_prepare_point_query_rollup
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table wide (k int not null, a varchar(20), b varchar(200)) duplicate key(k)
+distributed by hash(k) buckets 1 rollup (small (k, a)) properties("replication_num" = "1");
+-- result:
+-- !result
+insert into wide values (1, "a", "b"), (2, "c", "d");
+-- result:
+-- !result
+create materialized view wide_mv distributed by hash(k) buckets 1 refresh manual
+properties("replication_num" = "1") as select k, b from wide;
+-- result:
+-- !result
+[UC]refresh materialized view wide_mv with sync mode;
+function: assert_explain_contains("select a from wide where k = 1", "rollup: small")
+-- result:
+None
+-- !result
+function: assert_explain_contains("select b from wide where k = 1", "TABLE: wide_mv")
+-- result:
+None
+-- !result
+function: execute_with_prepared_connection("use db_${uuid0}")
+-- result:
+None
+-- !result
+function: execute_prepared_sql("select a from wide where k = ?", ["1"])
+-- result:
+a
+-- !result
+function: execute_prepared_sql_again(["2"])
+-- result:
+c
+-- !result
+function: execute_prepared_sql("select b from wide where k = ?", ["1"])
+-- result:
+b
+-- !result
+function: execute_prepared_sql_again(["2"])
+-- result:
+d
+-- !result
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_prepare_point_query_observer @multi_fe
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table daily (d date not null, id int not null, v varchar(20), w varchar(20)) duplicate key(d, id)
+partition by date_trunc("day", d) distributed by hash(id) buckets 2 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into daily values ("2026-01-01", 1, "first", "-");
+-- result:
+-- !result
+observer: sync;
+-- result:
+-- !result
+function: connect_prepared_to_observer()
+-- result:
+None
+-- !result
+function: execute_with_prepared_connection("use db_${uuid0}")
+-- result:
+None
+-- !result
+function: execute_prepared_sql("select v from daily where d = ? and id = ?", ["2026-01-01", "1"])
+-- result:
+first
+-- !result
+insert overwrite daily values ("2026-01-01", 1, "second", "third");
+-- result:
+-- !result
+observer: sync;
+-- result:
+-- !result
+function: execute_prepared_sql_again(["2026-01-01", "1"])
+-- result:
+second
+-- !result
+alter table daily rename column v to x;
+-- result:
+-- !result
+alter table daily rename column w to v;
+-- result:
+-- !result
+observer: sync;
+-- result:
+-- !result
+function: execute_prepared_sql_again(["2026-01-01", "1"])
+-- result:
+third
+-- !result
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
