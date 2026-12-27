@@ -2927,11 +2927,15 @@ class StarrocksSQLApiLib(object):
                               "assert mv %s mvToRefreshPartitions should not be in plan: %s" % (mv_name, json_result))
         return True
 
-    def check_hit_materialized_view(self, query, *expects):
+    def check_hit_materialized_view(self, query, *expects, wait_for_refresh=True):
         """
-        assert mv_name is hit in query
+        Assert every expected marker is present in the query plan.
+
+        Skip the wait only after waiting for and verifying the same synchronous MV
+        in the same session and data state, with no intervening writes.
         """
-        time.sleep(1)
+        if wait_for_refresh:
+            time.sleep(1)
         sql = "explain %s" % (query)
         res = self.retry_execute_sql(sql, True)
         if not res["status"]:
