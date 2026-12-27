@@ -47,6 +47,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -420,6 +421,33 @@ public class QueryRuntimeProfileTest {
         Assertions.assertEquals(3000,
                 queryProfile.getCounter(ProfileKeyDictionary.QUERY_PEAK_MEMORY_USAGE_PER_NODE).getValue());
         Assertions.assertEquals(3500, queryProfile.getCounter(ProfileKeyDictionary.QUERY_SUM_MEMORY_USAGE).getValue());
+    }
+
+    @Test
+    public void testRunningProfileKeepsReportsOfFinishedInstances() {
+        QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        profile.initFragmentProfiles(1);
+        RuntimeProfile finished = withQueryCounters(buildInstanceProfile("inst-1", "10.0.0.1:9060"), 30, 300, 3000);
+        finished.addCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME, TUnit.TIME_NS, null).setValue(70);
+        RuntimeProfile running = withQueryCounters(buildInstanceProfile("inst-2", "10.0.0.2:9060"), 5, 50, 500);
+        profile.getFragmentProfiles().get(0).addChild(finished);
+        profile.getFragmentProfiles().get(0).addChild(running);
+
+        // Built while the query runs. Afterwards only the instance that is still running reports again.
+        profile.buildQueryProfile(true);
+        withQueryCounters(running, 10, 100, 1000);
+
+        RuntimeProfile queryProfile = profile.buildQueryProfile(true);
+        Assertions.assertEquals(40, queryProfile.getCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME).getValue());
+        Assertions.assertEquals(400, queryProfile.getCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES).getValue());
+        Assertions.assertEquals(3000,
+                queryProfile.getCounter(ProfileKeyDictionary.QUERY_PEAK_MEMORY_USAGE_PER_NODE).getValue());
+        Assertions.assertEquals(4000, queryProfile.getCounter(ProfileKeyDictionary.QUERY_SUM_MEMORY_USAGE).getValue());
+        Assertions.assertEquals(70, queryProfile.getCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME).getValue());
+
+        // The fragment does not repeat them, nor their min and max.
+        Assertions.assertEquals(Set.of(ProfileKeyDictionary.BACKEND_NUM, ProfileKeyDictionary.INSTANCE_NUM, "TotalTime"),
+                queryProfile.getChildList().get(0).first.getCounterMap().keySet());
     }
 
     @Test
