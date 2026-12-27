@@ -127,6 +127,14 @@ public:
 
     int64_t get_scan_table_id() const override;
 
+    void wake_mem_waiters() override;
+    void record_mem_admission(int64_t wait_count, int64_t wait_ns, bool over_commit) {
+        COUNTER_UPDATE(_mem_wait_counter, wait_count);
+        COUNTER_UPDATE(_mem_wait_timer, wait_ns);
+        COUNTER_UPDATE(_mem_over_commit_counter, over_commit ? 1 : 0);
+    }
+    void update_peak_source_mem(int64_t bytes) { _peak_source_mem_counter->set(bytes); }
+
 private:
     int64_t _adjust_scan_mem_limit(int64_t old_chunk_source_mem_bytes, int64_t new_chunk_source_mem_bytes);
     bool _can_reuse_chunk_source_for(Morsel& morsel) const override;
@@ -148,13 +156,16 @@ private:
     RuntimeProfile::Counter* _chunk_source_reuse_miss_counter = nullptr;
     RuntimeProfile::Counter* _chunk_source_reuse_stale_close_counter = nullptr;
     RuntimeProfile::Counter* _chunk_source_reuse_failure_counter = nullptr;
+    RuntimeProfile::Counter* _mem_wait_counter = nullptr;
+    RuntimeProfile::Counter* _mem_wait_timer = nullptr;
+    RuntimeProfile::Counter* _mem_over_commit_counter = nullptr;
+    RuntimeProfile::HighWaterMarkCounter* _peak_source_mem_counter = nullptr;
 };
 
 class ConnectorChunkSource : public ChunkSource {
 public:
     ConnectorChunkSource(ScanOperator* op, RuntimeProfile* runtime_profile, MorselPtr&& morsel,
-                         ConnectorScanNode* scan_node, BalancedChunkBuffer& chunk_buffer,
-                         bool enable_adaptive_io_tasks);
+                         ConnectorScanNode* scan_node, BalancedChunkBuffer& chunk_buffer);
 
     ~ConnectorChunkSource() override;
 
@@ -168,8 +179,10 @@ public:
     Status reuse(RuntimeState* state, MorselPtr&& morsel) override;
     void release_for_reuse(RuntimeState* state) override;
     bool is_waiting_for_input() const override {
-        return _input_waiting != nullptr && _input_waiting->load(std::memory_order_acquire);
+        return is_waiting_for_memory() ||
+               (_input_waiting != nullptr && _input_waiting->load(std::memory_order_acquire));
     }
+    bool is_waiting_for_memory() const override { return _mem_waiting->load(std::memory_order_acquire); }
 
 protected:
     virtual bool _reach_eof() const { return _limit != -1 && _chunk_rows_read >= _limit; }
@@ -186,6 +199,10 @@ private:
     void _reset_reuse_state(RuntimeState* state, MorselPtr&& morsel);
     void _update_catalog_metrics();
     void _wait_for_input();
+    // Reserves the memory this source is expected to use, or parks the source until another one releases some.
+    bool _try_admit(RuntimeState* state);
+    bool _resize_mem_to_estimate(RuntimeState* state);
+    void _release_mem(RuntimeState* state);
 
     ConnectorScanOperatorIOTasksMemLimiter* _get_io_tasks_mem_limiter() const;
 
@@ -212,11 +229,18 @@ private:
     int64_t _recent_chunk_mem_bytes = 0;
     int64_t _request_mem_tracker_bytes = 0;
     int64_t _mem_alloc_failed_count = 0;
-    bool _enable_adaptive_io_tasks = true;
+    int64_t _mem_wait_start_ns = 0;
+    // Whether this source holds _request_mem_tracker_bytes and counts as running in the limiter.
+    bool _admitted = false;
+    bool _generated_split_tasks = false;
+    // The peak the reader estimated so far, which the reservation follows.
+    int64_t _reader_mem_bytes = 0;
     // Set while the source waits for its input (connector::DataSource::wait_for_input), and cleared by the callback
     // that wakes the operator, which owns a reference since it may run after the source is gone. Only a data source
     // that can wait for its input has one.
     std::shared_ptr<std::atomic<bool>> _input_waiting;
+    // The same for a source that waits for scan memory.
+    std::shared_ptr<std::atomic<bool>> _mem_waiting;
 };
 
 } // namespace pipeline

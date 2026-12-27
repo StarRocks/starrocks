@@ -37,6 +37,7 @@
 #include "exec/exec_env.h"
 #include "exec/exec_factory.h"
 #include "exec/pipeline/query_context.h"
+#include "exec/pipeline/scan/connector_scan_io_tasks_mem_limiter.h"
 #include "exec/pipeline/scan/connector_scan_operator.h"
 #include "exec/pipeline/scan/morsel.h"
 #include "exec/pipeline/scan/morsel_queue_factory.h"
@@ -1553,6 +1554,9 @@ namespace {
 // Endless rows of one BIGINT column; nothing here finishes a root morsel early.
 struct EndlessLeafIO {
     std::mutex mutex;
+    bool can_estimate_mem_usage = false;
+    // reported after the first read, as the ORC reader does
+    int64_t estimated_mem_usage = 0;
     int opened = 0;
     int closed = 0;
 };
@@ -1561,6 +1565,8 @@ class EndlessLeafDataSource final : public connector::DataSource {
 public:
     explicit EndlessLeafDataSource(std::shared_ptr<EndlessLeafIO> io) : _io(std::move(io)) {}
     std::string name() const override { return "EndlessLeaf"; }
+    bool can_estimate_mem_usage() const override { return _io->can_estimate_mem_usage; }
+    int64_t estimated_mem_usage() const override { return _rows == 0 ? 0 : _io->estimated_mem_usage; }
     Status open(RuntimeState*) override {
         std::lock_guard lock(_io->mutex);
         ++_io->opened;
@@ -1623,7 +1629,7 @@ protected:
     static constexpr int kDop = 3;
 
     // `roots[driver]` root morsels are put into the queue of each driver.
-    void init(const std::vector<int>& roots) {
+    void init(const std::vector<int>& roots, bool random_append = true) {
         ASSERT_EQ(kDop, roots.size());
         TQueryOptions options;
         options.__set_connector_io_tasks_per_scan_operator(1);
@@ -1655,11 +1661,12 @@ protected:
                 morsels.emplace_back(std::make_unique<pipeline::ScanMorsel>(node->id(), tablet_range));
             }
             auto queue = std::make_unique<pipeline::DynamicMorselQueue>(std::move(morsels), false);
-            queue->set_has_more_from_split(true);
+            queue->set_has_more_from_split(random_append);
             queue_per_driver.emplace(driver, std::move(queue));
         }
-        queues = std::make_unique<pipeline::IndividualMorselQueueFactory>(std::move(queue_per_driver), true, true);
-        ASSERT_TRUE(queues->enable_random_append_split_morsel());
+        queues = std::make_unique<pipeline::IndividualMorselQueueFactory>(std::move(queue_per_driver), true,
+                                                                          random_append);
+        ASSERT_EQ(random_append, queues->enable_random_append_split_morsel());
 
         // A single buffer token: an IO task stops after one chunk and leaves its chunk source idle, not at EOF.
         factory = std::make_shared<pipeline::ConnectorScanOperatorFactory>(
@@ -1796,6 +1803,159 @@ TEST_F(RandomSplitFinishingTest, FinishingReportsBothIdleAndUnpickedSplitSources
     EXPECT_FALSE(queues->create(2)->has_more_from_split());
     EXPECT_TRUE(ops[1]->is_finished());
     EXPECT_TRUE(ops[2]->is_finished());
+}
+
+// The query has no memory left: one chunk source runs nevertheless, and the others run no IO task until it is closed.
+TEST_F(RandomSplitFinishingTest, ChunkSourceWaitsForScanMemory) {
+    init({1, 1, 0});
+    ASSERT_FALSE(HasFatalFailure());
+    io->can_estimate_mem_usage = true;
+    MemTracker* query_tracker = state->query_mem_tracker_ptr().get();
+    const int64_t used = query_tracker->limit() - query_tracker->consumption();
+    query_tracker->consume(used);
+    read_one_chunk(0);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(1, io->opened);
+
+    ASSERT_TRUE(ops[1]->pull_chunk(state.get()).ok());
+    ASSERT_TRUE(wait_idle(1));
+    ASSERT_TRUE(ops[1]->_get_scan_status().ok());
+    ASSERT_NE(nullptr, ops[1]->_chunk_sources[0]);
+    EXPECT_TRUE(ops[1]->_chunk_sources[0]->is_waiting_for_memory());
+    EXPECT_FALSE(ops[1]->has_output());
+    EXPECT_FALSE(ops[1]->is_finished());
+    EXPECT_EQ(1, io->opened);
+
+    ASSERT_OK(ops[0]->set_finishing(state.get()));
+    EXPECT_FALSE(ops[1]->_chunk_sources[0]->is_waiting_for_memory());
+    EXPECT_TRUE(ops[1]->has_output());
+    read_one_chunk(1);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(2, io->opened);
+
+    ASSERT_OK(ops[1]->set_finishing(state.get()));
+    EXPECT_EQ(0, query->connector_scan_mem_tracker()->consumption());
+    query_tracker->release(used);
+}
+
+// A data source that cannot measure its memory only has a guess, which is not held against the memory that is used.
+TEST_F(RandomSplitFinishingTest, UnmeasurableChunkSourceIgnoresUsedMemory) {
+    init({1, 1, 0});
+    ASSERT_FALSE(HasFatalFailure());
+    MemTracker* query_tracker = state->query_mem_tracker_ptr().get();
+    const int64_t used = query_tracker->limit() - query_tracker->consumption();
+    query_tracker->consume(used);
+    read_one_chunk(0);
+    ASSERT_FALSE(HasFatalFailure());
+    read_one_chunk(1);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(2, io->opened);
+    EXPECT_GT(query->connector_scan_mem_tracker()->consumption(), 0);
+    query_tracker->release(used);
+}
+
+TEST_F(RandomSplitFinishingTest, UnmeasurableChunkSourceReservesNothingWithoutAdaptiveIOTasks) {
+    init({1, 1, 0});
+    ASSERT_FALSE(HasFatalFailure());
+    for (auto& op : ops) op->_enable_adaptive_io_tasks = false;
+    MemTracker* scan_tracker = query->connector_scan_mem_tracker();
+    const int64_t used = scan_tracker->limit();
+    scan_tracker->consume(used);
+    read_one_chunk(0);
+    ASSERT_FALSE(HasFatalFailure());
+    read_one_chunk(1);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(2, io->opened);
+    EXPECT_EQ(used, scan_tracker->consumption());
+    scan_tracker->release(used);
+}
+
+// With shared scan a driver may get no quota at all. It must not pick up a morsel then, but a chunk source it already
+// started has to go on, since no other driver can finish it.
+TEST_F(RandomSplitFinishingTest, StartedChunkSourceGoesOnWithoutQuota) {
+    init({1, 1, 0});
+    ASSERT_FALSE(HasFatalFailure());
+    auto* limiter = factory->_io_tasks_mem_limiter;
+    pipeline::ConnectorScanOperatorIOTasksMemLimiter no_quota(3, true);
+    no_quota.update_scan_mem_limit(1);
+    no_quota.update_chunk_source_mem_bytes(1, false);
+    ASSERT_EQ(0, no_quota.available_chunk_source_count(1, 1));
+
+    factory->_io_tasks_mem_limiter = &no_quota;
+    ASSERT_TRUE(ops[1]->pull_chunk(state.get()).ok());
+    EXPECT_EQ(nullptr, ops[1]->_chunk_sources[0]);
+
+    factory->_io_tasks_mem_limiter = limiter;
+    read_one_chunk(1);
+    ASSERT_FALSE(HasFatalFailure());
+
+    factory->_io_tasks_mem_limiter = &no_quota;
+    read_one_chunk(1);
+    factory->_io_tasks_mem_limiter = limiter;
+    ASSERT_FALSE(HasFatalFailure());
+}
+
+// Driver 0 stops early, as when the LIMIT shared by the drivers is reached, but it is only finalized after the other
+// drivers sent EOS. It must not keep the memory they wait for until then.
+TEST_F(RandomSplitFinishingTest, FinishingGivesMemoryOfIdleSourceToWaitingSibling) {
+    init({1, 1, 0}, false);
+    ASSERT_FALSE(HasFatalFailure());
+    io->can_estimate_mem_usage = true;
+    MemTracker* query_tracker = state->query_mem_tracker_ptr().get();
+    const int64_t used = query_tracker->limit() - query_tracker->consumption();
+    query_tracker->consume(used);
+    read_one_chunk(0);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(ops[1]->pull_chunk(state.get()).ok());
+    ASSERT_TRUE(wait_idle(1));
+    ASSERT_NE(nullptr, ops[1]->_chunk_sources[0]);
+    ASSERT_TRUE(ops[1]->_chunk_sources[0]->is_waiting_for_memory());
+    EXPECT_FALSE(ops[1]->has_output());
+
+    ASSERT_OK(ops[0]->set_finishing(state.get()));
+    EXPECT_FALSE(ops[1]->_chunk_sources[0]->is_waiting_for_memory());
+    EXPECT_TRUE(ops[1]->has_output());
+    query_tracker->release(used);
+    read_one_chunk(1);
+}
+
+// The ORC reader only knows what it reads after the first read, the reservation has to follow it then.
+TEST_F(RandomSplitFinishingTest, ReservationFollowsEstimateOfFirstRead) {
+    init({1, 0, 0}, false);
+    ASSERT_FALSE(HasFatalFailure());
+    io->can_estimate_mem_usage = true;
+    io->estimated_mem_usage = 12345;
+    ASSERT_NE(12345, factory->_io_tasks_mem_limiter->get_chunk_source_mem_bytes());
+    read_one_chunk(0);
+    ASSERT_FALSE(HasFatalFailure());
+    const int64_t expected = 12345 + factory->_io_tasks_mem_limiter->get_chunk_mem_bytes();
+    EXPECT_EQ(expected, query->connector_scan_mem_tracker()->consumption());
+    EXPECT_EQ(expected, factory->_io_tasks_mem_limiter->get_chunk_source_mem_bytes());
+
+    // A later row group or stripe is larger, a smaller one does not matter. The buffer takes a chunk again after the
+    // previous one is pulled.
+    io->estimated_mem_usage = 54321;
+    read_one_chunk(0);
+    ASSERT_FALSE(HasFatalFailure());
+    const int64_t grown = query->connector_scan_mem_tracker()->consumption();
+    EXPECT_GE(grown, 54321);
+    EXPECT_GE(factory->_io_tasks_mem_limiter->get_chunk_source_mem_bytes(), 54321);
+    io->estimated_mem_usage = 100;
+    read_one_chunk(0);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(grown, query->connector_scan_mem_tracker()->consumption());
+}
+
+TEST_F(RandomSplitFinishingTest, UnmeasurableChunkSourceKeepsItsGuess) {
+    init({1, 0, 0}, false);
+    ASSERT_FALSE(HasFatalFailure());
+    io->estimated_mem_usage = 12345;
+    const int64_t guess = factory->_io_tasks_mem_limiter->get_chunk_source_mem_bytes();
+    // another reader of the same scan node can measure, and uses little
+    factory->_io_tasks_mem_limiter->update_chunk_source_mem_bytes(1, true);
+    read_one_chunk(0);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(guess, query->connector_scan_mem_tracker()->consumption());
 }
 
 } // namespace starrocks
