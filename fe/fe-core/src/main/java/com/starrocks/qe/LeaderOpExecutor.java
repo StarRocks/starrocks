@@ -209,7 +209,11 @@ public class LeaderOpExecutor {
                  */
                 SetStmt stmt = (SetStmt) parsedStmt;
                 for (SetListItem var : stmt.getSetListItems()) {
-                    if (var instanceof SystemVariable) {
+                    if (var instanceof SystemVariable && SessionVariable.RANGER_ACCESS_CLUSTER_NAME
+                            .equalsIgnoreCase(((SystemVariable) var).getVariable())) {
+                        // only the checked SET path may set it, see ConnectContext#modifySystemVariable
+                        ctx.modifySystemVariable((SystemVariable) var, true);
+                    } else if (var instanceof SystemVariable) {
                         GlobalStateMgr.getCurrentState().getVariableMgr().setSystemVariable(
                                 ctx.getSessionVariable(), (SystemVariable) var, true);
                     }

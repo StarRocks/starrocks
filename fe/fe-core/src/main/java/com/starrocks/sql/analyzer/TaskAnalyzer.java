@@ -19,6 +19,7 @@ import com.google.common.base.Strings;
 import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
+import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
@@ -26,6 +27,7 @@ import com.starrocks.scheduler.persist.TaskSchedule;
 import com.starrocks.sql.ast.AlterTaskStmt;
 import com.starrocks.sql.ast.SubmitTaskStmt;
 import org.apache.commons.collections.MapUtils;
+import org.apache.commons.lang3.StringUtils;
 
 import java.util.Map;
 
@@ -74,6 +76,13 @@ public class TaskAnalyzer {
     public static void analyzeTaskProperties(Map<String, String> properties) {
         if (MapUtils.isEmpty(properties)) {
             return;
+        }
+        for (String key : properties.keySet()) {
+            // a "session." prefix is stripped when task properties are applied, so it is rejected as well
+            String name = StringUtils.removeStartIgnoreCase(key, PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX);
+            if (SessionVariable.RANGER_ACCESS_CLUSTER_NAME.equalsIgnoreCase(name)) {
+                ErrorReport.reportSemanticException(ErrorCode.ERR_INVALID_PARAMETER, key);
+            }
         }
         String value = properties.get(SessionVariable.WAREHOUSE_NAME);
         if (value != null) {

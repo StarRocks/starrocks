@@ -100,6 +100,15 @@ This topic introduces the following types of FE configurations:
 - Description: The maximum number of roles a user can have, including the roles inherited through the roles granted to the user. This limit is checked when a role is granted to a user.
 - Introduced in: v3.0.0
 
+### `ranger_access_cluster_name_setters`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: A comma-separated list of login user names that may set the session variable `ranger_access_cluster_name`, for example the service account of a trusted gateway. The login user is the user the session connected as, which `EXECUTE AS` does not change. When it is empty, nobody may set the variable, and every Apache Ranger access request carries the cluster name configured for the Ranger plugin. Set it to the same value on every FE. Removing a user from the list stops new settings of the variable and fails the statements that sessions already set by that user forward to the Leader FE, but such a session keeps its value for the statements it runs locally until it ends.
+- Introduced in: v4.2
+
 ### `ranger_hive_catalog_prefix_enabled`
 
 - Default: false
