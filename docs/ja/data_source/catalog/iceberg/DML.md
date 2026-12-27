@@ -25,7 +25,7 @@ Parquet データファイルでは、StarRocks は Iceberg テーブルプロ�
 
 Parquet データファイルでは、Iceberg テーブルプロパティ `write.parquet.compression-level` に整数を指定して、選択した圧縮コーデックのレベルを制御できます。指定できる範囲は ZSTD が -131072～22、GZIP が -1～9、Brotli が 0～11 です。その他のコーデックではレベルを明示的に指定できません。無効な値の場合は書き込みが失敗します。このプロパティを設定しない場合、Parquet ライターは選択したコーデックのデフォルトレベルを使用します。このレベルは位置削除ファイルには適用されません。
 
-Parquet データファイルでは、Iceberg の列単位圧縮プロパティ `write.parquet.compression-codec.column.<col>` および `write.parquet.compression-level.column.<col>` も適用されます。有効なコーデックは `zstd`、`brotli`、`lz4`、`gzip`、`snappy`、`uncompressed` です。上書きしていない列はテーブルのコーデックとレベルを維持します。無効なコーデックまたはレベルを指定すると書き込みが失敗します。これらのプロパティは位置削除ファイルには適用されません。列がコーデックだけを上書きしレベルを指定しない場合、`write.parquet.compression-level` は列のコーデックがテーブルのコーデックと一致するときにだけ適用され、一致しない場合は上書きしたコーデックのデフォルトレベルが使われます。
+Parquet データファイルでは、Iceberg の列単位圧縮プロパティ `write.parquet.compression-codec.column.<col>` および `write.parquet.compression-level.column.<col>` も適用されます。有効なコーデックは `zstd`、`brotli`、`lz4`、`gzip`、`snappy`、`uncompressed` です。上書きしていない列はテーブルのコーデックとレベルを維持します。無効なコーデックまたはレベルを指定すると書き込みが失敗します。これらのプロパティは位置削除ファイルには適用されません。列がコーデックだけを上書きしレベルを指定しない場合、`write.parquet.compression-level` は列のコーデックがテーブルのコーデックと一致するときにだけ適用され、一致しない場合は上書きしたコーデックのデフォルトレベルが使われます。列単位圧縮はトップレベルの列に適用され、ネストされた list/map のリーフはスキップされます。
 
 :::caution
 

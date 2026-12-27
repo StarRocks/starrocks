@@ -27,6 +27,7 @@ import com.starrocks.thrift.TDataSinkType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TIcebergTableSink;
 import com.starrocks.thrift.TIcebergWriteMode;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 
 import java.util.Map;
@@ -130,10 +131,11 @@ public class IcebergRowDeltaSink extends DataSink {
         String dataCodec = nativeTable.properties().getOrDefault(PARQUET_COMPRESSION, sessionCodec);
         this.dataCompressionType = dataCodec;
         this.parquetCompressionLevel = IcebergUtil.getParquetCompressionLevel(nativeTable.properties(), dataCodec);
-        this.parquetColumnCompressionCodec =
-                IcebergUtil.getParquetColumnCompressionCodecs(nativeTable.properties(), nativeTable.schema());
+        Schema schema = IcebergUtil.hasParquetColumnCompressionProperties(nativeTable.properties())
+                ? nativeTable.schema() : null;
+        this.parquetColumnCompressionCodec = IcebergUtil.getParquetColumnCompressionCodecs(nativeTable.properties(), schema);
         this.parquetColumnCompressionLevel = IcebergUtil.getParquetColumnCompressionLevels(
-                nativeTable.properties(), dataCodec, parquetCompressionLevel, nativeTable.schema());
+                nativeTable.properties(), dataCodec, parquetCompressionLevel, schema);
         this.parquetDataPageVersion = IcebergUtil.getParquetDataPageVersion(nativeTable.properties());
         this.deleteCompressionType = nativeTable.properties().getOrDefault(DELETE_PARQUET_COMPRESSION, dataCodec);
         this.targetMaxFileSize = IcebergUtil.resolveTargetMaxFileSize(nativeTable, sessionVariable);

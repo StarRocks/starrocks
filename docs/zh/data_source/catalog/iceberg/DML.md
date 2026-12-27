@@ -25,7 +25,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 对于 Parquet 数据文件，可以通过 Iceberg 表属性 `write.parquet.compression-level` 设置整数压缩级别。ZSTD 支持 -131072 至 22，GZIP 支持 -1 至 9，Brotli 支持 0 至 11。其他压缩算法不支持显式设置级别。无效值会导致写入失败。未设置该属性时，Parquet 写入器使用所选压缩算法的默认级别。此级别不适用于位置删除文件。
 
-对于 Parquet 数据文件，StarRocks 还会应用 Iceberg 的列级压缩属性 `write.parquet.compression-codec.column.<col>` 和 `write.parquet.compression-level.column.<col>`。有效的编解码器为 `zstd`、`brotli`、`lz4`、`gzip`、`snappy` 和 `uncompressed`。未覆盖的列继续使用表级编解码器和压缩级别。无效的编解码器或级别会导致写入失败。这些属性不适用于位置删除文件。如果某列只覆盖编解码器而未指定级别，则仅当该列编解码器与表编解码器相同时才会应用 `write.parquet.compression-level`；否则使用该编解码器的默认级别。
+对于 Parquet 数据文件，StarRocks 还会应用 Iceberg 的列级压缩属性 `write.parquet.compression-codec.column.<col>` 和 `write.parquet.compression-level.column.<col>`。有效的编解码器为 `zstd`、`brotli`、`lz4`、`gzip`、`snappy` 和 `uncompressed`。未覆盖的列继续使用表级编解码器和压缩级别。无效的编解码器或级别会导致写入失败。这些属性不适用于位置删除文件。如果某列只覆盖编解码器而未指定级别，则仅当该列编解码器与表编解码器相同时才会应用 `write.parquet.compression-level`；否则使用该编解码器的默认级别。列级压缩仅应用于顶层列；嵌套 list/map 叶子字段会被跳过。
 
 :::caution
 

@@ -16,6 +16,7 @@
 package com.starrocks.planner;
 
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.connector.CatalogConnector;
 import com.starrocks.connector.ConnectorMgr;
@@ -27,7 +28,10 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.TCompressionType;
 import com.starrocks.thrift.TDataSink;
 import com.starrocks.thrift.TIcebergTableSink;
+import com.starrocks.thrift.TIcebergWriteMode;
 import com.starrocks.thrift.TParquetEncryptionInfo;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarcharType;
 import mockit.Expectations;
 import mockit.Mocked;
 import org.apache.iceberg.Schema;
@@ -470,7 +474,80 @@ public class IcebergTableSinkTest {
     }
 
     @Test
+    public void testRowDeltaColumnCompressionCodecSerializesOnThrift(@Mocked GlobalStateMgr globalStateMgr,
+                                                                    @Mocked ConnectorMgr connectorMgr,
+                                                                    @Mocked CatalogConnector connector,
+                                                                    @Mocked IcebergTable icebergTable,
+                                                                    @Mocked Table nativeTable, @Mocked FileIO fileIO,
+                                                                    @Mocked SessionVariable sessionVariable) {
+        Map<String, String> nativeProps = Maps.newHashMap();
+        nativeProps.put(PARQUET_COMPRESSION, "zstd");
+        nativeProps.put(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "gzip");
+        nativeProps.put(PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX + "c1", "3");
+        Schema schema = new Schema(Types.NestedField.required(1, "c1", Types.IntegerType.get()));
+
+        CloudConfiguration cc = CloudConfigurationFactory.buildCloudConfigurationForStorage(new HashMap<>());
+        new Expectations() {
+            {
+                icebergTable.getNativeTable();
+                result = nativeTable;
+                icebergTable.getCatalogName();
+                result = "catRowDelta";
+                icebergTable.getId();
+                result = 104L;
+                icebergTable.getUUID();
+                result = "uuidRowDelta";
+                nativeTable.location();
+                result = "s3://bucket/rowdelta";
+                nativeTable.properties();
+                result = nativeProps;
+                nativeTable.schema();
+                result = schema;
+                nativeTable.io();
+                result = fileIO;
+                fileIO.properties();
+                result = new HashMap<String, String>();
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                globalStateMgr.getConnectorMgr();
+                result = connectorMgr;
+                connectorMgr.getConnector("catRowDelta");
+                result = connector;
+                connector.getMetadata().getCloudConfiguration();
+                result = cc;
+                sessionVariable.getConnectorSinkCompressionCodec();
+                result = "gzip";
+                sessionVariable.getConnectorSinkTargetMaxFileSize();
+                result = 0L;
+            }
+        };
+
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+        SlotDescriptor fileSlot = new SlotDescriptor(new SlotId(0), desc);
+        fileSlot.setColumn(new Column(IcebergTable.FILE_PATH, VarcharType.VARCHAR));
+        desc.addSlot(fileSlot);
+        SlotDescriptor posSlot = new SlotDescriptor(new SlotId(1), desc);
+        posSlot.setColumn(new Column(IcebergTable.ROW_POSITION, IntegerType.BIGINT));
+        desc.addSlot(posSlot);
+
+        IcebergRowDeltaSink rowDeltaSink = new IcebergRowDeltaSink(icebergTable, desc, sessionVariable,
+                TIcebergWriteMode.ROW_DELTA_UPDATE);
+        rowDeltaSink.init();
+        TIcebergTableSink sink = rowDeltaSink.toThrift().getIceberg_table_sink();
+        Assertions.assertEquals(TCompressionType.ZSTD, sink.getCompression_type());
+        Assertions.assertEquals(TCompressionType.GZIP, sink.getParquet_column_compression_codec().get("c1"));
+        Assertions.assertEquals(3, sink.getParquet_column_compression_level().get("c1"));
+    }
+
+    @Test
     public void testColumnCompressionFallbackAndValidation() {
+        Assertions.assertFalse(IcebergUtil.hasParquetColumnCompressionProperties(Map.of()));
+        Assertions.assertFalse(IcebergUtil.hasParquetColumnCompressionProperties(Map.of(PARQUET_COMPRESSION, "zstd")));
+        Assertions.assertTrue(IcebergUtil.hasParquetColumnCompressionProperties(
+                Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "snappy")));
+        Assertions.assertTrue(IcebergUtil.hasParquetColumnCompressionProperties(
+                Map.of(PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX + "c1", "3")));
+
         Assertions.assertTrue(IcebergUtil.getParquetColumnCompressionCodecs(Map.of()).isEmpty());
         Assertions.assertTrue(IcebergUtil.getParquetColumnCompressionLevels(Map.of(), "zstd", 9).isEmpty());
 
@@ -503,6 +580,15 @@ public class IcebergTableSinkTest {
                         PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "missing", "snappy"),
                 schema);
         Assertions.assertEquals(Map.of("c1", TCompressionType.GZIP), known);
+
+        Schema nested = new Schema(
+                Types.NestedField.required(1, "c1", Types.IntegerType.get()),
+                Types.NestedField.required(2, "items", Types.ListType.ofRequired(3, Types.IntegerType.get())));
+        Map<String, TCompressionType> nestedCodecs = IcebergUtil.getParquetColumnCompressionCodecs(
+                Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "gzip",
+                        PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "items.element", "snappy"),
+                nested);
+        Assertions.assertEquals(Map.of("c1", TCompressionType.GZIP), nestedCodecs);
 
         Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnCompressionCodecs(
                 Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "lz4raw")));

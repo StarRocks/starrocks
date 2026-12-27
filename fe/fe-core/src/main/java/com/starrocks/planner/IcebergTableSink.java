@@ -28,6 +28,7 @@ import com.starrocks.thrift.TDataSinkType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TIcebergTableSink;
 import com.starrocks.thrift.TParquetEncryptionInfo;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 
 import java.util.Map;
@@ -81,10 +82,11 @@ public class IcebergTableSink extends DataSink {
         this.compressionType = nativeTable.properties().getOrDefault(PARQUET_COMPRESSION,
                 sessionVariable.getConnectorSinkCompressionCodec());
         this.parquetCompressionLevel = IcebergUtil.getParquetCompressionLevel(nativeTable.properties(), compressionType);
-        this.parquetColumnCompressionCodec =
-                IcebergUtil.getParquetColumnCompressionCodecs(nativeTable.properties(), nativeTable.schema());
+        Schema schema = IcebergUtil.hasParquetColumnCompressionProperties(nativeTable.properties())
+                ? nativeTable.schema() : null;
+        this.parquetColumnCompressionCodec = IcebergUtil.getParquetColumnCompressionCodecs(nativeTable.properties(), schema);
         this.parquetColumnCompressionLevel = IcebergUtil.getParquetColumnCompressionLevels(
-                nativeTable.properties(), compressionType, parquetCompressionLevel, nativeTable.schema());
+                nativeTable.properties(), compressionType, parquetCompressionLevel, schema);
         this.parquetDataPageVersion = IcebergUtil.getParquetDataPageVersion(nativeTable.properties());
         this.targetMaxFileSize = IcebergUtil.resolveTargetMaxFileSize(nativeTable, sessionVariable);
         this.parquetPageSizeBytes = IcebergUtil.getPositiveIntProperty(nativeTable.properties(), PARQUET_PAGE_SIZE_BYTES);

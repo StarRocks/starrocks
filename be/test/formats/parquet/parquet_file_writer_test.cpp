@@ -1338,6 +1338,95 @@ TEST_F(ParquetFileWriterTest, TestFactoryColumnCompressionCodecs) {
     EXPECT_EQ(row_group->ColumnChunk(1)->compression(), ::parquet::Compression::SNAPPY);
 }
 
+TEST_F(ParquetFileWriterTest, TestFactoryColumnCompressionOptions) {
+    std::vector type_descs{TYPE_INT_DESC};
+    auto column_evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(
+            ColumnSlotIdEvaluator::from_types(type_descs));
+    auto fs = std::shared_ptr<MemoryFileSystem>(&_fs, [](MemoryFileSystem*) {});
+    std::map<std::string, std::string> options = {
+            {ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX + "col0", "gzip"},
+            {ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX + "col1", "zstd"},
+            {ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX + "col2", "brotli"},
+            {ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX + "col3", "lz4"},
+            {ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX + "col4", "zlib"},
+            // Empty suffix is skipped; init must still succeed.
+            {ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX, "snappy"},
+            {ParquetWriterOptions::COLUMN_COMPRESSION_LEVEL_PREFIX, "3"},
+    };
+    auto factory = ParquetFileWriterFactory(fs, TCompressionType::SNAPPY, options, _make_type_names(type_descs),
+                                            column_evaluators, std::nullopt, nullptr, _runtime_state);
+    ASSERT_OK(factory.init());
+
+    options[ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX + "col0"] = "not-a-codec";
+    auto invalid_codec_factory =
+            ParquetFileWriterFactory(fs, TCompressionType::SNAPPY, options, _make_type_names(type_descs),
+                                     column_evaluators, std::nullopt, nullptr, _runtime_state);
+    ASSERT_FALSE(invalid_codec_factory.init().ok());
+
+    options[ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX + "col0"] = "gzip";
+    options[ParquetWriterOptions::COLUMN_COMPRESSION_LEVEL_PREFIX + "col0"] = "not-a-level";
+    auto invalid_level_factory =
+            ParquetFileWriterFactory(fs, TCompressionType::SNAPPY, options, _make_type_names(type_descs),
+                                     column_evaluators, std::nullopt, nullptr, _runtime_state);
+    ASSERT_FALSE(invalid_level_factory.init().ok());
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnCompressionCodecOverrideResetsLevel) {
+    std::vector type_descs{TYPE_INT_DESC};
+    std::vector<std::string> column_names{"col0"};
+    _compression_type = TCompressionType::ZSTD;
+    _writer_options->compression_level = 9;
+    _writer_options->column_compression_codec["col0"] = TCompressionType::SNAPPY;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, column_names));
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 3}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto read_chunk = _read_chunk(type_descs, column_names);
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto row_group = parquet_reader->metadata()->RowGroup(0);
+    ASSERT_EQ(row_group->num_columns(), 1);
+    EXPECT_EQ(row_group->ColumnChunk(0)->compression(), ::parquet::Compression::SNAPPY);
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnCompressionLevel) {
+    std::vector type_descs{TYPE_INT_DESC};
+    std::vector<std::string> column_names{"col0"};
+    _compression_type = TCompressionType::SNAPPY;
+    _writer_options->column_compression_codec["col0"] = TCompressionType::ZSTD;
+    _writer_options->column_compression_level["col0"] = 3;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, column_names));
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 3}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto read_chunk = _read_chunk(type_descs, column_names);
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto row_group = parquet_reader->metadata()->RowGroup(0);
+    ASSERT_EQ(row_group->num_columns(), 1);
+    EXPECT_EQ(row_group->ColumnChunk(0)->compression(), ::parquet::Compression::ZSTD);
+}
+
 TEST_F(ParquetFileWriterTest, TestDataPageVersionFactoryValidation) {
     std::vector type_descs{TYPE_INT_DESC};
     auto column_evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(

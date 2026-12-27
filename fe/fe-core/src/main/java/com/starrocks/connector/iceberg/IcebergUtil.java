@@ -102,6 +102,24 @@ public final class IcebergUtil {
     }
 
     /**
+     * True when {@code properties} contains any Iceberg per-column Parquet compression keys.
+     * Callers should only resolve {@code Table.schema()} when this is true, so mocks and
+     * tables whose {@code ops} are unset do not NPE on {@code schema()}.
+     */
+    public static boolean hasParquetColumnCompressionProperties(Map<String, String> properties) {
+        if (properties == null || properties.isEmpty()) {
+            return false;
+        }
+        for (String key : properties.keySet()) {
+            if (key != null && (key.startsWith(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX)
+                    || key.startsWith(PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Per-column Iceberg codec overrides keyed by Iceberg field name (used as the Parquet path).
      * Unknown column names are skipped with a warning, matching Iceberg's writer.
      */
@@ -221,8 +239,15 @@ public final class IcebergUtil {
         if (schema == null) {
             return false;
         }
-        if (schema.findField(column) == null) {
+        Types.NestedField field = schema.findField(column);
+        if (field == null) {
             LOG.warn("Skipping per-column Parquet compression config for missing field: {}", column);
+            return true;
+        }
+        // Arrow applies these overrides to top-level Parquet paths. Nested list/map/struct
+        // leaves (e.g. items.element) are skipped so they do not silently no-op at write time.
+        if (schema.asStruct().field(field.fieldId()) == null) {
+            LOG.warn("Skipping per-column Parquet compression config for nested field: {}", column);
             return true;
         }
         return false;
