@@ -433,7 +433,7 @@ TEST_F(ExchangeSinkOperatorTest, shared_attachment_is_released_once_by_physical_
         server.Join();
     });
 
-    MemTracker* process = _exec_env->process_mem_tracker();
+    MemTracker* process = GlobalEnv::GetInstance()->process_mem_tracker();
     CurrentThread::current().mem_tracker_ctx_shift();
     const int64_t process_before = process->consumption();
     auto query = std::make_shared<MemTracker>(MemTrackerType::QUERY, int64_t{1} << 40, "acct_query", process);
