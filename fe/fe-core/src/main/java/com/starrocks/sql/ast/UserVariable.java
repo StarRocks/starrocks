@@ -104,6 +104,10 @@ public class UserVariable extends SetListItem {
         ExecPlan execPlan = StatementPlanner.plan(queryStatement,
                 ConnectContext.get(), TResultSinkType.MYSQL_PROTOCAL);
         StmtExecutor executor = StmtExecutor.newInternalExecutor(ctx, queryStatement);
+        StmtExecutor parentExecutor = ctx.getExecutor();
+        if (parentExecutor != null) {
+            parentExecutor.registerSubStmtExecutor(executor);
+        }
         Pair<List<TResultBatch>, Status> sqlResult = executor.executeStmtWithExecPlan(ctx, execPlan);
         if (!sqlResult.second.ok()) {
             throw new SemanticException(sqlResult.second.getErrorMsg());

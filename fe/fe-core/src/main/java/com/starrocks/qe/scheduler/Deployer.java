@@ -65,6 +65,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static com.starrocks.qe.scheduler.dag.FragmentInstanceExecState.DeploymentResult;
@@ -132,6 +134,52 @@ public class Deployer {
     private final boolean needDeploy;
 
     private final Set<Long> deployedWorkerIds = Sets.newHashSet();
+    private BooleanSupplier cancellationRequested = () -> false;
+    private Consumer<List<FragmentInstanceExecState>> postCancelHandler = ignored -> {
+    };
+
+    public void setCancellationRequested(BooleanSupplier cancellationRequested) {
+        this.cancellationRequested = cancellationRequested;
+    }
+
+    public void setPostCancelHandler(Consumer<List<FragmentInstanceExecState>> postCancelHandler) {
+        this.postCancelHandler = postCancelHandler != null ? postCancelHandler : ignored -> {
+        };
+    }
+
+    public void checkCancellation() throws StarRocksException {
+        if (cancellationRequested.getAsBoolean()) {
+            throw new StarRocksException("Query has been cancelled");
+        }
+    }
+
+    static void waitForSerialization(Future<?> future, BooleanSupplier cancelled)
+            throws InterruptedException, ExecutionException, StarRocksException {
+        waitForSerialization(future, cancelled, null);
+    }
+
+    // Do not cancel or discard deployment futures: a worker may already be executing the request.
+    // This helper is used only for local serialization, before any RPC for this batch is sent.
+    static void waitForSerialization(Future<?> future, BooleanSupplier cancelled, String queryId)
+            throws InterruptedException, ExecutionException, StarRocksException {
+        long startNanos = System.nanoTime();
+        boolean slowLogged = false;
+        while (true) {
+            if (cancelled.getAsBoolean()) {
+                throw new StarRocksException("Query has been cancelled");
+            }
+            try {
+                future.get(50, TimeUnit.MILLISECONDS);
+                return;
+            } catch (TimeoutException ignored) {
+                // Recheck cancellation even when serialization is blocked.
+                if (!slowLogged && System.nanoTime() - startNanos >= TimeUnit.SECONDS.toNanos(2)) {
+                    LOG.warn("Slow serialize request, query: {}", queryId);
+                    slowLogged = true;
+                }
+            }
+        }
+    }
 
     public Deployer(ConnectContext context,
                     JobSpec jobSpec,
@@ -169,16 +217,18 @@ public class Deployer {
         if (!needDeploy) {
             return;
         }
+        checkCancellation();
 
         final List<List<FragmentInstanceExecState>> threeStageExecutionsToDeploy =
                 deployState.getThreeStageExecutionsToDeploy();
 
         if (enablePlanSerializeConcurrently) {
+            List<Future<?>> futures = new ArrayList<>();
+            boolean completedNormally = false;
             try (Timer ignored = Tracers.watchScope(Tracers.Module.SCHEDULER, "DeploySerializeConcurrencyTime")) {
-                int count = threeStageExecutionsToDeploy.stream().mapToInt(List::size).sum();
-                List<Future<?>> futures = new ArrayList<>(count + 1);
                 for (List<FragmentInstanceExecState> execStates : threeStageExecutionsToDeploy) {
                     for (FragmentInstanceExecState execState : execStates) {
+                        checkCancellation();
                         try {
                             Future<?> f = EXECUTOR.submit(execState::serializeRequest);
                             futures.add(f);
@@ -187,33 +237,48 @@ public class Deployer {
                         }
                     }
                 }
+                String queryId = DebugUtil.printId(context.getQueryId());
                 for (Future<?> future : futures) {
-                    try {
-                        future.get(2, TimeUnit.SECONDS);
-                    } catch (TimeoutException e) {
-                        LOG.warn("Slow serialize request, query: {}", DebugUtil.printId(context.getQueryId()));
-                    }
+                    waitForSerialization(future, cancellationRequested, queryId);
                 }
-                for (Future<?> future : futures) {
-                    if (!future.isDone()) {
-                        future.get();
-                    }
-                }
+                completedNormally = true;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                throw new StarRocksException("Interrupted while serializing query", e);
             } catch (ExecutionException e) {
                 LOG.warn("Error serialize request during deployFragments", e);
                 throw new StarRocksException(e);
+            } finally {
+                if (!completedNormally) {
+                    // Queued tasks need not run. Running serialization is not interrupted; it owns its
+                    // request until it returns, and no request from this cancelled/failed batch will be sent.
+                    futures.forEach(future -> future.cancel(false));
+                }
             }
         }
 
         for (List<FragmentInstanceExecState> executions : threeStageExecutionsToDeploy) {
+            checkCancellation();
+            List<FragmentInstanceExecState> submitted = new ArrayList<>();
             try (Timer ignored = Tracers.watchScope(Tracers.Module.SCHEDULER, "DeployStageByStageTime")) {
-                executions.forEach(FragmentInstanceExecState::deployAsync);
+                // Preserve the existing wait and timeout policy for the submitted prefix.
+                // A timeout still leaves the remote outcome unknown.
+                for (FragmentInstanceExecState execution : executions) {
+                    if (cancellationRequested.getAsBoolean()) {
+                        break;
+                    }
+                    execution.deployAsync();
+                    submitted.add(execution);
+                }
             }
             try (Timer ignored = Tracers.watchScope(Tracers.Module.SCHEDULER, "DeployWaitTime")) {
-                waitForDeploymentCompletion(executions);
+                waitForDeploymentCompletion(submitted);
+            } finally {
+                if (cancellationRequested.getAsBoolean() && !submitted.isEmpty()) {
+                    postCancelHandler.accept(submitted);
+                }
             }
+            checkCancellation();
         }
     }
 
@@ -415,6 +480,7 @@ public class Deployer {
         if (!needDeploy) {
             return;
         }
+        checkCancellation();
 
         // 1. change state to DEPLOYING before sending rpc to avoid race condition with report status
         fragmentInstanceExecStates.forEach(FragmentInstanceExecState::changeStateIntoDeploying);
@@ -439,7 +505,12 @@ public class Deployer {
         // 3. wait
         try (Timer ignored = Tracers.watchScope(Tracers.Module.SCHEDULER, "DeployWaitTime")) {
             waitForDeploymentCompletion(fragmentInstanceExecStates);
+        } finally {
+            if (cancellationRequested.getAsBoolean() && !fragmentInstanceExecStates.isEmpty()) {
+                postCancelHandler.accept(fragmentInstanceExecStates);
+            }
         }
+        checkCancellation();
     }
 
     private static class FakeDeployFuture implements Future<PExecPlanFragmentResult> {

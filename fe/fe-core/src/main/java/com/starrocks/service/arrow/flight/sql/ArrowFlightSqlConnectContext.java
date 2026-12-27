@@ -21,6 +21,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.ArrowUtil;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.proto.PPlanFragmentCancelReason;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.qe.ShowResultSetMetaData;
@@ -88,7 +89,7 @@ public class ArrowFlightSqlConnectContext extends ConnectContext {
     }
 
     public void resetForStatement() {
-        this.setQueryId(UUIDUtil.genUUID());
+        this.beginStatement(UUIDUtil.genUUID());
         this.setExecutionId(UUIDUtil.toTUniqueId(this.getQueryId()));
     }
 
@@ -128,8 +129,10 @@ public class ArrowFlightSqlConnectContext extends ConnectContext {
     }
 
     public void cancelQuery() {
-        if (executor != null) {
-            executor.cancel("Arrow Flight SQL client disconnected");
+        StmtExecutor executorRef = executor;
+        if (!cancelActiveStatement(PPlanFragmentCancelReason.USER_CANCEL,
+                "Arrow Flight SQL client disconnected") && executorRef != null) {
+            executorRef.cancel("Arrow Flight SQL client disconnected");
         }
     }
 
@@ -142,6 +145,12 @@ public class ArrowFlightSqlConnectContext extends ConnectContext {
 
     @Override
     public void kill(boolean isKillConnection, String cancelledMessage) {
+        kill(isKillConnection, PPlanFragmentCancelReason.USER_CANCEL, cancelledMessage);
+    }
+
+    @Override
+    public void kill(boolean isKillConnection, PPlanFragmentCancelReason cancelReason,
+                     String cancelledMessage) {
         if (hasPendingForwardRequest()) {
             String killSQL = "KILL " + getConnectionId();
             SimpleExecutor executor = new SimpleExecutor("ArrowFlightSQLCloseSession", TResultSinkType.MYSQL_PROTOCAL);
@@ -153,8 +162,8 @@ public class ArrowFlightSqlConnectContext extends ConnectContext {
         }
 
         StmtExecutor executorRef = executor;
-        if (executorRef != null) {
-            executorRef.cancel(cancelledMessage);
+        if (!cancelActiveStatement(cancelReason, cancelledMessage) && executorRef != null) {
+            executorRef.cancel(cancelReason, cancelledMessage);
         }
 
         if (isKillConnection) {

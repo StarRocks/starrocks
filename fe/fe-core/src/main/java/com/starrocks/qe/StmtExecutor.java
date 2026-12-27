@@ -338,6 +338,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -383,12 +384,12 @@ public class StmtExecutor {
     // Authoritative result-batch or forwarded statistics; coordinator snapshots are read on demand.
     private PQueryStatistics statisticsForAuditLog;
     private volatile List<StmtExecutor> subStmtExecutors;
-    // Set as soon as a cancellation reaches this statement, by whatever route: KILL QUERY, a cancelled
-    // TaskRun, a closed client. cancel() itself only reaches the coordinator, so once a statement has
-    // moved past execution -- committing, for instance -- this flag is the only thing that keeps the
-    // cancellation observable. A StmtExecutor serves exactly one statement, so it cannot leak to the
-    // next one. Written by the killing thread, read by the executing thread.
-    private volatile boolean cancelled;
+    // Set as soon as a cancellation reaches this statement, by whatever route: KILL QUERY, timeout,
+    // a cancelled TaskRun, or a closed client. Keeping the first CancelRequest preserves both the
+    // cancel reason (USER_CANCEL vs TIMEOUT) and message across planning, retries, and post-exec hooks.
+    // Written by the cancelling thread before reading coord/subStmtExecutors; read by the executing
+    // thread after publishing them.
+    private final AtomicReference<StatementCancellation.CancelRequest> cancellation = new AtomicReference<>();
     private Optional<Boolean> isForwardToLeaderOpt = Optional.empty();
     private HttpResultSender httpResultSender;
     private PrepareStmtContext prepareStmtContext = null;
@@ -1055,6 +1056,7 @@ public class StmtExecutor {
         RecursiveCTEExecutor cteExecutor = null;
         try {
             context.getState().setIsQuery(context.isQueryStmt(parsedStmt));
+            checkQueryCancelled();
             if (parsedStmt.isExistQueryScopeHint()) {
                 processQueryScopeHint();
             }
@@ -1129,6 +1131,7 @@ public class StmtExecutor {
                 context.setPlanning(false);
                 QeProcessorImpl.INSTANCE.unregisterQuery(context.getExecutionId());
             }
+            checkQueryCancelled();
 
             // no need to execute http query dump request in BE
             if (context.isHTTPQueryDump) {
@@ -1178,6 +1181,7 @@ public class StmtExecutor {
                 ExecuteExceptionHandler.RetryContext retryContext =
                         new ExecuteExceptionHandler.RetryContext(0, execPlan, context, parsedStmt);
                 for (int i = 0; i < retryTime; i++) {
+                    checkQueryCancelled();
                     boolean needRetry = false;
                     retryContext.setRetryTime(i);
                     // The plan this attempt actually runs. A previous iteration's
@@ -1192,15 +1196,7 @@ public class StmtExecutor {
                     try {
                         //reset query id for each retry
                         if (i > 0) {
-                            // Re-read the cancellation flag: a KILL can land between the gate below and
-                            // here, because the finally block does real work in between (profile cleanup,
-                            // compute-resource re-acquisition). Without this, a query stopped in that
-                            // window still gets a fresh coordinator and is redeployed. This narrows the
-                            // window rather than closing it -- cancel() and the coord handoff inside
-                            // handleQueryStmt are still not atomic, which predates this path.
-                            if (isCancelled()) {
-                                throw new StarRocksException("Query has been cancelled");
-                            }
+                            checkQueryCancelled();
                             uuid = UUIDUtil.genUUID();
                             LOG.info("transfer QueryId: {} to {}", DebugUtil.printId(context.getQueryId()),
                                     DebugUtil.printId(uuid));
@@ -1211,17 +1207,20 @@ public class StmtExecutor {
                         handleQueryStmt(attemptPlan);
                         break;
                     } catch (Exception e) {
+                        // ExecuteExceptionHandler.handle() may rebuild the plan. Do not even enter it after cancellation.
+                        checkQueryCancelled();
                         // For Arrow Flight SQL, FE doesn't know whether the client has already pull data from BE.
                         // So FE cannot decide whether it is able to retry.
                         if (i == retryTime - 1 || context.isArrowFlightSql()) {
                             throw e;
                         }
                         ExecuteExceptionHandler.handle(e, retryContext);
+                        checkQueryCancelled();
                         // sync lastExecPlan in case rebuildExecPlan produced a new plan
                         lastExecPlan = retryContext.getExecPlan();
                         // Two things make a retry unsafe. Results already on the wire (isSend), and a
                         // cancellation that has reached this statement: KILL QUERY or a closed client
-                        // sets `cancelled`, and without this check a retryable failure recorded before
+                        // sets `cancellation`, and without this check a retryable failure recorded before
                         // the KILL would still start a whole new execution of a query someone stopped.
                         if (!context.getMysqlChannel().isSend() && !isCancelled()) {
                             String originStmt;
@@ -1256,7 +1255,7 @@ public class StmtExecutor {
 
                                 if (context.isProfileEnabled()) {
                                     isAsync = tryProcessProfileAsync(attemptPlan, i);
-                                    if (parsedStmt.isExplainAnalyze()) {
+                                    if (parsedStmt.isExplainAnalyze() && !isCancelled() && !context.getState().isError()) {
                                         if (coord != null && coord.isShortCircuit()) {
                                             throw new StarRocksException(
                                                     "short circuit point query doesn't suppot explain analyze stmt, " +
@@ -1394,6 +1393,8 @@ public class StmtExecutor {
             // this exception shows the connection is gone
             context.getState().setError(e.getMessage());
             context.getState().setErrType(QueryState.ErrType.IO_ERR);
+        } catch (StatementCancellation.Cancelled e) {
+            e.applyTo(context.getState());
         } catch (LargeInPredicateException e) {
             // Re-throw LargeInPredicateException to trigger a full retry from parser stage
             // The query will be re-parsed and re-executed with enable_large_in_predicate=false
@@ -1409,27 +1410,36 @@ public class StmtExecutor {
             // analysis exception only print message, not print the stack
             LOG.info("execute Exception, error: {}, sql: {}", LogUtil.desensitizeMessage(e),
                     LogUtil.redactSqlForLog(sql, parsedStmt));
-            context.getState().setError(LogUtil.getUnwoundExceptionMessage(e));
-            if (parsedStmt instanceof KillStmt) {
-                // ignore kill stmt execute err(not monitor it)
-                context.getState().setErrType(QueryState.ErrType.IGNORE_ERR);
-            } else if (e instanceof SqlBlacklistedException) {
-                context.getState().setErrType(QueryState.ErrType.BLACKLISTED);
-            } else if (e instanceof PlanSizeLimit.ExceededException) {
-                // Raised after planning but caused by the query itself, not by the cluster.
-                context.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
-            } else if (e instanceof TimeoutException) {
+            StatementCancellation.CancelRequest cancelReq = cancellation.get();
+            if (cancelReq != null && cancelReq.cancelReason() == PPlanFragmentCancelReason.TIMEOUT) {
+                context.getState().setError(cancelReq.message());
                 context.getState().setErrType(QueryState.ErrType.EXEC_TIME_OUT);
-            } else if (e instanceof NoAliveBackendException) {
-                context.getState().setErrType(QueryState.ErrType.INTERNAL_ERR);
             } else {
-                // If planning completed (lastExecPlan != null) the exception is from execution
-                // (e.g. BE CORRUPTION/CANCELLED), not from analysis — classify as INTERNAL_ERR.
-                // Only fall back to ANALYSIS_ERR when planning itself failed (no plan was produced).
-                if (lastExecPlan != null) {
+                if (cancelReq != null && cancelReq.cancelReason() == PPlanFragmentCancelReason.USER_CANCEL) {
+                    context.getState().setErrorCode(ErrorCode.ERR_QUERY_INTERRUPTED);
+                }
+                context.getState().setError(LogUtil.getUnwoundExceptionMessage(e));
+                if (parsedStmt instanceof KillStmt) {
+                    // ignore kill stmt execute err(not monitor it)
+                    context.getState().setErrType(QueryState.ErrType.IGNORE_ERR);
+                } else if (e instanceof SqlBlacklistedException) {
+                    context.getState().setErrType(QueryState.ErrType.BLACKLISTED);
+                } else if (e instanceof PlanSizeLimit.ExceededException) {
+                    // Raised after planning but caused by the query itself, not by the cluster.
+                    context.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
+                } else if (e instanceof TimeoutException) {
+                    context.getState().setErrType(QueryState.ErrType.EXEC_TIME_OUT);
+                } else if (e instanceof NoAliveBackendException) {
                     context.getState().setErrType(QueryState.ErrType.INTERNAL_ERR);
                 } else {
-                    context.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
+                    // If planning completed (lastExecPlan != null) the exception is from execution
+                    // (e.g. BE CORRUPTION/CANCELLED), not from analysis — classify as INTERNAL_ERR.
+                    // Only fall back to ANALYSIS_ERR when planning itself failed (no plan was produced).
+                    if (lastExecPlan != null) {
+                        context.getState().setErrType(QueryState.ErrType.INTERNAL_ERR);
+                    } else {
+                        context.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
+                    }
                 }
             }
         } catch (Throwable e) {
@@ -1627,15 +1637,16 @@ public class StmtExecutor {
                         if (entry.getValue().getEvaluatedExpression() == null) {
                             try {
                                 final UUID uuid = UUIDUtil.genUUID();
-                                context.setQueryId(uuid);
+                                context.beginSubQuery(uuid);
                                 context.setExecutionId(UUIDUtil.toTUniqueId(uuid));
                                 entry.getValue().deriveUserVariableExpressionResult(context);
                             } finally {
-                                context.setQueryId(queryId);
+                                context.endSubQuery(queryId);
                                 context.setExecutionId(executionId);
                                 context.resetReturnRows();
                                 context.getState().reset();
                             }
+                            checkQueryCancelled();
                         }
                         clonedUserVars.put(entry.getKey(), entry.getValue());
                     }
@@ -1655,6 +1666,7 @@ public class StmtExecutor {
 
         if (clonedSessionVariable != null) {
             context.setSessionVariable(clonedSessionVariable);
+            context.bindActiveStatementCustomQueryId(clonedSessionVariable.getCustomQueryId());
             context.getAuditEventBuilder().setCustomQueryId(clonedSessionVariable.getCustomQueryId());
         }
     }
@@ -1896,15 +1908,26 @@ public class StmtExecutor {
         }
     }
 
-    public synchronized void registerSubStmtExecutor(StmtExecutor subStmtExecutor) {
-        if (subStmtExecutors == null) {
-            // Registration can overlap KILL QUERY on another thread.
-            subStmtExecutors = Lists.newCopyOnWriteArrayList();
+    private record KillTarget(ConnectContext context,
+                              StatementCancellation statement,
+                              boolean customMatch,
+                              boolean executionIdMatch,
+                              String targetQueryId,
+                              StmtExecutor matchedExecutor) {
+    }
+
+    public void registerSubStmtExecutor(StmtExecutor subStmtExecutor) {
+        synchronized (this) {
+            if (subStmtExecutors == null) {
+                // Registration can overlap KILL QUERY on another thread.
+                subStmtExecutors = Lists.newCopyOnWriteArrayList();
+            }
+            subStmtExecutors.add(subStmtExecutor);
         }
-        subStmtExecutors.add(subStmtExecutor);
         // cancel() may have traversed the old snapshot before this child was registered.
-        if (cancelled) {
-            subStmtExecutor.cancel("Parent query was cancelled");
+        StatementCancellation.CancelRequest requested = cancellation.get();
+        if (requested != null) {
+            subStmtExecutor.cancel(requested.cancelReason(), requested.message());
         }
     }
 
@@ -1915,9 +1938,31 @@ public class StmtExecutor {
         return subStmtExecutors;
     }
 
-    // Because this is called by other thread
+    void checkQueryCancelled() {
+        StatementCancellation.CancelRequest requested = cancellation.get();
+        if (requested != null && (parsedStmt instanceof QueryStatement || parsedStmt instanceof ExecuteStmt)) {
+            throw new StatementCancellation.Cancelled(requested.cancelReason(), requested.message());
+        }
+    }
+
+    // Publish cancellation before reading subStmtExecutors and coord.
+    // The executing thread publishes them before its corresponding check.
+    public void cancel(PPlanFragmentCancelReason cancelReason, String cancelledMessage) {
+        PPlanFragmentCancelReason effectiveReason =
+                cancelReason == null ? PPlanFragmentCancelReason.USER_CANCEL : cancelReason;
+        String effectiveMessage = cancelledMessage == null ? "Query has been cancelled" : cancelledMessage;
+        cancellation.compareAndSet(null, new StatementCancellation.CancelRequest(effectiveReason, effectiveMessage));
+        cancel(effectiveMessage);
+    }
+
+    // Because this is called by other thread.
+    // Keep all cancellation dispatch routing through cancel(String) so existing callers and test mocks
+    // intercepting cancel(String) continue to observe every cancellation while preserving cancelReason.
     public void cancel(String cancelledMessage) {
-        cancelled = true;
+        String effectiveMessage = cancelledMessage == null ? "Query has been cancelled" : cancelledMessage;
+        cancellation.compareAndSet(null,
+                new StatementCancellation.CancelRequest(PPlanFragmentCancelReason.USER_CANCEL, effectiveMessage));
+        StatementCancellation.CancelRequest request = cancellation.get();
         if (parsedStmt instanceof DeleteStmt && ((DeleteStmt) parsedStmt).shouldHandledByDeleteHandler()) {
             DeleteStmt deleteStmt = (DeleteStmt) parsedStmt;
             long jobId = deleteStmt.getJobId();
@@ -1925,21 +1970,22 @@ public class StmtExecutor {
                 GlobalStateMgr.getCurrentState().getDeleteMgr().killJob(jobId);
             }
         } else {
-            if (subStmtExecutors != null && !subStmtExecutors.isEmpty()) {
-                for (StmtExecutor sub : subStmtExecutors) {
-                    sub.cancel(cancelledMessage);
+            List<StmtExecutor> subs = subStmtExecutors;
+            if (subs != null && !subs.isEmpty()) {
+                for (StmtExecutor sub : subs) {
+                    sub.cancel(request.cancelReason(), request.message());
                 }
             }
             Coordinator coordRef = coord;
             if (coordRef != null) {
-                coordRef.cancel(cancelledMessage);
+                coordRef.cancel(request.cancelReason(), request.message());
             }
         }
     }
 
-    /** Whether a cancellation has reached this statement. See {@link #cancelled}. */
+    /** Whether a cancellation has reached this statement. */
     public boolean isCancelled() {
-        return cancelled;
+        return cancellation.get() != null;
     }
 
     // Handle kill statement.
@@ -1959,12 +2005,16 @@ public class StmtExecutor {
             if (killCtx == null) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_NO_SUCH_THREAD, id);
             }
-            handleKill(killCtx, killStmt.isConnectionKill() && !isProxy);
+            boolean closeConnection = killStmt.isConnectionKill() && !isProxy;
+            KillTarget target = closeConnection
+                    ? null
+                    : new KillTarget(killCtx, killCtx.getActiveStatement(), false, false, null, killCtx.getExecutor());
+            handleKill(killCtx, closeConnection, target);
         }
     }
 
     // Handle kill statement.
-    private void handleKill(ConnectContext killCtx, boolean killConnection) {
+    private void handleKill(ConnectContext killCtx, boolean killConnection, KillTarget target) {
         try {
             if (killCtx.hasPendingForwardRequest()) {
                 forwardToLeader();
@@ -1989,13 +2039,41 @@ public class StmtExecutor {
                             PrivilegeType.OPERATE.name(), ObjectType.SYSTEM.name(), null);
                 }
             }
-            if (!killConnection) {
-                // Expose a structured cancellation signal for query-level kill.
-                killCtx.getState().setErrorCode(ErrorCode.ERR_QUERY_INTERRUPTED);
+            String reason = "killed manually: " + originStmt.getOrigStmt();
+            if (killConnection) {
+                killCtx.kill(true, reason);
+            } else if (target != null && target.statement() != null) {
+                killCtx.setErrorCodeIfActive(target.statement(), ErrorCode.ERR_QUERY_INTERRUPTED);
+                target.statement().cancel(PPlanFragmentCancelReason.USER_CANCEL, reason);
+            } else if (!killCtx.isStatementManaged()) {
+                if (target == null || matchesUnmanagedTarget(target)) {
+                    // Expose a structured cancellation signal for query-level kill.
+                    killCtx.getState().setErrorCode(ErrorCode.ERR_QUERY_INTERRUPTED);
+                    if (target != null && target.matchedExecutor() != null) {
+                        target.matchedExecutor().cancel(PPlanFragmentCancelReason.USER_CANCEL, reason);
+                    } else {
+                        killCtx.kill(false, reason);
+                    }
+                }
             }
-            killCtx.kill(killConnection, "killed manually: " + originStmt.getOrigStmt());
         }
         context.getState().setOk();
+    }
+
+    private boolean matchesUnmanagedTarget(KillTarget target) {
+        if (target.targetQueryId() == null) {
+            return true;
+        }
+        ConnectContext killCtx = target.context();
+        if (target.customMatch()) {
+            return target.targetQueryId().equals(killCtx.getCustomQueryId());
+        }
+        if (target.executionIdMatch()) {
+            TUniqueId execId = killCtx.getExecutionId();
+            return execId != null && target.targetQueryId().equals(DebugUtil.printId(execId));
+        }
+        UUID current = killCtx.getQueryId();
+        return current != null && target.targetQueryId().equals(current.toString());
     }
 
     // Handle kill running query statement.
@@ -2010,9 +2088,9 @@ public class StmtExecutor {
         // live in this FE's coordinator map and never had a client connection - can be killed directly.
         // This also avoids forwarding the kill to ourselves over thrift, which the receiving FE rejects
         // when the self-connection's source address is not in its frontend host allowlist.
-        ConnectContext killCtx = findLocalKillTarget(queryId);
-        if (killCtx != null) {
-            handleKill(killCtx, false);
+        KillTarget killTarget = findLocalKillTarget(queryId);
+        if (killTarget != null) {
+            handleKill(killTarget.context(), false, killTarget);
             return;
         }
 
@@ -2063,20 +2141,54 @@ public class StmtExecutor {
 
     // Resolve a query running on the local FE by id, covering both client connections (in the
     // ConnectScheduler / proxy manager) and coordinator-backed internal queries that are only present in
-    // the coordinator map (statistics collection, task runs, MV refreshes, etc.). The privilege check in
-    // handleKill() still applies via the resolved ConnectContext's user.
-    private ConnectContext findLocalKillTarget(String queryId) {
+    // the coordinator map (statistics collection, task runs, MV refreshes, etc.). Captures the matched
+    // statement handle before privilege checking so pooled connection reuse cannot redirect the kill.
+    private KillTarget findLocalKillTarget(String queryId) {
         ConnectContext killCtx = ExecuteEnv.getInstance().getScheduler().findContextByCustomQueryId(queryId);
-        if (killCtx == null) {
-            killCtx = ExecuteEnv.getInstance().getScheduler().findContextByQueryId(queryId);
+        KillTarget target = captureKillTarget(killCtx, queryId, true, false);
+        if (target != null) {
+            return target;
         }
-        if (killCtx == null) {
-            killCtx = ProxyContextManager.getInstance().getContextByQueryId(queryId);
+        killCtx = ExecuteEnv.getInstance().getScheduler().findContextByQueryId(queryId);
+        target = captureKillTarget(killCtx, queryId, false, false);
+        if (target != null) {
+            return target;
         }
-        if (killCtx == null) {
-            killCtx = QeProcessorImpl.INSTANCE.getConnectContextByQueryId(queryId);
+        killCtx = ProxyContextManager.getInstance().getContextByQueryId(queryId);
+        target = captureKillTarget(killCtx, queryId, false, false);
+        if (target != null) {
+            return target;
         }
-        return killCtx;
+        killCtx = QeProcessorImpl.INSTANCE.getConnectContextByQueryId(queryId);
+        return captureKillTarget(killCtx, queryId, false, true);
+    }
+
+    private KillTarget captureKillTarget(ConnectContext killCtx, String queryId,
+                                         boolean customMatch, boolean executionIdMatch) {
+        if (killCtx == null) {
+            return null;
+        }
+        StatementCancellation statement = killCtx.getActiveStatement();
+        StmtExecutor matchedExecutor = killCtx.getExecutor();
+        if (statement != null) {
+            boolean matches;
+            if (customMatch) {
+                matches = statement.matchesCustomQueryId(queryId);
+            } else if (executionIdMatch) {
+                TUniqueId execId = killCtx.getExecutionId();
+                matches = statement.matchesQueryId(queryId)
+                        || (execId != null && queryId.equals(DebugUtil.printId(execId)));
+            } else {
+                matches = statement.matchesQueryId(queryId);
+            }
+            return matches ? new KillTarget(killCtx, statement, customMatch, executionIdMatch, queryId, matchedExecutor)
+                    : null;
+        }
+        if (killCtx.isStatementManaged()) {
+            return null;
+        }
+        KillTarget candidate = new KillTarget(killCtx, null, customMatch, executionIdMatch, queryId, matchedExecutor);
+        return matchesUnmanagedTarget(candidate) ? candidate : null;
     }
 
     // Process set statement.
@@ -2186,6 +2298,7 @@ public class StmtExecutor {
             coord = getCoordinatorFactory().createQueryScheduler(context, fragments, scanNodes, descTable, execPlan);
         }
 
+        checkQueryCancelled();
         // Predict the cost of this query
         if (Config.enable_query_cost_prediction) {
             CostPredictor predictor = getCostPredictor();
@@ -2203,6 +2316,7 @@ public class StmtExecutor {
             return;
         }
 
+        checkQueryCancelled();
         coord.execWithQueryDeployExecutor(context);
         coord.setTopProfileSupplier(this::buildTopLevelProfile);
         coord.setExecPlan(execPlan);
