@@ -171,7 +171,7 @@ bool encoding_supported_for_type(::parquet::Encoding::type encoding, LogicalType
 }
 
 StatusOr<LogicalType> parquet_path_leaf_type(const std::vector<std::string>& column_names,
-                                            const std::vector<TypeDescriptor>& types, const std::string& path) {
+                                             const std::vector<TypeDescriptor>& types, const std::string& path) {
     std::string_view rest = path;
     auto take = [&]() {
         auto dot = rest.find('.');
@@ -229,8 +229,9 @@ StatusOr<LogicalType> parquet_path_leaf_type(const std::vector<std::string>& col
     return current.type;
 }
 
-Status require_parquet_column_path(const std::vector<std::string>& column_names, const std::vector<TypeDescriptor>& types,
-                                   const std::string& col_name, const char* prefix) {
+Status require_parquet_column_path(const std::vector<std::string>& column_names,
+                                   const std::vector<TypeDescriptor>& types, const std::string& col_name,
+                                   const char* prefix) {
     auto leaf = parquet_path_leaf_type(column_names, types, col_name);
     if (!leaf.ok()) {
         return Status::InvalidArgument(fmt::format("{}{} refers to unknown column: {}", prefix, col_name, col_name));
@@ -242,8 +243,8 @@ Status check_column_encodings(const std::vector<std::string>& column_names, cons
                               const std::unordered_map<std::string, std::string>& encodings,
                               const std::unordered_map<std::string, bool>& dictionary_enabled) {
     for (const auto& [col_name, _] : dictionary_enabled) {
-        RETURN_IF_ERROR(
-                require_parquet_column_path(column_names, types, col_name, "write.parquet.dict-encoding-enabled.column."));
+        RETURN_IF_ERROR(require_parquet_column_path(column_names, types, col_name,
+                                                    "write.parquet.dict-encoding-enabled.column."));
     }
     for (const auto& [col_name, encoding_name] : encodings) {
         RETURN_IF_ERROR(require_parquet_column_path(column_names, types, col_name, "write.parquet.encoding.column."));

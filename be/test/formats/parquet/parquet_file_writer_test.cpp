@@ -1580,9 +1580,9 @@ TEST_F(ParquetFileWriterTest, TestDeltaLengthByteArrayEncoding) {
     _writer_options->column_encoding["c1"] = "DELTA_LENGTH_BYTE_ARRAY";
     ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"c1"}));
     auto chunk = std::make_shared<Chunk>();
-    chunk->append_column(ColumnTestHelper::build_nullable_column<Slice>({"hello", "world", "starrocks", "lakehouse"},
-                                                                        {0, 0, 0, 0}),
-                         0);
+    chunk->append_column(
+            ColumnTestHelper::build_nullable_column<Slice>({"hello", "world", "starrocks", "lakehouse"}, {0, 0, 0, 0}),
+            0);
     ASSERT_OK(writer->write(chunk.get()));
     ASSERT_OK(writer->close().io_status);
 
