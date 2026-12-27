@@ -368,9 +368,6 @@ public class CreateTableAnalyzer {
         if (column.isGeneratedColumn()) {
             throw new SemanticException("Generated columns cannot have a native GEO type", column.getPos());
         }
-        if (!column.isAllowNull() && !column.isKey()) {
-            throw new SemanticException("Native GEO value columns must be nullable", column.getPos());
-        }
         ColumnDef.DefaultValueDef defaultValue = column.getDefaultValueDef();
         if (defaultValue.isSet && defaultValue != ColumnDef.DefaultValueDef.NULL_DEFAULT_VALUE) {
             throw new SemanticException("Native GEO columns only support DEFAULT NULL", column.getPos());
