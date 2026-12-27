@@ -34,6 +34,7 @@ import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
 import mockit.Expectations;
 import mockit.Mocked;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
@@ -391,7 +392,90 @@ public class IcebergTableSinkTest {
         Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetPageRowLimit(
                 Map.of("write.parquet.page-row-limit", "0")));
         Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "-1")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "2147483648")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetPageRowLimit(
                 Map.of("write.parquet.page-row-limit", "abc")));
+    }
+
+    @Test
+    public void testRowDeltaSinkParquetPageRowLimit(@Mocked GlobalStateMgr globalStateMgr,
+                                                    @Mocked ConnectorMgr connectorMgr,
+                                                    @Mocked CatalogConnector connector,
+                                                    @Mocked IcebergTable icebergTable,
+                                                    @Mocked Table nativeTable, @Mocked FileIO fileIO,
+                                                    @Mocked SessionVariable sessionVariable) {
+        Map<String, String> nativeProps = Maps.newHashMap();
+        nativeProps.put(PARQUET_COMPRESSION, "zstd");
+        nativeProps.put("write.parquet.page-row-limit", "1000");
+
+        CloudConfiguration cc = CloudConfigurationFactory.buildCloudConfigurationForStorage(new HashMap<>());
+
+        new Expectations() {
+            {
+                icebergTable.getNativeTable();
+                result = nativeTable;
+
+                icebergTable.getCatalogName();
+                result = "catRowDelta";
+
+                icebergTable.getId();
+                result = 103L;
+
+                icebergTable.getUUID();
+                result = "uuidRowDelta";
+
+                nativeTable.location();
+                result = "s3://bucket/row-delta";
+
+                nativeTable.properties();
+                result = nativeProps;
+
+                nativeTable.spec();
+                result = PartitionSpec.unpartitioned();
+
+                nativeTable.io();
+                result = fileIO;
+
+                fileIO.properties();
+                result = new HashMap<String, String>();
+
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+
+                globalStateMgr.getConnectorMgr();
+                result = connectorMgr;
+
+                connectorMgr.getConnector("catRowDelta");
+                result = connector;
+
+                connector.getMetadata().getCloudConfiguration();
+                result = cc;
+
+                sessionVariable.getConnectorSinkCompressionCodec();
+                result = "gzip";
+
+                sessionVariable.getConnectorSinkTargetMaxFileSize();
+                result = 0L;
+            }
+        };
+
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+        SlotDescriptor fileSlot = new SlotDescriptor(new SlotId(0), desc);
+        fileSlot.setColumn(new Column(IcebergTable.FILE_PATH, VarcharType.VARCHAR));
+        fileSlot.setType(VarcharType.VARCHAR);
+        desc.addSlot(fileSlot);
+        SlotDescriptor posSlot = new SlotDescriptor(new SlotId(1), desc);
+        posSlot.setColumn(new Column(IcebergTable.ROW_POSITION, IntegerType.BIGINT));
+        posSlot.setType(IntegerType.BIGINT);
+        desc.addSlot(posSlot);
+
+        IcebergRowDeltaSink sink = new IcebergRowDeltaSink(icebergTable, desc, sessionVariable,
+                TIcebergWriteMode.ROW_DELTA_UPDATE);
+        sink.init();
+        TDataSink t = sink.toThrift();
+        Assertions.assertEquals(1000, t.getIceberg_table_sink().getParquet_page_row_limit());
     }
 
     /**

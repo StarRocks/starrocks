@@ -196,6 +196,10 @@ protected:
                                                                 std::vector<bool> nullable = {},
                                                                 std::vector<std::string> column_names = {});
 
+    // 5 INT rows with max_rows_per_page=2 must produce 3 data pages (2+2+1),
+    // each holding at most 2 values. Caller may set data_page_version first.
+    void _assert_max_rows_per_page();
+
     FormatScannerStats _hdfs_stats;
     MemoryFileSystem _fs;
     std::string _file_path{"/dummy_file.parquet"};
@@ -224,6 +228,37 @@ StatusOr<std::unique_ptr<ParquetFileWriter>> ParquetFileWriterTest::_create_writ
     } else {
         return st;
     }
+}
+
+void ParquetFileWriterTest::_assert_max_rows_per_page() {
+    std::vector type_descs{TYPE_INT_DESC};
+    _writer_options->max_rows_per_page = 2;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 3, 4, 5}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto read_chunk = _read_chunk(type_descs);
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto page_reader = parquet_reader->RowGroup(0)->GetColumnPageReader(0);
+    int data_pages = 0;
+    std::shared_ptr<::parquet::Page> page;
+    while ((page = page_reader->NextPage()) != nullptr) {
+        if (page->type() == ::parquet::PageType::DATA_PAGE || page->type() == ::parquet::PageType::DATA_PAGE_V2) {
+            EXPECT_LE(page->num_values(), 2);
+            data_pages++;
+        }
+    }
+    EXPECT_EQ(data_pages, 3);
 }
 
 TEST_F(ParquetFileWriterTest, TestWriteIntegralTypes) {
@@ -1457,33 +1492,12 @@ TEST_F(ParquetFileWriterTest, TestNestedListColumnCompression) {
 }
 
 TEST_F(ParquetFileWriterTest, TestMaxRowsPerPage) {
-    std::vector type_descs{TYPE_INT_DESC};
-    _writer_options->max_rows_per_page = 2;
-    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
-    auto chunk = std::make_shared<Chunk>();
-    chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 3, 4, 5}), 0);
-    ASSERT_OK(writer->write(chunk.get()));
-    ASSERT_OK(writer->close().io_status);
+    _assert_max_rows_per_page();
+}
 
-    auto read_chunk = _read_chunk(type_descs);
-    ASSERT_NE(read_chunk, nullptr);
-    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
-
-    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
-    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
-    std::string contents(file_size, ' ');
-    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
-    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
-    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
-    auto page_reader = parquet_reader->RowGroup(0)->GetColumnPageReader(0);
-    int data_pages = 0;
-    std::shared_ptr<::parquet::Page> page;
-    while ((page = page_reader->NextPage()) != nullptr) {
-        if (page->type() == ::parquet::PageType::DATA_PAGE || page->type() == ::parquet::PageType::DATA_PAGE_V2) {
-            data_pages++;
-        }
-    }
-    EXPECT_GT(data_pages, 1);
+TEST_F(ParquetFileWriterTest, TestMaxRowsPerPageV2) {
+    _writer_options->data_page_version = ::parquet::ParquetDataPageVersion::V2;
+    _assert_max_rows_per_page();
 }
 
 TEST_F(ParquetFileWriterTest, TestFactoryPageRowLimit) {
@@ -1495,11 +1509,13 @@ TEST_F(ParquetFileWriterTest, TestFactoryPageRowLimit) {
     auto factory = ParquetFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, options, _make_type_names(type_descs),
                                             column_evaluators, std::nullopt, nullptr, nullptr);
     ASSERT_OK(factory.init());
-    options[ParquetWriterOptions::PAGE_ROW_LIMIT] = "abc";
-    auto invalid_factory =
-            ParquetFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, options, _make_type_names(type_descs),
-                                     column_evaluators, std::nullopt, nullptr, nullptr);
-    EXPECT_NE(invalid_factory.init().to_string().find("page-row-limit"), std::string::npos);
+    for (const auto& invalid : {"abc", "0", "-1", "2147483648"}) {
+        options[ParquetWriterOptions::PAGE_ROW_LIMIT] = invalid;
+        auto invalid_factory =
+                ParquetFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, options, _make_type_names(type_descs),
+                                         column_evaluators, std::nullopt, nullptr, nullptr);
+        EXPECT_NE(invalid_factory.init().to_string().find("page-row-limit"), std::string::npos) << invalid;
+    }
 }
 
 TEST_F(ParquetFileWriterTest, TestDataPageVersionFactoryValidation) {
