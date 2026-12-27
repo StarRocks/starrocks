@@ -14,9 +14,12 @@
 
 #include "formats/parquet/iceberg_row_id_reader.h"
 
+#include <algorithm>
 #include <limits>
 
 #include "column/column_helper.h"
+#include "column/fixed_length_column.h"
+#include "column/nullable_column.h"
 #include "formats/parquet/predicate_filter_evaluator.h"
 #include "formats/parquet/scalar_column_reader.h"
 #include "storage_primitive/range.h"
@@ -74,6 +77,17 @@ IcebergRowIdReader::IcebergRowIdReader(ColumnReaderPtr delegate, std::optional<i
 
 Status IcebergRowIdReader::read_range(const Range<uint64_t>& range, const Filter* filter, ColumnPtr& dst) {
     Column* dst_col = dst->as_mutable_raw_ptr();
+    if (_located) {
+        auto it = std::lower_bound(_located_positions.begin(), _located_positions.end(), range.begin());
+        size_t idx = it - _located_positions.begin();
+        for (uint64_t pos = range.begin(); pos < range.end(); ++pos, ++idx) {
+            if (idx >= _located_positions.size() || _located_positions[idx] != pos) {
+                return Status::InternalError("_row_id reader is asked for a row that was not located");
+            }
+            dst_col->append_datum(Datum(_located_row_ids[idx]));
+        }
+        return Status::OK();
+    }
     if (has_physical_reader()) {
         ASSIGN_OR_RETURN(ColumnPtr physical, read_physical_bigint_range(range, filter));
         for (size_t i = 0; i < physical->size(); ++i) {
@@ -102,9 +116,123 @@ Status IcebergRowIdReader::read_range(const Range<uint64_t>& range, const Filter
     return Status::OK();
 }
 
+void IcebergRowIdReader::collect_column_io_range(std::vector<SharedBufferedInputStream::IORange>* ranges,
+                                                 int64_t* end_offset, ColumnIOTypeFlags types, bool active) {
+    if (!_located) {
+        IcebergRowLineageReader::collect_column_io_range(ranges, end_offset, types, active);
+    }
+}
+
+void IcebergRowIdReader::select_offset_index(const SparseRange<uint64_t>& range, const uint64_t rg_first_row) {
+    if (!_located) {
+        IcebergRowLineageReader::select_offset_index(range, rg_first_row);
+    }
+}
+
+StatusOr<SparseRange<uint64_t>> IcebergRowIdReader::locate_rows(const SparseRange<int64_t>& wanted,
+                                                                const SparseRange<uint64_t>& rows, size_t batch_size) {
+    SparseRange<uint64_t> located;
+    auto finish = [&]() {
+        // Append whole runs: adding the rows one by one would rebuild the range list for every adjacent row.
+        for (size_t i = 0; i < _located_positions.size();) {
+            size_t j = i + 1;
+            while (j < _located_positions.size() && _located_positions[j] == _located_positions[j - 1] + 1) {
+                ++j;
+            }
+            located.add(Range<uint64_t>(_located_positions[i], _located_positions[j - 1] + 1));
+            i = j;
+        }
+        _located = true;
+        return located;
+    };
+
+    if (wanted.empty()) {
+        return finish();
+    }
+    if (!has_physical_reader()) {
+        if (!_first_row_id.has_value()) {
+            return finish();
+        }
+        SparseRange<int64_t> row_ids;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            row_ids.add(Range<int64_t>(_first_row_id.value() + rows[i].begin(), _first_row_id.value() + rows[i].end()));
+        }
+        row_ids &= wanted;
+        for (size_t i = 0; i < row_ids.size(); ++i) {
+            for (int64_t id = row_ids[i].begin(); id < row_ids[i].end(); ++id) {
+                _located_positions.push_back(id - _first_row_id.value());
+                _located_row_ids.push_back(id);
+            }
+        }
+        return finish();
+    }
+
+    // A bitmap over the span of |wanted| answers a row with one bit test; fall back to a binary search when the span
+    // is too wide for it (more than 16MB of bits).
+    const int64_t base = wanted.begin();
+    const uint64_t span = wanted.end() - base;
+    std::vector<bool> bitmap;
+    if (span <= (1ULL << 27)) {
+        bitmap.resize(span, false);
+        for (size_t i = 0; i < wanted.size(); ++i) {
+            std::fill(bitmap.begin() + (wanted[i].begin() - base), bitmap.begin() + (wanted[i].end() - base), true);
+        }
+    }
+    auto is_wanted = [&](int64_t id) {
+        const uint64_t delta = static_cast<uint64_t>(id) - static_cast<uint64_t>(base);
+        if (delta >= span) {
+            return false;
+        }
+        if (!bitmap.empty()) {
+            return static_cast<bool>(bitmap[delta]);
+        }
+        size_t lo = 0;
+        size_t hi = wanted.size();
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (wanted[mid].end() <= id) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo < wanted.size() && wanted[lo].begin() <= id;
+    };
+
+    auto iter = rows.new_iterator();
+    while (iter.has_more()) {
+        Range<uint64_t> r = iter.next(batch_size);
+        ASSIGN_OR_RETURN(ColumnPtr physical, read_physical_bigint_range(r, nullptr));
+        RETURN_IF(physical->size() != r.span_size(), Status::InternalError("short read of _row_id"));
+        const auto* nullable = down_cast<const NullableColumn*>(physical.get());
+        const auto& nulls = nullable->immutable_null_column_data();
+        const auto values = down_cast<const Int64Column*>(nullable->data_column().get())->immutable_data();
+        for (size_t i = 0; i < r.span_size(); ++i) {
+            int64_t id = values[i];
+            if (nulls[i]) {
+                if (!_first_row_id.has_value()) {
+                    continue;
+                }
+                id = _first_row_id.value() + r.begin() + i;
+            }
+            if (is_wanted(id)) {
+                _located_positions.push_back(r.begin() + i);
+                _located_row_ids.push_back(id);
+            }
+        }
+    }
+    return finish();
+}
+
 Status IcebergRowIdReader::fill_dst_column(ColumnPtr& dst, ColumnPtr& src) {
     dst->as_mutable_raw_ptr()->swap_column(*(src->as_mutable_raw_ptr()));
     return Status::OK();
+}
+
+bool IcebergRowLineageReader::physical_column_has_no_null() const {
+    const tparquet::ColumnChunk* chunk = _delegate->get_chunk_metadata();
+    return chunk != nullptr && chunk->meta_data.__isset.statistics && chunk->meta_data.statistics.__isset.null_count &&
+           chunk->meta_data.statistics.null_count == 0;
 }
 
 StatusOr<bool> IcebergRowIdReader::row_group_zone_map_filter(const std::vector<const ColumnPredicate*>& predicates,
@@ -112,7 +240,7 @@ StatusOr<bool> IcebergRowIdReader::row_group_zone_map_filter(const std::vector<c
                                                              const uint64_t rg_first_row,
                                                              const uint64_t rg_num_rows) const {
     if (has_physical_reader()) {
-        if (!_fallback_can_change_values()) {
+        if (!_fallback_can_change_values() || physical_column_has_no_null()) {
             return _delegate->row_group_zone_map_filter(predicates, pred_relation, rg_first_row, rg_num_rows);
         }
         return false;
@@ -131,7 +259,7 @@ StatusOr<bool> IcebergRowIdReader::page_index_zone_map_filter(const std::vector<
                                                               CompoundNodeType pred_relation,
                                                               const uint64_t rg_first_row, const uint64_t rg_num_rows) {
     if (has_physical_reader()) {
-        if (!_fallback_can_change_values()) {
+        if (!_fallback_can_change_values() || physical_column_has_no_null()) {
             return _delegate->page_index_zone_map_filter(predicates, row_ranges, pred_relation, rg_first_row,
                                                          rg_num_rows);
         }
@@ -362,7 +490,7 @@ StatusOr<bool> IcebergLastUpdatedSequenceNumberReader::row_group_zone_map_filter
         const std::vector<const ColumnPredicate*>& predicates, CompoundNodeType pred_relation,
         const uint64_t rg_first_row, const uint64_t rg_num_rows) const {
     if (has_physical_reader()) {
-        if (!_fallback_can_change_values()) {
+        if (!_fallback_can_change_values() || physical_column_has_no_null()) {
             return _delegate->row_group_zone_map_filter(predicates, pred_relation, rg_first_row, rg_num_rows);
         }
         return false;
@@ -375,7 +503,7 @@ StatusOr<bool> IcebergLastUpdatedSequenceNumberReader::page_index_zone_map_filte
         const std::vector<const ColumnPredicate*>& predicates, SparseRange<uint64_t>* row_ranges,
         CompoundNodeType pred_relation, const uint64_t rg_first_row, const uint64_t rg_num_rows) {
     if (has_physical_reader()) {
-        if (!_fallback_can_change_values()) {
+        if (!_fallback_can_change_values() || physical_column_has_no_null()) {
             return _delegate->page_index_zone_map_filter(predicates, row_ranges, pred_relation, rg_first_row,
                                                          rg_num_rows);
         }

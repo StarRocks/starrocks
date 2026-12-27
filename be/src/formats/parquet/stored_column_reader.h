@@ -74,6 +74,8 @@ public:
 
     virtual Status load_dictionary_page() { return Status::InternalError("Not supported load_dictionary_page"); }
 
+    virtual Status defer_dictionary_page() { return load_dictionary_page(); }
+
     virtual Status load_specific_page(size_t cur_page_idx, uint64_t offset, uint64_t first_row) {
         return Status::InternalError("Not supported load_specific_page");
     }
@@ -102,6 +104,8 @@ public:
     }
 
     Status load_dictionary_page() override { return _reader->load_dictionary_page(); }
+
+    Status defer_dictionary_page() override { return _reader->defer_dictionary_page(); }
 
     Status load_specific_page(size_t cur_page_idx, uint64_t offset, uint64_t first_row) override;
 

@@ -245,6 +245,15 @@ void SharedBufferedInputStream::release() {
     _map.clear();
 }
 
+void SharedBufferedInputStream::release_io_ranges(const std::vector<IORange>& ranges) {
+    for (const auto& r : ranges) {
+        auto it = _map.upper_bound(r.offset);
+        if (it != _map.end() && it->second->offset <= r.offset) {
+            _map.erase(it);
+        }
+    }
+}
+
 void SharedBufferedInputStream::release_to_offset(int64_t offset) {
     auto it = _map.upper_bound(offset);
     _map.erase(_map.begin(), it);
