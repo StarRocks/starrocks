@@ -75,6 +75,7 @@ public class SimplifiedPredicateRuleTest extends PlanTestBase {
     public static void beforeAll() throws Exception {
         starRocksAssert.withTable("CREATE TABLE IF NOT EXISTS `test_timestamp` (\n" +
                 "  `id` bigint NULL COMMENT \"\",\n" +
+                "  `ts_int` int NULL,\n" +
                 "  `ts` bigint NULL COMMENT \"unix timestamp\"\n" +
                 ") ENGINE=OLAP\n" +
                 "DUPLICATE KEY(`id`)\n" +
@@ -189,6 +190,66 @@ public class SimplifiedPredicateRuleTest extends PlanTestBase {
 
         starRocksAssert.query("SELECT hour(to_datetime(ts, 4)) FROM test_timestamp")
                 .explainWithout("hour_from_unixtime");
+    }
+
+    @Test
+    public void hourKeepsFunctionsAroundUnixTime() throws Exception {
+        // 1798153173 is 2026-12-24 22:59:33 UTC, 07 o'clock in Seoul. Dropping convert_tz would return 22.
+        String shifted = "SELECT hour(convert_tz(from_unixtime(x), 'UTC', 'Asia/Seoul')) FROM " +
+                "(SELECT cast(generate_series AS BIGINT) AS x FROM TABLE(generate_series(" +
+                "cast(1798153173 AS BIGINT), cast(1798153173 AS BIGINT)))) t";
+        starRocksAssert.query(shifted).explainContains("hour(convert_tz(", "from_unixtime(");
+        starRocksAssert.query(shifted).explainWithout("hour_from_unixtime");
+
+        for (String unixTime : new String[] {"from_unixtime(ts)", "to_datetime(ts)", "to_datetime(ts, 3)"}) {
+            for (String arg : new String[] {
+                    "convert_tz(%s, 'UTC', 'Asia/Seoul')",
+                    "date_add(%s, INTERVAL 9 HOUR)",
+                    "date_trunc('day', %s)",
+                    "cast(%s AS DATE)",
+                    "if(id > 0, %s, '2024-01-01 00:00:00')"}) {
+                starRocksAssert.query("SELECT hour(" + String.format(arg, unixTime) + ") FROM test_timestamp")
+                        .explainWithout("hour_from_unixtime");
+            }
+        }
+
+        starRocksAssert.query("SELECT hour(cast(from_unixtime(ts) AS DATETIME)) FROM test_timestamp")
+                .explainWithout("hour_from_unixtime");
+
+        // the direct to_datetime is rewritten with its own argument, not with the one of the nested from_unixtime
+        starRocksAssert.query("SELECT hour(to_datetime(unix_timestamp(from_unixtime(ts)))) FROM test_timestamp")
+                .explainContains("hour_from_unixtime(unix_timestamp(");
+    }
+
+    @Test
+    public void hourPreservesImplicitIntegerWidening() throws Exception {
+        starRocksAssert.query("SELECT hour(to_datetime(ts_int)) FROM test_timestamp")
+                .explainContains("hour_from_unixtime(CAST(", "ts_int AS BIGINT)");
+        starRocksAssert.query("SELECT hour(to_datetime(ts_int, 3)) FROM test_timestamp")
+                .explainContains("hour_from_unixtime(CAST(", "ts_int AS BIGINT) / 1000");
+        starRocksAssert.query("SELECT hour(to_datetime(cast(ts_int AS BIGINT))) FROM test_timestamp")
+                .explainWithout("hour_from_unixtime");
+        starRocksAssert.query("SELECT hour(to_datetime(cast(ts - 1 AS INT))) FROM test_timestamp")
+                .explainWithout("hour_from_unixtime");
+    }
+
+    @Test
+    public void hourKeepsComputedToDatetimeInputs() throws Exception {
+        // With ts = 0 the subtraction crosses the epoch. The formatted call used to prevent
+        // the rewrite because hour_from_unixtime has no two-argument overload.
+        String seconds = "unix_timestamp(from_unixtime(ts, '%Y-%m-%d %H:%i:%s'))";
+        for (String args : new String[] {
+                seconds + " - 1",
+                seconds + " - 1, 0",
+                seconds + " * 1000 - 1, 3",
+                seconds + " * 1000000 - 1, 6",
+                seconds + " + 253402243200",
+                "unix_timestamp(from_unixtime(ts)) - 3600",
+                "ts - 1"}) {
+            String sql = "SELECT hour(to_datetime(" + args + ")) FROM test_timestamp";
+            starRocksAssert.query(sql).explainContains("hour(to_datetime(");
+            starRocksAssert.query(sql).explainWithout("hour_from_unixtime");
+        }
     }
 
     private static CallOperator timeFn(String name, ScalarOperator datetime, int amount) {
