@@ -38,5 +38,6 @@ SELECT 语句通常由以下子句组成：
 - [别名](./SELECT_alias.md)
 - [PIVOT](./SELECT_PIVOT.md)
 - [EXCLUDE](./SELECT_EXCLUDE.md)
+- [ARRAY JOIN](./SELECT_ARRAY_JOIN.md)
 
 有关详细说明，请参阅相应的主题。
