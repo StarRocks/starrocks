@@ -15,7 +15,6 @@
 package com.starrocks.sql.optimizer.rewrite;
 
 import com.google.common.base.Preconditions;
-import com.google.common.collect.BoundType;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Range;
 import com.starrocks.catalog.FunctionSet;
@@ -50,6 +49,19 @@ public class RangePredicateInference extends ScalarOperatorVisitor<MinMax, Void>
             .put("quarter", 3600 * 24 * 31 * 3)
             .put("year", 3600 * 24 * 366)
             .build();
+
+    private static boolean isBound(ScalarOperator operator) {
+        return operator instanceof ConstantOperator constant && !constant.isNull();
+    }
+
+    /**
+     * Moves a bound by the given number of seconds. The result is empty when it leaves the range of DATETIME: there is
+     * no such bound then, and comparing with the NULL that the constant function returns would match no row at all.
+     */
+    public static Optional<ConstantOperator> shift(ConstantOperator bound, ConstantOperator seconds) {
+        ConstantOperator shifted = ScalarOperatorFunctions.secondsAdd(bound, seconds);
+        return shifted.isNull() ? Optional.empty() : Optional.of(shifted);
+    }
 
     private static Optional<MinMax> getDeviation(ScalarOperator expr) {
         if (expr.isColumnRef()) {
@@ -102,9 +114,13 @@ public class RangePredicateInference extends ScalarOperatorVisitor<MinMax, Void>
 
     @Override
     public MinMax visitInPredicate(InPredicateOperator predicate, Void context) {
+        // NOT IN excludes single values, it does not bound the column.
+        if (predicate.isNotIn()) {
+            return MinMax.ALL;
+        }
         Optional<MinMax> optDev = getDeviation(predicate.getChild(0));
         if (optDev.isEmpty() ||
-                predicate.getChildren().stream().skip(1).anyMatch(Predicate.not(ScalarOperator::isConstant))) {
+                predicate.getChildren().stream().skip(1).anyMatch(Predicate.not(RangePredicateInference::isBound))) {
             return MinMax.ALL;
         }
 
@@ -116,15 +132,15 @@ public class RangePredicateInference extends ScalarOperatorVisitor<MinMax, Void>
         Optional<ConstantOperator> minValue =
                 predicate.getChildren().stream().skip(1).map(child -> (ConstantOperator) child)
                         .min(ConstantOperator::compareTo);
-        maxValue = maxValue.map(v -> ScalarOperatorFunctions.secondsAdd(v, dev.getMax().get()));
-        minValue = minValue.map(v -> ScalarOperatorFunctions.secondsAdd(v, dev.getMin().get()));
+        maxValue = maxValue.flatMap(v -> shift(v, dev.getMax().get()));
+        minValue = minValue.flatMap(v -> shift(v, dev.getMin().get()));
         return MinMax.of(minValue, true, maxValue, true);
     }
 
     @Override
     public MinMax visitBinaryPredicate(BinaryPredicateOperator predicate, Void context) {
         Optional<MinMax> optDev = getDeviation(predicate.getChild(0));
-        if (optDev.isEmpty() || !predicate.getChild(1).isConstant()) {
+        if (optDev.isEmpty() || !isBound(predicate.getChild(1))) {
             return MinMax.ALL;
         }
         MinMax dev = optDev.get();
@@ -132,28 +148,22 @@ public class RangePredicateInference extends ScalarOperatorVisitor<MinMax, Void>
         ConstantOperator value = (ConstantOperator) predicate.getChild(1);
         switch (predicate.getBinaryType()) {
             case EQ -> {
-                ConstantOperator lower = ScalarOperatorFunctions.secondsAdd(value, dev.getMin().get());
-                ConstantOperator upper = ScalarOperatorFunctions.secondsAdd(value, dev.getMax().get());
-                return MinMax.of(Range.closed(lower, upper));
+                return MinMax.of(shift(value, dev.getMin().get()), true, shift(value, dev.getMax().get()), true);
             }
             case NE, EQ_FOR_NULL -> {
                 return MinMax.ALL;
             }
             case LE -> {
-                ConstantOperator upper = ScalarOperatorFunctions.secondsAdd(value, dev.getMax().get());
-                return MinMax.of(Range.atMost(upper));
+                return MinMax.of(Optional.empty(), false, shift(value, dev.getMax().get()), true);
             }
             case GE -> {
-                ConstantOperator lower = ScalarOperatorFunctions.secondsAdd(value, dev.getMin().get());
-                return MinMax.of(Range.atLeast(lower));
+                return MinMax.of(shift(value, dev.getMin().get()), true, Optional.empty(), false);
             }
             case LT -> {
-                ConstantOperator upper = ScalarOperatorFunctions.secondsAdd(value, dev.getMax().get());
-                return MinMax.of(Range.upTo(upper, BoundType.OPEN));
+                return MinMax.of(Optional.empty(), false, shift(value, dev.getMax().get()), false);
             }
             case GT -> {
-                ConstantOperator lower = ScalarOperatorFunctions.secondsAdd(value, dev.getMin().get());
-                return MinMax.of(Range.downTo(lower, BoundType.OPEN));
+                return MinMax.of(shift(value, dev.getMin().get()), false, Optional.empty(), false);
             }
         }
         return MinMax.ALL;
