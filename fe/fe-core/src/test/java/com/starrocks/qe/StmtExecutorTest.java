@@ -3343,6 +3343,7 @@ public class StmtExecutorTest {
     public void testStatisticsOfFailedBatchKeepTheErrorState() {
         for (boolean isOutfileQuery : new boolean[] {false, true}) {
             ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+            ctx.setQueryId(UUIDUtil.genUUID());
             StatementBase stmt = SqlParser.parseSingleStatement("select 1", SqlModeHelper.MODE_DEFAULT);
             stmt.setOrigStmt(new OriginStatement("select 1", 0));
             StmtExecutor executor = new StmtExecutor(ctx, stmt);
