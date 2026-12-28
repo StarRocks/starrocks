@@ -14,6 +14,8 @@
 
 #include <gtest/gtest.h>
 
+#include <random>
+
 #include "exprs/string_functions.h"
 #include "gen_cpp/Exprs_types.h"
 
@@ -664,6 +666,58 @@ TEST_F(StringFunctionLocateTest, locateNullColumnNotSharedTest) {
         const NullableColumn* result_nullable = ColumnHelper::as_raw_column<NullableColumn>(result);
         ASSERT_NE(result_nullable->null_column().get(), input_start_pos_nullable->null_column().get())
                 << "result must not share null_column with start_pos input";
+    }
+}
+
+// locate with a constant needle searches the whole column at once and, for an all-ASCII column, takes byte
+// offsets as character positions. Every row must be what the per-row search (a needle column) gives, for ASCII
+// and non-ASCII columns, start positions before, inside and after each string, and needles found several times.
+TEST_F(StringFunctionLocateTest, const_needle_matches_per_row_search) {
+    std::mt19937_64 rng(20261228);
+    static const char* ascii_pieces[] = {"a", "b", "ab", "ba", "xyz", " "};
+    static const char* other_pieces[] = {"中", "é", "ab中", "\xff"};
+    for (bool ascii_only : {true, false}) {
+        for (const char* needle : {"a", "ab", "aba", "b a", "z"}) {
+            auto haystacks = BinaryColumn::create();
+            auto starts = Int32Column::create();
+            for (int i = 0; i < 3000; ++i) {
+                std::string text;
+                const int n = rng() % 12;
+                for (int j = 0; j < n; ++j) {
+                    text += !ascii_only && rng() % 4 == 0 ? other_pieces[rng() % std::size(other_pieces)]
+                                                          : ascii_pieces[rng() % std::size(ascii_pieces)];
+                }
+                haystacks->append(text);
+                starts->append(static_cast<int32_t>(rng() % 16) - 2);
+            }
+            const size_t rows = haystacks->size();
+            std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+            ColumnPtr const_needle = ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(needle), rows);
+            auto needle_column = BinaryColumn::create();
+            for (size_t i = 0; i < rows; ++i) {
+                needle_column->append(Slice(needle));
+            }
+            ColumnPtr expected =
+                    StringFunctions::locate_pos(ctx.get(), {std::move(needle_column), haystacks, starts}).value();
+            ColumnPtr actual = StringFunctions::locate_pos(ctx.get(), {const_needle, haystacks, starts}).value();
+            ASSERT_EQ(rows, actual->size());
+            for (size_t i = 0; i < rows; ++i) {
+                ASSERT_EQ(expected->debug_item(i), actual->debug_item(i))
+                        << ascii_only << " " << needle << " " << haystacks->get_slice(i).to_string() << " "
+                        << starts->get_data()[i];
+            }
+            auto per_row_needle = BinaryColumn::create();
+            for (size_t i = 0; i < rows; ++i) {
+                per_row_needle->append(Slice(needle));
+            }
+            ColumnPtr expected_locate =
+                    StringFunctions::locate(ctx.get(), {std::move(per_row_needle), haystacks}).value();
+            ColumnPtr actual_locate = StringFunctions::locate(ctx.get(), {const_needle, haystacks}).value();
+            for (size_t i = 0; i < rows; ++i) {
+                ASSERT_EQ(expected_locate->debug_item(i), actual_locate->debug_item(i))
+                        << ascii_only << " " << needle << " " << haystacks->get_slice(i).to_string();
+            }
+        }
     }
 }
 

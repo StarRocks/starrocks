@@ -115,6 +115,8 @@ ColumnPtr haystack_vector_and_needle_const(const ColumnPtr& haystack_ptr, const 
 
     const char* begin = haystack->get_string_begin();
     const char* end = haystack->get_string_end();
+    // In an all-ASCII column a character is a byte: positions need no UTF-8 count.
+    const bool ascii = validate_ascii_fast(begin, end - begin);
 
     offsets.visit_storage([&](const auto& offsets_buf) {
         const auto* __restrict offset_data = offsets_buf.data();
@@ -140,9 +142,10 @@ ColumnPtr haystack_vector_and_needle_const(const ColumnPtr& haystack_ptr, const 
             if (start <= 0 || pos + needle.size > row_end) {
                 result_data[i] = 0;
             } else {
-                size_t res_pos = 1 + utf8_len(row_begin, pos);
+                size_t res_pos = 1 + (ascii ? pos - row_begin : utf8_len(row_begin, pos));
                 if (res_pos < start) {
-                    pos = skip_leading_utf8(pos, row_end, start - res_pos);
+                    pos = ascii ? pos + std::min<size_t>(start - res_pos, row_end - pos)
+                                : skip_leading_utf8(pos, row_end, start - res_pos);
                     continue;
                 }
                 result_data[i] = res_pos;
