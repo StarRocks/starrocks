@@ -603,8 +603,8 @@ Custom cleanup statements that run in tearDown for each case, regardless of pass
 
 CLEANUP {
   -- SQL statements must end with ';'
-  DROP TABLE IF EXISTS t1;
-  DROP DATABASE IF EXISTS db_${uuid0};
+  DROP TABLE IF EXISTS default_catalog.db_${uuid0}.t1 FORCE;
+  DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
 
   -- You can also run shell or function statements
   shell: echo "cleanup ${uuid0}"
