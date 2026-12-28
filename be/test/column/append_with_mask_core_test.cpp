@@ -368,18 +368,29 @@ TEST(AppendWithMaskCoreTest, asanBoundaryPaddingAndCapacityBounds) {
         EXPECT_LT(dst->get_data().capacity(), 64u);
     }
 
-    // Moderate density (410/4096 = 10% >= 5%): SIMD filter_range with bounded padding
+    // Moderate density (410/4096 = 10% >= 5%): SIMD filter_range with bounded padding, but no reallocation when
+    // the selected rows fit and only the pad does not
     {
         std::vector<uint8_t> mask(kCount, 0);
         for (size_t i = 0; i < 410; ++i) {
             mask[i * 10] = 1;
         }
         auto dst = Int32Column::create();
-        dst->get_data().reserve(410);
         ASSERT_TRUE(append_with_mask<true>(dst.get(), *src, mask.data(), kCount).ok());
         ASSERT_EQ(410u, dst->size());
         EXPECT_GE(dst->get_data().capacity(), 410u + kAppendWithMaskSimdStorePadBytes / sizeof(int32_t));
         EXPECT_LE(dst->get_data().capacity(), 1024u);
+
+        auto reserved_dst = Int32Column::create();
+        reserved_dst->get_data().reserve(410);
+        const auto* reserved_data = reserved_dst->get_data().data();
+        ASSERT_TRUE(append_with_mask<true>(reserved_dst.get(), *src, mask.data(), kCount).ok());
+        ASSERT_EQ(410u, reserved_dst->size());
+        EXPECT_EQ(reserved_data, reserved_dst->get_data().data());
+        for (size_t i = 0; i < 410; ++i) {
+            ASSERT_EQ(static_cast<int32_t>(i * 10), dst->get_data()[i]);
+            ASSERT_EQ(static_cast<int32_t>(i * 10), reserved_dst->get_data()[i]);
+        }
     }
 
     // Small batch (< 32): bypasses SIMD padding
@@ -393,6 +404,54 @@ TEST(AppendWithMaskCoreTest, asanBoundaryPaddingAndCapacityBounds) {
         ASSERT_EQ(8u, dst->size());
         EXPECT_LE(dst->get_data().capacity(), 16u);
     }
+}
+
+// Repeated masked appends to one column must keep the geometric growth of std::vector.
+template <typename ColType>
+void verify_repeated_append_growth() {
+    using ValueType = typename ColType::ValueType;
+    constexpr size_t kBatch = 64;
+    constexpr size_t kSelected = kBatch / 2;
+    constexpr size_t kAppends = 1000;
+
+    auto src = make_int_col<ColType>(kBatch);
+    std::vector<uint8_t> mask(kBatch, 0);
+    for (size_t i = 0; i < kBatch; i += 2) {
+        mask[i] = 1;
+    }
+
+    auto dst = ColType::create();
+    size_t reallocations = 0;
+    size_t capacity = dst->get_data().capacity();
+    for (size_t i = 0; i < kAppends; ++i) {
+        ASSERT_TRUE(append_with_mask<true>(dst.get(), *src, mask.data(), kBatch).ok());
+        if (dst->get_data().capacity() != capacity) {
+            capacity = dst->get_data().capacity();
+            ++reallocations;
+        }
+    }
+    ASSERT_EQ(kAppends * kSelected, dst->size());
+    EXPECT_LE(reallocations, 20u);
+    for (size_t i = 0; i < dst->size(); ++i) {
+        ASSERT_EQ(static_cast<ValueType>((i % kSelected) * 2), dst->get_data()[i]);
+    }
+
+    // Filling a column up to exactly its reserved capacity does not reallocate.
+    auto reserved_dst = ColType::create();
+    reserved_dst->get_data().reserve(4096);
+    const auto* reserved_data = reserved_dst->get_data().data();
+    for (size_t i = 0; i < 4096 / kSelected; ++i) {
+        ASSERT_TRUE(append_with_mask<true>(reserved_dst.get(), *src, mask.data(), kBatch).ok());
+    }
+    ASSERT_EQ(4096u, reserved_dst->size());
+    EXPECT_EQ(reserved_data, reserved_dst->get_data().data());
+}
+
+TEST(AppendWithMaskCoreTest, repeatedAppendsKeepGeometricGrowth) {
+    verify_repeated_append_growth<UInt8Column>();
+    verify_repeated_append_growth<Int32Column>();
+    verify_repeated_append_growth<Int64Column>();
+    verify_repeated_append_growth<Int128Column>();
 }
 
 } // namespace starrocks

@@ -178,23 +178,27 @@ Status AppendWithMaskVisitor<PositiveSelect>::append_fixed_length(FixedLengthCol
         return Status::OK();
     }
 
-    constexpr size_t kMinSimdBatchSize = 32;
-    const bool use_simd = (_count >= kMinSimdBatchSize) && (selected * 20 >= _count);
+    const size_t new_size = orig_size + selected;
 
     if constexpr (PositiveSelect && sizeof(T) <= 32) {
-        if (use_simd) {
-            constexpr size_t kPadElems = (kAppendWithMaskSimdStorePadBytes + sizeof(T) - 1) / sizeof(T);
-            data.reserve(orig_size + selected + kPadElems);
-            raw::stl_vector_resize_uninitialized(&data, orig_size + selected);
-            auto* __restrict dest = data.data() + orig_size;
-            SIMD::Filter::filter_range(dest, src_data, _mask, 0, _count);
+        constexpr size_t kMinSimdBatchSize = 32;
+        // Only the 4- and 8-byte AVX-512 kernels store past the last selected element.
+        constexpr size_t kPadElems =
+                (sizeof(T) == 4 || sizeof(T) == 8) ? kAppendWithMaskSimdStorePadBytes / sizeof(T) : 0;
+        // When only the pad does not fit, use sparse_filter, which never over-stores, instead of
+        // reallocating the whole column.
+        const bool realloc_only_for_pad = data.capacity() >= new_size && data.capacity() < new_size + kPadElems;
+        if (_count >= kMinSimdBatchSize && selected * 20 >= _count && !realloc_only_for_pad) {
+            // Make room for the pad with resize() rather than reserve(): reserve() allocates exactly what is
+            // asked for, so repeated small appends would reallocate and copy the column every time.
+            raw::stl_vector_resize_uninitialized(&data, new_size + kPadElems, new_size);
+            SIMD::Filter::filter_range(data.data() + orig_size, src_data, _mask, 0, _count);
             return Status::OK();
         }
     }
 
-    raw::stl_vector_resize_uninitialized(&data, orig_size + selected);
-    auto* __restrict dest = data.data() + orig_size;
-    SIMD::sparse_filter<PositiveSelect>(dest, src_data, _mask, _count);
+    raw::stl_vector_resize_uninitialized(&data, new_size);
+    SIMD::sparse_filter<PositiveSelect>(data.data() + orig_size, src_data, _mask, _count);
     return Status::OK();
 }
 
