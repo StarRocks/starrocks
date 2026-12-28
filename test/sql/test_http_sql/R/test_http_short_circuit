@@ -1,0 +1,42 @@
+-- name: test_http_short_circuit @native
+use ${db[0]};
+-- result:
+-- !result
+CREATE TABLE sc_http (
+k1 int not null,
+v1 varchar(20),
+v2 datetime,
+v3 array<int>
+) ENGINE=OLAP
+PRIMARY KEY(`k1`)
+DISTRIBUTED BY HASH(`k1`) BUCKETS 3
+PROPERTIES (
+"replication_num" = "1"
+);
+-- result:
+-- !result
+insert into sc_http values (1, 'a"b', '2024-01-02 03:04:05', [1, 2]), (2, null, null, null), (3, 'c', '2024-01-02 03:04:06', []);
+-- result:
+-- !result
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/${db[0]}/sql' -u 'root:' -d '{"query": "explain select * from sc_http where k1 = 1;", "sessionVariables": {"enable_short_circuit": "true"}}' --header "Content-Type: application/json" | grep -c "Short Circuit Scan: true"
+-- result:
+0
+1
+-- !result
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/${db[0]}/sql' -u 'root:' -d '{"query": "select * from sc_http where k1 = 1;", "onlyOutputResultRaw":true, "sessionVariables": {"enable_short_circuit": "true"}}' --header "Content-Type: application/json"
+-- result:
+0
+{"meta":[{"name":"k1","type":"int(11)"},{"name":"v1","type":"varchar(20)"},{"name":"v2","type":"datetime"},{"name":"v3","type":"array<int(11)>"}]}
+{"data":[1,"a\"b","2024-01-02 03:04:05",[1, 2]]}
+-- !result
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/${db[0]}/sql' -u 'root:' -d '{"query": "select k1 + 1, v1 from sc_http where k1 = 2;", "onlyOutputResultRaw":true, "sessionVariables": {"enable_short_circuit": "true"}}' --header "Content-Type: application/json"
+-- result:
+0
+{"meta":[{"name":"k1 + 1","type":"bigint(20)"},{"name":"v1","type":"varchar(20)"}]}
+{"data":[3,null]}
+-- !result
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/${db[0]}/sql' -u 'root:' -d '{"query": "select * from sc_http where k1 = 9;", "onlyOutputResultRaw":true, "sessionVariables": {"enable_short_circuit": "true"}}' --header "Content-Type: application/json"
+-- result:
+0
+{"meta":[{"name":"k1","type":"int(11)"},{"name":"v1","type":"varchar(20)"},{"name":"v2","type":"datetime"},{"name":"v3","type":"array<int(11)>"}]}
+-- !result
