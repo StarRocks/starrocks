@@ -14,10 +14,13 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.common.InternalErrorCode;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.Status;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.HdfsScanNode;
+import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.RowBatch;
 import com.starrocks.qe.StmtExecutor;
@@ -110,6 +113,36 @@ public class MetadataResultQueueScanReleaseTest extends ConnectorPlanTestBase {
         assertEquals(1, cleared.get());
         assertTrue(connectContext.getState().isError());
         assertTrue(connectContext.getState().getErrorMessage().contains("backend unavailable"));
+    }
+
+    @Test
+    public void testFailureReportedWithStatisticsEndsInErrorState() throws Exception {
+        ExecPlan plan = getExecPlan(HIVE_QUERY);
+        new MockUp<DefaultCoordinator>() {
+            @Mock
+            public void exec() {
+            }
+
+            @Mock
+            public Status getExecStatus() {
+                return Status.internalError("read hive file failed");
+            }
+
+            @Mock
+            public RowBatch getNext() {
+                connectContext.getState().setError("read hive file failed");
+                RowBatch batch = new RowBatch();
+                batch.setStatus(Status.internalError("read hive file failed"));
+                batch.setInternalErrorCode(InternalErrorCode.INTERNAL_ERR);
+                batch.setQueryStatistics(new PQueryStatistics());
+                return batch;
+            }
+        };
+
+        execute(plan);
+
+        assertTrue(connectContext.getState().isError());
+        assertTrue(connectContext.getState().getErrorMessage().contains("read hive file failed"));
     }
 
     @Test
