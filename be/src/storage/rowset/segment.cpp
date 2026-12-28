@@ -645,11 +645,18 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
     auto full_path = access_path->linear_path();
     auto [col_name, field_name] = JsonFlatPath::split_path(full_path);
 
-    int32_t source_uid = extended_info->source_column_uid;
-    int32_t source_index = _tablet_schema->field_index(source_uid);
-    if (source_index < 0 || static_cast<size_t>(source_index) >= _tablet_schema->num_columns()) {
-        // The root column does not exist in this segment (e.g., added by schema change later).
-        // Fall back to column default/nullability.
+    int32_t source_id = extended_info->source_column_uid;
+    int32_t source_index = _tablet_schema->field_index(source_id);
+    const bool missing_root = source_index < 0 || static_cast<size_t>(source_index) >= _tablet_schema->num_columns();
+    if (missing_root || !_column_readers.contains(source_id)) {
+        // A normalized historical segment can use the current schema without physically storing a newly
+        // added nullable JSON root. Keep rejecting unexpected missing readers for other definitions.
+        if (!missing_root) {
+            const auto& root = _tablet_schema->column(static_cast<size_t>(source_index));
+            RETURN_IF(root.type() != TYPE_JSON || !root.is_nullable() ||
+                              (root.has_default_value() && root.default_value() != "NULL"),
+                      Status::RuntimeError(fmt::format("unknown root column: {}", source_id)));
+        }
         const TypeInfoPtr& type_info = get_type_info(column);
         auto default_iter = std::make_unique<DefaultValueColumnIterator>(column.has_default_value(),
                                                                          column.default_value(), column.is_nullable(),
@@ -657,12 +664,7 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
         VLOG(2) << "root column '" << col_name << "' not found in segment, return default for path: " << full_path;
         return default_iter;
     }
-    RETURN_IF(access_path == nullptr, Status::InvalidArgument("access path is null for extended column"));
-
-    auto source_id = _tablet_schema->column(static_cast<size_t>(source_index)).unique_id();
     auto& leaf_type = access_path->leaf_value_type();
-    RETURN_IF(!_column_readers.contains(source_id),
-              Status::RuntimeError(fmt::format("unknown root column: {}", source_id)));
 
     // Check if it's a sub-column of FlatJSON
     // case 1: it's not a FlatJSON
