@@ -443,7 +443,7 @@ protected:
         SlotId input_slot;
         LogicalType type;
         bool input_nullable;
-        // percentile_approx(x, 0.5): a constant DOUBLE second argument, a VARBINARY intermediate, a DOUBLE result
+        // percentile_cont(x, 0.5): a constant DOUBLE second argument, a VARBINARY intermediate, a DOUBLE result
         bool percentile = false;
     };
 
@@ -843,10 +843,11 @@ TEST_F(AggregatorStreamingSelectionTest, null_const_group_key_through_selection)
     EXPECT_EQ(before, snapshot(*chunk));
 }
 
-// A constant second argument (percentile_approx(d1, 0.5)) through the selection path: the passed-through
-// intermediate values are those of the selected rows.
+// A constant second argument (percentile_cont(d1, 0.5)) through the selection path: the passed-through
+// intermediate values are those of the selected rows. percentile_cont, not percentile_approx: the test compares
+// serialized states byte for byte, and a serialized TDigest has bytes that are never written.
 TEST_F(AggregatorStreamingSelectionTest, const_second_argument_through_selection) {
-    create_aggregator(_input_slots, {0}, {{"percentile_approx", 9, TYPE_DOUBLE, true, true}}, false);
+    create_aggregator(_input_slots, {0}, {{"percentile_cont", 9, TYPE_DOUBLE, true, true}}, false);
     auto make = [](const std::vector<int32_t>& k1, const std::vector<double>& d1, const std::vector<uint8_t>& nulls) {
         auto chunk = std::make_shared<Chunk>();
         chunk->append_column(int_column_of(k1), 0);
