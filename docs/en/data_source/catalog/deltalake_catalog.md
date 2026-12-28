@@ -973,14 +973,15 @@ StarRocks writes one directory per partition, in the form `col=value/`. An empty
 
 ### Write settings
 
-- The session variable `connector_sink_compression_codec` sets the compression codec of the Parquet data files. If it is not set or is `uncompressed`, StarRocks writes Snappy-compressed files, the same as Delta Spark.
+- The session variable `connector_sink_compression_codec` sets the compression codec of the Parquet data files. If it is not set or is `uncompressed`, StarRocks uses the table property `delta.parquet.compression.codec` when it is `snappy`, `gzip`, `zstd`, or `uncompressed`, and Snappy otherwise, the same as Delta Spark.
 - The session variable `connector_sink_target_max_file_size` sets the target maximum size of each data file. If it is not greater than `0`, the target is 1 GB.
 - `DATETIME` values are written to `TIMESTAMP_NTZ` columns as they are, without time zone conversion.
 - Rows are hash-shuffled to the sink by the partition columns only when the session variable `connector_sink_shuffle_mode` is set to `force`. The default is `auto`, which does not shuffle for Delta Lake, so each sink instance writes its own files for every partition that it receives. For an `INSERT` into many partitions, set `connector_sink_shuffle_mode` to `force` to get fewer, larger files.
 
 ### Limitations
 
-- Only appends are supported, and the statement must not read the table that it writes: the commit is a blind append. A statement that reads the target table, such as `INSERT INTO t SELECT * FROM t`, fails.
+- Only appends are supported, and the statement must not read the table that it writes, through any catalog. A statement that reads the target table, such as `INSERT INTO t SELECT * FROM t`, fails. Delta Kernel records the commit with `isBlindAppend = false`, so a concurrent `DELETE`, `UPDATE`, or `MERGE` from Delta Spark may fail with a conflict where a Spark append would not.
+- `INSERT INTO` inside an explicit transaction (`BEGIN` ... `COMMIT`) is not supported.
 - `INSERT OVERWRITE`, `UPDATE`, `DELETE`, and `MERGE` are not supported.
 - The `PARTITION` clause is not supported. Put the partition values in the select list.
 - Only tables on AWS S3 are supported. HDFS, GCS, Azure Storage, and S3-compatible storage are not (see [Requirements](#requirements)).
@@ -996,10 +997,12 @@ StarRocks writes one directory per partition, in the form `col=value/`. An empty
   - `CHAR(n)` or `VARCHAR(n)` columns, whose declared length Delta Spark enforces when it writes.
   - Deletion vectors enabled (`delta.enableDeletionVectors = true`).
   - Change data feed enabled (`delta.enableChangeDataFeed = true`).
+  - Partition columns written into the data files (`delta.writePartitionColumnsToParquet = true`).
+  - A file system on which the Delta `S3LogStore` cannot write, for example when `fs.s3a.impl` is not S3A.
   - A partition column of type `FLOAT`, `DOUBLE`, `BINARY`, or any type other than string, boolean, integer, decimal, date, and `TIMESTAMP_NTZ`.
   - Catalog-managed commits (for example, Unity Catalog managed tables).
 - An `INSERT INTO` that writes a `TIMESTAMP_NTZ` partition value in year 0 is refused.
-- StarRocks does not write checkpoints or other post-commit files. A table that is mainly written by StarRocks accumulates JSON commits, which slows down snapshot loading for every reader. Run checkpoints from another engine or a scheduled job.
+- After a commit, StarRocks writes a checkpoint when one is due (every `delta.checkpointInterval` versions, 10 by default). A failed checkpoint is only logged and does not fail the statement. StarRocks does not write checksum (`.crc`) files or compacted logs.
 
 ### Write alongside other engines
 

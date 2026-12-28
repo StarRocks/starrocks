@@ -932,14 +932,15 @@ StarRocks 为每个分区写入一个形如 `col=value/` 的目录。字符串�
 
 ### 写入设置
 
-- 会话变量 `connector_sink_compression_codec` 设置 Parquet 数据文件的压缩算法。如果未设置或设置为 `uncompressed`，StarRocks 写入 Snappy 压缩的文件，与 Delta Spark 一致。
+- 会话变量 `connector_sink_compression_codec` 设置 Parquet 数据文件的压缩算法。如果未设置或设置为 `uncompressed`，当表属性 `delta.parquet.compression.codec` 为 `snappy`、`gzip`、`zstd` 或 `uncompressed` 时，StarRocks 使用该属性，否则使用 Snappy，与 Delta Spark 一致。
 - 会话变量 `connector_sink_target_max_file_size` 设置每个数据文件的目标最大大小。如果该值不大于 `0`，目标大小为 1 GB。
 - `DATETIME` 值按原样写入 `TIMESTAMP_NTZ` 列，不做时区转换。
 - 仅当会话变量 `connector_sink_shuffle_mode` 设置为 `force` 时，数据行才会按分区列进行哈希 Shuffle 后写入 Sink。默认值 `auto` 对 Delta Lake 不做 Shuffle，因此每个 Sink 实例会为其收到的每个分区各自写入文件。向大量分区执行 `INSERT` 时，请将 `connector_sink_shuffle_mode` 设置为 `force`，以生成数量更少、体积更大的文件。
 
 ### 限制
 
-- 仅支持追加写入，且语句不能读取被写入的表：提交是盲追加（blind append）。读取目标表的语句（例如 `INSERT INTO t SELECT * FROM t`）会失败。
+- 仅支持追加写入，且语句不能通过任何 Catalog 读取被写入的表。读取目标表的语句（例如 `INSERT INTO t SELECT * FROM t`）会失败。Delta Kernel 记录的提交为 `isBlindAppend = false`，因此 Delta Spark 并发执行的 `DELETE`、`UPDATE` 或 `MERGE` 可能因冲突而失败，而 Spark 自身的追加写入不会导致该冲突。
+- 不支持在显式事务（`BEGIN` ... `COMMIT`）中执行 `INSERT INTO`。
 - 不支持 `INSERT OVERWRITE`、`UPDATE`、`DELETE` 和 `MERGE`。
 - 不支持 `PARTITION` 子句，请将分区值放在 SELECT 列表中。
 - 仅支持 AWS S3 上的表。不支持 HDFS、GCS、Azure Storage 以及兼容 S3 的存储（参见[前提条件](#前提条件)）。
@@ -955,10 +956,12 @@ StarRocks 为每个分区写入一个形如 `col=value/` 的目录。字符串�
   - `CHAR(n)` 或 `VARCHAR(n)` 列，Delta Spark 写入时会校验其声明的长度。
   - 已启用 Deletion Vector（`delta.enableDeletionVectors = true`）。
   - 已启用 Change Data Feed（`delta.enableChangeDataFeed = true`）。
+  - 要求将分区列写入数据文件（`delta.writePartitionColumnsToParquet = true`）。
+  - Delta `S3LogStore` 无法写入的文件系统，例如 `fs.s3a.impl` 不是 S3A。
   - 分区列类型为 `FLOAT`、`DOUBLE`、`BINARY`，或不属于字符串、布尔、整数、decimal、日期和 `TIMESTAMP_NTZ` 的其他类型。
   - 由 catalog 管理提交的表（例如 Unity Catalog 托管表）。
 - 如果 `INSERT INTO` 写入的 `TIMESTAMP_NTZ` 分区值位于公元 0 年，该语句会被拒绝。
-- StarRocks 不会写入 checkpoint 或其他提交后文件。主要由 StarRocks 写入的表会不断累积 JSON 提交，导致所有读取方加载快照变慢。请通过其他引擎或定时任务执行 checkpoint。
+- 提交后，当需要 checkpoint 时（每 `delta.checkpointInterval` 个版本，默认为 10），StarRocks 会写入 checkpoint。checkpoint 写入失败只会记录日志，不会导致语句失败。StarRocks 不写入校验和（`.crc`）文件或压缩日志。
 
 ### 与其他引擎共同写入
 
