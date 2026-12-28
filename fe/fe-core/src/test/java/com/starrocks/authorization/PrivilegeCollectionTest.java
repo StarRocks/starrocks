@@ -318,6 +318,14 @@ public class PrivilegeCollectionTest {
         PEntryObject table10 = new TablePEntryObject(101, "db", "hive");
         Assertions.assertFalse(table9.match(table10));
         Assertions.assertNotEquals(table9, table10);
+
+        // nested namespace
+        PEntryObject table11 = new TablePEntryObject(101, "hive.ns1.ns2", "hive.ns1.ns2.tbl.123");
+        PEntryObject table12 = new TablePEntryObject(101, "ns1.ns2", "tbl");
+        Assertions.assertTrue(table11.match(table12));
+        Assertions.assertEquals(table11, table12);
+        Assertions.assertEquals(table11.hashCode(), table12.hashCode());
+        Assertions.assertFalse(table11.match(new TablePEntryObject(101, "ns2", "tbl")));
     }
 
     @Test

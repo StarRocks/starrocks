@@ -23,6 +23,10 @@ public class CatalogCompatibleUUIDTest {
         Assertions.assertEquals(expected, Catalog.getCompatibleDbUUID(uuid, catalogName));
     }
 
+    private static void assertTableUUID(String expected, String uuid, String catalogName, String dbName) {
+        Assertions.assertEquals(expected, Catalog.getCompatibleTableUUID(uuid, catalogName, dbName));
+    }
+
     @Test
     public void testOldFormatDbUUID() {
         assertDbUUID("sales", "hive.sales", "hive");
@@ -48,5 +52,40 @@ public class CatalogCompatibleUUIDTest {
         // the format cannot be decided without the catalog name
         assertDbUUID("ice.sales", "ice.sales", null);
         assertDbUUID("ice.sales", "ice.sales", "");
+    }
+
+    @Test
+    public void testOldFormatTableUUID() {
+        // with creation time or table uuid
+        assertTableUUID("orders", "hive.sales.orders.123", "hive", "sales");
+        // the Iceberg table uuid is absent
+        assertTableUUID("orders", "ice.sales.orders.", "ice", "sales");
+        // without suffix, e.g. JDBC
+        assertTableUUID("orders", "jdbc.sales.orders", "jdbc", "sales");
+        // the database name itself contains dots
+        assertTableUUID("orders", "ice.ns1.ns2.orders.0a1b-2c3d", "ice", "ns1.ns2");
+        assertTableUUID("orders", "ice.ns1.ns2.orders", "ice", "ns1.ns2");
+        // the database name is matched case-insensitively
+        assertTableUUID("orders", "hive.Sales.orders.123", "hive", "sales");
+    }
+
+    @Test
+    public void testNewFormatTableUUID() {
+        assertTableUUID("orders", "orders", "hive", "sales");
+        assertTableUUID("a.b.c", "a.b.c", "hive", "sales");
+        // another catalog, another database, or only a common beginning
+        assertTableUUID("hive2.sales.orders.123", "hive2.sales.orders.123", "hive", "sales");
+        assertTableUUID("hive.sales2.orders.123", "hive.sales2.orders.123", "hive", "sales");
+        assertTableUUID("ice.ns1.ns2.orders.1", "ice.ns1.ns2.orders.1", "ice", "ns1.ns3");
+    }
+
+    @Test
+    public void testTableUUIDKeptAsIs() {
+        assertTableUUID(null, null, "hive", "sales");
+        assertTableUUID("hive.sales.", "hive.sales.", "hive", "sales");
+        assertTableUUID("hive.sales.ALL_TABLES_UUID", "hive.sales.ALL_TABLES_UUID", "hive", "sales");
+        // the format cannot be decided without the catalog name and the database name
+        assertTableUUID("hive.sales.orders.123", "hive.sales.orders.123", null, "sales");
+        assertTableUUID("hive.sales.orders.123", "hive.sales.orders.123", "hive", null);
     }
 }

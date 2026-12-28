@@ -37,41 +37,27 @@ public class Catalog implements Writable {
         return getCompatibleTableUUID(uuid, null, null);
     }
 
+    // Only a uuid that starts with "<catalogName>.<dbName>." is treated as the old format. The database name can contain
+    // dots itself, so it is matched as a whole. What follows the table name, e.g. creation time or an Iceberg table
+    // uuid that may be empty, is dropped.
     public static String getCompatibleTableUUID(String uuid, String catalogName, String dbName) {
-        if (uuid == null || !uuid.contains(".")) {
+        if (uuid == null || catalogName == null || catalogName.isEmpty() || dbName == null || dbName.isEmpty()) {
             return uuid;
         }
-        String[] parts = uuid.split("\\.", -1);
-        if (parts.length != 3 && parts.length != 4) {
+        String catalogPrefix = catalogName + ".";
+        String dbPrefix = dbName + ".";
+        // database names of external catalogs are matched case-insensitively
+        if (!uuid.startsWith(catalogPrefix)
+                || !uuid.regionMatches(true, catalogPrefix.length(), dbPrefix, 0, dbPrefix.length())) {
             return uuid;
         }
-        if (parts[0].isEmpty() || parts[1].isEmpty() || parts[2].isEmpty()) {
+        String tableAndSuffix = uuid.substring(catalogPrefix.length() + dbPrefix.length());
+        int suffixIndex = tableAndSuffix.indexOf('.');
+        String tableName = suffixIndex < 0 ? tableAndSuffix : tableAndSuffix.substring(0, suffixIndex);
+        if (tableName.isEmpty() || PrivilegeBuiltinConstants.ALL_TABLES_UUID.equals(tableName)) {
             return uuid;
         }
-        if (PrivilegeBuiltinConstants.ALL_TABLES_UUID.equals(parts[2])) {
-            return uuid;
-        }
-        if (catalogName != null && !catalogName.isEmpty() && !parts[0].equals(catalogName)) {
-            return uuid;
-        }
-        if (dbName != null && !dbName.isEmpty() && !parts[1].equalsIgnoreCase(dbName)) {
-            return uuid;
-        }
-        boolean hasContext = (catalogName != null && !catalogName.isEmpty())
-                && (dbName != null && !dbName.isEmpty());
-        // Legacy IcebergTable.getUUID() may emit a trailing empty 4th segment ("cat.db.tbl.")
-        // when the native table UUID is absent; accept it when catalog+db context matches,
-        // otherwise require a non-empty 4th segment.
-        if (parts.length == 4 && parts[3].isEmpty() && !hasContext) {
-            return uuid;
-        }
-        // Without catalog or database context, only treat 4-part catalog.db.table.suffix
-        // as a legacy UUID so 3-part dotted external table names (e.g. "a.b.c") are not conflated.
-        if ((catalogName == null || catalogName.isEmpty()) && (dbName == null || dbName.isEmpty())
-                && parts.length == 3) {
-            return uuid;
-        }
-        return parts[2];
+        return tableName;
     }
 
     // old database uuid format: external_catalog_name.db_name
