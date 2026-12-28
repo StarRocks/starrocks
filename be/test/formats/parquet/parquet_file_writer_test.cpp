@@ -23,6 +23,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <numeric>
 #include <random>
 
 #include "base/testutil/assert.h"
@@ -1486,6 +1487,378 @@ TEST_F(ParquetFileWriterTest, TestDataPageVersionFactoryValidation) {
     ASSERT_FALSE(created.ok());
     EXPECT_NE(created.status().to_string().find("BOOLEAN"), std::string::npos);
     EXPECT_FALSE(fs->path_exists(boolean_path).ok());
+}
+
+TEST_F(ParquetFileWriterTest, TestDisableDictionaryOnIntColumn) {
+    std::vector type_descs{TYPE_INT_DESC};
+    _writer_options->column_dictionary_enabled["c1"] = false;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"c1"}));
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({1, 1, 1, 1, 1}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto read_chunk = _read_chunk(type_descs, {"c1"});
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto metadata = parquet_reader->metadata();
+    auto column_chunk = metadata->RowGroup(0)->ColumnChunk(0);
+    EXPECT_FALSE(column_chunk->has_dictionary_page());
+    bool has_dict_encoding = false;
+    bool has_plain_encoding = false;
+    for (auto encoding : column_chunk->encodings()) {
+        has_dict_encoding |=
+                encoding == ::parquet::Encoding::RLE_DICTIONARY || encoding == ::parquet::Encoding::PLAIN_DICTIONARY;
+        has_plain_encoding |= encoding == ::parquet::Encoding::PLAIN;
+    }
+    EXPECT_FALSE(has_dict_encoding);
+    EXPECT_TRUE(has_plain_encoding);
+}
+
+TEST_F(ParquetFileWriterTest, TestDeltaBinaryPackedEncoding) {
+    std::vector type_descs{TYPE_INT_DESC};
+    _writer_options->column_dictionary_enabled["c1"] = false;
+    _writer_options->column_encoding["c1"] = "DELTA_BINARY_PACKED";
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"c1"}));
+    auto chunk = std::make_shared<Chunk>();
+    auto col = ColumnHelper::create_column(TYPE_INT_DESC, true);
+    std::vector<int32_t> values(64);
+    std::iota(values.begin(), values.end(), 0);
+    ASSERT_EQ(64, col->append_numbers(values.data(), values.size() * sizeof(int32_t)));
+    chunk->append_column(std::move(col), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto read_chunk = _read_chunk(type_descs, {"c1"});
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto metadata = parquet_reader->metadata();
+    auto column_chunk = metadata->RowGroup(0)->ColumnChunk(0);
+    EXPECT_FALSE(column_chunk->has_dictionary_page());
+    bool has_delta = false;
+    for (auto encoding : column_chunk->encodings()) {
+        EXPECT_NE(encoding, ::parquet::Encoding::RLE_DICTIONARY);
+        EXPECT_NE(encoding, ::parquet::Encoding::PLAIN_DICTIONARY);
+        has_delta |= encoding == ::parquet::Encoding::DELTA_BINARY_PACKED;
+    }
+    EXPECT_TRUE(has_delta);
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnEncodingRejectsIncompatibleType) {
+    std::vector type_descs{TYPE_VARCHAR_DESC};
+    _writer_options->column_encoding["c1"] = "DELTA_BINARY_PACKED";
+    auto result = _create_writer(type_descs, {}, {"c1"});
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().to_string().find("DELTA_BINARY_PACKED"), std::string::npos);
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnEncodingInvalidName) {
+    std::vector type_descs{TYPE_INT_DESC};
+    _writer_options->column_encoding["c1"] = "RLE";
+    auto result = _create_writer(type_descs, {}, {"c1"});
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().to_string().find("write.parquet.encoding.column"), std::string::npos);
+}
+
+TEST_F(ParquetFileWriterTest, TestDeltaLengthByteArrayEncoding) {
+    std::vector type_descs{TYPE_VARCHAR_DESC};
+    _writer_options->column_dictionary_enabled["c1"] = false;
+    _writer_options->column_encoding["c1"] = "DELTA_LENGTH_BYTE_ARRAY";
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"c1"}));
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(
+            ColumnTestHelper::build_nullable_column<Slice>({"hello", "world", "starrocks", "lakehouse"}, {0, 0, 0, 0}),
+            0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto read_chunk = _read_chunk(type_descs, {"c1"});
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto column_chunk = parquet_reader->metadata()->RowGroup(0)->ColumnChunk(0);
+    EXPECT_FALSE(column_chunk->has_dictionary_page());
+    bool has_delta = false;
+    for (auto encoding : column_chunk->encodings()) {
+        EXPECT_NE(encoding, ::parquet::Encoding::RLE_DICTIONARY);
+        EXPECT_NE(encoding, ::parquet::Encoding::PLAIN_DICTIONARY);
+        has_delta |= encoding == ::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY;
+    }
+    EXPECT_TRUE(has_delta);
+}
+
+TEST_F(ParquetFileWriterTest, TestByteStreamSplitEncoding) {
+    std::vector type_descs{TYPE_FLOAT_DESC};
+    _writer_options->column_dictionary_enabled["c1"] = false;
+    _writer_options->column_encoding["c1"] = "BYTE_STREAM_SPLIT";
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"c1"}));
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<float>({0.1, 1.1, 1.2, -99.9}, {0, 0, 0, 0}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto read_chunk = _read_chunk(type_descs, {"c1"});
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto column_chunk = parquet_reader->metadata()->RowGroup(0)->ColumnChunk(0);
+    EXPECT_FALSE(column_chunk->has_dictionary_page());
+    bool has_bss = false;
+    for (auto encoding : column_chunk->encodings()) {
+        EXPECT_NE(encoding, ::parquet::Encoding::RLE_DICTIONARY);
+        EXPECT_NE(encoding, ::parquet::Encoding::PLAIN_DICTIONARY);
+        has_bss |= encoding == ::parquet::Encoding::BYTE_STREAM_SPLIT;
+    }
+    EXPECT_TRUE(has_bss);
+}
+
+TEST_F(ParquetFileWriterTest, TestByteStreamSplitRejectsInt) {
+    std::vector type_descs{TYPE_INT_DESC};
+    _writer_options->column_encoding["c1"] = "BYTE_STREAM_SPLIT";
+    auto result = _create_writer(type_descs, {}, {"c1"});
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().to_string().find("BYTE_STREAM_SPLIT"), std::string::npos);
+}
+
+TEST_F(ParquetFileWriterTest, TestDeltaBinaryPackedOnDecimal32) {
+    std::vector type_descs{TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 9, 5)};
+    _writer_options->column_dictionary_enabled["c1"] = false;
+    _writer_options->column_encoding["c1"] = "DELTA_BINARY_PACKED";
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"c1"}));
+    auto chunk = std::make_shared<Chunk>();
+    auto col = ColumnHelper::create_column(type_descs[0], true);
+    std::vector<int32_t> values{1, 2, 3, 4};
+    ASSERT_EQ(col->append_numbers(values.data(), values.size() * sizeof(int32_t)), 4);
+    chunk->append_column(std::move(col), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto read_chunk = _read_chunk(type_descs, {"c1"});
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto column_chunk = parquet_reader->metadata()->RowGroup(0)->ColumnChunk(0);
+    EXPECT_FALSE(column_chunk->has_dictionary_page());
+    bool has_delta = false;
+    for (auto encoding : column_chunk->encodings()) {
+        EXPECT_NE(encoding, ::parquet::Encoding::RLE_DICTIONARY);
+        EXPECT_NE(encoding, ::parquet::Encoding::PLAIN_DICTIONARY);
+        has_delta |= encoding == ::parquet::Encoding::DELTA_BINARY_PACKED;
+    }
+    EXPECT_TRUE(has_delta);
+}
+
+TEST_F(ParquetFileWriterTest, TestEncodingDisablesDictionary) {
+    std::vector type_descs{TYPE_INT_DESC};
+    _writer_options->column_encoding["c1"] = "DELTA_BINARY_PACKED";
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"c1"}));
+    auto chunk = std::make_shared<Chunk>();
+    auto col = ColumnHelper::create_column(TYPE_INT_DESC, true);
+    std::vector<int32_t> values(64);
+    std::iota(values.begin(), values.end(), 0);
+    ASSERT_EQ(64, col->append_numbers(values.data(), values.size() * sizeof(int32_t)));
+    chunk->append_column(std::move(col), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto read_chunk = _read_chunk(type_descs, {"c1"});
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto column_chunk = parquet_reader->metadata()->RowGroup(0)->ColumnChunk(0);
+    EXPECT_FALSE(column_chunk->has_dictionary_page());
+    bool has_delta = false;
+    for (auto encoding : column_chunk->encodings()) {
+        EXPECT_NE(encoding, ::parquet::Encoding::RLE_DICTIONARY);
+        EXPECT_NE(encoding, ::parquet::Encoding::PLAIN_DICTIONARY);
+        has_delta |= encoding == ::parquet::Encoding::DELTA_BINARY_PACKED;
+    }
+    EXPECT_TRUE(has_delta);
+}
+
+TEST_F(ParquetFileWriterTest, TestNestedListColumnEncoding) {
+    std::vector type_descs{TYPE_ARRAY_INT_DESC};
+    _writer_options->column_encoding["items.list.element"] = "DELTA_BINARY_PACKED";
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"items"}));
+    auto chunk = std::make_shared<Chunk>();
+    auto elements_col = ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 3, 4}, {0, 0, 0, 0});
+    auto offsets_col = ColumnTestHelper::build_column<uint32_t>({0, 2, 4});
+    auto array_col = ArrayColumn::create(std::move(elements_col), std::move(offsets_col));
+    auto null_col = ColumnTestHelper::build_column<uint8_t>({0, 0});
+    chunk->append_column(NullableColumn::create(std::move(array_col), std::move(null_col)), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto column_chunk = parquet_reader->metadata()->RowGroup(0)->ColumnChunk(0);
+    EXPECT_EQ(column_chunk->path_in_schema()->ToDotString(), "items.list.element");
+    EXPECT_FALSE(column_chunk->has_dictionary_page());
+    bool has_delta = false;
+    for (auto encoding : column_chunk->encodings()) {
+        has_delta |= encoding == ::parquet::Encoding::DELTA_BINARY_PACKED;
+    }
+    EXPECT_TRUE(has_delta);
+}
+
+TEST_F(ParquetFileWriterTest, TestPlainEncoding) {
+    std::vector type_descs{TYPE_INT_DESC};
+    _writer_options->column_encoding["c1"] = "PLAIN";
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"c1"}));
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 3, 4}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto read_chunk = _read_chunk(type_descs, {"c1"});
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto column_chunk = parquet_reader->metadata()->RowGroup(0)->ColumnChunk(0);
+    EXPECT_FALSE(column_chunk->has_dictionary_page());
+    bool has_plain = false;
+    for (auto encoding : column_chunk->encodings()) {
+        has_plain |= encoding == ::parquet::Encoding::PLAIN;
+    }
+    EXPECT_TRUE(has_plain);
+}
+
+TEST_F(ParquetFileWriterTest, TestDeltaByteArrayEncoding) {
+    std::vector type_descs{TYPE_VARCHAR_DESC};
+    _writer_options->column_encoding["c1"] = "DELTA_BYTE_ARRAY";
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"c1"}));
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(
+            ColumnTestHelper::build_nullable_column<Slice>({"alpha", "alphabet", "beta", "betamax"}, {0, 0, 0, 0}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto read_chunk = _read_chunk(type_descs, {"c1"});
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto column_chunk = parquet_reader->metadata()->RowGroup(0)->ColumnChunk(0);
+    EXPECT_FALSE(column_chunk->has_dictionary_page());
+    bool has_delta = false;
+    for (auto encoding : column_chunk->encodings()) {
+        EXPECT_NE(encoding, ::parquet::Encoding::RLE_DICTIONARY);
+        EXPECT_NE(encoding, ::parquet::Encoding::PLAIN_DICTIONARY);
+        has_delta |= encoding == ::parquet::Encoding::DELTA_BYTE_ARRAY;
+    }
+    EXPECT_TRUE(has_delta);
+}
+
+TEST_F(ParquetFileWriterTest, TestNestedColumnEncodingPaths) {
+    auto map_type = TypeDescriptor::create_map_type(TYPE_VARCHAR_DESC, TYPE_INT_DESC);
+    auto prepare = [&](const std::string& path, const std::string& encoding) {
+        _writer_options = std::make_shared<ParquetWriterOptions>();
+        _writer_options->column_encoding[path] = encoding;
+        _fs.delete_file(_file_path);
+        _output_stream = std::make_unique<parquet::ParquetOutputStream>(_fs.new_writable_file(_file_path).value());
+    };
+    auto check_ok = [&](const TypeDescriptor& type, const std::string& column_name, const std::string& path,
+                        const std::string& encoding) {
+        prepare(path, encoding);
+        auto result = _create_writer({type}, {}, {column_name});
+        EXPECT_TRUE(result.ok()) << path << ": " << result.status();
+    };
+    auto check_error = [&](const TypeDescriptor& type, const std::string& column_name, const std::string& path,
+                           const std::string& encoding) {
+        prepare(path, encoding);
+        auto result = _create_writer({type}, {}, {column_name});
+        EXPECT_FALSE(result.ok()) << path;
+        EXPECT_NE(result.status().to_string().find("unknown column"), std::string::npos)
+                << path << ": " << result.status();
+    };
+
+    // Map leaves: key_value is skipped when walking physical Parquet paths.
+    check_ok(map_type, "m", "m.key_value.key", "DELTA_LENGTH_BYTE_ARRAY");
+    check_ok(map_type, "m", "m.key_value.value", "DELTA_BINARY_PACKED");
+    check_error(map_type, "m", "m.key_value.other", "DELTA_BINARY_PACKED");
+
+    // Struct field and leaf with trailing path components.
+    auto struct_type = TypeDescriptor::create_struct_type({"a"}, {TYPE_INT_DESC});
+    check_ok(struct_type, "s", "s.a", "DELTA_BINARY_PACKED");
+    check_error(struct_type, "s", "s.missing", "DELTA_BINARY_PACKED");
+    check_error(TYPE_INT_DESC, "c1", "c1.sub", "PLAIN");
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnEncodingSchemaMismatchRejected) {
+    // Guard against a column name list longer than the type list.
+    _writer_options->column_encoding["c2"] = "PLAIN";
+    auto result = _create_writer({TYPE_INT_DESC}, {}, {"c1", "c2"});
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().to_string().find("c2"), std::string::npos);
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnEncodingRejectsUnknownColumn) {
+    std::vector type_descs{TYPE_INT_DESC};
+    _writer_options->column_encoding["items.element"] = "DELTA_BINARY_PACKED";
+    auto result = _create_writer(type_descs, {}, {"c1"});
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().to_string().find("items.element"), std::string::npos);
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnDictRejectsUnknownColumn) {
+    std::vector type_descs{TYPE_INT_DESC};
+    _writer_options->column_dictionary_enabled["items.element"] = false;
+    auto result = _create_writer(type_descs, {}, {"c1"});
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().to_string().find("items.element"), std::string::npos);
 }
 
 TEST_F(ParquetFileWriterTest, TestWriteJson) {
