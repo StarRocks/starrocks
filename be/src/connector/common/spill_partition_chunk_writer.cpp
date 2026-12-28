@@ -320,10 +320,9 @@ Status SpillPartitionChunkWriter::_spill() {
             COUNTER_UPDATE(spill_timer, MonotonicNanos() - spill_start_ns);
         }
         if (!res.ok()) {
-            LOG(ERROR) << "fail to spill connector partition chunk sink, write it to remote file directly. msg: "
-                       << res.status().message();
-            Status st = _flush_chunk(chunk.get(), true);
-            _handle_err(st);
+            LOG(ERROR) << "fail to spill connector partition chunk sink, query_id: " << print_id(_state->query_id())
+                       << ", writer_id: " << print_id(_writer_id) << ", status: " << res.status();
+            _handle_err(res.status());
         } else {
             VLOG(3) << "spill chunk data, filename: " << out_stream()->filename() << ", size: " << chunk->bytes_usage()
                     << ", rows: " << chunk->num_rows() << ", partition: " << _partition

@@ -24,6 +24,7 @@
 
 #include "base/concurrency/await.h"
 #include "base/testutil/assert.h"
+#include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "column/array_column.h"
 #include "column/chunk_factory.h"
@@ -382,6 +383,58 @@ TEST_F(PartitionChunkWriterTest, spill_partition_chunk_writer) {
     }
 
     std::filesystem::remove_all(fs_base_path);
+}
+
+TEST_F(PartitionChunkWriterTest, spill_partition_chunk_writer_reports_spill_error) {
+    TEST_ENABLE_ERROR_POINT("PosixFileSystem::pre_allocate", Status::IOError("injected local spill write error"));
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp disable_error_point([] {
+        TEST_DISABLE_ERROR_POINT("PosixFileSystem::pre_allocate");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    auto writer_helper = WriterHelper::instance();
+    writer_helper->reset();
+    Status status;
+    MockPoller poller;
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {""}};
+    auto* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+    auto mock_writer_factory = std::make_shared<MockFileWriterFactory>();
+    auto location_provider = std::make_shared<LocationProvider>(kLocalSpillDir, "ffffff", 0, 0, "parquet");
+    EXPECT_CALL(*mock_writer_factory, create(_)).WillOnce([](const std::string&) {
+        return WriterAndStream{
+                .stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr),
+                .writer = std::make_unique<MockWriter>(),
+        };
+    });
+    auto sort_ordering = std::make_shared<SortOrdering>();
+    sort_ordering->sort_key_idxes = {0};
+    sort_ordering->sort_descs.descs.emplace_back(true, false);
+    auto ctx = std::make_shared<SpillPartitionChunkWriterContext>(
+            SpillPartitionChunkWriterContext{{mock_writer_factory, location_provider, 1024, false},
+                                             nullptr,
+                                             _runtime_state.get(),
+                                             _spill_executor.get(),
+                                             tuple_desc,
+                                             nullptr,
+                                             sort_ordering});
+    SpillPartitionChunkWriter writer("c1", {}, ctx);
+    writer.set_io_poller(&poller);
+    writer.set_commit_callback([](const CommitResult&) {});
+    writer.set_error_handler([&](const Status& s) { status = s; });
+    ASSERT_OK(writer.init());
+
+    ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 1);
+    chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(1));
+    ASSERT_OK(writer.write(chunk));
+    ASSERT_OK(writer.flush());
+    ASSERT_OK(writer.wait_flush());
+    ASSERT_TRUE(status.is_io_error()) << status;
+    EXPECT_EQ("injected local spill write error", status.message());
+    EXPECT_EQ(0, writer_helper->written_rows());
+    ASSERT_OK(writer.finish());
+    EXPECT_TRUE(writer.is_finished());
+    EXPECT_EQ(0, writer_helper->result_rows());
 }
 
 TEST_F(PartitionChunkWriterTest, spill_writer_for_complex_types) {

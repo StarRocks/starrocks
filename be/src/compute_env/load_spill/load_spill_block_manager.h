@@ -40,18 +40,20 @@ struct BlockGroupPtrWithSlot {
 
 class LoadSpillBlockContainer {
 public:
-    void append_block(spill::BlockGroup* block_group, const spill::BlockPtr& block);
-    spill::BlockGroup* create_block_group(int64_t slot_idx);
+    void add_block_group(spill::BlockGroupPtr block_group, int64_t slot_idx);
     bool empty();
     // No thread safe, UT only
     spill::BlockPtr get_block(size_t gid, size_t bid);
     std::vector<BlockGroupPtrWithSlot>& block_groups() { return _block_groups; }
     std::mutex* block_groups_mutex() { return &_mutex; }
-    size_t total_bytes() const { return _total_bytes; }
+    size_t total_bytes() const {
+        std::lock_guard guard(_mutex);
+        return _total_bytes;
+    }
 
 private:
     // Mutex for the container.
-    std::mutex _mutex;
+    mutable std::mutex _mutex;
     // Blocks generated when loading. Each block group contains multiple blocks which are ordered.
     std::vector<BlockGroupPtrWithSlot> _block_groups;
     // total groups bytes

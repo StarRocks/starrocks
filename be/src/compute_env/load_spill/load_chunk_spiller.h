@@ -41,13 +41,10 @@ namespace spill {
 class BlockGroup;
 } // namespace spill
 
-// Output stream for spilling data to disk blocks
-// Each stream writes to a specific block group, which is tagged with a slot_idx
-// to maintain ordering information for parallel flush scenarios.
+// Output stream for spilling data to disk blocks.
+// Each stream writes to a caller-owned block group that can be published after a successful flush.
 class LoadSpillOutputDataStream : public spill::SpillOutputDataStream {
 public:
-    // @param block_group: the target block group to write spilled data into,
-    //                     which carries the slot_idx for ordering
     LoadSpillOutputDataStream(LoadSpillBlockManager* block_manager, spill::BlockGroup* block_group)
             : _block_manager(block_manager), _block_group(block_group) {}
 
@@ -63,7 +60,7 @@ public:
 private:
     Status _preallocate(size_t block_size);
 
-    // Freeze current block and append it to block container
+    // Freeze the current block and append it to the output stream's block group.
     Status _freeze_current_block();
 
     // Switch to remote block when local disk is full
@@ -71,7 +68,6 @@ private:
 
 private:
     LoadSpillBlockManager* _block_manager = nullptr;
-    // Target block group for this output stream, tagged with slot_idx for ordering
     spill::BlockGroup* _block_group = nullptr;
     spill::BlockPtr _block;
     int64_t _append_bytes = 0;
@@ -117,7 +113,7 @@ public:
     RuntimeProfile* profile() const { return _profile; }
 
 private:
-    Status _prepare(const ChunkPtr& chunk_ptr);
+    Status _prepare(const ChunkPtr& chunk_ptr, const SchemaPtr& schema);
 
     Status _do_spill(const Chunk& chunk, const spill::SpillOutputDataStreamPtr& output);
 

@@ -92,9 +92,7 @@ Status LoadSpillOutputDataStream::_freeze_current_block() {
         SpillMetrics::instance()->load_spill_local_bytes_write_total.increment(_block->size());
     }
     RETURN_IF_ERROR(_block_manager->release_block(_block));
-    // Save this block into the block group, which is tagged with slot_idx for ordering
-    _block_manager->block_container()->append_block(_block_group, _block);
-    _block = nullptr;
+    _block_group->append(std::move(_block));
     return Status::OK();
 }
 
@@ -134,20 +132,19 @@ StatusOr<size_t> LoadChunkSpiller::spill(const Chunk& chunk, int64_t slot_idx) {
         }
         return 0;
     }
-    // 1. create new block group tagged with slot_idx
-    auto block_group = _block_manager->block_container()->create_block_group(slot_idx);
-    auto output = std::make_shared<LoadSpillOutputDataStream>(_block_manager, block_group);
-    // 2. spill
+    auto block_group = std::make_shared<spill::BlockGroup>();
+    auto output = std::make_shared<LoadSpillOutputDataStream>(_block_manager, block_group.get());
     RETURN_IF_ERROR(_do_spill(chunk, output));
-    // 3. flush
     RETURN_IF_ERROR(output->flush());
+    // Publish the group only after all of its rows have been spilled successfully.
+    _block_manager->block_container()->add_block_group(std::move(block_group), slot_idx);
     if (_slot_tracker) {
         _slot_tracker->mark_slot_ready(slot_idx);
     }
     return output->append_bytes();
 }
 
-Status LoadChunkSpiller::_prepare(const ChunkPtr& chunk_ptr) {
+Status LoadChunkSpiller::_prepare(const ChunkPtr& chunk_ptr, const SchemaPtr& schema) {
     // Multiple memtable-flush threads share this LoadChunkSpiller and reach here concurrently
     // on the first spill. std::call_once runs the init body exactly once: the winning thread
     // builds the spiller while the others block until it returns, then every thread observes
@@ -182,6 +179,8 @@ Status LoadChunkSpiller::_prepare(const ChunkPtr& chunk_ptr) {
                 return;
             }
         }
+        // The original chunk's schema is needed by the merge iterators.
+        _schema = schema;
         _spiller = std::move(spiller);
     });
     return _prepare_status;
@@ -197,12 +196,9 @@ Status LoadChunkSpiller::_do_spill(const Chunk& chunk, const spill::SpillOutputD
         int64_t rows = std::min(spill_rows, (int64_t)chunk.num_rows() - rowid);
         ChunkPtr each_chunk = chunk.clone_empty();
         each_chunk->append(chunk, rowid, rows);
-        RETURN_IF_ERROR(_prepare(each_chunk));
+        RETURN_IF_ERROR(_prepare(each_chunk, chunk.schema()));
         spill::SerdeContext ctx;
         RETURN_IF_ERROR(_spiller->serde()->serialize(_runtime_state.get(), ctx, each_chunk, output, true));
-    }
-    if (!_schema) {
-        _schema = chunk.schema();
     }
     return Status::OK();
 }
