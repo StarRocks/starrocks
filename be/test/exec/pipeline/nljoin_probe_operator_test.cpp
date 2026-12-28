@@ -28,6 +28,7 @@
 #include "gen_cpp/PlanNodes_types.h"
 #include "gen_cpp/Types_types.h"
 #include "runtime/descriptors.h"
+#include "runtime/runtime_state.h"
 #include "types/logical_type.h"
 #include "types/type_descriptor.h"
 
@@ -59,10 +60,10 @@ protected:
         return _pool.add(new SlotDescriptor(t));
     }
 
-    ChunkPtr make_one_int_column_chunk(SlotId slot_id, bool nullable) {
+    ChunkPtr make_one_int_column_chunk(SlotId slot_id, bool nullable, size_t rows = 1) {
         auto chunk = std::make_shared<Chunk>();
         auto col = ColumnHelper::create_column(TYPE_INT_DESC, nullable);
-        col->append_default();
+        col->append_default(rows);
         chunk->append_column(std::move(col), slot_id);
         return chunk;
     }
@@ -74,8 +75,6 @@ protected:
         return std::make_shared<NLJoinContext>(std::move(params));
     }
 
-    // A factory is only needed because the Operator base ctor uses the factory as its
-    // OperatorRuntimeAccess (DCHECK'd non-null). _init_output_chunk never touches it.
     std::unique_ptr<NLJoinProbeOperatorFactory> make_factory(const std::shared_ptr<NLJoinContext>& ctx,
                                                              TJoinOp::type join_op) {
         return std::make_unique<NLJoinProbeOperatorFactory>(0, 1, _empty_record_desc, _empty_record_desc, "",
@@ -84,12 +83,118 @@ protected:
                                                             std::shared_ptr<NLJoinContext>(ctx), join_op);
     }
 
+    OperatorPtr make_probe(TJoinOp::type join_op, size_t build_rows) {
+        _state.set_chunk_size(4);
+        auto ctx = make_context();
+        if (build_rows > 0) {
+            ctx->_build_chunks.push_back(make_one_int_column_chunk(1, false, build_rows));
+        }
+        ctx->_num_build_rows = build_rows;
+        ctx->_all_right_finished = true;
+        _factory = make_factory(ctx, join_op);
+        _factory->_col_types = {make_int_slot(0, false), make_int_slot(1, false)};
+        _factory->_probe_column_count = 1;
+        return _factory->create(1, 0);
+    }
+
+    RuntimeState _state;
     ObjectPool _pool;
     RecordDescriptor _empty_record_desc;
+    std::unique_ptr<NLJoinProbeOperatorFactory> _factory;
     std::vector<ExprContext*> _no_exprs;
     std::map<SlotId, ExprContext*> _no_common_exprs;
     std::string _no_sql;
 };
+
+TEST_F(NLJoinProbeOperatorTest, WaitsForProbeInputBetweenChunks) {
+    auto op = make_probe(TJoinOp::INNER_JOIN, 1);
+    ASSERT_TRUE(op->prepare(&_state).ok());
+    for (int i = 0; i < 2; ++i) {
+        // The driver counts even a null pull as progress, so it must see no output here.
+        EXPECT_FALSE(op->has_output());
+        EXPECT_FALSE(op->is_finished());
+        ASSERT_TRUE(op->need_input());
+        ASSERT_TRUE(op->push_chunk(&_state, make_one_int_column_chunk(0, false)).ok());
+        ASSERT_TRUE(op->has_output());
+        auto result = op->pull_chunk(&_state);
+        ASSERT_TRUE(result.ok());
+        ASSERT_NE(nullptr, result.value());
+        EXPECT_EQ(1, result.value()->num_rows());
+    }
+    EXPECT_FALSE(op->has_output());
+
+    ASSERT_TRUE(op->set_finishing(&_state).ok());
+    ASSERT_TRUE(op->has_output());
+    ASSERT_TRUE(op->pull_chunk(&_state).ok());
+    EXPECT_TRUE(op->is_finished());
+    EXPECT_FALSE(op->has_output());
+
+    ASSERT_TRUE(op->reset_state(&_state, {}).ok());
+    EXPECT_FALSE(op->is_finished());
+    EXPECT_FALSE(op->has_output());
+    EXPECT_TRUE(op->need_input());
+}
+
+TEST_F(NLJoinProbeOperatorTest, DrainsPartialChunkBeforeMoreInput) {
+    auto op = make_probe(TJoinOp::INNER_JOIN, 2);
+    ASSERT_TRUE(op->prepare(&_state).ok());
+    ASSERT_TRUE(op->need_input());
+    // Three probe rows times two build rows leave a two-row tail after the first full chunk.
+    ASSERT_TRUE(op->push_chunk(&_state, make_one_int_column_chunk(0, false, 3)).ok());
+    for (size_t rows : {4, 2}) {
+        ASSERT_TRUE(op->has_output());
+        auto result = op->pull_chunk(&_state);
+        ASSERT_TRUE(result.ok());
+        ASSERT_NE(nullptr, result.value());
+        EXPECT_EQ(rows, result.value()->num_rows());
+    }
+    EXPECT_FALSE(op->has_output());
+    EXPECT_TRUE(op->need_input());
+}
+
+TEST_F(NLJoinProbeOperatorTest, SkipsProbeOnEmptyBuild) {
+    auto op = make_probe(TJoinOp::INNER_JOIN, 0);
+    ASSERT_TRUE(op->prepare(&_state).ok());
+    EXPECT_FALSE(op->need_input());
+    ASSERT_TRUE(op->has_output());
+    ASSERT_TRUE(op->pull_chunk(&_state).ok());
+    EXPECT_TRUE(op->is_finished());
+    EXPECT_FALSE(op->has_output());
+}
+
+TEST_F(NLJoinProbeOperatorTest, LeftJoinWaitsForProbeOnEmptyBuild) {
+    auto op = make_probe(TJoinOp::LEFT_OUTER_JOIN, 0);
+    ASSERT_TRUE(op->prepare(&_state).ok());
+    EXPECT_FALSE(op->has_output());
+    ASSERT_TRUE(op->need_input());
+    ASSERT_TRUE(op->push_chunk(&_state, make_one_int_column_chunk(0, false)).ok());
+    ASSERT_TRUE(op->has_output());
+    auto result = op->pull_chunk(&_state);
+    ASSERT_TRUE(result.ok());
+    ASSERT_NE(nullptr, result.value());
+    EXPECT_EQ(1, result.value()->num_rows());
+    EXPECT_TRUE(result.value()->get_column_by_slot_id(1)->is_null(0));
+    EXPECT_FALSE(op->has_output());
+    EXPECT_TRUE(op->need_input());
+}
+
+TEST_F(NLJoinProbeOperatorTest, EmitsUnmatchedBuildRowsAfterEmptyProbe) {
+    auto op = make_probe(TJoinOp::RIGHT_OUTER_JOIN, 1);
+    ASSERT_TRUE(op->prepare(&_state).ok());
+    ASSERT_TRUE(op->need_input());
+    EXPECT_FALSE(op->has_output());
+    ASSERT_TRUE(op->set_finishing(&_state).ok());
+    ASSERT_TRUE(op->has_output());
+    auto result = op->pull_chunk(&_state);
+    ASSERT_TRUE(result.ok());
+    ASSERT_NE(nullptr, result.value());
+    EXPECT_EQ(1, result.value()->num_rows());
+    EXPECT_TRUE(result.value()->get_column_by_slot_id(0)->is_null(0));
+    ASSERT_TRUE(op->has_output());
+    ASSERT_TRUE(op->pull_chunk(&_state).ok());
+    EXPECT_TRUE(op->is_finished());
+    EXPECT_FALSE(op->has_output());
+}
 
 // Regression for the NLJoin build-side nullability crash: when the build chunk's runtime
 // column is nullable but its slot descriptor is non-nullable, _init_output_chunk must create
