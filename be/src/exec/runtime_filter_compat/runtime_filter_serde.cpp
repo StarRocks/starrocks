@@ -18,6 +18,7 @@
 #include "column/serde/column_array_serde.h"
 #include "common/object_pool.h"
 #include "runtime/runtime_filter_factory.h"
+#include "runtime/runtime_in_filter.h"
 #include "runtime/runtime_state.h"
 
 namespace starrocks {
@@ -37,6 +38,9 @@ size_t RuntimeFilterSerde::max_size(int rf_version, const RuntimeFilter* rf) {
         size += sizeof(RuntimeFilterSerializeType);
     }
     size += rf->max_serialized_size();
+    if (rf->type() == RuntimeFilterSerializeType::IN_FILTER) {
+        size += sizeof(uint8_t); // has_null
+    }
     return size;
 }
 
@@ -58,6 +62,14 @@ size_t RuntimeFilterSerde::serialize(int rf_version, const RuntimeFilter* rf, ui
     }
 
     offset += rf->serialize(rf_version, data + offset);
+
+    // An IN filter carries only its values, so whether it holds NULL goes after them: a BE that does not know the
+    // flag reads the values by their count and ignores the trailing byte.
+    if (rf->type() == RuntimeFilterSerializeType::IN_FILTER) {
+        const uint8_t has_null = rf->has_null();
+        memcpy(data + offset, &has_null, sizeof(has_null));
+        offset += sizeof(has_null);
+    }
 
     return offset;
 }
@@ -98,6 +110,17 @@ int RuntimeFilterSerde::deserialize(ObjectPool* pool, RuntimeFilter** rf, const 
     DCHECK(filter != nullptr);
     if (filter != nullptr) {
         offset += filter->deserialize(version, data + offset);
+        if (rf_type == RuntimeFilterSerializeType::IN_FILTER) {
+            // A BE that does not know the flag sends none. Its filter may have held NULL, so keep the NULL rows.
+            uint8_t has_null = 1;
+            if (offset < size) {
+                memcpy(&has_null, data + offset, sizeof(has_null));
+                offset += sizeof(has_null);
+            }
+            if (has_null) {
+                down_cast<AbstractInRuntimeFilter*>(filter)->insert_null();
+            }
+        }
         DCHECK(offset == size);
         *rf = filter;
     }

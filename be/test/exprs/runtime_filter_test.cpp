@@ -29,6 +29,7 @@
 #include "exec_primitive/runtime_filter/runtime_filter_helper.h"
 #include "exprs/expr.h"
 #include "runtime/runtime_filter_factory.h"
+#include "runtime/runtime_in_filter.h"
 #include "testutil/column_test_helper.h"
 #include "types/logical_type.h"
 
@@ -483,6 +484,84 @@ TEST_P(RuntimeFilterTestFixture, TestJoinRuntimeFilterSerialize) {
     ObjectPool pool;
     RuntimeFilterSerde::deserialize(&pool, &rf1, buffer.data(), actual_size);
     EXPECT_TRUE(check_equals(&bf0, down_cast<ComposedRuntimeBloomFilter<TYPE_INT>*>(rf1)));
+}
+
+template <LogicalType type>
+static InRuntimeFilter<type>* create_in_filter(ObjectPool* pool, const std::vector<RunTimeCppType<type>>& values,
+                                               bool has_null) {
+    auto column = NullableColumn::create(RunTimeColumnType<type>::create(), NullColumn::create());
+    for (const auto& value : values) {
+        column->append_datum(Datum(value));
+    }
+    if (has_null) {
+        column->append_nulls(1);
+    }
+    auto* rf = InRuntimeFilter<type>::create(pool);
+    rf->build(column.get());
+    return rf;
+}
+
+static std::string serialize_filter(const RuntimeFilter* rf) {
+    std::string data(RuntimeFilterSerde::max_size(RF_VERSION_V3, rf), '\0');
+    const size_t size = RuntimeFilterSerde::serialize(RF_VERSION_V3, rf, reinterpret_cast<uint8_t*>(data.data()));
+    EXPECT_LE(size, data.size());
+    data.resize(size);
+    return data;
+}
+
+static RuntimeFilter* deserialize_filter(ObjectPool* pool, const std::string& data) {
+    RuntimeFilter* rf = nullptr;
+    RuntimeFilterSerde::deserialize(pool, &rf, reinterpret_cast<const uint8_t*>(data.data()), data.size());
+    return rf;
+}
+
+// Each driver builds its own IN filter, and only one of them has the NULL group.
+TEST(RuntimeInFilterTest, MergeKeepsNull) {
+    ObjectPool pool;
+    auto* without_null = create_in_filter<TYPE_INT>(&pool, {1, 2}, false);
+    auto* with_null = create_in_filter<TYPE_INT>(&pool, {2, 3}, true);
+    ASSERT_FALSE(without_null->has_null());
+    ASSERT_TRUE(with_null->has_null());
+
+    // the global merger concatenates the partial filters into an empty one.
+    auto* total = without_null->create_empty(&pool);
+    total->concat(without_null);
+    ASSERT_FALSE(total->has_null());
+    total->concat(with_null);
+    ASSERT_TRUE(total->has_null());
+    ASSERT_EQ(3, total->size());
+
+    without_null->merge(with_null);
+    ASSERT_TRUE(without_null->has_null());
+    ASSERT_EQ((std::set<int32_t>{1, 2, 3}), without_null->get_set(&pool));
+}
+
+TEST(RuntimeInFilterTest, SerializeKeepsNull) {
+    ObjectPool pool;
+    for (bool has_null : {false, true}) {
+        auto* int_rf = deserialize_filter(&pool, serialize_filter(create_in_filter<TYPE_INT>(&pool, {1, 2}, has_null)));
+        ASSERT_NE(nullptr, int_rf);
+        ASSERT_EQ(has_null, int_rf->has_null());
+        ASSERT_EQ((std::set<int32_t>{1, 2}), down_cast<InRuntimeFilter<TYPE_INT>*>(int_rf)->get_set(&pool));
+
+        auto* str_rf = deserialize_filter(
+                &pool, serialize_filter(create_in_filter<TYPE_VARCHAR>(&pool, {Slice("a"), Slice("bc")}, has_null)));
+        ASSERT_NE(nullptr, str_rf);
+        ASSERT_EQ(has_null, str_rf->has_null());
+        ASSERT_EQ((std::set<Slice>{Slice("a"), Slice("bc")}),
+                  down_cast<InRuntimeFilter<TYPE_VARCHAR>*>(str_rf)->get_set(&pool));
+    }
+}
+
+// A BE of an older version does not send the flag, so whether its filter held NULL is unknown.
+TEST(RuntimeInFilterTest, DeserializeWithoutNullFlag) {
+    ObjectPool pool;
+    std::string data = serialize_filter(create_in_filter<TYPE_INT>(&pool, {1, 2}, false));
+    data.pop_back();
+    auto* rf = deserialize_filter(&pool, data);
+    ASSERT_NE(nullptr, rf);
+    ASSERT_TRUE(rf->has_null());
+    ASSERT_EQ((std::set<int32_t>{1, 2}), down_cast<InRuntimeFilter<TYPE_INT>*>(rf)->get_set(&pool));
 }
 
 TEST_P(RuntimeMembershipFilterTestFixture, TestJoinRuntimeFilterSerialize2) {
