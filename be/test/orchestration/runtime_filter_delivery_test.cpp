@@ -20,10 +20,13 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <limits>
 #include <vector>
 
+#include "base/concurrency/countdown_latch.h"
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
 #include "common/brpc/brpc_stub_cache.h"
@@ -32,9 +35,11 @@
 #include "exec/pipeline/runtime_filter_types.h"
 #include "exec/runtime_filter_compat/runtime_filter_merger.h"
 #include "exec/runtime_filter_compat/runtime_filter_port.h"
+#include "exec/runtime_filter_compat/runtime_filter_rpc.h"
 #include "exec/runtime_filter_compat/runtime_filter_serde.h"
 #include "exec_primitive/runtime_filter/runtime_filter_descriptor.h"
 #include "exec_primitive/runtime_filter/runtime_filter_probe.h"
+#include "gen_cpp/internal_service.pb.h"
 #include "runtime/runtime_filter.h"
 #include "runtime/runtime_filter_cache.h"
 #include "runtime/runtime_filter_factory.h"
@@ -654,6 +659,66 @@ TEST(RuntimeFilterSerdeDeliveryTest, shrink_to_pass_all) {
         old_version[0] = RF_VERSION_V2;
         ASSERT_FALSE(RuntimeFilterSerde::shrink_to_pass_all(&old_version));
     }
+}
+
+namespace {
+
+// Records how a runtime filter arrives.
+class RecordingInternalService : public PInternalService {
+public:
+    void transmit_runtime_filter(google::protobuf::RpcController* controller,
+                                 const PTransmitRuntimeFilterParams* request, PTransmitRuntimeFilterResult* response,
+                                 google::protobuf::Closure* done) override {
+        brpc::ClosureGuard guard(done);
+        content_type = static_cast<brpc::Controller*>(controller)->http_request().content_type();
+        params = *request;
+        received.count_down();
+    }
+
+    std::string content_type;
+    PTransmitRuntimeFilterParams params;
+    CountDownLatch received{1};
+};
+
+} // namespace
+
+// A filter sent via http must go as protobuf: brpc's default is JSON, which encodes the filter in base64 and is slow
+// enough for a big filter to run into the rpc timeout.
+TEST(RuntimeFilterDeliveryTest, send_via_http_as_protobuf) {
+    RecordingInternalService service;
+    brpc::Server server;
+    brpc::ServerOptions options;
+    options.num_threads = 2;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
+
+    BthreadTimer timer;
+    ASSERT_OK(timer.start());
+    HttpBrpcStubCache::initialize(&timer);
+    DeferOp cleanup([&] {
+        HttpBrpcStubCache::getInstance()->shutdown();
+        server.Stop(0);
+        server.Join();
+    });
+
+    PTransmitRuntimeFilterParams request;
+    request.set_filter_id(7);
+    std::string data(1024, '\0');
+    for (size_t i = 0; i < data.size(); i++) {
+        data[i] = static_cast<char>(i);
+    }
+    request.set_data(data);
+
+    TNetworkAddress dest;
+    dest.hostname = "127.0.0.1";
+    dest.port = server.listen_address().port;
+    RpcServices rpc_services;
+    submit_async_runtime_filter_rpc(&rpc_services, dest, 10000, /*http_min_size=*/1, request, "test");
+
+    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(20)));
+    EXPECT_EQ("application/proto", service.content_type);
+    EXPECT_EQ(7, service.params.filter_id());
+    EXPECT_EQ(data, service.params.data());
 }
 
 } // namespace starrocks
