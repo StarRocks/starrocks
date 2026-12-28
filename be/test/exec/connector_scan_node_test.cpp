@@ -1725,12 +1725,16 @@ protected:
     }
     // Start the root morsel of `driver` and let its IO task stop after one chunk, keeping the chunk source idle.
     void read_one_chunk(int driver) {
-        ASSERT_TRUE(ops[driver]->pull_chunk(state.get()).ok());
-        ASSERT_TRUE(wait_idle(driver));
-        ASSERT_TRUE(ops[driver]->_get_scan_status().ok());
-        ASSERT_EQ(1, factory->get_chunk_buffer().size(driver));
         auto result = ops[driver]->pull_chunk(state.get());
         ASSERT_TRUE(result.ok()) << result.status();
+        ASSERT_TRUE(wait_idle(driver));
+        ASSERT_TRUE(ops[driver]->_get_scan_status().ok());
+        // The call that starts the IO task already returns the chunk if the task is fast enough.
+        if (result.value() == nullptr) {
+            ASSERT_EQ(1, factory->get_chunk_buffer().size(driver));
+            result = ops[driver]->pull_chunk(state.get());
+            ASSERT_TRUE(result.ok()) << result.status();
+        }
         ASSERT_NE(nullptr, result.value());
         ASSERT_EQ(1, result.value()->num_rows());
         ASSERT_TRUE(wait_idle(driver));
