@@ -7441,9 +7441,9 @@ TEST_F(LakeNonPrimaryKeyUnshareTest, test_unshare_again_after_a_failed_tablet) {
     txn_info.set_txn_type(TXN_NORMAL);
     txn_info.set_commit_time(1);
     txn_info.set_force_publish(true);
-    ASSIGN_OR_ABORT(auto failed, lake::publish_version(_tablet_manager.get(), lake::PublishTabletInfo(child->id()),
-                                                       child->version(), child->version() + 1,
-                                                       std::span<const TxnInfoPB>(&txn_info, 1), false));
+    ASSIGN_OR_ABORT(auto failed,
+                    lake::publish_version(_tablet_manager.get(), lake::PublishTabletInfo(child->id()), child->version(),
+                                          child->version() + 1, std::span<const TxnInfoPB>(&txn_info, 1), false));
     EXPECT_TRUE(lake::tablet_reshard_helper::has_shared_files(*failed));
     ASSIGN_OR_ABORT(auto rows, read_rows(failed));
     EXPECT_EQ(keys(50, 100, 10), rows);
