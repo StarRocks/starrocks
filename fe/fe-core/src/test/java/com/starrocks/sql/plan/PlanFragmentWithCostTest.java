@@ -15,6 +15,7 @@
 package com.starrocks.sql.plan;
 
 import com.google.common.base.Joiner;
+import com.google.common.base.Predicate;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.LocalTablet;
@@ -23,9 +24,13 @@ import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Reference;
+import com.starrocks.planner.ExchangeNode;
+import com.starrocks.planner.JoinNode;
 import com.starrocks.planner.OlapScanNode;
 import com.starrocks.planner.PlanNode;
+import com.starrocks.planner.RuntimeFilterDescription;
 import com.starrocks.plugin.AuditEvent;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.StatisticStorage;
@@ -829,6 +834,122 @@ public class PlanFragmentWithCostTest extends PlanWithCostTestBase {
                 "     - filter_id = 1, probe_expr = (3: v3), partition_exprs = (2: v2,3: v3)\n" +
                 "     - filter_id = 2, probe_expr = (2: v2), partition_exprs = (2: v2,3: v3)\n" +
                 "     - filter_id = 3, probe_expr = (3: v3), partition_exprs = (2: v2,3: v3)");
+    }
+
+    @Test
+    public void testShuffleJoinPlansGlobalRuntimeFilterOverEstimatedBuildMaxSize() throws Exception {
+        // The build size limit is enforced by the BE on the actual build rows, so an estimate above it must not
+        // drop the global runtime filter of a shuffle join. It only tells the BE that the build may be too large.
+        SessionVariable sv = connectContext.getSessionVariable();
+        long prevBuildMaxSize = sv.getGlobalRuntimeFilterBuildMaxSize();
+        long prevProbeMinSize = sv.getGlobalRuntimeFilterProbeMinSize();
+        sv.setGlobalRuntimeFilterBuildMaxSize(64L * 1024L * 1024L);
+        sv.setGlobalRuntimeFilterProbeMinSize(100L * 1024L);
+        try {
+            GlobalStateMgr globalStateMgr = connectContext.getGlobalStateMgr();
+            OlapTable t0 = (OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t0");
+            setTableStatistics(t0, 10_000_000_000L);
+            OlapTable t1 = (OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t1");
+            String sql = "select * from t0 join[shuffle] t1 on t0.v1 = t1.v4";
+
+            for (long buildRows : new long[] {100_000_000L, 10_000_000L}) {
+                setTableStatistics(t1, buildRows);
+                String plan = getVerboseExplain(sql);
+                assertContains(plan, "  |  build runtime filters:\n" +
+                        "  |  - filter_id = 0, build_expr = (4: v4), remote = true");
+                assertContains(plan, "     probe runtime filters:\n" +
+                        "     - filter_id = 0, probe_expr = (1: v1)");
+
+                List<RuntimeFilterDescription> filters = getExecPlan(sql).getFragments().stream()
+                        .flatMap(f -> f.getBuildRuntimeFilters().values().stream()).toList();
+                Assertions.assertEquals(1, filters.size());
+                Assertions.assertEquals(buildRows > 64L * 1024L * 1024L,
+                        filters.get(0).toThrift().isBuild_size_uncertain());
+            }
+        } finally {
+            sv.setGlobalRuntimeFilterBuildMaxSize(prevBuildMaxSize);
+            sv.setGlobalRuntimeFilterProbeMinSize(prevProbeMinSize);
+        }
+    }
+
+    @Test
+    public void testPartitionExprsOfLocalMultiPartitionedRuntimeFilter() throws Exception {
+        SessionVariable sv = connectContext.getSessionVariable();
+        boolean prevMultiPartitioned = sv.isEnablePipelineLevelMultiPartitionedRf();
+        boolean prevOnExchange = sv.isRuntimeFilterOnExchangeNode();
+        long prevProbeMinSize = sv.getGlobalRuntimeFilterProbeMinSize();
+        try {
+            GlobalStateMgr globalStateMgr = connectContext.getGlobalStateMgr();
+            setTableStatistics((OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t0"), 10000000L);
+            setTableStatistics((OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t1"), 10000L);
+            sv.setGlobalRuntimeFilterProbeMinSize(0);
+            sv.setEnableRuntimeFilterOnExchangeNode(true);
+            String sql = "select * from t0 join[shuffle] t1 on t0.v2 = t1.v5 and t0.v3 = t1.v6";
+
+            // the local filter is one bloom filter, no partition to route to
+            sv.setEnablePipelineLevelMultiPartitionedRf(false);
+            assertContains(getVerboseExplain(sql), "     probe runtime filters:\n" +
+                    "     - filter_id = 0, probe_expr = (2: v2)\n" +
+                    "     - filter_id = 1, probe_expr = (3: v3)\n");
+
+            // the local filter has a hash partition per driver
+            sv.setEnablePipelineLevelMultiPartitionedRf(true);
+            String partitioned = "     - filter_id = 0, probe_expr = (2: v2), partition_exprs = (2: v2,3: v3)\n" +
+                    "     - filter_id = 1, probe_expr = (3: v3), partition_exprs = (2: v2,3: v3)\n";
+            String plan = getVerboseExplain(sql);
+            // on the exchange below the join and on the scan behind it
+            Assertions.assertEquals(2, plan.split(Pattern.quote(partitioned), -1).length - 1, plan);
+        } finally {
+            sv.setGlobalRuntimeFilterProbeMinSize(prevProbeMinSize);
+            sv.setEnableRuntimeFilterOnExchangeNode(prevOnExchange);
+            sv.setEnablePipelineLevelMultiPartitionedRf(prevMultiPartitioned);
+        }
+    }
+
+    @Test
+    public void testUncertainRuntimeFilterDoesNotBlockBuildSideOfAnotherJoin() throws Exception {
+        // The upper join and the lower join run in one fragment. A local filter from the upper join on the build side
+        // of the lower join makes the lower build wait for the upper one, so it is only planned when the upper build
+        // is expected to stay below the size limit.
+        SessionVariable sv = connectContext.getSessionVariable();
+        long prevBuildMaxSize = sv.getGlobalRuntimeFilterBuildMaxSize();
+        long prevProbeMinSize = sv.getGlobalRuntimeFilterProbeMinSize();
+        sv.setGlobalRuntimeFilterBuildMaxSize(64L * 1024L * 1024L);
+        sv.setGlobalRuntimeFilterProbeMinSize(100L * 1024L);
+        try {
+            GlobalStateMgr globalStateMgr = connectContext.getGlobalStateMgr();
+            setTableStatistics((OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t0"),
+                    10_000_000_000L);
+            setTableStatistics((OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t1"),
+                    1_000_000_000L);
+            OlapTable t2 = (OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t2");
+            String sql = "select * from t0 join[shuffle] t1 on t0.v1 = t1.v4 join[shuffle] t2 on t1.v4 = t2.v7";
+
+            for (long buildRows : new long[] {100_000_000L, 10_000_000L}) {
+                setTableStatistics(t2, buildRows);
+                ExecPlan plan = getExecPlan(sql);
+                List<JoinNode> joins = new ArrayList<>();
+                plan.getFragments().get(1).getPlanRoot().collectAll(
+                        (Predicate<PlanNode>) JoinNode.class::isInstance, joins);
+                Assertions.assertEquals(2, joins.size());
+                JoinNode upper = joins.get(0);
+                JoinNode lower = joins.get(1);
+                RuntimeFilterDescription filter = upper.getBuildRuntimeFilters().get(0);
+                PlanNode lowerBuildExchange = lower.getChild(1);
+                Assertions.assertInstanceOf(ExchangeNode.class, lowerBuildExchange);
+
+                boolean uncertain = buildRows > 64L * 1024L * 1024L;
+                Assertions.assertEquals(uncertain, filter.toThrift().isBuild_size_uncertain());
+                Assertions.assertEquals(!uncertain,
+                        filter.getNodeIdToProbeExpr().containsKey(lowerBuildExchange.getId().asInt()));
+                // the scan behind the exchange still gets the filter
+                Assertions.assertTrue(filter.getNodeIdToProbeExpr()
+                        .containsKey(lowerBuildExchange.getChild(0).getId().asInt()));
+            }
+        } finally {
+            sv.setGlobalRuntimeFilterBuildMaxSize(prevBuildMaxSize);
+            sv.setGlobalRuntimeFilterProbeMinSize(prevProbeMinSize);
+        }
     }
 
     @Test
