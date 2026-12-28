@@ -23,12 +23,8 @@ import com.starrocks.connector.delta.DeltaLakeMetadata;
 import com.starrocks.connector.delta.DeltaLakePreimagePredicates;
 import com.starrocks.connector.delta.DeltaUtils;
 import com.starrocks.connector.metastore.MetastoreTable;
-<<<<<<< HEAD
-=======
 import com.starrocks.connector.statistics.ConnectorMetadataSummary;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
-import com.starrocks.connector.statistics.StatisticsUtils;
->>>>>>> c4b99d0 ([Enhancement] Estimate external tables with too many partitions from folded partition summaries, and cover Hive and Paimon (#88462))
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.expression.ExprToThrift;
