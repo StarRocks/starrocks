@@ -19,7 +19,6 @@ import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.Status;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.qe.QueryDetail;
 import com.starrocks.qe.QueryState;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.sql.StatementPlanner;
@@ -105,12 +104,9 @@ public class UserVariable extends SetListItem {
         ExecPlan execPlan = StatementPlanner.plan(queryStatement,
                 ConnectContext.get(), TResultSinkType.MYSQL_PROTOCAL);
         Pair<List<TResultBatch>, Status> sqlResult;
-        QueryDetail.QuerySource querySource = ctx.getQuerySource();
-        try {
+        try (var ignored = ctx.keepQuerySource()) {
             StmtExecutor executor = StmtExecutor.newInternalExecutor(ctx, queryStatement);
             sqlResult = executor.executeStmtWithExecPlan(ctx, execPlan);
-        } finally {
-            ctx.setQuerySource(querySource);
         }
         if (!sqlResult.second.ok()) {
             throw new SemanticException(sqlResult.second.getErrorMsg());

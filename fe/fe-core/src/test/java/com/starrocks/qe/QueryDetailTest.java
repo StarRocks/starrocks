@@ -422,6 +422,18 @@ public class QueryDetailTest {
         starRocksAssert.dropDatabase(dbName);
     }
 
+    @Test
+    public void testKeepQuerySourceRestoresOnException() {
+        ConnectContext context = new ConnectContext();
+        Assertions.assertThrows(IllegalStateException.class, () -> {
+            try (var ignored = context.keepQuerySource()) {
+                context.setQuerySource(QueryDetail.QuerySource.INTERNAL);
+                throw new IllegalStateException();
+            }
+        });
+        Assertions.assertEquals(QueryDetail.QuerySource.EXTERNAL, context.getQuerySource());
+    }
+
     // The leader first sets the session variables of the forwarding session, with an internal statement.
     @Test
     public void testForwardedStatementQuerySource() throws Exception {

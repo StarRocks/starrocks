@@ -16,7 +16,6 @@ package com.starrocks.qe.feedback;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.qe.QueryDetail;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.qe.ShowResultSetMetaData;
 import com.starrocks.qe.StmtExecutor;
@@ -60,8 +59,7 @@ public class PlanAdvisorExecutor {
         @Override
         public ShowResultSet visitAddPlanAdvisorStatement(AddPlanAdvisorStmt stmt, ConnectContext context) {
             boolean enablePlanAnalyzer = context.getSessionVariable().isEnablePlanAnalyzer();
-            QueryDetail.QuerySource querySource = context.getQuerySource();
-            try {
+            try (var ignored = context.keepQuerySource()) {
                 if (!enablePlanAnalyzer) {
                     context.getSessionVariable().setEnablePlanAnalyzer(true);
                 }
@@ -81,7 +79,6 @@ public class PlanAdvisorExecutor {
             } finally {
                 context.getState().reset();
                 context.getSessionVariable().setEnablePlanAnalyzer(enablePlanAnalyzer);
-                context.setQuerySource(querySource);
             }
         }
 
