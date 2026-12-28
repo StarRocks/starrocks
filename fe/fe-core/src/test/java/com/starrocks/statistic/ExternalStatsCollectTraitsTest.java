@@ -68,12 +68,30 @@ public class ExternalStatsCollectTraitsTest extends TableTestBase {
         }
     }
 
-    // Only Hive lacks the partition row counts a capped read is scaled back by; only Iceberg has exact ones.
+    // What a table declares has to hold together, whatever the connector: a new connector is checked by adding it to
+    // externalTables().
+    @Test
+    public void testCapabilitiesAreConsistent() {
+        for (Table table : externalTables()) {
+            String type = table.getType().name();
+            if (table.capsStatisticsScans()) {
+                Assertions.assertTrue(table.isAnalyzableExternalTable(), type);
+                Assertions.assertTrue(table.supportsHistogramStatistics(), type);
+            }
+            if (ExternalStatsCollectTraits.build(table).canCapCollectionScans()) {
+                Assertions.assertTrue(table.capsStatisticsScans() || !table.supportsHistogramStatistics(), type);
+            }
+        }
+    }
+
+    // Hive and Paimon do not provide the partition row counts a capped read is scaled back by; only Iceberg has
+    // exact ones.
     @Test
     public void testCollectTraits() {
         for (Table table : externalTables()) {
             ExternalStatsCollectTraits traits = ExternalStatsCollectTraits.build(table);
-            Assertions.assertEquals(!table.isHiveTable(), traits.canCapCollectionScans(), table.getType().name());
+            Assertions.assertEquals(!table.isHiveTable() && !table.isPaimonTable(),
+                    traits.canCapCollectionScans(), table.getType().name());
             if (!table.isIcebergTable()) {
                 Assertions.assertNull(traits.exactPartitionRowCounts(List.of("p=1")), table.getType().name());
             }

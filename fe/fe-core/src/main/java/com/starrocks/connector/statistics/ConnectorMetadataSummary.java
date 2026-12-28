@@ -27,6 +27,11 @@ public interface ConnectorMetadataSummary {
     /** Its estimated heap size, taken once when built: what the store limits and evicts by. */
     long estimatedBytes();
 
+    /** Its partitions for {@link IdentityPartitionCount} to count over; null when it cannot be counted that way. */
+    default IdentityPartitionSummary identityPartitions() {
+        return null;
+    }
+
     /**
      * The table holds more partitions than a summary may, or a build would read more files than allowed: the build
      * stops. The store does not try the table again for an hour, unless the limit it ran past is raised.

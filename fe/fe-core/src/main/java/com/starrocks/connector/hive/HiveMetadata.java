@@ -48,7 +48,12 @@ import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.RemoteFileOperations;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.PartitionUpdate.UpdateMode;
+import com.starrocks.connector.statistics.ConnectorMetadataSummary;
+import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
+import com.starrocks.connector.statistics.IdentityPartitionCount;
+import com.starrocks.connector.statistics.IdentityPartitionSource;
+import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.metric.ConnectorMetricsMgr;
@@ -75,6 +80,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.statistic.ExternalFullStatisticsCollectJob;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.THiveFileInfo;
@@ -94,6 +100,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static com.starrocks.catalog.Table.TableType.HIVE;
@@ -590,6 +597,69 @@ public class HiveMetadata implements ConnectorMetadata {
         }
 
         return statistics;
+    }
+
+    // the planning time one scan may spend counting its rows over the partition summary
+    private static final long COUNT_BUDGET_MS = 500;
+    // the refresh intervals a summary may be behind and still be counted over while it is refreshed
+    private static final int MAX_INTERVALS_BEHIND = 6;
+
+    /**
+     * The row count of a scan of a partitioned table over its {@link HivePartitionSummary}, built and refreshed in the
+     * background when queries ask for it; off by default ({@code enable_hive_partition_summary}). Null without a
+     * summary that counts the scan: the other statistics sources estimate it.
+     */
+    @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        if (!Config.enable_hive_partition_summary || !(request.table() instanceof HiveTable table) || table.isUnPartitioned()
+                || request.isIncrementalRead() || request.limit() >= 0
+                || (request.session() != null && !request.session().getSessionVariable().enableHiveColumnStats())
+                || hmsOps.isPartitionProjected(table)) {
+            return null;
+        }
+        String trace = "HIVE.metadataCount." + table.getCatalogTableName();
+        try (Timer ignored = Tracers.watchScope(EXTERNAL, "HIVE.metadataCount")) {
+            long intervalSec = Math.max(1, Config.hive_partition_summary_refresh_interval_sec);
+            long version = System.currentTimeMillis() / TimeUnit.SECONDS.toMillis(intervalSec);
+            String tableKey = "hive:" + table.getUUID();
+            IdentityPartitionSource source = new IdentityPartitionSource(tableKey, version,
+                    SummaryLineage.versionsBehind(MAX_INTERVALS_BEHIND), "Hive table " + table.getCatalogDBName() + "."
+                    + table.getCatalogTableName(), null,
+                    () -> previous -> HivePartitionSummary.build(hmsOps, table, version, previous,
+                            System.currentTimeMillis()));
+            Statistics count = IdentityPartitionCount.countOrRequest(request, source, COUNT_BUDGET_MS, trace);
+            // no partition of the summary is kept: the scan may read one added since
+            if (count == null || count.getOutputRowCount() <= 1) {
+                return null;
+            }
+            // some of the partitions were not read, and are few enough for the statistics of each to be read
+            if (!count.getEstimatedConjuncts().isEmpty() && request.session() != null && request.partitionKeys() != null
+                    && request.partitionKeys().size()
+                    <= request.session().getSessionVariable().getHivePartitionStatsSampleSize()) {
+                return null;
+            }
+            // the partition pruner dropped partitions by a conjunct the count could not decide: the statistics of the
+            // partitions it kept are closer. Without a conjunct on a partition column none was pruned: the scan has
+            // fewer partitions only as its cached partition names are older than the summary.
+            ConnectorMetadataSummary summary = ConnectorMetadataSummaryStore.get().kept(tableKey);
+            if (count.getAppliedConjuncts().isEmpty() && request.partitionKeys() != null && summary != null
+                    && summary.identityPartitions() != null
+                    && hasPartitionConjunct(request)
+                    && request.partitionKeys().size() < summary.partitionCount()
+                    + summary.identityPartitions().unreadPartitions()) {
+                return null;
+            }
+            return count;
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to count Hive rows from the partition summary; using the other statistics sources", e);
+            return null;
+        }
+    }
+
+    private static boolean hasPartitionConjunct(ScanStatsRequest request) {
+        List<String> partitionColumns = request.table().getPartitionColumnNames();
+        return request.predicate() != null && request.predicate().getColumnRefs().stream()
+                .anyMatch(ref -> partitionColumns.contains(ref.getName()));
     }
 
     // Partitions added since ANALYZE read from the metastore on the planning thread at most.
