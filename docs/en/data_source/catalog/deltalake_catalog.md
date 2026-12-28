@@ -1023,7 +1023,7 @@ StarRocks commits the files of one statement as a single Delta version. If anoth
 | Situation | What StarRocks does |
 | --------- | ------------------- |
 | The commit succeeds. | Reports success and invalidates the cached snapshot of the table on this FE. |
-| The statement fails or is cancelled before the commit, or the commit fails with a conflict, the retry limit, or another error and no attempt to write the log entry is in doubt. | Deletes the data files that the statement wrote afterwards, on a best-effort basis. The error is `Delta Lake commit failed, the data files were deleted and the statement can be rerun: ...`. You can rerun the statement. |
+| The statement fails or is cancelled before the commit, or the commit fails with a conflict, the retry limit, or another error and no attempt to write the log entry is in doubt. | Deletes the data files that the statement wrote afterwards, on a best-effort basis. The error is `Delta Lake commit failed, the data files will be deleted and the statement can be rerun: ...`. You can rerun the statement. |
 | An attempt to write the log entry ended without a known result (for example, the response was lost), or the commit failed after the log entry was written. | Keeps the data files. The error is `Delta Lake commit outcome unknown: the rows may have been written; check the table before rerunning the statement. The data files were kept (...)`. Query the table before you rerun the statement, to avoid duplicate rows. Files from a commit that did not land are removed later by `VACUUM`. |
 
 After the commit starts, cancelling the statement does not interrupt it.

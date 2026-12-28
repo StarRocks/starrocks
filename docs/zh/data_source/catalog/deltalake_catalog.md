@@ -982,7 +982,7 @@ StarRocks 将一条语句写入的文件作为一个 Delta 版本提交。如果
 | 情况 | StarRocks 的处理 |
 | ---- | ---------------- |
 | 提交成功。 | 返回成功，并使当前 FE 上该表的快照缓存失效。 |
-| 语句在提交前失败或被取消，或提交因冲突、达到重试上限或其他错误而失败，且没有无法确定结果的写日志尝试。 | 随后尽力删除该语句写入的数据文件（best-effort）。报错信息为 `Delta Lake commit failed, the data files were deleted and the statement can be rerun: ...`。您可以重新执行该语句。 |
+| 语句在提交前失败或被取消，或提交因冲突、达到重试上限或其他错误而失败，且没有无法确定结果的写日志尝试。 | 随后尽力删除该语句写入的数据文件（best-effort）。报错信息为 `Delta Lake commit failed, the data files will be deleted and the statement can be rerun: ...`。您可以重新执行该语句。 |
 | 某次写入日志条目的尝试结束时结果未知（例如响应丢失），或日志条目写入后提交失败。 | 保留数据文件。报错信息为 `Delta Lake commit outcome unknown: the rows may have been written; check the table before rerunning the statement. The data files were kept (...)`。重新执行语句前，请先查询该表，以避免产生重复数据。未成功提交的文件之后可由 `VACUUM` 清理。 |
 
 提交开始后，取消语句不会中断提交。
