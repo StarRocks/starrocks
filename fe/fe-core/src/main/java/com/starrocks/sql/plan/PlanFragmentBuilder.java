@@ -144,6 +144,7 @@ import com.starrocks.sql.ast.expression.AnalyticWindow;
 import com.starrocks.sql.ast.expression.AnalyticWindowBoundary;
 import com.starrocks.sql.ast.expression.ArithmeticExpr;
 import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.ast.expression.CaseExpr;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.Expr;
@@ -4137,6 +4138,12 @@ public class PlanFragmentBuilder {
                 } else {
                     rangeBoundaryExpr.setChild(0, orderByExpr.clone());
                 }
+                return;
+            }
+            if (rangeBoundaryExpr instanceof CaseExpr) {
+                // CASE WHEN key <= limit THEN key + offset END: the key is on both sides
+                rangeBoundaryExpr.getChild(0).setChild(0, orderByExpr.clone());
+                bindRangeBoundaryOrderKey(rangeBoundaryExpr.getChild(1), orderByExpr);
                 return;
             }
             Preconditions.checkState(!rangeBoundaryExpr.getChildren().isEmpty(),

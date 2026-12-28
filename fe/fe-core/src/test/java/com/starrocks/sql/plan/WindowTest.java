@@ -2298,4 +2298,19 @@ public class WindowTest extends PlanTestBase {
             starRocksAssert.dropTable("t_aad");
         }
     }
+
+    @Test
+    public void testRangeOffsetBoundaryIsNullOnOverflow() throws Exception {
+        String sql = "select sum(v1) over (order by %s %s range between 1 preceding and 1 following) from t0";
+        String plan = getThriftPlan(String.format(sql, "cast(v1 as int)", ""));
+        assertContains(plan, "CASE_EXPR");
+        // floating point keys do not wrap
+        plan = getThriftPlan(String.format(sql, "cast(v1 as double)", ""));
+        assertNotContains(plan, "CASE_EXPR");
+        for (String type : new String[] {"tinyint", "smallint", "bigint", "largeint"}) {
+            for (String order : new String[] {"asc", "desc"}) {
+                assertContains(getThriftPlan(String.format(sql, "cast(v1 as " + type + ")", order)), "CASE_EXPR");
+            }
+        }
+    }
 }

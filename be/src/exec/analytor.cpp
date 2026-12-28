@@ -792,7 +792,8 @@ int64_t Analytor::_resolve_range_offset_boundary(const RangeBoundarySpec& bounda
 
     DCHECK(boundary.column != nullptr);
     if (boundary.column->is_null(_current_row_position)) {
-        return is_start ? _range_nonnull_end : _range_nonnull_start;
+        // The key is not NULL, so key +/- offset is out of the range of its type: beyond every key of the partition.
+        return boundary.type == RangeBoundaryType::PRECEDING ? _range_nonnull_start : _range_nonnull_end;
     }
     return _seek_range_frame_boundary_with_offset(boundary, is_start);
 }

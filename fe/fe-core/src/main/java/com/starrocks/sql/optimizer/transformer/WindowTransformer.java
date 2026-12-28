@@ -30,6 +30,10 @@ import com.starrocks.sql.ast.expression.AnalyticExpr;
 import com.starrocks.sql.ast.expression.AnalyticWindow;
 import com.starrocks.sql.ast.expression.AnalyticWindowBoundary;
 import com.starrocks.sql.ast.expression.ArithmeticExpr;
+import com.starrocks.sql.ast.expression.BinaryPredicate;
+import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.ast.expression.CaseExpr;
+import com.starrocks.sql.ast.expression.CaseWhenClause;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprCastFunction;
@@ -38,6 +42,7 @@ import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.IntervalLiteral;
+import com.starrocks.sql.ast.expression.LargeIntLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.TimestampArithmeticExpr;
@@ -49,6 +54,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorUtil;
+import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
@@ -327,7 +333,27 @@ public class WindowTransformer {
         Expr offset = TypeManager.addCastExpr(boundary.getExpr().clone(), rangeKeyType);
         ArithmeticExpr arithmeticExpr = new ArithmeticExpr(op, orderKey, offset);
         arithmeticExpr.setType(rangeKeyType);
-        return arithmeticExpr;
+        if (!rangeKeyType.isFixedPointType()) {
+            return arithmeticExpr;
+        }
+
+        // key +/- offset wraps around near the limit of an integer type. Leave the boundary NULL there: BE takes a
+        // NULL boundary of a non-NULL key as one beyond every key of the partition.
+        LiteralExpr limit;
+        if (rangeKeyType.isLargeint()) {
+            limit = addOffset ? LargeIntLiteral.createMaxValue() : LargeIntLiteral.createMinValue();
+        } else {
+            limit = addOffset ? IntLiteral.createMaxValue(rangeKeyType) : IntLiteral.createMinValue(rangeKeyType);
+        }
+        ArithmeticExpr lastKey = new ArithmeticExpr(
+                addOffset ? ArithmeticExpr.Operator.SUBTRACT : ArithmeticExpr.Operator.ADD, limit, offset.clone());
+        lastKey.setType(rangeKeyType);
+        BinaryPredicate inRange = new BinaryPredicate(
+                addOffset ? BinaryType.LE : BinaryType.GE, orderByExpr.clone(), lastKey);
+        inRange.setType(BooleanType.BOOLEAN);
+        CaseExpr guarded = new CaseExpr(null, List.of(new CaseWhenClause(inRange, arithmeticExpr)), null);
+        guarded.setType(rangeKeyType);
+        return guarded;
     }
 
     private static boolean hasOffsetBoundary(AnalyticWindow windowFrame) {
