@@ -41,7 +41,6 @@ import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.ScanBudgetSampler;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hadoop.HadoopExt;
-import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.IdentityPartitionCount;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
@@ -1176,6 +1175,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                 outcome = "OUTCOME_UNKNOWN";
                 LOG.warn("Delta Lake commit outcome unknown for {} (query {}); keeping {} data files",
                         tableId, queryId(context), files.size(), e);
+                // The commit may have landed: the next read must not be served the snapshot from before it.
+                invalidateAfterWrite(dbName, tableName);
             } else {
                 sinkExtra.markCommitFailedCleanly();
                 LOG.warn("Delta Lake commit to {} failed (query {})", tableId, queryId(context), e);
