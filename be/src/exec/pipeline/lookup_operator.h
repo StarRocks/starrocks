@@ -94,6 +94,15 @@ public:
     RuntimeProfile::Counter* _get_data_from_storage_timer = nullptr;
     RuntimeProfile::Counter* _fill_response_timer = nullptr;
     RuntimeProfile::Counter* _build_row_id_filter_timer = nullptr;
+    // A native lookup groups the rows to fetch by segment.
+    RuntimeProfile::Counter* _row_locator_counter = nullptr;
+    // Locators whose iterator started read-ahead.
+    RuntimeProfile::Counter* _row_locator_read_ahead_counter = nullptr;
+    RuntimeProfile::Counter* _read_row_locators_timer = nullptr;
+    // Summed I/O time can exceed wall time when reads overlap.
+    RuntimeProfile::Counter* _row_locator_io_timer = nullptr;
+    RuntimeProfile::Counter* _row_locator_remote_io_counter = nullptr;
+    RuntimeProfile::Counter* _row_locator_remote_bytes_counter = nullptr;
 };
 
 class LookUpOperatorFactory final : public SourceOperatorFactory {

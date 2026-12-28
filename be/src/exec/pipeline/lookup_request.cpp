@@ -16,11 +16,13 @@
 
 #include <brpc/controller.h>
 
+#include <functional>
 #include <memory>
 
 #include "base/container/raw_container.h"
 #include "base/failpoint/fail_point.h"
 #include "base/status.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "column/column_helper.h"
@@ -30,6 +32,7 @@
 #include "column/vectorized_fwd.h"
 #include "common/object_pool.h"
 #include "common/runtime_profile.h"
+#include "compute_env/query/query_remote_read.h"
 #include "connector/hive/hive_connector.h"
 #include "connector/hive/iceberg_global_late_materialization_context.h"
 #include "exec/pipeline/lookup_operator.h"
@@ -39,7 +42,9 @@
 #include "runtime/chunk_accumulator.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
+#include "storage/lake/tablet_reader.h"
 #include "storage_primitive/range.h"
+#include "storage_primitive/storage_stats.h"
 
 namespace starrocks::pipeline {
 
@@ -843,6 +848,32 @@ StatusOr<SmallPermutation> NativeLookUpTask::_sort_columns(RuntimeState* state, 
     return permutation;
 }
 
+namespace {
+
+// Collect the three I/O counters on the calling thread after closing the iterators.
+// File statistics are flushed on close, including for readers left undrained by an error.
+struct RowLocatorIOStats {
+    int64_t io_ns = 0;
+    int64_t remote_reads = 0;
+    int64_t remote_bytes = 0;
+
+    void add(const OlapReaderStatistics& stats) {
+        io_ns += stats.io_ns;
+        remote_reads += stats.io_count_remote;
+        remote_bytes += stats.compressed_bytes_read_remote;
+    }
+
+    void report(LookUpOperator* parent) const {
+        if (parent != nullptr) {
+            COUNTER_UPDATE(parent->_row_locator_io_timer, io_ns);
+            COUNTER_UPDATE(parent->_row_locator_remote_io_counter, remote_reads);
+            COUNTER_UPDATE(parent->_row_locator_remote_bytes_counter, remote_bytes);
+        }
+    }
+};
+
+} // namespace
+
 auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, const std::vector<SlotDescriptor*>& slots,
                                                          const RowLocators& row_locators, const ChunkPtr& chunk)
         -> StatusOr<ChunkPtr> {
@@ -856,35 +887,27 @@ auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, co
                                      std::to_string(scan_id));
     }
 
-    ObjectPool obj_pool;
-
-    for (const auto& row_locator : row_locators) {
-        auto [tablet_id, rssid, row_id_ranges] = row_locator;
-        RETURN_IF_ERROR(_tablet_adaptor->capture(glm_ctx));
-
-        RETURN_IF_ERROR(_tablet_adaptor->init(tablet_id));
-
-        RETURN_IF_ERROR(_tablet_adaptor->init_schema(state));
-
-        // init access path
-        RETURN_IF_ERROR(_tablet_adaptor->init_access_path(state, &obj_pool));
-        // init global dicts
-        RETURN_IF_ERROR(_tablet_adaptor->init_global_dicts(state, &obj_pool, slots));
-        RETURN_IF_ERROR(_tablet_adaptor->init_read_columns(slots));
-
-        // Do read
-        ASSIGN_OR_RETURN(auto iterator, _tablet_adaptor->get_iterator(rssid, row_id_ranges));
-
-        // init chunk iterator
-        do {
-            ChunkPtr chunk(ChunkFactory::new_chunk_pooled(iterator->output_schema(), row_id_ranges.span_size()));
-            auto status = iterator->get_next(chunk.get());
-            if (status.is_end_of_file()) {
-                break;
-            }
-            RETURN_IF_ERROR(status);
-            RETURN_IF_ERROR(accumulator.push(std::move(chunk)));
-        } while (true);
+    auto* parent = _ctx->parent;
+    if (parent != nullptr) {
+        COUNTER_UPDATE(parent->_row_locator_counter, row_locators.size());
+    }
+    SCOPED_TIMER(parent != nullptr ? parent->_read_row_locators_timer : nullptr);
+    // Overlap the cold reads across locators. Drain them in the order used to build the permutation.
+    if (row_locators.size() > 1 && _tablet_adaptor->should_open_row_locators_in_parallel()) {
+        RETURN_IF_ERROR(_read_row_locators_in_parallel(state, glm_ctx, slots, row_locators, &accumulator));
+    } else {
+        // One adaptor is shared by all serial reads in this task. Report its totals once.
+        DeferOp report_io([&]() {
+            RowLocatorIOStats io;
+            io.add(_tablet_adaptor->stats());
+            io.report(parent);
+        });
+        ObjectPool pool;
+        for (const auto& locator : row_locators) {
+            ASSIGN_OR_RETURN(auto iterator,
+                             _open_row_locator(state, glm_ctx, _tablet_adaptor.get(), &pool, slots, locator));
+            RETURN_IF_ERROR(_drain_row_locator(iterator, std::get<2>(locator), &accumulator));
+        }
     }
 
     accumulator.finalize();
@@ -901,6 +924,92 @@ auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, co
     }
 
     return accumulated;
+}
+
+StatusOr<ChunkIteratorPtr> NativeLookUpTask::_open_row_locator(RuntimeState* state,
+                                                               GlobalLateMaterilizationContext* glm_ctx,
+                                                               LookUpTabletAdaptor* adaptor, ObjectPool* pool,
+                                                               const std::vector<SlotDescriptor*>& slots,
+                                                               const RowLocatorTuple& row_locator) {
+    const auto& [tablet_id, rssid, row_id_ranges] = row_locator;
+    RETURN_IF_ERROR(adaptor->capture(glm_ctx));
+    RETURN_IF_ERROR(adaptor->init(tablet_id));
+    RETURN_IF_ERROR(adaptor->init_schema(state));
+    RETURN_IF_ERROR(adaptor->init_access_path(state, pool));
+    RETURN_IF_ERROR(adaptor->init_global_dicts(state, pool, slots));
+    RETURN_IF_ERROR(adaptor->init_read_columns(slots));
+    return adaptor->get_iterator(rssid, row_id_ranges);
+}
+
+Status NativeLookUpTask::_drain_row_locator(const ChunkIteratorPtr& iterator, const SparseRange<rowid_t>& row_id_ranges,
+                                            ChunkAccumulator* accumulator) {
+    DeferOp close_iterator([&]() { iterator->close(); });
+    do {
+        ChunkPtr chunk(ChunkFactory::new_chunk_pooled(iterator->output_schema(), row_id_ranges.span_size()));
+        auto status = iterator->get_next(chunk.get());
+        if (status.is_end_of_file()) {
+            break;
+        }
+        RETURN_IF_ERROR(status);
+        // The accumulator copies the rows: the chunk is freed here.
+        RETURN_IF_ERROR(accumulator->push(std::move(chunk)));
+    } while (true);
+    return Status::OK();
+}
+
+Status NativeLookUpTask::_read_row_locators_in_parallel(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
+                                                        const std::vector<SlotDescriptor*>& slots,
+                                                        const RowLocators& row_locators,
+                                                        ChunkAccumulator* accumulator) {
+    // The iterator borrows its adaptor's read state and objects in the pool.
+    struct PreparedLocator {
+        ObjectPool pool;
+        LookUpTabletAdaptorPtr adaptor;
+        ChunkIteratorPtr iterator;
+        bool read_ahead_started = false;
+    };
+    std::vector<PreparedLocator> prepared(row_locators.size());
+    // A failed open, read or cancellation can leave iterators that never reach _drain_row_locator.
+    DeferOp close_and_report([&]() {
+        RowLocatorIOStats io;
+        int64_t read_aheads = 0;
+        for (auto& locator : prepared) {
+            if (locator.iterator != nullptr) {
+                locator.iterator->close();
+            }
+            if (locator.adaptor != nullptr) {
+                io.add(locator.adaptor->stats());
+            }
+            read_aheads += locator.read_ahead_started;
+        }
+        io.report(_ctx->parent);
+        if (auto* parent = _ctx->parent; parent != nullptr) {
+            COUNTER_UPDATE(parent->_row_locator_read_ahead_counter, read_aheads);
+        }
+    });
+
+    std::vector<std::function<Status()>> tasks;
+    tasks.reserve(prepared.size());
+    for (size_t i = 0; i < prepared.size(); ++i) {
+        tasks.emplace_back([&, i]() -> Status {
+            auto& locator = prepared[i];
+            ASSIGN_OR_RETURN(locator.adaptor, create_look_up_tablet_adaptor(_row_pos_type));
+            ASSIGN_OR_RETURN(locator.iterator, _open_row_locator(state, glm_ctx, locator.adaptor.get(), &locator.pool,
+                                                                 slots, row_locators[i]));
+            return locator.iterator->start_read_ahead(&locator.read_ahead_started);
+        });
+    }
+    RETURN_IF_ERROR(lake::run_on_load_segment_pool(tasks, query_remote_read_context(state), &state->cancelled_ref()));
+
+    // Only the current locator needs materialized chunks. Release it before reading the next one.
+    for (size_t i = 0; i < prepared.size(); ++i) {
+        if (state->is_cancelled()) {
+            return Status::Cancelled("cancelled while fetching rows");
+        }
+        auto iterator = std::move(prepared[i].iterator);
+        RETURN_IF_ERROR(_drain_row_locator(iterator, std::get<2>(row_locators[i]), accumulator));
+    }
+    return Status::OK();
 }
 
 } // namespace starrocks::pipeline

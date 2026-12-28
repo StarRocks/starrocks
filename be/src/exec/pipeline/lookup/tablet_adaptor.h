@@ -27,6 +27,8 @@
 namespace starrocks {
 
 class GlobalLateMaterilizationContext;
+struct OlapReaderStatistics;
+
 class LookUpTabletAdaptor {
 public:
     LookUpTabletAdaptor() = default;
@@ -45,6 +47,13 @@ public:
 
     using ChunkIteratorPtr = std::shared_ptr<ChunkIterator>;
     virtual StatusOr<ChunkIteratorPtr> get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range) = 0;
+
+    // Cumulative across all iterators opened by this adaptor. Closing an iterator flushes its file I/O.
+    virtual const OlapReaderStatistics& stats() const = 0;
+
+    // Whether a lookup of several row locators opens them in parallel, each through an adaptor of its own, and starts
+    // their read-ahead before reading them one after another.
+    virtual bool should_open_row_locators_in_parallel() const { return false; }
 };
 
 using LookUpTabletAdaptorPtr = std::unique_ptr<LookUpTabletAdaptor>;
