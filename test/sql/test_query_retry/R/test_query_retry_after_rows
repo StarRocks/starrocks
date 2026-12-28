@@ -1,0 +1,22 @@
+-- name: test_query_retry_after_rows
+select /*+ SET_VAR(chunk_size = 2) */ x, assert_true(sleep(if(x = 3 and conv(left(replace(uuid_v7(), '-', ''), 12), 16, 10) - unix_timestamp(now()) * 1000 < 3000, 5, null)) is null, 'invalid field name') ok from TABLE(generate_series(1, 4)) t(x);
+-- result:
+1	1
+2	1
+3	1
+4	1
+-- !result
+-- name: test_query_retry_after_rows_on_other_fe @multi_fe
+observer: begin;
+-- result:
+-- !result
+observer: select /*+ SET_VAR(chunk_size = 2) */ x, assert_true(sleep(if(x = 3 and conv(left(replace(uuid_v7(), '-', ''), 12), 16, 10) - unix_timestamp(now()) * 1000 < 3000, 5, null)) is null, 'invalid field name') ok from TABLE(generate_series(1, 4)) t(x);
+-- result:
+1	1
+2	1
+3	1
+4	1
+-- !result
+observer: commit;
+-- result:
+-- !result
