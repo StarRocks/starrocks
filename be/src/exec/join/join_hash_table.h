@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include "common/runtime_profile.h"
 #include "exec/join/join_hash_map.h"
 #include "exec/join/join_hash_map_base.h"
@@ -54,6 +56,11 @@ public:
 
     void append_chunk(const ChunkPtr& chunk, const Columns& key_columns);
     void merge_ht(const JoinHashTable& ht);
+
+    // Allocates the build columns for the rows of `chunks` on top of the current ones, so that appending those rows does
+    // not reallocate them. Every chunk must have all build columns.
+    void reserve_build_rows(const std::vector<ChunkPtr>& chunks);
+
     // convert input column to spill schema order
     ChunkPtr convert_to_spill_schema(const ChunkPtr& chunk) const;
 

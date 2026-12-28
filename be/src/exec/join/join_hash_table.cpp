@@ -721,6 +721,44 @@ void JoinHashTable::merge_ht(const JoinHashTable& ht) {
     defer.cancel();
 }
 
+void JoinHashTable::reserve_build_rows(const std::vector<ChunkPtr>& chunks) {
+    size_t num_rows = _table_items->row_count + 1; // with the dummy row
+    for (const auto& chunk : chunks) {
+        num_rows += chunk->num_rows();
+    }
+
+    auto& columns = _table_items->build_chunk->columns();
+    for (size_t i = 0; i < _table_items->build_column_count; i++) {
+        if (columns[i]->is_view()) {
+            continue;
+        }
+        auto* column = columns[i]->as_mutable_raw_ptr();
+        column->reserve(num_rows);
+
+        // Reserve bytes for BinaryColumn as well.
+        auto* data_column = ColumnHelper::get_data_column(column);
+        if (data_column->is_binary()) {
+            const SlotId slot_id = _table_items->build_slots[i].slot->id();
+            auto* binary_column = down_cast<BinaryColumn*>(data_column);
+            size_t num_bytes = binary_column->get_offset().back();
+            for (const auto& chunk : chunks) {
+                const auto* src_column = ColumnHelper::get_data_column(chunk->get_column_by_slot_id(slot_id));
+                if (src_column->is_binary()) {
+                    num_bytes += down_cast<const BinaryColumn*>(src_column)->get_offset().back();
+                }
+            }
+            binary_column->reserve(num_rows, num_bytes);
+        }
+    }
+
+    // Reserve rows for expression keys as well.
+    for (size_t i = 0; i < _table_items->key_columns.size(); i++) {
+        if (_table_items->join_keys[i].col_ref == nullptr) {
+            _table_items->key_columns[i]->as_mutable_raw_ptr()->reserve(num_rows);
+        }
+    }
+}
+
 ChunkPtr JoinHashTable::convert_to_spill_schema(const ChunkPtr& chunk) const {
     DCHECK(chunk != nullptr && chunk->num_rows() > 0);
     ChunkPtr output = std::make_shared<Chunk>();
