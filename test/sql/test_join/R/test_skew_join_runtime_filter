@@ -1,0 +1,92 @@
+-- name: test_skew_join_runtime_filter
+CREATE DATABASE db_skew_join_rf_${uuid0};
+-- result:
+-- !result
+USE db_skew_join_rf_${uuid0};
+-- result:
+-- !result
+CREATE TABLE sj_probe (id INT NOT NULL, k INT) DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE sj_build (id INT NOT NULL, k INT) DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO sj_probe VALUES (1, 7), (2, 7), (3, 9), (4, 11), (5, NULL);
+-- result:
+-- !result
+INSERT INTO sj_build VALUES (1, 7), (2, 7), (3, 9);
+-- result:
+-- !result
+SET enable_optimize_skew_join_v1 = true;
+-- result:
+-- !result
+SET enable_optimize_skew_join_v2 = false;
+-- result:
+-- !result
+SET enable_global_runtime_filter = true;
+-- result:
+-- !result
+SET enable_multicolumn_global_runtime_filter = true;
+-- result:
+-- !result
+SET global_runtime_filter_probe_min_size = 0;
+-- result:
+-- !result
+SET broadcast_row_limit = 0;
+-- result:
+-- !result
+function: assert_explain_verbose_contains('SELECT p.id, b.id, e.id FROM sj_probe p JOIN [skew|p.k(7)] sj_build b ON p.k = b.k LEFT JOIN sj_build e ON p.id = e.id ORDER BY 1, 2, 3', 'INNER JOIN (PARTITIONED)', ': rand_col), remote = false', ': k), remote = false')
+-- result:
+None
+-- !result
+SELECT p.id, b.id, e.id FROM sj_probe p JOIN [skew|p.k(7)] sj_build b ON p.k = b.k LEFT JOIN sj_build e ON p.id = e.id ORDER BY 1, 2, 3;
+-- result:
+1	1	1
+1	2	1
+2	1	2
+2	2	2
+3	3	3
+-- !result
+INSERT INTO sj_probe SELECT generate_series, generate_series FROM TABLE(generate_series(100, 8290));
+-- result:
+-- !result
+INSERT INTO sj_build SELECT generate_series, generate_series FROM TABLE(generate_series(100, 8290));
+-- result:
+-- !result
+SET pipeline_dop = 8;
+-- result:
+-- !result
+SET enable_runtime_adaptive_dop = false;
+-- result:
+-- !result
+SET skew_join_rand_range = 8;
+-- result:
+-- !result
+SET global_runtime_filter_build_max_size = 0;
+-- result:
+-- !result
+SET enable_pipeline_level_multi_partitioned_rf = false;
+-- result:
+-- !result
+SELECT COUNT(e.id) FROM sj_probe p JOIN [skew|p.k(7)] sj_build b ON p.k = b.k LEFT JOIN [broadcast] sj_build e ON p.id = e.id;
+-- result:
+8196
+-- !result
+SET enable_pipeline_level_multi_partitioned_rf = true;
+-- result:
+-- !result
+function: assert_explain_matches('verbose SELECT COUNT(e.id) FROM sj_probe p JOIN [skew|p.k(7)] sj_build b ON p.k = b.k LEFT JOIN [broadcast] sj_build e ON p.id = e.id', 'probe_expr = [(][0-9]+: rand_col[)], partition_exprs = [(][0-9]+: rand_col,[0-9]+: k[)]', 'probe_expr = [(][0-9]+: k[)], partition_exprs = [(][0-9]+: rand_col,[0-9]+: k[)]')
+-- result:
+None
+-- !result
+SELECT COUNT(e.id) FROM sj_probe p JOIN [skew|p.k(7)] sj_build b ON p.k = b.k LEFT JOIN [broadcast] sj_build e ON p.id = e.id;
+-- result:
+8196
+-- !result
+CLEANUP {
+    DROP TABLE IF EXISTS default_catalog.db_skew_join_rf_${uuid0}.sj_probe FORCE;
+    DROP TABLE IF EXISTS default_catalog.db_skew_join_rf_${uuid0}.sj_build FORCE;
+    DROP DATABASE IF EXISTS default_catalog.db_skew_join_rf_${uuid0} FORCE;
+} END CLEANUP

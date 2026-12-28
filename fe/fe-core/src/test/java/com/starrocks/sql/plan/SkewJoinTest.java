@@ -142,6 +142,42 @@ public class SkewJoinTest extends PlanTestBase {
     }
 
     @Test
+    public void testRuntimeFilterProbesSkewJoinSaltColumn() throws Exception {
+        List<String> sqls = List.of(
+                "select * from test.customer join test.part on c_mktsegment = p_name",
+                "select * from (select * from test.customer join test.part"
+                        + " on c_mktsegment = p_name) t left join test.nation on t.c_nationkey = n_nationkey");
+        for (String sql : sqls) {
+            String plan = getVerboseExplain(sql);
+            assertContains(plan, "rand[(");
+            assertSaltedJoinFilters(plan);
+        }
+
+        boolean oldMultiPartitionedRf = connectContext.getSessionVariable().isEnablePipelineLevelMultiPartitionedRf();
+        connectContext.getSessionVariable().setEnablePipelineLevelMultiPartitionedRf(true);
+        try {
+            for (String sql : sqls) {
+                String plan = getVerboseExplain(sql);
+                assertSaltedJoinFilters(plan);
+                // Each filter needs the salt and the original key to select the correct partition.
+                String partitionExprs = ", partition_exprs = \\(\\d+: rand_col,\\d+: C_MKTSEGMENT\\)";
+                assertMatches(plan, "probe_expr = \\(\\d+: rand_col\\)" + partitionExprs);
+                assertMatches(plan, "probe_expr = \\(\\d+: C_MKTSEGMENT\\)" + partitionExprs);
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnablePipelineLevelMultiPartitionedRf(oldMultiPartitionedRf);
+        }
+    }
+
+    private static void assertSaltedJoinFilters(String plan) {
+        assertMatches(plan, "build_expr = \\(\\d+: rand_col\\), remote = false");
+        assertMatches(plan, "build_expr = \\(\\d+: P_NAME\\), remote = false");
+        assertMatches(plan, "probe_expr = \\(\\d+: rand_col\\)");
+        assertMatches(plan, "probe_expr = \\(\\d+: C_MKTSEGMENT\\)");
+        assertNotMatches(plan, "filter_id = .*(rand\\(|CASE WHEN)");
+    }
+
+    @Test
     public void testSkewJoinWithLeftJoin() throws Exception {
         String sql = "select v2, v5 from t0 left join[skew|t0.v1(1,2)] t1 on v1 = v4 ";
         String sqlPlan = getFragmentPlan(sql);
