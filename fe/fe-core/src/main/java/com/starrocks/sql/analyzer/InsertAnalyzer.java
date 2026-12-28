@@ -192,6 +192,15 @@ public class InsertAnalyzer {
                     targetPartitionIds.add(partition.getId());
                 }
             } else if (insertStmt.isStaticKeyPartitionInsert()) {
+                // An OLAP load writes to the partitions in targetPartitionIds. Only INSERT OVERWRITE into an
+                // automatic-partition table resolves them from PARTITION (column = value): its job creates the
+                // partition from those values. Any other OLAP insert would leave the list empty and fail in the BE
+                // with "Required field 'partitions' was not present!".
+                if (!insertStmt.isOverwrite() || !olapTable.getPartitionInfo().isAutomaticPartition()) {
+                    throw new SemanticException(String.format("PARTITION (column = value) is not supported when " +
+                            "inserting into table '%s'; specify partition names, as in PARTITION (p1)",
+                            olapTable.getName()), targetPartitionNames.getPos());
+                }
                 checkStaticKeyPartitionInsert(insertStmt, table, targetPartitionNames);
             } else {
                 if ((insertStmt.isOverwrite() && session.getSessionVariable().isDynamicOverwrite())
