@@ -65,6 +65,7 @@ public class MetadataParser {
     private final ConcurrentLinkedQueue<FileScanTask> fileScanTaskQueue = new ConcurrentLinkedQueue<>();
 
     private final Map<Integer, PartitionData> partitionDataTemplates = new ConcurrentHashMap<>();
+    private volatile boolean closed;
     AtomicBoolean parserFinished = new AtomicBoolean(false);
     private StarRocksConnectorException metadataCollectionException;
 
@@ -106,10 +107,10 @@ public class MetadataParser {
         while (context.getState().isRunning() || !resultBatchQueue.isEmpty()) {
             if (!resultBatchQueue.isEmpty()) {
                 TResultBatch resultBatch = resultBatchQueue.poll();
-                futures.add(executorService.submit(() -> {
-                    List<FileScanTask> scanTasks = parse(resultBatch);
-                    return fileScanTaskQueue.addAll(scanTasks);
-                }));
+                // Keep draining the collect job even if the scan budget stopped the reader.
+                if (!closed) {
+                    futures.add(executorService.submit(() -> !closed && publish(parse(resultBatch))));
+                }
             }
         }
 
@@ -353,7 +354,14 @@ public class MetadataParser {
         return metadataCollectionException != null;
     }
 
-    public void clear() {
+    // A batch may finish parsing after the reader closes. Publish and clear must
+    // be mutually exclusive or the parser can wait forever for an absent reader.
+    synchronized boolean publish(List<FileScanTask> tasks) {
+        return !closed && fileScanTaskQueue.addAll(tasks);
+    }
+
+    public synchronized void clear() {
+        closed = true;
         fileScanTaskQueue.clear();
     }
 }
