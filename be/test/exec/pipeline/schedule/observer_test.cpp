@@ -22,6 +22,8 @@
 
 #include "base/testutil/assert.h"
 #include "butil/time.h"
+#include "column/chunk.h"
+#include "column/column_helper.h"
 #include "common/object_pool.h"
 #include "common/runtime_profile.h"
 #include "compute_env/pipeline/pipeline_timer.h"
@@ -29,6 +31,7 @@
 #include "exec/pipeline/empty_set_operator.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/fragment_context_cancel.h"
+#include "exec/pipeline/limit_operator.h"
 #include "exec/pipeline/noop_sink_operator.h"
 #include "exec/pipeline/pipeline_driver_queue.h"
 #include "exec/pipeline/query_context.h"
@@ -40,6 +43,7 @@
 #include "exec_primitive/pipeline/primitives/driver_executor.h"
 #include "exec_primitive/pipeline/primitives/pipeline_metrics.h"
 #include "exec_primitive/pipeline/primitives/pipeline_observer.h"
+#include "exec_primitive/pipeline/source_operator.h"
 #include "gtest/gtest.h"
 #include "runtime/runtime_state.h"
 
@@ -341,6 +345,89 @@ TEST_F(PipelineObserverTest, race_scheduler_observer) {
     for (auto& thread : threads) {
         thread.join();
     }
+}
+
+// A source with nothing to give that does not end: the driver behind it waits in INPUT_EMPTY.
+class PendingSourceOperator final : public SourceOperator {
+public:
+    PendingSourceOperator(OperatorFactory* factory, int32_t id, int32_t plan_node_id, int32_t driver_sequence)
+            : SourceOperator(factory, id, "pending_source", plan_node_id, false, driver_sequence) {}
+
+    bool has_output() const override { return false; }
+    bool is_finished() const override { return _is_finished; }
+    Status set_finished(RuntimeState* state) override {
+        _is_finished = true;
+        return Status::OK();
+    }
+    StatusOr<ChunkPtr> pull_chunk(RuntimeState* state) override { return nullptr; }
+
+private:
+    bool _is_finished = false;
+};
+
+class PendingSourceOperatorFactory final : public SourceOperatorFactory {
+public:
+    PendingSourceOperatorFactory(int32_t id, int32_t plan_node_id)
+            : SourceOperatorFactory(id, "pending_source", plan_node_id) {}
+
+    bool support_event_scheduler() const override { return true; }
+
+    OperatorPtr create(int32_t degree_of_parallelism, int32_t driver_sequence) override {
+        return std::make_shared<PendingSourceOperator>(this, _id, _plan_node_id, driver_sequence);
+    }
+};
+
+class IgnoringObserver final : public PipelineObserver {
+public:
+    void source_trigger() override {}
+    void sink_trigger() override {}
+    void cancel_trigger() override {}
+    void all_trigger() override {}
+    void runtime_filter_timeout_trigger() override {}
+    std::string debug_string() const override { return "ignoring-observer"; }
+};
+
+static ChunkPtr one_row_chunk() {
+    auto column = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), false);
+    column->append_datum(Datum(int64_t{1}));
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(std::move(column), 0);
+    return chunk;
+}
+
+// The drivers of a pipeline share its LIMIT. When another driver uses it up, a driver waiting on an empty source must
+// run, so that it finishes: its source may give nothing more until every upstream sender has read all of its input.
+// Neither its source nor its sink changed, only the LIMIT between them.
+TEST_F(PipelineObserverTest, driver_waiting_for_input_runs_once_another_driver_uses_the_shared_limit_up) {
+    _runtime_state->set_enable_event_scheduler(true);
+    OpFactories factories;
+    factories.emplace_back(std::make_shared<PendingSourceOperatorFactory>(0, 1));
+    auto limit_factory = std::make_shared<LimitOperatorFactory>(1, 2, /*limit=*/1);
+    factories.emplace_back(limit_factory);
+    factories.emplace_back(std::make_shared<NoopSinkOperatorFactory>(2, 3));
+
+    SimpleTestContext tx(factories, _exec_group.get(), _dummy_fragment_ctx.get(), _dummy_query_ctx.get());
+    ASSERT_OK(tx.driver->prepare(_runtime_state.get()));
+    ASSERT_OK(tx.driver->prepare_local_state(_runtime_state.get()));
+    const auto& driver = tx.driver;
+    driver->set_driver_state(DriverState::INPUT_EMPTY);
+    ASSERT_FALSE(driver->check_is_ready());
+    ASSERT_FALSE(driver->is_not_blocked().value());
+    driver->set_in_blocked(true);
+
+    IgnoringObserver other_observer;
+    auto other_limit = limit_factory->create(2, 1);
+    other_limit->set_observer(&other_observer);
+    ASSERT_OK(other_limit->prepare(_runtime_state.get()));
+    ASSERT_OK(other_limit->push_chunk(_runtime_state.get(), one_row_chunk()));
+
+    // The event scheduler queued the driver.
+    auto taken = tx.driver_queue->take(false);
+    ASSERT_OK(taken.status());
+    EXPECT_EQ(driver.get(), taken.value());
+    // The poller, which asks every blocked driver, finds it ready too.
+    driver->set_driver_state(DriverState::INPUT_EMPTY);
+    EXPECT_TRUE(driver->is_not_blocked().value());
 }
 
 } // namespace starrocks::pipeline

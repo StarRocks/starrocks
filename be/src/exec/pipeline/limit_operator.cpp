@@ -19,6 +19,12 @@
 
 namespace starrocks::pipeline {
 
+Status LimitOperator::prepare(RuntimeState* state) {
+    RETURN_IF_ERROR(Operator::prepare(state));
+    _limit_reached.add_observer(state, observer());
+    return Status::OK();
+}
+
 StatusOr<ChunkPtr> LimitOperator::pull_chunk(RuntimeState* state) {
     return std::move(_cur_chunk);
 }
@@ -32,6 +38,12 @@ Status LimitOperator::push_chunk(RuntimeState* state, const ChunkPtr& chunk) {
         old_limit = _limit.load(std::memory_order_relaxed);
         num_consume_rows = std::min(old_limit, static_cast<int64_t>(chunk->num_rows()));
     } while (num_consume_rows && !_limit.compare_exchange_strong(old_limit, old_limit - num_consume_rows));
+
+    if (num_consume_rows > 0 && num_consume_rows == old_limit) {
+        // This chunk used the shared LIMIT up. The other drivers of this pipeline may be blocked on an empty source
+        // and see no more input until every upstream sender ends: wake them, so they finish now.
+        _limit_reached.notify_reschedule_observers();
+    }
 
     if (num_consume_rows != chunk->num_rows()) {
         // In case of multi cast exchange chunks could be used in multiple pipelines with different limits and should
