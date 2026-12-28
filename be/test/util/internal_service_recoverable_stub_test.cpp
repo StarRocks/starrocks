@@ -14,8 +14,15 @@
 
 #include "util/internal_service_recoverable_stub.h"
 
+#include <brpc/closure_guard.h>
+#include <brpc/controller.h>
+#include <brpc/server.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
+
+#include "util/countdown_latch.h"
+#include "util/defer_op.h"
 #include "util/ref_count_closure.h"
 
 using namespace starrocks;
@@ -97,4 +104,68 @@ TEST_F(PInternalService_RecoverableStubTest, test_get_load_replica_status) {
     PLoadReplicaStatusRequest request;
     auto* closure = new starrocks::RefCountClosure<starrocks::PLoadReplicaStatusResult>();
     stub->get_load_replica_status(&closure->cntl, &request, &closure->result, closure);
+}
+
+namespace {
+
+// Records how a runtime filter arrives.
+class RecordingInternalService : public PInternalService {
+public:
+    void transmit_runtime_filter(google::protobuf::RpcController* controller,
+                                 const PTransmitRuntimeFilterParams* request, PTransmitRuntimeFilterResult* response,
+                                 google::protobuf::Closure* done) override {
+        brpc::ClosureGuard guard(done);
+        content_type = static_cast<brpc::Controller*>(controller)->http_request().content_type();
+        params = *request;
+        received.count_down();
+    }
+
+    std::string content_type;
+    PTransmitRuntimeFilterParams params;
+    CountDownLatch received{1};
+};
+
+} // namespace
+
+// A filter sent via the http stub must go as protobuf: brpc's default is JSON, which encodes the filter in base64 and
+// is slow enough for a big filter to run into the rpc timeout.
+TEST_F(PInternalService_RecoverableStubTest, http_stub_sends_protobuf) {
+    RecordingInternalService service;
+    brpc::Server server;
+    brpc::ServerOptions options;
+    options.num_threads = 2;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(0, &options));
+    DeferOp cleanup([&] {
+        server.Stop(0);
+        server.Join();
+    });
+
+    butil::EndPoint point;
+    ASSERT_EQ(0, butil::str2endpoint("127.0.0.1", server.listen_address().port, &point));
+
+    auto stub = std::make_shared<starrocks::PInternalService_RecoverableStub>(point, "http");
+    ASSERT_TRUE(stub->reset_channel().ok());
+
+    PTransmitRuntimeFilterParams request;
+    request.set_filter_id(7);
+    std::string data(1024, '\0');
+    for (size_t i = 0; i < data.size(); i++) {
+        data[i] = static_cast<char>(i);
+    }
+    request.set_data(data);
+
+    CountDownLatch done_latch(1);
+    auto* done = google::protobuf::NewCallback(&done_latch, &CountDownLatch::count_down);
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(10000);
+    PTransmitRuntimeFilterResult response;
+    stub->transmit_runtime_filter(&cntl, &request, &response, done);
+
+    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(20)));
+    ASSERT_TRUE(done_latch.wait_for(std::chrono::seconds(20)));
+    EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    EXPECT_EQ("application/proto", service.content_type);
+    EXPECT_EQ(7, service.params.filter_id());
+    EXPECT_EQ(data, service.params.data());
 }
