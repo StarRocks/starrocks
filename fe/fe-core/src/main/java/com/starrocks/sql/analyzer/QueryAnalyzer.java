@@ -27,6 +27,7 @@ import com.starrocks.analysis.BinaryType;
 import com.starrocks.analysis.BoolLiteral;
 import com.starrocks.analysis.CaseExpr;
 import com.starrocks.analysis.CaseWhenClause;
+import com.starrocks.analysis.CastExpr;
 import com.starrocks.analysis.CompoundPredicate;
 import com.starrocks.analysis.Expr;
 import com.starrocks.analysis.FunctionCallExpr;
@@ -1007,6 +1008,10 @@ public class QueryAnalyzer {
                 // similarly, we can join on table_a.col_map['a'] = table_b.col_map['a'],
                 // and table_a.col_struct.a = table_b.col_struct.a
                 checkJoinEqual(joinEqual);
+
+                if (HintNode.HINT_JOIN_SKEW.equals(join.getJoinHint())) {
+                    checkSkewColumnInJoinEquality(join, joinEqual, joinScope);
+                }
             } else {
                 if (!isFullOuterJoinUsing) {
                     if (join.getJoinOp().isOuterJoin() || join.getJoinOp().isSemiAntiJoin() || join.getJoinOp().isAsofJoin()) {
@@ -1227,6 +1232,50 @@ public class QueryAnalyzer {
                 }
             }
             return resultType;
+        }
+
+        /**
+         * The skew join rewrite salts the join on the ON equality whose one side is the skew column. Check here that
+         * there is such an equality (a cast around the column is allowed), so that an unusable hint is reported
+         * the same way whatever the optimizer later does to the join. The broadcast-based skew join
+         * (enable_optimize_skew_join_v2) also handles a side that is any expression of the skew column alone,
+         * e.g. abs(col) = abs(other).
+         */
+        private void checkSkewColumnInJoinEquality(JoinRelation join, Expr onPredicate, Scope joinScope) {
+            SlotRef skewColumn = (SlotRef) join.getSkewColumn();
+            boolean allowExpression = session.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV2();
+            for (Expr conjunct : AnalyzerUtils.extractConjuncts(onPredicate)) {
+                if (!(conjunct instanceof BinaryPredicate predicate) || !predicate.getOp().isEquivalence()) {
+                    continue;
+                }
+                for (Expr side : predicate.getChildren()) {
+                    while (side instanceof CastExpr) {
+                        side = side.getChild(0);
+                    }
+                    if (side instanceof SlotRef slot && isSameColumn(slot, skewColumn, joinScope)) {
+                        return;
+                    }
+                    if (allowExpression) {
+                        // lambda arguments are bound in the lambda's own scope, not in the join scope
+                        List<SlotRef> slots = new ArrayList<>();
+                        side.collect(SlotRef.class, slots);
+                        slots.removeIf(SlotRef::isFromLambda);
+                        if (!slots.isEmpty() && slots.stream().allMatch(s -> isSameColumn(s, skewColumn, joinScope))) {
+                            return;
+                        }
+                    }
+                }
+            }
+            // name the column as written: the analyzed form is qualified with the database
+            String columnName = skewColumn.getQualifiedName() != null ?
+                    skewColumn.getQualifiedName().toString() : skewColumn.getColumnName();
+            throw new SemanticException(String.format("Skew join column %s must be one side of an equality in the " +
+                    "ON clause: the skew join is salted on that equality", columnName), skewColumn.getPos());
+        }
+
+        private boolean isSameColumn(SlotRef slot, SlotRef column, Scope scope) {
+            return scope.resolveField(slot).getField() == scope.resolveField(column).getField() &&
+                    Objects.equals(slot.getUsedStructFieldPos(), column.getUsedStructFieldPos());
         }
 
         private void analyzeJoinHints(JoinRelation join, Scope leftScope, Scope rightScope) {
