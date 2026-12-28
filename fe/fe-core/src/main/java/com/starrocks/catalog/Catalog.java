@@ -81,21 +81,21 @@ public class Catalog implements Writable {
         return getCompatibleDbUUID(uuid, null);
     }
 
+    // Only a uuid that starts with "<catalogName>." is treated as the old format. Everything after the prefix is the
+    // database name, which can contain dots itself, e.g. a nested Iceberg namespace.
     public static String getCompatibleDbUUID(String uuid, String catalogName) {
-        if (uuid == null || !uuid.contains(".")) {
+        if (uuid == null || catalogName == null || catalogName.isEmpty()) {
             return uuid;
         }
-        String[] parts = uuid.split("\\.", -1);
-        if (parts.length != 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
+        String prefix = catalogName + ".";
+        if (!uuid.startsWith(prefix)) {
             return uuid;
         }
-        if (PrivilegeBuiltinConstants.ALL_DATABASES_UUID.equals(parts[1])) {
+        String dbName = uuid.substring(prefix.length());
+        if (dbName.isEmpty() || PrivilegeBuiltinConstants.ALL_DATABASES_UUID.equals(dbName)) {
             return uuid;
         }
-        if (catalogName != null && !catalogName.isEmpty() && !parts[0].equals(catalogName)) {
-            return uuid;
-        }
-        return parts[1];
+        return dbName;
     }
 
     // Reserved fields for later support operations such as rename
