@@ -31,13 +31,13 @@ constexpr int kFuncVersion = TFunctionVersion::RUNTIME_FILTER_SERIALIZE_VERSION_
 
 TRuntimeFilterDescription make_build_desc(
         bool has_remote_targets, TRuntimeFilterBuildJoinMode::type join_mode = TRuntimeFilterBuildJoinMode::BROADCAST,
-        bool multi_partitioned = false) {
+        bool multi_partitioned = false, int num_instances = 1, bool build_size_uncertain = false) {
     TRuntimeFilterLayout layout;
     layout.__set_filter_id(1);
     layout.__set_local_layout(TRuntimeFilterLayoutMode::SINGLETON);
     layout.__set_global_layout(TRuntimeFilterLayoutMode::SINGLETON);
     layout.__set_pipeline_level_multi_partitioned(multi_partitioned);
-    layout.__set_num_instances(1);
+    layout.__set_num_instances(num_instances);
     layout.__set_num_drivers_per_instance(1);
 
     TRuntimeFilterDescription desc;
@@ -48,6 +48,7 @@ TRuntimeFilterDescription make_build_desc(
     desc.__set_filter_type(TRuntimeFilterBuildType::JOIN_FILTER);
     desc.__set_build_expr(ExprsTestHelper::create_column_ref_t_expr<TYPE_INT>(1, false));
     desc.__set_layout(layout);
+    desc.__set_build_size_uncertain(build_size_uncertain);
     desc.__set_plan_node_id_to_target_expr({{2, ExprsTestHelper::create_column_ref_t_expr<TYPE_INT>(3, false)}});
     return desc;
 }
@@ -177,6 +178,100 @@ TEST_F(PartialRuntimeFilterMergerTest, SkipsLocalFilterOverLimit) {
                                                                           kLocalRfLimit, kGlobalRfLimit));
     ASSERT_TRUE(PartialRuntimeFilterMerger::skips_local_filter_over_limit(false, kFuncVersion, false, local, narrow,
                                                                           1000, kLocalRfLimit, kGlobalRfLimit));
+}
+
+// A multi-partitioned remote filter whose instance build exceeds the global limit is degraded to min/max only; the
+// per-driver bloom filters must be degraded the same way before they are concatenated into it, keeping NULL.
+TEST_F(PartialRuntimeFilterMergerTest, MultiPartitionedRemoteFilterOverGlobalLimitMergesMinMax) {
+    constexpr size_t kSmallGlobalRfLimit = 100;
+    auto* desc = make_desc(TRuntimeFilterBuildJoinMode::PARTITIONED, true, true);
+
+    std::vector<std::shared_ptr<ComposedRuntimeBloomFilter<TYPE_INT>>> partial_filters;
+    auto make_params = [&partial_filters](int32_t lo, int32_t hi, bool has_null) {
+        auto rf = std::make_shared<ComposedRuntimeBloomFilter<TYPE_INT>>();
+        rf->membership_filter().init(hi - lo + 1);
+        for (int32_t v = lo; v <= hi; ++v) {
+            rf->insert(v);
+        }
+        if (has_null) {
+            rf->insert_null();
+        }
+        partial_filters.push_back(rf);
+        OpTRuntimeBloomFilterBuildParams params;
+        params.emplace_back(
+                RuntimeMembershipFilterBuildParam(true, false, false, {}, std::move(rf), TypeDescriptor(TYPE_INT)));
+        return params;
+    };
+
+    PartialRuntimeFilterMerger merger(&_pool, kLocalRfLimit, kSmallGlobalRfLimit, kFuncVersion, true);
+    merger.incr_builder();
+    merger.incr_builder();
+    auto first = merger.add_partial_filters(0, 60, {}, make_params(1, 60, false), {desc});
+    ASSERT_TRUE(first.ok());
+    ASSERT_FALSE(first.value());
+    auto second = merger.add_partial_filters(1, 41, {}, make_params(100, 140, true), {desc});
+    ASSERT_TRUE(second.ok());
+    ASSERT_TRUE(second.value());
+
+    auto* rf = desc->runtime_filter();
+    ASSERT_NE(nullptr, rf);
+    ASSERT_EQ(RuntimeFilterSerializeType::EMPTY_FILTER, rf->type());
+    const auto* min_max = down_cast<const MinMaxRuntimeFilter<TYPE_INT>*>(rf->get_min_max_filter());
+    ASSERT_EQ(1, min_max->min());
+    ASSERT_EQ(140, min_max->max());
+    // a NULL build key of a null-safe join must survive the degradation: the min/max filter checks NULL.
+    ASSERT_TRUE(min_max->has_null());
+    // the discarded per-driver bloom buffers are freed, also when a local filter over the limit is skipped.
+    auto* local_desc = make_desc(TRuntimeFilterBuildJoinMode::PARTITIONED, true, false);
+    PartialRuntimeFilterMerger local_merger(&_pool, kSmallGlobalRfLimit, kSmallGlobalRfLimit, kFuncVersion, true);
+    local_merger.incr_builder();
+    ASSERT_TRUE(local_merger.add_partial_filters(0, 101, {}, make_params(1, 101, false), {local_desc}).ok());
+    ASSERT_EQ(nullptr, local_desc->runtime_filter());
+    ASSERT_EQ(3, partial_filters.size());
+    for (const auto& partial : partial_filters) {
+        ASSERT_FALSE(partial->get_membership_filter()->can_use_bf());
+    }
+}
+
+// When FE is not sure that the build fits the global limit, an instance keeps its bloom filter only within its even
+// share of the limit. Otherwise only the limit itself applies, so a skewed instance keeps it.
+TEST_F(PartialRuntimeFilterMergerTest, UncertainBuildSizeBoundsInstanceByItsShareOfGlobalLimit) {
+    constexpr size_t kSmallGlobalRfLimit = 1000;
+    constexpr int kNumInstances = 4;
+    auto merge_shuffle = [&](size_t num_rows, bool build_size_uncertain, bool has_remote_targets = true) {
+        auto* desc = _pool.add(new RuntimeFilterBuildDescriptor());
+        EXPECT_OK(desc->init(&_pool,
+                             make_build_desc(has_remote_targets, TRuntimeFilterBuildJoinMode::PARTITIONED, false,
+                                             kNumInstances, build_size_uncertain),
+                             &_runtime_state));
+        OpTRuntimeBloomFilterBuildParams params;
+        params.emplace_back(RuntimeMembershipFilterBuildParam(false, false, false, {make_key_column(num_rows, 1)},
+                                                              nullptr, TYPE_INT_DESC));
+        PartialRuntimeFilterMerger merger(&_pool, kSmallGlobalRfLimit, kSmallGlobalRfLimit, kFuncVersion, true);
+        merger.incr_builder();
+        EXPECT_TRUE(merger.add_partial_filters(0, num_rows, {}, std::move(params), {desc}).ok());
+        return desc->runtime_filter();
+    };
+
+    auto* within_share = merge_shuffle(250, true);
+    ASSERT_NE(nullptr, within_share);
+    ASSERT_EQ(RuntimeFilterSerializeType::BLOOM_FILTER, within_share->type());
+
+    auto* over_share = merge_shuffle(251, true);
+    ASSERT_NE(nullptr, over_share);
+    ASSERT_EQ(RuntimeFilterSerializeType::EMPTY_FILTER, over_share->type());
+    const auto* min_max = down_cast<const MinMaxRuntimeFilter<TYPE_INT>*>(over_share->get_min_max_filter());
+    ASSERT_EQ(1, min_max->min());
+    ASSERT_EQ(251, min_max->max());
+
+    auto* estimated_within_limit = merge_shuffle(1000, false);
+    ASSERT_NE(nullptr, estimated_within_limit);
+    ASSERT_EQ(RuntimeFilterSerializeType::BLOOM_FILTER, estimated_within_limit->type());
+
+    // a local filter, which has no use for min/max alone, is skipped.
+    ASSERT_NE(nullptr, merge_shuffle(250, true, false));
+    ASSERT_EQ(nullptr, merge_shuffle(251, true, false));
+    ASSERT_NE(nullptr, merge_shuffle(251, false, false));
 }
 
 } // namespace starrocks::pipeline

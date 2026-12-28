@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <mutex>
 #include <unordered_set>
 #include <vector>
@@ -92,6 +93,13 @@ public:
     size_t num_colocate_partition() const { return _num_colocate_partition; }
     void set_num_colocate_partition(size_t num) { _num_colocate_partition = num; }
     bool is_broad_cast_in_skew() const { return _is_broad_cast_in_skew; }
+    // Whether a build instance gives up the bloom filter because of its actual rows, before building it.
+    // FE plans the filter of a partitioned join even when it expects more than `global_rf_limit` build rows in total.
+    // Each instance is then held to its even share of the limit, instead of building a bloom filter that
+    // RuntimeFilterMerger discards after summing up all the instances.
+    bool exceeds_instance_share(size_t row_count, size_t global_rf_limit) const {
+        return _build_size_uncertain && row_count > global_rf_limit / std::max(1, _layout.num_instances());
+    }
 
 private:
     friend class HashJoinNode;
@@ -117,6 +125,7 @@ private:
     size_t _limit{};
 
     bool _is_broad_cast_in_skew = false;
+    bool _build_size_uncertain = false;
     int32_t _skew_shuffle_filter_id = -1;
 
     TRuntimeFilterBuildType::type _runtime_filter_type;
