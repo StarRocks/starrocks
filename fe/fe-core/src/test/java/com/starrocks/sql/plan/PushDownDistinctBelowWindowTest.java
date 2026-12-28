@@ -140,4 +140,42 @@ public class PushDownDistinctBelowWindowTest extends PlanTestBase {
         assertTrue(plan.indexOf("ANALYTIC") < plan.lastIndexOf("AGGREGATE"),
                 "expected an aggregation below the analytic node:\n" + plan);
     }
+
+    /**
+     * rand() gives every row a DISTINCT key of its own. Grouping the scan by the remaining columns would collapse those
+     * rows, so nothing may be aggregated before the window.
+     */
+    @Test
+    public void testNonDeterministicKeyIsNotPreAggregated() throws Exception {
+        for (String sql : List.of(
+                "select distinct v1, rand(), sum(v3) over (partition by v1) from t0",
+                "select distinct v1, r, sum(v3) over (partition by v1) from (select v1, v3, rand() r from t0) x",
+                "select distinct v1, sum(v3) over (partition by v1 order by rand()) from t0")) {
+            assertStatisticsDerived(sql);
+            String plan = getFragmentPlan(sql);
+            assertTrue(plan.indexOf("ANALYTIC") > 0, plan);
+            assertNotContains(plan.substring(plan.indexOf("ANALYTIC")), "AGGREGATE");
+        }
+    }
+
+    /**
+     * The outer window aggregates the result of the inner one, which does not exist at the scan. Only the inner window
+     * can be pre-aggregated, and it is not computed for a DISTINCT, so nothing is pushed down.
+     */
+    @Test
+    public void testWindowOverWindowResultIsNotPreAggregated() throws Exception {
+        String sql = "select distinct v1, sum(s) over (partition by v1) from " +
+                "(select v1, sum(v3) over (partition by v1) s from t0) x";
+        assertStatisticsDerived(sql);
+        String plan = getFragmentPlan(sql);
+        assertNotContains(plan.substring(plan.indexOf("ANALYTIC")), "AGGREGATE");
+    }
+
+    @Test
+    public void testIndependentWindowsAreStillPreAggregated() throws Exception {
+        String sql = "select distinct v1, sum(v3) over (partition by v1) s, sum(v2) over (partition by v1, v2) t from t0";
+        assertStatisticsDerived(sql);
+        String plan = getFragmentPlan(sql);
+        assertContains(plan.substring(plan.lastIndexOf("ANALYTIC")), "AGGREGATE");
+    }
 }

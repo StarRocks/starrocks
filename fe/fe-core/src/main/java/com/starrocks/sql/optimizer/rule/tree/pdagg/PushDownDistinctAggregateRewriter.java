@@ -28,6 +28,7 @@ import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
 import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.AggType;
@@ -158,6 +159,13 @@ public class PushDownDistinctAggregateRewriter {
             if (!context.origAggregator.getAggregations().isEmpty() || !canPushDownAgg(windowOp)) {
                 return visit(optExpression, context);
             }
+            // A window function above that aggregates the result of a window function computed here cannot be
+            // pre-aggregated below this operator: its argument does not exist there yet.
+            boolean aggregatesWindowResult = context.aggregations.values().stream()
+                    .anyMatch(call -> windowOp.getWindowCall().keySet().stream().anyMatch(call.getUsedColumns()::contains));
+            if (aggregatesWindowResult) {
+                return visit(optExpression, context);
+            }
 
             List<ColumnRefOperator> additionalGroupBys = Lists.newArrayList();
             windowOp.getPartitionExpressions().stream()
@@ -187,9 +195,16 @@ public class PushDownDistinctAggregateRewriter {
 
             // rewrite
             ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(projectOp.getColumnRefMap());
+            List<ScalarOperator> groupByExprs =
+                    context.groupBys.values().stream().map(rewriter::rewrite).collect(Collectors.toList());
+            // The pushed-down aggregation groups by the columns a key is computed from, which is only right if equal
+            // columns give an equal key. rand() or uuid() gives every row a key of its own, so grouping would lose rows.
+            if (groupByExprs.stream().anyMatch(Utils::hasNonDeterministicFunc)) {
+                return visit(optExpression, context);
+            }
             context.aggregations.replaceAll((k, v) -> (CallOperator) rewriter.rewrite(v));
-            Set<ColumnRefOperator> groupByUsedCols = context.groupBys.values().stream()
-                    .flatMap(v -> rewriter.rewrite(v).getColumnRefs().stream()).collect(Collectors.toSet());
+            Set<ColumnRefOperator> groupByUsedCols = groupByExprs.stream()
+                    .flatMap(v -> v.getColumnRefs().stream()).collect(Collectors.toSet());
             context.groupBys.clear();
             groupByUsedCols.forEach(col -> context.groupBys.put(col, col));
 
