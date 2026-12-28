@@ -254,7 +254,7 @@ void ParquetFileWriterTest::_assert_max_rows_per_page() {
     std::shared_ptr<::parquet::Page> page;
     while ((page = page_reader->NextPage()) != nullptr) {
         if (page->type() == ::parquet::PageType::DATA_PAGE || page->type() == ::parquet::PageType::DATA_PAGE_V2) {
-            EXPECT_LE(page->num_values(), 2);
+            EXPECT_LE(static_cast<const ::parquet::DataPage*>(page.get())->num_values(), 2);
             data_pages++;
         }
     }
@@ -1530,7 +1530,7 @@ TEST_F(ParquetFileWriterTest, TestFactoryPageRowLimit) {
     std::shared_ptr<::parquet::Page> page;
     while ((page = page_reader->NextPage()) != nullptr) {
         if (page->type() == ::parquet::PageType::DATA_PAGE || page->type() == ::parquet::PageType::DATA_PAGE_V2) {
-            EXPECT_LE(page->num_values(), 2);
+            EXPECT_LE(static_cast<const ::parquet::DataPage*>(page.get())->num_values(), 2);
             data_pages++;
         }
     }
