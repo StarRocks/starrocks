@@ -679,4 +679,21 @@ TEST_F(MemLimitedChunkQueueTest, test_flush_failure_reaches_producer) {
     ASSERT_TRUE(queue.push(builder.get_next()).is_io_error());
 }
 
+// A truncated spill file reads as EndOfFile. That is not the end of the data, and must not end the query successfully.
+TEST_F(MemLimitedChunkQueueTest, test_load_eof_is_an_error) {
+    MemLimitedChunkQueue::Options options;
+    options.block_manager = dummy_block_mgr.get();
+    MemLimitedChunkQueue queue(&dummy_runtime_state, 1, options);
+    ASSERT_OK(queue.init_metrics(&dummy_runtime_profile));
+    queue.open_consumer(0);
+    queue.open_producer();
+
+    // what the load task does when _load() fails
+    queue._update_io_task_status(Status::EndOfFile("no more data to read"));
+    ASSERT_TRUE(queue.can_pop(0));
+    auto status = queue.pop(0).status();
+    ASSERT_FALSE(status.ok());
+    ASSERT_FALSE(status.is_end_of_file()) << status;
+}
+
 } // namespace starrocks::pipeline

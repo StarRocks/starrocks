@@ -181,7 +181,8 @@ private:
         }
         // Readers copy `_status` as soon as they see the pointer, so publish it after the status is written.
         if (bool expected = false; _io_task_failed.compare_exchange_strong(expected, true)) {
-            _status = status;
+            // A truncated spill file reads as EndOfFile, which the source operator takes for the end of the data.
+            _status = status.is_end_of_file() ? Status::InternalError(status.to_string()) : status;
             _io_task_status.store(&_status);
         }
     }
