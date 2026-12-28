@@ -969,9 +969,11 @@ CONF_mBool(enable_lake_segment_metadata_filter, "true");
 // those whose data pages are all dictionary-encoded -- asynchronously, without waiting for them. The reads then join
 // those fills instead of fetching one page after another. The bitmap index lookups of EQ and IN predicates likewise
 // ask for the dictionary pages of all their values at once, and then for the pages of all the bitmaps they selected,
-// before reading them. Takes effect only for queries and only while the remote I/O scheduler is enabled and
-// initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed, the scan reads its index pages
-// as before. Independent of lake_scan_parallel_segment_open.
+// before reading them. So do the row lookups of a global late materialization: they ask for the ordinal index roots
+// and dictionary pages of the looked-up columns of all the segments they read, and then for the pages that hold the
+// looked-up rows, before reading any segment. Takes effect only for queries and only while the remote I/O scheduler is
+// enabled and initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed, the scan or lookup
+// reads its pages as before. Independent of lake_scan_parallel_segment_open.
 CONF_mBool(lake_scan_warm_index, "true");
 
 // When a prepared-split scan's main morsel queue is momentarily empty (its seed page-pruning is still

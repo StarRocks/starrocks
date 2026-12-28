@@ -14,6 +14,14 @@
 
 #pragma once
 
+<<<<<<< HEAD
+=======
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <vector>
+
+>>>>>>> 8339b1168c9... [Enhancement][RB-2624] Warm the pages of a cold lake lookup before reading its segments (#73638)
 #include "base/phmap/phmap.h"
 #include "column/column.h"
 #include "column/sorting/sort_permute.h"
@@ -146,6 +154,13 @@ private:
 
     StatusOr<ChunkPtr> _late_materialize_by_row_locators(RuntimeState* state, const std::vector<SlotDescriptor*>& slots,
                                                          const RowLocators& row_locators, const ChunkPtr& chunk);
+
+    // Starts the cache fills of the index pages of every locator's segment, then of the pages that hold its rows, and
+    // appends their handles to |handles|. |init_adaptor| prepares |adaptor| for a tablet. The row pages of the other
+    // segments are not warmed when those of the first segment are all cached.
+    static Status _warm_row_locators(LookUpTabletAdaptor* adaptor, const RowLocators& row_locators,
+                                     const std::function<Status(int64_t)>& init_adaptor,
+                                     std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles);
 
 private:
     LookUpTabletAdaptorPtr _tablet_adaptor;
