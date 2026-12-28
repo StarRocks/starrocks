@@ -262,7 +262,7 @@ SELECT * FROM order_statistics;
 
 ### 実験的なネイティブ GEO カラム
 
-分離された shared-nothing または shared-data のテストクラスターで、FE の起動前に [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) を `true` に設定します。ネイティブ GEO CTAS は、永続的な内部 OLAP `DUPLICATE KEY` テーブルの NULL 許容なスカラー値カラムとして `GEOGRAPHY` と `GEOMETRY` をサポートします。先頭にはサポート対象のキーカラムを指定します。GEO カラムはキー、パーティション、分散には使用できません。
+分離された shared-nothing または shared-data のテストクラスターで、FE の起動前に [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) を `true` に設定します。ネイティブ GEO CTAS は、永続および一時の内部 OLAP `DUPLICATE KEY` テーブルで、NULL を許容するスカラー値カラムとして `GEOGRAPHY` と `GEOMETRY` をサポートします。ソース列が `NOT NULL` の場合も、CTAS が推論する GEO 列は NULL を許容します。先頭にはサポート対象のキーカラムを指定します。GEO カラムはキー、パーティション、分散には使用できません。
 
 ```sql
 CREATE TABLE places
