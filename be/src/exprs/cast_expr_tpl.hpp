@@ -908,6 +908,16 @@ static ColumnPtr cast_from_string_to_decimalv2_fn(ColumnPtr& column) {
 }
 CUSTOMIZE_FN_CAST(TYPE_VARCHAR, TYPE_DECIMALV2, cast_from_string_to_decimalv2_fn);
 
+// The date literal functions take 64 bits, a LARGEINT must not wrap into a valid literal.
+template <typename CppType>
+inline bool fits_date_literal(const CppType& value) {
+    if constexpr (std::is_same_v<CppType, int128_t>) {
+        return value >= std::numeric_limits<int64_t>::min() && value <= std::numeric_limits<int64_t>::max();
+    } else {
+        return true;
+    }
+}
+
 // date
 template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
 ColumnPtr cast_to_date_fn(ColumnPtr& column) {
@@ -923,7 +933,7 @@ ColumnPtr cast_to_date_fn(ColumnPtr& column) {
         auto value = viewer.value(row);
         DateValue dv;
 
-        bool ret = dv.from_date_literal_with_check((int64_t)value);
+        bool ret = fits_date_literal(value) && dv.from_date_literal_with_check((int64_t)value);
         if constexpr (AllowThrowException) {
             if (!ret) {
                 THROW_RUNTIME_ERROR_WITH_TYPES_AND_VALUE(FromType, ToType, (int64_t)value);
@@ -1014,7 +1024,7 @@ ColumnPtr cast_to_timestamp_fn(ColumnPtr& column) {
         } else {
             ret = value > 0;
         }
-        ret = ret && tv.from_timestamp_literal_with_check(value);
+        ret = ret && fits_date_literal(value) && tv.from_timestamp_literal_with_check(value);
         if constexpr (AllowThrowException) {
             if (!ret) {
                 THROW_RUNTIME_ERROR_WITH_TYPES_AND_VALUE(FromType, ToType, (int64_t)value);
