@@ -20,7 +20,6 @@
 #include "column/append_with_mask.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
-#include "column/column_view/column_view.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
 #include "gtest/gtest.h"
@@ -204,35 +203,11 @@ TEST(AppendWithMaskCoreTest, tableDrivenMaskPatternsAndPrecomputedCount) {
     }
 }
 
-TEST(AppendWithMaskCoreTest, appendViewsConstNullAndFallbackPaths) {
-    // 1. Binary ColumnView fallback (partial + all-selected)
-    auto base_bin = ColumnTestHelper::build_column<Slice>({"apple", "banana", "cherry", "date"});
-    auto view = ColumnView::create(BinaryColumn::create(), 1, -1);
-    view->append(*base_bin, 0, base_bin->size());
-    ASSERT_TRUE(view->is_view());
-
+TEST(AppendWithMaskCoreTest, appendConstColumns) {
     const uint8_t partial_mask[] = {1, 0, 1, 0};
-    auto bin_dst = BinaryColumn::create();
-    ASSERT_TRUE(append_with_mask<true>(bin_dst.get(), *view, partial_mask, 4).ok());
-    EXPECT_EQ("['apple', 'cherry']", bin_dst->debug_string());
-
-    // 2. ColumnView -> NullableColumn (all-selected and partial) + NullableColumn wrapping ColumnView
     const uint8_t all_mask[] = {1, 1, 1, 1};
-    auto null_dst1 = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
-    ASSERT_TRUE(append_with_mask<true>(null_dst1.get(), *view, all_mask, 4).ok());
-    ASSERT_EQ(4u, null_dst1->size());
-    EXPECT_EQ("cherry", down_cast<const BinaryColumn*>(null_dst1->data_column().get())->get_slice(2).to_string());
 
-    auto null_col = NullColumn::create(4, 0);
-    null_col->get_data()[1] = 1;
-    auto null_with_view = NullableColumn::create(view, std::move(null_col));
-    auto null_dst2 = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
-    ASSERT_TRUE(append_with_mask<true>(null_dst2.get(), *null_with_view, all_mask, 4).ok());
-    ASSERT_EQ(4u, null_dst2->size());
-    EXPECT_TRUE(null_dst2->is_null(1));
-    EXPECT_EQ("date", down_cast<const BinaryColumn*>(null_dst2->data_column().get())->get_slice(3).to_string());
-
-    // 3. ConstColumn(only_null) -> NullableColumn (positive & negative, all / none / partial)
+    // 1. ConstColumn(only_null) -> NullableColumn (positive & negative, all / none / partial)
     auto const_null = ColumnHelper::create_const_null_column(6);
     const uint8_t mask6[] = {1, 0, 1, 0, 1, 0};
     auto null_pos = NullableColumn::create(Int32Column::create(), NullColumn::create());
@@ -247,7 +222,7 @@ TEST(AppendWithMaskCoreTest, appendViewsConstNullAndFallbackPaths) {
         EXPECT_TRUE(null_neg->is_null(i));
     }
 
-    // 4. ConstColumn(non-null) -> FixedLengthColumn & NullableColumn (partial & all-selected)
+    // 2. ConstColumn(non-null) -> FixedLengthColumn & NullableColumn (partial & all-selected)
     auto const_int = ConstColumn::create(make_int_col<Int32Column>(1, 77), 4);
     auto int_dst = Int32Column::create();
     ASSERT_TRUE(append_with_mask<true>(int_dst.get(), *const_int, partial_mask, 4).ok());

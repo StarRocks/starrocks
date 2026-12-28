@@ -14,11 +14,9 @@
 
 #include "column/append_with_mask.h"
 
-#include <algorithm>
 #include <cstring>
 #include <optional>
 #include <type_traits>
-#include <vector>
 
 #include "base/simd/filter.h"
 #include "base/simd/mask_select.h"
@@ -61,15 +59,9 @@ Status AppendWithMaskVisitor<PositiveSelect>::do_visit(NullableColumn* column) {
         return Status::OK();
     }
 
-    if (_src.is_view()) {
-        append_fallback(nullable_column);
-        return Status::OK();
-    }
-
     const auto* src_column = _src.is_nullable() ? down_cast<const NullableColumn*>(&_src) : nullptr;
-    bool is_view_src = (src_column != nullptr && src_column->data_column()->is_view());
 
-    if (selected == _count && !is_view_src && !_src.is_constant()) {
+    if (selected == _count && !_src.is_constant()) {
         nullable_column->append(_src, 0, _count);
         return Status::OK();
     }
@@ -135,10 +127,6 @@ Status AppendWithMaskVisitor<PositiveSelect>::append_fixed_length(FixedLengthCol
     if (_mask == nullptr || _count == 0) {
         return Status::OK();
     }
-    if (_src.is_view()) {
-        append_fallback(column);
-        return Status::OK();
-    }
 
     auto* src_column = dynamic_cast<const FixedLengthColumnBase<T>*>(&_src);
     if (src_column == nullptr) {
@@ -189,10 +177,6 @@ Status AppendWithMaskVisitor<PositiveSelect>::append_fixed_length(FixedLengthCol
 template <bool PositiveSelect>
 Status AppendWithMaskVisitor<PositiveSelect>::append_binary(BinaryColumn* column) {
     if (_mask == nullptr || _count == 0) {
-        return Status::OK();
-    }
-    if (_src.is_view() || _src.is_binary_view()) {
-        append_fallback(column);
         return Status::OK();
     }
 
@@ -304,19 +288,6 @@ void AppendWithMaskVisitor<PositiveSelect>::append_fallback(ColumnType* column) 
         if (selected > 0) {
             const auto* const_src = down_cast<const ConstColumn*>(&_src);
             static_cast<Column*>(column)->append_value_multiple_times(*const_src->data_column(), 0, selected);
-        }
-        return;
-    }
-    if (_src.is_view()) {
-        std::vector<uint32_t> indexes;
-        indexes.reserve(_count);
-        for (size_t i = 0; i < _count; ++i) {
-            if (is_selected(_mask[i])) {
-                indexes.push_back(i);
-            }
-        }
-        if (!indexes.empty()) {
-            _src.append_selective_to(*column, indexes.data(), 0, indexes.size());
         }
         return;
     }
