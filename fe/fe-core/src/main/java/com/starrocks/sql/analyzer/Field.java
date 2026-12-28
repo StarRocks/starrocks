@@ -129,7 +129,10 @@ public class Field {
         if (type.isStructType()) {
             return tryToParseAsStructType(expr);
         }
+        return canResolveByTableAndColumnName(expr);
+    }
 
+    private boolean canResolveByTableAndColumnName(SlotRef expr) {
         TableName tableName = expr.getTblNameWithoutAnalyzed();
         if (tableName != null) {
             if (relationAlias == null) {
@@ -146,7 +149,9 @@ public class Field {
         tmpUsedStructFieldPos.clear();
 
         if (qualifiedName == null) {
-            return slotRef.getColumnName().equalsIgnoreCase(this.name);
+            // Built from a table name and a column name (e.g. the t1.c = t2.c of JOIN ... USING (c)), not parsed: it
+            // cannot name a struct subfield, but its table name must still be matched
+            return canResolveByTableAndColumnName(slotRef);
         }
 
         if (relationAlias == null) {

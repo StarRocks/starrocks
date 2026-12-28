@@ -122,7 +122,10 @@ jobs:
       deploy_conf_file: ${{steps.apply_resource.outputs.deploy_conf_file}}
     steps:
       - name: Clean Workspace
-        uses: AutoModality/action-clean@v1.1.0
+        # not AutoModality/action-clean: a Docker action, and the AWS runners have no Docker daemon
+        # ("failed to connect to the docker API at unix:///var/run/docker.sock")
+        run: |
+          rm -rf ${{ github.workspace }} && mkdir -p ${{ github.workspace }}
 
       - name: Apply for resources
         id: apply_resource

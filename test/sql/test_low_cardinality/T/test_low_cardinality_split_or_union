@@ -1,0 +1,19 @@
+-- name: test_low_cardinality_split_or_union
+-- With the scan OR split into UNION ALL (select_ratio_threshold < 0), a dictionary column that only the branch
+-- predicates read was encoded in every branch but not at the union output, and the plan was rejected with
+-- "Type of output col ... is not fully compatible".
+CREATE DATABASE test_low_cardinality_split_or_union_${uuid0};
+USE test_low_cardinality_split_or_union_${uuid0};
+CREATE TABLE t_dict_or (k INT NOT NULL, s1 VARCHAR(50) NOT NULL, s2 VARCHAR(50) NOT NULL, v INT NULL) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES("replication_num"="1");
+INSERT INTO t_dict_or SELECT g, concat('a', g % 5), concat('b', g % 7), g % 11 FROM TABLE(generate_series(1, 200)) AS t(g);
+ANALYZE FULL TABLE t_dict_or WITH SYNC MODE;
+SELECT s1, count(*) FROM t_dict_or GROUP BY s1 ORDER BY s1;
+SELECT s2, count(*) FROM t_dict_or GROUP BY s2 ORDER BY s2;
+SELECT sleep(10);
+SET select_ratio_threshold = -1;
+SELECT s2 FROM t_dict_or WHERE s1 = 'a1' AND (s2 = 'b3' OR v > 9) ORDER BY s2;
+SELECT 1 WHERE 'b3' NOT IN (SELECT s2 FROM t_dict_or WHERE s1 = 'a1');
+SELECT s1, s2 FROM t_dict_or WHERE s1 = 'a1' AND (s2 = 'b3' OR v > 9) ORDER BY s1, s2;
+SELECT v, s2 FROM t_dict_or WHERE s1 = 'a1' AND (s2 = 'b3' OR v > 9) ORDER BY v, s2;
+SET select_ratio_threshold = 0.15;
+DROP DATABASE test_low_cardinality_split_or_union_${uuid0} FORCE;

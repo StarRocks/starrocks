@@ -1,0 +1,60 @@
+-- name: test_join_using_struct
+CREATE DATABASE test_join_using_struct_${uuid0};
+-- result:
+-- !result
+USE test_join_using_struct_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t1 (k_id INT NOT NULL, m_str_int MAP<VARCHAR(20),INT>, s_flat STRUCT<s_int INT, s_str VARCHAR(20)>) DUPLICATE KEY(k_id) DISTRIBUTED BY HASH(k_id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE t2 (k_id INT NOT NULL, m_str_int MAP<VARCHAR(20),INT>, s_flat STRUCT<s_int INT, s_str VARCHAR(20)>) DUPLICATE KEY(k_id) DISTRIBUTED BY HASH(k_id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 VALUES (1, map{'a':1}, row(1,'a')), (2, map{'b':2}, row(2,'b')), (4, NULL, NULL);
+-- result:
+-- !result
+INSERT INTO t2 VALUES (1, map{'a':1}, row(1,'a')), (3, map{'c':3}, row(3,'c')), (5, NULL, NULL);
+-- result:
+-- !result
+SELECT count(*) FROM t1 INNER JOIN t2 USING (s_flat);
+-- result:
+1
+-- !result
+SELECT count(*) FROM t1 LEFT OUTER JOIN t2 USING (s_flat);
+-- result:
+3
+-- !result
+SELECT count(*) FROM t1 RIGHT OUTER JOIN t2 USING (s_flat);
+-- result:
+3
+-- !result
+SELECT count(*) FROM t1 LEFT SEMI JOIN t2 USING (s_flat);
+-- result:
+1
+-- !result
+SELECT count(*) FROM t1 LEFT ANTI JOIN t2 USING (s_flat);
+-- result:
+2
+-- !result
+SELECT count(*) FROM t1 a JOIN t2 b USING (k_id, s_flat);
+-- result:
+1
+-- !result
+SELECT t1.k_id, t2.k_id, s_flat, s_flat.s_str, t1.s_flat.s_int FROM t1 JOIN t2 USING (s_flat) ORDER BY t1.k_id;
+-- result:
+1	1	{"s_int":1,"s_str":"a"}	a	1
+-- !result
+SELECT * FROM t1 LEFT JOIN t2 USING (s_flat) ORDER BY t1.k_id;
+-- result:
+{"s_int":1,"s_str":"a"}	1	{"a":1}	1	{"a":1}
+{"s_int":2,"s_str":"b"}	2	{"b":2}	None	None
+None	4	None	None	None
+-- !result
+SELECT a.k_id, b.k_id FROM (SELECT k_id, s_flat FROM t1) a JOIN (SELECT k_id, s_flat FROM t2) b USING (s_flat) ORDER BY a.k_id;
+-- result:
+1	1
+-- !result
+DROP DATABASE test_join_using_struct_${uuid0} FORCE;
+-- result:
+-- !result
