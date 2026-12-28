@@ -35,6 +35,8 @@ parse_url(expr1,expr2);
 
 返回值的数据类型为 VARCHAR。如果输入的 URL 字符串无效，返回报错。如果未找到请求的信息，返回 NULL。
 
+URL 按照 `[protocol://][authority][path][?query][#ref]` 的顺序拆分。出现在靠后组成部分中的 `/`、`?`、`#`、`@` 或 `:` 不会被当作前面组成部分的分隔符。例如，`parse_url('https://example.com/#/route?id=1', 'QUERY')` 返回 NULL，因为 `?id=1` 属于 REF。
+
 ## 示例
 
 ```Plain Text

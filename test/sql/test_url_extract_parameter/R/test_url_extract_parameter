@@ -351,3 +351,21 @@ select url_extract_parameter('http://host:80/123?k=1&v=1', 'k'), url_extract_par
 -- result:
 1	1	None	None
 -- !result
+-- name: test_parse_url_delimiters_in_later_components
+CREATE TABLE t_parse_url_delimiters (id INT, c0 VARCHAR(255))
+        DUPLICATE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES('replication_num'='1');
+-- result:
+-- !result
+insert into t_parse_url_delimiters values (1, 'https://a.com/p#f?x=1'), (2, 'https://a.com?x=/y'), (3, 'https://a.com#u@b.com'), (4, 'https://a.com/@user'), (5, 'https://a.com/#/route?id=1');
+-- result:
+-- !result
+select id, parse_url(c0, 'AUTHORITY'), parse_url(c0, 'HOST'), parse_url(c0, 'USERINFO'), parse_url(c0, 'PATH'), parse_url(c0, 'FILE'), parse_url(c0, 'QUERY'), url_extract_parameter(c0, 'id') from t_parse_url_delimiters order by id;
+-- result:
+1	a.com	a.com	None	/p	/p	None	None
+2	a.com	a.com	None		?x=/y	x=/y	None
+3	a.com	a.com	None			None	None
+4	a.com	a.com	None	/@user	/@user	None	None
+5	a.com	a.com	None	/	/	None	None
+-- !result

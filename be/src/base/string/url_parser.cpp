@@ -34,6 +34,7 @@
 
 #include "base/string/url_parser.h"
 
+#include <algorithm>
 #include <string_view>
 
 #include "base/string/string_search.hpp"
@@ -86,10 +87,7 @@ UrlParser::ParseStatus UrlParser::parse_url(const Slice& url, UrlPart part, Slic
     // The authority ends at the first '/', '?' or '#'. A relative URL has no authority.
     size_t authority_size = 0;
     if (!is_relative) {
-        while (authority_size < protocol_end.size() && protocol_end[authority_size] != '/' &&
-               protocol_end[authority_size] != '?' && protocol_end[authority_size] != '#') {
-            ++authority_size;
-        }
+        authority_size = std::min(protocol_end.find_first_of("/?#"), protocol_end.size());
     }
     auto authority = protocol_end.substr(0, authority_size);
     // [path][?query][#fragment]
@@ -97,7 +95,8 @@ UrlParser::ParseStatus UrlParser::parse_url(const Slice& url, UrlPart part, Slic
 
     // Returns the prefix of str before the first match, or the whole str if there is no match.
     auto prefix_before = [](std::string_view str, const StringSearch& delimiter) {
-        return str.substr(0, delimiter.search(str));
+        int32_t pos = delimiter.search(str);
+        return pos < 0 ? str : str.substr(0, pos);
     };
     // The path ends at the first '?' or '#'. Search for '#' only in the prefix before '?' to avoid scanning the query.
     auto get_path = [&]() { return prefix_before(prefix_before(path_start, _s_question_search), _s_hash_search); };

@@ -104,6 +104,13 @@ TEST(UrlParserTest, delimiters_in_query) {
     TEST_URL_PARSE(url, "REF", "ref");
     TEST_URL_PARSE(url, "USERINFO", "<null>");
 
+    // No path and no '/' in the query: FILE is the query, as in java.net.URL.
+    url = "https://example.com?name=value";
+    TEST_URL_PARSE(url, "AUTHORITY", "example.com");
+    TEST_URL_PARSE(url, "FILE", "?name=value");
+    TEST_URL_PARSE(url, "PATH", "");
+    TEST_URL_PARSE(url, "QUERY", "name=value");
+
     url = "https://user:pass@example.com:80?mail=a@b.com";
     TEST_URL_PARSE(url, "AUTHORITY", "user:pass@example.com:80");
     TEST_URL_PARSE(url, "HOST", "example.com");

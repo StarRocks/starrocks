@@ -35,6 +35,8 @@ parse_url(expr1,expr2);
 
 VARCHAR 型の値を返します。URL が無効な場合はエラーが返されます。要求された情報が見つからない場合は、NULL が返されます。
 
+URL は `[protocol://][authority][path][?query][#ref]` の順に分割されます。後ろの構成要素に含まれる `/`、`?`、`#`、`@`、`:` は、前の構成要素の区切り文字として扱われません。例えば、`parse_url('https://example.com/#/route?id=1', 'QUERY')` は NULL を返します。`?id=1` は REF の一部だからです。
+
 ## 例
 
 ```Plain Text

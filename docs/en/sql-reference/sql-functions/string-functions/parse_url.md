@@ -37,6 +37,8 @@ parse_url(expr1,expr2);
 
 Returns a value of the VARCHAR type. If the URL is invalid, an error is returned. If the requested information cannot be find, NULL is returned.
 
+The URL is split into components in the order `[protocol://][authority][path][?query][#ref]`. A `/`, `?`, `#`, `@` or `:` that appears in a later component is not treated as a delimiter of an earlier one. For example, `parse_url('https://example.com/#/route?id=1', 'QUERY')` returns NULL, because `?id=1` is part of the REF.
+
 ## Examples
 
 ```Plain Text
