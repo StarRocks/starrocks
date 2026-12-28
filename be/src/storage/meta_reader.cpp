@@ -590,8 +590,13 @@ Status SegmentMetaCollecter::_collect_count_for_default_column(ColumnId cid, Col
 template <bool is_max>
 Status SegmentMetaCollecter::__collect_max_or_min(ColumnId cid, Column* column, LogicalType type) {
     ASSIGN_OR_RETURN(const TabletColumn* tablet_column, _get_tablet_column(cid));
-    ASSIGN_OR_RETURN(auto col_reader, _get_column_reader(cid));
-    if (col_reader == nullptr && _is_missing_default_column(*tablet_column)) {
+    ASSIGN_OR_RETURN(const ColumnReader* col_reader, _get_column_reader(cid));
+    // The values of a generated column added by ALTER, or of a column rewritten by a partial update, are in a delta
+    // column group. The base segment then has no such column, or its old values.
+    ASSIGN_OR_RETURN(auto dcg_segment, _get_dcg_segment(storage_column_uid(*tablet_column)));
+    if (dcg_segment != nullptr) {
+        col_reader = dcg_segment->column_with_uid(tablet_column->unique_id());
+    } else if (col_reader == nullptr && _is_missing_default_column(*tablet_column)) {
         return _append_default_column_value(cid, column);
     }
     if (col_reader == nullptr || col_reader->segment_zone_map() == nullptr) {

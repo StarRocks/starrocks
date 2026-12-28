@@ -23,6 +23,7 @@
 #include "base/utility/defer_op.h"
 #include "column/array_column.h"
 #include "column/chunk.h"
+#include "column/chunk_factory.h"
 #include "column/column_access_path.h"
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
@@ -847,6 +848,84 @@ TEST_F(SegmentMetaCollecterTest, test_collect_count_missing_json_root_in_normali
 
         EXPECT_EQ(historical ? 0 : 2, scan_non_nulls);
         EXPECT_EQ(scan_non_nulls, meta_count_col->get(0).get_int64());
+    }
+}
+
+// A generated column added by ALTER is in a `.cols` file only, and a column rewritten by a partial update has its old
+// values in the base segment. Both take min and max from the `.cols` file.
+TEST_F(SegmentMetaCollecterTest, test_min_max_from_dcg_segment) {
+    auto make_schema = [](const std::vector<int>& uids) {
+        TabletSchemaPB schema_pb;
+        schema_pb.set_keys_type(DUP_KEYS);
+        for (int uid : uids) {
+            auto col = schema_pb.add_column();
+            col->set_name("c" + std::to_string(uid));
+            col->set_type("INT");
+            col->set_is_key(uid == 0);
+            col->set_is_nullable(uid != 0);
+            col->set_unique_id(uid);
+        }
+        return TabletSchema::create(schema_pb);
+    };
+    auto base_schema = make_schema({0, 1});
+    auto cols_schema = make_schema({1, 2});
+    auto current_schema = make_schema({0, 1, 2});
+
+    const std::string dir = "./meta_reader_test_dcg_min_max";
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString(dir));
+    (void)fs->delete_dir_recursive(dir);
+    ASSERT_OK(fs->create_dir_recursive(dir));
+    DeferOp defer_op([&] { (void)fs->delete_dir_recursive(dir); });
+    // column value = row * factor
+    auto write_segment = [&](const std::string& path, const TabletSchemaCSPtr& schema, std::vector<int> factors) {
+        ASSIGN_OR_ABORT(auto wf, fs->new_writable_file(path));
+        SegmentWriter writer(std::move(wf), 0, schema, SegmentWriterOptions());
+        ASSERT_OK(writer.init());
+        auto chunk = ChunkFactory::new_chunk(*schema->schema(), 3);
+        for (size_t c = 0; c < factors.size(); c++) {
+            for (int row : {1, 2, 3}) {
+                chunk->get_column_raw_ptr_by_index(c)->append_datum(Datum(int32_t(row * factors[c])));
+            }
+        }
+        ASSERT_OK(writer.append_chunk(*chunk));
+        uint64_t file_size, index_size, footer_pos;
+        ASSERT_OK(writer.finalize(&file_size, &index_size, &footer_pos));
+    };
+    const std::string segment_path = dir + "/seg.dat";
+    ASSERT_NO_FATAL_FAILURE(write_segment(segment_path, base_schema, {1, 10}));
+    ASSERT_NO_FATAL_FAILURE(write_segment(dir + "/update.cols", cols_schema, {100, 1000}));
+    ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{.path = segment_path}, 0, base_schema));
+
+    auto dcg = std::make_shared<DeltaColumnGroup>();
+    dcg->init(1, {{1, 2}}, {"update.cols"});
+    auto mock_loader = std::make_shared<MockDeltaColumnGroupLoader>();
+    mock_loader->set_dcgs({dcg});
+
+    SegmentMetaCollecter collecter(segment);
+    SegmentMetaCollecterParams params;
+    params.fields = {META_MIN, META_MAX, META_MIN, META_MAX, META_MIN, META_MAX};
+    params.field_type.assign(6, TYPE_INT);
+    params.cids = {0, 0, 1, 1, 2, 2};
+    params.read_page.assign(6, false);
+    params.tablet_schema = current_schema;
+    SegmentMetaCollectOptions options;
+    options.is_primary_keys = false;
+    options.tablet_id = 12345;
+    options.dcg_loader = mock_loader;
+    ASSERT_OK(collecter.init(&params, options));
+    ASSERT_OK(collecter.open());
+
+    MutableColumns results;
+    std::vector<Column*> columns;
+    for (int i = 0; i < 6; i++) {
+        results.emplace_back(NullableColumn::create(Int32Column::create(), NullColumn::create()));
+        columns.push_back(results.back().get());
+    }
+    ASSERT_OK(collecter.collect(&columns));
+    const std::vector<int> expected = {1, 3, 100, 300, 1000, 3000};
+    for (int i = 0; i < 6; i++) {
+        ASSERT_FALSE(results[i]->is_null(0)) << i;
+        EXPECT_EQ(expected[i], results[i]->get(0).get_int32()) << i;
     }
 }
 
