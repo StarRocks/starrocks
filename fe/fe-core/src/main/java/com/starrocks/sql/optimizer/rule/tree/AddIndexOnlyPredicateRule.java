@@ -63,7 +63,8 @@ public class AddIndexOnlyPredicateRule implements TreeRewriteRule {
                 ScalarOperator value = entry.getValue();
                 if (value instanceof CallOperator) {
                     CallOperator call = (CallOperator) value;
-                    if (FunctionSet.INDEX_ONLY_FUNCTIONS.contains(call.getFnName()) && scan.getOutputColumns()
+                    if (FunctionSet.INDEX_ONLY_FUNCTIONS.contains(call.getFnName()) && isOnSingleColumn(call) &&
+                            scan.getOutputColumns()
                             .containsAll(call.getUsedColumns()
                                     .getColumnRefOperators(context.getOptimizerContext().getColumnRefFactory()))) {
                         // Set as index only filter
@@ -77,6 +78,12 @@ public class AddIndexOnlyPredicateRule implements TreeRewriteRule {
                 }
             }
             return null;
+        }
+
+        // Only a predicate on one bare column reaches the storage layer, where it is used for the index alone. Any other
+        // one is evaluated as an ordinary filter and drops the rows whose result is NULL.
+        private static boolean isOnSingleColumn(CallOperator call) {
+            return call.getChild(0).isColumnRef() && call.getUsedColumns().cardinality() == 1;
         }
     }
 }

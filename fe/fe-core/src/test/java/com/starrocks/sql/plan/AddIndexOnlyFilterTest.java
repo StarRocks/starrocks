@@ -40,4 +40,13 @@ public class AddIndexOnlyFilterTest extends PlanTestBase {
         assertNotContains(plan, "Predicates: ngram_search");
 
     }
+
+    @Test
+    public void testOnlyOnOneBareColumn() throws Exception {
+        for (String call : new String[] {"ngram_search(t1a, cast(t1b as varchar), 4)",
+                "ngram_search(concat(t1a, cast(t1b as varchar)), 'china', 4)", "ngram_search(lower(t1a), 'china', 4)"}) {
+            String plan = getVerboseExplain("select t1a, t1b, " + call + " from test_all_type");
+            assertNotContains(plan, "Predicates:");
+        }
+    }
 }
