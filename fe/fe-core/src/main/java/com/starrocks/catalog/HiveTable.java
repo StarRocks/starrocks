@@ -592,6 +592,11 @@ public class HiveTable extends Table {
     }
 
     @Override
+    public boolean hasMetastoreColumnStatistics() {
+        return true;
+    }
+
+    @Override
     public boolean supportsHistogramStatistics() {
         return true;
     }

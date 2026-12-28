@@ -66,9 +66,9 @@ final class ExternalHistogramTraits extends HistogramCollectTraits {
                     "group by $columnName ${having}" +
                     "order by $mcvOrder desc limit $topN ) t";
 
-    // On Iceberg and Delta Lake the MCVs are nulled in the projection, not excluded in the scan predicate: see
-    // HistogramStatisticsUtils#mcvNulledColumn. Other tables (Hive) keep the predicate ($MCVExclude), which prunes
-    // the partitions holding only MCVs.
+    // On a table whose statistics scans are capped the MCVs are nulled in the projection, not excluded in the scan
+    // predicate: see HistogramStatisticsUtils#mcvNulledColumn. Other tables keep the predicate ($MCVExclude), which
+    // prunes the partitions holding only MCVs.
     private static final String QUERY_HISTOGRAM_STATISTIC_TEMPLATE =
             "SELECT cast(" + StatsConstants.STATISTIC_EXTERNAL_HISTOGRAM_VERSION + " as INT)," +
                     " '$columnNameStr'," +

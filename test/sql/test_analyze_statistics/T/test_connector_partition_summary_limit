@@ -1,0 +1,141 @@
+-- name: test_connector_partition_summary_limit_iceberg @sequential
+-- description: a table of more partitions than connector_metadata_summary_max_partitions_per_table keeps the row counts of
+-- the partitions of the greatest values, and those of the others by value ranges of the partition column.
+-- Iceberg: identity(p).
+admin set frontend config ("connector_metadata_summary_max_partitions_per_table" = "4");
+function: create_catalog("ice_psl_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+create database ice_psl_${uuid0}.db_${uuid0};
+create table ice_psl_${uuid0}.db_${uuid0}.t_${uuid0} (k int, v int, p int) partition by (p);
+insert into ice_psl_${uuid0}.db_${uuid0}.t_${uuid0} select k.generate_series, k.generate_series % 3, p.generate_series from table(generate_series(1, 12)) p join table(generate_series(1, 120)) k on k.generate_series <= p.generate_series * 10;
+set disable_table_stats_from_metadata_for_single_table = false;
+set enable_query_trigger_analyze = false;
+-- the first query asks for the summary, which is built in the background
+LOOP {
+  PROPERTY: {"timeout": 60, "interval": 2}
+  result=trace values external select * from ice_psl_${uuid0}.db_${uuid0}.t_${uuid0};
+  CHECK: "8 of the units are ranges of folded partitions" in str(${result})
+} END LOOP
+-- all of them, kept ones, folded ones, and both
+function: assert_explain_costs_cardinality_between("select * from ice_psl_${uuid0}.db_${uuid0}.t_${uuid0}", 780, 780)
+function: assert_explain_costs_cardinality_between("select * from ice_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p >= 10", 330, 330)
+function: assert_explain_costs_cardinality_between("select * from ice_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p <= 2", 30, 30)
+function: assert_explain_costs_cardinality_between("select * from ice_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p = 1", 10, 10)
+function: assert_explain_costs_cardinality_between("select * from ice_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p >= 7", 570, 570)
+function: assert_explain_costs_cardinality_between("select * from ice_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p in (2, 12)", 140, 140)
+select count(*) from ice_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p >= 7;
+
+CLEANUP {
+admin set frontend config ("connector_metadata_summary_max_partitions_per_table" = "200000");
+drop table if exists ice_psl_${uuid0}.db_${uuid0}.t_${uuid0} force;
+drop database if exists ice_psl_${uuid0}.db_${uuid0} force;
+drop catalog if exists ice_psl_${uuid0};
+} END CLEANUP
+
+-- name: test_connector_partition_summary_limit_hive @sequential
+-- description: a table of more partitions than connector_metadata_summary_max_partitions_per_table keeps the row counts of
+-- the partitions of the greatest values, and those of the others by value ranges of the partition column.
+-- Hive: off by default; the rows of the folded partitions are sampled, here all of them, being few.
+admin set frontend config ("connector_metadata_summary_max_partitions_per_table" = "4");
+admin set frontend config ("enable_hive_partition_summary" = "true");
+function: create_catalog("hive_psl_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+function: create_hive_database("hive_psl_${uuid0}.db_${uuid0}")
+create table hive_psl_${uuid0}.db_${uuid0}.t_${uuid0} (k int, v int, p int) partition by (p);
+insert into hive_psl_${uuid0}.db_${uuid0}.t_${uuid0} select k.generate_series, k.generate_series % 3, p.generate_series from table(generate_series(1, 12)) p join table(generate_series(1, 120)) k on k.generate_series <= p.generate_series * 10;
+set disable_table_stats_from_metadata_for_single_table = false;
+set enable_query_trigger_analyze = false;
+-- a scan of no more partitions than this reads their own statistics instead
+set hive_partition_stats_sample_size = 1;
+-- the first query asks for the summary, which is built in the background
+LOOP {
+  PROPERTY: {"timeout": 60, "interval": 2}
+  result=trace values external select * from hive_psl_${uuid0}.db_${uuid0}.t_${uuid0};
+  CHECK: "8 of 8 ranges of folded partitions" in str(${result})
+} END LOOP
+-- all of them, kept ones, folded ones, and both
+function: assert_explain_costs_cardinality_between("select * from hive_psl_${uuid0}.db_${uuid0}.t_${uuid0}", 780, 780)
+function: assert_explain_costs_cardinality_between("select * from hive_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p >= 10", 330, 330)
+function: assert_explain_costs_cardinality_between("select * from hive_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p <= 2", 30, 30)
+function: assert_explain_costs_cardinality_between("select * from hive_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p = 1", 10, 10)
+function: assert_explain_costs_cardinality_between("select * from hive_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p >= 7", 570, 570)
+function: assert_explain_costs_cardinality_between("select * from hive_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p in (2, 12)", 140, 140)
+select count(*) from hive_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p >= 7;
+-- a histogram within the scan caps
+[UC] analyze table hive_psl_${uuid0}.db_${uuid0}.t_${uuid0} update histogram on v;
+select column_name, mcv from _statistics_.external_histogram_statistics where catalog_name = 'hive_psl_${uuid0}' order by column_name;
+
+CLEANUP {
+admin set frontend config ("connector_metadata_summary_max_partitions_per_table" = "200000");
+admin set frontend config ("enable_hive_partition_summary" = "false");
+drop table if exists hive_psl_${uuid0}.db_${uuid0}.t_${uuid0} force;
+drop database if exists hive_psl_${uuid0}.db_${uuid0} force;
+drop catalog if exists hive_psl_${uuid0};
+} END CLEANUP
+
+-- name: test_connector_partition_summary_limit_paimon @sequential
+-- description: a table of more partitions than connector_metadata_summary_max_partitions_per_table keeps the row counts of
+-- the partitions of the greatest values, and those of the others by value ranges of the partition column.
+-- Paimon.
+admin set frontend config ("connector_metadata_summary_max_partitions_per_table" = "4");
+function: create_paimon_ddl_catalog("paimon_psl_${uuid0}", "${uuid0}")
+create database paimon_psl_${uuid0}.db_${uuid0};
+create table paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0} (k int, v int, p int) partition by (p) properties ('bucket'='-1', 'file.format'='parquet');
+insert into paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0} select k.generate_series, k.generate_series % 3, p.generate_series from table(generate_series(1, 4)) p join table(generate_series(1, 120)) k on k.generate_series <= p.generate_series * 10;
+insert into paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0} select k.generate_series, k.generate_series % 3, p.generate_series from table(generate_series(5, 8)) p join table(generate_series(1, 120)) k on k.generate_series <= p.generate_series * 10;
+insert into paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0} select k.generate_series, k.generate_series % 3, p.generate_series from table(generate_series(9, 12)) p join table(generate_series(1, 120)) k on k.generate_series <= p.generate_series * 10;
+set disable_table_stats_from_metadata_for_single_table = false;
+set enable_query_trigger_analyze = false;
+-- the first query asks for the summary, which is built in the background
+LOOP {
+  PROPERTY: {"timeout": 60, "interval": 2}
+  result=trace values external select * from paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0};
+  CHECK: "8 of 8 ranges of folded partitions" in str(${result})
+} END LOOP
+-- all of them, kept ones, folded ones, and both
+function: assert_explain_costs_cardinality_between("select * from paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0}", 780, 780)
+function: assert_explain_costs_cardinality_between("select * from paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p >= 10", 330, 330)
+function: assert_explain_costs_cardinality_between("select * from paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p <= 2", 30, 30)
+function: assert_explain_costs_cardinality_between("select * from paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p = 1", 10, 10)
+function: assert_explain_costs_cardinality_between("select * from paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p >= 7", 570, 570)
+function: assert_explain_costs_cardinality_between("select * from paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p in (2, 12)", 140, 140)
+select count(*) from paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0} where p >= 7;
+-- a histogram within the scan caps
+[UC] analyze table paimon_psl_${uuid0}.db_${uuid0}.t_${uuid0} update histogram on v;
+select column_name, mcv from _statistics_.external_histogram_statistics where catalog_name = 'paimon_psl_${uuid0}' order by column_name;
+
+CLEANUP {
+admin set frontend config ("connector_metadata_summary_max_partitions_per_table" = "200000");
+set catalog default_catalog;
+drop table if exists paimon_psl_${paimon_ddl_warehouse_id}.db_${uuid0}.t_${uuid0};
+drop database if exists paimon_psl_${paimon_ddl_warehouse_id}.db_${uuid0};
+drop catalog if exists paimon_psl_${paimon_ddl_warehouse_id};
+} END CLEANUP
+
+-- name: test_connector_partition_summary_limit_delta @sequential
+-- description: a table of more partitions than connector_metadata_summary_max_partitions_per_table keeps the row counts of
+-- the partitions of the greatest values, and those of the others by value ranges of the partition column.
+-- Delta Lake: a fixture of three partitions.
+admin set frontend config ("connector_metadata_summary_max_partitions_per_table" = "1");
+function: create_catalog("delta_psl_${uuid0}", {"type": "deltalake", "hive.metastore.uris": "${deltalake_catalog_hive_metastore_uris}"})
+select col_int, count(*) from delta_psl_${uuid0}.delta_oss_db.delta_lake_par_col_int group by col_int order by col_int;
+set disable_table_stats_from_metadata_for_single_table = false;
+set enable_query_trigger_analyze = false;
+-- the first query asks for the summary, which is built in the background
+LOOP {
+  PROPERTY: {"timeout": 60, "interval": 2}
+  result=trace values external select * from delta_psl_${uuid0}.delta_oss_db.delta_lake_par_col_int;
+  CHECK: "2 of 2 ranges of folded partitions" in str(${result})
+} END LOOP
+-- all of them, the kept one, folded ones, and both
+function: assert_explain_costs_cardinality_between("select * from delta_psl_${uuid0}.delta_oss_db.delta_lake_par_col_int", 3, 3)
+function: assert_explain_costs_cardinality_between("select * from delta_psl_${uuid0}.delta_oss_db.delta_lake_par_col_int where col_int = 3", 1, 1)
+function: assert_explain_costs_cardinality_between("select * from delta_psl_${uuid0}.delta_oss_db.delta_lake_par_col_int where col_int <= 2", 2, 2)
+function: assert_explain_costs_cardinality_between("select * from delta_psl_${uuid0}.delta_oss_db.delta_lake_par_col_int where col_int = 1", 1, 1)
+function: assert_explain_costs_cardinality_between("select * from delta_psl_${uuid0}.delta_oss_db.delta_lake_par_col_int where col_int in (1, 3)", 2, 2)
+-- a histogram within the scan caps
+[UC] analyze table delta_psl_${uuid0}.delta_oss_db.delta_lake_par_col_int update histogram on col_smallint;
+select column_name, mcv from _statistics_.external_histogram_statistics where catalog_name = 'delta_psl_${uuid0}' order by column_name;
+
+CLEANUP {
+admin set frontend config ("connector_metadata_summary_max_partitions_per_table" = "200000");
+drop catalog if exists delta_psl_${uuid0};
+} END CLEANUP
