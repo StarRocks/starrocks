@@ -299,7 +299,7 @@ public class RewriteSumByAssociativeRule extends TransformationRule {
                 // if toType is fully compatible with fromType,
                 // and we can find related aggregate function signature,
                 // just remove the cast
-                if (fromType.isFullyCompatible(toType)) {
+                if (fromType.isFullyCompatible(toType) && keepsDecimalScale(fromType, toType)) {
                     AggregateFunction possibleAggregateFunction = AggregateFunction.createBuiltin(
                             FunctionSet.SUM, Lists.newArrayList(fromType), toType, toType,
                             false, true, false);
@@ -311,6 +311,16 @@ public class RewriteSumByAssociativeRule extends TransformationRule {
                 }
             }
             return expr;
+        }
+
+        // createNewAggFunction gives the sum of a DECIMALV3 column the scale of that column, while the other operand
+        // of the new ADD/SUBTRACT and its result keep the scale of the cast. The BE adds the unscaled values, so
+        // the scales must match: only a cast that changes nothing but the precision can go.
+        private static boolean keepsDecimalScale(Type fromType, Type toType) {
+            if (!fromType.isDecimalV3() || !toType.isDecimalV3()) {
+                return true;
+            }
+            return ((ScalarType) fromType).getScalarScale() == ((ScalarType) toType).getScalarScale();
         }
 
         // The lookup above matches the argument type only, so it also finds sum(BOOLEAN) -> BIGINT for a cast to

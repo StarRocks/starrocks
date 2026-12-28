@@ -3944,4 +3944,25 @@ public class AggregateTest extends PlanTestBase {
         assertContains(thriftPlan, "streaming_preaggregation_mode:FORCE_PREAGGREGATION");
         assertContains(thriftPlan, "bound_force_preaggregation:false");
     }
+
+    // sum(cast(d) + c) = sum(d) + count(d) * c only when both sides have the scale of the cast.
+    @Test
+    public void testSumAssociativeKeepsDecimalScale() throws Exception {
+        starRocksAssert.withTable("create table t_sum_scale (k int, d decimal(9, 2)) duplicate key(k) " +
+                "distributed by hash(k) buckets 1 properties('replication_num' = '1')");
+        try {
+            for (String type : new String[] {"decimal(9, 4)", "decimal(12, 4)", "decimal(18, 6)", "decimal(38, 10)"}) {
+                for (String op : new String[] {"+", "-"}) {
+                    String plan = getFragmentPlan("select sum(cast(d as " + type + ") " + op + " 1) from t_sum_scale");
+                    assertNotContains(plan, "sum(2: d)");
+                    assertContains(plan, "CAST(2: d AS DECIMAL");
+                }
+            }
+            // only the precision changes, the cast is not needed
+            String plan = getFragmentPlan("select sum(cast(d as decimal(12, 2)) + 1) from t_sum_scale");
+            assertContains(plan, "sum(2: d)");
+        } finally {
+            starRocksAssert.dropTable("t_sum_scale");
+        }
+    }
 }
