@@ -15,8 +15,8 @@
 package com.starrocks.statistic.base;
 
 import com.starrocks.catalog.Type;
+import com.starrocks.common.util.SqlUtils;
 import com.starrocks.statistic.sample.SampleInfo;
-import org.apache.commons.lang.StringEscapeUtils;
 
 import java.util.List;
 import java.util.stream.Collectors;
@@ -45,7 +45,7 @@ public class SubFieldColumnStats extends PrimitiveTypeColumnStats {
 
     @Override
     public String getColumnNameStr() {
-        return StringEscapeUtils.escapeSql(String.join(".", names));
+        return SqlUtils.escapeSqlString(getColumnName());
     }
 
     @Override
