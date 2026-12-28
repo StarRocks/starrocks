@@ -55,6 +55,7 @@ import java.time.LocalDateTime;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -231,6 +232,24 @@ public class ExecExprTest {
 
         assertEquals(TExprNodeType.BOOL_LITERAL, literal.getNodeType());
         assertTrue(literal.getValue().getBoolean());
+    }
+
+    @Test
+    public void testExecLiteralDateIsLocaleIndependent() {
+        ExecLiteral date = new ExecLiteral(
+                ConstantOperator.createDate(LocalDateTime.of(2024, 1, 5, 0, 0)), DateType.DATE);
+        ExecLiteral datetime = new ExecLiteral(
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 5, 3, 4, 5)), DateType.DATETIME);
+        Locale previous = Locale.getDefault();
+        try {
+            Locale.setDefault(Locale.forLanguageTag("ar-SA-u-nu-arab"));
+            assertEquals("2024-01-05",
+                    ExecExprSerializer.serialize(date).getNodes().get(0).getDate_literal().getValue());
+            assertEquals("2024-01-05 03:04:05",
+                    ExecExprSerializer.serialize(datetime).getNodes().get(0).getDate_literal().getValue());
+        } finally {
+            Locale.setDefault(previous);
+        }
     }
 
     @Test
