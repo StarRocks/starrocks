@@ -2076,4 +2076,95 @@ public class CreateFunctionStmtAnalyzerTest {
             }
         });
     }
+
+    private CreateFunctionStmt createPyInlineStmtWithStrict(String kind, String strictProperty) {
+        Config.enable_udf = true;
+        String createFunctionSql = String.format("CREATE %s FUNCTION ABC.MY_PY_UDF_NULLS(bigint) \n"
+                + "RETURNS bigint \n"
+                + "%s\n"
+                + "type = 'Python'\n"
+                + "symbol = 'add_one'\n"
+                + "AS $$\n"
+                + "def add_one(x):\n"
+                + "   return x + 1\n"
+                + "$$;", kind, strictProperty);
+        return (CreateFunctionStmt) com.starrocks.sql.parser.SqlParser.parse(createFunctionSql, 32).get(0);
+    }
+
+    @Test
+    public void testNotStrictIsTheDefault() {
+        try {
+            for (String property : new String[] {"", "strict = 'false'", "STRICT = 'FALSE'"}) {
+                CreateFunctionStmt stmt = createPyInlineStmtWithStrict("", property);
+                new CreateFunctionAnalyzer().analyze(stmt, connectContext);
+                Function fn = stmt.getFunction();
+                Assertions.assertFalse(fn.isStrict(), property);
+                Assertions.assertFalse(fn.toThrift().isSetStrict(), property);
+            }
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
+
+    @Test
+    public void testStrict() {
+        try {
+            for (String property : new String[] {"strict = 'true'", "STRICT = 'TRUE'"}) {
+                CreateFunctionStmt stmt = createPyInlineStmtWithStrict("", property);
+                new CreateFunctionAnalyzer().analyze(stmt, connectContext);
+                Function fn = stmt.getFunction();
+                Assertions.assertTrue(fn.isStrict(), property);
+                Assertions.assertTrue(fn.toThrift().isStrict(), property);
+            }
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
+
+    @Test
+    public void testStrictRejectsOtherValues() {
+        try {
+            for (String value : new String[] {"yes", "1", ""}) {
+                CreateFunctionStmt stmt = createPyInlineStmtWithStrict("", "strict = '" + value + "'");
+                SemanticException e = assertThrows(SemanticException.class,
+                        () -> new CreateFunctionAnalyzer().analyze(stmt, connectContext));
+                Assertions.assertTrue(e.getMessage().contains("'strict' must be 'true' or 'false'"), e.getMessage());
+            }
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
+
+    @Test
+    public void testStrictSurvivesShowCreateFunction() {
+        try {
+            CreateFunctionStmt stmt = createPyInlineStmtWithStrict("", "strict = 'true'");
+            new CreateFunctionAnalyzer().analyze(stmt, connectContext);
+            String shown = stmt.getFunction().toSql(false);
+            Assertions.assertTrue(shown.contains("\"strict\" = \"true\""), shown);
+            CreateFunctionStmt recreated =
+                    (CreateFunctionStmt) com.starrocks.sql.parser.SqlParser.parse(shown, 32).get(0);
+            new CreateFunctionAnalyzer().analyze(recreated, connectContext);
+            Assertions.assertTrue(recreated.getFunction().isStrict(), shown);
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
+
+    @Test
+    public void testStrictOnlyForScalarFunctions() {
+        try {
+            CreateFunctionStmt stmt = createPyInlineStmtWithStrict("AGGREGATE", "strict = 'true'");
+            SemanticException e = assertThrows(SemanticException.class,
+                    () -> new CreateFunctionAnalyzer().analyze(stmt, connectContext));
+            Assertions.assertTrue(e.getMessage().contains("'strict' = 'true' is only supported for scalar functions"),
+                    e.getMessage());
+            // Not strict is what every function does, so it is accepted anywhere.
+            CreateFunctionStmt notStrict = createPyInlineStmtWithStrict("AGGREGATE", "strict = 'false'");
+            new CreateFunctionAnalyzer().analyze(notStrict, connectContext);
+            Assertions.assertFalse(notStrict.getFunction().isStrict());
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
 }

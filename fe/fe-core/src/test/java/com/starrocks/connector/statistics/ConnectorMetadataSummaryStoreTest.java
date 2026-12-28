@@ -179,6 +179,44 @@ public class ConnectorMetadataSummaryStoreTest {
         }
     }
 
+    // over the files a build may read, the table is tried again once that limit is raised, not the partition one
+    @Test
+    public void testTableOverTheFileLimitIsRetriedOnceThatLimitIsRaised() throws InterruptedException {
+        long perTable = Config.connector_metadata_summary_max_partitions_per_table;
+        long maxFiles = Config.connector_metadata_summary_max_data_files_per_build;
+        try {
+            Config.connector_metadata_summary_max_data_files_per_build = 10;
+            assertNull(store.buildNow("t1", "t1", previous -> {
+                ConnectorMetadataSummaryStore.checkFilesToRead(11);
+                return new Summary(1, 1);
+            }));
+            Config.connector_metadata_summary_max_partitions_per_table = perTable + 1;
+            String reason = store.request("t1", 1, "t1", previous -> new Summary(1, 1));
+            assertTrue(reason.startsWith("not retried yet: too large"), reason);
+            Config.connector_metadata_summary_max_data_files_per_build = 0;
+            assertNull(store.request("t1", 1, "t1", previous -> new Summary(1, 1)));
+            store.awaitBuilds(10_000);
+            assertNotNull(store.published("t1", 1));
+
+            // the limit lowered while a build that started without one runs: the back-off holds the limit the build
+            // was refused under, so raising it above that lets the table be tried again
+            assertNull(store.buildNow("t2", "t2", previous -> {
+                Config.connector_metadata_summary_max_data_files_per_build = 10;
+                ConnectorMetadataSummaryStore.checkFilesToRead(11);
+                return new Summary(1, 1);
+            }));
+            reason = store.request("t2", 1, "t2", previous -> new Summary(1, 1));
+            assertTrue(reason.startsWith("not retried yet: too large"), reason);
+            Config.connector_metadata_summary_max_data_files_per_build = 50;
+            assertNull(store.request("t2", 1, "t2", previous -> new Summary(1, 1)));
+            store.awaitBuilds(10_000);
+            assertNotNull(store.published("t2", 1));
+        } finally {
+            Config.connector_metadata_summary_max_partitions_per_table = perTable;
+            Config.connector_metadata_summary_max_data_files_per_build = maxFiles;
+        }
+    }
+
     @Test
     public void testRequestBuildsInTheBackground() throws InterruptedException {
         assertNull(store.request("t1", 3, "t1", previous -> new Summary(3, 1)));

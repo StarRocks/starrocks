@@ -1,15 +1,7 @@
 -- name: test_mv_partition_compensate_hive @slow
--- Test Point: Checked Hive MV queries preserve current data across refreshed and changed partitions.
--- Method: Strict refresh results, dirty/clean partition checks, independent Hive oracles and complete ordered results.
--- Scope: Hive partition compensation, DATE/STRING expressions.
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set enable_materialized_view_transparent_union_rewrite = true;
 -- result:
@@ -20,8 +12,9 @@ set enable_materialized_view_rewrite = true;
 set catalog mv_hive_${uuid0};
 -- result:
 -- !result
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 -- result:
+None
 -- !result
 use mv_hive_db_${uuid0};
 -- result:
@@ -74,8 +67,6 @@ use db_${uuid0};
 set new_planner_optimize_timeout=10000;
 -- result:
 -- !result
-
--- Scenario 1: DATE partitions.
 CREATE MATERIALIZED VIEW test_mv1 
 PARTITION BY dt 
 REFRESH DEFERRED MANUAL AS 
@@ -266,8 +257,6 @@ INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (3, "2020-06-15");
 REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
 -- result:
 -- !result
-
--- Check the changed partition explicitly; a metadata/version collision must fail rather than be hidden by a sleep.
 function: check_mv_to_refresh_contains("test_mv1", "p20200615")
 -- result:
 True
@@ -276,8 +265,6 @@ function: check_mv_to_refresh_not_contains("test_mv1", "p20200621")
 -- result:
 True
 -- !result
-
--- Dirty-only queries may retain an empty MV branch: protect data correctness instead of marker absence.
 function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt='2020-06-15' GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt='2020-06-15' GROUP BY dt ORDER BY dt;")
 -- result:
 None
@@ -482,8 +469,6 @@ SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt orde
 2020-07-22	3
 2020-07-25	4
 -- !result
-
--- The oracle reads only Hive; disabling ordinary rewrite alone would not disable transparent MV expansion.
 function: check_no_hit_materialized_view('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;', "TABLE: test_mv1", "TABLE: test_mv10", "TABLE: test_mv12")
 -- result:
 None
@@ -492,8 +477,6 @@ function: assert_equal_result('SELECT /*+ SET_VAR(enable_materialized_view_rewri
 -- result:
 None
 -- !result
-
--- Check the complete result, including rows beyond the original LIMIT 3.
 SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
 -- result:
 2020-06-15	6
@@ -509,8 +492,6 @@ SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv
 2020-07-22	3
 2020-07-25	4
 -- !result
-
--- Require the mixed-partition MV and Hive compensation path, without fixing an empty-branch pruning shape.
 function: print_hit_materialized_view('SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;', 'test_mv1', 'UNION', 'TABLE: t1')
 -- result:
 True
@@ -518,8 +499,6 @@ True
 drop materialized view default_catalog.db_${uuid0}.test_mv1;
 -- result:
 -- !result
-
--- Scenario 2: day expression.
 CREATE MATERIALIZED VIEW test_mv1 
 PARTITION BY date_trunc('day', dt)
 REFRESH DEFERRED MANUAL AS 
@@ -710,8 +689,6 @@ INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 VALUES (3, "2020-06-15");
 REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1;
 -- result:
 -- !result
-
--- Check the changed partition explicitly; a metadata/version collision must fail rather than be hidden by a sleep.
 function: check_mv_to_refresh_contains("test_mv1", "p20200615_20200616")
 -- result:
 True
@@ -720,8 +697,6 @@ function: check_mv_to_refresh_not_contains("test_mv1", "p20200621_20200622")
 -- result:
 True
 -- !result
-
--- Dirty-only queries may retain an empty MV branch: protect data correctness instead of marker absence.
 function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt='2020-06-15' GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 where dt='2020-06-15' GROUP BY dt ORDER BY dt;")
 -- result:
 None
@@ -926,8 +901,6 @@ SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt orde
 2020-07-22	3
 2020-07-25	4
 -- !result
-
--- The oracle reads only Hive; disabling ordinary rewrite alone would not disable transparent MV expansion.
 function: check_no_hit_materialized_view('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;', "TABLE: test_mv1", "TABLE: test_mv10", "TABLE: test_mv12")
 -- result:
 None
@@ -936,8 +909,6 @@ function: assert_equal_result('SELECT /*+ SET_VAR(enable_materialized_view_rewri
 -- result:
 None
 -- !result
-
--- Check the complete result, including rows beyond the original LIMIT 3.
 SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;
 -- result:
 2020-06-15	9
@@ -953,8 +924,6 @@ SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv
 2020-07-22	3
 2020-07-25	4
 -- !result
-
--- Require the mixed-partition MV and Hive compensation path, without fixing an empty-branch pruning shape.
 function: print_hit_materialized_view('SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 GROUP BY dt ORDER BY dt;', 'test_mv1', 'UNION', 'TABLE: t1')
 -- result:
 True
@@ -962,8 +931,6 @@ True
 drop materialized view default_catalog.db_${uuid0}.test_mv1;
 -- result:
 -- !result
-
--- Scenario 3: STRING partitions.
 CREATE MATERIALIZED VIEW test_mv1 
 PARTITION BY str2date(dt, '%Y-%m-%d')
 REFRESH DEFERRED MANUAL AS 
@@ -1154,8 +1121,6 @@ INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 VALUES (3, "2020-06-15");
 REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2;
 -- result:
 -- !result
-
--- Check the changed partition explicitly; a metadata/version collision must fail rather than be hidden by a sleep.
 function: check_mv_to_refresh_contains("test_mv1", "p20200615_20200616")
 -- result:
 True
@@ -1164,8 +1129,6 @@ function: check_mv_to_refresh_not_contains("test_mv1", "p20200621_20200622")
 -- result:
 True
 -- !result
-
--- Dirty-only queries may retain an empty MV branch: protect data correctness instead of marker absence.
 function: assert_equal_result("SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 where dt='2020-06-15' GROUP BY dt ORDER BY dt;", "SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 where dt='2020-06-15' GROUP BY dt ORDER BY dt;")
 -- result:
 None
@@ -1370,8 +1333,6 @@ SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt orde
 2020-07-22	3
 2020-07-25	4
 -- !result
-
--- The oracle reads only Hive; disabling ordinary rewrite alone would not disable transparent MV expansion.
 function: check_no_hit_materialized_view('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', "TABLE: test_mv1", "TABLE: test_mv10", "TABLE: test_mv12")
 -- result:
 None
@@ -1380,8 +1341,6 @@ function: assert_equal_result('SELECT /*+ SET_VAR(enable_materialized_view_rewri
 -- result:
 None
 -- !result
-
--- Check the complete result, including rows beyond the original LIMIT 3.
 SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;
 -- result:
 2020-06-15	6
@@ -1397,8 +1356,6 @@ SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv
 2020-07-22	3
 2020-07-25	4
 -- !result
-
--- Require the mixed-partition MV and Hive compensation path, without fixing an empty-branch pruning shape.
 function: print_hit_materialized_view('SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', 'test_mv1', 'UNION', 'TABLE: t2')
 -- result:
 True
@@ -1406,8 +1363,6 @@ True
 drop materialized view default_catalog.db_${uuid0}.test_mv1;
 -- result:
 -- !result
-
--- Scenario 4: derived date expression.
 CREATE MATERIALIZED VIEW test_mv1 
 PARTITION BY date_trunc('day', format_dt)
 REFRESH DEFERRED MANUAL AS 
@@ -1598,8 +1553,6 @@ INSERT INTO mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 VALUES (3, "2020-06-15");
 REFRESH EXTERNAL TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2;
 -- result:
 -- !result
-
--- Check the changed partition explicitly; a metadata/version collision must fail rather than be hidden by a sleep.
 function: check_mv_to_refresh_contains("test_mv1", "p20200615_20200616")
 -- result:
 True
@@ -1812,8 +1765,6 @@ SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt orde
 2020-07-22	3
 2020-07-25	4
 -- !result
-
--- The oracle reads only Hive; disabling ordinary rewrite alone would not disable transparent MV expansion.
 function: check_no_hit_materialized_view('SELECT /*+ SET_VAR(enable_materialized_view_rewrite=false) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', "TABLE: test_mv1", "TABLE: test_mv10", "TABLE: test_mv12")
 -- result:
 None
@@ -1822,8 +1773,6 @@ function: assert_equal_result('SELECT /*+ SET_VAR(enable_materialized_view_rewri
 -- result:
 None
 -- !result
-
--- Check the complete result, including rows beyond the original LIMIT 3.
 SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;
 -- result:
 2020-06-15	9
@@ -1839,41 +1788,15 @@ SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,sum(num) FROM mv
 2020-07-22	3
 2020-07-25	4
 -- !result
-
--- Require the mixed-partition MV and Hive compensation path, without fixing an empty-branch pruning shape.
 function: print_hit_materialized_view('SELECT dt,sum(num) FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 GROUP BY dt ORDER BY dt;', 'test_mv1', 'UNION', 'TABLE: t2')
 -- result:
 True
 -- !result
-drop materialized view default_catalog.db_${uuid0}.test_mv1;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
--- result:
--- !result
-drop database default_catalog.db_${uuid0} force;
--- result:
--- !result
-drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
--- result:
--- !result
-DROP CATALOG mv_hive_${uuid0};
--- result:
--- !result
-
--- Cleanup also handles failure before either database has been created, or after normal cleanup.
 CLEANUP {
-    SET CATALOG default_catalog;
-    CREATE DATABASE IF NOT EXISTS default_catalog.db_${uuid0};
-    DROP MATERIALIZED VIEW IF EXISTS default_catalog.db_${uuid0}.test_mv1;
-    DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
-    CREATE EXTERNAL CATALOG IF NOT EXISTS mv_hive_${uuid0} PROPERTIES ("type"="hive", "hive.catalog.type"="hive", "hive.metastore.uris"="${hive_metastore_uris}");
-    CREATE DATABASE IF NOT EXISTS mv_hive_${uuid0}.mv_hive_db_${uuid0};
-    DROP TABLE IF EXISTS mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 FORCE;
-    DROP TABLE IF EXISTS mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 FORCE;
-    DROP DATABASE IF EXISTS mv_hive_${uuid0}.mv_hive_db_${uuid0} FORCE;
-    DROP CATALOG IF EXISTS mv_hive_${uuid0};
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
 } END CLEANUP

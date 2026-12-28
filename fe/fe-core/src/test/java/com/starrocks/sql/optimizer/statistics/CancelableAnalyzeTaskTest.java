@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer.statistics;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.MetaNotFoundException;
@@ -35,12 +36,15 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -162,11 +166,13 @@ class CancelableAnalyzeTaskTest {
                 createInterruptibleTask(taskStarted), analyzeStatus);
 
         Thread taskThread = new Thread(task);
-        taskThread.start();
-        assertTrue(taskStarted.await(1, TimeUnit.SECONDS), "Task should start");
-
-        taskThread.interrupt();
-        taskThread.join(1000);
+        try (Cleanup ignored = releaseAndJoin(taskThread, taskThread::interrupt)) {
+            taskThread.start();
+            assertTrue(taskStarted.await(1, TimeUnit.SECONDS), "Task should start");
+            assertFalse(task.isDone(), "Task should be running before interruption");
+            taskThread.interrupt();
+            awaitExit(taskThread);
+        }
 
         assertAll("Interrupted execution",
                 () -> assertTrue(task.isDone(), "Task should be done"),
@@ -177,6 +183,7 @@ class CancelableAnalyzeTaskTest {
 
         ExecutionException exception = assertThrows(ExecutionException.class, () -> task.get());
         assertInstanceOf(RuntimeException.class, exception.getCause());
+        assertInstanceOf(InterruptedException.class, exception.getCause().getCause());
     }
 
     @Test
@@ -200,18 +207,12 @@ class CancelableAnalyzeTaskTest {
 
     @Test
     void shouldCancelTaskDuringExecutionWithInterrupt() throws Exception {
-        CountDownLatch taskStarted = new CountDownLatch(1);
-        CountDownLatch allowTaskToContinue = new CountDownLatch(1);
-        task = new CancelableAnalyzeTask(
-                createLongRunningTask(taskStarted, allowTaskToContinue), analyzeStatus);
-
-        Thread taskThread = new Thread(task);
-        taskThread.start();
-        assertTrue(taskStarted.await(1, TimeUnit.SECONDS), "Task should start");
-
-        boolean cancelled = task.cancel(true);
-        allowTaskToContinue.countDown();
-        taskThread.join(1000);
+        boolean cancelled;
+        try (BlockingTask worker = new BlockingTask()) {
+            worker.start();
+            cancelled = task.cancel(true);
+            worker.verifyCancellation(true);
+        }
 
         assertAll("Cancel during execution with interrupt",
                 () -> assertTrue(cancelled, "cancel() should return true"),
@@ -225,18 +226,12 @@ class CancelableAnalyzeTaskTest {
 
     @Test
     void shouldCancelTaskDuringExecutionWithoutInterrupt() throws Exception {
-        CountDownLatch taskStarted = new CountDownLatch(1);
-        CountDownLatch allowTaskToContinue = new CountDownLatch(1);
-        task = new CancelableAnalyzeTask(
-                createLongRunningTask(taskStarted, allowTaskToContinue), analyzeStatus);
-
-        Thread taskThread = new Thread(task);
-        taskThread.start();
-        assertTrue(taskStarted.await(1, TimeUnit.SECONDS), "Task should start");
-
-        boolean cancelled = task.cancel(false);
-        allowTaskToContinue.countDown();
-        taskThread.join(6000);
+        boolean cancelled;
+        try (BlockingTask worker = new BlockingTask()) {
+            worker.start();
+            cancelled = task.cancel(false);
+            worker.verifyCancellation(false);
+        }
 
         assertAll("Cancel during execution without interrupt",
                 () -> assertTrue(cancelled, "cancel() should return true"),
@@ -267,34 +262,31 @@ class CancelableAnalyzeTaskTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void shouldHandleConcurrentCancellationAttempts(boolean mayInterrupt) throws Exception {
-        CountDownLatch taskStarted = new CountDownLatch(1);
-        task = new CancelableAnalyzeTask(
-                createLongRunningTask(taskStarted, new CountDownLatch(1)), analyzeStatus);
-
-        Thread taskThread = new Thread(task);
-        taskThread.start();
-        assertTrue(taskStarted.await(1, TimeUnit.SECONDS), "Task should start");
-
         AtomicInteger successfulCancellations = new AtomicInteger(0);
-        Thread[] cancelThreads = new Thread[5];
-
-        for (int i = 0; i < cancelThreads.length; i++) {
-            cancelThreads[i] = new Thread(() -> {
-                if (task.cancel(mayInterrupt)) {
-                    successfulCancellations.incrementAndGet();
+        try (BlockingTask worker = new BlockingTask()) {
+            worker.start();
+            CyclicBarrier start = new CyclicBarrier(5);
+            List<FutureTask<Boolean>> attempts = Lists.newArrayList();
+            List<Thread> cancelThreads = Lists.newArrayList();
+            try (Cleanup ignored = () -> stopAttempts(attempts, cancelThreads)) {
+                for (int i = 0; i < start.getParties(); i++) {
+                    FutureTask<Boolean> attempt = new FutureTask<>(() -> {
+                        start.await(1, TimeUnit.SECONDS);
+                        return task.cancel(mayInterrupt);
+                    });
+                    attempts.add(attempt);
+                    Thread thread = new Thread(attempt);
+                    cancelThreads.add(thread);
+                    thread.start();
                 }
-            });
+                for (FutureTask<Boolean> attempt : attempts) {
+                    if (attempt.get(2, TimeUnit.SECONDS)) {
+                        successfulCancellations.incrementAndGet();
+                    }
+                }
+            }
+            worker.verifyCancellation(mayInterrupt);
         }
-
-        for (Thread thread : cancelThreads) {
-            thread.start();
-        }
-
-        for (Thread thread : cancelThreads) {
-            thread.join();
-        }
-
-        taskThread.join(1000);
 
         assertAll("Concurrent cancellation",
                 () -> assertTrue(task.isCancelled(), "Task should be cancelled"),
@@ -335,21 +327,14 @@ class CancelableAnalyzeTaskTest {
     @Test
     @Timeout(5)
     void shouldTimeoutWhenGettingLongRunningTaskResult() throws Exception {
-        CountDownLatch neverComplete = new CountDownLatch(1);
-        task = new CancelableAnalyzeTask(
-                createLongRunningTask(null, neverComplete), analyzeStatus);
-
-        Thread taskThread = new Thread(task);
-        taskThread.start();
-
-        try {
+        try (BlockingTask worker = new BlockingTask()) {
+            worker.start();
             assertThrows(TimeoutException.class,
                     () -> task.get(100, TimeUnit.MILLISECONDS),
                     "get() should timeout");
-        } finally {
-            task.cancel(true);
-            taskThread.interrupt();
-            taskThread.join(1000);
+            assertFalse(task.isDone(), "Timeout should leave the task running");
+            assertTrue(task.cancel(true));
+            worker.verifyCancellation(true);
         }
     }
 
@@ -378,19 +363,17 @@ class CancelableAnalyzeTaskTest {
 
     @Test
     void shouldUpdateAnalyzeStatusProgressDuringExecution() throws Exception {
-        CountDownLatch taskStarted = new CountDownLatch(1);
+        CountDownLatch progressUpdated = new CountDownLatch(1);
         CountDownLatch allowTaskToContinue = new CountDownLatch(1);
 
         Runnable progressTask = () -> {
             taskExecuted.set(true);
-            taskStarted.countDown();
             try {
                 analyzeStatus.setProgress(25);
-                Thread.sleep(100);
-                analyzeStatus.setProgress(50);
-                Thread.sleep(100);
-                analyzeStatus.setProgress(75);
+                progressUpdated.countDown();
                 allowTaskToContinue.await();
+                analyzeStatus.setProgress(50);
+                analyzeStatus.setProgress(75);
                 analyzeStatus.setProgress(100);
                 // Simulate StatisticsExecutor setting status to FINISH
                 analyzeStatus.setStatus(StatsConstants.ScheduleStatus.FINISH);
@@ -403,14 +386,14 @@ class CancelableAnalyzeTaskTest {
         task = new CancelableAnalyzeTask(progressTask, analyzeStatus);
 
         Thread taskThread = new Thread(task);
-        taskThread.start();
-        assertTrue(taskStarted.await(1, TimeUnit.SECONDS), "Task should start");
-
-        Thread.sleep(50);
-        assertTrue(analyzeStatus.getProgress() >= 25, "Progress should be updated");
-
-        allowTaskToContinue.countDown();
-        taskThread.join(1000);
+        try (Cleanup ignored = releaseAndJoin(taskThread, allowTaskToContinue::countDown)) {
+            taskThread.start();
+            assertTrue(progressUpdated.await(1, TimeUnit.SECONDS), "Task should start and report progress");
+            assertTrue(taskExecuted.get(), "Task should have started");
+            assertFalse(task.isDone(), "Task should still be reporting progress");
+            assertTrue(analyzeStatus.getProgress() >= 25, "Progress should be updated");
+            assertEquals(25, analyzeStatus.getProgress(), "Task should wait at the first update");
+        }
 
         assertAll("Progress tracking",
                 () -> assertTrue(task.isDone(), "Task should be done"),
@@ -480,34 +463,99 @@ class CancelableAnalyzeTaskTest {
         return () -> {
             taskExecuted.set(true);
             executionCount.incrementAndGet();
-            try {
-                Thread.sleep(50);
-                // Simulate StatisticsExecutor setting status to FINISH
-                analyzeStatus.setStatus(StatsConstants.ScheduleStatus.FINISH);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException("Task interrupted", e);
-            }
+            // Simulate StatisticsExecutor setting status to FINISH
+            analyzeStatus.setStatus(StatsConstants.ScheduleStatus.FINISH);
         };
     }
 
-    private Runnable createLongRunningTask(CountDownLatch startLatch, CountDownLatch endLatch) {
-        return () -> {
+    private class BlockingTask implements Runnable, AutoCloseable {
+        private final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final Thread thread;
+        private boolean interrupted;
+        private boolean returnedNormally;
+
+        private BlockingTask() {
+            task = new CancelableAnalyzeTask(this, analyzeStatus);
+            thread = new Thread(task);
+        }
+
+        private void start() throws InterruptedException {
+            thread.start();
+            assertTrue(started.await(1, TimeUnit.SECONDS), "Task should start");
+            assertFalse(task.isDone(), "Blocked task should not be done");
+            assertFalse(task.isCancelled(), "Task should not be cancelled yet");
+        }
+
+        @Override
+        public void run() {
             taskExecuted.set(true);
             executionCount.incrementAndGet();
-            if (startLatch != null) {
-                startLatch.countDown();
-            }
+            started.countDown();
             try {
-                if (endLatch != null) {
-                    endLatch.await();
-                }
-                Thread.sleep(5000);
+                release.await();
+                returnedNormally = !Thread.currentThread().isInterrupted();
             } catch (InterruptedException e) {
+                interrupted = true;
                 Thread.currentThread().interrupt();
                 throw new RuntimeException("Task interrupted", e);
             }
+        }
+
+        private void verifyCancellation(boolean mayInterrupt) throws InterruptedException {
+            // cancel publishes completion independently of the original task's exit.
+            assertTrue(task.isDone());
+            assertTrue(task.isCancelled());
+            assertThrows(CancellationException.class, () -> task.get(100, TimeUnit.MILLISECONDS));
+            if (!mayInterrupt) {
+                assertEquals(StatsConstants.ScheduleStatus.FAILED, analyzeStatus.getStatus());
+                assertTrue(thread.isAlive(), "Task should still be running until released");
+                release.countDown();
+            }
+            // For cancel(true), only the production interrupt can unblock the task before close().
+            awaitExit(thread);
+            assertEquals(mayInterrupt, interrupted, "Unexpected interrupt outcome");
+            assertEquals(!mayInterrupt, returnedNormally, "Unexpected task return");
+            assertEquals(StatsConstants.ScheduleStatus.FAILED, analyzeStatus.getStatus());
+        }
+
+        @Override
+        public void close() throws InterruptedException {
+            release.countDown();
+            awaitExit(thread);
+        }
+    }
+
+    // Use try-with-resources so a cleanup failure cannot replace the original test failure.
+    private interface Cleanup extends AutoCloseable {
+        @Override
+        void close() throws InterruptedException;
+    }
+
+    private static Cleanup releaseAndJoin(Thread thread, Runnable release) {
+        return () -> {
+            if (thread.isAlive()) {
+                release.run();
+            }
+            awaitExit(thread);
         };
+    }
+
+    private static void stopAttempts(List<FutureTask<Boolean>> attempts, List<Thread> cancelThreads) {
+        for (FutureTask<Boolean> attempt : attempts) {
+            if (!attempt.isDone()) {
+                attempt.cancel(true);
+            }
+        }
+        assertAll("Cancellation threads should exit", cancelThreads.stream().map(t -> () -> awaitExit(t)));
+    }
+
+    private static void awaitExit(Thread thread) throws InterruptedException {
+        Uninterruptibles.joinUninterruptibly(thread, 1, TimeUnit.SECONDS);
+        assertFalse(thread.isAlive(), () -> thread.getName() + " should have exited");
+        if (Thread.interrupted()) {
+            throw new InterruptedException("Interrupted while joining " + thread.getName());
+        }
     }
 
     private Runnable createInterruptibleTask(CountDownLatch startLatch) {
@@ -545,20 +593,28 @@ class CancelableAnalyzeTaskTest {
 
     private void executeTaskInThread() throws InterruptedException {
         ExecutorService executor = Executors.newSingleThreadExecutor();
-        try {
+        try (Cleanup ignored = () -> shutdownExecutor(executor)) {
             Future<?> future = executor.submit(task);
             try {
                 future.get(1, TimeUnit.SECONDS);
             } catch (TimeoutException e) {
                 future.cancel(true);
-                throw new InterruptedException("Task execution timed out");
+                throw new AssertionError("Task execution timed out", e);
             } catch (ExecutionException e) {
+                throw new AssertionError("Unexpected failure in CancelableAnalyzeTask.run()", e);
             }
-        } finally {
-            executor.shutdown();
-            if (!executor.awaitTermination(1, TimeUnit.SECONDS)) {
-                executor.shutdownNow();
-            }
+        }
+    }
+
+    private static void shutdownExecutor(ExecutorService executor) throws InterruptedException {
+        executor.shutdown();
+        if (!Uninterruptibles.awaitTerminationUninterruptibly(executor, 1, TimeUnit.SECONDS)) {
+            executor.shutdownNow();
+            assertTrue(Uninterruptibles.awaitTerminationUninterruptibly(executor, 1, TimeUnit.SECONDS),
+                    "Task executor should terminate");
+        }
+        if (Thread.interrupted()) {
+            throw new InterruptedException("Interrupted while shutting down the task executor");
         }
     }
 }

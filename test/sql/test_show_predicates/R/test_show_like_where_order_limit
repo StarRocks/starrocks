@@ -1,0 +1,54 @@
+-- name: test_show_like_where_order_limit
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_a (k INT, c1 INT, c2 INT, c3 INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE t_c (k INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE t_b (k INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+SHOW TABLES LIKE 't_%' WHERE Tables_in_db_${uuid0} = 't_a';
+-- result:
+t_a
+-- !result
+SHOW TABLES LIKE 'x%' WHERE Tables_in_db_${uuid0} = 't_a';
+-- result:
+-- !result
+SHOW COLUMNS FROM t_a LIKE 'zz' WHERE Field = 'k';
+-- result:
+-- !result
+SHOW COLUMNS FROM t_a LIKE 'K' WHERE `Null` = 'YES';
+-- result:
+k	int	YES	DUP	None	
+-- !result
+function: print_query_columns("SHOW VARIABLES LIKE 'sql_mode' WHERE Value IS NOT NULL", "Variable_name")
+-- result:
+sql_mode
+-- !result
+function: print_query_columns("SHOW VARIABLES LIKE 'sql_mode' WHERE Value IS NULL", "Variable_name")
+-- result:
+
+-- !result
+SHOW TABLES WHERE Tables_in_db_${uuid0} LIKE 't_%' ORDER BY Tables_in_db_${uuid0} DESC LIMIT 1;
+-- result:
+t_c
+-- !result
+SHOW TABLES WHERE Tables_in_db_${uuid0} LIKE 't_%' ORDER BY Tables_in_db_${uuid0} LIMIT 1, 1;
+-- result:
+t_b
+-- !result
+SHOW COLUMNS FROM t_a WHERE Field LIKE 'c%' ORDER BY Field DESC LIMIT 2;
+-- result:
+c3	int	YES		None	
+c2	int	YES		None	
+-- !result
+drop database db_${uuid0};
+-- result:
+-- !result

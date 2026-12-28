@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -22,8 +23,10 @@
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk.h"
+#include "column/chunk_factory.h"
 #include "column/fixed_length_column.h"
 #include "common/config_exec_fwd.h"
+#include "common/config_lake_fwd.h"
 #include "common/config_storage_fwd.h"
 #include "common/object_pool.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
@@ -360,29 +363,31 @@ public:
         c1->set_is_nullable(false);
         ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
 
-        // One rowset with one real segment, so get_iterator() actually loads a footer and reads.
+        // A split tablet may retain non-contiguous segment IDs. Each segment has a distinct key.
         auto tablet_schema = TabletSchema::create(*schema);
         auto chunk_schema = std::make_shared<starrocks::Schema>(ChunkHelper::convert_schema(tablet_schema));
-        std::vector<int> keys{1, 2, 3, 4, 5};
-        std::vector<int> values{10, 20, 30, 40, 50};
-        auto key_column = Int32Column::create();
-        auto value_column = Int32Column::create();
-        key_column->append_numbers(keys.data(), keys.size() * sizeof(int));
-        value_column->append_numbers(values.data(), values.size() * sizeof(int));
-        Chunk chunk({std::move(key_column), std::move(value_column)}, chunk_schema);
-
         ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(_tablet_id));
         ASSIGN_OR_ABORT(auto writer, tablet.new_writer(lake::kHorizontal, next_id()));
         ASSERT_OK(writer->open());
-        ASSERT_OK(writer->write(chunk));
+        for (int key : {1, 2, 3}) {
+            auto key_column = Int32Column::create();
+            auto value_column = Int32Column::create();
+            key_column->append(key);
+            value_column->append(key * 10);
+            Chunk chunk({std::move(key_column), std::move(value_column)}, chunk_schema);
+            ASSERT_OK(writer->write(chunk));
+            ASSERT_OK(writer->flush());
+        }
         ASSERT_OK(writer->finish());
-        ASSERT_EQ(1, static_cast<int>(writer->segments().size()));
+        ASSERT_EQ(3, writer->segments().size());
         auto* rowset = metadata.add_rowsets();
         rowset->set_overlapped(false);
         rowset->set_id(kRowsetId);
-        rowset->set_num_rows(static_cast<int64_t>(keys.size()));
-        for (const auto& file : writer->segments()) {
-            rowset->add_segment_metas()->set_filename(file.path);
+        rowset->set_num_rows(3);
+        for (int i = 0; i < 3; ++i) {
+            auto* segment = rowset->add_segment_metas();
+            segment->set_filename(writer->segments()[i].path);
+            segment->set_segment_idx(2 * i);
         }
         writer->close();
 
@@ -397,13 +402,16 @@ public:
 
 protected:
     struct ObservedOptions {
+        Status status;
         bool seen = false;
         bool use_page_cache = false;
         LakeIOOptions lake_io_opts;
+        int footer_reads = 0;
+        int32_t key = 0;
     };
 
-    // Drive the lookup adaptor over the single captured segment and report the read options it built.
-    ObservedOptions run_lookup(const LakeScanCacheOptions& cache_options, bool query_use_page_cache) {
+    ObservedOptions run_lookup(const LakeScanCacheOptions& cache_options, bool query_use_page_cache,
+                               uint32_t segment_idx = 0, lake::RowsetPtr rowset = nullptr) {
         // starrocks_test shares one process: pin the global so a sibling test cannot flip the expectation.
         const bool saved_disable_page_cache = config::disable_storage_page_cache;
         config::disable_storage_page_cache = false;
@@ -420,6 +428,9 @@ protected:
             rowsets.emplace_back(rs);
         }
         CHECK_EQ(1, static_cast<int>(rowsets.size()));
+        if (rowset != nullptr) {
+            rowsets[0] = std::move(rowset);
+        }
         ctx.capture_rowsets(static_cast<int32_t>(_tablet_id), kVersion, rowsets, cache_options);
 
         TQueryOptions query_options;
@@ -442,6 +453,7 @@ protected:
         CHECK_OK(adaptor->init_read_columns(slots));
 
         ObservedOptions observed;
+        std::atomic<int> footer_reads{0};
         SyncPoint::GetInstance()->EnableProcessing();
         DeferOp sync_point_guard([]() {
             SyncPoint::GetInstance()->ClearAllCallBacks();
@@ -454,12 +466,25 @@ protected:
             observed.lake_io_opts = seg_options->lake_io_opts;
         });
 
+        SyncPoint::GetInstance()->SetCallBack("Segment::_open:footer_file_options", [&](void*) { ++footer_reads; });
+
         SparseRange<rowid_t> row_id_range;
         row_id_range.add(Range<rowid_t>(0, 1));
-        // rssid == rowset id + segment_idx; the single segment has segment_idx 0.
-        auto iter_or = adaptor->get_iterator(kRowsetId, std::move(row_id_range));
-        CHECK(iter_or.ok()) << iter_or.status();
+        auto iter_or = adaptor->get_iterator(kRowsetId + segment_idx, std::move(row_id_range));
+        if (!iter_or.ok()) {
+            observed.status = iter_or.status();
+            return observed;
+        }
         CHECK(iter_or.value() != nullptr);
+        auto chunk = ChunkFactory::new_chunk(iter_or.value()->output_schema(), 1);
+        observed.status = iter_or.value()->get_next(chunk.get());
+        if (observed.status.ok()) {
+            EXPECT_EQ(1, chunk->num_rows());
+            if (chunk->num_rows() == 1) {
+                observed.key = chunk->get_column_by_index(0)->get(0).get_int32();
+            }
+        }
+        observed.footer_reads = footer_reads.load();
         iter_or.value()->close();
         return observed;
     }
@@ -474,11 +499,48 @@ protected:
     int64_t _tablet_id = 0;
 };
 
+TEST_F(LakeScanTabletAdaptorCacheTest, OpensOnlyTheTargetSegment) {
+    // Segment IDs are {0, 2, 4}. ID 2 is at position 1. Disable cache fills so a second
+    // open of the same segment during iterator construction also counts as a footer read.
+    auto observed = run_lookup(
+            {.use_page_cache = false, .fill_data_cache = false, .fill_metadata_cache = false, .skip_disk_cache = true},
+            /*query_use_page_cache=*/false, /*segment_idx=*/2);
+    ASSERT_OK(observed.status);
+    EXPECT_EQ(2, observed.key);
+    EXPECT_EQ(1, observed.footer_reads);
+}
+
+TEST_F(LakeScanTabletAdaptorCacheTest, MissingTargetFailsEvenWhenScansIgnoreLostSegments) {
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_id, kVersion));
+    const auto& file = metadata->rowsets(0).segment_metas(1).filename();
+    ASSERT_OK(fs::delete_file(_tablet_mgr->segment_location(_tablet_id, file)));
+    const bool saved = config::experimental_lake_ignore_lost_segment;
+    DeferOp restore([&]() { config::experimental_lake_ignore_lost_segment = saved; });
+
+    config::experimental_lake_ignore_lost_segment = false;
+    EXPECT_TRUE(run_lookup({}, false, 2).status.is_not_found());
+    config::experimental_lake_ignore_lost_segment = true;
+    auto observed = run_lookup({}, false, 2);
+    EXPECT_TRUE(observed.status.is_internal_error());
+    EXPECT_NE(std::string::npos, observed.status.to_string().find("null segment"));
+}
+
+TEST_F(LakeScanTabletAdaptorCacheTest, SegmentRangeKeepsRegularRowsetRead) {
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_id, kVersion));
+    auto range = std::make_shared<lake::Rowset>(_tablet_mgr, metadata, 0, /*segment_start=*/0, /*segment_end=*/2);
+    ASSERT_FALSE(range->can_hold_segments());
+    auto observed = run_lookup({}, false, /*segment_idx=*/2, range);
+    ASSERT_OK(observed.status);
+    EXPECT_EQ(2, observed.key);
+    EXPECT_GT(observed.footer_reads, 1);
+}
+
 // A permissive scan range: everything the scan enabled must reach the lookup's reads.
 TEST_F(LakeScanTabletAdaptorCacheTest, PermissivePolicyIsHonored) {
     auto observed = run_lookup(
             {.use_page_cache = true, .fill_data_cache = true, .fill_metadata_cache = true, .skip_disk_cache = false},
             /*query_use_page_cache=*/true);
+    ASSERT_OK(observed.status);
     ASSERT_TRUE(observed.seen);
     EXPECT_TRUE(observed.use_page_cache);
     EXPECT_TRUE(observed.lake_io_opts.fill_data_cache);
@@ -493,6 +555,7 @@ TEST_F(LakeScanTabletAdaptorCacheTest, RestrictiveScanRangePolicyIsHonored) {
     auto observed = run_lookup(
             {.use_page_cache = false, .fill_data_cache = false, .fill_metadata_cache = false, .skip_disk_cache = true},
             /*query_use_page_cache=*/true);
+    ASSERT_OK(observed.status);
     ASSERT_TRUE(observed.seen);
     EXPECT_FALSE(observed.use_page_cache);
     EXPECT_FALSE(observed.lake_io_opts.fill_data_cache);
@@ -506,6 +569,7 @@ TEST_F(LakeScanTabletAdaptorCacheTest, QueryLevelPageCacheOffWins) {
     auto observed = run_lookup(
             {.use_page_cache = true, .fill_data_cache = true, .fill_metadata_cache = true, .skip_disk_cache = false},
             /*query_use_page_cache=*/false);
+    ASSERT_OK(observed.status);
     ASSERT_TRUE(observed.seen);
     EXPECT_FALSE(observed.use_page_cache);
     EXPECT_TRUE(observed.lake_io_opts.fill_data_cache);

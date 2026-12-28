@@ -2003,7 +2003,7 @@ privilegeType
     | ALTER | APPLY | BLACKLIST
     | CREATE (
         DATABASE| TABLE| VIEW| FUNCTION| GLOBAL FUNCTION| MATERIALIZED VIEW|
-        RESOURCE| RESOURCE GROUP| EXTERNAL CATALOG | STORAGE VOLUME | WAREHOUSE | CNGROUP | PIPE )
+        RESOURCE| RESOURCE GROUP| EXTERNAL CATALOG | STORAGE VOLUME | WAREHOUSE | CNGROUP | PIPE | AI PROVIDER )
     | DELETE | DROP | EXPORT | FILE | IMPERSONATE | INSERT | GRANT | NODE | OPERATE | SECURITY
     | PLUGIN | REPOSITORY| REFRESH | SELECT | UPDATE | USAGE
     ;
@@ -2561,6 +2561,7 @@ limitElement
 querySpecification
     : SELECT setQuantifier? selectItem (',' selectItem)*
       fromClause
+      arrayJoinClause?
       ((WHERE where=expression)? (GROUP BY (groupByAll=ALL | groupingElement))? (HAVING having=expression)?
        (QUALIFY qualifyFunction=selectItem comparisonOperator limit=INTEGER_VALUE)?)
     ;
@@ -2568,6 +2569,18 @@ querySpecification
 fromClause
     : (FROM relations pivotClause?)?                                                    #from
     | FROM DUAL                                                                         #dual
+    ;
+
+arrayJoinClause
+    : (LEFT? ARRAY) JOIN arrayJoinList
+    ;
+
+arrayJoinList
+    : arrayJoinExpr (',' arrayJoinExpr)*
+    ;
+
+arrayJoinExpr
+    :expression (AS? identifier)?
     ;
 
 groupingElement

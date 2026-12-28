@@ -38,8 +38,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <string_view>
 #include <utility>
 
 #include "base/bit/rle_encoding.h"
@@ -234,6 +236,15 @@ static const std::pair<const GeoTypeDescriptor*, int16_t> kGeoStorageCases[] = {
         {&kCustomGeometryStorageDescriptor, 0}, {&kCustomGeometryStorageDescriptor, 1},
 };
 
+#if GTEST_HAS_DEATH_TEST && !defined(NDEBUG)
+// Check the common rejection predicate for every descriptor. Each threadsafe death test also starts
+// a new BE process, so exercise each public read entry point once unless the full matrix is requested.
+static bool run_all_geo_death_tests() {
+    const char* all = std::getenv("STARROCKS_GEO_FULL_DEATH_TESTS");
+    return all != nullptr && std::string_view(all) == "1";
+}
+#endif
+
 TEST_F(SegmentReaderWriterTest, nullable_geo_plain_v2_scan_and_rowids) {
     constexpr size_t kPageTarget = 4096;
     // ISO WKB LINESTRING EMPTY and a linestring larger than the page target, both little-endian.
@@ -381,7 +392,13 @@ TEST_F(SegmentReaderWriterTest, nullable_geo_plain_v2_scan_and_rowids) {
         auto bare_dst = GeoColumn::create(GeoColumnDescriptor{descriptor});
         ASSERT_OK(col->seek_to_first());
         size_t bare_count = 1;
-        EXPECT_DEATH((void)col->next_batch(&bare_count, bare_dst.get()), "GEO read destination descriptor mismatch");
+        const auto* scalar = down_cast<ScalarColumnIterator*>(col.get());
+        EXPECT_FALSE(scalar->_geo_destination_matches(bare_dst.get()));
+        const bool representative = test_descriptor == &kGeographyStorageDescriptor && null_encoding == 0;
+        if (representative || run_all_geo_death_tests()) {
+            EXPECT_DEATH((void)col->next_batch(&bare_count, bare_dst.get()),
+                         "GEO read destination descriptor mismatch");
+        }
         auto wrong_crs = descriptor;
         wrong_crs.crs += "-other";
         auto wrong_srid = descriptor;
@@ -391,11 +408,19 @@ TEST_F(SegmentReaderWriterTest, nullable_geo_plain_v2_scan_and_rowids) {
                     NullableColumn::create(GeoColumn::create(GeoColumnDescriptor{wrong}), NullColumn::create());
             ASSERT_OK(col->seek_to_first());
             size_t count = 2;
-            EXPECT_DEATH((void)col->next_batch(SparseRange<>(0, 2), wrong_dst.get()),
-                         "GEO read destination descriptor mismatch");
-            EXPECT_DEATH((void)col->next_batch(&count, wrong_dst.get()), "GEO read destination descriptor mismatch");
-            EXPECT_DEATH((void)col->fetch_values_by_rowid(rowids, std::size(rowids), wrong_dst.get()),
-                         "GEO read destination descriptor mismatch");
+            EXPECT_FALSE(scalar->_geo_destination_matches(wrong_dst.get()));
+            if ((representative && wrong.crs != descriptor.crs) || run_all_geo_death_tests()) {
+                EXPECT_DEATH((void)col->next_batch(SparseRange<>(0, 2), wrong_dst.get()),
+                             "GEO read destination descriptor mismatch");
+            }
+            if (run_all_geo_death_tests()) {
+                EXPECT_DEATH((void)col->next_batch(&count, wrong_dst.get()),
+                             "GEO read destination descriptor mismatch");
+            }
+            if ((representative && wrong.srid != descriptor.srid) || run_all_geo_death_tests()) {
+                EXPECT_DEATH((void)col->fetch_values_by_rowid(rowids, std::size(rowids), wrong_dst.get()),
+                             "GEO read destination descriptor mismatch");
+            }
         }
 #endif
     }
@@ -522,7 +547,10 @@ TEST_F(SegmentReaderWriterTest, non_nullable_geo_plain_v2_scan_and_rowids) {
         count = 1;
         for (auto* dst : {static_cast<Column*>(wrong_crs_dst.get()), static_cast<Column*>(wrong_srid_dst.get()),
                           static_cast<Column*>(binary_dst.get()), static_cast<Column*>(constant_dst.get())}) {
-            EXPECT_DEATH((void)col->next_batch(&count, dst), "GEO read destination descriptor mismatch");
+            EXPECT_FALSE(down_cast<ScalarColumnIterator*>(col.get())->_geo_destination_matches(dst));
+            if ((descriptor == kGeographyStorageDescriptor && dst == constant_dst.get()) || run_all_geo_death_tests()) {
+                EXPECT_DEATH((void)col->next_batch(&count, dst), "GEO read destination descriptor mismatch");
+            }
         }
 #endif
     }

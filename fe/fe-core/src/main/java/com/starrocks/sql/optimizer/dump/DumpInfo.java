@@ -59,6 +59,9 @@ public interface DumpInfo {
                                             List<String> partitionNames) {
     }
 
+    default void addExternalScanStatistics(Table table, ExternalScanStatsRecord record) {
+    }
+
     default void addTableGlobalDict(Table table, String column, ColumnDict columnDict) {
     }
 

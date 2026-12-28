@@ -219,7 +219,7 @@ public class AggregateMetaTest extends PlanTestBase {
     }
 
     @Test
-    public void testDisableCountMetaFastPathForRangeDistributionTable() throws Exception {
+    public void testCountOnRangeDistributionTableUsesMetaScan() throws Exception {
         new MockUp<MaterializedIndex>() {
             @Mock
             public long getRowCount() {
@@ -243,7 +243,7 @@ public class AggregateMetaTest extends PlanTestBase {
         connectContext.getSessionVariable().setEnableRangeDistribution(true);
         try {
             String createTableSql = "CREATE TABLE `t_range_dist_dup` (\n" +
-                    "  `k1` int NULL COMMENT \"\",\n" +
+                    "  `k1` int NOT NULL COMMENT \"\",\n" +
                     "  `v1` int NULL\n" +
                     ") ENGINE=OLAP\n" +
                     "DUPLICATE KEY(`k1`)\n" +
@@ -254,16 +254,18 @@ public class AggregateMetaTest extends PlanTestBase {
                 OlapTable table = getOlapTable((String) tbl);
                 Assertions.assertTrue(table.isRangeDistribution(), "Expect range distribution table: " + tbl);
 
-                String plan = getFragmentPlan("SELECT COUNT(*) FROM " + tbl);
-                assertContains(plan, "OlapScanNode", "TABLE: " + tbl);
-                assertNotContains(plan, "MetaScan");
-                assertNotContains(plan, "constant exprs");
+                // The tablet row counts are estimates after a split, so the count is never folded from them.
+                for (String count : List.of("COUNT(*)", "COUNT(1)", "COUNT(k1)")) {
+                    String plan = getFragmentPlan("SELECT " + count + " FROM " + tbl);
+                    assertContains(plan, "MetaScan", "rows_k1");
+                    assertNotContains(plan, "OlapScanNode", "constant exprs");
+                }
 
-                // COUNT(1) has the same semantics as COUNT(*) and may share the same fast path
-                plan = getFragmentPlan("SELECT COUNT(1) FROM " + tbl);
+                // The min and max of a shared segment can come from another tablet.
+                String plan = getFragmentPlan("SELECT MIN(k1) FROM " + tbl + " TABLET (" + firstTabletId(table) + ")");
                 assertContains(plan, "OlapScanNode", "TABLE: " + tbl);
                 assertNotContains(plan, "MetaScan");
-                assertNotContains(plan, "constant exprs");
+                assertContains(getFragmentPlan("SELECT MIN(k1) FROM " + tbl), "MetaScan");
             });
         } finally {
             connectContext.getSessionVariable().setEnableRangeDistribution(oldEnableRangeDistribution);
@@ -324,6 +326,35 @@ public class AggregateMetaTest extends PlanTestBase {
             if (created) {
                 starRocksAssert.dropTable("t_rb1437_part");
             }
+            connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(oldRewrite);
+        }
+    }
+
+    @Test
+    public void testCountPartitionClauseSkipsPrunedPartition() throws Exception {
+        boolean oldRewrite = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
+        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
+        // A predicate on the partition column is only removed when that column is not a distribution column.
+        starRocksAssert.withTable("CREATE TABLE t_count_pruned (k1 date NOT NULL, v int NOT NULL)\n" +
+                "DUPLICATE KEY(k1)\n" +
+                "PARTITION BY RANGE(k1) (\n" +
+                "  PARTITION p1 VALUES LESS THAN (\"2020-07-01\"),\n" +
+                "  PARTITION p2 VALUES LESS THAN (\"2020-08-01\"),\n" +
+                "  PARTITION p3 VALUES LESS THAN (\"2020-09-01\")\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(v) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        try {
+            OlapTable table = (OlapTable) starRocksAssert.getTable("test", "t_count_pruned");
+            for (Partition partition : table.getPartitions()) {
+                UtFrameUtils.setPartitionVersion(partition, 2);
+            }
+            // The predicate prunes p1 and covers the whole of p2.
+            String plan = getFragmentPlan("SELECT COUNT(*) FROM t_count_pruned PARTITION (p1, p2) " +
+                    "WHERE k1 >= '2020-07-01' AND k1 < '2020-08-01'");
+            assertContains(plan, "MetaScan", "Partitions: [p2]\n");
+        } finally {
+            starRocksAssert.dropTable("t_count_pruned");
             connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(oldRewrite);
         }
     }

@@ -402,6 +402,8 @@ public final class MetricRepo {
     // cleaned, and one for each database whose cleanup round was aborted. Every FE cleans its own copy of the
     // transactions and reports its own failures, so this is not a leader-aware metric.
     public static LongCounterMetric COUNTER_TXN_CLEANUP_FAILED;
+    // Number of old load jobs that LoadMgr could not remove. Like the one above, every FE reports its own failures.
+    public static LongCounterMetric COUNTER_LOAD_CLEANUP_FAILED;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ROWS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_RECEIVED_BYTES;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ERROR_ROWS;
@@ -1196,6 +1198,10 @@ public final class MetricRepo {
                 "total number of failures while cleaning up historical objects");
         COUNTER_TXN_CLEANUP_FAILED.addLabel(new MetricLabel("module", "txn"));
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TXN_CLEANUP_FAILED);
+        COUNTER_LOAD_CLEANUP_FAILED = new LongCounterMetric("cleanup_failed_total", MetricUnit.OPERATIONS,
+                "total number of failures while cleaning up historical objects");
+        COUNTER_LOAD_CLEANUP_FAILED.addLabel(new MetricLabel("module", "load"));
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_LOAD_CLEANUP_FAILED);
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_PUBLISH_VERSION_DAEMON_LOOP);
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_LAKE_PUBLISH_BATCH_RETRY);
         COUNTER_ROUTINE_LOAD_ROWS =

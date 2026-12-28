@@ -137,6 +137,7 @@ uint64_t CompressionStreamBase::flush() {
 }
 
 void CompressionStreamBase::suppress() {
+    // A suppressed PRESENT stream is reused by the next stripe.
     outputBuffer = nullptr;
     bufferSize = outputPosition = outputSize = 0;
     BufferedOutputStream::suppress();

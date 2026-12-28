@@ -98,7 +98,7 @@ public class ExternalHistogramStatisticsCollectJobTest extends HistogramStatisti
     }
 
     @Test
-    public void testWeightedSampleIsIcebergOnly() {
+    public void testWeightedSampleNeedsTheTableToSupportIt() {
         Table table = Mockito.mock(Table.class);
         Mockito.when(table.isIcebergTable()).thenReturn(false);
         ExternalHistogramStatisticsCollectJob job = new ExternalHistogramStatisticsCollectJob("hive0",
@@ -123,6 +123,7 @@ public class ExternalHistogramStatisticsCollectJobTest extends HistogramStatisti
     private static ExternalHistogramTraits deltaTraits() {
         Table table = Mockito.mock(Table.class);
         Mockito.when(table.isDeltalakeTable()).thenReturn(true);
+        Mockito.when(table.capsStatisticsScans()).thenReturn(true);
         Mockito.when(table.getName()).thenReturn("t1");
         Mockito.when(table.getUUID()).thenReturn("delta0.db1.t1");
         ExternalHistogramStatisticsCollectJob job = new ExternalHistogramStatisticsCollectJob("delta0",
@@ -142,6 +143,8 @@ public class ExternalHistogramStatisticsCollectJobTest extends HistogramStatisti
     private static ExternalHistogramStatisticsCollectJob icebergJob(Map<String, String> properties) {
         Table table = Mockito.mock(Table.class);
         Mockito.when(table.isIcebergTable()).thenReturn(true);
+        Mockito.when(table.capsStatisticsScans()).thenReturn(true);
+        Mockito.when(table.supportsWeightedStatisticsSample()).thenReturn(true);
         Mockito.when(table.getName()).thenReturn("t1");
         Mockito.when(table.getUUID()).thenReturn("iceberg0.db1.t1");
         return new ExternalHistogramStatisticsCollectJob("iceberg0",

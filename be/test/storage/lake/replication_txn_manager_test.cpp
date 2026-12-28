@@ -14,6 +14,8 @@
 
 #include "storage/lake/replication_txn_manager.h"
 
+#include <butil/file_util.h>
+#include <butil/files/file_path.h>
 #include <fmt/format.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -21,6 +23,7 @@
 #include <chrono>
 #include <fstream>
 #include <functional>
+#include <set>
 #include <thread>
 
 #include "base/path/filesystem_util.h"
@@ -53,6 +56,7 @@
 #include "storage/rowset/rowset_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/rowset/segment.h"
+#include "storage/snapshot_manager.h"
 #include "storage/tablet_manager.h"
 #include "storage/tablet_schema.h"
 #include "testutil/exprs_test_helper.h"
@@ -64,13 +68,13 @@ class LakeReplicationTxnManagerTest : public testing::TestWithParam<TKeysType::t
 public:
     LakeReplicationTxnManagerTest() : _test_dir(){};
 
-    ~LakeReplicationTxnManagerTest() override = default;
+    ~LakeReplicationTxnManagerTest() override { config::enable_transparent_data_encryption = _encryption_enabled; }
 
     void SetUp() override {
         config::enable_transparent_data_encryption = false;
-        std::vector<starrocks::StorePath> paths;
-        CHECK_OK(starrocks::parse_conf_store_paths(starrocks::config::storage_root_path, &paths));
-        _test_dir = paths[0].path + "/lake";
+        butil::FilePath dir;
+        ASSERT_TRUE(butil::CreateNewTempDirectory("lake_replication_", &dir));
+        _test_dir = dir.value();
         _location_provider = std::make_shared<lake::FixedLocationProvider>(_test_dir);
         CHECK_OK(FileSystem::Default()->create_dir_recursive(_location_provider->metadata_root_location(1)));
         CHECK_OK(FileSystem::Default()->create_dir_recursive(_location_provider->txn_log_root_location(1)));
@@ -84,6 +88,7 @@ public:
 
         ASSERT_TRUE(_tablet_manager->create_tablet(get_create_tablet_req(_tablet_id, _version, _schema_hash)).ok());
 
+        ASSERT_EQ(nullptr, StorageEngine::instance()->tablet_manager()->get_tablet(_src_tablet_id, false));
         if (GetParam() != TKeysType::type::PRIMARY_KEYS) {
             create_tablet(_src_tablet_id, _src_version, _schema_hash);
         } else {
@@ -100,24 +105,45 @@ public:
     }
 
     void TearDown() override {
-        auto status = StorageEngine::instance()->tablet_manager()->drop_tablet(_src_tablet_id, kDeleteFiles);
-        EXPECT_TRUE(status.ok()) << status;
-        // For primary key tablets, `rowset_commit` schedules an async ApplyCommitTask that holds a
-        // reference to the tablet. `drop_tablet` only waits until the apply logic finishes
-        // (_apply_running == false), not until the task object is destroyed, so there is a short
-        // window where the tablet's use_count is still > 1 and delete_shutdown_tablet() returns
-        // ResourceBusy. The extra reference is transient, so retry until the task is reclaimed.
-        for (int i = 0; i < 100; ++i) {
-            status = StorageEngine::instance()->tablet_manager()->delete_shutdown_tablet(_src_tablet_id);
-            if (!status.is_resource_busy()) {
-                break;
+        // Some cases only create the remote snapshot. Release those not cleared by the transaction.
+        for (const auto& path : _snapshot_paths) {
+            if (fs::path_exist(path)) {
+                EXPECT_OK(SnapshotManager::instance()->release_snapshot(path));
+                EXPECT_FALSE(fs::path_exist(path));
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        EXPECT_TRUE(status.ok()) << status;
-        status = fs::remove_all(config::storage_root_path);
-        EXPECT_TRUE(status.ok() || status.is_not_found()) << status;
-        config::enable_transparent_data_encryption = false;
+        if (_created_source) {
+            auto status = StorageEngine::instance()->tablet_manager()->drop_tablet(_src_tablet_id, kDeleteFiles);
+            EXPECT_TRUE(status.ok()) << status;
+            if (status.ok()) {
+                // For primary key tablets, `rowset_commit` schedules an async ApplyCommitTask that holds a
+                // reference to the tablet. `drop_tablet` only waits until the apply logic finishes
+                // (_apply_running == false), not until the task object is destroyed, so there is a short
+                // window where the tablet's use_count is still > 1 and delete_shutdown_tablet() returns
+                // ResourceBusy. The extra reference is transient, so retry until the task is reclaimed.
+                for (int i = 0; i < 100; ++i) {
+                    status = StorageEngine::instance()->tablet_manager()->delete_shutdown_tablet(_src_tablet_id);
+                    if (!status.is_resource_busy()) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                EXPECT_TRUE(status.ok()) << status;
+            }
+        }
+        if (!_test_dir.empty()) {
+            auto status = fs::remove_all(_test_dir);
+            EXPECT_TRUE(status.ok() || status.is_not_found()) << status;
+        }
+        EXPECT_TRUE(fs::path_exist(config::storage_root_path));
+    }
+
+    Status remote_snapshot(const TRemoteSnapshotRequest& request, TSnapshotInfo* info) {
+        auto status = _replication_txn_manager->remote_snapshot(request, info);
+        if (status.ok() && !info->snapshot_path.empty()) {
+            _snapshot_paths.insert(info->snapshot_path);
+        }
+        return status;
     }
 
     TCreateTabletReq get_create_tablet_req(int64_t tablet_id, int64_t version, int32_t schema_hash,
@@ -176,6 +202,7 @@ public:
         auto st = StorageEngine::instance()->create_tablet(
                 get_create_tablet_req(tablet_id, version, schema_hash, multi_column_key));
         CHECK(st.ok()) << st.to_string();
+        _created_source = true;
         return StorageEngine::instance()->tablet_manager()->get_tablet(tablet_id, false);
     }
 
@@ -234,6 +261,9 @@ public:
 
 protected:
     std::unique_ptr<starrocks::lake::TabletManager> _tablet_manager;
+    const bool _encryption_enabled = config::enable_transparent_data_encryption;
+    bool _created_source = false;
+    std::set<std::string> _snapshot_paths;
     std::string _test_dir;
     std::shared_ptr<lake::LocationProvider> _location_provider;
     std::unique_ptr<MemTracker> _mem_tracker;
@@ -268,7 +298,7 @@ TEST_P(LakeReplicationTxnManagerTest, test_remote_snapshot_no_missing_versions) 
     remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_FALSE(status.ok());
 }
 
@@ -290,7 +320,7 @@ TEST_P(LakeReplicationTxnManagerTest, test_remote_snapshot_no_versions) {
     remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_FALSE(status.ok());
 }
 
@@ -312,10 +342,10 @@ TEST_P(LakeReplicationTxnManagerTest, test_replicate_snapshot_failed) {
     remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
-    status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
     TReplicateSnapshotRequest replicate_snapshot_request;
@@ -362,7 +392,7 @@ TEST_P(LakeReplicationTxnManagerTest, test_publish_failed) {
     remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
     auto txn_info = TxnInfoPB();
@@ -396,7 +426,7 @@ TEST_P(LakeReplicationTxnManagerTest, test_run_normal) {
     remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
     TReplicateSnapshotRequest replicate_snapshot_request;
@@ -465,7 +495,7 @@ TEST_P(LakeReplicationTxnManagerTest, test_run_normal_encrypted) {
     remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
     TReplicateSnapshotRequest replicate_snapshot_request;
@@ -527,7 +557,7 @@ TEST_P(LakeReplicationTxnManagerTest, test_incremental_non_pk_skips_dcg_download
     remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     ASSERT_TRUE(status.ok()) << status;
 
     // Place a .dcgs_snapshot file with real DCG data in the snapshot directory.
@@ -605,7 +635,7 @@ TEST_P(LakeReplicationTxnManagerTest, test_full_snapshot_creates_dcg_file_even_w
     remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_FALSE(remote_snapshot_info.incremental_snapshot) << "data_version=1 should trigger full snapshot";
 

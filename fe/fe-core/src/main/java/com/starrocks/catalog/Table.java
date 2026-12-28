@@ -36,7 +36,6 @@ package com.starrocks.catalog;
 
 import com.google.common.base.Function;
 import com.google.common.base.Strings;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -48,6 +47,7 @@ import com.starrocks.catalog.system.SystemTable;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.MaterializedViewExceptions;
 import com.starrocks.common.io.Writable;
+import com.starrocks.connector.hive.HiveMetaClient;
 import com.starrocks.lake.LakeMaterializedView;
 import com.starrocks.lake.LakeTable;
 import com.starrocks.memory.estimate.IgnoreMemoryTrack;
@@ -61,6 +61,7 @@ import com.starrocks.persist.proto.TablePB;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPreimages;
 import com.starrocks.thrift.TTableDescriptor;
 import org.apache.commons.lang.NotImplementedException;
 import org.apache.logging.log4j.LogManager;
@@ -76,6 +77,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
@@ -172,16 +174,6 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
             return TableType.valueOf(serializedName);
         }
     }
-
-    public static final ImmutableSet<TableType> IS_ANALYZABLE_EXTERNAL_TABLE =
-            new ImmutableSet.Builder<TableType>()
-                    .add(TableType.HIVE)
-                    .add(TableType.ICEBERG)
-                    .add(TableType.HUDI)
-                    .add(TableType.ODPS)
-                    .add(TableType.DELTALAKE)
-                    .add(TableType.PAIMON)
-                    .build();
 
     @SerializedName(value = "id")
     protected long id;
@@ -598,8 +590,9 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return type == TableType.METADATA;
     }
 
+    /** Whether ANALYZE can collect the statistics of this external table; false for a native table. */
     public boolean isAnalyzableExternalTable() {
-        return IS_ANALYZABLE_EXTERNAL_TABLE.contains(type);
+        return false;
     }
 
     /**
@@ -608,6 +601,88 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
      */
     public boolean capsStatisticsScans() {
         return false;
+    }
+
+    /**
+     * Whether the statistics source of a scan of this table reports the conjuncts it counted with (the accept
+     * protocol), so a range the optimizer derived only to prune is left out of the statistics predicate
+     * (ScanStatisticsPredicates#estimated).
+     */
+    public boolean reportsCountedConjuncts() {
+        return false;
+    }
+
+    /**
+     * Whether the partition pruner of this table's scans applies a function conjunct on partition columns through its
+     * preimage and records which pieces it applied exactly, so the scan statistics can tell the conjuncts the kept
+     * partitions stand for (ScanAppliedConjuncts).
+     */
+    public boolean recordsPartitionPreimagePieces() {
+        return false;
+    }
+
+    /**
+     * The preimages the connector of this table prunes with, as the statistics of its scans take them
+     * (ScanStatisticsPredicates); null when the statistics take the scan predicate as it is. May throw when the
+     * table's schema cannot be read.
+     */
+    public ScanStatisticsPreimages statisticsPreimages() {
+        return null;
+    }
+
+    /**
+     * Whether the statistics of this table keep its partition names as the connector lists them (a value with an
+     * apostrophe is a valid name), instead of the normalized name in which null values are spelled out.
+     */
+    public boolean keepsListedPartitionNames() {
+        return false;
+    }
+
+    /** The spellings of a null value in the partition names of this table. */
+    public Collection<String> partitionNullValues() {
+        return Collections.singleton(HiveMetaClient.PARTITION_NULL_VALUE);
+    }
+
+    /**
+     * Whether every partition of this table shares one value of {@code columnName} that its partition name carries
+     * as it is, so the statistics of the column can be taken from the partition names instead of a scan.
+     */
+    public boolean isIdentityPartitionColumn(String columnName) {
+        return false;
+    }
+
+    /**
+     * Whether independently resolved references to this table in one statistics query read the same snapshot, so
+     * an ANALYZE query may split its columns over several scan branches.
+     */
+    public boolean pinsSnapshotAcrossScans() {
+        return false;
+    }
+
+    /**
+     * Whether a capped statistics scan of this table can pick a size-aware weighted sample of its files, whose rows
+     * the queries weight (ExternalHistogramStatisticsCollectJob#isWeightedSample).
+     */
+    public boolean supportsWeightedStatisticsSample() {
+        return false;
+    }
+
+    /** Whether ANALYZE ... UPDATE HISTOGRAM can collect a histogram on this external table. */
+    public boolean supportsHistogramStatistics() {
+        return false;
+    }
+
+    /** Whether a scheduled analyze job may collect a histogram of this table, not only a manual ANALYZE. */
+    public boolean supportsScheduledHistogramJob() {
+        return true;
+    }
+
+    /**
+     * The row count to size a statistics sample on, as the table's metadata gives it without listing partitions:
+     * empty to estimate it from the partitions, 0 when the table cannot tell (the configured ratio is kept).
+     */
+    public OptionalDouble metadataRowCountForSampling() {
+        return OptionalDouble.empty();
     }
 
     public boolean isView() {

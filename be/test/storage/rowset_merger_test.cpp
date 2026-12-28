@@ -393,20 +393,29 @@ TEST_F(RowsetMergerTest, horizontal_merge) {
 }
 
 TEST_F(RowsetMergerTest, vertical_merge) {
+    const auto old_columns = config::vertical_compaction_max_columns_per_group;
+    const auto old_chunk_size = config::vector_chunk_size;
+    DeferOp restore_config([&] {
+        config::vertical_compaction_max_columns_per_group = old_columns;
+        config::vector_chunk_size = old_chunk_size;
+    });
     config::vertical_compaction_max_columns_per_group = 1;
+    constexpr int chunk_size = 4096;
+    config::vector_chunk_size = chunk_size;
 
-    srand(GetCurrentTimeMicros());
     create_tablet(rand(), rand());
-    const int max_segments = 8;
-    const int num_segment = 2 + rand() % max_segments;
-    const int N = 500000 + rand() % 1000000;
+    // Use the maximum fan-in of the random fixture. After deleting half of every segment,
+    // each input still contributes a full chunk and two more rows to the merge.
+    constexpr int num_segment = 9;
+    constexpr int N = num_segment * (2 * chunk_size + 3);
     MergeConfig cfg;
     cfg.algorithm = VERTICAL_COMPACTION;
-    vector<uint32_t> rssids(N);
     vector<vector<int64_t>> segments(num_segment);
     for (int i = 0; i < N; i++) {
-        rssids[i] = rand() % num_segment;
-        segments[rssids[i]].emplace_back(i);
+        // Reverse every other stripe so both consecutive and interleaved keys appear.
+        int slot = i % num_segment;
+        int segment = (i / num_segment) % 2 == 0 ? slot : num_segment - 1 - slot;
+        segments[segment].emplace_back(i);
     }
     vector<RowsetSharedPtr> rowsets(num_segment * 2);
     for (int i = 0; i < num_segment; i++) {

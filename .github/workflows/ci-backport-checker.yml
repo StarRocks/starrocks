@@ -21,7 +21,7 @@ env:
 
 jobs:
   backport-close:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-quick]
     if: >
       contains(github.event.pull_request.title, 'backport') &&
       startsWith(github.head_ref, 'mergify/bp') &&

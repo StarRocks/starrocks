@@ -1,0 +1,23 @@
+-- name: test_hive_cast_is_not_null_partition_prune
+-- description: CAST(p AS INT) IS NOT NULL on a string partition column prunes only NULL partitions; the partitions
+-- whose value the cast turns into NULL ('abc') are kept, so the predicate must still filter their rows at execution.
+function: create_catalog("hive_cast_nn_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+create database hive_cast_nn_${uuid0}.hive_db_${uuid0} properties (
+    "location" = "${storage_root}/test_hive_cast_is_not_null_partition_prune/${uuid0}"
+);
+create table hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} (k int, p string) partition by (p);
+insert into hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} values (1, '1'), (2, '2'), (3, 'abc');
+
+select k, p from hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} where cast(p as int) is not null order by k;
+select k, p from hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} where cast(p as int) is not null and k > 1 order by k;
+select k, p from hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} where cast(p as int) is not null or p = '2' order by k;
+select k, p from hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} where p is not null order by k;
+select count(*) from hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} where cast(p as int) is not null;
+function: assert_explain_verbose_contains("select * from hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} where cast(p as int) is not null", "partitions=3/3")
+
+CLEANUP {
+drop table if exists hive_cast_nn_${uuid0}.hive_db_${uuid0}.t1_${uuid0} force;
+drop database if exists hive_cast_nn_${uuid0}.hive_db_${uuid0} force;
+drop catalog if exists hive_cast_nn_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_hive_cast_is_not_null_partition_prune/${uuid0}/ > /dev/null
+} END CLEANUP

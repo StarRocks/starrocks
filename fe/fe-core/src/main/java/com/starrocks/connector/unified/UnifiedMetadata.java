@@ -48,6 +48,7 @@ import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.sql.ast.AlterTableStmt;
+import com.starrocks.sql.ast.CreateTableLikeStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.sql.ast.TruncateTableStmt;
@@ -268,6 +269,12 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
     }
 
     @Override
+    public Optional<List<String>> listPartitionNamesByFilter(String databaseName, String tableName, String filter) {
+        ConnectorMetadata metadata = metadataOfTable(databaseName, tableName);
+        return metadata.listPartitionNamesByFilter(databaseName, tableName, filter);
+    }
+
+    @Override
     public Table getTable(ConnectContext context, String dbName, String tblName) {
         ConnectorMetadata metadata = metadataOfTable(dbName, tblName);
         return metadata.getTable(context, dbName, tblName);
@@ -409,6 +416,20 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
         return metadataMap.get(type).createTable(context, stmt);
     }
 
+    // Routed like CREATE TABLE, by the engine of the statement the source table's DDL was replayed into.
+    @Override
+    public void createTableLike(CreateTableLikeStmt stmt) throws DdlException {
+        CreateTableStmt createTableStmt = stmt.getCreateTableStmt();
+        requireNonNull(createTableStmt.getEngineName(), "engine name is null");
+        Table.TableType type = Table.TableType.deserialize(createTableStmt.getEngineName().toUpperCase());
+        ConnectorMetadata metadata = metadataMap.get(type);
+        if (metadata == null) {
+            throw new StarRocksConnectorException("Unified catalog doesn't support create table like with engine %s",
+                    createTableStmt.getEngineName());
+        }
+        metadata.createTableLike(stmt);
+    }
+
     @Override
     public void dropTable(ConnectContext context, DropTableStmt stmt) throws DdlException {
         ConnectorMetadata metadata = metadataOfTable(stmt.getDbName(), stmt.getTableName());
@@ -444,6 +465,24 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
                            ConnectContext context) {
         ConnectorMetadata metadata = metadataOfTable(dbName, table);
         metadata.finishSink(dbName, table, commitInfos, branch, extra, context);
+    }
+
+    @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos) {
+        ConnectorMetadata metadata = metadataOfTable(dbName, table);
+        metadata.abortSink(dbName, table, commitInfos);
+    }
+
+    @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos, Object extra,
+                          ConnectContext context) {
+        ConnectorMetadata metadata = metadataOfTable(dbName, table);
+        metadata.abortSink(dbName, table, commitInfos, extra, context);
+    }
+
+    @Override
+    public void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        metadataOfTable(table).abortSink(table, dbName, tableName, commitInfos);
     }
 
     @Override

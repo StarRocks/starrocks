@@ -23,6 +23,7 @@
 #include "common/statusor.h"
 #include "gen_cpp/olap_file.pb.h"
 #include "gutil/macros.h"
+#include "storage/lake/adaptive_load_spill_merge.h"
 #include "storage/lake/delta_writer_finish_mode.h"
 #include "storage/memtable_flush_executor.h"
 #include "storage/rowset/segment_file_info.h"
@@ -348,6 +349,11 @@ public:
         return *this;
     }
 
+    DeltaWriterBuilder& set_adaptive_load_spill_merge(std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge) {
+        _adaptive_load_spill_merge = adaptive_load_spill_merge;
+        return *this;
+    }
+
     StatusOr<DeltaWriterPtr> build();
 
 private:
@@ -377,6 +383,7 @@ private:
     bool _force_build_vector_index_inline = false;
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
     bool _enable_tablet_write_log = false;
+    std::optional<AdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
 };
 
 } // namespace starrocks::lake

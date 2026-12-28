@@ -17,6 +17,7 @@
 #include <cctz/time_zone.h>
 #include <column/column_view/column_view.h>
 #include <libdivide.h>
+#include <strings.h>
 
 #include <algorithm>
 #include <memory>
@@ -34,7 +35,6 @@
 typedef unsigned long ulong;
 #endif
 #endif
-#include "base/time/timezone_hsscan.h"
 #include "exprs/binary_function.h"
 #include "exprs/unary_function.h"
 #include "runtime/runtime_state.h"
@@ -295,8 +295,6 @@ StatusOr<ColumnPtr> TimeFunctions::convert_tz_general(FunctionContext* context, 
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_DATETIME> result(size);
-    TimezoneHsScan timezone_hsscan;
-    RETURN_IF_ERROR(timezone_hsscan.compile());
     for (int row = 0; row < size; ++row) {
         if (time_viewer.is_null(row) || from_str.is_null(row) || to_str.is_null(row)) {
             result.append_null();
@@ -321,14 +319,13 @@ StatusOr<ColumnPtr> TimeFunctions::convert_tz_general(FunctionContext* context, 
             continue;
         }
 
-        if (!ts_value.from_cctz_timezone(timezone_hsscan, from_format, ctz) ||
-            !ts_value.unix_timestamp(&timestamp, ctz)) {
+        if (!TimezoneUtils::find_cctz_time_zone(from_format, ctz) || !ts_value.unix_timestamp(&timestamp, ctz)) {
             result.append_null();
             continue;
         }
 
         DateTimeValue ts_value2;
-        if (!ts_value2.from_cctz_timezone(timezone_hsscan, to_format, ctz) ||
+        if (!TimezoneUtils::find_cctz_time_zone(to_format, ctz) ||
             !ts_value2.from_unixtime(timestamp, ts_value.microsecond(), ctz)) {
             result.append_null();
             continue;
@@ -3965,6 +3962,11 @@ Status TimeFunctions::_error_date_part() {
     return Status::InvalidArgument("avaiable data_part parameter is year/month/quarter");
 }
 
+// ASCII case-insensitive comparison that leaves `value` untouched.
+static bool equals_ignore_case(const Slice& value, std::string_view expected) {
+    return value.size == expected.size() && strncasecmp(value.data, expected.data(), value.size) == 0;
+}
+
 template <LogicalType DATE_TYPE>
 StatusOr<ColumnPtr> TimeFunctions::_last_day_with_format_const(std::string& format_content, FunctionContext* context,
                                                                const Columns& columns) {
@@ -4023,15 +4025,14 @@ StatusOr<ColumnPtr> TimeFunctions::_last_day_with_format(FunctionContext* contex
         }
 
         DateValue date = (DateValue)data_column.value(row);
+        // The Slice points into the argument column, which the rest of the query still reads: compare it in place
+        // instead of lower-casing its bytes.
         Slice format_content = format_column.value(row);
-        std::transform(format_content.data, format_content.data + format_content.size, format_content.data,
-                       [](auto x) { return std::tolower(x); });
-
-        if (format_content == "year") {
+        if (equals_ignore_case(format_content, "year")) {
             date.set_end_of_year();
-        } else if (format_content == "quarter") {
+        } else if (equals_ignore_case(format_content, "quarter")) {
             date.set_end_of_quarter();
-        } else if (format_content == "month") {
+        } else if (equals_ignore_case(format_content, "month")) {
             date.set_end_of_month();
         } else {
             return _error_date_part();
@@ -4077,8 +4078,9 @@ Status TimeFunctions::last_day_prepare(FunctionContext* context, FunctionContext
 
     state->const_optional = true;
     ColumnPtr column = context->get_constant_column(1);
-    Slice optional = ColumnHelper::get_const_value<TYPE_VARCHAR>(column);
-    std::transform(optional.data, optional.data + optional.size, optional.data, [](auto x) { return std::tolower(x); });
+    // Lower-case a copy: the constant column belongs to the argument expression.
+    std::string optional = ColumnHelper::get_const_value<TYPE_VARCHAR>(column).to_string();
+    std::transform(optional.begin(), optional.end(), optional.begin(), [](unsigned char c) { return std::tolower(c); });
     if (!(optional == "year" || optional == "month" || optional == "quarter")) {
         return _error_date_part();
     }

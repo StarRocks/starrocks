@@ -90,6 +90,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.LoadPlanner;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.ast.ColumnSeparator;
 import com.starrocks.sql.ast.CreateRoutineLoadStmt;
 import com.starrocks.sql.ast.ImportColumnDesc;
@@ -1087,11 +1088,11 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         StreamLoadMgr streamLoadManager = GlobalStateMgr.getCurrentState().getStreamLoadMgr();
         TExecPlanFragmentParams planParams = null;
         StreamLoadTask streamLoadTask;
-        Locker locker = new Locker();
-        locker.lockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ);
+        StreamLoadInfo info = StreamLoadInfo.fromRoutineLoadJob(this);
+        info.setTxnId(txnId);
+        PlannerMetaLocker locker = Load.lockTablesToPlan(db, (OlapTable) table, info.getColumnExprDescs(),
+                info.getWhereExpr(), -1);
         try {
-            StreamLoadInfo info = StreamLoadInfo.fromRoutineLoadJob(this);
-            info.setTxnId(txnId);
 
             Coordinator coord = null;
             if (Config.enable_pipeline_routine_load && beId != RoutineLoadTaskInfo.INVALID_BE_ID) {
@@ -1186,7 +1187,7 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             planParams.setDb_name(db.getFullName());
             planParams.setLoad_job_id(txnId);
         } finally {
-            locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ);
+            locker.unlock();
         }
 
         // Register the task after releasing the table lock. addLoadTask waits for the StreamLoadMgr write lock, whose

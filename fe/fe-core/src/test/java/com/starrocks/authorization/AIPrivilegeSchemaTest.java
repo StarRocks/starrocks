@@ -217,7 +217,6 @@ public class AIPrivilegeSchemaTest {
 
     @Test
     public void testProviderWildcardRequiresExplicitAllSyntax() throws Exception {
-        createProvider("*");
         createProvider("ai_schema_chat");
         GrantPrivilegeStmt all = grantStatement("USAGE ON ALL AI PROVIDERS");
         PEntryObject wildcard = all.getObjectList().get(0);
@@ -242,7 +241,7 @@ public class AIPrivilegeSchemaTest {
     @Test
     public void testInvalidActionsCannotGrantAiObjects() throws Exception {
         createProvider("ai_schema_chat");
-        for (String clause : List.of("SELECT ON AI FUNCTION ai_complete", "ALTER ON AI PROVIDER ai_schema_chat",
+        for (String clause : List.of("SELECT ON AI FUNCTION ai_complete", "SELECT ON AI PROVIDER ai_schema_chat",
                 "OPERATE ON AI PROVIDER ai_schema_chat", "USE AI FUNCTIONS ON AI PROVIDER ai_schema_chat",
                 "USAGE ON SYSTEM", "USE AI FUNCTIONS ON RESOURCE ai_schema_chat")) {
             Assertions.assertThrows(Exception.class, () -> UtFrameUtils.parseStmtWithNewParser(
@@ -250,10 +249,21 @@ public class AIPrivilegeSchemaTest {
         }
         Assertions.assertEquals(List.of(PrivilegeType.USAGE),
                 grantStatement("ALL ON AI FUNCTION ai_complete").getPrivilegeTypes());
-        Assertions.assertEquals(List.of(PrivilegeType.USAGE),
+        Assertions.assertEquals(List.of(PrivilegeType.USAGE, PrivilegeType.ALTER, PrivilegeType.DROP),
+                grantStatement("ALL ON AI PROVIDER ai_schema_chat").getPrivilegeTypes());
+        Assertions.assertEquals(List.of(PrivilegeType.USAGE, PrivilegeType.ALTER, PrivilegeType.DROP),
                 grantStatement("ALL ON ALL AI PROVIDERS").getPrivilegeTypes());
         Assertions.assertEquals(List.of(PrivilegeType.USAGE),
                 grantStatement("ALL ON ALL AI FUNCTIONS").getPrivilegeTypes());
+        Assertions.assertEquals(List.of(PrivilegeType.ALTER),
+                grantStatement("ALTER ON AI PROVIDER ai_schema_chat").getPrivilegeTypes());
+        Assertions.assertEquals(List.of(PrivilegeType.DROP),
+                grantStatement("DROP ON AI PROVIDER ai_schema_chat").getPrivilegeTypes());
+        GrantPrivilegeStmt createSystem = grantStatement("CREATE AI PROVIDER ON SYSTEM", true);
+        Assertions.assertEquals(ObjectType.SYSTEM, createSystem.getObjectType());
+        Assertions.assertEquals(List.of(PrivilegeType.CREATE_AI_PROVIDER), createSystem.getPrivilegeTypes());
+        Assertions.assertEquals("GRANT CREATE AI PROVIDER ON SYSTEM TO ROLE '" + ROLE + "' WITH GRANT OPTION",
+                AstToSQLBuilder.toSQL(createSystem));
     }
 
     @Test
@@ -369,7 +379,8 @@ public class AIPrivilegeSchemaTest {
         createProvider("ai_schema_chat");
         List<GrantPrivilegeStmt> grants = List.of(grantStatement("USAGE ON ALL AI FUNCTIONS", true),
                 grantStatement("USAGE ON AI FUNCTION ai_complete"),
-                grantStatement("USAGE ON AI PROVIDER ai_schema_chat", true));
+                grantStatement("USAGE, ALTER, DROP ON AI PROVIDER ai_schema_chat", true),
+                grantStatement("CREATE AI PROVIDER ON SYSTEM", true));
         UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
         AuthorizationMgr follower = new AuthorizationMgr(new DefaultAuthorizationProvider());
         for (GrantPrivilegeStmt grant : grants) {
@@ -389,11 +400,15 @@ public class AIPrivilegeSchemaTest {
                     manager.getRolePrivilegeCollection(ROLE).getTypeToPrivilegeEntryList().get(ObjectType.AI_FUNCTION)
                             .stream().map(PrivilegeEntry::getObject).collect(Collectors.toSet()));
             for (GrantPrivilegeStmt grant : grants) {
-                Assertions.assertTrue(manager.getRolePrivilegeCollection(ROLE).check(grant.getObjectType(),
-                        grant.getPrivilegeTypes().get(0), grant.getObjectList().get(0)));
+                for (PrivilegeType privType : grant.getPrivilegeTypes()) {
+                    Assertions.assertTrue(manager.getRolePrivilegeCollection(ROLE).check(grant.getObjectType(),
+                            privType, grant.getObjectList().get(0)));
+                }
             }
             Assertions.assertTrue(manager.getRolePrivilegeCollection(ROLE).allowGrant(grants.get(2).getObjectType(),
                     grants.get(2).getPrivilegeTypes(), grants.get(2).getObjectList()));
+            Assertions.assertTrue(manager.getRolePrivilegeCollection(ROLE).allowGrant(grants.get(3).getObjectType(),
+                    grants.get(3).getPrivilegeTypes(), grants.get(3).getObjectList()));
             Assertions.assertTrue(manager.getRolePrivilegeCollection(ROLE).allowGrant(grants.get(1).getObjectType(),
                     grants.get(1).getPrivilegeTypes(), grants.get(1).getObjectList()));
         }
@@ -449,11 +464,15 @@ public class AIPrivilegeSchemaTest {
     @Test
     public void testBuiltinRolesAreRebuiltWhenLoadingImageAndJournalWithoutAiGrants() throws Exception {
         GrantPrivilegeStmt functions = grantStatement("USAGE ON ALL AI FUNCTIONS");
-        GrantPrivilegeStmt providers = grantStatement("USAGE ON ALL AI PROVIDERS");
+        GrantPrivilegeStmt providers = grantStatement("ALL ON ALL AI PROVIDERS");
+        GrantPrivilegeStmt createProvider = grantStatement("CREATE AI PROVIDER ON SYSTEM");
+        List<GrantPrivilegeStmt> expectedAdminGrants = List.of(functions, providers, createProvider);
         for (String role : List.of(PrivilegeBuiltinConstants.ROOT_ROLE_NAME, PrivilegeBuiltinConstants.DB_ADMIN_ROLE_NAME)) {
-            for (GrantPrivilegeStmt grant : List.of(functions, providers)) {
-                Assertions.assertTrue(authorizationMgr.getRolePrivilegeCollection(role).check(grant.getObjectType(),
-                        grant.getPrivilegeTypes().get(0), grant.getObjectList().get(0)));
+            for (GrantPrivilegeStmt grant : expectedAdminGrants) {
+                for (PrivilegeType privType : grant.getPrivilegeTypes()) {
+                    Assertions.assertTrue(authorizationMgr.getRolePrivilegeCollection(role).check(grant.getObjectType(),
+                            privType, grant.getObjectList().get(0)));
+                }
             }
         }
         UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
@@ -472,14 +491,19 @@ public class AIPrivilegeSchemaTest {
                     GsonUtils.GSON.toJson(emptyRoleUpdate), RolePrivilegeCollectionInfo.class));
         }
         for (AuthorizationMgr manager : List.of(authorizationMgr, restored, follower)) {
-            for (GrantPrivilegeStmt grant : List.of(functions, providers)) {
-                for (String role : List.of(PrivilegeBuiltinConstants.ROOT_ROLE_NAME,
-                        PrivilegeBuiltinConstants.DB_ADMIN_ROLE_NAME)) {
-                    Assertions.assertTrue(manager.getRolePrivilegeCollection(role).check(grant.getObjectType(),
-                            grant.getPrivilegeTypes().get(0), grant.getObjectList().get(0)));
+            for (GrantPrivilegeStmt grant : expectedAdminGrants) {
+                for (PrivilegeType privType : grant.getPrivilegeTypes()) {
+                    for (String role : List.of(PrivilegeBuiltinConstants.ROOT_ROLE_NAME,
+                            PrivilegeBuiltinConstants.DB_ADMIN_ROLE_NAME)) {
+                        Assertions.assertTrue(manager.getRolePrivilegeCollection(role).check(grant.getObjectType(),
+                                privType, grant.getObjectList().get(0)));
+                    }
+                    for (String role : List.of(PrivilegeBuiltinConstants.PUBLIC_ROLE_NAME,
+                            PrivilegeBuiltinConstants.SECURITY_ADMIN_ROLE_NAME)) {
+                        Assertions.assertFalse(manager.getRolePrivilegeCollection(role).check(grant.getObjectType(),
+                                privType, grant.getObjectList().get(0)));
+                    }
                 }
-                Assertions.assertFalse(manager.getRolePrivilegeCollection(PrivilegeBuiltinConstants.PUBLIC_ROLE_NAME)
-                        .check(grant.getObjectType(), grant.getPrivilegeTypes().get(0), grant.getObjectList().get(0)));
             }
         }
     }
@@ -487,23 +511,33 @@ public class AIPrivilegeSchemaTest {
     @Test
     public void testSysGrantsAndInvalidObjectCleanup() throws Exception {
         createProvider("ai_schema_chat");
-        GrantPrivilegeStmt named = grantStatement("USAGE ON AI PROVIDER ai_schema_chat", true);
+        GrantPrivilegeStmt named = grantStatement("USAGE, ALTER, DROP ON AI PROVIDER ai_schema_chat", true);
         GrantPrivilegeStmt function = grantStatement("USAGE ON AI FUNCTION ai_complete");
+        GrantPrivilegeStmt createSystem = grantStatement("CREATE AI PROVIDER ON SYSTEM", true);
         authorizationMgr.grant(named);
         authorizationMgr.grant(function);
+        authorizationMgr.grant(createSystem);
         TGetGrantsToRolesOrUserRequest request = new TGetGrantsToRolesOrUserRequest();
         request.setType(TGrantsToType.ROLE);
         List<TGetGrantsToRolesOrUserItem> rows = GrantsTo.getGrantsTo(request).getGrants_to();
         Assertions.assertTrue(rows.stream().anyMatch(row -> "AI PROVIDER".equals(row.getObject_type())
-                && "ai_schema_chat".equals(row.getObject_name()) && row.isIs_grantable()));
+                && "ai_schema_chat".equals(row.getObject_name()) && row.isIs_grantable()
+                && row.getPrivilege_type().contains("USAGE")
+                && row.getPrivilege_type().contains("ALTER")
+                && row.getPrivilege_type().contains("DROP")));
+        Assertions.assertTrue(rows.stream().anyMatch(row -> "SYSTEM".equals(row.getObject_type())
+                && ROLE.equals(row.getGrantee())
+                && row.getPrivilege_type().contains("CREATE AI PROVIDER") && row.isIs_grantable()));
         Assertions.assertTrue(rows.stream().anyMatch(row -> "AI FUNCTION".equals(row.getObject_type())
                 && "ai_complete".equals(row.getObject_name())));
         providerMgr.dropProvider("ai_schema_chat", false);
         rows = GrantsTo.getGrantsTo(request).getGrants_to();
         Assertions.assertFalse(rows.stream().anyMatch(row -> "AI PROVIDER".equals(row.getObject_type())));
         authorizationMgr.removeInvalidObject();
-        Assertions.assertFalse(authorizationMgr.getRolePrivilegeCollection(ROLE)
-                .check(named.getObjectType(), PrivilegeType.USAGE, named.getObjectList().get(0)));
+        for (PrivilegeType privType : List.of(PrivilegeType.USAGE, PrivilegeType.ALTER, PrivilegeType.DROP)) {
+            Assertions.assertFalse(authorizationMgr.getRolePrivilegeCollection(ROLE)
+                    .check(named.getObjectType(), privType, named.getObjectList().get(0)));
+        }
         authorizationMgr.grant(grantStatement("USAGE ON ALL AI PROVIDERS"));
         createProvider("ai_schema_future");
         rows = GrantsTo.getGrantsTo(request).getGrants_to();

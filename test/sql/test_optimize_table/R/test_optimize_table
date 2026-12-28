@@ -1277,6 +1277,168 @@ CLEANUP {
     admin set frontend config ('enable_online_optimize_table'='false');
 } END CLEANUP
 
+-- name: test_online_optimize_table_stream_load_filtered_rows @sequential @native @slow
+admin set frontend config ('enable_online_optimize_table'='true');
+-- result:
+-- !result
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t(k int, k1 date, v int not null, c char(4)) PARTITION BY RANGE(`k1`)
+(
+    PARTITION `p202006` VALUES LESS THAN ("2020-07-01"),
+    PARTITION `p202007` VALUES LESS THAN ("2020-08-01"),
+    PARTITION `p202008` VALUES LESS THAN ("2020-09-01")
+) distributed by hash(k) buckets 10;
+-- result:
+-- !result
+insert into t values(1, '2020-06-01', 1, 'a'),(2, '2020-07-01', 2, 'b'),(3, '2020-08-01', 3, 'c');
+-- result:
+-- !result
+alter table t distributed by hash(k);
+-- result:
+-- !result
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 11, "k1": "2020-06-01", "v": 11, "c": "a"}, {"k": 12, "k1": "2020-07-01", "v": 12, "c": "bb"}, {"k": 13, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+-- result:
+0
+Success
+1
+-- !result
+select sleep(1);
+-- result:
+1
+-- !result
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 21, "k1": "2020-06-01", "v": 21, "c": "a"}, {"k": 22, "k1": "2020-07-01", "v": 22, "c": "bb"}, {"k": 23, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+-- result:
+0
+Success
+1
+-- !result
+select sleep(1);
+-- result:
+1
+-- !result
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 31, "k1": "2020-06-01", "v": 31, "c": "a"}, {"k": 32, "k1": "2020-07-01", "v": 32, "c": "bb"}, {"k": 33, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+-- result:
+0
+Success
+1
+-- !result
+select sleep(1);
+-- result:
+1
+-- !result
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 41, "k1": "2020-06-01", "v": 41, "c": "a"}, {"k": 42, "k1": "2020-07-01", "v": 42, "c": "bb"}, {"k": 43, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+-- result:
+0
+Success
+1
+-- !result
+select sleep(1);
+-- result:
+1
+-- !result
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 51, "k1": "2020-06-01", "v": 51, "c": "a"}, {"k": 52, "k1": "2020-07-01", "v": 52, "c": "bb"}, {"k": 53, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+-- result:
+0
+Success
+1
+-- !result
+select sleep(1);
+-- result:
+1
+-- !result
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 61, "k1": "2020-06-01", "v": 61, "c": "a"}, {"k": 62, "k1": "2020-07-01", "v": 62, "c": "bb"}, {"k": 63, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+-- result:
+0
+Success
+1
+-- !result
+select sleep(1);
+-- result:
+1
+-- !result
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 71, "k1": "2020-06-01", "v": 71, "c": "a"}, {"k": 72, "k1": "2020-07-01", "v": 72, "c": "bb"}, {"k": 73, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+-- result:
+0
+Success
+1
+-- !result
+select sleep(1);
+-- result:
+1
+-- !result
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 81, "k1": "2020-06-01", "v": 81, "c": "a"}, {"k": 82, "k1": "2020-07-01", "v": 82, "c": "bb"}, {"k": 83, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+-- result:
+0
+Success
+1
+-- !result
+select sleep(1);
+-- result:
+1
+-- !result
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 91, "k1": "2020-06-01", "v": 91, "c": "a"}, {"k": 92, "k1": "2020-07-01", "v": 92, "c": "bb"}, {"k": 93, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+-- result:
+0
+Success
+1
+-- !result
+select sleep(1);
+-- result:
+1
+-- !result
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -d '[{"k": 101, "k1": "2020-06-01", "v": 101, "c": "a"}, {"k": 102, "k1": "2020-07-01", "v": 102, "c": "bb"}, {"k": 103, "k1": "2020-06-01", "v": null, "c": "c"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberFilteredRows'
+-- result:
+0
+Success
+1
+-- !result
+select sleep(1);
+-- result:
+1
+-- !result
+function: wait_optimize_table_finish()
+-- result:
+None
+-- !result
+select count(*) from t where k >= 10 and k % 10 = 3;
+-- result:
+0
+-- !result
+select k, k1, v, c from t order by k;
+-- result:
+1	2020-06-01	1	a
+2	2020-07-01	2	b
+3	2020-08-01	3	c
+11	2020-06-01	11	a
+12	2020-07-01	12	bb
+21	2020-06-01	21	a
+22	2020-07-01	22	bb
+31	2020-06-01	31	a
+32	2020-07-01	32	bb
+41	2020-06-01	41	a
+42	2020-07-01	42	bb
+51	2020-06-01	51	a
+52	2020-07-01	52	bb
+61	2020-06-01	61	a
+62	2020-07-01	62	bb
+71	2020-06-01	71	a
+72	2020-07-01	72	bb
+81	2020-06-01	81	a
+82	2020-07-01	82	bb
+91	2020-06-01	91	a
+92	2020-07-01	92	bb
+101	2020-06-01	101	a
+102	2020-07-01	102	bb
+-- !result
+CLEANUP {
+    admin set frontend config ('enable_online_optimize_table'='false');
+} END CLEANUP
+
 -- name: test_optimize_table_with_special_characters @sequential @native
 admin set frontend config ('enable_online_optimize_table'='true');
 -- result:

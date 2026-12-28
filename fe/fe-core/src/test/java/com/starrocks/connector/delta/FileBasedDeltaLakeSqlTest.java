@@ -16,6 +16,7 @@ package com.starrocks.connector.delta;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
@@ -27,7 +28,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -69,6 +72,50 @@ public class FileBasedDeltaLakeSqlTest {
                         + "{\"metaData\":{\"id\":\"" + tableId + "\",\"format\":{\"provider\":\"parquet\",\"options\":{}},"
                         + "\"schemaString\":" + new ObjectMapper().writeValueAsString(schema)
                         + ",\"partitionColumns\":[],\"configuration\":{},\"createdTime\":1700000000000}}\n");
+    }
+
+    // `day_events` partitioned by three STRING columns, one file per partition; a null value is a NULL partition value.
+    private static void writeStringPartitionedTable(Path tableDir, List<String[]> partitions) throws IOException {
+        Path log = Files.createDirectories(tableDir.resolve("_delta_log"));
+        ObjectMapper mapper = new ObjectMapper();
+        String fields = Stream.of("year", "month", "day").map(name -> "{\"name\":\"" + name
+                        + "\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}").collect(Collectors.joining(","));
+        String schema = "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\","
+                + "\"nullable\":true,\"metadata\":{}}," + fields + "]}";
+        StringBuilder commit = new StringBuilder("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n"
+                + "{\"metaData\":{\"id\":\"day-events-id\",\"format\":{\"provider\":\"parquet\",\"options\":{}},"
+                + "\"schemaString\":" + mapper.writeValueAsString(schema)
+                + ",\"partitionColumns\":[\"year\",\"month\",\"day\"],\"configuration\":{},"
+                + "\"createdTime\":1700000000000}}\n");
+        for (int i = 0; i < partitions.size(); i++) {
+            Map<String, String> values = new HashMap<>();
+            values.put("year", partitions.get(i)[0]);
+            values.put("month", partitions.get(i)[1]);
+            values.put("day", partitions.get(i)[2]);
+            commit.append("{\"add\":{\"path\":\"part-").append(i).append(".parquet\",\"partitionValues\":")
+                    .append(mapper.writeValueAsString(values)).append(",\"size\":100,\"modificationTime\":1700000000000,"
+                            + "\"dataChange\":true,\"stats\":\"{\\\"numRecords\\\":10}\"}}\n");
+        }
+        Files.writeString(log.resolve("00000000000000000000.json"), commit.toString());
+    }
+
+    private static int scannedFiles(String sql) throws Exception {
+        ExecPlan plan = UtFrameUtils.getPlanAndFragment(connectContext, sql).second;
+        return plan.getScanNodes().get(0).getScanRangeLocations(0).size();
+    }
+
+    @Test
+    public void testExpressionOverSeveralStringPartitionColumns() throws Exception {
+        writeStringPartitionedTable(warehouse.resolve("sales/day_events"), List.of(
+                new String[] {"2026", "09", "01"}, new String[] {"2026", "09", "02"},
+                new String[] {"2026", "10", "01"}, new String[] {"2026", "10", null}));
+        String from = "select id from delta_fs.sales.day_events where ";
+        Assertions.assertEquals(4, scannedFiles(from + "id > 0"));
+        Assertions.assertEquals(1, scannedFiles(from + "concat(year, month, day) = '20260901'"));
+        Assertions.assertEquals(1, scannedFiles(from + "cast(concat(year, month, day) as int) = 20261001"));
+        // the NULL partition: concat is NULL, which only IS NULL selects
+        Assertions.assertEquals(1, scannedFiles(from + "concat(year, month, day) is null"));
+        Assertions.assertEquals(2, scannedFiles(from + "concat(year, month) = '202610'"));
     }
 
     private static List<String> firstColumn(String sql) throws Exception {

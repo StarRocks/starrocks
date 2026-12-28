@@ -37,16 +37,25 @@ products: [oss, enterprise, cloud, anywhere]
 | OPERATE                 | レプリカ、設定項目、変数、およびトランザクションを管理します。       |
 | CREATE GLOBAL FUNCTION  | グローバル UDF を作成します。                                       |
 | CREATE STORAGE VOLUME   | リモートストレージシステムのストレージボリュームを作成します。       |
+| CREATE AI PROVIDER      | AI Provider を作成します。                                          |
 | SECURITY                | セキュリティインテグレーションおよび Group Provider の作成または管理を行います。 |
 
-### AI FUNCTION / AI PROVIDER {/* #ai-function-privileges */}
+### AI FUNCTION
 
-| オブジェクト | 権限 | 用途 |
-| --- | --- | --- |
-| AI FUNCTION | USAGE | 指定された AI 関数を使用します。 |
-| AI PROVIDER | USAGE | 指定された AI Provider を使用します。 |
+| 権限  | 説明                           |
+| ----- | ------------------------------ |
+| USAGE | 指定された AI 関数を使用します。 |
 
-> 注意: AI 関数の呼び出しには、関数と選択した Provider の両方の USAGE 権限が必要です。デフォルト Provider も対象です。Provider の管理には SYSTEM OPERATE 権限が必要です。
+### AI PROVIDER
+
+| 権限  | 説明                                                                                      |
+| ----- | ----------------------------------------------------------------------------------------- |
+| USAGE | 指定された AI Provider を使用し、マスクされた設定情報を表示します。                       |
+| ALTER | 指定された AI Provider のプロパティを変更します。                                         |
+| DROP  | 指定された AI Provider を削除します。                                                     |
+| ALL   | 指定された AI Provider に対する上記すべての権限（`USAGE`、`ALTER`、`DROP`）を持ちます。   |
+
+> 注意: AI 関数の呼び出しには、関数と選択した Provider の両方の `USAGE` 権限が必要です。デフォルト Provider も対象です。Provider の作成には `SYSTEM` の `CREATE AI PROVIDER` 権限が必要であり、デフォルト Provider の設定には `SYSTEM` の `OPERATE` 権限が必要です。`SHOW AI PROVIDERS` または `DESC AI PROVIDER` で Provider を表示するには、対象の Provider に対するいずれかの権限（`USAGE`、`ALTER`、または `DROP`）が必要です。
 
 
 ### RESOURCE GROUP

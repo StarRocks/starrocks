@@ -1,0 +1,30 @@
+-- name: test_map_from_entries
+CREATE TABLE map_entries_src (
+    id INT,
+    entries ARRAY<STRUCT<k INT, v VARCHAR(16)>>
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+
+INSERT INTO map_entries_src VALUES
+(1, [row(1, 'a'), row(2, 'b')]),
+(2, [row(1, 'a'), row(1, 'b')]),
+(3, []),
+(4, NULL),
+(5, [row(NULL, 'x'), row(3, NULL)]),
+(6, [row(4, 'd')]);
+
+SELECT id, map_from_entries(entries) FROM map_entries_src ORDER BY id;
+SELECT id, map_from_entries(entries)[1] FROM map_entries_src ORDER BY id;
+SELECT id, cardinality(map_from_entries(entries)), map_keys(map_from_entries(entries)) FROM map_entries_src ORDER BY id;
+SELECT map_from_entries([row(1, 'a'), row(2, 'b')]);
+SELECT map_from_entries([named_struct('name', 'x', 'value', 1), named_struct('name', 'y', 'value', 2)]);
+SELECT map_from_entries(map_entries(map{1: 'a', 2: 'b'}));
+SELECT map_from_entries([row(1, [1, 2]), row(2, NULL)]);
+SELECT map_from_entries(NULL);
+SELECT map_from_entries([]);
+function: assert_query_error_contains("SELECT map_from_entries([row(1, 'a'), NULL])", "map_from_entries does not accept a NULL entry")
+function: assert_query_error_contains("SELECT map_from_entries([1, 2])", "The argument must be an array of structs with two fields")
+function: assert_query_error_contains("SELECT map_from_entries([row(1, 2, 3)])", "The argument must be an array of structs with two fields")
+function: assert_query_error_contains("SELECT map_from_entries([row(to_bitmap(1), 1)])", "Map key doesn't support type: BITMAP")

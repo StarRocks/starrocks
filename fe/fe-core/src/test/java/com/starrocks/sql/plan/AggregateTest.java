@@ -3926,4 +3926,22 @@ public class AggregateTest extends PlanTestBase {
             starRocksAssert.dropTable("t_wide_sum");
         }
     }
+
+    // A forced pre-aggregation is merged by the global aggregation, so the BE may bound it in memory by handing an
+    // over-budget hash table off and starting a new one.
+    @Test
+    public void testForcePreaggregationIsBounded() throws Exception {
+        String sql = "select /*+ SET_VAR(streaming_preaggregation_mode = 'force_preaggregation', " +
+                "new_planner_agg_stage = '2') */ v1, sum(v2) from t0 group by v1";
+        String thriftPlan = getThriftPlan(sql);
+        assertContains(thriftPlan, "streaming_preaggregation_mode:FORCE_PREAGGREGATION");
+        assertContains(thriftPlan, "bound_force_preaggregation:true");
+
+        String unbounded = "select /*+ SET_VAR(streaming_preaggregation_mode = 'force_preaggregation', " +
+                "new_planner_agg_stage = '2', enable_bounded_force_preaggregation = 'false') */ v1, sum(v2) " +
+                "from t0 group by v1";
+        thriftPlan = getThriftPlan(unbounded);
+        assertContains(thriftPlan, "streaming_preaggregation_mode:FORCE_PREAGGREGATION");
+        assertContains(thriftPlan, "bound_force_preaggregation:false");
+    }
 }

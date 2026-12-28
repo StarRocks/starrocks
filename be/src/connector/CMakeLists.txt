@@ -182,6 +182,31 @@ target_link_libraries(ConnectorIceberg PRIVATE
         Gutil
 )
 
+ADD_BE_LIB(ConnectorDeltaLake
+        delta_lake/delta_lake_chunk_sink.cpp
+)
+
+target_link_libraries(ConnectorDeltaLake PUBLIC
+        ConnectorCommon
+        ConnectorPrimitive
+        FormatCore
+        FormatParquet
+        ChunkCore
+        Types
+        Common
+        StarRocksGen
+)
+
+target_link_libraries(ConnectorDeltaLake PRIVATE
+        Expr
+        Runtime
+        FileSystem
+        ColumnSortCore
+        ColumnCore
+        Base
+        Gutil
+)
+
 ADD_BE_LIB(Connector
         connector_registry.cpp
 )
@@ -388,4 +413,24 @@ endif()
 
 if (WITH_CONNECTOR_LANCE)
     add_subdirectory(lance)
+    ADD_BE_LIB(ConnectorLance
+            lance/lance_connector.cpp
+            lance/lance_native_reader.cpp
+    )
+
+    target_link_libraries(ConnectorLance PUBLIC
+            FormatCore
+            ConnectorPrimitive
+            Expr
+            Runtime
+            ChunkCore
+            ColumnCore
+            Types
+            Common
+            Base
+            Gutil
+            StarRocksGen
+    )
+    target_link_libraries(ConnectorLance PUBLIC lance_rust)
+    target_link_libraries(ConnectorLance PRIVATE arrow)
 endif()

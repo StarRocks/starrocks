@@ -14,6 +14,8 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.common.FeConstants;
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.thrift.TExplainLevel;
@@ -21,9 +23,7 @@ import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.io.File;
 import java.util.List;
 
 /**
@@ -31,7 +31,7 @@ import java.util.List;
  * (e.g., geometry with an unsupported CRS, timestamp_nano) fails at analysis time with a clear error,
  * while querying supported columns on the same table works fine.
  */
-public class IcebergUnsupportedTypeQueryTest extends ConnectorPlanTestBase {
+public class IcebergUnsupportedTypeQueryTest extends PlanTestBase {
     @Test
     public void testGeographyAccessAndNestedOutput() throws Exception {
         String table = "iceberg0.unpartitioned_db.t_unknown_types";
@@ -99,12 +99,11 @@ public class IcebergUnsupportedTypeQueryTest extends ConnectorPlanTestBase {
         assertContains(ex.getMessage(), "Datatype of external table column [geo_col] is not supported");
     }
 
-    @TempDir
-    public static File temp;
-
     @BeforeAll
     public static void beforeClass() throws Exception {
-        ConnectorPlanTestBase.doInit(newFolder(temp, "junit").toURI().toString());
+        PlanTestBase.beforeClass();
+        FeConstants.runningUnitTest = true;
+        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
     }
 
     @Test

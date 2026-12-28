@@ -53,6 +53,7 @@ public class HiveChangesSinceAnalyzeTest {
         Mockito.when(table.getName()).thenReturn("tbl");
         Mockito.when(table.isUnPartitioned()).thenReturn(false);
         Mockito.when(table.getPartitionColumnNames()).thenReturn(List.of("dt"));
+        Mockito.when(table.partitionNullValues()).thenCallRealMethod();
         Mockito.when(hmsOps.getPartitionByNames(Mockito.eq(table), Mockito.anyList())).thenReturn(partitions);
     }
 

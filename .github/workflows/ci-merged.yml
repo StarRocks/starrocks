@@ -167,7 +167,11 @@ jobs:
     needs: thirdparty-filter
     runs-on: [self-hosted, normal]
     name: Thirdparty Update Image
-    if: github.event.pull_request.merged == true && needs.thirdparty-filter.outputs.thirdparty == 'true'
+    # off: a pull request of this branch builds its dev-env image on AWS and pushes it to ECR, not to the Aliyun registry, so there is no
+    # image <branch>-<pr> here to rename; ci-merged-aws.yml promotes the one in ECR and starts the multi-arch build. As CelerData/celerdata-enterprise
+    # did when its pipelines moved (its #74573). Its first step also started StarRocks-Dev-Env-Image on the Aliyun Jenkins, whose downstream
+    # Copy-Docker-Image-DockHub refreshed the Docker Hub image starrocks/dev-env-ubuntu: that is not done until it exists on AWS.
+    if: false && (github.event.pull_request.merged == true && needs.thirdparty-filter.outputs.thirdparty == 'true')
     env:
       PR_NUMBER: ${{ github.event.number }}
       BRANCH: ${{ github.base_ref }}
@@ -201,11 +205,16 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   close_msg:
-    runs-on: [self-hosted, normal]
+    # off: bin/upload_cov_after_merge.sh did two things, both gone. The notice of a new contributor went to Feishu, which is no longer used
+    # (CelerData/ci-tool#6164 removes it); the coverage upload to codecov read the OSS of Aliyun, which the pipeline on AWS does not write
+    # (it uploaded the previous PR's report again on every merge; skipped on AWS since CelerData/ci-tool#6162).
+    runs-on: [self-hosted, aws-quick]
     if: >
-      github.event.pull_request.merged == true && 
-      github.base_ref == 'main' &&
-      github.repository == 'StarRocks/starrocks'
+      false && (
+        github.event.pull_request.merged == true && 
+        github.base_ref == 'main' &&
+        github.repository == 'StarRocks/starrocks'
+      )
     env:
       PR_NUMBER: ${{ github.event.number }}
     steps:

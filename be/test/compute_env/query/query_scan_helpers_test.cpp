@@ -49,6 +49,11 @@ TEST(ConnectorScanMemShareArbitratorTest, UpdatesChunkSourceMemoryShare) {
     EXPECT_EQ(10, arbitrator.total_chunk_source_mem_bytes.load());
 }
 
+TEST(ConnectorScanMemShareArbitratorTest, ZeroRatioUsesWholeQueryMemLimit) {
+    pipeline::ConnectorScanOperatorMemShareArbitrator arbitrator(100, 1, 10);
+    EXPECT_EQ(100, arbitrator.set_scan_mem_ratio(0));
+}
+
 TEST(ConnectorScanMemShareArbitratorTest, SingleScanNodeGetsWholeScanMemLimit) {
     pipeline::ConnectorScanOperatorMemShareArbitrator arbitrator(100, 1, 10);
 

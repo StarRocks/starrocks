@@ -201,6 +201,12 @@ public class Function implements Writable, GsonPostProcessable {
     @SerializedName(value = "inputType")
     private String inputType;
 
+    // A UDF created with "strict" = "true" (RETURNS NULL ON NULL INPUT in the SQL standard): a NULL argument makes the
+    // result NULL. The BE does not call the function for such a row, and the optimizer folds a call with a NULL
+    // constant argument to NULL.
+    @SerializedName(value = "strict")
+    private boolean strict = false;
+
     // Only used for serialization
     protected Function() {
     }
@@ -280,6 +286,7 @@ public class Function implements Writable, GsonPostProcessable {
         isMetaFunction = other.isMetaFunction;
         aggStateDesc = other.aggStateDesc;
         inputType = other.inputType;
+        strict = other.strict;
         legacyCloudConfiguration = other.legacyCloudConfiguration;
         cloudConfigurationProperties = other.cloudConfigurationProperties == null ? null
                 : new HashMap<>(other.cloudConfigurationProperties);
@@ -405,6 +412,9 @@ public class Function implements Writable, GsonPostProcessable {
         if (inputType != null) {
             builder.setInputType(inputType);
         }
+        if (strict) {
+            builder.setStrict(true);
+        }
         return builder.build();
     }
 
@@ -460,6 +470,9 @@ public class Function implements Writable, GsonPostProcessable {
         if (pb.hasInputType()) {
             inputType = pb.getInputType();
         }
+        if (pb.hasStrict()) {
+            strict = pb.getStrict();
+        }
         gsonPostProcess();
     }
 
@@ -469,6 +482,14 @@ public class Function implements Writable, GsonPostProcessable {
 
     public String getInputType() {
         return inputType;
+    }
+
+    public void setStrict(boolean strict) {
+        this.strict = strict;
+    }
+
+    public boolean isStrict() {
+        return strict;
     }
 
     public FunctionName getFunctionName() {
@@ -1064,6 +1085,9 @@ public class Function implements Writable, GsonPostProcessable {
         }
         if (inputType != null) {
             fn.setInput_type(inputType);
+        }
+        if (strict) {
+            fn.setStrict(true);
         }
         fn.setCould_apply_dict_optimize(couldApplyDictOptimize);
         return fn;

@@ -378,6 +378,12 @@ void TDigest::add(Value x) {
     add(x, 1);
 }
 
+void TDigest::add_batch(const double* values, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        add(static_cast<Value>(values[i]), 1);
+    }
+}
+
 void TDigest::compress() {
     process();
 }

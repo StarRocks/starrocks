@@ -76,12 +76,20 @@ class PaimonGlobalIndexScanNodeTest {
         when(origin.getCatalogName()).thenReturn("paimon");
         when(origin.getCatalogDBName()).thenReturn("db");
         when(origin.getCatalogTableName()).thenReturn("orders");
+        var nativeTable = mock(org.apache.paimon.table.FileStoreTable.class);
+        when(nativeTable.location()).thenReturn(new org.apache.paimon.fs.Path("file:/orders"));
+        when(nativeTable.options()).thenReturn(Map.of());
+        var schema = mock(org.apache.paimon.schema.TableSchema.class);
+        when(schema.id()).thenReturn(1L);
+        when(schema.timeMillis()).thenReturn(1000L);
+        when(nativeTable.schema()).thenReturn(schema);
+        when(origin.getNativeTable()).thenReturn(nativeTable);
         when(origin.toThrift(anyList())).thenAnswer(call -> new TTableDescriptor());
         return origin;
     }
 
     private static PaimonGlobalIndexRequest request() {
-        return PaimonGlobalIndexRequest.builder("file:/orders", 42, 1, 1000)
+        return PaimonGlobalIndexRequest.builder()
                 .withScalarPredicate(new BinaryPredicateOperator(BinaryType.EQ,
                         new ColumnRefOperator(1, IntegerType.INT, "k", true),
                         ConstantOperator.createInt(10)), Map.of(1, DataTypes.FIELD(7, "k", DataTypes.INT())))
@@ -128,10 +136,10 @@ class PaimonGlobalIndexScanNodeTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testScanRangesCarryRowIdsAndPhysicalFileBytes(boolean ann, @Mocked GlobalStateMgr state,
-            @Mocked CatalogConnector connector, @Mocked MetadataMgr manager) throws Exception {
+            @Mocked CatalogConnector connector) throws Exception {
         String token = "index-job";
         var binding = ann
-                ? PaimonGlobalIndexRequest.builder("file:/orders", 42, 1, 1000)
+                ? PaimonGlobalIndexRequest.builder()
                         .withVector(7, "vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1.0f, 2.0f), 10)
                         .build()
                 : request();
@@ -142,18 +150,14 @@ class PaimonGlobalIndexScanNodeTest {
         file.setRow_range_from(100);
         file.setRow_range_to(199);
         file.setMetadata(new byte[9]);
-        var shard = new PaimonGlobalIndexPlanner.Shard(0, 100, 199, 2048, binding, List.of(file));
-        var metadata = new PaimonGlobalIndexPlanner.Metadata(binding, List.of(shard));
+        var shard = new PaimonGlobalIndexPlanner.Shard(0, 100, 199, 2048, List.of(file));
+        var metadata = new PaimonGlobalIndexPlanner.Metadata(
+                new PaimonGlobalIndexPlanner.TableBinding("file:/orders", 42, 1, 1000), binding, List.of(shard));
         new Expectations() {{
                 GlobalStateMgr.getCurrentState().getConnectorMgr().getConnector("paimon");
                 result = connector;
                 connector.getMetadata().getCloudConfiguration();
                 result = new CloudConfiguration();
-                GlobalStateMgr.getCurrentState().getMetadataMgr();
-                result = manager;
-                manager.getSerializedMetaSpec("paimon", "db", "orders", 42,
-                        token, MetadataTableType.PAIMON_GLOBAL_INDEX);
-                result = metadata;
             }};
         TupleDescriptor descriptor = new TupleDescriptor(new TupleId(3));
         descriptor.setTable(new PaimonGlobalIndexMetadataTable(origin()));
@@ -161,8 +165,33 @@ class PaimonGlobalIndexScanNodeTest {
         scan.preProcessMetadataPredicate(token);
         ConnectContext context = new ConnectContext();
         context.setMetadataContext(true);
-        try (var scope = context.bindScope(); var ignored = context.bindMetadataRequest(token, binding)) {
+        try (var scope = context.bindScope(); var ignored = context.bindMetadataRequest(token, metadata)) {
             scan.setupScanRangeLocations();
+            scan.setupScanRangeLocations();
+        }
+        ConnectContext wrongContext = new ConnectContext();
+        try (var scope = wrongContext.bindScope()) {
+            assertThrows(IllegalArgumentException.class, scan::setupScanRangeLocations);
+        }
+        try (var scope = context.bindScope(); var ignored = context.bindMetadataRequest("wrong-token", metadata)) {
+            assertThrows(IllegalArgumentException.class, scan::setupScanRangeLocations);
+        }
+        try (var scope = context.bindScope(); var ignored = context.bindMetadataRequest(token, binding)) {
+            assertThrows(IllegalArgumentException.class, scan::setupScanRangeLocations);
+        }
+        var nativeTable = (org.apache.paimon.table.FileStoreTable)
+                ((PaimonGlobalIndexMetadataTable) descriptor.getTable()).getOrigin().getNativeTable();
+        var schema = nativeTable.schema();
+        try (var scope = context.bindScope(); var ignored = context.bindMetadataRequest(token, metadata)) {
+            when(schema.timeMillis()).thenReturn(1001L);
+            assertThrows(IllegalArgumentException.class, scan::setupScanRangeLocations);
+            when(schema.timeMillis()).thenReturn(1000L);
+            when(nativeTable.location()).thenReturn(new org.apache.paimon.fs.Path("file:/other"));
+            assertThrows(IllegalArgumentException.class, scan::setupScanRangeLocations);
+            when(nativeTable.location()).thenReturn(new org.apache.paimon.fs.Path("file:/orders"));
+            when(nativeTable.options()).thenReturn(Map.of("branch", "other"));
+            assertThrows(IllegalArgumentException.class, scan::setupScanRangeLocations);
+            when(nativeTable.options()).thenReturn(Map.of());
         }
         var locations = scan.getScanRangeLocations(0);
         assertEquals(1, locations.size());
@@ -268,10 +297,31 @@ class PaimonGlobalIndexScanNodeTest {
     }
 
     @Test
+    void testPlanOwnsFileDescriptorsAndRequiresDenseShardIds() {
+        var binding = new PaimonGlobalIndexPlanner.TableBinding("file:/orders", 42, 1, 1000);
+        var file = new TPaimonGlobalIndexFile().setPath("index").setMetadata(new byte[] {1});
+        var shard = new PaimonGlobalIndexPlanner.Shard(0, 0, 99, 1024, List.of(file));
+        var request = request();
+        assertThrows(IllegalArgumentException.class,
+                () -> new PaimonGlobalIndexPlanner.Metadata(binding, request, List.of()));
+        assertThrows(IllegalArgumentException.class,
+                () -> new PaimonGlobalIndexPlanner.Metadata(binding, request, List.of(shard, shard)));
+        file.setPath("mutated");
+        file.getMetadata()[0] = 2;
+        var output = shard.files().get(0);
+        assertEquals("index", output.getPath());
+        assertEquals(1, output.getMetadata()[0]);
+        output.setPath("changed");
+        output.getMetadata()[0] = 3;
+        assertEquals("index", shard.files().get(0).getPath());
+        assertEquals(1, shard.files().get(0).getMetadata()[0]);
+    }
+
+    @Test
     void testShardLookupSurvivesInPlaceShuffleOfReturnedLocations(@Mocked GlobalStateMgr state,
-            @Mocked CatalogConnector connector, @Mocked MetadataMgr manager) throws Exception {
+            @Mocked CatalogConnector connector) throws Exception {
         String token = "ann-shuffle";
-        var binding = PaimonGlobalIndexRequest.builder("file:/orders", 42, 1, 1000)
+        var binding = PaimonGlobalIndexRequest.builder()
                 .withVector(7, "vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1.0f, 2.0f), 10)
                 .build();
         TPaimonGlobalIndexFile file0 = new TPaimonGlobalIndexFile()
@@ -280,19 +330,15 @@ class PaimonGlobalIndexScanNodeTest {
         TPaimonGlobalIndexFile file1 = new TPaimonGlobalIndexFile()
                 .setField_id(7).setPath("file:/orders/index/index-1").setFile_size(1024)
                 .setRow_range_from(100).setRow_range_to(199).setMetadata(new byte[9]);
-        var shard0 = new PaimonGlobalIndexPlanner.Shard(0, 0, 99, 1024, binding, List.of(file0));
-        var shard1 = new PaimonGlobalIndexPlanner.Shard(1, 100, 199, 1024, binding, List.of(file1));
-        var metadata = new PaimonGlobalIndexPlanner.Metadata(binding, List.of(shard0, shard1));
+        var shard0 = new PaimonGlobalIndexPlanner.Shard(0, 0, 99, 1024, List.of(file0));
+        var shard1 = new PaimonGlobalIndexPlanner.Shard(1, 100, 199, 1024, List.of(file1));
+        var metadata = new PaimonGlobalIndexPlanner.Metadata(
+                new PaimonGlobalIndexPlanner.TableBinding("file:/orders", 42, 1, 1000), binding, List.of(shard0, shard1));
         new Expectations() {{
                 GlobalStateMgr.getCurrentState().getConnectorMgr().getConnector("paimon");
                 result = connector;
                 connector.getMetadata().getCloudConfiguration();
                 result = new CloudConfiguration();
-                GlobalStateMgr.getCurrentState().getMetadataMgr();
-                result = manager;
-                manager.getSerializedMetaSpec("paimon", "db", "orders", 42,
-                        token, MetadataTableType.PAIMON_GLOBAL_INDEX);
-                result = metadata;
             }};
         TupleDescriptor descriptor = new TupleDescriptor(new TupleId(3));
         descriptor.setTable(new PaimonGlobalIndexMetadataTable(origin()));
@@ -300,8 +346,19 @@ class PaimonGlobalIndexScanNodeTest {
         scan.preProcessMetadataPredicate(token);
         ConnectContext context = new ConnectContext();
         context.setMetadataContext(true);
-        try (var scope = context.bindScope(); var ignored = context.bindMetadataRequest(token, binding)) {
+        try (var scope = context.bindScope(); var ignored = context.bindMetadataRequest(token, metadata)) {
+            file0.setPath("modified-input");
             scan.setupScanRangeLocations();
+            var scheduledFile = scan.getScanRangeLocations(0).get(0).getScan_range().getHdfs_scan_range()
+                    .getPaimon_global_index_scan_range().getIndex_files().get(0);
+            assertEquals("file:/orders/index/index-0", scheduledFile.getPath());
+            scheduledFile.setPath("modified-by-scheduler");
+            scheduledFile.getMetadata()[0] = 1;
+            scan.setupScanRangeLocations();
+            var rebuilt = scan.getScanRangeLocations(0).get(0).getScan_range().getHdfs_scan_range()
+                    .getPaimon_global_index_scan_range().getIndex_files().get(0);
+            assertEquals("file:/orders/index/index-0", rebuilt.getPath());
+            assertEquals(0, rebuilt.getMetadata()[0]);
         }
 
         // Simulate HDFSBackendSelector shuffling the returned list in place.
@@ -311,16 +368,50 @@ class PaimonGlobalIndexScanNodeTest {
         assertEquals(1, scheduled.get(0).getScan_range().getHdfs_scan_range()
                 .getPaimon_global_index_scan_range().getShard_id());
 
-        assertEquals(2, scan.getShardCount());
-        assertEquals(0, scan.getShardRange(0).getShard_id());
-        assertEquals(0L, scan.getShardRange(0).getRange_from());
-        assertEquals(99L, scan.getShardRange(0).getRange_to());
-        assertEquals(1, scan.getShardRange(1).getShard_id());
-        assertEquals(100L, scan.getShardRange(1).getRange_from());
-        assertEquals(199L, scan.getShardRange(1).getRange_to());
-        assertNull(scan.getShardRange(-1));
-        assertNull(scan.getShardRange(2));
+        assertEquals(2, metadata.shards().size());
+        assertEquals(0L, metadata.shards().get(0).from());
+        assertEquals(100L, metadata.shards().get(1).from());
         assertEquals(0, scan.getScanRangeLocations(0).get(0).getScan_range().getHdfs_scan_range()
                 .getPaimon_global_index_scan_range().getShard_id());
+    }
+
+    @Test
+    void testAnnWithoutFilePathFallsBackToSyntheticRangePath(@Mocked GlobalStateMgr state,
+            @Mocked CatalogConnector connector) throws Exception {
+        String token = "ann-fallback-path";
+        var binding = PaimonGlobalIndexRequest.builder()
+                .withVector(7, "vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1.0f, 2.0f), 10)
+                .build();
+        var shardEmpty = new PaimonGlobalIndexPlanner.Shard(0, 0, 99, 1024, List.of());
+        var shardUnsetPath = new PaimonGlobalIndexPlanner.Shard(1, 100, 199, 1024,
+                List.of(new TPaimonGlobalIndexFile().setField_id(7)));
+        var shardBlankPath = new PaimonGlobalIndexPlanner.Shard(2, 200, 299, 1024,
+                List.of(new TPaimonGlobalIndexFile().setField_id(7).setPath("")));
+        var metadata = new PaimonGlobalIndexPlanner.Metadata(
+                new PaimonGlobalIndexPlanner.TableBinding("file:/orders", 42, 1, 1000),
+                binding, List.of(shardEmpty, shardUnsetPath, shardBlankPath));
+        new Expectations() {{
+                GlobalStateMgr.getCurrentState().getConnectorMgr().getConnector("paimon");
+                result = connector;
+                connector.getMetadata().getCloudConfiguration();
+                result = new CloudConfiguration();
+            }};
+        TupleDescriptor descriptor = new TupleDescriptor(new TupleId(3));
+        descriptor.setTable(new PaimonGlobalIndexMetadataTable(origin()));
+        var scan = new PaimonGlobalIndexScanNode(new PlanNodeId(0), descriptor);
+        scan.preProcessMetadataPredicate(token);
+        ConnectContext context = new ConnectContext();
+        context.setMetadataContext(true);
+        try (var scope = context.bindScope(); var ignored = context.bindMetadataRequest(token, metadata)) {
+            scan.setupScanRangeLocations();
+        }
+        var locations = scan.getScanRangeLocations(0);
+        assertEquals(3, locations.size());
+        assertEquals("file:/orders/#global-index-range/0-99",
+                locations.get(0).getScan_range().getHdfs_scan_range().getFull_path());
+        assertEquals("file:/orders/#global-index-range/100-199",
+                locations.get(1).getScan_range().getHdfs_scan_range().getFull_path());
+        assertEquals("file:/orders/#global-index-range/200-299",
+                locations.get(2).getScan_range().getHdfs_scan_range().getFull_path());
     }
 }

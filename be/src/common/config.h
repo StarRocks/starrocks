@@ -296,7 +296,7 @@ CONF_mInt32(lake_replication_max_parallel_files_per_tablet, "4");
 // Minimum number of files required to enable parallel copy in lake-to-lake replication.
 // Set to 0 to force disable parallel copy.
 CONF_mInt32(lake_replication_parallel_copy_min_file_count, "2");
-// Allow compatible scalar add/drop histories in shared-data replication snapshots.
+// Allow compatible value column add/drop histories in shared-data replication snapshots.
 CONF_mBool(lake_replication_enable_light_schema_change, "false");
 // Number of threads in the dedicated thread pool used by lake replication for per-file copy.
 // The fixed default bounds per-copy read buffers independently of CPU count. 0 means
@@ -2759,6 +2759,11 @@ CONF_mInt32(config_tenann_default_build_threshold, "0");
 // Set to true to enable socket_keepalive option in brpc
 CONF_mBool(brpc_socket_keepalive, "false");
 CONF_mBool(apply_del_vec_after_all_index_filter, "true");
+// Convert a roaring bitmap such as a delete vector to row ranges by reading CRoaring's containers directly
+// (roaring2range). That depends on CRoaring's internal container layout. false falls back to CRoaring's public
+// iterator: the same result, but every row is decoded. Turn it off if the container walk is suspected to be wrong,
+// for example after a CRoaring upgrade.
+CONF_mBool(enable_roaring_container_walk, "true");
 
 // connector sink memory watermark
 CONF_mDouble(connector_sink_mem_high_watermark_ratio, "0.3");

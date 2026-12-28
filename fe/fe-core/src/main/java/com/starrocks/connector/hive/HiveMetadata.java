@@ -49,7 +49,6 @@ import com.starrocks.connector.RemoteFileOperations;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.PartitionUpdate.UpdateMode;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
-import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.metric.ConnectorMetricsMgr;
@@ -379,6 +378,18 @@ public class HiveMetadata implements ConnectorMetadata {
         return hmsOps.getPartitionKeysByValue(dbName, tblName, partitionValues);
     }
 
+    @Override
+    public Optional<List<String>> listPartitionNamesByFilter(String dbName, String tblName, String filter) {
+        if (!properties.enableHmsPartitionFilterPushdown()) {
+            return Optional.empty();
+        }
+        int maxPartitions = properties.getHmsPartitionFilterPushdownMaxPartitions();
+        if (maxPartitions == 0) {
+            return Optional.empty();
+        }
+        return hmsOps.getPartitionKeysByFilter(dbName, tblName, filter, maxPartitions);
+    }
+
     private List<Partition> buildGetRemoteFilesPartitions(Table table, GetRemoteFilesParams params) {
         ImmutableList.Builder<Partition> partitions = ImmutableList.builder();
         if (table.isUnPartitioned()) {
@@ -532,9 +543,6 @@ public class HiveMetadata implements ConnectorMetadata {
                                          ScalarOperator predicate,
                                          long limit,
                                          TvrVersionRange version) {
-        if (!properties.enableGetTableStatsFromExternalMetadata()) {
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
-        }
         if (partitionKeys == null && !table.isUnPartitioned()) {
             // No partition keys for a partitioned table: the scan's kept partitions are not those of the conjuncts
             // the statistics would report, and counting every partition could list the whole table while planning
@@ -726,6 +734,14 @@ public class HiveMetadata implements ConnectorMetadata {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HIVE.SINK.commit")) {
             try {
                 committer.commit(partitionUpdates);
+            } catch (RuntimeException e) {
+                if (!committer.isCommitted()) {
+                    throw e;
+                }
+                // The change is published: failing the statement now would make the caller abort the sink and
+                // delete files the table already references.
+                LOG.warn("Hive sink on {}.{} committed, but the cleanup after the commit failed",
+                        dbName, tableName, e);
             } finally {
                 // Also when the cleanup after the commit fails: the change is published by then
                 if (committer.isCommitted()) {

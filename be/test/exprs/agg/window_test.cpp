@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <random>
@@ -1705,11 +1706,16 @@ TEST_F(LeadLagWindowTest, e2e_streaming_matches_reference_and_legacy) {
     const int64_t offsets[] = {1, 2, 3};
     const int64_t chunk_sizes[] = {1, 7, 256, 4096};
 
+    const char* stress = std::getenv("STARROCKS_LAG_STRESS");
+    const bool full = stress != nullptr && std::string(stress) == "1";
     for (int p : patterns) {
-        const auto input = pattern_column(p, n, /*seed*/ 1000 + p);
-        for (int64_t off : offsets) {
-            const auto expected = ref_lag_ignore_nulls(input, off);
-            for (int64_t cs : chunk_sizes) {
+        for (int64_t cs : chunk_sizes) {
+            // Nine sparse hits at rows 0..512 cross many two-chunk eviction batches even at seven rows per chunk.
+            // Keep the 5000-row partition for larger chunks so 4096 still has a partial tail.
+            const size_t rows = full || cs >= 256 ? n : 513;
+            const auto input = pattern_column(p, rows, /*seed*/ 1000 + p);
+            for (int64_t off : offsets) {
+                const auto expected = ref_lag_ignore_nulls(input, off);
                 const std::string tag =
                         "p=" + std::to_string(p) + " off=" + std::to_string(off) + " chunk=" + std::to_string(cs);
                 expect_equal(run_analytor_lag(input, off, /*streaming*/ false, cs), expected, "legacy " + tag);

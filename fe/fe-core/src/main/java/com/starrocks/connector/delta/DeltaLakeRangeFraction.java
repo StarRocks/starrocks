@@ -113,7 +113,7 @@ final class DeltaLakeRangeFraction {
 
     /**
      * The share in [0, 1] of the file's rows the conjuncts keep, or NaN when the file's stats do not give the range
-     * of every column.
+     * and the null count of every column.
      */
     double of(DeltaLakeAddFileStatsSerDe stats) {
         if (stats == null || stats.numRecords <= 0) {
@@ -123,6 +123,10 @@ final class DeltaLakeRangeFraction {
         for (Map.Entry<String, InterpolationRange> entry : query.entrySet()) {
             String column = entry.getKey();
             double nulls = nullCount(stats, column);
+            if (Double.isNaN(nulls)) {
+                // without the null count the share of rows the comparison can keep is unknown
+                return Double.NaN;
+            }
             if (nulls >= stats.numRecords) {
                 // all NULL: no comparison keeps a row, and the writer records no min/max
                 return 0;
@@ -141,12 +145,13 @@ final class DeltaLakeRangeFraction {
         return fraction;
     }
 
+    // The file's null count of the column; NaN when the writer did not record it.
     private static double nullCount(DeltaLakeAddFileStatsSerDe stats, String column) {
         if (stats.nullCount == null) {
-            return 0;
+            return Double.NaN;
         }
         Object value = stats.nullCount.get(column);
-        return value instanceof Number number ? number.doubleValue() : 0;
+        return value instanceof Number number ? number.doubleValue() : Double.NaN;
     }
 
     // A file's min (or max) of the column in the domain of literal(); NaN when absent, not parsed, or not exact in a

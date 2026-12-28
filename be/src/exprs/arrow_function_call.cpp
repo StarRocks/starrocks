@@ -25,6 +25,7 @@
 #include "exprs/function_context.h"
 #include "exprs/udf/java/jni_arrow_func_call_stub.h"
 #include "exprs/udf/python/callstub.h"
+#include "exprs/udf/udf_strict.h"
 #include "gen_cpp/Types_types.h"
 #include "platform/user_function_cache.h"
 #include "runtime/current_thread.h"
@@ -36,7 +37,8 @@ struct ArrowCallStubCtx {
     DriverUDFCallStubPools stubs;
 };
 
-ArrowFunctionCallExpr::ArrowFunctionCallExpr(const TExprNode& node) : Expr(node) {}
+ArrowFunctionCallExpr::ArrowFunctionCallExpr(const TExprNode& node)
+        : Expr(node), _strict(_fn.__isset.strict && _fn.strict) {}
 
 StatusOr<ColumnPtr> ArrowFunctionCallExpr::evaluate_checked(ExprContext* context, Chunk* chunk) {
     Columns columns(children().size());
@@ -47,9 +49,15 @@ StatusOr<ColumnPtr> ArrowFunctionCallExpr::evaluate_checked(ExprContext* context
     }
 
     FunctionContext* function_context = context->fn_context(_fn_context_index);
-    return _call_stub_ctx->stubs.evaluate(
-            CurrentThread::current().get_driver_id(),
-            [&](int32_t driver_id) { return _build_stub(driver_id, function_context); }, columns, num_rows);
+    const int32_t driver_id = CurrentThread::current().get_driver_id();
+    auto call = [&](const Columns& args, size_t rows) {
+        return _call_stub_ctx->stubs.evaluate(
+                driver_id, [&](int32_t id) { return _build_stub(id, function_context); }, args, rows);
+    };
+    if (_strict) {
+        return call_strict_udf(_type, columns, num_rows, call);
+    }
+    return call(columns, num_rows);
 }
 
 Status ArrowFunctionCallExpr::prepare(RuntimeState* state, ExprContext* context) {

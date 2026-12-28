@@ -17,7 +17,9 @@ package com.starrocks.sql.optimizer.statistics.scan;
 import com.starrocks.catalog.Column;
 import com.starrocks.common.Pair;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 
@@ -31,15 +33,15 @@ import java.util.Set;
  * ({@link com.starrocks.connector.ConnectorMetadata#metadataCount}: Iceberg, Paimon and Delta Lake, over the partitions
  * of a background summary or, for Iceberg, over the manifests of the manifest list and, for Paimon, the snapshot's
  * record count), even when the table has ANALYZE statistics, and takes from ANALYZE only what the count cannot
- * measure: the value distribution (NDV, histogram, average size). An Iceberg scan still honors the session variable
- * {@code enable_iceberg_metadata_count}.
+ * measure: the value distribution (NDV, histogram, average size).
  * <p>
  * The count describes the version being read and owns each partition conjunct it reports applied; every other
  * conjunct is left whole to the optimizer, so none is applied twice. A count over whole manifests that leaves a
- * partition conjunct to the optimizer goes to the per-partition ANALYZE rows of {@link AnalyzeScanStatsPolicy}.
+ * partition conjunct to the optimizer goes to the per-partition ANALYZE rows of {@link AnalyzeScanStatsPolicy}, and so does a
+ * partition-granular count that could apply no comparison on a partition column.
  * <p>
  * Everything else follows {@link AnalyzeScanStatsPolicy}: incremental reads, the statistics blacklist, a scan with no
- * count (a connector that does not count, the Iceberg switch off, a limit, no snapshot, a failed count), and a
+ * count (a connector that does not count, a limit, no snapshot, a failed count), and a
  * single-table query with {@code disable_table_stats_from_metadata_for_single_table} when the count does not come
  * from the partition summary.
  */
@@ -49,10 +51,8 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
     @Override
     public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources, boolean metadataBlocked) {
         ScanStatsSwitches switches = ScanStatsSwitches.read(request, metadataBlocked);
-        // the connector decides whether it counts: one that does not answers null. The Iceberg-only session variable
-        // still turns the count off for Iceberg scans.
-        if (!switches.incrementalRead() && !switches.metadataBlocked()
-                && (!request.table().isIcebergTable() || ScanStatsSwitches.metadataCountEnabled(request))) {
+        // the connector decides whether it counts: one that does not answers null
+        if (!switches.incrementalRead() && !switches.metadataBlocked()) {
             Statistics count = sources.metadataCount(request);
             // a single-table query that keeps the default statistics without metadata takes the count only from the
             // partition summary, which costs nothing to read once it is built
@@ -61,10 +61,11 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
                 Statistics analyzed = sources.analyzed(request);
                 // a count over whole manifests leaves a partition conjunct (a range inside day partitions) to the
                 // optimizer; the per-partition ANALYZE rows of the analyze policy estimate it better than the
-                // whole-table distribution would
-                if (count.getRowCountGranularity() != Statistics.RowCountGranularity.PARTITION
-                        && !AnalyzeScanStatsPolicy.lacksAnalyzeStatistics(analyzed)
-                        && hasPartitionConjunctNotAbsorbed(request, count, false)) {
+                // whole-table distribution would. So does a partition-granular count that could apply nothing.
+                if (!AnalyzeScanStatsPolicy.lacksAnalyzeStatistics(analyzed)
+                        && (count.getRowCountGranularity() == Statistics.RowCountGranularity.PARTITION
+                        ? countsAllPartitionsDespiteComparison(request, count)
+                        : hasPartitionConjunctNotAbsorbed(request, count, false))) {
                     return fallback.estimate(request, sources, switches);
                 }
                 return countWithAnalyzedDistribution(request, sources, count, analyzed);
@@ -102,6 +103,29 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
                 count.getVersionDistinctValues().isEmpty() ? Map.of() : sources.analyzedAtMillis(request));
         return new ScanStatsResult(merged, merged, false,
                 List.of("table metadata count with the ANALYZE value distribution"));
+    }
+
+    // Whether a partition-granular count applied no conjunct although one compares a partition column with constants, which
+    // happens when the partition values do not bind (a Delta TIMESTAMP value): it then counted every partition. A count
+    // that applied any conjunct is kept, and so is one left only expressions such as `upper(p) = 'A'`: the ANALYZE rows
+    // would not decide those better and may be older than the version read.
+    private static boolean countsAllPartitionsDespiteComparison(ScanStatsRequest request, Statistics count) {
+        if (request.predicate() == null || !count.hasReportedAppliedConjuncts()
+                || !count.getAppliedConjuncts().isEmpty()) {
+            return false;
+        }
+        Set<String> partitionColumns = request.table().getPartitionSourceColumnNames();
+        return Utils.extractConjuncts(request.predicate()).stream()
+                .filter(conjunct -> !conjunct.isNotEvalEstimate())
+                .filter(conjunct -> conjunct instanceof BinaryPredicateOperator || conjunct instanceof InPredicateOperator)
+                .filter(conjunct -> conjunct.getChild(0).isColumnRef()
+                        && conjunct.getChildren().stream().skip(1).allMatch(ScalarOperator::isConstantRef))
+                .anyMatch(conjunct -> {
+                    ColumnRefOperator ref = (ColumnRefOperator) conjunct.getChild(0);
+                    Column column = request.columns().get(ref);
+                    return partitionColumns.contains(
+                            (column != null ? column.getName() : ref.getName()).toLowerCase(Locale.ROOT));
+                });
     }
 
     // A partition-granular count reports exactly applied conditions (identity, aligned transforms) apart from those it

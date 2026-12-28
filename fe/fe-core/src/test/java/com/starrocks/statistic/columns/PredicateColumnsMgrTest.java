@@ -20,17 +20,34 @@ import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.scheduler.history.TableKeeper;
+import com.starrocks.sql.ast.JoinOperator;
+import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.optimizer.OptExpression;
+import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.operator.logical.LogicalJoinOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.plan.PlanTestBase;
+import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.StatisticsMetaManager;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.StructField;
+import com.starrocks.type.StructType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 class PredicateColumnsMgrTest extends PlanTestBase {
 
@@ -108,6 +125,28 @@ class PredicateColumnsMgrTest extends PlanTestBase {
     }
 
     @Test
+    public void testStatisticsCollectionIsNotRecorded() {
+        IcebergTable table = mockExternalTable("iceberg_catalog.db1.t8.uuid-8", "iceberg_catalog", "db1", "t8");
+        Column column = new Column("c1", IntegerType.INT);
+        PredicateColumnsMgr mgr = PredicateColumnsMgr.getInstance();
+
+        ConnectContext statsContext = StatisticUtils.buildConnectContext();
+        try (var guard = statsContext.bindScope()) {
+            mgr.recordColumnUsageForTest(table, column, ColumnUsage.UseCase.GROUP_BY);
+        }
+        Assertions.assertTrue(mgr.queryExternalPredicateColumns(table).isEmpty());
+
+        // a user query is still recorded, also after one that read the statistics tables
+        connectContext.setStatisticsJob(true);
+        try (var guard = connectContext.bindScope()) {
+            mgr.recordColumnUsageForTest(table, column, ColumnUsage.UseCase.GROUP_BY);
+        } finally {
+            connectContext.setStatisticsJob(false);
+        }
+        Assertions.assertEquals(1, mgr.queryExternalPredicateColumns(table).size());
+    }
+
+    @Test
     public void testLongOrMultibyteColumnNameStillRecordedAndQueryable() {
         // column_name is only ever hashed for PK storage, never truncated/rejected by length, so
         // long or multibyte (e.g. CJK) column names round-trip through record -> query normally.
@@ -149,6 +188,39 @@ class PredicateColumnsMgrTest extends PlanTestBase {
             Assertions.assertEquals(1, mgr.queryExternalPredicateColumns(table).size());
         } finally {
             Config.statistic_external_predicate_columns_ttl_hours = beforeValue;
+        }
+    }
+
+    @Test
+    public void testSubfieldJoinKeyMovedIntoAProjectionIsRecorded() {
+        // `ON s.a = t.c1` after the key is pushed into a Project below the join: `ON x = y` over `x: s.a`
+        boolean subfield = Config.enable_external_subfield_statistics_auto_collection;
+        Config.enable_external_subfield_statistics_auto_collection = true;
+        try {
+            IcebergTable left = mockExternalTable("iceberg_catalog.db1.t6.uuid-6", "iceberg_catalog", "db1", "t6");
+            IcebergTable right = mockExternalTable("iceberg_catalog.db1.t7.uuid-7", "iceberg_catalog", "db1", "t7");
+            StructType structType = new StructType(new ArrayList<>(List.of(new StructField("a", IntegerType.INT))));
+            ColumnRefFactory factory = new ColumnRefFactory();
+            ColumnRefOperator s = factory.create("s", structType, true);
+            factory.updateColumnRefToColumns(s, new Column("s", structType), left);
+            ColumnRefOperator c1 = factory.create("c1", IntegerType.INT, true);
+            factory.updateColumnRefToColumns(c1, new Column("c1", IntegerType.INT), right);
+            ColumnRefOperator x = factory.create("x", IntegerType.INT, true);
+            Map<ColumnRefOperator, ScalarOperator> leftProject =
+                    Map.of(x, new SubfieldOperator(s, IntegerType.INT, List.of("a")), s, s);
+            BinaryPredicateOperator on = new BinaryPredicateOperator(BinaryType.EQ, x, c1);
+            OptExpression join = OptExpression.create(new LogicalJoinOperator(JoinOperator.LEFT_OUTER_JOIN, on),
+                    OptExpression.create(new LogicalProjectOperator(leftProject)),
+                    OptExpression.create(new LogicalProjectOperator(Map.of(c1, c1))));
+
+            PredicateColumnsMgr mgr = PredicateColumnsMgr.getInstance();
+            mgr.recordJoinPredicate(List.of(on), factory, join);
+
+            List<String> columns = mgr.queryExternalPredicateColumns(left).stream()
+                    .map(ExternalColumnUsage::getColumnName).collect(Collectors.toList());
+            Assertions.assertTrue(columns.contains("s.a"), columns.toString());
+        } finally {
+            Config.enable_external_subfield_statistics_auto_collection = subfield;
         }
     }
 }

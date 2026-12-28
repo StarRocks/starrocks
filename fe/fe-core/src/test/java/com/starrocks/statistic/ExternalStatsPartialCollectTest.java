@@ -18,6 +18,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.hash.Hashing;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.connector.PartitionUtil;
@@ -37,12 +38,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
-import java.io.File;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.Collections;
@@ -65,16 +63,13 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
     private static final String DB = "partitioned_db";
     private static final String TABLE = "t1";
 
-    @TempDir
-    public static File temp;
-
     private static Database hiveDb;
     private static Table hiveTable;
 
     @BeforeAll
     public static void beforeClass() throws Exception {
         PlanTestNoneDBBase.beforeClass();
-        ConnectorPlanTestBase.mockAllCatalogs(connectContext, newFolder(temp, "junit").toURI().toString());
+        ConnectorPlanTestBase.mockCatalog(connectContext, CATALOG);
         hiveDb = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, CATALOG, DB);
         hiveTable = connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, CATALOG, DB, TABLE);
     }
@@ -164,6 +159,42 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
     private static AnalyzeStatus newAnalyzeStatus() {
         return new NativeAnalyzeStatus(1L, 1L, 1L, columns(), StatsConstants.AnalyzeType.FULL,
                 StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), LocalDateTime.now());
+    }
+
+    @Test
+    public void testHiveBasicStatisticsReadWithoutScanCaps() throws Exception {
+        Assertions.assertTrue(hiveTable instanceof HiveTable);
+        long originalFilesCap = Config.connector_table_analyze_scan_files_cap;
+        long originalRowsCap = Config.connector_table_analyze_scan_rows_cap;
+        long originalBytesCap = Config.connector_table_analyze_scan_bytes_cap;
+        long sessionRowsCap = connectContext.getSessionVariable().getExternalStatsScanRowsCap();
+        Config.connector_table_analyze_scan_files_cap = 10;
+        Config.connector_table_analyze_scan_rows_cap = 10;
+        Config.connector_table_analyze_scan_bytes_cap = 10;
+        Set<Long> capsSeen = new HashSet<>();
+        try {
+            RecordingJob job = new RecordingJob(partitions(3), columns(), columnTypes(), Set.of()) {
+                @Override
+                public void collectStatisticSync(String sql, ConnectContext context, AnalyzeStatus analyzeStatus)
+                        throws Exception {
+                    capsSeen.add(context.getSessionVariable().getExternalStatsScanFilesCap());
+                    capsSeen.add(context.getSessionVariable().getExternalStatsScanRowsCap());
+                    capsSeen.add(context.getSessionVariable().getExternalStatsScanBytesCap());
+                    super.collectStatisticSync(sql, context, analyzeStatus);
+                }
+            };
+
+            job.collect(connectContext, newAnalyzeStatus());
+
+            // a sampled row count could not be scaled back to the whole partition
+            Assertions.assertEquals(3, job.collectedCount);
+            Assertions.assertEquals(Set.of(0L), capsSeen);
+            Assertions.assertEquals(sessionRowsCap, connectContext.getSessionVariable().getExternalStatsScanRowsCap());
+        } finally {
+            Config.connector_table_analyze_scan_files_cap = originalFilesCap;
+            Config.connector_table_analyze_scan_rows_cap = originalRowsCap;
+            Config.connector_table_analyze_scan_bytes_cap = originalBytesCap;
+        }
     }
 
     @Test
@@ -458,6 +489,62 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
         // ...and every partition queried before it stayed on the record, including the one being written.
         Assertions.assertEquals(job.collectedCount, job.getCollectedPartitionsHashByColumn().get("c1").size());
         Assertions.assertFalse(job.hasToleratedFailures());
+    }
+
+    @Test
+    public void testPartitionsWhoseRowsWereNotWrittenAreNotReportedAsCollected() throws Exception {
+        // Every query succeeds and the buffer is written after each partition. The write of the 4th partition
+        // fails for good, and so does the last attempt made when the job gives up: only 3 partitions are on disk.
+        AtomicInteger queries = new AtomicInteger();
+        new MockUp<StatisticExecutor>() {
+            @Mock
+            public List<TStatisticData> executeStatisticDQL(ConnectContext context, String sql) {
+                int partition = queries.getAndIncrement();
+                List<TStatisticData> rows = Lists.newArrayList();
+                for (String column : columns()) {
+                    TStatisticData data = new TStatisticData();
+                    data.setPartitionName("par_col=" + partition);
+                    data.setColumnName(column);
+                    data.setRowCount(10);
+                    data.setDataSize(80);
+                    data.setNullCount(0);
+                    data.setHll("AA".getBytes(StandardCharsets.UTF_8));
+                    data.setMax("9");
+                    data.setMin("0");
+                    rows.add(data);
+                }
+                return rows;
+            }
+        };
+        AtomicInteger inserts = new AtomicInteger();
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public void execute() {
+                if (inserts.incrementAndGet() <= 3) {
+                    connectContext.getState().setOk();
+                } else {
+                    connectContext.getState().setError("disk is full");
+                }
+            }
+        };
+        ExternalFullStatisticsCollectJob job = new ExternalFullStatisticsCollectJob(CATALOG, hiveDb, hiveTable,
+                partitions(10), columns(), columnTypes(), StatsConstants.AnalyzeType.FULL,
+                StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+
+        long savedBuffer = Config.statistic_full_collect_buffer;
+        Config.statistic_full_collect_buffer = 1;
+        try {
+            Exception e = Assertions.assertThrows(Exception.class,
+                    () -> job.runCollectPhases(connectContext, newAnalyzeStatus(), 1L));
+            Assertions.assertTrue(e.getMessage().contains("disk is full"), e.getMessage());
+        } finally {
+            Config.statistic_full_collect_buffer = savedBuffer;
+        }
+
+        Assertions.assertEquals(4, queries.get());
+        Set<Long> written = Set.of(hash("par_col=0"), hash("par_col=1"), hash("par_col=2"));
+        Assertions.assertEquals(written, job.getCollectedPartitionsHashByColumn().get("c1"));
+        Assertions.assertEquals(written, job.getCollectedPartitionsHashByColumn().get("c2"));
     }
 
     @Test
@@ -1075,6 +1162,16 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
     }
 
     @Test
+    public void testRemainingCountStandsInForABackendThatDoesNotReportPartitions() {
+        ColumnStatsMeta columnMeta = new ColumnStatsMeta("c1", StatsConstants.AnalyzeType.SAMPLE, LocalDateTime.now(),
+                new HashSet<>(), 300);
+        columnMeta.setRemainingPartitionCount(200);
+        putMeta(columnMeta);
+        Assertions.assertEquals(3000,
+                StatisticsUtils.estimateColumnStatistics(hiveTable, "c1", sampledStats(1000)).getRowCount());
+    }
+
+    @Test
     public void testFullMetaIsUsedAsIs() {
         putMeta(new ColumnStatsMeta("c1", StatsConstants.AnalyzeType.FULL, LocalDateTime.now()));
 
@@ -1352,13 +1449,5 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
                 sampledStats(100000, 1000, 10, 0));
 
         Assertions.assertEquals(1000, estimated.getColumnStatistic().getDistinctValuesCount(), 0.001);
-    }
-
-    private static File newFolder(File root, String... subDirs) throws IOException {
-        File result = new File(root, String.join("/", subDirs));
-        if (!result.mkdirs()) {
-            throw new IOException("Couldn't create folders " + root);
-        }
-        return result;
     }
 }

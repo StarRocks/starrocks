@@ -135,7 +135,7 @@ SELECT * FROM source_wiki_edit;
 
 [実験的なネイティブ GEO テーブル](../table_bucket_part_index/CREATE_TABLE.md)では、`VARCHAR` に格納された WKT や `VARBINARY` に格納された WKB を挿入する場合は、明示的なコンストラクターを使用します。`GEOMETRY` 値の CRS は、ASCII 英字の大文字と小文字を区別せずに挿入先と一致する必要があります。先頭のゼロは区別されます。文字列やバイナリ値からの暗黙のキャスト、および 2 つの GEO 型間の暗黙のキャストはサポートされません。
 
-テストクラスターでは、FE の起動前に `fe.conf` で `enable_experimental_geo_table` を `true` に設定します。この例は `default_catalog` 内のデータベースで実行します。`DEFAULT NULL` の明示の有無にかかわらず、`DEFAULT` は SQL の `NULL` を書き込みます。
+テストクラスターでは、FE の起動前に `fe.conf` で `enable_experimental_geo_table` を `true` に設定します。この例は `default_catalog` 内のデータベースで実行します。NULL 許容の GEO 列では、`DEFAULT NULL` の明示の有無にかかわらず、`DEFAULT` は SQL の `NULL` を書き込みます。`NOT NULL` の GEO 列には値を指定してください。空のジオメトリも有効な値です。`INSERT SELECT` は `NOT NULL` の GEO 列への型指定のない `NULL` を拒否します。互換性のある型付き `NULL` には通常の行フィルタリングが適用されます。
 
 ```sql
 CREATE TABLE locations (

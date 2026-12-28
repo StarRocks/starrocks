@@ -496,6 +496,9 @@ public class TrinoQueryTest extends TrinoTestBase {
         sql = "select map(array[1,2,3],array['a','b','c']);";
         assertPlanContains(sql, "map_from_arrays([1,2,3], ['a','b','c'])");
 
+        sql = "select map_from_entries(array[row(1, 'a'), row(2, 'b')]);";
+        assertPlanContains(sql, "map_from_entries([row(1, 'a'),row(2, 'b')])");
+
         sql = "select map_filter(map(array[10, 20, 30], array['a', NULL, 'c']), (k, v) -> v IS NOT NULL);";
         assertPlanContains(sql, "map_filter(map_from_arrays([10,20,30], ['a',NULL,'c']), " +
                 "map_values(map_apply((<slot 2>, <slot 3>) -> map{<slot 2>:<slot 3> IS NOT NULL}, " +

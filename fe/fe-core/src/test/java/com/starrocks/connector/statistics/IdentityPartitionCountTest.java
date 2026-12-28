@@ -272,8 +272,10 @@ public class IdentityPartitionCountTest {
                 BinaryPredicateOperator.lt(V, ConstantOperator.createInt(10)), -1, null);
         // 2 passes x 20k partitions x 1 conjunct x 200 ns = 8 ms
         Assertions.assertNull(IdentityPartitionCount.count(request, summary, 1, "test"));
-        Assertions.assertEquals(10, IdentityPartitionCount.count(request, summary, 100, "test").getOutputRowCount(),
-                0.1);
+        // Verify the row count independently of how long the scan takes on the test runner.
+        Statistics statistics = IdentityPartitionCount.count(request, summary, -1, "test");
+        Assertions.assertNotNull(statistics);
+        Assertions.assertEquals(10, statistics.getOutputRowCount(), 0.1);
     }
 
     @Test

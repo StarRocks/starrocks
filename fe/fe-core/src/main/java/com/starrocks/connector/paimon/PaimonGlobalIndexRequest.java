@@ -19,6 +19,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.starrocks.common.VectorIndexParams;
+import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner.TableBinding;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.thrift.TPaimonGlobalIndexFieldBinding;
@@ -26,13 +27,11 @@ import com.starrocks.thrift.TPaimonGlobalIndexRequest;
 import com.starrocks.thrift.TPaimonGlobalIndexRequestKind;
 import com.starrocks.thrift.TPaimonGlobalIndexVectorQuery;
 import com.starrocks.thrift.TPaimonVectorMetricType;
-import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeRoot;
-import org.apache.paimon.utils.Range;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -48,7 +47,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * In-memory request bound to the child metadata query context.
+ * Index search parameters shared by all shards in a planned Paimon metadata query.
  *
  * <p>The BE envelope, index bindings and vector parameters use Thrift. Partition ranges remain
  * in FE planning, and the scalar predicate uses compact JSON from {@link PaimonIndexPredicateSerializer}.
@@ -61,31 +60,11 @@ public final class PaimonGlobalIndexRequest {
     private static final long MAX_RESULT_BYTES = 1024L * 1024;
     private static final Gson GSON = new Gson();
 
-    private final int version;
     private final long resultBytesLimit;
-    private final long snapshotId;
-    private final long schemaId;
-    private final long schemaTimeMillis;
-    private final String tablePath;
-    private final TPaimonGlobalIndexRequestKind kind;
     private final String predicateJson;
     private final JsonObject predicate;
     private final Map<String, IndexReference> indexes;
     private final VectorQuery vector;
-    private final Map<PartitionBucket, List<Range>> partitionVisibleRanges;
-    private transient Object discoveryContext;
-
-    // Paimon may reuse mutable BinaryRows. Keep map keys stable for the lifetime of the request.
-    record PartitionBucket(BinaryRow partition, int bucket) {
-        PartitionBucket {
-            partition = partition.copy();
-        }
-
-        @Override
-        public BinaryRow partition() {
-            return partition.copy();
-        }
-    }
 
     public record VectorQuery(int fieldId, String fieldName,
                               VectorIndexParams.MetricsType metricType, List<Float> queryVector, int k) {
@@ -109,22 +88,13 @@ public final class PaimonGlobalIndexRequest {
     }
 
     public static final class Builder {
-        private final String tablePath;
-        private final long snapshotId;
-        private final long schemaId;
-        private final long schemaTimeMillis;
         private long resultBytesLimit = Math.min(MAX_RESULT_BYTES, resultBudget() / 4);
         private String predicateJson;
         private JsonObject predicate;
         private Map<String, IndexReference> indexes;
         private VectorQuery vector;
-        private Map<PartitionBucket, List<Range>> partitionVisibleRanges;
 
-        private Builder(String tablePath, long snapshotId, long schemaId, long schemaTimeMillis) {
-            this.tablePath = tablePath;
-            this.snapshotId = snapshotId;
-            this.schemaId = schemaId;
-            this.schemaTimeMillis = schemaTimeMillis;
+        private Builder() {
         }
 
         public Builder withResultBytesLimit(long resultBytesLimit) {
@@ -159,75 +129,30 @@ public final class PaimonGlobalIndexRequest {
             return this;
         }
 
-        Builder withPartitionVisibleRanges(Map<PartitionBucket, List<Range>> visible) {
-            if (visible.isEmpty()) {
-                throw new IllegalArgumentException("Empty Paimon ANN partition selection");
-            }
-            Map<PartitionBucket, List<Range>> copy = new LinkedHashMap<>();
-            int count = 0;
-            for (var entry : visible.entrySet()) {
-                List<Range> ranges = entry.getValue();
-                if (ranges.isEmpty() || ranges.size() > PaimonGlobalIndexPlanner.MAX_SHARDS - count) {
-                    throw new IllegalArgumentException("Invalid Paimon ANN partition range count");
-                }
-                count += ranges.size();
-                long previous = -1;
-                for (Range range : ranges) {
-                    if (range == null || range.from <= previous || range.to < range.from || range.to == Long.MAX_VALUE) {
-                        throw new IllegalArgumentException("Invalid or overlapping Paimon ANN partition ranges");
-                    }
-                    previous = range.to;
-                }
-                copy.put(entry.getKey(), List.copyOf(ranges));
-            }
-            this.partitionVisibleRanges = Map.copyOf(copy);
-            return this;
-        }
-
         public PaimonGlobalIndexRequest build() {
-            TPaimonGlobalIndexRequestKind kind = vector == null
-                    ? TPaimonGlobalIndexRequestKind.SCALAR : TPaimonGlobalIndexRequestKind.ANN;
-            return new PaimonGlobalIndexRequest(
-                    CURRENT_VERSION, resultBytesLimit, snapshotId, schemaId, schemaTimeMillis,
-                    tablePath, kind, predicateJson, predicate, indexes, vector, partitionVisibleRanges);
+            return new PaimonGlobalIndexRequest(this);
         }
     }
 
-    public static Builder builder(String tablePath, long snapshotId, long schemaId,
-                                  long schemaTimeMillis) {
-        return new Builder(tablePath, snapshotId, schemaId, schemaTimeMillis);
+    public static Builder builder() {
+        return new Builder();
     }
 
-    private PaimonGlobalIndexRequest(int version, long resultBytesLimit, long snapshotId, long schemaId,
-                                     long schemaTimeMillis, String tablePath,
-                                     TPaimonGlobalIndexRequestKind kind, String predicateJson, JsonObject predicate,
-                                     Map<String, IndexReference> indexes, VectorQuery vector,
-                                     Map<PartitionBucket, List<Range>> partitionVisibleRanges) {
-        this.version = version;
-        this.resultBytesLimit = resultBytesLimit;
-        this.snapshotId = snapshotId;
-        this.schemaId = schemaId;
-        this.schemaTimeMillis = schemaTimeMillis;
-        this.tablePath = tablePath;
-        this.kind = kind;
-        this.predicateJson = predicateJson;
-        this.predicate = predicate;
-        this.indexes = indexes;
-        this.vector = vector;
-        this.partitionVisibleRanges = partitionVisibleRanges;
+    private PaimonGlobalIndexRequest(Builder builder) {
+        resultBytesLimit = builder.resultBytesLimit;
+        predicateJson = builder.predicateJson;
+        predicate = builder.predicate;
+        indexes = builder.indexes;
+        vector = builder.vector;
         validate();
     }
 
     public boolean isAnn() {
-        return kind == TPaimonGlobalIndexRequestKind.ANN;
+        return vector != null;
     }
 
     public TPaimonGlobalIndexRequestKind getKind() {
-        return kind;
-    }
-
-    Map<PartitionBucket, List<Range>> getPartitionVisibleRanges() {
-        return partitionVisibleRanges;
+        return isAnn() ? TPaimonGlobalIndexRequestKind.ANN : TPaimonGlobalIndexRequestKind.SCALAR;
     }
 
     public boolean hasScalarPredicate() {
@@ -238,17 +163,13 @@ public final class PaimonGlobalIndexRequest {
         return predicateJson;
     }
 
-    public int getVersion() {
-        return version;
-    }
-
     public VectorQuery getVector() {
         return vector;
     }
 
     // Planning memory estimate, counted once alongside all shard descriptors. This is not a wire-size limit.
-    long estimatedPlanningBytes() {
-        long bytes = 128L + utf8Bytes(tablePath);
+    long estimatedPlanningBytes(TableBinding binding) {
+        long bytes = 128L + utf8Bytes(binding.tablePath());
         if (predicateJson != null) {
             bytes += utf8Bytes(predicateJson);
         }
@@ -260,12 +181,6 @@ public final class PaimonGlobalIndexRequest {
         if (vector != null) {
             bytes += 32L + utf8Bytes(vector.fieldName()) + Float.BYTES * (long) vector.queryVector().size();
         }
-        if (partitionVisibleRanges != null) {
-            for (var entry : partitionVisibleRanges.entrySet()) {
-                // Group key, map entry and list, plus the copied binary partition and each range.
-                bytes += 128L + entry.getKey().partition.getSizeInBytes() + 32L * entry.getValue().size();
-            }
-        }
         return bytes;
     }
 
@@ -273,21 +188,26 @@ public final class PaimonGlobalIndexRequest {
         return value.getBytes(StandardCharsets.UTF_8).length;
     }
 
+    void validateBinding(TableBinding binding) {
+        validateNames(binding.tablePath(), vector == null ? null : vector.fieldName(),
+                indexes == null ? Set.of() : indexes.keySet());
+    }
+
     public TPaimonGlobalIndexRequest toBeThrift() {
         TPaimonGlobalIndexRequest thrift = new TPaimonGlobalIndexRequest();
-        thrift.setVersion(version);
+        thrift.setVersion(CURRENT_VERSION);
         thrift.setResult_bytes_limit(resultBytesLimit);
-        thrift.setKind(kind);
+        thrift.setKind(getKind());
         if (predicateJson != null) {
             thrift.setPredicate_json(predicateJson);
         }
         if (indexes != null) {
             Map<String, TPaimonGlobalIndexFieldBinding> bound = new LinkedHashMap<>();
             indexes.forEach((column, reference) -> {
-                TPaimonGlobalIndexFieldBinding binding = new TPaimonGlobalIndexFieldBinding();
-                binding.setField_id(reference.fieldId());
-                binding.setField_type(reference.fieldType());
-                bound.put(column, binding);
+                TPaimonGlobalIndexFieldBinding field = new TPaimonGlobalIndexFieldBinding();
+                field.setField_id(reference.fieldId());
+                field.setField_type(reference.fieldType());
+                bound.put(column, field);
             });
             thrift.setIndexes(bound);
         }
@@ -307,14 +227,6 @@ public final class PaimonGlobalIndexRequest {
             thrift.setVector(vectorThrift);
         }
         return thrift;
-    }
-
-    void attachDiscoveryContext(Object discoveryContext) {
-        this.discoveryContext = discoveryContext;
-    }
-
-    Object discoveryContext() {
-        return discoveryContext;
     }
 
     private static TPaimonVectorMetricType toThriftMetric(VectorIndexParams.MetricsType metricType) {
@@ -355,7 +267,6 @@ public final class PaimonGlobalIndexRequest {
         if (!isAnn()) {
             throw new IllegalArgumentException("Expected a Paimon ANN request");
         }
-        validate();
         DataField field = schema.idToFieldMap().get(vector.fieldId());
         if (!isAnnField(field) || !vector.fieldName().equals(field.name())) {
             throw new IllegalArgumentException("Paimon ANN requires a bound non-null ARRAY of non-null FLOAT");
@@ -385,24 +296,15 @@ public final class PaimonGlobalIndexRequest {
     }
 
     private void validate() {
-        if (version != CURRENT_VERSION || snapshotId < 0 || tablePath == null || tablePath.isBlank()
-                || schemaId < 0 || schemaTimeMillis < 0 || kind == null) {
-            throw new IllegalArgumentException("Invalid Paimon Global Index request");
-        }
         if (resultBytesLimit <= 0 || resultBytesLimit > MAX_RESULT_BYTES) {
             throw new IllegalArgumentException("Invalid Paimon Global Index result limit");
         }
-        validateNames(tablePath, vector == null ? null : vector.fieldName(), indexes == null ? Set.of() : indexes.keySet());
         if (isAnn()) {
             validateAnn();
-        } else if (kind == TPaimonGlobalIndexRequestKind.SCALAR) {
-            if (predicate == null || predicateJson == null || indexes == null || indexes.isEmpty()
-                    || vector != null || partitionVisibleRanges != null) {
-                throw new IllegalArgumentException("Invalid Paimon scalar index request");
-            }
-            getRequiredFieldIds();
+        } else if (predicate == null || predicateJson == null || indexes == null || indexes.isEmpty()) {
+            throw new IllegalArgumentException("Invalid Paimon scalar index request");
         } else {
-            throw new IllegalArgumentException("Unsupported Paimon Global Index request kind: " + kind);
+            getRequiredFieldIds();
         }
     }
 
@@ -427,14 +329,6 @@ public final class PaimonGlobalIndexRequest {
 
     List<String> getIndexedColumns() {
         return indexes == null ? List.of() : indexes.keySet().stream().sorted().toList();
-    }
-
-    public long getSnapshotId() {
-        return snapshotId;
-    }
-
-    public boolean matchesSchema(long id, long timeMillis) {
-        return schemaId == id && schemaTimeMillis == timeMillis;
     }
 
     private static String keyType(DataType type) {
@@ -613,10 +507,6 @@ public final class PaimonGlobalIndexRequest {
             }
         }
         throw new IllegalArgumentException("Paimon Global Index literal is out of range");
-    }
-
-    public String getTablePath() {
-        return tablePath;
     }
 
     public Set<Integer> getRequiredFieldIds() {

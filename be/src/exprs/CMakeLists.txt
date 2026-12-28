@@ -136,6 +136,7 @@ set(EXPR_FILES
   udf/python/env.cpp
   udf/python/callstub.cpp
   udf/udf_call_stub.cpp
+  udf/udf_strict.cpp
   variant_path_reader.cpp
   variant_functions.cpp
   arrow_function_call.cpp
