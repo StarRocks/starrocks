@@ -3175,6 +3175,14 @@ public class Config extends ConfigBase {
             "min_max_stats_collect_interval_sec. Set to 0 or a negative value to disable the limit.")
     public static int min_max_stats_collect_max_tablets = 100000;
 
+    @ConfField(mutable = true, comment = "Do not collect low-cardinality global dictionaries for a table with more " +
+            "tablets than this. A dictionary is collected via a [_META_] MetaScan over the whole table, whose " +
+            "planning (tablet locations, scan ranges) and execution cost grow with the tablet count, whatever " +
+            "partitions the query reads. String columns of such a table get no low-cardinality optimization, but a " +
+            "dictionary that is already cached and valid is still used. Set to 0 or a negative value to disable " +
+            "the limit.")
+    public static int dict_collect_max_tablets = 1000000;
+
     /**
      * The column statistic cache update interval
      */

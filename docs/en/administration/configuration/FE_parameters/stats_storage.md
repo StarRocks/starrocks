@@ -90,6 +90,15 @@ This topic introduces the following types of FE configurations:
 - Description: Maximum total size (in bytes) of the low-cardinality global dictionary cache (`CacheDictManager`). The cache is bounded by the combined byte size of its cached dictionaries rather than by entry count, so its memory footprint is bounded directly (each dictionary can be up to ~1 MB). When the limit is reached the least-valuable dictionaries are evicted, and affected columns fall back to non-dictionary query plans until re-collected. Changes apply to the live cache within one config-refresh cycle. The current tracked size is exported via the `low_cardinality_dict_cache_bytes` metric.
 - Introduced in: v4.2.0
 
+### `dict_collect_max_tablets`
+
+- Default: 1000000
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: Maximum number of tablets a table can have for its low-cardinality global dictionaries to be collected. The `[_META_]` MetaScan that collects a dictionary always reads the whole table, whatever partitions the query reads, so its planning (tablet locations, scan ranges) and execution cost grow with the tablet count. For a table with more tablets than this value, dictionaries are not collected, and the low-cardinality optimization is skipped for its string columns; a dictionary that is already cached and valid is still used. This only affects the optimization, never correctness. Set to `0` or a negative value to disable the limit.
+- Introduced in: v4.2.3
+
 ### `enable_dict_thrash_guard`
 
 - Default: true
