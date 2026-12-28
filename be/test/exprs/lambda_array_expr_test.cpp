@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include <memory>
+#include <set>
 
 #include "base/testutil/assert.h"
 #include "butil/time.h"
@@ -1057,6 +1058,93 @@ TEST_F(VectorizedLambdaFunctionExprTest, array_map_does_not_change_its_arguments
     EXPECT_EQ("[NULL, [3]]", result->debug_string());
     EXPECT_EQ("[[1,2], [3]]", left_expr->_column->debug_string());
     ExprExecutor::close(contexts, &_runtime_state);
+}
+
+// A random function in the lambda gives every element of every row its own value.
+TEST_F(VectorizedLambdaFunctionExprTest, array_map_random_value_per_element) {
+    auto slot = [&](SlotId id, TPrimitiveType::type type) {
+        TExprNode node;
+        node.node_type = TExprNodeType::SLOT_REF;
+        node.type = gen_type_desc(type);
+        node.num_children = 0;
+        node.__isset.slot_ref = true;
+        node.slot_ref.slot_id = id;
+        node.slot_ref.tuple_id = 0;
+        node.__set_is_nullable(true);
+        return _objpool.add(new ColumnRef(node));
+    };
+    // x -> rand(), or x -> rand() + captured
+    auto make_lambda = [&](bool capture) {
+        TExprNode rand_node;
+        rand_node.node_type = TExprNodeType::FUNCTION_CALL;
+        rand_node.type = gen_type_desc(TPrimitiveType::DOUBLE);
+        rand_node.num_children = 0;
+        rand_node.__isset.fn = true;
+        rand_node.fn.name.function_name = "rand";
+        rand_node.fn.__set_fid(10300);
+        rand_node.fn.binary_type = TFunctionBinaryType::BUILTIN;
+        Expr* body = _objpool.add(new VectorizedFunctionCallExpr(rand_node));
+        if (capture) {
+            TExprNode add_node = create_expr_node();
+            add_node.child_type = TPrimitiveType::DOUBLE;
+            add_node.type = gen_type_desc(TPrimitiveType::DOUBLE);
+            Expr* add = _objpool.add(VectorizedArithmeticExprFactory::from_thrift(add_node));
+            add->add_child(body);
+            add->add_child(slot(1, TPrimitiveType::DOUBLE));
+            body = add;
+        }
+        TExprNode node;
+        node.node_type = TExprNodeType::LAMBDA_FUNCTION_EXPR;
+        node.num_children = 2;
+        node.type = gen_type_desc(TPrimitiveType::DOUBLE);
+        auto* lambda = _objpool.add(new LambdaFunction(node));
+        lambda->add_child(body);
+        lambda->add_child(slot(100000, TPrimitiveType::INT));
+        return lambda;
+    };
+
+    constexpr int kNumRows = 3;
+    auto chunk = std::make_shared<Chunk>();
+    auto captured = DoubleColumn::create();
+    captured->append_datum(Datum(10.0));
+    captured->append_datum(Datum(20.0));
+    captured->append_datum(Datum(30.0));
+    chunk->append_column(std::move(captured), 1);
+
+    for (int i = 0; i < 4; i++) {
+        const bool const_input = i & 1;
+        const bool capture = i & 2;
+        auto array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, false);
+        for (int row = 0; row < (const_input ? 1 : kNumRows); row++) {
+            array->append_datum(DatumArray{Datum((int32_t)1), Datum((int32_t)2)});
+        }
+        MutableColumnPtr input = std::move(array);
+        if (const_input) {
+            input = ConstColumn::create(std::move(input), kNumRows);
+        }
+
+        ArrayMapExpr array_map_expr(array_type(TYPE_DOUBLE));
+        array_map_expr.clear_children();
+        array_map_expr.add_child(make_lambda(capture));
+        array_map_expr.add_child(new_fake_const_expr(std::move(input), TYPE_ARRAY_INT_DESC));
+        ExprContext context(&array_map_expr);
+        std::vector<ExprContext*> contexts = {&context};
+        ASSERT_OK(ExprExecutor::prepare(contexts, &_runtime_state));
+        ASSERT_OK(ExprExecutor::open(contexts, &_runtime_state));
+        ASSIGN_OR_ABORT(auto result, array_map_expr.evaluate_checked(&context, chunk.get()));
+        result->check_or_die();
+        ASSERT_EQ(kNumRows, result->size());
+        std::set<double> values;
+        for (int row = 0; row < kNumRows; row++) {
+            auto elements = result->get(row).get_array();
+            ASSERT_EQ(2, elements.size());
+            for (const auto& element : elements) {
+                values.insert(element.get_double());
+            }
+        }
+        EXPECT_EQ(2 * kNumRows, values.size()) << "const_input=" << const_input << ", capture=" << capture;
+        ExprExecutor::close(contexts, &_runtime_state);
+    }
 }
 
 } // namespace starrocks
