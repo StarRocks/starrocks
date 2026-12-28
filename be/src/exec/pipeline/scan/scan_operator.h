@@ -102,6 +102,10 @@ public:
     // and touches the operator only while it keeps the query alive.
     std::function<void()> input_ready_callback(std::shared_ptr<std::atomic<bool>> waiting);
 
+    // Wakes the chunk sources that wait for memory (ChunkSource::is_waiting_for_memory), after chunk sources were closed
+    // and may have released some. Must be called without holding a lock.
+    virtual void wake_mem_waiters() {}
+
     virtual int available_pickup_morsel_count() { return _io_tasks_per_scan_operator; }
     bool output_chunk_by_bucket() const { return _output_chunk_by_bucket; }
     void begin_pull_chunk(const ChunkPtr& res) {
@@ -287,7 +291,7 @@ protected:
 
     bool _is_finished = false;
     // Set by ~ScanOperator: the sibling drivers and their observers may already be destroyed, so closing a chunk
-    // source must not wake them.
+    // source must not leave a wake-up for them.
     bool _destroying = false;
 
     std::atomic<int> _num_running_io_tasks = 0;

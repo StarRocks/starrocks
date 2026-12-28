@@ -404,6 +404,18 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Description: In shared-data mode, counts missing-file fallbacks during Index Delta Group (IDG) `.idx` initialization and the first missing lazy page read per bitmap-index iterator. Lazy bloom-filter page failures are excluded. Reopening the same missing file can increment the counter again; this is not a distinct-file count. An increase indicates reduced index pruning, for example after vacuum races with a query or after a downgrade and re-upgrade.
 - Introduced in: v4.2.1
 
+## `lake_metadata_cache_hit_minute`
+
+- Unit: Count
+- Type: Gauge
+- Description: Number of tablet metadata cache lookups that find the requested tablet metadata in the last 60 seconds on shared-data clusters. Lookups that only check whether a tablet metadata version already exists, such as the check a publish makes before it builds a new version, are not counted. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+
+## `lake_metadata_cache_miss_minute`
+
+- Unit: Count
+- Type: Gauge
+- Description: Number of tablet metadata cache lookups that do not find the requested tablet metadata in the last 60 seconds on shared-data clusters. The same lookups are excluded as in `lake_metadata_cache_hit_minute`. A miss rate that stays high under a steady workload indicates that the cache may be too small (see the BE configuration item `lake_tablet_metadata_cache_limit_percent`). Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+
 ## `lake_pk_index_cache_delvec_bytes`
 
 - Unit: Bytes

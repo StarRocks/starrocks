@@ -18,12 +18,14 @@ import com.google.gson.JsonParser;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.connector.ColumnTypeConverter;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.LargeInPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.thrift.TPaimonGlobalIndexFile;
 import org.apache.paimon.CoreOptions;
@@ -72,7 +74,10 @@ public final class PaimonGlobalIndexPlanner {
     private PaimonGlobalIndexPlanner() {
     }
 
-    private record Candidate(ScalarOperator predicate, Map<Integer, DataField> fields) {
+    private record Candidate(ScalarOperator predicate, Map<Integer, DataField> fields, boolean partition) {
+        ScalarOperator bind() {
+            return bindColumnNames(predicate.clone(), fields);
+        }
     }
 
     record PartitionBucket(BinaryRow partition, int bucket) {
@@ -83,7 +88,7 @@ public final class PaimonGlobalIndexPlanner {
 
     // Local to plan(). No snapshot, manifest or visibility data escapes into the child query.
     record Selection(PaimonGlobalIndexRequest request, Snapshot snapshot, TableSchema snapshotSchema,
-                     List<IndexManifestEntry> entries, Map<PartitionBucket, List<Range>> visible) {
+                     List<IndexManifestEntry> entries, Predicate partitionFilter) {
     }
 
     public static Metadata plan(FileStoreTable table, long snapshotId, PaimonVectorSearchQuery vectorQuery,
@@ -120,21 +125,26 @@ public final class PaimonGlobalIndexPlanner {
         boolean canTryAnn = vectorField != null;
 
         List<Candidate> scalarCandidates = new ArrayList<>();
-        List<ScalarOperator> annPartitionPredicates = new ArrayList<>();
-        List<ScalarOperator> annScalarPredicates = new ArrayList<>();
-        Map<Integer, DataField> annScalarBindings = new HashMap<>();
+        List<Candidate> partitionCandidates = new ArrayList<>();
         if (predicate != null) {
+            Set<String> partitionKeys = Set.copyOf(schema.partitionKeys());
             for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
-                if (canTryAnn && classifyAnnConjunct(schema, schemaFields, columnNames, vectorField.id(), conjunct,
-                        annPartitionPredicates, annScalarPredicates, annScalarBindings, scalarCandidates)) {
+                Candidate candidate = classify(partitionKeys, schemaFields, columnNames, conjunct);
+                if (candidate == null) {
+                    canTryAnn = false;
                     continue;
                 }
-                // Any conjunct that cannot be proven exact disqualifies filtered ANN, while scalar BTree
-                // pruning can still evaluate the remaining top-level AND conjuncts conservatively.
-                canTryAnn = false;
-                Candidate candidate = classifyScalarConjunct(schema, schemaFields, columnNames, conjunct);
-                if (candidate != null) {
-                    scalarCandidates.add(candidate);
+                // Keep classifying even after a residual disqualifies ANN. BTree can prune a subset of AND.
+                canTryAnn = canTryAnn && exactAnnShape(candidate);
+                if (candidate.partition()) {
+                    partitionCandidates.add(candidate);
+                } else {
+                    ScalarOperator bound = candidate.bind();
+                    if (validIndexPredicate(schema, bound, candidate.fields())) {
+                        scalarCandidates.add(new Candidate(bound, candidate.fields(), false));
+                    } else {
+                        canTryAnn = false;
+                    }
                 }
             }
         }
@@ -142,22 +152,33 @@ public final class PaimonGlobalIndexPlanner {
             return null;
         }
 
-        Snapshot snapshot = null;
+        Snapshot snapshot = table.snapshotManager().snapshot(snapshotId);
         TableSchema snapshotSchema = null;
-        List<Predicate> partitionFilters = null;
-        if (canTryAnn && !annPartitionPredicates.isEmpty()) {
-            snapshot = table.snapshotManager().snapshot(snapshotId);
-            snapshotSchema = table.schemaManager().schema(snapshot.schemaId());
+        Predicate partitionFilter = null;
+        if (!partitionCandidates.isEmpty()) {
+            snapshotSchema = snapshot.schemaId() == schema.id() ? schema : table.schemaManager().schema(snapshot.schemaId());
             var partitionType = schema.logicalPartitionType();
+            if (snapshotSchema == null) {
+                throw new IllegalStateException("Missing Paimon snapshot schema " + snapshot.schemaId());
+            }
             if (!partitionType.equals(snapshotSchema.logicalPartitionType())) {
                 canTryAnn = false;
             } else {
                 var converter = new PaimonPredicateConverter(partitionType);
-                List<Predicate> converted = annPartitionPredicates.stream().map(converter::convert).toList();
-                if (converted.stream().anyMatch(Objects::isNull)) {
-                    canTryAnn = false;
-                } else {
-                    partitionFilters = converted;
+                List<Predicate> filters = new ArrayList<>();
+                for (Candidate candidate : partitionCandidates) {
+                    ScalarOperator bound = candidate.bind();
+                    Predicate filter = converter.convert(bound);
+                    if (filter == null) {
+                        canTryAnn = false;
+                    } else {
+                        filters.add(filter);
+                        // Conversion may be conservative. ANN needs exact filters before local Top-K.
+                        canTryAnn = canTryAnn && exactAnnPartitionPredicate(bound, candidate.fields());
+                    }
+                }
+                if (!filters.isEmpty()) {
+                    partitionFilter = PredicateBuilder.and(filters);
                 }
             }
             if (!canTryAnn && scalarCandidates.isEmpty()) {
@@ -165,146 +186,137 @@ public final class PaimonGlobalIndexPlanner {
             }
         }
 
-        final List<Predicate> activePartitionFilters = canTryAnn ? partitionFilters : null;
-        java.util.function.Predicate<BinaryRow> partitionMatch = activePartitionFilters == null ? null
-                : partition -> activePartitionFilters.stream().allMatch(filter -> filter.test(partition));
         boolean hasLumina = false;
         boolean scannedAllIndexTypes = !scalarCandidates.isEmpty();
         List<IndexManifestEntry> entries;
-        Set<Integer> annBtreeIndexed = new HashSet<>();
-        Set<Integer> tableBtreeIndexed = new HashSet<>();
+        Set<Integer> btreeFields = new HashSet<>();
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonGlobalIndex.DiscoverIndexes")) {
-            if (snapshot == null) {
-                snapshot = table.snapshotManager().snapshot(snapshotId);
-            }
-            var handler = table.store().newIndexFileHandler();
-            entries = scannedAllIndexTypes
-                    ? handler.scan(snapshot, unused -> true)
-                    : handler.scan(snapshot, "lumina");
-            Set<Integer> annUnsupportedScalar = new HashSet<>();
-            Set<Integer> tableUnsupportedScalar = new HashSet<>();
+            entries = scanIndexes(table.store().newIndexFileHandler(), snapshot, partitionFilter,
+                    scannedAllIndexTypes);
+            Set<Integer> unsupported = new HashSet<>();
             for (IndexManifestEntry entry : entries) {
                 GlobalIndexMeta index = entry.indexFile().globalIndexMeta();
                 if (index == null) {
                     continue;
                 }
                 String type = entry.indexFile().indexType();
-                if (!scalarCandidates.isEmpty()) {
-                    if ("btree".equals(type)) {
-                        tableBtreeIndexed.add(index.indexFieldId());
-                    } else {
-                        tableUnsupportedScalar.add(index.indexFieldId());
-                    }
-                }
-                if (!canTryAnn || partitionMatch != null && !partitionMatch.test(entry.partition())) {
-                    continue;
-                }
-                if ("lumina".equals(type) && index.indexFieldId() == vectorField.id()) {
+                if (canTryAnn && "lumina".equals(type) && index.indexFieldId() == vectorField.id()) {
                     hasLumina = true;
-                } else if ("btree".equals(type)) {
-                    annBtreeIndexed.add(index.indexFieldId());
+                }
+                if ("btree".equals(type)) {
+                    btreeFields.add(index.indexFieldId());
                 } else {
-                    annUnsupportedScalar.add(index.indexFieldId());
+                    unsupported.add(index.indexFieldId());
                 }
             }
-            tableBtreeIndexed.removeAll(tableUnsupportedScalar);
-            annBtreeIndexed.removeAll(annUnsupportedScalar);
+            btreeFields.removeAll(unsupported);
         }
 
-        if (canTryAnn && hasLumina
-                && annScalarBindings.values().stream().allMatch(field -> annBtreeIndexed.contains(field.id()))) {
-            var builder = PaimonGlobalIndexRequest.builder()
-                    .withVector(vectorField.id(), vectorField.name(), vectorQuery.metricType(),
-                            vectorQuery.queryVector(), vectorQuery.k());
-            if (!annScalarPredicates.isEmpty()) {
-                builder.withScalarPredicate(Utils.compoundAnd(annScalarPredicates), annScalarBindings);
-            }
-            var request = builder.build();
-            if (activePartitionFilters == null) {
-                return new Selection(request, snapshot, snapshotSchema, entries, null);
-            }
-            var visible = visibleAnnRanges(table, request, snapshot, snapshotSchema, activePartitionFilters);
-            if (!visible.isEmpty()) {
-                // Adjacent data files in one bucket can be covered by a single ANN shard.
-                visible.replaceAll((partition, ranges) -> mergeRanges(ranges));
-                return new Selection(request, snapshot, snapshotSchema, entries, visible);
-            }
-        }
-
-        if (scalarCandidates.isEmpty()) {
+        List<Candidate> supported = scalarCandidates.stream()
+                .filter(candidate -> coveredBy(candidate, btreeFields)).toList();
+        boolean useAnn = canTryAnn && hasLumina && supported.size() == scalarCandidates.size();
+        if (!useAnn && supported.isEmpty()) {
             return null;
         }
-        List<ScalarOperator> supported = new ArrayList<>();
-        Map<Integer, DataField> bindings = new HashMap<>();
-        for (Candidate candidate : scalarCandidates) {
-            if (candidate.fields().values().stream().allMatch(field -> tableBtreeIndexed.contains(field.id()))) {
-                supported.add(candidate.predicate());
-                bindings.putAll(candidate.fields());
-            }
+        var builder = PaimonGlobalIndexRequest.builder();
+        if (useAnn) {
+            builder.withVector(vectorField.id(), vectorField.name(), vectorQuery.metricType(),
+                    vectorQuery.queryVector(), vectorQuery.k());
         }
-        if (supported.isEmpty()) {
-            return null;
+        if (!supported.isEmpty()) {
+            addScalarPredicate(builder, supported);
         }
-        var request = PaimonGlobalIndexRequest.builder().withScalarPredicate(Utils.compoundAnd(supported), bindings).build();
-        return new Selection(request, snapshot, snapshotSchema, entries, null);
+        var request = builder.build();
+        return new Selection(request, snapshot, snapshotSchema, entries, partitionFilter);
     }
 
-    private static boolean classifyAnnConjunct(
-            TableSchema schema, Map<String, DataField> schemaFields, Map<Integer, String> columnNames,
-            int vectorFieldId, ScalarOperator conjunct, List<ScalarOperator> partitionPredicates,
-            List<ScalarOperator> scalarPredicates, Map<Integer, DataField> scalarBindings,
-            List<Candidate> scalarCandidates) {
-        boolean supported = conjunct instanceof BinaryPredicateOperator || conjunct instanceof IsNullPredicateOperator
-                || conjunct instanceof InPredicateOperator in && !in.isNotIn();
-        if (!supported || !(conjunct.getChild(0) instanceof ColumnRefOperator column)
-                || conjunct.getChildren().stream().skip(1)
-                        .anyMatch(child -> !(child instanceof ConstantOperator literal) || literal.isNull())) {
-            return false;
+    private static List<IndexManifestEntry> scanIndexes(IndexFileHandler handler, Snapshot snapshot,
+                                                        Predicate partitionFilter, boolean allIndexTypes) {
+        if (!allIndexTypes && partitionFilter == null) {
+            return handler.scan(snapshot, "lumina");
         }
-        DataField field = schemaFields.get(columnNames.get(column.getId()));
-        if (field == null || field.id() == vectorFieldId || !supportedAnnFilterKey(field.type())) {
-            return false;
-        }
-        Map<Integer, DataField> fields = Map.of(column.getId(), field);
-        ScalarOperator bound = bindColumnNames(conjunct.clone(), fields);
-        try {
-            PaimonGlobalIndexRequest.validateScalarConjunct(schema, bound, fields);
-        } catch (IllegalArgumentException e) {
-            // Every conjunct must be exact before ANN can discard any candidate.
-            return false;
-        }
-        if (schema.partitionKeys().contains(field.name())) {
-            partitionPredicates.add(bound);
-        } else {
-            scalarPredicates.add(bound);
-            scalarBindings.put(column.getId(), field);
-            scalarCandidates.add(new Candidate(bound, fields));
-        }
-        return true;
+        // Keep non-BTree providers in scope so a field with mixed providers remains ineligible.
+        return handler.scan(snapshot, entry -> entry.indexFile().globalIndexMeta() != null
+                && (allIndexTypes || "lumina".equals(entry.indexFile().indexType()))
+                && (partitionFilter == null || partitionFilter.test(entry.partition())));
     }
 
-    private static Candidate classifyScalarConjunct(TableSchema schema, Map<String, DataField> schemaFields,
-                                                    Map<Integer, String> columnNames, ScalarOperator conjunct) {
-        if (conjunct.getColumnRefs().isEmpty()) {
+    // Classify a complete conjunct, never just the supported side of a mixed OR. Resolve aliases
+    // by scan column ID and defer cloning large partition expressions until the snapshot schema is known.
+    private static Candidate classify(Set<String> partitionKeys, Map<String, DataField> schemaFields,
+                                      Map<Integer, String> columnNames, ScalarOperator conjunct) {
+        List<ColumnRefOperator> columns = conjunct.getColumnRefs();
+        if (columns.isEmpty() || conjunct instanceof LargeInPredicateOperator) {
             return null;
         }
         Map<Integer, DataField> fields = new HashMap<>();
-        for (ColumnRefOperator column : conjunct.getColumnRefs()) {
-            // Resolve the scan's actual column, not an alias or a same-named column from another scan.
-            DataField field = schemaFields.get(columnNames.get(column.getId()));
-            if (field == null || schema.partitionKeys().contains(field.name()) || !supportedKey(field.type())) {
+        boolean partition = false;
+        for (ColumnRefOperator column : columns) {
+            String name = columnNames.get(column.getId());
+            DataField field = name == null ? null : schemaFields.get(name);
+            if (field == null) {
+                return null;
+            }
+            boolean isPartition = partitionKeys.contains(field.name());
+            if (fields.isEmpty()) {
+                partition = isPartition;
+            }
+            if (partition != isPartition
+                    || (partition ? !supportedPartitionKey(field.type()) : !supportedKey(field.type()))) {
                 return null;
             }
             fields.put(column.getId(), field);
         }
+        return new Candidate(conjunct, fields, partition);
+    }
+
+    private static boolean exactAnnShape(Candidate candidate) {
+        ScalarOperator conjunct = candidate.predicate();
+        return (conjunct instanceof BinaryPredicateOperator || conjunct instanceof IsNullPredicateOperator
+                || conjunct instanceof InPredicateOperator in && !in.isNotIn())
+                && conjunct.getChild(0) instanceof ColumnRefOperator column
+                && supportedAnnFilterKey(candidate.fields().get(column.getId()).type())
+                && conjunct.getChildren().stream().skip(1)
+                        .allMatch(child -> child instanceof ConstantOperator literal && !literal.isNull());
+    }
+
+    // exactAnnShape already requires a direct column and non-null constants. Partition filters
+    // stay in the FE, so check their types without imposing the BE scalar request size limit.
+    private static boolean exactAnnPartitionPredicate(ScalarOperator bound, Map<Integer, DataField> fields) {
+        var column = (ColumnRefOperator) bound.getChild(0);
+        DataField field = fields.get(column.getId());
+        var type = ColumnTypeConverter.fromPaimonType(field.type()).getPrimitiveType();
+        if (!field.name().equals(column.getName())
+                || bound.getChildren().stream().anyMatch(child -> child.getType().getPrimitiveType() != type)) {
+            return false;
+        }
+        if (bound instanceof BinaryPredicateOperator binary) {
+            return switch (binary.getBinaryType()) {
+                case EQ, NE, LT, LE, GT, GE -> true;
+                default -> false;
+            };
+        }
+        return bound instanceof IsNullPredicateOperator || bound instanceof InPredicateOperator && bound.getChildren().size() > 1;
+    }
+
+    private static boolean validIndexPredicate(TableSchema schema, ScalarOperator bound, Map<Integer, DataField> fields) {
         try {
-            ScalarOperator bound = bindColumnNames(conjunct.clone(), fields);
             PaimonGlobalIndexRequest.validateScalarConjunct(schema, bound, fields);
-            return new Candidate(bound, fields);
+            return true;
         } catch (IllegalArgumentException ignored) {
             // Unsupported expressions remain normal data-scan predicates.
-            return null;
+            return false;
         }
+    }
+
+    private static boolean coveredBy(Candidate candidate, Set<Integer> indexedFields) {
+        return candidate.fields().values().stream().allMatch(field -> indexedFields.contains(field.id()));
+    }
+
+    private static void addScalarPredicate(PaimonGlobalIndexRequest.Builder builder, List<Candidate> candidates) {
+        Map<Integer, DataField> bindings = new HashMap<>();
+        candidates.forEach(candidate -> bindings.putAll(candidate.fields()));
+        builder.withScalarPredicate(Utils.compoundAnd(candidates.stream().map(Candidate::predicate).toList()), bindings);
     }
 
     private static boolean annEligible(TableSchema schema) {
@@ -338,6 +350,11 @@ public final class PaimonGlobalIndexPlanner {
         };
     }
 
+    private static boolean supportedPartitionKey(DataType type) {
+        // Only use partition types whose literal representation matches Paimon's BinaryRow.
+        return supportedAnnFilterKey(type) || type.getTypeRoot() == DataTypeRoot.DATE;
+    }
+
     private static boolean supportedAnnFilterKey(DataType type) {
         return supportedKey(type) && type.getTypeRoot() != DataTypeRoot.CHAR;
     }
@@ -358,7 +375,11 @@ public final class PaimonGlobalIndexPlanner {
                     || fields.stream().anyMatch(id -> !supportedKey(schema.idToFieldMap().get(id).type()))) {
                 throw new IllegalArgumentException("Paimon Global Index has incompatible key schema");
             }
-            Map<Integer, List<Range>> indexes = new HashMap<>();
+            Predicate partitionFilter = selection.partitionFilter();
+            if (partitionFilter != null && !schema.logicalPartitionType().equals(table.schema().logicalPartitionType())) {
+                throw new IllegalArgumentException("Paimon partition schema changed after index discovery");
+            }
+            Map<Integer, Map<BinaryRow, List<Range>>> indexes = new HashMap<>();
             List<TPaimonGlobalIndexFile> files = new ArrayList<>();
             long fileMetadataBytes = 0;
             var handler = table.store().newIndexFileHandler();
@@ -370,7 +391,8 @@ public final class PaimonGlobalIndexPlanner {
                 if (!"btree".equals(entry.indexFile().indexType())) {
                     throw new IllegalArgumentException("Paimon Global Index has mixed providers");
                 }
-                indexes.computeIfAbsent(index.indexFieldId(), unused -> new ArrayList<>()).add(index.rowRange());
+                indexes.computeIfAbsent(index.indexFieldId(), unused -> new HashMap<>())
+                        .computeIfAbsent(entry.partition(), unused -> new ArrayList<>()).add(index.rowRange());
                 byte[] metadata = index.indexMeta();
                 if (files.size() >= MAX_FILES || metadata == null || metadata.length < 9
                         || metadata.length > MAX_INDEX_META_BYTES || entry.indexFile().fileSize() <= 0
@@ -395,25 +417,17 @@ public final class PaimonGlobalIndexPlanner {
             if (!indexes.keySet().containsAll(fields)) {
                 throw new IllegalArgumentException("Paimon Global Index has no BTree index for a required field");
             }
-            List<Range> dataRanges = new ArrayList<>();
-            for (Split split : table.newSnapshotReader().withSnapshot(snapshot).withMode(ScanMode.ALL).read().splits()) {
-                if (!(split instanceof DataSplit data)) {
-                    throw new IllegalArgumentException("Unsupported Paimon data split");
-                }
-                for (DataFileMeta file : data.dataFiles()) {
-                    if (file.firstRowId() == null) {
-                        throw new IllegalArgumentException("Paimon data file has no stable row ID");
-                    }
-                    dataRanges.add(file.nonNullRowIdRange());
-                }
-            }
-            List<Range> dataCoverage = mergeRanges(dataRanges);
+            // A wide file in one partition cannot prove coverage of another partition. Keep
+            // the physical file boundaries for scheduling, regardless of gaps between data files.
+            Map<BinaryRow, List<Range>> dataCoverage = scalarDataCoverage(table, snapshot, partitionFilter);
             List<Range> shards = null;
             for (int field : fields) {
-                List<Range> physical = mergeRanges(indexes.getOrDefault(field, List.of()), false);
-                if (dataCoverage.isEmpty() || !covers(mergeRanges(physical), dataCoverage)) {
+                var byPartition = indexes.get(field);
+                if (dataCoverage.isEmpty() || dataCoverage.entrySet().stream().anyMatch(entry ->
+                        !covers(mergeRanges(byPartition.getOrDefault(entry.getKey(), List.of())), entry.getValue()))) {
                     throw new IllegalArgumentException("Paimon Global Index does not completely cover the snapshot");
                 }
+                List<Range> physical = mergeRanges(byPartition.values().stream().flatMap(List::stream).toList(), false);
                 shards = shards == null ? physical : intersectRangesPreservingBoundaries(shards, physical);
             }
             if (shards == null || shards.isEmpty() || shards.size() > MAX_SHARDS) {
@@ -449,6 +463,34 @@ public final class PaimonGlobalIndexPlanner {
         }
     }
 
+    private static SnapshotReader snapshotReader(FileStoreTable table, Snapshot snapshot, Predicate partitionFilter) {
+        SnapshotReader reader = table.newSnapshotReader().withSnapshot(snapshot).withMode(ScanMode.ALL);
+        return partitionFilter == null ? reader : reader.withPartitionFilter(partitionFilter);
+    }
+
+    private static Map<BinaryRow, List<Range>> scalarDataCoverage(FileStoreTable table, Snapshot snapshot,
+                                                                 Predicate partitionFilter) {
+        Map<BinaryRow, List<Range>> ranges = new HashMap<>();
+        for (Split split : snapshotReader(table, snapshot, partitionFilter).read().splits()) {
+            if (!(split instanceof DataSplit data)) {
+                throw new IllegalArgumentException("Unsupported Paimon data split");
+            }
+            if (partitionFilter != null && !partitionFilter.test(data.partition())) {
+                continue;
+            }
+            for (DataFileMeta file : data.dataFiles()) {
+                Long first = file.firstRowId();
+                if (first == null || first < 0 || file.rowCount() <= 0) {
+                    throw new IllegalArgumentException("Paimon data file has no stable row ID");
+                }
+                ranges.computeIfAbsent(data.partition(), unused -> new ArrayList<>())
+                        .add(new Range(first, Math.addExact(first, file.rowCount() - 1)));
+            }
+        }
+        ranges.replaceAll((partition, visible) -> mergeRanges(visible));
+        return ranges;
+    }
+
     private record AnnIndexFile(PartitionBucket partition, Range range, TPaimonGlobalIndexFile file) {
     }
 
@@ -478,24 +520,20 @@ public final class PaimonGlobalIndexPlanner {
 
     private static Map<PartitionBucket, List<Range>> visibleAnnRanges(
             FileStoreTable table, PaimonGlobalIndexRequest request, Snapshot snapshot, TableSchema snapshotSchema,
-            List<Predicate> partitionPredicates) {
+            Predicate partitionFilter) {
         Map<PartitionBucket, List<Range>> visible = new HashMap<>();
         List<Range> visibleRanges = new ArrayList<>();
-        var scalarNames = request.getScalarFieldIds().stream()
-                .map(id -> snapshotSchema.idToFieldMap().get(id).name()).toList();
-        Set<Long> checkedSchemas = new HashSet<>();
-        SnapshotReader reader = table.newSnapshotReader().withSnapshot(snapshot).withMode(ScanMode.ALL);
-        if (!snapshotSchema.partitionKeys().isEmpty()) {
-            if (partitionPredicates != null && !partitionPredicates.isEmpty()) {
-                reader = reader.withPartitionFilter(PredicateBuilder.and(partitionPredicates));
-            }
+        var snapshotFields = snapshotSchema.idToFieldMap();
+        if (!snapshotFields.keySet().containsAll(request.getScalarFieldIds())) {
+            throw new IllegalArgumentException("Paimon filtered ANN has incompatible scalar schema");
         }
-        for (Split split : reader.read().splits()) {
+        var scalarNames = request.getScalarFieldIds().stream().map(id -> snapshotFields.get(id).name()).toList();
+        Set<Long> checkedSchemas = new HashSet<>();
+        for (Split split : snapshotReader(table, snapshot, partitionFilter).read().splits()) {
             if (!(split instanceof DataSplit data)) {
                 throw new IllegalArgumentException("Paimon ANN cannot prove row visibility for the data split");
             }
-            if (partitionPredicates != null
-                    && !partitionPredicates.stream().allMatch(filter -> filter.test(data.partition()))) {
+            if (partitionFilter != null && !partitionFilter.test(data.partition())) {
                 continue;
             }
             if (data.isStreaming()
@@ -545,10 +583,18 @@ public final class PaimonGlobalIndexPlanner {
         var request = selection.request();
         var vector = request.getVector();
         var handler = table.store().newIndexFileHandler();
-        Map<PartitionBucket, List<Range>> visible = selection.visible();
-        long partitionBytes = visible == null ? 0 : partitionPlanningBytes(visible);
-        List<Range> partitionRanges = visible == null ? null
-                : mergeRanges(visible.values().stream().flatMap(List::stream).toList());
+        var visible = visibleAnnRanges(table, request, selection.snapshot(), snapshotSchema, selection.partitionFilter());
+        long partitionBytes = 0;
+        List<Range> partitionRanges = null;
+        if (selection.partitionFilter() != null) {
+            if (visible.isEmpty()) {
+                return null;
+            }
+            // Adjacent files in one bucket can be covered by a single ANN shard.
+            visible.replaceAll((partition, ranges) -> mergeRanges(ranges));
+            partitionBytes = partitionPlanningBytes(visible);
+            partitionRanges = mergeRanges(visible.values().stream().flatMap(List::stream).toList());
+        }
         Map<PartitionBucket, List<Range>> rangesByPartition = new HashMap<>();
         List<AnnIndexFile> files = new ArrayList<>();
         List<Range> shardRanges = new ArrayList<>();
@@ -617,12 +663,6 @@ public final class PaimonGlobalIndexPlanner {
             throw new IllegalArgumentException("Paimon ANN snapshot has no Lumina index for " + vector.fieldName());
         }
         requireDisjointAnnRanges(shardRanges);
-        if (partitionRanges != null && !mergeRanges(shardRanges).equals(partitionRanges)) {
-            throw new IllegalArgumentException("Paimon partition filter does not match complete ANN shards");
-        }
-        if (visible == null) {
-            visible = visibleAnnRanges(table, request, selection.snapshot(), snapshotSchema, null);
-        }
         if (visible.isEmpty() || !visible.keySet().equals(rangesByPartition.keySet())
                 || visible.entrySet().stream().anyMatch(entry ->
                         !mergeRanges(entry.getValue()).equals(mergeRanges(rangesByPartition.get(entry.getKey()))))) {

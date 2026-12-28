@@ -26,6 +26,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.FrontendDaemon;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Utils;
@@ -250,6 +251,12 @@ public class PredicateColumnsMgr {
             return;
         }
         if (!CatalogMgr.isExternalCatalog(table.getCatalogName()) || table.isTemporaryTable()) {
+            return;
+        }
+        // The collection's own SQL groups by and filters on the columns it collects (and on pseudo columns such as
+        // _file): recording it would keep a column no query uses any more from ever expiring.
+        ConnectContext context = ConnectContext.get();
+        if (context != null && context.isStatisticsContext()) {
             return;
         }
         ExternalColumnUsage usage = ExternalColumnUsage.build(columnName, table, useCase);

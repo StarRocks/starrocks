@@ -51,6 +51,7 @@ import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.common.StarRocksPlannerException;
+import com.starrocks.sql.optimizer.rule.transformation.RewriteToVectorPlanRule;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.SubfieldAccessPathNormalizer;
 import com.starrocks.sql.optimizer.statistics.CacheDictManager;
 import com.starrocks.sql.parser.SqlParser;
@@ -195,6 +196,9 @@ public class StatisticExecutor {
         Map<String, ColumnStatsMeta> analyzedColumns = meta != null ? meta.getAnalyzedColumns() : Maps.newHashMap();
         List<ColumnStatsMeta> columnStatsMetaList = Lists.newArrayList();
         for (String name : columnNames) {
+            if (isSyntheticVectorColumn(table, name)) {
+                continue;
+            }
             if (meta == null || !analyzedColumns.containsKey(name)) {
                 columnStatsMetaList.add(
                         new ColumnStatsMeta(name, StatsConstants.AnalyzeType.SAMPLE, LocalDateTime.MIN));
@@ -204,6 +208,23 @@ public class StatisticExecutor {
         }
 
         return queryColumnStats(context, dbId, tableId, columnStatsMetaList, table);
+    }
+
+    /**
+     * Whether {@code name} is the synthetic distance column the vector ANN rewrite (RewriteToVectorPlanRule) appends to
+     * a vector scan's output. The vector index produces it at runtime and storage never holds it, so a statistics
+     * query naming it fails analysis with "Unknown column" and takes the rest of its batch down with it; the caller
+     * defaults it to ColumnStatistic.unknown() instead.
+     *
+     * <p>The name alone does not decide it: {@code __vector_} is not a reserved prefix, so a real column, or a STRUCT
+     * subfield path such as {@code __vector_payload.city}, may carry it and resolves to a type. Any other name the
+     * table cannot resolve, such as a column just dropped while the statistics cache still names it, keeps failing
+     * loudly rather than silently returning partial statistics.
+     */
+    @VisibleForTesting
+    static boolean isSyntheticVectorColumn(Table table, String name) {
+        return name.startsWith(RewriteToVectorPlanRule.SYNTHETIC_DISTANCE_COLUMN_PREFIX)
+                && StatisticUtils.resolveQueryStatisticsColumnType(table, name) == null;
     }
 
     public List<TStatisticData> queryMultiColumnCombinedStats(ConnectContext context, List<Long> tableIds) {
@@ -849,6 +870,18 @@ public class StatisticExecutor {
                                           AnalyzeStatus analyzeStatus, boolean refreshAsync, boolean jobFailed) {
         {
             {
+                List<String> jobColumns = statsJob.getColumnNames();
+                if (statsJob instanceof ExternalSampleStatisticsCollectJob sampleJob && sampleJob.getBatch() != null) {
+                    // One of several collections that add up: its columns are recorded by what the statistics table
+                    // holds for them by now. Only the direct-value columns it carried along are recorded below.
+                    sampleJob.getBatch().commit(db, sampleJob.getSampleEstimates(), refreshAsync);
+                    jobColumns = jobColumns.stream()
+                            .filter(c -> StatisticUtils.isDirectValuePartitionColumn(table, c))
+                            .collect(Collectors.toList());
+                    if (jobColumns.isEmpty()) {
+                        return;
+                    }
+                }
                 Set<Long> sampledPartitions = new HashSet<>();
                 Set<Long> fullCoveragePartitions = Collections.emptySet();
                 int allPartitionSize = -1;
@@ -860,7 +893,7 @@ public class StatisticExecutor {
                 }
 
                 StatsConstants.AnalyzeType commitAnalyzeType = statsJob.getAnalyzeType();
-                List<String> columnsToCommit = statsJob.getColumnNames();
+                List<String> columnsToCommit = jobColumns;
                 Map<String, Set<Long>> collectedPartitionsByColumn = Collections.emptyMap();
                 Map<String, Integer> requestedPartitionCountByColumn = Collections.emptyMap();
                 if (statsJob instanceof ExternalFullStatisticsCollectJob externalJob
@@ -877,7 +910,7 @@ public class StatisticExecutor {
                     // means the read path sees rows without metadata and treats them as unknown, which is the
                     // honest answer (see connector.statistics.StatisticsUtils#estimateColumnStatistics).
                     Map<String, Set<Long>> collected = collectedPartitionsByColumn;
-                    columnsToCommit = ListUtils.emptyIfNull(statsJob.getColumnNames()).stream()
+                    columnsToCommit = ListUtils.emptyIfNull(jobColumns).stream()
                             .filter(c -> !collected.getOrDefault(c, Collections.emptySet()).isEmpty())
                             .collect(Collectors.toList());
 
@@ -899,7 +932,7 @@ public class StatisticExecutor {
                     LOG.warn("Committing partial external statistics for table {}.{}.{}: analyzeType={} " +
                                     "columns={}/{} jobFailed={}", statsJob.getCatalogName(), db.getFullName(),
                             table.getName(), commitAnalyzeType, columnsToCommit.size(),
-                            ListUtils.emptyIfNull(statsJob.getColumnNames()).size(), jobFailed);
+                            ListUtils.emptyIfNull(jobColumns).size(), jobFailed);
                 } else if (jobFailed) {
                     // A failed job that is not the external full/sample kind has no per-column record of
                     // what it collected, so there is nothing trustworthy to commit.
@@ -931,7 +964,7 @@ public class StatisticExecutor {
                     return;
                 }
 
-                commitExternalColumnStatsMeta(db, table, statsJob.getCatalogName(), statsJob.getColumnNames(),
+                commitExternalColumnStatsMeta(db, table, statsJob.getCatalogName(), jobColumns,
                         columnsToCommit, commitAnalyzeType, updateTimeOf(statsJob, analyzeStatus),
                         statsJob.getProperties(), sampledPartitions, fullCoveragePartitions, allPartitionSize,
                         collectedPartitionsByColumn, requestedPartitionCountByColumn, partialFullCommit,

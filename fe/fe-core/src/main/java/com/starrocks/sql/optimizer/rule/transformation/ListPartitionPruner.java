@@ -661,8 +661,9 @@ public class ListPartitionPruner implements PartitionPruner {
     /**
      * The partitions among {@code candidates} that may satisfy {@code conjunct}, by folding it once per distinct tuple
      * of the partition values it references; null if it cannot be evaluated this way. A partition is kept unless the
-     * conjunct definitely folds to false or NULL for it: a NULL value, a value that does not bind, or a partition with
-     * several values for a referenced column keeps it.
+     * conjunct definitely folds to false or NULL for it: a value that does not bind, a NULL value the conjunct does
+     * not propagate (see {@link PartitionExpressionEvaluator#propagatesNull}), or a partition with several values for
+     * a referenced column keeps it.
      */
     private Set<Long> evalPartitionExpression(ScalarOperator conjunct, Collection<Long> candidates,
                                               Set<Long> undecided) {
@@ -696,6 +697,17 @@ public class ListPartitionPruner implements PartitionPruner {
                     values[i] = value;
                 }
             }
+            for (Long id : columnToNullPartitions.getOrDefault(ref, Set.of())) {
+                if (!candidateSet.contains(id)) {
+                    continue;
+                }
+                ConstantOperator[] values = partitionValues.computeIfAbsent(id, k -> new ConstantOperator[refs.size()]);
+                if (values[i] != null) {
+                    // NULL next to other values (a multi-value list partition)
+                    unbound.add(id);
+                }
+                values[i] = ConstantOperator.createNull(ref.getType());
+            }
         }
 
         // partition value tuple -> partitions, so the conjunct is folded once per tuple
@@ -708,7 +720,7 @@ public class ListPartitionPruner implements PartitionPruner {
                 tupled.add(entry.getKey());
             }
         }
-        // Partitions not in a tuple (NULL or unbound values) are kept, undecided. Only the undecided ones are recorded:
+        // Partitions not in a tuple (unbound values) are kept, undecided. Only the undecided ones are recorded:
         // the sets are kept until every conjunct ran.
         Set<Long> matches = Sets.newHashSet(candidateSet);
         for (Long id : candidateSet) {
@@ -733,9 +745,13 @@ public class ListPartitionPruner implements PartitionPruner {
         return matches;
     }
 
-    // The partition value as a constant of the column's type, or null when it does not convert.
+    // The partition value as a constant of the column's type, or null when it does not convert. A CHAR value with a NUL
+    // character is not bound: the backend reads a stored CHAR only up to its first NUL.
     private static ConstantOperator bindPartitionValue(LiteralExpr literal, Type type) {
         if (ExprUtils.IS_NULL_LITERAL.apply(literal)) {
+            return null;
+        }
+        if (type.isChar() && literal.getStringValue().indexOf('\0') >= 0) {
             return null;
         }
         try {

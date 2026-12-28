@@ -22,8 +22,12 @@ namespace starrocks {
 
 TEST(CpuTest, hardware_support) {
     const base::CPU* cpu = base::CPU::instance();
-    EXPECT_NE(nullptr, cpu);
+    ASSERT_NE(nullptr, cpu);
+#if defined(ARCH_CPU_X86_FAMILY)
     EXPECT_TRUE(cpu->has_avx());
+#else
+    EXPECT_FALSE(cpu->has_avx());
+#endif
 #if defined(__x86_64__) && defined(__SSE4_2__)
     EXPECT_TRUE(cpu->has_sse42());
 #else

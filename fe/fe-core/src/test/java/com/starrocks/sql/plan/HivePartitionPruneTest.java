@@ -47,6 +47,7 @@ import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -56,7 +57,14 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
-public class HivePartitionPruneTest extends ConnectorPlanTestBase {
+public class HivePartitionPruneTest extends PlanTestBase {
+    @BeforeAll
+    public static void beforeClass() throws Exception {
+        PlanTestBase.beforeClass();
+        com.starrocks.common.FeConstants.runningUnitTest = true;
+        ConnectorPlanTestBase.mockHiveCatalog(connectContext);
+    }
+
     @BeforeEach
     public void setUp() {
         super.setUp();
@@ -330,9 +338,8 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
             Assertions.assertNull(pushedFilter.get());
             assertContains(dateBetweenPlan, "partitions=3/4");
 
-            // 6. When HMS pre-filters to partitions that prevent ListPartitionPruner from evaluating a pushed
-            // conjunct (e.g. only NULL partition values), OptExternalPartitionPruner declines the narrowed key set
-            // for ScanAppliedConjuncts#prunedPartitions (StatisticsCalculator passes partitionKeys = null)
+            // 6. A pushed conjunct on NULL partition values is evaluated exactly: NULL IN (...) is NULL, so the
+            // partition is pruned and the conjunct is fully applied
             pushedFilter.set(null);
             sawNullStatsPartitionKeys[0] = false;
             ExecPlan nullPartPlan = getExecPlan(
@@ -343,10 +350,11 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
                     pushedFilter.get());
             PhysicalHiveScanOperator nullPartScan = hiveScan(nullPartPlan.getPhysicalPlan(), new double[1]);
             Assertions.assertNotNull(nullPartScan);
-            Assertions.assertFalse(nullPartScan.getScanOperatorPredicates().isPartitionsKeptByExactConjuncts());
-            Assertions.assertFalse(
+            Assertions.assertTrue(nullPartScan.getScanOperatorPredicates().isPartitionsKeptByExactConjuncts());
+            Assertions.assertTrue(
                     nullPartScan.getScanOperatorPredicates().getInexactPruningPartitionConjuncts().isEmpty());
-            Assertions.assertTrue(sawNullStatsPartitionKeys[0]);
+            Assertions.assertTrue(nullPartScan.getScanOperatorPredicates().getSelectedPartitionIds().isEmpty());
+            Assertions.assertFalse(sawNullStatsPartitionKeys[0]);
 
             // 7. DataCache auto populate stays enabled for selective pushed-down scans matching >= 2 partitions
             SessionVariable sv = connectContext.getSessionVariable();

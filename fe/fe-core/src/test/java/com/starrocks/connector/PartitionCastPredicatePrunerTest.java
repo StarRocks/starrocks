@@ -26,6 +26,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates.PartitionResidual;
@@ -190,10 +191,101 @@ public class PartitionCastPredicatePrunerTest {
         Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(
                 residual, singletonMap("other", "2020-06-14")));
 
-        // null partition value -> conservatively keep
-        Map<String, String> withNull = new HashMap<>();
-        withNull.put("c2", null);
-        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(residual, withNull));
+        // the string 'null' may stand for NULL -> conservatively keep
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(residual, singletonMap("c2", "null")));
+    }
+
+    @Test
+    public void testNullPartitionValue() {
+        ScalarOperator castEq = eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00"));
+        // CAST(NULL AS DATETIME) = <ts> is NULL -> prune
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(castEq),
+                singletonMap("c2", null)));
+        ScalarOperator castIsNull = new IsNullPredicateOperator(castTo(strPartCol, DateType.DATETIME));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(castIsNull),
+                singletonMap("c2", null)));
+        // NULL OR TRUE keeps, NOT NULL prunes
+        ScalarOperator or = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, castEq, castIsNull);
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(or), singletonMap("c2", null)));
+        ScalarOperator not = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, castEq);
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(not), singletonMap("c2", null)));
+
+        // a function that does not propagate NULL keeps the file of the NULL value only
+        Function coalesceFn = ExprUtils.getBuiltinFunction(FunctionSet.COALESCE, new Type[] {VarcharType.VARCHAR},
+                Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+        ScalarOperator coalesce = eq(new CallOperator(FunctionSet.COALESCE, VarcharType.VARCHAR,
+                Lists.newArrayList(strPartCol, ConstantOperator.createVarchar("x")), coalesceFn),
+                ConstantOperator.createVarchar("y"));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(coalesce),
+                singletonMap("c2", null)));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(coalesce),
+                singletonMap("c2", "z")));
+    }
+
+    @Test
+    public void testDisjunctionIsDecided() {
+        ScalarOperator or = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00")),
+                eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-15 00:00:00")));
+        // a metadata DELETE drops the files of both values, and only those
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionDefinitelyMatches(List.of(or),
+                singletonMap("c2", "2020-06-14")));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionDefinitelyMatches(List.of(or),
+                singletonMap("c2", "2020-06-15")));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionDefinitelyMatches(List.of(or),
+                singletonMap("c2", "2020-06-16")));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(or),
+                singletonMap("c2", "2020-06-16")));
+    }
+
+    @Test
+    public void testResidualMatcherFoldsOncePerReferencedTuple() {
+        PartitionCastPredicatePruner.ResidualMatcher matcher = new PartitionCastPredicatePruner.ResidualMatcher(
+                List.of(eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00"))));
+        for (int i = 0; i < 10; i++) {
+            // "other" is not referenced: it does not split the cached tuples
+            Assertions.assertTrue(matcher.mayMatch(Map.of("C2", "2020-06-14", "other", String.valueOf(i))));
+            Assertions.assertFalse(matcher.mayMatch(Map.of("c2", "2020-06-15", "other", String.valueOf(i))));
+        }
+        Assertions.assertEquals(2, matcher.cachedTuples());
+        // a NULL value and an unknown one are different tuples
+        Assertions.assertFalse(matcher.mayMatch(singletonMap("c2", null)));
+        Assertions.assertTrue(matcher.mayMatch(Map.of("other", "1")));
+        Assertions.assertEquals(4, matcher.cachedTuples());
+    }
+
+    @Test
+    public void testDisjunctionThatFoldsUnlikeTheBackendIsUndecided() {
+        ColumnRefOperator q = new ColumnRefOperator(4, VarcharType.VARCHAR, "q", true);
+        Function lowerFn = ExprUtils.getBuiltinFunction(FunctionSet.LOWER, new Type[] {VarcharType.VARCHAR},
+                Function.CompareMode.IS_IDENTICAL);
+        Assertions.assertNotNull(lowerFn);
+        ScalarOperator cast = eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00"));
+        ScalarOperator lowerEqA = eq(new CallOperator(FunctionSet.LOWER, VarcharType.VARCHAR, Lists.newArrayList(q),
+                lowerFn), ConstantOperator.createVarchar("a"));
+        ScalarOperator lowerEqUmlaut = eq(new CallOperator(FunctionSet.LOWER, VarcharType.VARCHAR,
+                Lists.newArrayList(q), lowerFn), ConstantOperator.createVarchar("ä"));
+        CompoundPredicateOperator.CompoundType or = CompoundPredicateOperator.CompoundType.OR;
+
+        // the backend lowers ASCII letters only, so no row of the partition matches
+        List<ScalarOperator> umlaut = List.of(new CompoundPredicateOperator(or, cast, lowerEqUmlaut));
+        Map<String, String> values = new HashMap<>(Map.of("c2", "2020-06-15", "q", "Ä"));
+        Assertions.assertFalse(PartitionCastPredicatePruner.isDecidable(umlaut.get(0)));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionDefinitelyMatches(umlaut, values));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(umlaut, values));
+
+        // an ASCII value is lowered alike
+        List<ScalarOperator> ascii = List.of(new CompoundPredicateOperator(or, cast, lowerEqA));
+        Assertions.assertTrue(PartitionCastPredicatePruner.isDecidable(ascii.get(0)));
+        values.put("q", "A");
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionDefinitelyMatches(ascii, values));
+        values.put("q", "B");
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(ascii, values));
+
+        // a time zone suffix is applied by the FE and ignored by the backend
+        values.put("c2", "2020-06-14 00:00:00+00:00");
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionDefinitelyMatches(ascii, values));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(ascii, values));
     }
 
     @Test
@@ -319,9 +411,9 @@ public class PartitionCastPredicatePrunerTest {
         Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(intGt), singletonMap("id", "8")));
         Assertions.assertTrue(PartitionCastPredicatePruner.partitionDefinitelyMatches(List.of(intGt),
                 singletonMap("id", "10")));
-        // a value that does not parse, or a NULL partition, keeps the file and is never a definite match
+        // a value that does not parse keeps the file and is never a definite match; NULL > 9 is NULL
         Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(intGt), singletonMap("id", "x")));
-        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(intGt), singletonMap("id", null)));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(intGt), singletonMap("id", null)));
         Assertions.assertFalse(PartitionCastPredicatePruner.partitionDefinitelyMatches(List.of(intGt),
                 singletonMap("id", "x")));
         ScalarOperator bigintEq = eq(bigintCol, ConstantOperator.createBigint(4000000000L));
@@ -380,10 +472,11 @@ public class PartitionCastPredicatePrunerTest {
         Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(concatEq),
                 new HashMap<>(Map.of("year", "2026", "day", "null"))));
 
-        // a NULL partition value leaves the reference unbound: kept, never a definite match
+        // a column without a value is unknown: kept. A NULL value makes the concat NULL: pruned, never a definite match
         Map<String, String> nullDay = new HashMap<>(Map.of("year", "2026", "month", "09"));
-        nullDay.put("day", null);
         Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(concatCast), nullDay));
+        nullDay.put("day", null);
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(concatCast), nullDay));
         Assertions.assertFalse(PartitionCastPredicatePruner.partitionDefinitelyMatches(List.of(concatCast), nullDay));
 
         // concat(year, '-', month, '-', day) IN ('2026-09-01', '2026-10-01')

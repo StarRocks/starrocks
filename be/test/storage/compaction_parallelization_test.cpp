@@ -31,6 +31,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/compaction.h"
 #include "storage/compaction_manager.h"
+#include "storage/compaction_test_guard.h"
 #include "storage/compaction_utils.h"
 #include "storage/geo_compaction_test_data.h"
 #include "storage/horizontal_compaction_task.h"
@@ -48,6 +49,14 @@
 
 namespace starrocks {
 class CompactionParallelizationTest : public testing::Test {
+    CompactionTestGuard<config::min_cumulative_compaction_num_singleton_deltas,
+                        config::max_cumulative_compaction_num_singleton_deltas, config::max_compaction_concurrency,
+                        config::enable_event_based_compaction_framework,
+                        config::vertical_compaction_max_columns_per_group,
+                        config::enable_size_tiered_compaction_strategy, config::compaction_memory_limit_per_worker,
+                        config::vector_chunk_size>
+            _config_guard;
+
 public:
     ~CompactionParallelizationTest() override {
         if (_engine) {

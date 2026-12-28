@@ -430,6 +430,13 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * 类型：Int
 * 引入版本：v2.5
 
+### connector_scan_use_query_mem_ratio
+
+* 描述：外表查询时 Scan 算子最多可以使用的内存占查询内存上限的比例。I/O 任务在读取文件之前，会按照估算的内存用量预留内存。如果预留失败，该 I/O 任务会等待其他 I/O 任务释放内存。对于 Parquet、ORC 的 Native Reader 以及 Paimon 的 Native Reader，无论变量 `enable_connector_adaptive_io_tasks` 是否开启，该限制都生效。对于其他 Reader，仅在该变量为 `true` 时生效。设置为 `0` 表示关闭该检查，此时 I/O 任务的并发数按照整个查询的内存上限计算。
+* 默认值：0.3
+* 类型：Double
+* 引入版本：v2.5
+
 ### connector_sink_compression_codec
 
 * 描述：用于指定写入 Hive 表或 Iceberg 表时以及使用 Files() 导出数据时的压缩算法。有效值：`uncompressed`、`snappy`、`lz4`、`zstd`、`gzip`。该参数只在以下情况生效：
@@ -590,6 +597,13 @@ FROM test;
   * v4.2.0 及更早版本：默认值为 `false`，但新部署的集群会在首次启动时将该变量的全局值设为 `true`。从 v2.4 及更早版本升级上来的集群保持 `false`。
 * 默认值：true（v4.2.0 及更早版本：false）
 * 引入版本：v2.5
+
+### enable_bounded_force_preaggregation
+
+* 描述：`force_preaggregation` 模式下的流式预聚合，在哈希表超过 128 MB 且聚合效果差、或 BE 内存紧张时，是否可以把已经部分聚合的结果发往下游并重新建立哈希表。设为 `false` 时，哈希表会一直增长到预聚合结束，分组键分散时可能导致 BE 内存不足。
+* 默认值：true
+* 数据类型：Boolean
+* 引入版本：-
 
 ### enable_bucket_aware_execution_on_lake
 
@@ -855,6 +869,12 @@ FROM test;
 * 默认值：true
 * 类型：Boolean
 * 引入版本：v3.3.0
+
+### enable_list_partition_expression_pruning
+
+* 描述：对使用 List 分区的 StarRocks 内表，分区列表达式上的谓词是否用于裁剪分区。只引用分区列的确定性谓词，例如 `concat(y, m) = '202609'` 或 `p % 2 = 0`，会代入每个分区的值求值，只有确定不满足时才跳过该分区。如果分区在所引用的列上包含多个值，则不会跳过该分区。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 默认值：true
+* 引入版本：v26.3
 
 ### enable_load_profile
 
@@ -1932,7 +1952,7 @@ set sql_mode = 'PIPES_AS_CONCAT,ERROR_IF_OVERFLOW,GROUP_CONCAT_LEGACY';
 用于设置多阶段聚合时，group-by 第一阶段的预聚合方式。如果第一阶段本地预聚合效果不好，则可以关闭预聚合，走流式方式，把数据简单序列化之后发出去。取值含义如下：
 
 * `auto`（默认值）：先探索本地预聚合，如果预聚合效果好，则进行本地预聚合；否则切换成流式。默认值，建议保留。
-* `force_preaggregation`: 不进行探索，直接进行本地预聚合。
+* `force_preaggregation`: 不进行探索，直接进行本地预聚合。为了限制内存使用，一个预聚合实例的哈希表超过 128 MB 后，只有在预聚合效果好到 `auto` 模式也会继续扩容时才继续扩容；否则该实例会把已经部分聚合的结果发往下游，然后重新建立哈希表。第二阶段会合并这些部分结果，因此不影响查询结果。
 * `force_streaming`: 不进行探索，直接做流式。
 
 ### struct_low_cardinality_optimize

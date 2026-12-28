@@ -2417,12 +2417,16 @@ build_formula_streamvbyte() {
     prefix="$(formula_prefix streamvbyte)"
     link_children_if_missing "${prefix}/include" "${TP_INCLUDE_DIR}"
     link_matching_if_missing "${TP_INSTALL_DIR}/lib" "${prefix}/lib/libstreamvbyte.a" "${prefix}/lib/libstreamvbyte"*.dylib
-    link_if_missing "${prefix}/lib/libstreamvbyte.a" "${TP_INSTALL_DIR}/lib/libstreamvbyte_static.a"
     sync_lib64_links
 }
 
 build_streamvbyte() {
-    if [[ -f "${TP_INSTALL_DIR}/lib/libstreamvbyte_static.a" && -f "${TP_INCLUDE_DIR}/streamvbyte.h" ]]; then
+    if [[ -f "${TP_INSTALL_DIR}/lib/libstreamvbyte.a" &&
+          ! -L "${TP_INSTALL_DIR}/lib/libstreamvbyte.a" &&
+          -f "${TP_INCLUDE_DIR}/streamvbyte.h" &&
+          ! -L "${TP_INCLUDE_DIR}/streamvbyte.h" ]] &&
+       grep -q "streamvbyte_decode_unpadded" "${TP_INCLUDE_DIR}/streamvbyte.h"; then
+        sync_lib64_links
         return 0
     fi
 
@@ -2432,14 +2436,22 @@ build_streamvbyte() {
     mkdir -p build
     cd build
     "${CMAKE_CMD}" .. \
+        -G "${CMAKE_GENERATOR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
         -DCMAKE_INSTALL_LIBDIR=lib \
         -DSTREAMVBYTE_ENABLE_TESTS=OFF \
+        -DSTREAMVBYTE_ENABLE_EXAMPLES=OFF \
         -DBUILD_SHARED_LIBS=OFF \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-    ${BUILD_SYSTEM} -j"${PARALLEL}"
-    ${BUILD_SYSTEM} install
+    "${BUILD_SYSTEM}" -j"${PARALLEL}"
+    rm -f "${TP_INCLUDE_DIR}/streamvbyte.h" \
+          "${TP_INCLUDE_DIR}/streamvbytedelta.h" \
+          "${TP_INCLUDE_DIR}/streamvbyte_zigzag.h"
+    rm -f "${TP_INSTALL_DIR}/lib64/libstreamvbyte"*.a "${TP_INSTALL_DIR}/lib64/libstreamvbyte"*.dylib \
+          "${TP_INSTALL_DIR}/lib/libstreamvbyte"*.a "${TP_INSTALL_DIR}/lib/libstreamvbyte"*.dylib
+    "${BUILD_SYSTEM}" install
+    safe_remove_glob "${TP_INSTALL_DIR}/lib64/libstreamvbyte"*.dylib "${TP_INSTALL_DIR}/lib/libstreamvbyte"*.dylib
     sync_lib64_links
 }
 

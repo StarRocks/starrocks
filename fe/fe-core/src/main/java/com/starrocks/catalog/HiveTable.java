@@ -582,6 +582,21 @@ public class HiveTable extends Table {
     }
 
     @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    @Override
+    public boolean recordsPartitionPreimagePieces() {
+        return true;
+    }
+
+    @Override
+    public boolean hasMetastoreColumnStatistics() {
+        return true;
+    }
+
+    @Override
     public boolean supportsHistogramStatistics() {
         return true;
     }

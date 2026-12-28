@@ -154,17 +154,15 @@ Status InvertedIndexEvaluator::_apply_to_immediate_predicates(PredicateTree& pre
         std::string column_name(_schema.field(it->second)->name());
         for (const ColumnPredicate* pred : pred_list) {
             if (iter->is_untokenized() || pred->type() == PredicateType::kExpr) {
-                Status res = pred->seek_inverted_index(column_name, iter, row_bitmap);
-                if (res.ok() && pred->type() == PredicateType::kExpr &&
-                    !down_cast<const ColumnExprPredicate*>(pred)->is_answered_exactly_by_inverted_index()) {
-                    // The index only narrowed the rows to candidates; the predicate checks them row by row.
-                } else if (res.ok()) {
+                auto answer = pred->narrow_by_inverted_index(column_name, iter, row_bitmap);
+                if (!answer.ok()) {
+                    LOG(WARNING) << "Failed to seek inverted index for column " << column_name
+                                 << ", reason: " << answer.status().detailed_message();
+                } else if (*answer == InvertedIndexAnswer::kExact) {
                     erased_preds.emplace(pred);
                     erased_cids.emplace(cid);
-                } else {
-                    LOG(WARNING) << "Failed to seek inverted index for column " << column_name
-                                 << ", reason: " << res.detailed_message();
                 }
+                // Otherwise the index only narrowed the rows to candidates; the predicate checks them row by row.
             }
         }
     }

@@ -34,8 +34,16 @@ import com.starrocks.clone.DynamicPartitionScheduler;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.MaterializedViewExceptions;
 import com.starrocks.common.util.PropertyAnalyzer;
+import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.qe.StmtExecutor;
+import com.starrocks.scheduler.Constants;
+import com.starrocks.scheduler.Task;
+import com.starrocks.scheduler.TaskBuilder;
+import com.starrocks.scheduler.TaskManager;
+import com.starrocks.scheduler.TaskRun;
+import com.starrocks.scheduler.TaskRunBuilder;
+import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.schema.MTable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AlterMaterializedViewStmt;
@@ -48,6 +56,7 @@ import com.starrocks.sql.common.PListCell;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.sql.plan.ExecPlan;
+import com.starrocks.thrift.TGetTasksParams;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
@@ -58,10 +67,12 @@ import org.junit.jupiter.api.Test;
 import java.time.LocalDate;
 import java.time.Period;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -758,6 +769,10 @@ public class RefreshMaterializedViewTest extends MVTestBase {
                 if (stmt instanceof InsertStmt) {
                     InsertStmt insertStmt = (InsertStmt) stmt;
                     TableName tableName = com.starrocks.catalog.TableName.fromTableRef(insertStmt.getTableRef());
+                    if ("mv_with_hour_partiton".equals(tableName.getTbl()) ||
+                            "mv_with_day_partiton".equals(tableName.getTbl())) {
+                        Assertions.assertEquals(1, insertStmt.getTargetPartitionIds().size(), tableName.getTbl());
+                    }
                     Database testDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(com.starrocks.catalog.TableName.fromTableRef(stmt.getTableRef()).getDb());
                     OlapTable tbl = ((OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
                             .getTable(testDb.getFullName(), tableName.getTbl()));
@@ -807,14 +822,9 @@ public class RefreshMaterializedViewTest extends MVTestBase {
                         "FROM `test`.`tbl_with_hour_partition`\n" +
                         "group by k1;");
         starRocksAssert.updateTablePartitionVersion("test", "tbl_with_hour_partition", 2);
-        starRocksAssert.refreshMvPartition("REFRESH MATERIALIZED VIEW test.mv_with_hour_partiton \n" +
-                "PARTITION START (\"2023-04-10 15:00:00\") END (\"2023-04-10 17:00:00\")");
-        MaterializedView mv1 = getMv("test", "mv_with_hour_partiton");
-        Map<Long, Map<String, MaterializedView.BasePartitionInfo>> versionMap1 =
-                mv1.getRefreshScheme().getAsyncRefreshContext().getBaseTableVisibleVersionMap();
-        Assertions.assertEquals(1, versionMap1.size());
-        Set<String> partitions1 = versionMap1.values().iterator().next().keySet();
-        Assertions.assertEquals(2, partitions1.size());
+        refreshAndCheckPartitionBatches("REFRESH MATERIALIZED VIEW test.mv_with_hour_partiton \n" +
+                "PARTITION START (\"2023-04-10 15:00:00\") END (\"2023-04-10 17:00:00\")",
+                "tbl_with_hour_partition", Set.of("p2023041015", "p2023041016"));
 
         starRocksAssert.useDatabase("test")
                 .withTable("CREATE TABLE `test`.`tbl_with_day_partition` (\n" +
@@ -844,14 +854,67 @@ public class RefreshMaterializedViewTest extends MVTestBase {
                         "FROM `test`.`tbl_with_day_partition`\n" +
                         "group by k1;");
         starRocksAssert.updateTablePartitionVersion("test", "tbl_with_day_partition", 2);
-        starRocksAssert.refreshMvPartition("REFRESH MATERIALIZED VIEW test.mv_with_day_partiton \n" +
-                "PARTITION START (\"2023-04-10\") END (\"2023-04-13\")");
-        MaterializedView mv2 = getMv("test", "mv_with_day_partiton");
-        Map<Long, Map<String, MaterializedView.BasePartitionInfo>> versionMap2 =
-                mv2.getRefreshScheme().getAsyncRefreshContext().getBaseTableVisibleVersionMap();
-        Assertions.assertEquals(1, versionMap2.size());
-        Set<String> partitions2 = versionMap2.values().iterator().next().keySet();
-        Assertions.assertEquals(3, partitions2.size());
+        refreshAndCheckPartitionBatches("REFRESH MATERIALIZED VIEW test.mv_with_day_partiton \n" +
+                "PARTITION START (\"2023-04-10\") END (\"2023-04-13\")",
+                "tbl_with_day_partition", Set.of("p20230410", "p20230411", "p20230412"));
+    }
+
+    private void refreshAndCheckPartitionBatches(String sql, String baseTable, Set<String> expectedPartitions) throws Exception {
+        RefreshMaterializedViewStatement stmt =
+                (RefreshMaterializedViewStatement) UtFrameUtils.parseStmtWithNewParser(sql, connectContext);
+        MaterializedView mv = getMv(stmt.getDbName(), stmt.getMvName());
+        Map<String, String> properties = new HashMap<>();
+        properties.put(TaskRun.PARTITION_START, stmt.getPartitionRangeDesc().getPartitionStart());
+        properties.put(TaskRun.PARTITION_END, stmt.getPartitionRangeDesc().getPartitionEnd());
+        properties.put(TaskRun.FORCE, "true");
+        Task task = TaskBuilder.rebuildMvTask(mv, stmt.getDbName(), properties, null);
+        TaskRun first = TaskRunBuilder.newBuilder(task).properties(properties).build();
+        TaskRunStatus status = first.initStatus(UUIDUtil.genUUID().toString(), System.currentTimeMillis());
+        Assertions.assertEquals(Constants.TaskRunState.SUCCESS, first.executeTaskRun(), status::getErrorMessage);
+
+        // Only the first batch runs inline. Its context retains the next range, not the scheduler's progress.
+        awaitScheduledBatches(status, expectedPartitions.size() - 1);
+
+        // Each batch publishes a new refresh scheme, so read the version map after the last success.
+        Map<Long, Map<String, MaterializedView.BasePartitionInfo>> versions =
+                mv.getRefreshScheme().getAsyncRefreshContext().getBaseTableVisibleVersionMap();
+        long baseTableId = getTable(stmt.getDbName(), baseTable).getId();
+        Assertions.assertEquals(1, versions.size());
+        Assertions.assertTrue(versions.containsKey(baseTableId));
+        Map<String, MaterializedView.BasePartitionInfo> partitions = versions.get(baseTableId);
+        Assertions.assertEquals(expectedPartitions.size(), partitions.size());
+        Assertions.assertEquals(expectedPartitions, partitions.keySet());
+        partitions.forEach((name, info) -> Assertions.assertEquals(2L, info.getVersion(), name));
+    }
+
+    private static void awaitScheduledBatches(TaskRunStatus first, int expected) throws InterruptedException {
+        String jobId = first.getStartTaskRunId();
+        Assertions.assertNotNull(jobId);
+        TaskManager manager = GlobalStateMgr.getCurrentState().getTaskManager();
+        TGetTasksParams params = new TGetTasksParams();
+        params.task_name = first.getTaskName();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (true) {
+            List<TaskRunStatus> batches = manager.getMatchedTaskRunStatus(params).stream()
+                    .filter(run -> jobId.equals(run.getStartTaskRunId()))
+                    .toList();
+            boolean allSucceeded = batches.size() == expected;
+            for (TaskRunStatus run : batches) {
+                if (run.getState().isFinishState()) {
+                    Assertions.assertEquals(Constants.TaskRunState.SUCCESS, run.getState(), run::getErrorMessage);
+                } else {
+                    allSucceeded = false;
+                }
+            }
+            if (allSucceeded && batches.stream().anyMatch(TaskRunStatus::isRefreshFinished)) {
+                return;
+            }
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                Assertions.fail("Timed out waiting for " + expected + " batches of job " + jobId + ": " + batches);
+            }
+            TimeUnit.NANOSECONDS.sleep(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100)));
+        }
     }
 
     @Test

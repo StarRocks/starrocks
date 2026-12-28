@@ -104,6 +104,7 @@ import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.ast.expression.CaseExpr;
 import com.starrocks.sql.ast.expression.CaseWhenClause;
+import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.CompoundPredicate;
 import com.starrocks.sql.ast.expression.DefaultValueExpr;
 import com.starrocks.sql.ast.expression.Expr;
@@ -1384,14 +1385,11 @@ public class QueryAnalyzer {
                 // similarly, we can join on table_a.col_map['a'] = table_b.col_map['a'],
                 // and table_a.col_struct.a = table_b.col_struct.a
                 checkJoinEqual(joinEqual);
-<<<<<<< HEAD
-=======
 
                 if (HintNode.HINT_JOIN_SKEW.equals(join.getJoinHint()) &&
                         session.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1()) {
                     checkSkewColumnInJoinEquality(join, joinEqual, joinScope);
                 }
->>>>>>> 6425672e8a5... [BugFix][RB-1064] Check the skew join column only for the salting skew join (#74293)
             } else {
                 if (!isFullOuterJoinUsing) {
                     if (join.getJoinOp().isOuterJoin() || join.getJoinOp().isSemiAntiJoin() || join.getJoinOp().isAsofJoin()) {
@@ -1434,6 +1432,10 @@ public class QueryAnalyzer {
                 RelationFields joinedFields = leftScope.getRelationFields().joinWith(rightScope.getRelationFields());
                 scope = new Scope(RelationId.of(join), createJoinRelationFields(joinedFields, join, leftScope, rightScope));
             }
+            if (join.getRight() instanceof TableFunctionRelation tableFunctionRelation
+                    && tableFunctionRelation.getIsArrayJoin()) {
+                scope = shadowArrayJoinedColumns(join, scope, leftScope, rightScope);
+            }
             scope.setParent(parentScope);
             join.setScope(scope);
 
@@ -1441,6 +1443,26 @@ public class QueryAnalyzer {
             collector.process(join, scope);
 
             return scope;
+        }
+
+        // In ClickHouse, `SELECT arr FROM t ARRAY JOIN arr` (or `ARRAY JOIN arr AS arr`) reads the expanded
+        // element: an ARRAY JOIN output hides the left-side column of the same name from unqualified references
+        // and from an unqualified *. The join scope lists the left fields first, then the ARRAY JOIN outputs.
+        // The hidden fields are copies, so the left relation's own scope is left as it was.
+        private Scope shadowArrayJoinedColumns(JoinRelation join, Scope scope, Scope leftScope, Scope rightScope) {
+            Set<String> outputNames = rightScope.getRelationFields().getAllFields().stream()
+                    .map(field -> field.getName().toLowerCase())
+                    .collect(Collectors.toSet());
+            List<Field> fields = scope.getRelationFields().getAllFields();
+            int leftFieldCount = leftScope.getRelationFields().size();
+            Preconditions.checkState(fields.size() == leftFieldCount + rightScope.getRelationFields().size());
+            List<Field> shadowed = new ArrayList<>(fields.size());
+            for (int i = 0; i < fields.size(); i++) {
+                Field field = fields.get(i);
+                boolean hidden = i < leftFieldCount && outputNames.contains(field.getName().toLowerCase());
+                shadowed.add(hidden ? field.shadowedByArrayJoin() : field);
+            }
+            return new Scope(RelationId.of(join), new RelationFields(shadowed));
         }
 
         private List<Field> getFieldsWithNullable(Scope scope) {
@@ -1614,8 +1636,6 @@ public class QueryAnalyzer {
             return resultType;
         }
 
-<<<<<<< HEAD
-=======
         /**
          * The salting skew join rewrite (enable_optimize_skew_join_v1) salts the join on the ON equality whose one
          * side is the skew column, and fails in the optimizer when there is none. Check here that there is such an
@@ -1650,7 +1670,6 @@ public class QueryAnalyzer {
                     Objects.equals(slot.getUsedStructFieldPos(), column.getUsedStructFieldPos());
         }
 
->>>>>>> 6425672e8a5... [BugFix][RB-1064] Check the skew join column only for the salting skew join (#74293)
         private void analyzeJoinHints(JoinRelation join, Scope leftScope, Scope rightScope) {
             if (HintNode.HINT_JOIN_BROADCAST.equals(join.getJoinHint())) {
                 if (join.getJoinOp() == JoinOperator.RIGHT_OUTER_JOIN
@@ -2273,8 +2292,9 @@ public class QueryAnalyzer {
                         Arrays.stream(argTypes).map(Object::toString).collect(Collectors.joining(",")));
             }
 
-            TableFunction tableFunction = (TableFunction) fn;
+            TableFunction tableFunction = (TableFunction) fn.copy();
             tableFunction.setIsLeftJoin(node.getIsLeftJoin());
+            tableFunction.setIsArrayJoin(node.getIsArrayJoin());
             node.setTableFunction(tableFunction);
             node.setChildExpressions(childExpressions);
 

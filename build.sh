@@ -157,6 +157,10 @@ Usage: $0 <options>
                         build Frontend and Backend without Kudu support
      --without-connector-mysql
                         build Backend without the MySQL connector
+     --with-connector-lance
+                        enable the Lance connector (requires the Lance thirdparty package)
+     --without-connector-lance
+                        build Backend without the Lance connector
      --with-dynamic     build Backend with dynamic linking of individual StarRocks modules (developer option)
      --with-clang-tidy  build Backend with clang-tidy(default without clang-tidy)
      --with-glibc-compat
@@ -235,6 +239,8 @@ OPTS=$(${GETOPT_BIN} \
   -l 'with-connector-kudu' \
   -l 'without-connector-kudu' \
   -l 'without-connector-mysql' \
+  -l 'with-connector-lance' \
+  -l 'without-connector-lance' \
   -l 'with-dynamic' \
   -l 'module' \
   -l 'with-clang-tidy' \
@@ -420,6 +426,8 @@ else
             --with-connector-kudu) WITH_CONNECTOR_KUDU=ON; shift ;;
             --without-connector-kudu) WITH_CONNECTOR_KUDU=OFF; shift ;;
             --without-connector-mysql) WITH_CONNECTOR_MYSQL=OFF; shift ;;
+            --with-connector-lance) WITH_CONNECTOR_LANCE=ON; shift ;;
+            --without-connector-lance) WITH_CONNECTOR_LANCE=OFF; shift ;;
             --with-dynamic) ENABLE_MULTI_DYNAMIC_LIBS=ON; shift ;;
             --module) BUILD_BE_MODULE=$2; shift 2 ;;
             --with-clang-tidy) WITH_CLANG_TIDY=ON; shift ;;
@@ -500,6 +508,7 @@ echo "Get params:
     WITH_CONNECTOR_JDBC         -- $WITH_CONNECTOR_JDBC
     WITH_CONNECTOR_KUDU         -- $WITH_CONNECTOR_KUDU
     WITH_CONNECTOR_MYSQL        -- $WITH_CONNECTOR_MYSQL
+    WITH_CONNECTOR_LANCE        -- $WITH_CONNECTOR_LANCE
     WITH_CLANG_TIDY             -- $WITH_CLANG_TIDY
     WITH_GLIBC_COMPAT           -- $WITH_GLIBC_COMPAT
     WITH_COMPRESS_DEBUG_SYMBOL  -- $WITH_COMPRESS

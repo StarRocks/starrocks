@@ -14,8 +14,10 @@
 package com.starrocks.connector.paimon;
 
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.common.Config;
 import com.starrocks.connector.statistics.ConnectorMetadataSummary;
+import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.IdentityPartitionCount;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
 import com.starrocks.sql.optimizer.Utils;
@@ -46,6 +48,8 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -127,6 +131,40 @@ public class PaimonPartitionSummariesTest {
         assertTrue(statistics.getAppliedConjuncts().contains(isNull));
     }
 
+    // over the limit the greatest partitions are kept and the others counted by their first value
+    @Test
+    public void testTooManyPartitions(@TempDir java.nio.file.Path dir) throws Exception {
+        FileStoreTable table = table(dir);
+        long maxPartitions = Config.connector_metadata_summary_max_partitions_per_table;
+        try {
+            Config.connector_metadata_summary_max_partitions_per_table = 1;
+            IdentityPartitionSummary summary = PaimonPartitionSummaries.build(table,
+                    table.snapshotManager().latestSnapshotId());
+            assertEquals(1, summary.partitionCount());
+            assertEquals(7, summary.totalRows());
+            assertEquals(5, count(summary, BinaryPredicateOperator.ge(Y, ConstantOperator.createVarchar("2025")))
+                    .getOutputRowCount(), 0.1);
+            assertEquals(1, count(summary, new IsNullPredicateOperator(Y)).getOutputRowCount(), 0.1);
+            assertNull(count(summary, BinaryPredicateOperator.eq(DT, date(1))));
+        } finally {
+            Config.connector_metadata_summary_max_partitions_per_table = maxPartitions;
+        }
+    }
+
+    // the histogram sample is sized on the records of the latest snapshot; a table without one has none
+    @Test
+    public void testRowCountForSampling(@TempDir java.nio.file.Path dir) throws Exception {
+        PaimonTable table = new PaimonTable("catalog", "db", "t", List.of(), table(dir));
+        assertTrue(table.supportsHistogramStatistics());
+        assertTrue(table.capsStatisticsScans());
+        assertEquals(7, table.metadataRowCountForSampling().getAsDouble(), 0.1);
+
+        PaimonTable systemTable = new PaimonTable();
+        assertFalse(systemTable.supportsHistogramStatistics());
+        assertFalse(systemTable.capsStatisticsScans());
+        assertEquals(0, systemTable.metadataRowCountForSampling().getAsDouble(), 0.1);
+    }
+
     @Test
     public void testBuildsAnEarlierSnapshot(@TempDir java.nio.file.Path dir) throws Exception {
         FileStoreTable table = table(dir);
@@ -134,6 +172,24 @@ public class PaimonPartitionSummariesTest {
         IdentityPartitionSummary summary = PaimonPartitionSummaries.build(first, 1);
         assertEquals(4, summary.partitionCount());
         assertEquals(5, summary.totalRows());
+    }
+
+    // The summary of a later snapshot is kept while the table still has that snapshot; after a rollback to before it,
+    // the summary of the snapshot read replaces it
+    @Test
+    public void testRollbackReplacesTheSummaryOfALaterSnapshot(@TempDir java.nio.file.Path dir) throws Exception {
+        FileStoreTable table = table(dir);
+        ConnectorMetadataSummaryStore store = new ConnectorMetadataSummaryStore();
+        assertEquals(7, ((IdentityPartitionSummary) store.buildNow("t", "t",
+                PaimonPartitionSummaries.builder(table, 2))).totalRows());
+
+        FileStoreTable first = table.copy(Map.of("scan.snapshot-id", "1"));
+        assertEquals(2, store.buildNow("t", "t", PaimonPartitionSummaries.builder(first, 1)).version());
+
+        table.rollbackTo(1);
+        ConnectorMetadataSummary summary = store.buildNow("t", "t", PaimonPartitionSummaries.builder(first, 1));
+        assertEquals(1, summary.version());
+        assertEquals(5, ((IdentityPartitionSummary) summary).totalRows());
     }
 
     // A partition whose files are all removed is merged away, as the SDK's listPartitionEntries does

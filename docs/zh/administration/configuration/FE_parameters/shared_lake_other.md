@@ -601,7 +601,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: -
 - 是否可变: Yes
-- 描述: 触发存算分离集群中数据摄取减速的 Compaction Score 阈值。此配置仅在 `lake_enable_ingest_slowdown` 设置为 `true` 时生效。
+- 描述: 触发存算分离集群中数据摄取减速的 Compaction Score 阈值。数据摄取减速仅在 `lake_enable_ingest_slowdown` 设置为 `true` 时生效。Tablet 分裂也使用该阈值，且不受 `lake_enable_ingest_slowdown` 影响：如果分区中只有部分 Tablet 分裂，并且分区的 Compaction Score 超过该阈值，则不会立即取消该分区正在运行的 Compaction，而是等待其完成；如果分裂只剩该 Compaction 需要等待，且超过 10 分钟仍未完成，则取消该 Compaction。
 - 引入版本: v3.2.0
 
 ### `publish_version_max_threads`

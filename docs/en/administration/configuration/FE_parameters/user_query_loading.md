@@ -215,7 +215,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit: -
 - Is mutable: Yes
-- Description: The maximum number of partitions that one external-table (Iceberg) statistics collection query collects. Small partitions are collected several to one query, grouped by partition, as long as their metadata row counts, file counts, and data sizes fit the scan caps (`connector_table_analyze_scan_rows_cap`, `connector_table_analyze_scan_files_cap`, `connector_table_analyze_scan_bytes_cap`) together. This cuts the number of collection queries for tables with many small partitions. A value of `1` collects one partition per query.
+- Description: The maximum number of small partitions that one scan of an external-table (Iceberg) statistics collection query collects. Small partitions are collected several to one query, grouped by partition, as long as their metadata row counts, file counts, and data sizes fit the scan caps (`connector_table_analyze_scan_rows_cap`, `connector_table_analyze_scan_files_cap`, `connector_table_analyze_scan_bytes_cap`) together. This cuts the number of collection queries for tables with many small partitions. A query may still combine several such scans to use `statistic_collect_parallel`. A value of `1` collects one partition per query.
 - Introduced in: -
 
 ### `connector_table_analyze_collect_sql_shape`
@@ -227,22 +227,13 @@ This topic introduces the following types of FE configurations:
 - Description: The SQL shape of external-table statistics collection queries. `agg` computes the statistics of all columns in one aggregation and then turns the result into one row per column, which uses less backend CPU. `cte` scans the data once and runs one aggregation per column over the shared scan. Valid values: `agg` and `cte`.
 - Introduced in: -
 
-### `connector_table_analyze_columns_per_branch`
-
-- Default: 0
-- Type: Int
-- Unit: -
-- Is mutable: Yes
-- Description: The minimum number of columns in one scan branch when a single partition is collected with the `agg` SQL shape and `statistic_collect_parallel` is greater than 1 on an Iceberg table with all scan caps disabled. With the `agg` shape, the columns are split into independent scan branches combined with `UNION ALL` in one query. The branch width is `max(this value, ceil(column_count / statistic_collect_parallel))`; a value of `0` or less uses `ceil(column_count / statistic_collect_parallel)`. The number of branches is therefore at most `statistic_collect_parallel`. When any scan cap is positive or the connector is not Iceberg, the query keeps the single-scan shape.
-- Introduced in: -
-
 ### `connector_table_analyze_branch_pipeline_dop_limit`
 
 - Default: 4
 - Type: Int
 - Unit: -
 - Is mutable: Yes
-- Description: The maximum `pipeline_dop` assigned to an external-table statistics collection query split into independent column scan branches. A split task gets `min(this value, max(1, statistic_collect_parallel / branch_count))`; single-scan queries keep the configured parallelism. The cap prevents a small number of branches from receiving an overly large per-branch pipeline DOP while still raising parallelism when branches are few. Values less than `1` are treated as `1`.
+- Description: The maximum `pipeline_dop` assigned to an external-table statistics collection query that has several scan branches, whether they split the columns of one task or read several partitions. Such a query gets `min(this value, max(1, statistic_collect_parallel / branch_count))`; single-scan queries keep the configured parallelism. The cap prevents a small number of branches from receiving an overly large per-branch pipeline DOP while still raising parallelism when branches are few. Values less than `1` are treated as `1`.
 - Introduced in: -
 
 ### `connector_table_analyze_sample_enumeration_ratio`
@@ -352,6 +343,24 @@ This topic introduces the following types of FE configurations:
 - Is mutable: Yes
 - Description: The interval at which the Scheduler thread schedules the query-trigger background tasks. This item is to replace `connector_table_query_trigger_analyze_schedule_interval` introduced in v3.4.0. Here, the background tasks refer `ANALYZE` tasks in v3.4，and the collection task of low-cardinality columns' dictionary in versions later than v3.4.  
 - Introduced in: v3.4.2
+
+### `enable_connector_query_trigger_extend_sample`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether query-triggered `ANALYZE` tasks gradually complete the column statistics of an external table that is sampled, that is, one with more partitions than `statistic_sample_collect_partition_size`. When enabled, each task collects at most `statistic_sample_collect_partition_size` partitions that have no statistics yet and keeps the statistics of the partitions already collected, until all partitions or `connector_table_query_trigger_max_sample_partitions` partitions are covered. When the statistics reach `connector_table_query_trigger_analyze_small_table_interval` or `connector_table_query_trigger_analyze_large_table_interval`, the partitions changed since they were collected are refreshed first. When disabled, the table is sampled once and sampled again only at these intervals.
+- Introduced in: -
+
+### `connector_table_query_trigger_max_sample_partitions`
+
+- Default: 3000
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of partitions of a sampled external table that query-triggered `ANALYZE` tasks cover by adding partitions. The statistics of the remaining partitions are estimated from the collected ones. A value less than or equal to 0 indicates no limit. Takes effect only when `enable_connector_query_trigger_extend_sample` is `true`.
+- Introduced in: -
 
 ### `enable_connector_query_trigger_histogram`
 
@@ -701,6 +710,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
   **Synchronization Behavior:**
   
   - For DML statements (INSERT INTO/INSERT OVERWRITE): Synchronous mode with table lock. The load operation waits for statistics collection to complete (up to `semi_sync_collect_statistic_await_seconds`).
+  - For incremental refreshes of a materialized view that already has statistics: Asynchronous mode with table lock. Statistics collection runs in background without blocking the refresh. Other materialized view refreshes wait in the same way as DML statements.
   - For Stream Load and Broker Load: Asynchronous mode without lock. Statistics collection runs in background without blocking the load operation.
   
   :::note
@@ -782,15 +792,6 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The planning time one Delta Lake scan may spend counting its rows over the partition summary of its version, which the FE builds in the background from the add-files of the latest version read, and, while there is none, reading the add-files of its snapshot for its statistics (row count and, with the session variable `enable_delta_lake_column_statistics`, the aggregated column statistics) when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is kept, not the file list. A collection running past the budget by half again gives up and the scan is planned with the default statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log file that is not yet in the metadata cache is read in full first, so a single slow read can exceed the budget. A negative value such as `-1` sets no limit; `0` turns these statistics off.
 - Introduced in: -
 
-### `external_scan_stats_planning_budget_ms`
-
-- Default: 500
-- Type: Long
-- Unit: Milliseconds
-- Is mutable: Yes
-- Description: Deprecated and has no effect: use `iceberg_scan_stats_planning_budget_ms`. The parameter is kept so that existing configurations that set it still succeed.
-- Introduced in: -
-
 ### `iceberg_scan_stats_planning_budget_ms`
 
 - Default: 500
@@ -842,7 +843,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Long
 - Unit: -
 - Is mutable: Yes
-- Description: The most partitions the metadata summary of one external table may hold. A table with more partitions is not summarized and is not tried again for an hour, unless this limit is raised; its scans are estimated without a summary.
+- Description: The most partitions the metadata summary of one external table (Hive, Iceberg, Paimon, or Delta Lake) keeps. If the table has more partitions, StarRocks keeps the partitions with the greatest values (the latest ones if the table is partitioned by time) and folds the others into at most 1024 value ranges of one partition column, with the number of rows in each range. That column is the first partition column, or, for an Iceberg table, the first one whose partition transform preserves order. For a Hive table, StarRocks reads at most 1000 of the folded partitions, sampled evenly, and estimates each of the others as the average of the sampled ones near it.
 - Introduced in: -
 
 ### `paimon_scan_stats_planning_budget_ms`
@@ -852,6 +853,24 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: The planning time one Paimon scan may spend counting its rows over the partition summary of its snapshot, which the FE builds in the background from the partition entries of the latest snapshot read (while there is none, the snapshot's total record count is used), and planning its splits for its row count when no count from metadata is available. The split planning is not interrupted: a result finished past the budget by half again is dropped and the scan is planned with the default statistics. A negative value such as `-1` sets no limit; `0` turns these statistics off.
+- Introduced in: -
+
+### `enable_hive_partition_summary`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to keep partition summaries of partitioned Hive tables in the background and let the planner count the rows of a scan over them. How often a summary is refreshed is controlled by `hive_partition_summary_refresh_interval_sec`.
+- Introduced in: -
+
+### `hive_partition_summary_refresh_interval_sec`
+
+- Default: 600
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: How long the partition summary of a partitioned Hive table is used before a query over the table has it refreshed in the background. The summary holds the row count that the metastore records for each partition, and the planner counts the rows of a scan over it. It takes effect only when `enable_hive_partition_summary` is `true`. The Hive metastore has no table version, so a change to the table shows up after a refresh. A refresh lists the partition names and reads only the new partitions and at most 1000 partitions created within the last day; every partition is read again once a day. Data files are not read. A table with a partition whose row count is not recorded is not counted this way.
 - Introduced in: -
 
 ### `histogram_batch_insert_buffer_size`
@@ -1188,7 +1207,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Int
 - Unit: Seconds
 - Is mutable: Yes
-- Description: Maximum wait time for semi-synchronous statistics collection during DML operations (INSERT INTO and INSERT OVERWRITE statements). Stream Load and Broker Load use asynchronous mode and are not affected by this configuration. If statistics collection time exceeds this value, the load operation continues without waiting for collection to complete. This configuration works in conjunction with `enable_statistic_collect_on_first_load`.
+- Description: Maximum wait time for semi-synchronous statistics collection during DML operations (INSERT INTO and INSERT OVERWRITE statements). Stream Load, Broker Load, and incremental refreshes of a materialized view that already has statistics use asynchronous mode and are not affected by this configuration. If statistics collection time exceeds this value, the load operation continues without waiting for collection to complete. This configuration works in conjunction with `enable_statistic_collect_on_first_load`.
 - Introduced in: v3.1
 
 ### `slow_query_analyze_threshold`

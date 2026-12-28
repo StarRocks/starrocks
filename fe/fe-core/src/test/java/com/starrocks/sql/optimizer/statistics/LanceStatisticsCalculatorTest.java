@@ -49,7 +49,6 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class LanceStatisticsCalculatorTest {
@@ -125,13 +124,19 @@ public class LanceStatisticsCalculatorTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    public void testExistingStatisticsAvoidMetadataLookup(boolean physical) {
+    public void testDerivedStatisticsAreNotFilteredAgain(boolean physical) {
         Fixture fixture = new Fixture(physical, -1);
-        fixture.expression.setStatistics(Statistics.builder().setOutputRowCount(42)
+        fixture.scan.setPredicate(new BinaryPredicateOperator(
+                BinaryType.EQ, fixture.ref, ConstantOperator.createInt(10)));
+        when(fixture.metadata.getTableStatistics(eq(fixture.optimizer), eq("lance_stats"), eq(fixture.table),
+                anyMap(), isNull(), any(), eq(-1L), any(TvrTableSnapshot.class)))
+                .thenReturn(Statistics.builder().setOutputRowCount(1000)
+                        .addColumnStatistic(fixture.ref, fixture.columnStatistic).build());
+        // the statistics of an earlier derivation of the scan: the predicate is already in them
+        fixture.expression.setStatistics(Statistics.builder().setOutputRowCount(10)
                 .addColumnStatistic(fixture.ref, fixture.columnStatistic).build());
         fixture.calculate();
-        Assertions.assertEquals(42, fixture.result().getOutputRowCount());
-        verifyNoInteractions(fixture.metadata);
+        Assertions.assertEquals(10, fixture.result().getOutputRowCount(), 0.001);
     }
 
     private static class Fixture {

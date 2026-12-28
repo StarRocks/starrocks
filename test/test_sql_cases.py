@@ -121,9 +121,11 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         self.create_starrocks_conn_pool()
         self.check_cluster_status()
         cleanup = getattr(self.case_info, "cleanup", None) or []
-        if sr_sql_lib.statements_use_other_fe(list(self.case_info.sql) + list(cleanup)):
-            # Before the case changes anything: a cluster whose other FEs are all dead fails it here.
-            self.connect_other_fe()
+        statements = list(self.case_info.sql) + list(cleanup)
+        sr_sql_lib.check_renamed_flag(self.case_info.name, statements)
+        if sr_sql_lib.statements_use_observer(statements):
+            # Before the case changes anything: a cluster whose observers are all dead fails it here.
+            self.connect_observer()
         self._init_global_configs()
         self._init_global_session_variables()
         self._apply_random_settings()
@@ -207,6 +209,8 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         for each_resource in self.resource:
             self.drop_resource(each_resource)
 
+        self.remove_default_warehouses()
+
         res = None
         if record_mode:
             # save case result into db
@@ -222,7 +226,7 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         self.close_trino()
         self.close_spark()
         self.close_hive()
-        self.close_other_fe()
+        self.close_observer()
 
         if record_mode:
             tools.assert_true(res, "Save %s.%s result error" % (self.case_info.file, self.case_info.name))

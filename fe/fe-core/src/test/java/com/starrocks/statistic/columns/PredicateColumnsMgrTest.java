@@ -20,6 +20,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.scheduler.history.TableKeeper;
 import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.ast.expression.BinaryType;
@@ -32,6 +33,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.plan.PlanTestBase;
+import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.StatisticsMetaManager;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StructField;
@@ -120,6 +122,28 @@ class PredicateColumnsMgrTest extends PlanTestBase {
         } finally {
             Config.enable_external_predicate_columns_collection = defaultValue;
         }
+    }
+
+    @Test
+    public void testStatisticsCollectionIsNotRecorded() {
+        IcebergTable table = mockExternalTable("iceberg_catalog.db1.t8.uuid-8", "iceberg_catalog", "db1", "t8");
+        Column column = new Column("c1", IntegerType.INT);
+        PredicateColumnsMgr mgr = PredicateColumnsMgr.getInstance();
+
+        ConnectContext statsContext = StatisticUtils.buildConnectContext();
+        try (var guard = statsContext.bindScope()) {
+            mgr.recordColumnUsageForTest(table, column, ColumnUsage.UseCase.GROUP_BY);
+        }
+        Assertions.assertTrue(mgr.queryExternalPredicateColumns(table).isEmpty());
+
+        // a user query is still recorded, also after one that read the statistics tables
+        connectContext.setStatisticsJob(true);
+        try (var guard = connectContext.bindScope()) {
+            mgr.recordColumnUsageForTest(table, column, ColumnUsage.UseCase.GROUP_BY);
+        } finally {
+            connectContext.setStatisticsJob(false);
+        }
+        Assertions.assertEquals(1, mgr.queryExternalPredicateColumns(table).size());
     }
 
     @Test

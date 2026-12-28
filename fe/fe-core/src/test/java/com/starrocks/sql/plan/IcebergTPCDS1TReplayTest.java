@@ -22,6 +22,7 @@ import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -30,6 +31,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -37,7 +40,9 @@ import java.util.stream.Stream;
  * (see query_dump/iceberg_tpcds1t/README.md).
  */
 public class IcebergTPCDS1TReplayTest extends ReplayFromDumpTestBase {
-    private static final String DUMP_DIR = "query_dump/iceberg_tpcds1t";
+    // TPCDS_REPLAY_DIR=iceberg_tpcds10t replays the 10T dumps instead
+    private static final String DUMP_DIR =
+            "query_dump/" + Objects.requireNonNullElse(System.getenv("TPCDS_REPLAY_DIR"), "iceberg_tpcds1t");
 
     // Explain like the cluster did, so a replayed plan can be compared with the dump's explain_info line by line.
     // ReplayFromDumpTestBase turns these display options off for its other dump tests.
@@ -88,5 +93,21 @@ public class IcebergTPCDS1TReplayTest extends ReplayFromDumpTestBase {
             String clusterPlan = JsonParser.parseString(dump).getAsJsonObject().get("explain_info").getAsString();
             Files.writeString(new File(out, query + ".cluster").toPath(), clusterPlan, StandardCharsets.UTF_8);
         }
+    }
+
+    // The GROUP BY columns are all of item, whose filter leaves 121k rows (60k groups on the cluster, once 137M estimated)
+    @Test
+    public void testGroupByBoundedByScanRows10T() throws Exception {
+        String plan = replay(getDumpInfoFromFile("query_dump/iceberg_tpcds10t/q98"));
+        Matcher groups = Pattern.compile("AGGREGATE \\(merge finalize\\).*?cardinality: (\\d+)", Pattern.DOTALL).matcher(plan);
+        Assertions.assertTrue(groups.find(), plan);
+        Assertions.assertTrue(Long.parseLong(groups.group(1)) < 200_000, plan);
+    }
+
+    // ws_ship_customer_sk is NULL in 0.02% of web_sales, not in the default 10%
+    @Test
+    public void testIsNullOnScan10T() throws Exception {
+        String plan = replay(getDumpInfoFromFile("query_dump/iceberg_tpcds10t/q76"));
+        Assertions.assertTrue(plan.contains("cardinality: 1799656"), plan);
     }
 }

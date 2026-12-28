@@ -265,11 +265,11 @@ create temporary table `tmp_${uuid0}` (
 drop temporary table `tmp_${uuid0}` force;
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
 LOOP {
   PROPERTY: {"timeout": 300, "interval": 5, "desc": "wait for the other frontend to erase the dropped temporary table"}
-  other_fe: result=select count(*) from information_schema.recyclebin_catalogs where TYPE = 'Table' and NAME like 'tmp_${uuid0}%';
+  observer: result=select count(*) from information_schema.recyclebin_catalogs where TYPE = 'Table' and NAME like 'tmp_${uuid0}%';
   CHECK: int(${result}) == 0
 } END LOOP

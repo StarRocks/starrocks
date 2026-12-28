@@ -1,0 +1,18 @@
+-- name: test_join_using_struct
+-- JOIN ... USING on a STRUCT column failed with "Column 's_flat' is ambiguous".
+CREATE DATABASE test_join_using_struct_${uuid0};
+USE test_join_using_struct_${uuid0};
+CREATE TABLE t1 (k_id INT NOT NULL, m_str_int MAP<VARCHAR(20),INT>, s_flat STRUCT<s_int INT, s_str VARCHAR(20)>) DUPLICATE KEY(k_id) DISTRIBUTED BY HASH(k_id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+CREATE TABLE t2 (k_id INT NOT NULL, m_str_int MAP<VARCHAR(20),INT>, s_flat STRUCT<s_int INT, s_str VARCHAR(20)>) DUPLICATE KEY(k_id) DISTRIBUTED BY HASH(k_id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t1 VALUES (1, map{'a':1}, row(1,'a')), (2, map{'b':2}, row(2,'b')), (4, NULL, NULL);
+INSERT INTO t2 VALUES (1, map{'a':1}, row(1,'a')), (3, map{'c':3}, row(3,'c')), (5, NULL, NULL);
+SELECT count(*) FROM t1 INNER JOIN t2 USING (s_flat);
+SELECT count(*) FROM t1 LEFT OUTER JOIN t2 USING (s_flat);
+SELECT count(*) FROM t1 RIGHT OUTER JOIN t2 USING (s_flat);
+SELECT count(*) FROM t1 LEFT SEMI JOIN t2 USING (s_flat);
+SELECT count(*) FROM t1 LEFT ANTI JOIN t2 USING (s_flat);
+SELECT count(*) FROM t1 a JOIN t2 b USING (k_id, s_flat);
+SELECT t1.k_id, t2.k_id, s_flat, s_flat.s_str, t1.s_flat.s_int FROM t1 JOIN t2 USING (s_flat) ORDER BY t1.k_id;
+SELECT * FROM t1 LEFT JOIN t2 USING (s_flat) ORDER BY t1.k_id;
+SELECT a.k_id, b.k_id FROM (SELECT k_id, s_flat FROM t1) a JOIN (SELECT k_id, s_flat FROM t2) b USING (s_flat) ORDER BY a.k_id;
+DROP DATABASE test_join_using_struct_${uuid0} FORCE;

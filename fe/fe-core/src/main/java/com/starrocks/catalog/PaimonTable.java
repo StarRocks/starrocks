@@ -44,6 +44,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -221,6 +222,46 @@ public class PaimonTable extends Table {
 
     public List<String> getFieldNames() {
         return paimonFieldNames;
+    }
+
+    @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    // a data table only: a system table has no data splits to sample
+    @Override
+    public boolean supportsHistogramStatistics() {
+        return paimonNativeTable instanceof FileStoreTable;
+    }
+
+    // a scheduled external job runs every non-FULL type as a SAMPLE column statistics job: a Paimon histogram is
+    // collected by a manual or query-triggered ANALYZE only
+    @Override
+    public boolean supportsScheduledHistogramJob() {
+        return false;
+    }
+
+    // the histogram scans honor the connector_table_analyze_scan_* caps (PaimonScanNode); column statistics
+    // collection reads every row (PaimonStatsCollectTraits)
+    @Override
+    public boolean capsStatisticsScans() {
+        return paimonNativeTable instanceof FileStoreTable;
+    }
+
+    // The total record count the latest snapshot carries, read from the snapshot file alone. A primary-key table counts
+    // its records before they are merged.
+    @Override
+    public OptionalDouble metadataRowCountForSampling() {
+        if (paimonNativeTable instanceof FileStoreTable fileStoreTable) {
+            try {
+                return OptionalDouble.of(fileStoreTable.latestSnapshot()
+                        .map(snapshot -> Math.max(0, (double) snapshot.totalRecordCount())).orElse(0.0));
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to read the row count of Paimon table {}.{}", databaseName, tableName, e);
+            }
+        }
+        return OptionalDouble.of(0);
     }
 
     @Override

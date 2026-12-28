@@ -1,0 +1,42 @@
+-- name: test_native_geo_not_null
+CREATE DATABASE geo_not_null_${uuid0};
+USE geo_not_null_${uuid0};
+CREATE TABLE places (id INT NOT NULL, g GEOGRAPHY NOT NULL, p GEOMETRY('EPSG:3857') NOT NULL,
+    custom GEOMETRY('LOCAL:CITY') NOT NULL, optional GEOGRAPHY DEFAULT NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+function: assert_query_contains("SHOW CREATE TABLE places", "GEOGRAPHY NOT NULL", "GEOMETRY('EPSG:3857') NOT NULL", "GEOMETRY('LOCAL:CITY') NOT NULL")
+function: assert_query_contains("DESC places", "geography", "geometry('epsg:3857')", "geometry('local:city')")
+INSERT INTO places (id, g, p, custom) VALUES
+    (1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (1 2)', 'EPSG:3857'),
+        ST_GeomFromText('POINT (1 2)', 'LOCAL:CITY'));
+INSERT INTO places VALUES
+    (2, ST_GeogFromText('LINESTRING EMPTY'), ST_GeomFromText('LINESTRING EMPTY', 'EPSG:3857'),
+        ST_GeomFromText('LINESTRING EMPTY', 'LOCAL:CITY'), DEFAULT);
+CREATE TABLE copied (id, g, p, custom, optional) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')
+AS SELECT id, g, p, custom, optional FROM places;
+[ORDER]SELECT table_name, column_name, column_type, is_nullable FROM information_schema.columns
+    WHERE table_schema=DATABASE() AND table_name IN ('places', 'copied') ORDER BY table_name, ordinal_position;
+
+SET insert_max_filter_ratio=0;
+function: assert_query_error_contains("INSERT INTO places(id) VALUES (3)", "must be explicitly mentioned")
+function: assert_query_error_contains("INSERT INTO places SELECT 3,NULL,p,custom,optional FROM copied WHERE id=1", "Cannot assign")
+function: assert_query_error_contains("INSERT INTO places SELECT 3,CAST(NULL AS GEOMETRY('EPSG:3857')),p,custom,optional FROM copied WHERE id=1", "Cannot assign")
+function: assert_query_error_contains("INSERT INTO places SELECT 3,g,CAST(NULL AS GEOMETRY('EPSG:03857')),custom,optional FROM copied WHERE id=1", "Cannot assign")
+function: assert_query_error_contains("INSERT INTO places(id,g,p,custom) VALUES (3,DEFAULT,ST_GeomFromText('POINT (1 2)','EPSG:3857'),ST_GeomFromText('POINT (1 2)','LOCAL:CITY'))", "Column has no default value")
+function: assert_query_error_contains("INSERT INTO places VALUES (3,NULL,ST_GeomFromText('POINT (1 2)','EPSG:3857'),ST_GeomFromText('POINT (1 2)','LOCAL:CITY'),DEFAULT)", "Insert has filtered data")
+
+INSERT INTO copied SELECT 3,CAST(NULL AS GEOGRAPHY),p,custom,optional FROM places WHERE id=1;
+function: assert_query_error_contains("INSERT INTO places WITH LABEL geo_abort_${uuid0} SELECT id+10,g,p,custom,optional FROM copied WHERE id IN (1,3)", "Insert has filtered data")
+[ORDER]SELECT id FROM places ORDER BY id;
+SET insert_max_filter_ratio=0.5;
+INSERT INTO places WITH LABEL geo_filter_${uuid0} SELECT id+20,g,p,custom,optional FROM copied WHERE id IN (1,3);
+SELECT sink_rows, filtered_rows FROM information_schema.loads WHERE label='geo_filter_${uuid0}';
+SELECT TRACKING_LOG LIKE '%NULL value in non-nullable column%' AND TRACKING_LOG LIKE '%0101000000000000000000f03f0000000000000040%'
+    FROM information_schema.load_tracking_logs WHERE LABEL='geo_filter_${uuid0}';
+function: assert_query_error_contains("INSERT INTO places SELECT 3,g,p,custom,optional FROM copied WHERE id=3", "Insert has filtered data")
+INSERT INTO places SELECT 4,g,p,custom,optional FROM copied WHERE id=1;
+[ORDER]SELECT id, ST_AsText(g), HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p), ST_SRID(custom),
+    g IS NULL, optional IS NULL FROM places ORDER BY id;
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.geo_not_null_${uuid0} FORCE;
+} END CLEANUP

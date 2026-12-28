@@ -34,6 +34,30 @@ class DeltaLakeStatsCollectTraits extends ExternalStatsCollectTraits {
         super(table);
     }
 
+    // A plain Delta Lake job holds the table object its partition row counts and snapshot checks are based on; a refresh
+    // moved the cache to a newer snapshot, so read the refreshed table to keep them aligned. A table object of a
+    // subclass (e.g. a governed catalog's authorized projection) is kept as it was resolved.
+    @Override
+    Table reloadAfterRefresh(String catalogName, String dbName) {
+        if (table.getClass() != DeltaLakeTable.class) {
+            return table;
+        }
+        try {
+            Optional<ConnectorMetadata> metadata = GlobalStateMgr.getCurrentState().getMetadataMgr()
+                    .getOptionalMetadata(Optional.empty(), catalogName);
+            if (metadata.isPresent()) {
+                Table refreshed = metadata.get().getTable(ConnectContext.get(), dbName, table.getName());
+                if (refreshed != null && refreshed.getClass() == DeltaLakeTable.class) {
+                    return refreshed;
+                }
+            }
+        } catch (Exception e) {
+            LOG.warn("Failed to reload Delta Lake table {}.{}.{} after refresh, using the passed table",
+                    catalogName, dbName, table.getName(), e);
+        }
+        return table;
+    }
+
     // The Delta snapshot the job's partition row counts were read from; null for a table without a loaded
     // snapshot (e.g. tests).
     @Override

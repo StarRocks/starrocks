@@ -72,7 +72,8 @@ enum TDataSinkType {
     ICEBERG_DELETE_SINK = 17,
     ICEBERG_ROW_DELTA_SINK = 18,
     REMOTE_SCAN_RESULT_SINK = 19,
-    PAIMON_TABLE_SINK = 20
+    PAIMON_TABLE_SINK = 20,
+    DELTA_LAKE_TABLE_SINK = 21
 }
 
 enum TResultSinkType {
@@ -218,6 +219,11 @@ struct TDictionaryCacheSink {
     6: optional i32 key_size
 }
 
+struct TAdaptiveLoadSpillMerge {
+    1: optional i64 min_bytes
+    2: optional i32 tasks
+}
+
 struct TOlapTableSink {
     1: required Types.TUniqueId load_id
     2: required i64 txn_id
@@ -282,6 +288,11 @@ struct TOlapTableSink {
     // record their writes in be_tablet_write_log even when the CN's enable_tablet_write_log config
     // is off.
     302: optional bool enable_tablet_write_log
+
+    // Shared-data only: set when the session variable enable_adaptive_load_spill_merge is on. A load spill
+    // merge task is then cut at 1/tasks of the bytes the tablet has spilled, no less than min_bytes and no
+    // more than the CN's load_spill_max_merge_bytes, which is where it is cut without this field.
+    303: optional TAdaptiveLoadSpillMerge adaptive_load_spill_merge
 }
 
 struct TSchemaTableSink {
@@ -338,6 +349,11 @@ struct TIcebergTableSink {
     17: optional i32 parquet_compression_level
     // Explicit data-page version for Parquet data files. Unset uses the BE default (v1).
     18: optional string parquet_data_page_version
+    // Field 19 is reserved for parquet_page_row_limit.
+    // Per-column Parquet compression for data files. Unset when no Iceberg
+    // write.parquet.compression-codec.column.* / compression-level.column.* properties are set.
+    20: optional map<string, Types.TCompressionType> parquet_column_compression_codec
+    21: optional map<string, i32> parquet_column_compression_level
 }
 
 struct THiveTableSink {
@@ -350,6 +366,26 @@ struct THiveTableSink {
     7: optional CloudConfiguration.TCloudConfiguration cloud_configuration
     8: optional i64 target_max_file_size
     9: optional Descriptors.TTextFileDesc text_file_desc // for textfile format
+}
+
+// Writes the data files of a Delta Lake INSERT. FE commits them to the Delta log.
+struct TDeltaLakeTableSink {
+    // Table root location. Data files are written under it, in Hive-style partition directories.
+    1: optional string location
+    // Columns stored in the data files, in output expression order. Partition columns are not stored.
+    2: optional list<string> data_column_names
+    // Partition columns, in output expression order after the data columns.
+    3: optional list<string> partition_column_names
+    // Data columns whose min/max/null count are returned for the Delta file statistics.
+    4: optional list<string> stats_column_names
+    5: optional Types.TCompressionType compression_type
+    6: optional i64 target_max_file_size
+    7: optional CloudConfiguration.TCloudConfiguration cloud_configuration
+    // Explicit Parquet writer sizes. Unset keeps the BE defaults.
+    8: optional i32 parquet_page_size_bytes
+    9: optional i32 parquet_dict_size_bytes
+    // Set by the FE and not read by the BE yet; reserved for spilling in the connector sink.
+    10: optional i32 tuple_id
 }
 
 struct TTableFunctionTableSink {
@@ -433,4 +469,5 @@ struct TDataSink {
   17: optional TSplitDataStreamSink split_stream_sink
   18: optional TDataSinkExt ext
   19: optional TPaimonTableSink paimon_table_sink
+  20: optional TDeltaLakeTableSink delta_lake_table_sink
 }

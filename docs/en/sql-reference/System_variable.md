@@ -475,6 +475,13 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **Data type**: Int
 * **Introduced in**: v2.5
 
+### connector_scan_use_query_mem_ratio
+
+* **Description**: The maximum fraction of the query memory limit that the scan operators can use when querying external tables. Before it reads a file, an I/O task reserves the memory it is estimated to use. If the reservation does not fit, the I/O task waits until other I/O tasks release their memory. For the native Parquet and ORC readers and the native Paimon reader, this applies regardless of the variable `enable_connector_adaptive_io_tasks`. For other readers, it only applies when that variable is set to `true`. Setting this variable to `0` disables the check, and the number of concurrent I/O tasks is then calculated based on the whole query memory limit.
+* **Default**: 0.3
+* **Data type**: Double
+* **Introduced in**: v2.5
+
 ### connector_sink_compression_codec
 
 * **Description**: Specifies the compression algorithm used for writing data into Hive tables or Iceberg tables, or exporting data with Files(). This parameter only takes effect in the following situations:
@@ -667,6 +674,13 @@ Used for MySQL client compatibility. No practical usage.
   * v4.2.0 and earlier: The default value is `false`, but a newly deployed cluster sets the global value to `true` at its first startup. A cluster upgraded from v2.4 or earlier keeps `false`.
 * **Default**: true (v4.2.0 and earlier: false)
 * **Introduced in**: v2.5
+
+### enable_bounded_force_preaggregation
+
+* **Description**: Whether a `force_preaggregation` streaming pre-aggregation may send its partially aggregated results downstream and start a new hash table once the table exceeds 128 MB and reduces the data too little, or the BE is under memory pressure. When it is `false`, the hash table keeps growing until the pre-aggregation finishes, which can run the BE out of memory when the group keys are scattered.
+* **Default**: true
+* **Data type**: Boolean
+* **Introduced in**: -
 
 ### enable_bucket_aware_execution_on_lake
 
@@ -977,6 +991,12 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Default**: true
 * **Data Type**: Boolean
 * **Introduced in**: v3.5.16, v4.0.9
+
+### enable_list_partition_expression_pruning
+
+* **Description**: Whether a predicate on an expression over the partition columns of a StarRocks table that uses list partitioning can prune partitions. A deterministic predicate that references only partition columns, for example `concat(y, m) = '202609'` or `p % 2 = 0`, is evaluated against each partition's values, and a partition is skipped only when the predicate is definitely false for it. A partition with several values for a referenced column is not skipped. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
+* **Default**: true
+* **Introduced in**: v26.3
 
 ### enable_load_profile
 
@@ -2201,7 +2221,7 @@ The types of engines supported by StarRocks:
 Used to specify the preaggregation mode for the first phase of GROUP BY. If the preaggregation effect in the first phase is not satisfactory, you can use the streaming mode, which performs simple data serialization before streaming data to the destination. Valid values:
 
 * `auto`: The system first tries local preaggregation. If the effect is not satisfactory, it switches to the streaming mode. This is the default value.
-* `force_preaggregation`: The system directly performs local preaggregation.
+* `force_preaggregation`: The system directly performs local preaggregation. To limit memory usage, once the hash table of a preaggregation instance exceeds 128 MB, it keeps growing only while the preaggregation reduces the data well enough for `auto` mode to grow it. Otherwise, the instance sends the partially aggregated results downstream and starts a new hash table. The second phase merges these partial results, so query results are not affected.
 * `force_streaming`: The system directly performs streaming.
 
 ### struct_low_cardinality_optimize

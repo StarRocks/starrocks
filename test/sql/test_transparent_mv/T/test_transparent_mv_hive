@@ -2,18 +2,12 @@
 -- Test Point: Checked Hive MV queries preserve current data across refreshed and changed partitions.
 -- Method: Strict refresh results, dirty/clean partition checks, independent Hive oracles and complete ordered results.
 -- Scope: Hive partition compensation, DATE/STRING expressions, transparent and nested UNION MVs.
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 set new_planner_optimize_timeout=10000;
 set enable_materialized_view_transparent_union_rewrite = true;
 set enable_materialized_view_rewrite = true;
 set catalog mv_hive_${uuid0};
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 use mv_hive_db_${uuid0};
 CREATE TABLE t1 (
   num int,
@@ -404,27 +398,12 @@ SELECT /*+ SET_VAR(enable_materialized_view_rewrite=true) */ dt,num FROM test_mv
 
 -- Require the mixed-partition MV and Hive compensation path, without fixing an empty-branch pruning shape.
 function: print_hit_materialized_view('SELECT dt,num FROM test_mv1 ORDER BY 1,2;', 'test_mv1', 'UNION', 'TABLE: t2')
-drop materialized view default_catalog.db_${uuid0}.test_mv1;
-drop materialized view default_catalog.db_${uuid0}.test_mv10;
-drop materialized view default_catalog.db_${uuid0}.test_mv12;
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
-drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
-DROP DATABASE default_catalog.db_${uuid0} FORCE;
-DROP CATALOG mv_hive_${uuid0};
 
--- Cleanup also handles failure before either database has been created, or after normal cleanup.
 CLEANUP {
-    SET CATALOG default_catalog;
-    CREATE DATABASE IF NOT EXISTS default_catalog.db_${uuid0};
-    DROP MATERIALIZED VIEW IF EXISTS default_catalog.db_${uuid0}.test_mv1;
-    DROP MATERIALIZED VIEW IF EXISTS default_catalog.db_${uuid0}.test_mv10;
-    DROP MATERIALIZED VIEW IF EXISTS default_catalog.db_${uuid0}.test_mv12;
-    DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
-    CREATE EXTERNAL CATALOG IF NOT EXISTS mv_hive_${uuid0} PROPERTIES ("type"="hive", "hive.catalog.type"="hive", "hive.metastore.uris"="${hive_metastore_uris}");
-    CREATE DATABASE IF NOT EXISTS mv_hive_${uuid0}.mv_hive_db_${uuid0};
-    DROP TABLE IF EXISTS mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 FORCE;
-    DROP TABLE IF EXISTS mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 FORCE;
-    DROP DATABASE IF EXISTS mv_hive_${uuid0}.mv_hive_db_${uuid0} FORCE;
-    DROP CATALOG IF EXISTS mv_hive_${uuid0};
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
 } END CLEANUP

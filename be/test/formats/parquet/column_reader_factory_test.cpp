@@ -38,7 +38,7 @@ tparquet::ColumnChunk make_column_chunk(int idx) {
 }
 
 ParquetField make_scalar_field(const std::string& name, int idx, tparquet::Type::type physical_type) {
-    ParquetField f;
+    ParquetField f{};
     f.name = name;
     f.type = ColumnType::SCALAR;
     f.physical_type = physical_type;
@@ -48,7 +48,7 @@ ParquetField make_scalar_field(const std::string& name, int idx, tparquet::Type:
 
 ParquetField make_shredded_scalar_node(const std::string& name, int value_idx, int typed_idx,
                                        tparquet::Type::type typed_physical) {
-    ParquetField node;
+    ParquetField node{};
     node.name = name;
     node.type = ColumnType::STRUCT;
     node.children.emplace_back(make_scalar_field("value", value_idx, tparquet::Type::BYTE_ARRAY));
@@ -57,12 +57,12 @@ ParquetField make_shredded_scalar_node(const std::string& name, int value_idx, i
 }
 
 ParquetField make_variant_field_with_typed_group(const std::vector<ParquetField>& typed_children) {
-    ParquetField variant;
+    ParquetField variant{};
     variant.name = "col_variant";
     variant.type = ColumnType::VARIANT;
     variant.children.emplace_back(make_scalar_field("metadata", 0, tparquet::Type::BYTE_ARRAY));
     variant.children.emplace_back(make_scalar_field("value", 1, tparquet::Type::BYTE_ARRAY));
-    ParquetField typed_group;
+    ParquetField typed_group{};
     typed_group.name = "typed_value";
     typed_group.type = ColumnType::STRUCT;
     typed_group.children = typed_children;
@@ -71,12 +71,12 @@ ParquetField make_variant_field_with_typed_group(const std::vector<ParquetField>
 }
 
 ParquetField make_array_field(const std::string& name, const ParquetField& element_field) {
-    ParquetField typed_value;
+    ParquetField typed_value{};
     typed_value.name = "typed_value";
     typed_value.type = ColumnType::ARRAY;
     typed_value.children = {element_field};
 
-    ParquetField node;
+    ParquetField node{};
     node.name = name;
     node.type = ColumnType::STRUCT;
     node.children.emplace_back(make_scalar_field("value", -1, tparquet::Type::BYTE_ARRAY));
@@ -87,12 +87,12 @@ ParquetField make_array_field(const std::string& name, const ParquetField& eleme
 ParquetField make_shredded_object_node_with_nested_scalar(const std::string& name, int value_idx, int nested_value_idx,
                                                           int nested_typed_idx,
                                                           tparquet::Type::type nested_typed_physical) {
-    ParquetField node;
+    ParquetField node{};
     node.name = name;
     node.type = ColumnType::STRUCT;
     node.children.emplace_back(make_scalar_field("value", value_idx, tparquet::Type::BYTE_ARRAY));
 
-    ParquetField typed_group;
+    ParquetField typed_group{};
     typed_group.name = "typed_value";
     typed_group.type = ColumnType::STRUCT;
     typed_group.children.emplace_back(
@@ -130,14 +130,14 @@ TEST(ColumnReaderFactoryTest, VariantObjectArrayRewritesToElementValueReader) {
     ParquetField event_type = make_shredded_scalar_node("type", 4, 5, tparquet::Type::BYTE_ARRAY);
     ParquetField event_count = make_shredded_scalar_node("count", 6, 7, tparquet::Type::INT32);
 
-    ParquetField element_typed_value;
+    ParquetField element_typed_value{};
     element_typed_value.name = "typed_value";
     element_typed_value.type = ColumnType::STRUCT;
     element_typed_value.children = {event_type, event_count};
 
     ParquetField element_value = make_scalar_field("value", 3, tparquet::Type::BYTE_ARRAY);
 
-    ParquetField element_struct;
+    ParquetField element_struct{};
     element_struct.name = "element";
     element_struct.type = ColumnType::STRUCT;
     element_struct.children = {element_value, element_typed_value};
@@ -336,19 +336,31 @@ TEST(ColumnReaderFactoryTest, VariantShreddedCollectIoRangeAndSelectOffsetIndex)
     ParquetField variant = make_variant_field_with_typed_group({obj});
     auto opts = make_opts_with_num_cols(5);
 
-    auto st = ColumnReaderFactory::create_variant_column_reader(opts, &variant, {});
-    ASSERT_TRUE(st.ok()) << st.status().to_string();
-    ASSERT_NE(st.value(), nullptr);
+    size_t required_ranges = 0;
+    for (bool nullable : {false, true}) {
+        auto& typed_group = variant.children.back();
+        typed_group.is_nullable = nullable;
+        auto st = ColumnReaderFactory::create_variant_column_reader(opts, &variant, {});
+        ASSERT_TRUE(st.ok()) << st.status().to_string();
+        ASSERT_NE(st.value(), nullptr);
 
-    std::vector<SharedBufferedInputStream::IORange> ranges;
-    int64_t end_offset = 0;
-    st.value()->collect_column_io_range(&ranges, &end_offset, ColumnIOType::PAGES, true);
-    // metadata/value plus shredded typed/fallback readers should contribute extra ranges.
-    ASSERT_GT(ranges.size(), 2);
+        std::vector<SharedBufferedInputStream::IORange> ranges;
+        int64_t end_offset = 0;
+        st.value()->collect_column_io_range(&ranges, &end_offset, ColumnIOType::PAGES, true);
+        // metadata/value plus shredded typed/fallback readers should contribute extra ranges.
+        ASSERT_GT(ranges.size(), 2);
 
-    SparseRange<uint64_t> sparse_range;
-    sparse_range.add(Range<uint64_t>(0, 8));
-    st.value()->select_offset_index(sparse_range, 0);
+        SparseRange<uint64_t> sparse_range;
+        sparse_range.add(Range<uint64_t>(0, 8));
+        st.value()->select_offset_index(sparse_range, 0);
+
+        // Only an optional typed_value needs a separate reader for object presence.
+        if (nullable) {
+            ASSERT_EQ(required_ranges + 1, ranges.size());
+        } else {
+            required_ranges = ranges.size();
+        }
+    }
 }
 
 TEST(ColumnReaderFactoryTest, VariantShreddedAllNullFallbackSkipsIoRange) {
