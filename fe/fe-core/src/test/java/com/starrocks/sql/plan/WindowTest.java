@@ -22,6 +22,7 @@ import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -2297,5 +2298,19 @@ public class WindowTest extends PlanTestBase {
         } finally {
             starRocksAssert.dropTable("t_aad");
         }
+    }
+
+    @Test
+    public void testRangeFramesWithDifferentIntervals() throws Exception {
+        String sql = "select sum(t1c) over (order by id_date range between interval %s preceding and current row), " +
+                "sum(t1c) over (order by id_date range between interval %s preceding and current row) " +
+                "from test_all_type";
+        for (String[] pair : new String[][] { {"1 day", "7 day"}, {"1 day", "1 month"}}) {
+            String plan = getFragmentPlan(String.format(sql, pair[0], pair[1]));
+            Assertions.assertEquals(2, StringUtils.countMatches(plan, ":ANALYTIC"), plan);
+        }
+        // the same interval still shares one operator
+        String plan = getFragmentPlan(String.format(sql, "1 day", "1 DAY"));
+        Assertions.assertEquals(1, StringUtils.countMatches(plan, ":ANALYTIC"), plan);
     }
 }

@@ -98,6 +98,17 @@ public class IntervalLiteral extends LiteralExpr {
         return new IntervalLiteral(this.value, this.unitIdentifier, this.pos);
     }
 
+    // Intervals have no order, see compareLiteral, so equality compares what they are made of.
+    @Override
+    public boolean equalsWithoutChild(Object obj) {
+        if (this == obj) {
+            return true;
+        }
+        return obj instanceof IntervalLiteral other
+                && value.equals(other.value)
+                && unitIdentifier.getDescription().equals(other.unitIdentifier.getDescription());
+    }
+
     @Override
     public boolean isMinValue() {
         return false;
