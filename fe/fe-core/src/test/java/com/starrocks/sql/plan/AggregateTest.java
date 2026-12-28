@@ -1985,7 +1985,7 @@ public class AggregateTest extends PlanTestBase {
         String sql = "select min(t1b),max(t1b),min(id_datetime),count(t1b),count(t1c) from test_all_type_not_null";
         String plan = getFragmentPlan(sql);
         assertContains(plan, "  1:AGGREGATE (update serialize)\n" +
-                "  |  output: min(min_t1b), max(max_t1b), min(min_id_datetime), sum(count_t1b), sum(count_t1b)\n" +
+                "  |  output: min(min_t1b), max(max_t1b), min(min_id_datetime), sum(rows_t1b), sum(rows_t1b)\n" +
                 "  |  group by: \n" +
                 "  |  \n" +
                 "  0:MetaScan\n" +
@@ -1993,7 +1993,7 @@ public class AggregateTest extends PlanTestBase {
                 "     <id 16> : min_t1b\n" +
                 "     <id 17> : max_t1b\n" +
                 "     <id 18> : min_id_datetime\n" +
-                "     <id 19> : count_t1b");
+                "     <id 19> : rows_t1b");
 
         sql = "select count(*) from test_all_type_not_null";
         plan = getFragmentPlan(sql);
@@ -2108,6 +2108,23 @@ public class AggregateTest extends PlanTestBase {
                 "  |  \n" +
                 "  0:OlapScanNode");
         connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(false);
+    }
+
+    // The other columns of the scan can be nullable: count(column) must not count their NULLs.
+    @Test
+    public void testSimpleAggRewriteCountReadsNoOtherColumn() throws Exception {
+        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
+        try {
+            starRocksAssert.withTable("create table t_meta_count (k int null, v1 int null, v2 int not null) " +
+                    "duplicate key(k) distributed by hash(k) buckets 1 properties('replication_num' = '1')");
+            String plan = getFragmentPlan("select min(v1), count(v2) from t_meta_count");
+            assertContains(plan, "min(min_v1)");
+            assertContains(plan, "sum(rows_");
+            assertNotContains(plan, "count_");
+        } finally {
+            starRocksAssert.dropTable("t_meta_count");
+            connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(false);
+        }
     }
 
     @Test
