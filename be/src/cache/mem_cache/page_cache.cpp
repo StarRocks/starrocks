@@ -78,6 +78,17 @@ void PageCacheMetrics::install(MetricRegistry* registry, StoragePageCache* cache
     registry->register_hook("page_cache_release_evict_count",
                             [] { PageCacheMetrics::instance()->_update_release_evict_count(); });
 
+    registry->register_metric("page_cache_evict_unused_count", &page_cache_evict_unused_count);
+    registry->register_hook("page_cache_evict_unused_count",
+                            [] { PageCacheMetrics::instance()->_update_evict_unused_count(); });
+
+    registry->register_metric("page_cache_data_lookup_count", &page_cache_data_lookup_count);
+    registry->register_metric("page_cache_data_hit_count", &page_cache_data_hit_count);
+    registry->register_metric("page_cache_data_bytes", &page_cache_data_bytes);
+    registry->register_metric("page_cache_index_lookup_count", &page_cache_index_lookup_count);
+    registry->register_metric("page_cache_index_hit_count", &page_cache_index_hit_count);
+    registry->register_metric("page_cache_index_bytes", &page_cache_index_bytes);
+
     registry->register_metric("page_cache_capacity", &page_cache_capacity);
     registry->register_hook("page_cache_capacity", [] { PageCacheMetrics::instance()->_update_capacity(); });
 
@@ -103,6 +114,22 @@ void PageCacheMetrics::_update_insert_evict_count() {
 
 void PageCacheMetrics::_update_release_evict_count() {
     page_cache_release_evict_count.set_value(_cache == nullptr ? 0 : _cache->get_release_evict_count());
+}
+
+void PageCacheMetrics::_update_evict_unused_count() {
+    page_cache_evict_unused_count.set_value(_cache == nullptr ? 0 : _cache->get_evict_unused_count());
+}
+
+void PageCacheMetrics::record_lookup(PageCacheKind kind, bool hit) {
+    const bool is_data = kind == PageCacheKind::DATA;
+    (is_data ? page_cache_data_lookup_count : page_cache_index_lookup_count).increment(1);
+    if (hit) {
+        (is_data ? page_cache_data_hit_count : page_cache_index_hit_count).increment(1);
+    }
+}
+
+void PageCacheMetrics::add_bytes(PageCacheKind kind, int64_t delta) {
+    (kind == PageCacheKind::DATA ? page_cache_data_bytes : page_cache_index_bytes).increment(delta);
 }
 
 void PageCacheMetrics::_update_capacity() {
@@ -152,6 +179,10 @@ uint64_t StoragePageCache::get_release_evict_count() const {
     return _cache->release_evict_count();
 }
 
+uint64_t StoragePageCache::get_evict_unused_count() const {
+    return _cache->evict_unused_count();
+}
+
 bool StoragePageCache::adjust_capacity(int64_t delta, size_t min_capacity) {
     Status st = _cache->adjust_mem_quota(delta, min_capacity);
     if (!st.ok()) {
@@ -176,27 +207,48 @@ bool StoragePageCache::lookup(const std::string& key, PageCacheHandle* handle) {
     return true;
 }
 
-Status StoragePageCache::insert(const std::string& key, std::vector<uint8_t>* data, const MemCacheWriteOptions& opts,
-                                PageCacheHandle* handle) {
+bool StoragePageCache::lookup(const std::string& key, PageCacheHandle* handle, PageCacheKind kind) {
+    const bool hit = lookup(key, handle);
+    PageCacheMetrics::instance()->record_lookup(kind, hit);
+    return hit;
+}
+
+static int64_t page_mem_size(const std::vector<uint8_t>& page) {
 #ifndef BE_TEST
-    int64_t mem_size = malloc_usable_size(data->data()) + sizeof(*data);
+    return malloc_usable_size(const_cast<uint8_t*>(page.data())) + sizeof(page);
+#else
+    return page.capacity() + sizeof(page);
+#endif
+}
+
+// The cache takes a plain function pointer, so the kind of the page is part of the function.
+template <PageCacheKind kind>
+static void delete_page(const starrocks::CacheKey& key, void* value) {
+    auto* page = static_cast<std::vector<uint8_t>*>(value);
+    PageCacheMetrics::instance()->add_bytes(kind, -page_mem_size(*page));
+    delete page;
+}
+
+Status StoragePageCache::insert(const std::string& key, std::vector<uint8_t>* data, const MemCacheWriteOptions& opts,
+                                PageCacheHandle* handle, PageCacheKind kind) {
+    const int64_t mem_size = page_mem_size(*data);
+#ifndef BE_TEST
     tls_thread_status.mem_release(mem_size);
     SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(nullptr);
     tls_thread_status.mem_consume(mem_size);
-#else
-    int64_t mem_size = data->capacity() + sizeof(*data);
 #endif
 
-    auto deleter = [](const starrocks::CacheKey& key, void* value) {
-        auto* cache_item = (std::vector<uint8_t>*)value;
-        delete cache_item;
-    };
+    auto* deleter = kind == PageCacheKind::DATA ? delete_page<PageCacheKind::DATA> : delete_page<PageCacheKind::INDEX>;
 
     MemCacheHandle* obj_handle = nullptr;
     // Use mem size managed by memory allocator as this record charge size.
     // At the same time, we should record this record size for data fetching when lookup.
+    // Counted before the insert, because another thread can evict the page as soon as it is in.
+    PageCacheMetrics::instance()->add_bytes(kind, mem_size);
     Status st = _cache->insert(key, (void*)data, mem_size, deleter, &obj_handle, opts);
-    if (st.ok()) {
+    if (!st.ok()) {
+        PageCacheMetrics::instance()->add_bytes(kind, -mem_size);
+    } else {
         *handle = PageCacheHandle(_cache, obj_handle);
         StoragePageCacheMetrics::returned_page_handle_count++;
     }

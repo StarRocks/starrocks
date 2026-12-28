@@ -63,6 +63,8 @@ public:
 
     size_t release_evict_count() const override;
 
+    size_t evict_unused_count() const override;
+
     Status prune() override;
 
 private:
