@@ -1,0 +1,12 @@
+-- name: test_percentile_disc_datetime
+CREATE TABLE percentile_datetime (id INT NOT NULL, t DATETIME)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO percentile_datetime VALUES (1, '2024-01-01 00:00:00.123456'), (2, '2024-01-01 00:00:01.654321'), (3, '2024-01-01 00:00:02.999999');
+-- result:
+-- !result
+SELECT percentile_disc(t, 0), percentile_disc(t, 0.5), percentile_disc(t, 1) FROM percentile_datetime;
+-- result:
+2024-01-01 00:00:00.123456	2024-01-01 00:00:01.654321	2024-01-01 00:00:02.999999
+-- !result

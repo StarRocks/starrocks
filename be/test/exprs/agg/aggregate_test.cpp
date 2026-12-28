@@ -1486,6 +1486,26 @@ TEST_F(AggregateTest, test_percentile_disc) {
     ASSERT_EQ(4, result_column->get_data()[0]);
 }
 
+TEST_F(AggregateTest, test_percentile_disc_datetime_keeps_microseconds) {
+    std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(
+            {TypeDescriptor(TYPE_DATETIME), TYPE_DOUBLE_DESC}, TypeDescriptor(TYPE_DATETIME)));
+    const AggregateFunction* func = get_aggregate_function("percentile_disc", TYPE_DATETIME, TYPE_DATETIME, false);
+    auto state = ManagedAggrState::create(ctx, func);
+
+    const auto expected = TimestampValue::create(2024, 1, 1, 0, 0, 1, 654321);
+    auto data = TimestampColumn::create();
+    data->append(TimestampValue::create(2024, 1, 1, 0, 0, 0, 123456));
+    data->append(expected);
+    data->append(TimestampValue::create(2024, 1, 1, 0, 0, 2, 999999));
+    auto rate = ColumnHelper::create_const_column<TYPE_DOUBLE>(0.5, 1);
+    std::vector<const Column*> columns = {data.get(), rate.get()};
+    func->update_batch_single_state(local_ctx.get(), data->size(), columns.data(), state->state());
+
+    auto result = TimestampColumn::create();
+    func->finalize_to_column(local_ctx.get(), state->state(), result.get());
+    ASSERT_EQ(expected.to_string(), result->get_data()[0].to_string());
+}
+
 // percentile_disc and percentile_disc_lc on DECIMAL256, with values outside the int128 range and a
 // serialize/merge round trip between two partial states.
 TEST_F(AggregateTest, test_percentile_disc_decimal256) {
