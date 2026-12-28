@@ -20,6 +20,7 @@ import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
 import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.IntLiteral;
+import com.starrocks.sql.ast.expression.LargeIntLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.common.ErrorType;
@@ -39,10 +40,21 @@ import java.nio.charset.StandardCharsets;
  * Used by {@link com.starrocks.qe.ConnectProcessor} when binding prepared statement parameters.
  */
 public final class MysqlParamParser {
+    // The two-byte parameter type of COM_STMT_EXECUTE carries the type in the low byte and this flag in the high byte.
+    private static final int UNSIGNED_FLAG = 0x8000;
+
     private MysqlParamParser() {
     }
 
-    public static LiteralExpr createLiteral(int mysqlTypeCode, ByteBuffer data) throws AnalysisException {
+    public static LiteralExpr createLiteral(int paramType, ByteBuffer data) throws AnalysisException {
+        int mysqlTypeCode = paramType & ~UNSIGNED_FLAG;
+        if (mysqlTypeCode != paramType) {
+            LiteralExpr unsignedLiteral = createUnsignedIntegerLiteral(mysqlTypeCode, data);
+            if (unsignedLiteral != null) {
+                return unsignedLiteral;
+            }
+            // The flag means nothing for the other types.
+        }
         switch (mysqlTypeCode) {
             case 0: // MYSQL_TYPE_DECIMAL
                 return new DecimalLiteral(readLengthEncodedString(data));
@@ -74,13 +86,32 @@ public final class MysqlParamParser {
         }
     }
 
+    // An unsigned integer does not fit the signed type of the same width, so it takes the next wider one. Returns null
+    // when the type is not an integer.
+    private static LiteralExpr createUnsignedIntegerLiteral(int mysqlTypeCode, ByteBuffer data) {
+        switch (mysqlTypeCode) {
+            case 1: // MYSQL_TYPE_TINY
+                return new IntLiteral(Byte.toUnsignedLong(data.get()), IntegerType.SMALLINT);
+            case 2: // MYSQL_TYPE_SHORT
+                return new IntLiteral(Short.toUnsignedLong(data.getShort()), IntegerType.INT);
+            case 3: // MYSQL_TYPE_LONG
+                return new IntLiteral(Integer.toUnsignedLong(data.getInt()), IntegerType.BIGINT);
+            case 8: // MYSQL_TYPE_LONGLONG
+                long value = data.getLong();
+                return value >= 0 ? new IntLiteral(value, IntegerType.BIGINT)
+                        : new LargeIntLiteral(Long.toUnsignedString(value));
+            default:
+                return null;
+        }
+    }
+
     private static long readIntegerValue(PrimitiveType primitiveType, ByteBuffer data) {
         switch (primitiveType) {
             case BOOLEAN:
             case TINYINT:
                 return data.get();
             case SMALLINT:
-                return data.getChar();
+                return data.getShort();
             case INT:
                 return data.getInt();
             case BIGINT:

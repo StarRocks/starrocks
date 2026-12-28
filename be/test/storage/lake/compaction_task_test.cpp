@@ -18,6 +18,7 @@
 #include <memory>
 #include <numeric>
 #include <random>
+#include <set>
 #include <string_view>
 #include <tuple>
 #include <vector>
@@ -35,6 +36,7 @@
 #include "column/nullable_column.h"
 #include "column/schema.h"
 #include "common/config_compaction_fwd.h"
+#include "common/config_ingest_fwd.h"
 #include "common/config_json_flat_fwd.h"
 #include "common/config_lake_fwd.h"
 #include "common/config_storage_fwd.h"
@@ -42,6 +44,7 @@
 #include "fs/fs_util.h"
 #include "storage/chunk_helper.h"
 #include "storage/flat_json_metrics.h"
+#include "storage/geo_compaction_test_data.h"
 #include "storage/lake/compaction_test_utils.h"
 #include "storage/lake/delta_writer.h"
 #include "storage/lake/filenames.h"
@@ -159,6 +162,113 @@ protected:
     std::shared_ptr<Schema> _schema;
     int64_t _partition_id = next_id();
 };
+
+TEST_P(LakeDuplicateKeyCompactionTest, native_geo_compaction) {
+    GeoCompactionTestData data;
+    auto metadata = generate_simple_tablet_metadata(DUP_KEYS, 0);
+    ASSERT_NO_FATAL_FAILURE(data.init(metadata->mutable_schema()));
+    auto schema = TabletSchema::create(metadata->schema());
+    auto chunk_schema = ChunkHelper::convert_schema(schema);
+    const auto saved_columns = config::vertical_compaction_max_columns_per_group;
+    DeferOp restore_columns([&] { config::vertical_compaction_max_columns_per_group = saved_columns; });
+    if (GetParam().algorithm == HORIZONTAL_COMPACTION) {
+        config::vertical_compaction_max_columns_per_group = chunk_schema.num_fields();
+    }
+    const auto tablet_id = metadata->id();
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*metadata));
+    int64_t version = metadata->version();
+    std::array<uint32_t, GeoCompactionTestData::kRowsPerSegment> indexes{};
+    std::iota(indexes.begin(), indexes.end(), 0);
+    // Keep each flush as a separate segment. Load spill merges these batches before publish.
+    const bool saved_load_spill = config::enable_load_spill;
+    DeferOp restore_load_spill([&] { config::enable_load_spill = saved_load_spill; });
+    config::enable_load_spill = false;
+    for (int rowset = 0; rowset < data.kRowsets; ++rowset) {
+        const auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto writer, DeltaWriterBuilder()
+                                             .set_tablet_manager(_tablet_mgr.get())
+                                             .set_tablet_id(tablet_id)
+                                             .set_txn_id(txn_id)
+                                             .set_partition_id(_partition_id)
+                                             .set_schema_id(schema->id())
+                                             .set_mem_tracker(_mem_tracker.get())
+                                             .set_profile(&_dummy_runtime_profile)
+                                             .build());
+        ASSERT_OK(writer->open());
+        for (int segment = 0; segment < data.kSegmentsPerRowset; ++segment) {
+            ASSERT_OK(writer->write(*data.make_chunk(chunk_schema, rowset, segment), indexes.data(), indexes.size()));
+            ASSERT_OK(writer->flush());
+        }
+        ASSERT_OK(writer->finish_with_txnlog());
+        writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, ++version, txn_id).status());
+    }
+
+    // Archive the input schema without changing any column.
+    const bool saved_alter_struct = config::lake_enable_alter_struct;
+    DeferOp restore_config([&] { config::lake_enable_alter_struct = saved_alter_struct; });
+    config::lake_enable_alter_struct = true;
+    TxnLogPB alter;
+    alter.set_tablet_id(tablet_id);
+    alter.set_txn_id(next_id());
+    auto* current_schema = alter.mutable_op_alter_metadata()->add_metadata_update_infos()->mutable_tablet_schema();
+    current_schema->CopyFrom(metadata->schema());
+    current_schema->set_id(next_id());
+    current_schema->set_schema_version(metadata->schema().schema_version() + 1);
+    ASSERT_OK(_tablet_mgr->put_txn_log(alter));
+    ASSIGN_OR_ABORT(auto before, publish_single_version(tablet_id, ++version, alter.txn_id()));
+    ASSERT_EQ(data.kRowsets, before->rowsets_size());
+    std::set<std::string> input_segments;
+    for (const auto& rowset : before->rowsets()) {
+        ASSERT_EQ(data.kSegmentsPerRowset, rowset.segment_metas_size());
+        ASSERT_EQ(schema->id(), before->rowset_to_schema().at(rowset.id()));
+        for (const auto& segment : rowset.segment_metas()) {
+            input_segments.insert(segment.filename());
+        }
+    }
+
+    const auto txn_id = next_id();
+    CompactionTaskContext context(txn_id, tablet_id, version, false, false, nullptr);
+    ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(&context));
+    ASSERT_NO_FATAL_FAILURE(check_task(task));
+    ASSERT_OK(task->execute(CompactionTask::kNoCancelFn));
+    ASSIGN_OR_ABORT(auto log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+    ASSERT_TRUE(log->has_op_compaction());
+    const auto& op = log->op_compaction();
+    ASSERT_EQ(before->rowsets_size(), op.input_rowsets_size());
+    for (int i = 0; i < op.input_rowsets_size(); ++i) {
+        ASSERT_EQ(before->rowsets(i).id(), op.input_rowsets(i));
+    }
+    ASSERT_EQ(data.kRows, op.output_rowset().num_rows());
+    ASSERT_GT(op.output_rowset().segment_metas_size(), 0);
+    for (const auto& segment : op.output_rowset().segment_metas()) {
+        ASSERT_EQ(0, input_segments.count(segment.filename()));
+    }
+
+    ASSERT_OK(publish_single_version(tablet_id, ++version, txn_id).status());
+    TabletManager reopened(_tablet_mgr->location_provider(), 0, 0);
+    ASSIGN_OR_ABORT(auto after, reopened.get_tablet_metadata(tablet_id, version, false));
+    ASSERT_EQ(version, after->version());
+    ASSERT_EQ(1, after->rowsets_size());
+    const auto& output = after->rowsets(0);
+    ASSERT_EQ(before->next_rowset_id(), output.id());
+    ASSERT_EQ(version, output.version());
+    ASSERT_EQ(op.output_rowset().segment_metas_size(), output.segment_metas_size());
+    for (int i = 0; i < output.segment_metas_size(); ++i) {
+        ASSERT_EQ(op.output_rowset().segment_metas(i).filename(), output.segment_metas(i).filename());
+    }
+    ASSERT_EQ(1, after->rowset_to_schema().size());
+    ASSERT_EQ(schema->id(), after->rowset_to_schema().at(output.id()));
+    const auto persisted_schema = TabletSchema::create(after->historical_schemas().at(schema->id()));
+    auto persisted_chunk_schema = ChunkHelper::convert_schema(persisted_schema);
+    TabletReader reader(&reopened, after, persisted_chunk_schema);
+    ASSERT_OK(reader.prepare());
+    TabletReaderParams params;
+    params.lake_io_opts.fill_data_cache = false;
+    params.lake_io_opts.fill_metadata_cache = false;
+    ASSERT_OK(reader.open(params));
+    ASSERT_NO_FATAL_FAILURE(data.check_rows(&reader, persisted_chunk_schema));
+}
 
 TEST_P(LakeDuplicateKeyCompactionTest, test1) {
     // Prepare data for writing

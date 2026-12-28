@@ -28,6 +28,7 @@ import com.starrocks.sql.analyzer.FeNameFormat;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rule.tree.VariantPathRewriteRule;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
 import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
@@ -100,8 +101,17 @@ class MetadataScanStatsSources implements ScanStatsSources {
     // a table column, and asking the statistics cache for it fails a load query on every plan.
     static List<ColumnRefOperator> analyzedColumnRefs(Map<ColumnRefOperator, Column> columns) {
         return columns.keySet().stream()
-                .filter(ref -> !FeNameFormat.FORBIDDEN_COLUMN_NAMES.contains(ref.getName()))
+                .filter(MetadataScanStatsSources::canHaveAnalyzedStatistics)
                 .toList();
+    }
+
+    // Whether the statistics cache may be asked for the column of a scan. Two kinds of scan column are not in the
+    // table: the placeholder column count(*) scans with, and the column the VARIANT path rewrite makes for a path
+    // (named like data.id). The cache resolves the type of every name of a load before it queries, so one such name
+    // fails the whole load - the table's real columns in it get no statistics and are not triggered for analyze.
+    static boolean canHaveAnalyzedStatistics(ColumnRefOperator ref) {
+        return !FeNameFormat.FORBIDDEN_COLUMN_NAMES.contains(ref.getName())
+                && !ref.getHints().contains(VariantPathRewriteRule.COLUMN_REF_HINT);
     }
 
     @Override

@@ -62,3 +62,10 @@ LANCE_NAME="lance-ffi-0.1.2-centos7-aarch64.tar.gz"
 LANCE_SOURCE="lance-ffi-0.1.2-centos7-aarch64"
 LANCE_MD5SUM="73ba30f96353c04be46d3114336a3d44"
 LANCE_SHA256="a8cb6ba72d6db5f24cb61a21cabc2b70bc85e72b7736a5a59d977a2d96f86e14"
+
+# Wasmtime C API (official prebuilt static library), for WebAssembly UDFs.
+WASMTIME_DOWNLOAD="https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.0/wasmtime-v52.0.0-aarch64-linux-c-api.tar.xz"
+WASMTIME_NAME="wasmtime-v52.0.0-aarch64-linux-c-api.tar.xz"
+WASMTIME_SOURCE="wasmtime-v52.0.0-aarch64-linux-c-api"
+WASMTIME_MD5SUM="3337418eac76362342a0e4beb16c8ab4"
+WASMTIME_SHA256="ca821f5b1e1c371c711cc61f9bde0ec365851a19733e08d6341eb4c82c1e288f"

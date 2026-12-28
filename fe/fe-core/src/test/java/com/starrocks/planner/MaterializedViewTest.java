@@ -430,6 +430,20 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
     }
 
     @Test
+    public void testFilterOnExpressionDoesNotAnswerFilterOnItsColumn() {
+        String mv = "select empid, name from emps where substr(name, 1, 3) = 'emp'";
+        testRewriteOK(mv, "select empid, name from emps where substr(name, 1, 3) = 'emp'");
+        testRewriteFail(mv, "select empid, name from emps where name = 'emp'");
+
+        mv = "select empid, name from emps where cast(name as char(3)) = 'emp'";
+        testRewriteOK(mv, "select empid, name from emps where cast(name as char(3)) = 'emp'");
+        testRewriteFail(mv, "select empid, name from emps where name = 'emp'");
+
+        mv = "select empid, name from emps where name = 'emp'";
+        testRewriteFail(mv, "select empid, name from emps where cast(name as char(3)) = 'emp'");
+    }
+
+    @Test
     public void testFilterProject0() {
         String mv = "select empid, locationid * 2 as col2 from emps where deptno = 10";
         testRewriteOK(mv, "select empid + 1 from emps where deptno = 10");

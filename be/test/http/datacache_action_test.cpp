@@ -19,9 +19,12 @@
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
+#include "base/testutil/assert.h"
 #include "cache/data_cache_hit_rate_counter.hpp"
 #include "cache/disk_cache/starcache_engine.h"
 #include "cache/disk_cache/test_cache_utils.h"
+#include "cache/mem_cache/lrucache_engine.h"
+#include "cache/mem_cache/page_cache.h"
 #include "common/brpc/brpc_stub_cache.h"
 #include "platform/http/http_channel.h"
 #include "platform/http/http_request.h"
@@ -84,6 +87,46 @@ TEST_F(DataCacheActionTest, stat_success) {
     rapidjson::Document doc;
     doc.Parse(k_response_str.c_str());
     ASSERT_STREQ("NORMAL", doc["block_cache_status"].GetString());
+}
+
+TEST_F(DataCacheActionTest, stat_page_cache_kinds) {
+    LRUCacheEngine mem_cache;
+    ASSERT_OK(mem_cache.init(MemCacheOptions{.mem_space_size = 1024 * 1024}));
+    StoragePageCache page_cache(&mem_cache);
+    auto stat = [&] {
+        DataCacheAction action(_cache.get(), &mem_cache);
+        HttpRequest request(_evhttp_req);
+        request.set_method(HttpMethod::GET);
+        request.add_param("action", "stat");
+        request.set_handler(&action);
+        action.on_header(&request);
+        action.handle(&request);
+        rapidjson::Document doc;
+        doc.Parse(k_response_str.c_str());
+        return doc;
+    };
+    auto before = stat();
+    {
+        PageCacheHandle handle;
+        ASSERT_OK(page_cache.insert("data", new std::vector<uint8_t>(1024), MemCacheWriteOptions{}, &handle));
+        ASSERT_OK(page_cache.insert("index", new std::vector<uint8_t>(1024), MemCacheWriteOptions{}, &handle,
+                                    PageCacheKind::INDEX));
+        ASSERT_TRUE(page_cache.lookup("index", &handle, PageCacheKind::INDEX));
+    }
+    auto after = stat();
+    auto delta = [&](const char* name) { return after[name].GetInt64() - before[name].GetInt64(); };
+    ASSERT_EQ(2, delta("page_cache_insert_count"));
+    ASSERT_GT(delta("page_cache_data_bytes"), 0);
+    ASSERT_GT(delta("page_cache_index_bytes"), 0);
+    ASSERT_EQ(0, delta("page_cache_data_lookup_count"));
+    ASSERT_EQ(0, delta("page_cache_data_hit_count"));
+    ASSERT_EQ(1, delta("page_cache_index_lookup_count"));
+    ASSERT_EQ(1, delta("page_cache_index_hit_count"));
+
+    page_cache.set_capacity(0);
+    after = stat();
+    ASSERT_EQ(1, delta("page_cache_evict_unused_count"));
+    ASSERT_EQ(0, delta("page_cache_data_bytes"));
 }
 
 TEST_F(DataCacheActionTest, app_stat_success) {

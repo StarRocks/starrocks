@@ -83,7 +83,11 @@ public class ExternalColumnUsage {
     }
 
     public static ExternalColumnUsage build(Column column, Table table, ColumnUsage.UseCase useCase) {
-        String columnName = column.getName();
+        return build(column.getName(), table, useCase);
+    }
+
+    // columnName is a column, or a STRUCT subfield path of one (s.a)
+    public static ExternalColumnUsage build(String columnName, Table table, ColumnUsage.UseCase useCase) {
         String tableUuidHash = StatisticUtils.hashTableUuidForPkStorage(table.getUUID());
         return new ExternalColumnUsage(tableUuidHash, table.getCatalogName(), table.getCatalogDBName(),
                 table.getCatalogTableName(), columnName, useCase);

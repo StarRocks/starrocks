@@ -147,6 +147,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 与 `connector_partition_summary_max_partitions` 含义相同，适用于能把某个分区列的逐分区统计信息按该列取值合并的表（Iceberg 表的 identity 分区列）。超过该值时，这类列按取值各保留一条记录，同一取值的所有分区（例如一个租户在多个日期上的分区）合并为一条，因此对该列的过滤条件仍按已分析的行数估算，上限也可以比其他表更低，节省 FE 内存和规划时间。合并在后台加载统计信息时进行。取值数超过该值的列，或其他分区列上的过滤条件，回退到整表统计信息。`0` 表示关闭这类表的逐分区统计信息。修改后对之后加载的统计信息生效。
 - 引入版本: v26.4
 
+### `connector_partition_summary_load_timeout_second`
+
+- 默认值: 60
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: 把外部表一个列的逐分区统计信息（见 `connector_partition_summary_max_partitions`）读入统计信息缓存的查询的超时时间。这些查询运行在为所有表加载统计信息缓存的线程上，一条卡住的查询会推迟其他表的统计信息。读取超时的列保留整表统计信息。`<= 0` 表示使用 `statistic_collect_query_timeout`。
+- 引入版本: v26.4
+
 ### `connector_row_size_estimate_bytes`
 
 - 默认值: 256
@@ -206,7 +215,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: -
 - 是否可变: Yes
-- 描述: 一条外部表（Iceberg）统计信息收集查询最多收集的分区数。只要若干小分区在元数据中的行数、文件数和数据大小合计不超过扫描上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`），就会在一条查询中按分区分组一起收集，从而减少分区多且小的表的收集查询数量。取值 `1` 表示每个分区一条查询。
+- 描述: 外部表（Iceberg）统计信息收集查询的一次扫描最多收集的小分区数。只要若干小分区在元数据中的行数、文件数和数据大小合计不超过扫描上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`），就会在一条查询中按分区分组一起收集，从而减少分区多且小的表的收集查询数量。一条查询仍可能合并多个这样的扫描，以用满 `statistic_collect_parallel`。取值 `1` 表示每个分区一条查询。
 - 引入版本: -
 
 ### `connector_table_analyze_collect_sql_shape`
@@ -218,22 +227,13 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 外部表统计信息收集查询的 SQL 形式。`agg` 在一次聚合中计算所有列的统计信息，再把结果转换为每列一行，BE CPU 开销更低；`cte` 扫描一次数据，在共享的扫描上为每列各执行一次聚合。有效值：`agg` 和 `cte`。
 - 引入版本: -
 
-### `connector_table_analyze_columns_per_branch`
-
-- 默认值: 0
-- 类型: Int
-- 单位: -
-- 是否可变: Yes
-- 描述: 当使用 `agg` SQL 形式、`statistic_collect_parallel` 大于 1，且对关闭了所有扫描上限的 Iceberg 表收集单个分区时，每个扫描分支包含的最小列数。使用 `agg` 形式时，列会被拆分为多个独立的扫描分支，并在一条查询中通过 `UNION ALL` 合并。分支列宽为 `max(该值, ceil(列数 / statistic_collect_parallel))`；取值 `0` 或更小时使用 `ceil(列数 / statistic_collect_parallel)`。因此分支数最多为 `statistic_collect_parallel`。当任一扫描上限为正，或 connector 不是 Iceberg 时，查询保持单扫描形态。
-- 引入版本: -
-
 ### `connector_table_analyze_branch_pipeline_dop_limit`
 
 - 默认值: 4
 - 类型: Int
 - 单位: -
 - 是否可变: Yes
-- 描述: 外部表统计信息收集查询被拆成独立列扫描分支时，单条分支查询允许的最大 `pipeline_dop`。拆分 task 的分支管道并行度为 `min(该值, max(1, statistic_collect_parallel / branch_count))`；单扫描查询仍使用原配置的并行度。该上限避免分支数较少时每个分支拿到过大的 `pipeline_dop`，同时在分支较少时仍能适当提高并行。取值小于 `1` 时按 `1` 处理。
+- 描述: 外部表统计信息收集查询包含多个扫描分支时（同一任务按列拆分，或一条查询合并多个分区），该查询允许的最大 `pipeline_dop`。此类查询的 `pipeline_dop` 为 `min(该值, max(1, statistic_collect_parallel / branch_count))`；单扫描查询仍使用原配置的并行度。该上限避免分支数较少时每个分支拿到过大的 `pipeline_dop`，同时在分支较少时仍能适当提高并行。取值小于 `1` 时按 `1` 处理。
 - 引入版本: -
 
 ### `connector_table_analyze_sample_enumeration_ratio`
@@ -343,6 +343,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: 调度器线程调度查询触发后台任务的间隔。此项旨在取代 v3.4.0 中引入的 `connector_table_query_trigger_analyze_schedule_interval`。在此处，后台任务指 v3.4 中的 `ANALYZE` 任务，以及 v3.4 之后版本中低基数列字典的收集任务。
 - 引入版本: v3.4.2
+
+### `enable_connector_query_trigger_extend_sample`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 查询触发的 `ANALYZE` 任务是否逐步补齐抽样收集的外部表（即分区数超过 `statistic_sample_collect_partition_size` 的表）的列统计信息。开启后，每次任务最多收集 `statistic_sample_collect_partition_size` 个尚无统计信息的分区，并保留已收集分区的统计信息，直到覆盖全部分区或 `connector_table_query_trigger_max_sample_partitions` 个分区。当统计信息的时间达到 `connector_table_query_trigger_analyze_small_table_interval` 或 `connector_table_query_trigger_analyze_large_table_interval` 时，优先刷新收集之后发生变更的分区。关闭后，表只抽样一次，之后仅按上述间隔重新抽样。
+- 引入版本: -
+
+### `connector_table_query_trigger_max_sample_partitions`
+
+- 默认值: 3000
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 查询触发的 `ANALYZE` 任务通过逐步补充分区，最多覆盖一张抽样收集的外部表的多少个分区。其余分区的统计信息由已收集的分区估算。小于或等于 0 表示不限制。仅当 `enable_connector_query_trigger_extend_sample` 为 `true` 时生效。
+- 引入版本: -
 
 ### `enable_connector_query_trigger_histogram`
 
@@ -692,6 +710,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
   **同步行为：**
   
   - 对于 DML 语句（INSERT INTO/INSERT OVERWRITE）：同步模式，带表锁。加载操作等待统计信息收集完成（最长 `semi_sync_collect_statistic_await_seconds`）。
+  - 对于已有统计信息的物化视图的增量刷新：异步模式，带表锁。统计信息收集在后台运行，不阻塞刷新。其他物化视图刷新与 DML 语句一样会等待。
   - 对于 Stream Load 和 Broker Load：异步模式，无锁。统计信息收集在后台运行，不阻塞加载操作。
   
   :::note
@@ -765,20 +784,11 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `delta_lake_scan_stats_planning_budget_ms`
 
-- 默认值: -1
-- 类型: Long
-- 单位: 毫秒
-- 是否可变: Yes
-- 描述: 一个 Delta Lake 扫描在其版本的分区汇总（FE 在后台根据最近读取的版本的 add-file 构建）上计算行数，以及没有分区汇总、表也没有 ANALYZE 统计信息时为获取统计信息（行数；打开会话变量 `enable_delta_lake_column_statistics` 时还包括聚合后的列统计信息）读取其 snapshot 的 add-file 可花费的规划时间。文件以流式读取，只保留聚合结果，不保留文件列表。实际收集超过预算的 1.5 倍时放弃，扫描使用默认统计信息。预算在读取的文件和批次之间检查，不会打断单次读取：尚未进入元数据缓存的 checkpoint 或日志文件会先被完整读取，因此一次较慢的读取可能超出预算。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
-- 引入版本: -
-
-### `external_scan_stats_planning_budget_ms`
-
 - 默认值: 500
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 已废弃，请使用 `iceberg_scan_stats_planning_budget_ms`。当 Iceberg 专用预算保持默认值时，该参数仍对 Iceberg 元数据计数生效；它也是其他格式文件级统计信息源的默认规划预算。
+- 描述: 一个 Delta Lake 扫描在其版本的分区汇总（FE 在后台根据最近读取的版本的 add-file 构建）上计算行数，以及没有分区汇总、表也没有 ANALYZE 统计信息时为获取统计信息（行数；打开会话变量 `enable_delta_lake_column_statistics` 时还包括聚合后的列统计信息）读取其 snapshot 的 add-file 可花费的规划时间。文件以流式读取，只保留聚合结果，不保留文件列表。实际收集超过预算的 1.5 倍时放弃，扫描使用默认统计信息。预算在读取的文件和批次之间检查，不会打断单次读取：尚未进入元数据缓存的 checkpoint 或日志文件会先被完整读取，因此一次较慢的读取可能超出预算。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
 - 引入版本: -
 
 ### `iceberg_scan_stats_planning_budget_ms`
@@ -787,7 +797,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 一个 Iceberg 扫描从表元数据计算行数（会话变量 `enable_iceberg_metadata_count`）可花费的规划时间。在分区汇总上计数时不读取 manifest：按要判定的分区数和分区谓词数预估耗时，超过预算的不开始计算，实际超过预算的 1.5 倍时放弃，扫描改用 manifest list 计数。在 manifest list 上计数时，预估超过预算则把分区谓词留给优化器估算。设置为 `0` 时只用 manifest list 计数；负值（如 `-1`）表示不限时。该参数优先于 `external_scan_stats_planning_budget_ms`；后者为兼容保留，在本参数保持默认值时仍然生效。
+- 描述: 一个 Iceberg 扫描从表元数据计算行数可花费的规划时间。在分区汇总上计数时不读取 manifest：按要判定的分区数和分区谓词数预估耗时，超过预算的不开始计算，实际超过预算的 1.5 倍时放弃，扫描改用 manifest list 计数。在 manifest list 上计数时，预估超过预算则把分区谓词留给优化器估算。设置为 `0` 时只用 manifest list 计数；负值（如 `-1`）表示不限时。
 - 引入版本: -
 
 ### `connector_metadata_summary_build_queue_size`
@@ -817,22 +827,49 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 本 FE 上所有外表的元数据汇总按估算大小（每个分区几百字节）合计最多占用的 FE 堆内存比例。超过时淘汰最近最少使用的汇总。汇总只保存在内存中，FE 重启后重新构建。
 - 引入版本: -
 
+### `connector_metadata_summary_max_data_files_per_build`
+
+- 默认值: 10000000
+- 类型: Long
+- 单位: -
+- 是否可变: Yes
+- 描述: 单张外表的元数据汇总一次构建最多读取的文件条目数：Iceberg 和 Paimon 为 manifest 中的文件条目（数据文件和删除文件，包括 manifest 中记为已删除的文件），在读取任何 manifest 之前按 manifest list 统计；Delta Lake 为该版本的 add 文件，边读边统计。计数之前读取的内容不受该上限约束：Delta Lake 的日志会先回放；manifest list 不带文件数的 Iceberg 表（v1）只统计 manifest 中的存活条目。超过的表不构建汇总，并且一小时内不再尝试（调大此参数后立即重试）；其扫描在没有汇总的情况下估算。`<= 0` 表示不限制。
+- 引入版本: -
+
 ### `connector_metadata_summary_max_partitions_per_table`
 
 - 默认值: 200000
 - 类型: Long
 - 单位: -
 - 是否可变: Yes
-- 描述: 单张外表的元数据汇总最多保存的分区数。分区更多的表不构建汇总，并且一小时内不再尝试（调大此参数后立即重试）；其扫描在没有汇总的情况下估算。
+- 描述: 单张外表（Hive、Iceberg、Paimon、Delta Lake）的元数据汇总最多保留的分区数。分区更多时，保留分区值最大的分区（按时间分区时即最新的分区），其余分区按一个分区列的取值合并为最多 1024 个区间，并记录每个区间的行数。该列为第一个分区列；对于 Iceberg 表，为第一个分区变换保持顺序的分区列。对于 Hive 表，最多均匀抽样读取 1000 个被合并的分区，其余分区按附近抽样分区的平均行数估算。
 - 引入版本: -
 
 ### `paimon_scan_stats_planning_budget_ms`
 
-- 默认值: -1
+- 默认值: 500
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: 一个 Paimon 扫描在其 snapshot 的分区汇总（FE 在后台根据最近读取的 snapshot 的分区条目构建；没有分区汇总时使用 snapshot 的总行数）上计算行数，以及在无法从元数据得到行数时为获取行数规划 split 可花费的规划时间。split 规划不会被打断：超过预算的 1.5 倍才完成的结果会被丢弃，扫描使用默认统计信息。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
+- 引入版本: -
+
+### `enable_hive_partition_summary`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否在后台为 Hive 分区表保存分区汇总，并由优化器用它计算扫描的行数。分区汇总的刷新频率由 `hive_partition_summary_refresh_interval_sec` 控制。
+- 引入版本: -
+
+### `hive_partition_summary_refresh_interval_sec`
+
+- 默认值: 600
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: Hive 分区表的分区汇总在被使用多久之后，由访问该表的查询触发后台刷新。分区汇总保存 metastore 为每个分区记录的行数，优化器用它计算扫描的行数。仅在 `enable_hive_partition_summary` 为 `true` 时生效。Hive metastore 没有表版本，因此表的变化在刷新之后才可见。一次刷新会列出分区名，并且只读取新增的分区和最多 1000 个最近一天内创建的分区；每天会重新读取一次全部分区。刷新不读取数据文件。如果表中有分区没有记录行数，则不使用该方式计算行数。
 - 引入版本: -
 
 ### `histogram_batch_insert_buffer_size`
@@ -1169,7 +1206,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 秒
 - 是否可变: Yes
-- 描述: DML 操作（INSERT INTO 和 INSERT OVERWRITE 语句）期间半同步统计信息收集的最大等待时间。Stream Load 和 Broker Load 使用异步模式，不受此配置影响。如果统计信息收集时间超过此值，加载操作将继续，而不等待收集完成。此配置与 `enable_statistic_collect_on_first_load` 协同工作。
+- 描述: DML 操作（INSERT INTO 和 INSERT OVERWRITE 语句）期间半同步统计信息收集的最大等待时间。Stream Load、Broker Load 以及已有统计信息的物化视图的增量刷新使用异步模式，不受此配置影响。如果统计信息收集时间超过此值，加载操作将继续，而不等待收集完成。此配置与 `enable_statistic_collect_on_first_load` 协同工作。
 - 引入版本: v3.1
 
 ### `slow_query_analyze_threshold`

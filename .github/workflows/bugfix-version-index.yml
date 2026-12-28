@@ -102,7 +102,7 @@ jobs:
     concurrency:
       group: BVI-${{ github.repository }}-origin-${{ github.event.number }}
       cancel-in-progress: false
-    runs-on: [ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["ubuntu","ai"]') }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -135,7 +135,7 @@ jobs:
       startsWith(github.base_ref, 'branch-') &&
       contains(github.event.pull_request.title, 'backport') &&
       !contains(github.head_ref, '-sync-pr-')
-    runs-on: [ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["ubuntu","ai"]') }}
     outputs:
       origins: ${{ steps.parse.outputs.origins }}
     steps:
@@ -159,7 +159,7 @@ jobs:
     concurrency:
       group: BVI-${{ github.repository }}-origin-${{ matrix.origin }}
       cancel-in-progress: false
-    runs-on: [ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["ubuntu","ai"]') }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -182,7 +182,7 @@ jobs:
     concurrency:
       group: BVI-${{ github.repository }}-tagcut-${{ github.ref_name }}
       cancel-in-progress: false
-    runs-on: [ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["ubuntu","ai"]') }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -208,7 +208,7 @@ jobs:
     concurrency:
       group: BVI-${{ github.repository }}-reconcile
       cancel-in-progress: false
-    runs-on: [ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["ubuntu","ai"]') }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -250,7 +250,7 @@ jobs:
     concurrency:
       group: BVI-${{ github.repository }}-reconcile-all
       cancel-in-progress: false
-    runs-on: [ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["ubuntu","ai"]') }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -278,7 +278,7 @@ jobs:
     concurrency:
       group: BVI-${{ github.repository }}-migrate-enrichment
       cancel-in-progress: false
-    runs-on: [ubuntu, ai]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI || '["ubuntu","ai"]') }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

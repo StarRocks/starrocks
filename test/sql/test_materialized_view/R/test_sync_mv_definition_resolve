@@ -103,10 +103,10 @@ alter table t drop column w;
 insert into t values (1, 0.29, 'a', 7), (2, 1.238, 'bc', -3);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: [ORDER]select k, mv_d_trunc, mv_s_x, mv_c_inc from mv_expr [_SYNC_MV_] order by k;
+observer: [ORDER]select k, mv_d_trunc, mv_s_x, mv_c_inc from mv_expr [_SYNC_MV_] order by k;
 -- result:
 1	0.29	ax	8
 2	1.23	bcx	-2
@@ -116,7 +116,7 @@ other_fe: [ORDER]select k, mv_d_trunc, mv_s_x, mv_c_inc from mv_expr [_SYNC_MV_]
 1	0.29	ax	8
 2	1.23	bcx	-2
 -- !result
-other_fe: show materialized views like 'mv_expr';
+observer: show materialized views like 'mv_expr';
 -- result:
 [REGEX].*\tmv_expr\tSYNC\ttrue\t.*
 -- !result

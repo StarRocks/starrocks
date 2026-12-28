@@ -80,7 +80,8 @@ Status VerticalCompactionTask::execute(CancelFunc cancel_func, ThreadPool* flush
     DCHECK(!store_paths.empty());
     auto mask_buffer = std::make_unique<RowSourceMaskBuffer>(_tablet.id(), store_paths.begin()->path);
     auto source_masks = std::make_unique<std::vector<RowSourceMask>>();
-    const bool pk_range_filter = _context->is_unshare && _tablet_schema->has_separate_sort_key();
+    const bool pk_range_filter = _context->is_unshare && _tablet_schema->keys_type() == KeysType::PRIMARY_KEYS &&
+                                 _tablet_schema->has_separate_sort_key();
     auto selection_buffer =
             pk_range_filter ? std::make_unique<RowSourceMaskBuffer>(_tablet.id(), store_paths.begin()->path) : nullptr;
     auto selection_masks = pk_range_filter ? std::make_unique<std::vector<RowSourceMask>>() : nullptr;

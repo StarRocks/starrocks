@@ -14,19 +14,26 @@
 
 #include "storage/lake/tablet_reshard.h"
 
+#include <sys/stat.h>
+#include <utime.h>
+
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <future>
 #include <map>
 #include <numeric>
 #include <tuple>
 
 #include "common/thread/threadpool.h"
+#include "platform/platform_env.h"
+#include "storage/lake/compaction_policy.h"
 #include "storage/lake/compaction_scheduler.h"
 #include "storage/lake/sort_key_bounds_test_util.h"
 #include "storage/lake/tablet_merge_admission.h"
 #include "storage/lake/tablet_parallel_compaction_manager.h"
 #include "storage/lake/tablet_reshard_test_base.h"
+#include "storage/lake/vertical_compaction_task.h"
 #include "storage/tablet_range.h"
 
 namespace starrocks {
@@ -496,6 +503,23 @@ TEST_F(LakeTabletReshardTest, test_range_reshard_vacuum_eligible_attempt_objects
     const auto protected_attempt = failed_attempt(live_txn_id + 2);
     ASSERT_EQ(1, eligible.size());
     ASSERT_EQ(1, protected_attempt.size());
+
+    // Make every file pass the age filter so only metadata references and transaction IDs protect files.
+    auto vacuum_files = expected_live_files;
+    vacuum_files.insert(*eligible.begin());
+    vacuum_files.insert(*protected_attempt.begin());
+    const auto mtime = std::time(nullptr) - 60;
+    struct utimbuf times {
+        mtime, mtime
+    };
+    for (const auto& name : vacuum_files) {
+        const auto path = lake::join_path(_location_provider->segment_root_location(current->id()), name);
+        ASSERT_EQ(0, ::utime(path.c_str(), &times)) << path;
+        struct stat st {};
+        ASSERT_EQ(0, ::stat(path.c_str(), &st)) << path;
+        ASSERT_EQ(mtime, st.st_mtime) << path;
+    }
+
     auto run_vacuum = [&](int64_t min_active_txn_id) {
         EXPECT_LT(live_txn_id, min_active_txn_id)
                 << "live delvec protection must come from metadata references, not transaction retention";
@@ -7035,6 +7059,413 @@ TEST_F(LakeTabletReshardTest, test_pk_flush_refuses_an_index_newer_than_its_meta
 
     ASSIGN_OR_ABORT(auto next, publish_followup_upsert_delete(tablet_id, newer->version(), 12, 120, 10));
     expect_lifecycle_oracle(next, {{11, 110}, {12, 120}}, {10});
+}
+
+// UNSHARE of range tablets that are not primary-key ones. A tablet is built from real segments whose columns are all INT:
+// c0 is the key, c1 a value, and a test may add c2.
+class LakeNonPrimaryKeyUnshareTest : public LakeTabletReshardTest {
+protected:
+    using Rows = std::vector<std::vector<int>>;
+
+    std::shared_ptr<TabletMetadataPB> new_tablet(KeysType keys_type, int upper = 100,
+                                                 const std::string& aggregation = "REPLACE") {
+        auto metadata = std::make_shared<TabletMetadataPB>();
+        metadata->set_id(next_id());
+        metadata->set_version(1);
+        metadata->set_next_rowset_id(1);
+        set_two_column_pk_schema(metadata.get(), next_id());
+        metadata->mutable_schema()->set_keys_type(keys_type);
+        metadata->mutable_schema()->mutable_column(1)->set_aggregation(aggregation);
+        metadata->mutable_range()->mutable_lower_bound()->CopyFrom(generate_sort_key(0));
+        metadata->mutable_range()->set_lower_bound_included(true);
+        metadata->mutable_range()->mutable_upper_bound()->CopyFrom(generate_sort_key(upper));
+        metadata->mutable_range()->set_upper_bound_included(false);
+        return metadata;
+    }
+
+    // Appends a rowset of one segment, written with the tablet's schema. `rows` must be in sort key order.
+    void add_data(TabletMetadataPB* metadata, const Rows& rows) {
+        auto tablet_schema = TabletSchema::create(metadata->schema());
+        const auto name = fmt::format("{}_{}.dat", metadata->id(), metadata->next_rowset_id());
+        WritableFileOptions options{.sync_on_close = true, .mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
+        ASSIGN_OR_ABORT(auto file,
+                        fs::new_writable_file(options, _tablet_manager->segment_location(metadata->id(), name)));
+        SegmentWriter writer(std::move(file), 0, tablet_schema, SegmentWriterOptions());
+        ASSERT_OK(writer.init());
+        Columns columns;
+        for (size_t c = 0; c < tablet_schema->num_columns(); ++c) {
+            auto column = Int32Column::create();
+            for (const auto& row : rows) column->append(row[c]);
+            columns.emplace_back(std::move(column));
+        }
+        auto chunk = std::make_shared<Chunk>(std::move(columns),
+                                             std::make_shared<Schema>(ChunkHelper::convert_schema(tablet_schema)));
+        ASSERT_OK(writer.append_chunk(*chunk));
+        uint64_t size = 0, index_size = 0, footer_position = 0;
+        ASSERT_OK(writer.finalize(&size, &index_size, &footer_position));
+
+        auto* rowset = add_rowset(metadata);
+        rowset->set_num_rows(rows.size());
+        rowset->set_data_size(size);
+        auto* segment = rowset->add_segment_metas();
+        segment->set_filename(name);
+        segment->set_size(size);
+        segment->set_num_rows(rows.size());
+        segment->set_segment_idx(0);
+        const int sort_column = metadata->schema().sort_key_idxes_size() > 0 ? metadata->schema().sort_key_idxes(0) : 0;
+        segment->mutable_deprecated_sort_key_min()->CopyFrom(generate_sort_key(rows.front()[sort_column]));
+        segment->mutable_deprecated_sort_key_max()->CopyFrom(generate_sort_key(rows.back()[sort_column]));
+    }
+
+    // Appends the rowset of DELETE FROM t WHERE `column` = `value`.
+    void add_delete(TabletMetadataPB* metadata, const std::string& column, int value, const std::string& op = "=") {
+        auto* predicate = add_rowset(metadata)->mutable_delete_predicate();
+        predicate->set_version(-1);
+        auto* binary = predicate->add_binary_predicates();
+        binary->set_column_name(column);
+        binary->set_op(op);
+        binary->set_value(std::to_string(value));
+    }
+
+    static RowsetMetadataPB* add_rowset(TabletMetadataPB* metadata) {
+        metadata->set_version(metadata->version() + 1);
+        auto* rowset = metadata->add_rowsets();
+        rowset->set_id(metadata->next_rowset_id());
+        rowset->set_version(metadata->version());
+        rowset->set_overlapped(false);
+        rowset->set_num_rows(0);
+        rowset->set_data_size(0);
+        lake::tablet_reshard_helper::set_rowset_uid(rowset);
+        metadata->set_next_rowset_id(metadata->next_rowset_id() + 1);
+        if (!metadata->historical_schemas().empty()) {
+            (*metadata->mutable_rowset_to_schema())[rowset->id()] = metadata->schema().id();
+        }
+        return rowset;
+    }
+
+    StatusOr<Rows> read_rows(const TabletMetadataPtr& metadata) {
+        auto schema = std::make_shared<Schema>(ChunkHelper::convert_schema(TabletSchema::create(metadata->schema())));
+        lake::TabletReader reader(_tablet_manager.get(), metadata, *schema);
+        RETURN_IF_ERROR(reader.prepare());
+        RETURN_IF_ERROR(reader.open(TabletReaderParams()));
+        Rows rows;
+        while (true) {
+            auto chunk = ChunkFactory::new_chunk(*schema, 128);
+            auto status = reader.get_next(chunk.get());
+            if (status.is_end_of_file()) break;
+            RETURN_IF_ERROR(status);
+            for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                auto& row = rows.emplace_back();
+                for (size_t c = 0; c < schema->num_fields(); ++c) row.push_back(chunk->get(i)[c].get_int32());
+            }
+        }
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    }
+
+    // What ALTER TABLE ... COMPACT asks of a tablet: an UNSHARE with a forced base compaction.
+    StatusOr<TabletMetadataPtr> compact(const TabletMetadataPtr& tablet) {
+        RETURN_IF_ERROR(put_tablet_metadata(tablet));
+        return compact_tablet(tablet->id(), tablet->version(), /*force_base=*/true, /*is_unshare=*/true);
+    }
+
+    // The same in two parallel subtasks.
+    void compact_in_parallel(const TabletMetadataPtr& tablet, TabletMetadataPtr* published) {
+        ASSERT_OK(put_tablet_metadata(tablet));
+        const int64_t txn_id = next_id();
+        CompactResponse response;
+        ASSERT_NO_FATAL_FAILURE(run_parallel_unshare(_tablet_manager.get(), *tablet, txn_id, &response,
+                                                     /*force_base_compaction=*/true));
+        ASSERT_EQ(1, response.txn_logs_size()) << response.ShortDebugString();
+        ASSERT_EQ(2, response.txn_logs(0).op_parallel_compaction().subtask_compactions_size());
+        ASSERT_OK(_tablet_manager->put_txn_log(response.txn_logs(0)));
+        TxnInfoPB txn_info;
+        txn_info.set_txn_id(txn_id);
+        txn_info.set_txn_type(TXN_NORMAL);
+        txn_info.set_commit_time(1);
+        ASSIGN_OR_ABORT(*published, lake::publish_version(_tablet_manager.get(), lake::PublishTabletInfo(tablet->id()),
+                                                          tablet->version(), tablet->version() + 1,
+                                                          std::span<const TxnInfoPB>(&txn_info, 1), false));
+        EXPECT_FALSE(lake::tablet_reshard_helper::has_shared_files(**published));
+    }
+
+    // Adds c2 INT DEFAULT 5 as a fast schema change does: the rowsets written so far keep the old schema.
+    static void add_column(TabletMetadataPB* metadata) {
+        auto* schemas = metadata->mutable_historical_schemas();
+        (*schemas)[metadata->schema().id()].CopyFrom(metadata->schema());
+        for (const auto& rowset : metadata->rowsets()) {
+            (*metadata->mutable_rowset_to_schema())[rowset.id()] = metadata->schema().id();
+        }
+        auto* schema = metadata->mutable_schema();
+        schema->set_id(next_id());
+        schema->set_schema_version(schema->schema_version() + 1);
+        const auto c1 = schema->column(1);
+        auto* added = schema->add_column();
+        added->CopyFrom(c1);
+        added->set_unique_id(1003);
+        added->set_name("c2");
+        added->set_default_value("5");
+        (*schemas)[schema->id()].CopyFrom(*schema);
+    }
+
+    // Splits `source` at `boundaries`, compacts every child, checks that none shares a file any more and that the rows
+    // did not change, merges the children and checks the rows again.
+    void check_split_compact_merge(const TabletMetadataPtr& source, const std::vector<int>& boundaries) {
+        ASSIGN_OR_ABORT(auto expected, read_rows(source));
+        std::vector<TabletMetadataPtr> compacted;
+        Rows rows;
+        for (const auto& child : split_fixed_point_source(source, boundaries)) {
+            ASSERT_TRUE(lake::tablet_reshard_helper::has_shared_files(*child));
+            ASSIGN_OR_ABORT(auto rows_before, read_rows(child));
+            ASSIGN_OR_ABORT(auto after, compact(child));
+            EXPECT_FALSE(lake::tablet_reshard_helper::has_shared_files(*after));
+            // The next COMPACT of the tablet is an ordinary manual compaction again.
+            ASSIGN_OR_ABORT(auto unshares_again, lake::CompactionPolicy::runs_as_unshare(*after, true, true));
+            EXPECT_FALSE(unshares_again);
+            ASSIGN_OR_ABORT(auto rows_after, read_rows(after));
+            EXPECT_EQ(rows_before, rows_after);
+            rows.insert(rows.end(), rows_after.begin(), rows_after.end());
+            compacted.push_back(after);
+        }
+        std::sort(rows.begin(), rows.end());
+        EXPECT_EQ(expected, rows);
+        const int64_t version = compacted[0]->version();
+        const int64_t merged_id = next_id();
+        std::unordered_map<int64_t, TabletMetadataPtr> published;
+        ASSERT_OK(publish_resharding_merge(compacted, merged_id, version, version + 1, next_id(), published));
+        ASSIGN_OR_ABORT(auto merged_rows, read_rows(published.at(merged_id)));
+        EXPECT_EQ(expected, merged_rows);
+    }
+
+    static Rows keys(int begin, int end, int factor) {
+        Rows rows;
+        for (int key = begin; key < end; ++key) rows.push_back({key, key * factor});
+        return rows;
+    }
+};
+
+// A split child that gets no write holds one non-overlapped rowset, which an ordinary compaction never picks however it
+// is asked for. ALTER TABLE ... COMPACT makes the child own its file, and the children can then be merged.
+TEST_F(LakeNonPrimaryKeyUnshareTest, test_compact_unshares_a_child_without_new_writes) {
+    for (auto keys_type : {DUP_KEYS, AGG_KEYS, UNIQUE_KEYS}) {
+        SCOPED_TRACE(KeysType_Name(keys_type));
+        auto source = new_tablet(keys_type);
+        add_data(source.get(), keys(0, 100, 10));
+        auto child = split_fixed_point_source(source, 2)[0];
+        ASSERT_OK(put_tablet_metadata(child));
+        ASSIGN_OR_ABORT(auto ordinary, compact_tablet(child->id(), child->version(), /*force_base=*/true));
+        ASSERT_TRUE(lake::tablet_reshard_helper::has_shared_files(*ordinary));
+
+        check_split_compact_merge(source, {0, 50, 100});
+    }
+}
+
+// The rewritten run keeps its place among the rowsets, so the latest value of a key still wins and sums add up. The
+// child has a private rowset between two shared ones, and one after them that the run leaves alone.
+TEST_F(LakeNonPrimaryKeyUnshareTest, test_unshare_keeps_the_rowset_order) {
+    for (const auto& [keys_type, aggregation] : std::vector<std::pair<KeysType, std::string>>{
+                 {DUP_KEYS, "NONE"}, {UNIQUE_KEYS, "REPLACE"}, {AGG_KEYS, "REPLACE"}, {AGG_KEYS, "SUM"}}) {
+        SCOPED_TRACE(KeysType_Name(keys_type) + " " + aggregation);
+        auto source = new_tablet(keys_type, 100, aggregation);
+        add_data(source.get(), keys(0, 100, 1));
+        add_data(source.get(), keys(10, 40, 2));
+        add_data(source.get(), keys(20, 80, 3));
+        add_data(source.get(), keys(30, 45, 4));
+        add_data(source.get(), keys(60, 90, 5));
+        auto child = split_fixed_point_source(source, 2)[0];
+        ASSERT_EQ(4, child->rowsets_size());
+        const auto last_id = child->rowsets(3).id();
+        ASSIGN_OR_ABORT(auto after, compact(child));
+        ASSERT_EQ(2, after->rowsets_size());
+        EXPECT_EQ(last_id, after->rowsets(1).id());
+        check_split_compact_merge(source, {0, 50, 100});
+    }
+}
+
+// Deleted rows stay deleted, and a deleted key written again stays, wherever the DELETE lies among the rowsets.
+TEST_F(LakeNonPrimaryKeyUnshareTest, test_unshare_with_delete_predicates) {
+    for (auto keys_type : {DUP_KEYS, UNIQUE_KEYS}) {
+        SCOPED_TRACE(KeysType_Name(keys_type));
+        auto source = new_tablet(keys_type);
+        add_data(source.get(), keys(1, 5, 1));
+        add_data(source.get(), keys(0, 100, 10));
+        add_delete(source.get(), "c0", 3);
+        add_delete(source.get(), "c0", 70);
+        add_data(source.get(), keys(3, 98, 20));
+        add_delete(source.get(), "c0", 20);
+        add_data(source.get(), {{20, 7}});
+        check_split_compact_merge(source, {0, 50, 100});
+    }
+}
+
+// A DELETE that covers every row of a child leaves the child without rowsets.
+TEST_F(LakeNonPrimaryKeyUnshareTest, test_unshare_of_fully_deleted_rows) {
+    auto source = new_tablet(DUP_KEYS);
+    add_data(source.get(), keys(0, 100, 10));
+    add_delete(source.get(), "c0", 50, "<");
+    auto child = split_fixed_point_source(source, 2)[0];
+    ASSIGN_OR_ABORT(auto after, compact(child));
+    EXPECT_EQ(0, after->rowsets_size());
+    check_split_compact_merge(source, {0, 50, 100});
+}
+
+// X lies in the first two children and Y, which writes a deleted key again, in the last two. The first child must not
+// keep the DELETE behind its rewritten X: the merge would then place it behind the second child's rewritten Y too.
+TEST_F(LakeNonPrimaryKeyUnshareTest, test_merge_after_unshare_keeps_rows_written_after_a_delete) {
+    auto source = new_tablet(DUP_KEYS);
+    add_data(source.get(), keys(10, 60, 1));
+    add_delete(source.get(), "c0", 45);
+    add_data(source.get(), keys(45, 90, 2));
+    ASSIGN_OR_ABORT(auto expected, read_rows(source));
+    std::vector<TabletMetadataPtr> compacted;
+    for (const auto& child : split_fixed_point_source(source, {0, 40, 70, 100})) {
+        ASSIGN_OR_ABORT(auto after, compact(child));
+        // The merge orders rowsets of one version by uid: let the first child's come last.
+        auto ordered = std::make_shared<TabletMetadataPB>(*after);
+        for (auto& rowset : *ordered->mutable_rowsets()) rowset.mutable_uid()->set_hi(100 - compacted.size());
+        compacted.push_back(ordered);
+    }
+    const int64_t version = compacted[0]->version();
+    const int64_t merged_id = next_id();
+    std::unordered_map<int64_t, TabletMetadataPtr> published;
+    ASSERT_OK(publish_resharding_merge(compacted, merged_id, version, version + 1, next_id(), published));
+    ASSIGN_OR_ABORT(auto rows, read_rows(published.at(merged_id)));
+    EXPECT_EQ(expected, rows);
+}
+
+// A tablet that keeps a DELETE behind a compacted rowset merges with one whose compaction applied and dropped the
+// DELETE. What the latter got after the DELETE must stay, whether an ordinary compaction dropped the DELETE or an
+// UNSHARE did, and whichever of the two rewritten rowsets of one version the merge takes first.
+TEST_F(LakeNonPrimaryKeyUnshareTest, test_merge_with_a_delete_that_only_one_source_keeps) {
+    auto add_sized = [&](TabletMetadataPB* metadata, const Rows& rows, int64_t size) {
+        add_data(metadata, rows);
+        metadata->mutable_rowsets(metadata->rowsets_size() - 1)->set_data_size(size);
+    };
+    constexpr int64_t MB = 1 << 20;
+    for (bool unshare : {false, true}) {
+        for (bool keeper_first : {false, true}) {
+            SCOPED_TRACE(fmt::format("unshare {}, keeper first {}", unshare, keeper_first));
+            // Three size levels: an ordinary compaction picks the last one, in front of the DELETE.
+            auto keeper = new_tablet(DUP_KEYS);
+            keeper->mutable_range()->mutable_upper_bound()->CopyFrom(generate_sort_key(50));
+            add_sized(keeper.get(), {{1, 1}}, 3000 * MB);
+            for (int i = 0; i < 6; ++i) add_sized(keeper.get(), {{2, i}}, 100 * MB);
+            for (int i = 0; i < 6; ++i) add_sized(keeper.get(), {{3, i}}, MB);
+            keeper->set_version(19);
+            add_delete(keeper.get(), "c0", 60);
+
+            auto dropper = new_tablet(DUP_KEYS);
+            dropper->mutable_range()->mutable_lower_bound()->CopyFrom(generate_sort_key(50));
+            for (int i = 0; i < 6; ++i) add_sized(dropper.get(), {{60, i}}, MB);
+            dropper->mutable_rowsets(0)->mutable_segment_metas(0)->set_shared(unshare);
+            dropper->set_version(19);
+            add_delete(dropper.get(), "c0", 60);
+            add_sized(dropper.get(), {{60, 777}}, MB);
+            keeper->set_version(dropper->version());
+
+            std::vector<TabletMetadataPtr> compacted;
+            for (const auto& tablet : {keeper, dropper}) {
+                ASSERT_OK(put_tablet_metadata(tablet));
+                ASSIGN_OR_ABORT(auto after, compact_tablet(tablet->id(), tablet->version(), /*force_base=*/false,
+                                                           unshare && tablet == dropper));
+                auto ordered = std::make_shared<TabletMetadataPB>(*after);
+                for (auto& rowset : *ordered->mutable_rowsets()) {
+                    rowset.mutable_uid()->set_hi((tablet == keeper) == keeper_first ? 1 : 2);
+                }
+                compacted.push_back(ordered);
+            }
+            const auto& kept = compacted[0]->rowsets();
+            ASSERT_TRUE(kept[kept.size() - 1].has_delete_predicate());
+            ASSERT_EQ(compacted[0]->version(), kept[kept.size() - 2].version());
+            for (const auto& rowset : compacted[1]->rowsets()) ASSERT_FALSE(rowset.has_delete_predicate());
+
+            const int64_t version = compacted[0]->version();
+            const int64_t merged_id = next_id();
+            std::unordered_map<int64_t, TabletMetadataPtr> published;
+            ASSERT_OK(publish_resharding_merge(compacted, merged_id, version, version + 1, next_id(), published));
+            ASSIGN_OR_ABORT(auto rows, read_rows(published.at(merged_id)));
+            EXPECT_EQ(14, rows.size());
+            EXPECT_EQ((std::vector<int>{60, 777}), rows.back());
+        }
+    }
+}
+
+// ORDER BY may differ from the key columns of a duplicate key table. The range is then on the ORDER BY columns, and the
+// rows must not be filtered as if it were on the key.
+TEST_F(LakeNonPrimaryKeyUnshareTest, test_unshare_with_a_sort_key_other_than_the_key) {
+    const auto old_columns_per_group = config::vertical_compaction_max_columns_per_group;
+    DeferOp restore([&] { config::vertical_compaction_max_columns_per_group = old_columns_per_group; });
+    // Vertical compaction needs a local store path for its row source masks.
+    _tablet_manager = std::make_unique<lake::TabletManager>(_location_provider, _primary_key_manager.get(), 16384,
+                                                            16384, PlatformEnv::GetInstance()->store_path_registry());
+    for (bool vertical : {false, true}) {
+        SCOPED_TRACE(vertical);
+        config::vertical_compaction_max_columns_per_group = vertical ? 1 : 5;
+        auto source = new_tablet(DUP_KEYS, 1000);
+        source->mutable_schema()->add_sort_key_idxes(1);
+        add_data(source.get(), keys(0, 100, 10));
+        add_data(source.get(), keys(20, 80, 10));
+        auto child = split_fixed_point_source(source, std::vector<int>{0, 500, 1000})[1];
+        ASSERT_OK(put_tablet_metadata(child));
+        lake::CompactionTaskContext context(next_id(), child->id(), child->version(), /*force_base=*/true,
+                                            /*skip_write_txnlog=*/true, nullptr, 0, 0, /*is_unshare=*/true);
+        ASSIGN_OR_ABORT(auto task, _tablet_manager->compact(&context));
+        EXPECT_EQ(vertical, dynamic_cast<lake::VerticalCompactionTask*>(task.get()) != nullptr);
+        check_split_compact_merge(source, {0, 500, 1000});
+    }
+}
+
+// A DELETE on a column added after the shared rowset was written: the rewrite must read with a schema that has it.
+TEST_F(LakeNonPrimaryKeyUnshareTest, test_unshare_with_a_delete_on_an_added_column) {
+    auto source = new_tablet(DUP_KEYS);
+    add_data(source.get(), keys(0, 100, 10));
+    add_column(source.get());
+    add_delete(source.get(), "c2", 5);
+    // Each of these lands in one child, so the only shared rowset is the one with the old schema.
+    add_data(source.get(), {{31, 1, 6}});
+    add_data(source.get(), {{71, 1, 5}});
+    ASSIGN_OR_ABORT(auto rows, read_rows(source));
+    ASSERT_EQ((Rows{{31, 1, 6}, {71, 1, 5}}), rows);
+    check_split_compact_merge(source, {0, 50, 100});
+}
+
+// Without a DELETE among its inputs an UNSHARE runs as parallel subtasks, which apply in rowset order.
+TEST_F(LakeNonPrimaryKeyUnshareTest, test_parallel_unshare) {
+    for (auto keys_type : {DUP_KEYS, UNIQUE_KEYS}) {
+        SCOPED_TRACE(KeysType_Name(keys_type));
+        auto source = new_tablet(keys_type);
+        add_data(source.get(), keys(0, 100, 1));
+        add_data(source.get(), keys(10, 90, 2));
+        add_data(source.get(), keys(20, 80, 3));
+        auto child = split_fixed_point_source(source, 2)[0];
+        ASSIGN_OR_ABORT(auto expected, read_rows(child));
+        TabletMetadataPtr published;
+        ASSERT_NO_FATAL_FAILURE(compact_in_parallel(child, &published));
+        ASSIGN_OR_ABORT(auto rows, read_rows(published));
+        EXPECT_EQ(expected, rows);
+    }
+}
+
+// A merge can leave a rowset mapped to an old schema next to one that has no mapping and so uses the current schema.
+// The subtask that rewrites the first must not drop the current schema that the output of the second is mapped to.
+TEST_F(LakeNonPrimaryKeyUnshareTest, test_parallel_unshare_keeps_the_current_schema) {
+    auto source = new_tablet(DUP_KEYS);
+    add_data(source.get(), keys(0, 100, 1));
+    add_column(source.get());
+    add_data(source.get(), {{10, 1, 6}, {90, 1, 6}});
+    source->mutable_rowset_to_schema()->erase(source->rowsets(1).id());
+    source->mutable_rowsets(0)->set_data_size(1 << 20); // big enough to get a subtask of its own
+    auto child = split_fixed_point_source(source, 2)[0];
+    ASSERT_EQ(1, child->rowset_to_schema_size());
+    ASSIGN_OR_ABORT(auto expected, read_rows(child));
+    TabletMetadataPtr published;
+    ASSERT_NO_FATAL_FAILURE(compact_in_parallel(child, &published));
+    ASSERT_EQ(2, published->rowset_to_schema_size());
+    for (const auto& [rowset_id, schema_id] : published->rowset_to_schema()) {
+        ASSERT_EQ(1, published->historical_schemas().count(schema_id)) << rowset_id;
+    }
+    ASSIGN_OR_ABORT(auto rows, read_rows(published));
+    EXPECT_EQ(expected, rows);
 }
 
 } // namespace starrocks

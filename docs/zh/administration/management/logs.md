@@ -313,3 +313,15 @@ enable_query_cost_prediction = false  // 默认禁用
 
 #### 配置
 - `load_error_log_reserve_hours`: 错误日志文件保留时间。默认是48小时，意味着日志文件将在创建48小时后删除。
+
+### `jni.INFO.log`
+
+此日志主要记录 BE/CN 节点通过 JNI 访问外部数据源或执行 Java UDF 时内置 JVM 产生的运行日志，由 `${STARROCKS_HOME}/conf/log4j2.properties` 控制（不受 `be.conf`/`cn.conf` 中 `sys_log_dir` 控制，修改后需重启 BE/CN 生效）。
+
+#### 配置
+
+- `property.log_dir`: `appender.rolling.fileName`、`appender.rolling.filePattern` 与 `appender.rolling.strategy.delete.basePath` 共用的日志目录变量，默认为 `${env:STARROCKS_HOME:-/tmp}/log`。如需调整日志路径，请直接修改此配置，以确保日志写入与清理扫描同一目录。
+- `appender.rolling.fileName`: 当前活跃日志文件路径，默认为 `${log_dir}/jni.INFO.log`。
+- `appender.rolling.filePattern`: 滚动归档日志文件命名模式，默认为 `${log_dir}/jni.INFO.log.%d{yyyyMMdd}`（按天滚动）。
+- `rootLogger`: 根日志级别与 appender，默认为 `INFO, rollingFileAppender`（调整日志级别时需保留 `, rollingFileAppender`）。
+- `appender.rolling.strategy.delete.*`: 日志滚动（rollover）时触发的清理策略（默认开启 `followLinks = true`）。默认配置会在下一次触发滚动时自动删除超过 7 天（`appender.rolling.strategy.delete.ifFileName.ifAny.ifLastModified.age = 7d`）或超出最新 7 份（`appender.rolling.strategy.delete.ifFileName.ifAny.ifAccumulatedFileCount.exceeds = 7`）的 `jni.INFO.log.<yyyyMMdd>` 归档文件。如修改了归档文件名前缀，需同步调整 `appender.rolling.strategy.delete.ifFileName.regex`。

@@ -44,6 +44,9 @@ public class LanceScanNodeTest {
         scan.setupScanRangeLocations();
         Assertions.assertEquals(1, scan.getScanRangeLocations(0).size());
         THdfsScanRange range = scan.getScanRangeLocations(0).get(0).scan_range.hdfs_scan_range;
+        // Old Hive workers must reach table-type validation, not the empty-file shortcut.
+        Assertions.assertEquals(1, range.getFile_length());
+        Assertions.assertEquals(1, range.getLength());
         Assertions.assertFalse(range.isSetDeprecated_use_lance_jni_reader());
         Assertions.assertFalse(range.isSetLance_split_info());
         Assertions.assertEquals("file:///tmp/vectors.lance", range.getFull_path());
@@ -125,6 +128,26 @@ public class LanceScanNodeTest {
         Assertions.assertEquals("vectors", thrift.getTableName());
         Assertions.assertEquals("vectors_db", thrift.getDbName());
         Assertions.assertEquals(table.getTableLocation(), thrift.getLanceTable().getLance_dataset_uri());
+    }
+
+    @Test
+    public void testScanUsesSnapshotStorageConfigurationWithoutLiveCatalogLookup() {
+        var cloud = com.starrocks.credential.CloudConfigurationFactory.buildCloudConfigurationForStorage(java.util.Map.of(
+                "aws.s3.endpoint", "http://endpoint-a:9000", "aws.s3.access_key", "test-access",
+                "aws.s3.secret_key", "test-secret"));
+        LanceTable table = new LanceTable(42, "catalog-that-no-longer-exists", "datasets", "vectors",
+                List.of(), "s3://bucket/vectors.lance", 7, cloud);
+        var expected = table.getCloudConfiguration();
+        // Neither mutation of a returned copy nor replacement/removal of the catalog changes the snapshot.
+        table.getCloudConfiguration().getCloud_properties().put("aws.s3.endpoint", "http://endpoint-b:9000");
+        TupleDescriptor tuple = new DescriptorTable().createTupleDescriptor();
+        tuple.setTable(table);
+        LanceScanNode scan = new LanceScanNode(new PlanNodeId(0), tuple, "LanceScanNode");
+        scan.setScanOptimizeOption(new com.starrocks.sql.optimizer.ScanOptimizeOption());
+        TPlanNode node = scan.treeToThrift().getNodes().get(0);
+        Assertions.assertEquals(expected, node.getHdfs_scan_node().getCloud_configuration());
+        Assertions.assertEquals("http://endpoint-a:9000", expected.getCloud_properties().get("aws.s3.endpoint"));
+        Assertions.assertEquals(7, table.toThrift(List.of()).getLanceTable().getLance_dataset_version());
     }
 
 }

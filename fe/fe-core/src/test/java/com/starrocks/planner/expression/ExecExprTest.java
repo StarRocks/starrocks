@@ -55,6 +55,7 @@ import java.time.LocalDateTime;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -234,6 +235,24 @@ public class ExecExprTest {
     }
 
     @Test
+    public void testExecLiteralDateIsLocaleIndependent() {
+        ExecLiteral date = new ExecLiteral(
+                ConstantOperator.createDate(LocalDateTime.of(2024, 1, 5, 0, 0)), DateType.DATE);
+        ExecLiteral datetime = new ExecLiteral(
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 5, 3, 4, 5)), DateType.DATETIME);
+        Locale previous = Locale.getDefault();
+        try {
+            Locale.setDefault(Locale.forLanguageTag("ar-SA-u-nu-arab"));
+            assertEquals("2024-01-05",
+                    ExecExprSerializer.serialize(date).getNodes().get(0).getDate_literal().getValue());
+            assertEquals("2024-01-05 03:04:05",
+                    ExecExprSerializer.serialize(datetime).getNodes().get(0).getDate_literal().getValue());
+        } finally {
+            Locale.setDefault(previous);
+        }
+    }
+
+    @Test
     public void testExecLiteralIsSelfMonotonic() {
         ExecLiteral literal = makeIntLiteral(10);
         assertTrue(literal.isSelfMonotonic());
@@ -340,6 +359,19 @@ public class ExecExprTest {
         ExecSlotRef nullable = makeSlotRef(1, 0, IntegerType.INT, true);
         ExecCast castNullable = new ExecCast(IntegerType.BIGINT, nullable, false);
         assertTrue(castNullable.isNullable());
+    }
+
+    @Test
+    public void testExecCastChecksDecimalPrecisionOnlyWhenExplicit() {
+        DecimalType decimal52 = new DecimalType(com.starrocks.type.PrimitiveType.DECIMAL32, 5, 2);
+        ExecSlotRef bigint = makeSlotRef(1, 0, IntegerType.BIGINT, true);
+        TExprNode explicit = new TExprNode();
+        new ExecCast(decimal52, bigint, false).toThrift(explicit);
+        assertTrue(explicit.isCast_decimal_check_precision());
+
+        TExprNode implicit = new TExprNode();
+        new ExecCast(decimal52, bigint, true).toThrift(implicit);
+        assertFalse(implicit.isSetCast_decimal_check_precision());
     }
 
     @Test

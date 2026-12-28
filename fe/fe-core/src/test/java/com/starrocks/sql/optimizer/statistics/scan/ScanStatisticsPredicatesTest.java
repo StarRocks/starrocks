@@ -119,6 +119,8 @@ public class ScanStatisticsPredicatesTest {
                 Types.NestedField.optional(3, "id", Types.IntegerType.get())));
         IcebergTable iceberg = Mockito.mock(IcebergTable.class);
         Mockito.when(iceberg.getNativeTable()).thenReturn(icebergNative);
+        Mockito.when(iceberg.reportsCountedConjuncts()).thenCallRealMethod();
+        Mockito.when(iceberg.statisticsPreimages()).thenCallRealMethod();
 
         Metadata deltaMetadata = Mockito.mock(Metadata.class);
         Mockito.when(deltaMetadata.getSchema()).thenReturn(new StructType()
@@ -127,6 +129,8 @@ public class ScanStatisticsPredicatesTest {
                 .add("id", io.delta.kernel.types.IntegerType.INTEGER));
         DeltaLakeTable delta = Mockito.mock(DeltaLakeTable.class);
         Mockito.when(delta.getDeltaMetadata()).thenReturn(deltaMetadata);
+        Mockito.when(delta.reportsCountedConjuncts()).thenCallRealMethod();
+        Mockito.when(delta.statisticsPreimages()).thenCallRealMethod();
         return List.of(iceberg, delta, paimonTable());
     }
 

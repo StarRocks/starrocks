@@ -43,6 +43,8 @@ import com.starrocks.sql.ast.DropStatsStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.sql.ast.expression.SubfieldExpr;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
@@ -54,6 +56,8 @@ import com.starrocks.statistic.StatsConstants;
 import com.starrocks.statistic.columns.ColumnUsage;
 import com.starrocks.statistic.columns.ExternalColumnUsage;
 import com.starrocks.statistic.columns.PredicateColumnsMgr;
+import com.starrocks.type.Type;
+import com.starrocks.type.VarcharType;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.collections4.ListUtils;
 import org.apache.commons.lang3.NotImplementedException;
@@ -74,6 +78,47 @@ import static com.starrocks.connector.PartitionUtil.createPartitionKey;
 import static com.starrocks.connector.PartitionUtil.toPartitionValues;
 
 public class AnalyzeStmtAnalyzer {
+    // ANALYZE ... PREDICATE COLUMNS collects at most this many STRUCT subfield paths of an external table
+    static final int MAX_PREDICATE_SUBFIELD_PATHS = 16;
+
+    // A recorded predicate column that is a STRUCT subfield path (s.a) of a table column ending at a field whose type
+    // can have statistics.
+    // The statistics name (v.a.b) of a path of a VARIANT column of an external table, typed VARCHAR as it is
+    // collected, or null when the column is not one. A VARIANT path is not a STRUCT subfield, so the expression
+    // analyzer cannot resolve it.
+    static String variantPathColumnName(Table table, Expr column) {
+        if (table.isNativeTableOrMaterializedView() || !(column instanceof SubfieldExpr subfield)
+                || !(subfield.getChild(0) instanceof SlotRef slot)) {
+            return null;
+        }
+        Column base = table.getColumn(slot.getColumnName());
+        if (base == null || !base.getType().isVariantType()) {
+            return null;
+        }
+        String name = base.getName() + "." + String.join(".", subfield.getFieldNames());
+        if (!Config.enable_external_variant_path_statistics) {
+            throw new SemanticException("Statistics of the VARIANT path '%s' are disabled: set the FE config " +
+                    "enable_external_variant_path_statistics to true to collect them", name);
+        }
+        if (StatisticUtils.variantPathBase(table, name) == null) {
+            throw new SemanticException("Unsupported VARIANT path '%s': a segment may only use letters, digits, " +
+                    "'_' and '-'", name);
+        }
+        column.setType(VarcharType.VARCHAR);
+        return name;
+    }
+
+    static boolean isCollectibleSubfieldPath(Table table, String name) {
+        if (!name.contains(".")) {
+            return false;
+        }
+        if (!Config.enable_external_variant_path_statistics && StatisticUtils.variantPathBase(table, name) != null) {
+            return false;
+        }
+        Type type = StatisticUtils.resolveQueryStatisticsColumnType(table, name);
+        return type != null && type.canStatistic();
+    }
+
     public static void analyze(StatementBase statement, ConnectContext session) {
         new AnalyzeStatementAnalyzerVisitor().analyze(statement, session);
     }
@@ -140,14 +185,10 @@ public class AnalyzeStmtAnalyzer {
         if (analyzeTable.isNativeTableOrMaterializedView()) {
             OlapTable analyzedOlapTable = (OlapTable) analyzeTable;
             totalRows = analyzedOlapTable.getRowCount();
-        } else if (analyzeTable.isIcebergTable()) {
-            // The snapshot summary's record count instead of listing every partition, and no more than the
-            // rows cap lets the collection read.
-            totalRows = icebergHistogramInputRows(analyzeTable, properties);
-        } else if (analyzeTable.isDeltalakeTable()) {
-            // Delta has no snapshot summary row count; leave totalRows 0 so the configured (or
-            // user-supplied) sample ratio is kept instead of listing the whole transaction log here.
-            totalRows = 0;
+        } else if (analyzeTable.metadataRowCountForSampling().isPresent()) {
+            // The row count the table's metadata gives (0 when it cannot tell, which keeps the configured or
+            // user-supplied ratio), no more than the rows cap lets the collection read.
+            totalRows = cappedByScanRowsCap(analyzeTable.metadataRowCountForSampling().getAsDouble(), properties);
         } else {
             List<String> partitionNames = GlobalStateMgr.getCurrentState().getMetadataMgr()
                     .listPartitionNames(tableName.getCatalog(), tableName.getDb(),
@@ -168,7 +209,9 @@ public class AnalyzeStmtAnalyzer {
             Statistics tableStats = session.getGlobalStateMgr().getMetadataMgr().
                     getTableStatistics(OptimizerFactory.initContext(session, new ColumnRefFactory()),
                             tableName.getCatalog(), analyzeTable, Maps.newHashMap(), keys, null);
-            totalRows = tableStats.getOutputRowCount();
+            // The rows cap already limits what the collection reads: a ratio sized on the whole table would shrink the
+            // sample a second time.
+            totalRows = cappedByScanRowsCap(tableStats.getOutputRowCount(), properties);
         }
         double sampleRows = totalRows *
                 Double.parseDouble(properties.get(StatsConstants.HISTOGRAM_SAMPLE_RATIO));
@@ -189,21 +232,14 @@ public class AnalyzeStmtAnalyzer {
         }
     }
 
-    private static double icebergHistogramInputRows(Table table, Map<String, String> properties) {
-        double rows;
-        try {
-            rows = Double.parseDouble(table.getStatsCollectMetadata().getOrDefault("total_rows", "0"));
-        } catch (NumberFormatException e) {
-            rows = 0;
-        }
+    private static double cappedByScanRowsCap(double rows, Map<String, String> properties) {
         long rowsCap = ExternalFullStatisticsCollectJob.resolveScanCap(properties,
                 StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP, Config.connector_table_analyze_scan_rows_cap, -1);
         return rowsCap > 0 ? Math.min(rows, rowsCap) : rows;
     }
 
     public static boolean isSupportedHistogramAnalyzeTableType(Table table) {
-        return table.isNativeTableOrMaterializedView() || table.isHiveTable() || table.isIcebergTable()
-                || table.isDeltalakeTable();
+        return table.isNativeTableOrMaterializedView() || table.supportsHistogramStatistics();
     }
 
     static class AnalyzeStatementAnalyzerVisitor implements AstVisitorExtendInterface<Void, ConnectContext> {
@@ -250,11 +286,14 @@ public class AnalyzeStmtAnalyzer {
                 // The actual column name, avoiding case sensitivity issues
                 List<String> realColumnNames = Lists.newArrayList();
                 for (Expr column : columns) {
-                    ExpressionAnalyzer.analyzeExpression(column, new AnalyzeState(), new Scope(RelationId.anonymous(),
-                            new RelationFields(analyzeTable.getBaseSchema().stream().map(col -> new Field(col.getName(),
-                                            col.getType(), tableName, null))
-                                    .collect(Collectors.toList()))), session);
-                    String colName = StatisticUtils.getColumnName(analyzeTable, column);
+                    String colName = variantPathColumnName(analyzeTable, column);
+                    if (colName == null) {
+                        ExpressionAnalyzer.analyzeExpression(column, new AnalyzeState(), new Scope(
+                                RelationId.anonymous(), new RelationFields(analyzeTable.getBaseSchema().stream()
+                                        .map(col -> new Field(col.getName(), col.getType(), tableName, null))
+                                        .collect(Collectors.toList()))), session);
+                        colName = StatisticUtils.getColumnName(analyzeTable, column);
+                    }
                     if (!mentionedColumns.add(colName)) {
                         throw new SemanticException("Column '%s' specified twice", colName);
                     }
@@ -307,13 +346,21 @@ public class AnalyzeStmtAnalyzer {
                         }
                     }
                 } else {
+                    List<String> subfieldPaths = Lists.newArrayList();
                     for (ExternalColumnUsage col : ListUtils.emptyIfNull(
                             PredicateColumnsMgr.getInstance().queryExternalPredicateColumns(analyzeTable))) {
                         Column realColumn = analyzeTable.getColumn(col.getColumnName());
-                        if (realColumn != null && collectibleColumns.contains(realColumn.getName())) {
-                            targetColumns.add(realColumn.getName());
+                        if (realColumn != null) {
+                            if (collectibleColumns.contains(realColumn.getName())) {
+                                targetColumns.add(realColumn.getName());
+                            }
+                        } else if (Config.enable_external_subfield_statistics_auto_collection
+                                && isCollectibleSubfieldPath(analyzeTable, col.getColumnName())) {
+                            subfieldPaths.add(col.getColumnName());
                         }
                     }
+                    // the STRUCT subfield paths the queries filter on (s.a), at most a few per table
+                    subfieldPaths.stream().sorted().limit(MAX_PREDICATE_SUBFIELD_PATHS).forEach(targetColumns::add);
                     if (targetColumns.isEmpty()) {
                         throw new SemanticException("No predicate columns found for external table '%s'",
                                 analyzeTable.getName());
@@ -536,10 +583,7 @@ public class AnalyzeStmtAnalyzer {
                     throw new SemanticException("Can't create histogram statistics on table type is %s",
                             analyzeTable.getType().name());
                 }
-                // A scheduled external job runs every non-FULL type as a SAMPLE column statistics job: an Iceberg
-                // or Delta Lake histogram is collected by a manual ANALYZE only.
-                if (statement instanceof CreateAnalyzeJobStmt
-                        && (analyzeTable.isIcebergTable() || analyzeTable.isDeltalakeTable())) {
+                if (statement instanceof CreateAnalyzeJobStmt && !analyzeTable.supportsScheduledHistogramJob()) {
                     throw new SemanticException("Can't create a scheduled histogram job on table type is %s, " +
                             "use ANALYZE TABLE ... UPDATE HISTOGRAM", analyzeTable.getType().name());
                 }

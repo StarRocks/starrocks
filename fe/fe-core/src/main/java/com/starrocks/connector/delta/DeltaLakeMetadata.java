@@ -40,8 +40,8 @@ import com.starrocks.connector.ScanBudgetSampler;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.IdentityPartitionCount;
+import com.starrocks.connector.statistics.IdentityPartitionSource;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
-import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
@@ -168,14 +168,13 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                                          List<PartitionKey> partitionKeys, ScalarOperator predicate, long limit,
                                          TvrVersionRange versionRange) {
         // The file-level statistics of a Delta scan are a ScanStatsPlan (planFileStatistics); without them the scan
-        // has no estimate from table metadata.
-        return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+        // has no estimate from table metadata, and the scan statistics policy gives it the default statistics.
+        return null;
     }
 
     @Override
     public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
-        if (!properties.enableGetTableStatsFromExternalMetadata()
-                || !(request.table() instanceof DeltaLakeTable table)) {
+        if (!(request.table() instanceof DeltaLakeTable table)) {
             return null;
         }
         SnapshotImpl snapshot = (SnapshotImpl) table.getDeltaSnapshot();
@@ -253,23 +252,14 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
             if (tableKey == null) {
                 return null;
             }
-            ConnectorMetadataSummaryStore store = ConnectorMetadataSummaryStore.get();
-            // the summary of the version, else the kept one of an earlier version not too far behind (the commits
-            // between are not read on the planning thread)
-            ConnectorMetadataSummaryStore.Lookup found = IdentityPartitionCount.lookup(request, store, tableKey,
-                    version, SummaryLineage.versionsBehind());
-            if (found == null || found.stale()) {
-                String notQueued = store.request(tableKey, version,
-                        "Delta Lake table " + table.getCatalogDBName() + "." + table.getCatalogTableName()
-                                + " version " + version,
-                        previous -> previous != null && previous.version() > version ? null
-                                : buildPartitionSummary(table, version));
-                Tracers.record(EXTERNAL, trace + ".summary", notQueued == null ? "requested"
-                        : "not requested: " + notQueued);
-            }
-            return found == null ? null
-                    : IdentityPartitionCount.count(request, found, Config.delta_lake_scan_stats_planning_budget_ms,
-                            trace);
+            // the commits between a kept summary's version and the one scanned are not read on the planning thread
+            IdentityPartitionSource source = new IdentityPartitionSource(tableKey, version,
+                    SummaryLineage.versionsBehind(), "Delta Lake table " + table.getCatalogDBName() + "."
+                    + table.getCatalogTableName() + " version " + version, null,
+                    () -> previous -> previous != null && previous.version() > version ? null
+                            : buildPartitionSummary(table, version));
+            return IdentityPartitionCount.countOrRequest(request, source,
+                    Config.delta_lake_scan_stats_planning_budget_ms, trace);
         } catch (RuntimeException e) {
             LOG.warn("Failed to count Delta Lake rows from table metadata; using the other statistics sources", e);
             return null;
@@ -283,7 +273,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
 
     // The key of a table's partition summary in the store: its identity, location and the id in its Delta log, so a
     // table created again at the same location does not take the summary of the one before; null without that id.
-    static String partitionSummaryKey(DeltaLakeTable table) {
+    public static String partitionSummaryKey(DeltaLakeTable table) {
         String deltaId = table.getDeltaMetadata() == null ? null : table.getDeltaMetadata().getId();
         return deltaId == null ? null : "delta:" + table.getUUID() + "|" + table.getTableLocation() + "|" + deltaId;
     }
@@ -305,6 +295,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         }
         IdentityPartitionSummary.Builder builder =
                 new IdentityPartitionSummary.Builder(version, partitionColumns, () -> Thread.interrupted());
+        // the add files read: the log does not count them before it is replayed, so they are bounded as they come
+        long filesRead = 0;
         try (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> files =
                 ((DeltaLakeEngine) table.getDeltaEngine()).withFileSystemAccess(
                         scanFiles(table, null, false, ScanStatsDeadline.NONE))) {
@@ -312,6 +304,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new IllegalStateException("cancelled");
                 }
+                ConnectorMetadataSummaryStore.checkFilesToRead(++filesRead);
                 FileScanTask task = files.next().first;
                 ConstantOperator[] values = new ConstantOperator[types.length];
                 for (int i = 0; i < types.length; i++) {
@@ -610,6 +603,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         // Evaluate the cast-on-string-partition residual StarRocks-side: keep a file unless its partition value
         // provably cannot satisfy the residual (partitionMayMatch drops only on a definitive false), consistent
         // with the backend filter and never dropping a possibly-matching file.
+        PartitionCastPredicatePruner.ResidualMatcher matcher =
+                new PartitionCastPredicatePruner.ResidualMatcher(residual.residual);
         return engine.withFileSystemAccess(new CloseableIterator<>() {
             Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> nextMatch = null;
             boolean finished = false;
@@ -638,8 +633,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                 // the base iterator checks the deadline before each candidate it reads
                 while (baseIterator.hasNext()) {
                     Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> candidate = baseIterator.next();
-                    if (PartitionCastPredicatePruner.partitionMayMatch(
-                            residual.residual, candidate.first.getPartitionValues())) {
+                    if (matcher.mayMatch(candidate.first.getPartitionValues())) {
                         nextMatch = candidate;
                         return;
                     }

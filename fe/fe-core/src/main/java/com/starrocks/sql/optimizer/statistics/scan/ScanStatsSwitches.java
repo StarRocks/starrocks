@@ -30,7 +30,7 @@ import com.starrocks.sql.optimizer.OptimizerContext;
  * @param limited            the scan has a limit: reading file-level metadata is not worth it
  * <p>
  * The planning budget of the file-level source is not a switch here: it is read when the collection starts
- * ({@link #configuredFileSourceBudgetMs()}), after the policy has looked up the ANALYZE statistics.
+ * ({@link ScanStatsSources#fileSourceBudgetMs}), after the policy has looked up the ANALYZE statistics.
  */
 public record ScanStatsSwitches(boolean incrementalRead,
                                 boolean metadataBlocked,
@@ -57,30 +57,9 @@ public record ScanStatsSwitches(boolean incrementalRead,
                 && session.getSourceTablesCount() == 1;
     }
 
-    /**
-     * {@code external_scan_stats_planning_budget_ms}, the planning budget of a file-level metadata source in
-     * milliseconds: 0 turns the source off, a negative value sets no limit.
-     */
-    public static long configuredFileSourceBudgetMs() {
-        return Config.external_scan_stats_planning_budget_ms;
-    }
-
-    /**
-     * {@code iceberg_scan_stats_planning_budget_ms}, the planning budget of the Iceberg metadata count.
-     * The legacy {@code external_scan_stats_planning_budget_ms} still applies while the Iceberg one is at its default,
-     * so a configuration that sets only the old name keeps its meaning.
-     */
+    /** {@code iceberg_scan_stats_planning_budget_ms}, the planning budget of the Iceberg metadata count. */
     public static long configuredIcebergPlanningBudgetMs() {
-        long iceberg = Config.iceberg_scan_stats_planning_budget_ms;
-        return iceberg != Config.DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS ? iceberg
-                : Config.external_scan_stats_planning_budget_ms;
-    }
-
-    /** {@code enable_iceberg_metadata_count}: an Iceberg scan counts its rows from table-level metadata only. */
-    static boolean metadataCountEnabled(ScanStatsRequest request) {
-        OptimizerContext session = request.session();
-        SessionVariable variables = session == null ? null : session.getSessionVariable();
-        return variables != null && variables.enableIcebergMetadataCount();
+        return Config.iceberg_scan_stats_planning_budget_ms;
     }
 
     /** Whether the file-level metadata source must not run for this scan, whatever its budget. */

@@ -56,6 +56,7 @@ RETURNS return_type
 | symbol        | Yes          | UDF が属する Python プロジェクトのクラス名。このパラメータの値は `<package_name>.<class_name>` 形式です。 |
 | input         | No           | 入力の種類。有効な値: `scalar` (デフォルト) および `arrow` (ベクトル化された入力)。     |
 | file          | No           | UDF のコードを含む Python パッケージファイルをダウンロードできる HTTP URL。このパラメータの値は `http://<http_server_ip>:<http_server_port>/<python_package_name>` 形式です。パッケージ名には `.py.zip` サフィックスが必要です。デフォルト値: `inline`、インライン UDF を作成することを示します。 |
+| strict        | No           | `true` に設定すると、いずれかの引数が NULL の行は関数を呼び出さずに NULL を返します。そのため、関数が NULL を受け取ることはありません (SQL 標準の `RETURNS NULL ON NULL INPUT`)。デフォルト: `false`。すべての行で関数を呼び出し、NULL 引数もそのまま渡します。`true` はスカラー UDF でのみ使用できます。 |
 
 ### Python を使用してインラインスカラー入力 UDF を作成する
 

@@ -3152,6 +3152,11 @@ public class PlanFragmentBuilder {
             }
             aggregationNode.setLocalLimit(node.getLocalLimit());
             aggregationNode.setStreamingPreaggregationMode(node.getNeededPreaggregationMode());
+            // A per-pipeline TopN without merge above the TopN local agg needs each group key once, so its forced
+            // pre-aggregation must keep the whole hash table. Every other forced pre-aggregation is merged by the
+            // parent aggregation and may be bounded in memory, unless the session turns the bound off.
+            aggregationNode.setBoundForcePreaggregation(!node.isTopNLocalAgg()
+                    && context.getConnectContext().getSessionVariable().isEnableBoundedForcePreaggregation());
             aggregationNode.setHasNullableGenerateChild();
             aggregationNode.computeStatistics(optExpr.getStatistics());
             aggregationNode.setGroupByMinMaxStats(node.getGroupByMinMaxStatistic());
@@ -3997,11 +4002,11 @@ public class PlanFragmentBuilder {
                     call.setMergeAggFn();
                 }
 
-                // Only boolean/numeric/string type can be optimized via array_agg_distinct
-                if (call.isDistinct() && call.getFunctionName().equals(FunctionSet.ARRAY_AGG) &&
-                        call.getFnParams().exprs().size() == 1 && (
+                boolean distinctArrayAgg = call.isDistinct() && call.getFunctionName().equals(FunctionSet.ARRAY_AGG);
+                // Only boolean/numeric/string/date type can be optimized via array_agg_distinct
+                if (distinctArrayAgg && call.getFnParams().exprs().size() == 1 && (
                         call.getFn().getArgs()[0].isNumericType() || call.getFn().getArgs()[0].isStringType() ||
-                                call.getFn().getArgs()[0].isBoolean())) {
+                                call.getFn().getArgs()[0].isBoolean() || call.getFn().getArgs()[0].isDateType())) {
                     FunctionCallExpr newCall = new FunctionCallExpr(FunctionSet.ARRAY_AGG_DISTINCT, call.getParams());
                     AggregateFunction fn =
                             (AggregateFunction) ExprUtils.getBuiltinFunction(FunctionSet.ARRAY_AGG_DISTINCT,
@@ -4012,6 +4017,12 @@ public class PlanFragmentBuilder {
                     newCall.getParams().setIsDistinct(false);
                     newCall.setType(call.getType());
                     analyticFunction = newCall;
+                } else if (distinctArrayAgg) {
+                    // The generic array_agg window function removes duplicates only when the function is marked
+                    // distinct, which the analyzer does only with an ORDER BY
+                    AggregateFunction fn = (AggregateFunction) call.getFn().copy();
+                    fn.setIsDistinct(true);
+                    call.setFn(fn);
                 }
 
                 analyticFnCalls.add(analyticFunction);

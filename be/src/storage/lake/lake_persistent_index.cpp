@@ -1420,6 +1420,7 @@ struct RebuildScanContext {
     bool need_encode; // build a per-row pk-encoder column (multi-column PK or V2 encoding)
     size_t key_size;  // fixed encoded key size, used by the non-binary key path
     uint64_t rebuild_rss_rowid_point;
+    const SstSeekRange* tablet_range; // null when the tablet owns every key
 };
 
 // Merge the IO fields the rebuild traces from one segment's stats into the aggregate (the only fields
@@ -1642,6 +1643,24 @@ Status scan_one_rebuild_unit(const RebuildScanUnit& unit, const RebuildScanConte
                 fkeys += ctx.key_size;
             }
         }
+        // Keep only the rows this tablet owns. A segment shared by a split also holds the siblings' rows. The
+        // iterator skips them only when the sort key is the primary key, and publish neither indexes them nor
+        // deletes their old versions, so indexing them here meets the same key twice.
+        if (ctx.tablet_range != nullptr) {
+            size_t num_owned = 0;
+            for (size_t k = 0; k < batch.keys.size(); ++k) {
+                if (ctx.tablet_range->contains(batch.keys[k])) {
+                    batch.keys[num_owned] = batch.keys[k];
+                    batch.values[num_owned] = batch.values[k];
+                    ++num_owned;
+                }
+            }
+            if (num_owned == 0) {
+                continue;
+            }
+            batch.keys.resize(num_owned);
+            batch.values.resize(num_owned);
+        }
         if (ctx.need_encode) {
             batch.encoded_keys = std::move(encoded_keys);
         } else {
@@ -1699,7 +1718,8 @@ Status LakePersistentIndex::load_from_lake_tablet(TabletManager* tablet_mgr, con
                                  .pk_encoding_type = pk_encoding_type,
                                  .need_encode = need_encode,
                                  .key_size = static_cast<size_t>(_key_size),
-                                 .rebuild_rss_rowid_point = rebuild_rss_rowid_point};
+                                 .rebuild_rss_rowid_point = rebuild_rss_rowid_point,
+                                 .tablet_range = tablet_range};
 
     // Count the rebuild scan units (one per eligible (rowset, segment)) from metadata, so we can pick
     // the path WITHOUT building any iterators -- the serial fallback must not materialize them all.

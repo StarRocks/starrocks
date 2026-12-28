@@ -307,6 +307,11 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
         if (_parent->_enable_tablet_write_log) {
             request.mutable_lake_tablet_params()->set_enable_tablet_write_log(true);
         }
+        if (_parent->_adaptive_load_spill_merge.has_value()) {
+            auto* adaptive_merge = request.mutable_lake_tablet_params()->mutable_adaptive_load_spill_merge();
+            adaptive_merge->set_min_bytes(_parent->_adaptive_load_spill_merge->min_bytes);
+            adaptive_merge->set_tasks(_parent->_adaptive_load_spill_merge->tasks);
+        }
     }
     request.set_is_replicated_storage(_parent->_enable_replicated_storage);
     request.set_node_id(_node_id);

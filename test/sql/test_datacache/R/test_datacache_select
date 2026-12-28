@@ -1,12 +1,14 @@
 -- name: test_datacache_select
-create external catalog hive_datacache_test_${uuid0} PROPERTIES ("type"="hive", "hive.metastore.uris"="${hive_metastore_uris}");
+function: create_catalog("hive_datacache_test_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog hive_datacache_test_${uuid0};
 -- result:
 -- !result
-create database cache_select_db_${uuid0};
+function: create_hive_database("cache_select_db_${uuid0}")
 -- result:
+None
 -- !result
 use cache_select_db_${uuid0};
 -- result:
@@ -78,31 +80,13 @@ function: assert_cache_select_is_success("cache select c2 from t1_textfile;")
 -- result:
 None
 -- !result
-drop table t1 force;
--- result:
--- !result
-drop table t1_orc force;
--- result:
--- !result
-drop table t1_textfile force;
--- result:
--- !result
-drop database cache_select_db_${uuid0};
--- result:
--- !result
-set catalog default_catalog;
--- result:
--- !result
-drop catalog hive_datacache_test_${uuid0};
--- result:
--- !result
 CLEANUP {
 drop task if exists cache_select;
 drop task if exists cache_select_where;
+set catalog default_catalog;
 drop table if exists hive_datacache_test_${uuid0}.cache_select_db_${uuid0}.t1 force;
 drop table if exists hive_datacache_test_${uuid0}.cache_select_db_${uuid0}.t1_orc force;
 drop table if exists hive_datacache_test_${uuid0}.cache_select_db_${uuid0}.t1_textfile force;
-drop database if exists hive_datacache_test_${uuid0}.cache_select_db_${uuid0};
-set catalog default_catalog;
+drop database if exists hive_datacache_test_${uuid0}.cache_select_db_${uuid0} force;
 drop catalog if exists hive_datacache_test_${uuid0};
 } END CLEANUP

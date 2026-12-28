@@ -404,6 +404,18 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Description: In shared-data mode, counts missing-file fallbacks during Index Delta Group (IDG) `.idx` initialization and the first missing lazy page read per bitmap-index iterator. Lazy bloom-filter page failures are excluded. Reopening the same missing file can increment the counter again; this is not a distinct-file count. An increase indicates reduced index pruning, for example after vacuum races with a query or after a downgrade and re-upgrade.
 - Introduced in: v4.2.1
 
+## `lake_metadata_cache_hit_minute`
+
+- Unit: Count
+- Type: Gauge
+- Description: Number of tablet metadata cache lookups that find the requested tablet metadata in the last 60 seconds on shared-data clusters. Lookups that only check whether a tablet metadata version already exists, such as the check a publish makes before it builds a new version, are not counted. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+
+## `lake_metadata_cache_miss_minute`
+
+- Unit: Count
+- Type: Gauge
+- Description: Number of tablet metadata cache lookups that do not find the requested tablet metadata in the last 60 seconds on shared-data clusters. The same lookups are excluded as in `lake_metadata_cache_hit_minute`. A miss rate that stays high under a steady workload indicates that the cache may be too small (see the BE configuration item `lake_tablet_metadata_cache_limit_percent`). Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+
 ## `lake_pk_index_cache_delvec_bytes`
 
 - Unit: Bytes
@@ -822,10 +834,45 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 - Description: Capacity of the storage page cache.
 
+## `page_cache_data_bytes`
+
+- Unit: Bytes
+- Description: Memory used by column data pages in the storage page cache, including Parquet data pages.
+
+## `page_cache_data_hit_count`
+
+- Unit: Count
+- Description: Number of column data page reads served by the storage page cache.
+
+## `page_cache_data_lookup_count`
+
+- Unit: Count
+- Description: Number of column data page reads that looked up the storage page cache.
+
+## `page_cache_evict_unused_count`
+
+- Unit: Count
+- Description: Number of entries evicted from the storage page cache without a single hit since they were inserted. A high share of `page_cache_insert_count` means that most of what is cached is never reused.
+
 ## `page_cache_hit_count`
 
 - Unit: Count
 - Description: Total number of hits in the storage page cache.
+
+## `page_cache_index_bytes`
+
+- Unit: Bytes
+- Description: Memory used by index and dictionary pages in the storage page cache. Parquet footers are not included.
+
+## `page_cache_index_hit_count`
+
+- Unit: Count
+- Description: Number of index and dictionary page reads served by the storage page cache.
+
+## `page_cache_index_lookup_count`
+
+- Unit: Count
+- Description: Number of index and dictionary page reads that looked up the storage page cache.
 
 ## `page_cache_insert_count`
 

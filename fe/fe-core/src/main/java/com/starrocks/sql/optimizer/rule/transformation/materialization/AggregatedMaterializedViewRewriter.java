@@ -977,8 +977,10 @@ public final class AggregatedMaterializedViewRewriter extends MaterializedViewRe
                 addIntoProjection(newProjection, outerProject, copyProject);
                 newAggregations.put(innerAgg, realAggregate);
 
-                // replace original projection
-                aggColRefToAggMap.put(origColRef, copyProject);
+                // replace original projection, e.g. count(distinct x) => coalesce(array_length(...), 0) without
+                // group-by keys. The partial aggregate of agg push down keeps its result as is, like below.
+                aggColRefToAggMap.put(origColRef, genRollupProject(aggCall, copyProject,
+                        hasGroupByKeys || mvRewriteContext.isInAggregatePushDown()));
             } else {
                 ColumnRefOperator newAggColRef = context.getQueryRefFactory().create(
                         origColRef, newAggregate.getType(), newAggregate.isNullable());

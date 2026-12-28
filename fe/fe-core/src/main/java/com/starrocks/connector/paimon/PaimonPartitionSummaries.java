@@ -18,11 +18,15 @@ import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.PartitionEntry;
+import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 
@@ -46,8 +50,15 @@ final class PaimonPartitionSummaries {
 
     /** Builds the summary of {@code snapshotId} from {@code pinned}, the table with that snapshot pinned. */
     static ConnectorMetadataSummaryStore.Builder builder(FileStoreTable pinned, long snapshotId) {
-        // a summary of a later snapshot, built meanwhile, is kept
-        return previous -> previous != null && previous.version() > snapshotId ? null : build(pinned, snapshotId);
+        return previous -> previous != null && previous.version() > snapshotId
+                && !rolledBackBefore(pinned, previous.version()) ? null : build(pinned, snapshotId);
+    }
+
+    // A summary of a later snapshot, built meanwhile, is kept, unless the table was rolled back to before it: that
+    // snapshot is gone, and its id is given again to another one.
+    private static boolean rolledBackBefore(FileStoreTable pinned, long snapshotId) {
+        Long latest = pinned.snapshotManager().latestSnapshotId();
+        return latest != null && latest < snapshotId;
     }
 
     static IdentityPartitionSummary build(FileStoreTable pinned, long snapshotId) {
@@ -59,6 +70,7 @@ final class PaimonPartitionSummaries {
         }
         IdentityPartitionSummary.Builder builder =
                 new IdentityPartitionSummary.Builder(snapshotId, partitionKeys, () -> Thread.interrupted());
+        ConnectorMetadataSummaryStore.checkFilesToRead(fileEntries(pinned, snapshotId));
         // read the manifests one at a time: the SDK reads them on a thread pool the scans of queries share
         Table reader = pinned.copy(Map.of(CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "1"));
         for (PartitionEntry entry : reader.newReadBuilder().newScan().listPartitionEntries()) {
@@ -75,5 +87,22 @@ final class PaimonPartitionSummaries {
             builder.add(values, entry.recordCount(), entry.fileCount());
         }
         return builder.build();
+    }
+
+    // The file entries the manifests the SDK reads list (added and removed), from the snapshot's manifest list: a bound
+    // on what the SDK reads, taken before any manifest is read. The bucket a batch scan is set to (scan.bucket) is
+    // applied as the SDK's batch scan applies it, so the manifests of other buckets do not count.
+    private static long fileEntries(FileStoreTable pinned, long snapshotId) {
+        Snapshot snapshot = pinned.snapshotManager().snapshot(snapshotId);
+        FileStoreScan scan = pinned.store().newScan();
+        Integer scanBucket = pinned.coreOptions().scanBucket();
+        if (scanBucket != null) {
+            scan.withBucket(scanBucket);
+        }
+        long files = 0;
+        for (ManifestFileMeta manifest : scan.manifestsReader().read(snapshot, ScanMode.ALL).filteredManifests) {
+            files += manifest.numAddedFiles() + manifest.numDeletedFiles();
+        }
+        return files;
     }
 }

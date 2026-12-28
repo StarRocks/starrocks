@@ -3084,6 +3084,36 @@ TEST_F(AggregateTest, test_array_agg_max_array_length_distinct) {
     }
 }
 
+// The FE lists DECIMAL256 for the array/map aggregates below, so each of them has to resolve to a function
+TEST_F(AggregateTest, test_array_and_map_aggs_on_decimal256) {
+    for (bool nullable : {false, true}) {
+        EXPECT_NE(nullptr, get_aggregate_function("array_agg_distinct", TYPE_DECIMAL256, TYPE_ARRAY, nullable));
+        EXPECT_NE(nullptr, get_window_function("array_agg_distinct", TYPE_DECIMAL256, TYPE_ARRAY, nullable));
+        // array_unique_agg is resolved on the element type of its array argument
+        EXPECT_NE(nullptr, get_aggregate_function("array_unique_agg", TYPE_DECIMAL256, TYPE_ARRAY, nullable));
+    }
+    EXPECT_NE(nullptr, get_aggregate_function("map_agg", TYPE_DECIMAL256, TYPE_MAP, false));
+
+    const AggregateFunction* func = get_aggregate_function("array_agg_distinct", TYPE_DECIMAL256, TYPE_ARRAY, true);
+    ASSERT_NE(nullptr, func);
+    auto data_column = Decimal256Column::create(50, 2);
+    auto null_column = NullColumn::create();
+    for (int64_t v : {150, 150, -225, 150, 0}) {
+        data_column->append(int256_t(v));
+        null_column->append(v == 0 ? 1 : 0);
+    }
+    auto column = NullableColumn::create(std::move(data_column), std::move(null_column));
+    const Column* row_column = column.get();
+    auto state = ManagedAggrState::create(ctx, func);
+    func->update_batch_single_state(ctx, column->size(), &row_column, state->state());
+    auto result = ArrayColumn::create(ColumnHelper::cast_to_nullable_column(Decimal256Column::create(50, 2)),
+                                      UInt32Column::create(0));
+    func->finalize_to_column(ctx, state->state(), result->as_mutable_raw_ptr());
+    ASSERT_EQ(1, result->size());
+    // one element per distinct value, NULL included
+    ASSERT_EQ(3, result->get_element_size(0));
+}
+
 TEST_F(AggregateTest, test_array_aggV2_max_array_length) {
     auto build_context = [](RuntimeState* runtime_state, ssize_t max_size) {
         std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC, TYPE_INT_DESC};

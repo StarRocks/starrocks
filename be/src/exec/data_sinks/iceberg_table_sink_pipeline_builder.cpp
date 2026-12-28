@@ -18,6 +18,7 @@
 #include <unordered_map>
 
 #include "common/config_exec_fwd.h"
+#include "connector/iceberg/iceberg_chunk_sink.h"
 #include "connector/iceberg/iceberg_connector.h"
 #include "connector/iceberg/iceberg_row_delta_sink.h"
 #include "connector/iceberg/iceberg_utils.h"
@@ -64,6 +65,51 @@ void set_parquet_data_file_compression_level(const TIcebergTableSink& sink,
 void set_parquet_data_page_version(const TIcebergTableSink& sink, std::map<std::string, std::string>* options) {
     if (sink.__isset.parquet_data_page_version) {
         (*options)[formats::ParquetWriterOptions::DATA_PAGE_VERSION] = sink.parquet_data_page_version;
+    }
+}
+
+std::string parquet_codec_name(TCompressionType::type codec) {
+    switch (codec) {
+    case TCompressionType::SNAPPY:
+        return "snappy";
+    case TCompressionType::GZIP:
+        return "gzip";
+    case TCompressionType::BROTLI:
+        return "brotli";
+    case TCompressionType::ZSTD:
+        return "zstd";
+    case TCompressionType::LZ4:
+        return "lz4";
+    case TCompressionType::NO_COMPRESSION:
+        return "uncompressed";
+    case TCompressionType::ZLIB:
+        return "zlib";
+    default:
+        return std::to_string(static_cast<int>(codec));
+    }
+}
+
+void set_parquet_column_compression(const TIcebergTableSink& sink, std::map<std::string, std::string>* options) {
+    if (sink.__isset.parquet_column_compression_codec) {
+        for (const auto& [column, codec] : sink.parquet_column_compression_codec) {
+            (*options)[formats::ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX + column] =
+                    parquet_codec_name(codec);
+        }
+    }
+    if (sink.__isset.parquet_column_compression_level) {
+        for (const auto& [column, level] : sink.parquet_column_compression_level) {
+            (*options)[formats::ParquetWriterOptions::COLUMN_COMPRESSION_LEVEL_PREFIX + column] = std::to_string(level);
+        }
+    }
+}
+
+void set_parquet_column_encodings(const TIcebergTableSink& sink, connector::IcebergChunkSinkContext* ctx) {
+    if (sink.__isset.parquet_column_dict_encoding_enabled) {
+        ctx->column_dictionary_enabled.insert(sink.parquet_column_dict_encoding_enabled.begin(),
+                                              sink.parquet_column_dict_encoding_enabled.end());
+    }
+    if (sink.__isset.parquet_column_encoding) {
+        ctx->column_encoding.insert(sink.parquet_column_encoding.begin(), sink.parquet_column_encoding.end());
     }
 }
 
@@ -368,6 +414,8 @@ Status IcebergTableSinkPipelineBuilder::create_data_sink_context(
     set_parquet_data_file_size_options(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_file_compression_level(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_page_version(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_column_compression(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_column_encodings(t_iceberg_sink, data_sink_ctx.get());
     if (t_iceberg_sink.__isset.target_max_file_size) {
         data_sink_ctx->max_file_size = t_iceberg_sink.target_max_file_size;
     }
@@ -644,6 +692,8 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     set_parquet_data_file_size_options(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_file_compression_level(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_page_version(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_column_compression(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_column_encodings(t_iceberg_sink, data_sink_ctx.get());
     if (t_iceberg_sink.__isset.target_max_file_size) {
         data_sink_ctx->max_file_size = t_iceberg_sink.target_max_file_size;
     }

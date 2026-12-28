@@ -19,9 +19,12 @@ import com.google.common.base.Strings;
 import com.google.common.collect.Sets;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.paimon.PaimonMetadata;
+import com.starrocks.connector.paimon.PaimonPartitionPredicates;
 import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.PaimonScanNode;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPreimages;
 import com.starrocks.thrift.TPaimonTable;
 import com.starrocks.thrift.TTableDescriptor;
 import com.starrocks.thrift.TTableType;
@@ -33,6 +36,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -40,6 +44,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -220,6 +225,46 @@ public class PaimonTable extends Table {
     }
 
     @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    // a data table only: a system table has no data splits to sample
+    @Override
+    public boolean supportsHistogramStatistics() {
+        return paimonNativeTable instanceof FileStoreTable;
+    }
+
+    // a scheduled external job runs every non-FULL type as a SAMPLE column statistics job: a Paimon histogram is
+    // collected by a manual or query-triggered ANALYZE only
+    @Override
+    public boolean supportsScheduledHistogramJob() {
+        return false;
+    }
+
+    // the histogram scans honor the connector_table_analyze_scan_* caps (PaimonScanNode); column statistics
+    // collection reads every row (PaimonStatsCollectTraits)
+    @Override
+    public boolean capsStatisticsScans() {
+        return paimonNativeTable instanceof FileStoreTable;
+    }
+
+    // The total record count the latest snapshot carries, read from the snapshot file alone. A primary-key table counts
+    // its records before they are merged.
+    @Override
+    public OptionalDouble metadataRowCountForSampling() {
+        if (paimonNativeTable instanceof FileStoreTable fileStoreTable) {
+            try {
+                return OptionalDouble.of(fileStoreTable.latestSnapshot()
+                        .map(snapshot -> Math.max(0, (double) snapshot.totalRecordCount())).orElse(0.0));
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to read the row count of Paimon table {}.{}", databaseName, tableName, e);
+            }
+        }
+        return OptionalDouble.of(0);
+    }
+
+    @Override
     public boolean isUnPartitioned() {
         return partColumnNames.isEmpty();
     }
@@ -227,6 +272,28 @@ public class PaimonTable extends Table {
     @Override
     public boolean isSupported() {
         return true;
+    }
+
+    // its statistics source reports the conjuncts it counted with
+    @Override
+    public boolean reportsCountedConjuncts() {
+        return true;
+    }
+
+    @Override
+    public Collection<String> partitionNullValues() {
+        return PaimonMetadata.PARTITION_NULL_VALUES;
+    }
+
+    // the preimages Paimon partition pruning prunes with
+    @Override
+    public ScanStatisticsPreimages statisticsPreimages() {
+        org.apache.paimon.table.Table nativeTable = getNativeTable();
+        if (nativeTable == null) {
+            return null;
+        }
+        return ScanStatisticsPreimages.of(conjuncts -> PaimonPartitionPredicates.preimages(nativeTable, conjuncts),
+                conjuncts -> PaimonPartitionPredicates.jointPreimages(nativeTable, conjuncts));
     }
 
     @Override

@@ -21,6 +21,7 @@ import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.iceberg.cost.IcebergStatisticProvider;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
+import com.starrocks.connector.statistics.FoldedPartitions;
 import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
@@ -41,6 +42,7 @@ import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Metrics;
+import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -80,6 +82,9 @@ import java.util.stream.Collectors;
  *       with those it interpolated somewhere as estimated ({@link Statistics#getEstimatedConjuncts()});</li>
  *   <li>any other is not used at all, not even to drop a unit it decides, and the optimizer estimates it.</li>
  * </ul>
+ * The partitions folded past the limit of the summary are units too, one per range of values, a range on their column
+ * interpolated at the ends.
+ * <p>
  * Two passes: the first finds the owned conjuncts, the second counts with them only. The count is cached by the
  * snapshot and the owned predicate, not by the scan's column references, so the scans of one query (a self-join, an
  * inlined CTE) and later queries reuse it.
@@ -116,8 +121,12 @@ final class IcebergMetadataCount {
                  long units, long keptUnits) {
     }
 
-    /** A partition conjunct the count may own, with its Iceberg expression (NULLs dropped) and its key. */
-    record Candidate(ScalarOperator conjunct, Expression expression, String key, boolean range, int fieldId) {
+    /**
+     * A partition conjunct the count may own, with its Iceberg expression (NULLs dropped) and its key; or the comparison
+     * of a STRING column cast to a date, which has no Iceberg expression (always true here).
+     */
+    record Candidate(ScalarOperator conjunct, Expression expression, String key, boolean range, int fieldId,
+                     IcebergStringDateConjunct stringDate) {
     }
 
     private IcebergMetadataCount() {
@@ -212,6 +221,9 @@ final class IcebergMetadataCount {
                 + " conjuncts applied (" + estimated.size() + " interpolated), "
                 + (counted[0] ? "counted" : "reused") + " in "
                 + TimeUnit.NANOSECONDS.toMicros(System.nanoTime() - start) + " us"
+                + (count.unit() == Unit.PARTITION && !summary.foldedRanges.isEmpty()
+                ? ", " + summary.foldedRanges.values().stream().mapToInt(List::size).sum()
+                + " of the units are ranges of folded partitions" : "")
                 + (summary != null && summary.unsubtractedDeleteFiles > 0
                 ? ", " + summary.unsubtractedDeleteFiles + " position or equality delete files not subtracted" : ""));
 
@@ -221,8 +233,9 @@ final class IcebergMetadataCount {
                 ? Map.of() : count.identityNdv();
         Map<Integer, IcebergStatisticProvider.PuffinNdv> puffinNdv = IcebergStatisticProvider.readFreshPuffinNdvs(
                 table, request.columns(), request.session(), request.versionRange());
-        Map<ColumnRefOperator, ColumnStatistic> columnStatistics = provider.buildFileLevelColumnStatistics(table,
-                request.columns(), request.session(), request.versionRange(), null, identityNdv, puffinNdv);
+        // the count reads no data file: the column statistics stay unknown, the NDVs of the version go apart
+        Map<ColumnRefOperator, ColumnStatistic> columnStatistics =
+                provider.buildUnknownColumnStatistics(request.columns().keySet());
         Map<ColumnRefOperator, Statistics.VersionNdv> versionNdv = new HashMap<>(
                 IcebergStatisticProvider.versionDistinctValues(table, request.columns(), puffinNdv, identityNdv, rows));
         // an applied `column = constant` leaves one value of the column in the scan
@@ -272,8 +285,7 @@ final class IcebergMetadataCount {
         };
     }
 
-    // iceberg_scan_stats_planning_budget_ms, the planning budget of the count; the deprecated
-    // external_scan_stats_planning_budget_ms still applies while it is at its default
+    // the planning budget of the count
     static long planningBudgetMs() {
         return ScanStatsSwitches.configuredIcebergPlanningBudgetMs();
     }
@@ -284,7 +296,8 @@ final class IcebergMetadataCount {
     }
 
     // The partition conjuncts the count may own: those on partition source columns that partition values resolve and
-    // the Iceberg converter takes strictly. A read on a historical schema owns none.
+    // the Iceberg converter takes strictly, and the comparisons of a STRING one cast to a date. A read on a historical
+    // schema owns none.
     static List<Candidate> candidates(ScanStatsRequest request, IcebergTable table) {
         if (request.predicate() == null) {
             return List.of();
@@ -304,6 +317,15 @@ final class IcebergMetadataCount {
         for (ScalarOperator conjunct : Utils.extractConjuncts(request.predicate())) {
             IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
                     IcebergPartitionPredicates.classify(conjunct, table, null, partitionColumns);
+            IcebergStringDateConjunct stringDate = IcebergStringDateConjunct.of(conjunct);
+            if (stringDate != null && partitionConjunct.onSourceColumns()) {
+                Types.NestedField source = schema.caseInsensitiveFindField(stringDate.column().getName());
+                if (source != null && keys.add(stringDate.key())) {
+                    candidates.add(new Candidate(conjunct, org.apache.iceberg.expressions.Expressions.alwaysTrue(),
+                            stringDate.key(), false, source.fieldId(), stringDate));
+                }
+                continue;
+            }
             if (!partitionConjunct.onSourceColumns() || !partitionConjunct.resolvedByPartitionValues()) {
                 continue;
             }
@@ -332,7 +354,7 @@ final class IcebergMetadataCount {
             Types.NestedField field = conjunct.getChildren().isEmpty()
                     || !(conjunct.getChild(0) instanceof ColumnRefOperator column)
                     ? null : schema.caseInsensitiveFindField(column.getName());
-            candidates.add(new Candidate(conjunct, converted, key, range, field == null ? -1 : field.fieldId()));
+            candidates.add(new Candidate(conjunct, converted, key, range, field == null ? -1 : field.fieldId(), null));
         }
         return candidates;
     }
@@ -398,6 +420,10 @@ final class IcebergMetadataCount {
         }
     }
 
+    // The constants of an = or IN as sorted values of the fold field; without them, its share of every range.
+    private record FoldedEquality(double share, Object[] values) {
+    }
+
     // The evaluators of the candidates under one spec, bound once.
     private static final class SpecEvaluators {
         final PartitionSpec spec;
@@ -407,6 +433,14 @@ final class IcebergMetadataCount {
         // whether a partly kept partition can be interpolated: a range on a column the spec has the range of
         final boolean[] interpolable;
         final List<Integer> sources;
+        final IcebergPartitionSummary.FoldField foldField;
+        // the comparisons of a STRING column cast to a date (null for the others), the position of the column's identity
+        // field (-1 without one), and the shares by value: a value repeats over the other partition fields
+        final IcebergStringDateConjunct[] stringDates;
+        final int[] stringDatePositions;
+        final List<Map<Object, Double>> stringDateShares = new ArrayList<>();
+        // set by the first folded range of several values an equality is asked for
+        final FoldedEquality[] foldedEqualities;
 
         SpecEvaluators(PartitionSpec spec, List<Candidate> candidates) {
             this.spec = spec;
@@ -416,7 +450,14 @@ final class IcebergMetadataCount {
             residuals = new ResidualEvaluator[n];
             interpolable = new boolean[n];
             sources = IcebergPartitionSummary.rangeSources(spec);
+            foldField = new IcebergPartitionSummary.FoldField(spec);
+            stringDates = new IcebergStringDateConjunct[n];
+            foldedEqualities = new FoldedEquality[n];
+            stringDatePositions = new int[n];
             for (int i = 0; i < n; i++) {
+                stringDates[i] = candidates.get(i).stringDate();
+                stringDatePositions[i] = identityPosition(spec, candidates.get(i).fieldId());
+                stringDateShares.add(new HashMap<>());
                 Expression expression = candidates.get(i).expression();
                 inclusive[i] = new Evaluator(spec.partitionType(),
                         Projections.inclusive(spec, true).project(expression), true);
@@ -430,6 +471,9 @@ final class IcebergMetadataCount {
         // of the partition's range otherwise, NaN when it cannot be interpolated.
         double fraction(int i, StructLike partition, IcebergPartitionSummary.Counts counts, Expression expression,
                         Set<Integer> interpolatedFieldIds) {
+            if (stringDates[i] != null) {
+                return stringDateShare(i, partition);
+            }
             if (!inclusive[i].eval(partition)) {
                 return 0;
             }
@@ -444,6 +488,161 @@ final class IcebergMetadataCount {
             }
             return IcebergRangeFraction.of(residuals[i].residualFor(partition),
                     partitionFile(spec, sources, partition, counts), spec, interpolatedFieldIds);
+        }
+
+        // 0 or 1 by the partition's value of the column, NaN when the spec or the value does not tell.
+        private double stringDateShare(int i, StructLike partition) {
+            if (stringDatePositions[i] < 0) {
+                return Double.NaN;
+            }
+            Object value = partition.get(stringDatePositions[i], Object.class);
+            if (value == null) {
+                return 0;
+            }
+            return stringDateShares.get(i).computeIfAbsent(value, v -> {
+                Integer compared = stringDates[i].compare(v);
+                return compared == null ? Double.NaN : stringDates[i].keeps(compared) ? 1.0 : 0.0;
+            });
+        }
+
+        // The share of the rows of folded partitions the candidate keeps, NaN when it is not known. A range of one value is
+        // decided by it; of one of several values, a comparison that keeps only one end keeps half (there are many
+        // ranges, so the ends weigh little), and an equality its share of the values.
+        double foldedShare(int i, Candidate candidate, FoldedPartitions.Range<Object> range) {
+            PartitionField field = foldField.field;
+            // a second field of the column would have to be decided too
+            if (field == null || candidate.fieldId() != field.sourceId() || spec.fields().stream()
+                    .anyMatch(other -> other != field && other.sourceId() == field.sourceId()
+                            && !other.transform().isVoid())) {
+                return Double.NaN;
+            }
+            if (stringDates[i] != null) {
+                return foldedStringDateShare(stringDates[i], field, range);
+            }
+            if (range.isOneValue()) {
+                return valueShare(i, candidate, field, range.least());
+            }
+            if (candidate.range() || candidate.conjunct() instanceof IsNullPredicateOperator) {
+                return betweenEnds(valueShare(i, candidate, field, range.least()),
+                        valueShare(i, candidate, field, range.greatest()));
+            }
+            return foldedEqualityShare(i, candidate, field, range);
+        }
+
+        // The share of the partitions of one value of the fold field.
+        private double valueShare(int i, Candidate candidate, PartitionField field, Object value) {
+            PartitionData partition = new PartitionData(spec.partitionType());
+            partition.set(foldField.position, value);
+            if (!inclusive[i].eval(partition)) {
+                return 0;
+            }
+            if (strict[i].eval(partition)) {
+                return 1;
+            }
+            return candidate.range() && field.transform().preservesOrder() ? 0.5 : Double.NaN;
+        }
+
+        private static double betweenEnds(double least, double greatest) {
+            if (Double.isNaN(least) || Double.isNaN(greatest)) {
+                return Double.NaN;
+            }
+            return least == greatest ? least : 0.5;
+        }
+
+        // = and IN (<> and NOT IN are never candidates): the constants within the range, each taken for one of its values
+        private double foldedEqualityShare(int i, Candidate candidate, PartitionField field,
+                                           FoldedPartitions.Range<Object> range) {
+            if (foldedEqualities[i] == null) {
+                foldedEqualities[i] = foldedEquality(candidate, field);
+            }
+            Object[] values = foldedEqualities[i].values();
+            if (values == null) {
+                return foldedEqualities[i].share();
+            }
+            // the constants below the least value of the range, and up to its greatest
+            int within = countBelow(values, range.greatest(), true) - countBelow(values, range.least(), false);
+            if (within > 0 && !field.transform().isIdentity()) {
+                return Double.NaN;
+            }
+            return Math.min(1, (double) within / range.values());
+        }
+
+        @SuppressWarnings("unchecked")
+        private FoldedEquality foldedEquality(Candidate candidate, PartitionField field) {
+            if (!(candidate.conjunct() instanceof BinaryPredicateOperator)
+                    && !(candidate.conjunct() instanceof InPredicateOperator)
+                    || !(candidate.expression() instanceof org.apache.iceberg.expressions.And and)
+                    || !(and.left() instanceof org.apache.iceberg.expressions.UnboundPredicate<?> predicate)) {
+                return new FoldedEquality(Double.NaN, null);
+            }
+            Expression bound = predicate.bind(spec.schema().asStruct(), false);
+            if (bound.op() == Expression.Operation.FALSE || bound.op() == Expression.Operation.TRUE) {
+                return new FoldedEquality(bound.op() == Expression.Operation.TRUE ? 1 : 0, null);
+            }
+            Set<Object> constants;
+            if (bound instanceof org.apache.iceberg.expressions.BoundLiteralPredicate<?> literal) {
+                constants = Set.of(literal.literal().value());
+            } else if (bound instanceof org.apache.iceberg.expressions.BoundSetPredicate<?> set) {
+                constants = (Set<Object>) set.literalSet();
+            } else {
+                return new FoldedEquality(Double.NaN, null);
+            }
+            org.apache.iceberg.transforms.Transform<Object, Object> transform =
+                    (org.apache.iceberg.transforms.Transform<Object, Object>) field.transform();
+            org.apache.iceberg.util.SerializableFunction<Object, Object> toPartition =
+                    transform.bind(spec.schema().findType(field.sourceId()));
+            return new FoldedEquality(Double.NaN,
+                    constants.stream().map(toPartition::apply).sorted(foldField::compareValues).toArray());
+        }
+
+        // How many of the sorted values are less than the bound, or equal to it when inclusive.
+        private int countBelow(Object[] values, Object bound, boolean inclusive) {
+            int low = 0;
+            int high = values.length;
+            while (low < high) {
+                int middle = (low + high) >>> 1;
+                int compared = foldField.compareValues(values[middle], bound);
+                if (compared < 0 || inclusive && compared == 0) {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            return low;
+        }
+
+        private static double foldedStringDateShare(IcebergStringDateConjunct conjunct, PartitionField field,
+                                                    FoldedPartitions.Range<Object> range) {
+            if (!field.transform().isIdentity()) {
+                return Double.NaN;
+            }
+            if (range.least() == null) {
+                return 0;
+            }
+            Integer least = conjunct.compare(range.least());
+            Integer greatest = conjunct.compare(range.greatest());
+            if (least == null || greatest == null) {
+                return Double.NaN;
+            }
+            // strings are ordered as their dates are in one zero-padded format only
+            if (!range.isOneValue() && !IcebergStringDateConjunct.sameSortableFormat(range.least().toString(),
+                    range.greatest().toString())) {
+                return Double.NaN;
+            }
+            if (conjunct.op() == BinaryType.EQ && !range.isOneValue()) {
+                return least <= 0 && greatest >= 0 ? 1.0 / range.values() : 0;
+            }
+            return betweenEnds(conjunct.keeps(least) ? 1 : 0, conjunct.keeps(greatest) ? 1 : 0);
+        }
+
+        private static int identityPosition(PartitionSpec spec, int fieldId) {
+            List<PartitionField> fields = spec.fields();
+            for (int p = 0; p < fields.size(); p++) {
+                if (fields.get(p).sourceId() == fieldId && fields.get(p).transform().isIdentity()) {
+                    return p;
+                }
+            }
+            return -1;
         }
 
         // The share of the partition's rows several ranges on one column keep together, each keeping it in part.
@@ -542,7 +741,9 @@ final class IcebergMetadataCount {
     // What a count over the summary's partitions is predicted to take: each pass evaluates every conjunct on every
     // partition with rows.
     static long predictedNanos(IcebergPartitionSummary summary, List<Candidate> candidates) {
-        return 2L * summary.liveKeys.length * Math.max(1, candidates.size()) * NANOS_PER_PARTITION_CONJUNCT;
+        long units = summary.liveKeys.length
+                + summary.foldedRanges.values().stream().mapToLong(List::size).sum();
+        return 2L * units * Math.max(1, candidates.size()) * NANOS_PER_PARTITION_CONJUNCT;
     }
 
     // The count over the partitions of the summary.
@@ -573,10 +774,36 @@ final class IcebergMetadataCount {
                 }
             }
         }
+        // the folded partitions, whose candidates are owned by the same rule, but one a range is dropped by leaves the
+        // others undecided there
+        List<FoldedUnit> folded = new ArrayList<>();
+        summary.foldedRanges.forEach((specId, ranges) -> {
+            for (FoldedPartitions.Range<Object> range : ranges) {
+                double[] shares = new double[n];
+                for (int i = 0; i < n; i++) {
+                    shares[i] = evaluators.get(specId).foldedShare(i, candidates.get(i), range);
+                }
+                folded.add(new FoldedUnit(range.rows(), shares));
+            }
+        });
+        units += folded.size();
+        disownUndecided(folded, owned);
         // second pass: the rows the owned candidates keep
         double rows = 0;
         long kept = 0;
         boolean[] estimated = new boolean[n];
+        for (FoldedUnit unit : folded) {
+            double fraction = unit.fraction(owned);
+            if (fraction <= 0) {
+                continue;
+            }
+            rows += fraction * unit.rows();
+            kept++;
+            for (int i = 0; i < n; i++) {
+                estimated[i] |= owned[i] && unit.shares()[i] < 1;
+            }
+        }
+        boolean foldedKept = kept > 0;
         Set<Integer> matchedSpecs = new HashSet<>();
         Map<Integer, Set<Object>> identityValues = new HashMap<>();
         for (int p = 0; p < keys.length; p++) {
@@ -635,9 +862,9 @@ final class IcebergMetadataCount {
         }
         // the identity values of the kept partitions are the column's values in the scan only when every kept
         // partition is kept whole, under one spec, and no position or equality delete (not subtracted) may have deleted
-        // all rows of a value
+        // all rows of a value; the values of folded partitions are not known
         Map<Integer, Long> identityNdv = new HashMap<>();
-        if (matchedSpecs.size() <= 1 && estimatedKeys.isEmpty() && summary.unsubtractedDeleteFiles == 0) {
+        if (!foldedKept && matchedSpecs.size() <= 1 && estimatedKeys.isEmpty() && summary.unsubtractedDeleteFiles == 0) {
             identityValues.forEach((id, values) -> {
                 if (values != null && !values.isEmpty()) {
                     identityNdv.put(id, (long) values.size());
@@ -646,6 +873,40 @@ final class IcebergMetadataCount {
         }
         return new Count(Unit.PARTITION, rows, Set.copyOf(appliedKeys), Set.copyOf(estimatedKeys),
                 Map.copyOf(identityNdv), units, kept);
+    }
+
+    // A range of folded partitions, with the share of its rows each candidate keeps.
+    private record FoldedUnit(double rows, double[] shares) {
+        // 0 when an owned candidate drops it, whatever the others are
+        double fraction(boolean[] owned) {
+            double fraction = 1;
+            for (int i = 0; i < shares.length; i++) {
+                if (owned[i]) {
+                    if (shares[i] == 0) {
+                        return 0;
+                    }
+                    fraction *= shares[i];
+                }
+            }
+            return fraction;
+        }
+    }
+
+    // Leaves to the optimizer the candidates undecided on a range no owned one drops, until there is none: one left
+    // drops no range any more.
+    private static void disownUndecided(List<FoldedUnit> folded, boolean[] owned) {
+        boolean changed = true;
+        while (changed) {
+            changed = false;
+            for (FoldedUnit unit : folded) {
+                if (Double.isNaN(unit.fraction(owned))) {
+                    for (int i = 0; i < owned.length; i++) {
+                        owned[i] &= !Double.isNaN(unit.shares()[i]);
+                    }
+                    changed = true;
+                }
+            }
+        }
     }
 
     private static boolean pastDeadline(int partition, long deadlineNanos) {

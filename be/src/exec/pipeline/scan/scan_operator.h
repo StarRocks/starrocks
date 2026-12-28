@@ -98,9 +98,13 @@ public:
     void set_query_ctx(const QueryContextPtr& query_ctx) override;
 
     // A callback that clears `waiting` and wakes the operator, for a chunk source whose input became readable
-    // (ChunkSource::is_waiting_for_input). It may run on any thread, also after the operator closed, when it only
-    // clears the flag.
+    // (ChunkSource::is_waiting_for_input). It may run on any thread, also after the operator closed; it holds no lock,
+    // and touches the operator only while it keeps the query alive.
     std::function<void()> input_ready_callback(std::shared_ptr<std::atomic<bool>> waiting);
+
+    // Wakes the chunk sources that wait for memory (ChunkSource::is_waiting_for_memory), after chunk sources were closed
+    // and may have released some. Must be called without holding a lock.
+    virtual void wake_mem_waiters() {}
 
     virtual int available_pickup_morsel_count() { return _io_tasks_per_scan_operator; }
     bool output_chunk_by_bucket() const { return _output_chunk_by_bucket; }
@@ -287,7 +291,7 @@ protected:
 
     bool _is_finished = false;
     // Set by ~ScanOperator: the sibling drivers and their observers may already be destroyed, so closing a chunk
-    // source must not wake them.
+    // source must not leave a wake-up for them.
     bool _destroying = false;
 
     std::atomic<int> _num_running_io_tasks = 0;
@@ -327,13 +331,6 @@ private:
     Status _scan_status;
     // we should hold a weak ptr because query context may be released before running io task
     std::weak_ptr<QueryContext> _query_ctx;
-
-    class InputReadyWaker;
-    // Created by the first chunk source that waits for its input, and detached when the operator closes; one created
-    // after that is detached from the start.
-    std::mutex _input_ready_waker_lock;
-    std::shared_ptr<InputReadyWaker> _input_ready_waker;
-    bool _input_ready_waker_detached = false;
 
     workgroup::WorkGroupPtr _workgroup = nullptr;
 

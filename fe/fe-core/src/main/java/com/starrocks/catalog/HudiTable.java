@@ -386,6 +386,28 @@ public class HudiTable extends Table {
     }
 
     @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    @Override
+    public boolean recordsPartitionPreimagePieces() {
+        return true;
+    }
+
+    // its statistics source reports the conjuncts it counted with
+    @Override
+    public boolean reportsCountedConjuncts() {
+        return true;
+    }
+
+    // every partition carries the value of a partition column as it is
+    @Override
+    public boolean isIdentityPartitionColumn(String columnName) {
+        return getPartitionColumnNames().contains(columnName);
+    }
+
+    @Override
     public boolean isHMSExternalTable() {
         return hudiProperties.get(HUDI_HMS_TABLE_TYPE).equals("EXTERNAL_TABLE");
     }

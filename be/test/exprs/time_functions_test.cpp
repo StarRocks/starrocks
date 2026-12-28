@@ -2835,6 +2835,69 @@ TEST_F(TimeFunctionsTest, convertTzConstTest) {
                     .ok());
 }
 
+// An offset written as a time zone converts the same whether the zone is a constant or comes from a column.
+TEST_F(TimeFunctionsTest, convertTzOffsetZonesConstAndPerRow) {
+    // the zone and the time 2024-01-01 00:00:00 UTC shows in it, or no time when the zone is not valid
+    const std::vector<std::pair<std::string, std::optional<TimestampValue>>> cases{
+            {"+08:00", TimestampValue::create(2024, 1, 1, 8, 0, 0)},
+            {"+8:00", TimestampValue::create(2024, 1, 1, 8, 0, 0)},
+            {"-5:30", TimestampValue::create(2023, 12, 31, 18, 30, 0)},
+            {"GMT+08:00", TimestampValue::create(2024, 1, 1, 8, 0, 0)},
+            {"GMT+7", TimestampValue::create(2024, 1, 1, 7, 0, 0)},
+            {"UTC-12", TimestampValue::create(2023, 12, 31, 12, 0, 0)},
+            {"UTC+14", TimestampValue::create(2024, 1, 1, 14, 0, 0)},
+            {"UTC+5:45", TimestampValue::create(2024, 1, 1, 5, 45, 0)},
+            {"GMT+15", std::nullopt},
+            {"UTC-13", std::nullopt},
+            {"GMT+8:0", std::nullopt},
+    };
+    auto run = [](const std::string& zone, bool const_zones) {
+        auto tc = TimestampColumn::create();
+        tc->append(TimestampValue::create(2024, 1, 1, 0, 0, 0));
+        ColumnPtr from = ColumnHelper::create_const_column<TYPE_VARCHAR>("UTC", 1);
+        ColumnPtr to;
+        if (const_zones) {
+            to = ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(zone), 1);
+        } else {
+            auto from_col = BinaryColumn::create();
+            from_col->append(Slice("UTC"));
+            from = std::move(from_col);
+            auto to_col = BinaryColumn::create();
+            to_col->append(Slice(zone));
+            to = std::move(to_col);
+        }
+        Columns columns{std::move(tc), from, to};
+        FunctionUtils utils;
+        utils.get_fn_ctx()->set_constant_columns(columns);
+        if (const_zones) {
+            utils.get_fn_ctx()->_arg_types.emplace_back(TYPE_DATETIME);
+            utils.get_fn_ctx()->_arg_types.emplace_back(TYPE_VARCHAR);
+            utils.get_fn_ctx()->_arg_types.emplace_back(TYPE_VARCHAR);
+        }
+        EXPECT_TRUE(TimeFunctions::convert_tz_prepare(utils.get_fn_ctx(),
+                                                      FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                            .ok());
+        ColumnPtr result = TimeFunctions::convert_tz(utils.get_fn_ctx(), columns).value();
+        EXPECT_TRUE(
+                TimeFunctions::convert_tz_close(utils.get_fn_ctx(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
+        return result;
+    };
+    for (const auto& [zone, expected] : cases) {
+        for (bool const_zones : {true, false}) {
+            ColumnPtr result = run(zone, const_zones);
+            ASSERT_EQ(1, result->size()) << zone;
+            if (!expected.has_value()) {
+                EXPECT_TRUE(result->is_null(0)) << zone << " const=" << const_zones;
+                continue;
+            }
+            ASSERT_FALSE(result->is_null(0)) << zone << " const=" << const_zones;
+            auto datum = result->get(0);
+            EXPECT_EQ(*expected, datum.get_timestamp()) << zone << " const=" << const_zones;
+        }
+    }
+}
+
 // A conversion that leaves the DATETIME range (0000..9999) returns NULL instead of an invalid value.
 TEST_F(TimeFunctionsTest, convertTzOutOfRangeReturnsNull) {
     auto run = [](const Columns& columns, bool const_zones) {
@@ -5613,6 +5676,62 @@ TEST_F(TimeFunctionsTest, unixtimeToDatetimeConstScaleMatchesPerRowScale) {
             }
         }
     }
+}
+
+// The date part of last_day is case-insensitive, but the per-row path must match it without rewriting the
+// argument column: the same column can be projected, filtered or grouped on after last_day has read it.
+TEST_F(TimeFunctionsTest, lastDayWithFormatKeepsFormatColumn) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    auto date_col = TimestampColumn::create();
+    auto format_col = BinaryColumn::create();
+    const std::vector<std::string> formats{"YEAR", "Month", "QUARTER", "month"};
+    for (const auto& format : formats) {
+        date_col->append(TimestampValue::create(2024, 5, 10, 0, 0, 0));
+        format_col->append(Slice(format));
+    }
+    Columns columns{std::move(date_col), std::move(format_col)};
+    ctx->set_constant_columns(columns);
+
+    ASSERT_OK(TimeFunctions::last_day_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+    DeferOp close([&] {
+        (void)TimeFunctions::last_day_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL);
+    });
+    ASSIGN_OR_ABORT(auto result, TimeFunctions::last_day_with_format(ctx.get(), columns));
+    ASSERT_EQ("[2024-12-31, 2024-05-31, 2024-06-30, 2024-05-31]", result->debug_string());
+
+    auto* format_data = down_cast<const BinaryColumn*>(columns[1].get());
+    for (size_t i = 0; i < formats.size(); ++i) {
+        ASSERT_EQ(formats[i], format_data->get_slice(i).to_string());
+    }
+
+    // An unknown date part is still rejected.
+    auto bad_dates = TimestampColumn::create();
+    bad_dates->append(TimestampValue::create(2024, 5, 10, 0, 0, 0));
+    auto bad_formats = BinaryColumn::create();
+    bad_formats->append(Slice("week"));
+    ASSERT_FALSE(TimeFunctions::last_day_with_format(ctx.get(), {std::move(bad_dates), std::move(bad_formats)}).ok());
+}
+
+// A constant date part is lower-cased once in prepare, on a copy, and matched case-insensitively.
+TEST_F(TimeFunctionsTest, lastDayWithConstFormat) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    auto date_col = DateColumn::create();
+    date_col->append(DateValue::create(2024, 5, 10));
+    auto format_data = BinaryColumn::create();
+    format_data->append(Slice("Quarter"));
+    ColumnPtr format_col = ConstColumn::create(std::move(format_data), 1);
+    Columns columns{std::move(date_col), format_col};
+    ctx->set_constant_columns(columns);
+
+    ASSERT_OK(TimeFunctions::last_day_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+    DeferOp close([&] {
+        (void)TimeFunctions::last_day_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL);
+    });
+    ASSIGN_OR_ABORT(auto result, TimeFunctions::last_day_date_with_format(ctx.get(), columns));
+    ASSERT_EQ("[2024-06-30]", result->debug_string());
+    ASSERT_EQ("Quarter", ColumnHelper::get_const_value<TYPE_VARCHAR>(format_col).to_string());
 }
 
 } // namespace starrocks

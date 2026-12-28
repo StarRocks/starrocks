@@ -1,18 +1,14 @@
 -- name: test_materialized_view_refresh_with_many_to_many @slow
-create external catalog hive_catalog_${uuid0}
-properties
-(
-    "type" = "hive",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
+function: create_catalog("hive_catalog_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog hive_catalog_${uuid0};
 -- result:
 -- !result
-create database hive_db_${uuid0};
+function: create_hive_database("hive_db_${uuid0}")
 -- result:
+None
 -- !result
 use hive_db_${uuid0};
 -- result:
@@ -285,12 +281,10 @@ select k1, k2, v1 from mock_tbl where k1 >= '2021-07-29' and k1 < '2021-08-02' o
 -- result:
 2021-08-01	2	10
 -- !result
-drop table mock_tbl;
--- result:
--- !result
-drop materialized view test_mv_with_one_to_many;
--- result:
--- !result
-drop database test_db_${uuid0};
--- result:
--- !result
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.test_db_${uuid0} force;
+drop table if exists hive_catalog_${uuid0}.hive_db_${uuid0}.hive_tbl_${uuid0} force;
+drop database if exists hive_catalog_${uuid0}.hive_db_${uuid0} force;
+drop catalog if exists hive_catalog_${uuid0};
+} END CLEANUP

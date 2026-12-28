@@ -403,7 +403,6 @@ TEST(GeoColumnTest, UnsupportedPathsDoNotFallBackToBinary) {
     ColumnVisitorMutable mutable_visitor;
     EXPECT_THROW(column->accept(&visitor), std::runtime_error);
     EXPECT_THROW(column->accept_mutable(&mutable_visitor), std::runtime_error);
-    EXPECT_THROW(column->debug_item(0), std::runtime_error);
     EXPECT_THROW(RunTimeTypeLimits<TYPE_GEOGRAPHY>::min_value(), std::runtime_error);
     EXPECT_THROW(RunTimeTypeLimits<TYPE_GEOGRAPHY>::max_value(), std::runtime_error);
     EXPECT_THROW(RunTimeTypeLimits<TYPE_GEOMETRY>::min_value(), std::runtime_error);
@@ -415,6 +414,22 @@ TEST(GeoColumnTest, UnsupportedPathsDoNotFallBackToBinary) {
     EXPECT_THROW(geometry->put_mysql_row_buffer(nullptr, 0), std::runtime_error);
     auto untyped = GeoColumn::create();
     EXPECT_THROW(untyped->put_mysql_row_buffer(nullptr, 0), std::runtime_error);
+}
+
+TEST(GeoColumnTest, DebugItemRendersWkbAsHex) {
+    for (auto kind : {GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_LOGICAL_TYPE_GEOMETRY}) {
+        auto column = NullableColumn::create(GeoColumn::create(descriptor(kind)), NullColumn::create());
+        auto* geo = down_cast<GeoColumn*>(column->data_column_raw_ptr());
+        geo->append_wkb(Slice(point()));
+        geo->append_wkb(Slice(empty_collection()));
+        column->null_column_data().resize(2, 0);
+        ASSERT_TRUE(column->append_nulls(1));
+        EXPECT_EQ("0101000000000000000000f03f0000000000000040", column->debug_item(0));
+        EXPECT_EQ("010700000000000000", column->debug_item(1));
+        EXPECT_EQ("NULL", column->debug_item(2));
+        // The placeholder under a NULL has no bytes.
+        EXPECT_EQ("", geo->debug_item(2));
+    }
 }
 
 TEST(GeoColumnTest, ImmutableDataViewsRowWkb) {

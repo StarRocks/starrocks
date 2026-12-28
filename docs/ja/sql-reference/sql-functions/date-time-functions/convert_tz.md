@@ -20,7 +20,7 @@ DATETIME CONVERT_TZ(DATETIME|DATE dt, VARCHAR from_tz, VARCHAR to_tz)
 
 - `dt`: 変換する DATE または DATETIME の値。
 
-- `from_tz`: 元のタイムゾーン。VARCHAR がサポートされています。タイムゾーンは 2 つの形式で表現できます。1 つは Time Zone Database（例: Asia/Shanghai）、もう 1 つは UTC オフセット（例: +08:00）です。
+- `from_tz`: 元のタイムゾーン。VARCHAR がサポートされています。タイムゾーンは 2 つの形式で表現できます。1 つは Time Zone Database（例: Asia/Shanghai）、もう 1 つは UTC オフセットです。UTC オフセットは `+08:00` または `+8:00` の形式で記述でき、先頭に `GMT` または `UTC` を付けることもできます（例: `GMT+08:00`、`UTC-5:30`）。`GMT` または `UTC` を付けた場合は分を省略できます（例: `GMT+7`、`UTC-12`）。`GMT+7` は UTC より 7 時間進んでいることを表します。オフセットの時間部分は -12 から +14 の範囲でなければなりません。
 
 - `to_tz`: 目的のタイムゾーン。VARCHAR がサポートされています。その形式は `from_tz` と同じです。
 

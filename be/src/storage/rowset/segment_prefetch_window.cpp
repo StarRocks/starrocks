@@ -187,8 +187,7 @@ bool SegmentPrefetchWindow::in_page_cache(const Column& column, const PagePointe
     if (cache == nullptr || !cache->available()) {
         return false;
     }
-    PageCacheHandle handle;
-    return cache->lookup(column.file->page_cache_key(static_cast<int64_t>(page.offset)), &handle);
+    return cache->contains(column.file->page_cache_key(static_cast<int64_t>(page.offset)));
 }
 
 bool SegmentPrefetchWindow::warm(io::SeekableInputStream* file, int64_t offset, int64_t size, bool urgent,

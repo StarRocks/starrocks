@@ -220,6 +220,11 @@ uint64_t LRUCache::get_release_evict_count() const {
     return _release_evict_count;
 }
 
+uint64_t LRUCache::get_evict_unused_count() const {
+    std::lock_guard l(_mutex);
+    return _evict_unused_count;
+}
+
 uint64_t LRUCache::get_usage() const {
     std::lock_guard l(_mutex);
     return _usage;
@@ -230,7 +235,7 @@ size_t LRUCache::get_capacity() const {
     return _capacity;
 }
 
-Cache::Handle* LRUCache::lookup(const CacheKey& key, uint32_t hash) {
+Cache::Handle* LRUCache::lookup(const CacheKey& key, uint32_t hash, bool is_read) {
     std::lock_guard l(_mutex);
     ++_lookup_count;
     LRUHandle* e = _table.lookup(key, hash);
@@ -242,6 +247,7 @@ Cache::Handle* LRUCache::lookup(const CacheKey& key, uint32_t hash) {
             _lru_remove(e);
         }
         e->refs++;
+        e->hit |= is_read;
         ++_hit_count;
     }
     return reinterpret_cast<Cache::Handle*>(e);
@@ -269,6 +275,9 @@ void LRUCache::release(Cache::Handle* handle) {
                 last_ref = true;
                 // Track evictions caused by release
                 ++_release_evict_count;
+                if (!e->hit) {
+                    ++_evict_unused_count;
+                }
             } else {
                 // put it to LRU free list
                 _lru_append(&_lru, e);
@@ -321,6 +330,9 @@ void LRUCache::_evict_one_entry(LRUHandle* e) {
     e->in_cache = false;
     _unref(e);
     _usage -= e->charge;
+    if (!e->hit) {
+        ++_evict_unused_count;
+    }
 }
 
 LRUHandle* LRUCache::_alloc_handle(const CacheKey& key, uint32_t hash, void* value, size_t value_size,
@@ -335,6 +347,7 @@ LRUHandle* LRUCache::_alloc_handle(const CacheKey& key, uint32_t hash, void* val
     e->refs = 2; // one for the returned handle, one for LRUCache.
     e->next = e->prev = nullptr;
     e->in_cache = true;
+    e->hit = false;
     e->priority = priority;
     e->value_size = value_size;
     memcpy(e->key_data, key.data(), key.size());
@@ -434,6 +447,7 @@ Cache::Handle* LRUCache::insert_if_absent(const CacheKey& key, uint32_t hash, vo
                 _lru_remove(existing);
             }
             existing->refs++;
+            existing->hit = true;
             ret = existing;
         } else {
             _insert_no_lock(e, &last_ref_list);
@@ -653,6 +667,14 @@ Cache::Handle* ShardedLRUCache::lookup(const CacheKey& key) {
     return _shards[_shard(hash)].lookup(key, hash);
 }
 
+bool ShardedLRUCache::contains(const CacheKey& key) {
+    const uint32_t hash = _hash_slice(key);
+    auto& shard = _shards[_shard(hash)];
+    auto* handle = shard.lookup(key, hash, false);
+    shard.release(handle);
+    return handle != nullptr;
+}
+
 void ShardedLRUCache::release(Handle* handle) {
     auto* h = reinterpret_cast<LRUHandle*>(handle);
     _shards[_shard(h->hash)].release(handle);
@@ -742,6 +764,10 @@ size_t ShardedLRUCache::get_insert_evict_count() const {
 
 size_t ShardedLRUCache::get_release_evict_count() const {
     return _get_stat(&LRUCache::get_release_evict_count);
+}
+
+size_t ShardedLRUCache::get_evict_unused_count() const {
+    return _get_stat(&LRUCache::get_evict_unused_count);
 }
 
 void ShardedLRUCache::get_cache_status(rapidjson::Document* document) {

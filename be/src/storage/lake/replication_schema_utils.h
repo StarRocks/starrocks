@@ -22,7 +22,7 @@
 
 namespace starrocks::lake {
 
-// Only for the opt-in, scalar add/drop path. Every known physical column is either
+// Only for the opt-in value column add/drop path. Every known physical column is either
 // retained in the UID map or explicitly dropped. Keep identity mappings so strict
 // footer validation remains enabled even when source and target UIDs already match.
 Status build_light_schema_change_uid_map(const TabletMetadataPB& source, const TabletMetadataPB& target,

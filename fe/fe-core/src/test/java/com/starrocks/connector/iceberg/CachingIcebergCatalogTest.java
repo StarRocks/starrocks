@@ -15,7 +15,9 @@
 package com.starrocks.connector.iceberg;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
+import com.github.benmanes.caffeine.cache.Ticker;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -975,16 +977,18 @@ public class CachingIcebergCatalogTest {
         config.put(IcebergCatalogProperties.ICEBERG_TABLE_CACHE_REFRESH_INVERVAL_SEC, "1");
         // run Caffeine's reload inline, so a reload started by a read has replaced the entry before the read returns
         ExecutorService direct = MoreExecutors.newDirectExecutorService();
-        CachingIcebergCatalog catalog = new CachingIcebergCatalog(CATALOG_NAME, delegate,
-                new IcebergCatalogProperties(config), direct);
-        LoadingCache<IcebergTableName, Table> tableCache = Deencapsulation.getField(catalog, "tables");
-        IcebergTableName key = new IcebergTableName("db1", "t1");
-
-        catalog.getTable(ctx, "db1", "t1");
-        Thread.sleep(1200);
-        catalog.refreshTable("db1", "t1", ctx, direct);
-        Assertions.assertNotNull(tableCache.policy().getIfPresentQuietly(key),
-                "refresh dropped the table, delegate calls: " + calls.get());
+        try (TableCacheFixture fixture = new TableCacheFixture(direct)) {
+            fixture.createCatalog(CATALOG_NAME, delegate, new IcebergCatalogProperties(config));
+            IcebergTableName key = new IcebergTableName("db1", "t1");
+            Table initial = fixture.catalog.getTable(ctx, "db1", "t1");
+            fixture.advanceMillis(1200);
+            Assertions.assertEquals(1200, fixture.ageMillis(key));
+            fixture.catalog.refreshTable("db1", "t1", ctx, direct);
+            Table refreshed = fixture.tables.policy().getIfPresentQuietly(key);
+            Assertions.assertNotNull(refreshed, "refresh dropped the table, delegate calls: " + calls.get());
+            Assertions.assertNotSame(initial, refreshed);
+            Assertions.assertEquals(2, calls.get(), "quiet lookup must not trigger a reload");
+        }
     }
 
     @Test
@@ -1100,13 +1104,104 @@ public class CachingIcebergCatalogTest {
         Mockito.verify(delegate).getCatalogProperties();
     }
 
-    @Test
-    public void testCacheFreshnessBug(@Mocked IcebergCatalog delegate, @Mocked PartitionSpec spec) {
-        //this test will fail on 3.5.9
-        System.out.println("===========Starting testCacheFreshnessBug==========");
-        String dbName = "db";
-        String tblName = "test_table";
-        ConnectContext ctx = new ConnectContext();
+    private static final class ReloadGate {
+        private final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private Table result;
+    }
+
+    private static final class TableCacheFixture implements Ticker, AutoCloseable {
+        private final AtomicLong nanos = new AtomicLong(TimeUnit.MINUTES.toNanos(1));
+        private final Thread reader = Thread.currentThread();
+        private final ExecutorService executor;
+        private ReloadGate reload = new ReloadGate();
+        private CachingIcebergCatalog catalog;
+        private LoadingCache<IcebergTableName, Table> tables;
+
+        TableCacheFixture(ExecutorService executor) {
+            this.executor = executor;
+        }
+
+        @Override
+        public long read() {
+            return nanos.get();
+        }
+
+        void advanceMillis(long millis) {
+            nanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
+        }
+
+        long ageMillis(IcebergTableName key) {
+            return tables.policy().expireAfterWrite().orElseThrow().ageOf(key, TimeUnit.MILLISECONDS).orElseThrow();
+        }
+
+        void createCatalog(String name, IcebergCatalog delegate, IcebergCatalogProperties properties) {
+            // Only tables use newCacheBuilder directly from the constructor. Databases go through
+            // newCacheBuilderWithMaximumSize; shared metadata stores must keep their own clocks.
+            AtomicInteger injected = new AtomicInteger();
+            try (MockedStatic<Caffeine> factory = Mockito.mockStatic(Caffeine.class, Mockito.CALLS_REAL_METHODS)) {
+                factory.when(Caffeine::newBuilder).thenAnswer(invocation -> {
+                    Caffeine<?, ?> builder = (Caffeine<?, ?>) invocation.callRealMethod();
+                    List<String> callers = StackWalker.getInstance().walk(frames -> frames
+                            .dropWhile(f -> !f.getClassName().equals(CachingIcebergCatalog.class.getName()))
+                            .limit(2).map(StackWalker.StackFrame::getMethodName).toList());
+                    if (callers.equals(List.of("newCacheBuilder", "<init>"))) {
+                        builder.ticker(this);
+                        injected.incrementAndGet();
+                    }
+                    return builder;
+                });
+                catalog = new CachingIcebergCatalog(name, delegate, properties, executor);
+            }
+            Assertions.assertEquals(1, injected.get(), "expected exactly one table cache builder");
+            tables = Deencapsulation.getField(catalog, "tables");
+        }
+
+        Table loaded(Table table, long loadMillis) throws InterruptedException {
+            if (Thread.currentThread() != reader) {
+                reload.started.countDown();
+                Assertions.assertTrue(reload.release.await(5, TimeUnit.SECONDS), "reload not released");
+                reload.result = table;
+            }
+            advanceMillis(loadMillis);
+            return table;
+        }
+
+        void awaitReloadStart() throws InterruptedException {
+            Assertions.assertTrue(reload.started.await(5, TimeUnit.SECONDS), "no asynchronous reload");
+        }
+
+        // Call after the read returns and has installed Caffeine's completion callback. The single
+        // worker processes the callback before this fence, even if the cache discards the result.
+        Table finishPendingReload() throws Exception {
+            ReloadGate pending = reload;
+            pending.release.countDown();
+            Table result = executor.submit(() -> pending.result).get(5, TimeUnit.SECONDS);
+            if (pending.started.getCount() == 0) {
+                Assertions.assertNotNull(result, "reload interrupted or timed out");
+            }
+            reload = new ReloadGate();
+            return result;
+        }
+
+        @Override
+        public void close() throws InterruptedException {
+            reload.release.countDown();
+            executor.shutdown();
+            try {
+                Assertions.assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS), "cache executor did not stop");
+            } finally {
+                executor.shutdownNow();
+                if (catalog != null) {
+                    catalog.shutdown();
+                }
+            }
+        }
+    }
+
+    private static Table prepareFreshnessTest(TableCacheFixture fixture, IcebergCatalog delegate, PartitionSpec spec,
+                                              ConnectContext ctx, String dbName, String tblName, int refreshSec, int ttlSec) {
+        AtomicLong counter = new AtomicLong();
         new Expectations() {
             {
                 delegate.getPartitions((IcebergTable) any, anyLong, null);
@@ -1114,17 +1209,7 @@ public class CachingIcebergCatalogTest {
 
                 delegate.getTable((ConnectContext) any, anyString, anyString);
                 result = new Delegate<Table>() {
-                    AtomicLong counter = new AtomicLong();
-
-                    Table getTable(ConnectContext ctx, String db, String tbl) throws StarRocksConnectorException {
-                        if (Thread.currentThread().getName().equals("main")) {
-                            System.out.println("[loader] start Loading iceberg table " + 
-                                    db + "." + tbl + " " + Thread.currentThread().getName());     
-                        } else {
-                            System.out.println("[async reloader] start ReLoading iceberg table " + 
-                                    db + "." + tbl + " " + Thread.currentThread().getName());     
-                        }
-
+                    Table getTable(ConnectContext context, String db, String tbl) throws InterruptedException {
                         long n = counter.incrementAndGet();
                         Snapshot snapshot = Mockito.mock(Snapshot.class);
                         Mockito.when(snapshot.snapshotId()).thenReturn(n);
@@ -1138,229 +1223,150 @@ public class CachingIcebergCatalogTest {
                         TableOperations ops = Mockito.mock(TableOperations.class);
                         Mockito.when(ops.current()).thenReturn(meta);
 
-                        try {
-                            Thread.sleep(100);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                        }
-
-                        if (Thread.currentThread().getName().equals("main")) {
-                            System.out.println("[loader] finish Loading iceberg table " + 
-                                    db + "." + tbl + " " + Thread.currentThread().getName());     
-                        } else {
-                            System.out.println("[async reloader] finish ReLoading iceberg table " + 
-                                    db + "." + tbl + " " + Thread.currentThread().getName());     
-                        }
-
-                        return new BaseTable(ops, db + "." + tbl);
+                        return fixture.loaded(new BaseTable(ops, db + "." + tbl), 100);
                     }
                 };
             }
         };
 
         Map<String, String> config = new HashMap<>();
-        config.put(IcebergCatalogProperties.ICEBERG_TABLE_CACHE_REFRESH_INVERVAL_SEC, "5");
-        config.put(IcebergCatalogProperties.ICEBERG_META_CACHE_TTL, "30");
+        config.put(IcebergCatalogProperties.ICEBERG_TABLE_CACHE_REFRESH_INVERVAL_SEC, String.valueOf(refreshSec));
+        config.put(IcebergCatalogProperties.ICEBERG_META_CACHE_TTL, String.valueOf(ttlSec));
         config.put(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, "hive");
         config.put(IcebergCatalogProperties.ICEBERG_TABLE_CACHE_MEMORY_SIZE_RATIO, "1");
-        IcebergCatalogProperties icebergProperties = new IcebergCatalogProperties(config);
-        ExecutorService exectorCatalog = Executors.newSingleThreadExecutor();
-        Executors.newSingleThreadExecutor();
-        
-
-        CachingIcebergCatalog catalog = new CachingIcebergCatalog("test_catalog", delegate, icebergProperties, exectorCatalog);
-        //Guava cache will cause bug here, now we try the caffeine
-        LoadingCache<IcebergTableName, Table> tables = Deencapsulation.getField(catalog, "tables");
-        Table tmp1 = delegate.getTable(ctx, dbName, tblName);
-        Table tmp2 = delegate.getTable(ctx, dbName, tblName);
+        fixture.createCatalog("test_catalog", delegate, new IcebergCatalogProperties(config));
+        Assertions.assertEquals(ttlSec, fixture.tables.policy().expireAfterWrite().orElseThrow()
+                .getExpiresAfter(TimeUnit.SECONDS));
+        Assertions.assertEquals(1, delegate.getTable(ctx, dbName, tblName).currentSnapshot().snapshotId());
+        Assertions.assertEquals(2, delegate.getTable(ctx, dbName, tblName).currentSnapshot().snapshotId());
         Table tmp3 = delegate.getTable(ctx, dbName, tblName);
-        
-        System.out.println("===== cache test =====");
-        catalog.getTable(ctx, dbName, tblName);
-        catalog.refreshTable(dbName, tblName, ctx, null);
-        System.out.printf("[main] put key val: %s -> %d %n", "snap key", ((BaseTable) tmp1).currentSnapshot().snapshotId());
-        catalog.refreshTable(dbName, tblName, ctx, null);
-        System.out.printf("[main] put key val: %s -> %d %n", "snap key", ((BaseTable) tmp2).currentSnapshot().snapshotId());
+        Assertions.assertEquals(3, tmp3.currentSnapshot().snapshotId());
+        IcebergTableName key = new IcebergTableName(dbName, tblName);
+        Assertions.assertEquals(4, fixture.catalog.getTable(ctx, dbName, tblName).currentSnapshot().snapshotId());
+        fixture.catalog.refreshTable(dbName, tblName, ctx, null);
+        Assertions.assertEquals(5, fixture.tables.policy().getIfPresentQuietly(key).currentSnapshot().snapshotId());
+        fixture.catalog.refreshTable(dbName, tblName, ctx, null);
+        Assertions.assertEquals(6, fixture.tables.policy().getIfPresentQuietly(key).currentSnapshot().snapshotId());
+        return tmp3;
+    }
 
-        try {
-            Thread.sleep(6000);
-        } catch (InterruptedException ie) {
+    @Test
+    public void testCacheFreshnessBug(@Mocked IcebergCatalog delegate, @Mocked PartitionSpec spec) throws Exception {
+        String dbName = "db";
+        String tblName = "test_table";
+        ConnectContext ctx = new ConnectContext();
+        try (TableCacheFixture fixture = new TableCacheFixture(Executors.newSingleThreadExecutor())) {
+            Table tmp3 = prepareFreshnessTest(fixture, delegate, spec, ctx, dbName, tblName, 5, 30);
+            LoadingCache<IcebergTableName, Table> tables = fixture.tables;
+            IcebergTableName key = new IcebergTableName(dbName, tblName);
+            fixture.advanceMillis(6000);
+            Table t1 = fixture.catalog.getTable(ctx, dbName, tblName);
+            fixture.awaitReloadStart();
+            Assertions.assertEquals(6, t1.currentSnapshot().snapshotId());
+            // Reproduce the concurrent snapshot put during an asynchronous reload (regression in 3.5.9).
+            IcebergTableName snapshotKey = new IcebergTableName(dbName, tblName, 3L);
+            tables.put(snapshotKey, tmp3);
+            Assertions.assertSame(tmp3, tables.policy().getIfPresentQuietly(snapshotKey));
+            Assertions.assertEquals(7, fixture.finishPendingReload().currentSnapshot().snapshotId());
+            // The concurrent load occupied the first 100 ms of the 10100 ms interval.
+            fixture.advanceMillis(10000);
+            Assertions.assertNotNull(tables.policy().getIfPresentQuietly(key));
+            for (int i = 0; i < 4; i++) {
+                tables.invalidate(new IcebergTableName(dbName, tblName));
+            }
+            Assertions.assertNull(tables.policy().getIfPresentQuietly(key));
+            assertFreshAfterInvalidation(fixture, ctx, dbName, tblName, 8);
         }
+    }
 
-        System.out.println("[main] first get key val begin");
-        Table t1 = catalog.getTable(ctx, dbName, tblName);
-        System.out.println("[main] begin put key val begin snap 3");
-        // try to mock the concurrency in async load and put here, usually between refresh table and get table.
-        // here may be break the cache
-        tables.put(new IcebergTableName(dbName, tblName, 3L), tmp3);
-        System.out.println("[main] finish put key val begin snap 3");
-        System.out.println("[main] first get key val res:" + ((BaseTable) t1).currentSnapshot().snapshotId());
-        try {
-            Thread.sleep(10100);
-        } catch (InterruptedException ie) {
-        }
-        tables.invalidate(new IcebergTableName(dbName, tblName));
-        tables.invalidate(new IcebergTableName(dbName, tblName));
-        tables.invalidate(new IcebergTableName(dbName, tblName));
-        tables.invalidate(new IcebergTableName(dbName, tblName));
+    private static void assertFreshAfterInvalidation(TableCacheFixture fixture, ConnectContext ctx,
+                                                     String dbName, String tblName, long expectedSnapshot) throws Exception {
+        CachingIcebergCatalog catalog = fixture.catalog;
+        LoadingCache<IcebergTableName, Table> tables = fixture.tables;
+        IcebergTableName key = new IcebergTableName(dbName, tblName);
         Table t2 = catalog.getTable(ctx, dbName, tblName);
-        System.out.println("Table SnapshotId:" + String.valueOf(((BaseTable) t2).currentSnapshot().snapshotId()) +
-                " should found in cache if present:" + 
-                tables.getIfPresent(new IcebergTableName(dbName, tblName)));
+        Assertions.assertEquals(expectedSnapshot, t2.currentSnapshot().snapshotId());
+        Assertions.assertSame(t2, tables.getIfPresent(key));
 
-        try {
-            Thread.sleep(1100);
-        } catch (InterruptedException ie) {
-        }
-        
+        fixture.advanceMillis(1100);
         Table t3 = catalog.getTable(ctx, dbName, tblName);
-        System.out.println("Table SnapshotId:" + String.valueOf(((BaseTable) t3).currentSnapshot().snapshotId()) +
-                " should found in cache if present:" + 
-                tables.getIfPresent(new IcebergTableName(dbName, tblName)));
+        Assertions.assertSame(t2, t3);
+        Assertions.assertSame(t3, tables.getIfPresent(key));
+        Assertions.assertNull(fixture.finishPendingReload(), "fresh hit scheduled a reload");
 
         catalog.refreshTable(dbName, tblName, ctx, null);
-
         Table t4 = catalog.getTable(ctx, dbName, tblName);
-        System.out.println("Table SnapshotId:" + String.valueOf(((BaseTable) t4).currentSnapshot().snapshotId()) +
-                " should found in cache if present:" + 
-                tables.getIfPresent(new IcebergTableName(dbName, tblName)));
-
-        Assertions.assertTrue(t4.currentSnapshot().snapshotId() > t3.currentSnapshot().snapshotId());   
+        Assertions.assertSame(t4, tables.getIfPresent(key));
+        Assertions.assertTrue(t4.currentSnapshot().snapshotId() > t3.currentSnapshot().snapshotId());
+        Assertions.assertEquals(expectedSnapshot + 1, t4.currentSnapshot().snapshotId());
         Assertions.assertNotNull(tables.getIfPresent(new IcebergTableName(dbName, tblName)));
     }
 
     @Test
-    public void testCacheFreshnessRandom(@Mocked IcebergCatalog delegate, @Mocked PartitionSpec spec) {
-        System.out.println("===========Starting testCacheFreshnessRandom==========");
+    public void testCacheFreshnessRandom(@Mocked IcebergCatalog delegate, @Mocked PartitionSpec spec) throws Exception {
         String dbName = "db";
         String tblName = "test_table";
         ConnectContext ctx = new ConnectContext();
-        new Expectations() {
-            {
-                delegate.getPartitions((IcebergTable) any, anyLong, null);
-                result = new HashMap<String, Partition>();
+        ExecutorService refreshExecutor = Executors.newSingleThreadExecutor();
+        try (TableCacheFixture fixture = new TableCacheFixture(Executors.newSingleThreadExecutor())) {
+            prepareFreshnessTest(fixture, delegate, spec, ctx, dbName, tblName, 2, 6);
+            CachingIcebergCatalog catalog = fixture.catalog;
+            LoadingCache<IcebergTableName, Table> tables = fixture.tables;
+            IcebergTableName key = new IcebergTableName(dbName, tblName);
+            fixture.advanceMillis(2100);
+            Table t1 = catalog.getTable(ctx, dbName, tblName);
+            fixture.awaitReloadStart();
+            Assertions.assertEquals(6, t1.currentSnapshot().snapshotId());
+            // Refresh a different key and invalidate while the original reload is in flight.
+            catalog.refreshTable(dbName, dbName, ctx, null);
+            tables.invalidateAll();
+            Assertions.assertNull(tables.policy().getIfPresentQuietly(key));
+            Table firstReload = fixture.finishPendingReload();
+            Assertions.assertEquals(7, firstReload.currentSnapshot().snapshotId());
 
-                delegate.getTable((ConnectContext) any, anyString, anyString);
-                result = new Delegate<Table>() {
-                    AtomicLong counter = new AtomicLong();
-
-                    Table getTable(ConnectContext ctx, String db, String tbl) throws StarRocksConnectorException {
-                        if (Thread.currentThread().getName().equals("main")) {
-                            System.out.println("[loader] start Loading iceberg table " + 
-                                    db + "." + tbl + " " + Thread.currentThread().getName());     
-                        } else {
-                            System.out.println("[async reloader] start ReLoading iceberg table " + 
-                                    db + "." + tbl + " " + Thread.currentThread().getName());     
-                        }
-
-                        long n = counter.incrementAndGet();
-                        Snapshot snapshot = Mockito.mock(Snapshot.class);
-                        Mockito.when(snapshot.snapshotId()).thenReturn(n);
-                        Mockito.when(snapshot.dataManifests(Mockito.any())).thenReturn(Lists.newArrayList());
-
-                        TableMetadata meta = Mockito.mock(TableMetadata.class);
-                        Mockito.when(meta.metadataFileLocation()).thenReturn("hdfs://path/to/table_" + n);
-                        Mockito.when(meta.spec()).thenReturn(spec);
-                        Mockito.when(meta.currentSnapshot()).thenReturn(snapshot);
-
-                        TableOperations ops = Mockito.mock(TableOperations.class);
-                        Mockito.when(ops.current()).thenReturn(meta);
-
-                        try {
-                            Thread.sleep(100);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                        }
-
-                        if (Thread.currentThread().getName().equals("main")) {
-                            System.out.println("[loader] finish Loading iceberg table " + 
-                                    db + "." + tbl + " " + Thread.currentThread().getName());     
-                        } else {
-                            System.out.println("[async reloader] finish ReLoading iceberg table " + 
-                                    db + "." + tbl + " " + Thread.currentThread().getName());     
-                        }
-
-                        return new BaseTable(ops, db + "." + tbl);
-                    }
-                };
+            // Unlike refreshTable's conditional replace, Caffeine can publish the in-flight result
+            // after invalidateAll. Its 100 ms load is part of the 2100 ms interval, not extra time.
+            Table published = tables.policy().getIfPresentQuietly(key);
+            if (published != null) {
+                Assertions.assertSame(firstReload, published);
+                Assertions.assertEquals(0, fixture.ageMillis(key));
             }
-        };
+            fixture.advanceMillis(2000);
+            Assertions.assertSame(published, tables.policy().getIfPresentQuietly(key));
+            if (published != null) {
+                Assertions.assertEquals(2000, fixture.ageMillis(key));
+            }
+            catalog.refreshTable(dbName, dbName, ctx, null);
+            Table read = catalog.getTable(ctx, dbName, tblName);
+            if (published == null) {
+                Assertions.assertEquals(8, read.currentSnapshot().snapshotId());
+            } else {
+                Assertions.assertSame(published, read);
+            }
+            catalog.refreshTable(dbName, dbName, ctx, refreshExecutor);
 
-        Map<String, String> config = new HashMap<>();
-        config.put(IcebergCatalogProperties.ICEBERG_TABLE_CACHE_REFRESH_INVERVAL_SEC, "2");
-        config.put(IcebergCatalogProperties.ICEBERG_META_CACHE_TTL, "6");
-        config.put(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, "hive");
-        config.put(IcebergCatalogProperties.ICEBERG_TABLE_CACHE_MEMORY_SIZE_RATIO, "1");
-        IcebergCatalogProperties icebergProperties = new IcebergCatalogProperties(config);
-        ExecutorService exectorCatalog = Executors.newSingleThreadExecutor();
-        ExecutorService exector = Executors.newSingleThreadExecutor();
-        
-
-        CachingIcebergCatalog catalog = new CachingIcebergCatalog("test_catalog", delegate, icebergProperties, exectorCatalog);
-
-        LoadingCache<IcebergTableName, Table> tables = Deencapsulation.getField(catalog, "tables");
-        Table tmp1 = delegate.getTable(ctx, dbName, tblName);
-        Table tmp2 = delegate.getTable(ctx, dbName, tblName);
-        delegate.getTable(ctx, dbName, tblName);
-
-        System.out.println("===== cache test =====");
-        catalog.getTable(ctx, dbName, tblName);
-        catalog.refreshTable(dbName, tblName, ctx, null);
-        System.out.printf("[main] put key val: %s -> %d %n", "snap key", ((BaseTable) tmp1).currentSnapshot().snapshotId());
-        catalog.refreshTable(dbName, tblName, ctx, null);
-        System.out.printf("[main] put key val: %s -> %d %n", "snap key", ((BaseTable) tmp2).currentSnapshot().snapshotId());
-
-        try {
-            Thread.sleep(2100);
-        } catch (InterruptedException ie) {
+            // The hit is exactly on the refresh boundary. Fence any second reload before advancing
+            // the rest of the 6100 ms interval, and measure expiry from the most recent write.
+            Table secondReload = fixture.finishPendingReload();
+            if (secondReload != null) {
+                Assertions.assertNotNull(published);
+                Assertions.assertEquals(8, secondReload.currentSnapshot().snapshotId());
+            }
+            Table latest = secondReload == null ? read : secondReload;
+            long age = fixture.ageMillis(key);
+            Assertions.assertEquals(latest == firstReload ? 2000 : 0, age);
+            long untilExpiry = 6000 - age;
+            fixture.advanceMillis(untilExpiry - 1);
+            Assertions.assertSame(latest, tables.policy().getIfPresentQuietly(key));
+            fixture.advanceMillis(1);
+            Assertions.assertNull(tables.policy().getIfPresentQuietly(key));
+            fixture.advanceMillis(6100 - untilExpiry - (secondReload == null ? 0 : 100));
+            tables.invalidateAll();
+            assertFreshAfterInvalidation(fixture, ctx, dbName, tblName, latest.currentSnapshot().snapshotId() + 1);
+        } finally {
+            refreshExecutor.shutdownNow();
+            Assertions.assertTrue(refreshExecutor.awaitTermination(5, TimeUnit.SECONDS));
         }
-
-        System.out.println("[main] first get key val begin");
-        Table t1 = catalog.getTable(ctx, dbName, tblName);
-        System.out.println("[main] begin put key val begin snap 3");
-        catalog.refreshTable(dbName, dbName, ctx, null);
-        tables.invalidateAll();
-        System.out.println("[main] finish put key val and invalidate all snap 3");
-        System.out.println("[main] first get key val res:" + ((BaseTable) t1).currentSnapshot().snapshotId());
-
-        try {
-            Thread.sleep(2100);
-        } catch (InterruptedException ie) {
-        }
-        System.out.println("[main] begin put key val begin snap 4, 5");
-        catalog.refreshTable(dbName, dbName, ctx, null);
-        catalog.getTable(ctx, dbName, tblName);
-        catalog.refreshTable(dbName, dbName, ctx, exector);
-        System.out.println("[main] begin put key val begin snap 4, 5");
-        try {
-            Thread.sleep(6100);
-        } catch (InterruptedException ie) {
-        }
-        tables.invalidateAll();
-        Table t2 = catalog.getTable(ctx, dbName, tblName);
-        System.out.println("Table SnapshotId:" + String.valueOf(((BaseTable) t2).currentSnapshot().snapshotId()) +
-                " should found in cache if present:" + 
-                tables.getIfPresent(new IcebergTableName(dbName, tblName)));
-
-        try {
-            Thread.sleep(1100);
-        } catch (InterruptedException ie) {
-        }
-        
-        Table t3 = catalog.getTable(ctx, dbName, tblName);
-        System.out.println("Table SnapshotId:" + String.valueOf(((BaseTable) t3).currentSnapshot().snapshotId()) +
-                " should found in cache if present:" + 
-                tables.getIfPresent(new IcebergTableName(dbName, tblName)));
-
-        catalog.refreshTable(dbName, tblName, ctx, null);
-
-        Table t4 = catalog.getTable(ctx, dbName, tblName);
-        System.out.println("Table SnapshotId:" + String.valueOf(((BaseTable) t4).currentSnapshot().snapshotId()) +
-                " should found in cache if present:" + 
-                tables.getIfPresent(new IcebergTableName(dbName, tblName)));
-
-        Assertions.assertTrue(t4.currentSnapshot().snapshotId() > t3.currentSnapshot().snapshotId());   
-        Assertions.assertNotNull(tables.getIfPresent(new IcebergTableName(dbName, tblName)));
     }
 
     @Test
@@ -1374,69 +1380,61 @@ public class CachingIcebergCatalogTest {
         Mockito.when(((BaseTable) nativeTable2).operations().current().metadataFileLocation()).thenReturn("loc2");
 
         AtomicLong callCount = new AtomicLong(0);
+        try (TableCacheFixture fixture = new TableCacheFixture(Executors.newSingleThreadExecutor())) {
+            new Expectations() {
+                {
+                    props.isEnableIcebergMetadataCache();
+                    result = true;
+                    props.getIcebergMetaCacheTtlSec();
+                    result = 60L;
+                    props.getIcebergTableCacheRefreshIntervalSec();
+                    result = 1L;
+                    props.getIcebergTableCacheMemoryUsageRatio();
+                    result = 1.0;
+                    props.isEnableIcebergTableCache();
+                    result = true;
+                    props.getIcebergDataFileCacheMemoryUsageRatio();
+                    result = 0.0;
+                    props.getIcebergDeleteFileCacheMemoryUsageRatio();
+                    result = 0.0;
 
-        new Expectations() {
-            {
-                props.isEnableIcebergMetadataCache();
-                result = true;
-                props.getIcebergMetaCacheTtlSec();
-                result = 60L;
-                props.getIcebergTableCacheRefreshIntervalSec();
-                result = 1L;
-                props.getIcebergTableCacheMemoryUsageRatio();
-                result = 1.0;
-                props.isEnableIcebergTableCache();
-                result = true;
-                props.getIcebergDataFileCacheMemoryUsageRatio();
-                result = 0.0;
-                props.getIcebergDeleteFileCacheMemoryUsageRatio();
-                result = 0.0;
-
-                delegate.getTable((ConnectContext) any, "db1", "t1");
-                result = new Delegate<Table>() {
-                    Table capture(ConnectContext c, String db, String tbl) throws Exception {
-                        if (Thread.currentThread().getName().equals("main")) {
-                            System.out.println("[loader] start Loading iceberg table " + 
-                                    db + "." + tbl + " " + Thread.currentThread().getName());     
-                        } else {
-                            System.out.println("[async reloader] start ReLoading iceberg table " + 
-                                    db + "." + tbl + " " + Thread.currentThread().getName());     
+                    delegate.getTable((ConnectContext) any, "db1", "t1");
+                    result = new Delegate<Table>() {
+                        Table capture(ConnectContext c, String db, String tbl) throws InterruptedException {
+                            if (callCount.incrementAndGet() == 1) {
+                                return nativeTable1;
+                            }
+                            return fixture.loaded(nativeTable2, 0);
                         }
-                        long idx = callCount.incrementAndGet();
-                        if (idx == 1) {
-                            return nativeTable1;
-                        }
-                        return nativeTable2;
-                    }
-                };
-            }
-        };
+                    };
+                }
+            };
 
-        ExecutorService es = Executors.newSingleThreadExecutor();
-        try {
-            CachingIcebergCatalog catalog =
-                    new CachingIcebergCatalog("iceberg0", delegate, props, es);
+            fixture.createCatalog("iceberg0", delegate, props);
             IcebergTableName key = new IcebergTableName("db1", "t1");
-
-            Table cached = catalog.getTable(ctx, "db1", "t1");
+            Table cached = fixture.catalog.getTable(ctx, "db1", "t1");
             Assertions.assertSame(nativeTable1, cached);
-
-            LoadingCache<IcebergTableName, Table> tableCache = Deencapsulation.getField(catalog, "tables");
-
+            LoadingCache<IcebergTableName, Table> tableCache = fixture.tables;
             Table t1 = tableCache.get(key);
-            Assertions.assertTrue(callCount.get() == 1);
-            Thread.sleep(1100);
+            Assertions.assertEquals(1, callCount.get());
+            fixture.advanceMillis(999);
+            Assertions.assertSame(t1, tableCache.get(key));
+            Assertions.assertNull(fixture.finishPendingReload(), "reload scheduled before refresh interval");
+            Assertions.assertEquals(1, callCount.get());
+            fixture.advanceMillis(101);
             Table t2 = tableCache.get(key);
+            fixture.awaitReloadStart();
             Assertions.assertSame(t1, nativeTable1, "table should be same yet");
             Assertions.assertSame(t1, cached, "table should be same yet");
             Assertions.assertSame(t1, t2, "table should be same yet");
-            Thread.sleep(300);
-            Assertions.assertTrue(callCount.get() == 2, "all count:" + String.valueOf(callCount.get()));
+            Assertions.assertSame(t1, tableCache.policy().getIfPresentQuietly(key));
+            Assertions.assertSame(nativeTable2, fixture.finishPendingReload());
+            fixture.advanceMillis(300);
+            Assertions.assertEquals(2, callCount.get());
             Table t3 = tableCache.get(key);
             Assertions.assertSame(t3, nativeTable2, "table should be new after reload");
-        } finally {
-            es.shutdownNow();
-            System.out.println("===== test reload async end =====");
+            Assertions.assertNull(fixture.finishPendingReload(), "reloaded table should still be fresh");
+            Assertions.assertEquals(2, callCount.get());
         }
     }
 

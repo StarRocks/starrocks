@@ -44,11 +44,14 @@ import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockType;
+import com.starrocks.lake.CommitRateLimiter;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.TxnInfoHelper;
 import com.starrocks.lake.Utils;
 import com.starrocks.lake.compaction.CompactionMgr;
 import com.starrocks.lake.compaction.PartitionIdentifier;
+import com.starrocks.lake.compaction.PartitionStatistics;
+import com.starrocks.lake.compaction.Quantiles;
 import com.starrocks.lake.vector.VectorIndexBuildScheduler;
 import com.starrocks.proto.ParentTabletPublishInfoPB;
 import com.starrocks.proto.TxnInfoPB;
@@ -70,6 +73,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -81,6 +85,10 @@ import java.util.stream.Collectors;
  */
 public class SplitTabletJob extends TabletReshardJob {
     private static final Logger LOG = LogManager.getLogger(SplitTabletJob.class);
+
+    // How long the compactions that cleaning keeps may hold the split once nothing else does.
+    @VisibleForTesting
+    static final long MAX_KEPT_COMPACTION_WAIT_MS = 10 * 60 * 1000L;
 
     @SerializedName(value = "dbId")
     protected final long dbId;
@@ -99,6 +107,12 @@ public class SplitTabletJob extends TabletReshardJob {
 
     @SerializedName(value = "endTransactionId")
     protected long endTransactionId;
+
+    // When the kept compactions became the only thing cleaning waits for, or 0 before that. Not persisted: the
+    // transaction of a compaction is journaled only when it is committed or aborted, so a new leader does not see, and
+    // does not wait for, a compaction that the old one had not committed.
+    @VisibleForTesting
+    long keptCompactionWaitStartMs = 0;
 
     public SplitTabletJob(long jobId, long dbId, long tableId,
             Map<Long, ReshardingPhysicalPartition> reshardingPhysicalPartitions) {
@@ -123,6 +137,7 @@ public class SplitTabletJob extends TabletReshardJob {
         return reshardingPhysicalPartitions;
     }
 
+    @Override
     public long getTransactionId() {
         return transactionId;
     }
@@ -477,8 +492,8 @@ public class SplitTabletJob extends TabletReshardJob {
     }
 
     /*
-     * 1. Abort in-flight lake compactions on the partitions where a tablet was really split, then wait for the
-     *    remaining previous transactions finished
+     * 1. Abort in-flight lake compactions on the partitions where a tablet was really split, unless they are worth
+     *    keeping (getPartitionsKeepingCompaction), then wait for the remaining previous transactions finished
      * 2. Unregister resharding tablets
      * 3. Release the new shards' creation-time placement pin
      * 4. Durably publish FINISHED, then recycle the old versions of materialized index and release any query pin
@@ -492,16 +507,16 @@ public class SplitTabletJob extends TabletReshardJob {
         //    and waited on; aborting them would keep a retried split from ever seeing the compaction that
         //    could make the tablet splittable. Compactions on partitions this job does not reshard are
         //    neither cancelled nor waited on (see CompactionScheduler#cancelPreviousCompactions).
+        CompactionMgr compactionMgr = GlobalStateMgr.getCurrentState().getCompactionMgr();
+        Set<Long> keptPartitionIds = getPartitionsKeepingCompaction();
+        Set<Long> abortPartitionIds = getPartitionsWithRealSplit();
+        abortPartitionIds.removeAll(keptPartitionIds);
         Set<Long> ignoredTransactionIds = new HashSet<>(getCleanupExcludedTransactionIds());
-        ignoredTransactionIds.addAll(GlobalStateMgr.getCurrentState().getCompactionMgr().cancelPreviousCompactions(
-                endTransactionId, dbId, tableId, reshardingPhysicalPartitions.keySet(), getPartitionsWithRealSplit()));
-        try {
-            if (!GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().isPreviousTransactionsFinishedForReshard(
-                    endTransactionId, dbId, List.of(tableId), ignoredTransactionIds)) {
-                return;
-            }
-        } catch (AnalysisException e) { // Db is dropped, ignore exception
-            LOG.warn("Ignore exception when waiting previous transactions finished. " + this, e);
+        ignoredTransactionIds.addAll(compactionMgr.cancelPreviousCompactions(
+                endTransactionId, dbId, tableId, reshardingPhysicalPartitions.keySet(), abortPartitionIds));
+        if (!arePreviousTransactionsFinished(ignoredTransactionIds)) {
+            startKeptCompactionWait(keptPartitionIds, ignoredTransactionIds);
+            return;
         }
 
         // ORDER BY != PK children inherit complete shared rowsets. Keep queries on the parent layout
@@ -510,7 +525,6 @@ public class SplitTabletJob extends TabletReshardJob {
         // nothing, and nothing can still be cross-published into its children: a publish only exists for a
         // committed transaction, and the resharding tablets are unregistered below under the same table
         // lock, which keeps every commit out. It needs no UNSHARE; applyFinishedLocked releases its pin.
-        CompactionMgr compactionMgr = GlobalStateMgr.getCurrentState().getCompactionMgr();
         try (LockedObject<OlapTable> lockedTable = getLockedTable(LockType.READ)) {
             OlapTable olapTable = lockedTable.get();
             boolean waitingForUnshare = false;
@@ -615,6 +629,64 @@ public class SplitTabletJob extends TabletReshardJob {
             }
         }
         return partitionIds;
+    }
+
+    // The really split partitions whose in-flight compaction cleaning lets finish instead of aborting it. The
+    // cross-publish drops the compaction for a split tablet but keeps it for one left in place, and aborting it throws
+    // that part away too. With a backlog that is costly: a compaction then takes long, and splits that follow each
+    // other can keep any from finishing. The wait for it is also mostly not an extra one, since above the ingestion
+    // slowdown threshold cleaning already waits for earlier loads whose commits are delayed. Without a backlog there is
+    // little to lose, and aborting lets the split finish sooner.
+    private Set<Long> getPartitionsKeepingCompaction() {
+        if (keptCompactionWaitStartMs > 0
+                && System.currentTimeMillis() - keptCompactionWaitStartMs >= MAX_KEPT_COMPACTION_WAIT_MS) {
+            return Set.of();
+        }
+        CompactionMgr compactionMgr = GlobalStateMgr.getCurrentState().getCompactionMgr();
+        Set<Long> partitionIds = getPartitionsWithRealSplit();
+        partitionIds.removeIf(partitionId -> {
+            boolean hasTabletLeftInPlace = reshardingPhysicalPartitions.get(partitionId).getReshardingIndexes().values()
+                    .stream().flatMap(index -> index.getReshardingTablets().stream())
+                    .anyMatch(tablet -> tablet.getIdenticalTablet() != null);
+            PartitionStatistics statistics =
+                    compactionMgr.getStatistics(new PartitionIdentifier(dbId, tableId, partitionId));
+            Quantiles score = statistics == null ? null : statistics.getCompactionScore();
+            return !hasTabletLeftInPlace || score == null || score.getMax() <= CommitRateLimiter.slowdownThreshold();
+        });
+        return partitionIds;
+    }
+
+    // Starts the clock of MAX_KEPT_COMPACTION_WAIT_MS once only the kept compactions are left to wait for.
+    private void startKeptCompactionWait(Set<Long> keptPartitionIds, Set<Long> ignoredTransactionIds) {
+        if (keptCompactionWaitStartMs > 0) {
+            return;
+        }
+        CompactionMgr compactionMgr = GlobalStateMgr.getCurrentState().getCompactionMgr();
+        Set<Long> keptTransactionIds = keptPartitionIds.stream()
+                .map(partitionId -> compactionMgr.getRunningCompactionTxnId(
+                        new PartitionIdentifier(dbId, tableId, partitionId)))
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        if (keptTransactionIds.isEmpty()) {
+            return;
+        }
+        Set<Long> excludedTransactionIds = new HashSet<>(ignoredTransactionIds);
+        excludedTransactionIds.addAll(keptTransactionIds);
+        if (arePreviousTransactionsFinished(excludedTransactionIds)) {
+            keptCompactionWaitStartMs = System.currentTimeMillis();
+            LOG.info("Cleaning waits only for the compactions {} it kept for the tablets left in place, and aborts them "
+                    + "if they are not finished in {} ms. {}", keptTransactionIds, MAX_KEPT_COMPACTION_WAIT_MS, this);
+        }
+    }
+
+    private boolean arePreviousTransactionsFinished(Set<Long> excludedTransactionIds) {
+        try {
+            return GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().isPreviousTransactionsFinishedForReshard(
+                    endTransactionId, dbId, List.of(tableId), excludedTransactionIds);
+        } catch (AnalysisException e) { // Db is dropped, ignore exception
+            LOG.warn("Ignore exception when waiting previous transactions finished. " + this, e);
+            return true;
+        }
     }
 
     @Override

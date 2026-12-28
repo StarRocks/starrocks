@@ -89,6 +89,9 @@ struct ParquetWriterOptions : FileWriterOptions {
     int64_t write_batch_size = 4096;
     int64_t rowgroup_size = 128L * 1024 * 1024; // 128MB
     std::optional<int> compression_level;
+    // Per-column codec/level overrides. Columns absent from these maps use the table-wide values.
+    std::unordered_map<std::string, TCompressionType::type> column_compression_codec;
+    std::unordered_map<std::string, int> column_compression_level;
     std::optional<std::vector<FileColumnId>> column_ids = std::nullopt;
     std::string time_zone = TimezoneUtils::default_time_zone;
     bool use_legacy_decimal_encoding = false;
@@ -102,6 +105,9 @@ struct ParquetWriterOptions : FileWriterOptions {
     // key: column name, value: whether to enable dictionary encoding
     // Columns not in this map use the global default behavior
     std::unordered_map<std::string, bool> column_dictionary_enabled;
+    // Column-level non-dictionary value encoding. Arrow applies this only when the
+    // column dictionary is disabled; a set encoding therefore also disables the dictionary.
+    std::unordered_map<std::string, std::string> column_encoding;
     // Parquet Modular Encryption (PME) - for Iceberg encrypted tables.
     // BE generates a fresh per-file DEK; FE only signals that encryption is on and
     // which algorithm to use (Iceberg "encryption v0": footer key + algorithm only).
@@ -122,6 +128,8 @@ struct ParquetWriterOptions : FileWriterOptions {
     inline static std::string ROW_GROUP_SIZE_BYTES = "write.parquet.row-group-size-bytes";
     inline static std::string COMPRESSION_LEVEL = "write.parquet.compression-level";
     inline static std::string DATA_PAGE_VERSION = "write.parquet.page-version";
+    inline static std::string COLUMN_COMPRESSION_CODEC_PREFIX = "write.parquet.compression-codec.column.";
+    inline static std::string COLUMN_COMPRESSION_LEVEL_PREFIX = "write.parquet.compression-level.column.";
 };
 
 class ParquetFileWriter final : public FileWriter {
@@ -202,6 +210,11 @@ public:
         _column_dictionary_enabled = std::move(config);
     }
 
+    // Set column-level non-dictionary value encodings. Must be called before init().
+    void set_column_encoding(std::unordered_map<std::string, std::string> config) {
+        _column_encoding = std::move(config);
+    }
+
 private:
     std::shared_ptr<FileSystem> _fs;
     TCompressionType::type _compression_type = TCompressionType::UNKNOWN_COMPRESSION;
@@ -217,6 +230,7 @@ private:
 
     // Column-level dictionary encoding configuration
     std::unordered_map<std::string, bool> _column_dictionary_enabled;
+    std::unordered_map<std::string, std::string> _column_encoding;
 };
 
 } // namespace starrocks::formats

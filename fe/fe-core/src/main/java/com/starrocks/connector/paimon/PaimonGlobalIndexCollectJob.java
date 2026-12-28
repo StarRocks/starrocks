@@ -17,7 +17,6 @@ package com.starrocks.connector.paimon;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.TableName;
 import com.starrocks.connector.metadata.MetadataCollectJob;
-import com.starrocks.planner.PaimonGlobalIndexScanNode;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.QueryState;
 import com.starrocks.qe.SessionVariable;
@@ -51,7 +50,6 @@ public final class PaimonGlobalIndexCollectJob extends MetadataCollectJob {
     // MetadataCollectJob builds SQL before creating the child context.
     private final String requestToken = UUID.randomUUID().toString();
     private final PaimonTable origin;
-    private final PaimonGlobalIndexRequest request;
     private final long budget;
     private long receivedBytes;
     private long receivedRows;
@@ -64,10 +62,9 @@ public final class PaimonGlobalIndexCollectJob extends MetadataCollectJob {
     private record Candidate(long rowId, float score) {
     }
 
-    public PaimonGlobalIndexCollectJob(PaimonTable origin, PaimonGlobalIndexRequest request, long budget) {
+    public PaimonGlobalIndexCollectJob(PaimonTable origin, long budget) {
         super(origin.getCatalogName(), origin.getCatalogDBName(), origin.getCatalogTableName(), TResultSinkType.CUSTOMIZED);
         this.origin = origin;
-        this.request = request;
         this.budget = budget;
     }
 
@@ -84,13 +81,14 @@ public final class PaimonGlobalIndexCollectJob extends MetadataCollectJob {
 
     @Override
     public Consumer<TResultBatch> getResultConsumer() {
-        return this::consume;
+        var metadata = getContext().requireMetadataRequest(requestToken, PaimonGlobalIndexPlanner.Metadata.class);
+        return batch -> consume(metadata, batch);
     }
 
     record CollectedIndex(GlobalIndexResult result, PaimonGlobalIndexPlanInfo.Details details, boolean ann) {
     }
 
-    CollectedIndex collect(ConnectContext caller) {
+    void prepare(ConnectContext caller) {
         SimpleExecutor.checkInternalQueryState(caller);
         // Check policies in the user's context before creating the trusted internal task.
         TableName name = new TableName(getCatalogName(), getDbName(), getTableName());
@@ -109,7 +107,12 @@ public final class PaimonGlobalIndexCollectJob extends MetadataCollectJob {
         variables.setChunkSize(1);
         int callerDop = caller.getSessionVariable().getDegreeOfParallelism(caller.getCurrentWarehouseId());
         variables.setPipelineDop(Math.max(1, Math.min(callerDop, MAX_INDEX_PIPELINE_DOP)));
-        try (AutoCloseable ignored = getContext().bindMetadataRequest(requestToken, request)) {
+    }
+
+    CollectedIndex collect(PaimonGlobalIndexPlanner.Metadata metadata) {
+        SimpleExecutor.checkInternalQueryState(getContext());
+        var request = metadata.request();
+        try (AutoCloseable ignored = getContext().bindMetadataRequest(requestToken, metadata)) {
             asyncCollectMetadata();
         } catch (RuntimeException e) {
             throw e;
@@ -126,7 +129,7 @@ public final class PaimonGlobalIndexCollectJob extends MetadataCollectJob {
             throw new IllegalStateException("Incomplete Paimon Global Index result: "
                     + getContext().getState().getErrorMessage());
         }
-        int expected = getIndexScanNode().getShardCount();
+        int expected = metadata.shards().size();
         if (expected == 0 || received.cardinality() != expected || received.length() != expected) {
             throw new IllegalStateException("Incomplete Paimon Global Index shard results: expected " + expected
                     + ", received " + received.cardinality());
@@ -140,20 +143,12 @@ public final class PaimonGlobalIndexCollectJob extends MetadataCollectJob {
         var vector = request.getVector();
         var details = new PaimonGlobalIndexPlanInfo.Details(ann ? "lumina" : "btree",
                 ann ? List.of(vector.fieldName()) : request.getIndexedColumns(),
-                request.getSnapshotId(), expected, aggregate.getLongCardinality());
+                metadata.binding().snapshotId(), expected, aggregate.getLongCardinality());
         return new CollectedIndex(GlobalIndexResult.create(aggregate), details, ann);
     }
 
-    private PaimonGlobalIndexScanNode getIndexScanNode() {
-        var coordinator = getMetadataJobCoord();
-        var scans = coordinator == null ? null : coordinator.getScanNodes();
-        if (scans == null || scans.size() != 1 || !(scans.get(0) instanceof PaimonGlobalIndexScanNode scan)) {
-            throw new IllegalStateException("Unexpected Paimon Global Index metadata plan");
-        }
-        return scan;
-    }
-
-    private void consume(TResultBatch batch) {
+    private void consume(PaimonGlobalIndexPlanner.Metadata metadata, TResultBatch batch) {
+        var request = metadata.request();
         for (ByteBuffer row : batch.getRows()) {
             if (row.remaining() > request.getResultBytesLimit() + 1024 || receivedBytes > budget / 4 - row.remaining()) {
                 throw new IllegalStateException("Paimon Global Index result exceeds the FE collection budget");
@@ -171,13 +166,13 @@ public final class PaimonGlobalIndexCollectJob extends MetadataCollectJob {
                 ByteBuffer data = format.bufferForPacked_data().order(ByteOrder.LITTLE_ENDIAN);
                 long id = data.getLong();
                 long length = data.getLong();
-                if (id < 0 || id >= PaimonGlobalIndexPlanner.MAX_SHARDS || received.get((int) id) || length != data.remaining()) {
+                if (id < 0 || id >= metadata.shards().size() || received.get((int) id) || length != data.remaining()) {
                     throw new IllegalArgumentException("Invalid or duplicate Paimon Global Index shard result");
                 }
                 byte[] serialized = new byte[data.remaining()];
                 data.get(serialized);
                 if (request.isAnn()) {
-                    consumeAnn((int) id, serialized);
+                    consumeAnn(metadata, (int) id, serialized);
                 } else {
                     RoaringNavigableMap64 partial = deserialize(serialized, budget / MEMORY_BYTES_PER_ROW - receivedRows);
                     long cardinality = partial.getLongCardinality();
@@ -195,22 +190,13 @@ public final class PaimonGlobalIndexCollectJob extends MetadataCollectJob {
         }
     }
 
-    private void consumeAnn(int shardId, byte[] serialized) {
+    private void consumeAnn(PaimonGlobalIndexPlanner.Metadata metadata, int shardId, byte[] serialized) {
+        var request = metadata.request();
         int k = request.getVector().k();
         if ((long) k * MEMORY_BYTES_PER_ROW > budget) {
             throw new IllegalStateException("Paimon ANN candidates exceed the FE collection budget");
         }
-        var scanNode = getIndexScanNode();
-        if (shardId >= scanNode.getShardCount()) {
-            throw new IllegalArgumentException("Unexpected Paimon ANN shard ID");
-        }
-        var range = scanNode.getShardRange(shardId);
-        if (range == null || !range.isSetShard_id()
-                || !range.isSetRange_from() || !range.isSetRange_to() || range.getShard_id() != shardId
-                || range.getRange_from() < 0
-                || range.getRange_to() < range.getRange_from() || range.getRange_to() == Long.MAX_VALUE) {
-            throw new IllegalArgumentException("Invalid Paimon ANN planned shard range");
-        }
+        var range = metadata.shards().get(shardId);
         ByteBuffer input = ByteBuffer.wrap(serialized).order(ByteOrder.LITTLE_ENDIAN);
         long count = Integer.toUnsignedLong(input.getInt());
         if (count > k || 12L * count != input.remaining()) {
@@ -220,7 +206,7 @@ public final class PaimonGlobalIndexCollectJob extends MetadataCollectJob {
         for (long i = 0; i < count; i++) {
             long rowId = input.getLong();
             float score = input.getFloat();
-            if (rowId < range.getRange_from() || rowId > range.getRange_to()
+            if (rowId < range.from() || rowId > range.to()
                     || !Float.isFinite(score) || !unique.add(rowId)) {
                 throw new IllegalArgumentException("Invalid or duplicate Paimon ANN candidate");
             }

@@ -19,6 +19,7 @@ import com.google.common.base.Throwables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.connector.PartitionUtil;
+import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.glue.util.MetastoreClientUtils;
 import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.hadoop.hive.metastore.api.BinaryColumnStatsData;
@@ -32,6 +33,8 @@ import org.apache.hadoop.hive.metastore.api.DoubleColumnStatsData;
 import org.apache.hadoop.hive.metastore.api.LongColumnStatsData;
 import org.apache.hadoop.hive.metastore.api.StringColumnStatsData;
 import org.apache.hadoop.util.ReflectionUtils;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
 import org.joda.time.DateTime;
 import org.joda.time.Days;
@@ -112,8 +115,16 @@ import static com.starrocks.connector.hive.glue.util.AWSGlueConfig.NUM_PARTITION
 import static java.util.concurrent.CompletableFuture.supplyAsync;
 
 public class DefaultAWSGlueMetastore implements AWSGlueMetastore {
+    private static final Logger LOG = LogManager.getLogger(DefaultAWSGlueMetastore.class);
 
     public static final int BATCH_GET_PARTITIONS_MAX_REQUEST_SIZE = 1000;
+    /**
+     * BatchGetPartition may leave some requested partitions in UnprocessedKeys (e.g. when Glue throttles).
+     * They are requested again, at most this many times, with an exponential backoff between attempts.
+     */
+    public static final int BATCH_GET_PARTITIONS_MAX_UNPROCESSED_RETRIES = 5;
+    private static final long BATCH_GET_PARTITIONS_RETRY_BASE_BACKOFF_MS = 100;
+    private static final long BATCH_GET_PARTITIONS_RETRY_MAX_BACKOFF_MS = 2000;
     /**
      * Based on the maxResults parameter at https://docs.aws.amazon.com/glue/latest/webapi/API_GetPartitions.html
      */
@@ -277,26 +288,16 @@ public class DefaultAWSGlueMetastore implements AWSGlueMetastore {
 
         List<List<PartitionValueList>> batchedPartitionsToGet = Lists.partition(partitionsToGet,
                 BATCH_GET_PARTITIONS_MAX_REQUEST_SIZE);
-        List<Future<BatchGetPartitionResponse>> batchGetPartitionFutures = Lists.newArrayList();
-
+        List<Future<List<Partition>>> batchGetPartitionFutures = Lists.newArrayList();
         for (List<PartitionValueList> batch : batchedPartitionsToGet) {
-            final BatchGetPartitionRequest.Builder request = BatchGetPartitionRequest.builder()
-                    .databaseName(dbName)
-                    .tableName(tableName)
-                    .partitionsToGet(batch)
-                    .catalogId(catalogId);
-            batchGetPartitionFutures.add(this.executorService.submit(new Callable<BatchGetPartitionResponse>() {
-                @Override
-                public BatchGetPartitionResponse call() throws Exception {
-                    return glueClient.batchGetPartition(request.build());
-                }
-            }));
+            batchGetPartitionFutures.add(this.executorService.submit(
+                    () -> batchGetPartitionWithRetry(dbName, tableName, batch)));
         }
 
         List<Partition> result = Lists.newArrayList();
         try {
-            for (Future<BatchGetPartitionResponse> future : batchGetPartitionFutures) {
-                result.addAll(future.get().partitions());
+            for (Future<List<Partition>> future : batchGetPartitionFutures) {
+                result.addAll(future.get());
             }
         } catch (ExecutionException e) {
             Throwables.throwIfInstanceOf(e.getCause(), SdkException.class);
@@ -305,6 +306,48 @@ public class DefaultAWSGlueMetastore implements AWSGlueMetastore {
             Thread.currentThread().interrupt();
         }
         return result;
+    }
+
+    /**
+     * Glue returns the partitions it did not get to in UnprocessedKeys instead of failing the request,
+     * so request those again until none is left or the retries run out. Partitions that do not exist are
+     * neither returned nor unprocessed, and are left to the caller to report.
+     */
+    private List<Partition> batchGetPartitionWithRetry(String dbName, String tableName,
+                                                       List<PartitionValueList> partitionsToGet) {
+        List<Partition> result = Lists.newArrayList();
+        List<PartitionValueList> pending = partitionsToGet;
+        for (int attempt = 0; ; attempt++) {
+            BatchGetPartitionResponse response = glueClient.batchGetPartition(BatchGetPartitionRequest.builder()
+                    .databaseName(dbName)
+                    .tableName(tableName)
+                    .partitionsToGet(pending)
+                    .catalogId(catalogId)
+                    .build());
+            result.addAll(response.partitions());
+            pending = response.unprocessedKeys();
+            if (pending == null || pending.isEmpty()) {
+                return result;
+            }
+            if (attempt >= BATCH_GET_PARTITIONS_MAX_UNPROCESSED_RETRIES) {
+                LOG.warn("Glue BatchGetPartition left {} of {} partitions of {}.{} unprocessed after {} retries",
+                        pending.size(), partitionsToGet.size(), dbName, tableName, attempt);
+                return result;
+            }
+            long backoffMs = Math.min(BATCH_GET_PARTITIONS_RETRY_MAX_BACKOFF_MS,
+                    BATCH_GET_PARTITIONS_RETRY_BASE_BACKOFF_MS << attempt);
+            LOG.info("Glue BatchGetPartition left {} of {} partitions of {}.{} unprocessed, retry {} in {} ms",
+                    pending.size(), partitionsToGet.size(), dbName, tableName, attempt + 1, backoffMs);
+            try {
+                Thread.sleep(backoffMs);
+            } catch (InterruptedException e) {
+                // Fail the batch with an unchecked exception: the caller only rethrows unchecked causes and would
+                // otherwise return a partial result as if the partitions were missing.
+                Thread.currentThread().interrupt();
+                throw new StarRocksConnectorException(String.format(
+                        "Interrupted while retrying Glue BatchGetPartition on %s.%s", dbName, tableName), e);
+            }
+        }
     }
 
     @Override

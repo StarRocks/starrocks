@@ -9,6 +9,10 @@ products: [oss, enterprise, cloud, anywhere]
 更新已有 AI provider 的 `PROPERTIES`。传入的 key 会合并到 provider 当前属性中（同名 key 覆盖，未提及的
 key 保留）。provider 的 `TYPE` 不可更改。
 
+## 权限
+
+需要目标 `AI PROVIDER`（或 `ALL AI PROVIDERS`）上的 `ALTER` 权限。
+
 ## 语法
 
 ```SQL

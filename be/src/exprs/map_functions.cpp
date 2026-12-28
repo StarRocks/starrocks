@@ -125,6 +125,86 @@ StatusOr<ColumnPtr> MapFunctions::map_from_arrays(FunctionContext* context, cons
     }
 }
 
+// map_from_entries(array<struct<k, v>>) -> map<k, v>
+// Builds the same map as map_from_arrays(the keys of the entries, the values of the entries): a NULL key is kept
+// and a duplicated key keeps its last value. A NULL array gives NULL; a NULL entry has no key and is an error.
+// Example: map_from_entries([row(1, 'a'), row(2, 'b')]) -> {1:"a",2:"b"}
+StatusOr<ColumnPtr> MapFunctions::map_from_entries(FunctionContext* context, const Columns& columns) {
+    DCHECK_EQ(1, columns.size());
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
+
+    auto arg0 = ColumnHelper::unpack_and_duplicate_const_column(columns[0]->size(), columns[0]);
+    const auto* array = down_cast<const ArrayColumn*>(ColumnHelper::get_data_column(arg0.get()));
+    const size_t num_rows = array->size();
+    const auto& array_offsets = array->offsets().immutable_data();
+    const uint8_t* row_nulls = nullptr;
+    if (arg0->has_null()) {
+        row_nulls = down_cast<const NullableColumn*>(arg0.get())->immutable_null_column_data().data();
+    }
+
+    const Column& elements = array->elements();
+    if (elements.has_null()) {
+        const auto entry_nulls = down_cast<const NullableColumn&>(elements).immutable_null_column_data();
+        for (size_t row = 0; row < num_rows; ++row) {
+            if (row_nulls != nullptr && row_nulls[row]) {
+                continue;
+            }
+            for (uint32_t i = array_offsets[row]; i < array_offsets[row + 1]; ++i) {
+                if (entry_nulls[i]) {
+                    return Status::InvalidArgument("map_from_entries does not accept a NULL entry");
+                }
+            }
+        }
+    }
+    const Column* entries = ColumnHelper::get_data_column(&elements);
+    const Column* entry_keys = &elements;
+    const Column* entry_values = &elements;
+    if (entries->is_struct()) {
+        DCHECK_EQ(2, down_cast<const StructColumn*>(entries)->fields_size());
+        entry_keys = down_cast<const StructColumn*>(entries)->field_column_raw_ptr(0);
+        entry_values = down_cast<const StructColumn*>(entries)->field_column_raw_ptr(1);
+    } else {
+        // An array of the NULL type, such as [], has no entry fields. Its NULL entries are rejected above, so its
+        // non-NULL rows are empty, and its elements serve as the empty keys and values of the NULL-typed map.
+    }
+
+    // Copy the entries of the non-NULL rows, a run of consecutive rows at a time.
+    auto map_keys = entry_keys->clone_empty();
+    auto map_values = entry_values->clone_empty();
+    auto map_offsets = UInt32Column::create();
+    map_offsets->reserve(num_rows + 1);
+    map_offsets->append(0);
+    uint32_t map_size = 0;
+    size_t row = 0;
+    while (row < num_rows) {
+        const size_t run_begin = row;
+        while (row < num_rows && (row_nulls == nullptr || !row_nulls[row])) {
+            map_size += array_offsets[row + 1] - array_offsets[row];
+            map_offsets->append(map_size);
+            ++row;
+        }
+        if (row > run_begin) {
+            const uint32_t from = array_offsets[run_begin];
+            const uint32_t count = array_offsets[row] - from;
+            map_keys->append(*entry_keys, from, count);
+            map_values->append(*entry_values, from, count);
+        }
+        while (row < num_rows && row_nulls != nullptr && row_nulls[row]) {
+            map_offsets->append(map_size);
+            ++row;
+        }
+    }
+
+    auto map_column = MapColumn::create(std::move(map_keys), std::move(map_values), std::move(map_offsets));
+    map_column->remove_duplicated_keys();
+    if (row_nulls == nullptr) {
+        return map_column;
+    }
+    auto null_column = NullColumn::static_pointer_cast(
+            down_cast<const NullableColumn*>(arg0.get())->null_column_raw_ptr()->clone());
+    return NullableColumn::create(std::move(map_column), std::move(null_column));
+}
+
 StatusOr<ColumnPtr> MapFunctions::map_size(FunctionContext* context, const Columns& columns) {
     DCHECK_EQ(1, columns.size());
     RETURN_IF_COLUMNS_ONLY_NULL(columns);

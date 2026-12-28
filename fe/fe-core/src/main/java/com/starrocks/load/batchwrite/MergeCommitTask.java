@@ -44,9 +44,8 @@ import com.starrocks.common.util.ProfileManager;
 import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
-import com.starrocks.common.util.concurrent.lock.LockType;
-import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.http.rest.TransactionResult;
+import com.starrocks.load.Load;
 import com.starrocks.load.LoadConstants;
 import com.starrocks.load.loadv2.LoadErrorUtils;
 import com.starrocks.load.loadv2.LoadJob;
@@ -59,6 +58,7 @@ import com.starrocks.qe.QeProcessorImpl;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.LoadPlanner;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.task.LoadEtlTask;
 import com.starrocks.thrift.TLoadInfo;
 import com.starrocks.thrift.TNetworkAddress;
@@ -519,12 +519,9 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
     private LoadPlanner createLoadPlan(Database database, OlapTable table, ConnectContext connectContext, long timeoutMs)
             throws Exception {
         try (Timer ignored = Tracers.watchScope(Tracers.Module.BASE, "LoadPlanner")) {
-            Locker locker = new Locker();
-            boolean locked =
-                    locker.tryLockTablesWithIntensiveDbLock(database.getId(), Lists.newArrayList(table.getId()),
-                            LockType.READ,
-                            timeoutMs, TimeUnit.MILLISECONDS);
-            if (!locked) {
+            PlannerMetaLocker locker = Load.lockTablesToPlan(database, table, streamLoadInfo.getColumnExprDescs(),
+                    streamLoadInfo.getWhereExpr(), timeoutMs);
+            if (locker == null) {
                 throw new LockTimeoutException(
                         String.format("Timed out acquiring read lock. db=%s, table=%s, timeoutMs=%s",
                                 tableRef.getDbName(), tableRef.getTableName(), timeoutMs));
@@ -542,8 +539,7 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
                 loadPlanner.plan();
                 return loadPlanner;
             } finally {
-                locker.unLockTablesWithIntensiveDbLock(database.getId(), Lists.newArrayList(table.getId()),
-                        LockType.READ);
+                locker.unlock();
             }
         }
     }

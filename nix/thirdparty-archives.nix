@@ -84,10 +84,10 @@ let
       md5 = "209348e50b24dbbdec6d961059c2fc92";
       sha256 = "1nrjix26whh3ichgdxc0d3bdbmz312ra74rv3hkjmq1k9q6v45c6";
     };
-    "CRoaring-4.2.1.tar.gz" = {
-      url = "https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v4.2.1.tar.gz";
-      md5 = "00667266a60709978368cf867fb3a3aa";
-      sha256 = "0k57qjcia19di0z1ll7rw9dwcn5l5qq3gqx902y0vjdqks77451m";
+    "CRoaring-5.7.1.tar.gz" = {
+      url = "https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v5.7.1.tar.gz";
+      md5 = "ec38bb3b854a915a85194e4b2937816b";
+      sha256 = "0s4lkpqvr04xhixvi8dcc2wgk7plwxyzzcl69h3h6iwj3qdifi1l";
     };
     "curl-8.16.0.tar.gz" = {
       url = "https://curl.se/download/curl-8.16.0.tar.gz";
@@ -339,10 +339,10 @@ let
       md5 = "774561443bc372ec6e8e56f46f3e9f4a";
       sha256 = "04wpgq7bq923bh2fbp9g2ljqd8svx8k5rvfa99bqjrxnfmnhn3hp";
     };
-    "streamvbyte-0.5.1.tar.gz" = {
-      url = "https://github.com/lemire/streamvbyte/archive/refs/tags/v0.5.1.tar.gz";
-      md5 = "251d9200d27dda9120653b4928a23a86";
-      sha256 = "0287mwpqc83rgs7rmc3iilsl6bnnldf8791ppgs7j2zrh8sl1wmh";
+    "streamvbyte-3.3.2.tar.gz" = {
+      url = "https://github.com/lemire/streamvbyte/archive/refs/tags/v3.3.2.tar.gz";
+      md5 = "ee872ff05014144921d4c0832cc584c5";
+      sha256 = "0pacrhy9cflh0cghmgkw2nh1fx7fdprpgifrdfpvwizjhq2zawn0";
     };
     "thrift-0.24.0.tar.gz" = {
       url = "https://archive.apache.org/dist/thrift/0.24.0/thrift-0.24.0.tar.gz";
@@ -502,7 +502,7 @@ let
       "s2geometry-0.9.0.tar.gz"
       "h3-4.5.0-1b536c34225191ba24a75a840f634d4a48c3b206.tar.gz"
       "bitshuffle-0.5.1.tar.gz"
-      "CRoaring-4.2.1.tar.gz"
+      "CRoaring-5.7.1.tar.gz"
       "jemalloc-5.3.0.tar.bz2"
       "cctz-2.3.tar.gz"
       "fmt-10.2.1.zip"
@@ -517,7 +517,7 @@ let
       "opentelemetry-cpp-v1.9.1.tar.gz"
       "google_benchmark-1.9.5.tar.gz"
       "fast-float-8.2.10.tar.gz"
-      "streamvbyte-0.5.1.tar.gz"
+      "streamvbyte-3.3.2.tar.gz"
       "jansson-2.14.tar.gz"
       "avro-release-1.12.0.tar.gz"
       "libserdes-7.3.1.tar.gz"
@@ -577,7 +577,7 @@ let
       "s2geometry-0.9.0.tar.gz"
       "h3-4.5.0-1b536c34225191ba24a75a840f634d4a48c3b206.tar.gz"
       "bitshuffle-0.5.1.tar.gz"
-      "CRoaring-4.2.1.tar.gz"
+      "CRoaring-5.7.1.tar.gz"
       "jemalloc-5.3.0.tar.bz2"
       "cctz-2.3.tar.gz"
       "fmt-10.2.1.zip"
@@ -591,7 +591,7 @@ let
       "opentelemetry-cpp-v1.9.1.tar.gz"
       "google_benchmark-1.9.5.tar.gz"
       "fast-float-8.2.10.tar.gz"
-      "streamvbyte-0.5.1.tar.gz"
+      "streamvbyte-3.3.2.tar.gz"
       "jansson-2.14.tar.gz"
       "avro-release-1.12.0.tar.gz"
       "libserdes-7.3.1.tar.gz"
@@ -651,7 +651,7 @@ let
       "s2geometry-0.9.0.tar.gz"
       "h3-4.5.0-1b536c34225191ba24a75a840f634d4a48c3b206.tar.gz"
       "bitshuffle-0.5.1.tar.gz"
-      "CRoaring-4.2.1.tar.gz"
+      "CRoaring-5.7.1.tar.gz"
       "jemalloc-5.3.0.tar.bz2"
       "cctz-2.3.tar.gz"
       "fmt-10.2.1.zip"
@@ -665,7 +665,7 @@ let
       "opentelemetry-cpp-v1.9.1.tar.gz"
       "google_benchmark-1.9.5.tar.gz"
       "fast-float-8.2.10.tar.gz"
-      "streamvbyte-0.5.1.tar.gz"
+      "streamvbyte-3.3.2.tar.gz"
       "jansson-2.14.tar.gz"
       "avro-release-1.12.0.tar.gz"
       "libserdes-7.3.1.tar.gz"

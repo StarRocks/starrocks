@@ -575,6 +575,44 @@ public class HiveTable extends Table {
         return true;
     }
 
+    // its statistics source reports the conjuncts it counted with
+    @Override
+    public boolean reportsCountedConjuncts() {
+        return true;
+    }
+
+    @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    @Override
+    public boolean recordsPartitionPreimagePieces() {
+        return true;
+    }
+
+    @Override
+    public boolean hasMetastoreColumnStatistics() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsHistogramStatistics() {
+        return true;
+    }
+
+    // its statistics scans honor the connector_table_analyze_scan_* caps
+    @Override
+    public boolean capsStatisticsScans() {
+        return true;
+    }
+
+    // every partition carries the value of a partition column as it is
+    @Override
+    public boolean isIdentityPartitionColumn(String columnName) {
+        return getPartitionColumnNames().contains(columnName);
+    }
+
     @Override
     public String toString() {
         final StringBuilder sb = new StringBuilder("HiveTable{");

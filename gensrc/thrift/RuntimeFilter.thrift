@@ -153,6 +153,10 @@ struct TRuntimeFilterDescription {
   21: optional bool is_asc;
   22: optional bool is_nulls_first;
   23: optional i64 limit;
+
+  // The estimated build rows of a partitioned join are unknown or above global_runtime_filter_build_max_size. A build
+  // instance then gives up its bloom filter once its actual rows exceed its even share of the limit.
+  24: optional bool build_size_uncertain;
 }
 
 struct TRuntimeFilterProberParams {

@@ -140,7 +140,9 @@ public final class ConnectorPartitionSummaryLoader {
                 // one row past the limit tells a column that is over it from one that is exactly at it
                 String sql = StatisticSQLBuilder.buildQueryExternalPartitionSummarySQL(tableUUID, List.of(column),
                         columnLimit + 1);
-                List<Row> rows = executeRows(sql, context);
+                // a long column name comes back as its stored hash
+                List<Row> rows = executeRows(sql, context).stream().map(row -> new Row(row.partitionName(), column,
+                        row.rowCount(), row.nullCount(), row.distinctCount(), row.min(), row.max())).toList();
                 remainingRows -= rows.size();
                 if (rows.size() > columnLimit && columnLimit < maxPartitions) {
                     // cut short by the budget, not by the partition limit
@@ -203,6 +205,11 @@ public final class ConnectorPartitionSummaryLoader {
 
     private static List<Row> executeRows(String sql, ConnectContext context) {
         List<Row> rows = new ArrayList<>();
+        // a statement of its own: the time an earlier statement on this context waited in the query queue
+        // (pendingTimeSecond) is not added to this one's timeout
+        if (context != null) {
+            context.setStartTime();
+        }
         List<TResultBatch> batches = SimpleExecutor.getRepoExecutor().executeDQL(sql, context);
         for (TResultBatch batch : ListUtils.emptyIfNull(batches)) {
             for (ByteBuffer buffer : batch.getRows()) {

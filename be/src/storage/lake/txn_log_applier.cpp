@@ -1562,6 +1562,12 @@ private:
 
             if (has_output_rowset) {
                 (*_metadata->mutable_rowset_to_schema())[output_rowset_id] = output_rowset_schema_id;
+                // Input rowsets without a mapping use the current schema, which the cleanup below may have dropped in
+                // an earlier compaction.
+                if (_metadata->historical_schemas().count(output_rowset_schema_id) <= 0) {
+                    DCHECK_EQ(_metadata->schema().id(), output_rowset_schema_id);
+                    (*_metadata->mutable_historical_schemas())[output_rowset_schema_id].CopyFrom(_metadata->schema());
+                }
             }
 
             std::unordered_set<int64_t> schema_id;

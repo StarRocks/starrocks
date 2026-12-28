@@ -165,53 +165,18 @@ Status ScanOperator::prepare(RuntimeState* state) {
     return Status::OK();
 }
 
-// Wakes the operator for its chunk sources whose input became readable, from whatever thread made it readable. The
-// operator detaches it when it closes, and from then on a wake-up only clears the waiting flag.
-class ScanOperator::InputReadyWaker {
-public:
-    explicit InputReadyWaker(ScanOperator* op) : _op(op) {}
-
-    void wake(std::atomic<bool>* waiting) {
-        std::lock_guard guard(_lock);
-        waiting->store(false, std::memory_order_release);
-        if (_op != nullptr) {
-            // notifies when it goes out of scope, before the lock is released: the operator stays open meanwhile
-            auto notify = scan_defer_notify(_op);
-        }
-    }
-
-    void detach() {
-        std::lock_guard guard(_lock);
-        _op = nullptr;
-    }
-
-private:
-    std::mutex _lock;
-    ScanOperator* _op;
-};
-
 std::function<void()> ScanOperator::input_ready_callback(std::shared_ptr<std::atomic<bool>> waiting) {
-    std::shared_ptr<InputReadyWaker> waker;
-    {
-        std::lock_guard guard(_input_ready_waker_lock);
-        if (_input_ready_waker == nullptr) {
-            _input_ready_waker = std::make_shared<InputReadyWaker>(_input_ready_waker_detached ? nullptr : this);
+    // Like an IO task, the callback reaches the operator only while it keeps the query alive: the query owns the
+    // fragment, which owns the operator.
+    return [weak_query = _query_ctx, this, waiting = std::move(waiting)]() {
+        waiting->store(false, std::memory_order_release);
+        if (auto query = weak_query.lock()) {
+            auto notify = scan_defer_notify(this);
         }
-        waker = _input_ready_waker;
-    }
-    return [waker = std::move(waker), waiting = std::move(waiting)]() { waker->wake(waiting.get()); };
+    };
 }
 
 void ScanOperator::close(RuntimeState* state) {
-    {
-        // An input that becomes readable from now on must not touch the operator. Not under _task_mutex: a wake-up
-        // holds the waker's lock while has_output() takes _task_mutex.
-        std::lock_guard guard(_input_ready_waker_lock);
-        _input_ready_waker_detached = true;
-        if (_input_ready_waker != nullptr) {
-            _input_ready_waker->detach();
-        }
-    }
     // For the running io task, we close its chunk sources in ~ScanOperator not in ScanOperator::close.
     for (size_t i = 0; i < _chunk_sources.size(); i++) {
         std::lock_guard guard(_task_mutex);
@@ -405,10 +370,13 @@ bool ScanOperator::has_output() const {
         // runs an IO task nor waits, and without one the operator waits until an input wakes it.
         bool has_slot_for_morsel = false;
         for (int i = 0; i < _io_tasks_per_scan_operator; ++i) {
+            if (_chunk_sources[i] != nullptr && _chunk_sources[i]->is_waiting_for_memory()) {
+                has_slot_for_morsel = false;
+                break;
+            }
             const bool waiting = _chunk_sources[i] != nullptr && _chunk_sources[i]->is_waiting_for_input();
             if (!_is_io_task_running[i] && !waiting) {
                 has_slot_for_morsel = true;
-                break;
             }
         }
         if (has_slot_for_morsel) {
@@ -602,6 +570,7 @@ Status ScanOperator::_try_to_trigger_next_scan(RuntimeState* state) {
 
     int to_sched[_io_tasks_per_scan_operator];
     int size = 0;
+    bool out_of_memory = false;
 
     // right here, we want total running io tasks as `total_cnt`
     {
@@ -613,10 +582,17 @@ Status ScanOperator::_try_to_trigger_next_scan(RuntimeState* state) {
             }
         }
         // update skip vector, and pick up already started chunk source.
-        for (int i = 0; i < _io_tasks_per_scan_operator && total_cnt > 0; i++) {
-            if (_is_io_task_running[i]) {
+        // A quota of 0 only keeps new morsels out. A started chunk source holds memory and can only be finished here, so
+        // one of them always goes on.
+        int resume_cnt = std::max(total_cnt, 1);
+        for (int i = 0; i < _io_tasks_per_scan_operator && resume_cnt > 0; i++) {
+            if (!_is_io_task_running[i] && _chunk_sources[i] != nullptr && _chunk_sources[i]->is_waiting_for_memory()) {
+                out_of_memory = true;
+                skip[i] = true;
+            } else if (_is_io_task_running[i]) {
                 skip[i] = true;
                 total_cnt -= 1;
+                resume_cnt -= 1;
             } else if (_chunk_sources[i] != nullptr && _chunk_sources[i]->is_waiting_for_input()) {
                 // keeps its slot without an IO task until its input wakes the operator
                 skip[i] = true;
@@ -624,6 +600,7 @@ Status ScanOperator::_try_to_trigger_next_scan(RuntimeState* state) {
                 RETURN_IF_ERROR(_trigger_next_scan(state, i));
                 skip[i] = true;
                 total_cnt -= 1;
+                resume_cnt -= 1;
             } else {
                 skip[i] = false;
             }
@@ -656,6 +633,11 @@ Status ScanOperator::_try_to_trigger_next_scan(RuntimeState* state) {
         }
     }
 
+    // A source that waits for memory goes first, a new morsel would only wait behind it.
+    if (out_of_memory) {
+        return Status::OK();
+    }
+
     // pick up new chunk source.
     ASSIGN_OR_RETURN(auto morsel_ready, _morsel_queue->ready_for_next());
     if (size > 0 && morsel_ready) {
@@ -682,8 +664,13 @@ void ScanOperator::_close_chunk_source_unlocked(RuntimeState* state, int chunk_s
 }
 
 void ScanOperator::_close_chunk_source(RuntimeState* state, int chunk_source_index) {
-    std::lock_guard guard(_task_mutex);
-    _close_chunk_source_unlocked(state, chunk_source_index);
+    {
+        std::lock_guard guard(_task_mutex);
+        _close_chunk_source_unlocked(state, chunk_source_index);
+    }
+    if (!_destroying) {
+        wake_mem_waiters();
+    }
 }
 
 void ScanOperator::_finish_chunk_source_task(RuntimeState* state, int chunk_source_index, int64_t cpu_time_ns,
@@ -715,6 +702,7 @@ void ScanOperator::_finish_chunk_source_task(RuntimeState* state, int chunk_sour
         }
         _is_io_task_running[chunk_source_index] = false;
     }
+    wake_mem_waiters();
 }
 
 Status ScanOperator::_trigger_next_scan(RuntimeState* state, int chunk_source_index) {

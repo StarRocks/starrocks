@@ -1180,6 +1180,20 @@ public class ExpressionTest extends PlanTestBase {
         assertContains(planFragment, "PREDICATES: months_add(8: id_datetime, 1) < '2024-02-29 00:00:00'");
     }
 
+    // v1 / 0 is NULL for every row: the divisor must not move across the comparison, which would give
+    // v1 = 0 * 0 or v1 > 1 * 0
+    @Test
+    public void testArithmeticCommutativeDivideByZero() throws Exception {
+        String planFragment = getFragmentPlan("select v1 from t0 where v1 / 0 = 0");
+        assertNotContains(planFragment, "PREDICATES: 1: v1 = 0");
+
+        planFragment = getFragmentPlan("select v1 from t0 where v1 / 0 > 1");
+        assertNotContains(planFragment, "PREDICATES: 1: v1 > 0");
+
+        planFragment = getFragmentPlan("select v1 from t0 where v1 / -0.0 = 0");
+        assertNotContains(planFragment, "PREDICATES: 1: v1 = ");
+    }
+
     @Test
     public void testNotExpr() throws Exception {
         String sql = "select v1 from t0 where not (v1 in (1, 2))";
@@ -1706,6 +1720,16 @@ public class ExpressionTest extends PlanTestBase {
         String sql = "select days_sub('2010-11-30 23:59:59', 0)";
         String plan = getFragmentPlan(sql);
         Assertions.assertTrue(plan.contains("<slot 2> : '2010-11-30 23:59:59'"));
+    }
+
+    @Test
+    public void testDayShiftKeptWhenConstantOverflows() throws Exception {
+        assertContains(getFragmentPlan("select 1 from test_all_type where days_sub(id_datetime, 1) <= '9999-12-31 23:59:59'"),
+                "PREDICATES: days_sub(8: id_datetime, 1) <= '9999-12-31 23:59:59'");
+        assertContains(getFragmentPlan("select 1 from test_all_type where days_add(id_datetime, 1) >= '0000-01-01 00:00:00'"),
+                "PREDICATES: days_add(8: id_datetime, 1) >= '0000-01-01 00:00:00'");
+        assertContains(getFragmentPlan("select 1 from test_all_type where days_sub(id_datetime, 1) <= '2026-12-16 00:00:00'"),
+                "PREDICATES: 8: id_datetime <= '2026-12-17 00:00:00'");
     }
 
     @Test
