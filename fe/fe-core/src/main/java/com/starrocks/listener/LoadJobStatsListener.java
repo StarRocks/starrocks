@@ -21,6 +21,7 @@ import com.starrocks.common.util.DebugUtil;
 import com.starrocks.qe.DmlType;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
+import com.starrocks.statistic.BasicStatsMeta;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.transaction.InsertOverwriteJobStats;
 import com.starrocks.transaction.TransactionState;
@@ -56,7 +57,7 @@ public class LoadJobStatsListener implements LoadJobListener {
     public void onDMLStmtJobTransactionFinish(TransactionState transactionState, Database db, Table table,
                                               DmlType dmlType) {
         if (dmlType != DmlType.INSERT_OVERWRITE && needTrigger()) {
-            StatisticUtils.triggerCollectionOnFirstLoad(transactionState, db, table, true, true, dmlType);
+            StatisticUtils.triggerCollectionOnFirstLoad(transactionState, db, table, needWaitOnInsert(table), true, dmlType);
         }
     }
 
@@ -65,6 +66,18 @@ public class LoadJobStatsListener implements LoadJobListener {
         if (needTrigger()) {
             StatisticUtils.triggerCollectionOnInsertOverwrite(stats, db, table, true, true);
         }
+    }
+
+    /**
+     * Only an incremental refresh inserts into a materialized view; other refreshes overwrite partitions. It still
+     * waits for the first statistics: until columns have statistics, the optimizer does not reorder joins.
+     */
+    private static boolean needWaitOnInsert(Table table) {
+        if (!table.isMaterializedView()) {
+            return true;
+        }
+        BasicStatsMeta statsMeta = GlobalStateMgr.getCurrentState().getAnalyzeMgr().getTableBasicStatsMeta(table.getId());
+        return statsMeta == null || statsMeta.getAnalyzedColumns().isEmpty();
     }
 
     /**

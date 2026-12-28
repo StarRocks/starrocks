@@ -68,3 +68,4 @@ ADD_BE_BENCH(${SRC_DIR}/bench/tdigest_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/spinlock_bench)
 
 ADD_BE_BENCH(${SRC_DIR}/bench/maxmin_by_bench)
+ADD_BE_BENCH(${SRC_DIR}/bench/column_array_serde_bench)

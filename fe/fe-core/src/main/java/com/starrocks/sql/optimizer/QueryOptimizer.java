@@ -48,6 +48,7 @@ import com.starrocks.sql.optimizer.rule.transformation.AIFunctionExtractor;
 import com.starrocks.sql.optimizer.rule.transformation.ApplyExceptionRule;
 import com.starrocks.sql.optimizer.rule.transformation.ArrayDistinctAfterAggRule;
 import com.starrocks.sql.optimizer.rule.transformation.CTEProduceAddProjectionRule;
+import com.starrocks.sql.optimizer.rule.transformation.CTESemiJoinReductionRule;
 import com.starrocks.sql.optimizer.rule.transformation.ConvertToEqualForNullRule;
 import com.starrocks.sql.optimizer.rule.transformation.DeriveRangeJoinPredicateRule;
 import com.starrocks.sql.optimizer.rule.transformation.DistinctAggregationOverWindowRule;
@@ -115,6 +116,7 @@ import com.starrocks.sql.optimizer.rule.tree.ApplyMinMaxStatisticRule;
 import com.starrocks.sql.optimizer.rule.tree.ApplyTuningGuideRule;
 import com.starrocks.sql.optimizer.rule.tree.CloneDuplicateColRefRule;
 import com.starrocks.sql.optimizer.rule.tree.DataCachePopulateRewriteRule;
+import com.starrocks.sql.optimizer.rule.tree.EliminateImpliedSemiJoinRule;
 import com.starrocks.sql.optimizer.rule.tree.EliminateOveruseColumnAccessPathRule;
 import com.starrocks.sql.optimizer.rule.tree.ExchangeSortToMergeRule;
 import com.starrocks.sql.optimizer.rule.tree.ExtractAggregateColumn;
@@ -403,11 +405,7 @@ public class QueryOptimizer extends Optimizer {
             scheduler.rewriteIterative(tree, rootTaskContext, new MergeProjectWithChildRule(false));
             CTEUtils.collectForceCteStatisticsOutsideMemo(tree, context);
             deriveLogicalProperty(tree);
-            // Same condition under which the memo optimization registers the join commutativity rules.
-            SessionVariable sessionVariable = rootTaskContext.getOptimizerContext().getSessionVariable();
-            boolean canCommuteInnerJoin = !sessionVariable.isDisableJoinReorder() &&
-                    Utils.countJoinNodeSize(tree, JoinOperator.innerCrossJoinSet()) <
-                            sessionVariable.getCboMaxReorderNode();
+            boolean canCommuteInnerJoin = InnerToSemiRule.canCommuteInnerJoin(tree, context);
             scheduler.rewriteOnce(tree, rootTaskContext, new InnerToSemiRule(canCommuteInnerJoin));
             tree = new SeparateProjectRule().rewrite(tree, rootTaskContext);
             tree.clearStatsAndInitOutputInfo();
@@ -673,10 +671,22 @@ public class QueryOptimizer extends Optimizer {
 
         scheduler.rewriteOnce(tree, rootTaskContext, new PushDownLimitRankingWindowRule());
         rewriteGroupingSets(tree, rootTaskContext, sessionVariable);
+        if (sessionVariable.isEnableEliminateImpliedSemiJoin() && sessionVariable.isEnableInnerJoinToSemi()) {
+            // After column pruning, which shows that a join in a CTE only outputs one side.
+            CTEUtils.collectCteOperators(tree, context);
+            if (cteContext.needOptimizeCTE()) {
+                deriveLogicalProperty(tree);
+                tree = new EliminateImpliedSemiJoinRule().rewrite(tree, rootTaskContext);
+            }
+        }
         if (sessionVariable.isEnableOuterJoinSemiJoinReduction()) {
             // After predicate pushdown and column pruning, before the CTE phase re-collects the CTEs it adds.
             deriveLogicalProperty(tree);
             scheduler.rewriteOnce(tree, rootTaskContext, new OuterJoinSemiJoinReductionRule());
+        }
+        if (sessionVariable.isEnableCteSemiJoinReduction() && cteContext.needOptimizeCTE()) {
+            deriveLogicalProperty(tree);
+            scheduler.rewriteOnce(tree, rootTaskContext, new CTESemiJoinReductionRule());
         }
 
         // Apply merge-sort execution to window operators with skewed composite partition keys.

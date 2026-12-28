@@ -18,48 +18,48 @@ create table hive_xfe_${uuid0}.hive_db_${uuid0}.t1 (k1 int, k2 int);
 create table hive_xfe_${uuid0}.hive_db_${uuid0}.t2 (k1 int, k2 date, k3 string) partition by (k2, k3);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
 insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t1 values (1, 1);
 -- result:
 -- !result
-other_fe: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+observer: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
 -- result:
 1
 -- !result
 insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t1 values (2, 2);
 -- result:
 -- !result
-other_fe: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+observer: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
 -- result:
 2
 -- !result
 insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t1 values (3, 3);
 -- result:
 -- !result
-other_fe: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+observer: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
 -- result:
 3
 -- !result
 insert overwrite hive_xfe_${uuid0}.hive_db_${uuid0}.t1 values (9, 9);
 -- result:
 -- !result
-other_fe: [ORDER]select k1, k2 from hive_xfe_${uuid0}.hive_db_${uuid0}.t1 order by k1;
+observer: [ORDER]select k1, k2 from hive_xfe_${uuid0}.hive_db_${uuid0}.t1 order by k1;
 -- result:
 9	9
 -- !result
 truncate table hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
 -- result:
 -- !result
-other_fe: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+observer: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
 -- result:
 0
 -- !result
 insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t2 values (1, '2020-01-01', 'a'), (2, '2020-01-01', 'b');
 -- result:
 -- !result
-other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
+observer: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
 -- result:
 1	2020-01-01	a
 2	2020-01-01	b
@@ -67,7 +67,7 @@ other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 or
 insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t2 values (3, '2020-01-02', 'a');
 -- result:
 -- !result
-other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
+observer: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
 -- result:
 1	2020-01-01	a
 2	2020-01-01	b
@@ -76,7 +76,7 @@ other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 or
 insert overwrite hive_xfe_${uuid0}.hive_db_${uuid0}.t2 values (4, '2020-01-01', 'a');
 -- result:
 -- !result
-other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
+observer: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
 -- result:
 2	2020-01-01	b
 3	2020-01-02	a
@@ -85,7 +85,7 @@ other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 or
 truncate table hive_xfe_${uuid0}.hive_db_${uuid0}.t2 partition (k2='2020-01-02');
 -- result:
 -- !result
-other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
+observer: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
 -- result:
 2	2020-01-01	b
 4	2020-01-01	a
@@ -133,17 +133,17 @@ create table t (k1 int);
 insert into t values (1);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 1
 -- !result
 drop table t force;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 [REGEX]^E: .*(Unknown table|NoSuchObject)
 -- !result
@@ -187,10 +187,10 @@ create table t (k1 int);
 insert into t values (1);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 1
 -- !result
@@ -200,7 +200,7 @@ drop table t force;
 create table t (k1 int, s string);
 -- result:
 -- !result
-other_fe: select k1, s from t;
+observer: select k1, s from t;
 -- result:
 -- !result
 drop table t force;
@@ -246,17 +246,17 @@ create table t (k1 int, p string) partition by (p);
 insert into t values (1, 'a');
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 1
 -- !result
 alter table t add partition pb values in ('b');
 -- result:
 -- !result
-other_fe: explain select * from t;
+observer: explain select * from t;
 -- result:
 [REGEX]partitions=\d+/2\b
 -- !result

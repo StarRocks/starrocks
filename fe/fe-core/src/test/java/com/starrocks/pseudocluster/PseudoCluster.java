@@ -418,6 +418,8 @@ public class PseudoCluster {
         feConfMap.put("tablet_create_timeout_second", "10");
         // The query_port parameter is a hint; the actual port may differ if conflicts occur
         feConfMap.put("query_port", Integer.toString(queryPort));
+        // NodeMgr probes the edit log port by binding it even when the journal is mocked.
+        feConfMap.put("edit_log_port", Integer.toString(UtFrameUtils.findValidPort()));
         cluster.frontend.init(fakeJournal, runDir, feConfMap);
         cluster.frontend.start(new String[0]);
 

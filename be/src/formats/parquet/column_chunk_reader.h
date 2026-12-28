@@ -121,12 +121,18 @@ public:
 
     Status load_dictionary_page();
 
+    // The caller is about to seek past the dictionary page. Load it only when a dictionary encoded data page is
+    // actually read: writers fall back to plain encoding once the dictionary is full, so later pages may not need it.
+    Status defer_dictionary_page();
+
 private:
     Status _parse_page_header();
     Status _parse_page_data();
 
     Status _parse_data_page(tparquet::PageType::type page_type);
     Status _parse_dict_page();
+    Status _init_dict_decoder(const tparquet::PageHeader& header, const Slice& data);
+    Status _load_deferred_dict_page();
     Status _try_load_dictionary();
 
 private:
@@ -156,6 +162,7 @@ private:
     PageParseState _page_parse_state = INITIALIZED;
 
     bool _dict_page_parsed = false;
+    bool _dict_page_deferred = false;
     Decoder* _cur_decoder = nullptr;
     std::unordered_map<int, std::unique_ptr<Decoder>> _decoders;
 };

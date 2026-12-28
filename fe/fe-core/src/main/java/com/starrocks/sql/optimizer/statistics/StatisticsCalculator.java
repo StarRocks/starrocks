@@ -318,6 +318,12 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         if (limit != Operator.DEFAULT_LIMIT && limit < statistics.getOutputRowCount()) {
             statisticsBuilder.setOutputRowCount(limit);
         }
+        // connectors fill in the default row count for a table they have no row count of: it bounds nothing
+        if (scanTable != null && inputStatistics != null && !inputStatistics.isTableRowCountMayInaccurate()
+                && inputRowCount > Config.default_statistics_output_row_count) {
+            statisticsBuilder.addScanOutputRows(
+                    Map.of(statistics.getUsedColumns(), statisticsBuilder.getOutputRowCount()));
+        }
         // CTE consumer has children but the children do not estimate the statistics, so here need to filter null
         if (context.getChildrenStatistics().stream().filter(Objects::nonNull)
                 .anyMatch(Statistics::isTableRowCountMayInaccurate)) {
@@ -1477,6 +1483,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         }
 
         builder.addMultiColumnStatistics(inputStatistics.getMultiColumnCombinedStats());
+        builder.addScanOutputRows(inputStatistics.getScanOutputRows());
         context.setStatistics(builder.build());
         return visitOperator(context.getOp(), context);
     }
@@ -1506,6 +1513,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
         //Update Node Statistics
         builder.addColumnStatistics(groupStatisticsMap);
+        builder.addScanOutputRows(inputStatistics.getScanOutputRows());
         rowCount = min(inputStatistics.getOutputRowCount(), rowCount);
         builder.setOutputRowCount(rowCount);
         // use inputStatistics and aggregateNode cardinality to estimate aggregate call operator column statistics.
@@ -1520,6 +1528,47 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     }
 
     public static double computeGroupByStatistics(List<ColumnRefOperator> groupBys, Statistics inputStatistics,
+                                                  Map<ColumnRefOperator, ColumnStatistic> groupStatisticsMap) {
+        double rowCount = estimateGroupByRowCount(groupBys, inputStatistics, groupStatisticsMap);
+        return Math.max(1, Math.min(rowCount, groupByRowCountUpperBound(groupBys, inputStatistics)));
+    }
+
+    // The most groups the GROUP BY columns can form: the columns of one scan take no more combinations than the scan
+    // has rows (i_item_id, i_item_desc, i_category, ... of item), and combinations of different scans multiply.
+    // Infinity when a column that is not of a scan below has unknown statistics.
+    private static double groupByRowCountUpperBound(List<ColumnRefOperator> groupBys, Statistics inputStatistics) {
+        ConnectContext connectContext = ConnectContext.get();
+        if (groupBys.size() < 2 || inputStatistics.getScanOutputRows().isEmpty() || connectContext == null ||
+                !connectContext.getSessionVariable().isUseScanRowsGroupByEstimate()) {
+            return Double.POSITIVE_INFINITY;
+        }
+        double bound = 1;
+        Set<ColumnRefOperator> remaining = new HashSet<>(groupBys);
+        for (Map.Entry<ColumnRefSet, Double> scan : inputStatistics.getScanOutputRows().entrySet()) {
+            Set<ColumnRefOperator> columns = remaining.stream().filter(scan.getKey()::contains).collect(Collectors.toSet());
+            if (!columns.isEmpty()) {
+                // one more for the row of NULLs an outer join adds
+                bound *= Math.min(scan.getValue() + 1, distinctValuesProduct(columns, inputStatistics));
+                remaining.removeAll(columns);
+            }
+        }
+        return bound * distinctValuesProduct(remaining, inputStatistics);
+    }
+
+    private static double distinctValuesProduct(Set<ColumnRefOperator> columns, Statistics statistics) {
+        double product = 1;
+        for (ColumnRefOperator column : columns) {
+            ColumnStatistic columnStatistic = statistics.getColumnStatistic(column);
+            if (columnStatistic.isUnknown()) {
+                return Double.POSITIVE_INFINITY;
+            }
+            product *= Math.max(1, columnStatistic.getDistinctValuesCount() +
+                    (columnStatistic.getNullsFraction() == 0 ? 0 : 1));
+        }
+        return product;
+    }
+
+    private static double estimateGroupByRowCount(List<ColumnRefOperator> groupBys, Statistics inputStatistics,
                                                   Map<ColumnRefOperator, ColumnStatistic> groupStatisticsMap) {
         for (ColumnRefOperator groupByColumn : groupBys) {
             ColumnStatistic groupByColumnStatics = inputStatistics.getColumnStatistic(groupByColumn);
@@ -1646,6 +1695,8 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         // Add multi-column statistics from both sides (they are independent after cross join)
         crossBuilder.addMultiColumnStatistics(leftStatistics.getMultiColumnCombinedStats());
         crossBuilder.addMultiColumnStatistics(rightStatistics.getMultiColumnCombinedStats());
+        crossBuilder.addScanOutputRows(leftStatistics.getScanOutputRows());
+        crossBuilder.addScanOutputRows(rightStatistics.getScanOutputRows());
 
         double leftRowCount = leftStatistics.getOutputRowCount();
         double rightRowCount = rightStatistics.getOutputRowCount();
@@ -1853,6 +1904,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                 .setTableRowCountMayInaccurate(statistics.isTableRowCountMayInaccurate())
                 .setShadowColumns(statistics.getShadowColumns())
                 .setStatsSource(statistics.getStatsSource())
+                .addScanOutputRows(statistics.getScanOutputRows())
                 .addColumnStatisticsFromOtherStatistic(statistics, preservedColumns, true);
         statistics.getMultiColumnCombinedStats().forEach((columns, stats) -> {
             if (columns.stream().allMatch(preservedColumns::contains)) {
@@ -2203,6 +2255,9 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
         Statistics inputStatistics = context.getChildStatistics(0);
         builder.addColumnStatistics(inputStatistics.getColumnStatistics());
+        // each grouping set replaces other columns with NULL, so a scan row can form one more combination per set
+        inputStatistics.getScanOutputRows().forEach((columns, rows) ->
+                builder.addScanOutputRows(Map.of(columns, rows * repeatColumnRef.size())));
         builder.setOutputRowCount(inputStatistics.getOutputRowCount() * repeatColumnRef.size());
 
         context.setStatistics(builder.build());
@@ -2611,6 +2666,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         Statistics.Builder builder = Statistics.builder();
         Statistics inputStatistics = context.getChildStatistics(0);
         builder.addColumnStatistics(inputStatistics.getColumnStatistics());
+        builder.addScanOutputRows(inputStatistics.getScanOutputRows());
         builder.setOutputRowCount(inputStatistics.getOutputRowCount());
 
         Map<ColumnRefOperator, CallOperator> preAggFnCall = null;
@@ -2663,6 +2719,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
         Statistics.Builder builder = Statistics.builder();
         builder.addColumnStatistics(inputStatistics.getColumnStatistics());
+        builder.addScanOutputRows(inputStatistics.getScanOutputRows());
         builder.setOutputRowCount(1);
 
         context.setStatistics(builder.build());
@@ -2684,6 +2741,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
         Statistics.Builder builder = Statistics.builder();
         builder.addColumnStatistics(inputStatistics.getColumnStatistics());
+        builder.addScanOutputRows(inputStatistics.getScanOutputRows());
         builder.setOutputRowCount(inputStatistics.getOutputRowCount());
 
         context.setStatistics(builder.build());
@@ -2711,6 +2769,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         Statistics.Builder builder = Statistics.builder();
         Statistics inputStatistics = context.getChildStatistics(0);
         builder.addColumnStatistics(inputStatistics.getColumnStatistics());
+        builder.addScanOutputRows(inputStatistics.getScanOutputRows());
 
         analyticCall.forEach((key, value) -> builder.addColumnStatistic(
                 key, estimateWindowCall(value, inputStatistics, partitionExpressions)));
@@ -2800,6 +2859,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
         Statistics.Builder builder = Statistics.builder();
         builder.addColumnStatistics(inputStatistics.getColumnStatistics());
+        builder.addScanOutputRows(inputStatistics.getScanOutputRows());
         builder.setOutputRowCount(node.getLimit());
 
         context.setStatistics(builder.build());
@@ -2812,6 +2872,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
         Statistics.Builder builder = Statistics.builder();
         builder.addColumnStatistics(inputStatistics.getColumnStatistics());
+        builder.addScanOutputRows(inputStatistics.getScanOutputRows());
         builder.setOutputRowCount(node.getLimit());
 
         context.setStatistics(builder.build());

@@ -490,7 +490,7 @@ public abstract class MVRefreshProcessor {
                 .anyMatch(key -> key.equalsIgnoreCase(SessionVariable.INSERT_TIMEOUT));
     }
 
-    private boolean isMVPropertyContains(String key) {
+    protected boolean isMVPropertyContains(String key) {
         final String mvKey = PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX + key;
         return mv.getTableProperty().getProperties().containsKey(mvKey);
     }

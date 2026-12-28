@@ -42,6 +42,18 @@ struct ClosureContext {
     int64_t send_timestamp;
 };
 
+// One physical exchange attachment can be shared by several broadcast destination requests:
+// copying butil::IOBuf shares the underlying blocks, and the allocator hook charges the attachment
+// bytes only once (on the sender's thread tracker). Track that single charge so SinkBuffer can
+// release it once from the sender chain when the attachment first goes in flight; the process root
+// keeps the physical charge until the bRPC closure releases the request attachment.
+struct AttachmentMemAccounting {
+    explicit AttachmentMemAccounting(int64_t bytes = 0) : physical_bytes(bytes) {}
+    int64_t physical_bytes;
+    std::atomic<bool> released{false};
+};
+using AttachmentMemAccountingPtr = std::shared_ptr<AttachmentMemAccounting>;
+
 struct TransmitChunkInfo {
     // For BUCKET_SHUFFLE_HASH_PARTITIONED, multiple channels may be related to
     // a same exchange source fragment instance, so we should use fragment_instance_id
@@ -54,6 +66,9 @@ struct TransmitChunkInfo {
     // maybe passthrough or rpc request (physical attachment size)
     size_t request_byte_size;
     const TNetworkAddress brpc_addr;
+    // Physical payload charge shared by requests built from the same attachment.
+    // Set by ExchangeSinkOperator from construct_brpc_attachment(); null means no payload.
+    AttachmentMemAccountingPtr attachment_mem;
 };
 
 // TimeTrace is introduced to estimate time more accurately.

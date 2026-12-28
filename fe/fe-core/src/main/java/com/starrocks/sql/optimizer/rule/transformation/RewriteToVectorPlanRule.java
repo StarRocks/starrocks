@@ -461,7 +461,8 @@ public class RewriteToVectorPlanRule extends TransformationRule {
         if (isCastStringToArrayFloat(scalarOperator)) {
             ConstantOperator stringConst = (ConstantOperator) scalarOperator.getChild(0);
             String literal = String.valueOf(stringConst.getValue());
-            VectorPlanRewriteUtils.parseStringAsFloatList(literal, vectorQuery);
+            VectorPlanRewriteUtils.parseStringAsFloatList(literal,
+                    ((ArrayType) scalarOperator.getType()).getItemType(), vectorQuery);
             return;
         }
 

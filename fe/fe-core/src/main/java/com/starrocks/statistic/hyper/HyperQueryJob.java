@@ -94,6 +94,14 @@ public abstract class HyperQueryJob {
         }
     }
 
+    /**
+     * A collection does not lock its table, so its partitions can be replaced or dropped while it runs.
+     */
+    public static boolean areAllPartitionsGone(Database db, Table table, List<Long> partitionIds) {
+        return GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getId(), table.getId()) == null
+                || partitionIds.stream().allMatch(partitionId -> table.getPartition(partitionId) == null);
+    }
+
     public void queryStatistics() {
         String tableName = StringEscapeUtils.escapeSql(db.getOriginName() + "." + table.getName());
         List<String> sqlList = buildQuerySQL();
@@ -162,6 +170,9 @@ public abstract class HyperQueryJob {
     protected List<TStatisticData> executeStatisticsQuery(String sql, ConnectContext context) {
         try {
             checkCancelled();
+            if (partitionIdList != null && areAllPartitionsGone(db, table, partitionIdList)) {
+                return Collections.emptyList();
+            }
             totals++;
             LOG.debug("statistics collect sql : " + sql);
             StatisticExecutor executor = new StatisticExecutor();
@@ -172,6 +183,11 @@ public abstract class HyperQueryJob {
             if (e.getMessage().contains("USER_CANCEL")) {
                 lastFailure = e;
                 throw e;
+            }
+            if (partitionIdList != null && areAllPartitionsGone(db, table, partitionIdList)) {
+                LOG.info("ignore a failed statistics query of {}.{}, its partitions were replaced or dropped: {}",
+                        db.getOriginName(), table.getName(), e.getMessage());
+                return Collections.emptyList();
             }
             failures++;
             String message = "execute statistics query failed, sql: " + sql +  ", error: " + e.getMessage();

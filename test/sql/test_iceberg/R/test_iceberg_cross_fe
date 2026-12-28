@@ -20,27 +20,27 @@ use db_${uuid0};
 create table t (k int, v int);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
 insert into t values (1, 1);
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 1
 -- !result
 insert into t values (2, 2);
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 2
 -- !result
 insert into t values (3, 3);
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 3
 -- !result
@@ -81,17 +81,17 @@ create table t (k int, v int);
 insert into t values (1, 1), (2, 2), (3, 3);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 3
 -- !result
 truncate table t;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 0
 -- !result
@@ -132,17 +132,17 @@ create table t (k int, p int) partition by (p);
 insert into t values (1, 1), (2, 2);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 2
 -- !result
 delete from t where p = 1;
 -- result:
 -- !result
-other_fe: [ORDER]select k, p from t order by k;
+observer: [ORDER]select k, p from t order by k;
 -- result:
 2	2
 -- !result
@@ -183,17 +183,17 @@ create table t (k int);
 insert into t values (1);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: select * from t;
+observer: select * from t;
 -- result:
 1
 -- !result
 alter table t add column c int;
 -- result:
 -- !result
-other_fe: select k, c from t;
+observer: select k, c from t;
 -- result:
 1	None
 -- !result
@@ -237,10 +237,10 @@ insert into t values (1);
 insert into t values (2);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 2
 -- !result
@@ -248,7 +248,7 @@ other_fe: select count(*) from t;
 alter table t execute rollback_to_snapshot(${first_snapshot});
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 1
 -- !result
@@ -289,17 +289,17 @@ create table t (k int);
 insert into t values (1);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 1
 -- !result
 alter table t create tag tag_1;
 -- result:
 -- !result
-other_fe: select count(*) from t version as of 'tag_1';
+observer: select count(*) from t version as of 'tag_1';
 -- result:
 1
 -- !result
@@ -340,17 +340,17 @@ create table t (k int);
 insert into t values (1);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 1
 -- !result
 drop table t force;
 -- result:
 -- !result
-other_fe: select count(*) from t;
+observer: select count(*) from t;
 -- result:
 [REGEX]^E: .*Unknown table
 -- !result

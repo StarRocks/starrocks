@@ -62,7 +62,7 @@ class FakeCase(test_sql_cases.TestSQLCases):
         self.execute_shell = mock.Mock(name="execute_shell", return_value=[0, ""])
         self.execute_single_statement = mock.Mock(name="execute_single_statement")
         for name in ("drop_database", "drop_resource", "close_starrocks", "close_trino", "close_spark",
-                     "close_hive", "close_other_fe"):
+                     "close_hive", "close_observer"):
             setattr(self, name, mock.Mock(name=name))
 
     def ran(self):
@@ -109,6 +109,31 @@ class CaseCleanupUuidTest(unittest.TestCase):
 
         self.assertEqual(CLEANUP, CASE.sql[2]["cmd"])
         self.assertEqual(CLEANUP, CASE.cleanup)
+
+
+class RenamedPrefixTest(unittest.TestCase):
+    def set_up(self, sql, cleanup=()):
+        case = FakeCase()
+        case.case_info = mock.Mock(sql=sql, cleanup=list(cleanup), tags=["multi_fe"])
+        case.case_info.name = "test_x"
+        case.starrocks_sql_lib = case.arrow_sql_lib = mock.Mock(name="connection")
+        for name in ("connect_starrocks", "create_starrocks_conn_pool", "check_cluster_status", "connect_observer"):
+            setattr(case, name, mock.Mock(name=name))
+        try:
+            case._set_up()
+        finally:
+            self.case = case
+
+    def test_a_case_with_the_old_name_fails_before_it_runs_anything(self):
+        for sql, cleanup in ((["other_fe: select 1;"], []), (["select 1;"], ["other_fe: select 1;"])):
+            with self.assertRaisesRegex(AssertionError, "test_x: `other_fe:` was renamed to `observer:`"):
+                self.set_up(sql, cleanup)
+            self.case.execute_sql.assert_not_called()
+            self.case.connect_observer.assert_not_called()
+
+    def test_a_case_with_the_new_name_connects_to_the_observer(self):
+        self.set_up(["observer: select 1;"])
+        self.case.connect_observer.assert_called_once_with()
 
 
 class DefaultWarehouseCleanupTest(unittest.TestCase):
