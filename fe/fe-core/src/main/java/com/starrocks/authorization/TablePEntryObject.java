@@ -204,14 +204,14 @@ public class TablePEntryObject implements PEntryObject {
         if (!isExternalCatalog(this.catalogId) || this.databaseUUID == null || !this.databaseUUID.contains(".")) {
             return this.databaseUUID;
         }
-        return Catalog.getCompatibleDbUUID(this.databaseUUID, DbPEntryObject.resolveCatalogName(this.catalogId));
+        return Catalog.getCompatibleDbUUID(this.databaseUUID, DbPEntryObject.getExternalCatalogNameOrNull(this.catalogId));
     }
 
     private String getNormalizedTableUUID() {
         if (!isExternalCatalog(this.catalogId) || this.tableUUID == null || !this.tableUUID.contains(".")) {
             return this.tableUUID;
         }
-        String catalogName = DbPEntryObject.resolveCatalogName(this.catalogId);
+        String catalogName = DbPEntryObject.getExternalCatalogNameOrNull(this.catalogId);
         String normalizedDb = getNormalizedDatabaseUUID();
         if (PrivilegeBuiltinConstants.ALL_DATABASES_UUID.equals(normalizedDb)) {
             normalizedDb = null;

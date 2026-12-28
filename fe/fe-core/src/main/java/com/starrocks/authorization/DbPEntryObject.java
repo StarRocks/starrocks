@@ -132,7 +132,8 @@ public class DbPEntryObject implements PEntryObject {
                 && catalogId != PrivilegeBuiltinConstants.ALL_CATALOGS_ID;
     }
 
-    static String resolveCatalogName(long catalogId) {
+    // Returns null for the internal catalog and ALL CATALOGS, and when the catalog does not exist or is not loaded yet.
+    static String getExternalCatalogNameOrNull(long catalogId) {
         if (!isExternalCatalog(catalogId)) {
             return null;
         }
@@ -151,7 +152,7 @@ public class DbPEntryObject implements PEntryObject {
         if (!isExternalCatalog(this.catalogId) || this.uuid == null || !this.uuid.contains(".")) {
             return this.uuid;
         }
-        return Catalog.getCompatibleDbUUID(this.uuid, resolveCatalogName(this.catalogId));
+        return Catalog.getCompatibleDbUUID(this.uuid, getExternalCatalogNameOrNull(this.catalogId));
     }
 
     @Override
