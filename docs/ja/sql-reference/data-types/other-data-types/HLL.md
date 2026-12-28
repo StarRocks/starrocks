@@ -32,6 +32,10 @@ HLL が使用するストレージ容量は、ハッシュ値の中のディス�
 
 - HLL_CARDINALITY(hll)：この関数は単一の hll 列のカーディナリティを推定するために使用されます。
 
+- HLL_SERIALIZE(HLL) は HLL 値をシリアル化し、バイト列を `VARCHAR` 型で返します。
+
+- HLL_DESERIALIZE(VARCHAR) は `HLL_SERIALIZE` が返したバイト列から HLL 値を復元します。
+
 - [HLL_HASH(column_name)](../../sql-functions/scalar-functions/hll_hash.md)：HLL 列タイプを生成し、挿入またはインポート時に使用されます。インポートの使用方法の説明を参照してください。
 
 - [HLL_EMPTY](../../sql-functions/scalar-functions/hll_empty.md)：空の HLL 列を生成し、挿入またはインポート時にデフォルト値を埋めるために使用されます。インポートの使用方法の説明を参照してください。

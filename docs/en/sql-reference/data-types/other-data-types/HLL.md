@@ -32,6 +32,10 @@ In actual business scenarios, data volume and data distribution affect the memor
 
 - HLL_CARDINALITY(hll): This function is used to estimate the cardinality of a single hll column.
 
+- HLL_SERIALIZE(HLL) serializes an HLL value and returns the bytes as a `VARCHAR`.
+
+- HLL_DESERIALIZE(VARCHAR) restores an HLL value from the bytes returned by `HLL_SERIALIZE`.
+
 - [HLL_HASH(column_name)](../../sql-functions/scalar-functions/hll_hash.md): This generates HLL column type and is used for inserts or imports. See the instructions for the use of imports.
 
 - [HLL_EMPTY](../../sql-functions/scalar-functions/hll_empty.md): This generates empty HLL column and is used to fill in default values during inserts or imports. See the instructions for the use of imports.
