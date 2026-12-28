@@ -303,6 +303,38 @@ public class HybridScanStatsPolicyTest {
     }
 
     @Test
+    public void testCountWithMetastoreColumnStatistics() {
+        ScalarOperator day = new BinaryPredicateOperator(BinaryType.GE, TS, ConstantOperator.createInt(3));
+        ColumnStatistic c1 = ColumnStatistic.builder().setMinValue(0).setMaxValue(99).setDistinctValuesCount(77)
+                .setAverageRowSize(4).setNullsFraction(0).build();
+        FakeSources sources = new FakeSources(
+                Statistics.builder().setOutputRowCount(9000).addColumnStatistic(C1, c1).build());
+        sources.hasAnalyze = false;
+        sources.count = Statistics.buildFrom(metadata(true, List.of(day))).setOutputRowCount(700).build();
+        ScanStatsRequest request = request(true, day);
+        // a table whose metastore keeps none: the count alone
+        assertTrue(estimate(request, sources).scanStatistics().getColumnStatistic(C1).isUnknown());
+        assertEquals(0, sources.metadataCalls);
+
+        Mockito.when(request.table().hasMetastoreColumnStatistics()).thenReturn(true);
+        Statistics statistics = estimate(request, sources).scanStatistics();
+        assertEquals(700, statistics.getOutputRowCount(), 0.001);
+        assertEquals(List.of(day), statistics.getAppliedConjuncts());
+        assertEquals(77, statistics.getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
+        // a partition conjunct the count left out: the estimate over the partitions kept, not a count over more of them
+        sources.count = Statistics.buildFrom(metadata(true, List.of())).setOutputRowCount(700).build();
+        assertEquals(9000, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
+        sources.count = Statistics.buildFrom(metadata(true, List.of(day))).setOutputRowCount(700).build();
+        // ANALYZE statistics are taken before the metastore's
+        sources.hasAnalyze = true;
+        sources.metadataCalls = 0;
+        statistics = estimate(request, sources).scanStatistics();
+        assertEquals(700, statistics.getOutputRowCount(), 0.001);
+        assertEquals(10, statistics.getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
+        assertEquals(0, sources.metadataCalls);
+    }
+
+    @Test
     public void testSourcesWithoutPartitionStatisticsReportNone() {
         ScanStatsSources plain = new ScanStatsSources() {
             @Override

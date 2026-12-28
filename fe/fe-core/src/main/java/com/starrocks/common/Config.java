@@ -3849,8 +3849,10 @@ public class Config extends ConfigBase {
     public static long iceberg_scan_stats_planning_budget_ms = 500L;
 
     /**
-     * The most partitions the metadata summary of one external table may hold. A table with more is not summarized:
-     * its scans estimate without it.
+     * The most partitions the metadata summary of one external table keeps. Of a table with more, the partitions with the
+     * greatest values are kept, and the rows of the others by value ranges of one partition column (the first; of an
+     * Iceberg table the first whose transform keeps the order). Of those others Hive reads a sample of at most
+     * 1000: the rest are taken for the average of the sampled ones around them.
      */
     @ConfField(mutable = true)
     public static long connector_metadata_summary_max_partitions_per_table = 200_000L;
@@ -3905,6 +3907,23 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true)
     public static long paimon_scan_stats_planning_budget_ms = 500L;
+
+    /**
+     * Whether to keep partition summaries of Hive tables (each partition's row count as the metastore records it) in
+     * the background, and to count the rows of a scan over them.
+     */
+    @ConfField(mutable = true)
+    public static boolean enable_hive_partition_summary = false;
+
+    /**
+     * How long, in seconds, the partition summary of a Hive table is used before a query over the table has it
+     * refreshed in the background; it takes effect when enable_hive_partition_summary is true. The metastore has no
+     * table version, so changes show up after a refresh. A refresh lists the partition names and reads only the new
+     * partitions and at most 1000 recently created ones; every partition is read again once a day. Data files are never
+     * read.
+     */
+    @ConfField(mutable = true)
+    public static long hive_partition_summary_refresh_interval_sec = 600L;
 
     /**
      * iceberg metadata cache dir

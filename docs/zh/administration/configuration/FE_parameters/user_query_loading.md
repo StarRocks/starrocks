@@ -833,7 +833,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: -
 - 是否可变: Yes
-- 描述: 单张外表的元数据汇总最多保存的分区数。分区更多的表不构建汇总，并且一小时内不再尝试（调大此参数后立即重试）；其扫描在没有汇总的情况下估算。
+- 描述: 单张外表（Hive、Iceberg、Paimon、Delta Lake）的元数据汇总最多保留的分区数。分区更多时，保留分区值最大的分区（按时间分区时即最新的分区），其余分区按一个分区列的取值合并为最多 1024 个区间，并记录每个区间的行数。该列为第一个分区列；对于 Iceberg 表，为第一个分区变换保持顺序的分区列。对于 Hive 表，最多均匀抽样读取 1000 个被合并的分区，其余分区按附近抽样分区的平均行数估算。
 - 引入版本: -
 
 ### `paimon_scan_stats_planning_budget_ms`
@@ -843,6 +843,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: 一个 Paimon 扫描在其 snapshot 的分区汇总（FE 在后台根据最近读取的 snapshot 的分区条目构建；没有分区汇总时使用 snapshot 的总行数）上计算行数，以及在无法从元数据得到行数时为获取行数规划 split 可花费的规划时间。split 规划不会被打断：超过预算的 1.5 倍才完成的结果会被丢弃，扫描使用默认统计信息。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
+- 引入版本: -
+
+### `enable_hive_partition_summary`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否在后台为 Hive 分区表保存分区汇总，并由优化器用它计算扫描的行数。分区汇总的刷新频率由 `hive_partition_summary_refresh_interval_sec` 控制。
+- 引入版本: -
+
+### `hive_partition_summary_refresh_interval_sec`
+
+- 默认值: 600
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: Hive 分区表的分区汇总在被使用多久之后，由访问该表的查询触发后台刷新。分区汇总保存 metastore 为每个分区记录的行数，优化器用它计算扫描的行数。仅在 `enable_hive_partition_summary` 为 `true` 时生效。Hive metastore 没有表版本，因此表的变化在刷新之后才可见。一次刷新会列出分区名，并且只读取新增的分区和最多 1000 个最近一天内创建的分区；每天会重新读取一次全部分区。刷新不读取数据文件。如果表中有分区没有记录行数，则不使用该方式计算行数。
 - 引入版本: -
 
 ### `histogram_batch_insert_buffer_size`

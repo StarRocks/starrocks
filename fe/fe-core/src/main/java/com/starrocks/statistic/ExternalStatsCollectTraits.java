@@ -30,9 +30,10 @@ import java.util.Map;
  * partition batching, partition predicates, partition row counts from metadata). The job keeps the SQL templates, the
  * scan budget and the job flow, and asks this object for the rest.
  *
- * This class is the default, which fits a table whose partitions are plain column values (Hudi, Paimon...);
- * {@link HiveStatsCollectTraits}, {@link IcebergStatsCollectTraits} and {@link DeltaLakeStatsCollectTraits} override
- * what their format does differently. {@link #build} is the only place that maps a table to its traits.
+ * This class is the default, which fits a table whose partitions are plain column values (Hudi...);
+ * {@link HiveStatsCollectTraits}, {@link PaimonStatsCollectTraits}, {@link IcebergStatsCollectTraits} and
+ * {@link DeltaLakeStatsCollectTraits} override what their format does differently. {@link #build} is the only place that
+ * maps a table to its traits.
  */
 class ExternalStatsCollectTraits {
     protected final Table table;
@@ -50,6 +51,9 @@ class ExternalStatsCollectTraits {
         }
         if (table.isHiveTable()) {
             return new HiveStatsCollectTraits(table);
+        }
+        if (table.isPaimonTable()) {
+            return new PaimonStatsCollectTraits(table);
         }
         return new ExternalStatsCollectTraits(table);
     }
