@@ -25,6 +25,17 @@
 
 namespace starrocks::pipeline {
 
+namespace {
+
+// Only a root morsel (without a split context) can produce split tasks, and only if split mode is enabled for the
+// scan node, which has_more_from_split() indicates.
+bool can_generate_split_tasks(ScanMorsel* morsel, MorselQueue* morsel_queue) {
+    return morsel != nullptr && morsel_queue != nullptr && morsel_queue->has_more_from_split() &&
+           morsel->get_split_context() == nullptr;
+}
+
+} // namespace
+
 // ==================== ConnectorScanOperatorFactory ====================
 ConnectorScanOperatorMemShareArbitrator::ConnectorScanOperatorMemShareArbitrator(int64_t query_mem_limit,
                                                                                  int connector_scan_node_number)
@@ -304,21 +315,12 @@ Status ConnectorScanOperator::do_prepare(RuntimeState* state) {
 }
 
 void ConnectorScanOperator::do_close(RuntimeState* state) {
-<<<<<<< HEAD
-=======
-    for (auto& reusable_chunk_source : _reusable_chunk_sources) {
-        if (reusable_chunk_source != nullptr) {
-            reusable_chunk_source->close(state);
-            reusable_chunk_source = nullptr;
-        }
-    }
     // ScanOperator::close() closed the chunk sources, which may have reported the last split source.
     auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
     if (factory->split_sources_finished_event()) {
         _source_factory()->observes().notify_source_observers();
     }
 
->>>>>>> 4709226 ([BugFix] Report unread split sources when a connector scan finishes early (#88167))
     // As the last closing scan operator, it will update the scan mem limit.
     ConnectorScanOperatorIOTasksMemLimiter* L = factory->_io_tasks_mem_limiter;
     int64_t c = L->update_open_scan_operator_count(-1);
@@ -720,10 +722,7 @@ ConnectorChunkSource::ConnectorChunkSource(ScanOperator* op, RuntimeProfile* run
     TScanRange* scan_range = scan_morsel->get_scan_range();
     ScanSplitContext* split_context = scan_morsel->get_split_context();
     // A split source morsel means this morsel can potentially produce split tasks.
-    // `split_context == nullptr` identifies root morsels, and `has_more_from_split()`
-    // indicates split mode is enabled for this scan node.
-    _is_split_source_morsel =
-            (split_context == nullptr) && (op->morsel_queue() != nullptr) && op->morsel_queue()->has_more_from_split();
+    _is_split_source_morsel = can_generate_split_tasks(scan_morsel, op->morsel_queue());
 
     _data_source = scan_node->data_source_provider()->create_data_source(*scan_range);
     _data_source->set_driver_sequence(op->get_driver_sequence());
