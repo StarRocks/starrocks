@@ -131,6 +131,10 @@ Status MemLimitedChunkQueue::push(const ChunkPtr& chunk) {
 }
 
 bool MemLimitedChunkQueue::can_push() {
+    // A failed IO task never frees the memory this producer waits for. Let push() return the error.
+    if (_io_task_status.load() != nullptr) {
+        return true;
+    }
     std::shared_lock l(_mutex);
     size_t unconsumed_bytes = _total_accumulated_bytes - _fastest_accumulated_bytes;
     // if the fastest consumer still has a lot of data to consume, it will no longer accept new input.
@@ -219,6 +223,10 @@ void MemLimitedChunkQueue::_evict_loaded_block() {
 
 bool MemLimitedChunkQueue::can_pop(int32_t consumer_index) {
     DCHECK(consumer_index < _consumer_number);
+    // A failed IO task never brings back the block this consumer waits for. Let pop() return the error.
+    if (_io_task_status.load() != nullptr) {
+        return true;
+    }
     std::shared_lock l(_mutex);
     DCHECK(_consumer_progress[consumer_index] != nullptr);
 

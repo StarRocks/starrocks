@@ -619,4 +619,64 @@ TEST_F(MemLimitedChunkQueueTest, test_concurrent_load_flush) {
     }
 }
 
+// A consumer waits for a block that failed to load. can_pop() has to let it through, for pop() to return the error:
+// nothing else tells the query about it.
+TEST_F(MemLimitedChunkQueueTest, test_load_failure_reaches_consumer) {
+    MemLimitedChunkQueue::Options options;
+    options.block_size = 1024 * 32;
+    options.memory_limit = 1024 * 32;
+    options.max_unconsumed_bytes = INT64_MAX;
+    options.block_manager = dummy_block_mgr.get();
+    MemLimitedChunkQueue queue(&dummy_runtime_state, 1, options);
+    ASSERT_OK(queue.init_metrics(&dummy_runtime_profile));
+    queue.open_consumer(0);
+    queue.open_producer();
+
+    AutoIncChunkBuilder builder;
+    ASSERT_OK(queue.push(builder.get_next()));
+    ASSERT_OK(queue.push(builder.get_next()));
+    ASSERT_FALSE(queue.can_push());
+    while (queue.has_pending_io_tasks()) {
+        bthread_usleep(1000);
+    }
+    auto* block = queue._head;
+    while (block != nullptr && block->block == nullptr) {
+        block = block->next;
+    }
+    ASSERT_NE(nullptr, block);
+    // more chunks than the file has: the load fails to deserialize them
+    block->flush_chunks += 1;
+
+    ASSERT_FALSE(queue.can_pop(0));
+    while (queue.has_pending_io_tasks()) {
+        bthread_usleep(1000);
+    }
+    ASSERT_FALSE(queue._get_io_task_status().ok());
+    ASSERT_TRUE(queue.can_pop(0));
+    ASSERT_FALSE(queue.pop(0).ok());
+    ASSERT_TRUE(queue.can_push());
+    ASSERT_FALSE(queue.push(builder.get_next()).ok());
+}
+
+// A producer waits for a flush to free memory, and the flush failed.
+TEST_F(MemLimitedChunkQueueTest, test_flush_failure_reaches_producer) {
+    MemLimitedChunkQueue::Options options;
+    options.block_size = 1024 * 32;
+    options.memory_limit = 1024 * 32;
+    options.max_unconsumed_bytes = INT64_MAX;
+    options.block_manager = dummy_block_mgr.get();
+    MemLimitedChunkQueue queue(&dummy_runtime_state, 1, options);
+    ASSERT_OK(queue.init_metrics(&dummy_runtime_profile));
+    queue.open_consumer(0);
+    queue.open_producer();
+
+    AutoIncChunkBuilder builder;
+    ASSERT_OK(queue.push(builder.get_next()));
+    ASSERT_OK(queue.push(builder.get_next()));
+    // what the flush task does when _flush() fails
+    queue._update_io_task_status(Status::IOError("no space left on device"));
+    ASSERT_TRUE(queue.can_push());
+    ASSERT_TRUE(queue.push(builder.get_next()).is_io_error());
+}
+
 } // namespace starrocks::pipeline

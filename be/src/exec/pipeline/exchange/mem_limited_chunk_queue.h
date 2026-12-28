@@ -179,9 +179,10 @@ private:
         if (status.ok() || _io_task_status.load() != nullptr) {
             return;
         }
-        Status* old_status = nullptr;
-        if (_io_task_status.compare_exchange_strong(old_status, &_status)) {
+        // Readers copy `_status` as soon as they see the pointer, so publish it after the status is written.
+        if (bool expected = false; _io_task_failed.compare_exchange_strong(expected, true)) {
             _status = status;
+            _io_task_status.store(&_status);
         }
     }
     Status _get_io_task_status() const {
@@ -225,6 +226,7 @@ private:
     Options _opts;
 
     // @TODO we can use atomic shared_ptr directly after upgrading compiler
+    std::atomic_bool _io_task_failed = false;
     std::atomic<Status*> _io_task_status = nullptr;
     Status _status;
 
