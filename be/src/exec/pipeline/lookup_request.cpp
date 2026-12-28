@@ -44,6 +44,7 @@
 #include "runtime/runtime_state.h"
 #include "storage/lake/tablet_reader.h"
 #include "storage_primitive/range.h"
+#include "storage_primitive/storage_stats.h"
 
 namespace starrocks::pipeline {
 
@@ -847,6 +848,32 @@ StatusOr<SmallPermutation> NativeLookUpTask::_sort_columns(RuntimeState* state, 
     return permutation;
 }
 
+namespace {
+
+// Collect the three I/O counters on the calling thread after closing the iterators.
+// File statistics are flushed on close, including for readers left undrained by an error.
+struct RowLocatorIOStats {
+    int64_t io_ns = 0;
+    int64_t remote_reads = 0;
+    int64_t remote_bytes = 0;
+
+    void add(const OlapReaderStatistics& stats) {
+        io_ns += stats.io_ns;
+        remote_reads += stats.io_count_remote;
+        remote_bytes += stats.compressed_bytes_read_remote;
+    }
+
+    void report(LookUpOperator* parent) const {
+        if (parent != nullptr) {
+            COUNTER_UPDATE(parent->_row_locator_io_timer, io_ns);
+            COUNTER_UPDATE(parent->_row_locator_remote_io_counter, remote_reads);
+            COUNTER_UPDATE(parent->_row_locator_remote_bytes_counter, remote_bytes);
+        }
+    }
+};
+
+} // namespace
+
 auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, const std::vector<SlotDescriptor*>& slots,
                                                          const RowLocators& row_locators, const ChunkPtr& chunk)
         -> StatusOr<ChunkPtr> {
@@ -860,10 +887,21 @@ auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, co
                                      std::to_string(scan_id));
     }
 
+    auto* parent = _ctx->parent;
+    if (parent != nullptr) {
+        COUNTER_UPDATE(parent->_row_locator_counter, row_locators.size());
+    }
+    SCOPED_TIMER(parent != nullptr ? parent->_read_row_locators_timer : nullptr);
     // Overlap the cold reads across locators. Drain them in the order used to build the permutation.
     if (row_locators.size() > 1 && _tablet_adaptor->should_open_row_locators_in_parallel()) {
         RETURN_IF_ERROR(_read_row_locators_in_parallel(state, glm_ctx, slots, row_locators, &accumulator));
     } else {
+        // One adaptor is shared by all serial reads in this task. Report its totals once.
+        DeferOp report_io([&]() {
+            RowLocatorIOStats io;
+            io.add(_tablet_adaptor->stats());
+            io.report(parent);
+        });
         ObjectPool pool;
         for (const auto& locator : row_locators) {
             ASSIGN_OR_RETURN(auto iterator,
@@ -928,14 +966,25 @@ Status NativeLookUpTask::_read_row_locators_in_parallel(RuntimeState* state, Glo
         ObjectPool pool;
         LookUpTabletAdaptorPtr adaptor;
         ChunkIteratorPtr iterator;
+        bool read_ahead_started = false;
     };
     std::vector<PreparedLocator> prepared(row_locators.size());
     // A failed open, read or cancellation can leave iterators that never reach _drain_row_locator.
-    DeferOp close_pending([&]() {
+    DeferOp close_and_report([&]() {
+        RowLocatorIOStats io;
+        int64_t read_aheads = 0;
         for (auto& locator : prepared) {
             if (locator.iterator != nullptr) {
                 locator.iterator->close();
             }
+            if (locator.adaptor != nullptr) {
+                io.add(locator.adaptor->stats());
+            }
+            read_aheads += locator.read_ahead_started;
+        }
+        io.report(_ctx->parent);
+        if (auto* parent = _ctx->parent; parent != nullptr) {
+            COUNTER_UPDATE(parent->_row_locator_read_ahead_counter, read_aheads);
         }
     });
 
@@ -947,8 +996,7 @@ Status NativeLookUpTask::_read_row_locators_in_parallel(RuntimeState* state, Glo
             ASSIGN_OR_RETURN(locator.adaptor, create_look_up_tablet_adaptor(_row_pos_type));
             ASSIGN_OR_RETURN(locator.iterator, _open_row_locator(state, glm_ctx, locator.adaptor.get(), &locator.pool,
                                                                  slots, row_locators[i]));
-            bool started = false;
-            return locator.iterator->start_read_ahead(&started);
+            return locator.iterator->start_read_ahead(&locator.read_ahead_started);
         });
     }
     RETURN_IF_ERROR(lake::run_on_load_segment_pool(tasks, query_remote_read_context(state), &state->cancelled_ref()));

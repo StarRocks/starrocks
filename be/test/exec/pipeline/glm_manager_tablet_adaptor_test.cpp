@@ -34,7 +34,9 @@
 #include "compute_env/query/query_runtime_state.h"
 #include "connector/lake/lake_global_late_materialization_context.h"
 #include "exec/pipeline/lookup/tablet_adaptor.h"
+#include "exec/pipeline/lookup_operator.h"
 #include "exec/pipeline/lookup_request.h"
+#include "exec/pipeline/query_context.h"
 #include "exec/pipeline/scan/glm_manager.h"
 #include "fs/fs_util.h"
 #include "fs/remote_read_context.h"
@@ -64,6 +66,7 @@
 #include "storage/tablet.h"
 #include "storage/tablet_manager.h"
 #include "storage/tablet_schema.h"
+#include "storage_primitive/storage_stats.h"
 #include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
@@ -648,7 +651,7 @@ public:
     }
 
 protected:
-    StatusOr<ChunkPtr> lookup(const std::vector<uint32_t>& segment_ids) {
+    StatusOr<ChunkPtr> lookup(const std::vector<uint32_t>& segment_ids, pipeline::LookUpOperator* parent = nullptr) {
         pipeline::NativeLookUpTask::RowLocators locators;
         for (auto id : segment_ids) {
             SparseRange<rowid_t> rows;
@@ -657,6 +660,7 @@ protected:
         }
         auto ctx = std::make_shared<pipeline::LookUpTaskContext>();
         ctx->scan_id = kScanId;
+        ctx->parent = parent;
         ASSIGN_OR_RETURN(auto adaptor, create_look_up_tablet_adaptor(RowPositionDescriptor::Type::LAKE_SCAN));
         pipeline::NativeLookUpTask task(ctx, std::move(adaptor), RowPositionDescriptor::Type::LAKE_SCAN);
         auto request = std::make_shared<Chunk>();
@@ -713,6 +717,47 @@ TEST_F(LakeLookUpMultiSegmentTest, ReadsLocatorsInParallelInLocatorOrder) {
     EXPECT_EQ((std::vector<int32_t>{30, 10, 20}), read_c1(result));
     EXPECT_EQ(3, worker_opens.load());
     EXPECT_EQ(3, worker_read_aheads.load());
+}
+
+TEST_F(LakeLookUpMultiSegmentTest, ReportsLocatorReadsOnceAcrossParallelAndSerialLookups) {
+    auto query_ctx = std::make_shared<pipeline::QueryContext>();
+    _state->set_query_ctx(query_ctx.get(), &_query_runtime_state, &_pool);
+    DeferOp restore([&]() { _state->set_query_ctx(nullptr, &_query_runtime_state, &_pool); });
+    auto dispatcher = std::make_shared<LookUpDispatcher>(TUniqueId(), 1, std::vector<TupleId>{});
+    pipeline::LookUpOperatorFactory factory(1, 1, {}, std::move(dispatcher), 1);
+    auto op = factory.create(1, 0);
+    ASSERT_OK(op->prepare(_state.get()));
+    DeferOp close([&]() { op->close(_state.get()); });
+    auto* parent = down_cast<pipeline::LookUpOperator*>(op.get());
+    auto* profile = parent->unique_metrics();
+
+    // These are local files. Inject known remote I/O into each reader's own statistics.
+    SyncPoint::GetInstance()->EnableProcessing();
+    SyncPoint::GetInstance()->SetCallBack("Rowset::read::seg_options", [](void* arg) {
+        auto* stats = static_cast<SegmentReadOptions*>(arg)->stats;
+        stats->io_count_remote += 2;
+        stats->compressed_bytes_read_remote += 100;
+    });
+
+    ASSERT_OK(lookup({4, 0, 2}, parent).status());
+    EXPECT_EQ(3, profile->get_counter("RowLocatorCount")->value());
+    EXPECT_EQ(6, profile->get_counter("RowLocatorRemoteIOCount")->value());
+    EXPECT_EQ(300, profile->get_counter("RowLocatorRemoteBytes")->value());
+    EXPECT_GT(profile->get_counter("ReadRowLocatorsTime")->value(), 0);
+    const auto started = profile->get_counter("RowLocatorReadAheadCount")->value();
+
+    config::lake_scan_parallel_segment_open = false;
+    ASSERT_OK(lookup({2, 4}, parent).status());
+    EXPECT_EQ(5, profile->get_counter("RowLocatorCount")->value());
+    EXPECT_EQ(10, profile->get_counter("RowLocatorRemoteIOCount")->value());
+    EXPECT_EQ(500, profile->get_counter("RowLocatorRemoteBytes")->value());
+    EXPECT_EQ(started, profile->get_counter("RowLocatorReadAheadCount")->value());
+
+    // Two valid locators finish opening but are never drained when the middle open fails.
+    config::lake_scan_parallel_segment_open = true;
+    EXPECT_FALSE(lookup({4, 100, 0}, parent).ok());
+    EXPECT_EQ(14, profile->get_counter("RowLocatorRemoteIOCount")->value());
+    EXPECT_EQ(700, profile->get_counter("RowLocatorRemoteBytes")->value());
 }
 
 TEST_F(LakeLookUpMultiSegmentTest, ParallelReadReturnsTheLocatorError) {
