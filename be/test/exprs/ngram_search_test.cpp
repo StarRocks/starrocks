@@ -205,4 +205,23 @@ TEST_F(NgramSearchTest, Utf8On_HaystackVector_CyrillicInsensitive) {
     ASSERT_OK(StringFunctions::ngram_search_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
 }
 
+TEST_F(NgramSearchTest, ShortNeedleKeepsNullHaystack) {
+    std::unique_ptr<RuntimeState> state;
+    auto ctx = make_ctx(false, &state);
+    auto haystack = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
+    haystack->append_datum(Slice("chinese"));
+    haystack->append_nulls(1);
+    Columns columns = {std::move(haystack), ColumnHelper::create_const_column<TYPE_VARCHAR>("ch", 2),
+                       ColumnHelper::create_const_column<TYPE_INT>(4, 2)};
+    ctx->set_constant_columns({nullptr, columns[1], columns[2]});
+    ASSERT_OK(StringFunctions::ngram_search_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+    auto result = StringFunctions::ngram_search(ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_EQ(2, result.value()->size());
+    EXPECT_FALSE(result.value()->is_null(0));
+    EXPECT_EQ(0, result.value()->get(0).get_double());
+    EXPECT_TRUE(result.value()->is_null(1));
+    ASSERT_OK(StringFunctions::ngram_search_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+}
+
 } // namespace starrocks
