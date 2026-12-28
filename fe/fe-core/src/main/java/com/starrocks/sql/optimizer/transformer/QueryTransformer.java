@@ -484,7 +484,7 @@ public class QueryTransformer {
                                     ExpressionMapping expressionMapping) {
         List<ColumnRefOperator> correlation = new ArrayList<>();
         for (Expr expression : Iterables.concat(window, partitionAndOrderExpressions)) {
-            SqlToScalarOperatorTranslator.translate(expression, expressionMapping, correlation, transformerContext);
+            SqlToScalarOperatorTranslator.translate(expression, expressionMapping, correlation, columnRefFactory);
         }
         if (!correlation.isEmpty()) {
             throw unsupportedException("Only support use correlated columns in the where clause of subqueries");
