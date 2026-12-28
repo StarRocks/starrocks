@@ -667,6 +667,8 @@ private:
         }                                                                                                         \
     } while (0)
 
+        // VARBINARY has no specific version of these functions.
+        HANDLE_ELEMENT_TYPE(BinaryColumn);
         HANDLE_ELEMENT_TYPE(ArrayColumn);
         HANDLE_ELEMENT_TYPE(JsonColumn);
         HANDLE_ELEMENT_TYPE(MapColumn);

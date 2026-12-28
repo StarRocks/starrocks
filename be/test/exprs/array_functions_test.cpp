@@ -311,6 +311,29 @@ TEST_F(ArrayFunctionsTest, array_cum_sum) {
 }
 
 // NOLINTNEXTLINE
+// VARBINARY is only handled by the generic version.
+TEST_F(ArrayFunctionsTest, array_contains_and_position_varbinary) {
+    for (bool has_null : {false, true}) {
+        auto array = ColumnHelper::create_column(array_type(TYPE_VARBINARY), false);
+        array->append_datum(DatumArray{Datum(Slice("ab")), has_null ? Datum() : Datum(Slice("x")), Datum(Slice("cd"))});
+        array->append_datum(DatumArray{Datum(Slice("ab"))});
+        array->append_datum(DatumArray{});
+        auto target = BinaryColumn::create();
+        for (int i = 0; i < 3; i++) {
+            target->append(Slice("cd"));
+        }
+        auto const_data = BinaryColumn::create();
+        const_data->append(Slice("cd"));
+        ColumnPtr const_target = ConstColumn::create(std::move(const_data), 3);
+        for (const ColumnPtr& t : {ColumnPtr(std::move(target)), const_target}) {
+            ASSIGN_OR_ABORT(auto contains, ArrayFunctions::array_contains_generic(nullptr, {array, t}));
+            EXPECT_EQ("[1, 0, 0]", contains->debug_string());
+            ASSIGN_OR_ABORT(auto position, ArrayFunctions::array_position_generic(nullptr, {array, t}));
+            EXPECT_EQ("[3, 0, 0]", position->debug_string());
+        }
+    }
+}
+
 TEST_F(ArrayFunctionsTest, array_contains_empty_array) {
     // array_contains([], 1)
     {
