@@ -1,0 +1,84 @@
+-- name: test_low_cardinality_split_or_union
+CREATE DATABASE test_low_cardinality_split_or_union_${uuid0};
+-- result:
+-- !result
+USE test_low_cardinality_split_or_union_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_dict_or (k INT NOT NULL, s1 VARCHAR(50) NOT NULL, s2 VARCHAR(50) NOT NULL, v INT NULL) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO t_dict_or SELECT g, concat('a', g % 5), concat('b', g % 7), g % 11 FROM TABLE(generate_series(1, 200)) AS t(g);
+-- result:
+-- !result
+ANALYZE FULL TABLE t_dict_or WITH SYNC MODE;
+SELECT s1, count(*) FROM t_dict_or GROUP BY s1 ORDER BY s1;
+-- result:
+a0	40
+a1	40
+a2	40
+a3	40
+a4	40
+-- !result
+SELECT s2, count(*) FROM t_dict_or GROUP BY s2 ORDER BY s2;
+-- result:
+b0	28
+b1	29
+b2	29
+b3	29
+b4	29
+b5	28
+b6	28
+-- !result
+SELECT sleep(10);
+-- result:
+1
+-- !result
+SET select_ratio_threshold = -1;
+-- result:
+-- !result
+SELECT s2 FROM t_dict_or WHERE s1 = 'a1' AND (s2 = 'b3' OR v > 9) ORDER BY s2;
+-- result:
+b0
+b3
+b3
+b3
+b3
+b3
+b4
+b5
+b6
+-- !result
+SELECT 1 WHERE 'b3' NOT IN (SELECT s2 FROM t_dict_or WHERE s1 = 'a1');
+-- result:
+-- !result
+SELECT s1, s2 FROM t_dict_or WHERE s1 = 'a1' AND (s2 = 'b3' OR v > 9) ORDER BY s1, s2;
+-- result:
+a1	b0
+a1	b3
+a1	b3
+a1	b3
+a1	b3
+a1	b3
+a1	b4
+a1	b5
+a1	b6
+-- !result
+SELECT v, s2 FROM t_dict_or WHERE s1 = 'a1' AND (s2 = 'b3' OR v > 9) ORDER BY v, s2;
+-- result:
+0	b3
+2	b3
+4	b3
+6	b3
+9	b3
+10	b0
+10	b4
+10	b5
+10	b6
+-- !result
+SET select_ratio_threshold = 0.15;
+-- result:
+-- !result
+DROP DATABASE test_low_cardinality_split_or_union_${uuid0} FORCE;
+-- result:
+-- !result
