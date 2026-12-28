@@ -73,7 +73,7 @@ insert into t1 values (1, 'a'), (2, 'b');
 select * from t1 order by c1;
 
 CLEANUP {
-drop database if exists test_db_${uuid0} force;
+drop database if exists default_catalog.test_db_${uuid0} force;
 } END CLEANUP
 ```
 
@@ -94,7 +94,7 @@ select * from t1 order by c1;
 -- !result
 
 CLEANUP {
-drop database if exists test_db_${uuid0} force;
+drop database if exists default_catalog.test_db_${uuid0} force;
 } END CLEANUP
 ```
 
@@ -279,7 +279,7 @@ shell: mysql -h${external_mysql_ip} -P${external_mysql_port} -u${external_mysql_
    -- Your test SQL here
 
    CLEANUP {
-   drop database if exists test_db_${uuid0} force;
+   drop database if exists default_catalog.test_db_${uuid0} force;
    } END CLEANUP
    ```
 

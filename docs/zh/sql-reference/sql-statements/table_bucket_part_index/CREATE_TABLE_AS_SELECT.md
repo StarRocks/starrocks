@@ -260,7 +260,7 @@ SELECT * FROM order_statistics;
 
 ### 实验性原生 GEO 列
 
-在隔离的存算一体或存算分离测试集群中，启动 FE 前将 [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) 设为 `true`。原生 GEO CTAS 支持在永久内部 OLAP `DUPLICATE KEY` 表中创建可空的标量 `GEOGRAPHY` 和 `GEOMETRY` 值列。请将支持的键列放在首位，GEO 列不能用于键、分区或分桶。
+在隔离的存算一体或存算分离测试集群中，启动 FE 前将 [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) 设为 `true`。原生 GEO CTAS 支持在永久和临时内部 OLAP `DUPLICATE KEY` 表中创建可空的标量 `GEOGRAPHY` 和 `GEOMETRY` 值列。即使源列为 `NOT NULL`，CTAS 推断的 GEO 列也可为 NULL。请将支持的键列放在首位，GEO 列不能用于键、分区或分桶。
 
 ```sql
 CREATE TABLE places

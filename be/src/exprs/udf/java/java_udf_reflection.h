@@ -67,6 +67,10 @@ struct JavaUdfMethodDescriptor {
 
     // thread safe
     jmethodID get_method_id() const;
+
+    // The arguments that the method takes as a primitive type (int, ...), which cannot hold NULL, counted from
+    // its parameter `first_arg` (1-based, after any parameter that is not an argument) as 0.
+    std::vector<size_t> primitive_arguments(size_t first_arg) const;
 };
 
 // Used to get UDF function signatures.

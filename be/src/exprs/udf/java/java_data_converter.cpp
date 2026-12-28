@@ -323,19 +323,23 @@ StatusOr<jvalue> cast_to_jvalue(const TypeDescriptor& type_desc, bool is_boxed, 
     DCHECK(!col->is_nullable());
 
     if (!is_boxed) {
+        // A primitive parameter (int, ...) takes the value itself, in the jvalue member of its Java type.
         switch (type) {
-#define M(NAME)                                                         \
-    case NAME: {                                                        \
-        auto spec_col = down_cast<const RunTimeColumnType<NAME>*>(col); \
-        const auto container = spec_col->immutable_data();              \
-        return cast_to_jvalue<NAME>(container[row_num], helper);        \
+#define M(NAME, MEMBER)                                                                       \
+    case NAME: {                                                                              \
+        v.MEMBER = down_cast<const RunTimeColumnType<NAME>*>(col)->immutable_data()[row_num]; \
+        return v;                                                                             \
     }
-
-            APPLY_FOR_NUMBERIC_TYPE(M)
+            M(TYPE_BOOLEAN, z)
+            M(TYPE_TINYINT, b)
+            M(TYPE_SMALLINT, s)
+            M(TYPE_INT, i)
+            M(TYPE_BIGINT, j)
+            M(TYPE_FLOAT, f)
+            M(TYPE_DOUBLE, d)
 #undef M
         default:
-            DCHECK(false) << "udf unsupport type" << type;
-            return jvalue{.l = nullptr};
+            return Status::NotSupported(fmt::format("primitive Java parameter for type {}", type_to_string(type)));
         }
     }
 

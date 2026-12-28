@@ -19,7 +19,6 @@ import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.Catalog;
 import com.starrocks.catalog.Database;
-import com.starrocks.catalog.ExternalCatalog;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
@@ -125,7 +124,35 @@ public class DbPEntryObject implements PEntryObject {
             return this.catalogId == other.catalogId;
         }
         return this.catalogId == other.catalogId &&
-                Objects.equals(Catalog.getCompatibleDbUUID(this.uuid), Catalog.getCompatibleDbUUID(other.uuid));
+                Objects.equals(this.getNormalizedDbUUID(), other.getNormalizedDbUUID());
+    }
+
+    private static boolean isExternalCatalog(long catalogId) {
+        return catalogId != InternalCatalog.DEFAULT_INTERNAL_CATALOG_ID
+                && catalogId != PrivilegeBuiltinConstants.ALL_CATALOGS_ID;
+    }
+
+    // Returns null for the internal catalog and ALL CATALOGS, and when the catalog does not exist or is not loaded yet.
+    static String getExternalCatalogNameOrNull(long catalogId) {
+        if (!isExternalCatalog(catalogId)) {
+            return null;
+        }
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        if (globalStateMgr == null) {
+            return null;
+        }
+        CatalogMgr catalogMgr = globalStateMgr.getCatalogMgr();
+        if (catalogMgr == null) {
+            return null;
+        }
+        return catalogMgr.getCatalogById(catalogId).map(Catalog::getName).orElse(null);
+    }
+
+    private String getNormalizedDbUUID() {
+        if (!isExternalCatalog(this.catalogId) || this.uuid == null || !this.uuid.contains(".")) {
+            return this.uuid;
+        }
+        return Catalog.getCompatibleDbUUID(this.uuid, getExternalCatalogNameOrNull(this.catalogId));
     }
 
     @Override
@@ -157,21 +184,28 @@ public class DbPEntryObject implements PEntryObject {
         if (this.catalogId == o.catalogId) {
             // Always put the fuzzy matching object at the front of the privilege entry list
             // when sorting in ascendant order.
-            if (Objects.equals(this.uuid, o.uuid)) {
+            boolean thisAllDb = Objects.equals(this.uuid, PrivilegeBuiltinConstants.ALL_DATABASES_UUID);
+            boolean otherAllDb = Objects.equals(o.uuid, PrivilegeBuiltinConstants.ALL_DATABASES_UUID);
+            if (thisAllDb != otherAllDb) {
+                return thisAllDb ? -1 : 1;
+            }
+            String thisUuid = getNormalizedDbUUID();
+            String otherUuid = o.getNormalizedDbUUID();
+            if (Objects.equals(thisUuid, otherUuid)) {
                 return 0;
-            } else if (Objects.equals(this.uuid, PrivilegeBuiltinConstants.ALL_DATABASES_UUID)) {
+            } else if (thisUuid == null) {
                 return -1;
-            } else if (Objects.equals(o.uuid, PrivilegeBuiltinConstants.ALL_DATABASES_UUID)) {
+            } else if (otherUuid == null) {
                 return 1;
             } else {
-                return this.uuid.compareTo(o.uuid);
+                return thisUuid.compareTo(otherUuid);
             }
         } else if (this.catalogId == PrivilegeBuiltinConstants.ALL_CATALOGS_ID) {
             return -1;
         } else if (o.catalogId == PrivilegeBuiltinConstants.ALL_CATALOGS_ID) {
             return 1;
         } else {
-            return (int) (this.catalogId - o.catalogId);
+            return Long.compare(this.catalogId, o.catalogId);
         }
     }
 
@@ -185,17 +219,17 @@ public class DbPEntryObject implements PEntryObject {
         }
         DbPEntryObject that = (DbPEntryObject) o;
         return this.catalogId == that.catalogId &&
-                Objects.equals(Catalog.getCompatibleDbUUID(this.uuid), Catalog.getCompatibleDbUUID(that.uuid));
+                Objects.equals(this.getNormalizedDbUUID(), that.getNormalizedDbUUID());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(catalogId, Catalog.getCompatibleDbUUID(uuid));
+        return Objects.hash(catalogId, getNormalizedDbUUID());
     }
 
     @Override
     public String toString() {
-        if (uuid.equalsIgnoreCase(PrivilegeBuiltinConstants.ALL_DATABASES_UUID)) {
+        if (PrivilegeBuiltinConstants.ALL_DATABASES_UUID.equalsIgnoreCase(uuid)) {
             return "ALL DATABASES";
         } else {
             if (CatalogMgr.isInternalCatalog(catalogId)) {
@@ -205,7 +239,7 @@ public class DbPEntryObject implements PEntryObject {
                 }
                 return database.getFullName();
             } else {
-                return ExternalCatalog.getDbNameFromUUID(uuid);
+                return getNormalizedDbUUID();
             }
         }
     }

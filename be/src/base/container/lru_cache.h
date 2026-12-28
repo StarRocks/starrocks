@@ -234,6 +234,8 @@ public:
     virtual size_t get_insert_count() const = 0;
     virtual size_t get_insert_evict_count() const = 0;
     virtual size_t get_release_evict_count() const = 0;
+    // Entries evicted, for whatever reason, without a single hit since they were inserted.
+    virtual size_t get_evict_unused_count() const { return 0; }
 
     //  Decrease or increase cache capacity.
     virtual bool adjust_capacity(int64_t delta, size_t min_capacity = 0) = 0;
@@ -250,6 +252,7 @@ typedef struct LRUHandle {
     size_t charge;
     size_t key_length;
     bool in_cache; // Whether entry is in the cache.
+    bool hit;      // Whether the entry has been read since it was inserted.
     uint32_t refs;
     uint32_t hash; // Hash of key(); used for fast sharding and comparisons
     CachePriority priority = CachePriority::NORMAL;
@@ -331,7 +334,9 @@ public:
                     const void* ctx, CachePriority priority = CachePriority::NORMAL);
     bool update_charge_if(const CacheKey& key, uint32_t hash, size_t new_value_size,
                           bool (*pred)(void* value, const void* ctx), const void* ctx);
-    Cache::Handle* lookup(const CacheKey& key, uint32_t hash);
+    // `is_read` is false for a caller that only asks whether the entry is there: get_evict_unused_count() still takes
+    // the entry as unused.
+    Cache::Handle* lookup(const CacheKey& key, uint32_t hash, bool is_read = true);
     void release(Cache::Handle* handle);
     void touch(const CacheKey& key, uint32_t hash);
     void erase(const CacheKey& key, uint32_t hash);
@@ -342,6 +347,7 @@ public:
     uint64_t get_insert_count() const;
     uint64_t get_insert_evict_count() const;
     uint64_t get_release_evict_count() const;
+    uint64_t get_evict_unused_count() const;
     uint64_t get_usage() const;
     size_t get_capacity() const;
     static size_t key_handle_size(const CacheKey& key) { return sizeof(LRUHandle) - 1 + key.size(); }
@@ -385,6 +391,7 @@ private:
     uint64_t _insert_count{0};
     uint64_t _insert_evict_count{0};
     uint64_t _release_evict_count{0};
+    uint64_t _evict_unused_count{0};
 };
 
 static const int kNumShardBits = 5;
@@ -409,6 +416,9 @@ public:
     bool update_charge_if(const CacheKey& key, size_t new_value_size, bool (*pred)(void* value, const void* ctx),
                           const void* ctx) override;
     Handle* lookup(const CacheKey& key) override;
+    // Whether the entry is in the cache. The same as a lookup and a release, except that the entry does not count as
+    // used, see get_evict_unused_count().
+    bool contains(const CacheKey& key);
     void release(Handle* handle) override;
     void touch(const CacheKey& key) override;
     void erase(const CacheKey& key) override;
@@ -426,6 +436,7 @@ public:
     size_t get_insert_count() const override;
     size_t get_insert_evict_count() const override;
     size_t get_release_evict_count() const override;
+    size_t get_evict_unused_count() const override;
     bool adjust_capacity(int64_t delta, size_t min_capacity = 0) override;
 
 private:

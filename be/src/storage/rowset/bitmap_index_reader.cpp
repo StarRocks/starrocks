@@ -469,9 +469,7 @@ void SegmentBitmapIndexIterator::_prefetch_page(const PagePointer& page) {
     }
     if (_prefetch_use_page_cache) {
         auto* cache = StoragePageCache::instance();
-        PageCacheHandle handle;
-        if (cache != nullptr && cache->available() &&
-            cache->lookup(_prefetch_file->page_cache_key(page.offset), &handle)) {
+        if (cache != nullptr && cache->available() && cache->contains(_prefetch_file->page_cache_key(page.offset))) {
             return;
         }
     }

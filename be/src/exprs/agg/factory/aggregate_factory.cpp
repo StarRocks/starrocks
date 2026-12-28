@@ -69,6 +69,7 @@ AggregateFuncResolver::AggregateFuncResolver() {
     register_retract_functions();
     register_hypothesis_testing();
     register_boolean();
+    register_regression();
 }
 
 AggregateFuncResolver::~AggregateFuncResolver() {

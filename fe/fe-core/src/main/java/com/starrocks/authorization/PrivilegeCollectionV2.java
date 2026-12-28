@@ -48,6 +48,8 @@ public class PrivilegeCollectionV2 implements GsonPostProcessable {
             pEntryList.removeIf(privilegeEntry -> privilegeEntry.getObject() instanceof ForwardCompatiblePEntryObject);
             if (pEntryList.isEmpty()) {
                 mapIter.remove();
+            } else {
+                Collections.sort(pEntryList);
             }
         }
     }

@@ -406,7 +406,7 @@ PROPERTIES (
 | type      | UDF の種類。値を `StarrocksJar` に設定します。これは、UDF が Java ベースの関数であることを指定します。 |
 | file      | UDF のコードを含む JAR ファイルをダウンロードできる HTTP URL。このパラメーターの値は `http://<http_server_ip>:<http_server_port>/<jar_package_name>` 形式です。 |
 | isolation | (オプション) UDF 実行間で関数インスタンスを共有し、静的変数をサポートするために、これを "shared" に設定します。 |
-| strict    | (オプション) `true` に設定すると、いずれかの引数が NULL の行は関数を呼び出さずに NULL を返します。そのため、関数が NULL を受け取ることはありません (SQL 標準の `RETURNS NULL ON NULL INPUT`)。デフォルト: `false`。すべての行で関数を呼び出し、NULL 引数もそのまま渡します。`true` はスカラー UDF でのみ使用できます。 |
+| strict    | (オプション) `true` に設定すると、いずれかの引数が NULL の行は関数を呼び出さずに NULL を返します。そのため、関数が NULL を受け取ることはありません (SQL 標準の `RETURNS NULL ON NULL INPUT`)。デフォルト: `false`。すべての行で関数を呼び出し、NULL 引数もそのまま渡します。UDAF では、そのような行は `update` に渡されません。UDTF では `process` に渡されず、行を出力しません。ウィンドウ関数 (`analytic` が `true`) では `true` を使用できません。 |
 
 #### UDAF を作成
 
@@ -573,6 +573,15 @@ DROP [GLOBAL] FUNCTION <function_name>(arg_type [, ...]);
 | STRUCT                                         | UDF 作成者が宣言した Java `record` クラス |
 
 > **NOTE**
+>
+> 可変引数を取らない UDF では、`evaluate` (Scalar UDF)、`update` (UDAF)、`process`
+> (UDTF) の BOOLEAN、TINYINT、SMALLINT、INT、BIGINT、FLOAT、DOUBLE のパラメータと、
+> `evaluate` の戻り値にプリミティブ型（`boolean`、`byte`、`short`、`int`、`long`、
+> `float`、`double`）も使用できます。プリミティブ型のパラメータは NULL を取れません。
+> `strict` が `true` の場合、NULL 引数を含む行は `strict` の説明のとおり関数に渡されません。
+> それ以外の場合、プリミティブ型のパラメータに NULL が渡されるとエラーになります。
+> 関数は列全体に対して評価されるため、`IF` や `CASE` で NULL を判定してもこのエラーは
+> 避けられません。ボックス型を使用するか、`strict` を `true` に設定してください。
 >
 > `DECIMAL` パラメータについて、UDF が返す BigDecimal は列の宣言された
 > `(precision, scale)` に従って `RoundingMode.HALF_UP` でスケール調整されてから

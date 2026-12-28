@@ -151,6 +151,8 @@ You can use the `TEMPORARY` keyword in the following SQL statements to create an
 - [CREATE TABLE LIKE](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE_LIKE.md)
 - [DROP TABLE](../sql-reference/sql-statements/table_bucket_part_index/DROP_TABLE.md)
 
+`CREATE TEMPORARY TABLE` and temporary CTAS support [experimental native GEO value columns](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#experimental-native-geo-columns) in `DUPLICATE KEY` tables.
+
 :::note
 
 Similar to other types of native tables, temporary tables must be create under a database under the Default Catalog. However, because temporary tables are session-based, they are not subject to unique naming constraints. You can create temporary tables with the same name in different sessions, or even create temporary tables with the same names as other non-temporary, native tables.

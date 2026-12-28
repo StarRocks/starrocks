@@ -28,4 +28,12 @@ Status MorselQueueFactory::mark_split_source_morsel_finished() {
     return Status::NotSupported("MorselQueueFactory::mark_split_source_morsel_finished not supported");
 }
 
+StatusOr<MorselPtr> MorselQueueFactory::append_split_morsel(MorselPtr&& morsel) {
+    return Status::NotSupported("MorselQueueFactory::append_split_morsel not supported");
+}
+
+Morsels MorselQueueFactory::close_queue(int driver_seq) {
+    return {};
+}
+
 } // namespace starrocks::pipeline

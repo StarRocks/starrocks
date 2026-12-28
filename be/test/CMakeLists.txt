@@ -10,6 +10,7 @@ set(EXEC_FILES
         ./common/uri_test.cpp
         ./common/flexible_partial_update_test.cpp
         ./connector_sink/iceberg_table_sink_test.cpp
+        ./connector_sink/delta_lake_table_sink_test.cpp
         ./exec/pipeline/schedule/observer_test.cpp
         ./exec/pipeline/aggregate_distinct_limit_test.cpp
         ./compute_env/spill/spill_observable_test.cpp
@@ -88,6 +89,9 @@ set(EXEC_FILES
         ./exprs/agg/json_each_test.cpp
         ./exprs/agg/aggregate_test.cpp
         ./exprs/agg/covariance_test.cpp
+        ./exprs/agg/math_helpers_test.cpp
+        ./exprs/agg/ols_test.cpp
+        ./exprs/agg/serialize_helpers_test.cpp
         ./exprs/agg/window_test.cpp
         ./exprs/agg/agg_compressed_key_test.cpp
         ./exprs/agg/distinct_two_level_test.cpp
