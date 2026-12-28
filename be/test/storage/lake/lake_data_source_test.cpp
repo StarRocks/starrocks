@@ -592,4 +592,95 @@ TEST_F(LakeDataSourceTest, test_warmup_pk_index_sst_files) {
     }
 }
 
+TEST_F(LakeDataSourceTest, query_use_page_cache_option_governs_lake_scan_page_cache) {
+    const bool saved_disable_page_cache = config::disable_storage_page_cache;
+    config::disable_storage_page_cache = false;
+    DeferOp restore_config([&]() { config::disable_storage_page_cache = saved_disable_page_cache; });
+
+    create_rowsets_for_testing(_tablet_metadata.get(), 2);
+
+    TLakeScanNode lake_scan_node;
+    lake_scan_node.__set_tuple_id(0);
+    TPlanNode plan_node;
+    plan_node.__set_node_id(0);
+    plan_node.__set_lake_scan_node(lake_scan_node);
+
+    connector::LakeDataSourceProvider provider(/*scan_node=*/nullptr, plan_node);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+    RuntimeProfile parent_profile("LakeDataSourceTest");
+
+    pipeline::FragmentContext fragment_ctx;
+
+    auto make_state = [&](bool set_option, bool use_page_cache) {
+        TQueryOptions query_options;
+        if (set_option) {
+            query_options.__set_use_page_cache(use_page_cache);
+        }
+        auto state = create_runtime_state(query_options);
+        state->set_fragment_ctx(&fragment_ctx);
+
+        TDescriptorTableBuilder desc_tbl_builder;
+        TSlotDescriptorBuilder slot_desc_builder;
+        auto slot0 =
+                slot_desc_builder.type(LogicalType::TYPE_INT).column_name("c0").column_pos(0).nullable(true).build();
+        auto slot1 =
+                slot_desc_builder.type(LogicalType::TYPE_INT).column_name("c1").column_pos(1).nullable(true).build();
+        TTupleDescriptorBuilder tuple_desc_builder;
+        tuple_desc_builder.add_slot(slot0);
+        tuple_desc_builder.add_slot(slot1);
+        tuple_desc_builder.build(&desc_tbl_builder);
+        DescriptorTbl* desc_tbl = nullptr;
+        CHECK(DescriptorTbl::create(state.get(), state->obj_pool(), desc_tbl_builder.desc_tbl(), &desc_tbl,
+                                    config::vector_chunk_size)
+                      .ok());
+        state->set_desc_tbl(desc_tbl);
+
+        TTableDescriptor tdesc;
+        tdesc.__set_id(0);
+        tdesc.__set_tableType(TTableType::OLAP_TABLE);
+        tdesc.__set_tableName("test_table");
+        tdesc.__set_dbName("test_db");
+        auto* table_desc = state->obj_pool()->add(new OlapTableDescriptor(tdesc));
+        desc_tbl->get_tuple_descriptor(0)->set_table_desc(table_desc);
+        return state;
+    };
+
+    auto scan_use_page_cache = [&](RuntimeState* state) {
+        TInternalScanRange internal_scan_range;
+        internal_scan_range.__set_tablet_id(_tablet_metadata->id());
+        internal_scan_range.__set_version(std::to_string(_tablet_metadata->version()));
+        internal_scan_range.__set_fill_data_cache(true);
+        internal_scan_range.__set_skip_page_cache(false);
+        internal_scan_range.__set_skip_disk_cache(false);
+        TScanRange scan_range;
+        scan_range.__set_internal_scan_range(internal_scan_range);
+
+        ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(_tablet_metadata->id(), _tablet_metadata->version()));
+        auto lake_rowsets = tablet.get_rowsets();
+        std::vector<BaseRowsetSharedPtr> base_rowsets;
+        base_rowsets.reserve(lake_rowsets.size());
+        for (auto& rs : lake_rowsets) {
+            base_rowsets.emplace_back(rs);
+        }
+        pipeline::ScanMorsel morsel(plan_node.node_id, scan_range);
+        morsel.set_rowsets(base_rowsets);
+
+        connector::LakeDataSource ds(&provider, scan_range);
+        ds.set_runtime_profile(&parent_profile);
+        ds.set_morsel(&morsel);
+        DeferOp close_guard([&]() { ds.close(state); });
+        CHECK_OK(ds.open(state));
+        return ds.TEST_params().use_page_cache;
+    };
+
+    auto default_state = make_state(/*set_option=*/false, false);
+    EXPECT_TRUE(default_state->use_page_cache());
+    EXPECT_TRUE(scan_use_page_cache(default_state.get()));
+
+    auto no_page_cache_state = make_state(/*set_option=*/true, false);
+    EXPECT_FALSE(no_page_cache_state->use_page_cache());
+    // Range still allows page cache (fill_data_cache=true, skip_page_cache=false); query option must win.
+    EXPECT_FALSE(scan_use_page_cache(no_page_cache_state.get()));
+}
+
 } // namespace starrocks::lake
