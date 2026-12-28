@@ -20,20 +20,10 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.load.loadv2.LoadJob;
-<<<<<<< HEAD
-import com.starrocks.qe.DefaultCoordinator;
-import com.starrocks.qe.SessionVariable;
-=======
 import com.starrocks.planner.RuntimeFilterDescription;
-import com.starrocks.planner.TableFunctionTableSink;
-import com.starrocks.proto.PCancelPlanFragmentRequest;
-import com.starrocks.proto.PCancelPlanFragmentResult;
-import com.starrocks.proto.PExecPlanFragmentResult;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.SessionVariable;
-import com.starrocks.qe.SimpleScheduler;
 import com.starrocks.qe.scheduler.dag.ExecutionFragment;
->>>>>>> 2ad208e ([Enhancement] Decide the global runtime filter of a shuffle join by its actual build rows (#88463))
 import com.starrocks.qe.scheduler.dag.FragmentInstanceExecState;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.SystemVariable;
