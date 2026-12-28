@@ -3868,12 +3868,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         TStartCheckpointResponse response = new TStartCheckpointResponse();
         try {
-            worker.setNextCheckpoint(request.getEpoch(), request.getJournal_id(), false);
+            worker.setNextCheckpoint(request.getEpoch(), request.getJournal_id(), false,
+                    request.isIgnore_node_busy());
             response.setStatus(new TStatus(OK));
             return response;
         } catch (CheckpointException e) {
             LOG.warn("set next checkpoint failed", e);
-            TStatus status = new TStatus(TStatusCode.CANCELLED);
+            // RESOURCE_BUSY tells the leader that this node is doing the other kind of checkpoint.
+            TStatus status = new TStatus(e.isNodeBusy() ? TStatusCode.RESOURCE_BUSY : TStatusCode.CANCELLED);
             status.addToError_msgs(e.getMessage());
             response.setStatus(status);
             return response;

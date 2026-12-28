@@ -749,6 +749,60 @@ TEST_F(TabletSinkIndexChannelTest, primary_replica_node_not_connected) {
     ASSERT_TRUE(status.message().find("[R1][E112]Not connected to [10.128.8.0:8060]") != std::string::npos);
 }
 
+TEST_F(TabletSinkIndexChannelTest, open_request_carries_adaptive_load_spill_merge) {
+    using AdaptiveMerge = PTabletWriterOpenRequest::LakeTabletParams::AdaptiveLoadSpillMerge;
+    std::vector<std::optional<AdaptiveMerge>> sent;
+    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::open_send", [&](void* arg) {
+        auto* rpc_pair = static_cast<RpcOpenPair*>(arg);
+        const auto& params = rpc_pair->first->lake_tablet_params();
+        sent.push_back(params.has_adaptive_load_spill_merge() ? std::make_optional(params.adaptive_load_spill_merge())
+                                                              : std::nullopt);
+        rpc_pair->second->result.mutable_status()->set_status_code(TStatusCode::OK);
+        rpc_pair->second->Run();
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::open_send");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    TQueryOptions query_options;
+    query_options.__set_batch_size(4096);
+    query_options.__set_query_timeout(3600);
+    for (bool adaptive : {false, true}) {
+        auto runtime_state = _build_runtime_state(query_options);
+        DescriptorTbl* desc_tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(runtime_state.get(), _object_pool.get(), _desc_tbl, &desc_tbl,
+                                        config::vector_chunk_size));
+        runtime_state->set_desc_tbl(desc_tbl);
+
+        TDataSink data_sink = _data_sink;
+        data_sink.olap_table_sink.__set_is_lake_table(true);
+        if (adaptive) {
+            TAdaptiveLoadSpillMerge adaptive_merge;
+            adaptive_merge.__set_min_bytes(3L << 30);
+            adaptive_merge.__set_tasks(5);
+            data_sink.olap_table_sink.__set_adaptive_load_spill_merge(adaptive_merge);
+        }
+        auto sink =
+                std::make_unique<OlapTableSink>(_object_pool.get(), std::vector<TExpr>(), nullptr, runtime_state.get());
+        ASSERT_OK(sink->init(data_sink, runtime_state.get()));
+        ASSERT_OK(sink->prepare(runtime_state.get()));
+
+        sent.clear();
+        ASSERT_OK(sink->open(runtime_state.get()));
+        ASSERT_FALSE(sent.empty());
+        for (const auto& adaptive_merge : sent) {
+            ASSERT_EQ(adaptive, adaptive_merge.has_value());
+            if (adaptive) {
+                EXPECT_EQ(3L << 30, adaptive_merge->min_bytes());
+                EXPECT_EQ(5, adaptive_merge->tasks());
+            }
+        }
+        (void)sink->close(runtime_state.get(), Status::Cancelled("test"));
+    }
+}
+
 // Verify that _send_request() releases protobuf memory via Swap before returning.
 // This prevents cross-tracker memory accounting mismatch where protobuf memory allocated
 // under process_mem_tracker (via SCOPED(nullptr)) would be freed under instance_mem_tracker.

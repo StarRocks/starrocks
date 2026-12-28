@@ -672,14 +672,16 @@ fi
 # patch streamvbyte
 if [[ -d $TP_SOURCE_DIR/$STREAMVBYTE_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$STREAMVBYTE_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $STREAMVBYTE_SOURCE = "streamvbyte-0.5.1" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/streamvbyte.patch
+    if [ ! -f $PATCHED_MARK ] && [ $STREAMVBYTE_SOURCE = "streamvbyte-3.3.2" ]; then
+        # Build with C11 so streamvbyte_detect_supported_architectures() uses
+        # <stdatomic.h> instead of a racy non-atomic static on x86_64, and only
+        # include cmake/CPM.cmake when tests are enabled for offline builds.
+        apply_patch -p1 $TP_PATCH_DIR/streamvbyte-3.3.2.patch
         touch $PATCHED_MARK
     fi
     cd -
     echo "Finished patching $STREAMVBYTE_SOURCE"
 fi
-
 
 # patch vpack
 if [[ -d $TP_SOURCE_DIR/$VPACK_SOURCE ]] ; then

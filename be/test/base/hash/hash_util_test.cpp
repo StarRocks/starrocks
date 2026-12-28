@@ -20,12 +20,14 @@
 #include <array>
 #include <cstring>
 #include <iterator>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "base/hash/hash.h"
 #include "base/hash/hash_std.hpp"
+#include "base/types/int256.h"
 
 #if defined(__SSE4_2__)
 #include <nmmintrin.h>
@@ -300,6 +302,61 @@ TEST(HashUtilTest, StdHashSpecializations) {
         boost::hash_combine(expected_vector_hash, v);
     }
     EXPECT_EQ(std::hash<std::vector<int>>{}(values), expected_vector_hash);
+}
+
+// Keys that differ only in bits a 64-bit truncation drops must still get different hashes; otherwise every phmap
+// keyed on them degrades to linear probing.
+template <typename Hash, typename T>
+static size_t count_distinct_hashes(const std::vector<T>& keys) {
+    std::set<size_t> hashes;
+    for (const auto& key : keys) {
+        hashes.insert(Hash()(key));
+    }
+    return hashes.size();
+}
+
+TEST(HashUtilTest, StdHashUsesAllBitsOfInt128) {
+    std::vector<__int128> keys;
+    for (int k = 0; k < 1024; k++) {
+        keys.push_back(static_cast<__int128>(k) << 64);
+    }
+    EXPECT_EQ(keys.size(), (count_distinct_hashes<StdHash<__int128>>(keys)));
+    EXPECT_EQ(keys.size(), (count_distinct_hashes<StdHashWithSeed<__int128, PhmapSeed1>>(keys)));
+    EXPECT_EQ(keys.size(), (count_distinct_hashes<StdHashWithSeed<__int128, PhmapSeed2>>(keys)));
+
+    // the bits phmap picks the bucket from are spread too
+    std::set<size_t> buckets;
+    for (auto key : keys) {
+        buckets.insert((StdHash<__int128>()(key) >> 7) & 4095);
+    }
+    EXPECT_GT(buckets.size(), 800);
+
+    // a value that fits in 64 bits hashes as before
+    for (int64_t v : {0L, 1L, 123456789L, INT64_MAX}) {
+        EXPECT_EQ(phmap_mix<sizeof(size_t)>()(static_cast<uint64_t>(v)), StdHash<__int128>()(v));
+    }
+}
+
+TEST(HashUtilTest, StdHashUsesAllBitsOfInt256) {
+    for (int word = 0; word < 4; word++) {
+        std::vector<int256_t> keys;
+        for (int k = 1; k <= 1024; k++) {
+            keys.push_back(int256_t(k) << (64 * word));
+        }
+        EXPECT_EQ(keys.size(), (count_distinct_hashes<std::hash<int256_t>>(keys))) << "word " << word;
+        EXPECT_EQ(keys.size(), (count_distinct_hashes<StdHash<int256_t>>(keys))) << "word " << word;
+    }
+
+    // integral values of a DECIMAL(76, 64): the unscaled values N * 10^64 have their low 64 bits all zero
+    int256_t scale = 1;
+    for (int i = 0; i < 64; i++) {
+        scale = scale * int256_t(10);
+    }
+    std::vector<int256_t> keys;
+    for (int n = -512; n < 512; n++) {
+        keys.push_back(int256_t(n) * scale);
+    }
+    EXPECT_EQ(keys.size(), (count_distinct_hashes<StdHash<int256_t>>(keys)));
 }
 
 TEST(HashUtilTest, UnalignedLoad) {

@@ -37,10 +37,13 @@ import org.junit.jupiter.api.Test;
 
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 public class LocationMismatchRepairTest {
     @BeforeAll
@@ -123,13 +126,98 @@ public class LocationMismatchRepairTest {
         });
     }
 
-    private Set<Long> getTabletReplicasBackendIds(long tabletId) {
+    private List<Long> listTablets(String tableName) {
+        List<Long> tabletIds = PseudoCluster.getInstance().listTablets("test", tableName);
+        Assertions.assertNotNull(tabletIds, tableName);
+        Assertions.assertFalse(tabletIds.isEmpty(), "No tablets for " + tableName);
+        for (Long tabletId : tabletIds) {
+            Assertions.assertTrue(tabletId != null && tabletId > 0, "Invalid tablet ID for " + tableName + ": " + tabletId);
+        }
+        return tabletIds;
+    }
+
+    private List<Long> getTabletReplicasBackendIds(long tabletId) {
         TabletInvertedIndex tabletInvertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
         List<Replica> replicas = tabletInvertedIndex.getReplicasByTabletId(tabletId);
-        Set<Long> replicaBackendIds = new HashSet<>();
+        // Keep duplicates so a fourth replica cannot be hidden by a set of backend IDs.
+        List<Long> replicaBackendIds = new ArrayList<>(replicas.size());
         replicas.forEach(replica -> replicaBackendIds.add(replica.getBackendId()));
-
         return replicaBackendIds;
+    }
+
+    private Map<Long, Pair<String, String>> getReplicaLocations(List<Long> backendIds) {
+        Map<Long, Pair<String, String>> locations = new HashMap<>();
+        for (long backendId : backendIds) {
+            Backend backend = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackend(backendId);
+            Pair<String, String> location = backend == null ? null : backend.getSingleLevelLocationKV();
+            locations.put(backendId, location == null ? null : new Pair<>(location.first, location.second));
+        }
+        return locations;
+    }
+
+    private void waitForReplicaCleanup(List<Long> tabletIds, Set<String> expectedRacks) throws InterruptedException {
+        long start = System.nanoTime();
+        long timeout = TimeUnit.SECONDS.toNanos(180);
+        long window = TimeUnit.MILLISECONDS.toNanos(PseudoBackend.reportIntervalMs);
+        Assertions.assertTrue(window > 0 && window < timeout, "Invalid backend report interval");
+        Assertions.assertEquals(3, expectedRacks.size());
+        Set<Long> stayedBackendIds = new HashSet<>();
+        Set<Pair<String, String>> expectedLocations = new HashSet<>();
+        for (String rack : expectedRacks) {
+            Set<Long> backendIds = getBackendIdsWithLocProp("rack", rack);
+            Assertions.assertFalse(backendIds.isEmpty(), "No backends on target rack " + rack);
+            stayedBackendIds.addAll(backendIds);
+            expectedLocations.add(new Pair<>("rack", rack));
+        }
+
+        // The index snapshots one tablet at a time. Sample the entire layout over one configured
+        // report interval rather than relying on two back-to-back reads of a transient layout.
+        Map<Long, Map<Long, Pair<String, String>>> previous = null;
+        long stableSince = start;
+        String lastChange = "none";
+        while (true) {
+            Map<Long, Map<Long, Pair<String, String>>> layout = new HashMap<>();
+            List<String> pending = new ArrayList<>();
+            for (long tabletId : tabletIds) {
+                List<Long> backendIds = getTabletReplicasBackendIds(tabletId);
+                Map<Long, Pair<String, String>> locations = getReplicaLocations(backendIds);
+                layout.put(tabletId, locations);
+                if (backendIds.size() != 3 || locations.size() != 3 || !stayedBackendIds.containsAll(locations.keySet())
+                        || !locations.values().containsAll(expectedLocations)) {
+                    pending.add("tablet " + tabletId + ": backends=" + backendIds + ", locations=" + locations);
+                }
+            }
+
+            long now = System.nanoTime();
+            if (!pending.isEmpty() || !layout.equals(previous)) {
+                if (previous != null) {
+                    lastChange = TimeUnit.NANOSECONDS.toMillis(now - start) + " ms: " + previous + " -> " + layout;
+                }
+                stableSince = now;
+            }
+            previous = pending.isEmpty() ? layout : null;
+            long remaining = timeout - (now - start);
+            if (remaining <= 0) {
+                Assertions.fail("Timed out waiting for 3 replicas per tablet on racks " + expectedRacks
+                        + ", target backends=" + stayedBackendIds + ", layout=" + layout + ", pending=" + pending
+                        + ", stable ms=" + TimeUnit.NANOSECONDS.toMillis(now - stableSince)
+                        + ", required ms=" + TimeUnit.NANOSECONDS.toMillis(window) + ", last change=" + lastChange);
+            }
+            if (pending.isEmpty() && now - stableSince >= window) {
+                // Check the original rack intersection on the passing snapshot, without racing another index read.
+                layout.forEach((tabletId, locations) -> {
+                    Set<Long> intersection = Sets.intersection(stayedBackendIds, locations.keySet());
+                    Set<Pair<String, String>> racks = new HashSet<>();
+                    for (long backendId : intersection) {
+                        racks.add(locations.get(backendId));
+                    }
+                    Assertions.assertEquals(3, racks.size(), "tablet " + tabletId + ": " + locations);
+                });
+                System.out.println("Replica cleanup wait (ms): " + TimeUnit.NANOSECONDS.toMillis(now - start));
+                return;
+            }
+            TimeUnit.NANOSECONDS.sleep(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100)));
+        }
     }
 
     @Test
@@ -162,10 +250,10 @@ public class LocationMismatchRepairTest {
         Set<Long> backendIds = getBackendIdsWithLocProp("rack", "r0");
         backendIds.addAll(getBackendIdsWithLocProp("rack", "r4"));
         System.out.println("move from backends: " + backendIds);
-        List<Long> tabletIds = cluster.listTablets("test", "test_table_backend_no_loc");
+        List<Long> tabletIds = listTablets("test_table_backend_no_loc");
         int locationMismatchFullCloneNeeded = 0;
         for (long tabletId : tabletIds) {
-            Set<Long> replicaBackendIds = getTabletReplicasBackendIds(tabletId);
+            Set<Long> replicaBackendIds = new HashSet<>(getTabletReplicasBackendIds(tabletId));
             Set<Long> intersection = Sets.intersection(backendIds, replicaBackendIds);
             if (!intersection.isEmpty()) {
                 locationMismatchFullCloneNeeded += intersection.size();
@@ -198,24 +286,9 @@ public class LocationMismatchRepairTest {
             }
         }
 
-        // sleep to wait for redundant replicas cleaned
-        Thread.sleep(5000);
+        System.out.println("Table repair counter wait (ms): " + (System.currentTimeMillis() - start));
+        waitForReplicaCleanup(tabletIds, Set.of("r1", "r2", "r3"));
         printTabletReplicaInfo(table);
-        Set<Long> stayedBackendIds = getBackendIdsWithLocProp("rack", "r1");
-        stayedBackendIds.addAll(getBackendIdsWithLocProp("rack", "r2"));
-        stayedBackendIds.addAll(getBackendIdsWithLocProp("rack", "r3"));
-        for (long tabletId : tabletIds) {
-            Set<Long> replicaBackendIds = getTabletReplicasBackendIds(tabletId);
-            Set<Long> intersection = Sets.intersection(stayedBackendIds, replicaBackendIds);
-            // check replicas scattered on 3 different racks after repair
-            Set<Pair<String, String>> racks = new HashSet<>();
-            for (long backendId : intersection) {
-                Backend backend = GlobalStateMgr.getCurrentState().getNodeMgr()
-                            .getClusterInfo().getBackend(backendId);
-                racks.add(backend.getSingleLevelLocationKV());
-            }
-            Assertions.assertEquals(3, racks.size());
-        }
     }
 
     @Test
@@ -239,6 +312,7 @@ public class LocationMismatchRepairTest {
 
         // decommission backends with 'rack:r4' location
         Set<Long> backendIds = getBackendIdsWithLocProp("rack", "r4");
+        Assertions.assertFalse(backendIds.isEmpty(), "No backends to decommission on rack r4");
         List<Pair<PseudoBackend, Integer>> decommissionedBackends = new ArrayList<>();
         for (Long backendId : backendIds) {
             final PseudoBackend decommissionBE = cluster.getBackend(backendId);
@@ -249,6 +323,7 @@ public class LocationMismatchRepairTest {
         }
 
         // wait for decommission finished
+        long start = System.nanoTime();
         for (Pair<PseudoBackend, Integer> pair : decommissionedBackends) {
             PseudoBackend decommissionBE = pair.first;
             while (true) {
@@ -262,30 +337,13 @@ public class LocationMismatchRepairTest {
             }
         }
 
-        // sleep to wait for redundant replicas cleaned
-        Thread.sleep(5000);
+        System.out.println("Decommission drain wait (ms): " + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+        List<Long> tabletIds = listTablets("test_table_backend_no_loc");
+        waitForReplicaCleanup(tabletIds, Set.of("r0", "r1", "r2"));
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
         OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
                     .getTable(db.getFullName(), "test_table_backend_no_loc");
         printTabletReplicaInfo(table);
-        Set<Long> stayedBackendIds = getBackendIdsWithLocProp("rack", "r0");
-        stayedBackendIds.addAll(getBackendIdsWithLocProp("rack", "r1"));
-        stayedBackendIds.addAll(getBackendIdsWithLocProp("rack", "r2"));
-        List<Long> tabletIds = cluster.listTablets("test", "test_table_backend_no_loc");
-        // Check after decommission, the tablets of `test_table_backend_no_loc` should only stay on backends with
-        // location label 'rack:r0', 'rack:r1' and 'rack:r2'.
-        for (long tabletId : tabletIds) {
-            Set<Long> replicaBackendIds = getTabletReplicasBackendIds(tabletId);
-            Set<Long> intersection = Sets.intersection(stayedBackendIds, replicaBackendIds);
-            // check replicas scattered on 3 different racks after decommission
-            Set<Pair<String, String>> racks = new HashSet<>();
-            for (long backendId : intersection) {
-                Backend backend = GlobalStateMgr.getCurrentState().getNodeMgr()
-                            .getClusterInfo().getBackend(backendId);
-                racks.add(backend.getSingleLevelLocationKV());
-            }
-            Assertions.assertEquals(3, racks.size());
-        }
     }
 
     @Test
@@ -331,10 +389,10 @@ public class LocationMismatchRepairTest {
         Set<Long> backendIds = getBackendIdsWithLocProp("rack", "r0");
         backendIds.addAll(getBackendIdsWithLocProp("rack", "r4"));
         System.out.println("move from backends: " + backendIds);
-        List<Long> tabletIds = cluster.listTablets("test", "test_mv01");
+        List<Long> tabletIds = listTablets("test_mv01");
         int locationMismatchFullCloneNeeded = 0;
         for (long tabletId : tabletIds) {
-            Set<Long> replicaBackendIds = getTabletReplicasBackendIds(tabletId);
+            Set<Long> replicaBackendIds = new HashSet<>(getTabletReplicasBackendIds(tabletId));
             Set<Long> intersection = Sets.intersection(backendIds, replicaBackendIds);
             if (!intersection.isEmpty()) {
                 locationMismatchFullCloneNeeded += intersection.size();
@@ -370,23 +428,8 @@ public class LocationMismatchRepairTest {
             }
         }
 
-        // sleep to wait for redundant replicas cleaned
-        Thread.sleep(5000);
+        System.out.println("MV repair counter wait (ms): " + (System.currentTimeMillis() - start));
+        waitForReplicaCleanup(tabletIds, Set.of("r1", "r2", "r3"));
         printTabletReplicaInfo(table);
-        Set<Long> stayedBackendIds = getBackendIdsWithLocProp("rack", "r1");
-        stayedBackendIds.addAll(getBackendIdsWithLocProp("rack", "r2"));
-        stayedBackendIds.addAll(getBackendIdsWithLocProp("rack", "r3"));
-        for (long tabletId : tabletIds) {
-            Set<Long> replicaBackendIds = getTabletReplicasBackendIds(tabletId);
-            Set<Long> intersection = Sets.intersection(stayedBackendIds, replicaBackendIds);
-            // check replicas scattered on 3 different racks after repair
-            Set<Pair<String, String>> racks = new HashSet<>();
-            for (long backendId : intersection) {
-                Backend backend = GlobalStateMgr.getCurrentState().getNodeMgr()
-                            .getClusterInfo().getBackend(backendId);
-                racks.add(backend.getSingleLevelLocationKV());
-            }
-            Assertions.assertEquals(3, racks.size());
-        }
     }
 }

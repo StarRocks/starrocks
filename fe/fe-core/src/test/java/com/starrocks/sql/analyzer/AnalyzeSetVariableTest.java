@@ -198,6 +198,16 @@ public class AnalyzeSetVariableTest {
     }
 
     @Test
+    public void testAdaptiveLoadSpillMergeVariables() {
+        analyzeSuccess("set adaptive_load_spill_merge_min_bytes = 1");
+        analyzeFail("set adaptive_load_spill_merge_min_bytes = 0",
+                "adaptive_load_spill_merge_min_bytes must be equal or greater than 1");
+        analyzeSuccess("set adaptive_load_spill_merge_tasks = 1");
+        analyzeFail("set adaptive_load_spill_merge_tasks = 0",
+                "adaptive_load_spill_merge_tasks must be equal or greater than 1");
+    }
+
+    @Test
     public void testConnectorSinkShuffleModeVariables() {
         analyzeSuccess("set connector_sink_shuffle_mode = 'auto'");
         analyzeSuccess("set connector_sink_shuffle_mode = 'force'");
