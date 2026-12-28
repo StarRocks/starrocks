@@ -19,6 +19,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.system.SystemInfoService;
@@ -340,5 +341,65 @@ class StatisticUtilsTest extends PlanTestBase {
         } finally {
             starRocksAssert.dropTable("test.varbinary_filter");
         }
+    }
+
+    @Test
+    void testToStoredColumnName() {
+        int max = StatisticUtils.COLUMN_NAME_PK_MAX_BYTES;
+        Assertions.assertEquals("c1", StatisticUtils.toStoredColumnName("c1"));
+        Assertions.assertEquals("", StatisticUtils.toStoredColumnName(""));
+
+        String atLimit = "c".repeat(max);
+        Assertions.assertEquals(atLimit, StatisticUtils.toStoredColumnName(atLimit));
+
+        String overLimit = "c".repeat(max + 1);
+        String hashed = StatisticUtils.toStoredColumnName(overLimit);
+        Assertions.assertNotEquals(overLimit, hashed);
+        Assertions.assertTrue(hashed.startsWith(StatisticUtils.HASHED_COLUMN_NAME_PREFIX), hashed);
+        Assertions.assertEquals(StatisticUtils.HASHED_COLUMN_NAME_PREFIX.length() + 32, hashed.length());
+    }
+
+    @Test
+    void testToStoredHistogramColumnName() {
+        int max = StatisticUtils.HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES;
+        Assertions.assertEquals("c1", StatisticUtils.toStoredHistogramColumnName("c1"));
+        Assertions.assertEquals("", StatisticUtils.toStoredHistogramColumnName(""));
+
+        String atLimit = "c".repeat(max);
+        Assertions.assertEquals(atLimit, StatisticUtils.toStoredHistogramColumnName(atLimit));
+
+        String overLimit = "c".repeat(max + 1);
+        String hashed = StatisticUtils.toStoredHistogramColumnName(overLimit);
+        Assertions.assertNotEquals(overLimit, hashed);
+        Assertions.assertTrue(hashed.startsWith(StatisticUtils.HASHED_COLUMN_NAME_PREFIX), hashed);
+        Assertions.assertEquals(StatisticUtils.HASHED_COLUMN_NAME_PREFIX.length() + 32, hashed.length());
+    }
+
+    // A short name that looks like a stored hash must not share a row with the long name it was hashed from.
+    @Test
+    void testShortNameWithHashPrefixIsHashed() {
+        String longName = "c".repeat(StatisticUtils.COLUMN_NAME_PK_MAX_BYTES + 1);
+        String hashOfLong = StatisticUtils.toStoredColumnName(longName);
+
+        String hashOfLookalike = StatisticUtils.toStoredColumnName(hashOfLong);
+        Assertions.assertNotEquals(hashOfLong, hashOfLookalike);
+        Assertions.assertTrue(hashOfLookalike.startsWith(StatisticUtils.HASHED_COLUMN_NAME_PREFIX), hashOfLookalike);
+    }
+
+    // Shared-data stats tables are UNIQUE_KEYS without a key size limit, and old rows hold raw long names.
+    @Test
+    void testSharedDataStoresRawNames() {
+        // Reverted by JMockit when the test ends.
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+        String longName = "c".repeat(StatisticUtils.HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES + 1);
+        String prefixed = StatisticUtils.HASHED_COLUMN_NAME_PREFIX + "c1";
+        Assertions.assertEquals(longName, StatisticUtils.toStoredColumnName(longName));
+        Assertions.assertEquals(longName, StatisticUtils.toStoredHistogramColumnName(longName));
+        Assertions.assertEquals(prefixed, StatisticUtils.toStoredColumnName(prefixed));
     }
 }
