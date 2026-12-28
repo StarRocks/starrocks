@@ -21,6 +21,7 @@ import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.connector.iceberg.cost.IcebergStatisticProvider;
 import com.starrocks.connector.statistics.ConnectorMetadataSummary;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
+import com.starrocks.connector.statistics.FoldedPartitions;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.Utils;
@@ -30,6 +31,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
@@ -59,6 +61,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -615,23 +618,192 @@ public class IcebergMetadataCountTest {
         assertEquals(7, previous.partitions.get(spec.specId()).values().iterator().next().rows);
     }
 
-    @Test
-    public void testTooManyPartitionsAreNotSummarized() {
-        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
-        org.apache.iceberg.Table table = create("large", spec);
-        table.newFastAppend().appendFile(file(spec, "tenant=1", 7)).appendFile(file(spec, "tenant=2", 9)).commit();
+    private IcebergPartitionSummary buildWithin(long maxPartitions, String uuid, org.apache.iceberg.Table table) {
         long limit = Config.connector_metadata_summary_max_partitions_per_table;
         try {
-            Config.connector_metadata_summary_max_partitions_per_table = 1;
-            assertNull(buildNow("large", table));
-            assertEquals("not retried yet", store.request(IcebergPartitionSummary.tableKey("large"),
-                    table.currentSnapshot().snapshotId(), "large",
-                    IcebergPartitionSummary.builder(table, table.currentSnapshot()))
-                    .substring(0, "not retried yet".length()));
+            Config.connector_metadata_summary_max_partitions_per_table = maxPartitions;
+            return buildNow(uuid, table);
         } finally {
             Config.connector_metadata_summary_max_partitions_per_table = limit;
         }
     }
+
+    // partitions tenant=0 .. tenants-1 of 10 rows, several files to a manifest
+    private org.apache.iceberg.Table tenants(String name, PartitionSpec spec, int tenants, int manifests) {
+        org.apache.iceberg.Table table = create(name, spec);
+        for (int m = 0; m < manifests; m++) {
+            org.apache.iceberg.AppendFiles append = table.newFastAppend();
+            for (int tenant = m; tenant < tenants; tenant += manifests) {
+                append.appendFile(file(spec, "tenant=" + tenant, 10));
+            }
+            append.commit();
+        }
+        return table;
+    }
+
+    @Test
+    public void testPartitionsPastTheLimitAreFolded() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = tenants("folded", spec, 100, 3);
+        IcebergPartitionSummary summary = buildWithin(10, "folded", table);
+        assertEquals(10, summary.partitionCount);
+        assertEquals(90, summary.foldedRanges.get(spec.specId()).size());
+        IcebergTable icebergTable = icebergTable(table, "folded", Set.of("tenant"));
+        assertEquals(1000, count(icebergTable, null).getOutputRowCount(), 0.001);
+        // the kept ones, and folded ones a value a range: exact
+        for (ScalarOperator predicate : List.of(tenant(BinaryType.GE, 95), tenant(BinaryType.LT, 5),
+                new InPredicateOperator(TENANT, ConstantOperator.createInt(3), ConstantOperator.createInt(50),
+                        ConstantOperator.createInt(91), ConstantOperator.createInt(92), ConstantOperator.createInt(93)))) {
+            Statistics statistics = count(icebergTable, predicate);
+            assertEquals(50, statistics.getOutputRowCount(), 0.001);
+            assertEquals(List.of(predicate), statistics.getAppliedConjuncts());
+            assertTrue(statistics.getEstimatedConjuncts().isEmpty());
+        }
+        assertEquals(5, count(icebergTable, tenant(BinaryType.GE, 95)).getVersionDistinctValues().get(TENANT).ndv(), 0.1);
+        // the values of the folded ones are not known
+        assertTrue(count(icebergTable, tenant(BinaryType.LT, 5)).getVersionDistinctValues().isEmpty());
+        assertThrows(ConnectorMetadataSummary.TooLargeException.class, () -> IcebergPartitionSummary.build(table,
+                table.currentSnapshot(), null, false, 0, 1L << 20, () -> false));
+    }
+
+    @Test
+    public void testFoldedRangesOfSeveralValues() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = tenants("ranges", spec, 5000, 2);
+        IcebergPartitionSummary summary = buildWithin(2000, "ranges", table);
+        List<FoldedPartitions.Range<Object>> ranges = summary.foldedRanges.get(spec.specId());
+        assertTrue(ranges.size() <= FoldedPartitions.MAX_RANGES);
+        IcebergTable icebergTable = icebergTable(table, "ranges", Set.of("tenant"));
+        for (int end = 1000; end < 1010; end++) {
+            assertEquals(10 * end, count(icebergTable, tenant(BinaryType.LT, end)).getOutputRowCount(), 200);
+            assertEquals(10 * (5000 - end), count(icebergTable, tenant(BinaryType.GE, end)).getOutputRowCount(), 200);
+        }
+        FoldedPartitions.Range<Object> range = ranges.stream().filter(r -> !r.isOneValue()).findFirst().orElseThrow();
+        int least = (Integer) range.least();
+        Statistics statistics = count(icebergTable, tenant(BinaryType.EQ, least));
+        assertEquals(10, statistics.getOutputRowCount(), 0.001);
+        assertEquals(1, statistics.getEstimatedConjuncts().size());
+        // the constants of every range, unordered, and some of no partition
+        List<ScalarOperator> in = new ArrayList<>(List.of(TENANT, ConstantOperator.createInt(-5)));
+        for (int i = 299; i >= 0; i--) {
+            in.add(ConstantOperator.createInt(i * 10));
+        }
+        in.add(ConstantOperator.createInt(9000));
+        assertEquals(3000, count(icebergTable, new InPredicateOperator(false, in)).getOutputRowCount(), 0.001);
+        // NOT IN is left to the optimizer, as without folded partitions
+        assertTrue(count(icebergTable, new InPredicateOperator(true, TENANT, ConstantOperator.createInt(least)))
+                .getAppliedConjuncts().isEmpty());
+        assertEquals(1, count(icebergTable, new IsNullPredicateOperator(TENANT)).getOutputRowCount(), 0.001);
+        assertEquals(50_000, count(icebergTable, new IsNullPredicateOperator(true, TENANT)).getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testFoldedDays() {
+        // the bucket does not keep the order of its column: folded by the day, and a condition on it left undecided
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).bucket("tenant", 4).day("ts").build();
+        org.apache.iceberg.Table table = create("days", spec);
+        org.apache.iceberg.AppendFiles append = table.newFastAppend();
+        for (int day = 1; day <= 20; day++) {
+            append.appendFile(file(spec, String.format("tenant_bucket=%d/ts_day=2024-01-%02d", day % 4, day), 10));
+        }
+        append.commit();
+        buildWithin(5, "days", table);
+        IcebergTable icebergTable = icebergTable(table, "days", Set.of("tenant", "ts"));
+        Statistics statistics = count(icebergTable, ts(BinaryType.LT, "2024-01-11T00:00:00"));
+        assertEquals(100, statistics.getOutputRowCount(), 0.001);
+        assertTrue(statistics.getEstimatedConjuncts().isEmpty());
+        // half of a day kept in part
+        statistics = count(icebergTable, ts(BinaryType.LT, "2024-01-11T18:00:00"));
+        assertEquals(105, statistics.getOutputRowCount(), 0.001);
+        assertEquals(1, statistics.getEstimatedConjuncts().size());
+        ScalarOperator latest = ts(BinaryType.LT, "2024-01-11T00:00:00");
+        statistics = count(icebergTable, Utils.compoundAnd(latest, tenant(BinaryType.EQ, 1)));
+        assertEquals(100, statistics.getOutputRowCount(), 0.001);
+        assertEquals(List.of(latest), statistics.getAppliedConjuncts());
+    }
+
+    @Test
+    public void testFoldedStringDates() {
+        // 3000 days from 2020-01-01: past the ranges of one value
+        LocalDateTime first = LocalDateTime.parse("2020-01-01T00:00:00");
+        for (String format : List.of("yyyy-MM-dd", "yyyyMMdd", "yyyy-M-d")) {
+            PartitionSpec spec = PartitionSpec.builderFor(STRING_DATE_SCHEMA).identity("dt").build();
+            String name = "foldedDates" + format;
+            org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(STRING_DATE_SCHEMA, spec,
+                    Map.of("format-version", "3"), tempDir.resolve(name).toString());
+            org.apache.iceberg.AppendFiles append = table.newFastAppend();
+            java.time.format.DateTimeFormatter formatter = java.time.format.DateTimeFormatter.ofPattern(format);
+            for (int day = 0; day < 3000; day++) {
+                append.appendFile(file(spec, "dt=" + formatter.format(first.plusDays(day)), 10));
+            }
+            append.commit();
+            IcebergPartitionSummary summary = buildWithin(100, name, table);
+            assertTrue(summary.foldedRanges.get(spec.specId()).stream().anyMatch(range -> !range.isOneValue()));
+            Statistics statistics = count(icebergTable(table, name, Set.of("dt")), dt(BinaryType.LT, "2024-07-01"));
+            if (format.equals("yyyy-M-d")) {
+                // not ordered as the dates are: left to the optimizer
+                assertTrue(statistics.getAppliedConjuncts().isEmpty());
+                assertEquals(30_000, statistics.getOutputRowCount(), 0.001);
+            } else {
+                assertEquals(1, statistics.getAppliedConjuncts().size());
+                assertEquals(16_430, statistics.getOutputRowCount(), 40);
+            }
+        }
+        assertFalse(IcebergStringDateConjunct.sameSortableFormat("2024-1-31", "2024-2-01"));
+        assertFalse(IcebergStringDateConjunct.sameSortableFormat("2024-01-31", "20240131"));
+        assertTrue(IcebergStringDateConjunct.sameSortableFormat("2024-01-31 00:00:00", "2024-02-01 12:00:00"));
+    }
+
+    @Test
+    public void testFoldedAcrossSpecsAndAppends() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = tenants("evolved", spec, 8, 1);
+        table.updateSpec().removeField("tenant").addField(
+                org.apache.iceberg.expressions.Expressions.day("ts")).commit();
+        PartitionSpec days = table.spec();
+        org.apache.iceberg.AppendFiles append = table.newFastAppend();
+        for (int day = 1; day <= 4; day++) {
+            append.appendFile(file(days, "ts_day=2024-01-0" + day, 100));
+        }
+        append.commit();
+        // the later spec's are kept first
+        IcebergPartitionSummary first = buildWithin(3, "evolved", table);
+        assertEquals(3, first.partitions.get(days.specId()).size());
+        assertEquals(0, first.partitions.get(spec.specId()).size());
+        assertEquals(8, first.foldedRanges.get(spec.specId()).size());
+        assertEquals(1, first.foldedRanges.get(days.specId()).size());
+
+        // an append to folded and to kept partitions, and a new one: the summary is extended as a full build
+        table.newFastAppend().appendFile(file(days, "ts_day=2024-01-01", 1)).appendFile(
+                file(days, "ts_day=2024-01-04", 2)).appendFile(file(days, "ts_day=2024-01-05", 3)).commit();
+        IcebergPartitionSummary extended = IcebergPartitionSummary.build(table, table.currentSnapshot(), first, true, 3,
+                1L << 20, () -> false);
+        IcebergPartitionSummary full = IcebergPartitionSummary.build(table, table.currentSnapshot(), null, false, 3,
+                1L << 20, () -> false);
+        assertEquals(full.foldedRanges, extended.foldedRanges);
+        assertEquals(full.partitions.get(days.specId()).keySet(), extended.partitions.get(days.specId()).keySet());
+        assertEquals(2, extended.foldedRanges.get(days.specId()).size());
+        assertEquals(1, first.foldedRanges.get(days.specId()).size());
+        // under a greater limit there is room for the folded ones again
+        assertEquals(13, IcebergPartitionSummary.build(table, table.currentSnapshot(), first, true, 100, 1L << 20,
+                () -> false).partitionCount);
+    }
+
+    @Test
+    public void testDeletedRowsAreNotFolded() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = create("foldeddvs", spec);
+        DataFile first = file(spec, "tenant=1", 7);
+        DataFile second = file(spec, "tenant=2", 9);
+        table.newFastAppend().appendFile(first).appendFile(second).appendFile(file(spec, "tenant=3", 5))
+                .appendFile(file(spec, "tenant=4", 5)).commit();
+        table.newRowDelta().addDeletes(dv(spec, "tenant=1", first, 3)).addDeletes(dv(spec, "tenant=2", second, 9))
+                .commit();
+        IcebergPartitionSummary summary = buildWithin(2, "foldeddvs", table);
+        assertEquals(1, summary.foldedRanges.get(spec.specId()).size());
+        assertEquals(4, summary.foldedRanges.get(spec.specId()).get(0).rows(), 0.001);
+    }
+
     @Test
     public void testKeysOfStringLiteralsHoldingTheDelimitersDiffer() {
         Expression first = org.apache.iceberg.expressions.Expressions.in("p", "a", "b\", \"c");
@@ -870,6 +1042,39 @@ public class IcebergMetadataCountTest {
                 table.currentSnapshot(), null, false, Long.MAX_VALUE, 100, () -> false));
         assertEquals(2, IcebergPartitionSummary.build(table, table.currentSnapshot(), null, false, Long.MAX_VALUE,
                 1L << 20, () -> false).partitionCount);
+    }
+
+    @Test
+    public void testPartitionsAreFoldedToFitTheByteBudget() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = tenants("foldbytes", spec, 3900, 2);
+        // the least budget the 3900 partitions fit
+        long fits = 1L << 24;
+        for (long step = fits / 2; step > 1000; step /= 2) {
+            fits -= buildFits(table, 3900, fits - step) ? step : 0;
+        }
+        assertTrue(buildFits(table, 2000, fits));
+        long budget = fits * 9 / 10;
+        assertFalse(buildFits(table, 3900, budget));
+        IcebergPartitionSummary summary = IcebergPartitionSummary.build(table, table.currentSnapshot(), null, false,
+                2000, budget, () -> false);
+        assertEquals(2000, summary.partitionCount);
+        assertEquals(19_000, summary.foldedRanges.get(spec.specId()).stream()
+                .mapToDouble(FoldedPartitions.Range::rows).sum(), 0.001);
+        // also less than a quarter over the limit
+        assertFalse(buildFits(table, 3900, fits * 97 / 100));
+        assertTrue(buildFits(table, 3300, fits * 97 / 100));
+        assertFalse(buildFits(table, 2000, fits / 4));
+    }
+
+    private static boolean buildFits(org.apache.iceberg.Table table, long maxPartitions, long maxBytes) {
+        try {
+            IcebergPartitionSummary.build(table, table.currentSnapshot(), null, false, maxPartitions, maxBytes,
+                    () -> false);
+            return true;
+        } catch (ConnectorMetadataSummary.TooLargeException e) {
+            return false;
+        }
     }
 
     // A build is not started over more file entries than the manifest list counts as allowed; an append extending the

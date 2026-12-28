@@ -26,6 +26,7 @@ import com.starrocks.connector.CatalogConnector;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.RemoteFileInfo;
+import com.starrocks.connector.StatisticsScanCaps;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo;
 import com.starrocks.connector.paimon.PaimonReaderSelector;
@@ -176,7 +177,8 @@ public class PaimonScanNode extends ScanNode {
                     paimonTable.getCatalogTableName(), paimonTable.getFullSchema(), splitsInfo.getNativeTable());
             tupleDescriptor.setTable(paimonTable);
         }
-        List<Split> splits = splitsInfo.getPaimonSplits();
+        List<Split> splits = StatisticsScanCaps.sample(splitsInfo.getPaimonSplits(), PaimonSplitUtils::sampleTask,
+                ConnectContext.get());
         computeScanMetrics(splits);
 
         if (splits.isEmpty()) {
