@@ -73,6 +73,8 @@ public class MysqlChannel {
     // default packet byte buffer for most packet
     protected ByteBuffer defaultBuffer = ByteBuffer.allocate(DEFAULT_BUFFER_SIZE);
     protected ByteBuffer sendBuffer;
+    // sequence id of the first packet header in sendBuffer, where reset() goes back to
+    private int firstBufferedSequenceId;
 
     private SSLChannel sslChannel;
 
@@ -403,6 +405,9 @@ public class MysqlChannel {
         if ((sendBuffer.capacity() - sendBuffer.position()) < 4) {
             flush();
         }
+        if (sendBuffer.position() == 0) {
+            firstBufferedSequenceId = sequenceId;
+        }
 
         long newLen = length;
         for (int i = 0; i < 3; ++i) {
@@ -453,6 +458,10 @@ public class MysqlChannel {
     public void reset() {
         isSend = false;
         if (null != sendBuffer) {
+            if (sendBuffer.position() > 0) {
+                // The client never sees the packets dropped here and refuses an answer whose sequence ids have a gap.
+                sequenceId = firstBufferedSequenceId;
+            }
             sendBuffer.clear();
         }
     }

@@ -51,6 +51,7 @@ import com.starrocks.load.loadv2.InsertLoadTxnCallback;
 import com.starrocks.load.loadv2.LoadMgr;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.metric.WarehouseMetricMgr;
+import com.starrocks.mysql.MysqlChannel;
 import com.starrocks.mysql.MysqlSerializer;
 import com.starrocks.planner.DataPartition;
 import com.starrocks.planner.DescriptorTable;
@@ -65,6 +66,7 @@ import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.qe.QueryDetail.QueryMemState;
 import com.starrocks.qe.QueryState.MysqlStateType;
 import com.starrocks.qe.scheduler.Coordinator;
+import com.starrocks.rpc.RpcException;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.server.RunMode;
@@ -82,6 +84,7 @@ import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.ShowFrontendsStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableRef;
+import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.txn.BeginStmt;
 import com.starrocks.sql.ast.txn.CommitStmt;
 import com.starrocks.sql.ast.txn.RollbackStmt;
@@ -95,6 +98,7 @@ import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.task.LoadEtlTask;
 import com.starrocks.thrift.TDescriptorTable;
 import com.starrocks.thrift.TPlanNode;
+import com.starrocks.thrift.TResultBatch;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.PlainInsertOnEmptyPartitionsConflictException;
@@ -119,7 +123,10 @@ import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -729,6 +736,146 @@ public class StmtExecutorTest {
         } finally {
             Config.max_query_retry_time = oldRetryTime;
         }
+    }
+
+    /**
+     * A query is retried as long as nothing has reached the client, also when the failed attempt has already produced
+     * rows. The client must then get what it gets from a query that did not fail, and the audit log must report the same
+     * number of rows and no error.
+     */
+    @Test
+    public void testRetryLeavesNothingOfFailedAttempt(@Mocked DefaultCoordinator coordinator) throws Exception {
+        int oldRetryTime = Config.max_query_retry_time;
+        Config.max_query_retry_time = 3;
+        try {
+            for (boolean proxy : new boolean[] {false, true}) {
+                SelectOutput expected = runSelect(coordinator, proxy, 0);
+                Assertions.assertEquals(1, expected.attempts);
+                Assertions.assertEquals(3, expected.returnRows);
+                for (int failures : new int[] {1, 2}) {
+                    SelectOutput actual = runSelect(coordinator, proxy, failures);
+                    Assertions.assertEquals(failures + 1, actual.attempts);
+                    Assertions.assertEquals(expected.packets, actual.packets, "proxy=" + proxy);
+                    Assertions.assertEquals(expected.returnRows, actual.returnRows, "proxy=" + proxy);
+                    Assertions.assertEquals(expected.errorCode, actual.errorCode, "proxy=" + proxy);
+                }
+            }
+        } finally {
+            Config.max_query_retry_time = oldRetryTime;
+        }
+    }
+
+    private static class SelectOutput {
+        // with their header, which holds the sequence id, unless the leader returns them to a follower
+        List<String> packets = new ArrayList<>();
+        long returnRows;
+        String errorCode;
+        int attempts;
+    }
+
+    // Runs a SELECT of three rows in two batches; the first `failures` attempts lose their node after the first batch.
+    private static SelectOutput runSelect(DefaultCoordinator coordinator, boolean proxy, int failures) throws Exception {
+        ByteArrayOutputStream sent = new ByteArrayOutputStream();
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        ctx.mysqlChannel = new MysqlChannel(null) {
+            @Override
+            public void realNetSend(ByteBuffer buffer) {
+                sent.write(buffer.array(), buffer.arrayOffset() + buffer.position(), buffer.remaining());
+                buffer.position(buffer.limit());
+            }
+        };
+        ctx.mysqlChannel.setSequenceId(1);
+        ConnectContext.threadLocalInfo.set(ctx);
+        UUID queryId = UUIDUtil.genUUID();
+        ctx.setQueryId(queryId);
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(queryId));
+        ctx.getSessionVariable().setEnableConstantExecuteInFE(false);
+        StmtExecutor executor =
+                new StmtExecutor(ctx, SqlParser.parseSingleStatement("SELECT 1", SqlModeHelper.MODE_DEFAULT));
+        if (proxy) {
+            executor.setProxy();
+        }
+
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public boolean isForwardToLeader() {
+                return false;
+            }
+        };
+        new MockUp<WarehouseMetricMgr>() {
+            @Mock
+            public static void increaseUnfinishedQueries(Long warehouseId, Long delta) {
+            }
+        };
+        new MockUp<StatementPlanner>() {
+            @Mock
+            public static ExecPlan plan(StatementBase ignoredStmt, ConnectContext ignoredCtx) {
+                ExecPlan plan = buildMinimalExecPlan(1);
+                plan.getColNames().add("c");
+                plan.getOutputExprs().add(new IntLiteral(1));
+                return plan;
+            }
+        };
+        new MockUp<DefaultCoordinator.Factory>() {
+            @Mock
+            public DefaultCoordinator createQueryScheduler(ConnectContext context, List<PlanFragment> fragments,
+                                                           List<ScanNode> scanNodes, TDescriptorTable descTable,
+                                                           ExecPlan plan) {
+                return coordinator;
+            }
+        };
+
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicInteger batches = new AtomicInteger();
+        new MockUp<DefaultCoordinator>() {
+            @Mock
+            public void execWithQueryDeployExecutor(ConnectContext context) {
+                attempts.incrementAndGet();
+                batches.set(0);
+            }
+
+            @Mock
+            public RowBatch getNext() throws RpcException {
+                if (batches.incrementAndGet() == 1) {
+                    return rowBatch(false, "a", "b");
+                }
+                if (attempts.get() <= failures) {
+                    ctx.setErrorCodeOnce("THRIFT_RPC_ERROR");
+                    throw new RpcException("127.0.0.1", "the node is gone");
+                }
+                return rowBatch(true, "c");
+            }
+        };
+
+        executor.execute();
+        Assertions.assertFalse(ctx.getState().isError(), ctx.getState().getErrorMessage());
+
+        SelectOutput output = new SelectOutput();
+        output.attempts = attempts.get();
+        output.returnRows = ctx.getReturnRows();
+        output.errorCode = ctx.getNormalizedErrorCode();
+        if (proxy) {
+            for (ByteBuffer packet : executor.getProxyResultBuffer()) {
+                output.packets.add(StandardCharsets.ISO_8859_1.decode(packet.duplicate()).toString());
+            }
+        } else {
+            ctx.mysqlChannel.flush();
+            output.packets.add(sent.toString(StandardCharsets.ISO_8859_1));
+        }
+        return output;
+    }
+
+    private static RowBatch rowBatch(boolean eos, String... rows) {
+        TResultBatch resultBatch = new TResultBatch();
+        resultBatch.setRows(new ArrayList<>());
+        for (String row : rows) {
+            resultBatch.getRows().add(ByteBuffer.wrap(row.getBytes(StandardCharsets.UTF_8)));
+        }
+        RowBatch batch = new RowBatch();
+        batch.setBatch(resultBatch);
+        batch.setQueryStatistics(new PQueryStatistics());
+        batch.setEos(eos);
+        return batch;
     }
 
     /**

@@ -1206,6 +1206,13 @@ public class StmtExecutor {
                                     DebugUtil.printId(uuid));
                             context.setExecutionId(UUIDUtil.toTUniqueId(uuid));
                             retryContext.prepareRetry();
+                            // Leave nothing of the failed attempt, which may already have produced rows. Its packets
+                            // in the MySQL channel are dropped by handleQueryStmt.
+                            context.resetReturnRows();
+                            context.resetErrorCode();
+                            if (isProxy) {
+                                proxyResultBuffer.clear();
+                            }
                         }
 
                         handleQueryStmt(attemptPlan);
