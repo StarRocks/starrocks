@@ -18,7 +18,6 @@
 #include <cstring>
 #include <optional>
 #include <type_traits>
-#include <typeinfo>
 #include <vector>
 
 #include "base/simd/filter.h"
@@ -45,18 +44,6 @@ AppendWithMaskVisitor<PositiveSelect>::AppendWithMaskVisitor(const Column& src, 
         : Base(this), _src(src), _mask(mask), _count(count), _selected_count(precomputed_selected) {}
 
 template <bool PositiveSelect>
-template <typename TargetColumn, typename DstColumn>
-const TargetColumn* AppendWithMaskVisitor<PositiveSelect>::try_down_cast(const DstColumn* dst_column) const noexcept {
-    if (typeid(_src) == typeid(*dst_column)) {
-        return static_cast<const TargetColumn*>(&_src);
-    }
-    if (_src.is_constant() || (!std::is_same_v<TargetColumn, NullableColumn> && _src.is_nullable()) || _src.is_view()) {
-        return nullptr;
-    }
-    return dynamic_cast<const TargetColumn*>(&_src);
-}
-
-template <bool PositiveSelect>
 Status AppendWithMaskVisitor<PositiveSelect>::do_visit(NullableColumn* column) {
     if (_mask == nullptr || _count == 0) {
         return Status::OK();
@@ -79,7 +66,7 @@ Status AppendWithMaskVisitor<PositiveSelect>::do_visit(NullableColumn* column) {
         return Status::OK();
     }
 
-    const auto* src_column = try_down_cast<NullableColumn>(column);
+    const auto* src_column = dynamic_cast<const NullableColumn*>(&_src);
     if (src_column != nullptr) {
         src_column->materialized_nullable();
     }
@@ -156,7 +143,7 @@ Status AppendWithMaskVisitor<PositiveSelect>::append_fixed_length(FixedLengthCol
         return Status::OK();
     }
 
-    auto* src_column = try_down_cast<FixedLengthColumnBase<T>>(column);
+    auto* src_column = dynamic_cast<const FixedLengthColumnBase<T>*>(&_src);
     if (src_column == nullptr) {
         append_fallback(column);
         return Status::OK();
@@ -212,7 +199,7 @@ Status AppendWithMaskVisitor<PositiveSelect>::append_binary(BinaryColumn* column
         return Status::OK();
     }
 
-    auto* src_column = try_down_cast<BinaryColumn>(column);
+    auto* src_column = dynamic_cast<const BinaryColumn*>(&_src);
     if (src_column == nullptr) {
         append_fallback(column);
         return Status::OK();

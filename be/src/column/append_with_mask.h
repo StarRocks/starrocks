@@ -61,9 +61,6 @@ public:
     }
 
 private:
-    template <typename TargetColumn, typename DstColumn>
-    const TargetColumn* try_down_cast(const DstColumn* dst_column) const noexcept;
-
     bool is_selected(uint8_t value) const;
     size_t count_selected() const;
 
