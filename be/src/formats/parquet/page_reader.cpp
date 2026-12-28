@@ -69,7 +69,7 @@ Status PageReader::next_page() {
 Status PageReader::_deal_page_with_cache() {
     std::string& page_cache_key = _current_page_cache_key();
     PageCacheHandle cache_handle;
-    bool ret = _cache->lookup(page_cache_key, &cache_handle);
+    bool ret = _cache->lookup(page_cache_key, &cache_handle, PageCacheKind::DATA);
     if (ret) {
         _hit_cache = true;
         _opts.stats->page_cache_read_counter += 1;

@@ -1502,6 +1502,7 @@ void LakeDataSource::init_counter(RuntimeState* state) {
     _del_vec_filter_counter = ADD_CHILD_COUNTER(_runtime_profile, "DelVecFilterRows", TUnit::UNIT, segment_read_name);
     _chunk_copy_timer = ADD_CHILD_TIMER(_runtime_profile, "ChunkCopy", segment_read_name);
     _decompress_timer = ADD_CHILD_TIMER(_runtime_profile, "DecompressT", segment_read_name);
+    _page_decode_timer = ADD_CHILD_TIMER(_runtime_profile, "PageDecodeTime", segment_read_name);
     _rowsets_read_count = ADD_CHILD_COUNTER(_runtime_profile, "RowsetsReadCount", TUnit::UNIT, segment_read_name);
     _segments_read_count = ADD_CHILD_COUNTER(_runtime_profile, "SegmentsReadCount", TUnit::UNIT, segment_read_name);
     _phy_rowsets_count = ADD_CHILD_COUNTER(_runtime_profile, "PhyRowsetsCount", TUnit::UNIT, segment_read_name);
@@ -1774,6 +1775,7 @@ void LakeDataSource::update_counter(RuntimeState* state) {
     COUNTER_UPDATE(_io_timer, reader_stats.io_ns);
     COUNTER_UPDATE(_read_compressed_counter, reader_stats.compressed_bytes_read);
     COUNTER_UPDATE(_decompress_timer, reader_stats.decompress_ns);
+    COUNTER_UPDATE(_page_decode_timer, reader_stats.page_decode_ns);
     COUNTER_UPDATE(_read_uncompressed_counter, reader_stats.uncompressed_bytes_read);
     COUNTER_UPDATE(_bytes_read_counter, reader_stats.bytes_read);
 
