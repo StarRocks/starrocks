@@ -43,6 +43,10 @@ public class Field {
     private final TableName relationAlias;
     private final Expr originExpression;
     private boolean isNullable;
+    // A column of the left side of a ClickHouse-style ARRAY JOIN that has the same name as one of the
+    // ARRAY JOIN outputs. As in ClickHouse, an unqualified reference to that name, and an unqualified *,
+    // means the expanded element rather than the original column; a qualified reference still reaches it.
+    private boolean shadowedByArrayJoin = false;
 
     // Record tmp match record.
     private final List<Integer> tmpUsedStructFieldPos = new LinkedList<>();
@@ -76,6 +80,17 @@ public class Field {
         this.originExpression = other.originExpression;
         this.visible = other.visible;
         this.isNullable = other.isNullable;
+        this.shadowedByArrayJoin = other.shadowedByArrayJoin;
+    }
+
+    public Field shadowedByArrayJoin() {
+        Field field = new Field(this);
+        field.shadowedByArrayJoin = true;
+        return field;
+    }
+
+    public boolean isShadowedByArrayJoin() {
+        return shadowedByArrayJoin;
     }
 
     public String getName() {
