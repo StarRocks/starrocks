@@ -28,6 +28,8 @@ import org.apache.arrow.flight.auth2.CallHeaderAuthenticator;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -114,10 +116,103 @@ class ArrowFlightSqlAuthenticatorTest {
         when(headers.get(Auth2Constants.AUTHORIZATION_HEADER)).thenReturn("Basic abc123");
 
         CallHeaderAuthenticator.AuthResult mockResult = mock(CallHeaderAuthenticator.AuthResult.class);
-        doReturn(mockResult).when(authenticator).validateBasicAuth(headers);
+        doReturn(mockResult).when(authenticator).validateBasicAuth(headers, null);
 
         CallHeaderAuthenticator.AuthResult result = authenticator.authenticate(headers);
         assertEquals(mockResult, result);
+    }
+
+    @Test
+    void testAuthenticate_withBasicAuthUsesRemoteAddress() {
+        ArrowFlightSqlSessionManager sessionManager = mock(ArrowFlightSqlSessionManager.class);
+        ArrowFlightSqlAuthenticator authenticator = new ArrowFlightSqlAuthenticator(sessionManager);
+
+        CallHeaders headers = mock(CallHeaders.class);
+        String credential = Base64.getEncoder().encodeToString("user:pass".getBytes(StandardCharsets.UTF_8));
+        when(headers.get(Auth2Constants.AUTHORIZATION_HEADER)).thenReturn(Auth2Constants.BASIC_PREFIX + credential);
+        when(sessionManager.initializeSession("user", "10.10.1.2", "pass")).thenReturn("token-remote");
+
+        CallHeaderAuthenticator.AuthResult result = authenticator.authenticate(headers, "10.10.1.2");
+
+        assertEquals("token-remote", result.getPeerIdentity());
+        verify(sessionManager).initializeSession("user", "10.10.1.2", "pass");
+    }
+
+    @Test
+    void testAuthenticate_withBasicAuthWithoutRemoteAddress() {
+        ArrowFlightSqlSessionManager sessionManager = mock(ArrowFlightSqlSessionManager.class);
+        ArrowFlightSqlAuthenticator authenticator = new ArrowFlightSqlAuthenticator(sessionManager);
+
+        CallHeaders headers = mock(CallHeaders.class);
+        String credential = Base64.getEncoder().encodeToString("user:pa:ss".getBytes(StandardCharsets.UTF_8));
+        when(headers.get(Auth2Constants.AUTHORIZATION_HEADER)).thenReturn(Auth2Constants.BASIC_PREFIX + credential);
+        when(sessionManager.initializeSession("user", "0.0.0.0", "pa:ss")).thenReturn("token-unknown");
+
+        CallHeaderAuthenticator.AuthResult result = authenticator.authenticate(headers);
+
+        assertEquals("token-unknown", result.getPeerIdentity());
+        CallHeaders outgoing = mock(CallHeaders.class);
+        result.appendToOutgoingHeaders(outgoing);
+        verify(outgoing).insert(Auth2Constants.AUTHORIZATION_HEADER, Auth2Constants.BEARER_PREFIX + "token-unknown");
+    }
+
+    @Test
+    void testAuthenticate_withMalformedBasicAuth() {
+        ArrowFlightSqlSessionManager sessionManager = mock(ArrowFlightSqlSessionManager.class);
+        ArrowFlightSqlAuthenticator authenticator = new ArrowFlightSqlAuthenticator(sessionManager);
+
+        CallHeaders noColon = mock(CallHeaders.class);
+        String credential = Base64.getEncoder().encodeToString("user".getBytes(StandardCharsets.UTF_8));
+        when(noColon.get(Auth2Constants.AUTHORIZATION_HEADER)).thenReturn(Auth2Constants.BASIC_PREFIX + credential);
+        FlightRuntimeException e1 = assertThrows(FlightRuntimeException.class,
+                () -> authenticator.authenticate(noColon, "10.10.1.2"));
+        assertEquals(CallStatus.UNAUTHENTICATED.code(), e1.status().code());
+
+        CallHeaders notBase64 = mock(CallHeaders.class);
+        when(notBase64.get(Auth2Constants.AUTHORIZATION_HEADER)).thenReturn(Auth2Constants.BASIC_PREFIX + "!!!");
+        FlightRuntimeException e2 = assertThrows(FlightRuntimeException.class,
+                () -> authenticator.authenticate(notBase64, "10.10.1.2"));
+        assertEquals(CallStatus.UNAUTHENTICATED.code(), e2.status().code());
+
+        CallHeaders noAuth = mock(CallHeaders.class);
+        FlightRuntimeException e3 = assertThrows(FlightRuntimeException.class,
+                () -> authenticator.authenticate(noAuth, "10.10.1.2"));
+        assertEquals(CallStatus.UNAUTHENTICATED.code(), e3.status().code());
+        verify(sessionManager, never()).initializeSession(any(), any(), any());
+    }
+
+    @Test
+    void testAuthenticate_withJwtBearerUsesRemoteAddress() {
+        ArrowFlightSqlSessionManager sessionManager = mock(ArrowFlightSqlSessionManager.class);
+        ArrowFlightSqlAuthenticator authenticator = new ArrowFlightSqlAuthenticator(sessionManager);
+
+        String jwt = "header.payload.signature";
+        when(sessionManager.initializeSessionWithJwt(jwt, "10.10.1.2")).thenReturn("session-uuid-2");
+
+        CallHeaders headers = mock(CallHeaders.class);
+        when(headers.get(Auth2Constants.AUTHORIZATION_HEADER)).thenReturn(Auth2Constants.BEARER_PREFIX + jwt);
+
+        CallHeaderAuthenticator.AuthResult result = authenticator.authenticate(headers, "10.10.1.2");
+
+        assertEquals("session-uuid-2", result.getPeerIdentity());
+        verify(sessionManager).initializeSessionWithJwt(jwt, "10.10.1.2");
+    }
+
+    @Test
+    void testAuthenticate_withSessionTokenKeepsRemoteAddressOfSession() {
+        // With the proxy on, a request for a session of this FE can come from another FE, so the
+        // address recorded when the session was opened must not be overwritten.
+        ArrowFlightSqlSessionManager sessionManager = mock(ArrowFlightSqlSessionManager.class);
+        ArrowFlightSqlAuthenticator authenticator = new ArrowFlightSqlAuthenticator(sessionManager);
+
+        CallHeaders headers = mock(CallHeaders.class);
+        when(headers.get(Auth2Constants.AUTHORIZATION_HEADER)).thenReturn(Auth2Constants.BEARER_PREFIX + "token-123");
+
+        CallHeaderAuthenticator.AuthResult result = authenticator.authenticate(headers, "10.10.1.3");
+
+        assertEquals("token-123", result.getPeerIdentity());
+        verify(sessionManager).validateToken("token-123");
+        verify(sessionManager, never()).validateAndGetConnectContext(any());
     }
 
     @Test

@@ -18,19 +18,23 @@ import com.starrocks.qe.GlobalVariable;
 import com.starrocks.service.arrow.flight.sql.session.ArrowFlightSqlSessionManager;
 import org.apache.arrow.flight.CallHeaders;
 import org.apache.arrow.flight.CallStatus;
+import org.apache.arrow.flight.FlightRuntimeException;
 import org.apache.arrow.flight.auth2.Auth2Constants;
 import org.apache.arrow.flight.auth2.AuthUtilities;
-import org.apache.arrow.flight.auth2.BasicCallHeaderAuthenticator;
 import org.apache.arrow.flight.auth2.CallHeaderAuthenticator;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 
 public class ArrowFlightSqlAuthenticator implements CallHeaderAuthenticator {
 
+    // Used when the peer address is unknown, e.g. when called without the gRPC interceptor.
+    static final String UNKNOWN_REMOTE_IP = "0.0.0.0";
+
     private final ArrowFlightSqlSessionManager sessionManager;
-    private final BasicCallHeaderAuthenticator basicAuthenticator;
 
     public ArrowFlightSqlAuthenticator(ArrowFlightSqlSessionManager sessionManager) {
         this.sessionManager = sessionManager;
-        this.basicAuthenticator = new BasicCallHeaderAuthenticator(new ArrowFlightSqlBasicCredentialValidator(sessionManager));
     }
 
     /**
@@ -56,34 +60,77 @@ public class ArrowFlightSqlAuthenticator implements CallHeaderAuthenticator {
      */
     @Override
     public AuthResult authenticate(CallHeaders headers) {
+        return authenticate(headers, null);
+    }
+
+    /**
+     * Same as {@link #authenticate(CallHeaders)}, with the address of the gRPC peer.
+     *
+     * <p>{@link CallHeaderAuthenticator} does not expose the peer address, so
+     * {@link ArrowFlightSqlAuthInterceptor} reads it from the gRPC transport attributes and calls
+     * this overload. The address is what the login check, resource group classifiers and the audit
+     * log see as the client IP.
+     *
+     * @param remoteIP The client address, or {@code null} if unknown.
+     */
+    public AuthResult authenticate(CallHeaders headers, String remoteIP) {
         final String bearerValue = AuthUtilities.getValueFromAuthHeader(headers, Auth2Constants.BEARER_PREFIX);
         if (bearerValue == null) {
-            return validateBasicAuth(headers);
+            return validateBasicAuth(headers, remoteIP);
         }
         if (isJwt(bearerValue)) {
-            return validateJwtAuth(bearerValue);
+            return validateJwtAuth(bearerValue, remoteIP);
         }
         return validateSessionTokenAuth(bearerValue);
     }
 
     public AuthResult validateBasicAuth(CallHeaders headers) {
-        return this.basicAuthenticator.authenticate(headers);
+        return validateBasicAuth(headers, null);
+    }
+
+    public AuthResult validateBasicAuth(CallHeaders headers, String remoteIP) {
+        final String authEncoded = AuthUtilities.getValueFromAuthHeader(headers, Auth2Constants.BASIC_PREFIX);
+        if (authEncoded == null) {
+            throw CallStatus.UNAUTHENTICATED.toRuntimeException();
+        }
+
+        try {
+            final String authDecoded = new String(Base64.getDecoder().decode(authEncoded), StandardCharsets.UTF_8);
+            final int colonPos = authDecoded.indexOf(':');
+            if (colonPos == -1) {
+                throw CallStatus.UNAUTHENTICATED.toRuntimeException();
+            }
+
+            final String username = authDecoded.substring(0, colonPos);
+            final String password = authDecoded.substring(colonPos + 1);
+            return createAuthResult(sessionManager.initializeSession(username, orUnknown(remoteIP), password));
+        } catch (FlightRuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw CallStatus.UNAUTHENTICATED.withCause(e).toRuntimeException();
+        }
     }
 
     /**
      * An IdP-issued JWT: verified by the central handler (issuer routing plus signature check) and
      * exchanged for a session token, the same way the Basic branch exchanges a user name and
      * password for one. The session it opens will not outlive the JWT's {@code exp}.
-     *
-     * <p>Unlike the Basic branch this does not go through {@code basicAuthenticator}: that exists
-     * to pull a user and a password out of the handshake headers, and a JWT is neither.
      */
     AuthResult validateJwtAuth(String jwt) {
-        String sessionToken = sessionManager.initializeSessionWithJwt(jwt, "0.0.0.0");
+        return validateJwtAuth(jwt, null);
+    }
+
+    AuthResult validateJwtAuth(String jwt, String remoteIP) {
+        String sessionToken = sessionManager.initializeSessionWithJwt(jwt, orUnknown(remoteIP));
         return createAuthResult(sessionToken);
     }
 
-    /** A session token issued earlier by this FE or, with the proxy on, by another FE. */
+    /**
+     * A session token issued earlier by this FE or, with the proxy on, by another FE.
+     *
+     * <p>The client address was recorded when the session was opened and is not updated here: with
+     * the proxy on, a request for a session of this FE can arrive from another FE.
+     */
     AuthResult validateSessionTokenAuth(String sessionToken) {
         try {
             sessionManager.validateToken(sessionToken);
@@ -100,6 +147,10 @@ public class ArrowFlightSqlAuthenticator implements CallHeaderAuthenticator {
         }
 
         return createAuthResult(sessionToken);
+    }
+
+    private static String orUnknown(String remoteIP) {
+        return remoteIP == null || remoteIP.isEmpty() ? UNKNOWN_REMOTE_IP : remoteIP;
     }
 
     private boolean isProxyEnabled() {
