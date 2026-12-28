@@ -183,13 +183,15 @@ public class HiveColumnValue implements ColumnValue {
         if (fieldData instanceof Timestamp) {
             return ((Timestamp) fieldData).toLocalDateTime();
         } else if (fieldData instanceof TimestampWritableV2) {
-            return LocalDateTime.ofInstant(Instant.ofEpochSecond((((TimestampObjectInspector) fieldInspector)
-                    .getPrimitiveJavaObject(fieldData)).toEpochSecond()), ZoneId.of(timeZone));
+            org.apache.hadoop.hive.common.type.Timestamp timestamp =
+                    ((TimestampObjectInspector) fieldInspector).getPrimitiveJavaObject(fieldData);
+            return LocalDateTime.ofInstant(Instant.ofEpochSecond(timestamp.toEpochSecond(), timestamp.getNanos()),
+                    ZoneId.of(timeZone));
         } else {
             org.apache.hadoop.hive.common.type.Timestamp timestamp =
                     ((TimestampObjectInspector) fieldInspector).getPrimitiveJavaObject(fieldData);
             return LocalDateTime.of(timestamp.getYear(), timestamp.getMonth(), timestamp.getDay(),
-                    timestamp.getHours(), timestamp.getMinutes(), timestamp.getSeconds());
+                    timestamp.getHours(), timestamp.getMinutes(), timestamp.getSeconds(), timestamp.getNanos());
         }
     }
 }
