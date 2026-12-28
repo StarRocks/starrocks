@@ -70,7 +70,11 @@ Status PInternalService_RecoverableStub::reset_channel(int64_t next_connection_g
     }
     brpc::ChannelOptions options;
     options.connect_timeout_ms = config::rpc_connect_timeout_ms;
-    if (!_protocol.empty()) {
+    if (_protocol == "http") {
+        // Send protobuf unless the caller sets another content type. brpc's default for http is JSON, which encodes the
+        // bytes fields in base64: a big request is several times slower to send and may run into the rpc timeout.
+        options.protocol = "http:proto";
+    } else if (!_protocol.empty()) {
         options.protocol = _protocol;
     }
     if (_protocol != "http") {
