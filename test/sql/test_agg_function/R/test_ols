@@ -1,0 +1,138 @@
+-- name: test_ols
+CREATE TABLE ols_t (
+    id INT,
+    y DOUBLE,
+    x1 DOUBLE,
+    x2 DOUBLE,
+    x3 DOUBLE
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO ols_t VALUES
+    (1, 5, 1, 2, 3),
+    (2, 6, 2, 5, 7),
+    (3, 7, 3, 6, 9),
+    (4, 8, 1, 2, 3),
+    (5, 9, 3, 7, 12),
+    (6, 10, 4, 9, 15);
+-- result:
+-- !result
+SELECT ols(y, [x1, x2, x3], true) FROM ols_t;
+-- result:
+
+Call:
+  lm( formula = y ~ x1 + x2 + x3 )
+
+Coefficients:
+.               Estimate    Std. Error  t value     Pr(>|t|)    
+(Intercept)     6.052632    1.693232    3.574602    0.070128    
+x1              0.473684    3.626427    0.130620    0.908029    
+x2              -2.263158   2.558187    -0.884673   0.469661    
+x3              1.473684    1.144056    1.288122    0.326620    
+
+Residual standard error: 1.538968 on 2 degrees of freedom
+Multiple R-squared: 0.729323, Adjusted R-squared: 0.323308
+F-statistic: 1.796296 on 3 and 2 DF,  p-value: 0.377155
+
+-- !result
+SELECT ols(y, [x1, x2, x3], true, 'd, a, b, c') FROM ols_t;
+-- result:
+
+Call:
+  lm( formula = d ~ a + b + c )
+
+Coefficients:
+.               Estimate    Std. Error  t value     Pr(>|t|)    
+(Intercept)     6.052632    1.693232    3.574602    0.070128    
+a               0.473684    3.626427    0.130620    0.908029    
+b               -2.263158   2.558187    -0.884673   0.469661    
+c               1.473684    1.144056    1.288122    0.326620    
+
+Residual standard error: 1.538968 on 2 degrees of freedom
+Multiple R-squared: 0.729323, Adjusted R-squared: 0.323308
+F-statistic: 1.796296 on 3 and 2 DF,  p-value: 0.377155
+
+-- !result
+SELECT round(cast(json_query(m, '$.coef[0]') AS DOUBLE), 6), round(cast(json_query(m, '$.coef[1]') AS DOUBLE), 6),
+       round(cast(json_query(m, '$.coef[2]') AS DOUBLE), 6), round(cast(json_query(m, '$.coef[3]') AS DOUBLE), 6)
+FROM (SELECT ols_train(y, [x1, x2, x3], true) AS m FROM ols_t) t;
+-- result:
+0.473684	-2.263158	1.473684	6.052632
+-- !result
+SELECT json_query(m, '$.use_bias'), json_length(json_query(m, '$.coef'))
+FROM (SELECT ols_train(y, [x1, x2], false) AS m FROM ols_t) t;
+-- result:
+false	2
+-- !result
+INSERT INTO ols_t VALUES (7, NULL, 1, 1, 1), (8, 100, NULL, 1, 1);
+-- result:
+-- !result
+SELECT round(cast(json_query(m, '$.coef[3]') AS DOUBLE), 6)
+FROM (SELECT ols_train(y, [x1, x2, x3], true) AS m FROM ols_t) t;
+-- result:
+6.052632
+-- !result
+CREATE TABLE wls_t (id INT, y DOUBLE, x DOUBLE, w DOUBLE)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 2
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO wls_t VALUES (1, 1, 1, 1), (2, 3, 2, 2), (3, 2, 3, 1), (4, 5, 4, 2), (5, 4, 5, 1);
+-- result:
+-- !result
+SELECT round(cast(json_query(m, '$.coef[0]') AS DOUBLE), 6), round(cast(json_query(m, '$.coef[1]') AS DOUBLE), 6)
+FROM (SELECT wls_train(y, [x], w, true) AS m FROM wls_t) t;
+-- result:
+0.833333	0.785714
+-- !result
+SELECT round(cast(json_query(m, '$.coef[0]') AS DOUBLE), 6), round(cast(json_query(m, '$.coef[1]') AS DOUBLE), 6)
+FROM (SELECT ols_train(y, [x], true) AS m
+      FROM (SELECT y, x FROM wls_t UNION ALL SELECT y, x FROM wls_t WHERE w = 2) u) t;
+-- result:
+0.833333	0.785714
+-- !result
+CREATE TABLE ols_g (id INT, g INT, y DOUBLE, x DOUBLE)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO ols_g SELECT n, n % 3, (n % 3 + 1) * n + 7 + (n % 5), n FROM TABLE(generate_series(1, 3000)) AS s(n);
+-- result:
+-- !result
+SELECT g, round(cast(json_query(ols_train(y, [x], true), '$.coef[0]') AS DOUBLE), 6) FROM ols_g GROUP BY g ORDER BY g;
+-- result:
+0	0.999996
+1	2.0
+2	3.000004
+-- !result
+SET new_planner_agg_stage = 2;
+-- result:
+-- !result
+SET streaming_preaggregation_mode = 'force_streaming';
+-- result:
+-- !result
+SELECT g, round(cast(json_query(ols_train(y, [x], true), '$.coef[0]') AS DOUBLE), 6) FROM ols_g GROUP BY g ORDER BY g;
+-- result:
+0	0.999996
+1	2.0
+2	3.000004
+-- !result
+SET streaming_preaggregation_mode = 'auto';
+-- result:
+-- !result
+SET new_planner_agg_stage = 0;
+-- result:
+-- !result
+SELECT ols_train(y, [x1], true), ols(y, [x1], true) FROM ols_t WHERE id < 0;
+-- result:
+None	None
+-- !result
+SELECT ols_train(y, if(id = 1, [x1], [x1, x2]), true) FROM ols_t;
+-- result:
+[REGEX].*ols_train: every row's X must have the same length.*
+-- !result
