@@ -31,6 +31,9 @@ import com.starrocks.type.FloatType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+
 public class DateLiteralTest {
 
     @Test
@@ -155,6 +158,25 @@ public class DateLiteralTest {
         Assertions.assertEquals(thisEqual.getLongValue(), otherFloat.getLongValue());
         Assertions.assertNotEquals(thisEqual.getDoubleValue(), otherFloat.getDoubleValue(), 0.0);
         Assertions.assertEquals(-1, thisEqual.compareLiteral(otherFloat));
+    }
+
+    @Test
+    public void testStringAndHashValueAreLocaleIndependent() {
+        DateLiteral date = new DateLiteral(2024, 1, 5);
+        DateLiteral datetime = new DateLiteral(2024, 1, 5, 3, 4, 5, 0);
+        DateLiteral datetimeWithMicros = new DateLiteral(2024, 1, 5, 3, 4, 5, 123456);
+        Locale previous = Locale.getDefault();
+        try {
+            Locale.setDefault(Locale.forLanguageTag("ar-SA-u-nu-arab"));
+            Assertions.assertEquals("2024-01-05", date.getStringValue());
+            Assertions.assertEquals("2024-01-05 03:04:05", datetime.getStringValue());
+            Assertions.assertEquals("2024-01-05 03:04:05.123456", datetimeWithMicros.getStringValue());
+            // The BE hashes the ASCII text of the value, so the bucket is only right if the FE does the same.
+            Assertions.assertArrayEquals("2024-01-05".getBytes(StandardCharsets.US_ASCII),
+                    date.getHashValue(DateType.DATE).array());
+        } finally {
+            Locale.setDefault(previous);
+        }
     }
 
     private DateLiteral createDateLiteral(String value, DateType type) throws ParsingException {

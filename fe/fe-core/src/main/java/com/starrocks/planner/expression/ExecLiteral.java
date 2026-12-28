@@ -29,6 +29,7 @@ import com.starrocks.type.Type;
 
 import java.nio.ByteBuffer;
 import java.time.LocalDateTime;
+import java.util.Locale;
 
 /**
  * Unified execution-plan literal. Holds a {@link ConstantOperator} and
@@ -133,9 +134,9 @@ public class ExecLiteral extends ExecExpr {
 
     private static String formatDateLiteral(LocalDateTime dt, Type type) {
         if (type.isDate()) {
-            return String.format("%04d-%02d-%02d", dt.getYear(), dt.getMonthValue(), dt.getDayOfMonth());
+            return String.format(Locale.ROOT, "%04d-%02d-%02d", dt.getYear(), dt.getMonthValue(), dt.getDayOfMonth());
         } else {
-            return String.format("%04d-%02d-%02d %02d:%02d:%02d",
+            return String.format(Locale.ROOT, "%04d-%02d-%02d %02d:%02d:%02d",
                     dt.getYear(), dt.getMonthValue(), dt.getDayOfMonth(),
                     dt.getHour(), dt.getMinute(), dt.getSecond());
         }
