@@ -853,8 +853,11 @@ public class ExpressionAnalyzer {
         public Void visitInPredicate(InPredicate node, Scope scope) {
             predicateBaseAndCheck(node);
 
+            // only the IN list matters here: a subquery inside the left operand is an ordinary scalar subquery
             List<Expr> queryExpressions = Lists.newArrayList();
-            node.collect(arg -> arg instanceof Subquery, queryExpressions);
+            for (int i = 1; i < node.getChildren().size(); ++i) {
+                node.getChild(i).collect(arg -> arg instanceof Subquery, queryExpressions);
+            }
             if (!queryExpressions.isEmpty() && node.getChildren().size() > 2) {
                 throw new SemanticException("In Predicate only support literal expression list", node.getPos());
             }
