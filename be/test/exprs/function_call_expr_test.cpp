@@ -25,6 +25,7 @@
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
 #include "common/bloom_filter.h"
+#include "exprs/binary_predicate.h"
 #include "exprs/cast_expr.h"
 #include "exprs/expr_context.h"
 #include "exprs/expr_executor.h"
@@ -494,6 +495,7 @@ TEST_F(NgramBloomFilterPushdownTest, MatchUtf8CaseInsensitiveLowersNeedle) {
 }
 
 TEST_F(NgramBloomFilterPushdownTest, MissUtf8CaseInsensitiveFiltersPage) {
+    _runtime_state._query_options.__set_ngram_search_support_utf8(true);
     TExprNode varchar_node = make_typed_node(TPrimitiveType::VARCHAR);
     TExprNode int_node = make_typed_node(TPrimitiveType::INT);
     TExprNode parent_node = build_ngram_call_node();
@@ -519,6 +521,11 @@ TEST_F(NgramBloomFilterPushdownTest, MissUtf8CaseInsensitiveFiltersPage) {
     // Needle "ПОКА" lowered to "пока" produces trigrams "пок", "ока" — neither
     // present in the bloom filter that was populated for "привет".
     EXPECT_FALSE(expr.ngram_bloom_filter(&exprContext, bf.get(), opts));
+
+    // Without UTF-8 support ngram_search compares ngrams of bytes, which the index does not have.
+    _runtime_state._query_options.__set_ngram_search_support_utf8(false);
+    exprContext.fn_context(expr._fn_context_index)->get_ngram_state().reset();
+    EXPECT_TRUE(expr.ngram_bloom_filter(&exprContext, bf.get(), opts));
 
     ExprExecutor::close(expr_ctxs, &_runtime_state);
 }
@@ -589,6 +596,84 @@ TEST_F(NgramBloomFilterPushdownTest, ZeroGramNumDisablesIndex) {
     EXPECT_TRUE(expr.ngram_bloom_filter(&expr_context, bf.get(), opts));
 
     ExprExecutor::close(expr_ctxs, &_runtime_state);
+}
+
+// Every row of a page without the needle's ngrams has a similarity of 0: only a comparison that rejects 0 may skip it.
+TEST_F(NgramBloomFilterPushdownTest, OnlyComparisonsRejectingZeroPrune) {
+    TExprNode varchar_node = make_typed_node(TPrimitiveType::VARCHAR);
+    TExprNode int_node = make_typed_node(TPrimitiveType::INT);
+    TExprNode double_node = make_typed_node(TPrimitiveType::DOUBLE);
+    double_node.node_type = TExprNodeType::FLOAT_LITERAL;
+    auto bf = make_bf_with_cyrillic_lowered_trigrams();
+    NgramBloomFilterReaderOptions opts;
+    opts.index_gram_num = 3;
+    opts.index_case_sensitive = false;
+
+    struct Case {
+        TExprOpcode::type op;
+        double bound;
+        bool prune;
+    };
+    for (const auto& c : std::vector<Case>{{TExprOpcode::GT, 0.5, true},
+                                           {TExprOpcode::GT, 0, true},
+                                           {TExprOpcode::GT, -1, false},
+                                           {TExprOpcode::GE, 0.5, true},
+                                           {TExprOpcode::GE, 0, false},
+                                           {TExprOpcode::EQ, 1, true},
+                                           {TExprOpcode::EQ, 0, false},
+                                           {TExprOpcode::NE, 1, false},
+                                           {TExprOpcode::LT, 0.5, false},
+                                           {TExprOpcode::LE, 0, false}}) {
+        VectorizedFunctionCallExpr ngram(build_ngram_call_node());
+        MockColumnExpr haystack(varchar_node, BinaryColumn::create());
+        MockConstVectorizedExpr<TYPE_VARCHAR> needle(varchar_node, "absent");
+        MockConstVectorizedExpr<TYPE_INT> gram_num(int_node, 3);
+        ngram.add_child(&haystack);
+        ngram.add_child(&needle);
+        ngram.add_child(&gram_num);
+
+        TExprNode node;
+        node.node_type = TExprNodeType::BINARY_PRED;
+        node.__set_opcode(c.op);
+        node.num_children = 2;
+        node.__set_child_type(TPrimitiveType::DOUBLE);
+        node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+        std::unique_ptr<Expr> root(VectorizedBinaryPredicateFactory::from_thrift(node));
+        MockConstVectorizedExpr<TYPE_DOUBLE> bound(double_node, c.bound);
+        root->add_child(&ngram);
+        root->add_child(&bound);
+
+        ExprContext context(root.get());
+        std::vector<ExprContext*> contexts = {&context};
+        ASSERT_OK(ExprExecutor::prepare(contexts, &_runtime_state));
+        ASSERT_OK(ExprExecutor::open(contexts, &_runtime_state));
+        EXPECT_EQ(c.prune, context.support_ngram_bloom_filter()) << c.op << " " << c.bound;
+        EXPECT_EQ(!c.prune, context.ngram_bloom_filter(bf.get(), opts)) << c.op << " " << c.bound;
+        ExprExecutor::close(contexts, &_runtime_state);
+    }
+}
+
+// The index has the ngrams of the column, not those of an expression over it.
+TEST_F(NgramBloomFilterPushdownTest, ExpressionHaystackDoesNotPrune) {
+    TExprNode varchar_node = make_typed_node(TPrimitiveType::VARCHAR);
+    TExprNode int_node = make_typed_node(TPrimitiveType::INT);
+    TExprNode call_node = make_typed_node(TPrimitiveType::VARCHAR);
+    call_node.node_type = TExprNodeType::FUNCTION_CALL;
+
+    VectorizedFunctionCallExpr expr(build_ngram_call_node());
+    MockColumnExpr haystack(call_node, BinaryColumn::create());
+    MockConstVectorizedExpr<TYPE_VARCHAR> needle(varchar_node, "absent");
+    MockConstVectorizedExpr<TYPE_INT> gram_num(int_node, 3);
+    expr.add_child(&haystack);
+    expr.add_child(&needle);
+    expr.add_child(&gram_num);
+
+    ExprContext context(&expr);
+    std::vector<ExprContext*> contexts = {&context};
+    ASSERT_OK(ExprExecutor::prepare(contexts, &_runtime_state));
+    ASSERT_OK(ExprExecutor::open(contexts, &_runtime_state));
+    EXPECT_FALSE(context.support_ngram_bloom_filter());
+    ExprExecutor::close(contexts, &_runtime_state);
 }
 
 } // namespace starrocks

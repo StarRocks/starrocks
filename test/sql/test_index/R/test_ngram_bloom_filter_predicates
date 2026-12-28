@@ -1,0 +1,103 @@
+-- name: test_ngram_bloom_filter_predicates
+CREATE TABLE ngram_predicates (id INT NOT NULL, a VARCHAR(100),
+    INDEX idx_a(a) USING NGRAMBF ("gram_num"="4", "case_sensitive"="true", "bloom_filter_fpp"="0.01"))
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO ngram_predicates VALUES (1, 'STARROCKS'), (2, 'chinese'), (3, NULL);
+-- result:
+-- !result
+SELECT id FROM ngram_predicates WHERE lower(a) LIKE '%starrocks%' ORDER BY id;
+-- result:
+1
+-- !result
+SELECT id FROM ngram_predicates WHERE reverse(a) LIKE '%esenihc%' ORDER BY id;
+-- result:
+2
+-- !result
+SELECT id FROM ngram_predicates WHERE ngram_search(lower(a), 'starrocks', 4) > 0.5 ORDER BY id;
+-- result:
+1
+-- !result
+SELECT id FROM ngram_predicates WHERE ngram_search(a, 'absent', 4) < 0.5 ORDER BY id;
+-- result:
+1
+2
+-- !result
+SELECT id FROM ngram_predicates WHERE ngram_search(a, 'absent', 4) = 0 ORDER BY id;
+-- result:
+1
+2
+-- !result
+SELECT id FROM ngram_predicates WHERE ngram_search(a, 'absent', 4) >= 0 ORDER BY id;
+-- result:
+1
+2
+-- !result
+SELECT id FROM ngram_predicates WHERE if(a LIKE '%absent%', false, true) ORDER BY id;
+-- result:
+1
+2
+3
+-- !result
+SELECT id FROM ngram_predicates WHERE CASE WHEN a LIKE '%absent%' THEN 1 ELSE 2 END = 2 ORDER BY id;
+-- result:
+1
+2
+3
+-- !result
+SELECT id FROM ngram_predicates WHERE coalesce(a LIKE '%absent%', true) ORDER BY id;
+-- result:
+3
+-- !result
+SELECT id FROM ngram_predicates WHERE a LIKE '%chin%' ORDER BY id;
+-- result:
+2
+-- !result
+SELECT id FROM ngram_predicates WHERE ngram_search(a, 'chinese', 4) > 0.5 ORDER BY id;
+-- result:
+2
+-- !result
+SELECT id FROM ngram_predicates WHERE a LIKE '%chin%' OR a LIKE '%absent%' ORDER BY id;
+-- result:
+2
+-- !result
+SELECT id FROM ngram_predicates WHERE a LIKE '%chin%' OR a IS NULL ORDER BY id;
+-- result:
+2
+3
+-- !result
+SELECT id FROM ngram_predicates WHERE a LIKE '%absent%' ORDER BY id;
+-- result:
+-- !result
+CREATE TABLE ngram_escape (id INT NOT NULL, a VARCHAR(100),
+    INDEX idx_a(a) USING NGRAMBF ("gram_num"="1", "case_sensitive"="true", "bloom_filter_fpp"="0.01"))
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO ngram_escape VALUES (1, concat(char(92), 'zabc'));
+-- result:
+-- !result
+SELECT id FROM ngram_escape WHERE a LIKE '\\\\%abc';
+-- result:
+1
+-- !result
+CREATE TABLE ngram_lower (id INT NOT NULL, a VARCHAR(100),
+    INDEX idx_a(a) USING NGRAMBF ("gram_num"="4", "case_sensitive"="false", "bloom_filter_fpp"="0.01"))
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO ngram_lower VALUES (1, 'STARROCKS'), (2, 'İSTANBUL'), (3, NULL);
+-- result:
+-- !result
+SELECT id FROM ngram_lower WHERE lower(a) LIKE '%starrocks%' ORDER BY id;
+-- result:
+1
+-- !result
+SELECT id FROM ngram_lower WHERE lower(a) LIKE '%İstanbul%' ORDER BY id;
+-- result:
+2
+-- !result
+SELECT id FROM ngram_lower WHERE lower(a) LIKE '%absent%' ORDER BY id;
+-- result:
+-- !result

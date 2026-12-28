@@ -61,6 +61,9 @@ private:
     const FunctionDescriptor* _get_function(const TFunction& fn, const std::vector<TypeDescriptor>& arg_types,
                                             const TypeDescriptor& result_type, std::vector<bool> arg_nullables);
 
+    // True for LIKE on lower(column) where lower() only folds ASCII letters.
+    bool _is_like_on_ascii_lower(FunctionContext* fn_ctx) const;
+
     const FunctionDescriptor* _fn_desc{nullptr};
 
     bool _is_returning_random_value = false;
