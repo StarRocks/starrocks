@@ -1,0 +1,139 @@
+-- name: test_prepare_stmt_limit_user_variable
+-- EXECUTE uses the current value of a user variable in LIMIT / OFFSET, not the value that PREPARE has seen. -1 is no limit.
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int) duplicate key (k) distributed by hash(k) buckets 1 properties('replication_num' = '1');
+-- result:
+-- !result
+insert into t values (1), (2), (3), (4), (5);
+-- result:
+-- !result
+set @n = 1;
+-- result:
+-- !result
+prepare p_limit from select k from t order by k limit @n;
+-- result:
+-- !result
+prepare p_quoted from 'select k from t order by k limit @n';
+-- result:
+-- !result
+prepare p_offset from select k from t order by k limit @n, 2;
+-- result:
+-- !result
+prepare p_derived from select * from (select k from t order by k desc limit @n) x order by k;
+-- result:
+-- !result
+prepare p_in from select k from t where k in (select k from t order by k desc limit @n) order by k;
+-- result:
+-- !result
+execute p_limit;
+-- result:
+1
+-- !result
+execute p_quoted;
+-- result:
+1
+-- !result
+execute p_offset;
+-- result:
+2
+3
+-- !result
+execute p_derived;
+-- result:
+5
+-- !result
+execute p_in;
+-- result:
+5
+-- !result
+set @n = 3;
+-- result:
+-- !result
+execute p_limit;
+-- result:
+1
+2
+3
+-- !result
+execute p_quoted;
+-- result:
+1
+2
+3
+-- !result
+execute p_offset;
+-- result:
+4
+5
+-- !result
+execute p_derived;
+-- result:
+3
+4
+5
+-- !result
+execute p_in;
+-- result:
+3
+4
+5
+-- !result
+-- the subqueries need their ORDER BY again after an EXECUTE without a limit
+set @n = -1;
+-- result:
+-- !result
+execute p_limit;
+-- result:
+1
+2
+3
+4
+5
+-- !result
+execute p_derived;
+-- result:
+1
+2
+3
+4
+5
+-- !result
+execute p_in;
+-- result:
+1
+2
+3
+4
+5
+-- !result
+set @n = 2;
+-- result:
+-- !result
+execute p_limit;
+-- result:
+1
+2
+-- !result
+execute p_derived;
+-- result:
+4
+5
+-- !result
+execute p_in;
+-- result:
+4
+5
+-- !result
+CLEANUP {
+    deallocate prepare p_limit;
+    deallocate prepare p_quoted;
+    deallocate prepare p_offset;
+    deallocate prepare p_derived;
+    deallocate prepare p_in;
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP

@@ -724,8 +724,8 @@ public class QueryAnalyzer {
                         selectRelation.getGroupByClause(),
                         selectRelation.getHavingClause(),
                         selectRelation.getWhereClause(),
-                        selectRelation.getOrderBy(),
-                        selectRelation.getLimit());
+                        selectRelation.getOrderByClause(),
+                        selectRelation.getLimitClause());
 
                 selectRelation.fillResolvedAST(analyzeState);
                 GeneratedColumnExprMappingCollector collector = new GeneratedColumnExprMappingCollector();
@@ -1739,7 +1739,7 @@ public class QueryAnalyzer {
             // query has been analyzed with it, so that an ORDER BY on an unknown column is still an error
             QueryRelation subqueryRelation = subquery.getQueryStatement().getQueryRelation();
             if (!subqueryRelation.hasLimit() && subqueryRelation.hasOrderByClause()) {
-                subqueryRelation.setOrderBy(new ArrayList<>());
+                subqueryRelation.dropOrderBy();
             }
 
             ImmutableList.Builder<Field> outputFields = ImmutableList.builder();

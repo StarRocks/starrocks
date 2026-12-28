@@ -497,6 +497,9 @@ public class SelectAnalyzer {
                             .getPos());
         }
 
+        // The parsed elements stay as they are: the statement can be analyzed again (EXECUTE, CTAS), and what an ordinal
+        // stands for can be an integer literal itself.
+        List<OrderByElement> analyzedElements = new ArrayList<>(orderByElements.size());
         for (OrderByElement orderByElement : orderByElements) {
             Expr expression = orderByElement.getExpr();
             AnalyzerUtils.verifyNoGroupingFunctions(expression, "ORDER BY");
@@ -540,11 +543,12 @@ public class SelectAnalyzer {
                 throw new SemanticException(Type.NOT_SUPPORT_ORDER_ERROR_MSG);
             }
 
-            orderByElement.setExpr(expression);
+            analyzedElements.add(new OrderByElement(expression, orderByElement.getIsAsc(),
+                    orderByElement.getNullsFirstParam(), orderByElement.getPos()));
         }
 
-        analyzeState.setOrderBy(orderByElements);
-        return orderByElements;
+        analyzeState.setOrderBy(analyzedElements);
+        return analyzedElements;
     }
 
     // The column of SELECT * at fieldIndex as a SlotRef, or null when no qualified name resolves to that same field
