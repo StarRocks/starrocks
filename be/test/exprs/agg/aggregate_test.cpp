@@ -466,6 +466,30 @@ TEST_F(AggregateTest, test_max_by) {
     test_max_by_helper(ctx, "max_by");
 }
 
+// The largest key is the minimum of its type: the row still has a result.
+TEST_F(AggregateTest, test_max_by_key_is_type_minimum) {
+    for (const char* name : {"max_by", "max_by_v2"}) {
+        const AggregateFunction* func = get_aggregate_function(name, TYPE_BOOLEAN, TYPE_INT, false);
+        auto values = Int32Column::create();
+        auto keys = BooleanColumn::create();
+        values->append(7);
+        keys->append(0);
+        std::vector<const Column*> columns = {values.get(), keys.get()};
+        auto result = NullableColumn::create(Int32Column::create(), NullColumn::create());
+
+        auto state = ManagedAggrState::create(ctx, func);
+        func->update_batch_single_state(ctx, 1, columns.data(), state->state());
+        func->finalize_to_column(ctx, state->state(), result.get());
+
+        // row by row
+        state = ManagedAggrState::create(ctx, func);
+        func->update(ctx, columns.data(), state->state(), 0);
+        func->finalize_to_column(ctx, state->state(), result.get());
+
+        ASSERT_EQ("[7, 7]", result->debug_string()) << name;
+    }
+}
+
 TEST_F(AggregateTest, test_max_by_v2) {
     test_max_by_helper(ctx, "max_by_v2");
 }

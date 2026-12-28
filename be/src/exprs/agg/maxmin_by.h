@@ -131,17 +131,23 @@ inline void assign_fixed_width_result(State& state, const MaxMinByFixedWidthValu
     state.null_result = false;
 }
 
+// The state starts at the minimum of the type, so without a result yet a key equal to that minimum also counts.
+template <typename State, typename T>
+inline bool is_new_max(const State& state, const T& right) {
+    return right > state.value || (state.null_result && right == state.value);
+}
+
 template <LogicalType LT, typename State, typename = guard::Guard>
 struct MaxByElement {
     using T = RunTimeCppType<LT>;
     template <size_t N>
     void operator()(State& state, const MaxMinByFixedWidthValues<N>& values, size_t row_num, const T& right) const {
-        if (right > state.value) {
+        if (is_new_max(state, right)) {
             assign_fixed_width_result(state, values, row_num, right);
         }
     }
     void operator()(State& state, Column* col, size_t row_num, const T& right) const {
-        if (right > state.value) {
+        if (is_new_max(state, right)) {
             bool is_null = col->only_null() || col->is_null(row_num);
             if (is_null) {
                 if constexpr (State::not_filter_nulls_flag) {
