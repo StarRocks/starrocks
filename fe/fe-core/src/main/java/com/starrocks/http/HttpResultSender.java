@@ -32,6 +32,7 @@
 package com.starrocks.http;
 
 import com.google.gson.JsonObject;
+import com.starrocks.common.StarRocksException;
 import com.starrocks.qe.RowBatch;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.qe.scheduler.Coordinator;
@@ -118,7 +119,7 @@ public class HttpResultSender {
 
     // BE already transferred results into json format, FE just need to Forward json objects to the client
     private void writeResultBatch(TResultBatch resultBatch, ChannelHandlerContext channel, Coordinator coord,
-                                  String sql) {
+                                  String sql) throws Exception {
         int rowsSize = resultBatch.getRowsSize();
         int count = 0;
         for (ByteBuffer row : resultBatch.getRows()) {
@@ -131,12 +132,17 @@ public class HttpResultSender {
                             sql);
                     return;
                 }
+                // the client may never read again: KILL QUERY and query_timeout must end the wait
+                if (context.isStatementCancelled()) {
+                    throw new StarRocksException("Query has been cancelled while sending result to http client");
+                }
                 count++;
                 Thread.yield();
                 if (count == 100) {
                     // maybe stuck, so flush to clear ChannelOutboundBuffer
                     channel.flush();
                     count = 0;
+                    Thread.sleep(1);
                 }
             }
             if (row != resultBatch.getRows().get(rowsSize - 1)) {
