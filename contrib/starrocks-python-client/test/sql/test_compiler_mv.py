@@ -18,14 +18,24 @@ The dialect puts each materialized view clause and ``AS`` on lines of their own;
 breaks, so each expected string literal below is one line of the generated DDL.
 """
 
-from sqlalchemy import Column, MetaData, Table, select, testing
-from sqlalchemy.testing import fixtures
+from enum import Enum
+
+from sqlalchemy import Column, MetaData, Table, exc, select, testing
+from sqlalchemy.testing import expect_raises_message, fixtures
 from sqlalchemy.testing.assertions import AssertsCompiledSQL
 
 from starrocks.datatype import INTEGER, VARCHAR
 from starrocks.dialect import StarRocksDialect
 from starrocks.sql.ddl import AlterMaterializedView, CreateMaterializedView, DropMaterializedView
 from starrocks.sql.schema import MaterializedView
+
+
+class StrMixinCodec(str, Enum):
+    GZIP = "gzip"
+
+
+class IntMixinLevel(int, Enum):
+    ONE = 1
 
 
 class CreateMaterializedViewCompileTest(fixtures.TestBase, AssertsCompiledSQL):
@@ -165,6 +175,23 @@ class AlterMaterializedViewCompileTest(fixtures.TestBase, AssertsCompiledSQL):
             AlterMaterializedView("my_mv", properties={"replication_num": "2"}),
             'ALTER MATERIALIZED VIEW my_mv SET ("replication_num" = "2")',
         )
+
+    def test_alter_mv_properties_bool_values(self):
+        self.assert_compile(
+            AlterMaterializedView("my_mv", properties={"flag": True, "other": False}),
+            'ALTER MATERIALIZED VIEW my_mv SET ("flag" = "true", "other" = "false")',
+        )
+
+    @testing.combinations(
+        (None, "has no value"),
+        (b"gzip", "is a bytes"),
+        (StrMixinCodec.GZIP, "is a StrMixinCodec"),
+        (IntMixinLevel.ONE, "is a IntMixinLevel"),
+        argnames="value, message",
+    )
+    def test_alter_mv_properties_reject_invalid_values(self, value, message):
+        with expect_raises_message(exc.CompileError, f"property 'flag' {message}"):
+            AlterMaterializedView("my_mv", properties={"flag": value}).compile(dialect=self.__dialect__)
 
     def test_alter_mv_refresh_and_properties_are_separate_statements(self):
         self.assert_compile(

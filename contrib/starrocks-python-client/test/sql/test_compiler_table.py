@@ -20,6 +20,7 @@ drops the line breaks, so each expected string literal below is one line of the 
 
 
 import logging
+from enum import Enum
 
 from sqlalchemy import BigInteger, Column, Computed, Date, DateTime, Integer, MetaData, String, Table, exc, testing
 from sqlalchemy.schema import CreateTable
@@ -30,6 +31,14 @@ from starrocks.common.params import ColumnAggInfoKeyWithPrefix
 from starrocks.common.types import ColumnAggType
 from starrocks.datatype import DOUBLE
 from starrocks.dialect import StarRocksDialect
+
+
+class StrMixinCodec(str, Enum):
+    GZIP = "gzip"
+
+
+class IntMixinLevel(int, Enum):
+    ONE = 1
 
 
 class CreateTableCompileTest(fixtures.TestBase, AssertsCompiledSQL):
@@ -358,6 +367,44 @@ class CreateTableCompileTest(fixtures.TestBase, AssertsCompiledSQL):
             '    "storage_medium"="SSD"'
             ")",
         )
+
+    def test_properties_bool_values(self):
+        tbl = Table(
+            "props_bool_tbl",
+            MetaData(),
+            Column("k1", Integer),
+            starrocks_properties={"flag": True, "other": False},
+            starrocks_distributed_by="HASH(k1)",
+        )
+        self.assert_compile(
+            CreateTable(tbl),
+            "CREATE TABLE props_bool_tbl ("
+            "    k1 INTEGER"
+            ")"
+            "DISTRIBUTED BY HASH(k1)"
+            "PROPERTIES("
+            '    "flag"="true",'
+            '    "other"="false"'
+            ")",
+        )
+
+    @testing.combinations(
+        (None, "has no value"),
+        (b"gzip", "is a bytes"),
+        (StrMixinCodec.GZIP, "is a StrMixinCodec"),
+        (IntMixinLevel.ONE, "is a IntMixinLevel"),
+        argnames="value, message",
+    )
+    def test_properties_reject_invalid_values(self, value, message):
+        tbl = Table(
+            "props_invalid_tbl",
+            MetaData(),
+            Column("k1", Integer),
+            starrocks_properties={"flag": value},
+            starrocks_distributed_by="HASH(k1)",
+        )
+        with expect_raises_message(exc.CompileError, f"property 'flag' {message}"):
+            CreateTable(tbl).compile(dialect=self.__dialect__)
 
     def test_comprehensive_table(self):
         tbl = Table(
