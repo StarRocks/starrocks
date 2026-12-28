@@ -44,6 +44,10 @@
 
 #include "base/string/utf8.h"
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
+#include "cache/datacache.h"
+#include "cache/mem_cache/lrucache_engine.h"
+#include "cache/mem_cache/page_cache.h"
 #include "column/chunk_factory.h"
 #include "column/column_viewer.h"
 #include "column/schema.h"
@@ -844,6 +848,11 @@ TEST_F(BitmapIndexTest, test_in_list_misses_keep_the_dictionary_page) {
         in_values.push_back(std::to_string(1000 + i));
     }
     std::unique_ptr<ColumnPredicate> in(new_column_in_predicate(get_type_info(TYPE_INT), 0, in_values));
+    LRUCacheEngine lru_cache;
+    ASSERT_OK(lru_cache.init(MemCacheOptions{.mem_space_size = 10 * 1024 * 1024}));
+    auto prev_page_cache = DataCache::GetInstance()->page_cache_ptr();
+    DataCache::GetInstance()->set_page_cache(std::make_shared<StoragePageCache>(&lru_cache));
+    DeferOp restore_page_cache([&] { DataCache::GetInstance()->set_page_cache(prev_page_cache); });
     for (bool use_page_cache : {false, true}) {
         _opts.use_page_cache = use_page_cache;
         BitmapIndexReader* reader = nullptr;
@@ -853,12 +862,18 @@ TEST_F(BitmapIndexTest, test_in_list_misses_keep_the_dictionary_page) {
         std::unique_ptr<BitmapIndexReader> reader_guard(reader);
         std::unique_ptr<SegmentBitmapIndexIterator> iter_guard(iter);
         const int64_t pages_before = _stats.total_pages_num;
+        const auto* metrics = PageCacheMetrics::instance();
+        const int64_t index_lookups_before = metrics->page_cache_index_lookup_count.value();
+        const int64_t data_lookups_before = metrics->page_cache_data_lookup_count.value();
         SparseRange<> range;
         ASSERT_OK(in->seek_bitmap_dictionary(iter, &range));
         ASSERT_EQ(1, range.span_size());
         ASSERT_EQ(500, range.begin());
         // the dictionary's one data page, read (or taken from the page cache) once
         ASSERT_EQ(1, _stats.total_pages_num - pages_before) << "use_page_cache " << use_page_cache;
+        // it counts as an index page, although its footer says DATA_PAGE
+        ASSERT_EQ(use_page_cache ? 1 : 0, metrics->page_cache_index_lookup_count.value() - index_lookups_before);
+        ASSERT_EQ(0, metrics->page_cache_data_lookup_count.value() - data_lookups_before);
     }
 }
 

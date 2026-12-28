@@ -38,7 +38,6 @@
 #include "exprs/udf/java/java_udf.h"
 #include "exprs/udf/java/java_udf_context.h"
 #include "exprs/udf/java/java_udf_reflection.h"
-#include "exprs/udf/udf_strict.h"
 #include "gutil/casts.h"
 #include "jni.h"
 #include "platform/user_function_cache.h"
@@ -94,7 +93,7 @@ struct UDFFunctionCallHelper {
             return ColumnHelper::create_const_null_column(num_rows);
         }
         auto& helper = JVMFunctionHelper::getInstance();
-        DCHECK(call_desc->method_desc[0].is_box);
+        // A primitive return value (int, ...) is boxed by the call stub, so the result is always a boxed array.
         const auto& return_type = ctx->get_return_type();
         auto res = ColumnHelper::create_column(return_type, true);
 
@@ -118,8 +117,7 @@ struct UDFFunctionCallHelper {
     }
 };
 
-JavaFunctionCallExpr::JavaFunctionCallExpr(const TExprNode& node)
-        : Expr(node), _strict(_fn.__isset.strict && _fn.strict) {}
+JavaFunctionCallExpr::JavaFunctionCallExpr(const TExprNode& node) : Expr(node) {}
 
 StatusOr<ColumnPtr> JavaFunctionCallExpr::evaluate_checked(ExprContext* context, Chunk* ptr) {
     Columns columns(children().size());
@@ -128,16 +126,13 @@ StatusOr<ColumnPtr> JavaFunctionCallExpr::evaluate_checked(ExprContext* context,
         ASSIGN_OR_RETURN(columns[i], _children[i]->evaluate_checked(context, ptr));
     }
     const size_t num_rows = ptr != nullptr ? ptr->num_rows() : 1;
+    ASSIGN_OR_RETURN(auto rows, _null_policy.select_rows(columns, num_rows));
     FunctionContext* fn_ctx = context->fn_context(_fn_context_index);
     StatusOr<ColumnPtr> res;
     auto call_udf = [&]() {
-        if (_strict) {
-            res = call_strict_udf(_type, columns, num_rows, [&](const Columns& args, size_t rows) {
-                return _call_helper->call(fn_ctx, args, rows);
-            });
-        } else {
-            res = _call_helper->call(fn_ctx, columns, num_rows);
-        }
+        res = call_scalar_udf(rows, _type, columns, [&](const Columns& args, size_t num_args_rows) {
+            return _call_helper->call(fn_ctx, args, num_args_rows);
+        });
         return Status::OK();
     };
     (void)JavaEnv::GetInstance()->submit_java_udf_call(_runtime_state, call_udf)->get_future().get();
@@ -318,6 +313,9 @@ Status JavaFunctionCallExpr::open(RuntimeState* state, ExprContext* context,
         _call_helper = std::make_shared<UDFFunctionCallHelper>();
         _call_helper->fn_desc = _func_desc.get();
         _call_helper->call_desc = _func_desc->evaluate.get();
+        _null_policy =
+                UdfNullPolicy(_fn.__isset.strict && _fn.strict, "Java UDF " + _fn.name.function_name, "evaluate",
+                              _fn.has_var_args ? std::vector<size_t>{} : _func_desc->evaluate->primitive_arguments(1));
     }
     return Status::OK();
 }

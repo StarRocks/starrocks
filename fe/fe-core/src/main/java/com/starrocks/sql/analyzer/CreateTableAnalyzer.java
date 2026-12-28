@@ -358,18 +358,14 @@ public class CreateTableAnalyzer {
     }
 
     private static void validateNativeGeoColumn(CreateTableStmt stmt, String catalogName, ColumnDef column) {
-        if (!stmt.isOlapEngine() || stmt.isExternal() || !CatalogMgr.isInternalCatalog(catalogName)
-                || stmt instanceof CreateTemporaryTableStmt) {
-            throw new SemanticException("Native GEO columns require a permanent internal OLAP table", column.getPos());
+        if (!stmt.isOlapEngine() || stmt.isExternal() || !CatalogMgr.isInternalCatalog(catalogName)) {
+            throw new SemanticException("Native GEO columns require an internal OLAP table", column.getPos());
         }
         if (stmt.getKeysDesc().getKeysType() != KeysType.DUP_KEYS) {
             throw new SemanticException("Native GEO columns require a DUPLICATE KEY table", column.getPos());
         }
         if (column.isGeneratedColumn()) {
             throw new SemanticException("Generated columns cannot have a native GEO type", column.getPos());
-        }
-        if (!column.isAllowNull() && !column.isKey()) {
-            throw new SemanticException("Native GEO value columns must be nullable", column.getPos());
         }
         ColumnDef.DefaultValueDef defaultValue = column.getDefaultValueDef();
         if (defaultValue.isSet && defaultValue != ColumnDef.DefaultValueDef.NULL_DEFAULT_VALUE) {

@@ -16,6 +16,8 @@
 
 #include <atomic>
 #include <map>
+#include <mutex>
+#include <unordered_set>
 #include <vector>
 
 #include "exec_primitive/pipeline/scan/morsel_queue.h"
@@ -71,11 +73,16 @@ public:
     void add_split_source_morsels(int64_t count) override;
     void set_has_more_scan_ranges(bool v) override;
     Status mark_split_source_morsel_finished() override;
+    StatusOr<MorselPtr> append_split_morsel(MorselPtr&& morsel) override;
+    Morsels close_queue(int driver_seq) override;
     bool reach_limit() const override;
 
 private:
     std::vector<MorselQueuePtr> _queue_per_driver_seq;
     std::atomic<int> _random_cursor{0};
+    // Appending a split morsel and closing a queue exclude each other, so no morsel is left in a closed queue.
+    std::mutex _closed_queues_mutex;
+    std::unordered_set<int> _closed_queues;
     std::atomic<int64_t> _remaining_split_source_morsels{0};
     const bool _could_local_shuffle;
     const bool _enable_random_append_split_morsel;

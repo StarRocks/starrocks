@@ -575,7 +575,7 @@ Status ColumnReader::_new_idg_backed_bitmap_index_iterator(const IndexReadOption
 }
 
 Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp, PageHandle* handle,
-                               Slice* page_body, PageFooterPB* footer) {
+                               Slice* page_body, PageFooterPB* footer, PageCacheKind kind) {
     iter_opts.sanity_check();
     PageReadOptions opts;
     opts.read_file = iter_opts.read_file;
@@ -584,6 +584,7 @@ Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const Pag
     opts.stats = iter_opts.stats;
     opts.verify_checksum = true;
     opts.use_page_cache = iter_opts.use_page_cache;
+    opts.page_cache_kind = kind;
     opts.encoding_type = _encoding_info->encoding();
 
     // this is the single choke point for all column data-page reads (seek /
@@ -615,6 +616,7 @@ Status ColumnReader::_ensure_zstd_compression_ddict(const ColumnIteratorOptions&
                        opts.stats = iter_opts.stats;
                        opts.verify_checksum = true;
                        opts.use_page_cache = iter_opts.use_page_cache;
+                       opts.page_cache_kind = PageCacheKind::INDEX;
                        opts.encoding_type = _encoding_info->encoding();
                        opts.dict = nullptr;
 

@@ -29,6 +29,7 @@
 #include "exprs/udf/java/java_data_converter.h"
 #include "exprs/udf/java/java_udf.h"
 #include "exprs/udf/java/java_udf_reflection.h"
+#include "exprs/udf/udf_strict.h"
 #include "gutil/casts.h"
 #include "jni.h"
 #include "platform/user_function_cache.h"
@@ -45,11 +46,14 @@ const TableFunction* getJavaUDTFFunction() {
 
 class JavaUDTFState : public TableFunctionState {
 public:
-    JavaUDTFState(std::string libpath, std::string symbol, std::vector<TypeDescriptor> type_desc, const TTypeDesc& desc)
+    JavaUDTFState(std::string libpath, std::string symbol, std::vector<TypeDescriptor> type_desc, const TTypeDesc& desc,
+                  std::string name, bool strict)
             : _libpath(std::move(libpath)),
               _symbol(std::move(symbol)),
               _arg_type_descs(std::move(type_desc)),
-              _ret_type(TypeDescriptor::from_thrift(desc)) {}
+              _ret_type(TypeDescriptor::from_thrift(desc)),
+              _name(std::move(name)),
+              _strict(strict) {}
 
     ~JavaUDTFState() override = default;
 
@@ -73,6 +77,9 @@ public:
     }
     jobject return_type_desc_handle() const { return _process_type_descs.ret.handle(); }
 
+    // How process() takes NULL arguments; set in open().
+    const UdfNullPolicy& null_policy() const { return _null_policy; }
+
 private:
     std::string _libpath;
     std::string _symbol;
@@ -85,6 +92,9 @@ private:
     std::vector<TypeDescriptor> _arg_type_descs;
     TypeDescriptor _ret_type;
     JavaUdfMethodTypeDescs _process_type_descs;
+    std::string _name;
+    bool _strict;
+    UdfNullPolicy _null_policy;
 };
 
 Status JavaUDTFState::open() {
@@ -114,6 +124,7 @@ Status JavaUDTFState::open() {
         return Status::OK();
     };
     RETURN_IF_ERROR(add_method("process", _udtf_class.clazz(), &_process));
+    _null_policy = UdfNullPolicy(_strict, "Java UDTF " + _name, "process", _process->primitive_arguments(1));
 
     // Build per-SQL-arg / return UdfTypeDesc trees for the `process` method when STRUCT
     // appears anywhere in the signature. The same UdfTypeDesc is consulted by both
@@ -144,7 +155,8 @@ Status JavaUDTFFunction::init(const TFunction& fn, TableFunctionState** state) c
     for (auto& type : fn.arg_types) {
         arg_typedescs.push_back(TypeDescriptor::from_thrift(type));
     }
-    *state = new JavaUDTFState(std::move(libpath), fn.table_fn.symbol, arg_typedescs, fn.table_fn.ret_types[0]);
+    *state = new JavaUDTFState(std::move(libpath), fn.table_fn.symbol, arg_typedescs, fn.table_fn.ret_types[0],
+                               fn.name.function_name, fn.__isset.strict && fn.strict);
     return Status::OK();
 }
 
@@ -253,7 +265,18 @@ std::pair<Columns, UInt32Column::Ptr> JavaUDTFFunction::process(RuntimeState* ru
         return {};
     }
 
+    auto rows = stateUDTF->null_policy().select_rows(cols, num_rows);
+    if (!rows.ok()) {
+        state->set_status(rows.status());
+        return {};
+    }
+
     for (int i = 0; i < num_rows; ++i) {
+        if (!rows->contains(i)) {
+            // A row that process() does not get produces no rows.
+            rets[i] = nullptr;
+            continue;
+        }
         DeferOp defer = DeferOp([&]() {
             for (int j = 0; j < num_cols; ++j) {
                 release_jvalue(stateUDTF->method_process()->method_desc[j + 1].is_box, call_stack[j]);
@@ -307,8 +330,19 @@ public:
         DeferOp defer = DeferOp([&]() { env->PopLocalFrame(nullptr); });
         env->PushLocalFrame(static_cast<int>(num_rows) + 16);
 
+        // The rows that process() does not get produce no rows.
+        auto rows = stateUDTF->null_policy().select_rows(cols, num_rows);
+        if (!rows.ok()) {
+            state->set_status(rows.status());
+            return {};
+        }
+        if (rows->size() == 0) {
+            return emit_udtf_rows(env, runtime_state, stateUDTF, rets, num_rows);
+        }
+        Columns args = select_udf_arguments(*rows, cols);
+
         ExportedArrowBatch input;
-        Status st = input.export_columns(num_rows, cols, stateUDTF->arg_type_descs().data());
+        Status st = input.export_columns(rows->size(), args, stateUDTF->arg_type_descs().data());
         if (!st.ok()) {
             state->set_status(st);
             return {};
@@ -332,13 +366,13 @@ public:
             return {};
         }
         int result_len = result != nullptr ? env->GetArrayLength(result) : 0;
-        if (result_len != static_cast<int>(num_rows)) {
+        if (result_len != static_cast<int>(rows->size())) {
             state->set_status(Status::InternalError(
-                    fmt::format("arrow UDTF process() returned {} rows, expected {}", result_len, num_rows)));
+                    fmt::format("arrow UDTF process() returned {} rows, expected {}", result_len, rows->size())));
             return {};
         }
-        for (int i = 0; i < num_rows; ++i) {
-            rets[i] = env->GetObjectArrayElement(result, i);
+        for (int i = 0, from = 0; i < num_rows; ++i) {
+            rets[i] = rows->contains(i) ? env->GetObjectArrayElement(result, from++) : nullptr;
         }
         return emit_udtf_rows(env, runtime_state, stateUDTF, rets, num_rows);
     }

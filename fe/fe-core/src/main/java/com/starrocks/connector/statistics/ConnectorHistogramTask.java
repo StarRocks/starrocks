@@ -161,7 +161,7 @@ public class ConnectorHistogramTask {
         return StatisticsUtils.estimateColumnStatistics(table, column, stats, statsMeta);
     }
 
-    // The tables whose statistics scans honor the connector_table_analyze_scan_* caps (Iceberg, Delta Lake and Hive).
+    // The tables whose statistics scans honor the connector_table_analyze_scan_* caps (Iceberg, Delta Lake, Hive and Paimon).
     @VisibleForTesting
     static boolean isSupportedTable(Table table) {
         return table.capsStatisticsScans() && table.isAnalyzableExternalTable()

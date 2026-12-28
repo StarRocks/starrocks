@@ -18,12 +18,14 @@
 #include <gtest/gtest.h>
 
 #include <future>
+#include <map>
 #include <optional>
 #include <thread>
 
 #include "base/testutil/assert.h"
 #include "column/column_viewer.h"
 #include "common/config_exec_fwd.h"
+#include "connector/iceberg/iceberg_chunk_sink.h"
 #include "connector/iceberg/iceberg_row_delta_sink.h"
 #include "connector_primitive/sink_memory_manager.h"
 #include "exec/data_sinks/iceberg_table_sink_pipeline_builder.h"
@@ -115,6 +117,16 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline) {
     iceberg_table_sink.__set_parquet_row_group_size_bytes(1048576);
     iceberg_table_sink.__set_parquet_compression_level(9);
     iceberg_table_sink.__set_parquet_data_page_version("v2");
+    iceberg_table_sink.__set_parquet_column_compression_codec({{"c1", TCompressionType::SNAPPY},
+                                                               {"c2", TCompressionType::ZSTD},
+                                                               {"c3", TCompressionType::GZIP},
+                                                               {"c4", TCompressionType::NO_COMPRESSION},
+                                                               {"c5", TCompressionType::BROTLI},
+                                                               {"c6", TCompressionType::LZ4},
+                                                               {"c7", TCompressionType::ZLIB}});
+    iceberg_table_sink.__set_parquet_column_compression_level({{"c1", 1}});
+    iceberg_table_sink.__set_parquet_column_dict_encoding_enabled({{"c1", false}});
+    iceberg_table_sink.__set_parquet_column_encoding({{"c1", "DELTA_BINARY_PACKED"}});
     data_sink.iceberg_table_sink = iceberg_table_sink;
 
     std::vector<starrocks::TExpr> exprs = {};
@@ -133,6 +145,18 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline) {
     EXPECT_EQ(sink_ctx->options.at("write.parquet.row-group-size-bytes"), "1048576");
     EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-level"), "9");
     EXPECT_EQ(sink_ctx->options.at("write.parquet.page-version"), "v2");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c1"), "snappy");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c2"), "zstd");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c3"), "gzip");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c4"), "uncompressed");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c5"), "brotli");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c6"), "lz4");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c7"), "zlib");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-level.column.c1"), "1");
+    ASSERT_EQ(sink_ctx->column_dictionary_enabled.size(), 1);
+    EXPECT_FALSE(sink_ctx->column_dictionary_enabled.at("c1"));
+    ASSERT_EQ(sink_ctx->column_encoding.size(), 1);
+    EXPECT_EQ(sink_ctx->column_encoding.at("c1"), "DELTA_BINARY_PACKED");
     EXPECT_EQ(sink_ctx->sort_ordering->sort_key_idxes.size(), 1);
     EXPECT_EQ(sink_ctx->sort_ordering->sort_descs.descs.size(), 1);
 }
@@ -845,6 +869,16 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update) {
     iceberg_table_sink.__set_parquet_row_group_size_bytes(1048576);
     iceberg_table_sink.__set_parquet_compression_level(9);
     iceberg_table_sink.__set_parquet_data_page_version("v2");
+    iceberg_table_sink.__set_parquet_column_compression_codec({{"c1", TCompressionType::SNAPPY},
+                                                               {"c2", TCompressionType::ZSTD},
+                                                               {"c3", TCompressionType::GZIP},
+                                                               {"c4", TCompressionType::NO_COMPRESSION},
+                                                               {"c5", TCompressionType::BROTLI},
+                                                               {"c6", TCompressionType::LZ4},
+                                                               {"c7", TCompressionType::ZLIB}});
+    iceberg_table_sink.__set_parquet_column_compression_level({{"c1", 1}});
+    iceberg_table_sink.__set_parquet_column_dict_encoding_enabled({{"c1", false}});
+    iceberg_table_sink.__set_parquet_column_encoding({{"c1", "DELTA_BINARY_PACKED"}});
     data_sink.__set_iceberg_table_sink(iceberg_table_sink);
 
     std::vector<TExpr> exprs = {make_slot_ref_expr(0), make_slot_ref_expr(1), make_slot_ref_expr(2)};
@@ -878,6 +912,18 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update) {
     EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.row-group-size-bytes"), "1048576");
     EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-level"), "9");
     EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.page-version"), "v2");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c1"), "snappy");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c2"), "zstd");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c3"), "gzip");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c4"), "uncompressed");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c5"), "brotli");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c6"), "lz4");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c7"), "zlib");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-level.column.c1"), "1");
+    ASSERT_EQ(row_delta_ctx->data_sink_ctx->column_dictionary_enabled.size(), 1);
+    EXPECT_FALSE(row_delta_ctx->data_sink_ctx->column_dictionary_enabled.at("c1"));
+    ASSERT_EQ(row_delta_ctx->data_sink_ctx->column_encoding.size(), 1);
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->column_encoding.at("c1"), "DELTA_BINARY_PACKED");
 }
 
 // UpdatePlanner derives row-delta data slot nullability from the feeding output expression,
