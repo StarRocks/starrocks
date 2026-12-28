@@ -40,6 +40,7 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -129,6 +130,19 @@ public class DeltaLakeCommitterTest {
         TableManager.buildCreateTableTransaction(dir.toString(), schema, "test").build(engine)
                 .commit(engine, CloseableIterable.emptyIterable());
         return TableManager.loadSnapshot(dir.toString()).build(engine);
+    }
+
+    @Test
+    public void testWriterFeaturesComeFromTheProtocol(@TempDir Path dir) {
+        Engine engine = DefaultEngine.create(new Configuration());
+        StructType schema = new StructType().add("id", IntegerType.INTEGER);
+        TableManager.buildCreateTableTransaction(dir.toString(), schema, "test")
+                .withTableProperties(Map.of("delta.feature.materializePartitionColumns", "supported"))
+                .build(engine).commit(engine, CloseableIterable.emptyIterable());
+        Snapshot snapshot = TableManager.loadSnapshot(dir.toString()).build(engine);
+
+        assertTrue(snapshot.getTableProperties().isEmpty());
+        assertTrue(DeltaUtils.getWriterFeatures(snapshot).contains("materializePartitionColumns"));
     }
 
     @Test

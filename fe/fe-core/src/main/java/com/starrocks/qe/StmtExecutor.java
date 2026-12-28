@@ -4072,6 +4072,8 @@ public class StmtExecutor {
                         // Retain the quality failure as the user-visible error if cleanup cannot be proven safe.
                         LOG.warn("Cannot abort filtered Paimon operation", abortException);
                     }
+                } else if (targetTable.isDeltalakeTable()) {
+                    abortDeltaLakeSink(catalogName, dbName, tableName, deltaLakeExtra);
                 } else if (targetTable.isExternalTableWithFileSystem()) {
                     try {
                         abortExternalSink(targetTable, catalogName, dbName, tableName);
@@ -4331,13 +4333,7 @@ public class StmtExecutor {
                     abortPaimonSink(catalogName, dbName, tableName);
                 } else if (targetTable.isDeltalakeTable()) {
                     recordExternalSinkFailure(targetTable, dmlType, t);
-                    // Deletes the data files, unless the commit may have written the log entry
-                    if (deltaLakeExtra != null) {
-                        GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(
-                                catalogName, dbName, tableName,
-                                coord == null ? Collections.emptyList() : coord.getSinkCommitInfos(),
-                                deltaLakeExtra, context);
-                    }
+                    abortDeltaLakeSink(catalogName, dbName, tableName, deltaLakeExtra);
                 } else if (targetTable.isExternalTableWithFileSystem()) {
                     if (externalSinkAbortable) {
                         abortExternalSink(targetTable, catalogName, dbName, tableName);
@@ -4482,6 +4478,14 @@ public class StmtExecutor {
     private void abortExternalSink(Table targetTable, String catalogName, String dbName, String tableName) {
         GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(catalogName, targetTable, dbName, tableName,
                 coord == null ? Collections.emptyList() : coord.getSinkCommitInfos());
+    }
+
+    // Deletes the data files, unless the commit may have written the log entry.
+    private void abortDeltaLakeSink(String catalogName, String dbName, String tableName, DeltaLakeSinkExtra extra) {
+        if (extra != null) {
+            GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(catalogName, dbName, tableName,
+                    coord == null ? Collections.emptyList() : coord.getSinkCommitInfos(), extra, context);
+        }
     }
 
     private void abortPaimonSink(String catalogName, String dbName, String tableName) {

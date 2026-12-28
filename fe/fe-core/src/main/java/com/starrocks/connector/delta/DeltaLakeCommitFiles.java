@@ -156,6 +156,10 @@ public final class DeltaLakeCommitFiles {
                 return Literal.ofBoolean(Boolean.parseBoolean(text));
             }
             if (type instanceof TimestampNTZType) {
+                // Kernel formats the value with the year of the era, so year 0 would be recorded as year 1.
+                if (text.startsWith("0000-")) {
+                    throw new IllegalArgumentException("year 0 cannot be recorded");
+                }
                 return Literal.ofTimestampNtz(micros(text));
             }
             Literal literal = literal(type, text);

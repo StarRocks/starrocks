@@ -182,7 +182,7 @@ public final class DeltaLakeCommitter {
         String reason = failure instanceof ConcurrentWriteException
                 || failure instanceof MaxCommitRetryLimitReachedException
                 ? ConnectorMetricsMgr.REASON_CONFLICT : ConnectorMetricsMgr.classifyFailReason(failure);
-        return DeltaLakeCommitException.failed("Delta Lake commit failed, the data files were deleted and the "
+        return DeltaLakeCommitException.failed("Delta Lake commit failed, the data files will be deleted and the "
                 + "statement can be rerun: " + failure.getMessage(), failure, reason);
     }
 

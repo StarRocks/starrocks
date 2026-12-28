@@ -434,14 +434,21 @@ public class InsertAnalyzer {
                     + "put the partition values in the select list");
         }
         for (Table source : AnalyzerUtils.collectAllTable(insertStmt.getQueryStatement()).values()) {
+            // By location, so that the same table read through another catalog is caught too.
             if (source instanceof DeltaLakeTable deltaSource
-                    && deltaSource.getCatalogName().equals(table.getCatalogName())
-                    && deltaSource.getCatalogDBName().equalsIgnoreCase(table.getCatalogDBName())
-                    && deltaSource.getCatalogTableName().equalsIgnoreCase(table.getCatalogTableName())) {
+                    && sameLocation(deltaSource.getTableLocation(), table.getTableLocation())) {
                 throw new SemanticException("The statement reads the Delta Lake table %s that it writes; "
                         + "only appends that do not read the target table are supported", table.getName());
             }
         }
+    }
+
+    private static boolean sameLocation(String left, String right) {
+        return left != null && right != null && normalizeLocation(left).equals(normalizeLocation(right));
+    }
+
+    private static String normalizeLocation(String location) {
+        return location.replaceFirst("^s3[an]://", "s3://").replaceFirst("/+$", "");
     }
 
     private static void validatePartitionColumnsInTargetList(InsertStmt insertStmt, Table table) {

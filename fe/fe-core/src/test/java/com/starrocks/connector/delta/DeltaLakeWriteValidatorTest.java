@@ -42,6 +42,7 @@ import org.mockito.Mockito;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -130,11 +131,19 @@ public class DeltaLakeWriteValidatorTest {
 
     @Test
     public void testTableFeatures() {
-        assertTrue(refusal(Map.of("delta.feature.materializePartitionColumns", "supported"))
-                .contains("materializePartitionColumns"));
-        assertTrue(refusal(Map.of("delta.feature.allowColumnDefaults", "supported")).contains("column defaults"));
+        for (String feature : List.of("materializePartitionColumns", "allowColumnDefaults", "catalogManaged")) {
+            assertThrows(StarRocksConnectorException.class,
+                    () -> DeltaLakeWriteValidator.validateWriterFeatures(Set.of(feature)), feature);
+        }
+        assertDoesNotThrow(() -> DeltaLakeWriteValidator.validateWriterFeatures(Set.of("appendOnly")));
         assertTrue(refusal(Map.of("delta.feature.catalogManaged", "supported")).contains("catalog-managed"));
         assertTrue(refusal(Map.of("delta.feature.catalogOwned-preview", "supported")).contains("catalog-managed"));
+    }
+
+    @Test
+    public void testPartitionColumnsInDataFiles() {
+        assertTrue(refusal(Map.of("delta.writePartitionColumnsToParquet", "true"))
+                .contains("writePartitionColumnsToParquet"));
     }
 
     @Test

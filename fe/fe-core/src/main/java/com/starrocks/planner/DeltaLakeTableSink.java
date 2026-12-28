@@ -32,6 +32,7 @@ import com.starrocks.thrift.TExplainLevel;
 import io.delta.kernel.Snapshot;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.ast.OutFileClause.PARQUET_COMPRESSION_TYPE_MAP;
@@ -76,13 +77,22 @@ public class DeltaLakeTableSink extends DataSink {
         Preconditions.checkState(dataColumnNames.size() + partitionColumnNames.size() == sinkColumns.size(),
                 "The Delta Lake sink columns do not match the table's data and partition columns");
         this.statsColumnNames = statsColumnNames;
-        // As Delta Spark: snappy, unless the session asks for another codec ("uncompressed" is its default).
+        // The session codec, else the table's delta.parquet.compression.codec, else snappy as Delta Spark
+        // ("uncompressed" is the session default).
         String codec = sessionVariable.getConnectorSinkCompressionCodec();
-        this.compressionType = codec == null || codec.equalsIgnoreCase("uncompressed") ? "snappy" : codec;
+        this.compressionType = codec == null || codec.equalsIgnoreCase("uncompressed") ? tableCodec(table) : codec;
         long sessionFileSize = sessionVariable.getConnectorSinkTargetMaxFileSize();
         this.targetMaxFileSize = sessionFileSize > 0 ? sessionFileSize : DEFAULT_TARGET_MAX_FILE_SIZE;
         this.cloudConfiguration = cloudConfiguration;
         this.sinkExtra = sinkExtra;
+    }
+
+    private static String tableCodec(DeltaLakeTable table) {
+        Snapshot snapshot = table.getDeltaSnapshot();
+        String codec = snapshot == null ? null : snapshot.getTableProperties().get("delta.parquet.compression.codec");
+        // lz4 and lz4_raw are left to the default: the writer's LZ4 framing is not Delta's.
+        return codec != null && List.of("snappy", "gzip", "zstd", "uncompressed", "none")
+                .contains(codec.toLowerCase(Locale.ROOT)) ? codec : "snappy";
     }
 
     /**

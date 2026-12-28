@@ -26,10 +26,12 @@ import com.starrocks.thrift.TDeltaLakeTableSink;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
+import io.delta.kernel.Snapshot;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -86,6 +88,20 @@ public class DeltaLakeTableSinkTest {
                 .toThrift().getDelta_lake_table_sink();
         assertEquals(TCompressionType.ZSTD, thrift.getCompression_type());
         assertEquals(1024L * 1024 * 1024, thrift.getTarget_max_file_size());
+    }
+
+    @Test
+    public void testTableCodecIsTheDefault() {
+        DeltaLakeTable table = table("s3://bucket/t", List.of("dt", "region"));
+        Snapshot snapshot = Mockito.mock(Snapshot.class);
+        Mockito.when(table.getDeltaSnapshot()).thenReturn(snapshot);
+        Mockito.when(snapshot.getTableProperties()).thenReturn(Map.of("delta.parquet.compression.codec", "ZSTD"));
+        assertEquals(TCompressionType.ZSTD,
+                sink(table, new SessionVariable(), null).toThrift().getDelta_lake_table_sink().getCompression_type());
+
+        Mockito.when(snapshot.getTableProperties()).thenReturn(Map.of("delta.parquet.compression.codec", "lz4"));
+        assertEquals(TCompressionType.SNAPPY,
+                sink(table, new SessionVariable(), null).toThrift().getDelta_lake_table_sink().getCompression_type());
     }
 
     @Test

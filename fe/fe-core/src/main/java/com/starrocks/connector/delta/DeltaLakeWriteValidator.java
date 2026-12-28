@@ -40,11 +40,15 @@ import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampNTZType;
 import io.delta.kernel.types.TimestampType;
+import io.delta.storage.S3LogStore;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.Path;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Decides, before any data is written, whether StarRocks can append to a Delta Lake table in milestone 1.
@@ -85,8 +89,10 @@ public final class DeltaLakeWriteValidator {
         validate(snapshot.getTableProperties(), snapshot.getSchema(), snapshot.getPartitionColumnNames(),
                 snapshot.getClusteringColumnInfos().isPresent(), table.getTableLocation(), conf,
                 Config.delta_lake_write_allowed_s3_endpoints);
+        validateWriterFeatures(DeltaUtils.getWriterFeatures(snapshot));
         validateStarRocksTypes(table.getColumns());
         validateKernelCanWrite(table, snapshot);
+        validateLogStore(table);
     }
 
     /** The table-format checks, on what the snapshot declares. */
@@ -100,18 +106,15 @@ public final class DeltaLakeWriteValidator {
         if (isTrue(properties.get("delta.enableDeletionVectors"))) {
             throw DeltaLakeWriteSupport.refuse("deletion vectors are enabled (delta.enableDeletionVectors = true)");
         }
+        if (isTrue(properties.get("delta.writePartitionColumnsToParquet"))) {
+            throw DeltaLakeWriteSupport.refuse("the table asks for partition columns in the data files "
+                    + "(delta.writePartitionColumnsToParquet = true)");
+        }
         if (isTrue(properties.get("delta.enableChangeDataFeed"))) {
             throw DeltaLakeWriteSupport.refuse("change data feed is enabled (delta.enableChangeDataFeed = true)");
         }
         if (clustered) {
             throw DeltaLakeWriteSupport.refuse("clustered tables (liquid clustering) are not supported");
-        }
-        if (hasFeature(properties, "materializePartitionColumns")) {
-            throw DeltaLakeWriteSupport.refuse("the materializePartitionColumns table feature is not supported");
-        }
-        if (hasFeature(properties, "allowColumnDefaults")) {
-            throw DeltaLakeWriteSupport.refuse("column defaults (the allowColumnDefaults table feature) are not "
-                    + "supported");
         }
         for (String key : properties.keySet()) {
             String lower = key.toLowerCase(Locale.ROOT);
@@ -134,6 +137,20 @@ public final class DeltaLakeWriteValidator {
             validatePartitionColumn(schema, partitionColumn);
         }
         DeltaLakeWriteSupport.checkS3Location(conf, location, allowedEndpoints);
+    }
+
+    // Table features are declared in the protocol, not in the table properties, and Kernel accepts these.
+    static void validateWriterFeatures(Set<String> features) {
+        if (features.contains("materializePartitionColumns")) {
+            throw DeltaLakeWriteSupport.refuse("the materializePartitionColumns table feature is not supported");
+        }
+        if (features.contains("allowColumnDefaults")) {
+            throw DeltaLakeWriteSupport.refuse("column defaults (the allowColumnDefaults table feature) are not "
+                    + "supported");
+        }
+        if (features.contains("catalogManaged") || features.contains("catalogOwned-preview")) {
+            throw DeltaLakeWriteSupport.refuse("catalog-managed tables are not supported");
+        }
     }
 
     private static void validateField(StructField field, String path) {
@@ -220,13 +237,25 @@ public final class DeltaLakeWriteValidator {
         }
     }
 
-    private static boolean isTrue(String value) {
-        return value != null && "true".equalsIgnoreCase(value.trim());
+    // S3LogStore refuses a file system without conditional create before it writes, which the commit could only
+    // report as an unknown outcome.
+    private static void validateLogStore(DeltaLakeTable table) {
+        if (!(table.getDeltaEngine() instanceof DeltaLakeEngine engine)) {
+            return;
+        }
+        Path logPath = new Path(table.getTableLocation(), "_delta_log");
+        try (HadoopExt.FileSystemAccess ignored = engine.acquireFileSystemAccess()) {
+            if (!S3LogStore.isSupported(logPath.getFileSystem(engine.getHadoopConf()), logPath)) {
+                throw DeltaLakeWriteSupport.refuse("the file system of '%s' cannot create the Delta log entry "
+                        + "atomically", table.getTableLocation());
+            }
+        } catch (IOException e) {
+            throw DeltaLakeWriteSupport.refuse("cannot check the Delta log store of '%s': %s",
+                    table.getTableLocation(), e.getMessage());
+        }
     }
 
-    private static boolean hasFeature(Map<String, String> properties, String feature) {
-        return properties.entrySet().stream().anyMatch(entry ->
-                entry.getKey().equalsIgnoreCase("delta.feature." + feature)
-                        && !"disabled".equalsIgnoreCase(entry.getValue()));
+    private static boolean isTrue(String value) {
+        return value != null && "true".equalsIgnoreCase(value.trim());
     }
 }
