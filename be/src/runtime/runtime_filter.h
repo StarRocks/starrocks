@@ -1238,8 +1238,8 @@ private:
         } else if constexpr (!lt_is_semi_structured<Type>) {
             // For JSON/VARIANT the cpp type is a pointer (JsonValue* / VariantRowValue*) while
             // RunTimeTypeLimits exposes the value type, so min/max cannot be stored here.
-            _max = RunTimeTypeLimits<Type>::min_value();
-            _min = RunTimeTypeLimits<Type>::max_value();
+            _max = RunTimeTypeLimits<Type>::max_value();
+            _min = RunTimeTypeLimits<Type>::min_value();
         }
     }
 

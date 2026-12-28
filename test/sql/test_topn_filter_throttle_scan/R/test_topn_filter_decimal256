@@ -1,0 +1,50 @@
+-- name: test_topn_filter_decimal256
+CREATE TABLE t (id BIGINT, k DECIMAL(50, 3)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t SELECT generate_series, murmur_hash3_32(generate_series) FROM TABLE(generate_series(1, 1000000));
+-- result:
+-- !result
+SELECT k FROM t ORDER BY k LIMIT 3;
+-- result:
+-2147482109.000
+-2147481747.000
+-2147450407.000
+-- !result
+SELECT k FROM t ORDER BY k DESC LIMIT 3;
+-- result:
+2147483526.000
+2147480838.000
+2147480604.000
+-- !result
+SELECT min(k), max(k) FROM t;
+-- result:
+-2147482109.000	2147483526.000
+-- !result
+SELECT k, count(*) FROM t GROUP BY k ORDER BY k LIMIT 3;
+-- result:
+-2147482109.000	1
+-2147481747.000	1
+-2147450407.000	1
+-- !result
+SELECT k, count(*) FROM t GROUP BY k ORDER BY k DESC LIMIT 3;
+-- result:
+2147483526.000	1
+2147480838.000	1
+2147480604.000	1
+-- !result
+set enable_topn_runtime_filter = false;
+-- result:
+-- !result
+SELECT k FROM t ORDER BY k LIMIT 3;
+-- result:
+-2147482109.000
+-2147481747.000
+-2147450407.000
+-- !result
+SELECT k FROM t ORDER BY k DESC LIMIT 3;
+-- result:
+2147483526.000
+2147480838.000
+2147480604.000
+-- !result
