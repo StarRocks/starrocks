@@ -72,12 +72,22 @@ class PickTest(unittest.TestCase):
         self.assertTrue(any(rs.pick(42, "test_%d" % i) != base for i in range(20)))
         self.assertTrue(any(rs.pick(seed, "test_a") != base for seed in range(1, 21)))
 
-    def test_spill_is_set_with_its_mode(self):
-        for seed in range(1, 200):
+    def test_spill_options_only_with_spill_on(self):
+        options = {c["variable"] for c in rs.choices() if "enable_spill" in c.get("requires", {})}
+        modes = set()
+        for seed in range(1, 400):
             settings = rs.pick(seed, "test_a")
-            self.assertEqual("enable_spill" in settings, "spill_mode" in settings)
-            if "spill_mode" in settings:
-                self.assertEqual("'force'", settings["spill_mode"])
+            if "enable_spill" not in settings:
+                self.assertFalse((options | {"spill_rand_ratio"}) & set(settings))
+            elif settings.get("spill_mode") != "'random'":
+                self.assertNotIn("spill_rand_ratio", settings)
+            modes.add(settings.get("spill_mode"))
+        self.assertEqual({None, "'force'", "'random'"}, modes)
+
+    def test_chunk_size_is_never_below_the_supported_minimum(self):
+        for choice in rs.choices():
+            values = [int(v) for v in choice["values"]] if choice["variable"] == "chunk_size" else []
+            self.assertTrue(all(v >= 4096 for v in values), values)
 
     def test_adding_removing_or_changing_a_choice_does_not_move_the_others(self):
         base = rs.choices()
@@ -105,7 +115,8 @@ class PickTest(unittest.TestCase):
                 self.assertNotIn("cbo_max_reorder_node_use_dp", settings)
 
     def test_cases_waiting_for_the_global_dict_keep_low_cardinality_on(self):
-        kept = ("cbo_enable_low_cardinality_optimize", "low_cardinality_optimize_v2")
+        kept = ("cbo_enable_low_cardinality_optimize", "low_cardinality_optimize_v2",
+                "array_low_cardinality_optimize", "struct_low_cardinality_optimize")
         for check in ["wait_global_dict_ready('c1', 't1')", "assert_has_global_dict('c1', 't1')",
                       "try_collect_dict_N_times('c1', 't1', 3)"]:
             self.assertEqual(set(kept), rs.keep_default(["select 1;", "function: " + check]))
