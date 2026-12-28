@@ -665,7 +665,8 @@ protected:
         io = std::make_shared<EndlessLeafIO>();
         static std::atomic<int> sequence = 0;
         auto connector_name = "random_split_finishing_" + std::to_string(sequence++);
-        connector::ConnectorManager::default_instance()->put(connector_name, std::make_unique<EndlessLeafConnector>(io));
+        connector::ConnectorManager::default_instance()->put(connector_name,
+                                                             std::make_unique<EndlessLeafConnector>(io));
         auto plan = create_tplan_node_cloud();
         plan->connector_scan_node.__set_connector_name(connector_name);
         node = std::make_shared<ConnectorScanNode>(state->obj_pool(), *plan, *desc);
