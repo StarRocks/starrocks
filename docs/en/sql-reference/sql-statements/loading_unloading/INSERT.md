@@ -133,7 +133,7 @@ SELECT * FROM source_wiki_edit;
 
 For [experimental native GEO tables](../table_bucket_part_index/CREATE_TABLE.md), use explicit constructors for WKT in `VARCHAR` and WKB in `VARBINARY`. A `GEOMETRY` value must match the target CRS ignoring ASCII case. Leading zeros remain significant. Implicit casts from strings or binary values and between the two GEO types are unsupported.
 
-On a test cluster, set `enable_experimental_geo_table` to `true` in `fe.conf` before starting the FE. Run the example in a database in `default_catalog`. `DEFAULT` writes SQL `NULL` with or without an explicit `DEFAULT NULL`.
+On a test cluster, set `enable_experimental_geo_table` to `true` in `fe.conf` before starting the FE. Run the example in a database in `default_catalog`. For nullable GEO columns, `DEFAULT` writes SQL `NULL` whether or not `DEFAULT NULL` is explicit. Supply a value for each `NOT NULL` GEO column. An empty geometry is a valid value. `INSERT SELECT` rejects a bare, untyped `NULL` for a `NOT NULL` GEO target. A compatible typed `NULL` is subject to the usual row filtering.
 
 ```sql
 CREATE TABLE locations (
