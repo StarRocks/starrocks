@@ -347,6 +347,52 @@ WITH BROKER
 
 In the preceding examples, `StorageCredentialParams` represents a group of authentication parameters which vary depending on the authentication method you choose. For more information, see [BROKER LOAD](../sql-reference/sql-statements/loading_unloading/BROKER_LOAD.md#aws-s3).
 
+### Load native GEOGRAPHY and GEOMETRY from CSV
+
+On an isolated shared-nothing or shared-data OLAP test cluster, set the experimental parameter `enable_experimental_geo_table=true` in `fe.conf` before starting each FE. Use nullable GEO value columns in a `DUPLICATE KEY` table.
+
+Upload `a.csv` and `b.csv` to `s3://bucket_s3/geo_input/`. Each row contains WKT, an ID, hex-encoded WKB, and a tag. For example, put the first row below in `a.csv` and the second in `b.csv`.
+
+```text
+POINT (1 2)|1|0101000000000000000000F03F0000000000000040|point
+POINT EMPTY|3|0101000000000000000000F87F000000000000F87F|empty
+```
+
+Replace the bucket and S3 connection values with your own. The `SET` clause converts WKT to GEOGRAPHY and decodes the hex string to binary WKB before constructing GEOMETRY in EPSG:3857.
+
+```sql
+CREATE DATABASE geo_db;
+USE geo_db;
+CREATE TABLE places (
+    id INT NOT NULL, geog GEOGRAPHY NULL, geom GEOMETRY('EPSG:3857') NULL,
+    omitted GEOGRAPHY NULL DEFAULT NULL, tag VARCHAR(12) NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+
+LOAD LABEL geo_db.load_places (
+    DATA INFILE("s3://bucket_s3/geo_input/*.csv")
+    INTO TABLE places COLUMNS TERMINATED BY "|" FORMAT AS "csv" (wkt, id, wkb, tag)
+    SET (geog = ST_GeogFromText(wkt), geom = ST_GeomFromWKB(hex_decode_binary(wkb), 'EPSG:3857'))
+) WITH BROKER (
+    "aws.s3.endpoint" = "<s3-endpoint>",
+    "aws.s3.region" = "<s3-region>",
+    "aws.s3.access_key" = "<access-key>",
+    "aws.s3.secret_key" = "<secret-key>",
+    "aws.s3.enable_path_style_access" = "true"
+) PROPERTIES ("strict_mode" = "true", "max_filter_ratio" = "0");
+
+SHOW LOAD FROM geo_db WHERE LABEL = 'load_places';
+```
+
+Broker Load runs asynchronously. Repeat `SHOW LOAD` until the job reaches a terminal state.
+
+- When the job is `FINISHED`, query the loaded data.
+- When the job is `CANCELLED`, check the error message in `SHOW LOAD` and stop polling.
+
+```sql
+SELECT id, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(geom)), ST_SRID(geom), omitted IS NULL, tag
+FROM geo_db.places ORDER BY id;
+```
+
 ### View a load job
 
 Broker Load allows you to view a lob job by using the SHOW LOAD statement or the `curl` command.

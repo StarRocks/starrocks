@@ -23,6 +23,7 @@ import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.UserIdentity;
+import com.starrocks.context.ai.AIProvider;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.pipe.PipeName;
@@ -436,6 +437,36 @@ public class RangerStarRocksAccessController extends RangerAccessController {
         hasPermission(
                 RangerStarRocksResource.builder()
                         .setStorageVolume(storageVolume)
+                        .build(),
+                context.getCurrentUserIdentity(),
+                context.getGroups(),
+                PrivilegeType.ANY);
+    }
+
+    @Override
+    public void checkAIProviderAction(ConnectContext context, AIProvider provider, PrivilegeType privilegeType)
+            throws AccessDeniedException {
+        checkAIProviderAction(context, provider.getName(), privilegeType);
+    }
+
+    @Override
+    public void checkAIProviderAction(ConnectContext context, String providerName, PrivilegeType privilegeType)
+            throws AccessDeniedException {
+        hasPermission(
+                RangerStarRocksResource.builder()
+                        .setAIProvider(providerName)
+                        .build(),
+                context.getCurrentUserIdentity(),
+                context.getGroups(),
+                privilegeType);
+    }
+
+    @Override
+    public void checkAnyActionOnAIProvider(ConnectContext context, String providerName)
+            throws AccessDeniedException {
+        hasPermission(
+                RangerStarRocksResource.builder()
+                        .setAIProvider(providerName)
                         .build(),
                 context.getCurrentUserIdentity(),
                 context.getGroups(),

@@ -21,29 +21,16 @@ public class ExternalStatsColumnBranchTest {
     @Test
     public void testColumnsPerBranch() {
         // parallelism 1 keeps the single all-column aggregation.
-        Assertions.assertEquals(23, ExternalFullStatisticsCollectJob.columnsPerBranch(23, 1, 0));
-        Assertions.assertEquals(23, ExternalFullStatisticsCollectJob.columnsPerBranch(23, 1, 4));
+        Assertions.assertEquals(23, ExternalFullStatisticsCollectJob.columnsPerBranch(23, 1));
 
-        // 23 columns with parallelism 6 and minimum width 4 -> 6 branches of 4 columns (last 3).
-        Assertions.assertEquals(4, ExternalFullStatisticsCollectJob.columnsPerBranch(23, 6, 4));
-
-        // Minimum width caps the branch count: parallelism 16 with min width 4 -> 6 branches.
-        Assertions.assertEquals(4, ExternalFullStatisticsCollectJob.columnsPerBranch(23, 16, 4));
-
-        // Without a minimum, width is derived from parallelism.
-        Assertions.assertEquals(2, ExternalFullStatisticsCollectJob.columnsPerBranch(23, 16, 0));
-        Assertions.assertEquals(3, ExternalFullStatisticsCollectJob.columnsPerBranch(7, 3, 0));
-
-        // parallelism 4 with min width 4 -> ceil(23/4)=6 columns per branch, 4 branches.
-        Assertions.assertEquals(6, ExternalFullStatisticsCollectJob.columnsPerBranch(23, 4, 4));
+        // The width is derived from the parallelism, so there are at most that many branches.
+        Assertions.assertEquals(6, ExternalFullStatisticsCollectJob.columnsPerBranch(23, 4));
+        Assertions.assertEquals(2, ExternalFullStatisticsCollectJob.columnsPerBranch(23, 16));
+        Assertions.assertEquals(3, ExternalFullStatisticsCollectJob.columnsPerBranch(7, 3));
+        Assertions.assertEquals(1, ExternalFullStatisticsCollectJob.columnsPerBranch(3, 8));
 
         // Single-column table never splits.
-        Assertions.assertEquals(1, ExternalFullStatisticsCollectJob.columnsPerBranch(1, 16, 0));
-
-        // Keep the stats-session CTE limit above the maximum number of branch CTEs.
-        Assertions.assertEquals(17, ExternalFullStatisticsCollectJob.statsJobCteMaxLimit(10, 16));
-        Assertions.assertEquals(10, ExternalFullStatisticsCollectJob.statsJobCteMaxLimit(10, 1));
-        Assertions.assertEquals(64, ExternalFullStatisticsCollectJob.statsJobCteMaxLimit(64, 16));
+        Assertions.assertEquals(1, ExternalFullStatisticsCollectJob.columnsPerBranch(1, 16));
 
         // Split the configured DOP budget across branches (matching the old UNION-ALL tail behavior),
         // capped by the branch pipeline_dop config (default 4).

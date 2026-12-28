@@ -379,6 +379,7 @@ struct TTableFunction {
   2: optional string symbol
   // Table function left join
   3: optional bool is_left_join
+  4: optional bool is_array_join
 }
 
 struct TAggStateDesc {
@@ -439,6 +440,10 @@ struct TFunction {
   // For Python UDFs: user-provided Arrow Flight worker service URL. When set, the BE connects
   // to this external worker instead of spawning a local one (see CREATE FUNCTION "service_url").
   38: optional string service_url
+  // Field 39 is reserved (allocated separately for extensions). Next field after `strict` must start at 41.
+  // A UDF created with "strict" = "true" (RETURNS NULL ON NULL INPUT in the SQL standard): return NULL for a row with a
+  // NULL argument, without calling the function for that row. Unset or false: pass NULL arguments to the function.
+  40: optional bool strict
 }
 
 enum TLoadJobState {
@@ -494,6 +499,7 @@ enum TTableType {
     ICEBERG_PROPERTIES_TABLE = 35,
     LANCE_TABLE = 36,
     FLUSS_TABLE = 37
+    // Value 38 is reserved (allocated separately for extensions). Next value must start at 39.
 }
 
 enum TKeysType {
@@ -720,8 +726,9 @@ struct TDeltaLakePartitionValue {
 struct TDeltaLakeColumnStats {
     1: optional string name
     2: optional i64 null_count
-    // Bounds as text: integers and decimals in plain notation, dates as yyyy-MM-dd, and strings
-    // truncated to at most 32 characters (a max bound that needs truncation is left out).
+    // Bounds as text: integers in plain notation, decimals as java.math.BigDecimal parses them (very
+    // small values use an exponent), dates as yyyy-MM-dd, and strings truncated to at most 32
+    // characters (a max bound that needs truncation is left out).
     3: optional string min_value
     4: optional string max_value
 }

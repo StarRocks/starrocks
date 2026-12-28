@@ -24,6 +24,7 @@ import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalDeltaLakeScanOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalDeltaLakeScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -173,6 +174,20 @@ public class RemovePartitionPredicateTest {
         // nor metadata statistics without a report: nothing is derived for them after the fact
         Assertions.assertEquals(dtEq, remove(dtEq, TABLE_METADATA));
         Assertions.assertEquals(ConstantOperator.TRUE, remove(dtEq, delta(dtEq)));
+    }
+
+    @Test
+    public void testPhysicalScanDropsReportedConjuncts() {
+        // the statistics of a physical scan report the same conjuncts as those of its logical scan, and the physical
+        // scan drops them too, so a partition conjunct is not applied twice when the statistics are derived again
+        ScalarOperator dtEq = eq(dt, ConstantOperator.createVarchar("2026-11-01"));
+        ScalarOperator idIn = new InPredicateOperator(false, id, ConstantOperator.createInt(1),
+                ConstantOperator.createInt(2));
+        ScalarOperator predicate = Utils.compoundAnd(dtEq, idIn);
+        PhysicalDeltaLakeScanOperator physical = new PhysicalDeltaLakeScanOperator(scan(predicate));
+        Assertions.assertEquals(idIn, calculator.removePartitionPredicate(predicate, physical, delta(predicate)));
+        // nothing is derived for statistics without a report
+        Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, physical, TABLE_METADATA));
     }
 
     @Test

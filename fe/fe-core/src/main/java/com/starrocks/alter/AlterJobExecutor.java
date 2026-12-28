@@ -852,8 +852,8 @@ public class AlterJobExecutor implements AstVisitorExtendInterface<Void, Connect
         try {
             Set<String> modifiedColumns = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
             modifiedColumns.add(clause.getColName());
-            ErrorReport.wrapWithRuntimeException(() ->
-                    AlterMVJobExecutor.checkRenamedColumnWithMaterializedViews((OlapTable) table, modifiedColumns));
+            ErrorReport.wrapWithRuntimeException(() -> AlterMVJobExecutor.checkRenamedColumnWithMaterializedViews(
+                    (OlapTable) table, clause.getColName(), clause.getNewColName()));
             GlobalStateMgr.getCurrentState().getLocalMetastore().renameColumn(db, table, clause);
 
             // If modified columns are already done, inactive related mv

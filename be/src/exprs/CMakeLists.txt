@@ -44,6 +44,7 @@ set(EXPR_FILES
   agg/factory/aggregate_resolver_variance.cpp
   agg/factory/aggregate_resolver_window.cpp
   arithmetic_expr.cpp
+  int_div_by_const.cpp
   function_context.cpp
   expr_context.cpp
   expr.cpp
@@ -135,6 +136,7 @@ set(EXPR_FILES
   udf/python/env.cpp
   udf/python/callstub.cpp
   udf/udf_call_stub.cpp
+  udf/udf_strict.cpp
   variant_path_reader.cpp
   variant_functions.cpp
   arrow_function_call.cpp

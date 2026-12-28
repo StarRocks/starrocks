@@ -28,10 +28,13 @@ import com.starrocks.clone.DynamicPartitionScheduler;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.RuntimeProfile;
+import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.scheduler.mv.pct.MVPCTRefreshProcessor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
+import com.starrocks.sql.ast.RefreshMaterializedViewStatement;
 import com.starrocks.sql.common.QueryDebugOptions;
 import com.starrocks.sql.optimizer.QueryMaterializationContext;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
@@ -81,7 +84,7 @@ public class PartitionBasedMvRefreshProcessorIcebergTest extends MVTestBase {
         List<List<String>> calls = Lists.newArrayList();
         List<Boolean> onlyCachedPartitions = Lists.newArrayList();
         Config.enable_materialized_view_external_table_precise_refresh = true;
-        try {
+        try (ConnectContext.ScopeGuard ignored = connectContext.bindScope()) {
             starRocksAssert.useDatabase("test")
                     .withMaterializedView("CREATE MATERIALIZED VIEW `test`.`" + mvName + "`\n" +
                             "PARTITION BY str2date(`date`, '%Y-%m-%d')\n" +
@@ -104,8 +107,35 @@ public class PartitionBasedMvRefreshProcessorIcebergTest extends MVTestBase {
                 }
             };
 
-            starRocksAssert.refreshMvPartition("refresh materialized view " + mvName + " partition " +
-                    "start('2020-01-01') end('2020-01-03')");
+            String sql = "refresh materialized view " + mvName + " partition start('2020-01-01') end('2020-01-03')";
+            RefreshMaterializedViewStatement stmt =
+                    (RefreshMaterializedViewStatement) UtFrameUtils.parseStmtWithNewParser(sql, connectContext);
+            MaterializedView mv = getMv(stmt.getDbName(), stmt.getMvName());
+            Map<String, String> properties = new HashMap<>();
+            properties.put(TaskRun.PARTITION_START, stmt.getPartitionRangeDesc().getPartitionStart());
+            properties.put(TaskRun.PARTITION_END, stmt.getPartitionRangeDesc().getPartitionEnd());
+            properties.put(TaskRun.FORCE, "true");
+            properties.put(TaskRun.IS_TEST, "true");
+            Task task = TaskBuilder.rebuildMvTask(mv, stmt.getDbName(), properties, null);
+            TaskRun taskRun = TaskRunBuilder.newBuilder(task).properties(properties).build();
+
+            // IS_TEST hands the next batch back to us instead of scheduling it. The first context never advances.
+            for (int batch = 0; batch < 2; batch++) {
+                Assertions.assertNotNull(taskRun);
+                Assertions.assertEquals("true", taskRun.getProperties().get(TaskRun.IS_TEST));
+                Assertions.assertEquals("true", taskRun.getProperties().get(TaskRun.FORCE));
+                taskRun.initStatus(UUIDUtil.genUUID().toString(), System.currentTimeMillis());
+                Assertions.assertEquals(Constants.TaskRunState.SUCCESS, taskRun.executeTaskRun());
+                Assertions.assertEquals(batch + 1, mv.getPartitions().stream()
+                        .filter(p -> p.getDefaultPhysicalPartition().getVisibleVersion() > 1L).count());
+                MVPCTRefreshProcessor processor = getPartitionBasedRefreshProcessor(taskRun);
+                Assertions.assertEquals(batch == 0, processor.hasNextBatchRun());
+                taskRun = processor.getNextTaskRun();
+            }
+            Assertions.assertNull(taskRun);
+            Map<String, Long> versions = mv.getPartitions().stream().collect(Collectors.toMap(
+                    Partition::getName, p -> p.getDefaultPhysicalPartition().getVisibleVersion()));
+            Assertions.assertEquals(ImmutableMap.of("p20200101_20200102", 2L, "p20200102_20200103", 2L), versions);
             Assertions.assertFalse(calls.isEmpty());
             Assertions.assertTrue(calls.stream().allMatch(List::isEmpty));
             Assertions.assertTrue(onlyCachedPartitions.stream().allMatch(value -> !value));

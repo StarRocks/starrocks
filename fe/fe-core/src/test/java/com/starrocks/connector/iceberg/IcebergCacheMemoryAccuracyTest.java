@@ -15,14 +15,19 @@
 package com.starrocks.connector.iceberg;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import com.google.common.collect.Iterables;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.connector.ConnectorMetadataCache;
 import com.starrocks.connector.PlanMode;
 import com.starrocks.connector.iceberg.CachingIcebergCatalog.IcebergTableName;
 import com.starrocks.connector.iceberg.hive.IcebergHiveCatalog;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
@@ -34,6 +39,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.hadoop.HadoopCatalog;
@@ -45,9 +51,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.openjdk.jol.info.GraphLayout;
 
-import java.io.File;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -74,6 +81,7 @@ import static com.starrocks.connector.iceberg.IcebergMetadataTest.DEFAULT_CONFIG
  * manifest list). Each case prints a {@code MEMACC} line with the ratios; the assertions keep them in a band
  * so a later Estimator or weigher change cannot silently move them out of it.
  */
+@Execution(ExecutionMode.SAME_THREAD) // Closing a HadoopCatalog can affect Iceberg's shared default lock manager.
 public class IcebergCacheMemoryAccuracyTest extends TableTestBase {
     static {
         // The table graph reaches the catalog's Configuration and its class loader, whose CodeSource keys are
@@ -226,9 +234,22 @@ public class IcebergCacheMemoryAccuracyTest extends TableTestBase {
     }
 
     private void measureTables(int snapshots, int tableCount, boolean planAfterCaching) throws Exception {
+        // Each measurement gets its own warehouse under TableTestBase's @TempDir, even if catalog setup fails.
+        Path warehouse = new Path(Files.createTempDirectory(temp.toPath(), "iceberg_cache_memory").toUri());
+        // Skip checksum sidecars for this disposable warehouse without using Hadoop's shared file system cache.
+        Configuration conf = new Configuration();
+        conf.setClass("fs.file.impl", RawLocalFileSystem.class, FileSystem.class);
+        conf.setBoolean("fs.file.impl.disable.cache", true);
+        try (HadoopCatalog hadoopCatalog = new HadoopCatalog()) {
+            hadoopCatalog.setConf(conf);
+            hadoopCatalog.initialize("hadoop", Map.of(CatalogProperties.WAREHOUSE_LOCATION, warehouse.toString()));
+            measureTables(hadoopCatalog, snapshots, tableCount, planAfterCaching);
+        }
+    }
+
+    private void measureTables(HadoopCatalog hadoopCatalog, int snapshots, int tableCount, boolean planAfterCaching)
+            throws Exception {
         String label = "table_cache snapshots=" + snapshots + (planAfterCaching ? " planned_after_caching" : "");
-        File warehouse = Files.createTempDirectory("iceberg_cache_memory").toFile();
-        HadoopCatalog hadoopCatalog = new HadoopCatalog(new Configuration(), warehouse.getAbsolutePath());
         Random r = new Random(7);
         List<Table> loaded = new ArrayList<>();
         for (int t = 0; t < tableCount; t++) {
@@ -237,12 +258,10 @@ public class IcebergCacheMemoryAccuracyTest extends TableTestBase {
             TableIdentifier id = TableIdentifier.of("db", "t" + t);
             Table created = hadoopCatalog.createTable(id, schema, spec,
                     Map.of("format-version", "2", "commit.manifest-merge.enabled", "false"));
-            for (int s = 0; s < snapshots; s++) {
-                created.newAppend().appendFile(DataFiles.builder(created.spec()).withPath(path(r, "data"))
-                        .withFormat(FileFormat.PARQUET).withFileSizeInBytes(1000).withRecordCount(10)
-                        .withPartition(day(created.spec(), 20000 + s % 30)).build()).commit();
-            }
-            loaded.add(hadoopCatalog.loadTable(id));
+            appendSnapshotHistory(created, snapshots, r);
+            Table reloaded = hadoopCatalog.loadTable(id);
+            Assertions.assertEquals(snapshots, Iterables.size(reloaded.snapshots()), "Snapshot count for " + id);
+            loaded.add(reloaded);
         }
 
         CachingIcebergCatalog catalog = newCatalog(Map.of());
@@ -259,12 +278,19 @@ public class IcebergCacheMemoryAccuracyTest extends TableTestBase {
         // What an entry retains on its own: the part of its graph no other table reaches. The tables share the
         // catalog's Configuration and FileIO, plus whatever gets lazily attached to only some of them, so
         // subtracting a single table's graph is not stable; subtracting all the others is.
+        List<GraphLayout> graphs = new ArrayList<>(loaded.size());
+        for (Table table : loaded) {
+            graphs.add(GraphLayout.parseInstance(table));
+        }
         long actual = 0;
-        for (int t = 0; t < tableCount; t++) {
-            List<Table> others = new ArrayList<>(loaded);
-            others.remove(t);
-            actual += GraphLayout.parseInstance(loaded.get(t))
-                    .subtract(GraphLayout.parseInstance(others.toArray())).totalSize();
+        for (int t = 0; t < graphs.size(); t++) {
+            GraphLayout exclusive = graphs.get(t);
+            for (int j = 0; j < graphs.size(); j++) {
+                if (j != t) {
+                    exclusive = exclusive.subtract(graphs.get(j));
+                }
+            }
+            actual += exclusive.totalSize();
         }
         if (planAfterCaching) {
             System.out.printf("MEMACC %s | ledger (not checked) estimated=%d actual=%d ratio=%.3f%n", label,
@@ -273,6 +299,19 @@ public class IcebergCacheMemoryAccuracyTest extends TableTestBase {
             check(label, "ledger", ledger(tables), actual, HIGH_TABLE);
         }
         check(label, "estimateSize()", catalog.estimateSize(), actual, HIGH_TABLE);
+    }
+
+    // Keep one snapshot per append, but publish the history once. This shortens the metadata file log
+    // without reducing the snapshot count or loading manifests on the table we later cache.
+    private static void appendSnapshotHistory(Table created, int snapshots, Random r) {
+        PartitionSpec spec = created.spec();
+        Transaction tx = created.newTransaction();
+        for (int s = 0; s < snapshots; s++) {
+            tx.newAppend().appendFile(DataFiles.builder(spec).withPath(path(r, "data"))
+                    .withFormat(FileFormat.PARQUET).withFileSizeInBytes(1000).withRecordCount(10)
+                    .withPartition(day(spec, 20000 + s % 30)).build()).commit();
+        }
+        tx.commitTransaction();
     }
 
     // What planning leaves in the table: the current snapshot caches its manifest list.

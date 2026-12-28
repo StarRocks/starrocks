@@ -1,0 +1,91 @@
+-- name: test_agg_state_implicit_cast
+DROP DATABASE IF EXISTS test_agg_state_implicit_cast_${uuid0};
+-- result:
+-- !result
+CREATE DATABASE test_agg_state_implicit_cast_${uuid0};
+-- result:
+-- !result
+USE test_agg_state_implicit_cast_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t1 (
+    k INT,
+    g INT,
+    c CHAR(8),
+    v VARCHAR(8),
+    i INT,
+    d DECIMAL(10, 2)
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 VALUES
+    (1, 1, 'b', '1', 1, 1.50),
+    (2, 1, 'a', '2', 0, 2.50),
+    (3, 2, 'c', '3', 0, 3.00),
+    (4, 2, NULL, NULL, NULL, NULL);
+-- result:
+-- !result
+SELECT g, min_merge(min_state(c)), max_merge(max_state(c)) FROM t1 GROUP BY g ORDER BY g;
+-- result:
+1	a	b
+2	c	c
+-- !result
+function: assert_query_error_contains("SELECT sum_state(v) FROM t1", "fails to get the nested agg func")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("SELECT bool_or_state(i) FROM t1", "fails to get the nested agg func")
+-- result:
+None
+-- !result
+SELECT g,
+       min_state_merge(min_combine(c)),
+       max_state_merge(max_combine(c)),
+       bitmap_to_string(bitmap_agg_state_merge(bitmap_agg_combine(v))),
+       bool_or_state_merge(bool_or_combine(i)),
+       sum_state_merge(sum_combine(v)) = sum(v),
+       avg_state_merge(avg_combine(v)) = avg(v),
+       variance_state_merge(variance_combine(d)) = variance(d)
+FROM t1 GROUP BY g ORDER BY g;
+-- result:
+1	a	b	1,2	1	1	1	1
+2	c	c	3	0	1	1	1
+-- !result
+SELECT min_state_merge(min_state_union(a.mn, b.mn)), max_state_merge(max_state_union(a.mx, b.mx))
+FROM (SELECT min_combine(c) AS mn, max_combine(c) AS mx FROM t1 WHERE g = 1) a,
+     (SELECT min_combine(c) AS mn, max_combine(c) AS mx FROM t1 WHERE g = 2) b;
+-- result:
+a	c
+-- !result
+WITH s AS (SELECT CAST(d AS DECIMAL(38, 18)) AS x, CAST(d AS DECIMAL(76, 36)) AS y FROM t1)
+SELECT sum_merge(sum_state(x)) = sum(x), sum_state_merge(sum_combine(x)) = sum(x),
+       avg_merge(avg_state(x)) = avg(x), avg_state_merge(avg_combine(x)) = avg(x),
+       sum_merge(sum_state(y)) = sum(y), sum_state_merge(sum_combine(y)) = sum(y)
+FROM s;
+-- result:
+1	1	1	1	1	1
+-- !result
+CREATE TABLE t2 (raw BIGINT, b VARCHAR(64), s BIGINT)
+DUPLICATE KEY(raw) DISTRIBUTED BY HASH(raw) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "columns: src,raw=src,b=bin(src),s=sum_state(src)" -d '9007199254740993' ${url}/api/test_agg_state_implicit_cast_${uuid0}/t2/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+SELECT raw, b, s FROM t2;
+-- result:
+9007199254740993	100000000000000000000000000000000000000000000000000001	9007199254740993
+-- !result
+CLEANUP {
+DROP DATABASE IF EXISTS test_agg_state_implicit_cast_${uuid0} FORCE;
+} END CLEANUP

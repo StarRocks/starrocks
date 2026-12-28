@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "base/testutil/assert.h"
 #include "base/testutil/parallel_test.h"
 #include "column/array_column.h"
 #include "column/column_helper.h"
@@ -390,6 +391,110 @@ GROUP_SLOW_TEST_F(MultiUnnestSlowTest, offsets_across_int32_boundary) {
         EXPECT_FALSE(result_columns[1]->is_null(i)) << "row " << i;
         EXPECT_EQ(static_cast<int8_t>(20 + i), small_values[i]) << "row " << i;
     }
+}
+
+// ClickHouse-style ARRAY JOIN zips its arrays like UNNEST(a, b, ...), but requires every row to have
+// arrays of one length instead of padding the shorter ones. A NULL array counts as an empty one.
+TEST(MultiUnnestTest, array_join_mode_expands_equal_length_arrays) {
+    const std::vector<ArrayRows> args = {
+            ArrayRows{arr({1, 2, 3}), arr({}), kNullArray, arr({7}), kNullArray},
+            ArrayRows{arr({10, 11, 12}), arr({}), arr({}), arr({17}), kNullArray},
+    };
+    Columns columns;
+    for (const auto& arg : args) {
+        columns.emplace_back(make_nullable_array_column(arg));
+    }
+
+    MultiUnnest fn;
+    for (bool is_left_join : {false, true}) {
+        // With equal lengths there is no padding, so the expansion is exactly the UNNEST one.
+        const auto expected = expected_expansion(args, is_left_join);
+        for (int chunk_size : {1, 2, 64}) {
+            RuntimeState runtime_state{TQueryGlobals()};
+            runtime_state.set_chunk_size(chunk_size);
+
+            MultiUnnest::UnnestState state;
+            state.set_is_left_join(is_left_join);
+            state.set_is_array_join_mode(true);
+            state.set_params(columns);
+
+            const auto result = table_function_test::drive(fn, &runtime_state, &state);
+            ASSERT_OK(state.status());
+            EXPECT_EQ(expected, result.rows) << "chunk_size=" << chunk_size << " left_join=" << is_left_join;
+        }
+    }
+}
+
+TEST(MultiUnnestTest, array_join_mode_rejects_arrays_of_different_lengths) {
+    // Row 0 matches; row 1 is a NULL array against a non-empty one; row 2 differs in length. The first
+    // mismatch has to fail the query wherever it falls relative to the batch boundaries.
+    const std::vector<ArrayRows> args = {
+            ArrayRows{arr({1, 2}), kNullArray, arr({5, 6, 7})},
+            ArrayRows{arr({3, 4}), arr({8}), arr({9, 10})},
+    };
+    Columns columns;
+    for (const auto& arg : args) {
+        columns.emplace_back(make_nullable_array_column(arg));
+    }
+
+    MultiUnnest fn;
+    for (bool is_left_join : {false, true}) {
+        for (int chunk_size : {1, 64}) {
+            RuntimeState runtime_state{TQueryGlobals()};
+            runtime_state.set_chunk_size(chunk_size);
+
+            MultiUnnest::UnnestState state;
+            state.set_is_left_join(is_left_join);
+            state.set_is_array_join_mode(true);
+            state.set_params(columns);
+
+            size_t calls = 0;
+            while (state.status().ok() && state.processed_rows() < state.input_rows() && calls < 16) {
+                fn.process(&runtime_state, &state);
+                calls++;
+            }
+            ASSERT_TRUE(state.status().is_invalid_argument())
+                    << state.status() << " chunk_size=" << chunk_size << " left_join=" << is_left_join;
+            EXPECT_EQ("Sizes of ARRAY-JOIN-ed arrays do not match.", state.status().message());
+            // Row 0 is expanded before the mismatch on row 1 is seen.
+            EXPECT_EQ(1u, state.processed_rows()) << "chunk_size=" << chunk_size << " left_join=" << is_left_join;
+        }
+    }
+
+    // Without ARRAY JOIN the same arrays are zipped and padded as usual.
+    RuntimeState runtime_state{TQueryGlobals()};
+    MultiUnnest::UnnestState state;
+    state.set_params(columns);
+    const auto result = table_function_test::drive(fn, &runtime_state, &state);
+    ASSERT_OK(state.status());
+    EXPECT_EQ(expected_expansion(args, false), result.rows);
+}
+
+TEST(MultiUnnestTest, array_join_mode_is_read_from_thrift) {
+    MultiUnnest fn;
+    for (bool is_array_join : {false, true}) {
+        TFunction tfn;
+        TTableFunction table_fn;
+        table_fn.__set_is_left_join(true);
+        table_fn.__set_is_array_join(is_array_join);
+        tfn.__set_table_fn(table_fn);
+
+        TableFunctionState* state = nullptr;
+        ASSERT_OK(fn.init(tfn, &state));
+        EXPECT_TRUE(state->get_is_left_join());
+        EXPECT_EQ(is_array_join, state->get_is_array_join_mode());
+        RuntimeState runtime_state{TQueryGlobals()};
+        ASSERT_OK(fn.close(&runtime_state, state));
+    }
+
+    // A plan from an FE that predates the field leaves it unset: plain UNNEST.
+    TFunction tfn;
+    tfn.__set_table_fn(TTableFunction());
+    TableFunctionState* state = nullptr;
+    ASSERT_OK(fn.init(tfn, &state));
+    EXPECT_FALSE(state->get_is_array_join_mode());
+    RuntimeState runtime_state{TQueryGlobals()};
+    ASSERT_OK(fn.close(&runtime_state, state));
 }
 
 } // namespace starrocks

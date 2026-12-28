@@ -86,6 +86,53 @@ TEST(OrcMappingTest, IcebergFieldIdMapping) {
     EXPECT_FALSE(OrcMappingFactory::iceberg_column_names(*no_ids, schema).has_value());
 }
 
+// An ORC file without field ids (migrated from Hive, or added by add_files) is matched by name. A column renamed after
+// the file was written is stored under an older name that the table's name mapping keeps: it reads from there.
+TEST(OrcMappingTest, IcebergMappedNamesWithoutFieldIds) {
+    std::unique_ptr<orc::Type> root =
+            orc::Type::buildTypeFromString("struct<id:int,c1:string,c3:int,s:struct<a:int>,A:int>");
+    auto with_mapped = [](int32_t id, const std::string& name, std::vector<std::string> mapped) {
+        TIcebergSchemaField field = make_iceberg_field(id, name);
+        field.__set_mapped_names(std::move(mapped));
+        return field;
+    };
+    TIcebergSchema schema;
+    // c1 renamed twice; c3 renamed and its old name taken by a new column; s renamed; `A` (not `a`) renamed to x
+    schema.__set_fields({make_iceberg_field(1, "id"), with_mapped(2, "c1_b", {"c1", "c1_a"}),
+                         with_mapped(3, "c3_old", {"c3"}), make_iceberg_field(6, "c3"), with_mapped(4, "s2", {"s"}),
+                         with_mapped(5, "x", {"A"})});
+
+    auto names = OrcMappingFactory::iceberg_mapped_column_names(*root, schema, false);
+    ASSERT_TRUE(names.has_value());
+    EXPECT_EQ((std::vector<std::string>{"id", "c1_b", "c3", "s2", "x"}), *names);
+
+    // the struct is still mapped, its subfields by name
+    TypeDescriptor struct_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
+    struct_type.children.push_back(TYPE_INT_DESC);
+    struct_type.field_names.emplace_back("a");
+    SlotDescriptor c1_b(0, "c1_b", TYPE_VARCHAR_DESC);
+    SlotDescriptor c3_old(1, "c3_old", TYPE_INT_DESC);
+    SlotDescriptor c3(2, "c3", TYPE_INT_DESC);
+    SlotDescriptor s2(3, "s2", struct_type);
+    std::vector<SlotDescriptor*> slots{&c1_b, &c3_old, &c3, &s2};
+    OrcMappingOptions options{"test.orc", false, true};
+    auto mapping = OrcMappingFactory::build_mapping(slots, *root, false, &*names, options);
+    ASSERT_OK(mapping.status());
+    EXPECT_EQ(root->getSubtype(1), (*mapping)->get_orc_type_child_mapping(0).orc_type);
+    EXPECT_FALSE((*mapping)->contains(1));
+    EXPECT_EQ(root->getSubtype(2), (*mapping)->get_orc_type_child_mapping(2).orc_type);
+    EXPECT_EQ(root->getSubtype(3)->getSubtype(0),
+              (*mapping)->get_orc_type_child_mapping(3).orc_mapping->get_orc_type_child_mapping(0).orc_type);
+
+    // the file has the column under its current name: nothing to rename
+    std::unique_ptr<orc::Type> current = orc::Type::buildTypeFromString("struct<c1_b:string,c1:string>");
+    EXPECT_FALSE(OrcMappingFactory::iceberg_mapped_column_names(*current, schema, false).has_value());
+    // no name mapping
+    TIcebergSchema plain;
+    plain.__set_fields({make_iceberg_field(2, "c1_b")});
+    EXPECT_FALSE(OrcMappingFactory::iceberg_mapped_column_names(*root, plain, false).has_value());
+}
+
 // A struct subfield added to an Iceberg table after the file was written is missing from the file: it maps to no
 // ORC type and carries its initial-default, instead of failing the scan.
 TEST(OrcMappingTest, IcebergMissingStructSubfield) {

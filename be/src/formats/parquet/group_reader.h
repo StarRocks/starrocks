@@ -153,6 +153,9 @@ private:
     bool _try_to_use_dict_filter(const GroupReaderParam::Column& column, ExprContext* ctx,
                                  std::vector<std::string>& sub_field_path, bool is_decode_needed);
     Status _prepare_column_readers() const;
+    // Global late materialization lookup: shrink _range to exactly the requested rows, reading at most the _row_id
+    // column, before the pages of the other columns are planned.
+    Status _locate_lookup_rows();
 
     // ── get_next() pipeline phases ───────────────────────────────────────────
 

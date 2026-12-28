@@ -533,6 +533,7 @@ StatusOr<ChunkPtr> IcebergV3LookUpTask::_get_data_from_storage(
         auto data_source = std::make_shared<connector::HiveDataSource>(provider.get(), scan_range);
         data_source->set_runtime_profile(_ctx->profile);
         data_source->set_predicates(conjunct_ctxs);
+        data_source->set_lookup_row_id_ranges(row_id_range.get());
 
         RETURN_IF_ERROR(data_source->open(state));
         do {

@@ -18,9 +18,11 @@
 #include <thrift/protocol/TBinaryProtocol.h>
 #include <thrift/server/TSimpleServer.h>
 #include <thrift/transport/TServerSocket.h>
-#include <unistd.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 #include "base/network/network_util.h"
@@ -40,8 +42,12 @@ public:
     void init();
 
     ~MockedFrontendService() {
-        _server->stop();
-        _thr->join();
+        if (_listening) {
+            _server->stop();
+        }
+        if (_thr) {
+            _thr->join();
+        }
     }
 
     int get_port() const { return _port; }
@@ -51,6 +57,7 @@ private:
     std::shared_ptr<FrontendServiceProcessor> _processer;
     std::unique_ptr<apache::thrift::server::TSimpleServer> _server;
     std::shared_ptr<apache::thrift::transport::TServerSocket> _server_transport;
+    bool _listening = false;
     int _port = 0;
 };
 
@@ -67,28 +74,65 @@ void MockedFrontendService::init() {
     auto transportFactory = std::make_shared<TBufferedTransportFactory>();
     auto protocolFactory = std::make_shared<TBinaryProtocolFactory>();
     _server = std::make_unique<TSimpleServer>(_processer, _server_transport, transportFactory, protocolFactory);
-    _thr = std::make_unique<std::thread>([this]() { _server->serve(); });
-    // thrift server don't provide a start function
-    // wait server ready and get the actual port that was assigned
-    // The port is assigned when the server starts listening
-    for (int i = 0; i < 30; ++i) {
-        _port = _server_transport->getPort();
-        if (_port > 0) {
-            break;
+
+    // TServerFramework calls preServe after listen, before the first accept.
+    struct Startup final : TServerEventHandler {
+        void preServe() override {
+            std::lock_guard lock(mutex);
+            if (state == CANCELLED) {
+                // A late startup must not enter accept after the fixture has timed out.
+                throw apache::thrift::TException("Mock Thrift server startup cancelled");
+            }
+            state = LISTENING;
+            changed.notify_one();
         }
-        usleep(100000); // sleep 100ms
+
+        std::mutex mutex;
+        std::condition_variable changed;
+        enum { STARTING, LISTENING, FAILED, CANCELLED } state = STARTING;
+    };
+    auto startup = std::make_shared<Startup>();
+    _server->setServerEventHandler(startup);
+    _thr = std::make_unique<std::thread>([this, startup] {
+        try {
+            _server->serve();
+        } catch (const apache::thrift::TException& e) {
+            std::lock_guard lock(startup->mutex);
+            if (startup->state == Startup::STARTING) {
+                startup->state = Startup::FAILED;
+                startup->changed.notify_one();
+            }
+            ADD_FAILURE() << e.what();
+        }
+    });
+
+    std::unique_lock lock(startup->mutex);
+    if (!startup->changed.wait_for(lock, std::chrono::seconds(4),
+                                   [&] { return startup->state != Startup::STARTING; })) {
+        startup->state = Startup::CANCELLED;
+        FAIL() << "Timed out waiting for the mock Thrift server to listen";
     }
-    // Additional wait to ensure server is fully ready
-    sleep(1);
+    ASSERT_EQ(Startup::LISTENING, startup->state);
+    _listening = true;
+    _port = _server_transport->getPort();
+    ASSERT_GT(_port, 0);
 }
 
 class ThriftClientTest : public testing::Test {
 protected:
     static void SetUpTestSuite() {
         _service = std::make_unique<MockedFrontendService>();
-        _service->init();
+        ASSERT_NO_FATAL_FAILURE(_service->init());
         _other_service = std::make_unique<MockedFrontendService>();
-        _other_service->init();
+        ASSERT_NO_FATAL_FAILURE(_other_service->init());
+    }
+
+    // Even on GTest versions that still run tests after suite setup fails, never use an unready service.
+    void SetUp() override {
+        ASSERT_NE(nullptr, _service);
+        ASSERT_GT(_service->get_port(), 0);
+        ASSERT_NE(nullptr, _other_service);
+        ASSERT_GT(_other_service->get_port(), 0);
     }
 
     static void TearDownTestSuite() {

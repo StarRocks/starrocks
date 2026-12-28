@@ -29,6 +29,7 @@ import com.starrocks.sql.analyzer.SelectAnalyzer;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.expression.CaseExpr;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.IsNullPredicate;
@@ -111,6 +112,11 @@ public class MVUtils {
             Expr definedExpr = mvColumn.getDefineExpr();
             if (definedExpr == null) {
                 continue;
+            }
+            // The rewrite of simple views maps a column to the scan column its source column is named by, and a
+            // struct field has no scan column of its own.
+            if (ExprUtils.collectAllSlotRefs(definedExpr).stream().anyMatch(ExprUtils::isStructFieldAccess)) {
+                return true;
             }
 
             if (mvColumn.isAggregated()) {

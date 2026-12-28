@@ -114,6 +114,15 @@ public:
         return NullableColumn::create(std::move(*_column).mutate(), std::move(*_null_column).mutate());
     }
 
+    // Same result as build_nullable_column(), without its copy: mutate() clones both columns while
+    // enable_cow_optimization is off (the default), although the builder is their only owner. This hands them over
+    // instead, and leaves the builder empty; do not use it afterwards.
+    // Only the columns themselves are handed over: their subcolumns still go through mutate(), so a VARIANT column's
+    // subcolumns are copied as before. A JSON column built here has none, since it only gets flat columns on reads.
+    MutableColumnPtr release_nullable_column() && {
+        return NullableColumn::create(_release<DataColumn>(_column), _release<NullColumn>(_null_column));
+    }
+
     void reserve(size_t size) {
         _column->reserve(size);
         _null_column->reserve(size);
@@ -129,6 +138,13 @@ public:
     void set_has_null(bool v) { _has_null = v; }
 
 protected:
+    // Column::mutate(Ptr) reuses the column when this was its last reference, whatever enable_cow_optimization says.
+    template <typename T>
+    static MutableColumnPtr _release(typename T::WrappedPtr& column) {
+        typename T::Ptr owned = std::move(static_cast<typename T::Ptr&>(column));
+        return Column::mutate(std::move(owned));
+    }
+
     typename DataColumn::WrappedPtr _column;
     NullColumn::WrappedPtr _null_column;
     bool _has_null;

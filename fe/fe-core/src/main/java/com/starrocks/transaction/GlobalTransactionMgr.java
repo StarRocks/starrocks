@@ -1221,8 +1221,30 @@ public class GlobalTransactionMgr implements MemoryTrackable {
     public void removeExpiredTxns() {
         long currentMillis = System.currentTimeMillis();
         for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
-            dbTransactionMgr.removeExpiredTxns(currentMillis);
+            try {
+                dbTransactionMgr.removeExpiredTxns(currentMillis);
+            } catch (Exception e) {
+                // Each database is cleaned on its own: one that fails must not leave the databases after it
+                // uncleaned, in this round and in every later one that fails at the same database.
+                LOG.warn("failed to remove expired transactions of db {}", dbTransactionMgr.getDbId(), e);
+                // The checkpoint worker runs this on a throwaway copy of the state, which is not reported.
+                if (!GlobalStateMgr.isCheckpointThread() && MetricRepo.hasInit) {
+                    MetricRepo.COUNTER_TXN_CLEANUP_FAILED.increase(1L);
+                }
+            }
         }
+    }
+
+    /**
+     * @return the number of final status transactions all databases still retain, which is what
+     * {@link #removeExpiredTxns()} has left to clean. Does not take any transaction lock.
+     */
+    public long getFinalStatusTxnNum() {
+        long num = 0;
+        for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
+            num += dbTransactionMgr.getFinalStatusTxnNum();
+        }
+        return num;
     }
 
     /**

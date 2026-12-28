@@ -77,7 +77,10 @@ import com.starrocks.load.routineload.KafkaProgress;
 import com.starrocks.load.routineload.KafkaRoutineLoadJob;
 import com.starrocks.load.routineload.KafkaTaskInfo;
 import com.starrocks.load.routineload.RLTaskTxnCommitAttachment;
+import com.starrocks.metric.Metric;
+import com.starrocks.metric.MetricLabel;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.metric.PrometheusMetricVisitor;
 import com.starrocks.persist.EditLog;
 import com.starrocks.persist.WALApplier;
 import com.starrocks.persist.gson.GsonUtils;
@@ -1114,6 +1117,176 @@ public class DatabaseTransactionMgrTest {
         assertEquals(0, masterDbTransMgr.getFinishedTxnNums());
         assertEquals(7, masterDbTransMgr.getTransactionNum());
         assertNull(masterDbTransMgr.unprotectedGetTxnIdsByLabel(GlobalStateMgrTestUtil.testTxnLable1));
+    }
+
+    // Makes the cleanup of one finished transaction fail at its first step, so that the transaction is left as it was.
+    private static void failCleanupOf(DatabaseTransactionMgr dbTransMgr, long txnId) {
+        Map<Long, TransactionState> finished = Deencapsulation.getField(dbTransMgr, "idToFinalStatusTransactionState");
+        Map<Long, TransactionState> failing = new HashMap<Long, TransactionState>(finished) {
+            @Override
+            public TransactionState remove(Object key) {
+                if (Long.valueOf(txnId).equals(key)) {
+                    throw new IllegalStateException("injected cleanup failure");
+                }
+                return super.remove(key);
+            }
+        };
+        Deencapsulation.setField(dbTransMgr, "idToFinalStatusTransactionState", failing);
+    }
+
+    private static Metric<?> txnCleanupMetric(String name) {
+        for (Metric<?> metric : MetricRepo.getMetricsByName(name)) {
+            for (MetricLabel label : metric.getLabels()) {
+                if (label.getKey().equals("module") && label.getValue().equals("txn")) {
+                    return metric;
+                }
+            }
+        }
+        return null;
+    }
+
+    // The label mapping of a finished transaction is already gone, which is what a transaction that was queued
+    // twice looks like the second time it is cleaned. The round must finish and must not report a failure.
+    @Test
+    public void testRemoveExpiredTxnsToleratesReleasedLabel() throws AnalysisException {
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        long txnId1 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable1);
+        Map<String, Object> labelToTxnIds = Deencapsulation.getField(masterDbTransMgr, "labelToTxnIds");
+        assertNotNull(labelToTxnIds.remove(GlobalStateMgrTestUtil.testTxnLable1));
+        long failedBefore = MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue();
+
+        Config.label_keep_max_second = -1;
+        masterDbTransMgr.removeExpiredTxns(System.currentTimeMillis());
+
+        assertEquals(0, masterDbTransMgr.getFinishedTxnNums());
+        assertNull(masterDbTransMgr.getTransactionState(txnId1));
+        assertEquals(failedBefore, MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue().longValue());
+    }
+
+    // One finished transaction cannot be cleaned. The ones behind it are still cleaned in the same round, the
+    // failure is counted, and the transaction that failed is left as it was so that it can still be queried.
+    @Test
+    public void testRemoveExpiredTxnsGoesOnAfterOneTransactionFails() throws StarRocksException {
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        long txnId1 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable1);
+        long txnId2 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable2);
+        long txnId3 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable3);
+        masterDbTransMgr.abortTransaction(txnId2, "aborted for cleanup test", null);
+        masterDbTransMgr.abortTransaction(txnId3, "aborted for cleanup test", null);
+        assertEquals(3, masterDbTransMgr.getFinishedTxnNums());
+
+        // txnId1 finished first, so it is cleaned first and the other two are behind it.
+        failCleanupOf(masterDbTransMgr, txnId1);
+        long failedBefore = MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue();
+
+        Config.label_keep_max_second = -1;
+        masterDbTransMgr.removeExpiredTxns(System.currentTimeMillis());
+
+        assertEquals(0, masterDbTransMgr.getFinishedTxnNums());
+        assertNull(masterDbTransMgr.getTransactionState(txnId2));
+        assertNull(masterDbTransMgr.getTransactionState(txnId3));
+        assertEquals(failedBefore + 1, MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue().longValue());
+
+        assertEquals(TransactionStatus.VISIBLE, masterDbTransMgr.getTransactionState(txnId1).getTransactionStatus());
+        assertNotNull(masterDbTransMgr.unprotectedGetTxnIdsByLabel(GlobalStateMgrTestUtil.testTxnLable1));
+        // It has left the deque but is still held in memory, so historical_object_num goes on counting it.
+        assertEquals(1, masterDbTransMgr.getFinalStatusTxnNum());
+    }
+
+    // A transaction that fails to be cleaned has left the deque all the same, so it uses up its share of the
+    // count-based quota. Otherwise every failure would evict one more transaction that has not expired.
+    @Test
+    public void testFailedTransactionCountsAgainstEvictionQuota() throws StarRocksException {
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        long txnId1 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable1);
+        long txnId2 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable2);
+        long txnId3 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable3);
+        long txnId4 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable4);
+        masterDbTransMgr.abortTransaction(txnId2, "aborted for cleanup test", null);
+        masterDbTransMgr.abortTransaction(txnId3, "aborted for cleanup test", null);
+        masterDbTransMgr.abortTransaction(txnId4, "aborted for cleanup test", null);
+        assertEquals(4, masterDbTransMgr.getFinishedTxnNums());
+        failCleanupOf(masterDbTransMgr, txnId1);
+
+        // None of them is old enough, and the count allows for two fewer than there are.
+        Config.label_keep_max_second = 3600;
+        int originalKeepMaxNum = Config.label_keep_max_num;
+        Config.label_keep_max_num = masterDbTransMgr.getTransactionNum() - 2;
+        try {
+            masterDbTransMgr.removeExpiredTxns(System.currentTimeMillis());
+        } finally {
+            Config.label_keep_max_num = originalKeepMaxNum;
+        }
+
+        // Exactly two left the deque: the one that failed and the one behind it.
+        assertEquals(2, masterDbTransMgr.getFinishedTxnNums());
+        assertNull(masterDbTransMgr.getTransactionState(txnId2));
+        assertNotNull(masterDbTransMgr.getTransactionState(txnId3));
+        assertNotNull(masterDbTransMgr.getTransactionState(txnId4));
+        // The one that failed can still be queried.
+        assertNotNull(masterDbTransMgr.getTransactionState(txnId1));
+    }
+
+    // The checkpoint worker cleans a throwaway copy of the state. A failure there is not reported.
+    @Test
+    public void testCleanupFailureOnCheckpointThreadIsNotCounted() throws AnalysisException {
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        failCleanupOf(masterDbTransMgr, lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable1));
+        long failedBefore = MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue();
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public static boolean isCheckpointThread() {
+                return true;
+            }
+        };
+        Config.label_keep_max_second = -1;
+        masterDbTransMgr.removeExpiredTxns(System.currentTimeMillis());
+
+        assertEquals(0, masterDbTransMgr.getFinishedTxnNums());
+        assertEquals(failedBefore, MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue().longValue());
+    }
+
+    // historical_object_num reports the finished transactions kept in memory, whichever way they come and go.
+    @Test
+    public void testHistoricalObjectNumFollowsFinishedTransactions() throws StarRocksException {
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        long txnId1 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable1);
+        long txnId2 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable2);
+        long txnId3 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable3);
+        assertEquals(1, masterDbTransMgr.getFinalStatusTxnNum());
+        masterDbTransMgr.abortTransaction(txnId2, "aborted for cleanup test", null);
+        masterDbTransMgr.abortTransaction(txnId3, "aborted for cleanup test", null);
+        assertEquals(3, masterDbTransMgr.getFinalStatusTxnNum());
+
+        Metric<?> historicalNum = txnCleanupMetric("historical_object_num");
+        Metric<?> failed = txnCleanupMetric("cleanup_failed_total");
+        assertNotNull(historicalNum);
+        assertNotNull(failed);
+        long retained = masterTransMgr.getFinalStatusTxnNum();
+        assertTrue(retained >= 3, "retained " + retained);
+        assertEquals(retained, ((Long) historicalNum.getValue()).longValue());
+
+        PrometheusMetricVisitor visitor = new PrometheusMetricVisitor("starrocks_fe");
+        visitor.visit(historicalNum);
+        visitor.visit(failed);
+        String output = visitor.build();
+        assertTrue(output.contains("starrocks_fe_historical_object_num{module=\"txn\"} " + retained + "\n"), output);
+        assertTrue(output.contains("starrocks_fe_cleanup_failed_total{module=\"txn\"} "), output);
+
+        // deleteTransaction() takes the oldest finished transaction out of the deque.
+        masterDbTransMgr.deleteTransaction(masterDbTransMgr.getTransactionState(txnId1));
+        assertEquals(2, masterDbTransMgr.getFinalStatusTxnNum());
+
+        Config.label_keep_max_second = -1;
+        masterDbTransMgr.removeExpiredTxns(System.currentTimeMillis());
+        assertEquals(0, masterDbTransMgr.getFinalStatusTxnNum());
+        assertEquals(retained - 3, ((Long) historicalNum.getValue()).longValue());
     }
 
     @Test

@@ -47,6 +47,7 @@ import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.CreateSyncMVStmt;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.MVColumnItem;
+import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.JsonType;
 import com.starrocks.type.VarcharType;
@@ -56,6 +57,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Set;
 
 public class MaterializedViewHandlerTest {
     @Test
@@ -197,8 +199,9 @@ public class MaterializedViewHandlerTest {
                                          @Injectable OlapTable olapTable, @Injectable Database db) {
         final String mvName = "mv1";
         final String mvColumName = "mv_sum_k1";
+        Column baseColumn = new Column("k1", IntegerType.BIGINT, false, AggregateType.SUM, "", "");
         MVColumnItem mvColumnItem = new MVColumnItem(mvColumName, IntegerType.BIGINT,
-                AggregateType.SUM, null, false, null, true, Sets.newHashSet());
+                AggregateType.SUM, null, false, null, true, Set.of("k1"));
         mvColumnItem.setIsKey(true);
         mvColumnItem.setAggregationType(null, false);
         new Expectations() {
@@ -213,6 +216,10 @@ public class MaterializedViewHandlerTest {
                 result = KeysType.AGG_KEYS;
                 olapTable.getKeysType();
                 result = KeysType.AGG_KEYS;
+                olapTable.getBaseColumn(mvColumName);
+                result = null;
+                olapTable.getColumn("k1");
+                result = baseColumn;
             }
         };
         MaterializedViewHandler materializedViewHandler = new MaterializedViewHandler();
@@ -221,7 +228,7 @@ public class MaterializedViewHandlerTest {
                     createMaterializedViewStmt, db, olapTable);
             Assertions.fail();
         } catch (Exception e) {
-            System.out.print(e.getMessage());
+            Assertions.assertTrue(e.getMessage().contains("must be same as the aggregate type"), e.getMessage());
         }
     }
 
@@ -254,7 +261,7 @@ public class MaterializedViewHandlerTest {
         final String columnName1 = "k1";
         Column baseColumn1 = new Column(columnName1, VarcharType.VARCHAR, false, AggregateType.NONE, "", "");
         MVColumnItem mvColumnItem = new MVColumnItem(columnName1, VarcharType.VARCHAR, AggregateType.NONE, null,
-                false, null, true, Sets.newHashSet());
+                false, new SlotRef(null, columnName1), true, Sets.newHashSet());
 
         mvColumnItem.setIsKey(true);
         mvColumnItem.setAggregationType(null, false);
@@ -360,8 +367,9 @@ public class MaterializedViewHandlerTest {
                                            @Injectable OlapTable olapTable, @Injectable Database db) {
         final String mvName = "mv1";
         final String columnName1 = "k1";
-        MVColumnItem mvColumnItem = new MVColumnItem(columnName1, IntegerType.BIGINT, null, null,
-                false, null, true, Sets.newHashSet());
+        final String mvColumnName = "mv_sum_k1";
+        MVColumnItem mvColumnItem = new MVColumnItem(mvColumnName, IntegerType.BIGINT, null, null,
+                false, new SlotRef(null, columnName1), true, Set.of(columnName1));
         mvColumnItem.setIsKey(false);
         mvColumnItem.setAggregationType(AggregateType.SUM, false);
         List<String> partitionColumnNames = Lists.newArrayList();
@@ -378,6 +386,8 @@ public class MaterializedViewHandlerTest {
                 result = KeysType.DUP_KEYS;
                 olapTable.getPartitionColumnNames();
                 result = partitionColumnNames;
+                olapTable.getBaseColumn(mvColumnName);
+                result = null;
             }
         };
         MaterializedViewHandler materializedViewHandler = new MaterializedViewHandler();
@@ -386,7 +396,7 @@ public class MaterializedViewHandlerTest {
                     createMaterializedViewStmt, db, olapTable);
             Assertions.fail();
         } catch (Exception e) {
-            System.out.print(e.getMessage());
+            Assertions.assertTrue(e.getMessage().contains("must be key column in mv"), e.getMessage());
         }
     }
 

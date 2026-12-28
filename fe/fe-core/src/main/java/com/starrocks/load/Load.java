@@ -49,6 +49,7 @@ import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.Index;
+import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
@@ -68,9 +69,11 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.AnalyzeState;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
+import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
 import com.starrocks.sql.analyzer.Field;
 import com.starrocks.sql.analyzer.IndexAnalyzer;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
 import com.starrocks.sql.analyzer.ResolvedAIFunctionDetector;
@@ -99,6 +102,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.thrift.TBrokerScanRangeParams;
 import com.starrocks.thrift.TFileFormatType;
@@ -117,8 +121,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static com.starrocks.catalog.DefaultExpr.isValidDefaultFunction;
@@ -264,6 +271,68 @@ public class Load {
         connectContext.setCurrentUserIdentity(UserIdentity.ROOT);
         connectContext.setCurrentRoleIds(Sets.newHashSet(PrivilegeBuiltinConstants.ROOT_ROLE_ID));
         return connectContext;
+    }
+
+    /**
+     * READ-lock the tables planning a load into {@code table} reads; see {@link PlannerMetaLocker#forLoad}.
+     *
+     * @param timeoutMs bound on the wait for all the locks together, or negative for none
+     * @return the locker holding the locks, which the caller unlocks, or null when the wait timed out
+     */
+    public static PlannerMetaLocker lockTablesToPlan(Database db, OlapTable table, List<ImportColumnDesc> columnDescs,
+                                                     Expr whereExpr, long timeoutMs) throws StarRocksException {
+        List<Expr> exprs = Lists.newArrayList();
+        addExprs(exprs, columnDescs, whereExpr);
+        return lockToPlan(() -> PlannerMetaLocker.forLoad(createLoadConnectContext(db.getFullName()), db, table, exprs),
+                timeoutMs);
+    }
+
+    /**
+     * READ-lock {@code db} as a whole, and the dictionary tables of other databases that planning a Broker Load of
+     * {@code fileGroups} into {@code tables} of {@code db} reads; see
+     * {@link PlannerMetaLocker#forLoadUnderDatabaseLock}.
+     *
+     * @return the locker holding the locks, which the caller unlocks
+     */
+    public static PlannerMetaLocker lockDatabaseToPlan(Database db, List<OlapTable> tables,
+                                                       List<BrokerFileGroup> fileGroups) throws StarRocksException {
+        List<Expr> exprs = Lists.newArrayList();
+        for (BrokerFileGroup fileGroup : fileGroups) {
+            addExprs(exprs, fileGroup.getColumnExprList(), fileGroup.getWhereExpr());
+        }
+        return lockToPlan(() -> PlannerMetaLocker.forLoadUnderDatabaseLock(
+                createLoadConnectContext(db.getFullName()), db, tables, exprs), -1);
+    }
+
+    private static void addExprs(List<Expr> exprs, List<ImportColumnDesc> columnDescs, Expr whereExpr) {
+        if (columnDescs != null) {
+            columnDescs.stream().map(ImportColumnDesc::getExpr).filter(Objects::nonNull).forEach(exprs::add);
+        }
+        if (whereExpr != null) {
+            exprs.add(whereExpr);
+        }
+    }
+
+    private static PlannerMetaLocker lockToPlan(Supplier<PlannerMetaLocker> newLocker, long timeoutMs)
+            throws StarRocksException {
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        for (int attempt = 1; ; attempt++) {
+            PlannerMetaLocker locker = newLocker.get();
+            try {
+                if (timeoutMs < 0) {
+                    locker.lock();
+                } else if (!locker.tryLockUntil(deadlineNs)) {
+                    return null;
+                }
+                return locker;
+            } catch (StarRocksPlannerException e) {
+                // A dictionary table was dropped or recreated before it was locked: resolve the names again rather than
+                // fail the load, which would pause a routine load job.
+                if (attempt == 3) {
+                    throw new StarRocksException(e.getMessage(), e);
+                }
+            }
+        }
     }
 
     public static List<ImportColumnDesc> getMaterializedShadowColumnDesc(Table tbl, String dbName, boolean analyze) {
@@ -1463,6 +1532,8 @@ public class Load {
             exprsByName.put(entry.getKey(), expr);
         }
 
+        // The fixed context of each synchronous materialized view, by index meta id, built once for its columns.
+        Map<Long, ConnectContext> definitionContexts = Maps.newHashMap();
         for (Map.Entry<String, Expr> entry : mvDefineExpr.entrySet()) {
             Expr definition = ExprUtils.rewriteStructFieldSlotRefs(entry.getValue());
             ExprSubstitutionMap smap = new ExprSubstitutionMap();
@@ -1486,7 +1557,13 @@ public class Load {
                 }
             }
             Expr expr = ExprSubstitutionVisitor.rewrite(definition, smap);
-            expr = ExprUtils.analyzeAndCastFold(expr);
+            // Folded in the fixed context of the view that defines the column, as the loading user.
+            MaterializedIndexMeta mvMeta = ((OlapTable) tbl).getIndexMetaOfColumn(entry.getKey());
+            ConnectContext definitionContext = definitionContexts.computeIfAbsent(mvMeta.getIndexMetaId(),
+                    id -> CreateSyncMVStmtAnalyzer.buildDefinitionContext(mvMeta, ConnectContext.get()));
+            try (var guard = definitionContext.bindScope()) {
+                expr = ExprUtils.analyzeAndCastFold(expr);
+            }
 
             rejectAIExpression(expr);
             exprsByName.put(entry.getKey(), expr);

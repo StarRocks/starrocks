@@ -50,23 +50,41 @@ public class ScanFileUtils {
 
     public static class Records {
         @SerializedName(value = "numRecords")
-        public long numRecords;
+        public Long numRecords;
+    }
+
+    // The add-file's explicit numRecords, or null when its stats are missing / carry no numRecords.
+    static Long readExactNumRecords(Row addFileRow) {
+        String stats = addFileRow.getString(ADD_FILE_STATS_ORDINAL);
+        if (stats == null) {
+            return null;
+        }
+        Long numRecords = readNumRecords(stats);
+        if (numRecords != null) {
+            return numRecords;
+        }
+        Records records = GsonUtils.GSON.fromJson(stats, Records.class);
+        return records == null ? null : records.numRecords;
     }
 
     public static long getFileRows(Row file, FileStatus fileStatus, long estimateRowSize) {
-        String stats = file.getString(ADD_FILE_STATS_ORDINAL);
-        if (stats != null) {
-            Long numRecords = readNumRecords(stats);
-            if (numRecords != null) {
-                return numRecords;
-            }
-            Records records = GsonUtils.GSON.fromJson(stats, Records.class);
-            if (records != null) {
-                return records.numRecords;
-            }
+        Long numRecords = readExactNumRecords(file);
+        if (numRecords != null) {
+            return numRecords;
         }
 
         return fileStatus.getSize() / estimateRowSize;
+    }
+
+    // Partition values keyed by the logical partition column name (column mapping stores physical names in the log).
+    static Map<String, String> toLogicalPartitionValues(Row scanFileRow, RowContext context) {
+        Map<String, String> partitionValues = InternalScanFileUtils.getPartitionValues(scanFileRow);
+        Map<String, String> logicalPartitionValues = Maps.newHashMap();
+        for (Map.Entry<String, String> entry : partitionValues.entrySet()) {
+            String logicalName = context.physicalToLogicalPartitionName.get(entry.getKey());
+            logicalPartitionValues.put(logicalName == null ? entry.getKey() : logicalName, entry.getValue());
+        }
+        return logicalPartitionValues;
     }
 
     // Reads only the top-level numRecords of an add-file stats object, stopping as soon as it is found (writers put
@@ -230,23 +248,21 @@ public class ScanFileUtils {
     public static Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> convertFromRowToFileScanTask(
             boolean needStats, Row file, RowContext context, long estimateRowSize, DeletionVectorDescriptor dv) {
         FileStatus fileStatus = getEncodedAddFileStatus(file, context);
-        Map<String, String> partitionValues = InternalScanFileUtils.getPartitionValues(file);
-        // convert physical column name to partition logical column name
-        Map<String, String> logicalPartitionValues = Maps.newHashMap();
-        for (Map.Entry<String, String> entry : partitionValues.entrySet()) {
-            logicalPartitionValues.put(context.physicalToLogicalPartitionName.get(entry.getKey()), entry.getValue());
-        }
+        Map<String, String> logicalPartitionValues = toLogicalPartitionValues(file, context);
 
         Row addFileRow = getAddFileEntry(file);
+        Long exactRecords = ScanFileUtils.readExactNumRecords(addFileRow);
         FileScanTask fileScanTask;
         if (needStats) {
             DeltaLakeAddFileStatsSerDe stats = ScanFileUtils.getColumnStatistics(
                     addFileRow, fileStatus, estimateRowSize);
-            fileScanTask = new FileScanTask(fileStatus, stats.numRecords, logicalPartitionValues, dv);
+            fileScanTask = new FileScanTask(fileStatus, stats.numRecords, logicalPartitionValues, dv,
+                    exactRecords == null);
             return new Pair<>(fileScanTask, stats);
         } else {
-            long records = ScanFileUtils.getFileRows(addFileRow, fileStatus, estimateRowSize);
-            fileScanTask = new FileScanTask(fileStatus, records, logicalPartitionValues, dv);
+            long records = exactRecords != null ? exactRecords
+                    : fileStatus.getSize() / Math.max(1, estimateRowSize);
+            fileScanTask = new FileScanTask(fileStatus, records, logicalPartitionValues, dv, exactRecords == null);
             return new Pair<>(fileScanTask, null);
         }
     }

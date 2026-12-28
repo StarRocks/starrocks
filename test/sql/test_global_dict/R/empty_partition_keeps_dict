@@ -1,0 +1,70 @@
+-- name: test_empty_partition_keeps_dict
+create database db_dict_empty_partition_${uuid0};
+-- result:
+-- !result
+use db_dict_empty_partition_${uuid0};
+-- result:
+-- !result
+CREATE TABLE `dict_empty_partition_${uuid0}` (
+  `c0` bigint DEFAULT NULL,
+  `c1` string DEFAULT NULL
+) ENGINE=OLAP
+DUPLICATE KEY(`c0`)
+COMMENT "OLAP"
+PARTITION BY RANGE(`c0`)
+(
+PARTITION p1 VALUES [("0"), ("1024")),
+PARTITION p2 VALUES [("1024"), ("2048")))
+DISTRIBUTED BY HASH(`c0`) BUCKETS 2
+PROPERTIES (
+"replication_num" = "1",
+"compression" = "LZ4"
+);
+-- result:
+-- !result
+insert into dict_empty_partition_${uuid0} values (1, 'A'), (2, 'B'), (3, 'A');
+-- result:
+-- !result
+[UC]analyze full table dict_empty_partition_${uuid0};
+-- result:
+-- !result
+function: wait_global_dict_ready('c1', 'dict_empty_partition_${uuid0}')
+-- result:
+
+-- !result
+ALTER TABLE dict_empty_partition_${uuid0} ADD PARTITION p3 VALUES [("2048"), ("4096"));
+-- result:
+-- !result
+function: assert_explain_contains('select distinct c1 from dict_empty_partition_${uuid0}', 'Decode')
+-- result:
+None
+-- !result
+select distinct c1 from dict_empty_partition_${uuid0} order by 1;
+-- result:
+A
+B
+-- !result
+insert into dict_empty_partition_${uuid0} values (2048, 'C');
+-- result:
+-- !result
+function: wait_global_dict_ready('c1', 'dict_empty_partition_${uuid0}')
+-- result:
+
+-- !result
+select distinct c1 from dict_empty_partition_${uuid0} order by 1;
+-- result:
+A
+B
+C
+-- !result
+select c1, count(*) from dict_empty_partition_${uuid0} group by c1 order by 1;
+-- result:
+A	2
+B	1
+C	1
+-- !result
+
+CLEANUP {
+drop table if exists default_catalog.db_dict_empty_partition_${uuid0}.dict_empty_partition_${uuid0} force;
+drop database if exists default_catalog.db_dict_empty_partition_${uuid0} force;
+} END CLEANUP

@@ -15,7 +15,9 @@
 package com.starrocks.sql.plan;
 
 import com.google.common.collect.ImmutableSet;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.FeConstants;
+import com.starrocks.server.GlobalStateMgr;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -262,5 +264,60 @@ public class RuntimeFilterTest extends PlanTestBase {
                 + " on v4 = v1) x join [broadcast] t2 on x.v1 <=> t2.v7");
         String probes = String.join("\n", nullSafeFilterProbes(plan));
         assertTrue(probes.contains("probe_expr = (1: v1)") && probes.contains("probe_expr = (4: v4)"), plan);
+    }
+
+    // Probe placements, one line each, of the TopN filter the aggregation builds on `column`; null when it builds none.
+    private static List<String> aggTopNFilterProbes(String verbosePlan, String column) {
+        Matcher build = Pattern.compile("filter_id = (\\d+), build_expr = \\(<slot \\d+> \\d+: " + column + "\\)")
+                .matcher(verbosePlan);
+        if (!build.find()) {
+            return null;
+        }
+        String probe = "filter_id = " + build.group(1) + ", probe_expr = ";
+        return Arrays.stream(verbosePlan.split("\n")).filter(line -> line.contains(probe)).collect(Collectors.toList());
+    }
+
+    private static boolean probesColumn(List<String> probes, String column) {
+        String probe = ".*probe_expr = \\(\\d+: " + column + "\\).*";
+        return probes != null && probes.stream().anyMatch(line -> line.matches(probe));
+    }
+
+    /**
+     * A NULLS FIRST TopN puts the null group of an outer join's null-supplying column ahead of every value, so the TopN
+     * filter the aggregation builds must not be pushed into the join's inputs: on the preserved side it drops the
+     * unmatched rows that make up the null group, on the null-supplying side it turns matched rows into null ones.
+     */
+    @Test
+    public void testNullsFirstTopNRuntimeFilterStaysOffNullSupplyingSideOfOuterJoin() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE topn_rf_o (id BIGINT NOT NULL) DUPLICATE KEY(id) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 4 PROPERTIES('replication_num'='1')");
+        starRocksAssert.withTable("CREATE TABLE topn_rf_i (p1 BIGINT) DUPLICATE KEY(p1) "
+                + "DISTRIBUTED BY HASH(p1) BUCKETS 4 PROPERTIES('replication_num'='1')");
+        for (String name : new String[] {"topn_rf_o", "topn_rf_i"}) {
+            setTableStatistics((OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("test", name),
+                    100000);
+        }
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = true;
+        try {
+            String join = "select p1, count(*) from topn_rf_o left join [broadcast] topn_rf_i on id = p1 group by p1 ";
+            // the filter is built, and reaches the preserved side, when NULLS LAST keeps the null group behind the
+            // values it lets through
+            String plan = getVerboseExplain(join + "order by p1 nulls last limit 3");
+            assertTrue(probesColumn(aggTopNFilterProbes(plan, "p1"), "id"), plan);
+
+            for (String order : new String[] {"p1", "p1 asc nulls first", "p1 desc nulls first"}) {
+                plan = getVerboseExplain(join + "order by " + order + " limit 3");
+                List<String> probes = aggTopNFilterProbes(plan, "p1");
+                assertTrue(probes == null || probes.isEmpty(), plan);
+            }
+
+            // a column of the preserved side is not changed by the join, so its filter is still pushed down
+            plan = getVerboseExplain("select id, count(*) from topn_rf_o left join [broadcast] topn_rf_i on id = p1"
+                    + " group by id order by id limit 3");
+            assertTrue(probesColumn(aggTopNFilterProbes(plan, "id"), "id"), plan);
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+        }
     }
 }

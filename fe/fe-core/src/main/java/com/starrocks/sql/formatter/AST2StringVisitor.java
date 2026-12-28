@@ -25,6 +25,7 @@ import com.starrocks.catalog.TableName;
 import com.starrocks.common.util.ParseUtil;
 import com.starrocks.common.util.PrintableMap;
 import com.starrocks.common.util.SqlCredentialRedactor;
+import com.starrocks.common.util.SqlUtils;
 import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.sql.ast.AlterStorageVolumeStmt;
 import com.starrocks.sql.ast.AlterUserStmt;
@@ -688,6 +689,9 @@ public class AST2StringVisitor implements AstVisitorExtendInterface<String, Void
 
     @Override
     public String visitJoin(JoinRelation relation, Void context) {
+        if (relation.getRight() instanceof TableFunctionRelation arrayJoin && arrayJoin.getIsArrayJoin()) {
+            return printArrayJoin(relation, arrayJoin);
+        }
         StringBuilder sqlBuilder = new StringBuilder();
         sqlBuilder.append(visit(relation.getLeft())).append(" ");
         if (relation.isImplicit()) {
@@ -722,6 +726,24 @@ public class AST2StringVisitor implements AstVisitorExtendInterface<String, Void
         } else if (relation.getOnPredicate() != null) {
             sqlBuilder.append("ON ").append(visit(relation.getOnPredicate()));
         }
+        return sqlBuilder.toString();
+    }
+
+    // Printed back as the ARRAY JOIN clause it was parsed from, not as the JOIN LATERAL UNNEST it stands for:
+    // that form would lose the equal-length check and could not parse an output named after an expression.
+    // The ARRAY JOIN relation is always the whole FROM clause of its query block, so the clause can follow it.
+    private String printArrayJoin(JoinRelation relation, TableFunctionRelation arrayJoin) {
+        StringBuilder sqlBuilder = new StringBuilder();
+        sqlBuilder.append(visit(relation.getLeft()));
+        sqlBuilder.append(relation.getJoinOp().isLeftOuterJoin() ? " LEFT ARRAY JOIN " : " ARRAY JOIN ");
+        List<Expr> arrays = arrayJoin.getChildExpressions() != null ? arrayJoin.getChildExpressions()
+                : arrayJoin.getFunctionParams().exprs();
+        List<String> names = arrayJoin.getColumnOutputNames();
+        List<String> items = new ArrayList<>(arrays.size());
+        for (int i = 0; i < arrays.size(); i++) {
+            items.add(visit(arrays.get(i)) + " AS " + ParseUtil.backquote(names.get(i)));
+        }
+        sqlBuilder.append(String.join(", ", items));
         return sqlBuilder.toString();
     }
 
@@ -1053,6 +1075,15 @@ public class AST2StringVisitor implements AstVisitorExtendInterface<String, Void
                     .map(x -> '`' + x + '`')
                     .collect(Collectors.joining(","));
             sb.append("(").append(columns).append(") ");
+        }
+
+        if (options.isPrintInsertProperties() && !insert.getProperties().isEmpty()) {
+            // The SQL is parsed again, so escape backslashes as well as quotes
+            String properties = insert.getProperties().entrySet().stream()
+                    .map(e -> "'" + SqlUtils.escapeSqlString(e.getKey()) + "' = '"
+                            + SqlUtils.escapeSqlString(e.getValue()) + "'")
+                    .collect(Collectors.joining(", "));
+            sb.append("PROPERTIES (").append(properties).append(") ");
         }
 
         // source

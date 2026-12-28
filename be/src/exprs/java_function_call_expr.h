@@ -42,6 +42,8 @@ private:
     RuntimeState* _runtime_state = nullptr;
     std::shared_ptr<JavaUDFContext> _func_desc;
     std::shared_ptr<UDFFunctionCallHelper> _call_helper;
+    // Created with "strict" = "true": rows with a NULL argument are not passed to the UDF.
+    bool _strict = false;
     bool _is_returning_random_value = false;
 };
 } // namespace starrocks

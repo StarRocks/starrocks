@@ -19,6 +19,8 @@
 #include <ctime>
 #include <functional>
 #include <limits>
+#include <map>
+#include <optional>
 #include <set>
 #include <unordered_map>
 
@@ -31,6 +33,7 @@
 #include "base/utility/defer_op.h"
 #include "common/config_lake_fwd.h"
 #include "fs/fs.h"
+#include "fs/fs_memory.h"
 #include "fs/fs_util.h"
 #include "storage/del_vector.h"
 #include "storage/lake/column_mode_partial_update_handler.h"
@@ -1261,6 +1264,145 @@ TEST_F(MetaFileTest, test_get_del_vec_crc32c_retries_after_dropping_cache) {
     SyncPoint::GetInstance()->ClearCallBack(sync_point);
     SyncPoint::GetInstance()->DisableProcessing();
     config::enable_strict_delvec_crc_check = old_strict;
+}
+
+namespace {
+
+// Serves files from memory and records what each random access open is told about the file.
+class OpenRecordingFileSystem final : public MemoryFileSystem {
+public:
+    using MemoryFileSystem::new_random_access_file;
+    StatusOr<std::unique_ptr<RandomAccessFile>> new_random_access_file(const RandomAccessFileOptions& opts,
+                                                                       const std::string& path) override {
+        return new_random_access_file(opts, FileInfo{.path = path});
+    }
+    StatusOr<std::unique_ptr<RandomAccessFile>> new_random_access_file(const RandomAccessFileOptions& opts,
+                                                                       const FileInfo& info) override {
+        opened.push_back(info);
+        return MemoryFileSystem::new_random_access_file(opts, info.path);
+    }
+
+    std::vector<FileInfo> opened;
+};
+
+// A delete-vector file holding the pages of two segments.
+struct TwoPageDelvecFile {
+    TabletMetadataPtr metadata;
+    // In file order: the first page ends before the file does, the second one ends the file.
+    std::vector<DelvecPagePB> pages;
+    // What reading each page must load.
+    std::vector<std::string> expected_delvecs;
+    // The whole file.
+    std::string content;
+};
+
+void write_two_page_delvec_file(TabletManager* tablet_mgr, int64_t tablet_id, TwoPageDelvecFile* out) {
+    const int64_t version = 11;
+    auto tablet = std::make_shared<Tablet>(tablet_mgr, tablet_id);
+    auto metadata = std::make_shared<TabletMetadata>();
+    metadata->set_id(tablet_id);
+    metadata->set_version(version);
+    metadata->set_next_rowset_id(110);
+    metadata->mutable_schema()->set_keys_type(PRIMARY_KEYS);
+    MetaFileBuilder builder(*tablet, metadata);
+    std::map<uint32_t, std::string> expected;
+    for (uint32_t segment_id : {1, 2}) {
+        DelVector dv;
+        dv.set_empty();
+        std::shared_ptr<DelVector> ndv;
+        dv.add_dels_as_new_version({segment_id, segment_id + 10, segment_id + 90000}, version, &ndv);
+        expected[segment_id] = ndv->save();
+        builder.append_delvec(ndv, segment_id);
+    }
+    ASSERT_OK(builder.finalize(next_id()));
+    // finalize() leaves the delvecs in the metadata cache; reading the page must open the file.
+    tablet_mgr->metacache()->prune();
+
+    ASSIGN_OR_ABORT(out->metadata, tablet_mgr->get_tablet_metadata(tablet_id, version));
+    std::map<uint64_t, uint32_t> segment_by_offset;
+    for (const auto& [segment_id, page] : out->metadata->delvec_meta().delvecs()) {
+        segment_by_offset[page.offset()] = segment_id;
+    }
+    for (const auto& [offset, segment_id] : segment_by_offset) {
+        out->pages.push_back(out->metadata->delvec_meta().delvecs().at(segment_id));
+        out->expected_delvecs.push_back(expected.at(segment_id));
+    }
+    ASSERT_EQ(2, out->pages.size());
+    const auto& file = out->metadata->delvec_meta().version_to_file().at(out->pages[0].version());
+    ASSIGN_OR_ABORT(auto rf, fs::new_random_access_file(tablet_mgr->delvec_location(tablet_id, file.name())));
+    ASSIGN_OR_ABORT(out->content, rf->read_all());
+    ASSERT_EQ(file.size(), out->content.size());
+    ASSERT_GT(out->pages[1].offset(), 0);
+    ASSERT_EQ(out->pages[1].offset() + out->pages[1].size(), out->content.size());
+}
+
+// Reads |page| of |metadata| through a fresh OpenRecordingFileSystem holding |content|, and returns what the delvec
+// file was opened with.
+void read_through_recording_fs(TabletManager* tablet_mgr, const TabletMetadata& metadata, const DelvecPagePB& page,
+                               const std::string& content, const std::string& expected_delvec,
+                               std::vector<FileInfo>* opened) {
+    auto recording_fs = std::make_shared<OpenRecordingFileSystem>();
+    auto location_provider = std::make_shared<FixedLocationProvider>("/delvec_open_test");
+    const auto& file = metadata.delvec_meta().version_to_file().at(page.version());
+    const std::string path = location_provider->delvec_location(metadata.id(), file.name());
+    ASSERT_OK(recording_fs->create_dir_recursive(location_provider->segment_root_location(metadata.id())));
+    ASSERT_OK(recording_fs->append_file(path, content));
+
+    LakeIOOptions lake_io_opts;
+    lake_io_opts.fs = recording_fs;
+    lake_io_opts.location_provider = location_provider;
+    DelVector delvec;
+    ASSERT_OK(get_del_vec(tablet_mgr, metadata, page, /*fill_cache=*/false, lake_io_opts, &delvec));
+    EXPECT_EQ(expected_delvec, delvec.save());
+    *opened = recording_fs->opened;
+}
+
+} // namespace
+
+// The tablet metadata records the size of every delete-vector file, so the file is opened with it and the file system
+// need not look it up -- on shared data, a HEAD request to the object store when the local cache lacks the file.
+TEST_F(MetaFileTest, test_get_del_vec_opens_with_recorded_size) {
+    TwoPageDelvecFile file;
+    ASSERT_NO_FATAL_FAILURE(write_two_page_delvec_file(_tablet_manager.get(), next_id(), &file));
+
+    for (size_t i = 0; i < file.pages.size(); ++i) {
+        SCOPED_TRACE(i);
+        std::vector<FileInfo> opened;
+        ASSERT_NO_FATAL_FAILURE(read_through_recording_fs(_tablet_manager.get(), *file.metadata, file.pages[i],
+                                                          file.content, file.expected_delvecs[i], &opened));
+        ASSERT_EQ(1, opened.size());
+        ASSERT_TRUE(opened[0].size.has_value());
+        // The size of the whole file, not of the page read.
+        EXPECT_EQ(static_cast<int64_t>(file.content.size()), opened[0].size.value());
+    }
+}
+
+// A recorded size that is missing, not positive, or too small for the page is not passed on: the file system looks the
+// size up, as for metadata written before the size was recorded.
+TEST_F(MetaFileTest, test_get_del_vec_opens_without_unusable_recorded_size) {
+    TwoPageDelvecFile file;
+    ASSERT_NO_FATAL_FAILURE(write_two_page_delvec_file(_tablet_manager.get(), next_id(), &file));
+
+    auto page_end = [&](size_t i) { return static_cast<int64_t>(file.pages[i].offset() + file.pages[i].size()); };
+    // The last case is larger than the second page itself but ends before it.
+    const std::vector<std::pair<size_t, std::optional<int64_t>>> cases{
+            {0, std::nullopt}, {0, 0}, {0, -1}, {0, page_end(0) - 1}, {1, page_end(1) - 1}};
+    for (const auto& [i, recorded_size] : cases) {
+        SCOPED_TRACE(fmt::format("page {}, recorded size {}", i,
+                                 recorded_size.has_value() ? std::to_string(*recorded_size) : "absent"));
+        TabletMetadataPB metadata(*file.metadata);
+        auto& file_meta = (*metadata.mutable_delvec_meta()->mutable_version_to_file())[file.pages[i].version()];
+        if (recorded_size.has_value()) {
+            file_meta.set_size(*recorded_size);
+        } else {
+            file_meta.clear_size();
+        }
+        std::vector<FileInfo> opened;
+        ASSERT_NO_FATAL_FAILURE(read_through_recording_fs(_tablet_manager.get(), metadata, file.pages[i], file.content,
+                                                          file.expected_delvecs[i], &opened));
+        ASSERT_EQ(1, opened.size());
+        EXPECT_FALSE(opened[0].size.has_value());
+    }
 }
 
 TEST_F(MetaFileTest, test_delvec_read_loop) {

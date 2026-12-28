@@ -54,14 +54,12 @@ import com.starrocks.qe.DDLStmtExecutor;
 import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
-import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.sql.ast.IndexDef;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.SlotRef;
-import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TPrimaryKeyEncodingType;
 import com.starrocks.thrift.TStorageType;
 import com.starrocks.type.DateType;
@@ -109,22 +107,27 @@ public class OlapTableTest {
         MaterializedIndexMeta original = table.getIndexMetaByMetaId(100);
         List<Column> target = original.getSchema().stream().map(Column::new).collect(Collectors.toList());
         Column value = target.get(1);
-        value.setName("__starrocks_shadow_projected");
-        value.setType(IntegerType.BIGINT);
+        value.setName("__starrocks_shadow_mv_projected");
+        value.setType(IntegerType.LARGEINT);
         value.setDefineExpr(null);
         MaterializedIndexMeta shadow = new MaterializedIndexMeta(101, target, 1, 0, (short) 1,
                 TStorageType.COLUMN, KeysType.DUP_KEYS, null);
         new DefinitionSchemaChangeJob().reconstruct(original, shadow);
         Assertions.assertEquals(original.getDbId(), shadow.getDbId());
         Assertions.assertEquals(73, shadow.getSyncMvRequiredTxnId());
+        Assertions.assertSame(original.getSyncMvRecord(), shadow.getSyncMvRecord());
+        Assertions.assertSame(original.getDefineStmt(), shadow.getDefineStmt());
         MaterializedIndexMeta recovered = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(shadow), MaterializedIndexMeta.class);
-        table.analyzeRollupIndexMeta(recovered);
-        Assertions.assertEquals(IntegerType.BIGINT, recovered.getSchema().get(1).getType());
-        Assertions.assertEquals(original.getSchema().get(1).getUniqueId(), recovered.getSchema().get(1).getUniqueId());
-        Assertions.assertNotNull(recovered.getSchema().get(1).getDefineExpr());
+        table.getIndexMetaIdToMeta().put(101L, recovered);
+        table.getIndexNameToMetaId().put("__starrocks_shadow_definition_mv", 101L);
+        MaterializedIndexMeta resolved = table.resolveSyncMvDefinition(101);
+        Assertions.assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, resolved.getSyncMvStatus().state());
+        Assertions.assertEquals(IntegerType.LARGEINT, resolved.getSchema().get(1).getType());
+        Assertions.assertEquals(original.getSchema().get(1).getUniqueId(), resolved.getSchema().get(1).getUniqueId());
+        Assertions.assertNotNull(resolved.getSchema().get(1).getDefineExpr());
         Assertions.assertEquals(AstToSQLBuilder.toSQL(original.getSchema().get(1).getDefineExpr()),
-                AstToSQLBuilder.toSQL(recovered.getSchema().get(1).getDefineExpr()));
-        Assertions.assertNotNull(recovered.getWhereClause());
+                AstToSQLBuilder.toSQL(resolved.getSchema().get(1).getDefineExpr()));
+        Assertions.assertNotNull(resolved.getWhereClause());
     }
 
     @Test
@@ -136,13 +139,14 @@ public class OlapTableTest {
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("definition_catalog");
         ConnectContext context = UtFrameUtils.createDefaultCtx();
         AlterTableStmt drop = (AlterTableStmt) UtFrameUtils.parseStmtWithNewParser(
-                "ALTER TABLE definition_catalog.definition_drop DROP COLUMN dropped FROM definition_mv", context);
+                "ALTER TABLE definition_catalog.definition_drop DROP COLUMN mv_dropped FROM definition_mv", context);
         DDLStmtExecutor.execute(drop, context);
         long changedSchemaId = table.getIndexMetaByMetaId(100).getSchemaId();
         Assertions.assertNotEquals(original.getSchemaId(), changedSchemaId);
         OlapTable recovered = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
         recovered.onReload();
         MaterializedIndexMeta meta = recovered.getIndexMetaByMetaId(100);
+        Assertions.assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, meta.getSyncMvStatus().state());
         Assertions.assertEquals(2, meta.getSchema().size());
         Assertions.assertEquals(keyUid, meta.getSchema().get(0).getUniqueId());
         Assertions.assertEquals(valueUid, meta.getSchema().get(1).getUniqueId());
@@ -172,25 +176,27 @@ public class OlapTableTest {
                 GlobalStateMgr.getCurrentState().getNextId(), Map.of(table.getBaseIndexMetaId(), 201L, 100L, 202L));
         OlapTable recovered = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
         recovered.onReload();
-        Column recoveredSource = recovered.getIndexMetaByMetaId(100).getSchema().get(3);
+        MaterializedIndexMeta meta = recovered.getIndexMetaByMetaId(100);
+        Assertions.assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, meta.getSyncMvStatus().state());
+        Column recoveredSource = meta.getSchema().get(3);
         Assertions.assertEquals("new_source", recoveredSource.getName());
         Assertions.assertNull(recoveredSource.getDefineExpr(), "the default must not become a permanent MV expression");
         Assertions.assertEquals("7", recoveredSource.getDefaultValue());
         Assertions.assertEquals(added.getUniqueId(), recoveredSource.getUniqueId());
-        Assertions.assertEquals(73, recovered.getIndexMetaByMetaId(100).getSyncMvRequiredTxnId());
+        Assertions.assertEquals(73, meta.getSyncMvRequiredTxnId());
     }
 
     @Test
     public void testVisibleMvKeepsBaseTypesWhileShadowTargetUsesShadowTypes() throws Exception {
         OlapTable table = definitionTable("definition_scope");
         MaterializedIndexMeta original = table.getIndexMetaByMetaId(100);
-        original.getSchema().get(1).setDefineExpr(SqlParser.parseSqlToExpr("ifnull(v, cast(0 as int))",
-                SqlModeHelper.MODE_DEFAULT));
-        original.getSchema().get(2).setDefineExpr(SqlParser.parseSqlToExpr("abs(v)", SqlModeHelper.MODE_DEFAULT));
-        original.getSchema().get(2).setType(IntegerType.BIGINT);
-        original.setSyncMvDefinition(SyncMaterializedViewDefinition.capture(original.getSchema(),
-                SqlParser.parseSqlToExpr("k > 0", SqlModeHelper.MODE_DEFAULT)));
-        table.analyzeRollupIndexMeta(original);
+        original.setDefineStmt(new OriginStatementInfo("CREATE MATERIALIZED VIEW definition_mv AS SELECT k, "
+                + "ifnull(v, cast(0 as int)) AS projected, abs(v) AS dropped FROM definition_scope WHERE k > 0", 0));
+        original.setSyncMvRecord(new SyncMvDefinitionRecord(SqlModeHelper.MODE_DEFAULT,
+                Map.of("mv_projected", "INT", "mv_dropped", "BIGINT")));
+        original.getSchema().get(1).setType(IntegerType.INT);
+        original = table.resolveSyncMvDefinition(100);
+        Assertions.assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, original.getSyncMvStatus().state());
         assertDefinitionSourceType(original, IntegerType.INT);
 
         List<Column> targetBase = table.getBaseSchema().stream().map(Column::new).collect(Collectors.toList());
@@ -199,7 +205,7 @@ public class OlapTableTest {
         table.setIndexMeta(102, "__starrocks_shadow_" + table.getName(), targetBase, 1, 0,
                 (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS, null);
         List<Column> target = original.getSchema().stream().map(Column::new).collect(Collectors.toList());
-        target.get(1).setName("__starrocks_shadow_projected");
+        target.get(1).setName("__starrocks_shadow_mv_projected");
         target.get(1).setType(IntegerType.BIGINT);
         target.get(2).setType(IntegerType.LARGEINT);
         table.setIndexMeta(101, "__starrocks_shadow_definition_mv", target, 1, 0,
@@ -207,15 +213,17 @@ public class OlapTableTest {
         new DefinitionSchemaChangeJob().reconstruct(original, table.getIndexMetaByMetaId(101));
 
         List<Column> legacySchema = original.getSchema().stream().map(Column::new).collect(Collectors.toList());
-        legacySchema.get(1).setName("mv_projected");
-        legacySchema.get(2).setName("mv_dropped");
         table.setIndexMeta(103, "legacy_mv", legacySchema,
                 0, 0, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS,
                 new OriginStatementInfo("CREATE MATERIALIZED VIEW legacy_mv AS SELECT k, " +
                         "ifnull(v, cast(0 as int)) AS projected, abs(v) AS dropped " +
                         "FROM definition_scope WHERE k > 0", 0));
+        table.getIndexMetaByMetaId(103).setDbId(original.getDbId());
         OlapTable recovered = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
         recovered.onReload();
+        Assertions.assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL,
+                recovered.getIndexMetaByMetaId(103).getSyncMvStatus().state(),
+                String.valueOf(recovered.getIndexMetaByMetaId(103).getSyncMvStatus()));
         assertDefinitionSourceType(recovered.getIndexMetaByMetaId(100), IntegerType.INT);
         assertDefinitionSourceType(recovered.getIndexMetaByMetaId(103), IntegerType.INT);
         assertDefinitionSourceType(recovered.getIndexMetaByMetaId(101), IntegerType.BIGINT);
@@ -250,7 +258,7 @@ public class OlapTableTest {
     }
 
     @Test
-    public void testStrictRecoveryUsesRegisteredBaseShadowSchema() throws Exception {
+    public void testShadowResolvesAgainstRegisteredBaseShadowSchema() throws Exception {
         OlapTable table = definitionTable("definition_shadow_source");
         List<Column> targetBase = new ArrayList<>(table.getBaseSchema());
         targetBase.add(new Column("__starrocks_shadow_new_source", IntegerType.INT));
@@ -259,42 +267,50 @@ public class OlapTableTest {
         MaterializedIndexMeta original = table.getIndexMetaByMetaId(100);
         List<Column> schema = new ArrayList<>(original.getSchema());
         schema.add(new Column("__starrocks_shadow_new_source", IntegerType.INT));
-        MaterializedIndexMeta visibleCopy = original.shallowCopy();
-        visibleCopy.setSchema(schema);
-        Assertions.assertThrows(SemanticException.class, () -> table.analyzeRollupIndexMeta(visibleCopy),
-                "a future base-shadow source must not be accepted in an original MV");
+
+        // A visible MV resolves against the base schema, where the future source column does not exist yet.
+        table.setIndexMeta(104, "visible_copy", schema, 1, 0,
+                (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS, null);
+        new DefinitionSchemaChangeJob().reconstruct(original, table.getIndexMetaByMetaId(104));
+        Assertions.assertEquals(MaterializedIndexMeta.SyncMvState.UNRESOLVABLE,
+                table.resolveSyncMvDefinition(104).getSyncMvStatus().state());
+        table.deleteIndexInfo("visible_copy");
+
         table.setIndexMeta(101, "__starrocks_shadow_definition_mv", schema, 1, 0,
                 (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS, null);
-        MaterializedIndexMeta meta = table.getIndexMetaByMetaId(101);
-        new DefinitionSchemaChangeJob().reconstruct(original, meta);
-        table.analyzeRollupIndexMeta(meta);
+        new DefinitionSchemaChangeJob().reconstruct(original, table.getIndexMetaByMetaId(101));
+        MaterializedIndexMeta meta = table.resolveSyncMvDefinition(101);
+        Assertions.assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, meta.getSyncMvStatus().state());
+        Assertions.assertNotNull(meta.getSchema().get(1).getDefineExpr());
         Assertions.assertNull(meta.getSchema().get(3).getDefineExpr());
         table.deleteIndexInfo("__starrocks_shadow_" + table.getName());
-        Assertions.assertThrows(SemanticException.class, () -> table.analyzeRollupIndexMeta(meta));
+        Assertions.assertEquals(MaterializedIndexMeta.SyncMvState.UNRESOLVABLE,
+                table.resolveSyncMvDefinition(101).getSyncMvStatus().state());
     }
 
     @Test
-    public void testNewDefinitionAnalysisFailurePropagatesOnReload() throws Exception {
+    public void testUnresolvableDefinitionDoesNotFailReload() throws Exception {
         OlapTable table = definitionTable("definition_strict");
         MaterializedIndexMeta meta = table.getIndexMetaByMetaId(100);
-        meta.getSchema().get(1).setDefineExpr(SqlParser.parseSqlToExpr("missing + 1", SqlModeHelper.MODE_DEFAULT));
-        meta.setSyncMvDefinition(SyncMaterializedViewDefinition.capture(meta.getSchema(), null));
+        meta.setDefineStmt(new OriginStatementInfo("CREATE MATERIALIZED VIEW definition_mv AS SELECT k, "
+                + "missing + 1 AS projected, v + 2 AS dropped FROM definition_strict WHERE v > 0", 0));
         OlapTable recovered = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
-        Assertions.assertThrows(SemanticException.class, recovered::onReload);
+        Assertions.assertDoesNotThrow(recovered::onReload);
+        MaterializedIndexMeta resolved = recovered.getIndexMetaByMetaId(100);
+        Assertions.assertEquals(MaterializedIndexMeta.SyncMvState.UNRESOLVABLE, resolved.getSyncMvStatus().state());
+        Assertions.assertTrue(resolved.getSchema().stream().allMatch(column -> column.getDefineExpr() == null));
+        Assertions.assertNull(resolved.getWhereClause());
         String persisted = GsonUtils.GSON.toJson(recovered);
         ConnectContext previous = ConnectContext.get();
         ConnectContext.remove();
         try {
-            recovered.analyzeRollupIndexMetasBestEffort();
-            recovered.analyzeRollupIndexMetasBestEffort();
+            recovered.resolveSyncMvDefinitions();
+            recovered.resolveSyncMvDefinitions();
             Assertions.assertNull(ConnectContext.get());
             Assertions.assertEquals(persisted, GsonUtils.GSON.toJson(recovered));
         } finally {
             previous.setThreadLocalInfo();
         }
-        // Legacy definitions retain the previous best-effort reload policy.
-        meta.setSyncMvDefinition(null);
-        Assertions.assertDoesNotThrow(table::onReload);
     }
 
     private static OlapTable definitionTable(String tableName) throws Exception {
@@ -309,22 +325,21 @@ public class OlapTableTest {
                         "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1','fast_schema_evolution'='true')");
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("definition_catalog");
         OlapTable table = (OlapTable) db.getTable(tableName);
-        Column projected = new Column("projected", IntegerType.INT);
+        Column projected = new Column("mv_projected", IntegerType.BIGINT);
         projected.setUniqueId(table.incAndGetMaxColUniqueId());
-        projected.setDefineExpr(SqlParser.parseSqlToExpr("v + 1", SqlModeHelper.MODE_DEFAULT));
-        Column dropped = new Column("dropped", IntegerType.INT);
+        Column dropped = new Column("mv_dropped", IntegerType.BIGINT);
         dropped.setUniqueId(table.incAndGetMaxColUniqueId());
-        dropped.setDefineExpr(SqlParser.parseSqlToExpr("v + 2", SqlModeHelper.MODE_DEFAULT));
         table.setIndexMeta(100, "definition_mv", Lists.newArrayList(new Column(table.getBaseSchema().get(0)), projected, dropped),
-                0, 0, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS, null);
+                0, 0, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS,
+                new OriginStatementInfo("CREATE MATERIALIZED VIEW definition_mv AS SELECT k, v + 1 AS projected, "
+                        + "v + 2 AS dropped FROM " + tableName + " WHERE v > 0", 0));
         MaterializedIndexMeta meta = table.getIndexMetaByMetaId(100);
         meta.setSortKeyIdxes(Lists.newArrayList(0));
         meta.setSortKeyUniqueIds(Lists.newArrayList(meta.getSchema().get(0).getUniqueId()));
         meta.setDbId(db.getId());
         meta.setSyncMvRequiredTxnId(73);
-        Expr where = SqlParser.parseSqlToExpr("v > 0", SqlModeHelper.MODE_DEFAULT);
-        meta.setSyncMvDefinition(SyncMaterializedViewDefinition.capture(meta.getSchema(), where));
-        table.analyzeRollupIndexMeta(meta);
+        meta.setSyncMvRecord(new SyncMvDefinitionRecord(SqlModeHelper.MODE_DEFAULT,
+                Map.of("mv_projected", "BIGINT", "mv_dropped", "BIGINT")));
         for (Partition partition : table.getPartitions()) {
             for (PhysicalPartition physical : partition.getSubPartitions()) {
                 MaterializedIndex index = new MaterializedIndex(100, MaterializedIndex.IndexState.NORMAL);
@@ -332,7 +347,8 @@ public class OlapTableTest {
                 physical.createRollupIndex(index);
             }
         }
-        table.rebuildFullSchema();
+        Assertions.assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL,
+                table.resolveSyncMvDefinition(100).getSyncMvStatus().state());
         return table;
     }
 
@@ -422,6 +438,8 @@ public class OlapTableTest {
         Database db = UnitTestUtil.createDb(1, 2, 3, 4, 5, 6, 7, KeysType.AGG_KEYS);
         OlapTable live = (OlapTable) db.getTable(UnitTestUtil.TABLE_NAME);
         PhysicalPartition physical = live.getPhysicalPartitions().iterator().next();
+        // Loaded once: a never-loaded partition does not count toward the copy's newest time (the global dict clock).
+        physical.updateVisibleVersion(physical.getVisibleVersion() + 1, physical.getVisibleVersionTime());
         long copiedAt = physical.getVisibleVersion();
         long copiedTime = physical.getVisibleVersionTime();
 

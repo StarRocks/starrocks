@@ -6,7 +6,7 @@ PARTITION: UNPARTITIONED
 RESULT SINK
 
 9:Project
-|  <slot 32> : 100.0 * 30: sum / 31: sum
+|  <slot 32> : (100.0 * 30: sum) / 31: sum
 |
 8:AGGREGATE (merge finalize)
 |  output: sum(30: sum), sum(31: sum)

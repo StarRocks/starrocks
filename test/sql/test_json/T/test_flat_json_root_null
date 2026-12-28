@@ -53,6 +53,8 @@ select n+20, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"b":',
 from table(generate_series(1,10)) g(n)) s;
 select count(*) from flat_${uuid0} f join plain_${uuid0} p on f.id=p.id
 where not (json_string(f.j) <=> json_string(p.j)) or not (json_string(f.nn) <=> json_string(p.nn));
+-- The first compaction is visible before the FE retires its job, and a COMPACT sent until then is dropped.
+function: wait_no_running_compaction("flat_${uuid0}")
 alter table flat_${uuid0} compact;
 function: wait_compaction_finish("flat_${uuid0}", 1)
 select count(*), count(j), count(nn) from flat_${uuid0};

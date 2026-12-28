@@ -16,15 +16,19 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <array>
 #include <cassert>
 #include <cstdlib>
+#include <future>
 #include <random>
+#include <unordered_map>
 
 #include "base/coding.h"
 #include "base/logging.h"
 #include "base/string/faststring.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/parallel_test.h"
+#include "base/utility/defer_op.h"
 #include "common/config_primary_key_fwd.h"
 #include "fs/fs_memory.h"
 #include "fs/fs_util.h"
@@ -42,7 +46,8 @@
 
 DEFINE_bool(debug, false, "debug mode");
 DEFINE_int64(seed, -1, "random seed");
-DEFINE_int64(second, 60, "custom run second");
+static constexpr int64_t kDefaultRunSeconds = 60;
+DEFINE_int64(second, kDefaultRunSeconds, "custom run second");
 DEFINE_bool(fixlen, false, "fix len or not");
 DEFINE_int64(max_number, 1000000, "max number");
 DEFINE_int64(max_n, 10000, "max N");
@@ -67,24 +72,28 @@ struct TestParams {
     bool print_debug_info = false;
 };
 
-// Suffix with PID so concurrent processes (e.g. gtest-parallel) never share this dir.
-static const std::string kTestDirectory = "./test_persistent_index_consistency_" + std::to_string(getpid());
+// Use a per-process prefix; each key mode appends its own suffix.
+static const std::string kTestDirectoryPrefix = "./test_persistent_index_consistency_" + std::to_string(getpid());
 
 template <typename T>
 class PersistentIndexWrapper {
 public:
     PersistentIndexWrapper() {}
 
-    ~PersistentIndexWrapper() { (void)fs::remove_all(kTestDirectory); }
+    ~PersistentIndexWrapper() {
+        _kv_store.reset();
+        _index.reset();
+        (void)fs::remove_all(_test_dir);
+    }
 
     Status init() {
         FileSystem* fs = FileSystem::Default();
-        CHECK_OK(fs->create_dir_if_missing(kTestDirectory));
-        _index_dir = kTestDirectory + "/PersistentIndexConsistencyTest";
-        _db_dir = kTestDirectory + "/PersistentIndexConsistencyTest_db";
+        CHECK_OK(fs->create_dir_if_missing(_test_dir));
+        _index_dir = _test_dir + "/PersistentIndexConsistencyTest";
+        _db_dir = _test_dir + "/PersistentIndexConsistencyTest_db";
         (void)fs::remove_all(_index_dir);
         (void)fs::remove_all(_db_dir);
-        const std::string kIndexFile = kTestDirectory + "/PersistentIndexConsistencyTest/index.l0.0.0";
+        const std::string kIndexFile = _index_dir + "/index.l0.0.0";
         bool created;
         CHECK_OK(fs->create_dir_if_missing(_index_dir, &created));
         CHECK_OK(fs->create_dir_if_missing(_db_dir, &created));
@@ -124,6 +133,17 @@ public:
     int64_t _cur_version = 0;
     std::unique_ptr<PersistentIndex> _index;
     std::unique_ptr<KVStore> _kv_store;
+
+    vector<T> _keys;
+    vector<Slice> _key_slices;
+    vector<IndexValue> _values;
+    std::vector<IndexValue> _old_values;
+    std::vector<IndexValue> _expected_old_values;
+    std::vector<uint32_t> _failed;
+    std::vector<uint32_t> _expected_failed;
+
+private:
+    const std::string _test_dir = kTestDirectoryPrefix + (std::is_same<T, std::string>::value ? "_variable" : "_fixed");
 };
 
 template <typename T>
@@ -133,7 +153,7 @@ public:
     void upsert(int64_t N, const vector<T>& keys, const vector<IndexValue>& values,
                 std::vector<IndexValue>* old_values) {
         for (int i = 0; i < N; i++) {
-            auto result = _replayer_index.insert(std::make_pair(keys[i], values[i]));
+            auto result = _replayer_index.try_emplace(keys[i], values[i]);
             if (result.second) {
                 // success
                 (*old_values)[i] = IndexValue(NullIndexValue);
@@ -199,7 +219,7 @@ public:
     }
 
 private:
-    std::map<T, IndexValue> _replayer_index;
+    std::unordered_map<T, IndexValue> _replayer_index;
     uint64_t _seq_no = 0;
     bool _print_debug_info = false;
 };
@@ -258,16 +278,18 @@ public:
         IOStat stat;
         int64_t N = rand->random_n();
 
-        vector<T> keys;
-        vector<Slice> key_slices;
-        vector<IndexValue> values;
+        auto& keys = index->_keys;
+        auto& key_slices = index->_key_slices;
+        auto& values = index->_values;
         rand->random_keys_values(N, &keys, &key_slices, &values);
-        std::vector<IndexValue> old_values(N, IndexValue(NullIndexValue));
+        auto& old_values = index->_old_values;
+        old_values.assign(N, IndexValue(NullIndexValue));
         CHECK_OK(index->_index->prepare(EditVersion(index->_cur_version, 0), N));
         CHECK_OK(index->_index->upsert(N, key_slices.data(), values.data(), old_values.data(), &stat));
         CHECK_OK(index->_index->commit(&(index->_index_meta), &stat));
         CHECK_OK(index->_index->on_commited());
-        std::vector<IndexValue> expected_old_values(N, IndexValue(NullIndexValue));
+        auto& expected_old_values = index->_expected_old_values;
+        expected_old_values.assign(N, IndexValue(NullIndexValue));
         replayer->upsert(N, keys, values, &expected_old_values);
         checker->check(old_values, expected_old_values);
         return Status::OK();
@@ -283,15 +305,17 @@ public:
         IOStat stat;
         int64_t N = rand->random_n();
 
-        vector<T> keys;
-        vector<Slice> key_slices;
+        auto& keys = index->_keys;
+        auto& key_slices = index->_key_slices;
         rand->random_keys_values(N, &keys, &key_slices, nullptr);
-        std::vector<IndexValue> old_values(N, IndexValue(NullIndexValue));
+        auto& old_values = index->_old_values;
+        old_values.assign(N, IndexValue(NullIndexValue));
         CHECK_OK(index->_index->prepare(EditVersion(index->_cur_version, 0), N));
         CHECK_OK(index->_index->erase(N, key_slices.data(), old_values.data()));
         CHECK_OK(index->_index->commit(&(index->_index_meta), &stat));
         CHECK_OK(index->_index->on_commited());
-        std::vector<IndexValue> expected_old_values(N, IndexValue(NullIndexValue));
+        auto& expected_old_values = index->_expected_old_values;
+        expected_old_values.assign(N, IndexValue(NullIndexValue));
         replayer->erase(N, keys, &expected_old_values);
         checker->check(old_values, expected_old_values);
         return Status::OK();
@@ -305,12 +329,14 @@ public:
                Checker* checker) override {
         int64_t N = rand->random_n();
 
-        vector<T> keys;
-        vector<Slice> key_slices;
+        auto& keys = index->_keys;
+        auto& key_slices = index->_key_slices;
         rand->random_keys_values(N, &keys, &key_slices, nullptr);
-        std::vector<IndexValue> old_values(N, IndexValue(NullIndexValue));
+        auto& old_values = index->_old_values;
+        old_values.assign(N, IndexValue(NullIndexValue));
         CHECK_OK(index->_index->get(N, key_slices.data(), old_values.data()));
-        std::vector<IndexValue> expected_old_values(N, IndexValue(NullIndexValue));
+        auto& expected_old_values = index->_expected_old_values;
+        expected_old_values.assign(N, IndexValue(NullIndexValue));
         replayer->get(N, keys, &expected_old_values);
         checker->check(old_values, expected_old_values);
         return Status::OK();
@@ -335,16 +361,18 @@ public:
         IOStat stat;
         int64_t N = rand->random_n();
 
-        vector<T> keys;
-        vector<Slice> key_slices;
-        vector<IndexValue> values;
+        auto& keys = index->_keys;
+        auto& key_slices = index->_key_slices;
+        auto& values = index->_values;
         rand->random_keys_values(N, &keys, &key_slices, &values);
-        std::vector<uint32_t> failed;
+        auto& failed = index->_failed;
+        failed.clear();
         CHECK_OK(index->_index->prepare(EditVersion(index->_cur_version, 0), N));
         CHECK_OK(index->_index->try_replace(N, key_slices.data(), values.data(), UINT32_MAX, &failed));
         CHECK_OK(index->_index->commit(&(index->_index_meta), &stat));
         CHECK_OK(index->_index->on_commited());
-        std::vector<uint32_t> expected_failed;
+        auto& expected_failed = index->_expected_failed;
+        expected_failed.clear();
         replayer->try_replace(N, keys, values, &expected_failed);
         checker->check(failed, expected_failed);
         return Status::OK();
@@ -363,14 +391,6 @@ public:
 template <typename T>
 class PersistentIndexConsistencyTest {
 public:
-    PersistentIndexConsistencyTest() {
-        // 5% of whole data
-        _old_l0_size = config::l0_max_mem_usage;
-        config::l0_max_mem_usage = _params.max_number * 16 * 5 / 100;
-    }
-
-    ~PersistentIndexConsistencyTest() { config::l0_max_mem_usage = _old_l0_size; }
-
     void init(const TestParams& params, int seed) {
         _params = params;
         _rand = std::make_unique<DeterRandomGenerator<T, PICT_OP>>(params.max_number, params.max_n, seed, 0, INT64_MAX);
@@ -385,19 +405,43 @@ public:
         items.emplace_back(PICT_OP::MAJOR_COMPACT, 5);
         items.emplace_back(PICT_OP::REPLACE, 15);
         items.emplace_back(PICT_OP::RELOAD, 5);
+        // Keep the randomized stress window. On busy machines each mode must also
+        // complete at least 16 batches of the existing 100-operation mix.
+        if (params.run_second == kDefaultRunSeconds) {
+            for (const auto& item : items) {
+                _remaining[item.id] = static_cast<size_t>(16 * item.weight);
+            }
+        }
         _op_selector = std::make_unique<WeightedRandomOpSelector<T, PICT_OP>>(_rand.get(), items);
     }
 
     void run() {
+        auto apply = [&](PICT_OP type) {
+            auto op = generate_op(type);
+            CHECK_OK(op->run(_rand.get(), _index_wrapper.get(), _replayer.get(), _checker.get()));
+            if (_remaining[type] > 0) {
+                --_remaining[type];
+            }
+        };
         size_t start_second = time(nullptr);
         do {
-            std::unique_ptr<PictOpBase<T>> op = generate_op();
-            CHECK_OK(op->run(_rand.get(), _index_wrapper.get(), _replayer.get(), _checker.get()));
+            apply(_op_selector->select());
         } while (start_second + _params.run_second >= time(nullptr));
+
+        // Fill deficits round-robin without shortening the random phase.
+        bool pending;
+        do {
+            pending = false;
+            for (size_t i = 0; i < _remaining.size(); ++i) {
+                if (_remaining[i] > 0) {
+                    apply(static_cast<PICT_OP>(i));
+                    pending = true;
+                }
+            }
+        } while (pending);
     }
 
-    std::unique_ptr<PictOpBase<T>> generate_op() {
-        PICT_OP op = _op_selector->select();
+    std::unique_ptr<PictOpBase<T>> generate_op(PICT_OP op) {
         if (op == UPSERT) {
             return std::make_unique<PictOpUpsert<T>>();
         } else if (op == ERASE) {
@@ -415,13 +459,13 @@ public:
     }
 
 private:
+    std::array<size_t, PICT_OP::MAX> _remaining{};
     TestParams _params;
     std::unique_ptr<DeterRandomGenerator<T, PICT_OP>> _rand;
     std::unique_ptr<PersistentIndexWrapper<T>> _index_wrapper;
     std::unique_ptr<Replayer<T>> _replayer;
     std::unique_ptr<Checker> _checker;
     std::unique_ptr<WeightedRandomOpSelector<T, PICT_OP>> _op_selector;
-    int64_t _old_l0_size = 0;
 };
 
 class PersistentIndexConsistencyTestTest : public testing::Test {
@@ -451,11 +495,17 @@ static void test_func(int64_t max_number, int64_t max_n, size_t run_second, int 
 }
 
 TEST_F(PersistentIndexConsistencyTestTest, test_local_persistent_index) {
-    int seed = time(nullptr);
-    test_func(FLAGS_max_number, FLAGS_max_n, FLAGS_second, seed, true);
-    // regenerate seed
-    seed = time(nullptr);
-    test_func(FLAGS_max_number, FLAGS_max_n, FLAGS_second, seed, false);
+    // The original wrapper set the limit before init(), with max_number still zero.
+    // Preserve that flush behavior without two workers mutating the global setting.
+    DeferOp restore_limit([saved = config::l0_max_mem_usage] { config::l0_max_mem_usage = saved; });
+    config::l0_max_mem_usage = 0;
+
+    const int fixed_seed = time(nullptr);
+    const int variable_seed = fixed_seed ^ 1;
+    auto fixed =
+            std::async(std::launch::async, test_func, FLAGS_max_number, FLAGS_max_n, FLAGS_second, fixed_seed, true);
+    test_func(FLAGS_max_number, FLAGS_max_n, FLAGS_second, variable_seed, false);
+    fixed.get();
 }
 
 } // namespace starrocks

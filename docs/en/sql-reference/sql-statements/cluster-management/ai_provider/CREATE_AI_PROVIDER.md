@@ -29,7 +29,7 @@ Set a default with `SET <provider_name> AS DEFAULT AI PROVIDER`. If the correspo
 
 ## Privileges
 
-Creating or managing providers requires SYSTEM `OPERATE`. Calling a provider through an AI function requires both the [AI function privilege](../../../sql-functions/ai-functions/ai_functions.mdx#ai-function-privileges) and `USAGE` on that AI PROVIDER. Creating a provider does not automatically grant usage to ordinary users.
+Creating a provider requires `CREATE AI PROVIDER` on `SYSTEM`. Altering or dropping a provider requires `ALTER` or `DROP` on that AI PROVIDER, respectively, and setting a default provider requires `OPERATE` on `SYSTEM`. Calling a provider through an AI function requires both the [AI function privilege](../../../sql-functions/ai-functions/ai_functions.mdx#ai-function-privileges) and `USAGE` on that AI PROVIDER. Creating a provider does not automatically grant usage to ordinary users.
 
 ## Syntax
 
@@ -51,7 +51,7 @@ PROPERTIES (
 
 | Parameter       | Description                                                                                          |
 | --------------- | ---------------------------------------------------------------------------------------------------- |
-| `provider_name` | Name of the provider. Used by `SET ... AS DEFAULT AI PROVIDER` and shown in `SHOW AI PROVIDERS`.     |
+| `provider_name` | Name of the provider. Used by `SET ... AS DEFAULT AI PROVIDER` and shown in `SHOW AI PROVIDERS`. For the naming conventions, see [System limits](../../../System_limit.md). |
 | `TYPE`          | `embedding` or `chat`. Determines which properties are allowed and which per-type default this provider can become. |
 | `COMMENT`       | Optional comment string.                                                                             |
 | `PROPERTIES`    | `"key" = "value"` configuration. Allowed keys depend on `TYPE` (see below). Any other key is rejected. |
@@ -80,7 +80,7 @@ For `dashscope`, set `endpoint` to the full native URL for the operation. Its pa
 | `embedding` | Text embedding | `/api/v1/services/embeddings/text-embedding/text-embedding` |
 | `embedding` | Multimodal embedding | `/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding` |
 
-See the [supported inputs by endpoint](../../../sql-functions/ai-functions/ai_functions.mdx#file-input) and the [Model Studio multimodal embedding API](https://www.alibabacloud.com/help/en/model-studio/multimodal-embedding-api-reference).
+See the [supported inputs by endpoint](../../../sql-functions/ai-functions/ai_functions.mdx#file-input-support) and the [Model Studio multimodal embedding API](https://www.alibabacloud.com/help/en/model-studio/multimodal-embedding-api-reference).
 
 ## Examples
 

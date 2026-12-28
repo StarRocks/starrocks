@@ -24,12 +24,11 @@ import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
+import com.starrocks.sql.optimizer.operator.OperatorBuilderFactory;
 import com.starrocks.sql.optimizer.operator.OperatorType;
-import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.pattern.MultiOpPattern;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.Type;
@@ -126,33 +125,15 @@ public class PruneHDFSScanColumnRule extends TransformationRule {
             scanOperator.getScanOptimizeOption().setCanUseAnyColumn(canUseAnyColumn);
             return Collections.emptyList();
         } else {
-            try {
-                Class<? extends LogicalScanOperator> classType = scanOperator.getClass();
-                Map<ColumnRefOperator, Column> newColumnRefMap = scanColumns.stream()
-                        .collect(Collectors.toMap(identity(), scanOperator.getColRefToColumnMetaMap()::get));
-                LogicalScanOperator newScanOperator =
-                        classType.getConstructor(Table.class, Map.class, Map.class, long.class,
-                                ScalarOperator.class).newInstance(
-                                scanOperator.getTable(),
-                                newColumnRefMap,
-                                scanOperator.getColumnMetaToColRefMap(),
-                                scanOperator.getLimit(),
-                                scanOperator.getPredicate());
-                newScanOperator.getScanOptimizeOption().setCanUseAnyColumn(canUseAnyColumn);
-                newScanOperator.setScanOperatorPredicates(scanOperator.getScanOperatorPredicates());
-                newScanOperator.setTvrVersionRange(scanOperator.getTvrVersionRange());
-
-                if (newScanOperator.getOpType() == OperatorType.LOGICAL_ICEBERG_SCAN) {
-                    LogicalIcebergScanOperator newIcebergScanOp = (LogicalIcebergScanOperator) newScanOperator;
-                    newIcebergScanOp.setMORParam(((LogicalIcebergScanOperator) scanOperator).getMORParam());
-                    newIcebergScanOp.setTableFullMORParams(((LogicalIcebergScanOperator) scanOperator).
-                            getTableFullMORParams());
-                }
-
-                return Lists.newArrayList(new OptExpression(newScanOperator));
-            } catch (Exception e) {
-                throw new StarRocksPlannerException(e.getMessage(), ErrorType.INTERNAL_ERROR);
-            }
+            Map<ColumnRefOperator, Column> newColumnRefMap = scanColumns.stream()
+                    .collect(Collectors.toMap(identity(), scanOperator.getColRefToColumnMetaMap()::get));
+            LogicalScanOperator.Builder builder = OperatorBuilderFactory.build(scanOperator);
+            LogicalScanOperator newScanOperator = (LogicalScanOperator) builder.withOperator(scanOperator)
+                    .setColRefToColumnMetaMap(newColumnRefMap)
+                    .build();
+            newScanOperator.setScanOptimizeOption(scanOperator.getScanOptimizeOption().copy());
+            newScanOperator.getScanOptimizeOption().setCanUseAnyColumn(canUseAnyColumn);
+            return Lists.newArrayList(new OptExpression(newScanOperator));
         }
     }
 

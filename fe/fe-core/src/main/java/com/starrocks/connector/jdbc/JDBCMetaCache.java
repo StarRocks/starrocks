@@ -19,6 +19,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.starrocks.common.Config;
 import org.checkerframework.checker.nullness.qual.NonNull;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 import java.util.Map;
 import java.util.Objects;
@@ -66,9 +67,9 @@ public class JDBCMetaCache<K, V> {
         }
     }
 
-    public @NonNull V get(@NonNull K key, @NonNull Function<K, V> function) {
+    public @Nullable V get(@NonNull K key, @NonNull Function<K, V> function) {
         if (this.enableCache) {
-            return Objects.requireNonNull(this.metaCache.get(key, function));
+            return this.metaCache.get(key, function);
         } else {
             return function.apply(key);
         }

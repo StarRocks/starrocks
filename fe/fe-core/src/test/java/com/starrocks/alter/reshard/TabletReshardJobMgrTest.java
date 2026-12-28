@@ -93,6 +93,7 @@ public class TabletReshardJobMgrTest {
     public static class TestNormalTabletReshardJob extends TabletReshardJob {
 
         private long tableId = reshardTable.getId();
+        private long transactionId;
 
         public TestNormalTabletReshardJob(long jobId, TabletReshardJob.JobType jobType) {
             super(jobId, jobType);
@@ -115,6 +116,11 @@ public class TabletReshardJobMgrTest {
         @Override
         public long getDbId() {
             return reshardDb.getId();
+        }
+
+        @Override
+        public long getTransactionId() {
+            return transactionId;
         }
 
         @Override
@@ -428,6 +434,39 @@ public class TabletReshardJobMgrTest {
                 .filter(item -> item.getJob_id() == mergeJobId).findFirst().orElseThrow();
         Assertions.assertEquals(reshardDb.getFullName(), mergeItem.getDb_name());
         Assertions.assertEquals("", mergeItem.getTable_name());
+    }
+
+    @Test
+    public void testGetActiveTxnIdOfTable() {
+        long tableId = 918273L;
+        TabletReshardJobMgr localMgr = new TabletReshardJobMgr();
+        Assertions.assertTrue(localMgr.getActiveTxnIdOfTable(tableId).isEmpty());
+
+        // Not counted: a job that has no transaction id yet, finished and aborted jobs, a job of another table.
+        putJob(localMgr, 1, tableId, 0, TabletReshardJob.JobState.PENDING);
+        putJob(localMgr, 2, tableId, 100, TabletReshardJob.JobState.FINISHED);
+        putJob(localMgr, 3, tableId, 101, TabletReshardJob.JobState.ABORTED);
+        putJob(localMgr, 4, tableId + 1, 102, TabletReshardJob.JobState.RUNNING);
+        Assertions.assertTrue(localMgr.getActiveTxnIdOfTable(tableId).isEmpty());
+
+        long transactionId = 200;
+        for (TabletReshardJob.JobState state : List.of(TabletReshardJob.JobState.PREPARING, TabletReshardJob.JobState.RUNNING,
+                TabletReshardJob.JobState.CLEANING, TabletReshardJob.JobState.ABORTING)) {
+            transactionId--;
+            putJob(localMgr, transactionId, tableId, transactionId, state);
+            Assertions.assertEquals(transactionId, localMgr.getActiveTxnIdOfTable(tableId).orElseThrow());
+        }
+        putJob(localMgr, 5, tableId, 300, TabletReshardJob.JobState.RUNNING);
+        Assertions.assertEquals(transactionId, localMgr.getActiveTxnIdOfTable(tableId).orElseThrow());
+    }
+
+    private static void putJob(TabletReshardJobMgr mgr, long jobId, long tableId, long transactionId,
+                               TabletReshardJob.JobState state) {
+        TestNormalTabletReshardJob job = new TestNormalTabletReshardJob(jobId, TabletReshardJob.JobType.MERGE_TABLET);
+        job.setTableId(tableId);
+        job.transactionId = transactionId;
+        job.jobState = state;
+        mgr.getTabletReshardJobs().put(jobId, job);
     }
 
     @Test

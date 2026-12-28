@@ -121,7 +121,7 @@ SELECT * FROM source_wiki_edit;
 
 向[实验性原生 GEO 表](../table_bucket_part_index/CREATE_TABLE.md)写入 `VARCHAR` 中的 WKT 或 `VARBINARY` 中的 WKB 时，请使用显式构造函数。`GEOMETRY` 值的 CRS 必须与目标列匹配，比较时忽略 ASCII 字母大小写，但保留前导零的区别。不支持从字符串或二进制值隐式转换为 GEO 类型，也不支持两种 GEO 类型之间的隐式转换。
 
-在测试集群上，启动 FE 之前在 `fe.conf` 中将 `enable_experimental_geo_table` 设为 `true`。在 `default_catalog` 下的数据库中运行此示例。无论是否显式声明 `DEFAULT NULL`，`DEFAULT` 都写入 SQL `NULL`。
+在测试集群上，启动 FE 之前在 `fe.conf` 中将 `enable_experimental_geo_table` 设为 `true`。在 `default_catalog` 下的数据库中运行此示例。对于可空 GEO 列，无论是否显式声明 `DEFAULT NULL`，`DEFAULT` 都写入 SQL `NULL`。必须为每个 `NOT NULL` GEO 列提供值，空几何对象也是有效值。`INSERT SELECT` 拒绝向 `NOT NULL` GEO 列写入未指定类型的 `NULL`。类型兼容的 `NULL` 遵循常规的行过滤规则。
 
 ```sql
 CREATE TABLE locations (

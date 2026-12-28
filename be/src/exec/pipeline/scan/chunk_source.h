@@ -90,6 +90,8 @@ public:
     // Whether the source waits for its input to become readable, which wakes the scan operator: it has nothing to
     // read until then, so the operator runs no IO task for it.
     virtual bool is_waiting_for_input() const { return false; }
+    // Implies is_waiting_for_input(). The operator starts no new morsel meanwhile, it would have to wait as well.
+    virtual bool is_waiting_for_memory() const { return false; }
 
     virtual void update_chunk_exec_stats(RuntimeState* state) {}
     virtual bool has_reusable_state() const { return false; }

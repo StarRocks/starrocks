@@ -36,23 +36,13 @@ import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.external.starrocks.TableMetaSyncer;
-import com.starrocks.persist.OriginStatementInfo;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
-import com.starrocks.sql.ast.CreateSyncMVStmt;
 import com.starrocks.sql.ast.KeysType;
-import com.starrocks.sql.ast.StatementBase;
-import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
-import com.starrocks.sql.optimizer.rule.mv.MVUtils;
-import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TUniqueId;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -63,8 +53,6 @@ import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
 public class MetaUtils {
-
-    private static final Logger LOG = LogManager.getLogger(MVUtils.class);
 
     public static void checkCatalogExistAndReport(String catalogName) {
         if (catalogName == null) {
@@ -152,26 +140,6 @@ public class MetaUtils {
             throw new SemanticException("Table %s is not found", tableName.getTbl());
         }
         return table;
-    }
-
-    public static Map<String, Expr> parseColumnNameToDefineExpr(OriginStatementInfo originStmt) {
-        CreateSyncMVStmt stmt;
-
-        try {
-            List<StatementBase> stmts = SqlParser.parse(originStmt.originStmt, SqlModeHelper.MODE_DEFAULT);
-            stmt = (CreateSyncMVStmt) stmts.get(originStmt.idx);
-            stmt.setIsReplay(true);
-            return CreateSyncMVStmtAnalyzer.parseDefineExprWithoutAnalyze(stmt, originStmt.originStmt);
-        } catch (Exception e) {
-            LOG.warn("error happens when parsing create materialized view stmt [{}] use new parser",
-                    originStmt, e);
-        }
-
-        // suggestion
-        LOG.warn("The materialized view [{}] has encountered compatibility problems. " +
-                        "It is best to delete the materialized view and rebuild it to maintain the best compatibility.",
-                originStmt.originStmt);
-        return Maps.newConcurrentMap();
     }
 
     public static String genInsertLabel(TUniqueId executionId) {

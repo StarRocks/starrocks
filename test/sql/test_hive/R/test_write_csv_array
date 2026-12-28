@@ -1,12 +1,14 @@
 -- name: test_write_csv_array
-create external catalog hive_sink_test_${uuid0} PROPERTIES ("type"="hive", "hive.metastore.uris"="${hive_metastore_uris}");
+function: create_catalog("hive_sink_test_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog hive_sink_test_${uuid0};
 -- result:
 -- !result
-create database hive_db_${uuid0};
+function: create_hive_database("hive_db_${uuid0}")
 -- result:
+None
 -- !result
 use hive_db_${uuid0};
 -- result:
@@ -21,15 +23,9 @@ select * from t1;
 -- result:
 hello	[123456,0,-128,0]
 -- !result
-drop table t1 force;
--- result:
--- !result
-drop database hive_db_${uuid0};
--- result:
--- !result
-drop catalog hive_sink_test_${uuid0};
--- result:
--- !result
+CLEANUP {
 set catalog default_catalog;
--- result:
--- !result
+drop table if exists hive_sink_test_${uuid0}.hive_db_${uuid0}.t1 force;
+drop database if exists hive_sink_test_${uuid0}.hive_db_${uuid0} force;
+drop catalog if exists hive_sink_test_${uuid0};
+} END CLEANUP

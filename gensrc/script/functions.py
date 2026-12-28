@@ -93,6 +93,11 @@ vectorized_functions = [
     [10127, "round", True, False, "DECIMAL128", ["DECIMAL128"], "MathFunctions::round_decimal128"],
     [10128, "round", True, False, "DECIMAL128", ["DECIMAL128", "INT"], "MathFunctions::round_up_to_decimal128"],
     [10129, "truncate", True, False, "DECIMAL128", ["DECIMAL128", "INT"], "MathFunctions::truncate_decimal128"],
+    [101253, "dround", True, False, "DECIMAL256", ["DECIMAL256"], "MathFunctions::round_decimal256"],
+    [101263, "dround", True, False, "DECIMAL256", ["DECIMAL256", "INT"], "MathFunctions::round_up_to_decimal256"],
+    [101273, "round", True, False, "DECIMAL256", ["DECIMAL256"], "MathFunctions::round_decimal256"],
+    [101283, "round", True, False, "DECIMAL256", ["DECIMAL256", "INT"], "MathFunctions::round_up_to_decimal256"],
+    [101293, "truncate", True, False, "DECIMAL256", ["DECIMAL256", "INT"], "MathFunctions::truncate_decimal256"],
     [10130, "round", True, False, "BIGINT", ["DOUBLE"], "MathFunctions::round"],
     [10131, "dround", True, False, "BIGINT", ["DOUBLE"], "MathFunctions::round"],
     [10132, "round", True, False, "DOUBLE", ["DOUBLE", "INT"], "MathFunctions::round_up_to"],
@@ -293,6 +298,12 @@ vectorized_functions = [
     [20074, 'bit_shift_right_logical', True, False, 'LARGEINT', ['LARGEINT', 'BIGINT'],
      "BitFunctions::bitShiftRightLogical<TYPE_LARGEINT>"],
 
+    [20080, 'bit_count', True, False, 'INT', ['TINYINT'], "BitFunctions::bitCount<TYPE_TINYINT>"],
+    [20081, 'bit_count', True, False, 'INT', ['SMALLINT'], "BitFunctions::bitCount<TYPE_SMALLINT>"],
+    [20082, 'bit_count', True, False, 'INT', ['INT'], "BitFunctions::bitCount<TYPE_INT>"],
+    [20083, 'bit_count', True, False, 'INT', ['BIGINT'], "BitFunctions::bitCount<TYPE_BIGINT>"],
+    [20084, 'bit_count', True, False, 'INT', ['LARGEINT'], "BitFunctions::bitCount<TYPE_LARGEINT>"],
+
     # 30xxx: string functions
     [30010, 'substr', True, False, 'VARCHAR', ['VARCHAR', 'INT'], 'StringFunctions::substring',
      'StringFunctions::sub_str_prepare', 'StringFunctions::sub_str_close'],
@@ -376,6 +387,8 @@ vectorized_functions = [
 
     [30250, 'concat', True, True, 'VARCHAR', ['VARCHAR', '...'], 'StringFunctions::concat',
      'StringFunctions::concat_prepare', 'StringFunctions::concat_close'],
+    [30251, '__group_concat_truncate', True, False, 'VARCHAR', ['BIGINT', 'VARCHAR', '...'],
+     'StringFunctions::group_concat_truncate'],
 
     [30260, 'concat_ws', True, True, 'VARCHAR', ['VARCHAR', 'VARCHAR', '...'], 'StringFunctions::concat_ws'],
     [30261, 'concat_ws', True, True, 'VARCHAR', ['VARCHAR', 'ARRAY_VARCHAR'], 'ArrayFunctions::array_concat_ws'],
@@ -1768,6 +1781,7 @@ vectorized_functions = [
     [170006, 'distinct_map_keys', True, False, 'ANY_MAP', ['ANY_MAP'], 'MapFunctions::distinct_map_keys'],
     [170007, 'map_concat', True, False, 'ANY_MAP', ['ANY_MAP', "..."], 'MapFunctions::map_concat'],
     [170008, 'map_entries', True, False, 'ANY_ARRAY', ['ANY_MAP'], 'MapFunctions::map_entries'],
+    [170009, 'map_from_entries', True, False, 'ANY_MAP', ['ANY_ARRAY'], 'MapFunctions::map_from_entries'],
 
     # map, array common functions
     [170100, 'cardinality', True, False, 'INT', ['ANY_MAP'], 'MapFunctions::map_size'],

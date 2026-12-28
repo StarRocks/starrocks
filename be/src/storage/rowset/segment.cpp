@@ -38,6 +38,7 @@
 #include <fmt/core.h>
 #include <google/protobuf/io/zero_copy_stream_impl.h>
 
+#include <algorithm>
 #include <memory>
 
 #include "base/failpoint/fail_point.h"
@@ -52,6 +53,7 @@
 #include "common/bloom_filter.h"
 #include "common/config_rowset_fwd.h"
 #include "common/logging.h"
+#include "gutil/casts.h"
 #include "gutil/strings/split.h"
 #include "gutil/strings/substitute.h"
 #include "platform/key_cache.h"
@@ -59,6 +61,7 @@
 #include "runtime/runtime_env.h"
 #include "segment_iterator.h"
 #include "segment_options.h"
+#include "storage/index/inverted/inverted_index_option.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/rowset/cast_column_iterator.h"
 #include "storage/rowset/column_reader.h"
@@ -70,6 +73,7 @@
 #include "storage/storage_metrics.h"
 #include "storage/tablet_schema.h"
 #include "storage/utils.h"
+#include "storage_primitive/column_expr_predicate.h"
 
 bvar::Adder<int> g_open_segments;    // NOLINT
 bvar::Adder<int> g_open_segments_io; // NOLINT
@@ -419,14 +423,33 @@ StatusOr<ChunkIteratorPtr> Segment::new_reusable_iterator(const Schema& iterator
                                          reusable_slot);
 }
 
+bool Segment::can_use_builtin_inverted_index(const TabletIndex& index,
+                                             const std::vector<const ColumnPredicate*>& predicates) {
+    const auto parser = get_parser_string_from_properties(index.index_properties());
+    if (get_inverted_index_parser_type_from_string(parser) == InvertedIndexParserType::PARSER_NONE) {
+        return true;
+    }
+    // A tokenized dictionary contains terms, so it cannot answer whole-value predicates.
+    return std::any_of(predicates.begin(), predicates.end(), [](const ColumnPredicate* pred) {
+        return pred->type() == PredicateType::kExpr && down_cast<const ColumnExprPredicate*>(pred)->is_match_expr();
+    });
+}
+
 Status Segment::new_inverted_index_iterator(uint32_t ucid, InvertedIndexIterator** iter, const SegmentReadOptions& opts,
-                                            const IndexReadOptions& index_opt) {
+                                            const IndexReadOptions& index_opt,
+                                            const std::vector<const ColumnPredicate*>& predicates) {
     auto column_reader_iter = _column_readers.find(ucid);
 
     if (column_reader_iter != _column_readers.end()) {
         std::shared_ptr<TabletIndex> index_meta;
         RETURN_IF_ERROR(_tablet_schema->get_indexes_for_column(ucid, GIN, index_meta));
         if (index_meta.get() != nullptr) {
+            // Creating an iterator loads its roots synchronously, even if evaluation would skip the predicate.
+            if (!predicates.empty() && is_builtin_inverted_index(*index_meta) &&
+                !Segment::can_use_builtin_inverted_index(*index_meta, predicates)) {
+                *iter = nullptr;
+                return Status::OK();
+            }
             return column_reader_iter->second->new_inverted_index_iterator(index_meta, iter, opts, index_opt);
         }
     }
@@ -622,11 +645,18 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
     auto full_path = access_path->linear_path();
     auto [col_name, field_name] = JsonFlatPath::split_path(full_path);
 
-    int32_t source_uid = extended_info->source_column_uid;
-    int32_t source_index = _tablet_schema->field_index(source_uid);
-    if (source_index < 0 || static_cast<size_t>(source_index) >= _tablet_schema->num_columns()) {
-        // The root column does not exist in this segment (e.g., added by schema change later).
-        // Fall back to column default/nullability.
+    int32_t source_id = extended_info->source_column_uid;
+    int32_t source_index = _tablet_schema->field_index(source_id);
+    const bool missing_root = source_index < 0 || static_cast<size_t>(source_index) >= _tablet_schema->num_columns();
+    if (missing_root || !_column_readers.contains(source_id)) {
+        // A normalized historical segment can use the current schema without physically storing a newly
+        // added nullable JSON root. Keep rejecting unexpected missing readers for other definitions.
+        if (!missing_root) {
+            const auto& root = _tablet_schema->column(static_cast<size_t>(source_index));
+            RETURN_IF(root.type() != TYPE_JSON || !root.is_nullable() ||
+                              (root.has_default_value() && root.default_value() != "NULL"),
+                      Status::RuntimeError(fmt::format("unknown root column: {}", source_id)));
+        }
         const TypeInfoPtr& type_info = get_type_info(column);
         auto default_iter = std::make_unique<DefaultValueColumnIterator>(column.has_default_value(),
                                                                          column.default_value(), column.is_nullable(),
@@ -634,12 +664,7 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
         VLOG(2) << "root column '" << col_name << "' not found in segment, return default for path: " << full_path;
         return default_iter;
     }
-    RETURN_IF(access_path == nullptr, Status::InvalidArgument("access path is null for extended column"));
-
-    auto source_id = _tablet_schema->column(static_cast<size_t>(source_index)).unique_id();
     auto& leaf_type = access_path->leaf_value_type();
-    RETURN_IF(!_column_readers.contains(source_id),
-              Status::RuntimeError(fmt::format("unknown root column: {}", source_id)));
 
     // Check if it's a sub-column of FlatJSON
     // case 1: it's not a FlatJSON

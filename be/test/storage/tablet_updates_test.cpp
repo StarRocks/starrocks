@@ -15,12 +15,16 @@
 #include "storage/tablet_updates_test.h"
 
 #include <atomic>
+#include <chrono>
 #include <random>
 #include <set>
+#include <thread>
 #include <tuple>
 
+#include "base/concurrency/countdown_latch.h"
 #include "base/failpoint/fail_point.h"
 #include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
 #include "common/config_compaction_fwd.h"
 #include "common/config_primary_key_fwd.h"
@@ -4873,21 +4877,36 @@ void TabletUpdatesTest::test_apply_breakpoint_check(bool enable_persistent_index
     }
     ASSERT_EQ(N, read_tablet(_tablet, rowsets.size() + 1));
 
-    SyncPoint::GetInstance()->EnableProcessing();
-    SyncPoint::GetInstance()->SetCallBack("TabletUpdates::_do_update", [&](void* arg) { sleep(10); });
-    // commit rowset
+    auto* sync = SyncPoint::GetInstance();
+    auto* updates = _tablet->updates();
+    CountDownLatch entered(1);
+    std::atomic<bool> observed_stop{false};
+    DeferOp cleanup([&] {
+        sync->ClearCallBack("TabletUpdates::_do_update");
+        sync->DisableProcessing();
+    });
+    sync->EnableProcessing();
+    sync->SetCallBack("TabletUpdates::_do_update", [&](void* arg) {
+        if (*static_cast<uint32_t*>(arg) != rowsets[0]->rowset_meta()->get_rowset_seg_id()) {
+            return;
+        }
+        // Hold the apply worker just before breakpoint_check(). The stop call sets its atomic
+        // flag before waiting for this worker to exit. Bound both waits even on failure.
+        entered.count_down();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (!updates->is_apply_stop() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        observed_stop = updates->is_apply_stop();
+    });
     auto st = _tablet->rowset_commit(rowsets.size() + 2, rowsets[0]);
     ASSERT_TRUE(st.ok()) << st.to_string();
-    sleep(5);
-    // apply force quit
-    _tablet->updates()->stop_and_wait_apply_done();
-    // check breakpoint
-    ASSERT_FALSE(_tablet->updates()->breakpoint_check().ok());
-    ASSERT_TRUE(_tablet->updates()->is_apply_stop());
-    ASSERT_FALSE(_tablet->updates()->is_error());
-
-    SyncPoint::GetInstance()->ClearAllCallBacks();
-    SyncPoint::GetInstance()->DisableProcessing();
+    ASSERT_TRUE(entered.wait_for(std::chrono::seconds(4)));
+    updates->stop_and_wait_apply_done();
+    ASSERT_TRUE(observed_stop.load());
+    ASSERT_FALSE(updates->breakpoint_check().ok());
+    ASSERT_TRUE(updates->is_apply_stop());
+    ASSERT_FALSE(updates->is_error());
 }
 
 TEST_F(TabletUpdatesTest, test_apply_breakpoint_check) {

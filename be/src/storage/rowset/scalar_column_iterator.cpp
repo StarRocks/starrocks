@@ -41,8 +41,8 @@
 #include "base/phmap/phmap.h"
 #include "cache/mem_cache/page_handle_fwd.h"
 #include "column/column_hash.h"
+#include "column/column_helper.h"
 #include "column/geo_column.h"
-#include "column/nullable_column.h"
 #include "common/config_rowset_fwd.h"
 #include "common/config_scan_io_fwd.h"
 #include "common/config_storage_fwd.h"
@@ -238,17 +238,36 @@ Status ScalarColumnIterator::seek_to_ordinal_and_calc_element_ordinal(ordinal_t 
         RETURN_IF_ERROR(_reader->seek_at_or_before(ord, &_page_iter));
         RETURN_IF_ERROR(_read_data_page(_page_iter));
     }
-    _array_size.resize(0);
-    _element_ordinal = static_cast<int64_t>(_page->corresponding_element_ordinal());
-    _current_ordinal = _page->first_ordinal();
-    RETURN_IF_ERROR(_seek_to_pos_in_page(_page.get(), 0));
-    size_t size_to_read = ord - _current_ordinal;
-    RETURN_IF_ERROR(_page->read(&_array_size, &size_to_read));
-    _current_ordinal += size_to_read;
-    CHECK_EQ(ord, _current_ordinal);
-    for (auto e : _array_size.get_data()) {
-        _element_ordinal += e;
+    // The page starts at element `corresponding_element_ordinal`, so the elements before `ord` are the page's sizes
+    // summed up to `ord`. The sums are kept for the page and extended only past the furthest row sought so far: no
+    // seek decodes more sizes than summing from the page start would, and none of them twice.
+    const uint32_t page_index = _page->page_index();
+    const ordinal_t pos = ord - _page->first_ordinal();
+    if (page_index != _offsets_page) {
+        _offsets_page = page_index;
+        _page_element_offsets.clear();
+        _page_element_offsets.reserve(_page->num_rows() + 1);
+        _page_element_offsets.push_back(0);
     }
+    const size_t known = _page_element_offsets.size() - 1;
+    if (pos > known) {
+        RETURN_IF_ERROR(_seek_to_pos_in_page(_page.get(), known));
+        _array_size.resize(0);
+        size_t size_to_read = pos - known;
+        RETURN_IF_ERROR(_page->read(&_array_size, &size_to_read));
+        if (size_to_read != pos - known) {
+            return Status::Corruption(fmt::format("array size page {} of {} rows: read {} sizes from row {} to {}",
+                                                  page_index, _page->num_rows(), size_to_read, known, pos));
+        }
+        uint64_t elements = _page_element_offsets.back();
+        for (auto e : _array_size.get_data()) {
+            elements += e;
+            _page_element_offsets.push_back(elements);
+        }
+    }
+    _element_ordinal = static_cast<int64_t>(_page->corresponding_element_ordinal() + _page_element_offsets[pos]);
+    RETURN_IF_ERROR(_seek_to_pos_in_page(_page.get(), pos));
+    _current_ordinal = ord;
     return Status::OK();
 }
 
@@ -265,8 +284,10 @@ bool ScalarColumnIterator::_geo_destination_matches(const Column* dst) const {
     if (descriptor == nullptr) {
         return true;
     }
-    const auto* nullable = dynamic_cast<const NullableColumn*>(dst);
-    const auto* geo = nullable == nullptr ? nullptr : dynamic_cast<const GeoColumn*>(nullable->data_column_raw_ptr());
+    if (dst->is_constant() || (_reader->is_nullable() && !dst->is_nullable())) {
+        return false;
+    }
+    const auto* geo = dynamic_cast<const GeoColumn*>(ColumnHelper::get_data_column(dst));
     return geo != nullptr && geo->descriptor().type == *descriptor;
 }
 

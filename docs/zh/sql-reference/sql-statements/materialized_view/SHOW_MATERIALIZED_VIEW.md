@@ -8,11 +8,11 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## 功能
 
-展示所有或指定异步物化视图信息。该语句从 3.0 版本开始更名为 SHOW MATERIALIZED VIEWS，之前版本为 SHOW MATERIALIZED VIEW。
+展示所有或指定物化视图的信息。该语句从 3.0 版本开始更名为 SHOW MATERIALIZED VIEWS，之前版本为 SHOW MATERIALIZED VIEW。
 
 > **注意**
 >
-> 该命令当前仅针对异步物化视图生效。针对同步物化视图您可以通过 [SHOW ALTER MATERIALIZED VIEW](SHOW_ALTER_MATERIALIZED_VIEW.md) 命令查看当前数据库中同步物化视图的构建状态。
+> 如需查看当前数据库中同步物化视图的构建状态，可以使用 [SHOW ALTER MATERIALIZED VIEW](SHOW_ALTER_MATERIALIZED_VIEW.md) 命令。
 > 该操作不需要权限。
 
 ## 语法
@@ -49,8 +49,8 @@ WHERE NAME { = "mv_name" | LIKE "mv_name_matcher"}
 | database_name              | 物化视图所属的数据库名称。                                     |
 | name                       | 物化视图名称。                                               |
 | refresh_type               | 物化视图的更新方式，有效值：`SYNC`（同步物化视图）和 `ASYNC`（异步物化视图，无论以何种方式触发刷新）。   |
-| is_active                  | 物化视图状态是否为 active。有效值：`true` 和 `false`。          |
-| inactive_reason            | 物化视图失效的原因。                                          |
+| is_active                  | 物化视图状态是否为 active。有效值：`true` 和 `false`。同步物化视图的定义已变化，或按基表当前的表结构无法解析时，该值为 `false`，详见 [CREATE MATERIALIZED VIEW](CREATE_MATERIALIZED_VIEW.md#schema-changes-and-availability)。 |
+| inactive_reason            | 物化视图失效的原因。同步物化视图的取值示例：`the type of column mv_x changed from INT to BIGINT; rebuild the materialized view`。 |
 | partition_type             | 物化视图的分区类型，包括 RANGE 和 UNPARTITIONED。|
 | task_id                    | 物化视图的刷新任务 ID。                                       |
 | task_name                  | 物化视图的刷新任务名称。                                       |

@@ -369,13 +369,10 @@ public class MergeTabletJobFactory implements TabletReshardJobFactory {
      * holding them: without a fallback, missing evidence must never admit a candidate.
      *
      * <p>How fast a tablet leaves this state is not uniform. A split does not rewrite data, so its
-     * children inherit the parent's files; only a compaction that rewrites them clears the flag. On a
-     * non-primary-key table an operator can force that with ALTER TABLE ... COMPACT, which runs at
-     * MANUAL_COMPACT priority and reaches the BE as force_base_compaction. PrimaryCompactionPolicy
-     * does read that flag, but only inside a branch guarded by total_dels &gt; 0, so it forces base
-     * compaction on a primary-key tablet that carries outstanding deletes and skips it on one that
-     * does not. A split child is typically delete-free, so the same statement leaves it unmergeable
-     * until ordinary compaction happens to rewrite those rowsets.
+     * children inherit the parent's files; only a compaction that rewrites them clears the flag. An
+     * operator can force that with ALTER TABLE ... COMPACT, which runs UNSHARE compaction on the tables
+     * {@link TabletReshardUtils#compactUnsharesSharedFiles} accepts. Elsewhere, and without that
+     * statement, the tablet waits until an ordinary compaction happens to rewrite those rowsets.
      */
     private static boolean holdsSharedFiles(Tablet tablet) {
         return ((LakeTablet) tablet).hasSharedFiles();

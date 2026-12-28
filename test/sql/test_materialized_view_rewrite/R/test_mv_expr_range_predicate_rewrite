@@ -1,0 +1,80 @@
+-- name: test_mv_expr_range_predicate_rewrite
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (id INT, c VARCHAR(20)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 'ab'), (2, 'abc'), (3, 'abd'), (4, 'xy');
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mv_substr DISTRIBUTED BY HASH(id) BUCKETS 1 REFRESH MANUAL PROPERTIES ("replication_num" = "1")
+AS SELECT id, c FROM t WHERE substr(c, 1, 2) = 'ab';
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW mv_substr WITH SYNC MODE;
+SET enable_materialized_view_rewrite = false;
+-- result:
+-- !result
+SELECT id, c FROM t WHERE c = 'ab' ORDER BY id;
+-- result:
+1	ab
+-- !result
+SELECT id, c FROM t WHERE substr(c, 1, 2) = 'ab' ORDER BY id;
+-- result:
+1	ab
+2	abc
+3	abd
+-- !result
+SET enable_materialized_view_rewrite = true;
+-- result:
+-- !result
+SELECT id, c FROM t WHERE c = 'ab' ORDER BY id;
+-- result:
+1	ab
+-- !result
+SELECT id, c FROM t WHERE substr(c, 1, 2) = 'ab' ORDER BY id;
+-- result:
+1	ab
+2	abc
+3	abd
+-- !result
+DROP MATERIALIZED VIEW mv_substr;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mv_char DISTRIBUTED BY HASH(id) BUCKETS 1 REFRESH MANUAL PROPERTIES ("replication_num" = "1")
+AS SELECT id, c FROM t WHERE CAST(c AS CHAR(2)) = 'ab';
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW mv_char WITH SYNC MODE;
+SET enable_materialized_view_rewrite = false;
+-- result:
+-- !result
+SELECT count(*) FROM t WHERE c = 'ab';
+-- result:
+1
+-- !result
+SELECT count(*) FROM t WHERE CAST(c AS CHAR(2)) = 'ab';
+-- result:
+3
+-- !result
+SET enable_materialized_view_rewrite = true;
+-- result:
+-- !result
+SELECT count(*) FROM t WHERE c = 'ab';
+-- result:
+1
+-- !result
+SELECT count(*) FROM t WHERE CAST(c AS CHAR(2)) = 'ab';
+-- result:
+3
+-- !result
+DROP MATERIALIZED VIEW mv_char;
+-- result:
+-- !result
+DROP DATABASE db_${uuid0};
+-- result:
+-- !result

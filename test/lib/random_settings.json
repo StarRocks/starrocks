@@ -1,0 +1,57 @@
+{
+  "description": [
+    "Session variables run.py --random-settings=SEED sets at random: each changes how a query runs but must not change what it returns.",
+    "variable: the session variable. default: its default value. values: the other values to try, as SQL literals; the default is never listed, and each value and the default are equally likely.",
+    "also_set: more variables SET together with any value from values.",
+    "requires: the variable keeps its default unless every variable named here ends up at the given value (the variable has no effect otherwise).",
+    "keep_default_if_calls: the variable keeps its default in a case that calls one of these function: checks, because the check waits for something the other values turn off.",
+    "excluded: variables that are not random on purpose, and why.",
+    "random_settings.*.json files next to this one are appended to choices, for variables that only exist in another edition."
+  ],
+  "choices": [
+    {"group": "execution", "variable": "pipeline_dop", "default": "0", "values": ["1", "2", "4"]},
+    {"group": "execution", "variable": "chunk_size", "default": "4096", "values": ["1024", "2048"]},
+    {"group": "execution", "variable": "io_tasks_per_scan_operator", "default": "4", "values": ["1", "8"]},
+    {"group": "execution", "variable": "enable_spill", "default": "false", "values": ["true"],
+     "also_set": {"spill_mode": "'force'"}},
+    {"group": "execution", "variable": "enable_query_cache", "default": "false", "values": ["true"]},
+    {"group": "execution", "variable": "enable_group_execution", "default": "true", "values": ["false"]},
+    {"group": "execution", "variable": "enable_per_bucket_optimize", "default": "true", "values": ["false"]},
+    {"group": "execution", "variable": "enable_local_shuffle_agg", "default": "true", "values": ["false"]},
+    {"group": "execution", "variable": "enable_shared_scan", "default": "false", "values": ["true"]},
+    {"group": "execution", "variable": "enable_sort_aggregate", "default": "false", "values": ["true"]},
+    {"group": "execution", "variable": "streaming_preaggregation_mode", "default": "'auto'",
+     "values": ["'force_preaggregation'", "'force_streaming'"]},
+    {"group": "execution", "variable": "enable_hash_join_range_direct_mapping_opt", "default": "true", "values": ["false"]},
+
+    {"group": "runtime_filter", "variable": "enable_global_runtime_filter", "default": "true", "values": ["false"]},
+    {"group": "runtime_filter", "variable": "runtime_filter_on_exchange_node", "default": "false", "values": ["true"]},
+    {"group": "runtime_filter", "variable": "enable_join_runtime_filter_push_down", "default": "true", "values": ["false"]},
+
+    {"group": "low_cardinality", "variable": "cbo_enable_low_cardinality_optimize", "default": "true", "values": ["false"],
+     "keep_default_if_calls": ["wait_global_dict_ready", "try_collect_dict_N_times", "assert_has_global_dict"]},
+    {"group": "low_cardinality", "variable": "low_cardinality_optimize_v2", "default": "true", "values": ["false"],
+     "requires": {"cbo_enable_low_cardinality_optimize": "true"},
+     "keep_default_if_calls": ["wait_global_dict_ready", "try_collect_dict_N_times", "assert_has_global_dict"],
+     "note": "The dictionary of an ARRAY<STRING> column is only collected with v2 on."},
+
+    {"group": "optimizer", "variable": "new_planner_agg_stage", "default": "0", "values": ["1", "2", "3", "4"]},
+    {"group": "optimizer", "variable": "cbo_push_down_aggregate_mode", "default": "0", "values": ["-1", "1", "2", "3"]},
+    {"group": "optimizer", "variable": "enable_rewrite_simple_agg_to_meta_scan", "default": "true", "values": ["false"]},
+    {"group": "optimizer", "variable": "enable_eliminate_agg", "default": "true", "values": ["false"]},
+    {"group": "optimizer", "variable": "enable_predicate_reorder", "default": "false", "values": ["true"]},
+    {"group": "optimizer", "variable": "cbo_derive_range_join_predicate", "default": "false", "values": ["true"]},
+    {"group": "optimizer", "variable": "enable_rewrite_groupingsets_to_union_all", "default": "false", "values": ["true"]},
+    {"group": "optimizer", "variable": "cbo_push_down_distinct_below_window", "default": "true", "values": ["false"]},
+    {"group": "optimizer", "variable": "enable_lambda_pushdown", "default": "true", "values": ["false"]},
+    {"group": "optimizer", "variable": "enable_partition_column_value_only_optimization", "default": "true", "values": ["false"]},
+
+    {"group": "join_reorder", "variable": "cbo_enable_greedy_join_reorder", "default": "true", "values": ["false"]},
+    {"group": "join_reorder", "variable": "cbo_enable_dp_join_reorder", "default": "true", "values": ["false"]},
+    {"group": "join_reorder", "variable": "cbo_max_reorder_node_use_dp", "default": "10", "values": ["0", "4"],
+     "requires": {"cbo_enable_dp_join_reorder": "true"}}
+  ],
+  "excluded": [
+    {"variable": "cbo_cte_reuse", "reason": "With it off, count(distinct a, b) next to count(distinct b, c) is an error."}
+  ]
+}

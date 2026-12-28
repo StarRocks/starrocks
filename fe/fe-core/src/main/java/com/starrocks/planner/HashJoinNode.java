@@ -283,6 +283,9 @@ public class HashJoinNode extends JoinNode {
         if (joinOp.isRightJoin() || joinOp.isFullOuterJoin()) {
             return false;
         }
+        if (!AdaptiveDopStartGroup.buildCreatedBeforeProbe(getChild(1), getChild(0))) {
+            return false;
+        }
 
         return getChildren().stream().allMatch(PlanNode::canUseRuntimeAdaptiveDop);
     }

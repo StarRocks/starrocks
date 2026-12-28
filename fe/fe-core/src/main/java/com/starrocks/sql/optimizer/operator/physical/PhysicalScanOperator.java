@@ -85,7 +85,7 @@ public abstract class PhysicalScanOperator extends PhysicalOperator {
         updateOutputColumns();
     }
 
-    protected void updateOutputColumns() {
+    public void updateOutputColumns() {
         if (this.projection != null) {
             ColumnRefSet usedColumns = new ColumnRefSet();
             for (ScalarOperator scalarOperator : this.projection.getColumnRefMap().values()) {

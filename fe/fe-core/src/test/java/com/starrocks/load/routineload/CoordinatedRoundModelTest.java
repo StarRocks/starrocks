@@ -25,7 +25,6 @@ import com.starrocks.common.util.KafkaUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.CreateRoutineLoadStmt;
-import com.starrocks.system.BackendHbResponse;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.thrift.TKafkaRLTaskProgress;
 import com.starrocks.thrift.TLoadSourceType;
@@ -34,6 +33,7 @@ import com.starrocks.thrift.TRoutineLoadTask;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.transaction.DatabaseTransactionMgr;
 import com.starrocks.transaction.GlobalTransactionMgr;
+import com.starrocks.transaction.TransactionException;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TransactionStatus;
 import com.starrocks.utframe.StarRocksAssert;
@@ -43,6 +43,13 @@ import com.starrocks.warehouse.cngroup.ComputeResource;
 import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.filter.AbstractFilter;
+import org.apache.logging.log4j.util.StackLocatorUtil;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -108,6 +115,8 @@ public class CoordinatedRoundModelTest {
     private RoutineLoadTaskScheduler scheduler;
     private int classicTasksSent = 0;
     private int jobNum = 0;
+    // Only active while exploring callback orders or random walks on one thread.
+    private CommitWarnings commitWarnings;
 
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -139,10 +148,9 @@ public class CoordinatedRoundModelTest {
     @BeforeEach
     public void setUp() {
         connectContext.setThreadLocalInfo();
-        for (ComputeNode node : GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackends()) {
-            node.setKafkaScanRangeSupported(true);
-        }
-        new MockUp<BackendHbResponse>() {
+        // The model assumes all nodes support Kafka scan ranges. Mock the getter instead of setting the flag on
+        // shared nodes because a heartbeat from a simulated backend can overwrite it.
+        new MockUp<ComputeNode>() {
             @Mock
             public boolean isKafkaScanRangeSupported() {
                 return true;
@@ -215,8 +223,82 @@ public class CoordinatedRoundModelTest {
             void reset(Invocation invocation) {
                 resets++;
                 invocation.proceed();
+                CommitWarnings warnings = commitWarnings;
+                if (warnings != null && Thread.currentThread() == warnings.owner) {
+                    warnings.lastReset = invocation.getInvokedInstance();
+                }
             }
         };
+    }
+
+    // The same missing-task rejection recurs across paths. Keep the first stack in each exploration.
+    private final class CommitWarnings extends AbstractFilter implements AutoCloseable {
+        private static final String TXN_LOGGER = GlobalTransactionMgr.class.getName();
+        private final Thread owner = Thread.currentThread();
+        private final String exploration;
+        private LoggerConfig config;
+        private CoordinatedRoundState lastReset;
+        private String expected;
+        private int matches;
+
+        CommitWarnings(String exploration) {
+            this.exploration = exploration;
+        }
+
+        void install() {
+            if (LogManager.getContext(false) instanceof LoggerContext context) {
+                config = context.getConfiguration().getLoggerConfig(TXN_LOGGER);
+                start();
+                config.addFilter(this);
+                commitWarnings = this;
+            }
+        }
+
+        @Override
+        public Result filter(LogEvent event) {
+            // The synchronous root logger is shared with the rest of the FE.
+            if (Thread.currentThread() != owner || expected == null || event.getThreadId() != owner.getId()
+                    || event.getLevel() != Level.WARN || !TXN_LOGGER.equals(event.getLoggerName()) || event.getMessage() == null
+                    || !"fail to commit".equals(event.getMessage().getFormattedMessage())) {
+                return Result.NEUTRAL;
+            }
+            Throwable thrown = event.getThrown();
+            if (thrown == null || thrown.getClass() != TransactionException.class || !expected.equals(thrown.getMessage())
+                    || thrown.getCause() != null || thrown.getSuppressed().length != 0) {
+                return Result.NEUTRAL;
+            }
+            StackTraceElement[] trace = thrown.getStackTrace();
+            if (trace.length == 0 || !RoutineLoadJob.class.getName().equals(trace[0].getClassName())
+                    || !"executeBeforeCheck".equals(trace[0].getMethodName())) {
+                return Result.NEUTRAL;
+            }
+            // LoggerConfig can filter before it enables location capture for the appenders.
+            StackTraceElement source = event.getSource();
+            if (source == null && event.getLoggerFqcn() != null) {
+                source = StackLocatorUtil.calcLocation(event.getLoggerFqcn());
+            }
+            if (source == null || !TXN_LOGGER.equals(source.getClassName())
+                    || !"retryCommitOnRateLimitExceededInterruptibly".equals(source.getMethodName())) {
+                return Result.NEUTRAL;
+            }
+            return ++matches == 1 ? Result.NEUTRAL : Result.DENY;
+        }
+
+        @Override
+        public void close() {
+            commitWarnings = null;
+            if (config != null) {
+                try {
+                    config.removeFilter(this);
+                } finally {
+                    stop();
+                }
+            }
+            if (matches > 0) {
+                System.out.println(exploration + ": kept first commit rejection after task reset; suppressed "
+                        + (matches - 1) + " repeats");
+            }
+        }
     }
 
     // ---------------------------------------------------------------- the tests
@@ -228,6 +310,13 @@ public class CoordinatedRoundModelTest {
      */
     @Test
     public void testEveryCallbackOrderAfterAFailureInAChain() throws Exception {
+        try (CommitWarnings warnings = new CommitWarnings("callback orders")) {
+            warnings.install();
+            exploreCallbackOrders();
+        }
+    }
+
+    private void exploreCallbackOrders() throws Exception {
         connectContext.setThreadLocalInfo();
         long startMs = System.currentTimeMillis();
         Violations violations = new Violations();
@@ -303,6 +392,13 @@ public class CoordinatedRoundModelTest {
      */
     @Test
     public void testRandomWalksKeepOneChainAndLoadEveryRowOnce() throws Exception {
+        try (CommitWarnings warnings = new CommitWarnings("random walks")) {
+            warnings.install();
+            exploreRandomWalks();
+        }
+    }
+
+    private void exploreRandomWalks() throws Exception {
         connectContext.setThreadLocalInfo();
         long startMs = System.currentTimeMillis();
         Violations violations = new Violations();
@@ -660,6 +756,8 @@ public class CoordinatedRoundModelTest {
         TRLTaskTxnCommitAttachment abortAttachment;
         // a classic round the job gave up on for running too long; its BE may still end it
         boolean renewedByJob = false;
+        // For diagnostics only: the transaction already running when a reset dropped this task.
+        long droppedTxnId = -1;
         int committedEpoch = -1;
         // the order of its commit among those of the job
         long commitSeq = -1;
@@ -1016,9 +1114,26 @@ public class CoordinatedRoundModelTest {
             return previous == null || Boolean.TRUE.equals(previous.getNow(null));
         }
 
+        // Snapshot only explicit job changes that clear tasks but keep the commit callback registered.
+        private Map<Round, Long> beforeReset(Kind kind) {
+            if (commitWarnings == null || (kind != Kind.PAUSE && kind != Kind.RESCHEDULE && kind != Kind.DEMOTE)) {
+                return Map.of();
+            }
+            commitWarnings.lastReset = null;
+            Map<Round, Long> running = new HashMap<>();
+            for (RoutineLoadTaskInfo task : tasks()) {
+                Round round = rounds.get(task.getId());
+                if (round != null && round.task == task && task.getTxnId() > 0) {
+                    running.put(round, task.getTxnId());
+                }
+            }
+            return running;
+        }
+
         void apply(Step step) throws Exception {
             trace.add(step.toString());
             Round r = step.round;
+            Map<Round, Long> running = beforeReset(step.kind);
             switch (step.kind) {
                 case SCHEDULE:
                     schedule(r);
@@ -1085,6 +1200,15 @@ public class CoordinatedRoundModelTest {
                     break;
                 default:
                     Assertions.fail("unknown step " + step);
+            }
+            if (!running.isEmpty() && commitWarnings.lastReset != null
+                    && commitWarnings.lastReset == job.getCoordinatedRoundState()) {
+                List<RoutineLoadTaskInfo> remaining = tasks();
+                running.forEach((round, txnId) -> {
+                    if (!remaining.contains(round.task)) {
+                        round.droppedTxnId = txnId;
+                    }
+                });
             }
             epoch = resets;
             adopt();
@@ -1187,6 +1311,33 @@ public class CoordinatedRoundModelTest {
             job.onCoordinatedRoundWritten(task, nextOffsets);
         }
 
+        // Predict only the missing-task branch of RoutineLoadJob.executeBeforeCheck, never a commit-order failure.
+        private String expectedRejection(Round r) {
+            KafkaTaskInfo task = r.task;
+            long txnId = task.getTxnId();
+            if (txnId <= 0 || txnId != r.droppedTxnId || task.getJob() != job || task.getLabel() == null
+                    || r.phase != Phase.WRITTEN || !task.isExecutedCoordinated()) {
+                return null;
+            }
+            for (RoutineLoadTaskInfo current : tasks()) {
+                if (current.getTxnId() == txnId || current.equals(task)) {
+                    return null;
+                }
+            }
+            TransactionState state = txnMgr().getTransactionState(job.getDbId(), txnId);
+            if (state == null || state.getTransactionId() != txnId || !task.getLabel().equals(state.getLabel())
+                    || !state.getCallbackId().equals(List.of(job.getId()))
+                    || txnMgr().getCallbackFactory().getCallback(job.getId()) != job) {
+                return null;
+            }
+            TransactionStatus status = state.getTransactionStatus();
+            if (status != TransactionStatus.PREPARE && status != TransactionStatus.PREPARED) {
+                return null;
+            }
+            return "txn " + txnId + " could not be " + TransactionStatus.COMMITTED
+                    + " while task " + state.getLabel() + " has been aborted.";
+        }
+
         // the executor commits once the round before it committed
         private void commit(Round r, Outcome outcome) {
             if (outcome == Outcome.REJECTED) {
@@ -1199,9 +1350,19 @@ public class CoordinatedRoundModelTest {
                 return;
             }
             Map<Integer, Long> before = progress();
+            CommitWarnings warnings = commitWarnings;
+            if (warnings != null) {
+                warnings.expected = expectedRejection(r);
+            }
             try {
-                txnMgr().retryCommitOnRateLimitExceededInterruptibly(db, r.task.getTxnId(), Collections.emptyList(),
-                        Collections.emptyList(), new RLTaskTxnCommitAttachment(r.attachment), COMMIT_WAIT_MS);
+                try {
+                    txnMgr().retryCommitOnRateLimitExceededInterruptibly(db, r.task.getTxnId(), Collections.emptyList(),
+                            Collections.emptyList(), new RLTaskTxnCommitAttachment(r.attachment), COMMIT_WAIT_MS);
+                } finally {
+                    if (warnings != null) {
+                        warnings.expected = null;
+                    }
+                }
             } catch (Exception e) {
                 r.abortWith("failed to commit: " + e.getMessage(), false, r.attachment);
                 return;

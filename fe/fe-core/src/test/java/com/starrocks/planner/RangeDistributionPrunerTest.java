@@ -21,6 +21,7 @@ import com.google.common.collect.Maps;
 import com.google.protobuf.CodedOutputStream;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.LocalTablet;
+import com.starrocks.catalog.StringVariant;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletRange;
 import com.starrocks.catalog.Tuple;
@@ -31,13 +32,16 @@ import com.starrocks.proto.TabletRangePB;
 import com.starrocks.proto.TuplePB;
 import com.starrocks.proto.VariantPB;
 import com.starrocks.proto.VariantTypePB;
+import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.ast.expression.VarBinaryLiteral;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.TypeSerializer;
+import com.starrocks.type.VarbinaryType;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -799,6 +803,213 @@ public class RangeDistributionPrunerTest {
         Assertions.assertEquals(Collections.singleton(1L), pruneSplitAtWireBoundary(boundary, "a"));
         Assertions.assertEquals(Collections.singleton(2L),
                 pruneSplitAtWireBoundary(boundary, new String(boundary, StandardCharsets.UTF_8)));
+    }
+
+    @Test
+    public void testPruneVarBinaryKey() {
+        Column k = new Column("k", VarbinaryType.VARBINARY, false);
+        byte[] b80 = {(byte) 0x80};
+        byte[] bFF00 = {(byte) 0xFF, 0x00};
+        // tablet 1 = (-inf, 0x80), tablet 2 = [0x80, 0xFF00), tablet 3 = [0xFF00, +inf)
+        LocalTablet t1 = new LocalTablet(1L);
+        t1.setRange(new TabletRange(Range.of((Tuple) null, varBinaryTuple(b80), false, false)));
+        LocalTablet t2 = new LocalTablet(2L);
+        t2.setRange(new TabletRange(Range.of(varBinaryTuple(b80), varBinaryTuple(bFF00), true, false)));
+        LocalTablet t3 = new LocalTablet(3L);
+        t3.setRange(new TabletRange(Range.of(varBinaryTuple(bFF00), (Tuple) null, true, false)));
+        List<Tablet> tablets = Lists.newArrayList(t1, t2, t3);
+
+        Assertions.assertEquals(Set.of(2L), pruneVarBinary(tablets, k, point(0x80)));
+        Assertions.assertEquals(Set.of(1L), pruneVarBinary(tablets, k, point(0x7F, 0xFF)));
+        Assertions.assertEquals(Set.of(2L), pruneVarBinary(tablets, k, point(0xFF)));
+        Assertions.assertEquals(Set.of(3L), pruneVarBinary(tablets, k, point(0xFF, 0x00)));
+        Assertions.assertEquals(Set.of(1L), pruneVarBinary(tablets, k, point()));
+
+        PartitionColumnFilter in = new PartitionColumnFilter();
+        in.setInPredicateLiterals(Lists.newArrayList(binLit(0x00), binLit(0xFF, 0x01)));
+        Assertions.assertEquals(Set.of(1L, 3L), pruneVarBinary(tablets, k, in));
+        PartitionColumnFilter inWithNull = new PartitionColumnFilter();
+        inWithNull.setInPredicateLiterals(Lists.newArrayList(new NullLiteral(), binLit(0x80)));
+        Assertions.assertEquals(Set.of(2L), pruneVarBinary(tablets, k, inWithNull));
+
+        PartitionColumnFilter gt = new PartitionColumnFilter();
+        gt.setLowerBound(binLit(0x80), false);
+        Assertions.assertEquals(Set.of(2L, 3L), pruneVarBinary(tablets, k, gt));
+        PartitionColumnFilter gtLe = new PartitionColumnFilter();
+        gtLe.setLowerBound(binLit(0x80), false);
+        gtLe.setUpperBound(binLit(0xFF), true);
+        Assertions.assertEquals(Set.of(2L), pruneVarBinary(tablets, k, gtLe));
+        PartitionColumnFilter ge = new PartitionColumnFilter();
+        ge.setLowerBound(binLit(0xFE), true);
+        Assertions.assertEquals(Set.of(2L, 3L), pruneVarBinary(tablets, k, ge));
+        PartitionColumnFilter lt = new PartitionColumnFilter();
+        lt.setUpperBound(binLit(0x80), false);
+        Assertions.assertEquals(Set.of(1L), pruneVarBinary(tablets, k, lt));
+    }
+
+    // Older releases stored a split boundary chosen by the BE with U+FFFD (EF BF BD) in place of bytes that were not
+    // valid UTF-8, so rows between the stored bound and the BE's can sit in either tablet.
+    @Test
+    public void testLegacyReplacementBoundStopsPruning() {
+        Column k = new Column("k", VarbinaryType.VARBINARY, false);
+        byte[] lossy = bytes(0xEF, 0xBF, 0xBD, 0x41);
+        Assertions.assertEquals(Set.of(1L, 2L), pruneVarBinary(chain(varBinaryTuple(lossy)), k, point(0x90)));
+        Assertions.assertEquals(Set.of(1L), pruneVarBinary(chain(varBinaryTuple(bytes(0xEE, 0x41))), k, point(0x90)));
+
+        // Column b is lossy because one of its stored components is, so only a prunes.
+        Column a = new Column("a", IntegerType.INT, false);
+        Column b = new Column("b", VarbinaryType.VARBINARY, false);
+        List<Column> ab = Lists.newArrayList(a, b);
+        List<Tablet> abTablets = chain(
+                tuple(Variant.of(IntegerType.INT, "5"), Variant.of(VarbinaryType.VARBINARY, lossy)),
+                tuple(Variant.of(IntegerType.INT, "9"), Variant.of(VarbinaryType.VARBINARY, bytes())));
+        Assertions.assertEquals(Set.of(1L, 2L), prune(abTablets, ab, Map.of("a", textPoint("5"), "b", point(0x90))));
+        Assertions.assertEquals(Set.of(2L, 3L), prune(abTablets, ab, Map.of("a", textPoint("9"), "b", point(0x01))));
+        Assertions.assertEquals(Set.of(2L), prune(abTablets, ab, Map.of("a", textPoint("7"))));
+
+        // A lossy VARCHAR component stops pruning from that column on.
+        String fffd = "\uFFFD"; // U+FFFD, the replacement character
+        Column s = new Column("s", VarcharType.VARCHAR, false);
+        Column i = new Column("i", IntegerType.INT, false);
+        List<Column> si = Lists.newArrayList(s, i);
+        List<Tablet> lossyText = chain(tuple(Variant.of(VarcharType.VARCHAR, fffd), Variant.of(IntegerType.INT, "5")));
+        Assertions.assertEquals(Set.of(1L, 2L), prune(lossyText, si, Map.of("s", textPoint(fffd), "i", textPoint("9"))));
+        List<Tablet> plainText = chain(tuple(Variant.of(VarcharType.VARCHAR, "x"), Variant.of(IntegerType.INT, "5")));
+        Assertions.assertEquals(Set.of(2L), prune(plainText, si, Map.of("s", textPoint("x"), "i", textPoint("9"))));
+        List<Tablet> lossyTextOnly = chain(tuple(Variant.of(VarcharType.VARCHAR, fffd + "A")));
+        Assertions.assertEquals(Set.of(1L, 2L),
+                prune(lossyTextOnly, Lists.newArrayList(s), Map.of("s", textPoint(fffd + "B"))));
+
+        // Reversed or overlapping stored ranges cannot be searched, so every tablet is read.
+        List<Tablet> reversedMiddle = chain(varBinaryTuple(bytes(0xEF, 0xBF, 0xBD)), varBinaryTuple(bytes(0xC2, 0x80)));
+        Assertions.assertEquals(Set.of(1L, 2L, 3L), prune(reversedMiddle, Lists.newArrayList(k), Map.of()));
+        Assertions.assertEquals(Set.of(1L, 2L, 3L), pruneVarBinary(reversedMiddle, k, point(0x90)));
+        List<Tablet> repeatedCuts = chain(varBinaryTuple(bytes(0x00)), varBinaryTuple(bytes(0x01)),
+                varBinaryTuple(bytes(0x00)), varBinaryTuple(bytes(0x01)));
+        Set<Long> allFive = Set.of(1L, 2L, 3L, 4L, 5L);
+        Assertions.assertEquals(allFive, prune(repeatedCuts, Lists.newArrayList(k), Map.of()));
+        Assertions.assertEquals(allFive, pruneVarBinary(repeatedCuts, k, point(0x90)));
+        Assertions.assertEquals(allFive, pruneVarBinary(repeatedCuts, k, point(0x00)));
+        List<Tablet> wellFormed = chain(varBinaryTuple(bytes(0x00)), varBinaryTuple(bytes(0x01)));
+        Assertions.assertEquals(Set.of(2L), pruneVarBinary(wellFormed, k, point(0x00)));
+
+        Assertions.assertTrue(holdsReplacementCharacter(0xEF, 0xBF, 0xBD, 0x41));
+        Assertions.assertTrue(holdsReplacementCharacter(0x41, 0xEF, 0xBF, 0xBD, 0x42));
+        Assertions.assertTrue(holdsReplacementCharacter(0x41, 0xEF, 0xBF, 0xBD));
+        Assertions.assertFalse(holdsReplacementCharacter(0xEF, 0xBF));
+        Assertions.assertFalse(holdsReplacementCharacter(0xBF, 0xBD));
+        Assertions.assertFalse(holdsReplacementCharacter());
+        Assertions.assertFalse(holdsReplacementCharacter('a', 'b', 'c'));
+    }
+
+    // A VARBINARY value filter and a CHAR/VARCHAR column never prune together: pruning stops before whichever comes
+    // second, as it did before VARBINARY filters existed.
+    @Test
+    public void testVarbinaryNotCombinedWithStringKeys() {
+        Column s = new Column("s", VarcharType.VARCHAR, true);
+        Column b = new Column("b", VarbinaryType.VARBINARY, true);
+        List<Tablet> sb = chain(tuple(Variant.of(VarcharType.VARCHAR, "a"), Variant.of(VarbinaryType.VARBINARY, bytes(0x78))));
+        Assertions.assertEquals(Set.of(1L, 2L),
+                prune(sb, Lists.newArrayList(s, b), Map.of("s", textPoint("a"), "b", point(0x78))));
+        // A NULL-only filter holds no VARBINARY value, so both columns prune as before.
+        PartitionColumnFilter isNull = new PartitionColumnFilter();
+        isNull.setLowerBound(new NullLiteral(), true);
+        isNull.setUpperBound(new NullLiteral(), true);
+        Assertions.assertEquals(Set.of(1L),
+                prune(sb, Lists.newArrayList(s, b), Map.of("s", textPoint("a"), "b", isNull)));
+
+        List<Tablet> bs = chain(
+                tuple(Variant.of(VarbinaryType.VARBINARY, bytes(0x10)), Variant.of(VarcharType.VARCHAR, "m")),
+                tuple(Variant.of(VarbinaryType.VARBINARY, bytes(0x20)), Variant.of(VarcharType.VARCHAR, "")));
+        Assertions.assertEquals(Set.of(1L, 2L),
+                prune(bs, Lists.newArrayList(b, s), Map.of("b", point(0x10), "s", textPoint("z"))));
+    }
+
+    @Test
+    public void testValueOutsideColumnTypeStopsPruning() {
+        // CAST(id AS INT) IN (1, 257) on a TINYINT column keeps the INT literals, and 257 does not fit TINYINT.
+        Column id = new Column("id", IntegerType.TINYINT, true);
+        PartitionColumnFilter in = new PartitionColumnFilter();
+        in.setInPredicateLiterals(
+                Lists.newArrayList(new IntLiteral(1, IntegerType.INT), new IntLiteral(257, IntegerType.INT)));
+        List<Tablet> byId = chain(tuple(Variant.of(IntegerType.TINYINT, "10")));
+        Assertions.assertEquals(Set.of(1L, 2L), prune(byId, List.of(id), Map.of("id", in)));
+
+        Column b = new Column("b", VarbinaryType.VARBINARY, true);
+        List<Tablet> byBinaryThenId = chain(
+                tuple(Variant.of(VarbinaryType.VARBINARY, bytes(0x10)), Variant.of(IntegerType.TINYINT, "10")),
+                tuple(Variant.of(VarbinaryType.VARBINARY, bytes(0x20)), Variant.of(IntegerType.TINYINT, "0")));
+        Assertions.assertEquals(Set.of(1L, 2L),
+                prune(byBinaryThenId, Lists.newArrayList(b, id), Map.of("b", point(0x10), "id", in)));
+
+        // 2024-01-01 printed with Arabic-Indic digits, as String.format writes a date under such a format locale.
+        Column d = new Column("d", DateType.DATE, true);
+        PartitionColumnFilter localizedDate = textPoint("٢٠٢٤-٠١-٠١");
+        List<Tablet> byBinaryThenDate = chain(
+                tuple(Variant.of(VarbinaryType.VARBINARY, bytes(0x10)), Variant.of(DateType.DATE, "2024-01-01")),
+                tuple(Variant.of(VarbinaryType.VARBINARY, bytes(0x20)), Variant.of(DateType.DATE, "2024-01-01")));
+        Assertions.assertEquals(Set.of(1L, 2L),
+                prune(byBinaryThenDate, Lists.newArrayList(b, d), Map.of("b", point(0x10), "d", localizedDate)));
+    }
+
+    private static boolean holdsReplacementCharacter(int... values) {
+        return new StringVariant(VarbinaryType.VARBINARY, bytes(values)).containsReplacementCharacter();
+    }
+
+    // Tablets 1..n+1 = (-inf, c1), [c1, c2), ..., [cn, +inf) for the cuts c1..cn.
+    private static List<Tablet> chain(Tuple... cuts) {
+        List<Tablet> tablets = Lists.newArrayList();
+        for (int i = 0; i <= cuts.length; i++) {
+            Tuple lower = i == 0 ? null : cuts[i - 1];
+            Tuple upper = i == cuts.length ? null : cuts[i];
+            LocalTablet tablet = new LocalTablet(i + 1);
+            tablet.setRange(new TabletRange(Range.of(lower, upper, lower != null, false)));
+            tablets.add(tablet);
+        }
+        return tablets;
+    }
+
+    private static Tuple tuple(Variant... values) {
+        return new Tuple(Lists.newArrayList(values));
+    }
+
+    private static PartitionColumnFilter textPoint(String value) {
+        PartitionColumnFilter filter = new PartitionColumnFilter();
+        filter.setLowerBound(new StringLiteral(value), true);
+        filter.setUpperBound(new StringLiteral(value), true);
+        return filter;
+    }
+
+    private static Set<Long> prune(List<Tablet> tablets, List<Column> columns,
+                                   Map<String, PartitionColumnFilter> filters) {
+        return new HashSet<>(new RangeDistributionPruner(tablets, columns, filters).prune());
+    }
+
+    private static byte[] bytes(int... values) {
+        byte[] bytes = new byte[values.length];
+        for (int i = 0; i < values.length; i++) {
+            bytes[i] = (byte) values[i];
+        }
+        return bytes;
+    }
+
+    private static VarBinaryLiteral binLit(int... values) {
+        return new VarBinaryLiteral(bytes(values));
+    }
+
+    private static PartitionColumnFilter point(int... values) {
+        PartitionColumnFilter filter = new PartitionColumnFilter();
+        filter.setLowerBound(binLit(values), true);
+        filter.setUpperBound(binLit(values), true);
+        return filter;
+    }
+
+    private static Tuple varBinaryTuple(byte[] bytes) {
+        return new Tuple(Lists.newArrayList(Variant.of(VarbinaryType.VARBINARY, bytes)));
+    }
+
+    private static Set<Long> pruneVarBinary(List<Tablet> tablets, Column column, PartitionColumnFilter filter) {
+        return prune(tablets, List.of(column), Map.of(column.getName(), filter));
     }
 
     // Build a tablet with optional open (infinite) bounds: a null lower/upper string means -inf/+inf,

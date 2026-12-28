@@ -213,6 +213,14 @@ public class PaimonWriteCapabilitiesTest {
                 pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP(9), pkOpts)));
         Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateRowLevelDelete(
                 pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6), pkOpts)));
+
+        // deletion-vectors.enabled=true is rejected for row-level DELETE.
+        Map<String, String> dvOpts = Map.of("bucket", "2", "file.format", "parquet",
+                "deletion-vectors.enabled", "true");
+        StarRocksConnectorException dvError = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelDelete(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.INT(), dvOpts)));
+        Assertions.assertTrue(dvError.getMessage().contains("deletion-vectors.enabled"));
     }
 
     @Test

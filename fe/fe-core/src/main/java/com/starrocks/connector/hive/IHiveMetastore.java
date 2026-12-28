@@ -42,6 +42,14 @@ public interface IHiveMetastore extends IMetastore {
 
     List<String> getPartitionKeysByValue(String dbName, String tableName, List<Optional<String>> partitionValues);
 
+    Optional<Map<String, Partition>> getPartitionsByFilter(String dbName, String tableName,
+                                                           List<String> partitionColumnNames, String filter,
+                                                           int maxPartitions);
+
+    default boolean hasCachedAllPartitionKeys(String dbName, String tableName) {
+        return false;
+    }
+
     default Map<HivePartitionName, Partition> getCachedPartitions(List<HivePartitionName> hivePartitionNames) {
         return Maps.newHashMap();
     }

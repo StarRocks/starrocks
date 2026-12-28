@@ -404,6 +404,18 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 説明: 共有データモードで、Index Delta Group（IDG）の `.idx` 初期化時のファイル欠落によるフォールバックと、各ビットマップインデックスイテレータが遅延ページ読み取りで最初に検出したファイル欠落を計上します。ブルームフィルタページの遅延読み取り失敗は含みません。同じ欠落ファイルを再度開くと再計上されるため、ファイルの重複を除いた件数ではありません。値の増加はインデックスによる絞り込みの低下を示し、例えば Vacuum とクエリの競合や、ダウングレード後の再アップグレードで発生することがあります。
 - 導入バージョン: v4.2.1
 
+## `lake_metadata_cache_hit_minute`
+
+- 単位: 件数
+- タイプ: Gauge
+- 説明: 共有データクラスタにおける、直近 60 秒間の tablet メタデータキャッシュのルックアップヒット数。publish が新しいバージョンを作成する前に行う確認のように、あるバージョンの tablet メタデータがすでに存在するかどうかを調べるだけのルックアップは含まれません。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+
+## `lake_metadata_cache_miss_minute`
+
+- 単位: 件数
+- タイプ: Gauge
+- 説明: 共有データクラスタにおける、直近 60 秒間の tablet メタデータキャッシュのルックアップで、対象の tablet メタデータが見つからなかった回数。`lake_metadata_cache_hit_minute` と同じルックアップが除外されます。負荷が安定しているのにミス率が高いままの場合は、キャッシュ容量が不足している可能性があります（BE 設定項目 `lake_tablet_metadata_cache_limit_percent` を参照）。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+
 ## `lake_pk_index_cache_delvec_bytes`
 
 - 単位: バイト
@@ -760,6 +772,12 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 説明: メタ読み取り/書き込みリクエストの合計数。
 
 ## `metadata_mem_bytes (Deprecated)`
+
+## `mv_sync_inactive_count`
+
+- 単位: カウント
+- タイプ: Gauge
+- 説明: クラスター内の非アクティブな同期マテリアライズドビュー（SHOW MATERIALIZED VIEWS で `is_active` が `false` になるもの）の現在の数。ラベルは `state` で、`definition_changed`（マテリアライズドビューを削除して作成し直す必要がある）または `unresolvable`（マテリアライズドビューを削除するまでベーステーブルへのロードが失敗する）です。両方の値が常に出力され、その状態のマテリアライズドビューがない場合の値は `0` です。詳細は [CREATE MATERIALIZED VIEW](../../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md) を参照してください。
 
 ## `network_receive_bytes`
 
