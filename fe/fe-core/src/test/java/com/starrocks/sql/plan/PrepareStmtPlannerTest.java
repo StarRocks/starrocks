@@ -15,10 +15,11 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.catalog.OlapTable;
-import com.starrocks.common.Config;
+import com.starrocks.catalog.Table;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.PrepareStmtContext;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.OptimisticVersion;
 import com.starrocks.sql.PrepareStmtPlanner;
 import com.starrocks.sql.analyzer.Analyzer;
@@ -32,13 +33,10 @@ import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
-import com.starrocks.sql.common.AIModelConfigs;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.Operator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalAIProjectOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
-import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -53,7 +51,6 @@ import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Configurator;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -69,19 +66,9 @@ import java.util.function.Supplier;
 
 public class PrepareStmtPlannerTest extends PlanTestBase {
     private static final AtomicInteger NEXT_STMT_ID = new AtomicInteger();
-    private static String oldEndpoint;
-    private static String oldModel;
-    private static String oldProvider;
 
     @BeforeAll
-    public static void setUpAIConfiguration() throws Exception {
-        oldEndpoint = Config.ai_default_chat_endpoint;
-        oldModel = Config.ai_default_chat_model;
-        oldProvider = Config.ai_default_chat_provider;
-        Config.ai_default_chat_endpoint = "https://unit.test.example/v1/chat/completions";
-        Config.ai_default_chat_model = "unit-test-model";
-        Config.ai_default_chat_provider = AIModelConfigs.OPENAI_COMPATIBLE_PROVIDER;
-
+    public static void setUpTables() throws Exception {
         starRocksAssert.withTable("CREATE TABLE `pq_dup3` (\n" +
                 "  `k1` int NOT NULL,\n" +
                 "  `k2` int NOT NULL,\n" +
@@ -194,13 +181,6 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
                 "PROPERTIES (\"replication_num\" = \"1\");");
     }
 
-    @AfterAll
-    public static void restoreAIConfiguration() {
-        Config.ai_default_chat_endpoint = oldEndpoint;
-        Config.ai_default_chat_model = oldModel;
-        Config.ai_default_chat_provider = oldProvider;
-    }
-
     @Test
     public void testOrdinaryPointQueryStillUsesPreparedPlanCache() throws Exception {
         PreparedQuery prepared = prepare("select v1 from tprimary where pk = ?");
@@ -214,30 +194,41 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
                 () -> Assertions.assertEquals(2, scanPredicateValue(second)));
     }
 
+    /**
+     * A hit re-prunes partitions and tablets on the table the cached scan is bound to, without the meta lock. That
+     * is fine for the private copy planning off snapshots binds it to, but cbo_use_lock_db plans on the live table
+     * under the lock, and a cached plan would go on pruning that live table unlocked, racing a concurrent INSERT
+     * OVERWRITE or partition change. Such a plan is not cached.
+     */
     @Test
-    public void testAIPromptAndPointPredicateUseFreshPlans() throws Exception {
-        assertAIPreparedStatementUsesFreshPlans("select ai_complete(?) from tprimary where pk = ?");
+    public void testPointQueryPlannedOnTheLiveTableIsNotCached() throws Exception {
+        boolean cboUseDBLock = connectContext.getSessionVariable().isCboUseDBLock();
+        connectContext.getSessionVariable().setCboUseDBLock(true);
+        try {
+            PreparedQuery prepared = prepare("select v1 from tprimary where pk = ?");
+            ExecPlan first = execute(prepared, bigint(1));
+            ExecPlan second = execute(prepared, bigint(2));
+            Assertions.assertAll(
+                    () -> Assertions.assertFalse(prepared.context().isCached(),
+                            "a plan bound to the live table was cached"),
+                    () -> Assertions.assertNotSame(first.getPhysicalPlan(), second.getPhysicalPlan()),
+                    () -> Assertions.assertEquals(2, scanPredicateValue(second)));
+        } finally {
+            connectContext.getSessionVariable().setCboUseDBLock(cboUseDBLock);
+        }
     }
 
     @Test
-    public void testNestedAIPromptAndPointPredicateUseFreshPlans() throws Exception {
-        assertAIPreparedStatementUsesFreshPlans(
-                "select concat(ai_complete(?), '!') from tprimary where pk = ?");
-    }
-
-    private static void assertAIPreparedStatementUsesFreshPlans(String sql) throws Exception {
-        PreparedQuery prepared = prepare(sql);
-
-        ExecPlan first = execute(prepared, new StringLiteral("first prompt"), bigint(1));
-        ExecPlan second = execute(prepared, new StringLiteral("second prompt"), bigint(2));
-
+    public void testCachedPointQueryScansACopyOfTheTable() throws Exception {
+        PreparedQuery prepared = prepare("select v1 from tprimary where pk = ?");
+        execute(prepared, bigint(1));
+        ExecPlan hit = execute(prepared, bigint(2));
+        Table live = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("test", "tprimary");
+        PhysicalOlapScanOperator scan = findPhysicalOperator(hit.getPhysicalPlan(), PhysicalOlapScanOperator.class);
         Assertions.assertAll(
-                () -> Assertions.assertFalse(prepared.context().isCached()),
-                () -> Assertions.assertNotSame(first.getPhysicalPlan(), second.getPhysicalPlan()),
-                () -> Assertions.assertEquals("first prompt", aiPrompt(first)),
-                () -> Assertions.assertEquals(1, scanPredicateValue(first)),
-                () -> Assertions.assertEquals("second prompt", aiPrompt(second)),
-                () -> Assertions.assertEquals(2, scanPredicateValue(second)));
+                () -> Assertions.assertTrue(prepared.context().isCached()),
+                () -> Assertions.assertEquals(live.getId(), scan.getTable().getId()),
+                () -> Assertions.assertNotSame(live, scan.getTable(), "the cached plan scans the live table"));
     }
 
     @Test
@@ -659,24 +650,6 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
                 findPhysicalOperator(plan.getPhysicalPlan(), PhysicalOlapScanOperator.class);
         ConstantOperator constant = scan.getPredicate().getChild(1).cast();
         return constant.getBigint();
-    }
-
-    private static String aiPrompt(ExecPlan plan) {
-        PhysicalAIProjectOperator aiProject =
-                findPhysicalOperator(plan.getPhysicalPlan(), PhysicalAIProjectOperator.class);
-        CallOperator call = aiProject.getColumnRefMap().values().stream()
-                .flatMap(ScalarOperator::asStream)
-                .filter(CallOperator.class::isInstance)
-                .map(CallOperator.class::cast)
-                .filter(candidate -> candidate.getFnName().equalsIgnoreCase("ai_complete"))
-                .findFirst()
-                .orElseThrow();
-        return call.getChild(0).asStream()
-                .filter(ConstantOperator.class::isInstance)
-                .map(ConstantOperator.class::cast)
-                .findFirst()
-                .orElseThrow()
-                .getVarchar();
     }
 
     private static <T> T findPhysicalOperator(OptExpression root, Class<T> type) {
