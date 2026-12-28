@@ -33,10 +33,7 @@ public class Catalog implements Writable {
     //   external_catalog_name.db_name.table_name (3 parts, e.g. JDBC/ES)
     // new external table uuid format: table_name
     // internal table uuid format: table_id
-    public static String getCompatibleTableUUID(String uuid) {
-        return getCompatibleTableUUID(uuid, null, null);
-    }
-
+    //
     // Only a uuid that starts with "<catalogName>.<dbName>." is treated as the old format. The database name can contain
     // dots itself, so it is matched as a whole. What follows the table name, e.g. creation time or an Iceberg table
     // uuid that may be empty, is dropped.
@@ -63,10 +60,7 @@ public class Catalog implements Writable {
     // old database uuid format: external_catalog_name.db_name
     // new database uuid format: db_name
     // internal database uuid format: db_id
-    public static String getCompatibleDbUUID(String uuid) {
-        return getCompatibleDbUUID(uuid, null);
-    }
-
+    //
     // Only a uuid that starts with "<catalogName>." is treated as the old format. Everything after the prefix is the
     // database name, which can contain dots itself, e.g. a nested Iceberg namespace.
     public static String getCompatibleDbUUID(String uuid, String catalogName) {
