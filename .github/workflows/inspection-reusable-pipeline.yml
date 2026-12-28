@@ -1,5 +1,10 @@
 name: REUSABLE INSPECTION SYSTEM TEST PIPELINE
 
+# On the AWS CI, as inspection-pipeline.yml. The test cluster is EC2 (cloud/aws/lib/ec2.py) and its nodes are reached by ssh
+# from the runner: what the AWS steps of ci-pipeline.yml do around the same ci-tool scripts (cloud/aws/lib/job.sh) is done
+# here too -- the ssh config for nodes on reused IPs, Expect: 100-continue for the stream loads of the cases, the read token
+# for StarRocksTest, the conf of the cluster for its deletion.
+
 on:
   workflow_call:
     inputs:
@@ -105,7 +110,7 @@ env:
 
 jobs:
   deploy:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: DEPLOY SR
     env:
       # ci-tool's elastic-cluster.sh and deploy-cluster.sh read it (lib/multi_fe.sh)
@@ -123,6 +128,8 @@ jobs:
         id: apply_resource
         run: |
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
+          # new instances on private IPs that EC2 hands out again: a known IP with a new key would refuse the ssh of the steps
+          ./cloud/aws/lib/job.sh cluster-ssh-config
           [[ "${IS_ARM}" == "true" ]] && arm_arg="--arm"
           ./bin/elastic-cluster.sh --template ci-admit --linuxdistro ${LINUX_DISTRO} ${arm_arg}
           [[ "${RANDOM_SETTINGS}" == "true" ]] && conf_suffix="-random"
@@ -148,7 +155,7 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   SQL-Tester:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: SQL-Tester
     needs:
       - deploy
@@ -177,6 +184,9 @@ jobs:
         id: run_case
         run: |
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
+          ./cloud/aws/lib/job.sh cluster-ssh-config
+          # the curl of this image sends Expect: 100-continue only above 1 MB, and the FE refuses a stream load without it
+          grep -qs 'Expect: 100-continue' ~/.curlrc || printf 'header = "Expect: 100-continue"\n' >> ~/.curlrc
           ./bin/run-sql-tester.sh
 
       - name: Prepare Tools
@@ -215,7 +225,7 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   restart-fe:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: Restart FE
     needs:
       - deploy
@@ -231,6 +241,7 @@ jobs:
       - name: Restart FE (${{needs.deploy.outputs.fe}})
         run: |
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
+          ./cloud/aws/lib/job.sh cluster-ssh-config
           ./bin/restart-fe.sh --repository ${{ github.repository }} --pr ${PR_NUMBER} --branch ${BRANCH} --build Release
 
       - name: Clean ENV
@@ -239,7 +250,7 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   restart-be:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: Restart BE
     needs:
       - deploy
@@ -261,6 +272,7 @@ jobs:
       - name: Restart BE (${{needs.deploy.outputs.be_list}})
         run: |
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
+          ./cloud/aws/lib/job.sh cluster-ssh-config
           [[ "${WITH_FEATURE_COV}" != "true" ]] && skip_gcov="--skip-gcov"
           ./bin/system-cov-be.sh --pr ${PR_NUMBER} --branch ${BRANCH} --repository ${{ github.repository }} ${skip_gcov}
 
@@ -270,7 +282,7 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   admit:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: ADMIT TEST
     needs:
       - restart-fe
@@ -296,9 +308,17 @@ jobs:
         run: |
           echo "FE: ${FE_NODE}, BE: ${BE_NODE}"
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
+          ./cloud/aws/lib/job.sh cluster-ssh-config
+          # the curl of this image sends Expect: 100-continue only above 1 MB, and the FE refuses a stream load without it
+          grep -qs 'Expect: 100-continue' ~/.curlrc || printf 'header = "Expect: 100-continue"\n' >> ~/.curlrc
 
+          # the cases: the checkout of the host brought up to master with the read token lib/init.sh exported (a plain git pull
+          # has no credentials on AWS); when that fails the checkout of the host is used as it is, as in job.sh admit
           cd ${{ github.workspace }}
-          rm -rf ./StarRocksTest && cp -rf /var/lib/StarRocksTest ./StarRocksTest && cd ./StarRocksTest && git pull
+          rm -rf ./StarRocksTest && cp -rf /var/lib/StarRocksTest ./StarRocksTest
+          (cd ./StarRocksTest \
+            && git -c "http.extraheader=Authorization: Basic $(printf 'x-access-token:%s' "${GITHUB_ACCESS_TOKEN}" | base64 -w0)" fetch --quiet origin master \
+            && git checkout --quiet --force -B master FETCH_HEAD) || echo "::warning::StarRocksTest: could not fetch master, using the checkout of the host"
 
           cd ${{ github.workspace }}/ci-tool
           cluster_type=${SYSTEM_TEST_MODE}
@@ -327,7 +347,7 @@ jobs:
         run: rm -rf ${{ github.workspace }}/*
 
   clean:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: CLEAN ENV
     needs:
       - deploy
@@ -345,6 +365,9 @@ jobs:
         if: always() && env.conf_file != ''
         run: |
           cd ci-tool && source lib/init.sh
+          ./cloud/aws/lib/job.sh cluster-ssh-config
+          # elastic-cluster.sh --delete deletes the cluster of conf/starrocks_deploy.conf: that of this run, not the copy's default
+          cp -f "${conf_file}" conf/starrocks_deploy.conf
           ./bin/backup_log_cores.sh \
             --branch "${BRANCH}" \
             --pr "${PR_NUMBER}" \
