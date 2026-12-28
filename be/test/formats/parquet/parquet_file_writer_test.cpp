@@ -1808,17 +1808,16 @@ TEST_F(ParquetFileWriterTest, TestNestedColumnEncodingPaths) {
         _writer_options = std::make_shared<ParquetWriterOptions>();
         _writer_options->column_encoding[path] = encoding;
         _fs.delete_file(_file_path);
-        _output_stream = std::make_unique<parquet::ParquetOutputStream>(
-                _fs.new_writable_file(_file_path).value());
+        _output_stream = std::make_unique<parquet::ParquetOutputStream>(_fs.new_writable_file(_file_path).value());
     };
-    auto check_ok = [&](const TypeDescriptor& type, const std::string& column_name,
-                        const std::string& path, const std::string& encoding) {
+    auto check_ok = [&](const TypeDescriptor& type, const std::string& column_name, const std::string& path,
+                        const std::string& encoding) {
         prepare(path, encoding);
         auto result = _create_writer({type}, {}, {column_name});
         EXPECT_TRUE(result.ok()) << path << ": " << result.status();
     };
-    auto check_error = [&](const TypeDescriptor& type, const std::string& column_name,
-                           const std::string& path, const std::string& encoding) {
+    auto check_error = [&](const TypeDescriptor& type, const std::string& column_name, const std::string& path,
+                           const std::string& encoding) {
         prepare(path, encoding);
         auto result = _create_writer({type}, {}, {column_name});
         EXPECT_FALSE(result.ok()) << path;
