@@ -829,4 +829,25 @@ TEST_F(CacheTest, SetCapacity) {
     ASSERT_EQ(32 + key_mem_size_2, _cache->get_memory_usage());
 }
 
+TEST_F(CacheTest, EvictUnusedCount) {
+    ShardedLRUCache cache(kNumShards * 1024);
+    auto deleter = [](const CacheKey&, void*) {};
+    cache.release(cache.insert(CacheKey("used"), nullptr, 1, deleter));
+    cache.release(cache.insert(CacheKey("unused"), nullptr, 1, deleter));
+    cache.release(cache.lookup(CacheKey("used")));
+    // Asking whether an entry is there is not using it.
+    ASSERT_TRUE(cache.contains(CacheKey("unused")));
+    ASSERT_FALSE(cache.contains(CacheKey("missing")));
+    ASSERT_EQ(0, cache.get_evict_unused_count());
+
+    // Both entries go, only the one that was never looked up counts.
+    cache.set_capacity(0);
+    ASSERT_EQ(1, cache.get_evict_unused_count());
+
+    // Over capacity the entry is evicted by its release. The insert itself is not a hit.
+    cache.release(cache.insert(CacheKey("unused"), nullptr, 1, deleter));
+    ASSERT_EQ(1, cache.get_release_evict_count());
+    ASSERT_EQ(2, cache.get_evict_unused_count());
+}
+
 } // namespace starrocks

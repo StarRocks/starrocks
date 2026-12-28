@@ -229,4 +229,57 @@ TEST_F(StoragePageCacheTest, metrics) {
     }
 }
 
+// NOLINTNEXTLINE
+TEST_F(StoragePageCacheTest, metrics_by_kind) {
+    auto* metrics = PageCacheMetrics::instance();
+    const auto data_lookup = metrics->page_cache_data_lookup_count.value();
+    const auto data_hit = metrics->page_cache_data_hit_count.value();
+    const auto data_bytes = metrics->page_cache_data_bytes.value();
+    const auto index_lookup = metrics->page_cache_index_lookup_count.value();
+    const auto index_hit = metrics->page_cache_index_hit_count.value();
+    const auto index_bytes = metrics->page_cache_index_bytes.value();
+
+    auto insert = [&](const std::string& key, PageCacheKind kind) {
+        PageCacheHandle handle;
+        MemCacheWriteOptions opts;
+        ASSERT_OK(_page_cache->insert(key, new std::vector<uint8_t>(1024), opts, &handle, kind));
+    };
+    insert("data", PageCacheKind::DATA);
+    insert("index", PageCacheKind::INDEX);
+    const int64_t page_bytes = 1024 + sizeof(std::vector<uint8_t>);
+    ASSERT_EQ(data_bytes + page_bytes, metrics->page_cache_data_bytes.value());
+    ASSERT_EQ(index_bytes + page_bytes, metrics->page_cache_index_bytes.value());
+
+    {
+        PageCacheHandle handle;
+        ASSERT_TRUE(_page_cache->lookup("data", &handle, PageCacheKind::DATA));
+    }
+    {
+        PageCacheHandle handle;
+        ASSERT_FALSE(_page_cache->lookup("no such page", &handle, PageCacheKind::DATA));
+    }
+    {
+        PageCacheHandle handle;
+        ASSERT_TRUE(_page_cache->lookup("index", &handle, PageCacheKind::INDEX));
+    }
+    // A probe is not a page read.
+    ASSERT_TRUE(_page_cache->contains("data"));
+    ASSERT_FALSE(_page_cache->contains("no such page"));
+
+    ASSERT_EQ(data_lookup + 2, metrics->page_cache_data_lookup_count.value());
+    ASSERT_EQ(data_hit + 1, metrics->page_cache_data_hit_count.value());
+    ASSERT_EQ(index_lookup + 1, metrics->page_cache_index_lookup_count.value());
+    ASSERT_EQ(index_hit + 1, metrics->page_cache_index_hit_count.value());
+
+    // The bytes go back when the pages are deleted, and when an insert is rejected.
+    _page_cache->prune();
+    _page_cache->set_capacity(0);
+    MemCacheWriteOptions no_evict{.evict_probability = 0};
+    std::vector<uint8_t> rejected(1024);
+    PageCacheHandle handle;
+    ASSERT_FALSE(_page_cache->insert("rejected", &rejected, no_evict, &handle, PageCacheKind::INDEX).ok());
+    ASSERT_EQ(data_bytes, metrics->page_cache_data_bytes.value());
+    ASSERT_EQ(index_bytes, metrics->page_cache_index_bytes.value());
+}
+
 } // namespace starrocks
