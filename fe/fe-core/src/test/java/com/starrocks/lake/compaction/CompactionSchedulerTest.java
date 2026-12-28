@@ -1535,6 +1535,348 @@ public class CompactionSchedulerTest {
     }
 
     @Test
+<<<<<<< HEAD
+=======
+    public void testVisibleCleanupDoesNotResetCount() throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1L, 2L, 3L);
+        seedAbnormalCount(compactionManager, partition, 2);
+        CompactionScheduler scheduler = new CompactionScheduler(
+                compactionManager, null, globalTransactionMgr, globalStateMgr, "");
+
+        CompactionJob job = newJob(100L, false, new ResultTask(CompactionTask.TaskResult.ALL_SUCCESS));
+        Assertions.assertEquals(CompactionTask.TaskResult.ALL_SUCCESS, job.getResult());
+        markVisible(job);
+        scheduler.getRunningCompactions().put(partition, job);
+
+        scheduleNewCompaction(scheduler);
+
+        Assertions.assertEquals(2, compactionManager.getStatistics(partition).getConsecutiveAbnormalCount());
+        Assertions.assertFalse(scheduler.getRunningCompactions().containsKey(partition));
+    }
+
+    @Test
+    public void testVisibleAllSuccessFromZeroKeepsCountAtZero() throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1L, 2L, 3L);
+        seedAbnormalCount(compactionManager, partition, 0);
+        CompactionScheduler scheduler = new CompactionScheduler(
+                compactionManager, null, globalTransactionMgr, globalStateMgr, "");
+
+        CompactionJob job = newJob(101L, false, new ResultTask(CompactionTask.TaskResult.ALL_SUCCESS));
+        Assertions.assertEquals(CompactionTask.TaskResult.ALL_SUCCESS, job.getResult());
+        markVisible(job);
+        scheduler.getRunningCompactions().put(partition, job);
+
+        scheduleNewCompaction(scheduler);
+
+        Assertions.assertEquals(0, compactionManager.getStatistics(partition).getConsecutiveAbnormalCount());
+    }
+
+    @Test
+    public void testAllowedPartialSuccessWaitsForVisibleTransition() throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1L, 2L, 3L);
+        seedAbnormalCount(compactionManager, partition, 0);
+        CompactionScheduler scheduler = new CompactionScheduler(
+                compactionManager, null, globalTransactionMgr, globalStateMgr, "");
+
+        CompactionJob job = newJob(102L, true, new ResultTask(CompactionTask.TaskResult.PARTIAL_SUCCESS));
+        VisibleStateWaiter waiter = Mockito.mock(VisibleStateWaiter.class);
+        Mockito.when(waiter.await(Mockito.anyLong(), Mockito.any())).thenReturn(false, true);
+        mockCommitTransaction(job, waiter);
+        scheduler.getRunningCompactions().put(partition, job);
+
+        boolean previousAllowPartialSuccess = Config.lake_compaction_allow_partial_success;
+        Config.lake_compaction_allow_partial_success = true;
+        try {
+            scheduleNewCompaction(scheduler);
+
+            Assertions.assertEquals(0, compactionManager.getStatistics(partition).getConsecutiveAbnormalCount());
+            Assertions.assertTrue(scheduler.getRunningCompactions().containsKey(partition));
+
+            scheduleNewCompaction(scheduler);
+            compactionManager.handleCompactionFinished(partition,
+                    2L, System.currentTimeMillis(), null, 102L, true);
+        } finally {
+            Config.lake_compaction_allow_partial_success = previousAllowPartialSuccess;
+        }
+
+        Assertions.assertEquals(1, compactionManager.getStatistics(partition).getConsecutiveAbnormalCount());
+        Assertions.assertFalse(scheduler.getRunningCompactions().containsKey(partition));
+    }
+
+    /** The commit tells the BE both that it is an UNSHARE and that some tablets have no txn log to publish. */
+    @Test
+    public void testPartialSuccessOfUnshareCommits() throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1L, 2L, 3L);
+        seedAbnormalCount(compactionManager, partition, 0);
+        CompactionScheduler scheduler = new CompactionScheduler(
+                compactionManager, null, globalTransactionMgr, globalStateMgr, "");
+        CompactionJob job = new CompactionJob(new Database(1L, "test_db"), new LakeTable(),
+                new PhysicalPartition(3L, 3L, new MaterializedIndex()), 103L, true,
+                WarehouseManager.DEFAULT_RESOURCE, "test_wh", null, true);
+        job.setTasks(Lists.newArrayList(new ResultTask(CompactionTask.TaskResult.PARTIAL_SUCCESS)));
+        VisibleStateWaiter waiter = Mockito.mock(VisibleStateWaiter.class);
+        Mockito.when(waiter.await(Mockito.anyLong(), Mockito.any())).thenReturn(true);
+        List<TxnCommitAttachment> attachments = new ArrayList<>();
+        AtomicInteger commitCalls = mockCommitTransaction(job, waiter, attachments);
+        scheduler.getRunningCompactions().put(partition, job);
+
+        scheduleNewCompaction(scheduler);
+
+        Assertions.assertEquals(1, commitCalls.get());
+        CompactionTxnCommitAttachment attachment = (CompactionTxnCommitAttachment) attachments.get(0);
+        Assertions.assertTrue(attachment.getForceCommit());
+        Assertions.assertTrue(attachment.isUnshare());
+    }
+
+    @Test
+    public void testTerminalTaskFailuresIncrementExactlyOnce() throws Exception {
+        for (CompactionTask.TaskResult result : Lists.newArrayList(
+                CompactionTask.TaskResult.PARTIAL_SUCCESS, CompactionTask.TaskResult.NONE_SUCCESS)) {
+            CompactionMgr compactionManager = new CompactionMgr();
+            PartitionIdentifier partition = new PartitionIdentifier(1L, 2L, 3L);
+            seedAbnormalCount(compactionManager, partition, 0);
+            CompactionScheduler scheduler = new CompactionScheduler(
+                    compactionManager, null, globalTransactionMgr, globalStateMgr, "");
+            long txnId = result == CompactionTask.TaskResult.PARTIAL_SUCCESS ? 105L : 104L;
+            CompactionJob job = newJob(txnId, false, new ResultTask(result));
+            scheduler.getRunningCompactions().put(partition, job);
+
+            scheduleNewCompaction(scheduler);
+
+            Assertions.assertEquals(1, compactionManager.getStatistics(partition).getConsecutiveAbnormalCount(),
+                    "terminal result " + result + " must increment exactly once");
+            Assertions.assertFalse(scheduler.getRunningCompactions().containsKey(partition));
+        }
+    }
+
+    @Test
+    public void testCommitExceptionIncrementsCount() throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1L, 2L, 3L);
+        seedAbnormalCount(compactionManager, partition, 2);
+        LocalMetastore localMetastore = new LocalMetastore(globalStateMgr, null, null);
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public LocalMetastore getLocalMetastore() {
+                return localMetastore;
+            }
+        };
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public Database getDb(long dbId) {
+                return null;
+            }
+        };
+        CompactionScheduler scheduler = new CompactionScheduler(
+                compactionManager, null, globalTransactionMgr, globalStateMgr, "");
+        CompactionJob job = newJob(106L, false, new ResultTask(CompactionTask.TaskResult.ALL_SUCCESS));
+        scheduler.getRunningCompactions().put(partition, job);
+
+        scheduleNewCompaction(scheduler);
+
+        Assertions.assertEquals(3, compactionManager.getStatistics(partition).getConsecutiveAbnormalCount());
+        Assertions.assertFalse(scheduler.getRunningCompactions().containsKey(partition));
+    }
+
+    @Test
+    public void testCommitWithoutVisibleWaiterIncrementsCount() throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1L, 2L, 3L);
+        seedAbnormalCount(compactionManager, partition, 2);
+        CompactionJob job = newJob(120L, false, new ResultTask(CompactionTask.TaskResult.ALL_SUCCESS));
+        mockCommitTransaction(job, null);
+
+        CompactionScheduler scheduler = new CompactionScheduler(
+                compactionManager, null, globalTransactionMgr, globalStateMgr, "");
+        scheduler.getRunningCompactions().put(partition, job);
+
+        scheduleNewCompaction(scheduler);
+
+        Assertions.assertEquals(3, compactionManager.getStatistics(partition).getConsecutiveAbnormalCount());
+        Assertions.assertFalse(scheduler.getRunningCompactions().containsKey(partition));
+    }
+
+    // A finished compaction of tablets 10 and 11, of which tablet 10 detected detectedRowsOf10 rows.
+    private CompactionTask finishedTask(List<Long> failedTabletIds, long detectedRowsOf10) {
+        CompactRequest request = new CompactRequest();
+        request.tabletIds = List.of(10L, 11L);
+        CompactionTask task = new CompactionTask(1L, lakeService, request);
+        RowRetentionStatsPB stats10 = new RowRetentionStatsPB();
+        stats10.scannedRows = 8L;
+        stats10.detectedRows = detectedRowsOf10;
+        CompactStat stat10 = new CompactStat();
+        stat10.tabletId = 10L;
+        stat10.rowRetentionStats = stats10;
+        RowRetentionStatsPB stats11 = new RowRetentionStatsPB();
+        stats11.scannedRows = 0L;
+        stats11.detectedRows = 0L;
+        CompactStat stat11 = new CompactStat();
+        stat11.tabletId = 11L;
+        stat11.rowRetentionStats = stats11;
+        CompactResponse response = new CompactResponse();
+        response.failedTablets = failedTabletIds;
+        response.compactStats = List.of(stat10, stat11);
+        task.responseFuture = CompletableFuture.completedFuture(response);
+        return task;
+    }
+
+    // Runs the scheduler once over a finished compaction, which sent the row retention cleanup or not, and returns the
+    // attachment it committed with.
+    private TxnCommitAttachment commitAndGetAttachment(CompactionTask task, boolean cleanup) throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1L, 2L, 3L);
+        seedAbnormalCount(compactionManager, partition, 0);
+        CompactionScheduler scheduler = new CompactionScheduler(
+                compactionManager, null, globalTransactionMgr, globalStateMgr, "");
+        CompactionJob job = newJob(130L, true, task);
+        job.setCarriesRowRetentionContext(cleanup);
+        VisibleStateWaiter waiter = Mockito.mock(VisibleStateWaiter.class);
+        List<TxnCommitAttachment> attachments = new ArrayList<>();
+        mockCommitTransaction(job, waiter, attachments);
+        scheduler.getRunningCompactions().put(partition, job);
+
+        boolean previousAllowPartialSuccess = Config.lake_compaction_allow_partial_success;
+        Config.lake_compaction_allow_partial_success = true;
+        try {
+            scheduleNewCompaction(scheduler);
+        } finally {
+            Config.lake_compaction_allow_partial_success = previousAllowPartialSuccess;
+        }
+        Assertions.assertEquals(1, attachments.size());
+        return attachments.get(0);
+    }
+
+    @Test
+    public void testCommitWithoutRowRetentionCleanupKeepsNoDecision() throws Exception {
+        // Without an attachment, a compaction keeps the data version, as it did before row retention cleanup.
+        List<Long> noneFailed = List.of();
+        CompactionTask task = finishedTask(noneFailed, 2L);
+        TxnCommitAttachment attachment = commitAndGetAttachment(task, false);
+        Assertions.assertNull(attachment);
+    }
+
+    // The attachment of a compaction that sent the row retention cleanup or not, in which tablet 11 failed or not, and
+    // tablet 10 detected detectedRowsOf10 rows. A tablet that failed may still have written its deletes.
+    @ParameterizedTest(name = "{0}")
+    @CsvSource({
+            "forced without cleanup keeps the data, false, true, 2, true, false",
+            "cleanup that detected no rows keeps the data, true, false, 0, false, false",
+            "cleanup that detected rows may change the data, true, false, 2, false, true",
+            "forced cleanup may change the data, true, true, 0, true, true"})
+    public void testCommitAttachmentKeepsDecision(String name, boolean cleanup, boolean tablet11Failed,
+                                                  long detectedRowsOf10, boolean forceCommit,
+                                                  boolean mayChangeVisibleData) throws Exception {
+        List<Long> failedTabletIds = tablet11Failed ? List.of(11L) : List.of();
+        CompactionTask task = finishedTask(failedTabletIds, detectedRowsOf10);
+        TxnCommitAttachment committed = commitAndGetAttachment(task, cleanup);
+        CompactionTxnCommitAttachment attachment = (CompactionTxnCommitAttachment) committed;
+        Assertions.assertEquals(forceCommit, attachment.getForceCommit());
+        Assertions.assertEquals(mayChangeVisibleData, attachment.mayChangeVisibleData());
+    }
+
+    @Test
+    public void testRepeatedNotFinishedPollsDoNotChangeCountButCancellationDoes() throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1L, 2L, 3L);
+        seedAbnormalCount(compactionManager, partition, 2);
+        CompactionScheduler scheduler = new CompactionScheduler(
+                compactionManager, null, globalTransactionMgr, globalStateMgr, "");
+        CompactionJob job = newJob(107L, false, new ResultTask(CompactionTask.TaskResult.NOT_FINISHED));
+        scheduler.getRunningCompactions().put(partition, job);
+
+        {
+            scheduleNewCompaction(scheduler);
+            scheduleNewCompaction(scheduler);
+            job.abort();
+            scheduleNewCompaction(scheduler);
+        }
+
+        Assertions.assertEquals(3, compactionManager.getStatistics(partition).getConsecutiveAbnormalCount());
+        Assertions.assertFalse(scheduler.getRunningCompactions().containsKey(partition));
+    }
+
+    @Test
+    public void testMissingStatisticsDoesNotRecreateEntry() throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1L, 2L, 3L);
+        CompactionScheduler scheduler = new CompactionScheduler(
+                compactionManager, null, globalTransactionMgr, globalStateMgr, "");
+        CompactionJob job = newJob(108L, false, new ResultTask(CompactionTask.TaskResult.NONE_SUCCESS));
+        scheduler.getRunningCompactions().put(partition, job);
+
+        scheduleNewCompaction(scheduler);
+
+        Assertions.assertNull(compactionManager.getStatistics(partition));
+        Assertions.assertFalse(scheduler.getRunningCompactions().containsKey(partition));
+        Assertions.assertEquals(1, scheduler.getHistory().size());
+    }
+
+    @Test
+    public void testVisibleAllSuccessWithMissingStatisticsDoesNotRecreateEntry() throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1L, 2L, 3L);
+        CompactionScheduler scheduler = new CompactionScheduler(
+                compactionManager, null, globalTransactionMgr, globalStateMgr, "");
+        CompactionJob job = newJob(121L, false, new ResultTask(CompactionTask.TaskResult.ALL_SUCCESS));
+        Assertions.assertEquals(CompactionTask.TaskResult.ALL_SUCCESS, job.getResult());
+        markVisible(job);
+        scheduler.getRunningCompactions().put(partition, job);
+
+        scheduleNewCompaction(scheduler);
+
+        Assertions.assertNull(compactionManager.getStatistics(partition));
+        Assertions.assertFalse(scheduler.getRunningCompactions().containsKey(partition));
+        Assertions.assertEquals(1, scheduler.getHistory().size());
+    }
+
+    @Test
+    public void testTerminalResultWinningCancellationRereadIsConsumedNormally() throws Exception {
+        for (CompactionTask.TaskResult terminalResult : Lists.newArrayList(
+                CompactionTask.TaskResult.ALL_SUCCESS,
+                CompactionTask.TaskResult.PARTIAL_SUCCESS,
+                CompactionTask.TaskResult.NONE_SUCCESS)) {
+            CompactionMgr compactionManager = new CompactionMgr();
+            PartitionIdentifier partition = new PartitionIdentifier(1L, 2L, 3L);
+            seedAbnormalCount(compactionManager, partition, 2);
+            CompactionScheduler scheduler = new CompactionScheduler(
+                    compactionManager, null, globalTransactionMgr, globalStateMgr, "");
+            ResultTask task = new ResultTask(
+                    CompactionTask.TaskResult.NOT_FINISHED, terminalResult, terminalResult);
+            CompactionJob job = newJob(110L + terminalResult.ordinal(), false, task);
+            job.abort();
+            scheduler.getRunningCompactions().put(partition, job);
+
+            scheduleNewCompaction(scheduler);
+            Assertions.assertTrue(scheduler.getRunningCompactions().containsKey(partition),
+                    "terminal re-read must win over cancellation for " + terminalResult);
+            Assertions.assertEquals(2,
+                    compactionManager.getStatistics(partition).getConsecutiveAbnormalCount());
+            AtomicInteger commitCalls = null;
+            VisibleStateWaiter waiter = null;
+            if (terminalResult == CompactionTask.TaskResult.ALL_SUCCESS) {
+                waiter = Mockito.mock(VisibleStateWaiter.class);
+                Mockito.when(waiter.await(Mockito.anyLong(), Mockito.any())).thenReturn(true);
+                commitCalls = mockCommitTransaction(job, waiter);
+            }
+            scheduleNewCompaction(scheduler);
+
+            int expected = terminalResult == CompactionTask.TaskResult.ALL_SUCCESS ? 2 : 3;
+            Assertions.assertEquals(expected,
+                    compactionManager.getStatistics(partition).getConsecutiveAbnormalCount());
+            Assertions.assertFalse(scheduler.getRunningCompactions().containsKey(partition));
+            if (terminalResult == CompactionTask.TaskResult.ALL_SUCCESS) {
+                Assertions.assertEquals(1, commitCalls.get(), "ALL_SUCCESS must commit through the scheduler");
+                Mockito.verify(waiter).await(50L, TimeUnit.MILLISECONDS);
+            }
+        }
+    }
+
+    @Test
+>>>>>>> b1a81eeff18... [Enhancement][RB-3008] Unshare split tablets of tables without file bundling with ALTER TABLE COMPACT (#75045)
     public void testCancelPreviousCompactions() {
         CompactionMgr compactionManager = new CompactionMgr();
         CompactionScheduler compactionScheduler = new CompactionScheduler(compactionManager, null, globalTransactionMgr,
@@ -1845,29 +2187,43 @@ public class CompactionSchedulerTest {
      * it reset.
      */
     private boolean startUnshare(OlapTable.OlapTableState state, boolean compactUnshares) {
+        final boolean[] reachedTabletCollection = {false};
+        LakeTable table = new LakeTable();
+        table.setState(state);
+        Assertions.assertNull(startUnshare(table, compactUnshares, Map.of(), reachedTabletCollection));
+        return reachedTabletCollection[0];
+    }
+
+    private CompactionJob startUnshare(LakeTable table, boolean compactUnshares, Map<Long, List<Long>> tablets,
+                                       boolean[] reachedTabletCollection) {
         new MockUp<TabletReshardUtils>() {
             @Mock
             public boolean compactUnsharesSharedFiles(OlapTable table) {
                 return compactUnshares;
             }
         };
-        final boolean[] reachedTabletCollection = {false};
         new MockUp<CompactionScheduler>() {
             @Mock
             public Map<Long, List<Long>> collectPartitionTablets(PhysicalPartition partition,
                                                                  ComputeResource computeResource) {
                 reachedTabletCollection[0] = true;
-                return Map.of();
+                return tablets;
+            }
+
+            @Mock
+            protected long beginTransaction(PartitionIdentifier partition, PhysicalPartition physicalPartition,
+                                            ComputeResource computeResource) {
+                return 1000L;
             }
         };
 
-        OlapTable table = new LakeTable();
         CompactionMgr compactionManager = new CompactionMgr();
         PartitionIdentifier partition = new PartitionIdentifier(1, 2, 3);
         compactionManager.handleLoadingFinished(partition, 1, System.currentTimeMillis(), new Quantiles(1, 2, 3));
         compactionManager.triggerUnshareCompaction(partition);
         PartitionStatisticsSnapshot snapshot = new PartitionStatisticsSnapshot(compactionManager.getStatistics(partition));
-        CompactionScheduler compactionScheduler = new CompactionScheduler(compactionManager, null, globalTransactionMgr,
+        CompactionScheduler compactionScheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr,
                 globalStateMgr, "");
         new MockUp<GlobalStateMgr>() {
             @Mock
@@ -1892,13 +2248,57 @@ public class CompactionSchedulerTest {
             }
         };
         CompactionWarehouseInfo info = new CompactionWarehouseInfo("aaa", WarehouseManager.DEFAULT_RESOURCE, 0, 0);
-        table.setState(state);
 
-        Assertions.assertNull(compactionScheduler.startCompaction(snapshot, info));
+        CompactionJob job = compactionScheduler.startCompaction(snapshot, info);
         Assertions.assertEquals(reachedTabletCollection[0],
                 compactionManager.getStatistics(partition).getPriority() == PartitionStatistics.CompactionPriority.UNSHARE,
                 "a served UNSHARE keeps its priority, and dropping the request resets it");
-        return reachedTabletCollection[0];
+        return job;
+    }
+
+    /**
+     * On a table without file bundling every tablet writes its own txn log, so the UNSHARE commits the tablets that
+     * succeed and leaves the others to a later COMPACT. With file bundling it commits all of them or none.
+     */
+    @Test
+    public void testUnshareCommitsPartialSuccessOnlyWithoutFileBundling() {
+        List<CompactRequest> requests = new ArrayList<>();
+        LakeService service = Mockito.mock(LakeService.class);
+        Mockito.when(service.compact(Mockito.any())).thenAnswer(call -> {
+            requests.add(call.getArgument(0));
+            return new CompletableFuture<>();
+        });
+        Mockito.when(service.aggregateCompact(Mockito.any())).thenAnswer(call -> {
+            requests.addAll(((AggregateCompactRequest) call.getArgument(0)).requests);
+            return new CompletableFuture<>();
+        });
+        new MockUp<BrpcProxy>() {
+            @Mock
+            public LakeService getLakeService(String host, int port) {
+                return service;
+            }
+        };
+        new MockUp<LakeAggregator>() {
+            @Mock
+            public ComputeNode chooseAggregatorNode(ComputeResource computeResource,
+                                                    java.util.Collection<ComputeNode> candidateNodes) {
+                return new ComputeNode(1003L, "192.168.0.3", 9040);
+            }
+        };
+        for (boolean fileBundling : List.of(false, true)) {
+            requests.clear();
+            LakeTable table = new LakeTable();
+            table.setTableProperty(new TableProperty(new HashMap<>()));
+            table.setFileBundling(fileBundling);
+            CompactionJob job = startUnshare(table, true, Map.of(1001L, List.of(101L, 102L)), new boolean[1]);
+            Assertions.assertNotNull(job);
+            Assertions.assertTrue(job.isUnshare());
+            Assertions.assertEquals(!fileBundling, job.getAllowPartialSuccess());
+            Assertions.assertEquals(1, requests.size());
+            Assertions.assertTrue(requests.get(0).unshareSegments);
+            Assertions.assertTrue(requests.get(0).forceBaseCompaction);
+            Assertions.assertEquals(!fileBundling, requests.get(0).allowPartialSuccess);
+        }
     }
 
     @Test
