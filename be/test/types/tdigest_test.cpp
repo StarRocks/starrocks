@@ -273,6 +273,24 @@ TEST_F(TDigestTest, MixedProcessedAndUnprocessedMerges) {
     }
 }
 
+// Every byte of serialize_size() is written: the result does not depend on what the buffer held before.
+TEST_F(TDigestTest, SerializeWritesEveryByte) {
+    TDigest digest(100);
+    for (int i = 0; i < 50; ++i) {
+        digest.add(static_cast<Value>(i));
+    }
+    for (bool processed : {false, true}) {
+        if (processed) {
+            digest.compress();
+        }
+        std::vector<uint8_t> zeros(digest.serialize_size(), 0);
+        std::vector<uint8_t> garbage(digest.serialize_size(), 0xAB);
+        EXPECT_EQ(digest.serialize_size(), digest.serialize(zeros.data()));
+        EXPECT_EQ(digest.serialize_size(), digest.serialize(garbage.data()));
+        EXPECT_EQ(zeros, garbage) << "processed=" << processed;
+    }
+}
+
 static std::vector<uint8_t> serialize_digest(const TDigest& digest) {
     std::vector<uint8_t> bytes(digest.serialize_size());
     digest.serialize(bytes.data());

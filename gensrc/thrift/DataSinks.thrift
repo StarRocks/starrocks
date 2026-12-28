@@ -354,6 +354,10 @@ struct TIcebergTableSink {
     // write.parquet.compression-codec.column.* / compression-level.column.* properties are set.
     20: optional map<string, Types.TCompressionType> parquet_column_compression_codec
     21: optional map<string, i32> parquet_column_compression_level
+    // Per-column dictionary encoding for Parquet data files. Unset keeps Arrow's default (on).
+    22: optional map<string, bool> parquet_column_dict_encoding_enabled
+    // Per-column non-dictionary value encoding for Parquet data files. Unset keeps PLAIN fallback.
+    23: optional map<string, string> parquet_column_encoding
 }
 
 struct THiveTableSink {
