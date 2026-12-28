@@ -312,6 +312,21 @@ public class TableFunctionTest extends PlanTestBase {
     }
 
     @Test
+    public void testUnnestBitmapToArrayNotRewritten() throws Exception {
+        String[] sqls = {
+                "select k1, u.a, u.c from test_agg, unnest(bitmap_to_array(b1), ['x', 'y']) as u(a, c)",
+                "select k1, u.a, u.c from test_agg, unnest(['x', 'y'], bitmap_to_array(b1)) as u(a, c)",
+                "select k1, u.x from test_agg left join unnest(bitmap_to_array(b1)) as u(x) on true",
+        };
+        for (String sql : sqls) {
+            String plan = getFragmentPlan(sql);
+            assertContains(plan, "tableFunctionName: unnest\n");
+            assertContains(plan, "bitmap_to_array");
+            assertNotContains(plan, "unnest_bitmap");
+        }
+    }
+
+    @Test
     public void testUnnesetFnResultNotRequired() throws Exception {
         Object[][] testCaseList = new Object[][] {
                 {

@@ -59,6 +59,12 @@ public class RewriteUnnestBitmapRule extends TransformationRule {
                 !tableFunctionOperator.getFn().functionName().equals(FunctionSet.UNNEST)) {
             return false;
         }
+        // unnest_bitmap takes one bitmap, returns one column and drops a row without elements. It can replace neither
+        // unnest over several arrays nor LEFT JOIN unnest(...), which keeps such a row.
+        if (tableFunctionOperator.getFnParamColumnProject().size() != 1 ||
+                (tableFunctionOperator.getFn() != null && tableFunctionOperator.getFn().isLeftJoin())) {
+            return false;
+        }
 
         LogicalProjectOperator projectOperator = (LogicalProjectOperator) input.inputAt(0).getOp();
 

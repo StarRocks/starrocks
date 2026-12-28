@@ -45,3 +45,5 @@ WITH result AS (SELECT rb FROM test_tags),
      page_result AS (SELECT sub_bitmap(bitmap_union ( rb ), 0, 20 ) rb FROM result),
      all_tag AS (SELECT tag_name, tag_value, c1, bitmap_and (t0.rb, t1.rb) rb2 FROM test_tags t0 JOIN page_result t1 WHERE bitmap_has_any ( t0.rb, t1.rb))
 SELECT tag_name, unnest as row_id_ FROM all_tag, unnest (bitmap_to_array(rb2)) order by 1, 2;
+select c1, u.x from (select c1, c2 from t1 where c1 in (1, 2, 5)) t left join unnest(bitmap_to_array(c2)) as u(x) on true order by 1, 2;
+select c1, u.a, u.b from (select c1, c2 from t1 where c1 in (1, 2, 5)) t, unnest(bitmap_to_array(c2), ['x', 'y']) as u(a, b) order by 1, 3;
