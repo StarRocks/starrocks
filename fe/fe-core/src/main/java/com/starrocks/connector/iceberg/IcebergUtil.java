@@ -445,54 +445,6 @@ public final class IcebergUtil {
         return parquetPath;
     }
 
-    /**
-     * Maps an Iceberg column name ({@code items.element}, {@code attrs.value}) to the Parquet
-     * leaf path StarRocks writes ({@code items.list.element}, {@code attrs.key_value.value}).
-     */
-    static String parquetPathForIcebergColumn(Schema schema, String icebergColumn) {
-        if (icebergColumn == null || icebergColumn.isEmpty() || schema == null) {
-            return icebergColumn;
-        }
-        Map<String, String> paths = new HashMap<>();
-        collectParquetLeafPaths(schema.asStruct(), "", "", paths);
-        return paths.get(icebergColumn);
-    }
-
-    private static void collectParquetLeafPaths(Types.StructType struct, String icebergPrefix, String parquetPrefix,
-                                                Map<String, String> paths) {
-        for (Types.NestedField field : struct.fields()) {
-            String icebergPath = icebergPrefix.isEmpty() ? field.name() : icebergPrefix + "." + field.name();
-            String parquetPath = parquetPrefix.isEmpty() ? field.name() : parquetPrefix + "." + field.name();
-            collectParquetLeafPaths(field.type(), icebergPath, parquetPath, paths);
-        }
-    }
-
-    private static void collectParquetLeafPaths(Type type, String icebergPath, String parquetPath,
-                                                Map<String, String> paths) {
-        if (type.isPrimitiveType()) {
-            paths.put(icebergPath, parquetPath);
-            return;
-        }
-        if (type.isStructType()) {
-            collectParquetLeafPaths(type.asStructType(), icebergPath, parquetPath, paths);
-            return;
-        }
-        if (type.isListType()) {
-            Types.ListType list = type.asListType();
-            String elementName = list.fields().get(0).name();
-            collectParquetLeafPaths(list.elementType(), icebergPath + "." + elementName,
-                    parquetPath + ".list." + elementName, paths);
-            return;
-        }
-        if (type.isMapType()) {
-            Types.MapType map = type.asMapType();
-            collectParquetLeafPaths(map.keyType(), icebergPath + "." + map.fields().get(0).name(),
-                    parquetPath + ".key_value.key", paths);
-            collectParquetLeafPaths(map.valueType(), icebergPath + "." + map.fields().get(1).name(),
-                    parquetPath + ".key_value.value", paths);
-        }
-    }
-
     private static void checkEncodingCompatible(String column, String encoding, Types.NestedField field) {
         if (field == null) {
             return;

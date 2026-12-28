@@ -112,8 +112,6 @@ void set_parquet_column_encodings(const TIcebergTableSink& sink, connector::Iceb
         ctx->column_encoding.insert(sink.parquet_column_encoding.begin(), sink.parquet_column_encoding.end());
     }
 }
-    }
-}
 
 std::unordered_map<std::string, formats::FileColumnId> build_top_level_field_id_map(
         const std::vector<TIcebergSchemaField>& fields) {

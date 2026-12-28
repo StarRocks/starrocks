@@ -639,7 +639,6 @@ Status ParquetFileWriter::init() {
         builder.compression_level(col_name, level);
     }
 
-
     // A chosen encoding applies only when the dictionary is off, so encoding wins.
     for (const auto& [col_name, _] : _writer_options->column_encoding) {
         builder.disable_dictionary(col_name);

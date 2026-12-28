@@ -84,14 +84,13 @@ public class IcebergTableSink extends DataSink {
         this.compressionType = nativeTable.properties().getOrDefault(PARQUET_COMPRESSION,
                 sessionVariable.getConnectorSinkCompressionCodec());
         this.parquetCompressionLevel = IcebergUtil.getParquetCompressionLevel(nativeTable.properties(), compressionType);
-        Schema schema = IcebergUtil.hasParquetColumnCompressionProperties(nativeTable.properties())
-                ? nativeTable.schema() : null;
+        boolean needSchema = IcebergUtil.hasParquetColumnCompressionProperties(nativeTable.properties())
+                || IcebergUtil.hasParquetColumnEncodingProperties(nativeTable.properties());
+        Schema schema = needSchema ? nativeTable.schema() : null;
         this.parquetColumnCompressionCodec = IcebergUtil.getParquetColumnCompressionCodecs(nativeTable.properties(), schema);
         this.parquetColumnCompressionLevel = IcebergUtil.getParquetColumnCompressionLevels(
                 nativeTable.properties(), compressionType, parquetCompressionLevel, schema);
         this.parquetDataPageVersion = IcebergUtil.getParquetDataPageVersion(nativeTable.properties());
-        Schema schema = IcebergUtil.hasParquetColumnEncodingProperties(nativeTable.properties())
-                ? nativeTable.schema() : null;
         this.parquetColumnEncoding = IcebergUtil.getParquetColumnEncoding(nativeTable.properties(), schema);
         this.parquetColumnDictEncodingEnabled = IcebergUtil.mergeParquetColumnDictEncodingEnabled(
                 IcebergUtil.getParquetColumnDictEncodingEnabled(nativeTable.properties(), schema),
