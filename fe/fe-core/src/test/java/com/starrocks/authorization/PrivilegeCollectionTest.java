@@ -16,14 +16,35 @@
 package com.starrocks.authorization;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.starrocks.catalog.Catalog;
+import com.starrocks.catalog.ExternalCatalog;
+import com.starrocks.server.CatalogMgr;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 
 public class PrivilegeCollectionTest {
+    private static final long HIVE_CATALOG_ID = 101;
+
+    // The old format is recognized by the catalog name, so the catalog used by the external entries has to exist.
+    @BeforeEach
+    public void mockHiveCatalog() {
+        new MockUp<CatalogMgr>() {
+            @Mock
+            public Optional<Catalog> getCatalogById(long id) {
+                return id == HIVE_CATALOG_ID ?
+                        Optional.of(new ExternalCatalog(id, "hive", "", ImmutableMap.of("type", "hive"))) : Optional.empty();
+            }
+        };
+    }
 
     @Test
     public void testBasic() throws Exception {
@@ -298,6 +319,14 @@ public class PrivilegeCollectionTest {
         PEntryObject table10 = new TablePEntryObject(101, "db", "hive");
         Assertions.assertFalse(table9.match(table10));
         Assertions.assertNotEquals(table9, table10);
+
+        // nested namespace
+        PEntryObject table11 = new TablePEntryObject(101, "hive.ns1.ns2", "hive.ns1.ns2.tbl.123");
+        PEntryObject table12 = new TablePEntryObject(101, "ns1.ns2", "tbl");
+        Assertions.assertTrue(table11.match(table12));
+        Assertions.assertEquals(table11, table12);
+        Assertions.assertEquals(table11.hashCode(), table12.hashCode());
+        Assertions.assertFalse(table11.match(new TablePEntryObject(101, "ns2", "tbl")));
     }
 
     @Test
