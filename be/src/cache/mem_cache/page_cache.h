@@ -50,6 +50,15 @@ struct MemCacheWriteOptions;
 // Page cache min size is 256MB
 static constexpr int64_t kcacheMinSize = 268435456;
 
+// What a cached page is for. The page footer cannot tell: the body pages of zone map, bloom filter and bitmap
+// indexes are written as DATA_PAGE too, and a lookup happens before the footer is read. So the reader says it.
+enum class PageCacheKind : uint8_t {
+    // Column data pages of internal tables and Parquet files.
+    DATA = 0,
+    // Index and dictionary pages of internal tables.
+    INDEX = 1,
+};
+
 struct StoragePageCacheMetrics {
     static std::atomic<size_t> returned_page_handle_count;
     static std::atomic<size_t> released_page_handle_count;
@@ -66,8 +75,21 @@ public:
     METRIC_DEFINE_UINT_GAUGE(page_cache_insert_count, MetricUnit::OPERATIONS);
     METRIC_DEFINE_UINT_GAUGE(page_cache_insert_evict_count, MetricUnit::OPERATIONS);
     METRIC_DEFINE_UINT_GAUGE(page_cache_release_evict_count, MetricUnit::OPERATIONS);
+    METRIC_DEFINE_UINT_GAUGE(page_cache_evict_unused_count, MetricUnit::OPERATIONS);
     METRIC_DEFINE_UINT_GAUGE(page_cache_capacity, MetricUnit::BYTES);
     METRIC_DEFINE_UINT_GAUGE(page_cache_pinned_count, MetricUnit::BYTES);
+
+    // Broken down by PageCacheKind. Parquet footers and residency probes belong to no kind, so the kinds add up to
+    // less than the totals above.
+    METRIC_DEFINE_INT_COUNTER(page_cache_data_lookup_count, MetricUnit::OPERATIONS);
+    METRIC_DEFINE_INT_COUNTER(page_cache_data_hit_count, MetricUnit::OPERATIONS);
+    METRIC_DEFINE_INT_GAUGE(page_cache_data_bytes, MetricUnit::BYTES);
+    METRIC_DEFINE_INT_COUNTER(page_cache_index_lookup_count, MetricUnit::OPERATIONS);
+    METRIC_DEFINE_INT_COUNTER(page_cache_index_hit_count, MetricUnit::OPERATIONS);
+    METRIC_DEFINE_INT_GAUGE(page_cache_index_bytes, MetricUnit::BYTES);
+
+    void record_lookup(PageCacheKind kind, bool hit);
+    void add_bytes(PageCacheKind kind, int64_t delta);
 
 private:
     PageCacheMetrics() = default;
@@ -78,6 +100,7 @@ private:
     void _update_insert_count();
     void _update_insert_evict_count();
     void _update_release_evict_count();
+    void _update_evict_unused_count();
     void _update_capacity();
     void _update_pinned_count();
 
@@ -114,13 +137,19 @@ public:
     // Return true if entry is found, otherwise return false.
     bool lookup(const std::string& key, PageCacheHandle* handle);
 
+    // Same, for a page read: also counted under its kind.
+    bool lookup(const std::string& key, PageCacheHandle* handle, PageCacheKind kind);
+
+    // Whether the page is cached, for a caller that only decides whether to prefetch it and does not read it now.
+    bool contains(const std::string& key) const { return _cache->exist(key); }
+
     // Insert a page with key into this cache.
     // Given handle will be set to valid reference.
     // This function is thread-safe, and when two clients insert two same key
     // concurrently, this function can assure that only one page is cached.
     // The in_memory page will have higher priority.
     Status insert(const std::string& key, std::vector<uint8_t>* data, const MemCacheWriteOptions& opts,
-                  PageCacheHandle* handle);
+                  PageCacheHandle* handle, PageCacheKind kind = PageCacheKind::DATA);
 
     Status insert(const std::string& key, void* data, int64_t size, MemCacheDeleter deleter,
                   const MemCacheWriteOptions& opts, PageCacheHandle* handle);
@@ -140,6 +169,8 @@ public:
     uint64_t get_insert_evict_count() const;
 
     uint64_t get_release_evict_count() const;
+
+    uint64_t get_evict_unused_count() const;
 
     bool adjust_capacity(int64_t delta, size_t min_capacity = 0);
 

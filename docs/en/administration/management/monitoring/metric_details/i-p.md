@@ -834,10 +834,45 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 - Description: Capacity of the storage page cache.
 
+## `page_cache_data_bytes`
+
+- Unit: Bytes
+- Description: Memory used by column data pages in the storage page cache, including Parquet data pages.
+
+## `page_cache_data_hit_count`
+
+- Unit: Count
+- Description: Number of column data page reads served by the storage page cache.
+
+## `page_cache_data_lookup_count`
+
+- Unit: Count
+- Description: Number of column data page reads that looked up the storage page cache.
+
+## `page_cache_evict_unused_count`
+
+- Unit: Count
+- Description: Number of entries evicted from the storage page cache without a single hit since they were inserted. A high share of `page_cache_insert_count` means that most of what is cached is never reused.
+
 ## `page_cache_hit_count`
 
 - Unit: Count
 - Description: Total number of hits in the storage page cache.
+
+## `page_cache_index_bytes`
+
+- Unit: Bytes
+- Description: Memory used by index and dictionary pages in the storage page cache. Parquet footers are not included.
+
+## `page_cache_index_hit_count`
+
+- Unit: Count
+- Description: Number of index and dictionary page reads served by the storage page cache.
+
+## `page_cache_index_lookup_count`
+
+- Unit: Count
+- Description: Number of index and dictionary page reads that looked up the storage page cache.
 
 ## `page_cache_insert_count`
 
