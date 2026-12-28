@@ -59,10 +59,7 @@ public class ScalarOperatorsReuseRule implements TreeRewriteRule {
                         op.setPredicate(newPredicate);
                         op.setPredicateCommonOperators(result.getCommonSubOperatorMap());
                     }
-                } else {
-                    if (!JoinHelper.canTreatOnPredicateAsPredicate(opt)) {
-                        return null;
-                    }
+                } else if (JoinHelper.canTreatOnPredicateAsPredicate(opt)) {
                     PhysicalJoinOperator join = (PhysicalJoinOperator) opt.getOp();
                     ColumnRefSet leftChildColumns = opt.inputAt(0).getOutputColumns();
                     ColumnRefSet rightChildColumns = opt.inputAt(1).getOutputColumns();
