@@ -78,6 +78,12 @@ public:
 
     bool only_nulls() const override { return _is_default_value_null; }
 
+    Status null_count(size_t* count) override {
+        *count = _is_default_value_null ? _num_rows : 0;
+        _current_rowid = _num_rows;
+        return Status::OK();
+    }
+
     Status init(const ColumnIteratorOptions& opts) override;
 
     Status seek_to_first() override {
