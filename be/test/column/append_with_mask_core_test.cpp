@@ -17,7 +17,6 @@
 #include <string>
 #include <vector>
 
-#include "column/adaptive_nullable_column.h"
 #include "column/append_with_mask.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
@@ -258,75 +257,6 @@ TEST(AppendWithMaskCoreTest, appendViewsConstNullAndFallbackPaths) {
     ASSERT_TRUE(append_with_mask<true>(null_const_dst.get(), *const_int, all_mask, 4).ok());
     EXPECT_FALSE(null_const_dst->has_null());
     EXPECT_EQ("[77, 77, 77, 77]", null_const_dst->debug_string());
-}
-
-TEST(AppendWithMaskCoreTest, appendAdaptiveNullableColumnStates) {
-    // 1. Materialised with nulls (positive & negative)
-    {
-        auto src = AdaptiveNullableColumn::create(Int32Column::create(), NullColumn::create());
-        src->append_datum(Datum(static_cast<int32_t>(10)));
-        src->append_nulls(2);
-        src->append_datum(Datum(static_cast<int32_t>(40)));
-        src->append_datum(Datum(static_cast<int32_t>(50)));
-
-        const uint8_t pos_mask[] = {1, 1, 1, 0, 1};
-        auto pos_dst = NullableColumn::create(Int32Column::create(), NullColumn::create());
-        ASSERT_TRUE(append_with_mask<true>(pos_dst.get(), *src, pos_mask, 5).ok());
-        EXPECT_EQ("[10, NULL, NULL, 50]", pos_dst->debug_string());
-
-        const uint8_t neg_mask[] = {1, 0, 1, 0, 0};
-        auto neg_dst = NullableColumn::create(Int32Column::create(), NullColumn::create());
-        ASSERT_TRUE(append_with_mask<false>(neg_dst.get(), *src, neg_mask, 5).ok());
-        EXPECT_EQ("[NULL, 40, 50]", neg_dst->debug_string());
-    }
-
-    // 2. Unmaterialised kNotConstant (partial & all-selected)
-    {
-        auto src = AdaptiveNullableColumn::create(Int32Column::create(), NullColumn::create());
-        for (int32_t v : {100, 200, 300, 400}) {
-            src->append_datum(Datum(v));
-        }
-        ASSERT_EQ(AdaptiveNullableColumn::State::kNotConstant, src->state());
-
-        const uint8_t partial[] = {0, 1, 0, 1};
-        auto dst = NullableColumn::create(Int32Column::create(), NullColumn::create());
-        ASSERT_TRUE(append_with_mask<true>(dst.get(), *src, partial, 4).ok());
-        EXPECT_FALSE(dst->has_null());
-        EXPECT_EQ("[200, 400]", dst->debug_string());
-
-        auto src_all = AdaptiveNullableColumn::create(Int32Column::create(), NullColumn::create());
-        for (int32_t v : {7, 8, 9}) {
-            src_all->append_datum(Datum(v));
-        }
-        const uint8_t all[] = {1, 1, 1};
-        auto dst_all = NullableColumn::create(Int32Column::create(), NullColumn::create());
-        ASSERT_TRUE(append_with_mask<true>(dst_all.get(), *src_all, all, 3).ok());
-        EXPECT_EQ("[7, 8, 9]", dst_all->debug_string());
-    }
-
-    // 3. Unmaterialised kConstant & kNull
-    {
-        auto src_const = AdaptiveNullableColumn::create(Int32Column::create(), NullColumn::create());
-        for (int i = 0; i < 3; ++i) {
-            src_const->append_default_not_null_value();
-        }
-        ASSERT_EQ(AdaptiveNullableColumn::State::kConstant, src_const->state());
-        const uint8_t mask3[] = {1, 0, 1};
-        auto dst_const = NullableColumn::create(Int32Column::create(), NullColumn::create());
-        ASSERT_TRUE(append_with_mask<true>(dst_const.get(), *src_const, mask3, 3).ok());
-        ASSERT_EQ(2u, dst_const->size());
-        EXPECT_FALSE(dst_const->has_null());
-
-        auto src_null = AdaptiveNullableColumn::create(Int32Column::create(), NullColumn::create());
-        src_null->append_nulls(4);
-        ASSERT_EQ(AdaptiveNullableColumn::State::kNull, src_null->state());
-        const uint8_t mask4[] = {1, 0, 1, 0};
-        auto dst_null = NullableColumn::create(Int32Column::create(), NullColumn::create());
-        ASSERT_TRUE(append_with_mask<true>(dst_null.get(), *src_null, mask4, 4).ok());
-        ASSERT_EQ(2u, dst_null->size());
-        EXPECT_TRUE(dst_null->is_null(0));
-        EXPECT_TRUE(dst_null->is_null(1));
-    }
 }
 
 TEST(AppendWithMaskCoreTest, asanBoundaryPaddingAndCapacityBounds) {

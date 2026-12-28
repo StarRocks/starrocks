@@ -66,10 +66,7 @@ Status AppendWithMaskVisitor<PositiveSelect>::do_visit(NullableColumn* column) {
         return Status::OK();
     }
 
-    const auto* src_column = dynamic_cast<const NullableColumn*>(&_src);
-    if (src_column != nullptr) {
-        src_column->materialized_nullable();
-    }
+    const auto* src_column = _src.is_nullable() ? down_cast<const NullableColumn*>(&_src) : nullptr;
     bool is_view_src = (src_column != nullptr && src_column->data_column()->is_view());
 
     if (selected == _count && !is_view_src && !_src.is_constant()) {
