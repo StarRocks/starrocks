@@ -58,6 +58,43 @@ public class CallStubGeneratorTest {
     }
 
     // Test Agg batch Call Single
+    public static class PrimitiveSum {
+        public static class State {
+            public double val = 0;
+        }
+
+        public void update(State state, long a, Integer b, double c) {
+            state.val += a * (b == null ? 1 : b) + c;
+        }
+    }
+
+    @Test
+    public void testAggCallSingleStubWithPrimitives() throws Exception {
+        Class<?> clazz = PrimitiveSum.class;
+        final String genClassName = CallStubGenerator.CLAZZ_NAME.replace("/", ".");
+        Method m = clazz.getMethod("update", PrimitiveSum.State.class, long.class, Integer.class, double.class);
+        ClassLoader classLoader = new TestClassLoader(genClassName, CallStubGenerator.generateCallStubV(clazz, m));
+        Method batchCall = getFirstMethod(classLoader.loadClass(genClassName), "batchCallV");
+        // The columns are boxed arrays, as the BE passes them.
+        Assertions.assertArrayEquals(new Class<?>[] {int.class, PrimitiveSum.class, PrimitiveSum.State.class,
+                Long[].class, Integer[].class, Double[].class}, batchCall.getParameterTypes());
+
+        int rows = 1000;
+        Long[] a = new Long[rows];
+        Integer[] b = new Integer[rows];
+        Double[] c = new Double[rows];
+        PrimitiveSum.State expect = new PrimitiveSum.State();
+        for (int i = 0; i < rows; i++) {
+            a[i] = (long) i;
+            b[i] = i % 4 == 0 ? null : i % 7;
+            c[i] = i / 4.0;
+            new PrimitiveSum().update(expect, a[i], b[i], c[i]);
+        }
+        PrimitiveSum.State state = new PrimitiveSum.State();
+        batchCall.invoke(null, rows, new PrimitiveSum(), state, a, b, c);
+        Assertions.assertEquals(expect.val, state.val);
+    }
+
     @Test
     public void testAggCallSingleStub()
             throws NoSuchMethodException, ClassNotFoundException, InvocationTargetException, IllegalAccessException {
@@ -161,6 +198,43 @@ public class CallStubGeneratorTest {
         }
     }
     
+    public static class PrimitiveScalar {
+        public double evaluate(int a, long b, double c, boolean d, String e) {
+            return d ? a + b + c + e.length() : -1;
+        }
+    }
+
+    @Test
+    public void testScalarCallStubWithPrimitives() throws Exception {
+        Class<?> clazz = PrimitiveScalar.class;
+        final String genClassName = CallStubGenerator.CLAZZ_NAME.replace("/", ".");
+        Method m = clazz.getMethod("evaluate", int.class, long.class, double.class, boolean.class, String.class);
+        ClassLoader classLoader = new TestClassLoader(genClassName, CallStubGenerator.generateScalarCallStub(clazz, m));
+        Method batchCall = getFirstMethod(classLoader.loadClass(genClassName), "batchCallV");
+        // The columns are boxed arrays, as the BE passes them; the result is boxed too.
+        Assertions.assertArrayEquals(new Class<?>[] {int.class, PrimitiveScalar.class, Integer[].class,
+                Long[].class, Double[].class, Boolean[].class, String[].class}, batchCall.getParameterTypes());
+        Assertions.assertEquals(Double[].class, batchCall.getReturnType());
+
+        int rows = 1000;
+        Integer[] a = new Integer[rows];
+        Long[] b = new Long[rows];
+        Double[] c = new Double[rows];
+        Boolean[] d = new Boolean[rows];
+        String[] e = new String[rows];
+        for (int i = 0; i < rows; i++) {
+            a[i] = i;
+            b[i] = (long) Integer.MAX_VALUE + i;
+            c[i] = i / 2.0;
+            d[i] = i % 3 != 0;
+            e[i] = "x".repeat(i % 5);
+        }
+        Double[] res = (Double[]) batchCall.invoke(null, rows, new PrimitiveScalar(), a, b, c, d, e);
+        for (int i = 0; i < rows; i++) {
+            Assertions.assertEquals(new PrimitiveScalar().evaluate(a[i], b[i], c[i], d[i], e[i]), res[i]);
+        }
+    }
+
     @Test
     public void testScalarCallStub()
             throws NoSuchMethodException, ClassNotFoundException, InvocationTargetException, IllegalAccessException {

@@ -162,9 +162,8 @@ bool AggrAutoContext::is_low_reduction(const size_t agg_count, const size_t chun
     return agg_count <= LowReduction * chunk_size;
 }
 
-Status init_udaf_context(int64_t fid, const std::string& url, const std::string& checksum, const std::string& symbol,
-                         FunctionContext* context, const TCloudConfiguration& cloud_configuration,
-                         bool use_cache = false, bool* cache_hit_out = nullptr);
+Status init_udaf_context(const TFunction& fn, FunctionContext* context, bool use_cache = false,
+                         bool* cache_hit_out = nullptr);
 
 int64_t Aggregator::get_two_level_threahold() {
     if (config::two_level_memory_threshold < 0) {
@@ -317,9 +316,7 @@ Status Aggregator::open(RuntimeState* state) {
                     Status st;
                     {
                         SCOPED_TIMER(_agg_stat->udaf_load_timer);
-                        st = init_udaf_context(fn.fid, fn.hdfs_location, fn.checksum, fn.aggregate_fn.symbol,
-                                               _agg_fn_ctxs[i], fn.cloud_configuration, use_cache,
-                                               use_cache ? &cache_hit : nullptr);
+                        st = init_udaf_context(fn, _agg_fn_ctxs[i], use_cache, use_cache ? &cache_hit : nullptr);
                     }
                     if (use_cache) {
                         if (cache_hit) {

@@ -414,7 +414,7 @@ PROPERTIES (
 |file|UDF 所在 Jar 包的 HTTP 路径。格式为`http://<http_server_ip>:<http_server_port>/<jar_package_name>`。|
 |isolation|(可选）如需在 UDF 执行中共享函数实例并支持静态变量，请将其设置为 "shared"。|
 |input|（可选）输入格式。取值：`scalar`（默认，每行一个装箱的 Java 对象）和 `arrow`（向量化，每个参数一个覆盖整批数据的 Apache Arrow `FieldVector`）。参见[向量化（Arrow）输入](#向量化arrow输入)。|
-|strict|（可选）设为 `true` 时，任一参数为 NULL 的行直接返回 NULL，不调用函数，因此函数不会收到 NULL（即 SQL 标准中的 `RETURNS NULL ON NULL INPUT`）。默认值：`false`，每一行都会调用函数，NULL 参数照常传给函数。只有标量 UDF 支持设为 `true`。|
+|strict|（可选）设为 `true` 时，任一参数为 NULL 的行直接返回 NULL，不调用函数，因此函数不会收到 NULL（即 SQL 标准中的 `RETURNS NULL ON NULL INPUT`）。默认值：`false`，每一行都会调用函数，NULL 参数照常传给函数。对于 UDAF，这样的行不会传给 `update`；对于 UDTF，这样的行不会传给 `process`，也不产生输出行。窗口函数（`analytic` 为 `true`）不支持设为 `true`。|
 
 #### 向量化（Arrow）输入
 
@@ -660,6 +660,14 @@ DROP [GLOBAL] FUNCTION <function_name>(arg_type [, ...]);
 | STRUCT                                         | UDF 作者声明的 Java `record` 类 |
 
 > **说明**
+>
+> 对于不带可变参数的 UDF，`evaluate`（Scalar UDF）、`update`（UDAF）或 `process`
+> （UDTF）中 BOOLEAN、TINYINT、SMALLINT、INT、BIGINT、FLOAT 或 DOUBLE 类型的参数，
+> 以及 `evaluate` 的返回值，也可以使用基本类型（`boolean`、`byte`、`short`、`int`、
+> `long`、`float` 或 `double`）。基本类型的参数不能为 NULL：如果 `strict` 为 `true`，
+> 参数中含 NULL 的行不会传给函数，具体行为见 `strict` 的说明；否则，基本类型的参数
+> 遇到 NULL 时会返回错误。用 `IF` 或 `CASE` 判断 NULL 无法避免这个错误，因为函数是
+> 对整列求值的；请改用包装类型，或将 `strict` 设为 `true`。
 >
 > 对于 `DECIMAL` 参数，UDF 返回的 BigDecimal 在写回列前会按照列声明的
 > `(precision, scale)` 使用 `RoundingMode.HALF_UP` 重新缩放。如果重新缩放后的
