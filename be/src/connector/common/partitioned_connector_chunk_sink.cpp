@@ -151,7 +151,7 @@ void PartitionedConnectorChunkSink::rollback() {
 
 void PartitionedConnectorChunkSink::set_status(const Status& status) {
     std::unique_lock<std::shared_mutex> wlck(_mutex);
-    _status = status;
+    _status.update(status);
 }
 
 Status PartitionedConnectorChunkSink::status() {

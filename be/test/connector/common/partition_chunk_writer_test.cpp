@@ -35,6 +35,8 @@
 #include "compute_env/load_spill/load_spill_block_merge_executor.h"
 #include "compute_env/spill/dir_manager.h"
 #include "connector/common/connector_sink_executor.h"
+#include "connector/common/partitioned_connector_chunk_sink.h"
+#include "connector_primitive/sink_memory_manager.h"
 #include "formats/file_writer.h"
 #include "formats/io/async_flush_stream_poller.h"
 #include "formats/parquet/parquet_test_util/util.h"
@@ -435,6 +437,74 @@ TEST_F(PartitionChunkWriterTest, spill_partition_chunk_writer_reports_spill_erro
     ASSERT_OK(writer.finish());
     EXPECT_TRUE(writer.is_finished());
     EXPECT_EQ(0, writer_helper->result_rows());
+}
+
+TEST_F(PartitionChunkWriterTest, preserves_spill_error_when_final_merge_fails) {
+    class TestSink final : public PartitionedConnectorChunkSink {
+    public:
+        using PartitionedConnectorChunkSink::PartitionedConnectorChunkSink;
+        MOCK_METHOD(void, callback_on_commit, (const CommitResult&), (override));
+    };
+    class MergeFailingWriter final : public MockWriter {
+    public:
+        MOCK_METHOD(Status, write, (Chunk*), (override));
+    };
+
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp disable_error_point([] {
+        TEST_DISABLE_ERROR_POINT("PosixFileSystem::pre_allocate");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    WriterHelper::instance()->reset();
+    MockPoller poller;
+    SinkMemoryManager mem_mgr(nullptr, nullptr);
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {""}};
+    auto* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+    auto writer_factory = std::make_shared<MockFileWriterFactory>();
+    EXPECT_CALL(*writer_factory, init()).WillOnce(Return(Status::OK()));
+    EXPECT_CALL(*writer_factory, create(_)).WillOnce([](const std::string&) {
+        auto writer = std::make_unique<MergeFailingWriter>();
+        EXPECT_CALL(*writer, write(_)).WillOnce(Return(Status::InternalError("injected merge write error")));
+        return WriterAndStream{
+                .stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr),
+                .writer = std::move(writer),
+        };
+    });
+    auto location_provider = std::make_shared<LocationProvider>(kLocalSpillDir, "ffffff", 0, 0, "parquet");
+    auto sort_ordering = std::make_shared<SortOrdering>();
+    sort_ordering->sort_key_idxes = {0};
+    sort_ordering->sort_descs.descs.emplace_back(true, false);
+    auto ctx = std::make_shared<SpillPartitionChunkWriterContext>(
+            SpillPartitionChunkWriterContext{{writer_factory, location_provider, 1024, true},
+                                             nullptr,
+                                             _runtime_state.get(),
+                                             _spill_executor.get(),
+                                             tuple_desc,
+                                             nullptr,
+                                             sort_ordering});
+    TestSink sink({}, {}, std::make_unique<SpillPartitionChunkWriterFactory>(ctx), _runtime_state.get(), true);
+    EXPECT_CALL(sink, callback_on_commit(_)).Times(1);
+    ASSERT_OK(sink.init(&poller, nullptr, &mem_mgr));
+
+    ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 1);
+    chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(1));
+    ASSERT_OK(sink.add(chunk));
+    ASSERT_EQ(1, sink._writers.size());
+    const auto& writer = sink._writers.front();
+    ASSERT_OK(writer->flush());
+    ASSERT_OK(writer->wait_flush());
+    ASSERT_OK(sink.status());
+
+    // The final spill fails, then the merge of the earlier spill fails before we read the status.
+    TEST_ENABLE_ERROR_POINT("PosixFileSystem::pre_allocate", Status::IOError("injected local spill write error"));
+    ASSERT_OK(sink.add(chunk));
+    ASSERT_OK(sink.finish());
+    ASSERT_TRUE(Awaitility().timeout(3000000).until([&sink] { return sink.is_finished(); }));
+    EXPECT_EQ(nullptr, writer->out_stream());
+
+    auto status = sink.status();
+    ASSERT_TRUE(status.is_io_error()) << status;
+    EXPECT_EQ("injected local spill write error", status.message());
 }
 
 TEST_F(PartitionChunkWriterTest, spill_writer_for_complex_types) {
