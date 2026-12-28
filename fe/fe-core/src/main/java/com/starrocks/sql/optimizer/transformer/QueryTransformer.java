@@ -68,6 +68,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.common.ErrorType.INTERNAL_ERROR;
+import static com.starrocks.sql.common.UnsupportedException.unsupportedException;
 import static com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator.findOrCreateColumnRefForExpr;
 
 public class QueryTransformer {
@@ -392,14 +393,10 @@ public class QueryTransformer {
             // input never produces; like the SELECT list, only the WHERE clause of a subquery may be correlated.
             List<ColumnRefOperator> correlation = new ArrayList<>();
             ScalarOperator operator = SqlToScalarOperatorTranslator.translate(expression, expressionMapping,
-<<<<<<< HEAD
-                    columnRefFactory);
-=======
-                    correlation, transformerContext);
+                    correlation, columnRefFactory);
             if (!correlation.isEmpty()) {
                 throw unsupportedException("Only support use correlated columns in the where clause of subqueries");
             }
->>>>>>> a6878454b0d... [BugFix][RB-1065] Reject an outer-query column in a window key of a subquery (#74484)
             if (!operator.isColumnRef()) {
                 allColumnRef = false;
             } else {
