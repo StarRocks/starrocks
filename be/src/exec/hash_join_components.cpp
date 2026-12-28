@@ -17,6 +17,7 @@
 #include <deque>
 #include <memory>
 #include <numeric>
+#include <utility>
 
 #include "column/vectorized_fwd.h"
 #include "common/config_exec_flow_fwd.h"
@@ -818,17 +819,20 @@ Status AdaptivePartitionHashJoinBuilder::_convert_to_single_partition(RuntimeSta
                   << "[partition_join_l3_max_rows=" << _partition_join_l3_max_rows << "] "
                   << "[hash_table_row_count=" << hash_table_row_count() << "] ";
 
-    // merge all partition data to the first partition
+    // Merge all partition data to the first partition. Free each source as soon as it is copied, so that the build side
+    // is not held twice.
     if (_stage == Stage::BUFFERING) {
         _mem_tracker.set(0);
-        for (const auto& unpartition_chunk : _unpartition_chunks) {
+        auto unpartition_chunks = std::exchange(_unpartition_chunks, {});
+        for (auto& unpartition_chunk : unpartition_chunks) {
             RETURN_IF_ERROR(_builders[0]->do_append_chunk(state, unpartition_chunk));
+            unpartition_chunk.reset();
         }
-        _unpartition_chunks.clear();
     } else {
         for (size_t i = 0; i < _builders.size(); ++i) {
             if (i != 0) {
                 _builders[0]->hash_table().merge_ht(_builders[i]->hash_table());
+                _builders[i].close();
             }
             auto& channel = _partition_input_channels[i];
             while (!channel.is_empty()) {
@@ -848,10 +852,11 @@ Status AdaptivePartitionHashJoinBuilder::_convert_to_single_partition(RuntimeSta
 Status AdaptivePartitionHashJoinBuilder::_transfer_to_appending_stage(RuntimeState* state) {
     _stage = Stage::APPENDING;
     _mem_tracker.set(0); // All the buffered chunks are moved to the partition builders, so clear the memory tracker.
-    for (const auto& unpartition_chunk : _unpartition_chunks) {
+    auto unpartition_chunks = std::exchange(_unpartition_chunks, {});
+    for (auto& unpartition_chunk : unpartition_chunks) {
         RETURN_IF_ERROR(_append_chunk_to_partitions(state, unpartition_chunk));
+        unpartition_chunk.reset();
     }
-    _unpartition_chunks.clear();
 
     return Status::OK();
 }
