@@ -157,7 +157,6 @@ struct AggTopRuntimeFilterBuilderImpl {
         RuntimeFilter* runtime_filter = MinMaxRuntimeFilter<ltype>::create_full_range_with_null(pool);
         auto* heap_builder = new THeapBuilder<ltype, Comp>(Comp());
         pool->add(heap_builder);
-<<<<<<< HEAD
         auto& hash_map_variant = aggregator->hash_map_variant();
         hash_map_variant.visit([&](auto& variant_value) {
             auto& hash_map_with_key = *variant_value;
@@ -186,16 +185,10 @@ struct AggTopRuntimeFilterBuilderImpl {
                     }
                 }
                 update_runtime_filter<ltype, Comp, isAsc>(heap_builder, runtime_filter, pool,
-                                                          group_by_columns[build_expr_order].get(), limit);
+                                                          group_by_columns[build_expr_order].get(), limit,
+                                                          is_nulls_first);
             }
         });
-=======
-
-        auto group_by_columns = extract_group_by_columns(aggregator);
-
-        update_runtime_filter<ltype, Comp, isAsc>(heap_builder, runtime_filter, pool,
-                                                  group_by_columns[build_expr_order].get(), limit, is_nulls_first);
->>>>>>> c0358fb ([BugFix] Bound a NULLS LAST aggregation TopN runtime filter only by a full heap (#88166))
         return std::make_pair(runtime_filter, heap_builder);
     }
 
