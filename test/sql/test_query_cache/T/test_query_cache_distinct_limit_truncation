@@ -1,0 +1,26 @@
+-- name: test_query_cache_distinct_limit_truncation
+-- A DISTINCT with a LIMIT stops reading once it has collected LIMIT keys. With the query cache every tablet is
+-- aggregated in a lane of its own, and what a lane outputs is populated as the complete result of its tablet. So a lane
+-- must not stop at the LIMIT: a later query over other partitions would read the truncated entries.
+CREATE TABLE t1 (
+  dt date NOT NULL,
+  c1 int NOT NULL
+) ENGINE=OLAP
+DUPLICATE KEY(dt, c1)
+PARTITION BY RANGE(dt) (START ("2022-01-01") END ("2022-01-17") EVERY (INTERVAL 1 day))
+DISTRIBUTED BY HASH(c1) BUCKETS 4
+PROPERTIES("replication_num" = "1", "colocate_with" = "cg1_${uuid0}");
+-- 16 daily partitions with the same 2000 keys, 500 or so in each of the 4 tablets of a partition
+INSERT INTO t1
+SELECT date_add('2022-01-01', interval d day), k
+FROM TABLE(generate_series(0, 15)) days(d), TABLE(generate_series(1, 2000)) ks(k);
+-- the DISTINCT stays in the scan fragment of the colocate table, without a local shuffle below it
+set pipeline_dop = 1;
+set query_cache_hot_partition_num = 100;
+set enable_query_cache = true;
+
+select count(*) from (select distinct c1 from t1 where dt >= '2022-01-01' limit 1500) x;
+select count(*) from (select distinct c1 from t1 where dt >= '2022-01-01' limit 1500) x;
+select count(*) from (select distinct c1 from t1 where dt = '2022-01-01' limit 1500) x;
+select count(*) from (select distinct c1 from t1 where dt = '2022-01-08' limit 1500) x;
+select count(*) from (select distinct c1 from t1 where dt = '2022-01-16' limit 1500) x;
