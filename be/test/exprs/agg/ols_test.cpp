@@ -18,6 +18,7 @@
 #include <cmath>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,7 @@
 #include "exprs/agg/aggregate_factory.h"
 #include "exprs/agg/base_aggregate_test.h"
 #include "testutil/function_utils.h"
+#include "types/json_value.h"
 
 namespace starrocks {
 
@@ -106,8 +108,12 @@ protected:
             args.emplace_back(TYPE_DOUBLE);
         }
         args.emplace_back(TYPE_BOOLEAN);
-        while (args.size() < num_args) {
+        if (args.size() < num_args) {
             args.emplace_back(TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH));
+        }
+        // XTX_inv and XTX.
+        while (args.size() < num_args) {
+            args.emplace_back(TYPE_JSON);
         }
         _utils = std::make_unique<FunctionUtils>(nullptr, TypeDescriptor(TYPE_JSON), args);
         _ctx = _utils->get_fn_ctx();
@@ -167,6 +173,42 @@ protected:
         func->merge(_ctx, column.get(), state, 0);
     }
 
+    // Appends XTX_inv and XTX, given as JSON text, or NULL for nullopt, to the columns of a call with arg_names.
+    static void add_matrices(Columns& columns, std::optional<std::string> XTX_inv, std::optional<std::string> XTX) {
+        size_t num_rows = columns[0]->size();
+        for (const auto& text : {XTX_inv, XTX}) {
+            if (!text.has_value()) {
+                columns.emplace_back(ColumnHelper::create_const_null_column(num_rows));
+                continue;
+            }
+            auto json = JsonColumn::create();
+            json->append(JsonValue::parse(*text).value());
+            columns.emplace_back(ConstColumn::create(std::move(json), num_rows));
+        }
+    }
+
+    // What ols_train/wls_train returns as JSON text.
+    std::string finalize_json(const AggregateFunction* func, AggDataPtr state) {
+        auto result = NullableColumn::create(JsonColumn::create(), NullColumn::create());
+        func->finalize_to_column(_ctx, state, result.get());
+        return down_cast<const JsonColumn*>(result->data_column().get())->get_object(0)->to_string().value();
+    }
+
+    // The Std. Error column of the report's coefficient table.
+    static std::vector<std::string> std_errors(const std::string& report) {
+        std::vector<std::string> errors;
+        std::istringstream lines(report.substr(report.find("Std. Error")));
+        std::string line;
+        std::getline(lines, line);
+        while (std::getline(lines, line) && !line.empty()) {
+            std::istringstream fields(line);
+            std::string name, estimate, error;
+            fields >> name >> estimate >> error;
+            errors.push_back(error);
+        }
+        return errors;
+    }
+
     // The coefficients ols_train/wls_train returns, or nullopt for a NULL result.
     std::optional<std::vector<double>> finalize_model(const AggregateFunction* func, AggDataPtr state) {
         auto result = NullableColumn::create(JsonColumn::create(), NullColumn::create());
@@ -182,10 +224,11 @@ protected:
         return coef;
     }
 
+    // The report, or "" when finalize wrote no row because it failed.
     std::string finalize_report(const AggregateFunction* func, AggDataPtr state) {
         auto result = BinaryColumn::create();
         func->finalize_to_column(_ctx, state, result.get());
-        return result->get_slice(0).to_string();
+        return result->empty() ? "" : result->get_slice(0).to_string();
     }
 
     static void expect_coef(const std::vector<double>& actual, const std::vector<double>& expected) {
@@ -359,6 +402,112 @@ TEST_F(OlsTest, reportNamesTheVariables) {
     auto small = ManagedAggrState::create(_ctx, func);
     update(func, _ctx, make_columns(make_rows(3), false, true, "score, hours, cost"), small->state());
     EXPECT_NE(std::string::npos, finalize_report(func, small->state()).find("too less data"));
+}
+
+// x2 is exactly twice x1, so XTX is singular: x2 is dropped with a zero coefficient and the rest is the model of
+// y on x1 alone.
+TEST_F(OlsTest, collinearVariableGetsZeroCoefficient) {
+    make_context(false, 3);
+    const auto* func = ols_train();
+    std::vector<Row> rows;
+    std::vector<Row> without_x2;
+    for (size_t i = 0; i < 20; ++i) {
+        double x1 = (i % 2) * 2.0;
+        double y = 3 + 2 * x1 + static_cast<double>(i % 3) * 0.5;
+        rows.push_back(Row{y, {x1, 2 * x1}, 1});
+        without_x2.push_back(Row{y, {x1}, 1});
+    }
+    auto state = ManagedAggrState::create(_ctx, func);
+    update(func, _ctx, make_columns(rows, false, true), state->state());
+    ASSERT_FALSE(_ctx->has_error());
+    auto coef = finalize_model(func, state->state());
+    ASSERT_TRUE(coef.has_value());
+    auto expected = reference_coef(without_x2, true);
+    expect_coef(*coef, {expected[0], 0, expected[1]});
+}
+
+TEST_F(OlsTest, tooFewRowsGiveAnErrorInTheModel) {
+    make_context(false, 3);
+    const auto* func = ols_train();
+    auto state = ManagedAggrState::create(_ctx, func);
+    update(func, _ctx, make_columns(make_rows(1), false, true), state->state());
+    ASSERT_FALSE(_ctx->has_error());
+    std::string json = finalize_json(func, state->state());
+    EXPECT_NE(std::string::npos, json.find("\"Error\"")) << json;
+    EXPECT_NE(std::string::npos, json.find("num_rows(1) is less than 2")) << json;
+    EXPECT_EQ(std::string::npos, json.find("coef")) << json;
+}
+
+TEST_F(OlsTest, reportRejectsAWrongNumberOfNames) {
+    make_context(false, 4);
+    const auto* func = get_aggregate_function("ols", TYPE_DOUBLE, TYPE_VARCHAR, false);
+    auto state = ManagedAggrState::create(_ctx, func);
+    update(func, _ctx, make_columns(make_rows(50), false, true, "score, hours"), state->state());
+    ASSERT_FALSE(_ctx->has_error());
+    EXPECT_EQ("Size of argument_names should be 3, but get 2", finalize_report(func, state->state()));
+}
+
+// With XTX_inv and XTX, the squared standard errors are the diagonal of XTX_inv * XTX * XTX_inv.
+TEST_F(OlsTest, givenMatricesSetTheStandardErrors) {
+    make_context(false, 6);
+    const auto* func = get_aggregate_function("ols", TYPE_DOUBLE, TYPE_VARCHAR, false);
+    auto rows = make_rows(50);
+    auto fit = [&](std::optional<std::string> XTX_inv, std::optional<std::string> XTX) {
+        auto columns = make_columns(rows, false, true, "");
+        add_matrices(columns, std::move(XTX_inv), std::move(XTX));
+        auto state = ManagedAggrState::create(_ctx, func);
+        update(func, _ctx, columns, state->state());
+        return finalize_report(func, state->state());
+    };
+
+    std::string report = fit("[[2,0,0],[0,2,0],[0,0,2]]", "[[1,0,0],[0,1,0],[0,0,1]]");
+    ASSERT_FALSE(_ctx->has_error());
+    EXPECT_EQ((std::vector<std::string>{"2.000000", "2.000000", "2.000000"}), std_errors(report)) << report;
+
+    // The matrices must be square and match the model, and hold only numbers.
+    EXPECT_NE(std::string::npos, fit("[[1,0],[0,1]]", "[[1,0],[0,1]]").find("check failed"));
+    EXPECT_NE(std::string::npos, fit("[[1,0,0],[0,1],[0,0,1]]", "[[1,0,0],[0,1,0],[0,0,1]]").find("invalid matrix"));
+    std::string not_a_number = fit("[[1,0,0],[0,1,0],[0,0,1]]", R"([["a",0,0],[0,1,0],[0,0,1]])");
+    EXPECT_EQ(std::string::npos, not_a_number.find("Coefficients")) << not_a_number;
+    ASSERT_FALSE(_ctx->has_error());
+
+    EXPECT_EQ("", fit(std::nullopt, "[[1,0,0],[0,1,0],[0,0,1]]"));
+    ASSERT_TRUE(_ctx->has_error());
+    EXPECT_NE(std::string::npos, std::string(_ctx->error_msg()).find("must not be NULL"));
+}
+
+TEST_F(OlsTest, resetForgetsTheRowsSeen) {
+    make_context(false, 3);
+    const auto* func = ols_train();
+    auto rows = make_rows(200);
+    std::vector<Row> first(rows.begin(), rows.begin() + 100);
+    std::vector<Row> second(rows.begin() + 100, rows.end());
+    for (auto& row : second) {
+        row.x.pop_back();
+    }
+
+    auto state = ManagedAggrState::create(_ctx, func);
+    auto first_columns = make_columns(first, false, true);
+    update(func, _ctx, first_columns, state->state());
+    func->reset(_ctx, first_columns, state->state());
+    // After the reset the state takes X of another length.
+    update(func, _ctx, make_columns(second, false, false), state->state());
+    ASSERT_FALSE(_ctx->has_error());
+    auto coef = finalize_model(func, state->state());
+    ASSERT_TRUE(coef.has_value());
+    expect_coef(*coef, reference_coef(second, false));
+
+    func->reset(_ctx, first_columns, state->state());
+    EXPECT_FALSE(finalize_model(func, state->state()).has_value());
+}
+
+TEST_F(OlsTest, noRowsIntoANotNullResultIsAnError) {
+    make_context(false, 3);
+    const auto* func = get_aggregate_function("ols", TYPE_DOUBLE, TYPE_VARCHAR, false);
+    auto state = ManagedAggrState::create(_ctx, func);
+    EXPECT_EQ("", finalize_report(func, state->state()));
+    ASSERT_TRUE(_ctx->has_error());
+    EXPECT_NE(std::string::npos, std::string(_ctx->error_msg()).find("no input rows"));
 }
 
 } // namespace starrocks
