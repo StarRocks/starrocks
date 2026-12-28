@@ -601,6 +601,56 @@ PARALLEL_TEST(VecStringFunctionsTest, split) {
     ASSERT_EQ("[['a','bc','d','eeee','f']]", result->debug_string());
 }
 
+// split with a constant delimiter collects the pieces of a chunk and appends them at once; every row must be the
+// pieces a plain search for the delimiter gives, for one- and multi-byte delimiters, empty pieces at either end,
+// strings without the delimiter, empty strings and NULL rows.
+PARALLEL_TEST(VecStringFunctionsTest, split_const_delimiter_matches_plain_search) {
+    std::mt19937_64 rng(20261228);
+    for (const std::string delimiter : {",", "::", "ab"}) {
+        auto strs = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        std::vector<std::string> texts;
+        for (int i = 0; i < 3000; ++i) {
+            std::string text;
+            const int n = rng() % 12;
+            for (int j = 0; j < n; ++j) {
+                text += ",:ab xyz"[rng() % 8];
+            }
+            texts.push_back(text);
+            strs->append_datum(Datum(Slice(texts.back())));
+            if (i % 9 == 0) {
+                strs->append_nulls(1);
+                texts.emplace_back();
+            }
+        }
+        const size_t rows = strs->size();
+        std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+        Columns columns{strs, ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(delimiter), rows)};
+        ctx->set_constant_columns(columns);
+        ASSERT_OK(StringFunctions::split_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+        ColumnPtr result = StringFunctions::split(ctx.get(), columns).value();
+        ASSERT_OK(StringFunctions::split_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+        ASSERT_EQ(rows, result->size());
+        for (size_t i = 0; i < rows; ++i) {
+            if (strs->is_null(i)) {
+                ASSERT_TRUE(result->is_null(i));
+                continue;
+            }
+            std::string expected = "[";
+            size_t from = 0;
+            while (true) {
+                const size_t pos = texts[i].find(delimiter, from);
+                expected +=
+                        "'" + texts[i].substr(from, pos == std::string::npos ? std::string::npos : pos - from) + "'";
+                if (pos == std::string::npos) break;
+                expected += ",";
+                from = pos + delimiter.size();
+            }
+            expected += "]";
+            ASSERT_EQ(expected, result->debug_item(i)) << delimiter << " " << texts[i];
+        }
+    }
+}
+
 PARALLEL_TEST(VecStringFunctionsTest, splitConst1) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;

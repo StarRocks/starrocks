@@ -156,8 +156,9 @@ StatusOr<ColumnPtr> StringFunctions::split(FunctionContext* context, const starr
 
             array_binary_column->append_continuous_strings(v.data(), v.size());
         } else {
-            //row_nums * 5 is an estimated value, because the true value cannot be obtained for the time being here
-            array_binary_column->reserve(row_nums * 5, haystack_columns->get_immutable_bytes().size());
+            // Collect the pieces of every row, then append them to the column at once.
+            std::vector<Slice> pieces;
+            pieces.reserve(row_nums * 5);
             for (int row = 0; row < row_nums; ++row) {
                 array_offsets->append(offset);
                 if (string_viewer.is_null(row)) {
@@ -173,18 +174,17 @@ StatusOr<ColumnPtr> StringFunctions::split(FunctionContext* context, const starr
                             state->find_delimiter(haystack.data + haystack_offset, haystack.size - haystack_offset,
                                                   delimiter.data, delimiter.size));
                     if (pos != nullptr) {
-                        array_binary_column->append(
-                                Slice(haystack.data + haystack_offset, pos - (haystack.data + haystack_offset)));
+                        pieces.emplace_back(haystack.data + haystack_offset, pos - (haystack.data + haystack_offset));
                         haystack_offset = pos - haystack.data + delimiter.size;
                     } else {
-                        array_binary_column->append(
-                                Slice(haystack.data + haystack_offset, haystack.size - haystack_offset));
+                        pieces.emplace_back(haystack.data + haystack_offset, haystack.size - haystack_offset);
                         break;
                     }
                 }
                 offset += splits_size;
             }
             array_offsets->append(offset);
+            array_binary_column->append_strings(pieces.data(), pieces.size());
         }
         if (!columns[0]->has_null()) {
             return ArrayColumn::create(
