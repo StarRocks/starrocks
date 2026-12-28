@@ -260,7 +260,7 @@ SELECT * FROM order_statistics;
 
 ### Experimental native GEO columns
 
-On an isolated shared-nothing or shared-data test cluster, set [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) to `true` before starting the FE. Native GEO CTAS supports nullable scalar `GEOGRAPHY` and `GEOMETRY` value columns in permanent internal OLAP `DUPLICATE KEY` tables. Put a supported key column first and keep GEO columns out of keys, partitioning, and distribution.
+On an isolated shared-nothing or shared-data test cluster, set [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) to `true` before starting the FE. Native GEO CTAS supports nullable scalar `GEOGRAPHY` and `GEOMETRY` value columns in permanent and temporary internal OLAP `DUPLICATE KEY` tables. CTAS infers nullable GEO columns even when the source column is `NOT NULL`. Put a supported key column first and keep GEO columns out of keys, partitioning, and distribution.
 
 ```sql
 CREATE TABLE places

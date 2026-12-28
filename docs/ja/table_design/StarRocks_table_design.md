@@ -151,6 +151,8 @@ StarRocks は組み込みのインデックスを提供しており、プレフ�
 - [CREATE TABLE LIKE](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE_LIKE.md)
 - [DROP TABLE](../sql-reference/sql-statements/table_bucket_part_index/DROP_TABLE.md)
 
+`CREATE TEMPORARY TABLE` と一時 CTAS は、`DUPLICATE KEY` テーブルで[実験的なネイティブ GEO 値列](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#実験的なネイティブ-geo-列)をサポートします。
+
 :::note
 
 他のタイプの内部テーブルと同様に、一時テーブルは Default Catalog の下のデータベースに作成する必要があります。ただし、一時テーブルはセッションベースであるため、一意の名前制約を受けません。異なるセッションで同じ名前の一時テーブルを作成したり、他の非一時的な内部テーブルと同じ名前の一時テーブルを作成することができます。

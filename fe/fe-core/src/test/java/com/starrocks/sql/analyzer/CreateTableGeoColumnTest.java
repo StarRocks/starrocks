@@ -25,6 +25,8 @@ import com.starrocks.qe.ShowExecutor;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateTableStmt;
+import com.starrocks.sql.ast.CreateTemporaryTableAsSelectStmt;
+import com.starrocks.sql.ast.CreateTemporaryTableStmt;
 import com.starrocks.sql.ast.ShowStmt;
 import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.type.GeoType;
@@ -63,6 +65,7 @@ class CreateTableGeoColumnTest {
             + " shape GEOMETRY('EpSg:03857') NOT NULL, custom_shape GEOMETRY('Local:City') NOT NULL,"
             + " optional_location GEOGRAPHY, optional_shape GEOMETRY('EPSG:3857') NULL DEFAULT NULL)"
             + DUPLICATE + REPLICATION;
+    private static final String CREATE_TEMPORARY = CREATE.replaceFirst("^CREATE TABLE", "CREATE TEMPORARY TABLE");
     private static ConnectContext context;
     private static StarRocksAssert sql;
     private boolean previousGate;
@@ -156,10 +159,13 @@ class CreateTableGeoColumnTest {
         Config.enable_experimental_geo_table = false;
         for (String type : List.of("GEOGRAPHY", "GEOMETRY('EPSG:03857')")) {
             for (String modifier : List.of("", " NOT NULL")) {
-                rejectCreate(AnalysisException.class, "CREATE TABLE rejected (id BIGINT NOT NULL, g "
-                        + type + modifier + ")" + DUPLICATE + REPLICATION, "Unsupported data type: " + type);
+                String definition = " rejected (id BIGINT NOT NULL, g " + type + modifier + ")" + DUPLICATE + REPLICATION;
+                rejectCreate(AnalysisException.class, "CREATE TABLE" + definition, "Unsupported data type: " + type);
+                rejectCreate(AnalysisException.class, "CREATE TEMPORARY TABLE" + definition, "Unsupported data type: " + type);
             }
         }
+        rejectAnalysis("CREATE TEMPORARY TABLE rejected AS SELECT 1 AS id, CAST(NULL AS GEOGRAPHY) AS g",
+                "Unsupported data type: GEOGRAPHY");
     }
 
     @ParameterizedTest
@@ -187,6 +193,7 @@ class CreateTableGeoColumnTest {
         for (String mode : List.of("shared_nothing", "shared_data")) {
             setRunMode(mode);
             rejectCreate(AnalysisException.class, "CREATE TABLE rejected " + definition + REPLICATION, message);
+            rejectCreate(AnalysisException.class, "CREATE TEMPORARY TABLE rejected " + definition + REPLICATION, message);
         }
     }
 
@@ -209,12 +216,51 @@ class CreateTableGeoColumnTest {
                 + " PROPERTIES('replication_num'='1','bloom_filter_columns'='g')", "Invalid bloom filter column 'g'");
     }
 
+    @Test
+    void rejectsNativeGeoInExternalTables() {
+        String message = "Native GEO columns require an internal OLAP table";
+        rejectAnalysis("CREATE TABLE rejected (id BIGINT, g GEOGRAPHY) ENGINE=mysql", message);
+        rejectAnalysis("CREATE EXTERNAL TABLE rejected (id BIGINT, g GEOGRAPHY)" + DUPLICATE, message);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"shared_nothing", "shared_data"})
-    void rejectsTemporaryNativeGeoTables(String mode) {
+    void analyzesTemporaryNativeGeoColumns(String mode) throws Exception {
         setRunMode(mode);
-        rejectAnalysis(CREATE.formatted("temporary_geo").replaceFirst("^CREATE TABLE", "CREATE TEMPORARY TABLE"),
-                "Native GEO columns require a permanent internal OLAP table");
+        CreateTemporaryTableStmt stmt = assertInstanceOf(CreateTemporaryTableStmt.class,
+                UtFrameUtils.parseStmtWithNewParser(CREATE_TEMPORARY.formatted("temporary_geo"), context));
+        assertEquals(context.getSessionId(), stmt.getSessionId());
+        checkGeoColumns(stmt.getColumns());
+    }
+
+    @Test
+    void analyzesTemporaryNativeGeoCtas() throws Exception {
+        sql.withTable(CREATE.formatted("temporary_ctas_source"));
+        for (String mode : List.of("shared_nothing", "shared_data")) {
+            setRunMode(mode);
+            CreateTemporaryTableAsSelectStmt ctas = assertInstanceOf(CreateTemporaryTableAsSelectStmt.class,
+                    UtFrameUtils.parseStmtWithNewParser("CREATE TEMPORARY TABLE temporary_ctas" + DUPLICATE
+                            + " AS SELECT id, location, shape, custom_shape, optional_location, optional_shape "
+                            + "FROM temporary_ctas_source", context));
+            CreateTemporaryTableStmt target = assertInstanceOf(CreateTemporaryTableStmt.class, ctas.getCreateTableStmt());
+            assertEquals(context.getSessionId(), target.getSessionId());
+            List<Column> source = table("temporary_ctas_source").getBaseSchema();
+            assertFalse(ctas.getQueryStatement().getQueryRelation().getRelationFields().getAllFields().get(1).isNullable());
+            assertEquals(source.stream().map(Column::getType).toList(),
+                    target.getColumns().stream().map(Column::getType).toList());
+            assertTrue(target.getColumns().subList(1, source.size()).stream().allMatch(Column::isAllowNull));
+        }
+    }
+
+    @Test
+    void rejectsAlterOfTemporaryNativeGeoTable() throws Exception {
+        sql.withTemporaryTable(CREATE_TEMPORARY.formatted("temporary_geo_alter"));
+        try {
+            rejectAnalysis("ALTER TABLE temporary_geo_alter ADD COLUMN ordinary INT",
+                    "temporary table doesn't support alter table statement");
+        } finally {
+            sql.dropTemporaryTable("temporary_geo_alter", true);
+        }
     }
 
     @Test
@@ -271,6 +317,8 @@ class CreateTableGeoColumnTest {
     void otherDdlCannotUseTheCreateTableGate() throws Exception {
         sql.withTable(CREATE.formatted("geo_source"));
         rejectAnalysis("CREATE TABLE rejected LIKE geo_source", "CREATE TABLE LIKE does not support native GEO columns");
+        rejectAnalysis("CREATE TEMPORARY TABLE rejected LIKE geo_source",
+                "CREATE TABLE LIKE does not support native GEO columns");
         rejectAnalysis("ALTER TABLE geo_source ADD COLUMN g GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
         rejectAnalysis("ALTER TABLE geo_source MODIFY COLUMN location GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
         assertNull(table("rejected"));
