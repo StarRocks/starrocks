@@ -136,7 +136,8 @@ TEST_F(DeltaLakeTableSinkTest, DecomposeUnpartitionedFillsTheSinkContext) {
     EXPECT_TRUE(sink_ctx->partition_column_names.empty());
     EXPECT_EQ(1, sink_ctx->data_column_evaluators.size());
     EXPECT_TRUE(sink_ctx->partition_column_evaluators.empty());
-    ASSERT_EQ(1, sink_ctx->stats_column_names.size());
+    ASSERT_EQ(1, sink_ctx->stats_column_types.size());
+    EXPECT_EQ(TYPE_BIGINT, sink_ctx->stats_column_types.at("c1").type);
     EXPECT_EQ(TCompressionType::ZSTD, sink_ctx->compression_type);
     EXPECT_EQ(1048576, sink_ctx->max_file_size);
     EXPECT_EQ("65536", sink_ctx->options.at(formats::ParquetWriterOptions::PAGE_SIZE_BYTES));

@@ -17,7 +17,6 @@
 #include <arrow/util/decimal.h>
 #include <fmt/format.h>
 
-#include <algorithm>
 #include <cstring>
 
 #include "base/string/utf8_check.h"
@@ -263,8 +262,7 @@ Status DeltaLakeChunkSink::add(const ChunkPtr& chunk) {
         return write_partition_chunk(dir, no_null_flags, chunk);
     }
 
-    // The exchange in front of the sink keys rows by a text form that does not tell NULL from the
-    // string 'null', so one chunk can hold rows of several partitions. Split it by partition.
+    // The partition values of a file are those of its chunk, so a chunk holding several partitions is split.
     std::map<std::string, std::vector<uint32_t>> rows_by_dir;
     for (size_t row = 0; row < chunk->num_rows(); row++) {
         ASSIGN_OR_RETURN(auto dir, partition_dir_of(columns, row, nullptr));
@@ -414,21 +412,8 @@ StatusOr<std::unique_ptr<ConnectorSink>> DeltaLakeChunkSinkProvider::create_sink
     }
     ASSIGN_OR_RETURN(std::shared_ptr<FileSystem> fs,
                      FileSystemFactory::CreateUniqueFromString(ctx->path, FSOptions(&ctx->cloud_conf)));
-    auto data_column_evaluators = ColumnEvaluator::clone(ctx->data_column_evaluators);
-    // type() needs an initialized evaluator. The writer factory initializes them again, which does nothing.
-    RETURN_IF_ERROR(ColumnEvaluator::init(data_column_evaluators));
-
-    std::map<std::string, TypeDescriptor> stats_column_types;
-    for (const auto& name : ctx->stats_column_names) {
-        auto it = std::find(ctx->data_column_names.begin(), ctx->data_column_names.end(), name);
-        if (it == ctx->data_column_names.end()) {
-            return Status::InvalidArgument(fmt::format("Delta Lake statistics column {} is not a data column", name));
-        }
-        stats_column_types.emplace(name, data_column_evaluators[it - ctx->data_column_names.begin()]->type());
-    }
-
     auto options = ctx->options;
-    if (!stats_column_types.empty()) {
+    if (!ctx->stats_column_types.empty()) {
         options[formats::ParquetWriterOptions::COLLECT_COLUMN_STATISTICS_BY_NAME] = "true";
     }
     auto location_provider = std::make_shared<connector::LocationProvider>(
@@ -436,7 +421,8 @@ StatusOr<std::unique_ptr<ConnectorSink>> DeltaLakeChunkSinkProvider::create_sink
             runtime_state->be_number(), driver_id, formats::PARQUET);
     auto file_writer_factory = std::make_shared<formats::ParquetFileWriterFactory>(
             fs, ctx->compression_type, options, ctx->data_column_names,
-            std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(std::move(data_column_evaluators)),
+            std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(
+                    ColumnEvaluator::clone(ctx->data_column_evaluators)),
             // No field ids, so DATETIME is written as a timestamp not adjusted to UTC (TIMESTAMP_NTZ); the FE refuses
             // tables with TIMESTAMP columns.
             std::nullopt, ctx->executor, runtime_state);
@@ -450,7 +436,7 @@ StatusOr<std::unique_ptr<ConnectorSink>> DeltaLakeChunkSinkProvider::create_sink
     auto partition_column_evaluators = ColumnEvaluator::clone(ctx->partition_column_evaluators);
     return std::make_unique<connector::DeltaLakeChunkSink>(
             ctx->partition_column_names, std::move(partition_column_evaluators),
-            std::move(partition_chunk_writer_factory), runtime_state, ctx->path, std::move(stats_column_types));
+            std::move(partition_chunk_writer_factory), runtime_state, ctx->path, ctx->stats_column_types);
 }
 
 } // namespace starrocks::connector

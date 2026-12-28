@@ -49,11 +49,16 @@ Status decompose_delta_lake_table_sink_to_pipeline(const DeltaLakeTableSink& sin
     if (t_sink.location.empty()) {
         return Status::InvalidArgument("Delta Lake sink has no table location");
     }
+    // The types come from the plan, so that create_sink() has no evaluator to initialize and no error to return.
+    std::map<std::string, TypeDescriptor> stats_column_types;
     for (const auto& name : t_sink.stats_column_names) {
-        if (std::find(t_sink.data_column_names.begin(), t_sink.data_column_names.end(), name) ==
-            t_sink.data_column_names.end()) {
+        auto it = std::find(t_sink.data_column_names.begin(), t_sink.data_column_names.end(), name);
+        const auto* expr =
+                it == t_sink.data_column_names.end() ? nullptr : &output_exprs[it - t_sink.data_column_names.begin()];
+        if (expr == nullptr || expr->nodes.empty()) {
             return Status::InvalidArgument("Delta Lake statistics column " + name + " is not a data column");
         }
+        stats_column_types.emplace(name, TypeDescriptor::from_thrift(expr->nodes[0].type));
     }
     std::vector<TExpr> data_exprs(output_exprs.begin(), output_exprs.begin() + num_data_columns);
     std::vector<TExpr> partition_exprs(output_exprs.begin() + num_data_columns, output_exprs.end());
@@ -63,7 +68,7 @@ Status decompose_delta_lake_table_sink_to_pipeline(const DeltaLakeTableSink& sin
     sink_ctx->cloud_conf = t_sink.cloud_configuration;
     sink_ctx->data_column_names = t_sink.data_column_names;
     sink_ctx->partition_column_names = t_sink.partition_column_names;
-    sink_ctx->stats_column_names = t_sink.stats_column_names;
+    sink_ctx->stats_column_types = std::move(stats_column_types);
     sink_ctx->data_column_evaluators = ColumnExprEvaluator::from_exprs(data_exprs, runtime_state);
     sink_ctx->partition_column_evaluators = ColumnExprEvaluator::from_exprs(partition_exprs, runtime_state);
     sink_ctx->executor = runtime_state->query_execution_services()->execution->pipeline_sink_io_pool;
@@ -92,8 +97,8 @@ Status decompose_delta_lake_table_sink_to_pipeline(const DeltaLakeTableSink& sin
         ops.emplace_back(std::move(op));
         context->add_pipeline(ops);
     } else {
-        // The local key partition exchange groups rows by partition, but its key does not tell NULL from
-        // the string 'null', so a chunk can still hold several partitions; DeltaLakeChunkSink::add splits it.
+        // The local key partition exchange groups rows by partition; DeltaLakeChunkSink::add still checks
+        // each chunk, since a mixed one would be recorded under the wrong partition values.
         std::vector<ExprContext*> partition_expr_ctxs;
         RETURN_IF_ERROR(ExprFactory::create_expr_trees(runtime_state->obj_pool(), partition_exprs, &partition_expr_ctxs,
                                                        runtime_state));

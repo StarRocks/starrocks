@@ -413,6 +413,8 @@ Status KeyPartitionExchanger::accept(const ChunkPtr& chunk, const int32_t sink_d
                                  connector::IcebergUtils::iceberg_column_value(type, partition_columns[j], row,
                                                                                _transform_exprs[j], is_null));
             } else {
+                // column_value() spells NULL as "null", which would share a key with the string 'null'.
+                is_null = partition_columns[j]->is_null(row);
                 ASSIGN_OR_RETURN(partition_value,
                                  connector::HivePartitionUtils::column_value(type, partition_columns[j], row));
             }

@@ -103,7 +103,8 @@ struct DeltaLakeChunkSinkContext : public ConnectorSinkContext {
     std::vector<std::unique_ptr<ColumnEvaluator>> data_column_evaluators;
     std::vector<std::string> partition_column_names;
     std::vector<std::unique_ptr<ColumnEvaluator>> partition_column_evaluators;
-    std::vector<std::string> stats_column_names;
+    // Data columns to report statistics for, with the types they are written with.
+    std::map<std::string, TypeDescriptor> stats_column_types;
     int64_t max_file_size = 128L * 1024 * 1024;
     TCompressionType::type compression_type = TCompressionType::UNKNOWN_COMPRESSION;
     std::map<std::string, std::string> options;

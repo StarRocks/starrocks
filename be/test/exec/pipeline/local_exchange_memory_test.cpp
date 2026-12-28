@@ -1209,4 +1209,27 @@ TEST_F(LocalExchangeMemoryTest, key_partition_batching_bounded_by_query_memory_b
     source_factory.close(limited_state.get());
 }
 
+// NULL and the string 'null' are different partitions, although both print as "null".
+TEST_F(LocalExchangeMemoryTest, key_partition_keeps_null_apart_from_null_string) {
+    auto source_factory = std::make_unique<LocalExchangeSourceOperatorFactory>(0, 1, _memory_manager);
+    source_factory->set_runtime_state(_runtime_state.get());
+    auto source = source_factory->create(1, 0);
+    std::vector<ExprContext*> partition_exprs;
+    ASSERT_OK(ExprFactory::create_expr_trees(_runtime_state->obj_pool(),
+                                             {ExprsTestHelper::create_column_ref_t_expr<TYPE_VARCHAR>(1, true)},
+                                             &partition_exprs, _runtime_state.get()));
+    KeyPartitionExchanger exchanger(_memory_manager, source_factory.get(), partition_exprs, 1, {});
+    ASSERT_OK(exchanger.prepare(_runtime_state.get()));
+
+    auto column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
+    column->append_nulls(1);
+    column->append_datum(Datum(Slice("null")));
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(std::move(column), 1);
+    ASSERT_OK(exchanger.accept(chunk, 0));
+
+    EXPECT_EQ(2, down_cast<LocalExchangeSourceOperator*>(source.get())->_partition_key2partial_chunks.size());
+    exchanger.close(_runtime_state.get());
+}
+
 } // namespace starrocks::pipeline

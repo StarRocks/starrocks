@@ -28,7 +28,6 @@
 #include "formats/file_writer.h"
 #include "formats/io/async_flush_output_stream.h"
 #include "formats/utils.h"
-#include "gen_cpp/Exprs_types.h"
 #include "runtime/runtime_state.h"
 #include "types/date_value.h"
 #include "types/timestamp_value.h"
@@ -396,57 +395,19 @@ TEST_F(DeltaLakeChunkSinkTest, CallbackOnCommitAddsCommitInfo) {
     EXPECT_FALSE(sink->status().ok());
 }
 
-TEST_F(DeltaLakeChunkSinkTest, ProviderRejectsUnknownStatsColumn) {
+TEST_F(DeltaLakeChunkSinkTest, ProviderPassesStatsTypesToTheSink) {
     auto ctx = std::make_shared<DeltaLakeChunkSinkContext>();
     ctx->path = std::string(kRoot) + "/";
     ctx->data_column_names = {"id"};
     ctx->data_column_evaluators = ColumnSlotIdEvaluator::from_types({TYPE_INT_DESC});
-    ctx->stats_column_names = {"id"};
-    ctx->compression_type = TCompressionType::NO_COMPRESSION;
-    ctx->runtime_state = &_runtime_state;
-    ASSERT_OK(DeltaLakeChunkSinkProvider(ctx).create_sink(0).status());
-
-    ctx->stats_column_names = {"id", "part"};
-    EXPECT_FALSE(DeltaLakeChunkSinkProvider(ctx).create_sink(0).ok());
-}
-
-TExpr int_literal_expr(int64_t value) {
-    TTypeNode type_node;
-    type_node.__set_type(TTypeNodeType::SCALAR);
-    TScalarType scalar_type;
-    scalar_type.__set_type(TPrimitiveType::BIGINT);
-    type_node.__set_scalar_type(scalar_type);
-    TTypeDesc type_desc;
-    type_desc.__set_types({type_node});
-
-    TIntLiteral literal;
-    literal.__set_value(value);
-    TExprNode node;
-    node.__set_node_type(TExprNodeType::INT_LITERAL);
-    node.__set_type(type_desc);
-    node.__set_num_children(0);
-    node.__set_int_literal(literal);
-    node.__set_is_nullable(false);
-
-    TExpr expr;
-    expr.__set_nodes({node});
-    return expr;
-}
-
-// The pipeline builder hands over expression evaluators that nothing has initialized yet.
-TEST_F(DeltaLakeChunkSinkTest, ProviderTakesStatsTypesFromUninitializedExpressions) {
-    auto ctx = std::make_shared<DeltaLakeChunkSinkContext>();
-    ctx->path = std::string(kRoot) + "/";
-    ctx->data_column_names = {"id"};
-    ctx->data_column_evaluators = ColumnExprEvaluator::from_exprs({int_literal_expr(1)}, &_runtime_state);
-    ctx->stats_column_names = {"id"};
+    ctx->stats_column_types = {{"id", TYPE_INT_DESC}};
     ctx->compression_type = TCompressionType::NO_COMPRESSION;
     ctx->runtime_state = &_runtime_state;
 
     ASSIGN_OR_ABORT(auto sink, DeltaLakeChunkSinkProvider(ctx).create_sink(0));
     auto* delta_sink = static_cast<DeltaLakeChunkSink*>(sink.get());
     ASSERT_EQ(1, delta_sink->_stats_column_types.size());
-    EXPECT_EQ(TYPE_BIGINT, delta_sink->_stats_column_types.at("id").type);
+    EXPECT_EQ(TYPE_INT, delta_sink->_stats_column_types.at("id").type);
 }
 
 TEST_F(DeltaLakeChunkSinkTest, PartitionValueRejectsInvalidUtf8) {
