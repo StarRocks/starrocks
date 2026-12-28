@@ -74,6 +74,12 @@ public class DeltaLakeMetadataWriteTest {
     }
 
     @Test
+    public void testInvalidateCachedTableDropsTheSnapshot() {
+        metadata.invalidateCachedTable("db", "tbl");
+        Mockito.verify(deltaOps).invalidateTable("db", "tbl");
+    }
+
+    @Test
     public void testFinishSinkNeedsTheWriteContext() {
         assertThrows(StarRocksConnectorException.class,
                 () -> metadata.finishSink("db", "tbl", List.of(commitInfo("a.parquet", 1)), null, "not a context",
@@ -83,7 +89,7 @@ public class DeltaLakeMetadataWriteTest {
     @Test
     public void testFinishSinkWithoutFilesCommitsNothing(@TempDir Path dir) {
         Engine engine = DefaultEngine.create(new Configuration());
-        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra("delta0", "db", "tbl", dir.toString(),
+        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra(dir.toString(),
                 createTable(engine, dir), engine);
 
         metadata.finishSink("db", "tbl", null, null, extra, null);
@@ -97,7 +103,7 @@ public class DeltaLakeMetadataWriteTest {
     @Test
     public void testFinishSinkAppendsToTheLogAndInvalidatesTheCache(@TempDir Path dir) {
         Engine engine = DefaultEngine.create(new Configuration());
-        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra("delta0", "db", "tbl", dir.toString(),
+        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra(dir.toString(),
                 createTable(engine, dir), engine);
 
         metadata.finishSink("db", "tbl", List.of(commitInfo("a.parquet", 2), commitInfo("b.parquet", 3)), null,
@@ -112,7 +118,7 @@ public class DeltaLakeMetadataWriteTest {
     @Test
     public void testFinishSinkKeepsTheFilesDeletableAfterACleanFailure(@TempDir Path dir) {
         Engine engine = DefaultEngine.create(new Configuration());
-        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra("delta0", "db", "tbl", dir.toString(),
+        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra(dir.toString(),
                 createTable(engine, dir), engine);
 
         // a file with no path is refused before anything is written
@@ -136,18 +142,20 @@ public class DeltaLakeMetadataWriteTest {
         });
         Engine engine = Mockito.mock(Engine.class, invocation -> invocation.getMethod().getName()
                 .equals("getJsonHandler") ? failing : invocation.getMethod().invoke(real, invocation.getArguments()));
-        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra("delta0", "db", "tbl", dir.toString(), snapshot, engine);
+        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra(dir.toString(), snapshot, engine);
 
         DeltaLakeCommitException e = assertThrows(DeltaLakeCommitException.class,
                 () -> metadata.finishSink("db", "tbl", List.of(commitInfo("a.parquet", 1)), null, extra, null));
         assertTrue(e.isOutcomeUnknown());
         assertFalse(extra.canDeleteFiles());
+        // The commit may have landed, so the next read must load the table again.
+        Mockito.verify(deltaOps).invalidateTable("db", "tbl");
     }
 
     @Test
     public void testAbortSinkDeletesTheUncommittedFiles(@TempDir Path dir) throws Exception {
         Engine engine = DefaultEngine.create(new Configuration());
-        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra("delta0", "db", "tbl", dir.toString(),
+        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra(dir.toString(),
                 createTable(engine, dir), engine);
         Path data = Files.writeString(dir.resolve("a.parquet"), "x");
         Path other = Files.writeString(dir.resolve("b.parquet"), "y");
@@ -161,7 +169,7 @@ public class DeltaLakeMetadataWriteTest {
     @Test
     public void testAbortSinkKeepsTheFilesOfACommitThatMayHaveLanded(@TempDir Path dir) throws Exception {
         Engine engine = DefaultEngine.create(new Configuration());
-        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra("delta0", "db", "tbl", dir.toString(),
+        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra(dir.toString(),
                 createTable(engine, dir), engine);
         extra.markCommitStarted();
         Path data = Files.writeString(dir.resolve("a.parquet"), "x");
@@ -170,9 +178,6 @@ public class DeltaLakeMetadataWriteTest {
 
         assertTrue(Files.exists(data));
         assertEquals(dir.toString(), extra.getLocation());
-        assertEquals("tbl", extra.getTableName());
-        assertEquals("db", extra.getDbName());
-        assertEquals("delta0", extra.getCatalogName());
     }
 
     @Test
@@ -180,7 +185,7 @@ public class DeltaLakeMetadataWriteTest {
         Path data = Files.writeString(dir.resolve("a.parquet"), "x");
         metadata.abortSink("db", "tbl", List.of(commitInfo("a.parquet", 1)), "not a context", null);
         Engine engine = DefaultEngine.create(new Configuration());
-        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra("delta0", "db", "tbl", dir.toString(), null, engine);
+        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra(dir.toString(), null, engine);
         metadata.abortSink("db", "tbl", null, extra, null);
         assertTrue(Files.exists(data));
     }

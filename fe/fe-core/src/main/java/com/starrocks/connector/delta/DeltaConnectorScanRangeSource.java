@@ -96,6 +96,12 @@ public class DeltaConnectorScanRangeSource extends ConnectorScanRangeSource {
         return extendedColumnSlotIds;
     }
 
+    // The log keeps add.path URI-encoded. A '+' in it is a plus, not a space as URLDecoder would have it.
+    @VisibleForTesting
+    static String decodePath(String path) {
+        return URLDecoder.decode(path.replace("+", "%2B"), StandardCharsets.UTF_8);
+    }
+
     @VisibleForTesting
     public long addPartition(FileScanTask fileScanTask) throws AnalysisException {
         List<String> partitionValues = new ArrayList<>();
@@ -110,7 +116,7 @@ public class DeltaConnectorScanRangeSource extends ConnectorScanRangeSource {
 
         long partitionId = partitionIdGenerator.getOrGenerate(partitionKey);
         FileStatus fileStatus = fileScanTask.getFileStatus();
-        Path filePath = new Path(URLDecoder.decode(fileStatus.getPath(), StandardCharsets.UTF_8));
+        Path filePath = new Path(decodePath(fileStatus.getPath()));
         DescriptorTable.ReferencedPartitionInfo referencedPartitionInfo =
                 new DescriptorTable.ReferencedPartitionInfo(partitionId, partitionKey,
                         filePath.getParent().toString());
@@ -133,10 +139,10 @@ public class DeltaConnectorScanRangeSource extends ConnectorScanRangeSource {
         TScanRangeLocations scanRangeLocations = new TScanRangeLocations();
         THdfsScanRange hdfsScanRange = new THdfsScanRange();
         if (fileStatus.getPath().contains(table.getTableLocation())) {
-            hdfsScanRange.setRelative_path(URLDecoder.decode("/" + Paths.get(table.getTableLocation()).
-                    relativize(Paths.get(fileStatus.getPath())), StandardCharsets.UTF_8));
+            hdfsScanRange.setRelative_path(decodePath("/" + Paths.get(table.getTableLocation()).
+                    relativize(Paths.get(fileStatus.getPath()))));
         } else {
-            hdfsScanRange.setFull_path(URLDecoder.decode(fileStatus.getPath(), StandardCharsets.UTF_8));
+            hdfsScanRange.setFull_path(decodePath(fileStatus.getPath()));
         }
         hdfsScanRange.setOffset(0);
         hdfsScanRange.setLength(fileStatus.getSize());
@@ -146,7 +152,7 @@ public class DeltaConnectorScanRangeSource extends ConnectorScanRangeSource {
         hdfsScanRange.setPartition_value(table.toHdfsPartition(referencedPartitionInfo));
         hdfsScanRange.setTable_id(table.getId());
         if (!filePathSlots.isEmpty()) {
-            String filePath = URLDecoder.decode(fileStatus.getPath(), StandardCharsets.UTF_8);
+            String filePath = decodePath(fileStatus.getPath());
             Map<Integer, TExpr> extendedColumns = new HashMap<>();
             try {
                 LiteralExpr value = LiteralExprFactory.create(filePath, StringType.STRING);

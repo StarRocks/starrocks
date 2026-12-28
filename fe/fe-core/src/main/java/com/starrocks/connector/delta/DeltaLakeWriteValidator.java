@@ -51,7 +51,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Decides, before any data is written, whether StarRocks can append to a Delta Lake table in milestone 1.
+ * Decides, before any data is written, whether StarRocks can append to a Delta Lake table.
  *
  * <p>Kernel runs its own checks for column mapping, variant and column defaults only in
  * {@code Transaction.transformLogicalData}, which an INSERT does not call because the backend writes the data, so

@@ -61,7 +61,7 @@ public class DeltaLakeTableSinkTest {
 
     @Test
     public void testToThrift() {
-        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra("delta0", "db", "t", "s3://bucket/t", null, null);
+        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra("s3://bucket/t", null, null);
         DeltaLakeTableSink sink = sink(table("s3://bucket/t/", List.of("dt", "region")), new SessionVariable(), extra);
 
         TDataSink tDataSink = sink.toThrift();

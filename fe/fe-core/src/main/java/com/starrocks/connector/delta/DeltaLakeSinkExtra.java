@@ -28,34 +28,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * a way that proves the log has no entry for them ({@link #markCommitFailedCleanly()}).
  */
 public class DeltaLakeSinkExtra {
-    private final String catalogName;
-    private final String dbName;
-    private final String tableName;
     private final String location;
     private final Snapshot snapshot;
     private final Engine engine;
     private final AtomicBoolean commitStarted = new AtomicBoolean();
 
-    public DeltaLakeSinkExtra(String catalogName, String dbName, String tableName, String location,
-                              Snapshot snapshot, Engine engine) {
-        this.catalogName = catalogName;
-        this.dbName = dbName;
-        this.tableName = tableName;
+    public DeltaLakeSinkExtra(String location, Snapshot snapshot, Engine engine) {
         this.location = location;
         this.snapshot = snapshot;
         this.engine = engine;
-    }
-
-    public String getCatalogName() {
-        return catalogName;
-    }
-
-    public String getDbName() {
-        return dbName;
-    }
-
-    public String getTableName() {
-        return tableName;
     }
 
     public String getLocation() {

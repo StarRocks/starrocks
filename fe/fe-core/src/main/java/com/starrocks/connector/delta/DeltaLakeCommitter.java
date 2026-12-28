@@ -34,6 +34,7 @@ import io.delta.kernel.exceptions.CommitStateUnknownException;
 import io.delta.kernel.exceptions.ConcurrentWriteException;
 import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
 import io.delta.kernel.expressions.Predicate;
+import io.delta.kernel.hook.PostCommitHook;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterable;
 import io.delta.kernel.utils.CloseableIterator;
@@ -59,7 +60,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * the log entry that succeeded or ended in something other than "already exists", and the files are kept after one:
  * a failure inside Kernel after a log entry was written must not delete files that the entry references.
  *
- * <p>No post-commit hook (checkpoint, checksum, log compaction) is run: milestone 1 leaves those to other engines.
+ * <p>Of the post-commit hooks only the checkpoint is run, best effort, so that readers of a table only StarRocks
+ * writes do not replay an ever longer log; Kernel decides when one is due (delta.checkpointInterval).
  */
 public final class DeltaLakeCommitter {
     private static final Logger LOG = LogManager.getLogger(DeltaLakeCommitter.class);
@@ -155,9 +157,14 @@ public final class DeltaLakeCommitter {
         } catch (Exception e) {
             throw classify(e, tracked.isAmbiguous());
         }
-        if (!result.getPostCommitHooks().isEmpty() && LOG.isDebugEnabled()) {
-            LOG.debug("Not running the {} post-commit hooks of version {}", result.getPostCommitHooks().size(),
-                    result.getVersion());
+        for (PostCommitHook hook : result.getPostCommitHooks()) {
+            if (hook.getType() == PostCommitHook.PostCommitHookType.CHECKPOINT) {
+                try {
+                    hook.threadSafeInvoke(engine);
+                } catch (Exception e) {
+                    LOG.warn("Failed to write the Delta Lake checkpoint of version {}", result.getVersion(), e);
+                }
+            }
         }
         long rows = 0;
         long bytes = 0;

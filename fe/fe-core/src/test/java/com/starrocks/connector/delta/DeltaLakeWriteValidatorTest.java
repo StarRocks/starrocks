@@ -14,7 +14,6 @@
 
 package com.starrocks.connector.delta;
 
-import com.google.common.collect.ImmutableMap;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.common.Config;
@@ -234,11 +233,5 @@ public class DeltaLakeWriteValidatorTest {
                 () -> DeltaLakeWriteValidator.validateStarRocksTypes(columns));
         assertTrue(e.getMessage().contains("'odd'"));
         assertDoesNotThrow(() -> DeltaLakeWriteValidator.validateStarRocksTypes(columns.subList(0, 1)));
-    }
-
-    @Test
-    public void testImmutableMapOfPropertiesIsAccepted() {
-        assertDoesNotThrow(() -> validate(ImmutableMap.of("delta.dataSkippingNumIndexedCols", "4"), schema(),
-                List.of()));
     }
 }

@@ -114,8 +114,7 @@ public class DeltaLakeTableSink extends DataSink {
                 "The cloud configuration of catalog %s should not be null", table.getCatalogName());
         List<String> statsColumns = DeltaLakeWriteLayout.statsColumns(snapshot.getSchema(),
                 table.getPartitionColumnNames(), snapshot.getTableProperties());
-        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra(table.getCatalogName(), table.getCatalogDBName(),
-                table.getCatalogTableName(), table.getTableLocation(), snapshot, table.getDeltaEngine());
+        DeltaLakeSinkExtra extra = new DeltaLakeSinkExtra(table.getTableLocation(), snapshot, table.getDeltaEngine());
         return new DeltaLakeTableSink(table, desc, sinkColumns, statsColumns, sessionVariable, cloudConfiguration,
                 extra);
     }

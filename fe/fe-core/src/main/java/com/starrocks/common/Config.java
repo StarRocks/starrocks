@@ -3926,7 +3926,7 @@ public class Config extends ConfigBase {
     public static long paimon_scan_stats_planning_budget_ms = 500L;
 
     /**
-     * Whether INSERT INTO may write Delta Lake tables. Milestone 1 appends to existing tables on AWS S3.
+     * Whether INSERT INTO may write Delta Lake tables: appends to existing tables on AWS S3.
      */
     @ConfField(mutable = true)
     public static boolean enable_delta_lake_write = false;

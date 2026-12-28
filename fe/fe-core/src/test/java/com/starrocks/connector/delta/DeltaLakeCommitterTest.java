@@ -210,4 +210,17 @@ public class DeltaLakeCommitterTest {
             assertEquals(List.of("x", "y"), it.toInMemoryList());
         }
     }
+    @Test
+    public void testCommitWritesACheckpointWhenOneIsDue(@TempDir Path dir) throws Exception {
+        Engine engine = DefaultEngine.create(new Configuration());
+        createTable(engine, dir);
+        // Kernel asks for a checkpoint every delta.checkpointInterval (10) versions.
+        for (int i = 1; i <= 10; i++) {
+            Snapshot snapshot = TableManager.loadSnapshot(dir.toString()).build(engine);
+            DeltaLakeCommitter.commit(engine, snapshot, List.of(file("f" + i + ".parquet", 1)), 3, 1000L, () -> {
+            });
+        }
+        assertTrue(Files.exists(dir.resolve("_delta_log/00000000000000000010.checkpoint.parquet")));
+        assertFalse(Files.exists(dir.resolve("_delta_log/00000000000000000009.checkpoint.parquet")));
+    }
 }

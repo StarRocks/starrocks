@@ -54,7 +54,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 public class DeltaLakeTable extends Table {
-    // Milestone 1 appends only: no HIVE_STYLE_STATIC_PARTITION (static partition INSERT is refused) and no
+    // Appends only: no HIVE_STYLE_STATIC_PARTITION (static partition INSERT is refused) and no
     // CONNECTOR_SINK_OVERWRITE (INSERT OVERWRITE is refused). The commit is a Delta log entry, not a load transaction.
     public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
             TableWriteTrait.DATA_FILE_SINK, TableWriteTrait.PIPELINE_SINK, TableWriteTrait.TABLE_SINK_FRAGMENT,

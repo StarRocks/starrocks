@@ -273,4 +273,12 @@ public class DeltaLakeCommitFilesTest {
                     String.valueOf(path));
         }
     }
+    @Test
+    public void testYearZeroTimestampNtzPartitionValueIsRefused() {
+        // Kernel records year 0 as year 1, so the value would read back changed.
+        assertThrows(StarRocksConnectorException.class, () -> DeltaLakeCommitFiles.partitionLiteral(
+                TimestampNTZType.TIMESTAMP_NTZ, "0000-01-01 00:00:00", "ts"));
+        assertEquals(-62135596800000000L, DeltaLakeCommitFiles.partitionLiteral(
+                TimestampNTZType.TIMESTAMP_NTZ, "0001-01-01 00:00:00", "ts").getValue());
+    }
 }

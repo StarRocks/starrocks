@@ -21,6 +21,7 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableName;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
@@ -50,6 +51,7 @@ import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.metric.ConnectorMetricsMgr;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -109,6 +111,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     private final DeltaMetastoreOperations deltaOps;
     private final HdfsEnvironment hdfsEnvironment;
     private final DeltaLakeCacheUpdateProcessor cacheUpdateProcessor;
+    private static final String WRITE_TYPE = ConnectorMetricsMgr.WRITE_TYPE_INSERT;
     // Serializes the commits of one table within this FE, so that they do not race each other for a log version.
     private static final Striped<Lock> COMMIT_LOCKS = Striped.lock(64);
 
@@ -1089,8 +1092,12 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
      */
     @Override
     public void invalidateTableForRead(String srDbName, Table table) {
-        String dbName = table.getCatalogDBName();
-        String tableName = table.getCatalogTableName();
+        invalidateCachedTable(table.getCatalogDBName(), table.getCatalogTableName());
+    }
+
+    // Also what another FE runs when it is told that this table was committed to.
+    @Override
+    public void invalidateCachedTable(String dbName, String tableName) {
         deltaOps.invalidateTable(dbName, tableName);
         if (cacheUpdateProcessor != null) {
             cacheUpdateProcessor.invalidateTable(dbName, tableName);
@@ -1136,11 +1143,12 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
             }
         }
         if (files.isEmpty()) {
+            // Nothing to commit; the write still finished.
+            ConnectorMetricsMgr.increaseWriteTotalSuccess(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, WRITE_TYPE);
             return;
         }
 
         String tableId = catalogName + "." + dbName + "." + tableName;
-        String writeType = ConnectorMetricsMgr.WRITE_TYPE_INSERT;
         String outcome = "FAILED";
         long startMs = System.currentTimeMillis();
         DeltaLakeCommitter.Result result = null;
@@ -1176,7 +1184,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
             throw e;
         } finally {
             long elapsedMs = System.currentTimeMillis() - startMs;
-            recordCommit(tableId, sinkExtra, result, files.size(), outcome, elapsedMs, writeType);
+            recordCommit(tableId, sinkExtra, result, files.size(), outcome, elapsedMs);
         }
 
         invalidateAfterWrite(dbName, tableName);
@@ -1188,7 +1196,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     // The profile group DELTA_LAKE.Commit and the deltalake_write_* metrics. Failures are counted once, with their
     // reason, in StmtExecutor where the statement fails, so that a failure before the commit is counted too.
     private void recordCommit(String tableId, DeltaLakeSinkExtra sinkExtra, DeltaLakeCommitter.Result result,
-                              long fileCount, String outcome, long elapsedMs, String writeType) {
+                              long fileCount, String outcome, long elapsedMs) {
         Tracers.record(EXTERNAL, "DELTA_LAKE.Commit.Table", tableId);
         Tracers.record(EXTERNAL, "DELTA_LAKE.Commit.ReadVersion", String.valueOf(
                 result != null ? result.getReadVersion() : sinkExtra.getSnapshot().getVersion()));
@@ -1200,12 +1208,12 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         Tracers.record(EXTERNAL, "DELTA_LAKE.Commit.DataFiles", String.valueOf(fileCount));
         Tracers.record(EXTERNAL, "DELTA_LAKE.Commit.Outcome", outcome);
         if (result != null) {
-            ConnectorMetricsMgr.increaseWriteTotalSuccess(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, writeType);
-            ConnectorMetricsMgr.increaseWriteRows(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, result.getRows(), writeType);
-            ConnectorMetricsMgr.increaseWriteBytes(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, result.getBytes(), writeType);
-            ConnectorMetricsMgr.increaseWriteFiles(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, result.getFiles(), writeType);
+            ConnectorMetricsMgr.increaseWriteTotalSuccess(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, WRITE_TYPE);
+            ConnectorMetricsMgr.increaseWriteRows(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, result.getRows(), WRITE_TYPE);
+            ConnectorMetricsMgr.increaseWriteBytes(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, result.getBytes(), WRITE_TYPE);
+            ConnectorMetricsMgr.increaseWriteFiles(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, result.getFiles(), WRITE_TYPE);
         }
-        ConnectorMetricsMgr.increaseWriteDurationMs(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, elapsedMs, writeType);
+        ConnectorMetricsMgr.increaseWriteDurationMs(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, elapsedMs, WRITE_TYPE);
     }
 
     private static String queryId(ConnectContext context) {
@@ -1213,13 +1221,13 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                 : DebugUtil.printId(context.getExecutionId());
     }
 
-    // The next read of the table loads the committed snapshot; this FE's caches are dropped, not reloaded.
+    // The next read of the table loads the committed snapshot: this FE's caches are dropped, not reloaded, and the
+    // other FEs are told the table changed.
     private void invalidateAfterWrite(String dbName, String tableName) {
         try {
-            deltaOps.invalidateTable(dbName, tableName);
-            if (cacheUpdateProcessor != null) {
-                cacheUpdateProcessor.invalidateTable(dbName, tableName);
-            }
+            invalidateCachedTable(dbName, tableName);
+            GlobalStateMgr.getCurrentState().notifyOthersFeTableChanged(new TableName(catalogName, dbName, tableName),
+                    Config.external_table_commit_invalidate_other_fe_timeout_ms);
         } catch (Exception e) {
             LOG.warn("Failed to invalidate the cached snapshot of {}.{}.{} after a write", catalogName, dbName,
                     tableName, e);

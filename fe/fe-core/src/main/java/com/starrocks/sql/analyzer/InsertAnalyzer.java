@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
@@ -413,7 +414,7 @@ public class InsertAnalyzer {
         if (table instanceof PaimonTable paimonTable) {
             validatePaimonTarget(insertStmt, paimonTable, session);
         } else if (table instanceof DeltaLakeTable deltaLakeTable) {
-            validateDeltaLakeTarget(insertStmt, deltaLakeTable);
+            validateDeltaLakeTarget(insertStmt, deltaLakeTable, session);
         } else if (table instanceof HiveTable hiveTable) {
             if (hiveTable.getHiveTableType() != HiveTable.HiveTableType.MANAGED_TABLE
                     && !session.getSessionVariable().enableWriteHiveExternalTable()) {
@@ -430,9 +431,14 @@ public class InsertAnalyzer {
         }
     }
 
-    // Milestone 1 appends to an existing Delta Lake table: it must be one the sink can write (and writing enabled),
-    // with no PARTITION clause, and the statement must not read the table it writes, so the commit is a blind append.
-    private static void validateDeltaLakeTarget(InsertStmt insertStmt, DeltaLakeTable table) {
+    // An INSERT appends to an existing Delta Lake table: it must be one the sink can write (and writing enabled),
+    // outside an explicit transaction, with no PARTITION clause, and the statement must not read the table it writes.
+    @VisibleForTesting
+    static void validateDeltaLakeTarget(InsertStmt insertStmt, DeltaLakeTable table, ConnectContext session) {
+        // An explicit transaction loads through TransactionStmtExecutor, which never commits to the Delta log.
+        if (session.getTxnId() != 0) {
+            throw new SemanticException("Delta Lake writes are not supported in an explicit transaction");
+        }
         try {
             DeltaLakeWriteValidator.validate(table);
         } catch (StarRocksConnectorException e) {
@@ -452,7 +458,8 @@ public class InsertAnalyzer {
         }
     }
 
-    private static boolean sameLocation(String left, String right) {
+    @VisibleForTesting
+    static boolean sameLocation(String left, String right) {
         return left != null && right != null && normalizeLocation(left).equals(normalizeLocation(right));
     }
 
