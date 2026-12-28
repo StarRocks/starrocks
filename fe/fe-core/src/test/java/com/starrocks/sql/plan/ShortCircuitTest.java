@@ -188,7 +188,6 @@ public class ShortCircuitTest extends PlanTestBase {
     }
 
     @Test
-<<<<<<< HEAD
     public void testShortCircuitKeepsVarcharKeysThatDifferAfterNul() throws Exception {
         // 'a', 'a\0' and 'a\0b' are three distinct VARCHAR keys. StringLiteral.compareLiteral compares
         // VARCHAR byte for byte, NUL included, so the dedup keeps all of them; merging them would drop
@@ -217,7 +216,7 @@ public class ShortCircuitTest extends PlanTestBase {
         }
     }
 
-=======
+    @Test
     public void testShortCircuitByResultSink() throws Exception {
         boolean oldShortCircuit = connectContext.getSessionVariable().isEnableShortCircuit();
         boolean oldUseDBLock = connectContext.getSessionVariable().isCboUseDBLock();
@@ -246,7 +245,6 @@ public class ShortCircuitTest extends PlanTestBase {
         return StatementPlanner.plan(stmt, connectContext, sinkType).isShortCircuit();
     }
 
->>>>>>> 1ae7bd0d6da... [BugFix][RB-3254] Support HTTP and internal result sinks in the short-circuit read (#75680)
     private void assertKeyTupleCount(String sql, int expected) throws Exception {
         ExecPlan plan = getExecPlan(sql);
         OlapScanNode scan = (OlapScanNode) plan.getScanNodes().stream()
