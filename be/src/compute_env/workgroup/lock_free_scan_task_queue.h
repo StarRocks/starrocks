@@ -27,9 +27,14 @@ namespace starrocks::workgroup {
 // Priority values 0-20 map 1:1 to 21 queue levels. Dequeue scans from level 20
 // (highest priority) down to level 0 (lowest priority), returning the first
 // non-empty level's task.
+//
+// Every FAIR_TAKE_INTERVAL-th dequeue scans from a rotating start level instead, so a steady
+// flow of high-priority tasks cannot starve the lower levels: a non-empty level is served at
+// least once per FAIR_TAKE_INTERVAL * NUM_PRIORITY_LEVELS dequeues.
 class LockFreeScanTaskQueue {
 public:
     static constexpr int NUM_PRIORITY_LEVELS = 21;
+    static constexpr uint32_t FAIR_TAKE_INTERVAL = 32;
 
     explicit LockFreeScanTaskQueue(int num_workers);
 
@@ -50,7 +55,7 @@ public:
     void force_put(ScanTask task, int worker_id);
     void force_put(ScanTask task);
 
-    // Dequeue a task. Scans from level 20 (highest priority) down to level 0.
+    // Dequeue a task. Scans from level 20 (highest priority) down to level 0, except for fair dequeues.
     // Worker thread variant uses ConsumerToken for even load distribution.
     bool try_take(ScanTask& task, int worker_id);
     // Without worker_id (external or fallback).
@@ -61,6 +66,13 @@ public:
 
 private:
     void _mark_non_empty(int level);
+
+    template <typename DequeueFunc>
+    bool _try_take(ScanTask& task, DequeueFunc&& dequeue);
+
+    // Scan all levels once, from start_level down to 0 and then from the highest level down.
+    template <typename DequeueFunc>
+    bool _fair_try_take(int start_level, ScanTask& task, DequeueFunc&& dequeue);
 
     // Scan from highest priority down to lowest, trying dequeue at each non-empty level.
     // DequeueFunc: (int level, ScanTask& task) -> bool
@@ -79,6 +91,8 @@ private:
     // bit i = 0 means level i is DEFINITELY empty.
     // Replaces 21 × O(P) try_dequeue probes with a single atomic read on the hot path.
     std::atomic<uint32_t> _non_empty_bitmap{0};
+
+    std::atomic<uint32_t> _num_takes{0};
 };
 
 } // namespace starrocks::workgroup

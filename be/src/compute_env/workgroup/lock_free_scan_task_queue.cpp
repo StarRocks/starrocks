@@ -49,31 +49,43 @@ void LockFreeScanTaskQueue::force_put(ScanTask task) {
 }
 
 bool LockFreeScanTaskQueue::try_take(ScanTask& task, int worker_id) {
+    return _try_take(task,
+                     [this, worker_id](int level, ScanTask& t) { return _queue.try_dequeue(level, t, worker_id); });
+}
+
+bool LockFreeScanTaskQueue::try_take(ScanTask& task) {
+    return _try_take(task, [this](int level, ScanTask& t) { return _queue.try_dequeue(level, t); });
+}
+
+template <typename DequeueFunc>
+bool LockFreeScanTaskQueue::_try_take(ScanTask& task, DequeueFunc&& dequeue) {
+    const uint32_t num_takes = _num_takes.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (num_takes % FAIR_TAKE_INTERVAL == 0) {
+        const int start_level = (num_takes / FAIR_TAKE_INTERVAL - 1) % NUM_PRIORITY_LEVELS;
+        return _fair_try_take(start_level, task, dequeue);
+    }
+
     uint32_t bitmap = _non_empty_bitmap.load(std::memory_order_acquire);
-    if (bitmap != 0) {
-        if (_try_take_from_levels(bitmap, task, [this, worker_id](int level, ScanTask& t) {
-                return _queue.try_dequeue(level, t, worker_id);
-            })) {
-            return true;
-        }
+    if (bitmap != 0 && _try_take_from_levels(bitmap, task, dequeue)) {
+        return true;
     }
 
     // Bitmap may be stale due to a concurrent clear racing with an enqueue's
     // _mark_non_empty. Fall back to scanning all levels directly.
-    return _fallback_try_take(
-            task, [this, worker_id](int level, ScanTask& t) { return _queue.try_dequeue(level, t, worker_id); });
+    return _fallback_try_take(task, dequeue);
 }
 
-bool LockFreeScanTaskQueue::try_take(ScanTask& task) {
-    uint32_t bitmap = _non_empty_bitmap.load(std::memory_order_acquire);
-    if (bitmap != 0) {
-        if (_try_take_from_levels(bitmap, task,
-                                  [this](int level, ScanTask& t) { return _queue.try_dequeue(level, t); })) {
+template <typename DequeueFunc>
+bool LockFreeScanTaskQueue::_fair_try_take(int start_level, ScanTask& task, DequeueFunc&& dequeue) {
+    for (int i = 0; i < NUM_PRIORITY_LEVELS; ++i) {
+        const int level = (start_level - i + NUM_PRIORITY_LEVELS) % NUM_PRIORITY_LEVELS;
+        if (dequeue(level, task)) {
+            // The level may have more tasks, whatever its bit says.
+            _mark_non_empty(level);
             return true;
         }
     }
-
-    return _fallback_try_take(task, [this](int level, ScanTask& t) { return _queue.try_dequeue(level, t); });
+    return false;
 }
 
 template <typename DequeueFunc>

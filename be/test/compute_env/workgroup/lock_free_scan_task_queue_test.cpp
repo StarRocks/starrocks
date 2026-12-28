@@ -163,4 +163,28 @@ PARALLEL_TEST(LockFreeScanTaskQueueTest, test_same_priority) {
     ASSERT_EQ(dequeued, kCount);
 }
 
+// Low-priority tasks are served while high-priority tasks keep coming, and most dequeues still follow the priority.
+PARALLEL_TEST(LockFreeScanTaskQueueTest, test_low_priority_is_not_starved) {
+    LockFreeScanTaskQueue queue(1);
+    const std::vector<int> low_priorities = {0, 7, 19};
+    for (int priority : low_priorities) {
+        queue.force_put(make_task(priority));
+    }
+
+    const int num_takes = LockFreeScanTaskQueue::FAIR_TAKE_INTERVAL * LockFreeScanTaskQueue::NUM_PRIORITY_LEVELS;
+    std::vector<int> num_taken(LockFreeScanTaskQueue::NUM_PRIORITY_LEVELS, 0);
+    for (int i = 0; i < num_takes; ++i) {
+        queue.force_put(make_task(20));
+        ScanTask out;
+        ASSERT_TRUE(i % 2 == 0 ? queue.try_take(out) : queue.try_take(out, 0));
+        ++num_taken[out.priority];
+    }
+    for (int priority : low_priorities) {
+        EXPECT_EQ(num_taken[priority], 1) << priority;
+    }
+    EXPECT_EQ(num_taken[20], num_takes - low_priorities.size());
+    // One task of the highest priority is left for every low-priority task that was taken instead.
+    EXPECT_EQ(queue.size(), low_priorities.size());
+}
+
 } // namespace starrocks::workgroup
