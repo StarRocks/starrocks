@@ -976,6 +976,7 @@ StarRocks writes one directory per partition, in the form `col=value/`. An empty
 - The session variable `connector_sink_compression_codec` sets the compression codec of the Parquet data files. If it is not set or is `uncompressed`, StarRocks writes Snappy-compressed files, the same as Delta Spark.
 - The session variable `connector_sink_target_max_file_size` sets the target maximum size of each data file. If it is not greater than `0`, the target is 1 GB.
 - `DATETIME` values are written to `TIMESTAMP_NTZ` columns as they are, without time zone conversion.
+- Rows are hash-shuffled to the sink by the partition columns only when the session variable `connector_sink_shuffle_mode` is set to `force`. The default is `auto`, which does not shuffle for Delta Lake, so each sink instance writes its own files for every partition that it receives. For an `INSERT` into many partitions, set `connector_sink_shuffle_mode` to `force` to get fewer, larger files.
 
 ### Limitations
 
@@ -997,6 +998,7 @@ StarRocks writes one directory per partition, in the form `col=value/`. An empty
   - Change data feed enabled (`delta.enableChangeDataFeed = true`).
   - A partition column of type `FLOAT`, `DOUBLE`, `BINARY`, or any type other than string, boolean, integer, decimal, date, and `TIMESTAMP_NTZ`.
   - Catalog-managed commits (for example, Unity Catalog managed tables).
+- An `INSERT INTO` that writes a `TIMESTAMP_NTZ` partition value in year 0 is refused.
 - StarRocks does not write checkpoints or other post-commit files. A table that is mainly written by StarRocks accumulates JSON commits, which slows down snapshot loading for every reader. Run checkpoints from another engine or a scheduled job.
 
 ### Write alongside other engines
@@ -1021,7 +1023,7 @@ StarRocks commits the files of one statement as a single Delta version. If anoth
 | Situation | What StarRocks does |
 | --------- | ------------------- |
 | The commit succeeds. | Reports success and invalidates the cached snapshot of the table on this FE. |
-| The statement fails or is cancelled before the commit, or the commit fails with a conflict, the retry limit, or another error and no attempt to write the log entry is in doubt. | Deletes the data files that the statement wrote. The error is `Delta Lake commit failed, the data files were deleted and the statement can be rerun: ...`. You can rerun the statement. |
+| The statement fails or is cancelled before the commit, or the commit fails with a conflict, the retry limit, or another error and no attempt to write the log entry is in doubt. | Deletes the data files that the statement wrote afterwards, on a best-effort basis. The error is `Delta Lake commit failed, the data files were deleted and the statement can be rerun: ...`. You can rerun the statement. |
 | An attempt to write the log entry ended without a known result (for example, the response was lost), or the commit failed after the log entry was written. | Keeps the data files. The error is `Delta Lake commit outcome unknown: the rows may have been written; check the table before rerunning the statement. The data files were kept (...)`. Query the table before you rerun the statement, to avoid duplicate rows. Files from a commit that did not land are removed later by `VACUUM`. |
 
 After the commit starts, cancelling the statement does not interrupt it.

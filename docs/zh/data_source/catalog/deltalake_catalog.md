@@ -935,6 +935,7 @@ StarRocks 为每个分区写入一个形如 `col=value/` 的目录。字符串�
 - 会话变量 `connector_sink_compression_codec` 设置 Parquet 数据文件的压缩算法。如果未设置或设置为 `uncompressed`，StarRocks 写入 Snappy 压缩的文件，与 Delta Spark 一致。
 - 会话变量 `connector_sink_target_max_file_size` 设置每个数据文件的目标最大大小。如果该值不大于 `0`，目标大小为 1 GB。
 - `DATETIME` 值按原样写入 `TIMESTAMP_NTZ` 列，不做时区转换。
+- 仅当会话变量 `connector_sink_shuffle_mode` 设置为 `force` 时，数据行才会按分区列进行哈希 Shuffle 后写入 Sink。默认值 `auto` 对 Delta Lake 不做 Shuffle，因此每个 Sink 实例会为其收到的每个分区各自写入文件。向大量分区执行 `INSERT` 时，请将 `connector_sink_shuffle_mode` 设置为 `force`，以生成数量更少、体积更大的文件。
 
 ### 限制
 
@@ -956,6 +957,7 @@ StarRocks 为每个分区写入一个形如 `col=value/` 的目录。字符串�
   - 已启用 Change Data Feed（`delta.enableChangeDataFeed = true`）。
   - 分区列类型为 `FLOAT`、`DOUBLE`、`BINARY`，或不属于字符串、布尔、整数、decimal、日期和 `TIMESTAMP_NTZ` 的其他类型。
   - 由 catalog 管理提交的表（例如 Unity Catalog 托管表）。
+- 如果 `INSERT INTO` 写入的 `TIMESTAMP_NTZ` 分区值位于公元 0 年，该语句会被拒绝。
 - StarRocks 不会写入 checkpoint 或其他提交后文件。主要由 StarRocks 写入的表会不断累积 JSON 提交，导致所有读取方加载快照变慢。请通过其他引擎或定时任务执行 checkpoint。
 
 ### 与其他引擎共同写入
@@ -980,7 +982,7 @@ StarRocks 将一条语句写入的文件作为一个 Delta 版本提交。如果
 | 情况 | StarRocks 的处理 |
 | ---- | ---------------- |
 | 提交成功。 | 返回成功，并使当前 FE 上该表的快照缓存失效。 |
-| 语句在提交前失败或被取消，或提交因冲突、达到重试上限或其他错误而失败，且没有无法确定结果的写日志尝试。 | 删除该语句写入的数据文件。报错信息为 `Delta Lake commit failed, the data files were deleted and the statement can be rerun: ...`。您可以重新执行该语句。 |
+| 语句在提交前失败或被取消，或提交因冲突、达到重试上限或其他错误而失败，且没有无法确定结果的写日志尝试。 | 随后尽力删除该语句写入的数据文件（best-effort）。报错信息为 `Delta Lake commit failed, the data files were deleted and the statement can be rerun: ...`。您可以重新执行该语句。 |
 | 某次写入日志条目的尝试结束时结果未知（例如响应丢失），或日志条目写入后提交失败。 | 保留数据文件。报错信息为 `Delta Lake commit outcome unknown: the rows may have been written; check the table before rerunning the statement. The data files were kept (...)`。重新执行语句前，请先查询该表，以避免产生重复数据。未成功提交的文件之后可由 `VACUUM` 清理。 |
 
 提交开始后，取消语句不会中断提交。
