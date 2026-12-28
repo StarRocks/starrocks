@@ -348,21 +348,31 @@ public class AnalyzerUtils {
     }
 
     public static boolean containsPresignedFunction(ParseNode node) {
-        PresignedFunctionFinder finder = new PresignedFunctionFinder();
+        return containsFunction(node, AnalyzerUtils::isPresignedBuiltin);
+    }
+
+    /** Whether {@code node} calls a function that {@code matcher} accepts, also inside the SQL UDFs it calls. */
+    public static boolean containsFunction(ParseNode node, Predicate<Function> matcher) {
+        FunctionFinder finder = new FunctionFinder(matcher);
         finder.visit(node);
         return finder.found;
     }
 
-    private static class PresignedFunctionFinder extends AstTraverser<Void, Void> {
+    private static class FunctionFinder extends AstTraverser<Void, Void> {
+        private final Predicate<Function> matcher;
         private boolean found;
+
+        FunctionFinder(Predicate<Function> matcher) {
+            this.matcher = matcher;
+        }
 
         @Override
         public Void visitFunctionCall(FunctionCallExpr expr, Void context) {
-            if (isPresignedBuiltin(expr.getFn())) {
+            if (matcher.apply(expr.getFn())) {
                 found = true;
             }
-            // SQL UDF bodies are not expression children; inspect them too so cached plans cannot skip
-            // storage volume authorization or retain stale credentials for nested presign calls.
+            // SQL UDF bodies are not expression children; inspect them too so, for example, cached plans cannot
+            // skip storage volume authorization or retain stale credentials for nested presign calls.
             if (expr.getFn() instanceof SqlFunction sqlFunction
                     && sqlFunction.getAnalyzeExpr() != null) {
                 visit(sqlFunction.getAnalyzeExpr(), context);
@@ -397,6 +407,10 @@ public class AnalyzerUtils {
             return null;
         }
         String displayName = fn.functionName().toUpperCase(Locale.ROOT);
+        if (context.isSyncMvDefinitionContext()) {
+            throw new SemanticException(String.format("Presigned function %s is not allowed in a synchronous " +
+                    "materialized view definition", displayName), node.getPos());
+        }
 
         // The lookup accepts anything that can be cast implicitly; these functions are stricter about it.
         Type targetType = argTypes[1];

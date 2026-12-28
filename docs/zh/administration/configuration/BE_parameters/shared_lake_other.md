@@ -189,7 +189,8 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Boolean
 - 单位：-
 - 是否动态：是
-- 描述：允许存算分离集群复制包含兼容轻量加删列历史的活跃 Rowset 快照。源端与目标端的当前 Schema 必须在逻辑上匹配。新增列必须是具有默认值或可空语义的普通标量值列；不支持 Key 列、排序列、类型、生成列、嵌套列 UID、外部索引、捆绑文件及共享/范围 Tablet 的变更。关闭时，包含历史 Schema 活跃 Rowset 的快照会被拒绝。已验证删除的列会从 Segment footer 元数据中移除，不重写其数据页。每个复制任务启动时读取并固定该配置值。
+- 描述：允许存算分离集群复制包含兼容轻量加删列历史的活跃 Rowset 快照。源端与目标端的当前 Schema 必须在逻辑上匹配。新增的标量列必须是具有默认值或可空语义的普通值列；不支持 Key 列、排序列、类型、生成列、嵌套列 UID、外部索引、捆绑文件及共享/范围 Tablet 的变更。关闭时，包含历史 Schema 活跃 Rowset 的快照会被拒绝。已验证删除的列会从 Segment footer 元数据中移除，不重写其数据页。每个复制任务启动时读取并固定该配置值。
+- 还支持删除顶层 JSON 和 ARRAY 普通值列。新增或重新添加的 JSON 和 ARRAY 列必须允许 NULL，且没有默认值或默认值为 NULL。新增或重新添加的 ARRAY 仅支持标量元素。不支持元素类型变更、嵌套 UID 重映射以及 MAP、STRUCT 列加删。
 - 引入版本：v4.2.1
 
 仅在**所有目标 CN** 均支持此能力后启用。规范化的复制事务会记录目标 Schema；若发布前目标 Schema 发生变化，发布将失败。关闭该配置只阻止新的准入，不改变已记录事务的回放行为。旧版 CN 无法安全回放这些事务日志；降级前必须完成或中止待处理的规范化事务，不能认为关闭配置就可以安全降级。
@@ -384,7 +385,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Boolean
 - 单位：-
 - 是否动态：是
-- 描述：存算分离集群中，查询扫描（无论是否切分）打开 Tablet 的 Segment 后，是否异步预热随后要读取的索引页，包括每个 Segment 的短键索引、谓词列的 zone map、bloom filter 和 bitmap 索引根页，以及读取列的 ordinal index 根页；数据页全部采用字典编码的读取列还会预热其字典页。通过仅修改元数据的快速路径用 ADD INDEX 添加的 bitmap 索引和 bloom filter 索引单独存放在索引增量组（Index Delta Group，IDG）的 `.idx` 文件中；谓词列上有这类索引且谓词能用上时，扫描会同时预热各 Segment 对应 `.idx` 文件的 Footer，读取这些 Footer 后，再预热其中记录的索引根页。等值和 `IN` 谓词在用 bitmap 索引查找时也会提前一次性请求所有值所在的字典页，随后再一次性请求选中的全部 bitmap 所在的页，然后才读取。除这些 `.idx` 文件的 Footer 外，扫描不等待预热完成；预热失败时照常读取。被 Segment 元数据过滤（`enable_lake_segment_metadata_filter`）排除的 Segment 不预热。该项只对查询生效，且仅在启用远程 I/O 调度器（`remote_io_scheduler_enable`）时有效，与 `lake_scan_parallel_segment_open` 相互独立。预热情况记录在 Query Profile 的 `TabletPrepareIndexWarmSegments`、`TabletPrepareIndexWarmRanges`、`TabletPrepareIndexWarmBlocks`、`TabletPrepareIndexWarmSkipped` 和 `TabletPrepareIndexWarmPrunedSegments` 中，bitmap 索引页的请求情况记录在 `BitmapIndexPrefetchPages` 和 `BitmapIndexPrefetchBlocks` 中。
+- 描述：存算分离集群中，查询扫描（无论是否切分）打开 Tablet 的 Segment 后，是否异步预热随后要读取的索引页，包括每个 Segment 的短键索引、谓词列的 zone map、bloom filter 和 bitmap 索引根页，`MATCH` 谓词（或未设置分词器的索引上的任意谓词）所用列的全文倒排索引（`"imp_lib" = "builtin"`）根页，以及读取列的 ordinal index 根页；数据页全部采用字典编码的读取列还会预热其字典页。通过仅修改元数据的快速路径用 ADD INDEX 添加的 bitmap 索引和 bloom filter 索引单独存放在索引增量组（Index Delta Group，IDG）的 `.idx` 文件中；谓词列上有这类索引且谓词能用上时，扫描会同时预热各 Segment 对应 `.idx` 文件的 Footer，读取这些 Footer 后，再预热其中记录的索引根页。等值和 `IN` 谓词在用 bitmap 索引查找时也会提前一次性请求所有值所在的字典页，随后再一次性请求选中的全部 bitmap 所在的页，然后才读取。含多个词的 `MATCH` 谓词用全文倒排索引查找时，对其中所有词也这样请求。除这些 `.idx` 文件的 Footer 外，扫描不等待预热完成；预热失败时照常读取。被 Segment 元数据过滤（`enable_lake_segment_metadata_filter`）排除的 Segment 不预热。该项只对查询生效，且仅在启用远程 I/O 调度器（`remote_io_scheduler_enable`）时有效，与 `lake_scan_parallel_segment_open` 相互独立。预热情况记录在 Query Profile 的 `TabletPrepareIndexWarmSegments`、`TabletPrepareIndexWarmRanges`、`TabletPrepareIndexWarmBlocks`、`TabletPrepareIndexWarmSkipped` 和 `TabletPrepareIndexWarmPrunedSegments` 中，bitmap 索引和全文倒排索引页的请求情况记录在 `BitmapIndexPrefetchPages` 和 `BitmapIndexPrefetchBlocks` 中。
 - 引入版本：v4.2.1
 
 ### lake_scan_read_ahead_max_blocks

@@ -142,6 +142,31 @@ public final class ScanStatsCombiner {
         return builder.setStatsSource(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE).build();
     }
 
+    /**
+     * The metadata statistics with the NDVs read for the version scanned (identity partition values, Puffin NDVs) set
+     * on their columns, for metadata planned without ANALYZE statistics. The other estimates of such a column stay
+     * unknown: no value range, no nulls, the width of its type.
+     */
+    public static Statistics withVersionDistinctValues(Statistics metadata) {
+        if (metadata.getVersionDistinctValues().isEmpty()) {
+            return metadata;
+        }
+        double rows = metadata.getOutputRowCount();
+        Statistics.Builder builder = Statistics.buildFrom(metadata);
+        Map<ColumnRefOperator, Statistics.VersionNdv> versionNdvs = metadata.getVersionDistinctValues();
+        for (Map.Entry<ColumnRefOperator, Statistics.VersionNdv> entry : versionNdvs.entrySet()) {
+            ColumnStatistic column = metadata.getColumnStatistics().get(entry.getKey());
+            if (column == null || !column.isUnknown()) {
+                continue;
+            }
+            builder.addColumnStatistic(entry.getKey(), ColumnStatistic.buildFrom(column)
+                    .setAverageRowSize(entry.getKey().getType().getTypeSize())
+                    .setDistinctValuesCount(Math.max(1, Math.min(entry.getValue().ndv(), rows)))
+                    .setType(ColumnStatistic.StatisticType.ESTIMATE).build());
+        }
+        return builder.build();
+    }
+
     // Whether the NDV read for the version scanned was computed after ANALYZE collected its statistics.
     private static boolean isNewer(Statistics.VersionNdv versionNdv, Long analyzedAtMillis) {
         return versionNdv != null && (versionNdv.computedAtMillis() == Statistics.VersionNdv.EXACT

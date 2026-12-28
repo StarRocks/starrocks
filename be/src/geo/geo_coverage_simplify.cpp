@@ -677,10 +677,11 @@ public:
         }
         return result;
     }
-    std::pair<bool, uint32_t> header() {
+    // The type is the raw code: ISO Z/M offsets and EWKB flags match no enumerator.
+    std::pair<bool, WkbGeometryType> header() {
         uint8_t order = number<uint8_t>(true);
         if (order > 1) invalid("ST_CoverageSimplify invalid WKB byte order");
-        return {order == 1, number<uint32_t>(order == 1)};
+        return {order == 1, static_cast<WkbGeometryType>(number<uint32_t>(order == 1))};
     }
     void done() const {
         if (position != bytes.size) invalid("ST_CoverageSimplify trailing WKB bytes");
@@ -713,18 +714,20 @@ struct Partition {
             invalid("ST_CoverageSimplify exceeds native WKB component limit");
         ++reader.components;
         auto [little, type] = reader.header();
-        if (type != 3 && (type != 6 || child)) invalid("ST_CoverageSimplify requires XY POLYGON/MULTIPOLYGON WKB");
+        const bool is_polygon = type == WkbGeometryType::POLYGON;
+        if (!is_polygon && (type != WkbGeometryType::MULTIPOLYGON || child))
+            invalid("ST_CoverageSimplify requires XY POLYGON/MULTIPOLYGON WKB");
         uint32_t n = reader.number<uint32_t>(little);
-        if (type == 3) {
+        if (is_polygon) {
             if (n > native_limits.max_components - reader.components)
                 invalid("ST_CoverageSimplify exceeds native WKB component limit");
             reader.components += n;
         }
         // Every declared ring/child needs at least its count/header bytes.
-        if (n > (reader.bytes.size - reader.position) / (type == 3 ? 4 : 9))
+        if (n > (reader.bytes.size - reader.position) / (is_polygon ? 4 : 9))
             invalid("ST_CoverageSimplify truncated WKB components");
         for (uint32_t i = 0; i < n; ++i) {
-            if (type == 6) {
+            if (!is_polygon) {
                 preflight(reader, true);
                 continue;
             }
@@ -872,7 +875,7 @@ struct Kernel {
             if (row.null) continue;
             Reader reader(Slice(reinterpret_cast<const char*>(row.bytes.data()), row.bytes.size()));
             auto [little, type] = reader.header();
-            row.multi = type == 6;
+            row.multi = type == WkbGeometryType::MULTIPOLYGON;
             if (!row.multi)
                 polygon(reader, little);
             else {

@@ -336,6 +336,26 @@ Stream Load 不允许您使用 SHOW LOAD 语句查询加载作业的结果。
 
 Stream Load 不允许您取消加载作业。如果加载作业超时或遇到错误，StarRocks 会自动取消作业。
 
+### 导入原生 GEO 值（实验性）
+
+在隔离的测试集群中，启动每个 FE 前在其 `fe.conf` 中设置 `enable_experimental_geo_table=true`。在名为 `geo_demo` 的测试数据库中创建包含可空 GEO 标量值列的明细表。 通过 `columns` 请求头将 `raw_g` 和 `raw_p` 读取为文本并显式构造两种 GEO 值。CSV 示例使用 WKT，JSON 示例使用十六进制编码的 WKB。
+
+```sql
+CREATE TABLE geo_demo.places (id INT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('EPSG:3857') NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+```
+
+```bash
+curl --location-trusted -u root: -X PUT -H 'Expect: 100-continue' -H 'format: csv' -H 'column_separator: |' \
+  -H "columns: id,raw_g,raw_p,g=ST_GeogFromText(raw_g),p=ST_GeomFromText(raw_p,'EPSG:3857')" \
+  --data-binary '1|POINT (1 2)|POINT (1 2)' http://127.0.0.1:8030/api/geo_demo/places/_stream_load
+curl --location-trusted -u root: -X PUT -H 'Expect: 100-continue' -H 'format: json' \
+  -H "columns: id,raw_g,raw_p,g=ST_GeogFromWKB(to_binary(raw_g,'hex'),4326),p=ST_GeomFromWKB(to_binary(raw_p,'hex'),'EPSG:3857')" \
+  --data-binary '{"id":2,"raw_g":"0101000000000000000000f03f0000000000000040","raw_p":"0101000000000000000000f03f0000000000000040"}' http://127.0.0.1:8030/api/geo_demo/places/_stream_load
+```
+
+CSV 中的 `\N` 或 JSON 中的 `null` 会产生 SQL `NULL`。`POINT EMPTY` 是非 NULL 的空间值。WKT 或解码后的 WKB 格式无效时，这些构造函数也返回 SQL `NULL`。即使设置了 `strict_mode: true`，映射表达式返回的 `NULL` 也可以写入可空 GEO 列。`max_filter_ratio` 统计导入时被过滤的行，因此设置 `max_filter_ratio: 0` 仍允许写入此结果。
+
 ### 参数配置
 
 本节描述了一些系统参数，您需要配置这些参数以选择 Stream Load 作为加载方法。这些参数配置对所有 Stream Load 作业生效。

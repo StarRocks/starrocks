@@ -404,6 +404,18 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Description: In shared-data mode, counts missing-file fallbacks during Index Delta Group (IDG) `.idx` initialization and the first missing lazy page read per bitmap-index iterator. Lazy bloom-filter page failures are excluded. Reopening the same missing file can increment the counter again; this is not a distinct-file count. An increase indicates reduced index pruning, for example after vacuum races with a query or after a downgrade and re-upgrade.
 - Introduced in: v4.2.1
 
+## `lake_metadata_cache_hit_minute`
+
+- Unit: Count
+- Type: Gauge
+- Description: Number of tablet metadata cache lookups that find the requested tablet metadata in the last 60 seconds on shared-data clusters. Lookups that only check whether a tablet metadata version already exists, such as the check a publish makes before it builds a new version, are not counted. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+
+## `lake_metadata_cache_miss_minute`
+
+- Unit: Count
+- Type: Gauge
+- Description: Number of tablet metadata cache lookups that do not find the requested tablet metadata in the last 60 seconds on shared-data clusters. The same lookups are excluded as in `lake_metadata_cache_hit_minute`. A miss rate that stays high under a steady workload indicates that the cache may be too small (see the BE configuration item `lake_tablet_metadata_cache_limit_percent`). Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+
 ## `lake_pk_index_cache_delvec_bytes`
 
 - Unit: Bytes
@@ -760,6 +772,12 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 - Description: Total number of meta read/write requests.
 
 ## `metadata_mem_bytes (Deprecated)`
+
+## `mv_sync_inactive_count`
+
+- Unit: Count
+- Type: Gauge
+- Description: Current number of inactive synchronous materialized views in the cluster, that is, those for which SHOW MATERIALIZED VIEWS reports `is_active` as `false`, with label `state`: `definition_changed` (drop the materialized view and create it again) or `unresolvable` (loads into the base table fail until the materialized view is dropped). Both series are always emitted, with the value `0` when no materialized view is in that state. For details, see [CREATE MATERIALIZED VIEW](../../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md).
 
 ## `network_receive_bytes`
 

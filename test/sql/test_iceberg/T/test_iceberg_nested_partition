@@ -1,0 +1,34 @@
+-- name: test_iceberg_nested_partition
+
+-- A table partitioned by identity on a struct subfield: reads ignore the nested partition field (no pruning on it),
+-- the top-level identity field still prunes, and sinks reject the spec because a writer cannot compute the tuple.
+function: create_catalog("ice_nested_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_nested_partition/${uuid0}/warehouse"})
+
+shell: python3 sql/test_iceberg/data/nested_partition/stage_fixture.py ${storage_cli} "${storage_root}/test_iceberg_nested_partition/${uuid0}"
+
+CALL ice_nested_${uuid0}.system.register_table("nested_db", "nested_part", "${storage_root}/test_iceberg_nested_partition/${uuid0}/bootstrap/nested_part.metadata.json");
+
+ALTER TABLE ice_nested_${uuid0}.nested_db.nested_part EXECUTE add_files(location="${storage_root}/test_iceberg_nested_partition/${uuid0}/data", file_format="parquet");
+
+-- Read: the nested identity partition field is ignored and both data files are read.
+SELECT COUNT(*) FROM ice_nested_${uuid0}.nested_db.nested_part;
+
+select id, s.a, s.b from ice_nested_${uuid0}.nested_db.nested_part order by id, s.b;
+
+-- Predicate on the nested subfield is evaluated from the data file.
+select id, s.b from ice_nested_${uuid0}.nested_db.nested_part where s.a = 7 order by s.b;
+
+-- Top-level identity partition still prunes.
+function: assert_explain_verbose_contains("select id, s.b from ice_nested_${uuid0}.nested_db.nested_part where id = 2", "partitions=1/2")
+select id, s.b from ice_nested_${uuid0}.nested_db.nested_part where id = 2;
+
+-- Write cannot compute the partition tuple of a nested source.
+function: assert_query_error_contains("INSERT INTO ice_nested_${uuid0}.nested_db.nested_part SELECT id, s FROM ice_nested_${uuid0}.nested_db.nested_part", "Unsupported partition field on a nested column")
+
+CLEANUP {
+    DROP TABLE IF EXISTS ice_nested_${uuid0}.nested_db.nested_part FORCE;
+    DROP DATABASE IF EXISTS ice_nested_${uuid0}.nested_db FORCE;
+    SET CATALOG default_catalog;
+    DROP CATALOG IF EXISTS ice_nested_${uuid0};
+    shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_nested_partition/${uuid0}/ > /dev/null
+} END CLEANUP

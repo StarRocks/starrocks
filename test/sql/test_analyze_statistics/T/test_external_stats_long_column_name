@@ -1,0 +1,64 @@
+-- name: test_external_stats_long_column_name @native
+-- A column name longer than what the key of external_column_statistics always leaves for it (44 bytes beside a
+-- partition name of up to 48) is stored as a hash: ANALYZE writes it, the optimizer reads it back under the real name,
+-- DROP STATS removes it.
+set enable_query_trigger_analyze = false;
+
+function: create_catalog("ext_long_col_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+
+create database ext_long_col_${uuid0}.db_${uuid0} properties (
+    "location" = "${storage_root}/test_external_stats_long_column_name/${uuid0}/db_${uuid0}"
+);
+
+-- Column names of 100 and 50 bytes. Partition names: a short one, one of exactly 48 bytes (stored as it is, so a 50
+-- byte column name beside it fits only once hashed), and a longer one, hashed as well.
+create table ext_long_col_${uuid0}.db_${uuid0}.t1_${uuid0} (
+    id int,
+    c_long_column_name_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_end int,
+    c_mid_column_name_yyyyyyyyyyyyyyyyyyyyyyyyyyyy_end int,
+    p string
+) partition by p;
+
+insert into ext_long_col_${uuid0}.db_${uuid0}.t1_${uuid0} values
+    (1, 10, 1, 'a'), (2, 20, 2, 'a'), (3, null, 3, 'a'),
+    (4, 40, 4, 'p_value_longer_than_forty_eight_bytes_once_prefixed_xxxxxxxx'),
+    (5, 50, 5, 'p_value_longer_than_forty_eight_bytes_once_prefixed_xxxxxxxx'),
+    (6, 60, 6, 'p_value_of_exactly_forty_eight_bytes_xxxxxxxxx');
+
+function: assert_query_contains("analyze full table ext_long_col_${uuid0}.db_${uuid0}.t1_${uuid0} with sync mode", "OK")
+
+-- the long name is stored as __h_ and 32 hex chars, the short ones as they are
+select if(column_name like '__h_%', concat('hashed:', length(column_name)), column_name) as stored_column,
+       if(length(partition_name) = 32, 'hashed', partition_name) as stored_partition, row_count, null_count
+from default_catalog._statistics_.external_column_statistics
+where catalog_name = 'ext_long_col_${uuid0}' and db_name = 'db_${uuid0}' and table_name = 't1_${uuid0}'
+order by stored_column, stored_partition, row_count, null_count;
+
+-- the statistics reach the optimizer under the real names
+function: wait_plan_contains('costs select * from ext_long_col_${uuid0}.db_${uuid0}.t1_${uuid0} where c_long_column_name_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_end > 0', 'c_long_column_name_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_end-->[10.0, 60.0')
+function: assert_explain_costs_contains('select * from ext_long_col_${uuid0}.db_${uuid0}.t1_${uuid0} where c_mid_column_name_yyyyyyyyyyyyyyyyyyyyyyyyyyyy_end > 0', 'c_mid_column_name_yyyyyyyyyyyyyyyyyyyyyyyyyyyy_end-->[1.0, 6.0')
+
+select count(*) from ext_long_col_${uuid0}.db_${uuid0}.t1_${uuid0}
+where c_long_column_name_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_end > 15;
+
+-- a sampled collection writes the same keys
+drop stats ext_long_col_${uuid0}.db_${uuid0}.t1_${uuid0};
+function: assert_query_contains("analyze sample table ext_long_col_${uuid0}.db_${uuid0}.t1_${uuid0} with sync mode", "OK")
+
+select if(column_name like '__h_%', concat('hashed:', length(column_name)), column_name) as stored_column,
+       if(length(partition_name) = 32, 'hashed', partition_name) as stored_partition, row_count, null_count
+from default_catalog._statistics_.external_column_statistics
+where catalog_name = 'ext_long_col_${uuid0}' and db_name = 'db_${uuid0}' and table_name = 't1_${uuid0}'
+order by stored_column, stored_partition, row_count, null_count;
+
+-- DROP STATS removes the hashed rows too
+drop stats ext_long_col_${uuid0}.db_${uuid0}.t1_${uuid0};
+select count(*) from default_catalog._statistics_.external_column_statistics
+where catalog_name = 'ext_long_col_${uuid0}' and db_name = 'db_${uuid0}' and table_name = 't1_${uuid0}';
+
+CLEANUP {
+    drop table if exists ext_long_col_${uuid0}.db_${uuid0}.t1_${uuid0} force;
+    drop database if exists ext_long_col_${uuid0}.db_${uuid0} force;
+    drop catalog if exists ext_long_col_${uuid0};
+    shell: ${storage_cli} rm -rf ${storage_root}/test_external_stats_long_column_name/${uuid0}/ > /dev/null
+} END CLEANUP

@@ -115,6 +115,7 @@ struct TableSpecificData {
     std::vector<const TIcebergDeleteFile*> iceberg_delete_files;
     std::shared_ptr<TDeletionVectorDescriptor> deletion_vector_descriptor;
     std::shared_ptr<TPaimonDeletionFile> paimon_deletion_file;
+    const TPaimonGlobalIndexRequest* paimon_global_index_request = nullptr;
 };
 
 // HdfsScannerContext carries all state needed by an HdfsScanner from creation

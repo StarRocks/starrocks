@@ -322,11 +322,11 @@ public class DistinctAggregationOverWindowTest extends PlanTestBase {
                 "  |  group by: \n" +
                 "  |  \n" +
                 "  8:Project\n" +
-                "  |  <slot 7> : CAST(murmur_hash3_32(CAST(ifnull(1: v1, 0) AS VARCHAR)) AS BIGINT) + " +
-                "CAST(murmur_hash3_32(CAST(ifnull(2: v2, 0) AS VARCHAR)) AS BIGINT) + " +
-                "CAST(murmur_hash3_32(CAST(ifnull(3: v3, 0) AS VARCHAR)) AS BIGINT) + " +
-                "CAST(murmur_hash3_32(CAST(ifnull(4: count(distinct 3: v3), 0) AS VARCHAR)) AS BIGINT) + " +
-                "CAST(murmur_hash3_32(CAST(ifnull(5: sum(distinct 3: v3), 0) AS VARCHAR)) AS BIGINT) + " +
+                "  |  <slot 7> : ((((CAST(murmur_hash3_32(CAST(ifnull(1: v1, 0) AS VARCHAR)) AS BIGINT) + " +
+                "CAST(murmur_hash3_32(CAST(ifnull(2: v2, 0) AS VARCHAR)) AS BIGINT)) + " +
+                "CAST(murmur_hash3_32(CAST(ifnull(3: v3, 0) AS VARCHAR)) AS BIGINT)) + " +
+                "CAST(murmur_hash3_32(CAST(ifnull(4: count(distinct 3: v3), 0) AS VARCHAR)) AS BIGINT)) + " +
+                "CAST(murmur_hash3_32(CAST(ifnull(5: sum(distinct 3: v3), 0) AS VARCHAR)) AS BIGINT)) + " +
                 "CAST(murmur_hash3_32(CAST(ifnull(6: avg(distinct 3: v3), 0.0) AS VARCHAR)) AS BIGINT)\n" +
                 "  |  \n" +
                 "  7:HASH JOIN\n" +

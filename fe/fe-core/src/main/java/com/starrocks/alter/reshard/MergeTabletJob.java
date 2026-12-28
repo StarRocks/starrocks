@@ -51,6 +51,7 @@ import com.starrocks.server.LeaderLease;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TTabletReshardJobsItem;
+import com.starrocks.transaction.TransactionIdGenerator;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -112,6 +113,7 @@ public class MergeTabletJob extends TabletReshardJob {
         return reshardingPhysicalPartitions;
     }
 
+    @Override
     public long getTransactionId() {
         return transactionId;
     }
@@ -219,7 +221,12 @@ public class MergeTabletJob extends TabletReshardJob {
 
         // 2. Begin transaction (allocate transaction id)
         GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
-        transactionId = globalStateMgr.getGlobalTransactionMgr().getTransactionIDGenerator().getNextTransactionId();
+        TransactionIdGenerator transactionIdGenerator = globalStateMgr.getGlobalTransactionMgr().getTransactionIDGenerator();
+        // Holding the generator's lock until the id is recorded keeps a vacuum from computing a watermark above the id
+        // while the job does not show it yet: the merge writes a file named by the id that nothing references at first.
+        synchronized (transactionIdGenerator) {
+            transactionId = transactionIdGenerator.getNextTransactionId();
+        }
 
         // 3. Commit transaction (update next version)
         // NOTE: After updateNextVersions(), the table's next version is advanced.

@@ -141,6 +141,9 @@ import static com.starrocks.sql.analyzer.AnalyticAnalyzer.verifyAnalyticExpressi
 import static com.starrocks.sql.parser.ErrorMsgProxy.PARSER_ERROR_MSG;
 
 public class ExpressionAnalyzer {
+    // A MATCH_PHRASE query ending in ' ~N', the phrase slop syntax.
+    private static final Pattern MATCH_PHRASE_SLOP = Pattern.compile("\\s~\\d+\\s*$");
+
     private final ConnectContext session;
 
     public ExpressionAnalyzer(ConnectContext session) {
@@ -1026,6 +1029,12 @@ public class ExpressionAnalyzer {
 
             if (!(node.getChild(1) instanceof StringLiteral) || type2.isNull()) {
                 throw new SemanticException("right operand of MATCH must be of type StringLiteral with NOT NULL");
+            }
+
+            if (node.getMatchOperator() == MatchExpr.MatchOperator.MATCH_PHRASE
+                    && MATCH_PHRASE_SLOP.matcher(((StringLiteral) node.getChild(1)).getStringValue()).find()) {
+                // 'text ~N' is the phrase slop syntax; reserve it rather than search for the term N.
+                throw new SemanticException("MATCH_PHRASE does not support slop ('~N') yet", node.getPos());
             }
 
             return null;
@@ -2040,7 +2049,7 @@ public class ExpressionAnalyzer {
             }
             Dictionary dictionary = GlobalStateMgr.getCurrentState().getDictionaryMgr().getDictionaryByName(dictionaryName);
 
-            if (!node.getSkipStateCheck()) {
+            if (!node.getSkipStateCheck() && (session == null || !session.isSkipDictionaryStateCheck())) {
                 if (dictionary.getState() == Dictionary.DictionaryState.CANCELLED) {
                     throw new SemanticException("dictionary: " + dictionaryName + " is in CANCELLED state");
                 }

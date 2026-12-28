@@ -17,6 +17,7 @@ package com.starrocks.connector.paimon;
 import com.google.common.collect.Lists;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CaseWhenOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -24,6 +25,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.LargeInPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.IntegerType;
@@ -48,14 +50,17 @@ import org.apache.paimon.predicate.LessThan;
 import org.apache.paimon.predicate.NotEqual;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.StartsWith;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BooleanType;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.FloatType;
 import org.apache.paimon.types.IntType;
+import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.SmallIntType;
 import org.apache.paimon.types.TimestampType;
@@ -505,5 +510,99 @@ public class PaimonPredicateConverterTest {
         Assertions.assertNull(CONVERTER.convert(new LikePredicateOperator(
                         LikePredicateOperator.LikeType.LIKE, F1, ConstantOperator.createVarchar("abc\\%"))),
                 "An escaped trailing percent sign is a literal, not a wildcard");
+    }
+
+    @Test
+    public void testReversedComparisonsAndLiteralCasts() {
+        PredicateBuilder builder = new PredicateBuilder(new RowType(DATA_FIELDS));
+        // Reversed comparisons commute cleanly to column-on-left.
+        Assertions.assertEquals(builder.greaterThan(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.LT, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.greaterOrEqual(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.LE, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.lessThan(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.GT, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.lessOrEqual(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.GE, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.equal(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.notEqual(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.NE, ConstantOperator.createInt(5), F0)));
+
+        // Unresolved CAST on a literal must not be stripped: CAST(CAST(2 AS BOOLEAN) AS INT) is 1, not 2.
+        CastOperator nestedCast = new CastOperator(IntegerType.INT,
+                new CastOperator(com.starrocks.type.BooleanType.BOOLEAN, ConstantOperator.createInt(2)));
+        ScalarOperator castEq = new BinaryPredicateOperator(BinaryType.EQ, F0, nestedCast);
+        Assertions.assertNull(CONVERTER.convert(castEq));
+
+        // Nested AND/OR with an unsupported child: keep safe over-approximation for AND, drop whole OR.
+        ScalarOperator eq1 = new BinaryPredicateOperator(BinaryType.EQ, F0, ConstantOperator.createInt(1));
+        ScalarOperator eq2 = new BinaryPredicateOperator(BinaryType.EQ, F0, ConstantOperator.createInt(2));
+        ScalarOperator andInsideOr = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, eq1, castEq), eq2);
+        Assertions.assertEquals(PredicateBuilder.or(builder.equal(0, 1), builder.equal(0, 2)),
+                CONVERTER.convert(andInsideOr));
+        ScalarOperator orWithUnsupported = new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.OR, eq1, castEq);
+        Assertions.assertNull(CONVERTER.convert(orWithUnsupported));
+    }
+
+    @Test
+    public void testNullLiteralsRemainResidual() {
+        for (ColumnRefOperator column : List.of(F0, F1, F2, F3, F4, F5, F6, F7, F8, F9)) {
+            ConstantOperator nullValue = ConstantOperator.createNull(column.getType());
+            Assertions.assertNull(CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, column, nullValue)));
+            Assertions.assertNull(CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, nullValue, column)));
+            Assertions.assertNull(CONVERTER.convert(new InPredicateOperator(false, column, nullValue)));
+            Assertions.assertNull(CONVERTER.convert(new InPredicateOperator(true, column, nullValue)));
+        }
+        Assertions.assertNull(CONVERTER.convert(new CallOperator(
+                "starts_with", com.starrocks.type.BooleanType.BOOLEAN,
+                List.of(F1, ConstantOperator.createNull(VarcharType.VARCHAR)))));
+        Assertions.assertTrue(CONVERTER.convert(new IsNullPredicateOperator(false, F0)) instanceof LeafPredicate);
+    }
+
+    @Test
+    public void testStartsWithAndNegation() {
+        PredicateBuilder builder = new PredicateBuilder(new RowType(DATA_FIELDS));
+        // Direct starts_with accepts literal prefixes including '_' and '\' without LIKE wildcard semantics.
+        Predicate startsWith = CONVERTER.convert(new CallOperator(
+                "starts_with", com.starrocks.type.BooleanType.BOOLEAN,
+                List.of(F1, ConstantOperator.createVarchar("a_c\\"))));
+        Assertions.assertEquals(builder.startsWith(1, BinaryString.fromString("a_c\\")), startsWith);
+
+        var prefix = ConstantOperator.createVarchar("us");
+        var call = new CallOperator("starts_with", com.starrocks.type.BooleanType.BOOLEAN, List.of(F1, prefix));
+        Assertions.assertNull(CONVERTER.convert(new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, call)));
+        Assertions.assertNull(CONVERTER.convert(new CallOperator("starts_with", com.starrocks.type.BooleanType.BOOLEAN,
+                List.of(F0, prefix))));
+        Assertions.assertNull(CONVERTER.convert(new CallOperator("starts_with", com.starrocks.type.BooleanType.BOOLEAN,
+                List.of(F1, ConstantOperator.createInt(1)))));
+        var charConverter = new PaimonPredicateConverter(new RowType(List.of(new DataField(1, "f1", DataTypes.CHAR(5)))));
+        Assertions.assertNull(charConverter.convert(call));
+        var supported = new BinaryPredicateOperator(BinaryType.EQ, F0, ConstantOperator.createInt(1));
+        var residual = new BinaryPredicateOperator(BinaryType.EQ, F0, new CastOperator(IntegerType.INT, prefix));
+        for (var type : List.of(CompoundPredicateOperator.CompoundType.AND, CompoundPredicateOperator.CompoundType.OR)) {
+            var partial = new CompoundPredicateOperator(type, supported, residual);
+            Assertions.assertNull(CONVERTER.convert(
+                    new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, partial)));
+        }
+    }
+
+    @Test
+    public void testUnknownColumnsAndIncompatibleLiteralsAreResidual() {
+        var missing = new ColumnRefOperator(23, VarcharType.VARCHAR, "missing", true);
+        var prefix = ConstantOperator.createVarchar("us%");
+        Assertions.assertNull(CONVERTER.convert(new IsNullPredicateOperator(false, missing)));
+        Assertions.assertNull(CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, prefix, missing)));
+        Assertions.assertNull(CONVERTER.convert(new InPredicateOperator(false, missing, prefix)));
+        Assertions.assertNull(CONVERTER.convert(new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE, missing, prefix)));
+        Assertions.assertNull(CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, F0, prefix)));
+        Assertions.assertNull(CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL, prefix, F1)));
+        Assertions.assertNull(CONVERTER.convert(new LargeInPredicateOperator("1,2", List.of(1, 2), 2, false,
+                IntegerType.INT, List.of(F0))));
+        var ltz = new PaimonPredicateConverter(new RowType(List.of(new DataField(5, "f5", new LocalZonedTimestampType(3)))));
+        Assertions.assertNull(ltz.convert(new BinaryPredicateOperator(BinaryType.EQ, F5,
+                ConstantOperator.createDatetime(LocalDate.of(2026, 1, 1).atStartOfDay()))));
     }
 }

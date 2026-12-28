@@ -347,6 +347,52 @@ WITH BROKER
 
 上記の例では、`StorageCredentialParams` は選択した認証方法に応じて異なる認証パラメータのグループを表します。詳細については、[BROKER LOAD](../sql-reference/sql-statements/loading_unloading/BROKER_LOAD.md#aws-s3) を参照してください。
 
+### CSV からネイティブの GEOGRAPHY と GEOMETRY をロードする
+
+分離された shared-nothing または shared-data の OLAP テストクラスターで、各 FE を起動する前に、その `fe.conf` に実験的なパラメータ `enable_experimental_geo_table=true` を設定します。`DUPLICATE KEY` テーブルで NULL を許容する GEO 値列を使用します。
+
+`a.csv` と `b.csv` を `s3://bucket_s3/geo_input/` にアップロードします。各行には WKT、ID、16 進数でエンコードした WKB、タグをこの順に記述します。以下の例では 1 行目を `a.csv` に、2 行目を `b.csv` に記述します。
+
+```text
+POINT (1 2)|1|0101000000000000000000F03F0000000000000040|point
+POINT EMPTY|3|0101000000000000000000F87F000000000000F87F|empty
+```
+
+バケット名と S3 接続パラメータを実際の値に置き換えます。`SET` 句は WKT を GEOGRAPHY に変換し、16 進文字列をバイナリの WKB にデコードしてから EPSG:3857 の GEOMETRY を作成します。
+
+```sql
+CREATE DATABASE geo_db;
+USE geo_db;
+CREATE TABLE places (
+    id INT NOT NULL, geog GEOGRAPHY NULL, geom GEOMETRY('EPSG:3857') NULL,
+    omitted GEOGRAPHY NULL DEFAULT NULL, tag VARCHAR(12) NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+
+LOAD LABEL geo_db.load_places (
+    DATA INFILE("s3://bucket_s3/geo_input/*.csv")
+    INTO TABLE places COLUMNS TERMINATED BY "|" FORMAT AS "csv" (wkt, id, wkb, tag)
+    SET (geog = ST_GeogFromText(wkt), geom = ST_GeomFromWKB(hex_decode_binary(wkb), 'EPSG:3857'))
+) WITH BROKER (
+    "aws.s3.endpoint" = "<s3-endpoint>",
+    "aws.s3.region" = "<s3-region>",
+    "aws.s3.access_key" = "<access-key>",
+    "aws.s3.secret_key" = "<secret-key>",
+    "aws.s3.enable_path_style_access" = "true"
+) PROPERTIES ("strict_mode" = "true", "max_filter_ratio" = "0");
+
+SHOW LOAD FROM geo_db WHERE LABEL = 'load_places';
+```
+
+Broker Load は非同期で実行されます。ジョブが終了状態になるまで `SHOW LOAD` を繰り返し実行します。
+
+- ジョブが `FINISHED` になったら、ロードされたデータを確認します。
+- ジョブが `CANCELLED` になったら、`SHOW LOAD` のエラーメッセージで原因を確認し、ポーリングを終了します。
+
+```sql
+SELECT id, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(geom)), ST_SRID(geom), omitted IS NULL, tag
+FROM geo_db.places ORDER BY id;
+```
+
 ### ロードジョブを表示する
 
 Broker Load を使用すると、SHOW LOAD ステートメントまたは `curl` コマンドを使用してロードジョブを表示できます。

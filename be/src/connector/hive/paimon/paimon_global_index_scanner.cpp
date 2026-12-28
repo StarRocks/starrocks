@@ -16,12 +16,15 @@
 
 #include <fmt/format.h>
 #include <paimon/global_index/bitmap_global_index_result.h>
+#include <paimon/global_index/bitmap_scored_global_index_result.h>
 #include <paimon/global_index/global_indexer.h>
 #include <paimon/global_index/global_indexer_factory.h>
 #include <paimon/global_index/io/global_index_file_reader.h>
+#include <paimon/predicate/vector_search.h>
 #include <paimon/utils/range.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <limits>
@@ -36,6 +39,7 @@
 #include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
+#include "connector/hive/paimon/paimon_global_index_ann.h"
 #include "connector/hive/paimon/paimon_global_index_evaluator.h"
 #include "connector/hive/paimon/paimon_global_index_reader.h"
 #include "connector/hive/paimon/tracked_paimon_memory_pool.h"
@@ -46,10 +50,13 @@ namespace starrocks {
 namespace {
 
 using paimon_global_index::arrow_key_format;
-using paimon_global_index::valid_btree_metadata;
 using paimon_global_index::SegmentedIndexReader;
+using paimon_global_index::valid_btree_metadata;
 
-constexpr int32_t kProtocolVersion = 5;
+constexpr int32_t kProtocolVersion = 6;
+constexpr size_t kMaxRequestBytes = 64 * 1024;
+constexpr size_t kMaxRequestNameBytes = 96 * 1024;
+constexpr size_t kMaxTaskPayloadBytes = 1024 * 1024;
 constexpr std::string_view kIndexResultColumn = "index_result";
 
 Status paimon_error(std::string_view operation, const paimon::Status& status) {
@@ -61,6 +68,51 @@ Status check_query_state(RuntimeState* runtime_state) {
     RETURN_IF_ERROR(runtime_state->check_query_state("Paimon Global Index scan"));
     return runtime_state->check_mem_limit("Paimon Global Index scan");
 }
+
+bool is_ann_request(const TPaimonGlobalIndexRequest& request) {
+    return request.kind == TPaimonGlobalIndexRequestKind::ANN;
+}
+
+int64_t estimate_ann_required_mem_bytes(bool is_diskann, const TPaimonGlobalIndexFile& file, int32_t dim, int32_t k) {
+    if (!is_diskann) {
+        return std::max<int64_t>(1, file.file_size);
+    }
+    const int64_t segment_rows = std::max<int64_t>(1, file.row_range_to - file.row_range_from + 1);
+    const int64_t list_size = paimon_global_index::ann_diskann_search_list_size(k, segment_rows);
+    const int64_t per_candidate_bytes =
+            static_cast<int64_t>(std::max<int32_t>(1, dim)) * static_cast<int64_t>(sizeof(float)) + 64;
+    const int64_t working_set = list_size * per_candidate_bytes;
+    return std::max<int64_t>(1, std::min<int64_t>(file.file_size, working_set));
+}
+
+Status check_ann_mem_headroom(RuntimeState* runtime_state, bool is_diskann, const TPaimonGlobalIndexFile& file,
+                              int32_t dim, int32_t k) {
+    RETURN_IF_ERROR(check_query_state(runtime_state));
+    const int64_t required_bytes = estimate_ann_required_mem_bytes(is_diskann, file, dim, k);
+    const auto query_tracker = runtime_state->query_mem_tracker_ptr();
+    MemTracker* start = runtime_state->instance_mem_tracker() != nullptr ? runtime_state->instance_mem_tracker()
+                                                                         : query_tracker.get();
+    if (start == nullptr) {
+        return Status::OK();
+    }
+    MemTracker* exceeded = start->try_consume(required_bytes);
+    if (exceeded != nullptr) {
+        const int64_t used = std::max<int64_t>(0, exceeded->consumption());
+        return Status::MemoryLimitExceeded(fmt::format(
+                "Paimon Lumina {} index requires {} bytes, exceeding memory tracker '{}' limit ({} / {} "
+                "bytes)",
+                is_diskann ? "diskann" : "bruteforce", required_bytes, exceeded->label(), used, exceeded->limit()));
+    }
+    start->release(required_bytes);
+    return Status::OK();
+}
+
+struct AnnPreFilterCancelState {
+    std::atomic<bool> stopped{false};
+    std::atomic<uint32_t> calls{0};
+    std::mutex mutex;
+    Status status;
+};
 
 int64_t monotonic_nanos() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -80,6 +132,13 @@ void update_paimon_io_profile(RuntimeProfile* profile, const PaimonFileSystemSta
     update("FileSystemIOCount", TUnit::UNIT, stats.fs_io_count);
     update("FileSystemIOBytes", TUnit::BYTES, stats.fs_io_bytes);
     update("FileSystemIOTime", TUnit::TIME_NS, stats.fs_io_ns);
+    update("DataCacheReadCount", TUnit::UNIT, stats.datacache.read_block_cache_count);
+    update("DataCacheReadBytes", TUnit::BYTES, stats.datacache.read_block_cache_bytes);
+    update("DataCacheMemReadBytes", TUnit::BYTES, stats.datacache.read_mem_cache_bytes);
+    update("DataCacheDiskReadBytes", TUnit::BYTES, stats.datacache.read_disk_cache_bytes);
+    update("DataCacheWriteBytes", TUnit::BYTES, stats.datacache.write_block_cache_bytes);
+    update("DataCacheReadTime", TUnit::TIME_NS, stats.datacache.read_block_cache_ns);
+    update("DataCacheWriteTime", TUnit::TIME_NS, stats.datacache.write_block_cache_ns);
 }
 
 // A range-local adapter. Only files selected by FE can be opened; it never
@@ -111,10 +170,13 @@ struct PaimonGlobalIndexOperation {
         std::lock_guard lock(mutex);
         runtime_state = nullptr;
     }
-    paimon::Status check() {
+    Status check_status() {
         std::lock_guard lock(mutex);
-        if (runtime_state == nullptr) return paimon::Status::Cancelled("Paimon Global Index operation has finished");
-        auto status = check_query_state(runtime_state);
+        if (runtime_state == nullptr) return Status::Cancelled("Paimon Global Index operation has finished");
+        return check_query_state(runtime_state);
+    }
+    paimon::Status check() {
+        auto status = check_status();
         return status.ok() ? paimon::Status::OK() : paimon::Status::Cancelled(status.to_string());
     }
     template <class Open>
@@ -127,6 +189,9 @@ struct PaimonGlobalIndexOperation {
     std::recursive_mutex mutex;
     RuntimeState* runtime_state = nullptr;
 };
+
+PaimonGlobalIndexScanner::PaimonGlobalIndexScanner() = default;
+PaimonGlobalIndexScanner::~PaimonGlobalIndexScanner() = default;
 
 Status PaimonGlobalIndexScanner::do_init(RuntimeState*, const HdfsScannerContext&) {
     _emitted = false;
@@ -150,26 +215,29 @@ Status PaimonGlobalIndexScanner::do_open(RuntimeState* runtime_state) {
     _paimon_file_system = std::allocate_shared<PaimonFileSystem>(
             PaimonQueryAllocator<PaimonFileSystem>(tracker), _scanner_ctx->fs, _scanner_ctx->datacache_options,
             [operation = _operation] { return operation->check(); }, tracker);
+    const auto& scan_range = _scanner_ctx->scan_range->paimon_global_index_scan_range;
+    const auto& request = *_request;
+    const bool ann = is_ann_request(request);
+    if (ann && !request.__isset.predicate_json) {
+        return _open_vector_reader(runtime_state);
+    }
     auto file_reader = std::allocate_shared<IndexFileReader>(
             PaimonQueryAllocator<IndexFileReader>(tracker),
             [operation = _operation, fs = _paimon_file_system](const std::string& path) {
                 return operation->open([&] { return fs->Open(path); });
             });
-    const auto& files = _scanner_ctx->scan_range->paimon_global_index_scan_range.index_files;
+    const auto& files = scan_range.index_files;
     using Group = std::tuple<int32_t, int64_t, int64_t>;
     std::map<Group, std::vector<paimon::GlobalIndexIOMeta>> groups;
-    for (const auto& file : files) {
-        auto [it, inserted] = _field_types.emplace(file.field_id, file.field_type);
-        if (!inserted && it->second != file.field_type) {
-            return Status::InvalidArgument("Inconsistent Paimon Global Index key types");
-        }
+    for (size_t i = ann ? 1 : 0; i < files.size(); ++i) {
+        const auto& file = files[i];
         auto metadata = std::allocate_shared<paimon::Bytes>(PaimonQueryAllocator<paimon::Bytes>(tracker), file.metadata,
                                                             _memory_pool.get());
         groups[{file.field_id, file.row_range_from, file.row_range_to}].emplace_back(file.path, file.file_size,
                                                                                      /*row_count=*/-1, metadata);
     }
-    for (const auto& member : _request["indexes"].GetObject()) {
-        const int32_t field_id = member.value["fieldId"].GetInt();
+    for (const auto& [column_name, binding] : request.indexes) {
+        const int32_t field_id = binding.field_id;
         auto composite =
                 std::allocate_shared<SegmentedIndexReader>(PaimonQueryAllocator<SegmentedIndexReader>(tracker));
         auto indexer = paimon::GlobalIndexerFactory::Get("btree", {});
@@ -179,15 +247,46 @@ Status PaimonGlobalIndexScanner::do_open(RuntimeState* runtime_state) {
             const auto [group_field_id, first_row, last_row] = group;
             if (group_field_id != field_id) continue;
             RETURN_IF_ERROR(check_query_state(runtime_state));
-            auto reader = paimon_global_index::create_segment_reader(*indexer.value(), member.name.GetString(),
-                                                                     _field_types.at(field_id), file_reader, metas,
-                                                                     last_row - first_row + 1, _memory_pool);
+            auto reader = paimon_global_index::create_segment_reader(*indexer.value(), column_name, binding.field_type,
+                                                                     file_reader, metas, last_row - first_row + 1,
+                                                                     _memory_pool);
             if (!reader.ok()) return paimon_error("file reader creation", reader.status());
             if (reader.value() == nullptr) return Status::InternalError("Paimon BTree file reader is unavailable");
             composite->add(std::move(reader).value(), first_row);
         }
         _readers.emplace(field_id, std::move(composite));
     }
+    return check_query_state(runtime_state);
+}
+
+Status PaimonGlobalIndexScanner::_open_vector_reader(RuntimeState* runtime_state) {
+    const auto& scan_range = _scanner_ctx->scan_range->paimon_global_index_scan_range;
+    const auto& request = *_request;
+    const auto& file = scan_range.index_files[0];
+    const auto& vector = request.vector;
+    RETURN_IF_ERROR(check_ann_mem_headroom(runtime_state, _ann_is_diskann, file,
+                                           static_cast<int32_t>(_decoded_query_vector.size()), vector.k));
+    const auto tracker = runtime_state->query_mem_tracker_ptr();
+    auto file_reader = std::allocate_shared<IndexFileReader>(
+            PaimonQueryAllocator<IndexFileReader>(tracker),
+            [operation = _operation, fs = _paimon_file_system](const std::string& path) {
+                return operation->open([&] { return fs->Open(path); });
+            });
+    auto metadata = std::allocate_shared<paimon::Bytes>(PaimonQueryAllocator<paimon::Bytes>(tracker), file.metadata,
+                                                        _memory_pool.get());
+    std::map<std::string, std::string> options = {
+            {"lumina.distance.metric", std::string(paimon_global_index::lumina_metric_name(vector.metric_type))},
+            {"lumina.encoding.type", "rawf32"}};
+    auto indexer = paimon::GlobalIndexerFactory::Get("lumina", options);
+    if (!indexer.ok()) return paimon_error("Lumina indexer creation", indexer.status());
+    if (indexer.value() == nullptr) return Status::NotSupported("Paimon Lumina indexer is unavailable");
+    const int64_t segment_rows = file.row_range_to - file.row_range_from + 1;
+    auto reader = paimon_global_index::create_segment_reader(
+            *indexer.value(), vector.field_name, "array<float>", file_reader,
+            {paimon::GlobalIndexIOMeta(file.path, file.file_size, segment_rows, metadata)}, segment_rows, _memory_pool);
+    if (!reader.ok()) return paimon_error("Lumina file reader creation", reader.status());
+    if (reader.value() == nullptr) return Status::InternalError("Paimon Lumina file reader is unavailable");
+    _readers.emplace(file.field_id, std::move(reader).value());
     return check_query_state(runtime_state);
 }
 
@@ -200,6 +299,27 @@ Status PaimonGlobalIndexScanner::do_get_next(RuntimeState* runtime_state, ChunkP
     SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(runtime_state->query_mem_tracker_ptr().get());
     _operation->start(runtime_state);
     DeferOp finish_operation([&] { _operation->finish(); });
+
+    const auto& range = _scanner_ctx->scan_range->paimon_global_index_scan_range;
+    if (_request == nullptr) {
+        return Status::InvalidArgument("Missing Paimon Global Index node request");
+    }
+    const auto& request = *_request;
+    if (is_ann_request(request)) {
+        const int64_t evaluate_start_ns = monotonic_nanos();
+        auto evaluated = _evaluate_vector(runtime_state);
+        _evaluate_ns = monotonic_nanos() - evaluate_start_ns;
+        ASSIGN_OR_RETURN(auto result, std::move(evaluated));
+        const int64_t serialize_start_ns = monotonic_nanos();
+        auto serialized = paimon_global_index::serialize_ann_result(
+                result, request.vector.k, range.range_from, range.range_to,
+                request.vector.metric_type == TPaimonVectorMetricType::INNER_PRODUCT, request.result_bytes_limit,
+                [&] { return check_query_state(runtime_state); });
+        _serialize_ns = monotonic_nanos() - serialize_start_ns;
+        ASSIGN_OR_RETURN(auto bytes, std::move(serialized));
+        _serialized_bytes = bytes.size();
+        return _emit_result(Slice(bytes.data(), bytes.size()), chunk);
+    }
 
     const int64_t evaluate_start_ns = monotonic_nanos();
     auto evaluated = _evaluate(runtime_state);
@@ -218,19 +338,22 @@ Status PaimonGlobalIndexScanner::do_get_next(RuntimeState* runtime_state, ChunkP
     }
     auto bytes = std::move(serialized).value();
     _serialized_bytes = static_cast<int64_t>(bytes->size());
-    if (!_request.HasMember("resultBytesLimit") || !_request["resultBytesLimit"].IsInt64() ||
-        _request["resultBytesLimit"].GetInt64() <= 0 ||
-        _serialized_bytes > std::min<int64_t>(1024 * 1024, _request["resultBytesLimit"].GetInt64())) {
+    if (!request.__isset.result_bytes_limit || request.result_bytes_limit <= 0 ||
+        _serialized_bytes > std::min<int64_t>(1024 * 1024, request.result_bytes_limit)) {
         return Status::MemoryLimitExceeded("Paimon Global Index result exceeds the FE collection budget");
     }
 
+    return _emit_result(Slice(bytes->data(), bytes->size()), chunk);
+}
+
+Status PaimonGlobalIndexScanner::_emit_result(Slice bytes, ChunkPtr* chunk) {
     for (const SlotDescriptor* slot : _scanner_ctx->materialize_slots) {
         MutableColumnPtr column = ColumnHelper::create_column(slot->type(), true);
         if (slot->col_name() == "shard_id") {
             column->append_datum(
                     Datum(static_cast<int64_t>(_scanner_ctx->scan_range->paimon_global_index_scan_range.shard_id)));
         } else if (slot->col_name() == kIndexResultColumn) {
-            column->append_datum(Datum(Slice(bytes->data(), bytes->size())));
+            column->append_datum(Datum(bytes));
         } else {
             column->append_default();
         }
@@ -244,10 +367,12 @@ Status PaimonGlobalIndexScanner::do_get_next(RuntimeState* runtime_state, ChunkP
 void PaimonGlobalIndexScanner::do_close(RuntimeState*) noexcept {
     if (_operation != nullptr) _operation->finish();
     _readers.clear();
+    _decoded_query_vector.clear();
     if (_paimon_file_system != nullptr) _io_stats = _paimon_file_system->get_stats();
     _paimon_file_system.reset();
     _memory_pool.reset();
     _operation.reset();
+    _request = nullptr;
 }
 
 void PaimonGlobalIndexScanner::do_update_counter(HdfsScannerProfile* profile) {
@@ -274,109 +399,267 @@ int64_t PaimonGlobalIndexScanner::estimated_mem_usage() const {
 }
 
 Status PaimonGlobalIndexScanner::_parse_request() {
-    const auto& scan_range = _scanner_ctx->scan_range->paimon_global_index_scan_range;
-    return _parse_request(scan_range, &_request);
+    const auto& range = _scanner_ctx->scan_range->paimon_global_index_scan_range;
+    const auto* node_request = _scanner_ctx->table_specific.paimon_global_index_request;
+    RETURN_IF_ERROR(_parse_request(range, node_request, &_predicate, &_ann_is_diskann, &_decoded_query_vector));
+    _request = node_request;
+    return Status::OK();
 }
 
 Status PaimonGlobalIndexScanner::_parse_request(const TPaimonGlobalIndexScanRange& scan_range,
-                                                rapidjson::Document* request) {
-    if (!scan_range.__isset.protocol_version || !scan_range.__isset.shard_id || !scan_range.__isset.range_from ||
-        !scan_range.__isset.range_to || !scan_range.__isset.query_json || !scan_range.__isset.table_path ||
-        !scan_range.__isset.snapshot_id || !scan_range.__isset.index_files || scan_range.index_files.empty()) {
+                                                const TPaimonGlobalIndexRequest* request_ptr,
+                                                rapidjson::Document* predicate, bool* ann_is_diskann,
+                                                std::vector<float>* decoded_query_vector) {
+    if (ann_is_diskann != nullptr) *ann_is_diskann = false;
+    if (decoded_query_vector != nullptr) decoded_query_vector->clear();
+    if (request_ptr == nullptr) {
+        return Status::InvalidArgument("Missing Paimon Global Index node request");
+    }
+    if (!scan_range.__isset.shard_id || !scan_range.__isset.range_from || !scan_range.__isset.range_to ||
+        !scan_range.__isset.index_files || scan_range.index_files.empty()) {
         return Status::InvalidArgument("Incomplete Paimon Global Index scan range");
     }
-    if (scan_range.protocol_version != kProtocolVersion) {
-        return Status::InvalidArgument(
-                fmt::format("Unsupported Paimon Global Index protocol version {}", scan_range.protocol_version));
-    }
     // Paimon adds one to the inclusive upper bound when creating a bitmap.
-    if (scan_range.shard_id < 0 || scan_range.snapshot_id < 0 || scan_range.table_path.empty() ||
-        scan_range.range_from < 0 || scan_range.range_to < scan_range.range_from ||
+    if (scan_range.shard_id < 0 || scan_range.range_from < 0 || scan_range.range_to < scan_range.range_from ||
         scan_range.range_to == std::numeric_limits<int64_t>::max()) {
         return Status::InvalidArgument(
                 fmt::format("Invalid Paimon Global Index shard [{}, {}]", scan_range.range_from, scan_range.range_to));
     }
-    if (scan_range.query_json.size() > 64 * 1024 || scan_range.index_files.size() > 65536) {
+    if (scan_range.index_files.size() > 65536) {
         return Status::InvalidArgument("Oversized Paimon Global Index task");
     }
-    if (request->Parse(scan_range.query_json.data(), scan_range.query_json.size()).HasParseError() ||
-        !request->IsObject()) {
-        return Status::InvalidArgument("Invalid Paimon Global Index request JSON");
+    const auto& request = *request_ptr;
+    if (!request.__isset.version || request.version != kProtocolVersion) {
+        return Status::InvalidArgument(
+                fmt::format("Unsupported Paimon Global Index protocol version {}", request.version));
     }
-    if (!request->HasMember("version") || !(*request)["version"].IsInt() ||
-        (*request)["version"].GetInt() != scan_range.protocol_version || !request->HasMember("snapshotId") ||
-        !(*request)["snapshotId"].IsInt64() || (*request)["snapshotId"].GetInt64() != scan_range.snapshot_id ||
-        !request->HasMember("schemaId") || !(*request)["schemaId"].IsInt64() || (*request)["schemaId"].GetInt64() < 0 ||
-        !request->HasMember("schemaTimeMillis") || !(*request)["schemaTimeMillis"].IsInt64() ||
-        (*request)["schemaTimeMillis"].GetInt64() < 0 || !request->HasMember("predicate") ||
-        !(*request)["predicate"].IsObject() || !request->HasMember("indexes") || !(*request)["indexes"].IsObject() ||
-        (*request)["indexes"].ObjectEmpty() || !request->HasMember("tablePath") ||
-        !(*request)["tablePath"].IsString() ||
-        std::string_view((*request)["tablePath"].GetString()) != scan_range.table_path ||
-        !request->HasMember("branch") || !(*request)["branch"].IsString() ||
-        std::string_view((*request)["branch"].GetString()) != "main") {
+    if (!request.__isset.kind) {
         return Status::InvalidArgument("Inconsistent Paimon Global Index request envelope");
     }
-    if (!request->HasMember("resultBytesLimit") || !(*request)["resultBytesLimit"].IsInt64() ||
-        (*request)["resultBytesLimit"].GetInt64() <= 0 || (*request)["resultBytesLimit"].GetInt64() > 1024 * 1024) {
+    if (!request.__isset.result_bytes_limit || request.result_bytes_limit <= 0 ||
+        request.result_bytes_limit > 1024 * 1024) {
         return Status::InvalidArgument("Invalid Paimon Global Index result limit");
     }
-    for (const auto& member : (*request)["indexes"].GetObject()) {
-        const auto& binding = member.value;
-        if (member.name.GetStringLength() == 0 || !binding.IsObject() || !binding.HasMember("fieldId") ||
-            !binding["fieldId"].IsInt() || binding["fieldId"].GetInt() < 0 || !binding.HasMember("provider") ||
-            !binding["provider"].IsString() || std::string_view(binding["provider"].GetString()) != "btree") {
-            return Status::InvalidArgument("Invalid Paimon Global Index field binding");
+
+    size_t remaining_name_bytes = kMaxRequestNameBytes;
+    const bool ann = is_ann_request(request);
+    if (!ann && (request.kind != TPaimonGlobalIndexRequestKind::SCALAR || request.__isset.vector)) {
+        return Status::InvalidArgument("Invalid Paimon scalar Global Index request kind");
+    }
+    if (ann) {
+        ASSIGN_OR_RETURN(auto decoded, paimon_global_index::validate_and_decode_ann_vector(request));
+        if (request.vector.field_name.size() > remaining_name_bytes) {
+            return Status::InvalidArgument("Oversized Paimon Global Index vector field name");
+        }
+        remaining_name_bytes -= request.vector.field_name.size();
+        if (!request.__isset.predicate_json && scan_range.index_files.size() != 1) {
+            return Status::InvalidArgument("Paimon unfiltered ANN requires one complete index file per shard");
+        }
+        const auto& file = scan_range.index_files[0];
+        if (!file.__isset.field_id || !file.__isset.path || !file.__isset.file_size || !file.__isset.row_range_from ||
+            !file.__isset.row_range_to || !file.__isset.metadata || file.field_id != request.vector.field_id ||
+            file.path.empty() || file.path.size() > kMaxRequestBytes || file.file_size <= 0 ||
+            file.row_range_from != scan_range.range_from || file.row_range_to != scan_range.range_to) {
+            return Status::InvalidArgument("Invalid Paimon ANN file descriptor");
+        }
+        ASSIGN_OR_RETURN(auto parsed_meta,
+                         paimon_global_index::parse_and_validate_ann_metadata(file.metadata, request.vector));
+        if (ann_is_diskann != nullptr) *ann_is_diskann = parsed_meta.is_diskann;
+        if (decoded_query_vector != nullptr) *decoded_query_vector = std::move(decoded);
+        if (!request.__isset.predicate_json) {
+            *predicate = rapidjson::Document();
+            return Status::OK();
         }
     }
-    size_t payload_bytes = scan_range.query_json.size() + 128;
+
+    if (!request.__isset.indexes || request.indexes.empty() || request.indexes.size() > 4096) {
+        return Status::InvalidArgument("Invalid Paimon scalar Global Index request");
+    }
+    if (!request.__isset.predicate_json || request.predicate_json.size() > kMaxRequestBytes ||
+        predicate->Parse(request.predicate_json.data(), request.predicate_json.size()).HasParseError() ||
+        !predicate->IsObject()) {
+        return Status::InvalidArgument("Invalid Paimon Global Index predicate JSON");
+    }
+    std::set<int32_t> bound_fields;
+    for (const auto& [column_name, binding] : request.indexes) {
+        if (column_name.empty() || column_name.size() > remaining_name_bytes || !binding.__isset.field_id ||
+            binding.field_id < 0 || !binding.__isset.field_type || arrow_key_format(binding.field_type) == nullptr ||
+            !bound_fields.insert(binding.field_id).second) {
+            return Status::InvalidArgument("Invalid Paimon Global Index field binding");
+        }
+        remaining_name_bytes -= column_name.size();
+        if (ann && binding.field_id == request.vector.field_id) {
+            return Status::InvalidArgument("ANN vector and scalar fields must be distinct");
+        }
+    }
+    size_t payload_bytes = 128;
     std::set<int32_t> fields;
-    for (const auto& file : scan_range.index_files) {
-        if (!file.__isset.field_id || !file.__isset.field_type || !file.__isset.path || !file.__isset.file_size ||
-            !file.__isset.row_range_from || !file.__isset.row_range_to || !file.__isset.metadata || file.field_id < 0 ||
-            file.path.empty() || file.file_size <= 0 || file.row_range_from < 0 ||
-            file.row_range_to < file.row_range_from || file.row_range_to == std::numeric_limits<int64_t>::max() ||
-            file.row_range_from > scan_range.range_to || file.row_range_to < scan_range.range_from ||
-            arrow_key_format(file.field_type) == nullptr || !valid_btree_metadata(file.metadata)) {
+    const size_t scalar_start = ann ? 1 : 0;
+    if (scalar_start != 0) {
+        const auto& vector_file = scan_range.index_files[0];
+        payload_bytes += vector_file.path.size() + vector_file.metadata.size() + 128;
+    }
+    for (size_t i = scalar_start; i < scan_range.index_files.size(); ++i) {
+        const auto& file = scan_range.index_files[i];
+        if (!file.__isset.field_id || !file.__isset.path || !file.__isset.file_size || !file.__isset.row_range_from ||
+            !file.__isset.row_range_to || !file.__isset.metadata || file.field_id < 0 || file.path.empty() ||
+            file.file_size <= 0 || file.row_range_from < 0 || file.row_range_to < file.row_range_from ||
+            file.row_range_to == std::numeric_limits<int64_t>::max() || file.row_range_from > scan_range.range_to ||
+            file.row_range_to < scan_range.range_from || !valid_btree_metadata(file.metadata) ||
+            !bound_fields.contains(file.field_id)) {
             return Status::InvalidArgument("Invalid Paimon Global Index file descriptor");
         }
-        payload_bytes += file.path.size() + file.metadata.size() + file.field_type.size() + 128;
-        if (payload_bytes > 1024 * 1024) {
+        payload_bytes += file.path.size() + file.metadata.size() + 128;
+        if (payload_bytes > kMaxTaskPayloadBytes) {
             return Status::InvalidArgument("Oversized Paimon Global Index task");
         }
         fields.insert(file.field_id);
     }
-    for (const auto& member : (*request)["indexes"].GetObject()) {
-        if (!fields.contains(member.value["fieldId"].GetInt())) {
+    for (const auto& [column_name, binding] : request.indexes) {
+        if (!fields.contains(binding.field_id)) {
             return Status::InvalidArgument("Missing Paimon Global Index files for a predicate column");
         }
     }
     return Status::OK();
 }
 
-StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> PaimonGlobalIndexScanner::_evaluate(RuntimeState* runtime_state) {
+StatusOr<std::shared_ptr<paimon::ScoredGlobalIndexResult>> PaimonGlobalIndexScanner::_evaluate_vector(
+        RuntimeState* runtime_state) {
+    RETURN_IF_ERROR(check_query_state(runtime_state));
+    const auto& scan_range = _scanner_ctx->scan_range->paimon_global_index_scan_range;
+    const auto& request = *_request;
+    const auto& vector = request.vector;
+    paimon::VectorSearch::PreFilter pre_filter;
+    std::shared_ptr<const paimon_global_index::AnnCandidateRanges> membership;
+    std::shared_ptr<AnnPreFilterCancelState> cancel_state;
+    if (request.__isset.predicate_json) {
+        ASSIGN_OR_RETURN(auto scalar, _evaluate(runtime_state, /*require_exact=*/true));
+        const auto tracker = runtime_state->query_mem_tracker_ptr();
+        auto candidates = std::allocate_shared<paimon_global_index::AnnCandidateRanges>(
+                PaimonQueryAllocator<paimon_global_index::AnnCandidateRanges>(tracker), tracker, scan_range.range_from,
+                scan_range.range_to);
+        auto iterator = scalar->CreateIterator();
+        if (!iterator.ok()) return paimon_error("ANN scalar candidate iteration", iterator.status());
+        if (iterator.value() == nullptr) return Status::InternalError("Null ANN scalar candidate iterator");
+        while (iterator.value()->HasNext()) {
+            RETURN_IF_ERROR(check_query_state(runtime_state));
+            const auto id = iterator.value()->Next();
+            RETURN_IF_ERROR(candidates->add(id));
+        }
+        if (candidates->empty()) {
+            return std::shared_ptr<paimon::ScoredGlobalIndexResult>(
+                    std::allocate_shared<paimon::BitmapScoredGlobalIndexResult>(
+                            PaimonQueryAllocator<paimon::BitmapScoredGlobalIndexResult>(tracker),
+                            paimon::RoaringBitmap64(), std::vector<float>()));
+        }
+        membership = std::move(candidates);
+        cancel_state =
+                std::allocate_shared<AnnPreFilterCancelState>(PaimonQueryAllocator<AnnPreFilterCancelState>(tracker));
+        pre_filter = [membership, cancel_state, operation = _operation, from = scan_range.range_from,
+                      to = scan_range.range_to](int64_t local) -> bool {
+            if (cancel_state->stopped.load(std::memory_order_relaxed)) {
+                return false;
+            }
+            if (((cancel_state->calls.fetch_add(1, std::memory_order_relaxed) + 1U) & 0x3ffU) == 0U) {
+                try {
+                    auto status = operation->check_status();
+                    if (!status.ok()) {
+                        std::lock_guard lock(cancel_state->mutex);
+                        if (cancel_state->status.ok()) {
+                            cancel_state->status = std::move(status);
+                        }
+                        cancel_state->stopped.store(true, std::memory_order_release);
+                        return false;
+                    }
+                } catch (...) {
+                    cancel_state->stopped.store(true, std::memory_order_release);
+                    return false;
+                }
+            }
+            return membership->allows_local(local, from, to);
+        };
+    }
+    auto found = _readers.find(vector.field_id);
+    if (found == _readers.end()) {
+        RETURN_IF_ERROR(_open_vector_reader(runtime_state));
+        found = _readers.find(vector.field_id);
+    }
+    const auto& file = scan_range.index_files[0];
+    RETURN_IF_ERROR(check_ann_mem_headroom(runtime_state, _ann_is_diskann, file,
+                                           static_cast<int32_t>(_decoded_query_vector.size()), vector.k));
+    const int64_t segment_rows = scan_range.range_to - scan_range.range_from + 1;
+    const auto k = static_cast<int32_t>(std::min<int64_t>(vector.k, segment_rows));
+    std::map<std::string, std::string> options = {{"lumina.search.parallel_number", "1"}};
+    if (_ann_is_diskann) {
+        options["lumina.diskann.search.list_size"] =
+                std::to_string(paimon_global_index::ann_diskann_search_list_size(k, segment_rows));
+    }
+    using Distance = paimon::VectorSearch::DistanceType;
+    const auto distance = vector.metric_type == TPaimonVectorMetricType::L2_DISTANCE
+                                  ? Distance::EUCLIDEAN
+                                  : vector.metric_type == TPaimonVectorMetricType::COSINE_SIMILARITY
+                                            ? Distance::COSINE
+                                            : Distance::INNER_PRODUCT;
+    auto result = found->second->VisitVectorSearch(std::make_shared<paimon::VectorSearch>(
+            vector.field_name, k, _decoded_query_vector, pre_filter, nullptr, distance, options));
+    RETURN_IF_ERROR(check_query_state(runtime_state));
+    if (cancel_state != nullptr && cancel_state->stopped.load(std::memory_order_acquire)) {
+        std::lock_guard lock(cancel_state->mutex);
+        return cancel_state->status.ok() ? Status::Cancelled("Paimon ANN search stopped") : cancel_state->status;
+    }
+    if (!result.ok()) return paimon_error("ANN vector search", result.status());
+    if (membership != nullptr && result.value() != nullptr) {
+        auto iterator = result.value()->CreateScoredIterator();
+        if (!iterator.ok()) return paimon_error("ANN filtered result iteration", iterator.status());
+        if (iterator.value() == nullptr) return Status::InternalError("Null filtered ANN scored iterator");
+        int32_t count = 0;
+        while (iterator.value()->HasNext()) {
+            RETURN_IF_ERROR(check_query_state(runtime_state));
+            if (++count > k || !membership->allows_local(iterator.value()->NextWithScore().first, scan_range.range_from,
+                                                         scan_range.range_to)) {
+                return Status::InternalError("ANN provider returned a row outside the scalar candidates");
+            }
+        }
+        // A filtered graph search can succeed with too few hits. Reject the shard before its bitmap
+        // discards candidates that the final Top-N cannot recover.
+        const auto expected = std::min<uint64_t>(k, membership->count());
+        if (static_cast<uint64_t>(count) < expected) {
+            return Status::NotSupported(
+                    fmt::format("Filtered Paimon ANN returned {} hits, expected {} (k={}, eligible={})", count,
+                                expected, k, membership->count()));
+        }
+    }
+    return std::move(result).value();
+}
+
+StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> PaimonGlobalIndexScanner::_evaluate(RuntimeState* runtime_state,
+                                                                                         bool require_exact) {
     RETURN_IF_ERROR(check_query_state(runtime_state));
     const auto& scan_range = _scanner_ctx->scan_range->paimon_global_index_scan_range;
     std::vector<paimon::Range> ranges = {paimon::Range(scan_range.range_from, scan_range.range_to)};
-    const rapidjson::Value& indexes = _request["indexes"];
+    const auto& indexes = _request->indexes;
     auto reader_getter = [&](std::string_view column_name) -> StatusOr<std::shared_ptr<paimon::GlobalIndexReader>> {
-        auto member = indexes.FindMember(rapidjson::StringRef(column_name.data(), column_name.size()));
-        if (member == indexes.MemberEnd()) return Status::InvalidArgument("Missing Paimon Global Index column binding");
-        auto reader = _readers.find(member->value["fieldId"].GetInt());
+        auto it = indexes.find(std::string(column_name));
+        if (it == indexes.end()) return Status::InvalidArgument("Missing Paimon Global Index column binding");
+        auto reader = _readers.find(it->second.field_id);
         if (reader == _readers.end()) return Status::InvalidArgument("Missing Paimon Global Index file reader");
         RETURN_IF_ERROR(check_query_state(runtime_state));
         return reader->second;
     };
     auto type_getter = [&](std::string_view column_name) -> StatusOr<std::string> {
-        auto member = indexes.FindMember(rapidjson::StringRef(column_name.data(), column_name.size()));
-        if (member == indexes.MemberEnd()) return Status::InvalidArgument("Missing Paimon Global Index column binding");
-        return _field_types.at(member->value["fieldId"].GetInt());
+        auto it = indexes.find(std::string(column_name));
+        if (it == indexes.end()) return Status::InvalidArgument("Missing Paimon Global Index column binding");
+        return it->second.field_type;
     };
-    PaimonGlobalIndexEvaluator evaluator(std::move(reader_getter), std::move(type_getter));
-    auto evaluated = evaluator.evaluate(_request["predicate"]);
+    PaimonGlobalIndexEvaluator evaluator(std::move(reader_getter), std::move(type_getter), require_exact);
+    auto evaluated = evaluator.evaluate(_predicate);
     RETURN_IF_ERROR(check_query_state(runtime_state));
     ASSIGN_OR_RETURN(std::shared_ptr<paimon::GlobalIndexResult> result, std::move(evaluated));
     if (result == nullptr) {
+        if (require_exact) {
+            return Status::NotSupported(
+                    "Paimon Global Index predicate could not be evaluated exactly for ANN prefiltering");
+        }
         // Unpruned predicate (e.g., large BTree fallback scan skipped by paimon-cpp 0.4.0):
         // treat all rows in this shard as candidates rather than failing the distributed task.
         // In paimon_global_index_mode='auto', FE catches index collection budget overflows

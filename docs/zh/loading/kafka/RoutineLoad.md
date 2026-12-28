@@ -279,6 +279,29 @@ FROM KAFKA
   >
   > 如果每行一个 JSON 对象中 key 的名称和数量（顺序不需要对应）都能对应目标表中列，则无需配置 `COLUMNS` 。
 
+### 从 CSV 和 JSON 导入原生 GEO 值
+
+原生 GEO 目前处于实验阶段。在隔离的测试集群中，启动每个 FE 之前，在 `fe.conf` 中设置 `enable_experimental_geo_table=true`。请使用内部 `DUPLICATE KEY` 表中可为 NULL 的值列。
+
+向 CSV Topic 发送 `1|POINT (3 4)|0101000000000000000000f03f0000000000000040`，向 JSON Topic 发送 `{"id":2,"geo":{"wkt":"POINT EMPTY","wkb":"AQEAAAAAAAAAAADwPwAAAAAAAABA"}}`。将 `broker:9092` 替换为实际的 Kafka Broker 地址。
+
+```sql
+CREATE TABLE geo_events (id INT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('EPSG:4326') NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num"="1");
+
+CREATE ROUTINE LOAD geo_csv ON geo_events COLUMNS TERMINATED BY "|",
+COLUMNS (id, wkt, wkb_hex, g=ST_GeogFromText(wkt), p=ST_GeomFromWKB(HEX_DECODE_BINARY(wkb_hex),'EPSG:4326'))
+PROPERTIES ("format"="csv")
+FROM KAFKA ("kafka_broker_list"="broker:9092", "kafka_topic"="geo_csv", "property.kafka_default_offsets"="OFFSET_BEGINNING");
+
+CREATE ROUTINE LOAD geo_json ON geo_events
+COLUMNS (id, wkt, wkb_base64, g=ST_GeogFromWKB(BASE64_DECODE_BINARY(wkb_base64)), p=ST_GeomFromText(wkt,'EPSG:4326'))
+PROPERTIES ("format"="json", "jsonpaths"='["$.id","$.geo.wkt","$.geo.wkb"]')
+FROM KAFKA ("kafka_broker_list"="broker:9092", "kafka_topic"="geo_json", "property.kafka_default_offsets"="OFFSET_BEGINNING");
+```
+
+`GEOGRAPHY` 使用 `OGC:CRS84`，坐标顺序为经度、纬度。为 `GEOMETRY` 显式指定 CRS。存在对应的数字 SRID 时，由 CRS 推导得出。在上述映射中，CSV 的 `\N`、JSON 的 `null` 和缺失的 JSON 字段均产生 SQL `NULL`。`POINT EMPTY` 及其对应的 WKB 仍为空空间对象值。
+
 ### 导入 Avro 数据
 
 自 3.0.1 版本开始，StarRocks 支持使用 Routine Load 导入 Avro 数据。

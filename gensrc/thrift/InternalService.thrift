@@ -120,6 +120,7 @@ enum TSpillableOperatorType {
   SORT = 3;
   NL_JOIN = 4;
   MULTI_CAST_LOCAL_EXCHANGE = 5;
+  // Value 6 is reserved (allocated separately for extensions). Next value must start at 7.
 }
 
 enum TTabletInternalParallelMode {

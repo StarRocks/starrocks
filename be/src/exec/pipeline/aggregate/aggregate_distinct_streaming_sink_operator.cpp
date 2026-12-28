@@ -40,7 +40,20 @@ Status AggregateDistinctStreamingSinkOperator::prepare_local_state(RuntimeState*
     if (_aggregator->limit() != -1) {
         _aggregator->streaming_preaggregation_mode() = TStreamingPreaggregationMode::FORCE_PREAGGREGATION;
     }
+    _init_bound_force_preaggregation();
     return _aggregator->open(state);
+}
+
+void AggregateDistinctStreamingSinkOperator::_init_bound_force_preaggregation() {
+    // Bound only the FORCE_PREAGGREGATION the FE allows. With a limit the hash set stops growing at the limit, so
+    // the limit-forced mode above is never bounded.
+    _bound_force_preaggregation =
+            _aggregator->limit() == -1 &&
+            _aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::FORCE_PREAGGREGATION &&
+            _aggregator->bound_force_preaggregation();
+    if (_bound_force_preaggregation) {
+        _hash_table_hand_off_counter = ADD_COUNTER(_unique_metrics, "HashTableHandOffCount", TUnit::UNIT);
+    }
 }
 
 void AggregateDistinctStreamingSinkOperator::close(RuntimeState* state) {
@@ -95,27 +108,39 @@ Status AggregateDistinctStreamingSinkOperator::push_chunk(RuntimeState* state, c
     size_t chunk_size = chunk->num_rows();
 
     _aggregator->update_num_input_rows(chunk_size);
-    COUNTER_SET(_aggregator->input_row_count(), _aggregator->num_input_rows());
-    bool limit_with_no_agg = _aggregator->limit() != -1;
-    if (limit_with_no_agg) {
-        auto size = _aggregator->hash_set_variant().size();
-        if (size >= _aggregator->limit()) {
-            (void)set_finishing(state);
-            return Status::OK();
-        }
+    COUNTER_UPDATE(_aggregator->input_row_count(), chunk_size);
+    // Without aggregate functions a key is final once it is in the hash set, so when the set holds as many keys
+    // as the LIMIT needs, no later input can change the result.
+    const bool limit_with_no_agg = _aggregator->limit() != -1;
+    auto reached_limit = [&]() {
+        return limit_with_no_agg && _aggregator->hash_set_variant().size() >= _aggregator->limit();
+    };
+    if (reached_limit()) {
+        (void)set_finishing(state);
+        return Status::OK();
     }
     RETURN_IF_ERROR(_aggregator->evaluate_groupby_exprs(chunk.get()));
 
     if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::FORCE_STREAMING) {
         RETURN_IF_ERROR(_push_chunk_by_force_streaming(chunk));
     } else if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::FORCE_PREAGGREGATION) {
-        RETURN_IF_ERROR(_push_chunk_by_force_preaggregation(chunk->num_rows()));
+        if (_bound_force_preaggregation) {
+            RETURN_IF_ERROR(_push_chunk_by_bounded_preaggregation(chunk->num_rows()));
+        } else {
+            RETURN_IF_ERROR(_push_chunk_by_force_preaggregation(chunk->num_rows()));
+        }
     } else if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::LIMITED_MEM) {
         RETURN_IF_ERROR(_push_chunk_by_limited_memory(chunk, chunk_size));
     } else {
         RETURN_IF_ERROR(_push_chunk_by_auto(chunk, chunk->num_rows()));
     }
 
+    // Finish as soon as this chunk fills the LIMIT, not when the next one arrives. With a selective filter the
+    // next non-empty chunk may never come, and the operator would then wait for the scan to read every remaining
+    // file before emitting keys it already has.
+    if (reached_limit()) {
+        return set_finishing(state);
+    }
     return Status::OK();
 }
 
@@ -137,6 +162,49 @@ Status AggregateDistinctStreamingSinkOperator::_push_chunk_by_force_preaggregati
     TRY_CATCH_BAD_ALLOC(_aggregator->try_convert_to_two_level_set());
 
     return Status::OK();
+}
+
+// FORCE_PREAGGREGATION keeps every key it sees. When the keys are spread across instances, every instance builds a
+// hash set of nearly all keys, which can run the BE out of memory. Bound it: up to the limited memory budget the
+// set grows freely; beyond it, it grows only while AUTO's reduction test would grow it, and otherwise is handed to
+// the source and started anew (where AUTO would pass the rows through). A set that reduces the input well grows as
+// under AUTO. Under memory pressure (set_execute_mode) it is also handed off once it exceeds the latched budget. The
+// downstream merge combines the partial results, so the result is unchanged. The FE turns this off when the parent
+// needs each key once (a per-pipeline TopN without merge).
+Status AggregateDistinctStreamingSinkOperator::_push_chunk_by_bounded_preaggregation(const size_t chunk_size) {
+    RETURN_IF_ERROR(_push_chunk_by_force_preaggregation(chunk_size));
+    _hand_off_hash_table_if_needed();
+    return Status::OK();
+}
+
+// Called after a chunk was aggregated: decides whether the next chunk may still go into the set.
+bool AggregateDistinctStreamingSinkOperator::_should_hand_off_hash_table() const {
+    if (_limited_mem_state.has_limited(*_aggregator)) {
+        return true;
+    }
+    const auto& ht = _aggregator->hash_set_variant();
+    // Below the limited memory budget the set grows freely: AUTO judges the reduction early and can stop a set that
+    // would reduce the input well later, which is what forcing pre-aggregation is for.
+    const auto ht_bytes = static_cast<int64_t>(ht.allocated_memory_usage(_aggregator->mem_pool()));
+    if (ht_bytes < config::streaming_agg_limited_memory_size) {
+        return false;
+    }
+    // Above it, the same reduction test as AUTO: keep growing a set that reduces the input well, hand off one that
+    // does not. Unlike AUTO, do not wait for need_expand(): it compares the totals of a two-level set, whose
+    // sub-tables rehash on their own, so it can stay false while the set keeps growing. The current chunk is already
+    // aggregated, so all input rows count (reset_state() restarts the counts) and no pending chunk is excluded.
+    return !_aggregator->should_expand_preagg_hash_tables(_aggregator->num_input_rows(), 0, ht_bytes, ht.size());
+}
+
+void AggregateDistinctStreamingSinkOperator::_hand_off_hash_table_if_needed() {
+    if (!_should_hand_off_hash_table()) {
+        return;
+    }
+    COUNTER_UPDATE(_hash_table_hand_off_counter, 1);
+    // Measure the set while the sink still owns it; close() reports this if the source has not rebuilt it.
+    _handed_off_hash_table_memory_usage = _aggregator->hash_set_memory_usage();
+    auto notify = _aggregator->defer_notify_source();
+    _aggregator->set_streaming_all_states(true);
 }
 
 Status AggregateDistinctStreamingSinkOperator::_push_chunk_by_limited_memory(const ChunkPtr& chunk,

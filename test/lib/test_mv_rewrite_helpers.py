@@ -15,9 +15,49 @@
 """Run from test/: python3 -m unittest lib.test_mv_rewrite_helpers. No cluster required."""
 
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from lib.sr_sql_lib import StarrocksSQLApiLib
+
+
+class TestCheckHitMaterializedView(unittest.TestCase):
+    def setUp(self):
+        self.api = StarrocksSQLApiLib.__new__(StarrocksSQLApiLib)
+        self.api.retry_execute_sql = Mock()
+
+    @patch("lib.sr_sql_lib.time.sleep")
+    def test_default_waits_before_explain(self, sleep):
+        calls = Mock()
+        calls.attach_mock(sleep, "sleep")
+        calls.attach_mock(self.api.retry_execute_sql, "explain")
+        self.api.retry_execute_sql.return_value = {"status": True, "result": [("TABLE: mv1",)]}
+        self.api.check_hit_materialized_view("select 1", "mv1")
+        self.assertEqual([call.sleep(1), call.explain("explain select 1", True)], calls.mock_calls)
+
+    @patch("lib.sr_sql_lib.time.sleep")
+    def test_immediate_hit_still_explains(self, sleep):
+        self.api.retry_execute_sql.return_value = {"status": True, "result": [("UNION TABLE: mv1",)]}
+        self.api.check_hit_materialized_view("select 1", "mv1", "UNION", wait_for_refresh=False)
+        sleep.assert_not_called()
+        self.api.retry_execute_sql.assert_called_once_with("explain select 1", True)
+
+    @patch("lib.sr_sql_lib.time.sleep")
+    def test_immediate_requires_every_marker(self, sleep):
+        for plan, missing in [("TABLE: mv1", "UNION"), ("UNION TABLE: t", "mv1")]:
+            with self.subTest(missing=missing):
+                self.api.retry_execute_sql = Mock(return_value={"status": True, "result": [(plan,)]})
+                with self.assertRaisesRegex(AssertionError, "assert expect %s is not found" % missing):
+                    self.api.check_hit_materialized_view("select 1", "mv1", "UNION", wait_for_refresh=False)
+                sleep.assert_not_called()
+                self.api.retry_execute_sql.assert_called_once_with("explain select 1", True)
+
+    @patch("lib.sr_sql_lib.time.sleep")
+    def test_immediate_rejects_failed_explain_even_with_matching_markers(self, sleep):
+        self.api.retry_execute_sql.return_value = {"status": False, "result": [("UNION TABLE: mv1",)]}
+        with self.assertRaises(AssertionError):
+            self.api.check_hit_materialized_view("select 1", "mv1", "UNION", wait_for_refresh=False)
+        sleep.assert_not_called()
+        self.api.retry_execute_sql.assert_called_once_with("explain select 1", True)
 
 
 class TestMVRewritePolling(unittest.TestCase):

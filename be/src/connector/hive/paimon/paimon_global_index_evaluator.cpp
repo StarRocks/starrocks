@@ -140,17 +140,23 @@ StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> checked_result(
     return std::move(result).value();
 }
 
+} // namespace
+
 // Leaf Visit* calls may return OK + nullptr when paimon-cpp skips pruning (for example,
-// BTree fallback scans above the size cap). Preserve nullptr as "unpruned".
-StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> checked_reader_result(
-        std::string_view operation, paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>>&& result) {
+// BTree fallback scans above the size cap). Scalar pruning preserves nullptr as "unpruned",
+// while exact evaluation (filtered ANN) rejects it before any AND/OR merge so unpruned
+// rows cannot enter the ANN candidate set and displace matching rows.
+StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> PaimonGlobalIndexEvaluator::_checked_reader_result(
+        std::string_view operation, paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>>&& result) const {
     if (!result.ok()) {
         return paimon_error(operation, result.status());
     }
+    if (_require_exact && result.value() == nullptr) {
+        return Status::NotSupported(
+                fmt::format("Paimon Global Index reader skipped pruning during exact {}", operation));
+    }
     return std::move(result).value();
 }
-
-} // namespace
 
 StatusOr<std::string> PaimonGlobalIndexEvaluator::_column_type(const rapidjson::Value& node) const {
     ASSIGN_OR_RETURN(auto column, column_name(node));
@@ -206,22 +212,22 @@ StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> PaimonGlobalIndexEvaluator:
     }
     ASSIGN_OR_RETURN(std::shared_ptr<paimon::GlobalIndexReader> reader, _reader_getter(column));
     if (type == "EQ") {
-        return checked_reader_result("equality evaluation", reader->VisitEqual(literal));
+        return _checked_reader_result("equality evaluation", reader->VisitEqual(literal));
     }
     if (type == "NE") {
-        return checked_reader_result("inequality evaluation", reader->VisitNotEqual(literal));
+        return _checked_reader_result("inequality evaluation", reader->VisitNotEqual(literal));
     }
     if (type == "LT") {
-        return checked_reader_result("less-than evaluation", reader->VisitLessThan(literal));
+        return _checked_reader_result("less-than evaluation", reader->VisitLessThan(literal));
     }
     if (type == "LE") {
-        return checked_reader_result("less-or-equal evaluation", reader->VisitLessOrEqual(literal));
+        return _checked_reader_result("less-or-equal evaluation", reader->VisitLessOrEqual(literal));
     }
     if (type == "GT") {
-        return checked_reader_result("greater-than evaluation", reader->VisitGreaterThan(literal));
+        return _checked_reader_result("greater-than evaluation", reader->VisitGreaterThan(literal));
     }
     if (type == "GE") {
-        return checked_reader_result("greater-or-equal evaluation", reader->VisitGreaterOrEqual(literal));
+        return _checked_reader_result("greater-or-equal evaluation", reader->VisitGreaterOrEqual(literal));
     }
     return invalid_node(fmt::format("unsupported binary predicate '{}'", type));
 }
@@ -278,8 +284,8 @@ StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> PaimonGlobalIndexEvaluator:
     }
     const bool negated = node[kNegated.data()].GetBool();
     ASSIGN_OR_RETURN(std::shared_ptr<paimon::GlobalIndexReader> reader, _reader_getter(column));
-    return checked_reader_result(negated ? "NOT IN evaluation" : "IN evaluation",
-                                 negated ? reader->VisitNotIn(literals) : reader->VisitIn(literals));
+    return _checked_reader_result(negated ? "NOT IN evaluation" : "IN evaluation",
+                                  negated ? reader->VisitNotIn(literals) : reader->VisitIn(literals));
 }
 
 StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> PaimonGlobalIndexEvaluator::_evaluate_is_null(
@@ -292,8 +298,8 @@ StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> PaimonGlobalIndexEvaluator:
     ASSIGN_OR_RETURN(auto field_type, _column_type(node[kChildren.data()][0]));
     ASSIGN_OR_RETURN(std::shared_ptr<paimon::GlobalIndexReader> reader, _reader_getter(column));
     const bool not_null = node[kNegated.data()].GetBool();
-    return checked_reader_result(not_null ? "IS NOT NULL evaluation" : "IS NULL evaluation",
-                                 not_null ? reader->VisitIsNotNull() : reader->VisitIsNull());
+    return _checked_reader_result(not_null ? "IS NOT NULL evaluation" : "IS NULL evaluation",
+                                  not_null ? reader->VisitIsNotNull() : reader->VisitIsNull());
 }
 
 StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> PaimonGlobalIndexEvaluator::_evaluate_call(
@@ -316,7 +322,7 @@ StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> PaimonGlobalIndexEvaluator:
     }
     ASSIGN_OR_RETURN(paimon::Literal prefix, literal_from_json(arguments[1], field_type));
     ASSIGN_OR_RETURN(std::shared_ptr<paimon::GlobalIndexReader> reader, _reader_getter(column));
-    return checked_reader_result("starts_with evaluation", reader->VisitStartsWith(prefix));
+    return _checked_reader_result("starts_with evaluation", reader->VisitStartsWith(prefix));
 }
 
 } // namespace starrocks

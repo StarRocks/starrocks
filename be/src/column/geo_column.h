@@ -70,6 +70,12 @@ public:
     // Borrowed slices are read-only and follow Column lifetime rules: mutation may invalidate them.
     // Inspection returns a pointer-free value without retaining execution state.
     StatusOr<GeoWkbInfo> inspect_wkb(size_t row) const;
+    // A structural check for hot paths that need no GeoWkbInfo. Agrees with inspect_wkb(row).ok(), but an ISO XY POINT
+    // needs no coordinate decoding. The caller keeps row in range.
+    Status validate_wkb(size_t row) const {
+        DCHECK_LT(row, size());
+        return validate_geo_wkb_structure(get_wkb(row));
+    }
 
     bool is_geo() const override { return true; }
     size_t size() const override { return _data->size(); }
@@ -103,6 +109,7 @@ public:
 
     Datum get(size_t row) const override { return Datum(get_wkb(row)); }
     std::string get_name() const override { return "geo"; }
+    // The WKB of the row in lowercase hex, without the CRS or the edge algorithm.
     std::string debug_item(size_t row) const override;
     size_t container_memory_usage() const override;
     size_t reference_memory_usage(size_t from, size_t count) const override { return 0; }

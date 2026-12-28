@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <optional>
 #include <utility>
 
 #include "exec/aggregator.h"
@@ -61,13 +62,22 @@ private:
     // Invoked by push_chunk if current mode is TStreamingPreaggregationMode::FORCE_STREAMING
     Status _push_chunk_by_force_streaming(const ChunkPtr& chunk);
 
-    // Invoked by push_chunk  if current mode is TStreamingPreaggregationMode::FORCE_PREAGGREGATION
+    // Aggregates the whole chunk into the hash table, used by the FORCE_PREAGGREGATION and AUTO modes
     Status _push_chunk_by_force_preaggregation(RuntimeState* state, const ChunkPtr& chunk, const size_t chunk_size);
+
+    // Invoked by push_chunk instead if the FE allows bounding FORCE_PREAGGREGATION: aggregate the whole chunk, then
+    // hand the hash table to the source once AUTO would stop growing it.
+    Status _push_chunk_by_bounded_preaggregation(RuntimeState* state, const ChunkPtr& chunk, const size_t chunk_size);
+    bool _should_hand_off_hash_table() const;
+    void _hand_off_hash_table_if_needed();
+    // Decides once, in prepare_local_state, whether FORCE_PREAGGREGATION is bounded.
+    void _init_bound_force_preaggregation();
 
     // Invoked by push_chunk  if current mode is TStreamingPreaggregationMode::AUTO
     Status _push_chunk_by_auto(RuntimeState* state, const ChunkPtr& chunk, const size_t chunk_size);
 
-    Status _push_chunk_by_selective_preaggregation(const ChunkPtr& chunk, const size_t chunk_size, bool need_build);
+    Status _push_chunk_by_selective_preaggregation(const ChunkPtr& chunk, const size_t chunk_size, bool need_build,
+                                                   std::optional<size_t> precomputed_zero_count = std::nullopt);
 
     // Invoked by push_chunk  if current mode is TStreamingPreaggregationMode::LIMITED
     Status _push_chunk_by_limited_memory(RuntimeState* state, const ChunkPtr& chunk, const size_t chunk_size);
@@ -91,6 +101,10 @@ private:
     LimitedMemAggState _limited_mem_state;
     // Hash table memory usage measured right before the table was last handed to the source.
     int64_t _handed_off_hash_table_memory_usage = 0;
+    // Whether FORCE_PREAGGREGATION hands an over-budget hash table to the source (set by the FE).
+    bool _bound_force_preaggregation = false;
+    // How many times FORCE_PREAGGREGATION handed an over-budget hash table to the source.
+    RuntimeProfile::Counter* _hash_table_hand_off_counter = nullptr;
     // the size of hash table when the last time the topn runtime filter is built
     size_t _hash_table_size = 0;
 

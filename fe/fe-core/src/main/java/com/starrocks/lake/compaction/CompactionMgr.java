@@ -114,6 +114,13 @@ public class CompactionMgr implements MemoryTrackable {
         return compactionScheduler != null && compactionScheduler.getRunningCompactions().containsKey(partition);
     }
 
+    /** The transaction id of the compaction running on the partition, or null when there is none. */
+    @Nullable
+    public Long getRunningCompactionTxnId(PartitionIdentifier partition) {
+        CompactionJob job = compactionScheduler == null ? null : compactionScheduler.getRunningCompactions().get(partition);
+        return job == null ? null : job.getTxnId();
+    }
+
     // Total running tablet-level compaction tasks across all running jobs (one task == one tablet
     // still being compacted), the same unit bounded by Config.lake_compaction_max_tasks. This is
     // finer-grained than getRunningCompactionCount(), which counts jobs (one per partition).

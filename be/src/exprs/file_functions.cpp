@@ -119,10 +119,8 @@ StatusOr<NullColumnPtr> validate_file_fields(const std::array<ColumnPtr, FileCol
 template <bool NullOnInvalid>
 StatusOr<ColumnPtr> to_file_impl(FunctionContext* context, const Columns& columns) {
     constexpr const char* function_name = NullOnInvalid ? "TRY_TO_FILE" : "TO_FILE";
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     const auto& input = columns[0];
-    if (input->only_null()) {
-        return ColumnHelper::create_const_null_column(input->size());
-    }
 
     const Column* input_data = input.get();
     if (input_data->is_constant()) {
@@ -190,10 +188,8 @@ StatusOr<ColumnPtr> to_file_impl(FunctionContext* context, const Columns& column
 // Project the field through the FILE's outer NULLs.
 template <FileColumn::FileField Field>
 StatusOr<ColumnPtr> get_file_field(const Columns& columns) {
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     const auto& input = columns[0];
-    if (input->only_null()) {
-        return ColumnHelper::create_const_null_column(input->size());
-    }
     const auto physical = FunctionHelper::get_data_column_of_const(input);
     const auto* data = ColumnHelper::get_data_column(physical);
     if (!data->is_file()) {

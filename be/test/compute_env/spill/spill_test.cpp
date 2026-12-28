@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <future>
 #include <iterator>
@@ -619,10 +621,12 @@ TEST_F(SpillTest, order_by_process) {
 
     // create spiller
     SpilledOptions spill_options(&ctx->sort_exprs, &ctx->sort_descs);
-    // 4 buffer chunk
     spill_options.mem_table_pool_size = 2;
-    // file size: 1M
-    spill_options.spill_mem_table_bytes_size = 1 * 1024 * 1024;
+    const char* stress = std::getenv("STARROCKS_ORDERED_SPILL_STRESS");
+    const bool full = stress != nullptr && std::strcmp(stress, "1") == 0;
+    // Each chunk has 4096 INT/SMALLINT rows (24 KiB). At 128 KiB, 192 chunks produce at least
+    // 32 runs before compaction, enough to cross the 16-group threshold repeatedly.
+    spill_options.spill_mem_table_bytes_size = full ? 1024 * 1024 : 128 * 1024;
     // spill format type
     spill_options.spill_type = spill::SpillFormaterType::SPILL_BY_COLUMN;
     // enable compaction for spill
@@ -639,7 +643,7 @@ TEST_F(SpillTest, order_by_process) {
         SpillerCaller<spill::RawSpillerWriter*, spill::SpillerReader*> caller(spiller.get());
         ASSERT_OK(spiller->prepare(&dummy_rt_st));
 
-        size_t test_loop = 1024;
+        const size_t test_loop = full ? 1024 : 192;
         std::vector<ChunkPtr> holder;
         size_t contain_rows = 0;
         {

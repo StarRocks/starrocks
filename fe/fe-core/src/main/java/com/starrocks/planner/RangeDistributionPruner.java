@@ -17,6 +17,7 @@ package com.starrocks.planner;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.StringVariant;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletRange;
 import com.starrocks.catalog.Tuple;
@@ -25,8 +26,10 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Range;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
+import com.starrocks.sql.ast.expression.VarBinaryLiteral;
 import com.starrocks.type.Type;
 
+import java.time.DateTimeException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -43,7 +46,8 @@ public class RangeDistributionPruner implements DistributionPruner {
     private final List<Long> allTabletIds;
     // true when a captured tablet range's arity doesn't match rangeDistributionColumns; a concurrent
     // metadata-only flip can transiently mix old-arity and new-arity tablet ranges, so we fall back to
-    // scanning every tablet instead of asserting or silently dropping tablets
+    // scanning every tablet instead of asserting or silently dropping tablets. Also true when the ranges
+    // are not an ordered chain of non-empty, non-overlapping ranges.
     private final boolean degradeToFullScan;
     // range distribution columns
     private final List<Column> rangeDistributionColumns;
@@ -84,15 +88,39 @@ public class RangeDistributionPruner implements DistributionPruner {
             }
         }
 
-        this.allTabletIds = ids;
-        this.degradeToFullScan = degrade;
         TreeMap<Range<Tuple>, Long> tree = new TreeMap<>();
         if (!degrade) {
             for (int i = 0; i < ids.size(); i++) {
                 tree.put(ranges.get(i), ids.get(i));
             }
+            // Ranges stored by older releases can be reversed or overlap when a lossy split cut changed their order.
+            // Such a layout cannot be searched, so read every tablet.
+            if (tree.size() != ids.size() || !isOrderedChain(tree.keySet())) {
+                degrade = true;
+                tree.clear();
+            }
         }
+        this.allTabletIds = ids;
+        this.degradeToFullScan = degrade;
         this.tabletInOrder = tree;
+    }
+
+    // Whether every range is non-empty and lies wholly below the next one.
+    private static boolean isOrderedChain(Collection<Range<Tuple>> rangesInOrder) {
+        Range<Tuple> prev = null;
+        for (Range<Tuple> range : rangesInOrder) {
+            if (!range.isMinimum() && !range.isMaximum()) {
+                int cmp = range.getLowerBound().compareTo(range.getUpperBound());
+                if (cmp > 0 || (cmp == 0 && !(range.isLowerBoundIncluded() && range.isUpperBoundIncluded()))) {
+                    return false;
+                }
+            }
+            if (prev != null && !prev.isLessThan(range)) {
+                return false;
+            }
+            prev = range;
+        }
+        return true;
     }
 
     @Override
@@ -113,10 +141,27 @@ public class RangeDistributionPruner implements DistributionPruner {
         List<List<Boolean>> upperValuesInclusiveList = new ArrayList<>();
 
         int complex = 1;
-        for (Column column : rangeDistributionColumns) {
+        // Tables whose sort key mixes VARBINARY with CHAR/VARCHAR keep the pruning they had before VARBINARY filters
+        // existed: CHAR/VARCHAR comparison treats a value and the same value followed by NUL bytes as equal, so such
+        // a column is not combined with a VARBINARY value filter in one prefix.
+        boolean prefixHasStringKey = false;
+        boolean prefixHasVarBinaryValue = false;
+        for (int columnIdx = 0; columnIdx < rangeDistributionColumns.size(); columnIdx++) {
+            Column column = rangeDistributionColumns.get(columnIdx);
             PartitionColumnFilter filter = distributionColumnFilters.get(column.getName());
             // No filter / function call on this column => prune range by the prefix keys
             if (filter == null || filter.isFromFunctionCall()) {
+                break;
+            }
+            boolean stringKey = column.getType().isStringType();
+            boolean varBinaryValue = column.getType().isBinaryType() && filter.hasVarBinaryLiteral();
+            if ((stringKey && prefixHasVarBinaryValue) || (varBinaryValue && prefixHasStringKey)) {
+                break;
+            }
+            // Older releases decoded a split boundary chosen by the BE as UTF-8 text and replaced invalid bytes with
+            // U+FFFD, so such a stored bound differs from the BE's and rows between the two can sit in either tablet.
+            // The two cuts agree on the earlier columns, so prune on those only. A genuine U+FFFD only costs pruning.
+            if ((stringKey || column.getType().isBinaryType()) && hasReplacementCharacterBound(columnIdx)) {
                 break;
             }
 
@@ -125,35 +170,41 @@ public class RangeDistributionPruner implements DistributionPruner {
             List<Boolean> lowerValuesInclusive = new ArrayList<>();
             List<Boolean> upperValuesInclusive = new ArrayList<>();
 
-            // 1. IN predicate literals (point queries)
-            List<LiteralExpr> inPredicateLiterals = filter.getInPredicateLiterals();
-            if (inPredicateLiterals != null && !inPredicateLiterals.isEmpty()) {
-                for (LiteralExpr expr : inPredicateLiterals) {
-                    // A NULL entry in an IN list never matches any row (SQL three-valued logic), so
-                    // it selects no tablets -- skip it. This also avoids parsing the literal "NULL"
-                    // as the column type.
-                    if (expr instanceof NullLiteral) {
-                        continue;
-                    }
-                    Variant v = Variant.of(column.getType(), expr.getStringValue());
-                    lowerValues.add(v);
-                    upperValues.add(v);
-                    lowerValuesInclusive.add(true);
-                    upperValuesInclusive.add(true);
-                }
-            }
-
-            // 2. Range bounds (>, >=, <, <=, BETWEEN, =)
             Variant colMin = null;
             Variant colMax = null;
-            LiteralExpr lowerBound = filter.getLowerBound();
-            if (lowerBound != null) {
-                colMin = toVariant(column.getType(), lowerBound);
-            }
+            try {
+                // 1. IN predicate literals (point queries)
+                List<LiteralExpr> inPredicateLiterals = filter.getInPredicateLiterals();
+                if (inPredicateLiterals != null && !inPredicateLiterals.isEmpty()) {
+                    for (LiteralExpr expr : inPredicateLiterals) {
+                        // A NULL entry in an IN list never matches any row (SQL three-valued logic), so
+                        // it selects no tablets -- skip it. This also avoids parsing the literal "NULL"
+                        // as the column type.
+                        if (expr instanceof NullLiteral) {
+                            continue;
+                        }
+                        Variant v = toVariant(column.getType(), expr);
+                        lowerValues.add(v);
+                        upperValues.add(v);
+                        lowerValuesInclusive.add(true);
+                        upperValuesInclusive.add(true);
+                    }
+                }
 
-            LiteralExpr upperBound = filter.getUpperBound();
-            if (upperBound != null) {
-                colMax = toVariant(column.getType(), upperBound);
+                // 2. Range bounds (>, >=, <, <=, BETWEEN, =)
+                LiteralExpr lowerBound = filter.getLowerBound();
+                if (lowerBound != null) {
+                    colMin = toVariant(column.getType(), lowerBound);
+                }
+
+                LiteralExpr upperBound = filter.getUpperBound();
+                if (upperBound != null) {
+                    colMax = toVariant(column.getType(), upperBound);
+                }
+            } catch (IllegalArgumentException | DateTimeException e) {
+                // A value the column type cannot hold or parse, such as 257 in CAST(tinyint_col AS INT) IN (1, 257),
+                // cannot be compared with the stored bounds, so prune on the earlier columns only.
+                break;
             }
 
             // 3. Fill unbounded sides with type-wide min/max
@@ -183,6 +234,8 @@ public class RangeDistributionPruner implements DistributionPruner {
             upperValuesList.add(upperValues);
             lowerValuesInclusiveList.add(lowerValuesInclusive);
             upperValuesInclusiveList.add(upperValuesInclusive);
+            prefixHasStringKey |= stringKey;
+            prefixHasVarBinaryValue |= varBinaryValue;
         }
 
         // fast path: no range pruning is needed
@@ -285,13 +338,35 @@ public class RangeDistributionPruner implements DistributionPruner {
         return resultSet;
     }
 
+    private boolean hasReplacementCharacterBound(int columnIdx) {
+        for (Range<Tuple> range : tabletInOrder.keySet()) {
+            if ((!range.isMinimum() && hasReplacementCharacter(range.getLowerBound(), columnIdx))
+                    || (!range.isMaximum() && hasReplacementCharacter(range.getUpperBound(), columnIdx))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasReplacementCharacter(Tuple bound, int columnIdx) {
+        List<Variant> values = bound.getValues();
+        return columnIdx < values.size() && values.get(columnIdx) instanceof StringVariant value
+                && value.containsReplacementCharacter();
+    }
+
     // Convert a range-bound literal to a Variant. An IS NULL predicate reaches the pruner as a
     // NullLiteral bound whose getStringValue() is the string "NULL". A NULL sort-key value is encoded
     // as NullVariant, which sorts as the smallest real value (matching the BE null-first key
     // encoding), so a NULL bound must compare as NullVariant -- passing "NULL" to Variant.of() would
-    // parse it as the column type and throw for numeric/date types.
+    // parse it as the column type and throw for numeric/date types. A VARBINARY literal carries its
+    // value as bytes; its string form is hex text, so build the Variant from the bytes.
     private static Variant toVariant(Type type, LiteralExpr literal) {
-        return literal instanceof NullLiteral ? Variant.nullVariant(type)
-                : Variant.of(type, literal.getStringValue());
+        if (literal instanceof NullLiteral) {
+            return Variant.nullVariant(type);
+        }
+        if (literal instanceof VarBinaryLiteral) {
+            return Variant.of(type, ((VarBinaryLiteral) literal).getValue());
+        }
+        return Variant.of(type, literal.getStringValue());
     }
 }

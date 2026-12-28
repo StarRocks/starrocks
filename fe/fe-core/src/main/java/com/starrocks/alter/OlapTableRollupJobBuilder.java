@@ -52,10 +52,11 @@ public class OlapTableRollupJobBuilder extends AlterJobV2Builder {
         // initially, index id and index meta id are the same
         long rollupIndexId = rollupIndexMetaId;
 
-        AlterJobV2 mvJob = new RollupJobV2(jobId, dbId, olapTable.getId(), olapTable.getName(), timeoutMs,
+        RollupJobV2 mvJob = new RollupJobV2(jobId, dbId, olapTable.getId(), olapTable.getName(), timeoutMs,
                 baseIndexMetaId, rollupIndexMetaId, baseIndexName, rollupIndexName, mvSchemaVersion,
                 rollupColumns, whereClause, baseSchemaHash, mvSchemaHash,
                 rollupKeysType, rollupShortKeyColumnCount, origStmt, viewDefineSql, isColocateMVIndex);
+        mvJob.setSyncMvRecord(syncMvRecord);
 
         GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
         List<Tablet> addedTablets = Lists.newArrayList();

@@ -25,7 +25,7 @@ import java.util.List;
  * keeps or drops whole files, i.e. references only identity partition columns. The source column of a partition
  * transform, or a column partitioned by a transform under an older spec, varies inside a file.
  */
-public class IcebergMinMaxOptPredicatePlanTest extends ConnectorPlanTestBase {
+public class IcebergMinMaxOptPredicatePlanTest extends IcebergOnlyPlanTestBase {
 
     private boolean usesMinMaxOpt(String sql) throws Exception {
         ExecPlan plan = getExecPlan(sql);

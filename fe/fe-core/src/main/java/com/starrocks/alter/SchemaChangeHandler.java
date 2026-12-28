@@ -5168,7 +5168,8 @@ public class SchemaChangeHandler extends AlterHandler {
                         indexSchema);
             }
             olapTable.setIndexes(indexes);
-            olapTable.rebuildFullSchema();
+            // The new MV schemas carry no define expressions on a follower replaying the change.
+            olapTable.resolveSyncMvDefinitions();
 
             // A schema change does not bump the partition visible version, which is what a global
             // dict's validity is checked against, so the collected dicts stay "valid" while the new

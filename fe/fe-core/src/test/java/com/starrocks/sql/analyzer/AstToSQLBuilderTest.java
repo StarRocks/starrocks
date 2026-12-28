@@ -16,6 +16,7 @@
 package com.starrocks.sql.analyzer;
 
 import com.starrocks.qe.SqlModeHelper;
+import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.OrderByElement;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 public class AstToSQLBuilderTest {
@@ -558,5 +560,21 @@ public class AstToSQLBuilderTest {
 
         String chain = deparseAnalyzed("select t0.v1 from t0 join t1 on t0.v1 = t1.v4 join t2 on t1.v4 = t2.v7");
         Assertions.assertFalse(chain.contains("JOIN ("), chain);
+    }
+
+    @Test
+    public void testInsertPropertiesRoundTrip() {
+        // The SQL a pipe task runs is parsed again, so INSERT PROPERTIES must come back unchanged,
+        // including backslashes and quotes; SQL rebuilt for logs leaves them out.
+        String sql = "insert into t0 properties('merge_condition' = 'c\\\\d\\\\', 'note' = 'it''s \\\"x\\\"') " +
+                "select v1 from t0";
+        InsertStmt insert = (InsertStmt) SqlParser.parseSingleStatement(sql, SqlModeHelper.MODE_DEFAULT);
+        Map<String, String> expected = Map.of("merge_condition", "c\\d\\", "note", "it's \"x\"");
+        Assertions.assertEquals(expected, insert.getProperties());
+
+        String generated = AstToSQLBuilder.toSQLWithCredential(insert);
+        InsertStmt reparsed = (InsertStmt) SqlParser.parseSingleStatement(generated, SqlModeHelper.MODE_DEFAULT);
+        Assertions.assertEquals(expected, reparsed.getProperties(), generated);
+        Assertions.assertFalse(AstToSQLBuilder.toSQL(insert).contains("merge_condition"));
     }
 }

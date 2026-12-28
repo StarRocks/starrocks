@@ -288,8 +288,8 @@ public final class ExprCastFunction {
         } else if (TypeManager.isImplicitlyCastable(literal.getType(), targetType, true)) {
             return new CastExpr(targetType, literal);
         }
-        Preconditions.checkState(false);
-        return literal;
+        throw new AnalysisException(String.format("Cannot cast '%s' from %s to %s",
+                literal.getStringValue(), literal.getType(), targetType));
     }
 
     private static Expr castFloatLiteral(FloatLiteral literal, Type targetType) throws AnalysisException {

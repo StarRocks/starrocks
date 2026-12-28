@@ -14,12 +14,20 @@
 
 package com.starrocks.connector;
 
+import com.starrocks.common.Config;
 import org.apache.iceberg.util.PropertyUtil;
 
 import java.util.Map;
 
 public class ConnectorProperties {
+    /**
+     * Deprecated: the scans of every catalog take their statistics from the external table metadata. The property is
+     * still accepted, so existing catalog definitions keep working, but its value is ignored.
+     */
     public static final String ENABLE_GET_STATS_FROM_EXTERNAL_METADATA = "enable_get_stats_from_external_metadata";
+    public static final String ENABLE_HMS_PARTITION_FILTER_PUSHDOWN = "enable_hms_partition_filter_pushdown";
+    public static final String HMS_PARTITION_FILTER_PUSHDOWN_MAX_PARTITIONS =
+            "hms_partition_filter_pushdown_max_partitions";
 
     private final ConnectorType connectorType;
     private final Map<String, String> properties;
@@ -31,10 +39,17 @@ public class ConnectorProperties {
 
     public ConnectorProperties(ConnectorType connectorType, Map<String, String> properties) {
         this.connectorType = connectorType;
-        this.properties = properties;
+        this.properties = properties == null ? Map.of() : properties;
     }
 
-    public boolean enableGetTableStatsFromExternalMetadata() {
-        return PropertyUtil.propertyAsBoolean(properties, ConnectorProperties.ENABLE_GET_STATS_FROM_EXTERNAL_METADATA, true);
+    public boolean enableHmsPartitionFilterPushdown() {
+        return PropertyUtil.propertyAsBoolean(
+                properties, ENABLE_HMS_PARTITION_FILTER_PUSHDOWN, Config.enable_hms_partition_filter_pushdown);
+    }
+
+    public int getHmsPartitionFilterPushdownMaxPartitions() {
+        return PropertyUtil.propertyAsInt(
+                properties, HMS_PARTITION_FILTER_PUSHDOWN_MAX_PARTITIONS,
+                Config.hms_partition_filter_pushdown_max_partitions);
     }
 }

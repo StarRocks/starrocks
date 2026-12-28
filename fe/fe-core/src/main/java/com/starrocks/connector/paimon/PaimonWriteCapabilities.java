@@ -52,9 +52,10 @@ public final class PaimonWriteCapabilities {
 
     /**
      * Validate row-level DELETE restrictions that do not apply to metadata-only truncation.
-     * Row-level DELETE round-trips matched rows through StarRocks DATETIME (microsecond, no zone offset),
-     * so primary keys or sequence.field columns using TIMESTAMP(p > 6) or TIMESTAMP_LTZ would produce
-     * lossy tombstones.
+     * Row-level DELETE appends level-0 {@code -D} tombstones in {@code write-only} mode (invisible to
+     * deletion-vector readers until external compaction) and round-trips matched rows through StarRocks
+     * DATETIME (microsecond, no zone offset), so primary keys or sequence.field columns using
+     * TIMESTAMP(p > 6) or TIMESTAMP_LTZ would produce lossy tombstones.
      */
     public static void validateRowLevelDelete(Table nativeTable) {
         validateWrite(nativeTable);
@@ -62,6 +63,11 @@ public final class PaimonWriteCapabilities {
         TableSchema schema = table.schema();
         if (schema.primaryKeys().isEmpty()) {
             throw new StarRocksConnectorException("Paimon DELETE requires a primary-key table");
+        }
+        CoreOptions options = new CoreOptions(table.options());
+        if (options.deletionVectorsEnabled()) {
+            throw new StarRocksConnectorException(
+                    "Paimon row-level DELETE is not supported when table option 'deletion-vectors.enabled' is true");
         }
         Map<String, org.apache.paimon.types.DataField> fields = schema.nameToFieldMap();
         for (String pk : schema.primaryKeys()) {
@@ -71,7 +77,7 @@ public final class PaimonWriteCapabilities {
             }
             validateLosslessTimestampType("DELETE", "primary key", pk, field.type());
         }
-        List<String> sequenceFields = new CoreOptions(table.options()).sequenceField();
+        List<String> sequenceFields = options.sequenceField();
         for (String seqField : sequenceFields) {
             org.apache.paimon.types.DataField field = fields.get(seqField);
             if (field == null) {

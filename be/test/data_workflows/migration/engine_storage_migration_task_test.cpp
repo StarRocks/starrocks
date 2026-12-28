@@ -20,6 +20,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <ctime>
+#include <limits>
+#include <map>
+#include <optional>
 #include <utility>
 
 #include "base/path/file_util.h"
@@ -28,6 +34,8 @@
 #include "base/time/timezone_utils.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
+#include "column/geo_column.h"
+#include "column/nullable_column.h"
 #include "common/config_exec_env_fwd.h"
 #include "common/config_exec_fwd.h"
 #include "common/config_lake_fwd.h"
@@ -47,6 +55,7 @@
 #include "exec/pipeline/query_context.h"
 #include "exec_primitive/pipeline/primitives/pipeline_metrics.h"
 #include "fs/fs_util.h"
+#include "gutil/endian.h"
 #include "platform/key_cache.h"
 #include "platform/platform_env.h"
 #include "platform/store_path.h"
@@ -62,14 +71,18 @@
 #include "storage/lake/metacache.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/options.h"
+#include "storage/protobuf_file.h"
 #include "storage/rowset/rowset_factory.h"
+#include "storage/rowset/rowset_options.h"
 #include "storage/rowset/rowset_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/snapshot_manager.h"
 #include "storage/storage_engine.h"
 #include "storage/storage_env.h"
 #include "storage/tablet_meta_manager.h"
 #include "storage/update_manager.h"
 #include "testutil/exprs_test_helper.h"
+#include "types/geo_wkb.h"
 #include "types/time_types.h"
 
 namespace starrocks {
@@ -440,6 +453,298 @@ private:
     RuntimeState _runtime_state;
     ObjectPool _pool;
 };
+
+namespace {
+
+constexpr int64_t kFirstGeoVersion = 2;
+constexpr int64_t kLastGeoVersion = 3;
+constexpr int32_t kGeoSchemaHash = 6789;
+constexpr int64_t kGeoSchemaId = 67890;
+constexpr size_t kFirstGeoColumn = 2;
+constexpr int kRowsPerGeoRowset = 2;
+constexpr size_t kNumGeoColumns = 4;
+
+const std::array<GeoTypeDescriptor, kNumGeoColumns> kGeoDescriptors{{
+        {GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84", 4326},
+        {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857},
+        {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857},
+        {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "LOCAL:CITY", std::nullopt},
+}};
+
+using GeoRows = std::array<std::array<std::optional<std::string>, kNumGeoColumns>, 4>;
+using VersionRowsets = std::map<Version, std::string>;
+
+GeoRows geo_rows() {
+    GeoRows rows;
+    for (size_t key = 0; key < rows.size(); ++key) {
+        for (size_t col = 0; col < kNumGeoColumns; ++col) {
+            if (col == key) {
+                continue;
+            }
+            const bool empty = col == (key + 1) % kNumGeoColumns;
+            const bool little_endian = (key + col) % 2 == 0;
+            const double x = empty ? std::numeric_limits<double>::quiet_NaN() : 8.0 * key + col;
+            const double y = empty ? x : x + 0.5;
+            std::array<uint8_t, kWkbXyPointSize> bytes;
+            bytes.front() = little_endian ? 1 : 0;
+            const auto store32 = little_endian ? LittleEndian::Store32 : BigEndian::Store32;
+            const auto store64 = little_endian ? LittleEndian::Store64 : BigEndian::Store64;
+            store32(bytes.data() + kWkbTypeOffset, wkb_type_code(WkbGeometryType::POINT));
+            store64(bytes.data() + kWkbHeaderSize, std::bit_cast<uint64_t>(x));
+            store64(bytes.data() + kWkbHeaderSize + sizeof(double), std::bit_cast<uint64_t>(y));
+            rows[key][col].emplace(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        }
+    }
+    return rows;
+}
+
+void create_geo_tablet(int64_t tablet_id, const GeoRows& rows, TabletSharedPtr* tablet,
+                       VersionRowsets* source_rowsets) {
+    auto* engine = StorageEngine::instance();
+    TCreateTabletReq request;
+    request.tablet_id = tablet_id;
+    request.__set_version(1);
+    request.tablet_schema.schema_hash = kGeoSchemaHash;
+    request.tablet_schema.__set_id(kGeoSchemaId);
+    request.tablet_schema.keys_type = TKeysType::DUP_KEYS;
+    request.tablet_schema.short_key_column_count = 1;
+    request.tablet_schema.storage_type = TStorageType::COLUMN;
+
+    for (const char* name : {"k", "v"}) {
+        TColumn& column = request.tablet_schema.columns.emplace_back();
+        column.column_name = name;
+        column.__set_is_key(request.tablet_schema.columns.size() == 1);
+        column.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
+    }
+    for (size_t col = 0; col < kGeoDescriptors.size(); ++col) {
+        TColumn& column = request.tablet_schema.columns.emplace_back();
+        column.column_name = fmt::format("geo{}", col);
+        column.__set_is_allow_null(true);
+        auto type = ExprsTestHelper::create_scalar_type_desc(col == 0 ? TPrimitiveType::GEOGRAPHY
+                                                                      : TPrimitiveType::GEOMETRY);
+        type.types.front().scalar_type.__set_geo(kGeoDescriptors[col].to_thrift());
+        column.__set_type_desc(type);
+    }
+
+    ASSERT_OK(engine->create_tablet(request));
+    *tablet = engine->tablet_manager()->get_tablet(tablet_id);
+    ASSERT_NE(nullptr, *tablet);
+    const auto schema = ChunkHelper::convert_schema((*tablet)->tablet_schema());
+    for (int64_t version = kFirstGeoVersion; version <= kLastGeoVersion; ++version) {
+        RowsetWriterContext context;
+        context.rowset_id = engine->next_rowset_id();
+        context.tablet_id = tablet_id;
+        context.tablet_schema_hash = kGeoSchemaHash;
+        context.rowset_path_prefix = (*tablet)->schema_hash_path();
+        context.rowset_state = VISIBLE;
+        context.tablet_schema = (*tablet)->tablet_schema();
+        context.version = {version, version};
+        context.segments_overlap = NONOVERLAPPING;
+        std::unique_ptr<RowsetWriter> writer;
+        ASSERT_OK(RowsetFactory::create_rowset_writer(context, &writer));
+        for (int i = 0; i < kRowsPerGeoRowset; ++i) {
+            const int key = (version - kFirstGeoVersion) * kRowsPerGeoRowset + i;
+            auto chunk = ChunkFactory::new_chunk(schema, 1);
+            chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(key));
+            chunk->get_column_raw_ptr_by_index(1)->append_datum(Datum(100 + key));
+            for (size_t col = 0; col < kNumGeoColumns; ++col) {
+                const auto& value = rows[key][col];
+                chunk->get_column_raw_ptr_by_index(kFirstGeoColumn + col)
+                        ->append_datum(value ? Datum(Slice(*value)) : Datum());
+            }
+            ASSERT_OK(writer->flush_chunk(*chunk));
+        }
+        auto rowset = writer->build();
+        ASSERT_OK(rowset.status());
+        ASSERT_EQ(kRowsPerGeoRowset, rowset.value()->num_rows());
+        ASSERT_EQ(kRowsPerGeoRowset, rowset.value()->num_segments());
+        ASSERT_OK((*tablet)->add_inc_rowset(rowset.value(), version));
+    }
+    std::vector<RowsetSharedPtr> rowsets;
+    ASSERT_OK((*tablet)->capture_consistent_rowsets({0, kLastGeoVersion}, &rowsets));
+    ASSERT_EQ(3, rowsets.size());
+    for (const auto& rowset : rowsets) {
+        source_rowsets->emplace(rowset->version(), rowset->rowset_id().to_string());
+    }
+}
+
+void check_geo_schema(const TabletSchemaPB& schema) {
+    EXPECT_EQ(kGeoSchemaId, schema.id());
+    EXPECT_EQ(DUP_KEYS, schema.keys_type());
+    ASSERT_EQ(kFirstGeoColumn + kNumGeoColumns, schema.column_size());
+    for (int col = 0; col < schema.column_size(); ++col) {
+        const auto& column = schema.column(col);
+        EXPECT_EQ(col, column.unique_id());
+        EXPECT_EQ(col >= kFirstGeoColumn, column.is_nullable());
+    }
+    for (size_t col = 0; col < kNumGeoColumns; ++col) {
+        const auto& column = schema.column(kFirstGeoColumn + col);
+        EXPECT_EQ(col == 0 ? "GEOGRAPHY" : "GEOMETRY", column.type());
+        ASSERT_TRUE(column.has_geo());
+        EXPECT_EQ(kGeoDescriptors[col], GeoTypeDescriptor::from_protobuf(column.geo()));
+    }
+}
+
+void check_geo_rowsets(const TabletMetaPB& metadata, const google::protobuf::RepeatedPtrField<RowsetMetaPB>& rowsets,
+                       VersionRowsets source_rowsets, const std::string& path, const GeoRows& expected) {
+    ASSERT_NO_FATAL_FAILURE(check_geo_schema(metadata.schema()));
+    const auto tablet_schema = TabletSchema::create(metadata.schema());
+    const auto schema = ChunkHelper::convert_schema(tablet_schema);
+    ASSERT_EQ(source_rowsets.size(), rowsets.size());
+    for (const auto& pb : rowsets) {
+        const Version version{pb.start_version(), pb.end_version()};
+        SCOPED_TRACE(version);
+        const auto source = source_rowsets.find(version);
+        ASSERT_NE(source_rowsets.end(), source);
+        EXPECT_EQ(metadata.tablet_id(), pb.tablet_id());
+        EXPECT_EQ(metadata.schema_hash(), pb.tablet_schema_hash());
+        EXPECT_NE(source->second, pb.rowset_id());
+        source_rowsets.erase(source);
+        ASSERT_TRUE(pb.has_tablet_schema());
+        ASSERT_NO_FATAL_FAILURE(check_geo_schema(pb.tablet_schema()));
+
+        const bool initial = version.first == 0;
+        ASSERT_EQ(initial ? 0 : kRowsPerGeoRowset, pb.num_segments());
+        ASSERT_EQ(initial ? 0 : kRowsPerGeoRowset, pb.num_rows());
+        auto rowset_meta = std::make_shared<RowsetMeta>(pb);
+        for (int segment = 0; segment < pb.num_segments(); ++segment) {
+            EXPECT_TRUE(fs::path_exist(Rowset::segment_file_path(path, rowset_meta->rowset_id(), segment)));
+        }
+        RowsetSharedPtr rowset;
+        ASSERT_OK(RowsetFactory::create_rowset(tablet_schema, path, rowset_meta, &rowset, nullptr));
+        RowsetReadOptions options;
+        OlapReaderStatistics stats;
+        options.stats = &stats;
+        options.tablet_schema = tablet_schema;
+        auto read = rowset->new_iterator(schema, options);
+        ASSERT_OK(read.status());
+        auto iter = std::move(read).value();
+        DeferOp close([&] { iter->close(); });
+        auto chunk = ChunkFactory::new_chunk(schema, kRowsPerGeoRowset);
+        std::array<bool, kRowsPerGeoRowset> seen{};
+        while (true) {
+            auto status = iter->get_next(chunk.get());
+            if (status.is_end_of_file()) {
+                break;
+            }
+            ASSERT_OK(status);
+            ASSERT_FALSE(initial);
+            for (size_t row = 0; row < chunk->num_rows(); ++row) {
+                const auto key = chunk->get_column_by_index(0)->get(row).get_int32();
+                const int first_key = (version.first - kFirstGeoVersion) * kRowsPerGeoRowset;
+                ASSERT_GE(key, first_key);
+                ASSERT_LT(key, first_key + kRowsPerGeoRowset);
+                ASSERT_FALSE(seen[key - first_key]);
+                seen[key - first_key] = true;
+                EXPECT_EQ(100 + key, chunk->get_column_by_index(1)->get(row).get_int32());
+                for (size_t col = 0; col < kNumGeoColumns; ++col) {
+                    const auto* value = chunk->get_column_by_index(kFirstGeoColumn + col).get();
+                    ASSERT_TRUE(value->is_nullable());
+                    const auto* nullable = down_cast<const NullableColumn*>(value);
+                    const auto* geo = down_cast<const GeoColumn*>(nullable->data_column().get());
+                    EXPECT_EQ(kGeoDescriptors[col], geo->descriptor().type);
+                    const auto& payload = expected[key][col];
+                    ASSERT_EQ(!payload.has_value(), nullable->is_null(row));
+                    if (payload) {
+                        EXPECT_EQ(Slice(*payload), geo->get_wkb(row));
+                    }
+                }
+            }
+            chunk->reset();
+        }
+        EXPECT_EQ(initial ? 0 : kRowsPerGeoRowset, std::count(seen.begin(), seen.end(), true));
+    }
+    EXPECT_TRUE(source_rowsets.empty());
+}
+
+void check_geo_snapshot(int64_t tablet_id, bool incremental) {
+    auto rows = geo_rows();
+    VersionRowsets source_rowsets;
+    TabletSharedPtr tablet;
+    ASSERT_NO_FATAL_FAILURE(create_geo_tablet(tablet_id, rows, &tablet, &source_rowsets));
+    auto* snapshots = SnapshotManager::instance();
+    constexpr int64_t timeout_seconds = 60;
+    auto snapshot = incremental ? snapshots->snapshot_incremental(tablet, {kLastGeoVersion}, timeout_seconds)
+                                : snapshots->snapshot_full(tablet, kLastGeoVersion, timeout_seconds);
+    ASSERT_OK(snapshot.status());
+    DeferOp release([&] { EXPECT_OK(snapshots->release_snapshot(snapshot.value())); });
+    const auto path = snapshots->get_schema_hash_full_path(tablet, snapshot.value());
+    const auto staged = snapshot.value() + "/download";
+    ASSERT_OK(fs::create_directories(staged));
+    const auto header = TabletMeta::construct_header_file_path(staged, tablet_id);
+    TabletMetaPB pb;
+    ASSERT_OK(ProtobufFileWithHeader(TabletMeta::construct_header_file_path(path, tablet_id)).load(&pb));
+    ASSERT_EQ(incremental ? 0 : 3, pb.rs_metas_size());
+    ASSERT_EQ(incremental ? 1 : 0, pb.inc_rs_metas_size());
+
+    std::vector<std::string> files;
+    ASSERT_OK(FileSystem::Default()->get_children(path, &files));
+    for (const auto& file : files) {
+        ASSERT_OK(fs::copy_file(path + "/" + file, staged + "/" + file).status());
+    }
+    ASSERT_OK(snapshots->convert_rowset_ids(staged, tablet_id, kGeoSchemaHash));
+    ASSERT_OK(ProtobufFileWithHeader(header).load(&pb));
+    EXPECT_EQ(tablet_id, pb.tablet_id());
+    EXPECT_EQ(kGeoSchemaHash, pb.schema_hash());
+    ASSERT_EQ(incremental ? 0 : 3, pb.rs_metas_size());
+    ASSERT_EQ(incremental ? 1 : 0, pb.inc_rs_metas_size());
+    if (incremental) {
+        const Version version{kLastGeoVersion, kLastGeoVersion};
+        source_rowsets = {{version, source_rowsets.at(version)}};
+    }
+    check_geo_rowsets(pb, incremental ? pb.inc_rs_metas() : pb.rs_metas(), std::move(source_rowsets), staged, rows);
+}
+
+} // namespace
+
+TEST_F(EngineStorageMigrationTaskTest, native_geo_data_dir_migration) {
+    constexpr int64_t tablet_id = 56401;
+    auto rows = geo_rows();
+    VersionRowsets source_rowsets;
+    TabletSharedPtr tablet;
+    ASSERT_NO_FATAL_FAILURE(create_geo_tablet(tablet_id, rows, &tablet, &source_rowsets));
+
+    auto* engine = StorageEngine::instance();
+    const auto stores = engine->get_stores();
+    auto* source = tablet->data_dir();
+    auto* destination = stores[0] == source ? stores[1] : stores[0];
+    const auto source_path = tablet->schema_hash_path();
+    const auto source_uid = tablet->tablet_uid();
+    // At equal versions, TabletManager admits the copy only if its newest rowset is newer.
+    tablet->rowset_with_max_version()->rowset_meta()->set_creation_time(std::time(nullptr) - 1);
+    tablet.reset();
+
+    EngineStorageMigrationTask migration(tablet_id, kGeoSchemaHash, destination, false);
+    ASSERT_OK(migration.execute());
+    ASSERT_GT(migration.get_copy_size(), 0);
+    auto migrated = engine->tablet_manager()->get_tablet(tablet_id);
+    ASSERT_NE(nullptr, migrated);
+    ASSERT_EQ(destination, migrated->data_dir());
+    EXPECT_NE(source_path, migrated->schema_hash_path());
+    EXPECT_NE(source_uid, migrated->tablet_uid());
+
+    // Read the stored protobuf before schema interning can reuse the source schema.
+    TabletMetaPB pb;
+    ASSERT_OK(TabletMetaManager::walk(destination->get_meta(), [&](long id, long hash, std::string_view data) {
+        if (id != tablet_id || hash != kGeoSchemaHash) {
+            return true;
+        }
+        EXPECT_TRUE(pb.ParseFromArray(data.data(), data.size()));
+        return false;
+    }));
+    ASSERT_EQ(tablet_id, pb.tablet_id());
+    EXPECT_EQ(kGeoSchemaHash, pb.schema_hash());
+    EXPECT_EQ(migrated->tablet_uid(), TabletUid(pb.tablet_uid()));
+    check_geo_rowsets(pb, pb.rs_metas(), std::move(source_rowsets), migrated->schema_hash_path(), rows);
+}
+
+TEST_F(EngineStorageMigrationTaskTest, native_geo_full_snapshot) {
+    check_geo_snapshot(56402, false);
+}
+
+TEST_F(EngineStorageMigrationTaskTest, native_geo_incremental_snapshot) {
+    check_geo_snapshot(56403, true);
+}
 
 TEST_F(EngineStorageMigrationTaskTest, test_cycle_migration) {
     do_cycle_migration(12345, 1111);

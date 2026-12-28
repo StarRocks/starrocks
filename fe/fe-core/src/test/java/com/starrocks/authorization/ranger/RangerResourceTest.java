@@ -81,5 +81,9 @@ public class RangerResourceTest {
         starRocksResource = RangerStarRocksResource.builder().setStorageVolume("sv1").build();
         Assertions.assertEquals("[storage_volume]", starRocksResource.getKeys().toString());
         Assertions.assertEquals("sv1", starRocksResource.getValue("storage_volume"));
+
+        starRocksResource = RangerStarRocksResource.builder().setAIProvider("p1").build();
+        Assertions.assertEquals("[ai_provider]", starRocksResource.getKeys().toString());
+        Assertions.assertEquals("p1", starRocksResource.getValue("ai_provider"));
     }
 }

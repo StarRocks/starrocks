@@ -36,6 +36,7 @@
 
 #include <string_view>
 
+#include "base/string/string_search.hpp"
 #include "base/string/trim.h"
 
 namespace starrocks {

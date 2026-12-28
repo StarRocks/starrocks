@@ -56,11 +56,11 @@ OutPut Exchange Id: 24
 22:Project
 |  output columns:
 |  46 <-> [46: N_NAME, VARCHAR, false]
-|  54 <-> [25: L_EXTENDEDPRICE, DOUBLE, false] * 1.0 - [26: L_DISCOUNT, DOUBLE, false]
-|  cardinality: 16381891
+|  54 <-> [25: L_EXTENDEDPRICE, DOUBLE, false] * (1.0 - [26: L_DISCOUNT, DOUBLE, false])
+|  cardinality: 728084
 |  column statistics:
 |  * N_NAME-->[-Infinity, Infinity, 0.0, 25.0, 5.0] MCV: [[CANADA:1][UNITED STATES:1][VIETNAM:1][MOROCCO:1][ARGENTINA:1]] ESTIMATE
-|  * expr-->[810.9, 104949.5, 0.0, 8.0, 932377.0] ESTIMATE
+|  * expr-->[810.9, 104949.5, 0.0, 8.0, 728084.0639999999] ESTIMATE
 |
 21:HASH JOIN
 |  join op: INNER JOIN (BUCKET_SHUFFLE)
@@ -70,14 +70,14 @@ OutPut Exchange Id: 24
 |  - filter_id = 4, build_expr = (4: C_NATIONKEY), remote = false
 |  - filter_id = 5, build_expr = (10: O_ORDERKEY), remote = false
 |  output columns: 25, 26, 46
-|  cardinality: 16381891
+|  cardinality: 728084
 |  column statistics:
-|  * L_EXTENDEDPRICE-->[901.0, 104949.5, 0.0, 8.0, 932377.0] ESTIMATE
+|  * L_EXTENDEDPRICE-->[901.0, 104949.5, 0.0, 8.0, 728084.0639999999] ESTIMATE
 |  * L_DISCOUNT-->[0.0, 0.1, 0.0, 8.0, 11.0] MCV: [[0.05:54639500][0.07:54619200][0.02:54617300][0.01:54583400][0.10:54581500]] ESTIMATE
 |  * S_NATIONKEY-->[0.0, 24.0, 0.0, 4.0, 5.0] ESTIMATE
 |  * N_NATIONKEY-->[0.0, 24.0, 0.0, 4.0, 5.0] MCV: [[22:1][23:1][24:1][10:1][11:1]] ESTIMATE
 |  * N_NAME-->[-Infinity, Infinity, 0.0, 25.0, 5.0] MCV: [[CANADA:1][UNITED STATES:1][VIETNAM:1][MOROCCO:1][ARGENTINA:1]] ESTIMATE
-|  * expr-->[810.9, 104949.5, 0.0, 8.0, 932377.0] ESTIMATE
+|  * expr-->[810.9, 104949.5, 0.0, 8.0, 728084.0639999999] ESTIMATE
 |
 |----20:EXCHANGE
 |       distribution type: SHUFFLE

@@ -99,6 +99,9 @@ public:
     template <LogicalType LT>
     static AggregateFunctionPtr MakeIntersectCountAggregateFunction();
 
+    template <LogicalType LT, BitmapIntersectResult Result>
+    static AggregateFunctionPtr MakeKeyedBitmapIntersectAggregateFunction();
+
     template <bool IsWindowFunc>
     static AggregateFunctionPtr MakeCountAggregateFunction();
 
@@ -291,6 +294,11 @@ public:
 template <LogicalType LT>
 AggregateFunctionPtr AggregateFactory::MakeIntersectCountAggregateFunction() {
     return new IntersectCountAggregateFunction<LT>();
+}
+
+template <LogicalType LT, BitmapIntersectResult Result>
+AggregateFunctionPtr AggregateFactory::MakeKeyedBitmapIntersectAggregateFunction() {
+    return new KeyedBitmapIntersectAggregateFunction<LT, Result>();
 }
 
 template <bool IsWindowFunc>

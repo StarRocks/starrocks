@@ -1,18 +1,14 @@
 -- name: test_mv_with_list_partitions_hive
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog mv_hive_${uuid0};
 -- result:
 -- !result
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 -- result:
+None
 -- !result
 use mv_hive_db_${uuid0};
 -- result:
@@ -114,15 +110,10 @@ select `id`, `location_id`, `person_id` from mv_hive_${uuid0}.mv_hive_db_${uuid0
 -- result:
 1	beijing	a1
 -- !result
-drop materialized view test_mv1;
--- result:
--- !result
-drop database default_catalog.db_${uuid0} force;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
--- result:
--- !result
-drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
--- result:
--- !result
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
+} END CLEANUP

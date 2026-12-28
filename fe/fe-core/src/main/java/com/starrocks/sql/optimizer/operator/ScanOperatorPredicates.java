@@ -59,6 +59,9 @@ public class ScanOperatorPredicates {
     private Map<ColumnRefOperator, Column> minMaxColumnRefMap = Maps.newHashMap();
     // flag to indicate whether if has pruned partition
     private boolean hasPrunedPartition = false;
+    // Whether idToPartitionKey was pre-filtered by the metastore (e.g. listPartitionNamesByValue or
+    // listPartitionNamesByFilter) rather than populated with every partition of the table.
+    private boolean partitionNamesPreFiltered = false;
 
     public Map<Long, PartitionKey> getIdToPartitionKey() {
         return idToPartitionKey;
@@ -130,6 +133,14 @@ public class ScanOperatorPredicates {
         return hasPrunedPartition;
     }
 
+    public boolean isPartitionNamesPreFiltered() {
+        return partitionNamesPreFiltered;
+    }
+
+    public void setPartitionNamesPreFiltered(boolean partitionNamesPreFiltered) {
+        this.partitionNamesPreFiltered = partitionNamesPreFiltered;
+    }
+
     public void clear() {
         idToPartitionKey.clear();
         selectedPartitionIds.clear();
@@ -138,6 +149,7 @@ public class ScanOperatorPredicates {
         fullyAppliedPartitionConjuncts.clear();
         inexactPruningPartitionConjuncts.clear();
         partitionsKeptByExactConjuncts = false;
+        partitionNamesPreFiltered = false;
         nonPartitionConjuncts.clear();
         minMaxConjuncts.clear();
         minMaxColumnRefMap.clear();
@@ -167,6 +179,7 @@ public class ScanOperatorPredicates {
         other.minMaxColumnRefMap.putAll(this.minMaxColumnRefMap);
         other.hasPrunedPartition = this.hasPrunedPartition;
         other.partitionsKeptByExactConjuncts = this.partitionsKeptByExactConjuncts;
+        other.partitionNamesPreFiltered = this.partitionNamesPreFiltered;
 
         return other;
     }
@@ -187,6 +200,7 @@ public class ScanOperatorPredicates {
                 Objects.equals(fullyAppliedPartitionConjuncts, that.fullyAppliedPartitionConjuncts) &&
                 Objects.equals(inexactPruningPartitionConjuncts, that.inexactPruningPartitionConjuncts) &&
                 partitionsKeptByExactConjuncts == that.partitionsKeptByExactConjuncts &&
+                partitionNamesPreFiltered == that.partitionNamesPreFiltered &&
                 Objects.equals(nonPartitionConjuncts, that.nonPartitionConjuncts) &&
                 Objects.equals(minMaxConjuncts, that.minMaxConjuncts) &&
                 Objects.equals(minMaxColumnRefMap, that.minMaxColumnRefMap);
@@ -196,7 +210,7 @@ public class ScanOperatorPredicates {
     public int hashCode() {
         return Objects.hash(idToPartitionKey, selectedPartitionIds, partitionConjuncts, noEvalPartitionConjuncts,
                 fullyAppliedPartitionConjuncts, inexactPruningPartitionConjuncts, partitionsKeptByExactConjuncts,
-                nonPartitionConjuncts, minMaxConjuncts, minMaxColumnRefMap);
+                partitionNamesPreFiltered, nonPartitionConjuncts, minMaxConjuncts, minMaxColumnRefMap);
     }
 
     @Override

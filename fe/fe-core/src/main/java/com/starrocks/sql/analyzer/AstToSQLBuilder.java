@@ -56,7 +56,8 @@ public class AstToSQLBuilder {
         return AST2SQLVisitor.withOptions(FormatOptions.allEnable()
                         .setColumnSimplifyTableName(false)
                         .setHideCredential(false)
-                        .setEnableDigest(false))
+                        .setEnableDigest(false)
+                        .setPrintInsertProperties(true))
                 .visit(statement);
     }
 

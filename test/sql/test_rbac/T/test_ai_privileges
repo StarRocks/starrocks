@@ -8,6 +8,8 @@ CREATE AI PROVIDER ai_provider_${uuid0} TYPE chat
 PROPERTIES ('endpoint' = 'https://models.example.test/v1/chat/completions', 'model' = 'test-model');
 
 EXECUTE AS ai_user_${uuid0} WITH NO REVERT;
+SHOW AI PROVIDERS LIKE 'ai_provider_${uuid0}';
+function: assert_query_error_contains("ALTER AI PROVIDER ai_provider_${uuid0} SET ('model' = 'updated-model')", "Access denied", "ALTER privilege(s) on AI PROVIDER ai_provider_${uuid0}")
 function: assert_query_error_contains("EXPLAIN SELECT ai_complete(prompt => 'prompt', provider => 'ai_provider_${uuid0}', model => 'explicit-model')", "Access denied", "USAGE privilege(s) on AI FUNCTION ai_complete")
 EXECUTE AS root WITH NO REVERT;
 GRANT USAGE ON AI FUNCTION ai_complete TO ai_user_${uuid0};

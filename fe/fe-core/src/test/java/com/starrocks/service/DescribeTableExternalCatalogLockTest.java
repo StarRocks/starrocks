@@ -15,11 +15,10 @@
 package com.starrocks.service;
 
 import com.starrocks.catalog.Database;
-import com.starrocks.common.util.concurrent.lock.LockType;
-import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.hive.MockedHiveMetadata;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.ShowExecutorExternalCatalogLockTest.DbWriteLockProbe;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.thrift.TDescribeTableParams;
@@ -28,10 +27,6 @@ import com.starrocks.thrift.TUserIdentity;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * {@code FrontendServiceImpl.describeTable} resolves the database and table through {@code MetadataMgr}, so
@@ -79,43 +74,12 @@ public class DescribeTableExternalCatalogLockTest extends ConnectorPlanTestBase 
         return params;
     }
 
-    /**
-     * Runs a DESC on another thread while this thread holds a WRITE lock on {@code contendedDbId}.
-     *
-     * @return true if it completed while the lock was held, i.e. it never tried to lock that id.
-     */
     private static boolean completesWhileDbIsWriteLocked(TDescribeTableParams params, long contendedDbId)
-            throws Exception {
-        CountDownLatch done = new CountDownLatch(1);
-        AtomicReference<Throwable> error = new AtomicReference<>();
-        AtomicReference<TDescribeTableResult> result = new AtomicReference<>();
-
-        Locker holder = new Locker();
-        holder.lockDatabase(contendedDbId, LockType.WRITE);
-        Thread worker = new Thread(() -> {
-            try {
-                result.set(new FrontendServiceImpl(null).describeTable(params));
-            } catch (Throwable t) {
-                error.set(t);
-            } finally {
-                done.countDown();
-            }
+            throws InterruptedException {
+        return DbWriteLockProbe.completesWhileLocked(contendedDbId, () -> {
+            TDescribeTableResult result = new FrontendServiceImpl(null).describeTable(params);
+            Assertions.assertFalse(result.getColumns().isEmpty(), "DESC must return columns for the requested table");
         });
-        try {
-            worker.start();
-            boolean completed = done.await(3, TimeUnit.SECONDS);
-            if (completed && error.get() != null) {
-                throw new RuntimeException(error.get());
-            }
-            return completed;
-        } finally {
-            holder.unLockDatabase(contendedDbId, LockType.WRITE);
-            // If it was blocked, releasing lets it finish; never leave the thread parked.
-            worker.join(TimeUnit.SECONDS.toMillis(20));
-            if (error.get() != null) {
-                throw new RuntimeException(error.get());
-            }
-        }
     }
 
     /**

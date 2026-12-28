@@ -35,6 +35,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
@@ -141,9 +142,14 @@ public class RewriteSumByAssociativeRule extends TransformationRule {
         LogicalProjectOperator newPostAggProjectOperator =
                 new LogicalProjectOperator(newPostAggProjections);
 
-        LogicalAggregationOperator newAggOperator = new LogicalAggregationOperator(
-                aggregationOperator.getType(),
-                aggregationOperator.getGroupingKeys(), newAggregations);
+        // Keep the predicate (HAVING) and limit of the aggregation; the predicate reads the old aggregate outputs,
+        // so rewrite it over the new aggregates the same way the post-aggregation project does
+        LogicalAggregationOperator newAggOperator = LogicalAggregationOperator.builder()
+                .withOperator(aggregationOperator)
+                .setAggregations(newAggregations)
+                .setPredicate(new ReplaceColumnRefRewriter(newPostAggProjections)
+                        .rewrite(aggregationOperator.getPredicate()))
+                .build();
         Preconditions.checkState(aggregationOperator.getProjection() == null,
                 "projection in LogicalAggOperator shouldn't be set in logical rewrite phase");
 

@@ -59,7 +59,7 @@ public class ExternalHistogramStatisticsCollectJob extends StatisticsCollectJob 
     // queries weight each row by IcebergTable.SAMPLE_WEIGHT. The weighted pick needs a files cap; without one the scan
     // takes the uniform pick, so the queries stay unweighted too.
     boolean isWeightedSample() {
-        return table.isIcebergTable()
+        return table.supportsWeightedStatisticsSample()
                 && !"false".equalsIgnoreCase(
                         properties == null ? null : properties.get(StatsConstants.EXTERNAL_HISTOGRAM_WEIGHTED_SAMPLE))
                 && ExternalFullStatisticsCollectJob.resolveScanCap(properties,

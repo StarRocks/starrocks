@@ -47,6 +47,7 @@
 #include "storage/column_predicate_rewriter.h"
 #include "storage/delta_column_group.h"
 #include "storage/flat_json_metrics.h"
+#include "storage/index/inverted/inverted_index_option.h"
 #include "storage/json_path_deriver.h"
 #include "storage/lake/column_mode_partial_update_handler.h"
 #include "storage/lake/index_delta_group_loader.h"
@@ -64,6 +65,7 @@
 #include "storage/rowset/read_ahead_budget.h"
 #include "storage/rowset/rowid_range_option.h"
 #include "storage/rowset/rowset_options.h"
+#include "storage/rowset/segment.h"
 #include "storage/rowset/segment_iterator.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/short_key_range_option.h"
@@ -679,6 +681,11 @@ static void warm_idg_indexes(PreparedTabletReadState* state, const TabletSchema&
     }
 }
 
+struct GinWarmColumn {
+    ColumnId cid;
+    bool has_expr_predicate;
+};
+
 // lake_scan_warm_index: starts filling the local cache with the index pages the scan of |state| reads next, and
 // returns without waiting for them (but see warm_idg_indexes()). Per segment: the short key index, the zone map, bloom filter and bitmap index roots of
 // |predicate_cids|, and the ordinal index roots of |read_cids| and the dictionary pages of those whose data pages are
@@ -696,6 +703,7 @@ static void warm_idg_indexes(PreparedTabletReadState* state, const TabletSchema&
 static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSchema& tablet_schema,
                                   const TabletMetadataPtr& tablet_metadata, const RowsetReadOptions& options,
                                   const std::vector<ColumnId>& predicate_cids,
+                                  const std::vector<GinWarmColumn>& gin_columns,
                                   const std::vector<std::pair<ColumnId, IndexType>>& idg_indexes,
                                   const std::vector<ColumnId>& read_cids, const PredicateTree* prune_tree,
                                   const LakeIOOptions& query_io_opts, const std::atomic<bool>* is_cancelled,
@@ -788,6 +796,7 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                 }
                 return segment->column_with_uid(tablet_schema.column(cid).unique_id());
             };
+            bool has_bloom_filter = false;
             for (ColumnId cid : predicate_cids) {
                 if (const auto* reader = reader_of(cid); reader != nullptr) {
                     const auto& roots = reader->index_root_pages();
@@ -795,6 +804,7 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                     // A loaded BloomFilterIndexReader keeps its ordinal index, not its filter data pages, so the
                     // root and the block before it are warmed whether it is loaded or not.
                     add(roots.bloom_filter, !roots.bloom_filter_root_is_data);
+                    has_bloom_filter |= roots.bloom_filter.size != 0;
                     if (config::enable_index_bitmap_filter) {
                         // The bitmap index lookups of each segment load these roots before anything else. Their
                         // indexes have a single level, so no other index page sits before a root. A root that is
@@ -808,6 +818,24 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                         add_bitmap_root(roots.bitmap_dict_ordinal, roots.bitmap_dict_ordinal_root_is_data);
                         add_bitmap_root(roots.bitmap_ordinal, roots.bitmap_ordinal_root_is_data);
                     }
+                }
+            }
+            for (const auto& [cid, has_expr_predicate] : gin_columns) {
+                // A bloom filter can empty the scan range before the inverted index is opened. Leave ordinary
+                // predicates on untokenized columns to demand reads in that case, but keep warming MATCH.
+                if (!has_expr_predicate && has_bloom_filter && config::enable_index_bloom_filter) {
+                    continue;
+                }
+                if (const auto* reader = reader_of(cid); reader != nullptr) {
+                    // As for a bitmap index: the lookups of each segment load these roots before anything else.
+                    const auto& roots = reader->index_root_pages();
+                    const bool loaded = reader->has_loaded_inverted_index();
+                    auto add_gin_root = [&](const PagePointer& pp, bool root_is_data) {
+                        add_unloaded(pp, loaded && !root_is_data, false);
+                    };
+                    add_gin_root(roots.gin_dict_value, roots.gin_dict_value_root_is_data);
+                    add_gin_root(roots.gin_dict_ordinal, roots.gin_dict_ordinal_root_is_data);
+                    add_gin_root(roots.gin_bitmap_ordinal, roots.gin_bitmap_ordinal_root_is_data);
                 }
             }
             for (ColumnId cid : read_cids) {
@@ -1519,6 +1547,8 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
     // The indexes a predicate can use, for those of them ADD INDEX added as IDG .idx files: the scan does not open
     // a .idx file for any other.
     std::vector<std::pair<ColumnId, IndexType>> idg_indexes;
+    // Warm only the builtin GINs that the segment scan can open for these predicates.
+    std::vector<GinWarmColumn> gin_columns;
     for (const auto& [cid, preds] : options.pred_tree.get_all_column_predicate_map()) {
         auto any = [&](auto&& supports) { return std::any_of(preds.begin(), preds.end(), supports); };
         if (config::enable_index_bitmap_filter && any([](const auto* p) { return p->support_bitmap_filter(); })) {
@@ -1532,9 +1562,20 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
                 idg_indexes.emplace_back(cid, IndexType::NGRAMBF);
             }
         }
+        // has_index() is a hash lookup: the index definition is fetched only for a column that has a GIN.
+        if (options.enable_gin_filter && cid < options.tablet_schema->num_columns() &&
+            options.tablet_schema->has_index(options.tablet_schema->column(cid).unique_id(), GIN)) {
+            std::shared_ptr<TabletIndex> index_meta;
+            const auto uid = options.tablet_schema->column(cid).unique_id();
+            if (options.tablet_schema->get_indexes_for_column(uid, GIN, index_meta).ok() && index_meta != nullptr &&
+                is_builtin_inverted_index(*index_meta) && Segment::can_use_builtin_inverted_index(*index_meta, preds)) {
+                const bool has_expr = any([](const auto* p) { return p->type() == PredicateType::kExpr; });
+                gin_columns.push_back({cid, has_expr});
+            }
+        }
     }
-    warm_prepared_indexes(state, *options.tablet_schema, _tablet_metadata, options, predicate_cids, idg_indexes,
-                          read_cids, SegmentMetadataFilter::filter_tree(options), lake_io_opts,
+    warm_prepared_indexes(state, *options.tablet_schema, _tablet_metadata, options, predicate_cids, gin_columns,
+                          idg_indexes, read_cids, SegmentMetadataFilter::filter_tree(options), lake_io_opts,
                           params.runtime_state != nullptr ? &params.runtime_state->cancelled_ref() : nullptr, &_stats);
 }
 

@@ -25,15 +25,18 @@ import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
 import com.starrocks.connector.PartitionInfo;
+import com.starrocks.connector.delta.DeltaLakeMetadata;
 import io.delta.kernel.Snapshot;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.time.LocalDateTime;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 /**
@@ -46,6 +49,24 @@ public class DeltaLakePartitionTraits extends DefaultTraits {
     @Override
     public PartitionKey createEmptyKey() {
         return new DeltaLakePartitionKey();
+    }
+
+    // Per-partition row counts from the transaction log's add-files, for bounded-cost ANALYZE extrapolation.
+    // Only the bounded entry point is implemented: the SAMPLE job's partition stratification (resolvePartitionSizes)
+    // keeps its existing connectors instead of paying for a transaction-log scan during job creation.
+    @Override
+    public Map<String, Long> getPartitionRowCounts(List<String> partitionNames, long maxFiles, long deadlineMillis,
+                                                   BooleanSupplier cancelled) {
+        if (!(table instanceof DeltaLakeTable deltaTable) || table instanceof LightWeightDeltaLakeTable) {
+            return Collections.emptyMap();
+        }
+        try {
+            return DeltaLakeMetadata.partitionRowCounts(deltaTable, maxFiles, deadlineMillis, cancelled);
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to read partition row counts of Delta table {}.{}", deltaTable.getCatalogDBName(),
+                    deltaTable.getCatalogTableName(), e);
+            return Collections.emptyMap();
+        }
     }
 
     @Override

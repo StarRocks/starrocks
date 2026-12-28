@@ -323,7 +323,7 @@ public class MvRewriteTest extends MVTestBase {
         String plan3 = getFragmentPlan(query3);
         PlanTestBase.assertContainsIgnoreColRefs(plan3, "1:Project\n" +
                 "  |  <slot 6> : 17: t1c\n" +
-                "  |  <slot 14> : 15: v1 + 1 * 2\n" +
+                "  |  <slot 14> : (15: v1 + 1) * 2\n" +
                 "  |  \n" +
                 "  0:OlapScanNode\n" +
                 "     TABLE: join_mv_1\n" +
@@ -371,7 +371,7 @@ public class MvRewriteTest extends MVTestBase {
         String plan8 = getFragmentPlan(query8);
         PlanTestBase.assertContainsIgnoreColRefs(plan8, "1:Project\n" +
                 "  |  <slot 6> : 16: t1c\n" +
-                "  |  <slot 14> : 15: v1 + 1 * 2\n" +
+                "  |  <slot 14> : (15: v1 + 1) * 2\n" +
                 "  |  \n" +
                 "  0:OlapScanNode\n" +
                 "     TABLE: join_mv_2\n" +

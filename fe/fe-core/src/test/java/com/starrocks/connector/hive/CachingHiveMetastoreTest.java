@@ -337,6 +337,64 @@ public class CachingHiveMetastoreTest {
     }
 
     @Test
+    public void testGetPartitionsByFilterPopulatesPartitionCacheOnlyWhenCacheEnabled() {
+        AtomicInteger getPartitionsByNamesCalls = new AtomicInteger();
+        HiveMetaClient filteredClient = new HiveMetastoreTest.MockedHiveMetaClient() {
+            @Override
+            public List<org.apache.hadoop.hive.metastore.api.Partition> getPartitionsByFilter(
+                    String dbName, String tableName, String filter, short maxParts) {
+                return super.getPartitionsByNames(
+                        dbName, tableName, Lists.newArrayList("col1=1", "col1=2"));
+            }
+
+            @Override
+            public List<org.apache.hadoop.hive.metastore.api.Partition> getPartitionsByNames(
+                    String dbName, String tableName, List<String> partitionNames) {
+                getPartitionsByNamesCalls.incrementAndGet();
+                return super.getPartitionsByNames(dbName, tableName, partitionNames);
+            }
+        };
+        HiveMetastore filteredMetastore = new HiveMetastore(
+                filteredClient, "hive_catalog", MetastoreType.HMS);
+        CachingHiveMetastore catalogCache = new CachingHiveMetastore(
+                filteredMetastore, executor, executor,
+                expireAfterWriteSec, refreshAfterWriteSec, 1000, true);
+        CachingHiveMetastore queryCache = CachingHiveMetastore.createQueryLevelInstance(catalogCache, 1000);
+
+        // When useMetadataCache() is false, neither query-level nor catalog-level partitionCache is populated
+        com.starrocks.qe.ConnectContext ctx = new com.starrocks.qe.ConnectContext();
+        ctx.setUseConnectorMetadataCache(Optional.of(false));
+        ctx.setThreadLocalInfo();
+        try {
+            Optional<Map<String, Partition>> uncachedResult = queryCache.getPartitionsByFilter(
+                    "db1", "table1", Lists.newArrayList("col1"), "col1 = \"1\"", 100);
+            Assertions.assertTrue(uncachedResult.isPresent());
+            Assertions.assertEquals(2, uncachedResult.get().size());
+            Assertions.assertTrue(catalogCache.getAllCachedPartitions().isEmpty());
+            Assertions.assertTrue(queryCache.getAllCachedPartitions().isEmpty());
+        } finally {
+            com.starrocks.qe.ConnectContext.remove();
+        }
+
+        // When useMetadataCache() is true (default), partitionCache is populated and serves getPartitionsByNames
+        Optional<Map<String, Partition>> filteredPartitions = queryCache.getPartitionsByFilter(
+                "db1", "table1", Lists.newArrayList("col1"), "col1 = \"1\"", 100);
+        Map<String, Partition> cachedPartitions = queryCache.getPartitionsByNames(
+                "db1", "table1", Lists.newArrayList("col1=1", "col1=2"));
+
+        Assertions.assertTrue(filteredPartitions.isPresent());
+        Assertions.assertEquals(2, filteredPartitions.get().size());
+        Assertions.assertEquals(2, cachedPartitions.size());
+        Assertions.assertEquals(0, getPartitionsByNamesCalls.get());
+
+        // Once full partition names are loaded into catalogCache.partitionKeysCache, a new query-level instance sees it
+        Assertions.assertFalse(queryCache.hasCachedAllPartitionKeys("db1", "table1"));
+        catalogCache.getPartitionKeysByValue("db1", "table1", HivePartitionValue.ALL_PARTITION_VALUES);
+        CachingHiveMetastore nextQueryCache = CachingHiveMetastore.createQueryLevelInstance(catalogCache, 1000);
+        Assertions.assertTrue(nextQueryCache.hasCachedAllPartitionKeys("db1", "table1"));
+    }
+
+    @Test
     public void testRefreshTable() {
         new Expectations(metastore) {
             {

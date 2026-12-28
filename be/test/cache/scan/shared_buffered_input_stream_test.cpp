@@ -56,9 +56,9 @@ TEST_F(SharedBufferedInputStreamTest, test_orc) {
     DeferOp restore_config(
             [&]() { config::io_coalesce_adaptive_lazy_active = saved_io_coalesce_adaptive_lazy_active; });
 
-    size_t len = 100 * 1024 * 1024; // 1MB
-    const std::string rand_string = io::random_string(len);
-    auto in = std::make_shared<io::TestInputStream>(rand_string, len);
+    // Range coalescing and release inspect only the buffer metadata.
+    constexpr size_t len = 100 * 1024 * 1024;
+    auto in = std::make_shared<io::TestInputStream>(std::string(len, 'a'), len);
     auto sb_stream = std::make_shared<SharedBufferedInputStream>(in, "test", len);
     sb_stream->set_align_size(256 * 1024); // 256kb
     std::vector<SharedBufferedInputStream::IORange> ranges;

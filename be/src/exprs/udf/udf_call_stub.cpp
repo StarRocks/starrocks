@@ -167,7 +167,6 @@ StatusOr<ColumnPtr> AbstractArrowFuncCallStub::_convert_arrow_to_native(const ar
     auto native_column = FunctionHelper::create_column(return_type, true);
     auto nullable_column = down_cast<NullableColumn*>(native_column.get());
     auto null_column = nullable_column->null_column_raw_ptr();
-    auto null_data = null_column->get_data().data();
 
     auto data_column = nullable_column->data_column_raw_ptr();
 
@@ -175,9 +174,12 @@ StatusOr<ColumnPtr> AbstractArrowFuncCallStub::_convert_arrow_to_native(const ar
 
     size_t null_count = fill_null_column(&result_ary, 0, result_num_rows, null_column, 0);
     nullable_column->set_has_null(null_count != 0);
+    // Only now: fill_null_column sized the null column, which may have moved its data.
+    auto null_data = null_column->get_data().data();
 
-    Filter filter;
-    filter.resize(result_num_rows);
+    // A converter clears the filter of a row whose value the result column cannot hold, such as a string longer
+    // than the longest VARCHAR, and appends a default value for it; such a row is NULL below.
+    Filter filter(result_num_rows, 1);
     // Pass nullptr ctx to match the legacy primitive path. Some primitive
     // converters (e.g. the BINARY/STRING specialization) check `ctx != nullptr`
     // but then unconditionally deref `ctx->current_slot`, so a stub context
@@ -185,6 +187,11 @@ StatusOr<ColumnPtr> AbstractArrowFuncCallStub::_convert_arrow_to_native(const ar
     // hits the timestamp / non-nullable branches that need a real ctx.
     auto status = tree.func(&result_ary, 0, result_num_rows, data_column, 0, null_data, &filter, nullptr, &tree);
     RETURN_IF_ERROR(status);
+    for (size_t i = 0; i < result_num_rows; ++i) {
+        if (filter[i] == 0) {
+            null_data[i] = DATUM_NULL;
+        }
+    }
     nullable_column->update_has_null();
 
     return native_column;

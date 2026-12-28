@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 public class ExprUtils {
@@ -157,13 +158,17 @@ public class ExprUtils {
         }
     }
 
+    /** Whether an analyzed {@code slot} reads a field of a struct column rather than the column itself. */
+    public static boolean isStructFieldAccess(SlotRef slot) {
+        return slot.getUsedStructFieldPos() != null && !slot.getUsedStructFieldPos().isEmpty();
+    }
+
     /** Expose the root column to load/INSERT substitution while keeping analyzed struct field access. */
     public static Expr rewriteStructFieldSlotRefs(Expr expr) {
         ExprSubstitutionMap replacements = new ExprSubstitutionMap();
         boolean changed = false;
         for (SlotRef slot : collectAllSlotRefs(expr)) {
-            if (slot.getUsedStructFieldPos() == null || slot.getUsedStructFieldPos().isEmpty()
-                    || !slot.getTrueOriginType().isStructType()) {
+            if (!isStructFieldAccess(slot) || !slot.getTrueOriginType().isStructType()) {
                 continue;
             }
             Type type = slot.getOriginType();
@@ -403,7 +408,16 @@ public class ExprUtils {
     }
 
     public static Expr analyzeAndCastFold(Expr expr) {
+        return analyzeAndCastFold(expr, analyzed -> { });
+    }
+
+    /**
+     * Like {@link #analyzeAndCastFold(Expr)}, and hands the analyzed expression to {@code afterAnalyze} before it is
+     * translated, so that a check can reject it before any constant is folded.
+     */
+    public static Expr analyzeAndCastFold(Expr expr, Consumer<Expr> afterAnalyze) {
         ExpressionAnalyzer.analyzeExpressionIgnoreSlot(expr, ConnectContext.get());
+        afterAnalyze.accept(expr);
         // Translating expr to scalar in order to do some rewrites
         try {
             ScalarOperator scalarOperator = SqlToScalarOperatorTranslator.translate(expr);

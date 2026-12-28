@@ -404,6 +404,18 @@ products: [oss, enterprise, cloud, anywhere]
 - 描述：在存算分离模式下，统计索引增量组（Index Delta Group，IDG）`.idx` 初始化期间因文件缺失而降级的次数，以及每个位图索引迭代器首次在延迟页面读取时遇到文件缺失的次数。布隆过滤器页的延迟读取失败不计入。重新打开同一缺失文件可以再次计数，因此该指标不是缺失文件的去重数量。指标增长表示索引过滤能力下降，例如 Vacuum 与查询并发，或降级后再次升级时可能出现这种情况。
 - 引入版本：v4.2.1
 
+## `lake_metadata_cache_hit_minute`
+
+- 单位：次数
+- 类型：Gauge
+- 描述：存算分离集群下，过去 60 秒内 tablet 元数据缓存查找命中的次数。仅用于判断某个版本的 tablet 元数据是否已存在的查找不计入，例如 publish 生成新版本之前的检查。启用 `dump_metrics_with_bvar` 后，通过 `/metrics` 导出。
+
+## `lake_metadata_cache_miss_minute`
+
+- 单位：次数
+- 类型：Gauge
+- 描述：存算分离集群下，过去 60 秒内 tablet 元数据缓存查找未命中的次数。不计入的查找与 `lake_metadata_cache_hit_minute` 相同。如果负载平稳时未命中率持续偏高，说明缓存容量可能不足（参见 BE 配置项 `lake_tablet_metadata_cache_limit_percent`）。启用 `dump_metrics_with_bvar` 后，通过 `/metrics` 导出。
+
 ## `lake_pk_index_cache_delvec_bytes`
 
 - 单位：字节
@@ -760,6 +772,12 @@ products: [oss, enterprise, cloud, anywhere]
 - 描述：元数据读/写请求总数。
 
 ## `metadata_mem_bytes (Deprecated)`
+
+## `mv_sync_inactive_count`
+
+- 单位：计数
+- 类型：Gauge
+- 描述：集群中当前失效的同步物化视图数量（即 SHOW MATERIALIZED VIEWS 中 `is_active` 为 `false` 的同步物化视图），按标签 `state` 区分：`definition_changed`（需删除并重新创建物化视图）和 `unresolvable`（删除物化视图之前，导入基表会失败）。两个标签值始终输出，没有对应状态的物化视图时值为 `0`。详细信息请参见 [CREATE MATERIALIZED VIEW](../../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md)。
 
 ## `network_receive_bytes`
 

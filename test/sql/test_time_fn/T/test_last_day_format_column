@@ -1,0 +1,15 @@
+-- name: test_last_day_format_column
+set cbo_enable_low_cardinality_optimize = false;
+create table t_last_day (
+    k int NULL,
+    d datetime NULL,
+    dt date NULL,
+    f varchar(16) NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num' = '1');
+insert into t_last_day values (1, '2024-05-10 08:00:00', '2024-05-10', 'YEAR'), (2, '2024-05-10 08:00:00', '2024-05-10', 'Month'), (3, '2024-05-10 08:00:00', '2024-05-10', 'QUARTER'), (4, '2024-05-10 08:00:00', '2024-05-10', NULL);
+select k, last_day(d, f), f from t_last_day order by k;
+select k, f, last_day(dt, f) from t_last_day order by k;
+select k, f, ld from (select k, f, last_day(d, f) ld from t_last_day limit 100) s where f = 'YEAR';
+select count(ld) from (select k, f, last_day(d, f) ld from t_last_day limit 100) s where f in ('YEAR', 'Month', 'QUARTER');
+select f, max(ld) from (select f, last_day(d, f) ld from t_last_day) s group by f order by f;
+select k, last_day(d, 'Quarter'), last_day(dt, 'MONTH'), f from t_last_day order by k;

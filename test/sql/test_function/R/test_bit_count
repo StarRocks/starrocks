@@ -1,0 +1,89 @@
+-- name: test_bit_count
+select bit_count(0);
+-- result:
+0
+-- !result
+select bit_count(3);
+-- result:
+2
+-- !result
+select bit_count(255);
+-- result:
+8
+-- !result
+select bit_count(cast(-1 as tinyint));
+-- result:
+8
+-- !result
+select bit_count(cast(-1 as smallint));
+-- result:
+16
+-- !result
+select bit_count(cast(-1 as int));
+-- result:
+32
+-- !result
+select bit_count(cast(-1 as bigint));
+-- result:
+64
+-- !result
+select bit_count(cast(-1 as largeint));
+-- result:
+128
+-- !result
+select bit_count(cast(127 as tinyint));
+-- result:
+7
+-- !result
+select bit_count(cast(-128 as tinyint));
+-- result:
+1
+-- !result
+select bit_count(9223372036854775807);
+-- result:
+63
+-- !result
+select bit_count(true);
+-- result:
+1
+-- !result
+select bit_count(false);
+-- result:
+0
+-- !result
+select bit_count(null);
+-- result:
+None
+-- !result
+CREATE DATABASE test_bit_count_${uuid0};
+-- result:
+-- !result
+USE test_bit_count_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_mask (k INT, v BIGINT) DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_mask VALUES (1, 0), (2, 7), (3, -1), (4, NULL);
+-- result:
+-- !result
+select k, bit_count(v) from t_mask order by k;
+-- result:
+1	0
+2	3
+3	64
+4	None
+-- !result
+select sum(bit_count(v)) from t_mask;
+-- result:
+67
+-- !result
+select k from t_mask where bit_count(v) > 2 order by k;
+-- result:
+2
+3
+-- !result
+DROP DATABASE test_bit_count_${uuid0};
+-- result:
+-- !result

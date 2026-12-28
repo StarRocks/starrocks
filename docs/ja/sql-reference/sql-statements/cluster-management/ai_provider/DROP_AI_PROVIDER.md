@@ -11,6 +11,10 @@ AI プロバイダーをクラスターから削除します。
 現在そのタイプのデフォルトになっているプロバイダーは削除できません。先に別のプロバイダーをそのタイプの
 デフォルトに設定してください ([`SET DEFAULT AI PROVIDER`](./SET_DEFAULT_AI_PROVIDER.md) を参照)。
 
+## 権限
+
+対象の `AI PROVIDER`（または `ALL AI PROVIDERS`）に対する `DROP` 権限が必要です。
+
 ## 構文
 
 ```SQL

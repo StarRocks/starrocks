@@ -13,7 +13,7 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 AI 函数可以在 SQL 中调用模型服务。`ai_complete` 根据提示词生成文本，也可以结合图片或视频回答问题。`ai_embed` 为文本、图片或视频生成向量。
 
-## 函数索引 {/* #function-index */}
+## 函数索引
 
 | 函数 | 用途 | 返回类型 |
 | --- | --- | --- |
@@ -35,22 +35,22 @@ AI Provider 是集群中统一管理的模型服务配置，保存端点、协�
 
 - [ai_embed](ai_embed.md) 使用 `embedding` 类型的 Provider。
 - [ai_complete](ai_complete.md) 及其他文本辅助函数使用 `chat` 类型的 Provider。
-- SQL AI 函数支持 `openai` 兼容协议和 `dashscope` 原生协议。处理图片或视频时，所选端点和模型都必须支持相应的输入。参见[媒体支持表](#file-input)。
+- SQL AI 函数支持 `openai` 兼容协议和 `dashscope` 原生协议。处理图片或视频时，所选端点和模型都必须支持相应的输入。参见[媒体支持表](#file-输入支持范围)。
 
 Provider 端点支持 HTTP 和 HTTPS。每个执行计划使用所选 Provider 的配置快照。修改配置或切换默认 Provider 后，新规划的查询才会使用新配置。
 
 Provider 的创建、配置属性和管理语法参见 [CREATE AI PROVIDER](../../sql-statements/cluster-management/ai_provider/CREATE_AI_PROVIDER.md)；默认值的设置参见 [SET DEFAULT AI PROVIDER](../../sql-statements/cluster-management/ai_provider/SET_DEFAULT_AI_PROVIDER.md)。
 
-## AI 函数权限 {/* #ai-function-privileges */}
+## AI 函数权限
 
 执行一次 AI 函数调用，需要同时具备两类使用权限：
 
 - **函数权限**：允许使用相应的 AI 函数。
 - **Provider 权限**：允许访问本次调用所选的 Provider，使用默认 Provider 时同样需要检查。
 
-两类权限不能互相替代。管理 Provider 需要 SYSTEM OPERATE 权限；具备 Provider 管理权限并不等于普通用户已获得函数和 Provider 的使用权限。查询涉及的表、列和视图权限仍然适用。
+两类权限不能互相替代。创建 Provider 需要 `SYSTEM` 级别的 `CREATE AI PROVIDER` 权限，修改和删除 Provider 分别需要对应 `AI PROVIDER` 上的 `ALTER` 和 `DROP` 权限，设置默认 Provider 需要 `SYSTEM` 级别的 `OPERATE` 权限；具备 Provider 管理权限并不等于普通用户已获得函数和 Provider 的使用权限。查询涉及的表、列和视图权限仍然适用。
 
-详细规则参见 [AI 权限项](../../../administration/user_privs/authorization/privilege_item.md#ai-function-privileges)。授权、撤权和查看授权的语法分别参见 [GRANT](../../sql-statements/account-management/GRANT.md#ai-函数与-provider)、[REVOKE](../../sql-statements/account-management/REVOKE.md#ai-函数与-provider) 和 [SHOW GRANTS](../../sql-statements/account-management/SHOW_GRANTS.md)。
+详细规则参见 [AI 权限项](../../../administration/user_privs/authorization/privilege_item.md#ai-function)。授权、撤权和查看授权的语法分别参见 [GRANT](../../sql-statements/account-management/GRANT.md#ai-函数与-provider)、[REVOKE](../../sql-statements/account-management/REVOKE.md#ai-函数与-provider) 和 [SHOW GRANTS](../../sql-statements/account-management/SHOW_GRANTS.md)。
 
 ## 开始使用
 
@@ -111,7 +111,7 @@ SET bailian_embedding AS DEFAULT AI PROVIDER;
 SELECT ai_embed('列式存储适合分析查询。');
 ```
 
-### 用视觉模型描述图片 {/* #vision-chat */}
+### 用视觉模型描述图片
 
 下面的 `vision_chat` 使用百炼的 OpenAI 兼容 Chat 端点和视觉模型。把图片地址封装成 FILE，通过 `file` 参数随提示词一起传入。
 
@@ -133,7 +133,7 @@ SELECT ai_complete(
 );
 ```
 
-### 为对象存储中的视频生成向量 {/* #video-embedding */}
+### 为对象存储中的视频生成向量
 
 该功能自 v4.2.1 起支持。
 
@@ -187,7 +187,7 @@ SELECT ai_complete(prompt => '解释列式存储。', model => 'chat-model');
 | `provider` | 使用对应类型的集群默认 Provider | 使用指定名称的 Provider；无需设置集群默认值 |
 | `model` | 使用所选 Provider 的默认模型 | 使用所选服务提供的指定模型 |
 
-### JSON options {/* #json-options */}
+### JSON options
 
 只有 `ai_complete` 和 `ai_embed` 接受 `options`。它必须是 JSON 类型的常量表达式，取值为 JSON 对象或 SQL NULL。省略时默认为空对象。显式传入 `json_object()` 或 SQL NULL 也不会向模型服务发送额外参数。
 
@@ -200,7 +200,7 @@ SELECT ai_complete(
 
 options 用于传递模型服务支持的额外请求参数。
 
-## FILE 输入支持范围 {/* #file-input */}
+## FILE 输入支持范围
 
 每次调用最多接受一个 [FILE](../../data-types/other-data-types/FILE.md)。下表列出 StarRocks 可以发送的输入，所选模型也必须支持实际的文件格式。
 
@@ -247,7 +247,7 @@ options 用于传递模型服务支持的额外请求参数。
   均会被拒绝，即使 AI 表达式自身只引用本层列。联接条件中的 AI 表达式仅支持 `INNER JOIN` 和 `CROSS JOIN`。
 - 每个非 NULL 输入行都可能触发一次远程请求。处理大量行时，请根据预计的请求数估算费用，并结合模型服务的配额和网络延迟判断查询能否在截止时间前完成。
 
-## 减少 AI 输入行数 {/* #reducing-ai-input-rows */}
+## 减少 AI 输入行数
 
 对于 `LIMIT` 为正数且不含 `OFFSET` 的 `ORDER BY ... LIMIT` 查询，当排序列未经修改地穿过 AI 投影及其间的普通 Project 时，StarRocks 可以先筛选候选行，再执行 AI 投影。
 

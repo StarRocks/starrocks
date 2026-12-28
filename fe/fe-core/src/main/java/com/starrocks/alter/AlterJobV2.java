@@ -55,7 +55,6 @@ import com.starrocks.persist.ReleaseAlterJobHistorySchemaLog;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
-import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.warehouse.WarehouseIdleChecker;
 import com.starrocks.warehouse.cngroup.CRAcquireContext;
@@ -65,7 +64,6 @@ import org.apache.hadoop.util.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.IOException;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -818,25 +816,7 @@ public abstract class AlterJobV2 implements Writable {
         indexMeta.setDefineStmt(orgIndexMeta.getDefineStmt());
         indexMeta.setDbId(orgIndexMeta.getDbId());
         indexMeta.setSyncMvRequiredTxnId(orgIndexMeta.getSyncMvRequiredTxnId());
-        if (orgIndexMeta.getSyncMvDefinition() != null) {
-            indexMeta.setSyncMvDefinition(orgIndexMeta.getSyncMvDefinition().withSchema(indexMeta.getSchema()));
-            // New definitions must fail closed; legacy recovery below remains best effort.
-            try {
-                indexMeta.gsonPostProcess();
-            } catch (IOException e) {
-                throw new SemanticException("Failed to rebuild synchronous MV definition for index " +
-                        indexMeta.getIndexMetaId(), e);
-            }
-            return;
-        }
-        if (indexMeta.getDefineStmt() != null) {
-            try {
-                indexMeta.gsonPostProcess();
-            } catch (IOException e) {
-                LOG.warn("rebuild defined stmt of index meta {}(org)/{}(new) failed :",
-                        orgIndexMeta.getIndexMetaId(), indexMeta.getIndexMetaId(), e);
-            }
-        }
+        indexMeta.setSyncMvRecord(orgIndexMeta.getSyncMvRecord());
     }
 
     public void addTabletIdMap(long partitionId, long rollupTabletId, long baseTabletId) {

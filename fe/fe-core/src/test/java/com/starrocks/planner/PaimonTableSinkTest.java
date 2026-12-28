@@ -210,6 +210,8 @@ public class PaimonTableSinkTest {
         FileStoreTable dvNative = pkNativeTable(4, Map.of("deletion-vectors.enabled", "true"));
         PaimonTable dvTarget = table(dvNative).copyForWrite();
         Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonSinkExtra.from(dvTarget, APPEND, TPaimonDmlType.DELETE, Map.of(), "op_dv_del", "UTC"));
+        Assertions.assertThrows(StarRocksConnectorException.class,
                 () -> PaimonSinkExtra.from(dvTarget, APPEND, TPaimonDmlType.UPDATE, Map.of(), "op_dv_upd", "UTC"));
 
         GlobalStateMgr state = mock(GlobalStateMgr.class, RETURNS_DEEP_STUBS);

@@ -415,6 +415,8 @@ message MetadataUpdateInfoPB {
     optional FlatJsonConfigPB flat_json_config = 6;
     optional TabletRangePB tablet_range = 7;
     optional MetadataUpdateInfoExtPB ext = 8;
+    // Tag 9 is reserved (allocated separately for extensions). Next tag must start at 10.
+    // The proto2 `reserved 9;` keyword is intentionally NOT used because FE jprotobuf rejects it.
 }
 
 message BundleTabletMetadataPB {

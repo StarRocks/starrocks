@@ -940,10 +940,16 @@ struct make_unsigned<starrocks::int256_t> {
 /// Hash function specialization for int256_t
 template <>
 struct hash<starrocks::int256_t> {
+    // Combine all four 64-bit words: std::hash<__int128> keeps only the low 64 bits of each half
     std::size_t operator()(const starrocks::int256_t& v) const noexcept {
-        std::size_t h1 = std::hash<starrocks::int128_t>{}(v.high);
-        std::size_t h2 = std::hash<starrocks::uint128_t>{}(v.low);
-        return h1 ^ (h2 + 0x9e3779b9 + (h1 << 6) + (h1 >> 2));
+        const auto high = static_cast<starrocks::uint128_t>(v.high);
+        const uint64_t words[4] = {static_cast<uint64_t>(v.low), static_cast<uint64_t>(v.low >> 64),
+                                   static_cast<uint64_t>(high), static_cast<uint64_t>(high >> 64)};
+        std::size_t h = 0;
+        for (uint64_t word : words) {
+            h ^= word * 0x9e3779b97f4a7c15ULL + 0x9e3779b9 + (h << 6) + (h >> 2);
+        }
+        return h;
     }
 };
 

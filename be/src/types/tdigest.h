@@ -165,6 +165,7 @@ public:
     Value quantileProcessed(Value q) const;
     Value compression() const;
     void add(Value x);
+    void add_batch(const double* values, size_t count);
     void compress();
     // add a single centroid to the unprocessed vector, processing previously unprocessed sorted if our limit has
     // been reached.
