@@ -669,6 +669,27 @@ TEST_F(TimeFunctionsTest, dateAndDaysDiffTest) {
     }
 }
 
+// The time of day decides whether the last month or year is a full one. It has a microsecond part.
+TEST_F(TimeFunctionsTest, monthAndYearDiffWithMicroseconds) {
+    auto to = TimestampColumn::create();
+    auto from = TimestampColumn::create();
+    // one full month and year: 1 second is more than 0.5 second
+    to->append(TimestampValue::create(2024, 3, 15, 0, 0, 1, 0));
+    from->append(TimestampValue::create(2024, 2, 15, 0, 0, 0, 500000));
+    to->append(TimestampValue::create(2025, 2, 15, 23, 0, 0, 0));
+    from->append(TimestampValue::create(2024, 2, 15, 22, 59, 59, 999999));
+    // 1 microsecond short of it
+    to->append(TimestampValue::create(2025, 2, 15, 22, 59, 59, 999998));
+    from->append(TimestampValue::create(2024, 2, 15, 22, 59, 59, 999999));
+    // the same, the other way round
+    to->append(TimestampValue::create(2024, 2, 15, 22, 59, 59, 999999));
+    from->append(TimestampValue::create(2025, 2, 15, 23, 0, 0, 0));
+
+    Columns columns{to, from};
+    EXPECT_EQ("[1, 12, 11, -12]", TimeFunctions::months_diff_v2(_utils->get_fn_ctx(), columns).value()->debug_string());
+    EXPECT_EQ("[0, 1, 0, -1]", TimeFunctions::years_diff_v2(_utils->get_fn_ctx(), columns).value()->debug_string());
+}
+
 TEST_F(TimeFunctionsTest, dateDiffTest) {
     // constant type and non-constant lhs and rhs.
     {

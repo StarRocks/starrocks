@@ -1274,12 +1274,12 @@ DEFINE_BINARY_FUNCTION_WITH_IMPL(years_diff_v2Impl, to_timestamp, from_timestamp
 
     int year1, month1, day1, hour1, minute1, second1, usec1;
     std::min(from_timestamp, to_timestamp).to_timestamp(&year1, &month1, &day1, &hour1, &minute1, &second1, &usec1);
-    int64_t us_of_day1 = 1LL * hour1 * 3600000 + minute1 * 60000 + second1 * 1000 + usec1;
+    int64_t us_of_day1 = (hour1 * 3600LL + minute1 * 60 + second1) * USECS_PER_SEC + usec1;
     int32_t last_day_of_month1 = DAYS_IN_MONTH[date::is_leap(year1)][month1];
 
     int year2, month2, day2, hour2, minute2, second2, usec2;
     std::max(from_timestamp, to_timestamp).to_timestamp(&year2, &month2, &day2, &hour2, &minute2, &second2, &usec2);
-    int64_t us_of_day2 = 1LL * hour2 * 3600000 + minute2 * 60000 + second2 * 1000 + usec2;
+    int64_t us_of_day2 = (hour2 * 3600LL + minute2 * 60 + second2) * USECS_PER_SEC + usec2;
     int32_t last_day_of_month2 = DAYS_IN_MONTH[date::is_leap(year2)][month2];
 
     int64_t diff = year2 - year1;
@@ -1354,12 +1354,12 @@ DEFINE_BINARY_FUNCTION_WITH_IMPL(months_diff_v2Impl, to_timestamp, from_timestam
 
     int year1, month1, day1, hour1, mintue1, second1, usec1;
     std::min(from_timestamp, to_timestamp).to_timestamp(&year1, &month1, &day1, &hour1, &mintue1, &second1, &usec1);
-    int64_t us_of_day1 = 1LL * hour1 * 3600000 + mintue1 * 60000 + second1 * 1000 + usec1;
+    int64_t us_of_day1 = (hour1 * 3600LL + mintue1 * 60 + second1) * USECS_PER_SEC + usec1;
     int32_t last_day_of_month1 = DAYS_IN_MONTH[date::is_leap(year1)][month1];
 
     int year2, month2, day2, hour2, mintue2, second2, usec2;
     std::max(from_timestamp, to_timestamp).to_timestamp(&year2, &month2, &day2, &hour2, &mintue2, &second2, &usec2);
-    int64_t us_of_day2 = 1LL * hour2 * 3600000 + mintue2 * 60000 + second2 * 1000 + usec2;
+    int64_t us_of_day2 = (hour2 * 3600LL + mintue2 * 60 + second2) * USECS_PER_SEC + usec2;
 
     int32_t last_day_of_month2 = DAYS_IN_MONTH[date::is_leap(year2)][month2];
 
