@@ -404,6 +404,7 @@ Status MemTable::finalize() {
 Status MemTable::flush(SegmentPB* seg_info, bool eos, int64_t* flush_data_size, int64_t slot_idx) {
     FAIL_POINT_TRIGGER_EXECUTE(load_memtable_flush, MEMTABLE_FLUSH_FP_ACTION(_sink->txn_id(), _sink->tablet_id()));
     if (UNLIKELY(_result_chunk == nullptr)) {
+        _sink->on_empty_flush(slot_idx);
         return Status::OK();
     }
     if (auto st = _result_chunk->capacity_limit_reached(); !st.ok()) {

@@ -239,6 +239,33 @@ TEST_F(LoadChunkSpillerTest, test_generate_merge_input_batch_non_continuous) {
     ASSERT_EQ(task_or.value().total_block_groups, 2);
 }
 
+TEST_F(LoadChunkSpillerTest, eager_merge_waits_for_earlier_spill) {
+    auto eager_merge = [this](size_t target_size) {
+        return _spiller->generate_merge_input_batch(target_size, std::numeric_limits<size_t>::max(), true /* do_sort */,
+                                                    false /* do_agg */, false /* final_round */);
+    };
+
+    // Slot 1 completed without a block group. Slot 2 is visible while slot 0 is still pending.
+    Chunk empty_chunk;
+    ASSERT_OK(_spiller->spill(empty_chunk, 1).status());
+    const size_t slot2_bytes = spill_chunks_with_slot_idx({{200, 2}});
+    ASSIGN_OR_ABORT(auto blocked, eager_merge(slot2_bytes));
+    ASSERT_EQ(nullptr, blocked.merge_itr);
+
+    const size_t slot0_bytes = spill_chunks_with_slot_idx({{0, 0}});
+    const size_t slot3_bytes = spill_chunks_with_slot_idx({{300, 3}});
+
+    // Force separate batches so ordering across batch boundaries is tested.
+    const std::pair<int64_t, size_t> expected_batches[] = {{0, slot0_bytes}, {2, slot2_bytes}, {3, slot3_bytes}};
+    for (const auto& [slot_idx, bytes] : expected_batches) {
+        ASSIGN_OR_ABORT(auto batch, eager_merge(bytes));
+        ASSERT_NE(nullptr, batch.merge_itr);
+        EXPECT_EQ(slot_idx, batch.slot_idx);
+        EXPECT_EQ(1, batch.block_groups.size());
+    }
+    EXPECT_TRUE(_spiller->empty());
+}
+
 // Test final round merge with non-continuous slot indices should fail
 TEST_F(LoadChunkSpillerTest, test_generate_merge_input_batch_final_round_non_continuous) {
     // Spill chunks with non-continuous slot indices (0, 2, 3)

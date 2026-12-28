@@ -458,19 +458,18 @@ StatusOr<LoadSpillMergeInputBatch> LoadChunkSpiller::generate_merge_input_batch(
     // Tracks the last group index included in this task (used for cleanup at end)
     int64_t stop_idx = -1;
 
-    // Check previous slot id for continuity
-    // Initialize to one less than the first slot to validate the first group in the continuity check.
-    int64_t last_slot_idx = groups[0].slot_idx - 1;
+    // The first visible group can be ahead of earlier slots that are still spilling.
+    int64_t next_slot = _next_unclaimed_slot;
 
     // BATCHING LOGIC: Accumulate continuous block groups until hitting size/memory limits
     for (size_t i = 0; i < groups.size(); i++) {
         auto& group = groups[i];
 
-        // CONTINUITY CHECK: Ensure we only merge consecutive slot_idx ranges
-        if (!final_round && !_slot_tracker->is_slot_ready(last_slot_idx, group.slot_idx)) {
+        // Check the whole unclaimed prefix, including ready slots with no block group.
+        if (!final_round && !_slot_tracker->is_slot_ready(next_slot, group.slot_idx)) {
             break;
         }
-        last_slot_idx = group.slot_idx;
+        next_slot = group.slot_idx + 1;
 
         // Create iterator for this block group's data
         merge_inputs.push_back(std::make_shared<BlockGroupIterator>(*_schema, *_spiller->serde(),
@@ -521,9 +520,11 @@ StatusOr<LoadSpillMergeInputBatch> LoadChunkSpiller::generate_merge_input_batch(
         result_batch.block_groups.push_back(groups[i].block_group);
     }
 
-    // CLEANUP: Remove processed groups from container so they won't be included in future
-    // tasks. This is why we need the lock - concurrent access during erase would corrupt vector.
-    groups.erase(groups.begin(), groups.begin() + stop_idx + 1);
+    if (stop_idx >= 0) {
+        // Advance the cursor together with the transfer of the batch's groups.
+        _next_unclaimed_slot = next_slot;
+        groups.erase(groups.begin(), groups.begin() + stop_idx + 1);
+    }
 
     return result_batch;
 }

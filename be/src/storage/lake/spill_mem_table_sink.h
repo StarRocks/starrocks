@@ -41,6 +41,8 @@ public:
                       bool keep_op_column);
     ~SpillMemTableSink() override;
 
+    void on_empty_flush(int64_t slot_idx) override { _pipeline_merge_context->mark_slot_ready(slot_idx); }
+
     // Spill chunk to temporary storage or write directly if eos and no prior spills
     // @param slot_idx: slot index for tracking flush order in parallel flush mode
     Status flush_chunk(const Chunk& chunk, starrocks::SegmentPB* segment = nullptr, bool eos = false,

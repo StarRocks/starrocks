@@ -30,6 +30,9 @@ class MemTableSink {
 public:
     virtual ~MemTableSink() = default;
 
+    // Let sinks account for a successful flush with no result chunk in slot order.
+    virtual void on_empty_flush(int64_t slot_idx) {}
+
     // Flush a chunk of data to the sink
     // @param chunk: data to be flushed
     // @param seg_info: output segment metadata

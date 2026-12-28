@@ -126,6 +126,8 @@ private:
     std::atomic_int64_t _total_spill_bytes = 0;
     // Slot readiness tracker for parallel flush ordering. Not owned.
     LoadSpillSlotTracker* _slot_tracker = nullptr;
+    // First slot not yet claimed by a pipeline merge batch. Protected by the block container mutex.
+    int64_t _next_unclaimed_slot = 0;
     // used when input profile is nullptr
     std::unique_ptr<RuntimeProfile> _dummy_profile;
     spill::SpillerFactoryPtr _spiller_factory;
