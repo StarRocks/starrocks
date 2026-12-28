@@ -146,24 +146,38 @@ StatusOr<ColumnPtr> ArrayMapExpr::evaluate_lambda_expr(ExprContext* context, Chu
                 size_t elements_num = array_column->get_element_size(0);
                 auto new_elements_column = elements_column->clone_empty();
                 auto new_offsets_column = UInt32Column::create();
-                // replicate N time and ignore null
-                size_t repeat_times = input_elements[i]->size() - null_rows;
+                // Replicate the array once per row. A null row gets an empty array, but it still needs its own
+                // offset: the result has one offset and one null flag per row, and the other arguments keep an
+                // empty array for the null rows too.
+                const size_t num_rows = input_elements[i]->size();
+                const uint8_t* null_data = null_rows > 0 ? result_null_column->immutable_data().data() : nullptr;
                 size_t offset = 0;
+                new_offsets_column->reserve(num_rows + 1);
                 new_offsets_column->append(0);
-                for (size_t i = 0; i < repeat_times; i++) {
-                    new_elements_column->append(*elements_column, 0, elements_num);
-                    offset += elements_num;
+                for (size_t row = 0; row < num_rows; row++) {
+                    if (null_data == nullptr || !null_data[row]) {
+                        new_elements_column->append(*elements_column, 0, elements_num);
+                        offset += elements_num;
+                    }
                     new_offsets_column->append(offset);
                 }
                 elements_column = std::move(new_elements_column);
                 offsets_column = std::move(new_offsets_column);
             }
         } else {
-            if (result_null_column != nullptr) {
-                data_column->as_mutable_raw_ptr()->empty_null_in_complex_column(
-                        result_null_column->immutable_data(), array_column->offsets().immutable_data());
+            // The null flags are those of all the arguments together, so a row can be null here although this
+            // argument has a value. The argument may be a column of the input chunk, which other expressions
+            // read too: empty those rows in a copy.
+            if (null_rows > 0 &&
+                array_column->get_total_elements_num(result_null_column) != array_column->elements().size()) {
+                auto new_data_column = data_column->clone();
+                new_data_column->empty_null_in_complex_column(result_null_column->immutable_data(),
+                                                              array_column->offsets().immutable_data());
+                data_column = std::move(new_data_column);
+                array_column = down_cast<const ArrayColumn*>(data_column.get());
+                elements_column = array_column->elements_column();
+                offsets_column = array_column->offsets_column();
             }
-            elements_column = down_cast<const ArrayColumn*>(data_column.get())->elements_column();
         }
 
         if (aligned_offsets == nullptr) {
@@ -410,9 +424,13 @@ StatusOr<ColumnPtr> ArrayMapExpr::evaluate_checked(ExprContext* context, Chunk* 
         return result;
     }
 
-    size_t total_elements_num =
-            down_cast<const ArrayColumn*>(FunctionHelper::get_data_column_of_const(input_elements[0]).get())
-                    ->get_total_elements_num(result_null_column);
+    ColumnPtr first_data_column = FunctionHelper::get_data_column_of_const(input_elements[0]);
+    const auto* first_array = down_cast<const ArrayColumn*>(first_data_column.get());
+    // The data of a constant input is a single row, so the null flags of the chunk do not line up with it. At least
+    // one row is not null here, and that row has all the elements of the constant.
+    size_t total_elements_num = input_elements[0]->is_constant()
+                                        ? first_array->get_element_size(0)
+                                        : first_array->get_total_elements_num(result_null_column);
 
     if (total_elements_num == 0) {
         // All non-null input arrays are empty. When some rows are null we cannot use a const
