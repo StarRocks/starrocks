@@ -302,6 +302,24 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         final DecodeInfo finalInfo = info;
         encodedUnionColumns.union(unionOp.getOutputColumnRefOp().stream().filter(
                 c -> finalInfo.outputStringColumns.contains(c) || finalInfo.usedStringColumns.contains(c)).toList());
+        // outputStringColumns only holds what the union's own projection outputs. A union output the projection
+        // drops (a column only the branch predicates of a split scan OR read) is still encoded in every branch,
+        // so the output itself must be encoded as well. Only do so when every branch supplies an encoded value, an
+        // encoded column or a constant the union dictionary encodes; otherwise the branches disagree on its type.
+        for (int i = 0; i < unionOp.getOutputColumnRefOp().size(); ++i) {
+            final int idx = i;
+            ColumnRefOperator output = unionOp.getOutputColumnRefOp().get(i);
+            if (encodedUnionColumns.contains(output) || !context.stringRefToDictRefMap.containsKey(output)) {
+                continue;
+            }
+            List<ColumnRefOperator> branchColumns =
+                    unionOp.getChildOutputColumns().stream().map(children -> children.get(idx)).toList();
+            if (branchColumns.stream().anyMatch(finalInfo.inputStringColumns::contains) &&
+                    branchColumns.stream().allMatch(c -> finalInfo.inputStringColumns.contains(c) ||
+                            context.unionDictionaryManager.isSupportedConstant(c))) {
+                encodedUnionColumns.union(output);
+            }
+        }
         List<Map<Integer, ConstantOperator>> constantMappings =
                 context.unionDictionaryManager.generateConstantEncodingMap(
                         unionOp.getOutputColumnRefOp(), unionOp.getChildOutputColumns(), encodedUnionColumns);
