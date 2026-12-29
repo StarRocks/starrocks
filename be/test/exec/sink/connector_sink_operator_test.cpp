@@ -81,6 +81,13 @@ private:
     int64_t _bytes;
 };
 
+class FailingCloseWritableFile final : public NoopWritableFile {
+public:
+    using NoopWritableFile::NoopWritableFile;
+
+    Status close() override { return Status::IOError("output close failed"); }
+};
+
 class NoopPartitionChunkWriterFactory final : public connector::PartitionChunkWriterFactory {
 public:
     Status init() override { return Status::OK(); }
@@ -339,6 +346,32 @@ TEST_F(ConnectorSinkOperatorTest, is_finished_releases_polled_stream_under_insta
 
     EXPECT_EQ(_query_pool_tracker->consumption(), 0);
     EXPECT_EQ(_query_tracker->consumption(), 0);
+}
+
+TEST_F(ConnectorSinkOperatorTest, is_finished_preserves_spill_error_when_output_close_fails) {
+    init_mem_trackers();
+    auto stream =
+            std::make_shared<Stream>(std::make_unique<FailingCloseWritableFile>("stream.out"), nullptr, _runtime_state);
+    std::weak_ptr<Stream> stream_ref = stream;
+    auto connector_sink = std::make_unique<TestConnectorSink>(_runtime_state);
+    connector_sink->set_operator_mem_mgr_for_test(init_op_mem_mgr());
+    connector_sink->set_stream_to_enqueue_for_test(stream);
+    auto* sink = connector_sink.get();
+    auto op = make_operator(std::move(connector_sink));
+    ASSERT_OK(op->prepare(_runtime_state));
+    ASSERT_OK(op->set_finishing(_runtime_state));
+
+    const auto spill_error = Status::IOError("final spill failed");
+    sink->set_status(spill_error);
+    // Run the close task inline so the poller sees both failures on its first poll.
+    ASSERT_OK(stream->close());
+    stream.reset();
+
+    EXPECT_TRUE(op->is_finished());
+    EXPECT_TRUE(stream_ref.expired());
+    const auto final_status = _fragment_context->final_status();
+    EXPECT_EQ(spill_error.code(), final_status.code());
+    EXPECT_EQ(spill_error.message(), final_status.message());
 }
 
 // Regression for missing audit statistics on Iceberg / Hive / table-function file sinks

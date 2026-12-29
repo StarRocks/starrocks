@@ -91,20 +91,19 @@ bool ConnectorSinkOperator::is_finished() const {
     auto* runtime_state = _fragment_context->runtime_state();
     Status status;
     bool finished;
-    bool ret;
     {
         SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(runtime_state->instance_mem_tracker());
-        std::tie(status, finished) = _io_poller->poll();
-        if (status.ok()) {
-            status = _connector_sink->status();
-        }
-        ret = finished && _connector_sink->is_finished();
+        auto [io_status, io_finished] = _io_poller->poll();
+        finished = io_finished && _connector_sink->is_finished();
+        // A spill failure may be followed by an output-close failure while draining the stream.
+        status = _connector_sink->status();
+        status.update(std::move(io_status));
     }
     if (!status.ok()) {
         LOG(WARNING) << "cancel fragment: " << status;
         cancel_fragment_context(_fragment_context, status);
     }
-    return ret;
+    return finished;
 }
 
 Status ConnectorSinkOperator::set_finishing(RuntimeState* state) {
