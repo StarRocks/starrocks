@@ -55,6 +55,10 @@ public:
     // Narrows `scan_range` by the indexes and drops the predicates they answered from `pred_tree`.
     Status evaluate(SparseRange<>& scan_range, PredicateTree& pred_tree);
 
+    // Also used when a prepared scan range already accounts for the predicates.
+    static void erase_column_predicates(PredicateTree& pred_tree,
+                                        const std::unordered_set<const ColumnPredicate*>& erased_preds);
+
     // Releases the iterators and forgets what init() and evaluate() left behind.
     void close();
 

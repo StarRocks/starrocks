@@ -58,6 +58,7 @@ struct SegmentReadStateCache {
     SparseRangePtr scan_range = nullptr;
     const std::vector<std::optional<Range<rowid_t>>>* seek_range_rowid_ranges = nullptr;
     const std::optional<Range<rowid_t>>* tablet_rowid_range = nullptr;
+    bool bm25_match_filtered = false;
 };
 
 class SegmentReadOptions {

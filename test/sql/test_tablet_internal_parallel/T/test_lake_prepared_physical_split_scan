@@ -105,6 +105,33 @@ select k2, count(*) from t group by k2 order by k2;
 select k, k2 from t order by k limit 5;
 select count(*) from t join ds8 on t.k2 = ds8.id;
 
+-- A prepared child inherits the exact MATCH. With LIMIT 1 it should read at most one row per segment scan.
+set enable_lake_prepared_physical_split_scan = true;
+set enable_gin_filter = true;
+set enable_topn_runtime_filter = false;
+create table ranked_docs (
+    id int not null,
+    content varchar(64) not null,
+    index idx_content (content) using gin ("imp_lib"="builtin", "parser"="english", "index_options"="docs_and_freqs")
+) duplicate key(id) distributed by hash(id) buckets 1 properties("replication_num"="1");
+insert into ranked_docs
+select generate_series, case when generate_series = 199999 then 'apple apple'
+                             when generate_series % 8 = 0 then 'banana pear' else 'apple pear' end
+from table(generate_series(1, 200000));
+select id from ranked_docs where content match_any 'apple' order by score() desc limit 1;
+select assert_true(max(if(line like '%- RefinedMorsels:%', n, 0)) > 0
+                   and sum(if(line like '%- RawRowsRead:%', n, 0)) between 1 and sum(if(line like '%- SegmentsReadCount:%', n, 0)))
+from (
+    select line, cast(regexp_extract(line, '([0-9]+)[)]?$', 1) as bigint) as n
+    from table(unnest(split(get_query_profile(last_query_id()), "\n"))) t(line)
+    where line like '%- RefinedMorsels:%' or line like '%- RawRowsRead:%' or line like '%- SegmentsReadCount:%'
+) counters;
+
+-- Tied zero scores may select any ten distinct matches.
+select count(distinct id) from (
+    select id, score() as s from ranked_docs where content match 'app%' order by score() desc limit 10
+) hits where id % 8 != 0 and s = 0;
+
 -- Restore the split-tuning BE configs to their defaults even if an assertion fails above.
 CLEANUP {
     function: update_be_config('tablet_internal_parallel_min_splitted_scan_rows', '16384')

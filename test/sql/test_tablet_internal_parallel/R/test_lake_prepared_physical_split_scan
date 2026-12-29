@@ -193,6 +193,48 @@ select count(*) from t join ds8 on t.k2 = ds8.id;
 -- result:
 200000
 -- !result
+set enable_lake_prepared_physical_split_scan = true;
+-- result:
+-- !result
+set enable_gin_filter = true;
+-- result:
+-- !result
+set enable_topn_runtime_filter = false;
+-- result:
+-- !result
+create table ranked_docs (
+    id int not null,
+    content varchar(64) not null,
+    index idx_content (content) using gin ("imp_lib"="builtin", "parser"="english", "index_options"="docs_and_freqs")
+) duplicate key(id) distributed by hash(id) buckets 1 properties("replication_num"="1");
+-- result:
+-- !result
+insert into ranked_docs
+select generate_series, case when generate_series = 199999 then 'apple apple'
+                             when generate_series % 8 = 0 then 'banana pear' else 'apple pear' end
+from table(generate_series(1, 200000));
+-- result:
+-- !result
+select id from ranked_docs where content match_any 'apple' order by score() desc limit 1;
+-- result:
+199999
+-- !result
+select assert_true(max(if(line like '%- RefinedMorsels:%', n, 0)) > 0
+                   and sum(if(line like '%- RawRowsRead:%', n, 0)) between 1 and sum(if(line like '%- SegmentsReadCount:%', n, 0)))
+from (
+    select line, cast(regexp_extract(line, '([0-9]+)[)]?$', 1) as bigint) as n
+    from table(unnest(split(get_query_profile(last_query_id()), "\n"))) t(line)
+    where line like '%- RefinedMorsels:%' or line like '%- RawRowsRead:%' or line like '%- SegmentsReadCount:%'
+) counters;
+-- result:
+1
+-- !result
+select count(distinct id) from (
+    select id, score() as s from ranked_docs where content match 'app%' order by score() desc limit 10
+) hits where id % 8 != 0 and s = 0;
+-- result:
+10
+-- !result
 CLEANUP {
     function: update_be_config('tablet_internal_parallel_min_splitted_scan_rows', '16384')
     function: update_be_config('tablet_internal_parallel_max_splitted_scan_rows', '1048576')

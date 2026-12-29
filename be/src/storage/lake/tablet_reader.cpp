@@ -311,12 +311,23 @@ static Status prepare_segment_pruned_scan_range(const SegmentPtr& segment, const
         return Status::InvalidArgument("invalid prepared segment read state");
     }
 
+<<<<<<< HEAD
     auto range_or = get_prepared_pruned_row_ranges(segment, schema, segment_read_options);
     if (!range_or.ok()) {
         return range_or.status();
     }
     prepared_segment_read_state->publish_pruned_scan_range(
             std::make_shared<SparseRange<>>(std::move(range_or).value()));
+=======
+    std::shared_ptr<const PredicateCacheIndexProof> proof;
+    bool bm25_match_filtered = false;
+    auto range_or = get_prepared_pruned_row_ranges(segment, schema, segment_read_options, &proof, &bm25_match_filtered);
+    if (!range_or.ok()) {
+        return range_or.status();
+    }
+    prepared_segment_read_state->publish_pruned_scan_range(std::make_shared<SparseRange<>>(std::move(range_or).value()),
+                                                           std::move(proof), bm25_match_filtered);
+>>>>>>> approved-change
     return Status::OK();
 }
 
