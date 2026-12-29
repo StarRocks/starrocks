@@ -1072,6 +1072,49 @@ TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_min_tablets_per_driver
     EXPECT_TRUE(could_split(sorted_provider.get(), uniform(1, 50), 2, false));
 }
 
+// With scan ranges assigned per driver, the morsel queue builder runs once per driver and the data sources read
+// could_split() only after all of them. A last driver holding only a small tablet must not undo the split that an
+// earlier driver asked for its big tablet.
+TEST_F(LakeDataSourceTest, could_split_kept_once_any_driver_splits) {
+    auto saved_min_rows = config::tablet_internal_parallel_min_splitted_scan_rows;
+    auto saved_bytes = config::tablet_internal_parallel_max_splitted_scan_bytes;
+    config::tablet_internal_parallel_min_splitted_scan_rows = 1;
+    // 8 rows of 4 bytes per split, so TabletReader::open splits a tablet of 12 (8 * 1.5) rows or more.
+    config::tablet_internal_parallel_max_splitted_scan_bytes = 32;
+    DeferOp restore([&]() {
+        config::tablet_internal_parallel_min_splitted_scan_rows = saved_min_rows;
+        config::tablet_internal_parallel_max_splitted_scan_bytes = saved_bytes;
+    });
+
+    auto runtime_state = create_runtime_state_for_test();
+    auto plan_node = create_lake_plan_node();
+    connector::LakeDataSourceProvider provider(plan_node);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+    provider.set_estimated_scan_row_bytes(sizeof(int32_t));
+    provider._runtime_state = runtime_state.get();
+
+    auto big = create_tablet_with_rows(50);
+    auto small = create_tablet_with_rows(2);
+    const int pipeline_dop = 2;
+    const size_t num_total_scan_ranges = 2; // one tablet per driver
+    auto convert = [&](TabletMetadata* tablet) {
+        auto ranges = create_scan_ranges({tablet});
+        return provider.convert_scan_range_to_morsel_queue_builder(ranges, plan_node.node_id, pipeline_dop,
+                                                                   /*enable_tablet_internal_parallel=*/true,
+                                                                   TTabletInternalParallelMode::type::AUTO,
+                                                                   num_total_scan_ranges);
+    };
+
+    ASSIGN_OR_ABORT(auto big_builder, convert(big.get()));
+    EXPECT_TRUE(big_builder->has_more_from_split());
+    EXPECT_TRUE(provider.could_split());
+
+    // The small tablet alone would be kept whole, and its own queue is built that way.
+    ASSIGN_OR_ABORT(auto small_builder, convert(small.get()));
+    EXPECT_FALSE(small_builder->has_more_from_split());
+    EXPECT_TRUE(provider.could_split());
+}
+
 TEST_F(LakeDataSourceTest, get_tablet_schema) {
     SyncPoint::GetInstance()->EnableProcessing();
     DeferOp defer([&]() {

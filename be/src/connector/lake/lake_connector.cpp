@@ -2264,21 +2264,27 @@ StatusOr<pipeline::MorselQueueBuilderPtr> LakeDataSourceProvider::convert_scan_r
     }
 
     int64_t lake_scan_parallelism = 0;
+    bool could_split = false;
     if (!effective_scan_ranges->empty() && enable_tablet_internal_parallel) {
-        ASSIGN_OR_RETURN(_could_split,
+        ASSIGN_OR_RETURN(could_split,
                          _could_tablet_internal_parallel(*effective_scan_ranges, pipeline_dop, num_total_scan_ranges,
                                                          tablet_internal_parallel_mode, &lake_scan_parallelism,
                                                          &splitted_scan_rows));
-        if (_could_split) {
+        if (could_split) {
             ASSIGN_OR_RETURN(_could_split_physically, _could_split_tablet_physically(*effective_scan_ranges));
         }
     }
+    // With scan ranges assigned per driver (a colocate or bucket shuffle join), this runs once per driver, and the
+    // data sources read could_split() only after all the queues are built. Keep the split once any driver asks for
+    // it, so a driver holding only small tablets does not stop the others from splitting their big ones.
+    // TabletReader::open checks the rows of each tablet again, so small tablets still stay whole.
+    _could_split |= could_split;
 
     ASSIGN_OR_RETURN(auto builder,
                      DataSourceProvider::convert_scan_range_to_morsel_queue_builder(
                              *effective_scan_ranges, node_id, pipeline_dop, enable_tablet_internal_parallel,
                              tablet_internal_parallel_mode, num_total_scan_ranges, (size_t)lake_scan_parallelism));
-    if (_could_split && _could_split_physically && _enable_lake_prepared_physical_split_scan) {
+    if (could_split && _could_split_physically && _enable_lake_prepared_physical_split_scan) {
         const bool has_more_scan_ranges = builder->has_more_scan_ranges();
         const size_t max_degree_of_parallelism = builder->max_degree_of_parallelism();
         builder = pipeline::make_lake_prepared_physical_split_morsel_queue_builder(
@@ -2286,7 +2292,7 @@ StatusOr<pipeline::MorselQueueBuilderPtr> LakeDataSourceProvider::convert_scan_r
     } else {
         builder = pipeline::make_olap_dynamic_morsel_queue_builder_from(std::move(builder));
     }
-    if (_could_split) {
+    if (could_split) {
         builder->set_has_more_from_split(true);
     }
     return builder;
