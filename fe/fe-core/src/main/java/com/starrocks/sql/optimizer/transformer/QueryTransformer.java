@@ -350,6 +350,7 @@ public class QueryTransformer {
         // ever eliminates (and the FE would end up serializing a TExprNode without a node_type), and an
         // IN/EXISTS subquery would dereference the null builder.
         subOpt = windowSubquery(subOpt, projectExpressions);
+        rejectOuterColumns(window, projectExpressions, subOpt.getExpressionMapping());
 
         final ExpressionMapping expressionMapping = subOpt.getExpressionMapping();
         boolean allColumnRef = true;
@@ -431,6 +432,22 @@ public class QueryTransformer {
         }
 
         return subOpt;
+    }
+
+    /**
+     * An outer column in a window function (its arguments, PARTITION BY or ORDER BY) is correlation, which a
+     * subquery supports only in its WHERE clause. The window translations do not collect correlation and would
+     * plan such a column inside the subquery, which never produces it, so reject it here.
+     */
+    private void rejectOuterColumns(List<AnalyticExpr> window, List<Expr> partitionAndOrderExpressions,
+                                    ExpressionMapping expressionMapping) {
+        List<ColumnRefOperator> correlation = new ArrayList<>();
+        for (Expr expression : Iterables.concat(window, partitionAndOrderExpressions)) {
+            SqlToScalarOperatorTranslator.translate(expression, expressionMapping, correlation, columnRefFactory);
+        }
+        if (!correlation.isEmpty()) {
+            throw unsupportedException("Only support use correlated columns in the where clause of subqueries");
+        }
     }
 
     /**
