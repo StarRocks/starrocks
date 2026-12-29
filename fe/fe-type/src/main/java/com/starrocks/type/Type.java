@@ -35,6 +35,8 @@
 package com.starrocks.type;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 
 /**
  * Abstract class describing an Impala data type (scalar/complex type).
@@ -74,6 +76,19 @@ public abstract class Type implements Cloneable {
     // Maximum nesting depth of a type. This limit may be changed after running more
     // performance tests.
     public static int MAX_NESTING_DEPTH = 15;
+
+    // Types that can have a bloom filter index. This is an allowlist, so a new type is unsupported until it is
+    // added here. A type added here must also be in APPLY_FOR_BLOOMFILTER_TYPE of the BE (olap_type_infra.h).
+    private static final ImmutableSet<PrimitiveType> BLOOM_FILTER_TYPES = Sets.immutableEnumSet(
+            PrimitiveType.SMALLINT,
+            PrimitiveType.INT,
+            PrimitiveType.BIGINT,
+            PrimitiveType.LARGEINT,
+            PrimitiveType.DECIMALV2,
+            PrimitiveType.DATE,
+            PrimitiveType.DATETIME,
+            PrimitiveType.CHAR,
+            PrimitiveType.VARCHAR);
 
     /**
      * The output of this is stored directly in the hive metastore as the column type.
@@ -367,8 +382,7 @@ public abstract class Type implements Cloneable {
     }
 
     public boolean supportBloomFilter() {
-        return isScalarType() && !isFloatingPointType() && !isTinyint() && !isBoolean() && !isDecimalV3() &&
-                !isJsonType() && !isOnlyMetricType() && !isFunctionType() && !isBinaryType() && !isGeoType();
+        return BLOOM_FILTER_TYPES.contains(getPrimitiveType());
     }
 
     public boolean supportZoneMap() {
