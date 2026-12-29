@@ -975,6 +975,52 @@ TEST_F(LakeAsyncDeltaWriterTest, test_finish_callback_is_answered_when_merge_tas
     EXPECT_EQ(1, finish_calls.load());
 }
 
+TEST_F(LakeAsyncDeltaWriterTest, test_finish_uses_merge_pool_while_first_spill_is_in_flight) {
+    auto chunk = generate_data(1);
+    const uint32_t index = 0;
+    CountDownLatch spill_before_publish(1);
+    CountDownLatch release_spill(1);
+    CountDownLatch merge_task_submitted(1);
+    CountDownLatch finish_done(1);
+    ASSIGN_OR_ABORT(auto delta_writer, AsyncDeltaWriterBuilder()
+                                               .set_tablet_manager(_tablet_mgr.get())
+                                               .set_tablet_id(_tablet_metadata->id())
+                                               .set_txn_id(next_id())
+                                               .set_partition_id(_partition_id)
+                                               .set_mem_tracker(_mem_tracker.get())
+                                               .set_schema_id(_tablet_schema->id())
+                                               .build());
+    ASSERT_OK(delta_writer->open());
+
+    auto* sync_point = SyncPoint::GetInstance();
+    DeferOp cleanup([&]() {
+        release_spill.count_down();
+        delta_writer->close();
+        sync_point->ClearCallBack("LoadChunkSpiller::spill:before_publish");
+        sync_point->ClearCallBack("AsyncDeltaWriterImpl::merge_task_submitted");
+        sync_point->DisableProcessing();
+    });
+    sync_point->SetCallBack("LoadChunkSpiller::spill:before_publish", [&](void*) {
+        spill_before_publish.count_down();
+        release_spill.wait();
+    });
+    sync_point->SetCallBack("AsyncDeltaWriterImpl::merge_task_submitted",
+                            [&](void*) { merge_task_submitted.count_down(); });
+    sync_point->EnableProcessing();
+
+    delta_writer->write(&chunk, &index, 1, [](const Status& st) { EXPECT_OK(st); });
+    delta_writer->flush([](const Status& st) { EXPECT_OK(st); });
+    ASSERT_TRUE(spill_before_publish.wait_for(std::chrono::seconds(10)));
+
+    delta_writer->finish([&](StatusOr<TxnLogPtr> res) {
+        EXPECT_OK(res.status());
+        finish_done.count_down();
+    });
+    ASSERT_TRUE(merge_task_submitted.wait_for(std::chrono::seconds(10)));
+    release_spill.count_down();
+    ASSERT_TRUE(finish_done.wait_for(std::chrono::seconds(10)));
+}
+
 TEST_F(LakeAsyncDeltaWriterTest, test_block_merger) {
     do_block_merger(true);
 }

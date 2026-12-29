@@ -291,8 +291,8 @@ inline int AsyncDeltaWriterImpl::execute(void* meta, bthread::TaskIterator<Async
             auto finish_task = std::static_pointer_cast<FinishTask>(task_ptr);
             if (!st.ok()) {
                 finish_task->cb(st);
-            } else if (delta_writer->has_spill_block()) {
-                // If there are spill blocks, we merge them using another thread pool
+            } else if (delta_writer->has_submitted_spill_flush()) {
+                // Keep the flush wait and final merge on the bounded merge pool.
                 auto merge_task = std::make_shared<MergeBlockTask>(finish_task, async_writer);
                 auto res = async_writer->_block_merge_token->submit(merge_task);
                 if (!res.ok()) {

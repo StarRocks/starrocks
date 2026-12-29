@@ -107,8 +107,6 @@ public:
     spill::BlockManager* block_manager() { return _block_manager.get(); }
     LoadSpillBlockContainer* block_container() { return _block_container.get(); }
 
-    bool has_spill_block() const { return _block_container != nullptr && !_block_container->empty(); }
-
     const TUniqueId& load_id() const { return _load_id; }
 
     const TUniqueId& fragment_instance_id() const { return _fragment_instance_id; }

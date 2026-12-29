@@ -14,6 +14,7 @@
 
 #include "compute_env/load_spill/load_chunk_spiller.h"
 
+#include "base/testutil/sync_point.h"
 #include "column/chunk_factory.h"
 #include "column/serde/encode_level.h"
 #include "common/config_exec_fwd.h"
@@ -136,6 +137,7 @@ StatusOr<size_t> LoadChunkSpiller::spill(const Chunk& chunk, int64_t slot_idx) {
     auto output = std::make_shared<LoadSpillOutputDataStream>(_block_manager, block_group.get());
     RETURN_IF_ERROR(_do_spill(chunk, output));
     RETURN_IF_ERROR(output->flush());
+    TEST_SYNC_POINT("LoadChunkSpiller::spill:before_publish");
     // Publish the group only after all of its rows have been spilled successfully.
     _block_manager->block_container()->add_block_group(std::move(block_group), slot_idx);
     if (_slot_tracker) {
