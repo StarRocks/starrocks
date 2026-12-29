@@ -30,8 +30,20 @@
 #include "fslib/star_cache_configuration.h"
 #endif
 #include "gen_cpp/Types_types.h"
+<<<<<<< HEAD
 #include "runtime/exec_env.h"
 #include "storage/lake/update_manager.h"
+=======
+#include "platform/platform_env.h"
+#include "platform/store_path.h"
+#include "runtime/runtime_env.h"
+#include "service/service_be/config_update_hooks.h"
+#include "storage/index/vector/vector_index_cache.h"
+#include "storage/lake/lake_persistent_index_parallel_compact_mgr.h"
+#include "storage/lake/metacache.h"
+#include "storage/lake/primary_key_manager.h"
+#include "storage/lake/tablet_manager.h"
+>>>>>>> a666291 ([BugFix] Allow resetting PK index flush and compaction thread pool sizes to 0 online (#88671))
 #include "storage/persistent_index_load_executor.h"
 #include "storage/storage_engine.h"
 #include "storage/update_manager.h"
@@ -305,10 +317,65 @@ TEST_F(UpdateConfigActionTest, test_invalid_pk_index_execution_threads_preserve_
     EXPECT_EQ(7, config::pk_index_parallel_execution_threadpool_max_threads);
 }
 
+<<<<<<< HEAD
 TEST_F(UpdateConfigActionTest, test_update_lake_metadata_fetch_thread_count) {
     UpdateConfigAction action(ExecEnv::GetInstance());
 
     auto* thread_pool = ExecEnv::GetInstance()->lake_metadata_fetch_thread_pool();
+=======
+TEST_F(ConfigUpdateHooksTest, test_reset_pk_index_memtable_flush_threads_to_auto) {
+    auto* thread_pool = _runtime_env->pk_index_memtable_flush_thread_pool();
+    ASSERT_NE(nullptr, thread_pool);
+    SCOPED_UPDATE(int32_t, config::pk_index_memtable_flush_threadpool_max_threads,
+                  config::pk_index_memtable_flush_threadpool_max_threads);
+    const int saved_max_threads = thread_pool->max_threads();
+    DeferOp restore_pool([&]() { CHECK_OK(thread_pool->update_max_threads(saved_max_threads)); });
+    auto* registry = ConfigUpdateRegistry::instance();
+
+    for (int cores : {8, 1}) {
+        SCOPED_TRACE(cores);
+        SCOPED_UPDATE(int, CpuInfo::num_cores_, cores);
+        for (int automatic_value : {0, -1}) {
+            SCOPED_TRACE(automatic_value);
+            ASSERT_OK(registry->update_config("pk_index_memtable_flush_threadpool_max_threads", "7"));
+            EXPECT_EQ(7, thread_pool->max_threads());
+            ASSERT_OK(registry->update_config("pk_index_memtable_flush_threadpool_max_threads",
+                                              std::to_string(automatic_value)));
+            EXPECT_EQ(std::max(1, cores / 2), thread_pool->max_threads());
+            EXPECT_EQ(automatic_value, config::pk_index_memtable_flush_threadpool_max_threads);
+        }
+    }
+}
+
+TEST_F(ConfigUpdateHooksTest, test_reset_pk_index_parallel_compaction_threads_to_auto) {
+    auto* mgr = StorageEnv::GetInstance()->parallel_compact_mgr();
+    ASSERT_NE(nullptr, mgr);
+    auto* thread_pool = mgr->thread_pool();
+    ASSERT_NE(nullptr, thread_pool);
+    SCOPED_UPDATE(int32_t, config::pk_index_parallel_compaction_threadpool_max_threads,
+                  config::pk_index_parallel_compaction_threadpool_max_threads);
+    const int saved_max_threads = thread_pool->max_threads();
+    DeferOp restore_pool([&]() { CHECK_OK(thread_pool->update_max_threads(saved_max_threads)); });
+    auto* registry = ConfigUpdateRegistry::instance();
+
+    for (int cores : {8, 1}) {
+        SCOPED_TRACE(cores);
+        SCOPED_UPDATE(int, CpuInfo::num_cores_, cores);
+        for (int automatic_value : {0, -1}) {
+            SCOPED_TRACE(automatic_value);
+            ASSERT_OK(registry->update_config("pk_index_parallel_compaction_threadpool_max_threads", "7"));
+            EXPECT_EQ(7, thread_pool->max_threads());
+            ASSERT_OK(registry->update_config("pk_index_parallel_compaction_threadpool_max_threads",
+                                              std::to_string(automatic_value)));
+            EXPECT_EQ(std::max(1, cores / 2), thread_pool->max_threads());
+            EXPECT_EQ(automatic_value, config::pk_index_parallel_compaction_threadpool_max_threads);
+        }
+    }
+}
+
+TEST_F(ConfigUpdateHooksTest, test_update_lake_metadata_fetch_thread_count) {
+    auto* thread_pool = _runtime_env->lake_metadata_fetch_thread_pool();
+>>>>>>> a666291 ([BugFix] Allow resetting PK index flush and compaction thread pool sizes to 0 online (#88671))
     ASSERT_NE(nullptr, thread_pool);
     ASSERT_EQ(std::max(1, config::lake_metadata_fetch_thread_count), thread_pool->max_threads());
 
