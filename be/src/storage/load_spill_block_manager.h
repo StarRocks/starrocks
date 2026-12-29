@@ -43,8 +43,15 @@ private:
 
 class LoadSpillBlockContainer {
 public:
+<<<<<<< HEAD:be/src/storage/load_spill_block_manager.h
     void append_block(const spill::BlockPtr& block);
     void create_block_group();
+=======
+    void append_block(spill::BlockGroup* block_group, const spill::BlockPtr& block);
+    spill::BlockGroup* create_block_group(int64_t slot_idx);
+    // Drop a group and its blocks, so that no merge reads them.
+    void remove_block_group(const spill::BlockGroup* block_group);
+>>>>>>> c6d0601 ([BugFix] Keep the slot ids when a connector sink splits a sorted chunk (#88677)):be/src/compute_env/load_spill/load_spill_block_manager.h
     bool empty();
     // No thread safe, UT only
     spill::BlockPtr get_block(size_t gid, size_t bid);
