@@ -140,6 +140,12 @@ if ("${WITH_PAIMON_CPP}" STREQUAL "ON" AND NOT "${MAKE_TEST}" STREQUAL "ON" AND 
     # the executable's copy is absent from its .dynsym and cannot satisfy the
     # shim at dlopen time. fmt is stateless, so a second copy is harmless.
     target_link_libraries(starrocks_paimon PRIVATE ${WRAP_LINKER_FLAGS} ${DEP_SANITIZE_LIBS} paimon fmt)
+    # Link libstdc++ statically (matching starrocks_be) so the GCC 14 build
+    # toolchain does not stamp GLIBCXX_3.4.30+/CXXABI_1.3.15 references onto
+    # libstarrocks_paimon.so that older distro libstdc++.so.6 (e.g. Rocky 9)
+    # cannot satisfy at dlopen() time. Keep libgcc_s.so.1 dynamic so stack
+    # unwinding across libpaimon*.so shares one unwinder.
+    target_link_options(starrocks_paimon PRIVATE -static-libstdc++)
     # The paimon plugin libraries register themselves through load-time
     # constructors and export nothing the shim references, so an as-needed
     # link silently drops their DT_NEEDED entries and paimon ends up with no
