@@ -16,14 +16,14 @@
 
 #include <gtest/gtest.h>
 
-#include "base/brpc/brpc.h"
-#include "base/testutil/assert.h"
-#include "common/util/thrift_util.h"
-#include "exec/exec_env.h"
 #include "gen_cpp/Data_types.h"
 #include "gen_cpp/InternalService_types.h"
 #include "runtime/descriptor_helper.h"
+#include "runtime/exec_env.h"
+#include "service/brpc.h"
+#include "testutil/assert.h"
 #include "testutil/exprs_test_helper.h"
+#include "util/thrift_util.h"
 
 namespace starrocks {
 
