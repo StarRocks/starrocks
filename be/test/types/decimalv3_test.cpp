@@ -188,11 +188,14 @@ TEST_F(TestDecimalV3, testFloatDecimal128Cast) {
 template <typename F, typename D>
 void test_non_finite_float_decimal_cast() {
     for (int scale : {0, 2, 9}) {
-        for (F value : {std::numeric_limits<F>::quiet_NaN(), -std::numeric_limits<F>::quiet_NaN(),
-                        std::numeric_limits<F>::infinity(), -std::numeric_limits<F>::infinity()}) {
+        // volatile: converting NaN or infinity to an integer is undefined, so a compiler that knows the value may drop the
+        // conversion. The test needs the one that the CPU does at run time.
+        for (volatile F value : {std::numeric_limits<F>::quiet_NaN(), -std::numeric_limits<F>::quiet_NaN(),
+                                 std::numeric_limits<F>::infinity(), -std::numeric_limits<F>::infinity()}) {
             D dec_value;
             bool overflow = DecimalV3Cast::from_float<F, D>(value, get_scale_factor<D>(scale), &dec_value);
-            EXPECT_TRUE(overflow) << "value=" << value << ", scale=" << scale << ", sizeof(D)=" << sizeof(D);
+            EXPECT_TRUE(overflow) << "value=" << static_cast<F>(value) << ", scale=" << scale
+                                  << ", sizeof(D)=" << sizeof(D);
         }
     }
 }
