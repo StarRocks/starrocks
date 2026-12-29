@@ -123,9 +123,15 @@ set(EXEC_FILES
         ./exec/chunks_sorter_heap_sort_test.cpp
         ./exec/chunks_sorter_test.cpp
         ./exec/connector_scan_node_test.cpp
+<<<<<<< HEAD
         ./exec/csv_scanner_test.cpp
         ./exec/orc_scanner_test.cpp
         ./exec/file_scanner_test.cpp
+=======
+        ./exec/catalog_scan_metrics_test.cpp
+        ./exec/exec_factory_test.cpp
+        ./exec/short_circuit_test.cpp
+>>>>>>> 8071ecf ([BugFix] Support HTTP and internal result sinks in the short-circuit read (#88534))
         ./exec/file_scan_node_test.cpp
         ./exec/hdfs_scanner_test.cpp
         ./exec/hdfs_scan_node_test.cpp
