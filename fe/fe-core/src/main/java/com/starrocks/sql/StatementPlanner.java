@@ -691,7 +691,7 @@ public class StatementPlanner {
         }
 
         boolean isShortCircuit = !session.getSessionVariable().isGroupedRangeScan()
-                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session);
+                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session, resultSinkType);
         OptExpression optimizedPlan;
         try (Timer ignored = Tracers.watchScope("Optimizer")) {
             // 2. Optimize logical plan and build physical plan
@@ -782,7 +782,7 @@ public class StatementPlanner {
 
                 boolean isShortCircuit =
                         !session.getSessionVariable().isGroupedRangeScan()
-                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session);
+                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session, resultSinkType);
                 OptExpression optimizedPlan;
                 try (Timer ignored = Tracers.watchScope("Optimizer")) {
                     OptimizerContext optimizerContext = OptimizerFactory.initContext(session, columnRefFactory);
