@@ -92,6 +92,10 @@ static int32_t calc_real_num_threads(int32_t num_threads, int32_t cpu_cores_mult
     return num_threads;
 }
 
+int32_t publish_version_max_threads(int32_t worker_count) {
+    return std::max(calc_real_num_threads(worker_count), MIN_TRANSACTION_PUBLISH_WORKER_COUNT);
+}
+
 static int32_t calc_clone_thread_pool_size(size_t num_store_paths, int32_t parallel_clone_task_per_path) {
     return std::max(static_cast<int32_t>(num_store_paths) * parallel_clone_task_per_path,
                     static_cast<int32_t>(MIN_CLONE_TASK_THREADS_IN_POOL));
@@ -207,9 +211,8 @@ Status AgentServer::Impl::init() {
         BUILD_DYNAMIC_TASK_THREAD_POOL(publish_version, 1, 3, DEFAULT_DYNAMIC_THREAD_POOL_QUEUE_SIZE,
                                        _thread_pool_publish_version);
 #else
-        int max_publish_version_worker_count = calc_real_num_threads(config::transaction_publish_version_worker_count);
-        max_publish_version_worker_count =
-                std::max(max_publish_version_worker_count, MIN_TRANSACTION_PUBLISH_WORKER_COUNT);
+        int max_publish_version_worker_count =
+                publish_version_max_threads(config::transaction_publish_version_worker_count);
         int min_publish_version_worker_count =
                 std::max(config::transaction_publish_version_thread_pool_num_min, MIN_TRANSACTION_PUBLISH_WORKER_COUNT);
         BUILD_DYNAMIC_TASK_THREAD_POOL_WITH_IDLE(publish_version, min_publish_version_worker_count,
