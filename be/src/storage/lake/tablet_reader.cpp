@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <tuple>
@@ -62,6 +63,8 @@
 #include "storage/query/split_morsel_queue.h"
 #include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/column_reader.h"
+#include "storage/rowset/encoding_info.h"
+#include "storage/rowset/inverted_index_evaluator.h"
 #include "storage/rowset/read_ahead_budget.h"
 #include "storage/rowset/rowid_range_option.h"
 #include "storage/rowset/rowset_options.h"
@@ -707,7 +710,7 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                                   const std::vector<std::pair<ColumnId, IndexType>>& idg_indexes,
                                   const std::vector<ColumnId>& read_cids, const PredicateTree* prune_tree,
                                   const LakeIOOptions& query_io_opts, const std::atomic<bool>* is_cancelled,
-                                  OlapReaderStatistics* stats) {
+                                  OlapReaderStatistics* stats, bool warm_short_key_index = true) {
     LakeIOOptions lake_io_opts = query_io_opts;
     lake_io_opts.remote_read = ScopedRemoteReadContext::or_current(query_io_opts.remote_read);
 #ifdef USE_STAROS
@@ -789,7 +792,9 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                     add(pp, with_previous_block);
                 }
             };
-            add_unloaded(segment->short_key_index_page(), segment->has_loaded_index(), false);
+            if (warm_short_key_index) {
+                add_unloaded(segment->short_key_index_page(), segment->has_loaded_index(), false);
+            }
             auto reader_of = [&](ColumnId cid) -> const ColumnReader* {
                 if (cid >= tablet_schema.num_columns()) {
                     return nullptr;
@@ -899,6 +904,92 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
 static bool should_warm_index_pages(ReaderType reader_type, const LakeIOOptions& lake_io_opts) {
     return config::lake_scan_warm_index && reader_type == ReaderType::READER_QUERY && remote_io_scheduler_enabled() &&
            lake_io_opts.fill_data_cache && !lake_io_opts.skip_disk_cache && !lake_io_opts.cache_file_only;
+}
+
+bool should_warm_lookup_pages(const LakeIOOptions& lake_io_opts) {
+    return should_warm_index_pages(ReaderType::READER_QUERY, lake_io_opts);
+}
+
+void warm_column_index_pages(const SegmentPtr& segment, const TabletSchema& tablet_schema,
+                             const std::vector<ColumnId>& cids, const LakeIOOptions& lake_io_opts,
+                             std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles) {
+    if (segment == nullptr || !should_warm_index_pages(ReaderType::READER_QUERY, lake_io_opts)) {
+        return;
+    }
+    PreparedTabletReadState state;
+    state.rowset_segments.push_back({segment});
+    OlapReaderStatistics stats;
+    warm_prepared_indexes(&state, tablet_schema, nullptr, RowsetReadOptions{}, {}, {}, {}, cids, nullptr, lake_io_opts,
+                          nullptr, &stats, /*warm_short_key_index=*/false);
+    std::move(state.index_warm_handles.begin(), state.index_warm_handles.end(), std::back_inserter(*handles));
+}
+
+void warm_column_row_pages(const SegmentPtr& segment, const TabletSchema& tablet_schema,
+                           const std::vector<ColumnId>& cids, const SparseRange<>& rows,
+                           const LakeIOOptions& query_io_opts,
+                           std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles) {
+    if (segment == nullptr || rows.empty() || !should_warm_index_pages(ReaderType::READER_QUERY, query_io_opts)) {
+        return;
+    }
+    LakeIOOptions lake_io_opts = query_io_opts;
+    lake_io_opts.remote_read = ScopedRemoteReadContext::or_current(query_io_opts.remote_read);
+    auto file_or = segment->new_segment_read_file(lake_io_opts);
+    if (!file_or.ok()) {
+        return;
+    }
+    std::unique_ptr<RandomAccessFile> file = std::move(file_or).value();
+    OlapReaderStatistics stats;
+    IndexReadOptions index_opts;
+    index_opts.lake_io_opts = lake_io_opts;
+    index_opts.read_file = file->stream().get();
+    index_opts.stats = &stats;
+    // [begin, end) ranges of the segment file.
+    std::vector<std::pair<int64_t, int64_t>> pages;
+    for (ColumnId cid : cids) {
+        if (cid >= tablet_schema.num_columns()) {
+            continue;
+        }
+        auto* reader = const_cast<ColumnReader*>(segment->column_with_uid(tablet_schema.column(cid).unique_id()));
+        if (reader == nullptr) {
+            continue;
+        }
+        // A dict-encoded page needs the column's dictionary page, which the reader reads before decoding it.
+        if (reader->encoding_info() != nullptr && reader->encoding_info()->encoding() == DICT_ENCODING) {
+            const PagePointer dict = reader->get_dict_page_pointer();
+            if (dict.size > 0) {
+                pages.emplace_back(dict.offset, static_cast<int64_t>(dict.offset) + dict.size);
+            }
+        }
+        // Joins the fill of the ordinal index root that warm_column_index_pages() started. The top-level reader of an
+        // ARRAY, MAP or STRUCT column has no ordinal index (its data is in its child readers): skip it.
+        if (!reader->load_ordinal_index(index_opts).ok() || reader->num_data_pages() == 0) {
+            continue;
+        }
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto& range = rows[i];
+            OrdinalPageIndexIterator it;
+            if (!reader->seek_at_or_before(range.begin(), &it).ok()) {
+                break;
+            }
+            for (; it.valid() && it.first_ordinal() < range.end(); it.next()) {
+                const PagePointer pp = it.page();
+                pages.emplace_back(pp.offset, static_cast<int64_t>(pp.offset) + pp.size);
+            }
+        }
+    }
+    for (const auto& [begin, end] : merge_ranges(std::move(pages))) {
+        auto handle_or = file->warm_cache_async(begin, static_cast<size_t>(end - begin), true /* urgent */);
+#ifdef BE_TEST
+        // Tests see the range and may replace the result.
+        std::tuple<int64_t, size_t, StatusOr<std::shared_ptr<io::CacheWarmHandle>>*> warm_call{
+                begin, static_cast<size_t>(end - begin), &handle_or};
+        TEST_SYNC_POINT_CALLBACK("lake::warm_column_row_pages::warm", &warm_call);
+#endif
+        if (!handle_or.ok()) {
+            return;
+        }
+        handles->push_back(std::move(handle_or).value());
+    }
 }
 
 static rowid_t rows_per_split(const TabletReaderParams& params) {
