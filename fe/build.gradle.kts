@@ -84,7 +84,7 @@ subprojects {
         set("orc.version", "1.9.1")
         set("protobuf-java.version", "3.25.9")
         set("puppycrawl.version", "10.21.1")
-        set("spark.version", "3.5.7")
+        set("spark.version", "3.5.10")
         set("staros.version", "4.3-rc3")
         set("thrift.version", "0.24.0")
         set("tomcat.version", "8.5.70")
