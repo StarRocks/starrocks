@@ -93,7 +93,7 @@ under the License.
         <jetty.version>9.4.58.v20250814</jetty.version>
         <byteman.version>4.0.24</byteman.version>
         <!-- azure native sdk -->
-        <azure.version>1.2.34</azure.version>
+        <azure.version>1.2.38</azure.version>
         <fastutil.version>8.5.15</fastutil.version>
         <commons-beanutils.version>1.11.0</commons-beanutils.version>
         <hbase.version>2.6.2</hbase.version>
@@ -1954,6 +1954,8 @@ under the License.
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
                                         <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
                                         <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
+                                        <!-- reactor-netty-http below 1.2.8 is affected by CVE-2025-22227 -->
+                                        <exclude>io.projectreactor.netty:reactor-netty-http:[,1.2.8)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
