@@ -30,10 +30,19 @@ public class SetReplicaStatusOperationLog implements Writable {
     @SerializedName(value = "replicaStatus")
     private ReplicaStatus replicaStatus;
 
+    // Older entries identify the target only by tablet and backend.
+    @SerializedName(value = "replicaId")
+    private Long replicaId;
+
     public SetReplicaStatusOperationLog(long backendId, long tabletId, ReplicaStatus replicaStatus) {
+        this(backendId, tabletId, replicaStatus, null);
+    }
+
+    public SetReplicaStatusOperationLog(long backendId, long tabletId, ReplicaStatus replicaStatus, Long replicaId) {
         this.backendId = backendId;
         this.tabletId = tabletId;
         this.replicaStatus = replicaStatus;
+        this.replicaId = replicaId;
     }
 
     public long getTabletId() {
@@ -42,6 +51,10 @@ public class SetReplicaStatusOperationLog implements Writable {
 
     public long getBackendId() {
         return backendId;
+    }
+
+    public Long getReplicaId() {
+        return replicaId;
     }
 
     public ReplicaStatus getReplicaStatus() {

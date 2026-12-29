@@ -200,6 +200,7 @@ import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.AdminCheckTabletsStmt;
 import com.starrocks.sql.ast.AdminSetPartitionVersionStmt;
 import com.starrocks.sql.ast.AdminSetReplicaStatusStmt;
+import com.starrocks.sql.ast.AdminSetReplicaStatusStmt.ReplicaTarget;
 import com.starrocks.sql.ast.AlterDatabaseQuotaStmt;
 import com.starrocks.sql.ast.AlterDatabaseQuotaStmt.QuotaType;
 import com.starrocks.sql.ast.AlterDatabaseRenameStatement;
@@ -294,6 +295,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
@@ -5964,6 +5966,119 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         }
     }
 
+    public record ReplicaStatusBatchResult(int updated, int unchanged) {
+    }
+
+    private record ReplicaStatusTarget(ReplicaTarget target, TabletMeta meta, Replica replica) {
+    }
+
+    public ReplicaStatusBatchResult setReplicaStatusBatch(AdminSetReplicaStatusStmt stmt) {
+        TabletInvertedIndex invertedIndex = stateMgr.getTabletInvertedIndex();
+        List<ReplicaStatusTarget> targets = new ArrayList<>();
+        Map<Long, Set<Long>> tablesByDb = new TreeMap<>();
+        Map<Long, List<ReplicaStatusTarget>> targetsByTablet = new LinkedHashMap<>();
+        for (ReplicaTarget target : stmt.getReplicaTargets()) {
+            TabletMeta meta = invertedIndex.getTabletMeta(target.tabletId());
+            Replica replica = invertedIndex.getReplica(target.tabletId(), target.backendId());
+            if (meta == null || meta.isLakeTablet() || replica == null) {
+                throw new SemanticException("Replica target %s does not identify a local replica. No targets were processed",
+                        target);
+            }
+            ReplicaStatusTarget resolved = new ReplicaStatusTarget(target, meta, replica);
+            targets.add(resolved);
+            tablesByDb.computeIfAbsent(meta.getDbId(), ignored -> new HashSet<>()).add(meta.getTableId());
+            targetsByTablet.computeIfAbsent(target.tabletId(), ignored -> new ArrayList<>()).add(resolved);
+        }
+
+        // Lock databases and their tables in a stable order and retain the locks through the WAL callbacks.
+        List<AutoCloseableLock> locks = new ArrayList<>();
+        Locker locker = new Locker();
+        boolean bad = stmt.getStatus() == ReplicaStatus.BAD;
+        try {
+            for (var entry : tablesByDb.entrySet()) {
+                locks.add(new AutoCloseableLock(locker, entry.getKey(), List.copyOf(entry.getValue()), LockType.WRITE));
+            }
+            for (List<ReplicaStatusTarget> tabletTargets : targetsByTablet.values()) {
+                validateReplicaStatusTargets(invertedIndex, tabletTargets, bad);
+            }
+
+            int updated = 0;
+            int unchanged = 0;
+            for (int i = 0; i < targets.size(); i++) {
+                ReplicaStatusTarget target = targets.get(i);
+                if (target.replica().isBad() == bad) {
+                    unchanged++;
+                    continue;
+                }
+                try {
+                    logReplicaStatus(target.target().tabletId(), target.replica(), stmt.getStatus(), true);
+                } catch (RuntimeException e) {
+                    throw new SemanticException(String.format(
+                            "Replica status batch stopped at target %d %s. %d updated, %d unchanged before failure, "
+                                    + "%d unattempted. Verify the failed target before retrying",
+                            i + 1, target.target(), updated, unchanged, targets.size() - i - 1), e);
+                }
+                updated++;
+                try {
+                    scheduleReplicaStatusRepair(target.meta());
+                } catch (RuntimeException e) {
+                    throw new SemanticException(String.format(
+                            "Replica status batch stopped after target %d %s was updated but repair scheduling failed. "
+                                    + "%d updated, %d unchanged, %d unattempted",
+                            i + 1, target.target(), updated, unchanged, targets.size() - i - 1), e);
+                }
+            }
+            return new ReplicaStatusBatchResult(updated, unchanged);
+        } finally {
+            for (int i = locks.size() - 1; i >= 0; i--) {
+                locks.get(i).close();
+            }
+        }
+    }
+
+    private void validateReplicaStatusTargets(TabletInvertedIndex invertedIndex, List<ReplicaStatusTarget> targets,
+                                              boolean bad) {
+        ReplicaStatusTarget first = targets.get(0);
+        long tabletId = first.target().tabletId();
+        TabletMeta meta = first.meta();
+        Table table = getTable(meta.getDbId(), meta.getTableId());
+        if (!(table instanceof OlapTable olapTable)) {
+            throw new SemanticException("Table for local tablet %d no longer exists. No targets were processed", tabletId);
+        }
+        PhysicalPartition partition = olapTable.getPhysicalPartition(meta.getPhysicalPartitionId());
+        MaterializedIndex index = partition == null ? null : partition.getIndex(meta.getIndexId());
+        if (index == null || !(index.getTablet(tabletId) instanceof LocalTablet tablet)) {
+            throw new SemanticException("Local tablet %d no longer exists. No targets were processed", tabletId);
+        }
+
+        Set<Long> targetBackends = new HashSet<>();
+        var clusterInfo = stateMgr.getNodeMgr().getClusterInfo();
+        for (ReplicaStatusTarget target : targets) {
+            long backendId = target.target().backendId();
+            if (target.meta() != meta || invertedIndex.getTabletMeta(tabletId) != meta
+                    || invertedIndex.getReplica(tabletId, backendId) != target.replica()
+                    || tablet.getReplicaByBackendId(backendId) != target.replica()
+                    || clusterInfo.getBackend(backendId) == null) {
+                throw new SemanticException("Replica target %s no longer identifies a local replica. No targets were processed",
+                        target.target());
+            }
+            targetBackends.add(backendId);
+        }
+        if (bad && targets.stream().anyMatch(target -> !target.replica().isBad())) {
+            List<Replica> queryable = new ArrayList<>();
+            int schemaHash = olapTable.getSchemaHashByIndexMetaId(index.getMetaId());
+            tablet.getQueryableReplicas(queryable, null, partition.getVisibleVersion(), -1, schemaHash);
+            for (Replica replica : queryable) {
+                Backend backend = clusterInfo.getBackend(replica.getBackendId());
+                if (backend != null && backend.isAlive() && !targetBackends.contains(backend.getId())) {
+                    return;
+                }
+            }
+            throw new SemanticException("Marking the requested replicas BAD would leave tablet %d without a queryable "
+                    + "replica on a live backend. No targets were processed", tabletId);
+        }
+    }
+
     // Set specified replica's status. If replica does not exist, just ignore it.
     public void setReplicaStatus(AdminSetReplicaStatusStmt stmt) {
         long tabletId = stmt.getTabletId();
@@ -6001,6 +6116,11 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             return;
         }
         Replica replica = pair.first;
+        if (log.getReplicaId() != null && replica.getId() != log.getReplicaId()) {
+            LOG.info("skip replica status replay for replaced replica {} of tablet {} on backend {}",
+                    log.getReplicaId(), tabletId, backendId);
+            return;
+        }
         ReplicaStatus status = log.getReplicaStatus();
         if (status == ReplicaStatus.BAD || status == ReplicaStatus.OK) {
             boolean isToSetBad = (status == ReplicaStatus.BAD);
@@ -6011,25 +6131,32 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
     }
 
     protected void setReplicaStatusInternal(long tabletId, long backendId, ReplicaStatus status) {
-        Pair<Replica, TabletMeta> pair = getReplicaAndMeta(tabletId, backendId);
-        if (pair == null) {
+        TabletMeta meta = stateMgr.getTabletInvertedIndex().getTabletMeta(tabletId);
+        if (meta == null) {
+            LOG.info("tablet {} does not exist", tabletId);
             return;
         }
-        Replica replica = pair.first;
-        TabletMeta meta = pair.second;
-        if (status == ReplicaStatus.BAD || status == ReplicaStatus.OK) {
-            boolean isToSetBad = (status == ReplicaStatus.BAD);
-            if (replica.isBad() != isToSetBad) {
-                SetReplicaStatusOperationLog log =
-                        new SetReplicaStatusOperationLog(backendId, tabletId, status);
-                GlobalStateMgr.getCurrentState().getEditLog().logSetReplicaStatus(log, wal -> {
-                    setReplicaBadStatus(replica, tabletId, isToSetBad);
-                });
-                // Put this tablet into urgent table so that it can be repaired ASAP.
-                stateMgr.getTabletChecker().setTabletForUrgentRepair(
-                        meta.getDbId(), meta.getTableId(), meta.getPhysicalPartitionId());
+        // Serialize legacy status changes with the batch safety check.
+        try (AutoCloseableLock ignore = new AutoCloseableLock(meta.getDbId(), meta.getTableId(), LockType.WRITE)) {
+            Pair<Replica, TabletMeta> pair = getReplicaAndMeta(tabletId, backendId);
+            if (pair != null && pair.second == meta && (status == ReplicaStatus.BAD || status == ReplicaStatus.OK)
+                    && pair.first.isBad() != (status == ReplicaStatus.BAD)) {
+                logReplicaStatus(tabletId, pair.first, status, false);
+                scheduleReplicaStatusRepair(meta);
             }
         }
+    }
+
+    private void logReplicaStatus(long tabletId, Replica replica, ReplicaStatus status, boolean includeReplicaId) {
+        SetReplicaStatusOperationLog log = new SetReplicaStatusOperationLog(replica.getBackendId(), tabletId, status,
+                includeReplicaId ? replica.getId() : null);
+        GlobalStateMgr.getCurrentState().getEditLog().logSetReplicaStatus(log, wal ->
+                setReplicaBadStatus(replica, tabletId, status == ReplicaStatus.BAD));
+    }
+
+    private void scheduleReplicaStatusRepair(TabletMeta meta) {
+        stateMgr.getTabletChecker().setTabletForUrgentRepair(
+                meta.getDbId(), meta.getTableId(), meta.getPhysicalPartitionId());
     }
 
     public void setPartitionVersion(AdminSetPartitionVersionStmt stmt) {

@@ -1998,6 +1998,12 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
                 "revoke OPERATE on system from test",
                 "Access denied;");
 
+        verifyGrantRevoke(
+                "ADMIN SET REPLICA STATUS FOR REPLICAS ((10003, 10001), (10004, 10002)) TO BAD;",
+                "grant OPERATE on system to test",
+                "revoke OPERATE on system from test",
+                "Access denied;");
+
         // AdminShowConfigStmt
         verifyGrantRevoke(
                 "ADMIN SHOW FRONTEND CONFIG;",

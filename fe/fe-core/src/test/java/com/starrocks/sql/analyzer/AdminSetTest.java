@@ -15,10 +15,16 @@
 package com.starrocks.sql.analyzer;
 
 import com.starrocks.sql.ast.AdminSetReplicaStatusStmt;
+import com.starrocks.sql.ast.AdminSetReplicaStatusStmt.ReplicaTarget;
+import com.starrocks.sql.ast.ReplicaStatus;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static com.starrocks.sql.analyzer.AnalyzeTestUtil.analyzeFail;
 import static com.starrocks.sql.analyzer.AnalyzeTestUtil.analyzeSuccess;
@@ -61,4 +67,33 @@ public class AdminSetTest {
         analyzeFail("Getting analyzing error from line 1, column 36 to line 1, column 55. Detail message: " +
                 "Unsupported properties 'unknown_config'.");
     }
+    @Test
+    public void testAdminSetBatchReplicaStatus() {
+        String prefix = "ADMIN SET REPLICA STATUS FOR REPLICAS ";
+        AdminSetReplicaStatusStmt stmt = (AdminSetReplicaStatusStmt) analyzeSuccess(
+                prefix + "((1, 2), (3, 4), (1, 4)) TO bAd");
+        Assertions.assertEquals(List.of(new ReplicaTarget(1, 2), new ReplicaTarget(3, 4),
+                new ReplicaTarget(1, 4)), stmt.getReplicaTargets());
+        Assertions.assertEquals(ReplicaStatus.BAD, stmt.getStatus());
+        stmt = (AdminSetReplicaStatusStmt) analyzeSuccess(prefix + "((1, 9223372036854775807)) TO oK");
+        Assertions.assertEquals(ReplicaStatus.OK, stmt.getStatus());
+        Assertions.assertEquals(Long.MAX_VALUE, stmt.getReplicaTargets().get(0).backendId());
+
+        analyzeFail(prefix + "() TO OK");
+        analyzeFail(prefix + "((1, 2)) TO MISSING");
+        analyzeFail(prefix + "((1, 2), (1, 2)) TO BAD", "Duplicate replica target");
+        analyzeFail(prefix + "((0, 2)) TO BAD", "IDs must be positive");
+        analyzeFail(prefix + "((2, 0)) TO BAD", "IDs must be positive");
+        analyzeFail(prefix + "((-1, 2)) TO OK", "IDs must be positive");
+        analyzeFail(prefix + "((2, -1)) TO OK", "IDs must be positive");
+        analyzeFail(prefix + "((2, 9223372036854775808)) TO OK", "must fit in a signed 64-bit integer");
+
+        int limit = AdminSetReplicaStatusStmt.MAX_BATCH_SIZE;
+        String pairs = IntStream.rangeClosed(1, limit).mapToObj(i -> "(" + i + ", 1)")
+                .collect(Collectors.joining(", "));
+        stmt = (AdminSetReplicaStatusStmt) analyzeSuccess(prefix + "(" + pairs + ") TO OK");
+        Assertions.assertEquals(limit, stmt.getReplicaTargets().size());
+        analyzeFail(prefix + "(" + pairs + ", (" + (limit + 1) + ", 1)) TO OK", "At most " + limit);
+    }
+
 }

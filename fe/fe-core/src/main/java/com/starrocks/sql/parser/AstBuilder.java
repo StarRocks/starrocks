@@ -74,6 +74,7 @@ import com.starrocks.sql.ast.AdminSetAutomatedSnapshotOnStmt;
 import com.starrocks.sql.ast.AdminSetConfigStmt;
 import com.starrocks.sql.ast.AdminSetPartitionVersionStmt;
 import com.starrocks.sql.ast.AdminSetReplicaStatusStmt;
+import com.starrocks.sql.ast.AdminSetReplicaStatusStmt.ReplicaTarget;
 import com.starrocks.sql.ast.AdminShowAutomatedSnapshotStmt;
 import com.starrocks.sql.ast.AdminShowConfigStmt;
 import com.starrocks.sql.ast.AdminShowReplicaDistributionStmt;
@@ -306,6 +307,7 @@ import com.starrocks.sql.ast.Relation;
 import com.starrocks.sql.ast.ReorderColumnsClause;
 import com.starrocks.sql.ast.ReplacePartitionClause;
 import com.starrocks.sql.ast.ReplacePartitionColumnClause;
+import com.starrocks.sql.ast.ReplicaStatus;
 import com.starrocks.sql.ast.ResourceDesc;
 import com.starrocks.sql.ast.RestoreStmt;
 import com.starrocks.sql.ast.ResumeRoutineLoadStmt;
@@ -2990,6 +2992,24 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     @Override
     public ParseNode visitAdminSetReplicaStatusStatement(
             com.starrocks.sql.parser.StarRocksParser.AdminSetReplicaStatusStatementContext context) {
+        if (context.properties() == null) {
+            var targets = context.replicaStatusTarget();
+            if (targets.size() > AdminSetReplicaStatusStmt.MAX_BATCH_SIZE) {
+                throw new ParsingException("At most " + AdminSetReplicaStatusStmt.MAX_BATCH_SIZE
+                        + " replica targets are allowed", createPos(context));
+            }
+            List<ReplicaTarget> replicas = new ArrayList<>();
+            for (var target : targets) {
+                try {
+                    replicas.add(new ReplicaTarget(Long.parseLong(target.tabletId.getText()),
+                            Long.parseLong(target.backendId.getText())));
+                } catch (NumberFormatException e) {
+                    throw new ParsingException("Replica IDs must fit in a signed 64-bit integer", createPos(target));
+                }
+            }
+            return new AdminSetReplicaStatusStmt(replicas,
+                    context.BAD() == null ? ReplicaStatus.OK : ReplicaStatus.BAD, createPos(context));
+        }
         List<Property> propertyList = visit(context.properties().propertyList().property(), Property.class);
         return new AdminSetReplicaStatusStmt(new PropertySet(propertyList, createPos(context.properties())),
                 createPos(context));

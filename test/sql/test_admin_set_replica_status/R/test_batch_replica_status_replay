@@ -1,0 +1,51 @@
+-- name: test_batch_replica_status_replay @native @multi_fe @sequential
+-- Suspend repair scheduling while the test changes the flags on single-replica tablets.
+[UC]scheduler_config=ADMIN SHOW FRONTEND CONFIG LIKE "tablet_sched_max_scheduling_tablets";
+CREATE DATABASE replica_status_${uuid0};
+-- result:
+-- !result
+CREATE TABLE replica_status_${uuid0}.t (k INT)
+DISTRIBUTED BY HASH(k) BUCKETS 2 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+observer: sync;
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("tablet_sched_max_scheduling_tablets" = "-1");
+-- result:
+-- !result
+[UC]replicas=ADMIN SHOW REPLICA STATUS FROM replica_status_${uuid0}.t;
+observer: ADMIN SET REPLICA STATUS PROPERTIES
+("tablet_id" = "${replicas.splitlines()[0].split()[0]}", "backend_id" = "${replicas.splitlines()[0].split()[2]}", "status" = "BAD");
+-- result:
+-- !result
+observer: ADMIN SET REPLICA STATUS PROPERTIES
+("tablet_id" = "${replicas.splitlines()[1].split()[0]}", "backend_id" = "${replicas.splitlines()[1].split()[2]}", "status" = "BAD");
+-- result:
+-- !result
+observer: ADMIN SHOW REPLICA STATUS FROM replica_status_${uuid0}.t WHERE STATUS = "DEAD";
+-- result:
+[REGEX]^\d+\t[^\n]*\ttrue\ttrue\tNORMAL\tDEAD\n\d+\t[^\n]*\ttrue\ttrue\tNORMAL\tDEAD$
+-- !result
+observer: ADMIN SET REPLICA STATUS FOR REPLICAS (
+    (${replicas.splitlines()[0].split()[0]}, ${replicas.splitlines()[0].split()[2]}),
+    (${replicas.splitlines()[1].split()[0]}, ${replicas.splitlines()[1].split()[2]})
+) TO OK;
+-- result:
+2	0
+-- !result
+observer: ADMIN SHOW REPLICA STATUS FROM replica_status_${uuid0}.t WHERE STATUS = "DEAD";
+-- result:
+-- !result
+observer: ADMIN SET REPLICA STATUS FOR REPLICAS (
+    (${replicas.splitlines()[0].split()[0]}, ${replicas.splitlines()[0].split()[2]}),
+    (${replicas.splitlines()[1].split()[0]}, ${replicas.splitlines()[1].split()[2]})
+) TO OK;
+-- result:
+0	2
+-- !result
+
+CLEANUP {
+    ADMIN SET FRONTEND CONFIG ("tablet_sched_max_scheduling_tablets" = "${scheduler_config.split()[2]}");
+    DROP DATABASE IF EXISTS default_catalog.replica_status_${uuid0} FORCE;
+} END CLEANUP

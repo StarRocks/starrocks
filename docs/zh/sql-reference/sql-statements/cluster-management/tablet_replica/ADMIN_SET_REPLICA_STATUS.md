@@ -29,7 +29,20 @@ PROPERTIES ("key" = "value", ...)
 
 "status"：必填。指定状态。目前仅支持 "bad" 和 "ok"。
 
-如果指定的副本不存在或其状态为 bad，则该副本将被忽略。
+使用单副本 `PROPERTIES` 语法时，系统会跳过不存在或已处于目标状态的副本。
+
+在存算一体集群中，可显式指定多个 `(tablet_id, backend_id)` 配对，并将这些本地副本设置为同一状态。
+
+```sql
+ADMIN SET REPLICA STATUS
+FOR REPLICAS ((tablet_id, backend_id), ...)
+TO { BAD | OK }
+```
+
+- 每批可指定 1 至 1000 个不同的配对。两个 ID 都必须是正的 64 位整数。`MISSING` 行中的 `BackendId = -1` 是占位值。
+- FE 在更新前验证整批目标，并在持有表写锁时重新核对副本身份。批量设置为 `BAD` 时，每个发生状态变更的 tablet 排除该 tablet 的全部批次目标后，必须仍有一个位于存活 BE 上的可查询副本。
+- 系统按输入顺序逐项变更，每项单独写入日志。批量操作是非原子的。若在预检通过后执行失败，先前变更仍然生效。错误会报告处理进度和未尝试的目标数量。请在重试前核对失败目标的实际状态。
+- 批量操作成功时返回一行，`Updated` 表示已变更数量，`Unchanged` 表示已处于目标状态的数量。`OK` 会清除坏副本标记。数据和版本的恢复依赖副本修复。
 
 说明：
 
@@ -47,4 +60,10 @@ PROPERTIES ("key" = "value", ...)
 
    ```sql
    ADMIN SET REPLICA STATUS PROPERTIES("tablet_id" = "10003", "backend_id" = "10001", "status" = "ok");
+   ```
+
+3. 在同一批次中将两个副本的状态设置为 bad。
+
+   ```sql
+   ADMIN SET REPLICA STATUS FOR REPLICAS ((10003, 10001), (10004, 10002)) TO BAD;
    ```
