@@ -14,9 +14,13 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.common.util.CredentialMask;
 import com.starrocks.sql.ast.AdminSetReplicaStatusStmt;
 import com.starrocks.sql.ast.AdminSetReplicaStatusStmt.ReplicaTarget;
 import com.starrocks.sql.ast.ReplicaStatus;
+import com.starrocks.sql.formatter.AST2SQLVisitor;
+import com.starrocks.sql.formatter.AST2StringVisitor;
+import com.starrocks.sql.formatter.FormatOptions;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
@@ -122,6 +126,24 @@ public class AdminSetTest {
                     Assertions.assertEquals(expected.getTabletId(), reparsed.getTabletId());
                     Assertions.assertEquals(expected.getBackendId(), reparsed.getBackendId());
                 }
+            }
+        }
+    }
+
+    @Test
+    public void testAdminSetReplicaStatusFormatHideCredential() {
+        // Keep the unsupported property in the parse-only AST to exercise formatting before analysis.
+        String sql = "ADMIN SET REPLICA STATUS PROPERTIES ('password' = 'a''b\\\\c', 'tablet_id' = '10')";
+        AdminSetReplicaStatusStmt parsed = (AdminSetReplicaStatusStmt) SqlParser.parse(sql, 0).get(0);
+        Assertions.assertEquals("a'b\\c", parsed.getProperties().getPropertyValue("password"));
+        for (boolean hideCredential : List.of(true, false)) {
+            FormatOptions options = FormatOptions.allEnable().setEnableDigest(false).setHideCredential(hideCredential);
+            for (String formatted : List.of(AST2StringVisitor.withOptions(options).visit(parsed),
+                    AST2SQLVisitor.withOptions(options).visit(parsed))) {
+                AdminSetReplicaStatusStmt reparsed = (AdminSetReplicaStatusStmt) SqlParser.parse(formatted, 0).get(0);
+                String password = hideCredential ? CredentialMask.SHORT : parsed.getProperties().getPropertyValue("password");
+                Assertions.assertEquals(password, reparsed.getProperties().getPropertyValue("password"));
+                Assertions.assertEquals("10", reparsed.getProperties().getPropertyValue("tablet_id"));
             }
         }
     }

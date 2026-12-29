@@ -22,6 +22,7 @@ import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.catalog.CatalogUtils;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.util.CredentialMask;
 import com.starrocks.common.util.ParseUtil;
 import com.starrocks.common.util.PrintableMap;
 import com.starrocks.common.util.SqlCredentialRedactor;
@@ -386,8 +387,12 @@ public class AST2StringVisitor implements AstVisitorExtendInterface<String, Void
             return "ADMIN SET REPLICA STATUS FOR REPLICAS (" + targets + ") TO " + stmt.getStatus();
         }
         String properties = stmt.getProperties().getPropertySet().stream()
-                .map(property -> "'" + SqlUtils.escapeSqlString(property.getKey()) + "' = '"
-                        + SqlUtils.escapeSqlString(property.getValue()) + "'")
+                .map(property -> {
+                    String value = options.isHideCredential() && PrintableMap.isSensitiveKey(property.getKey())
+                            ? CredentialMask.SHORT : property.getValue();
+                    return "'" + SqlUtils.escapeSqlString(property.getKey()) + "' = '"
+                            + SqlUtils.escapeSqlString(value) + "'";
+                })
                 .collect(Collectors.joining(", "));
         return "ADMIN SET REPLICA STATUS PROPERTIES (" + properties + ")";
     }
