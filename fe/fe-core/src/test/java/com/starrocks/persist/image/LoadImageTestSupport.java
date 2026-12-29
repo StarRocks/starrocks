@@ -14,12 +14,15 @@
 
 package com.starrocks.persist.image;
 
+import com.google.protobuf.Message;
+import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.common.Pair;
 import com.starrocks.persist.EditLog;
 import com.starrocks.persist.proto.IndexEntryPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.parser.AstBuilder;
 import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.transaction.GlobalTransactionMgr;
 import mockit.Mock;
 import mockit.MockUp;
 import org.mockito.Mockito;
@@ -51,6 +54,17 @@ final class LoadImageTestSupport {
         return file;
     }
 
+    static Path entries(Path dir, SectionId id, Message manager, List<? extends Message> entries) throws Exception {
+        return save(dir, writer -> {
+            try (SectionWriter section = writer.beginSection(id)) {
+                section.writeManager(manager);
+                for (Message entry : entries) {
+                    section.writeEntry(entry);
+                }
+            }
+        });
+    }
+
     static List<IndexEntryPB> load(Path file, List<Pair<SectionId, SectionLoader>> loaders) throws Exception {
         try (ImageReaderV3 reader = new ImageReaderV3(file)) {
             reader.load(loaders);
@@ -59,8 +73,13 @@ final class LoadImageTestSupport {
     }
 
     static GlobalStateMgr global() {
+        return global(true);
+    }
+
+    static GlobalStateMgr global(boolean checkpoint) {
         GlobalStateMgr global = Mockito.mock(GlobalStateMgr.class);
         Mockito.when(global.getEditLog()).thenReturn(Mockito.mock(EditLog.class));
+        Mockito.when(global.getTabletInvertedIndex()).thenReturn(new TabletInvertedIndex());
         new MockUp<GlobalStateMgr>() {
             @Mock
             public GlobalStateMgr getCurrentState() {
@@ -69,10 +88,12 @@ final class LoadImageTestSupport {
 
             @Mock
             public boolean isCheckpointThread() {
-                return true;
+                return checkpoint;
             }
         };
         Mockito.when(global.getSqlParser()).thenReturn(new SqlParser(AstBuilder.getInstance()));
+        GlobalTransactionMgr transactions = new GlobalTransactionMgr(global);
+        Mockito.when(global.getGlobalTransactionMgr()).thenReturn(transactions);
         return global;
     }
 }
