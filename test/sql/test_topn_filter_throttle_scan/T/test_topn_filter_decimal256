@@ -1,0 +1,12 @@
+-- name: test_topn_filter_decimal256
+CREATE TABLE t (id BIGINT, k DECIMAL(50, 3)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t SELECT generate_series, murmur_hash3_32(generate_series) FROM TABLE(generate_series(1, 1000000));
+-- the rows the TopN keeps are the smallest and the largest keys, with the TopN runtime filter as without it
+SELECT k FROM t ORDER BY k LIMIT 3;
+SELECT k FROM t ORDER BY k DESC LIMIT 3;
+SELECT min(k), max(k) FROM t;
+SELECT k, count(*) FROM t GROUP BY k ORDER BY k LIMIT 3;
+SELECT k, count(*) FROM t GROUP BY k ORDER BY k DESC LIMIT 3;
+set enable_topn_runtime_filter = false;
+SELECT k FROM t ORDER BY k LIMIT 3;
+SELECT k FROM t ORDER BY k DESC LIMIT 3;
