@@ -21,7 +21,7 @@ This function works according to the following rules:
 ## Syntax
 
 ```Plain
-BIGINT window_funnel(BIGINT window, DATE|DATETIME|INT|BIGINT time, INT mode, array[cond1, cond2, ..., condN])
+INT window_funnel(BIGINT window, DATE|DATETIME|INT|BIGINT time, INT mode, array[cond1, cond2, ..., condN])
 ```
 
 ## Parameters
@@ -40,7 +40,7 @@ BIGINT window_funnel(BIGINT window, DATE|DATETIME|INT|BIGINT time, INT mode, arr
 
 ## Return value
 
-Returns a value of the BIGINT type.
+Returns a value of the INT type.
 
 ## Examples
 
