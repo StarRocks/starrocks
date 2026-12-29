@@ -55,6 +55,7 @@
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
+#include "storage/extends_column_utils.h"
 #include "storage/flat_json_metrics.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/table_schema_service.h"
@@ -1058,101 +1059,11 @@ const pipeline::LakeSplitContext* LakeDataSource::reusable_child_context(pipelin
     return split_context;
 }
 
-// Inherit default value from JSON parent column for extended subcolumn.
-// This method extracts the default value of a JSON subfield based on the access path
-// and sets it to the column if extraction succeeds.
+// Inherit default value from JSON parent column for extended subcolumn: the same as the meta scan, through
+// inherit_default_value_from_json() in storage/extends_column_utils.h.
 void LakeDataSource::_inherit_default_value_from_json(TabletColumn* column, const TabletColumn& root_column,
                                                       const ColumnAccessPath* path) {
-    if (!root_column.has_default_value() || root_column.type() != TYPE_JSON) {
-        return;
-    }
-
-    const std::string& json_default = root_column.default_value();
-    auto json_value_or = JsonValue::parse_json_or_string(Slice(json_default));
-    if (!json_value_or.ok()) {
-        LOG(WARNING) << "Failed to parse JSON default value: " << json_value_or.status();
-        return;
-    }
-
-    // Extract the sub path from linear path, e.g. "profile.level" -> "$.level"
-    const std::string& linear = path->linear_path();
-    const std::string& parent = path->path();
-    std::string json_path_str;
-    if (linear.size() > parent.size() && linear.compare(0, parent.size(), parent) == 0) {
-        // linear = "profile.level", parent = "profile" -> sub = ".level" -> "$level"
-        json_path_str = "$" + linear.substr(parent.size());
-    } else {
-        json_path_str = "$";
-    }
-
-    auto json_path_or = JsonPath::parse(Slice(json_path_str));
-    if (!json_path_or.ok()) {
-        LOG(WARNING) << "Failed to parse JSON path: " << json_path_str;
-        return;
-    }
-
-    vpack::Builder builder;
-    vpack::Slice extracted = JsonPath::extract(&json_value_or.value(), json_path_or.value(), &builder);
-    if (extracted.isNone() || extracted.isNull()) {
-        return;
-    }
-
-    const LogicalType value_type = column->type();
-    std::string default_value_str;
-
-    if (value_type == TYPE_VARCHAR || value_type == TYPE_CHAR) {
-        if (extracted.isString()) {
-            default_value_str = extracted.copyString();
-        } else {
-            vpack::Options options = vpack::Options::Defaults;
-            options.singleLinePrettyPrint = true;
-            default_value_str = extracted.toJson(&options);
-        }
-        column->set_default_value(default_value_str);
-        return;
-    }
-
-    if (value_type == TYPE_BOOLEAN) {
-        if (extracted.isString()) {
-            vpack::ValueLength len;
-            const char* str = extracted.getStringUnchecked(len);
-            StringParser::ParseResult parse_result;
-            auto as_int = StringParser::string_to_int<int32_t>(str, len, &parse_result);
-            if (parse_result == StringParser::PARSE_SUCCESS) {
-                default_value_str = (as_int != 0) ? "1" : "0";
-            } else {
-                bool b = StringParser::string_to_bool(str, len, &parse_result);
-                if (parse_result != StringParser::PARSE_SUCCESS) {
-                    return;
-                }
-                default_value_str = b ? "1" : "0";
-            }
-        } else if (extracted.isBool()) {
-            default_value_str = extracted.getBool() ? "1" : "0";
-        } else if (extracted.isNumber()) {
-            vpack::Options options = vpack::Options::Defaults;
-            options.singleLinePrettyPrint = true;
-            default_value_str = extracted.toJson(&options);
-        } else {
-            return;
-        }
-        column->set_default_value(default_value_str);
-        return;
-    }
-
-    if (extracted.isString()) {
-        default_value_str = extracted.copyString();
-    } else if (extracted.isBool()) {
-        default_value_str = extracted.getBool() ? "1" : "0";
-    } else if (extracted.isNumber()) {
-        vpack::Options options = vpack::Options::Defaults;
-        options.singleLinePrettyPrint = true;
-        default_value_str = extracted.toJson(&options);
-    } else {
-        return;
-    }
-
-    column->set_default_value(default_value_str);
+    inherit_default_value_from_json(column, root_column, path);
 }
 
 // Extend the schema fields based on the column access paths.
