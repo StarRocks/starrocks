@@ -1,0 +1,18 @@
+-- name: test_native_geo_aggregate_key_multi_fe @multi_fe
+CREATE DATABASE geo_agg_observer_${uuid0};
+observer: sync;
+observer: CREATE TABLE default_catalog.geo_agg_observer_${uuid0}.places
+    (id INT NOT NULL, g GEOGRAPHY REPLACE, m GEOMETRY('LOCAL:CITY') REPLACE_IF_NOT_NULL)
+    AGGREGATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+observer: [ORDER]SELECT column_name, column_type, is_nullable FROM default_catalog.information_schema.columns
+    WHERE table_schema = 'geo_agg_observer_${uuid0}' AND table_name = 'places' ORDER BY ordinal_position;
+observer: INSERT INTO default_catalog.geo_agg_observer_${uuid0}.places
+    VALUES (1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('LINESTRING EMPTY', 'LOCAL:CITY'));
+observer: SELECT HEX(ST_AsBinary(g)), HEX(ST_AsBinary(m)), ST_SRID(m)
+    FROM default_catalog.geo_agg_observer_${uuid0}.places WHERE id = 1;
+observer: INSERT INTO default_catalog.geo_agg_observer_${uuid0}.places (id) VALUES (1);
+observer: SELECT g IS NULL, HEX(ST_AsBinary(m)), ST_SRID(m)
+    FROM default_catalog.geo_agg_observer_${uuid0}.places WHERE id = 1;
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.geo_agg_observer_${uuid0} FORCE;
+} END CLEANUP

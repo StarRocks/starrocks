@@ -21,14 +21,17 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowExecutor;
 import com.starrocks.server.RunMode;
+import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.CreateTemporaryTableAsSelectStmt;
 import com.starrocks.sql.ast.CreateTemporaryTableStmt;
+import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.ShowStmt;
 import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.type.GeoType;
@@ -62,7 +65,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CreateTableGeoColumnTest {
     private static final String DB = "geo_ddl";
-    private static final String DUPLICATE = " DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1";
+    private static final String HASH = " DISTRIBUTED BY HASH(id) BUCKETS 1";
+    private static final String DUPLICATE = " DUPLICATE KEY(id)" + HASH;
+    private static final String AGGREGATE = " AGGREGATE KEY(id)";
     private static final String REPLICATION = " PROPERTIES('replication_num'='1')";
     private static final String CREATE = "CREATE TABLE %s (id BIGINT NOT NULL, location GEOGRAPHY NOT NULL,"
             + " shape GEOMETRY('EpSg:03857') NOT NULL, custom_shape GEOMETRY('Local:City') NOT NULL,"
@@ -129,6 +134,55 @@ class CreateTableGeoColumnTest {
         assertNotEquals(table.getColumn("epsg4326").getType(), table.getColumn("crs84").getType());
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "agg_geog_replace | GEOGRAPHY | REPLACE | NULL | true",
+            "agg_geog_rinn | GEOGRAPHY | REPLACE_IF_NOT_NULL | DEFAULT NULL | false",
+            "agg_geom_replace | GEOMETRY('EPSG:03857') | REPLACE | NULL DEFAULT NULL | false",
+            "agg_geom_rinn | GEOMETRY('LOCAL:CITY') | REPLACE_IF_NOT_NULL | '' | true"
+    })
+    void createsNativeGeoAggregateColumns(String name, String type, AggregateType aggregate, String modifier,
+                                          boolean explicitKeys) throws Exception {
+        String ddl = "CREATE TABLE %s (id BIGINT NOT NULL, g %s %s %s)".formatted(name, type, aggregate, modifier)
+                + (explicitKeys ? AGGREGATE : "") + HASH + REPLICATION;
+        GeoTypeDescriptor descriptor = switch (name) {
+            case "agg_geom_replace" -> new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857);
+            case "agg_geom_rinn" -> new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:CITY", null);
+            default -> new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326);
+        };
+        CreateTableStmt stmt = (CreateTableStmt) UtFrameUtils.parseStmtWithNewParser(ddl, context);
+        assertEquals(!explicitKeys, stmt.getKeysDesc().isKeysColumnsDerived());
+        sql.withTable(ddl);
+        OlapTable created = assertInstanceOf(OlapTable.class, table(name));
+        assertEquals(KeysType.AGG_KEYS, created.getKeysType());
+        Column column = created.getColumn("g");
+        assertEquals(aggregate, column.getAggregationType());
+        assertEquals(aggregate, Column.fromProto(column.toProto()).getAggregationType());
+        checkColumn(column, descriptor, true);
+
+        Column restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(column), Column.class);
+        assertEquals(aggregate, restored.getAggregationType());
+        assertEquals(column.getColumnId(), restored.getColumnId());
+        assertEquals(column.getUniqueId(), restored.getUniqueId());
+        checkColumn(restored, descriptor, true);
+
+        String copy = name + "_copy";
+        String shown = show("SHOW CREATE TABLE " + name).get(0).get(1);
+        sql.withTable(shown.replaceFirst("^CREATE TABLE `" + name + "`", "CREATE TABLE `" + copy + "`"));
+        OlapTable recreated = assertInstanceOf(OlapTable.class, table(copy));
+        assertEquals(KeysType.AGG_KEYS, recreated.getKeysType());
+        assertEquals(aggregate, recreated.getColumn("g").getAggregationType());
+        checkColumn(recreated.getColumn("g"), descriptor, true);
+
+        for (String input : List.of(" VALUES (1, NULL), (2, DEFAULT)", " (id) VALUES (3)",
+                " SELECT id, g FROM " + name)) {
+            String plan = UtFrameUtils.getFragmentPlan(context, "INSERT INTO " + copy + input);
+            assertTrue(plan.contains("OLAP TABLE SINK"), plan);
+        }
+        String scan = UtFrameUtils.getFragmentPlan(context, "SELECT HEX(ST_AsBinary(g)) FROM " + name);
+        assertTrue(scan.contains("PREAGGREGATION: OFF"), scan);
+    }
+
     private static void checkGeoColumns(List<Column> columns) {
         assertEquals(List.of("id", "location", "shape", "custom_shape", "optional_location", "optional_shape"),
                 columns.stream().map(Column::getName).toList());
@@ -173,11 +227,10 @@ class CreateTableGeoColumnTest {
 
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
-            "(id BIGINT NOT NULL, g GEOGRAPHY) PRIMARY KEY(id) DISTRIBUTED BY HASH(id) | require a DUPLICATE KEY",
-            "(id BIGINT NOT NULL, g GEOGRAPHY) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) | require a DUPLICATE KEY",
-            "(id BIGINT NOT NULL, g GEOGRAPHY REPLACE) AGGREGATE KEY(id) DISTRIBUTED BY HASH(id) | require a DUPLICATE KEY",
-            "(id BIGINT NOT NULL, g GEOGRAPHY REPLACE_IF_NOT_NULL) AGGREGATE KEY(id) "
-                    + "DISTRIBUTED BY HASH(id) | require a DUPLICATE KEY",
+            "(id BIGINT NOT NULL, g GEOGRAPHY) PRIMARY KEY(id) DISTRIBUTED BY HASH(id)"
+                    + " | require a DUPLICATE KEY or AGGREGATE KEY table",
+            "(id BIGINT NOT NULL, g GEOGRAPHY) UNIQUE KEY(id) DISTRIBUTED BY HASH(id)"
+                    + " | require a DUPLICATE KEY or AGGREGATE KEY table",
             "(g GEOGRAPHY NOT NULL, id BIGINT) DUPLICATE KEY(g) DISTRIBUTED BY HASH(id) | Invalid data type of key column 'g'",
             "(id BIGINT, g GEOGRAPHY) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) ORDER BY(g) | Sort key column[g]",
             "(id BIGINT, g GEOGRAPHY) DUPLICATE KEY(id) PARTITION BY (g) DISTRIBUTED BY HASH(id) | Invalid partition column 'g'",
@@ -197,6 +250,87 @@ class CreateTableGeoColumnTest {
             setRunMode(mode);
             rejectCreate(AnalysisException.class, "CREATE TABLE rejected " + definition + REPLICATION, message);
             rejectCreate(AnalysisException.class, "CREATE TEMPORARY TABLE rejected " + definition + REPLICATION, message);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "GEOGRAPHY | should specify aggregate type",
+            "GEOGRAPHY SUM | require REPLACE or REPLACE_IF_NOT_NULL",
+            "GEOGRAPHY MIN | require REPLACE or REPLACE_IF_NOT_NULL",
+            "GEOGRAPHY MAX | require REPLACE or REPLACE_IF_NOT_NULL",
+            "GEOGRAPHY HLL_UNION | require REPLACE or REPLACE_IF_NOT_NULL",
+            "GEOGRAPHY BITMAP_UNION | require REPLACE or REPLACE_IF_NOT_NULL",
+            "GEOGRAPHY PERCENTILE_UNION | require REPLACE or REPLACE_IF_NOT_NULL",
+            "GEOGRAPHY avg(INT) | require REPLACE or REPLACE_IF_NOT_NULL",
+            "GEOGRAPHY REPLACE NOT NULL | must be nullable",
+            "GEOMETRY('EPSG:3857') REPLACE_IF_NOT_NULL NOT NULL | must be nullable",
+            "GEOGRAPHY REPLACE DEFAULT 'x' | only support DEFAULT NULL",
+            "GEOGRAPHY REPLACE AS ST_GeogFromText('POINT (1 2)') | Generated columns cannot",
+            "ARRAY<GEOGRAPHY> REPLACE | Nested GEO columns"
+    })
+    void rejectsUnsupportedNativeGeoAggregateColumns(String column, String message) {
+        rejectCreate(AnalysisException.class, "CREATE TABLE rejected (id BIGINT, g " + column + ")"
+                + AGGREGATE + HASH + REPLICATION, message);
+    }
+
+    @Test
+    void rejectsUnsupportedNativeGeoAggregateRoles() {
+        String create = "CREATE TABLE rejected (id BIGINT, g GEOGRAPHY REPLACE)" + AGGREGATE;
+        rejectCreate(AnalysisException.class, "CREATE TABLE rejected (g GEOGRAPHY, id BIGINT SUM)"
+                + " AGGREGATE KEY(g) DISTRIBUTED BY HASH(g)" + REPLICATION, "Invalid data type of key column 'g'");
+        rejectCreate(AnalysisException.class, create + HASH + " ORDER BY(g)" + REPLICATION, "same with key columns");
+        rejectCreate(AnalysisException.class, create + " PARTITION BY (g)" + HASH + REPLICATION, "partition column");
+        rejectCreate(DdlException.class, create + " DISTRIBUTED BY HASH(g)" + REPLICATION,
+                "Distribution column[g] is not key column");
+        rejectCreate(AnalysisException.class, "CREATE TABLE rejected (id BIGINT, g GEOGRAPHY REPLACE,"
+                + " INDEX idx(g) USING BITMAP)" + AGGREGATE + HASH + REPLICATION, "is not supported in bitmap index");
+        Config.enable_experimental_geo_table = false;
+        rejectCreate(AnalysisException.class, create + HASH + REPLICATION, "Unsupported data type: GEOGRAPHY");
+    }
+
+    @Test
+    void analyzesTemporaryNativeGeoAggregateTable() throws Exception {
+        for (String mode : List.of("shared_nothing", "shared_data")) {
+            setRunMode(mode);
+            CreateTemporaryTableStmt stmt = assertInstanceOf(CreateTemporaryTableStmt.class,
+                    UtFrameUtils.parseStmtWithNewParser("CREATE TEMPORARY TABLE temp_agg"
+                            + " (id BIGINT, g GEOGRAPHY REPLACE)" + AGGREGATE + HASH + REPLICATION, context));
+            assertEquals(context.getSessionId(), stmt.getSessionId());
+            assertEquals(KeysType.AGG_KEYS, stmt.getKeysDesc().getKeysType());
+            assertEquals(AggregateType.REPLACE, stmt.getColumns().get(1).getAggregationType());
+        }
+    }
+
+    @Test
+    void rejectsUnsupportedOperationsOnNativeGeoAggregateTable() throws Exception {
+        String def = " (id BIGINT NOT NULL, n BIGINT SUM, g GEOGRAPHY REPLACE, m GEOMETRY('EPSG:3857') REPLACE)"
+                + AGGREGATE + HASH;
+        sql.withTable("CREATE TABLE agg_geo_source" + def + REPLICATION);
+        OlapTable source = assertInstanceOf(OlapTable.class, table("agg_geo_source"));
+        assertEquals(AggregateType.SUM, source.getColumn("n").getAggregationType());
+        checkColumn(source.getColumn("g"), new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326), true);
+        checkColumn(source.getColumn("m"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:3857", 3857), true);
+        rejectCreate(DdlException.class, "CREATE TABLE rejected" + def + " ROLLUP (geo_rollup (id,g))" + REPLICATION,
+                "Native GEO columns are not supported in rollups");
+        rejectAnalysis("CREATE TABLE rejected LIKE agg_geo_source", "CREATE TABLE LIKE does not support native GEO columns");
+        rejectAnalysis("CREATE TABLE rejected" + AGGREGATE + HASH + " AS SELECT id, g FROM agg_geo_source",
+                "CTAS does not support AGG_KEYS table");
+        String alter = "ALTER TABLE agg_geo_source ";
+        for (String clause : List.of("ADD COLUMN p GEOGRAPHY REPLACE", "ADD COLUMN (extra INT SUM, p GEOGRAPHY REPLACE)",
+                "MODIFY COLUMN g GEOGRAPHY REPLACE")) {
+            rejectAnalysis(alter + clause, "Native GEO columns require a DUPLICATE KEY table");
+        }
+        assertNull(source.getColumn("extra"));
+        alter(alter + "ADD COLUMN extra INT SUM");
+        assertEquals(AggregateType.SUM, source.getColumn("extra").getAggregationType());
+        rejectAnalysis("CREATE MATERIALIZED VIEW rejected" + HASH
+                        + " REFRESH MANUAL" + REPLICATION + " AS SELECT id, g FROM agg_geo_source",
+                "GEOGRAPHY/GEOMETRY types are not supported as materialized view columns");
+        for (String value : List.of("ST_GeomFromText('POINT (1 2)', 'EPSG:03857')", "ST_GeogFromText('POINT (1 2)')")) {
+            SemanticException error = assertThrows(SemanticException.class, () -> UtFrameUtils.getFragmentPlan(context,
+                    "INSERT INTO agg_geo_source (id, m) SELECT 1, " + value));
+            assertTrue(error.getMessage().contains("native geo assignments require identical types"), error::getMessage);
         }
     }
 

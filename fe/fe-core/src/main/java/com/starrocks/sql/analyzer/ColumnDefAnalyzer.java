@@ -69,15 +69,28 @@ public class ColumnDefAnalyzer {
         CHARSET_NAMES.add("gbk");
     }
 
-    static void validateNativeGeoColumn(ColumnDef column, boolean internalOlap, KeysType keysType) {
+    static void validateNativeGeoColumn(ColumnDef column, boolean internalOlap, KeysType keysType,
+                                        boolean allowAggregateKeys) {
         if (!internalOlap) {
             throw new SemanticException("Native GEO columns require an internal OLAP table", column.getPos());
         }
-        if (keysType != KeysType.DUP_KEYS) {
-            throw new SemanticException("Native GEO columns require a DUPLICATE KEY table", column.getPos());
+        if (keysType != KeysType.DUP_KEYS && (!allowAggregateKeys || keysType != KeysType.AGG_KEYS)) {
+            throw new SemanticException(allowAggregateKeys
+                    ? "Native GEO columns require a DUPLICATE KEY or AGGREGATE KEY table"
+                    : "Native GEO columns require a DUPLICATE KEY table", column.getPos());
         }
         if (column.isGeneratedColumn()) {
             throw new SemanticException("Generated columns cannot have a native GEO type", column.getPos());
+        }
+        boolean aggregateValue = keysType == KeysType.AGG_KEYS && !column.isKey();
+        AggregateType aggregateType = column.getAggregateType();
+        if (aggregateValue && aggregateType != AggregateType.REPLACE && aggregateType != AggregateType.REPLACE_IF_NOT_NULL) {
+            throw new SemanticException("Native GEO columns in AGGREGATE KEY tables require REPLACE or REPLACE_IF_NOT_NULL",
+                    column.getPos());
+        }
+        // Check the declaration before analyze() sets REPLACE_IF_NOT_NULL columns nullable.
+        if (aggregateValue && !column.isAllowNull()) {
+            throw new SemanticException("Native GEO value columns in AGGREGATE KEY tables must be nullable", column.getPos());
         }
         ColumnDef.DefaultValueDef defaultValue = column.getDefaultValueDef();
         if (defaultValue.isSet && defaultValue != ColumnDef.DefaultValueDef.NULL_DEFAULT_VALUE) {

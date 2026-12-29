@@ -1,0 +1,39 @@
+-- name: test_native_geo_aggregate_key_multi_fe @multi_fe
+CREATE DATABASE geo_agg_observer_${uuid0};
+-- result:
+-- !result
+observer: sync;
+-- result:
+-- !result
+observer: CREATE TABLE default_catalog.geo_agg_observer_${uuid0}.places
+    (id INT NOT NULL, g GEOGRAPHY REPLACE, m GEOMETRY('LOCAL:CITY') REPLACE_IF_NOT_NULL)
+    AGGREGATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+-- result:
+-- !result
+observer: [ORDER]SELECT column_name, column_type, is_nullable FROM default_catalog.information_schema.columns
+    WHERE table_schema = 'geo_agg_observer_${uuid0}' AND table_name = 'places' ORDER BY ordinal_position;
+-- result:
+id	int(11)	NO
+g	GEOGRAPHY	YES
+m	GEOMETRY('LOCAL:CITY')	YES
+-- !result
+observer: INSERT INTO default_catalog.geo_agg_observer_${uuid0}.places
+    VALUES (1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('LINESTRING EMPTY', 'LOCAL:CITY'));
+-- result:
+-- !result
+observer: SELECT HEX(ST_AsBinary(g)), HEX(ST_AsBinary(m)), ST_SRID(m)
+    FROM default_catalog.geo_agg_observer_${uuid0}.places WHERE id = 1;
+-- result:
+0101000000000000000000F03F0000000000000040	010200000000000000	None
+-- !result
+observer: INSERT INTO default_catalog.geo_agg_observer_${uuid0}.places (id) VALUES (1);
+-- result:
+-- !result
+observer: SELECT g IS NULL, HEX(ST_AsBinary(m)), ST_SRID(m)
+    FROM default_catalog.geo_agg_observer_${uuid0}.places WHERE id = 1;
+-- result:
+1	010200000000000000	None
+-- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.geo_agg_observer_${uuid0} FORCE;
+} END CLEANUP

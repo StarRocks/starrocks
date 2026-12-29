@@ -210,7 +210,9 @@ col_name col_type [agg_type] [NULL | NOT NULL] [DEFAULT "default_value"] [AUTO_I
 
 永久和临时内部 OLAP `DUPLICATE KEY` 表中的原生 GEO 标量值列支持 `NULL` 和 `NOT NULL`。省略该修饰符时允许 NULL。仅可空 GEO 列支持 `DEFAULT NULL`，`NOT NULL` GEO 列必须省略默认值。`GEOGRAPHY` 使用球面边和 `OGC:CRS84`。`GEOMETRY('<CRS>')` 使用平面边，并将显式指定的 CRS 标识以 ASCII 大写形式存储。GEO 列不能用作键列、排序列、分区列、分桶列、索引列（包括布隆过滤器）或生成列。有关 CTAS 推断的可空 GEO 列，请参见 [CREATE TABLE AS SELECT](./CREATE_TABLE_AS_SELECT.md#实验性原生-geo-列)。`CREATE TABLE LIKE` 和嵌套 GEO 列不在此功能范围内。
 
-有关原生 GEO 列的架构变更，请参见 [ALTER TABLE](./ALTER_TABLE.md#原生-geo-列实验性)。
+创建永久或临时内部 OLAP `AGGREGATE KEY` 表时，每个原生 GEO 标量值列必须指定 `REPLACE` 或 `REPLACE_IF_NOT_NULL`。该列必须可空，可以指定 `DEFAULT NULL` 或省略默认值。从列定义推断聚合键时，同样适用聚合表的常规键和分桶规则。请在 `CREATE TABLE` 中定义聚合表的 GEO 值列。`ALTER TABLE` 不能添加或修改此类列。
+
+有关明细表中原生 GEO 列的架构变更，请参见 [ALTER TABLE](./ALTER_TABLE.md#原生-geo-列实验性)。
 
 ```SQL
 CREATE TABLE locations (
