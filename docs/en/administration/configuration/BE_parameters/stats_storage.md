@@ -1026,7 +1026,7 @@ This parameter predates v4.1; its existence does not imply support for shared-da
 
 ### enable_pk_index_sstable_index_block_prefix_compression
 
-- Default: false
+- Default: true
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
