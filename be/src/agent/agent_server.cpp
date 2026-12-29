@@ -100,22 +100,10 @@ static int32_t calc_real_num_threads(int32_t num_threads, int32_t cpu_cores_mult
     return num_threads;
 }
 
-<<<<<<< HEAD
-=======
 int32_t publish_version_max_threads(int32_t worker_count) {
     return std::max(calc_real_num_threads(worker_count), MIN_TRANSACTION_PUBLISH_WORKER_COUNT);
 }
 
-// External cluster snapshot tasks: a quarter of the cores by default, otherwise cluster_snapshot_threads (negative means
-// that many times the cores), at most the number of cores. A task mostly waits for the copies on other CNs.
-static int32_t calc_cluster_snapshot_threads(int32_t num_threads) {
-    if (num_threads == 0) {
-        return std::max(1, CpuInfo::num_cores() / 4);
-    }
-    return std::min(calc_real_num_threads(num_threads), std::max(1, CpuInfo::num_cores()));
-}
-
->>>>>>> 55f1c71eb65... [BugFix][RB-2312] Restore the publish thread count when transaction_publish_version_worker_count is set back to 0 (#75810)
 static int32_t calc_clone_thread_pool_size(size_t num_store_paths, int32_t parallel_clone_task_per_path) {
     return std::max(static_cast<int32_t>(num_store_paths) * parallel_clone_task_per_path,
                     static_cast<int32_t>(MIN_CLONE_TASK_THREADS_IN_POOL));
