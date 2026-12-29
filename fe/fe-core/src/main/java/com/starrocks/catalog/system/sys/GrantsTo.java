@@ -197,7 +197,7 @@ public class GrantsTo {
                             continue;
                         }
 
-                        if (dbPEntryObject.getUUID().equalsIgnoreCase(PrivilegeBuiltinConstants.ALL_DATABASES_UUID)) {
+                        if (PrivilegeBuiltinConstants.ALL_DATABASES_UUID.equalsIgnoreCase(dbPEntryObject.getUUID())) {
                             objects.addAll(expandAllDatabases(context, metadataMgr, catalogName));
                         } else {
                             Database database;
@@ -205,7 +205,7 @@ public class GrantsTo {
                                 database = GlobalStateMgr.getCurrentState().getLocalMetastore()
                                         .getDb(Long.parseLong(dbPEntryObject.getUUID()));
                             } else {
-                                String dbName = ExternalCatalog.getDbNameFromUUID(dbPEntryObject.getUUID());
+                                String dbName = ExternalCatalog.getDbNameFromUUID(dbPEntryObject.getUUID(), catalogName);
                                 database = metadataMgr.getDb(context, catalogName, dbName);
                             }
                             if (database == null) {
@@ -245,8 +245,8 @@ public class GrantsTo {
                             continue;
                         }
 
-                        if (tablePEntryObject.getDatabaseUUID().equalsIgnoreCase(
-                                PrivilegeBuiltinConstants.ALL_DATABASES_UUID)) {
+                        if (PrivilegeBuiltinConstants.ALL_DATABASES_UUID.equalsIgnoreCase(
+                                tablePEntryObject.getDatabaseUUID())) {
                             objects.addAll(expandAllDatabaseAndTables(context, metadataMgr, catalogName, privEntry.getKey()));
                         } else {
                             Database database;
@@ -254,7 +254,8 @@ public class GrantsTo {
                                 database = GlobalStateMgr.getCurrentState().getLocalMetastore()
                                         .getDb(Long.parseLong(tablePEntryObject.getDatabaseUUID()));
                             } else {
-                                String dbName = ExternalCatalog.getDbNameFromUUID(tablePEntryObject.getDatabaseUUID());
+                                String dbName = ExternalCatalog.getDbNameFromUUID(
+                                        tablePEntryObject.getDatabaseUUID(), catalogName);
                                 database = metadataMgr.getDb(context, catalogName, dbName);
                             }
                             if (database == null) {
@@ -266,8 +267,8 @@ public class GrantsTo {
                             }
 
                             String dbName = database.getFullName();
-                            if (tablePEntryObject.getTableUUID().equalsIgnoreCase(
-                                    PrivilegeBuiltinConstants.ALL_TABLES_UUID)) {
+                            if (PrivilegeBuiltinConstants.ALL_TABLES_UUID.equalsIgnoreCase(
+                                    tablePEntryObject.getTableUUID())) {
                                 objects.addAll(expandAllTables(context, metadataMgr, catalogName, dbName, privEntry.getKey()));
                             } else {
                                 if (CatalogMgr.isInternalCatalog(tablePEntryObject.getCatalogId())) {
@@ -278,7 +279,8 @@ public class GrantsTo {
                                     }
                                     objects.add(Lists.newArrayList(catalogName, dbName, table.getName()));
                                 } else {
-                                    String tableName = ExternalCatalog.getTableNameFromUUID(tablePEntryObject.getTableUUID());
+                                    String tableName = ExternalCatalog.getTableNameFromUUID(
+                                            tablePEntryObject.getTableUUID(), catalogName, dbName);
                                     objects.add(Lists.newArrayList(catalogName, dbName, tableName));
                                 }
                             }
