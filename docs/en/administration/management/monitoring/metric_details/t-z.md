@@ -286,4 +286,58 @@ products: [oss, enterprise, cloud, anywhere]
 - Unit: Count
 - Description: Number of cumulative compaction tasks waiting for execution.
 
+## `wasm_udf_instance_memory_bytes`
+
+- Type: Instantaneous
+- Unit: Bytes
+- Description: Linear memory of all WebAssembly UDF instances. The memory tracker of each query is also charged with the memory of its instances.
+
+## `wasm_udf_module_compile_ms_total`
+
+- Type: Cumulative
+- Unit: Milliseconds
+- Description: Total time spent compiling WebAssembly UDF modules.
+
+## `wasm_udf_module_compiled_total`
+
+- Type: Cumulative
+- Unit: Count
+- Description: Number of WebAssembly UDF modules compiled.
+
+## `wasm_udf_module_disk_cache_bytes`
+
+- Type: Instantaneous
+- Unit: Bytes
+- Description: Size of the compiled WebAssembly UDF modules in the disk cache.
+
+## `wasm_udf_module_disk_hit_total`
+
+- Type: Cumulative
+- Unit: Count
+- Description: Number of WebAssembly UDF modules loaded from the disk cache instead of compiled.
+
+## `wasm_udf_module_load_failed_total`
+
+- Type: Cumulative
+- Unit: Count
+- Description: Number of WebAssembly UDF modules that failed to load.
+
+## `wasm_udf_module_loading`
+
+- Type: Instantaneous
+- Unit: Count
+- Description: Number of WebAssembly UDF modules being loaded.
+
+## `wasm_udf_module_memory_cache_bytes`
+
+- Type: Instantaneous
+- Unit: Bytes
+- Description: Size of the compiled WebAssembly UDF modules kept in memory.
+
+## `wasm_udf_module_memory_hit_total`
+
+- Type: Cumulative
+- Unit: Count
+- Description: Number of times a WebAssembly UDF module was already in memory when a query needed it.
+
 ## `writable_blocks_total (Deprecated)`

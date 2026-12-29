@@ -76,8 +76,11 @@ private:
     std::once_flag _reported;
 };
 
-// Compiles the module in the .wasm file `path` and checks that it exports the functions above, on the calling thread
-// and without any cache. Queries use WasmUdfFunction instead.
+// Whether `module`, of the .wasm file `path`, exports the memory and the functions above but the UDF itself.
+Status check_wasm_udf_module(const WasmModule& module, const std::string& path);
+
+// Compiles the module in the .wasm file `path` and checks it, on the calling thread and without any cache. Queries
+// use WasmUdfFunction instead.
 StatusOr<std::shared_ptr<WasmModule>> compile_wasm_udf_module(const std::string& path);
 
 // A stub running `symbol` in a new instance of `module`.

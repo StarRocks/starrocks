@@ -1530,6 +1530,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: BE が同時にコンパイルできる [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) モジュールの数。まだコンパイルされていないモジュールを呼び出すクエリは、コンパイルの完了を待ってから実行を開始します。各モジュールの関数は、さらにそれ専用のスレッドで並列にコンパイルされます。
 - 導入バージョン: -
 
+### wasm_udf_disk_cache_mb
+
+- デフォルト: 4096
+- タイプ: Int
+- 単位: MB
+- 変更可能: はい
+- 説明: BE が `user_function_dir` のディレクトリで [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) モジュールのコンパイル結果を保持するために使用するディスク容量。これにより、BE の再起動後に再コンパイルする必要がなくなります。キャッシュがいっぱいになると、最も長く使用されていないモジュールが削除されます。`0` はディスクキャッシュを無効にします。
+- 導入バージョン: -
+
 ### wasm_udf_max_memory_mb
 
 - デフォルト: 1024

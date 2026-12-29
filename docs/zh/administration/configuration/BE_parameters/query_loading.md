@@ -1622,6 +1622,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：BE 可同时编译的 [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) 模块数量。调用尚未编译模块的查询会先等待编译完成再开始执行。每个模块的函数还会在其自身的线程上并行编译。
 - 引入版本：-
 
+### wasm_udf_disk_cache_mb
+
+- 默认值：4096
+- 类型：Int
+- 单位：MB
+- 是否动态：是
+- 描述：BE 在 `user_function_dir` 目录下用于保存 [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) 模块编译结果的磁盘空间，使 BE 重启后无需重新编译。缓存满时，删除最久未使用的模块。`0` 表示关闭磁盘缓存。
+- 引入版本：-
+
 ### wasm_udf_max_memory_mb
 
 - 默认值：1024

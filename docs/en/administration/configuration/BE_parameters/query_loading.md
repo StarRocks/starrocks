@@ -1618,6 +1618,15 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Description: How many [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) modules a BE can compile at the same time. A query that calls a module not compiled yet waits for it before it starts. Each module also compiles its functions in parallel on threads of its own.
 - Introduced in: -
 
+### wasm_udf_disk_cache_mb
+
+- Default: 4096
+- Type: Int
+- Unit: MB
+- Is mutable: Yes
+- Description: How much disk space a BE uses, in the directory of `user_function_dir`, to keep the compiled code of [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) modules, so that it does not compile them again after a restart. When the cache is full, the modules used least recently are removed. `0` turns the disk cache off.
+- Introduced in: -
+
 ### wasm_udf_max_memory_mb
 
 - Default: 1024

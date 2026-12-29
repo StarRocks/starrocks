@@ -25,8 +25,8 @@
 #include "common/statusor.h"
 #include "runtime/async_precondition.h"
 
-// How the BE gets the compiled module of a WebAssembly UDF: compiled once in the background and kept in memory for
-// later queries.
+// How the BE gets the compiled module of a WebAssembly UDF: compiled once per content in the background, and kept in
+// memory and on disk for later queries.
 namespace starrocks {
 
 class WasmModule;
@@ -64,7 +64,8 @@ private:
 };
 
 // The module of the .wasm file `path` (a downloaded function, whose path names the function and its
-// version). Never waits for a compilation: a module loaded before comes from memory; otherwise a background
+// version). Never waits for a compilation: a module compiled before, by this or another function with the
+// same content, comes from memory or from the BE's disk cache of compiled modules; otherwise a background
 // pool compiles it, at most wasm_udf_compile_thread_num modules at a time.
 StatusOr<std::shared_ptr<WasmModuleHandle>> acquire_wasm_udf_module(const std::string& path);
 

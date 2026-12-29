@@ -392,16 +392,18 @@ protected:
         WasmUdfTest::SetUp();
         _saved_function_dir = config::user_function_dir;
         _saved_module_cache_mb = config::wasm_udf_module_cache_mb;
+        _saved_disk_cache_mb = config::wasm_udf_disk_cache_mb;
         config::user_function_dir = (_dir / "udf").string();
     }
 
     void TearDown() override {
         config::user_function_dir = _saved_function_dir;
         config::wasm_udf_module_cache_mb = _saved_module_cache_mb;
+        config::wasm_udf_disk_cache_mb = _saved_disk_cache_mb;
         WasmUdfTest::TearDown();
     }
 
-    // A module file of its own, so that no module loaded before is reused.
+    // A module whose content no other test uses, so that no module loaded before is shared.
     std::string unique_module(const std::string& name) {
         return write_module(std::string("(module") + kPrelude + kFunctions + "(func (export \"" + name + "\")))",
                             name + ".wasm");
@@ -415,6 +417,7 @@ protected:
 
     std::string _saved_function_dir;
     int64_t _saved_module_cache_mb = 0;
+    int64_t _saved_disk_cache_mb = 0;
 };
 
 // acquire() returns at once; the module is loaded on another thread, which then runs the callbacks.
@@ -443,15 +446,23 @@ TEST_F(WasmModuleServiceTest, loads_in_the_background_and_calls_back) {
     ASSERT_OK(stub->evaluate(bigint_input(100), 100).status());
 }
 
-TEST_F(WasmModuleServiceTest, same_file_loads_once) {
-    auto path = unique_module("same_file");
+TEST_F(WasmModuleServiceTest, same_file_and_same_content_load_once) {
+    auto path = unique_module("same_content");
     ASSIGN_OR_ABORT(auto first, acquire_wasm_udf_module(path));
-    ASSERT_NE(wait_for(first), nullptr);
+    auto module = wait_for(first);
     ASSIGN_OR_ABORT(auto again, acquire_wasm_udf_module(path));
     ASSERT_EQ(first, again);
+
+    // Another function with the same module.
+    auto copy = (_dir / "copy.wasm").string();
+    std::filesystem::copy_file(path, copy);
+    ASSIGN_OR_ABORT(auto other, acquire_wasm_udf_module(copy));
+    ASSERT_NE(other, first);
+    ASSERT_EQ(wait_for(other), module);
+    ASSERT_TRUE(other->origin().find("shared") != std::string::npos) << other->origin();
 }
 
-// Modules beyond wasm_udf_module_cache_mb leave memory, the least recently used first, and are compiled again when a
+// Modules beyond wasm_udf_module_cache_mb leave memory, the least recently used first, and are loaded again when a
 // later query needs them; a query that holds one keeps using it.
 TEST_F(WasmModuleServiceTest, memory_cache_is_bounded) {
     config::wasm_udf_module_cache_mb = 0;
@@ -466,8 +477,68 @@ TEST_F(WasmModuleServiceTest, memory_cache_is_bounded) {
     ASSERT_OK(stub->evaluate(bigint_input(100), 100).status());
 }
 
-// A module that cannot be loaded fails the queries that wait for it; a later query loads it again.
-TEST_F(WasmModuleServiceTest, failure_is_reported_and_loaded_again) {
+// Two functions with the same module, called by one query, compile it once even when they load at the same time.
+TEST_F(WasmModuleServiceTest, same_content_loading_at_once_compiles_once) {
+    auto path = unique_module("at_once");
+    auto copy = (_dir / "at_once_copy.wasm").string();
+    std::filesystem::copy_file(path, copy);
+    ASSIGN_OR_ABORT(auto first, acquire_wasm_udf_module(path));
+    ASSIGN_OR_ABORT(auto second, acquire_wasm_udf_module(copy));
+    ASSERT_EQ(wait_for(first), wait_for(second));
+    int compiled = 0;
+    for (const auto& handle : {first, second}) {
+        compiled += handle->origin().find("compiled") != std::string::npos;
+    }
+    ASSERT_EQ(compiled, 1) << first->origin() << " / " << second->origin();
+}
+
+// A module compiled once is loaded from disk, not compiled, once it is no longer in memory.
+TEST_F(WasmModuleServiceTest, disk_cache_outlives_memory) {
+    // Nothing stays in memory beyond the queries that use it.
+    config::wasm_udf_module_cache_mb = 0;
+    auto path = unique_module("disk_cache");
+    {
+        ASSIGN_OR_ABORT(auto handle, acquire_wasm_udf_module(path));
+        ASSERT_NE(wait_for(handle), nullptr);
+        ASSERT_TRUE(handle->origin().find("compiled") != std::string::npos) << handle->origin();
+    }
+    auto cache_dir = std::filesystem::path(config::user_function_dir) / "wasm_cache";
+    ASSERT_EQ(std::distance(std::filesystem::directory_iterator(cache_dir), {}), 1);
+
+    ASSIGN_OR_ABORT(auto handle, acquire_wasm_udf_module(path));
+    auto module = wait_for(handle);
+    ASSERT_NE(module, nullptr);
+    ASSERT_TRUE(handle->origin().find("disk cache") != std::string::npos) << handle->origin();
+    auto stub = create_wasm_call_stub(_ctx.get(), module, "echo");
+    ASSERT_OK(stub->evaluate(bigint_input(100), 100).status());
+}
+
+// A compiled module the engine does not accept is compiled again and replaced.
+TEST_F(WasmModuleServiceTest, damaged_disk_cache_is_compiled_again) {
+    config::wasm_udf_module_cache_mb = 0;
+    auto path = unique_module("damaged");
+    {
+        ASSIGN_OR_ABORT(auto handle, acquire_wasm_udf_module(path));
+        ASSERT_NE(wait_for(handle), nullptr);
+    }
+    auto cache_dir = std::filesystem::path(config::user_function_dir) / "wasm_cache";
+    for (const auto& item : std::filesystem::directory_iterator(cache_dir)) {
+        std::ofstream(item.path(), std::ios::binary | std::ios::trunc) << "not a compiled module";
+    }
+    ASSIGN_OR_ABORT(auto handle, acquire_wasm_udf_module(path));
+    ASSERT_NE(wait_for(handle), nullptr);
+    ASSERT_TRUE(handle->origin().find("compiled") != std::string::npos) << handle->origin();
+}
+
+TEST_F(WasmModuleServiceTest, disk_cache_can_be_turned_off) {
+    config::wasm_udf_disk_cache_mb = 0;
+    ASSIGN_OR_ABORT(auto handle, acquire_wasm_udf_module(unique_module("no_disk")));
+    ASSERT_NE(wait_for(handle), nullptr);
+    ASSERT_FALSE(std::filesystem::exists(std::filesystem::path(config::user_function_dir) / "wasm_cache"));
+}
+
+// A module that cannot be loaded fails the queries that wait for it, and those that come soon after.
+TEST_F(WasmModuleServiceTest, failure_is_reported_and_remembered) {
     auto path = (_dir / "broken.wasm").string();
     std::ofstream(path, std::ios::binary) << "not wasm";
     ASSIGN_OR_ABORT(auto handle, acquire_wasm_udf_module(path));
@@ -478,8 +549,7 @@ TEST_F(WasmModuleServiceTest, failure_is_reported_and_loaded_again) {
     ASSERT_TRUE(handle->is_ready());
     ASSERT_EQ(calls.load(), registered ? 1 : 0);
     ASSIGN_OR_ABORT(auto again, acquire_wasm_udf_module(path));
-    ASSERT_NE(again, handle);
-    ASSERT_TRUE(again->wait(60 * 1000).status().is_invalid_argument());
+    ASSERT_EQ(again, handle);
 
     ASSIGN_OR_ABORT(auto missing, acquire_wasm_udf_module((_dir / "missing.wasm").string()));
     ASSERT_FALSE(missing->wait(60 * 1000).ok());

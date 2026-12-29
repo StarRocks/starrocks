@@ -226,14 +226,16 @@ Arrow `Utf8` 存放 UTF-8 文本，大多数 Arrow 库在读取 Batch 时会检�
 
 ## 编译与缓存
 
-BE 需要先把模块编译为机器码，查询才能调用它。几百 KB 的模块编译不到一秒，超过 10 MB 的模块需要数秒。编译在后台进行：调用尚未编译模块的查询会先等待编译完成再开始执行。等待时间在 Query Profile 中计入 `PreconditionBlockTime`，同时信息字段 `WasmUdfModule(<symbol>)` 说明该模块是新编译的，还是已在内存中。
+BE 需要先把模块编译为机器码，查询才能调用它。几百 KB 的模块编译不到一秒，超过 10 MB 的模块需要数秒。编译在后台进行：调用尚未编译模块的查询会先等待编译完成再开始执行。等待时间在 Query Profile 中计入 `PreconditionBlockTime`，同时信息字段 `WasmUdfModule(<symbol>)` 说明该模块是新编译的、从磁盘缓存加载的，还是已在内存中。
 
 每个模块在 BE 上只编译一次：
 
 - BE 在内存中为后续查询保留编译好的模块，上限为 `wasm_udf_module_cache_mb`（默认值：`1024`）。
+- BE 在 `user_function_dir` 目录下保留编译好的模块，上限为 `wasm_udf_disk_cache_mb`（默认值：`4096`），BE 重启后无需重新编译。
+- 由同一个 `.wasm` 文件创建的多个函数共用一个编译好的模块。
 - 同时编译的模块数不超过 `wasm_udf_compile_thread_num`（默认值：`2`）。
 
-模块编译失败时，调用它的查询会失败并返回原因，之后的查询会重新编译该模块。
+模块编译失败时，调用它的查询会失败并返回原因。一分钟内 BE 不会再次编译该模块。
 
 ## 限制
 
@@ -244,4 +246,4 @@ BE 需要先把模块编译为机器码，查询才能调用它。几百 KB 的�
 
 一个 Batch 的参数在一次调用中传入，必须能放入实例的内存（`wasm_udf_max_memory_mb`），且小于 2 GB，否则查询失败。
 
-每个执行 Wasm UDF 的 Pipeline Driver 使用各自的模块实例，以便并行调用。这些实例的内存计入所属查询的内存，因此同样受 `query_mem_limit` 和资源组的限制。已加载模块的编译代码由 BE 内存 Tracker `wasm_udf` 统计。
+每个执行 Wasm UDF 的 Pipeline Driver 使用各自的模块实例，以便并行调用。这些实例的内存计入所属查询的内存，因此同样受 `query_mem_limit` 和资源组的限制；指标 `wasm_udf_instance_memory_bytes` 显示其总量。已加载模块的编译代码由 BE 内存 Tracker `wasm_udf` 统计。

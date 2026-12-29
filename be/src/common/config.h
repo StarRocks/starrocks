@@ -2817,6 +2817,9 @@ CONF_Int32(wasm_udf_compile_thread_num, "2");
 // How much compiled code of WebAssembly UDF modules a BE keeps in memory for later queries. A module
 // still used by a query stays loaded beyond it.
 CONF_mInt64(wasm_udf_module_cache_mb, "1024");
+// How much compiled code of WebAssembly UDF modules a BE keeps on disk (under user_function_dir), so that
+// it does not compile them again after a restart. 0 turns the disk cache off.
+CONF_mInt64(wasm_udf_disk_cache_mb, "4096");
 CONF_mBool(enable_pk_strict_memcheck, "true");
 // Reduce core file size by not dumping jemalloc retain pages
 CONF_mBool(enable_core_file_size_optimization, "true");

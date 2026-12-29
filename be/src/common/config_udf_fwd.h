@@ -61,4 +61,8 @@ CONF_Int32(wasm_udf_compile_thread_num, "2");
 // still used by a query stays loaded beyond it.
 CONF_mInt64(wasm_udf_module_cache_mb, "1024");
 
+// How much compiled code of WebAssembly UDF modules a BE keeps on disk (under user_function_dir), so that
+// it does not compile them again after a restart. 0 turns the disk cache off.
+CONF_mInt64(wasm_udf_disk_cache_mb, "4096");
+
 } // namespace starrocks::config

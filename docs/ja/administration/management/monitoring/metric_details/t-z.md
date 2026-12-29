@@ -286,4 +286,58 @@ products: [oss, enterprise, cloud, anywhere]
 - Unit: カウント
 - Description: 実行を待機している累積コンパクションタスクの数。
 
+## `wasm_udf_instance_memory_bytes`
+
+- タイプ: 瞬時値
+- 単位: Bytes
+- 説明: すべての WebAssembly UDF インスタンスの線形メモリです。各クエリのメモリトラッカーにも、そのインスタンスのメモリが計上されます。
+
+## `wasm_udf_module_compile_ms_total`
+
+- タイプ: 累積
+- 単位: ミリ秒
+- 説明: WebAssembly UDF モジュールのコンパイルに要した累計時間です。
+
+## `wasm_udf_module_compiled_total`
+
+- タイプ: 累積
+- 単位: カウント
+- 説明: コンパイルされた WebAssembly UDF モジュールの数です。
+
+## `wasm_udf_module_disk_cache_bytes`
+
+- タイプ: 瞬時値
+- 単位: Bytes
+- 説明: ディスクキャッシュ内のコンパイル済み WebAssembly UDF モジュールのサイズです。
+
+## `wasm_udf_module_disk_hit_total`
+
+- タイプ: 累積
+- 単位: カウント
+- 説明: コンパイルせずにディスクキャッシュからロードされた WebAssembly UDF モジュールの数です。
+
+## `wasm_udf_module_load_failed_total`
+
+- タイプ: 累積
+- 単位: カウント
+- 説明: ロードに失敗した WebAssembly UDF モジュールの数です。
+
+## `wasm_udf_module_loading`
+
+- タイプ: 瞬時値
+- 単位: カウント
+- 説明: ロード中の WebAssembly UDF モジュールの数です。
+
+## `wasm_udf_module_memory_cache_bytes`
+
+- タイプ: 瞬時値
+- 単位: Bytes
+- 説明: メモリに保持されているコンパイル済み WebAssembly UDF モジュールのサイズです。
+
+## `wasm_udf_module_memory_hit_total`
+
+- タイプ: 累積
+- 単位: カウント
+- 説明: クエリが WebAssembly UDF モジュールを必要としたときに、そのモジュールがすでにメモリにあった回数です。
+
 ## `writable_blocks_total (Deprecated)`

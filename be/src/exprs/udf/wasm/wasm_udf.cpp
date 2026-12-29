@@ -240,14 +240,19 @@ bool wasm_udf_supported() {
     return true;
 }
 
-StatusOr<std::shared_ptr<WasmModule>> compile_wasm_udf_module(const std::string& path) {
-    ASSIGN_OR_RETURN(auto module, WasmModule::compile(path));
-    if (!module->exports(WasmInstance::kMemoryExport, WASM_EXTERN_MEMORY) ||
-        !module->exports(kAllocExport, WASM_EXTERN_FUNC) || !module->exports(kFreeExport, WASM_EXTERN_FUNC)) {
+Status check_wasm_udf_module(const WasmModule& module, const std::string& path) {
+    if (!module.exports(WasmInstance::kMemoryExport, WASM_EXTERN_MEMORY) ||
+        !module.exports(kAllocExport, WASM_EXTERN_FUNC) || !module.exports(kFreeExport, WASM_EXTERN_FUNC)) {
         return Status::InvalidArgument(
                 fmt::format("WebAssembly UDF module {} must export a memory '{}' and functions '{}' and '{}'", path,
                             WasmInstance::kMemoryExport, kAllocExport, kFreeExport));
     }
+    return Status::OK();
+}
+
+StatusOr<std::shared_ptr<WasmModule>> compile_wasm_udf_module(const std::string& path) {
+    ASSIGN_OR_RETURN(auto module, WasmModule::compile(path));
+    RETURN_IF_ERROR(check_wasm_udf_module(*module, path));
     return module;
 }
 
@@ -264,7 +269,7 @@ StatusOr<std::shared_ptr<WasmUdfFunction>> WasmUdfFunction::open(RuntimeState* s
                                                                  std::string symbol) {
     ASSIGN_OR_RETURN(auto module, acquire_wasm_udf_module(path));
     if (module->is_ready()) {
-        // Loaded by an earlier query.
+        // Loaded by an earlier query, or failed to load a moment ago, which fails this query now.
         RETURN_IF_ERROR(module->module().status());
     } else {
         state->async_preconditions().add(module);

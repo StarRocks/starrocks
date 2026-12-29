@@ -226,14 +226,16 @@ Arrow `Utf8` holds UTF-8 text, and most Arrow libraries check that it does when 
 
 ## Compilation and caching
 
-A BE compiles a module to machine code before a query can call it. Compiling takes from less than a second for a module of a few hundred KB to several seconds for a module of more than 10 MB. It runs in the background: a query that calls a module not compiled yet waits for it before it starts, and the wait is reported in the query profile as `PreconditionBlockTime`, next to the info string `WasmUdfModule(<symbol>)`, which says whether the module was compiled or already loaded.
+A BE compiles a module to machine code before a query can call it. Compiling takes from less than a second for a module of a few hundred KB to several seconds for a module of more than 10 MB. It runs in the background: a query that calls a module not compiled yet waits for it before it starts, and the wait is reported in the query profile as `PreconditionBlockTime`, next to the info string `WasmUdfModule(<symbol>)`, which says whether the module was compiled, loaded from the disk cache, or already loaded.
 
 The BE compiles each module once:
 
 - It keeps compiled modules in memory for later queries, up to `wasm_udf_module_cache_mb` (default: `1024`).
+- It keeps compiled modules on disk, in the directory of `user_function_dir`, up to `wasm_udf_disk_cache_mb` (default: `4096`), so that it does not compile them again after a restart.
+- Functions created from the same `.wasm` file share one compiled module.
 - At most `wasm_udf_compile_thread_num` (default: `2`) modules compile at the same time.
 
-When a module fails to compile, the queries that call it fail with the reason, and a later query compiles it again.
+When a module fails to compile, the queries that call it fail with the reason. The BE does not compile it again for one minute.
 
 ## Limits
 
@@ -244,4 +246,4 @@ The following BE configuration items limit Wasm UDFs. You can change them withou
 
 The arguments of a batch are passed in one call. They must fit in the memory of the instance (`wasm_udf_max_memory_mb`) and take less than 2 GB. Otherwise, the query fails.
 
-Each pipeline driver that evaluates a Wasm UDF uses its own instance of the module, so that calls run in parallel. The memory of these instances counts in the memory of their queries, so `query_mem_limit` and resource groups also bound it. The compiled code of loaded modules is reported by the BE memory tracker `wasm_udf`.
+Each pipeline driver that evaluates a Wasm UDF uses its own instance of the module, so that calls run in parallel. The memory of these instances counts in the memory of their queries, so `query_mem_limit` and resource groups also bound it; the metric `wasm_udf_instance_memory_bytes` shows their total. The compiled code of loaded modules is reported by the BE memory tracker `wasm_udf`.

@@ -42,6 +42,10 @@ std::unique_ptr<UDFCallStub> WasmUdfFunction::create_stub(FunctionContext* ctx, 
     return create_error_call_stub(not_built());
 }
 
+Status check_wasm_udf_module(const WasmModule& module, const std::string& path) {
+    return not_built();
+}
+
 StatusOr<std::shared_ptr<WasmModule>> compile_wasm_udf_module(const std::string& path) {
     return not_built();
 }
