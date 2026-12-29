@@ -26,8 +26,9 @@ StarRocks consumes the official `lance-ffi-0.1.2` CentOS7-built x86_64/ARM64
 packages, whose glibc 2.17 floor supports CentOS7, Rocky9 and Ubuntu 22.04/24.04.
 The release also provides distribution-specific Rocky9 and Ubuntu24 packages;
 those require glibc 2.34 and 2.39 respectively and are not selected here.
-For other platforms, build the standalone wrapper separately and provide its
-installation through `StarRocksLance_ROOT`.
+Lance is supported only on Linux (x86_64/ARM64, glibc >= 2.17). macOS/Darwin
+is not supported. For a custom Linux build of the standalone wrapper, provide
+its installation through `StarRocksLance_ROOT`.
 
 SDK upgrades are explicit dependency updates: release and test the wrapper in its
 own repository, then update the artifact URL and checksums here. The wrapper ABI
