@@ -34,6 +34,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -51,6 +52,10 @@ class TAgentResult;
 class TAgentPublishRequest;
 class TSnapshotRequest;
 class ThreadPool;
+
+// Max threads of the publish_version pool for a transaction_publish_version_worker_count: 0 means the number of cores,
+// -N means N times the cores. Used both at startup and when the config is changed online.
+int32_t publish_version_max_threads(int32_t worker_count);
 
 // Each method corresponds to one RPC from FE Master, see BackendService.
 class AgentServer {

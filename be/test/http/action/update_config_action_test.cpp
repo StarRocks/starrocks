@@ -318,9 +318,35 @@ TEST_F(ConfigUpdateHooksTest, test_update_arrow_io_thread_pool_size) {
 }
 
 TEST_F(ConfigUpdateHooksTest, test_update_transaction_publish_version_worker_count) {
-    auto st = ConfigUpdateRegistry::instance()->update_config("transaction_publish_version_worker_count", "8");
-    CHECK_OK(st);
-    ASSERT_EQ(8, _runtime_env->put_aggregate_metadata_thread_pool()->max_threads());
+    auto* publish_pool = ExecEnv::GetInstance()->agent_server()->get_thread_pool(TTaskType::PUBLISH_VERSION);
+    ASSERT_NE(nullptr, publish_pool);
+    auto* put_metadata_pool = _runtime_env->put_aggregate_metadata_thread_pool();
+    ASSERT_NE(nullptr, put_metadata_pool);
+
+    auto* registry = ConfigUpdateRegistry::instance();
+    const int32_t orig_config = config::transaction_publish_version_worker_count;
+    const int orig_publish_threads = publish_pool->max_threads();
+    const int orig_put_metadata_threads = put_metadata_pool->max_threads();
+    DeferOp restore([&]() {
+        CHECK_OK(registry->update_config("transaction_publish_version_worker_count", std::to_string(orig_config)));
+        CHECK_OK(publish_pool->update_max_threads(orig_publish_threads));
+        CHECK_OK(put_metadata_pool->update_max_threads(orig_put_metadata_threads));
+    });
+
+    ASSERT_OK(registry->update_config("transaction_publish_version_worker_count", "8"));
+    EXPECT_EQ(8, publish_pool->max_threads());
+    EXPECT_EQ(8, put_metadata_pool->max_threads());
+
+    // 0 goes back to the number of cores, as at startup.
+    const int cores = CpuInfo::num_cores();
+    ASSERT_OK(registry->update_config("transaction_publish_version_worker_count", "0"));
+    EXPECT_EQ(cores, publish_pool->max_threads());
+    EXPECT_EQ(cores, put_metadata_pool->max_threads());
+
+    // -N is N times the cores for publish_version, and the number of cores for put_aggregate_metadata.
+    ASSERT_OK(registry->update_config("transaction_publish_version_worker_count", "-2"));
+    EXPECT_EQ(2 * cores, publish_pool->max_threads());
+    EXPECT_EQ(cores, put_metadata_pool->max_threads());
 }
 
 TEST_F(ConfigUpdateHooksTest, test_update_brpc_max_connection_pool_size) {
