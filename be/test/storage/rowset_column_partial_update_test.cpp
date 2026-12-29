@@ -2108,7 +2108,6 @@ static StatusOr<std::pair<int64_t, int64_t>> count_rows_with_pruned_str_eq(const
                                                                            const std::string& value, bool prune) {
     Schema schema = ChunkHelper::convert_schema(tablet->tablet_schema());
     TabletReader reader(tablet, Version(0, version), schema);
-    RETURN_IF_ERROR(reader.prepare());
     TabletReaderParams params;
     params.enable_gin_filter = true;
     params.prune_column_after_index_filter = prune;
@@ -2121,7 +2120,12 @@ static StatusOr<std::pair<int64_t, int64_t>> count_rows_with_pruned_str_eq(const
     PredicateAndNode and_node;
     and_node.add_child(PredicateColumnNode(pred.get()));
     params.pred_tree = PredicateTree::create(std::move(and_node));
+    // Like OlapChunkSource, project the reader's output too. open() only projects the inner iterator.
+    RETURN_IF_ERROR(reader.init_encoded_schema(*params.global_dictmaps));
+    RETURN_IF_ERROR(reader.init_output_schema(unused));
+    RETURN_IF_ERROR(reader.prepare());
     RETURN_IF_ERROR(reader.open(params));
+    EXPECT_EQ(schema.num_fields() - unused.size(), reader.output_schema().num_fields());
     auto chunk = ChunkFactory::new_chunk(reader.output_schema(), 4096);
     int64_t rows = 0;
     while (true) {
