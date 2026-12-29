@@ -2438,7 +2438,7 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
     for (size_t i = 0; i < scan_ranges.size(); ++i) {
         const auto& range = scan_ranges[i].scan_range.internal_scan_range;
         const auto location = _tablet_manager->tablet_metadata_location(range.tablet_id, std::stoll(range.version));
-        if (_tablet_manager->metacache()->lookup_tablet_metadata(MetacacheKey::tablet_metadata(location),
+        if (_tablet_manager->metacache()->lookup_tablet_metadata(lake::MetacacheKey::tablet_metadata(location),
                                                                  /*count_stats=*/false) != nullptr) {
             RETURN_IF_ERROR(read_one(i));
         } else {
