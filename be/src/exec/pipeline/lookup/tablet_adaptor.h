@@ -15,6 +15,7 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 
 #include "base/status.h"
 #include "common/object_pool.h"
@@ -26,6 +27,9 @@
 
 namespace starrocks {
 
+namespace io {
+class CacheWarmHandle;
+}
 class GlobalLateMaterilizationContext;
 class LookUpTabletAdaptor {
 public:
@@ -45,6 +49,16 @@ public:
 
     using ChunkIteratorPtr = std::shared_ptr<ChunkIterator>;
     virtual StatusOr<ChunkIteratorPtr> get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range) = 0;
+
+    // Whether warm() starts any fill, so that the caller may warm every segment before reading any of them.
+    virtual bool warms_index_pages() const { return false; }
+    // Starts filling the cache with the index pages a read of the read columns at |rssid| needs first, without waiting
+    // for them, and appends the handles of the fills to |handles|, which the caller keeps until the read is done.
+    virtual void warm(int64_t rssid, std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles) {}
+    // Once every warm() has been asked for: starts filling the cache with the pages that hold |rows| of the read columns
+    // at |rssid|, without waiting for them, and appends the handles of the fills to |handles|.
+    virtual void warm_rows(int64_t rssid, const SparseRange<rowid_t>& rows,
+                           std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles) {}
 };
 
 using LookUpTabletAdaptorPtr = std::unique_ptr<LookUpTabletAdaptor>;
