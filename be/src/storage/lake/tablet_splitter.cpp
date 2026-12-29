@@ -1174,7 +1174,7 @@ Status get_tablet_split_ranges_impl(TabletManager* tablet_manager, const TabletM
     // primary-key tablet whose physical order is not the primary key routes in primary-key space,
     // so those two spaces do not line up: it must go through the PK-index sampling path or
     // FE-supplied external boundaries instead.
-    if (tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && tablet_schema->has_separate_sort_key()) {
+    if (tablet_schema->has_separate_primary_sort_key()) {
         return Status::NotSupported(
                 "data-driven tablet split cannot derive PK boundaries from sort-key-ordered segments; "
                 "use FE-supplied external boundaries");
@@ -1263,7 +1263,7 @@ Status get_tablet_split_ranges_from_pk_index_samples_impl(TabletManager* tablet_
     }
 
     auto tablet_schema = TabletSchema::create(tablet_metadata->schema());
-    if (tablet_schema->keys_type() != KeysType::PRIMARY_KEYS || !tablet_schema->has_separate_sort_key()) {
+    if (!tablet_schema->has_separate_primary_sort_key()) {
         return Status::InvalidArgument("PK-index split samples require a PRIMARY KEY tablet with a separate sort key");
     }
     ASSIGN_OR_RETURN(auto encoding_type, tablet_schema->primary_key_encoding_type_or_error());
@@ -1643,7 +1643,7 @@ Status project_rowset_stats(const TabletMetadataPB& source, const std::vector<Ta
     RETURN_IF_ERROR(budget->consume(source.rowsets_size(), "projector rowsets"));
     emission->resize(source.rowsets_size());
     ASSIGN_OR_RETURN(const auto schema, materialize_sort_key_schema(source.schema()));
-    const bool separate_sort = schema->keys_type() == PRIMARY_KEYS && schema->has_separate_sort_key();
+    const bool separate_sort = schema->has_separate_primary_sort_key();
     ASSIGN_OR_RETURN(const auto projection, SortKeyProjection::create(*schema));
     TabletRange source_range;
     RETURN_IF_ERROR(source_range.from_proto(source.range()));
@@ -1854,7 +1854,7 @@ Status prepare_split_projection(const TabletMetadataPB& source, SplitMetadataVis
     std::vector<TabletRange> ranges(split_ranges->size());
     for (size_t c = 0; c < split_ranges->size(); ++c) RETURN_IF_ERROR(ranges[c].from_proto((*split_ranges)[c].range));
     ASSIGN_OR_RETURN(const auto schema, materialize_sort_key_schema(source.schema()));
-    const bool compatible = !(schema->keys_type() == PRIMARY_KEYS && schema->has_separate_sort_key());
+    const bool compatible = !schema->has_separate_primary_sort_key();
     ownership->resize(source.rowsets_size());
     prunable->assign(source.rowsets_size(), false);
     for (int r = 0; r < source.rowsets_size(); ++r) {
@@ -2311,7 +2311,7 @@ StatusOr<std::unordered_map<int64_t, MutableTabletMetadataPtr>> split_tablet(
     }
     if (status.ok()) status = validate_split_inputs(*tablet_metadata, &budget);
     if (!status.ok() && !can_fallback_identical(status)) return status;
-    const bool separate_sort = split_schema->keys_type() == PRIMARY_KEYS && split_schema->has_separate_sort_key();
+    const bool separate_sort = split_schema->has_separate_primary_sort_key();
     if (separate_sort && ((tablet_metadata->has_dcg_meta() && !tablet_metadata->dcg_meta().dcgs().empty()) ||
                           (tablet_metadata->has_idg_meta() && !tablet_metadata->idg_meta().idgs().empty()))) {
         return Status::NotSupported("range-tablet split with ORDER BY != PK does not support DCG or IDG yet");

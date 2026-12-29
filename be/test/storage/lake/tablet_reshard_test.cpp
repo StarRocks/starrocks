@@ -7429,6 +7429,31 @@ TEST_F(LakeNonPrimaryKeyUnshareTest, test_unshare_with_a_delete_on_an_added_colu
     check_split_compact_merge(source, {0, 50, 100});
 }
 
+// Without file bundling a tablet whose UNSHARE failed has no txn log, and the publish moves it to the new version as it
+// was. It still shares its file, and the next COMPACT rewrites it.
+TEST_F(LakeNonPrimaryKeyUnshareTest, test_unshare_again_after_a_failed_tablet) {
+    auto source = new_tablet(DUP_KEYS);
+    add_data(source.get(), keys(0, 100, 10));
+    auto child = split_fixed_point_source(source, 2)[1];
+    ASSERT_OK(put_tablet_metadata(child));
+    TxnInfoPB txn_info;
+    txn_info.set_txn_id(next_id());
+    txn_info.set_txn_type(TXN_NORMAL);
+    txn_info.set_commit_time(1);
+    txn_info.set_force_publish(true);
+    ASSIGN_OR_ABORT(auto failed,
+                    lake::publish_version(_tablet_manager.get(), lake::PublishTabletInfo(child->id()), child->version(),
+                                          child->version() + 1, std::span<const TxnInfoPB>(&txn_info, 1), false));
+    EXPECT_TRUE(lake::tablet_reshard_helper::has_shared_files(*failed));
+    ASSIGN_OR_ABORT(auto rows, read_rows(failed));
+    EXPECT_EQ(keys(50, 100, 10), rows);
+
+    ASSIGN_OR_ABORT(auto again, compact(failed));
+    EXPECT_FALSE(lake::tablet_reshard_helper::has_shared_files(*again));
+    ASSIGN_OR_ABORT(rows, read_rows(again));
+    EXPECT_EQ(keys(50, 100, 10), rows);
+}
+
 // Without a DELETE among its inputs an UNSHARE runs as parallel subtasks, which apply in rowset order.
 TEST_F(LakeNonPrimaryKeyUnshareTest, test_parallel_unshare) {
     for (auto keys_type : {DUP_KEYS, UNIQUE_KEYS}) {
