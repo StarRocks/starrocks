@@ -637,55 +637,6 @@ public:
     }
 
     std::string get_name() const override { return "maxmin_by"; }
-<<<<<<< HEAD
-=======
-
-private:
-    // Calls OP for the rows for_each visits, skipping a NULL in the column compared on, as update() does.
-    template <typename StateOf, typename ForEach>
-    void _update_rows(const Column** columns, StateOf state_of, ForEach for_each) const {
-        const Column* by = columns[1];
-        // A constant NULL may wrap a column of another type, and no row of it updates the state.
-        if (by->only_null()) {
-            return;
-        }
-        const auto* by_column = down_cast<const InputColumnType*>(ColumnHelper::get_data_column(by));
-        const auto& by_data = by_column->immutable_data();
-        const uint8_t* nulls = ColumnHelper::get_null_data_ptr(by);
-        const bool is_const = by->is_constant();
-        if constexpr (LT != TYPE_JSON) {
-            MaxMinByFixedWidthVisitor values;
-            (void)columns[0]->accept(&values);
-            switch (values.width) {
-#define UPDATE_WITH_WIDTH(N)                                                                                    \
-    case N:                                                                                                     \
-        return _update_rows_with(MaxMinByFixedWidthValues<N>{values.data, values.nulls}, false, by_data, nulls, \
-                                 is_const, state_of, for_each);
-                UPDATE_WITH_WIDTH(1)
-                UPDATE_WITH_WIDTH(2)
-                UPDATE_WITH_WIDTH(4)
-                UPDATE_WITH_WIDTH(8)
-                UPDATE_WITH_WIDTH(16)
-                UPDATE_WITH_WIDTH(32)
-#undef UPDATE_WITH_WIDTH
-            default:
-                break;
-            }
-        }
-        _update_rows_with((Column*)columns[0], columns[0]->is_constant(), by_data, nulls, is_const, state_of, for_each);
-    }
-
-    template <typename Values, typename KeyData, typename StateOf, typename ForEach>
-    void _update_rows_with(Values values, bool is_const_value, const KeyData& by_data, const uint8_t* nulls,
-                           bool is_const, StateOf state_of, ForEach for_each) const {
-        for_each([&](size_t i) {
-            const size_t idx = is_const ? 0 : i;
-            if (nulls == nullptr || !nulls[idx]) {
-                OP()(this->data(state_of(i)), values, is_const_value ? 0 : i, by_data[idx]);
-            }
-        });
-    }
->>>>>>> 0f9d90d ([BugFix] Fix out-of-bounds read of a constant max_by/min_by value column (#88756))
 };
 
 template <LogicalType LT, typename State, class OP>
@@ -701,7 +652,6 @@ public:
         if (columns[1]->only_null() || columns[1]->is_null(row_num)) {
             return;
         }
-<<<<<<< HEAD
         Slice rhs;
         auto* binary_column = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(columns[1]));
         if (columns[1]->is_constant()) {
@@ -709,12 +659,8 @@ public:
         } else {
             rhs = binary_column->get_slice(row_num);
         }
-        OP()(this->data(state), (Column*)columns[0], row_num, rhs);
-=======
-        Slice rhs = GetContainer<LT>::get_data(columns[1], row_num);
         // A constant value column holds a single row.
         OP()(this->data(state), (Column*)columns[0], columns[0]->is_constant() ? 0 : row_num, rhs);
->>>>>>> 0f9d90d ([BugFix] Fix out-of-bounds read of a constant max_by/min_by value column (#88756))
     }
 
     void update_batch_single_state_with_frame(FunctionContext* ctx, AggDataPtr __restrict state, const Column** columns,
