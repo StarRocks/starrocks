@@ -42,6 +42,7 @@
 #include "fs/fs.h"
 #include "fs/fs_util.h"
 #include "testutil/assert.h"
+#include "testutil/sync_point.h"
 
 namespace starrocks {
 
@@ -415,6 +416,102 @@ TEST_F(PosixFileSystemTest, iterate_dir2) {
         errno = EBADF;
         return true;
     }));
+}
+
+// Makes fdatasync() of a written local file fail with an IOError while the guard lives.
+class ScopedSyncError {
+public:
+    ScopedSyncError() {
+        SyncPoint::GetInstance()->SetCallBack(
+                kPoint, [](void* arg) { *static_cast<Status*>(arg) = Status::IOError("injected sync error"); });
+        SyncPoint::GetInstance()->EnableProcessing();
+    }
+
+    ~ScopedSyncError() {
+        SyncPoint::GetInstance()->ClearCallBack(kPoint);
+        SyncPoint::GetInstance()->DisableProcessing();
+    }
+
+private:
+    static constexpr const char* kPoint = "PosixWritableFile::sync:after_fdatasync";
+};
+
+// Only the first fdatasync() fails, as the kernel reports a write-back error only once. Every later call on the file
+// must keep failing.
+TEST_F(PosixFileSystemTest, sync_error_is_sticky) {
+    auto fs = FileSystem::Default();
+    for (bool sync_on_close : {true, false}) {
+        SCOPED_TRACE(sync_on_close);
+        WritableFileOptions opts{.sync_on_close = sync_on_close, .mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
+        ASSIGN_OR_ABORT(auto wf, fs->new_writable_file(opts, "./ut_dir/fs_posix/sync_eio"));
+        EXPECT_OK(wf->append("hello"));
+        Status first;
+        {
+            ScopedSyncError sync_error;
+            first = wf->sync();
+        }
+        ASSERT_TRUE(first.is_io_error()) << first;
+        // to_string() also holds the source lines the error passed through, which differ between the calls.
+        auto expect_first_error = [&](const Status& st) {
+            EXPECT_EQ(first.code(), st.code()) << st;
+            EXPECT_EQ(first.message(), st.message()) << st;
+        };
+
+        expect_first_error(wf->sync());
+        expect_first_error(wf->append(" world"));
+        expect_first_error(wf->pre_allocate(4096));
+        expect_first_error(wf->flush(WritableFile::FLUSH_ASYNC));
+        expect_first_error(wf->flush(WritableFile::FLUSH_SYNC));
+        EXPECT_EQ(5, wf->size());
+        expect_first_error(wf->sync());
+        expect_first_error(wf->close());
+        expect_first_error(wf->close());
+    }
+}
+
+// The sync that fails is the one close() does.
+TEST_F(PosixFileSystemTest, close_after_failed_close_reports_sync_error) {
+    auto fs = FileSystem::Default();
+    ASSIGN_OR_ABORT(auto wf, fs->new_writable_file("./ut_dir/fs_posix/close_eio"));
+    EXPECT_OK(wf->append("hello"));
+    {
+        ScopedSyncError sync_error;
+        EXPECT_TRUE(wf->close().is_io_error());
+    }
+    EXPECT_TRUE(wf->close().is_io_error());
+}
+
+// A failed flush(FLUSH_SYNC) also uses up the write-back error of the kernel. sync_file_range() really fails on a
+// character device.
+TEST_F(PosixFileSystemTest, failed_sync_flush_is_sticky) {
+    auto fs = FileSystem::Default();
+    WritableFileOptions opts{.mode = FileSystem::CREATE_OR_OPEN};
+    ASSIGN_OR_ABORT(auto wf, fs->new_writable_file(opts, "/dev/null"));
+    Status first = wf->flush(WritableFile::FLUSH_SYNC);
+    ASSERT_FALSE(first.ok());
+    EXPECT_EQ(first.message(), wf->append("hello").message());
+    EXPECT_EQ(first.message(), wf->sync().message());
+    EXPECT_EQ(first.message(), wf->close().message());
+}
+
+// The error belongs to the file handle. A file opened again after a failure starts clean, which is what
+// BinlogFileWriter::abort() relies on to go on writing.
+TEST_F(PosixFileSystemTest, sync_error_does_not_outlive_the_handle) {
+    auto fs = FileSystem::Default();
+    const std::string path = "./ut_dir/fs_posix/reopen_after_eio";
+    ASSIGN_OR_ABORT(auto wf, fs->new_writable_file(path));
+    EXPECT_OK(wf->append("hello"));
+    {
+        ScopedSyncError sync_error;
+        EXPECT_TRUE(wf->sync().is_io_error());
+    }
+    wf.reset();
+
+    WritableFileOptions reopen_opts{.mode = FileSystem::MUST_EXIST};
+    ASSIGN_OR_ABORT(wf, fs->new_writable_file(reopen_opts, path));
+    EXPECT_OK(wf->append("hello"));
+    EXPECT_OK(wf->sync());
+    EXPECT_OK(wf->close());
 }
 
 TEST_F(PosixFileSystemTest, test_delete_files) {

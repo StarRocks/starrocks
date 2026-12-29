@@ -213,6 +213,7 @@ public:
 
     Status appendv(const Slice* data, size_t cnt) override {
         TEST_ERROR_POINT("PosixFileSystem::appendv");
+        RETURN_IF_ERROR(_sync_status);
 #ifdef USE_STAROS
         staros::starlet::metrics::TimeObserver<prometheus::Histogram> write_latency(s_sr_posix_write_iolatency);
 #endif
@@ -231,6 +232,7 @@ public:
 
     Status pre_allocate(uint64_t size) override {
         TEST_ERROR_POINT("PosixFileSystem::pre_allocate");
+        RETURN_IF_ERROR(_sync_status);
         uint64_t offset = std::max(_filesize, _pre_allocated_size);
         int ret;
         RETRY_ON_EINTR(ret, fallocate(_fd, 0, offset, size));
@@ -250,7 +252,7 @@ public:
     Status close() override {
         TEST_ERROR_POINT("PosixFileSystem::close");
         if (_closed) {
-            return Status::OK();
+            return _sync_status;
         }
         FileSystem::on_file_write_close(this);
         Status s;
@@ -274,6 +276,8 @@ public:
                     s = sync_status;
                 }
             }
+        } else if (s.ok()) {
+            s = _sync_status;
         }
 
         int ret;
@@ -289,6 +293,7 @@ public:
 
     Status flush(FlushMode mode) override {
         TEST_ERROR_POINT("PosixFileSystem::flush");
+        RETURN_IF_ERROR(_sync_status);
 #if defined(__linux__)
         int flags = SYNC_FILE_RANGE_WRITE;
         if (mode == FLUSH_SYNC) {
@@ -296,11 +301,16 @@ public:
             flags |= SYNC_FILE_RANGE_WAIT_AFTER;
         }
         if (sync_file_range(_fd, 0, 0, flags) < 0) {
-            return io_error(_filename, errno);
+            Status st = io_error(_filename, errno);
+            if (mode == FLUSH_SYNC) {
+                _sync_status = st;
+            }
+            return st;
         }
 #else
         if (mode == FLUSH_SYNC && fsync(_fd) < 0) {
-            return io_error(_filename, errno);
+            _sync_status = io_error(_filename, errno);
+            return _sync_status;
         }
 #endif
         return Status::OK();
@@ -310,9 +320,12 @@ public:
         TEST_ERROR_POINT("PosixFileSystem::sync");
         MonotonicStopWatch watch;
         watch.start();
+        RETURN_IF_ERROR(_sync_status);
         if (_pending_sync) {
             _pending_sync = false;
-            RETURN_IF_ERROR(do_sync(_fd, _filename));
+            _sync_status = do_sync(_fd, _filename);
+            TEST_SYNC_POINT_CALLBACK("PosixWritableFile::sync:after_fdatasync", &_sync_status);
+            RETURN_IF_ERROR(_sync_status);
         }
         IOProfiler::add_sync(watch.elapsed_time());
         return Status::OK();
@@ -326,6 +339,11 @@ private:
     int _fd;
     const bool _sync_on_close = false;
     bool _pending_sync = false;
+    // The first error of fdatasync() or flush(FLUSH_SYNC). Every later call on this file returns it without doing more
+    // I/O; close() still releases the fd. It is never cleared and fdatasync() is not retried: Linux reports a
+    // write-back error once and may already have marked the lost pages clean, so the next fdatasync() would succeed
+    // without the data being on disk.
+    Status _sync_status;
     bool _closed = false;
     uint64_t _filesize = 0;
     uint64_t _pre_allocated_size = 0;
