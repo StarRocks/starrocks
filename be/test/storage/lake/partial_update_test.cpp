@@ -47,12 +47,7 @@
 #include "storage/lake/tablet_reshard_helper.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/test_util.h"
-<<<<<<< HEAD
-=======
 #include "storage/protobuf_file.h"
-#include "storage/rowset/column_iterator.h"
-#include "storage/rowset/column_reader.h"
->>>>>>> e8a878e ([BugFix] Fix wrong values of partial updates while the CNs are upgraded one by one (#88636))
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/tablet_schema.h"

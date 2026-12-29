@@ -64,8 +64,6 @@ void take_over_segments_changed_by_pre_feature_be(RowsetMetadataPB* rowset_metad
             segment_metadata->clear_size();
             segment_metadata->clear_encryption_meta();
             segment_metadata->clear_shared();
-            segment_metadata->clear_vector_index_ids();
-            segment_metadata->clear_segment_vector_index_uid();
             if (i >= rowset_metadata->deprecated_bundle_file_offsets_size()) {
                 segment_metadata->clear_bundle_file_offset();
                 segment_metadata->clear_synthetic_bundle_file_offset();

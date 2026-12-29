@@ -442,8 +442,6 @@ TEST(LakeProtoNormalizerTest, before_save_recovers_present_but_empty_op_write_na
     EXPECT_EQ("rw0", op.deprecated_rewrite_segments(0));
 }
 
-<<<<<<< HEAD
-=======
 // ---- after_load: a rowset of a newer BE that a pre-feature BE changed (rolling upgrade) -----------
 // The newer BE writes the structured fields and the legacy arrays. The pre-feature BE that publishes the
 // rowset carries segment_metas along and changes the legacy arrays only.
@@ -457,8 +455,6 @@ TEST(LakeProtoNormalizerTest, after_load_takes_segment_replaced_by_pre_feature_b
     partial->set_encryption_meta("enc_partial");
     partial->set_shared(true);
     partial->set_bundle_file_offset(4096);
-    partial->add_vector_index_ids(7);
-    partial->set_segment_vector_index_uid(11);
     partial->set_num_rows(10);
     partial->set_segment_idx(3);
     partial->set_sort_key_min_encoded("a");
@@ -479,9 +475,6 @@ TEST(LakeProtoNormalizerTest, after_load_takes_segment_replaced_by_pre_feature_b
     EXPECT_EQ("enc_full", full.encryption_meta());
     EXPECT_FALSE(full.shared());
     EXPECT_FALSE(full.has_bundle_file_offset());
-    // The names of the .vi files derive from the name of the replaced file.
-    EXPECT_EQ(0, full.vector_index_ids_size());
-    EXPECT_FALSE(full.has_segment_vector_index_uid());
     // The rewrite keeps the rows and their order.
     EXPECT_EQ(10, full.num_rows());
     EXPECT_EQ(3, full.segment_idx());
@@ -664,43 +657,4 @@ TEST(LakeProtoNormalizerTest, after_load_drops_compaction_input_segments_dropped
     EXPECT_EQ(102, input->segment_metas(1).size());
 }
 
-// ---- after_load: force cloud-native persistent index for primary-key tablets --------------------
-
-TEST(LakeProtoNormalizerTest, after_load_upgrades_pk_in_memory_index_to_cloud_native) {
-    TabletMetadataPB metadata;
-    metadata.mutable_schema()->set_keys_type(KeysType::PRIMARY_KEYS);
-    // In-memory index (enable_persistent_index unset/false).
-    metadata.set_enable_persistent_index(false);
-
-    normalize_tablet_metadata_after_load(&metadata);
-
-    EXPECT_TRUE(metadata.enable_persistent_index());
-    EXPECT_EQ(PersistentIndexTypePB::CLOUD_NATIVE, metadata.persistent_index_type());
-}
-
-TEST(LakeProtoNormalizerTest, after_load_upgrades_pk_local_index_to_cloud_native) {
-    TabletMetadataPB metadata;
-    metadata.mutable_schema()->set_keys_type(KeysType::PRIMARY_KEYS);
-    metadata.set_enable_persistent_index(true);
-    metadata.set_persistent_index_type(PersistentIndexTypePB::LOCAL);
-
-    normalize_tablet_metadata_after_load(&metadata);
-
-    EXPECT_TRUE(metadata.enable_persistent_index());
-    EXPECT_EQ(PersistentIndexTypePB::CLOUD_NATIVE, metadata.persistent_index_type());
-}
-
-TEST(LakeProtoNormalizerTest, after_load_leaves_non_pk_tablet_untouched) {
-    TabletMetadataPB metadata;
-    metadata.mutable_schema()->set_keys_type(KeysType::DUP_KEYS);
-    metadata.set_enable_persistent_index(false);
-    metadata.set_persistent_index_type(PersistentIndexTypePB::LOCAL);
-
-    normalize_tablet_metadata_after_load(&metadata);
-
-    EXPECT_FALSE(metadata.enable_persistent_index());
-    EXPECT_EQ(PersistentIndexTypePB::LOCAL, metadata.persistent_index_type());
-}
-
->>>>>>> e8a878e ([BugFix] Fix wrong values of partial updates while the CNs are upgraded one by one (#88636))
 } // namespace starrocks::lake
