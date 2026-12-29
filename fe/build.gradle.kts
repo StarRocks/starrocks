@@ -69,7 +69,7 @@ subprojects {
         set("jetty.version", "9.4.58.v20250814")
         set("jprotobuf-starrocks.version", "1.0.0")
         set("kafka-clients.version", "3.9.1")
-        set("kudu.version", "1.17.1")
+        set("kudu.version", "1.18.3")
         set("log4j.version", "2.19.0")
         set("luben.zstd.jni.version", "1.6.0-1")
         set("nimbusds.version", "9.37.2")
