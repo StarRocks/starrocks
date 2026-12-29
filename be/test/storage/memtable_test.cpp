@@ -17,8 +17,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <iterator>
 #include <memory>
 #include <random>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -377,6 +379,97 @@ TEST_F(MemTableTest, native_geo_insert_flush_read) {
         result->reset();
     }
     ASSERT_EQ(rows, rows_read);
+}
+
+TEST_F(MemTableTest, native_geo_aggregate_flush_read) {
+    const GeoTypeDescriptor geography{GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84", 4326};
+    const GeoTypeDescriptor geometry{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857};
+    const GeoTypeDescriptor local_geometry{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "LOCAL:CITY",
+                                           std::nullopt};
+    const GeoTypeDescriptor descriptors[] = {geography, geography, geometry, local_geometry};
+    const StorageAggregateType methods[] = {STORAGE_AGGREGATE_REPLACE, STORAGE_AGGREGATE_REPLACE_IF_NOT_NULL,
+                                            STORAGE_AGGREGATE_REPLACE, STORAGE_AGGREGATE_REPLACE_IF_NOT_NULL};
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(AGG_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.add_sort_key_idxes(0);
+    schema_pb.set_next_column_unique_id(std::size(descriptors) + 1);
+    TabletColumn key(STORAGE_AGGREGATE_NONE, TYPE_INT, false, 0, sizeof(int32_t));
+    key.set_name("id");
+    key.set_is_key(true);
+    key.to_schema_pb(schema_pb.add_column());
+    for (size_t i = 0; i < std::size(descriptors); ++i) {
+        TabletColumn value(methods[i], i < 2 ? TYPE_GEOGRAPHY : TYPE_GEOMETRY, true, i + 1, 0);
+        value.set_name("geo" + std::to_string(i));
+        value.set_geo_descriptor(descriptors[i]);
+        value.to_schema_pb(schema_pb.add_column());
+    }
+    auto tablet = std::make_shared<TabletSchema>(schema_pb);
+    ASSERT_NO_FATAL_FAILURE(MySetUp(tablet, nullptr, "./MemTableTestGeoAggregate"));
+
+    using namespace std::literals;
+    constexpr auto a = "\x01\x01\0\0\0\0\0\0\0\0\0\xf0\x3f\0\0\0\0\0\0\0\x40"sv; // LE POINT (1 2).
+    constexpr auto b = "\0\0\0\0\x01\x40\0\0\0\0\0\0\0\x3f\xf0\0\0\0\0\0\0"sv;   // BE POINT (2 1).
+    constexpr auto empty = "\0\0\0\0\x02\0\0\0\0"sv;                             // BE LINESTRING EMPTY.
+    constexpr std::string_view null;
+    const int32_t keys[] = {2, 1, 3, 1, 2, 1, 4, 4};
+    const std::string_view values[] = {empty, a, null, b, null, null, null, empty};
+    auto input = ChunkFactory::new_chunk(_vectorized_schema, std::size(keys));
+    for (size_t row = 0; row < std::size(keys); ++row) {
+        input->get_column_raw_ptr_by_index(0)->append_datum(Datum(keys[row]));
+        for (size_t i = 1; i < input->num_columns(); ++i) {
+            const auto wkb = values[row];
+            input->get_column_raw_ptr_by_index(i)->append_datum(wkb.empty() ? Datum() : Datum(Slice(wkb)));
+        }
+    }
+    const uint32_t indexes[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    ASSERT_OK(_mem_table->insert(*input, indexes, 0, 4));
+    ASSERT_OK(_mem_table->insert(*input, indexes, 4, 4));
+    ASSERT_OK(_mem_table->finalize());
+    ASSERT_OK(_mem_table->flush());
+
+    ASSIGN_OR_ABORT(auto rowset, _writer->build());
+    ASSERT_EQ(4, rowset->num_rows());
+    ASSERT_EQ(1, rowset->num_segments());
+    OlapReaderStatistics stats;
+    RowsetReadOptions options;
+    options.stats = &stats;
+    options.use_page_cache = false;
+    options.tablet_schema = rowset->rowset_meta()->tablet_schema();
+    ASSERT_NE(nullptr, options.tablet_schema);
+    ASSERT_EQ(AGG_KEYS, options.tablet_schema->keys_type());
+    const auto schema = ChunkHelper::convert_schema(options.tablet_schema);
+    ASSIGN_OR_ABORT(auto scan, rowset->new_iterator(schema, options));
+    DeferOp close([&] { scan->close(); });
+    auto result = ChunkFactory::new_chunk(schema, scan->chunk_size());
+
+    ASSERT_OK(scan->get_next(result.get()));
+    const std::string_view expected[][2] = {{null, b}, {null, empty}, {null, null}, {empty, empty}};
+    ASSERT_EQ(std::size(expected), result->num_rows());
+    ASSERT_EQ(std::size(descriptors) + 1, result->num_columns());
+    for (size_t i = 0; i < std::size(descriptors); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(methods[i], schema.field(i + 1)->aggregate_method());
+        const auto* column = dynamic_cast<const NullableColumn*>(result->get_column_raw_ptr_by_index(i + 1));
+        ASSERT_NE(nullptr, column);
+        const auto* geo = dynamic_cast<const GeoColumn*>(column->data_column_raw_ptr());
+        ASSERT_NE(nullptr, geo);
+        EXPECT_EQ(descriptors[i], geo->descriptor().type);
+        for (size_t row = 0; row < result->num_rows(); ++row) {
+            SCOPED_TRACE(row);
+            const auto wkb = expected[row][methods[i] == STORAGE_AGGREGATE_REPLACE_IF_NOT_NULL];
+            EXPECT_EQ(wkb.empty(), column->is_null(row));
+            if (!wkb.empty()) {
+                EXPECT_EQ(wkb, static_cast<std::string_view>(geo->get_wkb(row)));
+            }
+        }
+    }
+    for (size_t row = 0; row < result->num_rows(); ++row) {
+        EXPECT_EQ(static_cast<int32_t>(row + 1), result->get_column_raw_ptr_by_index(0)->get(row).get_int32());
+    }
+    result->reset();
+    EXPECT_TRUE(scan->get_next(result.get()).is_end_of_file());
+    EXPECT_EQ(0, result->num_rows());
 }
 
 TEST_F(MemTableTest, testDupKeysInsertFlushRead) {
