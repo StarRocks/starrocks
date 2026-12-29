@@ -124,9 +124,17 @@ StatusOr<size_t> LoadChunkSpiller::spill(const Chunk& chunk) {
     _block_manager->block_container()->create_block_group();
     auto output = std::make_shared<LoadSpillOutputDataStream>(_block_manager);
     // 2. spill
-    RETURN_IF_ERROR(_do_spill(chunk, output));
+    Status st = _do_spill(chunk, output);
     // 3. flush
-    RETURN_IF_ERROR(output->flush());
+    if (st.ok()) {
+        st = output->flush();
+    }
+    if (!st.ok()) {
+        // A connector sink then writes the whole chunk to the data file, so the blocks spilled so far must not be merged.
+        // It spills one chunk at a time, so they are in the last group. A failed lake load never merges.
+        _block_manager->block_container()->remove_last_block_group();
+        return st;
+    }
     return output->append_bytes();
 }
 

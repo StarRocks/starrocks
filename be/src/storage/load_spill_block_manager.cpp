@@ -73,6 +73,11 @@ void LoadSpillBlockContainer::create_block_group() {
     _block_groups.emplace_back(spill::BlockGroup());
 }
 
+void LoadSpillBlockContainer::remove_last_block_group() {
+    std::lock_guard guard(_mutex);
+    _block_groups.pop_back();
+}
+
 bool LoadSpillBlockContainer::empty() {
     std::lock_guard guard(_mutex);
     return _block_groups.empty();
