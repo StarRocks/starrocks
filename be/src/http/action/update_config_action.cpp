@@ -383,14 +383,18 @@ Status UpdateConfigAction::update_config(const std::string& name, const std::str
         _config_callback.emplace("pk_index_memtable_flush_threadpool_max_threads", [&]() -> Status {
             auto thread_pool = _exec_env->pk_index_memtable_flush_thread_pool();
             if (thread_pool != nullptr) {
-                return thread_pool->update_max_threads(config::pk_index_memtable_flush_threadpool_max_threads);
+                int max_thread_count = config::pk_index_memtable_flush_threadpool_max_threads;
+                if (max_thread_count <= 0) {
+                    max_thread_count = CpuInfo::num_cores() / 2;
+                }
+                return thread_pool->update_max_threads(std::max(1, max_thread_count));
             }
             return Status::OK();
         });
         _config_callback.emplace("pk_index_parallel_compaction_threadpool_max_threads", [&]() -> Status {
             auto mgr = _exec_env->parallel_compact_mgr();
             if (mgr != nullptr) {
-                return mgr->update_max_threads(config::pk_index_parallel_compaction_threadpool_max_threads);
+                return mgr->update_max_threads(mgr->calc_max_threads());
             }
             return Status::OK();
         });

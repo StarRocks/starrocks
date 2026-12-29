@@ -31,6 +31,7 @@
 #endif
 #include "gen_cpp/Types_types.h"
 #include "runtime/exec_env.h"
+#include "storage/lake/lake_persistent_index_parallel_compact_mgr.h"
 #include "storage/lake/update_manager.h"
 #include "storage/persistent_index_load_executor.h"
 #include "storage/storage_engine.h"
@@ -328,6 +329,56 @@ TEST_F(UpdateConfigActionTest, test_invalid_pk_index_execution_threads_preserve_
                         .is_invalid_argument());
     EXPECT_EQ(7, thread_pool->max_threads());
     EXPECT_EQ(7, config::pk_index_parallel_execution_threadpool_max_threads);
+}
+
+TEST_F(UpdateConfigActionTest, test_reset_pk_index_memtable_flush_threads_to_auto) {
+    auto* thread_pool = ExecEnv::GetInstance()->pk_index_memtable_flush_thread_pool();
+    ASSERT_NE(nullptr, thread_pool);
+    SCOPED_UPDATE(int32_t, config::pk_index_memtable_flush_threadpool_max_threads,
+                  config::pk_index_memtable_flush_threadpool_max_threads);
+    const int saved_max_threads = thread_pool->max_threads();
+    DeferOp restore_pool([&]() { CHECK_OK(thread_pool->update_max_threads(saved_max_threads)); });
+    UpdateConfigAction action(ExecEnv::GetInstance());
+
+    for (int cores : {8, 1}) {
+        SCOPED_TRACE(cores);
+        SCOPED_UPDATE(int, CpuInfo::num_cores_, cores);
+        for (int automatic_value : {0, -1}) {
+            SCOPED_TRACE(automatic_value);
+            ASSERT_OK(action.update_config("pk_index_memtable_flush_threadpool_max_threads", "7"));
+            EXPECT_EQ(7, thread_pool->max_threads());
+            ASSERT_OK(action.update_config("pk_index_memtable_flush_threadpool_max_threads",
+                                           std::to_string(automatic_value)));
+            EXPECT_EQ(std::max(1, cores / 2), thread_pool->max_threads());
+            EXPECT_EQ(automatic_value, config::pk_index_memtable_flush_threadpool_max_threads);
+        }
+    }
+}
+
+TEST_F(UpdateConfigActionTest, test_reset_pk_index_parallel_compaction_threads_to_auto) {
+    auto* mgr = ExecEnv::GetInstance()->parallel_compact_mgr();
+    ASSERT_NE(nullptr, mgr);
+    auto* thread_pool = mgr->thread_pool();
+    ASSERT_NE(nullptr, thread_pool);
+    SCOPED_UPDATE(int32_t, config::pk_index_parallel_compaction_threadpool_max_threads,
+                  config::pk_index_parallel_compaction_threadpool_max_threads);
+    const int saved_max_threads = thread_pool->max_threads();
+    DeferOp restore_pool([&]() { CHECK_OK(thread_pool->update_max_threads(saved_max_threads)); });
+    UpdateConfigAction action(ExecEnv::GetInstance());
+
+    for (int cores : {8, 1}) {
+        SCOPED_TRACE(cores);
+        SCOPED_UPDATE(int, CpuInfo::num_cores_, cores);
+        for (int automatic_value : {0, -1}) {
+            SCOPED_TRACE(automatic_value);
+            ASSERT_OK(action.update_config("pk_index_parallel_compaction_threadpool_max_threads", "7"));
+            EXPECT_EQ(7, thread_pool->max_threads());
+            ASSERT_OK(action.update_config("pk_index_parallel_compaction_threadpool_max_threads",
+                                           std::to_string(automatic_value)));
+            EXPECT_EQ(std::max(1, cores / 2), thread_pool->max_threads());
+            EXPECT_EQ(automatic_value, config::pk_index_parallel_compaction_threadpool_max_threads);
+        }
+    }
 }
 
 TEST_F(UpdateConfigActionTest, test_update_lake_metadata_fetch_thread_count) {
