@@ -319,6 +319,18 @@ public:
         return txn_id;
     }
 
+    MutableTabletMetadataPtr new_cloud_native_pk_tablet() {
+        auto metadata = std::make_shared<TabletMetadata>(*_tablet_metadata);
+        metadata->set_id(next_id());
+        metadata->set_version(1);
+        metadata->set_next_rowset_id(1);
+        metadata->clear_rowsets();
+        metadata->clear_delvec_meta();
+        metadata->clear_sstable_meta();
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(*metadata));
+        return metadata;
+    }
+
     // Starts a compaction of the tablet at |version|: it reads its inputs now, and the txn returned commits it.
     int64_t start_compaction(int64_t tablet_id, int64_t version) {
         ConfigResetGuard<int64_t> min_input_guard(&config::lake_pk_compaction_min_input_segments, 1);
@@ -4436,6 +4448,10 @@ TEST_P(LakePrimaryKeyPublishTest, test_index_compaction_after_index_rebuild) {
 // so the compaction is dropped: its input rowsets stay, the files it wrote other than its segments go to vacuum, and a
 // new compaction applies.
 TEST_P(LakePrimaryKeyPublishTest, test_rowset_compaction_with_index_merge_after_index_rebuild) {
+    if (GetParam().persistent_index_type != PersistentIndexTypePB::CLOUD_NATIVE ||
+        !GetParam().enable_persistent_index) {
+        GTEST_SKIP() << "This test only applies to cloud native persistent index";
+    }
     // Per-segment sstables of the compaction output are built for the V2 key encoding only.
     _tablet_metadata->mutable_schema()->set_primary_key_encoding_type(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
     ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
@@ -4454,11 +4470,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_rowset_compaction_with_index_merge_after_
                 txn_id = start_compaction(tablet_id, version);
             }
             ASSIGN_OR_ABORT(auto log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
-            // As a base compaction writes it.
-            auto base_log = std::make_shared<TxnLogPB>(*log);
-            base_log->mutable_op_compaction()->set_base_compaction_time(1000);
-            ASSERT_OK(_tablet_mgr->put_txn_log(base_log));
-            const auto& op = base_log->op_compaction();
+            const auto& op = log->op_compaction();
             ASSERT_GT(op.input_rowsets_size(), 0);
             const auto inputs = input_sstables(op);
             auto outputs = new_output_sstables(op);
@@ -4482,7 +4494,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_rowset_compaction_with_index_merge_after_
                 version++;
                 expected[1] = 1000;
             }
-            auto& dropped = StorageMetrics::instance()->lake_pk_index_compaction_dropped_total;
+            auto& dropped = StarRocksMetrics::instance()->lake_pk_index_compaction_dropped_total;
             const int64_t dropped_before = dropped.value();
             const int64_t base_version = version;
             ASSIGN_OR_ABORT(auto base, _tablet_mgr->get_tablet_metadata(tablet_id, version));
@@ -4506,7 +4518,6 @@ TEST_P(LakePrimaryKeyPublishTest, test_rowset_compaction_with_index_merge_after_
             for (const auto& name : kept) {
                 EXPECT_FALSE(has_orphan(*metadata, name)) << name;
             }
-            EXPECT_EQ(0, metadata->last_base_compaction_time());
             // The rebuild, not the dropped compaction, hands the input sstables to vacuum.
             for (const auto& name : inputs) {
                 EXPECT_EQ(nullptr, find_sstable(*metadata, name)) << name;
@@ -4525,7 +4536,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_rowset_compaction_with_index_merge_after_
             ASSIGN_OR_ABORT(metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
             EXPECT_EQ(1, metadata->rowsets_size());
             EXPECT_EQ(expected, key_values(tablet_id, version));
-            ASSERT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
+            ASSERT_TRUE(_update_mgr->try_remove_primary_index_cache(tablet_id));
             for (auto& [key, value] : expected) {
                 value = key * 3;
             }
@@ -4536,43 +4547,6 @@ TEST_P(LakePrimaryKeyPublishTest, test_rowset_compaction_with_index_merge_after_
             EXPECT_EQ(expected, key_values(tablet_id, version));
         }
     }
-}
-
-// A parallel base compaction whose only subtask conflicts with a column update published after it started applies
-// nothing, so it must not count as a base compaction.
-TEST_P(LakePrimaryKeyPublishTest, test_conflicting_parallel_base_compaction_keeps_last_base_compaction_time) {
-    const auto tablet_id = _tablet_metadata->id();
-    int64_t version = 1;
-    write_index_filesets(tablet_id, &version);
-    ASSIGN_OR_ABORT(auto compaction, _tablet_mgr->get_txn_log(tablet_id, start_compaction(tablet_id, version)));
-    auto log = std::make_shared<TxnLogPB>();
-    log->set_tablet_id(tablet_id);
-    log->set_txn_id(next_id());
-    auto* op_parallel = log->mutable_op_parallel_compaction();
-    auto* subtask = op_parallel->add_subtask_compactions();
-    subtask->CopyFrom(compaction->op_compaction());
-    subtask->clear_input_sstables();
-    subtask->clear_output_sstable();
-    subtask->clear_output_sstables();
-    op_parallel->set_base_compaction_time(1000);
-    ASSERT_OK(_tablet_mgr->put_txn_log(log));
-    ASSERT_OK(publish_single_version(tablet_id, version + 1, write_single_upsert_txn(tablet_id, 1, 1000)).status());
-    version++;
-    // As a column mode partial update of an input segment at this version leaves it.
-    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
-    auto updated = std::make_shared<TabletMetadataPB>(*metadata);
-    const auto& input = *std::find_if(updated->rowsets().begin(), updated->rowsets().end(),
-                                      [&](const RowsetMetadataPB& r) { return r.id() == subtask->input_rowsets(0); });
-    auto& dcg = (*updated->mutable_dcg_meta()->mutable_dcgs())[get_rssid(input, 0)];
-    dcg.add_versions(version);
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(updated));
-    _tablet_mgr->prune_metacache();
-
-    ASSERT_OK(publish_single_version(tablet_id, version + 1, log->txn_id()).status());
-    version++;
-    ASSIGN_OR_ABORT(auto published, _tablet_mgr->get_tablet_metadata(tablet_id, version));
-    ASSERT_EQ(updated->rowsets_size(), published->rowsets_size());
-    EXPECT_EQ(0, published->last_base_compaction_time());
 }
 
 // Two index compactions on the same inputs in one batch publish. FE does not schedule a second compaction of a

@@ -510,15 +510,6 @@ public:
         if (log.has_op_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(
                     check_and_recover([&]() { return apply_compaction_log(log.op_compaction(), log.txn_id()); }));
-<<<<<<< HEAD
-=======
-            // Only when the compaction applied: a dropped one leaves its input rowsets in place.
-            if (!log.op_compaction().input_rowsets().empty() && log.op_compaction().base_compaction_time() > 0 &&
-                !_check_input_rowsets_exist(log.op_compaction())) {
-                _metadata->set_last_base_compaction_time(
-                        std::max(_metadata->last_base_compaction_time(), log.op_compaction().base_compaction_time()));
-            }
->>>>>>> dfbb925 ([BugFix] Drop a lake compaction whose index sstable inputs were replaced (#88486))
         }
         if (log.has_op_parallel_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(check_and_recover(
@@ -863,15 +854,8 @@ private:
             // Reuse publish_primary_compaction for each subtask
             // - Internal conflict check is performed per subtask
             // - Primary index and metadata are updated
-<<<<<<< HEAD
             RETURN_IF_ERROR(_tablet.update_mgr()->publish_primary_compaction(subtask_op, txn_id, _metadata, _tablet,
                                                                              _index_entry, &_builder, _base_version));
-=======
-            RETURN_IF_ERROR(_tablet.primary_key_mgr()->publish_primary_compaction(
-                    subtask_op, txn_id, _metadata, _tablet, _index_entry, &_builder, _base_version));
-            // The subtask can still be dropped on a conflict there, which leaves its input rowsets in place.
-            applied_rowsets |= !_check_input_rowsets_exist(subtask_op);
->>>>>>> dfbb925 ([BugFix] Drop a lake compaction whose index sstable inputs were replaced (#88486))
         }
 
         // Apply unified SST compaction results (if any)

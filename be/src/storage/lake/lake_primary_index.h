@@ -75,6 +75,10 @@ public:
     Status apply_opcompaction(const TabletMetadataPtr& metadata, const TxnLogPB_OpCompaction& op_compaction,
                               bool* applied = nullptr);
 
+    // As LakePersistentIndex::has_compaction_inputs. True without a cloud-native persistent index, which keeps no
+    // sstables.
+    bool has_compaction_inputs(const TxnLogPB_OpCompaction& op_compaction) const;
+
     // |wait_inflight_flushes|: see LakePersistentIndex::commit().
     Status commit(const TabletMetadataPtr& metadata, MetaFileBuilder* builder, int64_t generation_version = 0,
                   bool wait_inflight_flushes = false);

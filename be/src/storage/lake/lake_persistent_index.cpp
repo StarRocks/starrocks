@@ -914,7 +914,6 @@ Status LakePersistentIndex::parallel_major_compact(lake::LakePersistentIndexPara
     return Status::OK();
 }
 
-<<<<<<< HEAD
 Status LakePersistentIndex::major_compact(TabletManager* tablet_mgr, const TabletMetadataPtr& metadata,
                                           TxnLogPB* txn_log) {
     if (metadata->sstable_meta().sstables_size() < config::lake_pk_index_sst_min_compaction_versions) {
@@ -981,7 +980,8 @@ Status LakePersistentIndex::major_compact(TabletManager* tablet_mgr, const Table
     txn_log->mutable_op_compaction()->mutable_output_sstable()->mutable_fileset_id()->CopyFrom(
             UniqueId::gen_uid().to_proto());
     return Status::OK();
-=======
+}
+
 namespace {
 
 // Matches the filesets that hold the input sstables of |op_compaction|.
@@ -1013,7 +1013,6 @@ auto compaction_input_matcher(const TxnLogPB_OpCompaction& op_compaction) {
 
 bool LakePersistentIndex::has_compaction_inputs(const TxnLogPB_OpCompaction& op_compaction) const {
     return std::any_of(_sstable_filesets.begin(), _sstable_filesets.end(), compaction_input_matcher(op_compaction));
->>>>>>> dfbb925 ([BugFix] Drop a lake compaction whose index sstable inputs were replaced (#88486))
 }
 
 Status LakePersistentIndex::apply_opcompaction(const TabletMetadataPtr& metadata,
