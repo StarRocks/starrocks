@@ -451,6 +451,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：存算分离集群中，Tablet 元数据缓存容量的下限。BE 进程内存占用超过 `memory_high_level` 后，Tablet 元数据缓存和 Segment 元数据缓存把容量调到当前占用以下，淘汰最久未使用的条目。需要让出的内存，按两个缓存各自超出下限（该项和 `lake_segment_metadata_cache_min_limit`）的占用比例分摊。超出 `memory_high_level` 的部分在约 50 秒内逐步释放；如果占用还超过了 `memory_urgent_level`，超出 `memory_urgent_level` 的部分立即释放。占用回落到 `memory_high_level` 以下后，两个缓存的容量在约 200 秒内逐步恢复到 `lake_tablet_metadata_cache_limit_percent` 和 `lake_segment_metadata_cache_limit_percent` 设定的值。每 10 秒检查一次。如果该值大于 `lake_tablet_metadata_cache_limit_percent` 设定的容量，缓存保持该容量不变。
 - 引入版本：v4.2.1
 
+### lake_tablet_num_rows_parallel_load_threshold
+
+- 默认值：8
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：存算分离集群中，查询 Fragment 并行读取 Tablet 行数的 Tablet 数阈值。Lake 扫描会从 Tablet 元数据中读取各 Tablet 的行数，用来决定是否把 Tablet 拆分成更小的扫描范围。Tablet 数达到该值时，这些读取在 Segment 加载线程池（线程数由 `load_segment_thread_pool_num_max` 控制）中并行执行，不再逐个串行读取。节点上没有缓存元数据时，可以缩短 Fragment 的准备时间。设为 `0` 或负数时始终串行读取。
+- 引入版本：-
+
 ### lake_vacuum_enable_task_timeout
 
 - 默认值：true

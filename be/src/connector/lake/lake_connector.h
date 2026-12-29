@@ -470,6 +470,10 @@ protected:
 private:
     Status validate_grouped_scan() const;
     Status validate_scan_range(const TScanRange& range) const;
+    // The row count of the tablet of each of |scan_ranges|, read from its metadata at the range's version; in parallel
+    // on the load segment thread pool with lake_tablet_num_rows_parallel_load_threshold or more ranges.
+    Status _get_tablet_num_rows(const std::vector<TScanRangeParams>& scan_ranges,
+                                std::vector<int64_t>* tablet_num_rows) const;
     StatusOr<bool> _could_tablet_internal_parallel(const std::vector<TScanRangeParams>& scan_ranges,
                                                    int32_t pipeline_dop, size_t num_total_scan_ranges,
                                                    TTabletInternalParallelMode::type tablet_internal_parallel_mode,

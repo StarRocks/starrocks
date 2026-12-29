@@ -1508,6 +1508,10 @@ CONF_mDouble(lake_tablet_rows_splitted_ratio, "1.5");
 // min(tablet_internal_parallel_max_splitted_scan_rows, this) cuts big tablets into finer prepared-split
 // morsels, never coarser. Default 262144 (1/4 of the shared 1048576 default).
 CONF_mInt64(lake_prepared_split_max_splitted_scan_rows, "262144");
+// When deciding whether to split the tablets of a lake scan, a fragment reads the row count of each of its tablets
+// from the tablet metadata. With at least this many tablets, the reads run in parallel on the load segment thread
+// pool instead of one after another. A value <= 0 keeps them serial.
+CONF_mInt32(lake_tablet_num_rows_parallel_load_threshold, "8");
 
 // Allow skipping invalid delete_predicate in order to get the segment data back, and do manual correction.
 CONF_mBool(lake_tablet_ignore_invalid_delete_predicate, "false");

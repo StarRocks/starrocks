@@ -17,10 +17,12 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <future>
 #include <set>
 #include <vector>
 
 #include "base/string/string_parser.hpp"
+#include "base/utility/defer_op.h"
 #include "base/testutil/sync_point.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
@@ -31,6 +33,7 @@
 #include "common/config_starlet_fwd.h"
 #include "common/config_storage_fwd.h"
 #include "common/object_pool.h"
+#include "common/thread/threadpool.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/global_dict/parser.h"
 #include "compute_env/query/fragment_runtime_state.h"
@@ -52,6 +55,7 @@
 #include "platform/key_cache.h"
 #include "runtime/chunk_helper.h"
 #include "runtime/current_thread.h"
+#include "runtime/runtime_env.h"
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
@@ -2350,32 +2354,13 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
         return false;
     }
 
-    // With the count gate met, the row counts below only serve the skew check, which is best effort: take them from
-    // the planner (TInternalScanRange.row_count) instead of reading every tablet's metadata, which here runs serially
-    // and costs one remote GET per tablet on a cold node. A planner count can lag the queried version (FE refreshes
-    // it on a first load, a range-distributed publish and the periodic tablet statistics, and reports 0 before
-    // that), so a stale count can only miss or add the split of a big tablet, never change the rows read. A range
-    // without a count reads the metadata.
-    const bool use_planner_row_counts =
-            !force_split && num_total_scan_ranges >= pipeline_dop &&
-            std::all_of(scan_ranges.begin(), scan_ranges.end(), [](const TScanRangeParams& range) {
-                return range.scan_range.internal_scan_range.__isset.row_count;
-            });
+    std::vector<int64_t> tablet_num_rows;
+    RETURN_IF_ERROR(_get_tablet_num_rows(scan_ranges, &tablet_num_rows));
     int64_t num_table_rows = 0;
     int64_t max_tablet_rows = 0;
-    for (const auto& tablet_scan_range : scan_ranges) {
-        const auto& internal_scan_range = tablet_scan_range.scan_range.internal_scan_range;
-        int64_t tablet_num_rows = std::max<int64_t>(0, internal_scan_range.row_count);
-        if (!use_planner_row_counts) {
-            int64_t version = std::stoll(internal_scan_range.version);
-            auto tablet_num_rows_or = _tablet_manager->get_tablet_num_rows(internal_scan_range.tablet_id, version);
-            if (!tablet_num_rows_or.ok()) {
-                return as_lake_meta_version_status(internal_scan_range, version, tablet_num_rows_or.status());
-            }
-            tablet_num_rows = static_cast<int64_t>(tablet_num_rows_or.value());
-        }
-        num_table_rows += tablet_num_rows;
-        max_tablet_rows = std::max(max_tablet_rows, tablet_num_rows);
+    for (int64_t rows : tablet_num_rows) {
+        num_table_rows += rows;
+        max_tablet_rows = std::max(max_tablet_rows, rows);
     }
 
     ASSIGN_OR_RETURN(*splitted_scan_rows, _compute_splitted_scan_rows());
@@ -2420,6 +2405,65 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     }
 
     return could;
+}
+
+Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRangeParams>& scan_ranges,
+                                                    std::vector<int64_t>* tablet_num_rows) const {
+    tablet_num_rows->assign(scan_ranges.size(), 0);
+    auto read_one = [&](size_t i) -> Status {
+        const auto& internal_scan_range = scan_ranges[i].scan_range.internal_scan_range;
+        int64_t version = std::stoll(internal_scan_range.version);
+        auto rows_or = _tablet_manager->get_tablet_num_rows(internal_scan_range.tablet_id, version);
+        if (!rows_or.ok()) {
+            return as_lake_meta_version_status(internal_scan_range, version, rows_or.status());
+        }
+        (*tablet_num_rows)[i] = static_cast<int64_t>(rows_or.value());
+        return Status::OK();
+    };
+    const int32_t threshold = config::lake_tablet_num_rows_parallel_load_threshold;
+    ThreadPool* pool = RuntimeEnv::GetInstance() != nullptr ? RuntimeEnv::GetInstance()->load_segment_thread_pool()
+                                                             : nullptr;
+    if (threshold <= 0 || scan_ranges.size() < static_cast<size_t>(threshold) || pool == nullptr) {
+        for (size_t i = 0; i < scan_ranges.size(); ++i) {
+            RETURN_IF_ERROR(read_one(i));
+        }
+        return Status::OK();
+    }
+
+    // One task per tablet: on a cold node each read is a remote GET (or, for bundled metadata, a read and parse of
+    // the partition's bundle file, which concurrent reads of one partition share). The pool threads do not see this
+    // thread's scoped context, so each task carries the query's remote read context and memory tracker.
+    const RemoteReadContext remote_read = ScopedRemoteReadContext::or_current(query_remote_read_context(_runtime_state));
+    MemTracker* mem_tracker = CurrentThread::mem_tracker();
+    std::vector<std::future<Status>> futures;
+    futures.reserve(scan_ranges.size());
+    // The tasks refer to |read_one| and |remote_read|: none may outlive this call.
+    DeferOp wait_futures([&futures]() {
+        for (auto& future : futures) {
+            if (future.valid()) {
+                future.wait();
+            }
+        }
+    });
+    for (size_t i = 0; i < scan_ranges.size(); ++i) {
+        auto packaged = std::make_shared<std::packaged_task<Status()>>([&read_one, &remote_read, mem_tracker, i]() {
+            SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+            ScopedRemoteReadContext remote_read_scope(remote_read);
+            return read_one(i);
+        });
+        futures.emplace_back(packaged->get_future());
+        if (!pool->submit_func([packaged]() { (*packaged)(); }).ok()) {
+            (*packaged)();
+        }
+    }
+    Status first_error;
+    for (auto& future : futures) {
+        auto st = future.get();
+        if (first_error.ok() && !st.ok()) {
+            first_error = std::move(st);
+        }
+    }
+    return first_error;
 }
 
 StatusOr<int64_t> LakeDataSourceProvider::_compute_splitted_scan_rows() const {

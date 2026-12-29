@@ -111,6 +111,11 @@ CONF_mInt64(tablet_internal_parallel_min_scan_dop, "4");
 // morsels, never coarser. Default 262144 (1/4 of the shared 1048576 default).
 CONF_mInt64(lake_prepared_split_max_splitted_scan_rows, "262144");
 
+// When deciding whether to split the tablets of a lake scan, a fragment reads the row count of each of its tablets
+// from the tablet metadata. With at least this many tablets, the reads run in parallel on the load segment thread
+// pool instead of one after another. A value <= 0 keeps them serial.
+CONF_mInt32(lake_tablet_num_rows_parallel_load_threshold, "8");
+
 // The max hdfs file handle.
 CONF_mInt32(max_hdfs_file_handle, "1000");
 
