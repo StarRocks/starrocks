@@ -178,6 +178,82 @@ public:
         return ret;
     }
 
+    // Upserts (c0, c2) for the keys [0, kChunkSize), leaving the AUTO_INCREMENT column c1 to the writer.
+    int64_t write_without_auto_increment_column(int64_t value_offset) {
+        auto c0 = Int32Column::create();
+        auto c1 = Int64Column::create();
+        auto c2 = Int64Column::create();
+        for (int i = 0; i < kChunkSize; i++) {
+            c0->append(i);
+            c1->append(0);
+            c2->append(i + value_offset);
+        }
+        Chunk chunk({std::move(c0), std::move(c1), std::move(c2)}, _slot_cid_map);
+        return write(_tablet_mgr.get(), chunk, nullptr, true);
+    }
+
+    // Deletes the keys [0, kChunkSize) through |tablet_mgr|.
+    int64_t write_delete(TabletManager* tablet_mgr) {
+        auto c0 = Int32Column::create();
+        auto c1 = Int64Column::create();
+        auto c2 = Int64Column::create();
+        auto op = Int8Column::create();
+        for (int i = 0; i < kChunkSize; i++) {
+            c0->append(i);
+            c1->append(0);
+            c2->append(0);
+            op->append(TOpType::DELETE);
+        }
+        std::vector<SlotDescriptor> slots;
+        slots.emplace_back(0, "c0", TYPE_INT_DESC);
+        slots.emplace_back(1, "c1", TYPE_BIGINT_DESC);
+        slots.emplace_back(2, "c2", TYPE_BIGINT_DESC);
+        slots.emplace_back(3, "__op", TYPE_INT_DESC);
+        std::vector<SlotDescriptor*> slot_pointers;
+        for (auto& slot : slots) {
+            slot_pointers.emplace_back(&slot);
+        }
+        auto slot_cid_map = _slot_cid_map;
+        slot_cid_map.emplace(3, 3);
+        Chunk chunk({std::move(c0), std::move(c1), std::move(c2), std::move(op)}, slot_cid_map);
+        return write(tablet_mgr, chunk, &slot_pointers, false);
+    }
+
+    int64_t write(TabletManager* tablet_mgr, const Chunk& chunk, const std::vector<SlotDescriptor*>* slots,
+                  bool miss_auto_increment_column) {
+        std::vector<uint32_t> indexes(chunk.num_rows());
+        std::iota(indexes.begin(), indexes.end(), 0);
+        auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(tablet_mgr)
+                                                   .set_tablet_id(_tablet_metadata->id())
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_slot_descriptors(slots)
+                                                   .set_miss_auto_increment_column(miss_auto_increment_column)
+                                                   .set_table_id(_table_id)
+                                                   .build());
+        CHECK_OK(delta_writer->open());
+        CHECK_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
+        CHECK_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        return txn_id;
+    }
+
+    // Hands out the ids from 1 on, in place of the interval a load asks FE for.
+    static void start_auto_increment_ids() {
+        SyncPoint::GetInstance()->SetCallBack("StorageEngine::get_next_increment_id_interval.1", [](void* arg) {
+            auto& meta = *(std::shared_ptr<AutoIncrementMeta>*)(arg);
+            if (meta->max == 0) {
+                meta->min = 1;
+                meta->max = 1000000;
+            }
+        });
+        SyncPoint::GetInstance()->EnableProcessing();
+    }
+
 protected:
     constexpr static const char* const kTestDirectory = "test_lake_auto_increment_partial_update";
     constexpr static const int kChunkSize = 12;
@@ -186,6 +262,7 @@ protected:
     std::shared_ptr<TabletSchema> _tablet_schema;
     std::shared_ptr<Schema> _schema;
     int64_t _partition_id = 7561;
+    int64_t _table_id = next_id();
     std::vector<SlotDescriptor> _slots;
     std::vector<SlotDescriptor*> _slot_pointers;
     Chunk::SlotHashMap _slot_cid_map;
@@ -417,6 +494,53 @@ TEST_F(LakeAutoIncrementPartialUpdateTest, test_resolve_conflict) {
 
     SyncPoint::GetInstance()->ClearAllCallBacks();
     SyncPoint::GetInstance()->DisableProcessing();
+}
+
+// The keys are deleted by a publish on another CN, which this CN does not see: its latest cached metadata and its
+// loaded index stay at the version before the delete. A load that starts after the delete is visible and writes the
+// same keys through this CN used to look them up there, take them for existing rows and write the id 0 for them;
+// publish then found neither an old row nor an id, and dropped the rows of a load that had succeeded.
+TEST_F(LakeAutoIncrementPartialUpdateTest, test_reinsert_after_delete_published_on_other_cn) {
+    recreate_schema(1);
+    start_auto_increment_ids();
+    const auto tablet_id = _tablet_metadata->id();
+    ASSERT_OK(publish_single_version(tablet_id, 2, write_without_auto_increment_column(100)).status());
+    ASSERT_EQ(kChunkSize, check(2, [](int c0, int c1, int c2) { return c1 == c0 + 1 && c2 == c0 + 100; }));
+
+    {
+        PrimaryKeyManager other_primary_key_mgr(_lp, _mem_tracker.get());
+        TabletManager other_tablet_mgr(_lp, &other_primary_key_mgr, 1024 * 1024, 1024 * 1024,
+                                       PlatformEnv::GetInstance()->store_path_registry());
+        auto txn_id = write_delete(&other_tablet_mgr);
+        ASSERT_OK(TEST_publish_single_version(&other_tablet_mgr, tablet_id, 3, txn_id).status());
+    }
+    ASSERT_EQ(0, check(3, [](int c0, int c1, int c2) { return false; }));
+    ASSERT_EQ(2, _tablet_mgr->get_latest_cached_tablet_metadata(tablet_id)->version());
+
+    ASSERT_OK(publish_single_version(tablet_id, 4, write_without_auto_increment_column(200)).status());
+    // New rows, so with new ids.
+    ASSERT_EQ(kChunkSize, check(4, [](int c0, int c1, int c2) { return c1 > kChunkSize && c2 == c0 + 200; }));
+}
+
+// The same keys are deleted between the write of a load and its publish. Published after the delete, the load inserts
+// them as new rows.
+TEST_F(LakeAutoIncrementPartialUpdateTest, test_delete_published_between_write_and_publish) {
+    recreate_schema(1);
+    start_auto_increment_ids();
+    const auto tablet_id = _tablet_metadata->id();
+    ASSERT_OK(publish_single_version(tablet_id, 2, write_without_auto_increment_column(100)).status());
+
+    auto upsert_txn_id = write_without_auto_increment_column(200);
+    ASSERT_OK(publish_single_version(tablet_id, 3, write_delete(_tablet_mgr.get())).status());
+    ASSERT_EQ(0, check(3, [](int c0, int c1, int c2) { return false; }));
+    ASSERT_OK(publish_single_version(tablet_id, 4, upsert_txn_id).status());
+    ASSERT_EQ(kChunkSize, check(4, [](int c0, int c1, int c2) { return c1 > kChunkSize && c2 == c0 + 200; }));
+
+    // An upsert of rows that exist keeps their ids.
+    std::map<int, int> ids;
+    check(4, [&](int c0, int c1, int c2) { return ids.emplace(c0, c1).second; });
+    ASSERT_OK(publish_single_version(tablet_id, 5, write_without_auto_increment_column(300)).status());
+    ASSERT_EQ(kChunkSize, check(5, [&](int c0, int c1, int c2) { return c1 == ids[c0] && c2 == c0 + 300; }));
 }
 
 // Publish reads base segments through the segment metacache, but the auto-increment branch reads this

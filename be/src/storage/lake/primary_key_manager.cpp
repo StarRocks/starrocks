@@ -1796,21 +1796,6 @@ Status PrimaryKeyManager::_handle_index_op(int64_t tablet_id, int64_t base_versi
 }
 
 Status PrimaryKeyManager::get_rowids_from_pkindex(int64_t tablet_id, int64_t base_version,
-                                                  const MutableColumns& upserts,
-                                                  std::vector<std::vector<uint64_t>*>* rss_rowids, bool need_lock) {
-    Status st;
-    st.update(_handle_index_op(tablet_id, base_version, need_lock, [&](LakePersistentIndex& index) {
-        // get rss_rowids for each segment of rowset
-        uint32_t num_segments = upserts.size();
-        for (size_t i = 0; i < num_segments; i++) {
-            auto& pks = *upserts[i];
-            st.update(index.get(pks, (*rss_rowids)[i]));
-        }
-    }));
-    return st;
-}
-
-Status PrimaryKeyManager::get_rowids_from_pkindex(int64_t tablet_id, int64_t base_version,
                                                   const MutableColumnPtr& upsert, std::vector<uint64_t>* rss_rowids,
                                                   bool need_lock) {
     Status st;
