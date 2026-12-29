@@ -105,9 +105,6 @@ alter table no_snapshot_t create branch b1;
 -- !result
 insert into no_snapshot_t version as of b1 values (1);
 -- result:
-<<<<<<< HEAD
--- !result
-=======
 -- !result
 select count(*) from no_snapshot_t$files;
 -- result:
@@ -133,4 +130,3 @@ set catalog default_catalog;
 drop catalog if exists iceberg_meta_${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/meta_${uuid0}/ > /dev/null
 } END CLEANUP
->>>>>>> 8396940 ([BugFix] Fix empty Iceberg metadata tables when main has no snapshot (#88676))
