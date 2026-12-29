@@ -17,6 +17,12 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Range;
 import com.staros.proto.FileStoreInfo;
 import com.staros.proto.FileStoreType;
+import com.starrocks.backup.BackupJobInfo;
+import com.starrocks.backup.BackupMeta;
+import com.starrocks.backup.Repository;
+import com.starrocks.backup.RestoreJob;
+import com.starrocks.backup.RestoreJob.RestoreJobState;
+import com.starrocks.backup.mv.MvRestoreContext;
 import com.starrocks.catalog.CatalogRecycleBin;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
@@ -49,6 +55,7 @@ import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.consistency.MetaRecoveryDaemon;
 import com.starrocks.lake.StarOSAgent;
 import com.starrocks.load.PartitionUtils;
+import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.AddPartitionsInfoV2;
 import com.starrocks.persist.AddSubPartitionsInfoV2;
 import com.starrocks.persist.ColumnRenameInfo;
@@ -2326,6 +2333,148 @@ public class LocalMetastoreSimpleOpsEditLogTest {
         metastore.replaySetReplicaStatus((SetReplicaStatusOperationLog) UtFrameUtils.PseudoJournalReplayer
                 .replayNextJournal(OperationType.OP_SET_REPLICA_STATUS));
         Assertions.assertTrue(replayed.isBad());
+    }
+
+    @Test
+    public void testBatchReplicaStatusWaitsForRestorePublicationWal() throws Exception {
+        GlobalStateMgr stateMgr = GlobalStateMgr.getCurrentState();
+        LocalMetastore metastore = stateMgr.getLocalMetastore();
+        Database db = metastore.getDb(DB_ID);
+        OlapTable existing = createRangePartitionedOlapTable(TABLE_ID + 100, "existing_restore");
+        existing.dropPartitionAndReserveTablet("p1");
+        db.registerTableUnlocked(existing);
+        OlapTable existingBackup = createRangePartitionedOlapTable(TABLE_ID + 101, existing.getName());
+        OlapTable newBackup = createRangePartitionedOlapTable(TABLE_ID + 102, "new_restore");
+        LocalTablet normal = addReplicaStatusTestTablet(metastore);
+        Replica normalReplica = normal.getReplicaByBackendId(BACKEND_ID);
+        normalReplica.setBadForce(true);
+
+        List<Table> backupTables = List.of(existingBackup, newBackup);
+        BackupJobInfo info = BackupJobInfo.fromCatalog(System.currentTimeMillis(), "restore_status", DB_NAME, DB_ID,
+                backupTables, Map.of());
+        RestoreJob restore = new RestoreJob("restore_status", "2026-01-01 00:00:00", DB_ID, DB_NAME, info,
+                true, 1, 60_000, stateMgr, 1, new BackupMeta(backupTables), new MvRestoreContext()) {
+            // Leave BE I/O out of this FE test while running the actual metadata publication and WAL transitions.
+            @Override
+            protected void sendCreateReplicaTasks() {
+            }
+
+            @Override
+            protected void prepareAndSendSnapshotTasks(Database database) {
+            }
+        };
+        restore.setRepo(mock(Repository.class));
+        MetricRepo.init();
+        UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
+        restore.run();
+        Assertions.assertTrue(restore.getStatus().ok(), restore.getStatus().toString());
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, restore.getState());
+
+        OlapTable published = (OlapTable) db.getTable("new_restore");
+        List<OlapTable> restored = List.of(existing, published);
+        List<ReplicaTarget> targets = new ArrayList<>();
+        EditLog originalEditLog = stateMgr.getEditLog();
+        EditLog editLog = spy(originalEditLog);
+        stateMgr.setEditLog(editLog);
+        try {
+            for (OlapTable table : restored) {
+                LocalTablet tablet = restoredReplicaStatusTablet(table);
+                Replica replica = tablet.getImmutableReplicas().get(0);
+                Assertions.assertEquals(Replica.ReplicaState.NORMAL, replica.getState());
+                Assertions.assertEquals(OlapTable.OlapTableState.RESTORE, table.getState());
+                ReplicaTarget target = new ReplicaTarget(tablet.getId(), replica.getBackendId());
+                targets.add(target);
+                // Give both targets a change to apply if the restore preflight is bypassed.
+                replica.setBadForce(true);
+                var mixed = batchReplicaStatus(ReplicaStatus.OK, new ReplicaTarget(TABLET_ID, BACKEND_ID), target);
+                for (OlapTable.OlapTableState state : List.of(OlapTable.OlapTableState.RESTORE,
+                        OlapTable.OlapTableState.RESTORE_WITH_LOAD)) {
+                    try (AutoCloseableLock ignored = new AutoCloseableLock(DB_ID, table.getId(), LockType.WRITE)) {
+                        table.setState(state);
+                    }
+                    SemanticException failure = Assertions.assertThrows(SemanticException.class,
+                            () -> metastore.setReplicaStatusBatch(mixed));
+                    Assertions.assertTrue(failure.getMessage().contains("is being restored (" + state + ")"));
+                    Assertions.assertTrue(normalReplica.isBad());
+                    Assertions.assertTrue(replica.isBad());
+                }
+                replica.setBadForce(false);
+            }
+            verify(editLog, times(0)).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+        } finally {
+            stateMgr.setEditLog(originalEditLog);
+        }
+        Exception beforeDownload = Assertions.assertThrows(Exception.class, () -> UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_RESTORE_JOB_V2));
+        Assertions.assertTrue(beforeDownload.getMessage().contains("queue is empty"));
+        Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(1, 0), metastore.setReplicaStatusBatch(
+                batchReplicaStatus(ReplicaStatus.OK, new ReplicaTarget(TABLET_ID, BACKEND_ID))));
+
+        restore.run();
+        Assertions.assertEquals(RestoreJobState.DOWNLOAD, restore.getState());
+        RestoreJob download = (RestoreJob) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_RESTORE_JOB_V2);
+        Assertions.assertEquals(RestoreJobState.DOWNLOAD, download.getState());
+        // The guard remains conservative even after DOWNLOAD has made publication durable.
+        Assertions.assertThrows(SemanticException.class, () -> metastore.setReplicaStatusBatch(
+                batchReplicaStatus(ReplicaStatus.OK, targets.get(0))));
+        for (RestoreJobState state : List.of(RestoreJobState.DOWNLOADING, RestoreJobState.COMMIT,
+                RestoreJobState.COMMITTING, RestoreJobState.FINISHED)) {
+            restore.run();
+            Assertions.assertTrue(restore.getStatus().ok(), restore.getStatus().toString());
+            Assertions.assertEquals(state, restore.getState());
+        }
+        RestoreJob commit = (RestoreJob) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_RESTORE_JOB_V2);
+        Assertions.assertEquals(RestoreJobState.COMMIT, commit.getState());
+        RestoreJob finished = (RestoreJob) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_RESTORE_JOB_V2);
+        Assertions.assertEquals(RestoreJobState.FINISHED, finished.getState());
+
+        List<SetReplicaStatusOperationLog> statusLogs = new ArrayList<>();
+        for (int i = 0; i < targets.size(); i++) {
+            OlapTable table = restored.get(i);
+            ReplicaTarget target = targets.get(i);
+            Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
+            // Use the legacy entry point to prepare a bad flag on this single-replica fixture.
+            var legacy = (AdminSetReplicaStatusStmt) SqlParser.parse("ADMIN SET REPLICA STATUS PROPERTIES "
+                    + "('tablet_id'='" + target.tabletId() + "', 'backend_id'='" + target.backendId()
+                    + "', 'status'='BAD')", 0).get(0);
+            AdminStmtAnalyzer.analyze(legacy, UtFrameUtils.createDefaultCtx());
+            metastore.setReplicaStatus(legacy);
+            Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(1, 0),
+                    metastore.setReplicaStatusBatch(batchReplicaStatus(ReplicaStatus.OK, target)));
+            Assertions.assertFalse(restoredReplicaStatusTablet(table).getReplicaByBackendId(target.backendId()).isBad());
+            for (int j = 0; j < 2; j++) {
+                statusLogs.add((SetReplicaStatusOperationLog) UtFrameUtils.PseudoJournalReplayer
+                        .replayNextJournal(OperationType.OP_SET_REPLICA_STATUS));
+            }
+        }
+
+        // Recreate the replay side's catalog before either target was published.
+        db.dropTable(published.getId());
+        existing.dropPartitionAndReserveTablet("p1");
+        TabletInvertedIndex index = stateMgr.getTabletInvertedIndex();
+        targets.forEach(target -> index.deleteTablet(target.tabletId()));
+        download.setGlobalStateMgr(stateMgr);
+        download.replayRun();
+        finished.setGlobalStateMgr(stateMgr);
+        finished.replayRun();
+        for (int i = 0; i < targets.size(); i++) {
+            ReplicaTarget target = targets.get(i);
+            Replica replica = index.getReplica(target.tabletId(), target.backendId());
+            metastore.replaySetReplicaStatus(statusLogs.get(2 * i));
+            Assertions.assertTrue(replica.isBad());
+            metastore.replaySetReplicaStatus(statusLogs.get(2 * i + 1));
+            Assertions.assertFalse(replica.isBad());
+            Assertions.assertEquals(Long.valueOf(replica.getId()), statusLogs.get(2 * i + 1).getReplicaId());
+            index.deleteTablet(target.tabletId());
+        }
+    }
+
+    private static LocalTablet restoredReplicaStatusTablet(OlapTable table) {
+        return (LocalTablet) table.getPartition("p1").getDefaultPhysicalPartition()
+                .getLatestIndex(table.getBaseIndexMetaId()).getTablets().get(0);
     }
 
     @Test

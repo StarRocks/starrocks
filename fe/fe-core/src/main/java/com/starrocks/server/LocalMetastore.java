@@ -6090,6 +6090,13 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         if (!(table instanceof OlapTable olapTable)) {
             throw new SemanticException("Table for local tablet %d no longer exists. No targets were processed", tabletId);
         }
+        // Restore publishes NORMAL replicas before the DOWNLOAD journal entry can reconstruct them.
+        // The table stays in a restore state through publication and until completion or rollback under DB WRITE.
+        OlapTable.OlapTableState tableState = olapTable.getState();
+        if (tableState == OlapTable.OlapTableState.RESTORE || tableState == OlapTable.OlapTableState.RESTORE_WITH_LOAD) {
+            throw new SemanticException("Table for local tablet %d is being restored (%s). No targets were processed",
+                    tabletId, tableState);
+        }
         PhysicalPartition partition = olapTable.getPhysicalPartition(meta.getPhysicalPartitionId());
         MaterializedIndex index = partition == null ? null : partition.getIndex(meta.getIndexId());
         if (index == null || !(index.getTablet(tabletId) instanceof LocalTablet tablet)) {
