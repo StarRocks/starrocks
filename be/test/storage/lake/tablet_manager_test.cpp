@@ -3598,6 +3598,78 @@ TEST_F(LakeTabletManagerTest, tablet_schema_load_from_remote) {
     EXPECT_EQ(st.value()->column(1).name(), "c1");
 }
 
+// SCHEMA_{id} is a headerless protobuf, so a truncated file often still parses, as a schema that lacks the
+// trailing fields. Every strict prefix must fail to load and must not reach the schema caches.
+TEST_F(LakeTabletManagerTest, truncated_schema_file_is_corruption) {
+    const int64_t tablet_id = next_id();
+    TabletSchemaPB schema_pb;
+    schema_pb.set_id(next_id());
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_num_rows_per_row_block(65535);
+    for (int i = 0; i < 3; i++) {
+        auto* column = schema_pb.add_column();
+        column->set_unique_id(i);
+        column->set_name(fmt::format("c{}", i));
+        column->set_type("INT");
+        column->set_is_key(i == 0);
+        column->set_is_nullable(false);
+    }
+
+    std::shared_ptr<StarOSWorker> origin_worker = get_staros_worker();
+    set_staros_worker_for_test(std::make_shared<MockStarOSWorker>());
+    DeferOp op([origin_worker] { set_staros_worker_for_test(origin_worker); });
+    auto* worker = dynamic_cast<MockStarOSWorker*>(get_staros_worker().get());
+    staros::starlet::ShardInfo shard_info;
+    shard_info.id = tablet_id;
+    shard_info.properties.emplace("indexId", std::to_string(schema_pb.id()));
+    EXPECT_CALL(*worker, _fetch_shard_info_from_remote(tablet_id)).WillRepeatedly(::testing::Return(shard_info));
+
+    ASSERT_OK(FileSystem::Default()->create_dir_recursive(_location_provider->root_location(tablet_id)));
+    const auto path = _location_provider->schema_file_location(tablet_id, schema_pb.id());
+    // The bytes every released version writes, spelled out so that a format change breaks this test.
+    const std::string content = schema_pb.SerializeAsString();
+    auto write_file = [&](size_t size) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(content.data(), size);
+        out.close();
+        ASSERT_TRUE(out.good());
+    };
+
+    int parsable_prefixes = 0;
+    for (size_t size = 0; size < content.size(); size++) {
+        SCOPED_TRACE(fmt::format("truncated to {} of {} bytes", size, content.size()));
+        parsable_prefixes += TabletSchemaPB().ParseFromArray(content.data(), size);
+        write_file(size);
+        auto res = _tablet_manager->get_tablet_schema(tablet_id);
+        ASSERT_TRUE(res.status().is_corruption()) << res.status();
+        ASSERT_EQ(nullptr, _tablet_manager->get_cached_schema(schema_pb.id()));
+    }
+    // 0 bytes and the end of each column at least, otherwise the loop only exercised parse errors.
+    ASSERT_GE(parsable_prefixes, 4);
+
+    // The complete headerless file still loads.
+    write_file(content.size());
+    ASSIGN_OR_ABORT(auto schema, _tablet_manager->get_tablet_schema(tablet_id));
+    EXPECT_EQ(schema_pb.id(), schema->id());
+    EXPECT_EQ(3, schema->num_columns());
+    EXPECT_NE(nullptr, _tablet_manager->get_cached_schema(schema_pb.id()));
+
+    // create_schema_file() keeps writing that format, which older versions can read.
+    ASSERT_OK(_tablet_manager->create_schema_file(tablet_id, schema_pb));
+    ASSIGN_OR_ABORT(auto file, FileSystem::Default()->new_random_access_file(path));
+    ASSIGN_OR_ABORT(auto written, file->read_all());
+    EXPECT_EQ(content, written);
+}
+
+// Truncation detection of the SCHEMA file relies on `id` being serialized last.
+TEST_F(LakeTabletManagerTest, tablet_schema_pb_id_has_largest_field_number) {
+    const auto* descriptor = TabletSchemaPB::descriptor();
+    for (int i = 0; i < descriptor->field_count(); i++) {
+        EXPECT_LE(descriptor->field(i)->number(), TabletSchemaPB::kIdFieldNumber) << descriptor->field(i)->name();
+    }
+}
+
 // A version-1 read without a version-1 file resolves the tablet's shard to build the metadata. StarMgr
 // answers NOT_EXIST for a dropped shard, which must read as NotFound like every other version of the
 // tablet; failures that may be transient must not.
