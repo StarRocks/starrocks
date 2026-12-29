@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -20,6 +21,10 @@
 #include "base/testutil/assert.h"
 #include "column/chunk_factory.h"
 #include "common/object_pool.h"
+#include "exprs/binary_predicate.h"
+#include "exprs/column_ref.h"
+#include "exprs/expr_context.h"
+#include "exprs/function_call_expr.h"
 #include "gtest/gtest.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_filter.h"
@@ -30,6 +35,78 @@
 #include "types/type_descriptor.h"
 
 namespace starrocks {
+
+namespace {
+
+// Prepares normally until `fail` is set. Copies share the flag.
+class PrepareFailExpr final : public Expr {
+public:
+    PrepareFailExpr(TypeDescriptor type, const bool* fail) : Expr(std::move(type)), _fail(fail) {}
+
+    Expr* clone(ObjectPool* pool) const override { return pool->add(new PrepareFailExpr(*this)); }
+    bool is_constant() const override { return false; }
+    Status prepare(RuntimeState* state, ExprContext* context) override {
+        return *_fail ? Status::InternalError("injected prepare failure") : Expr::prepare(state, context);
+    }
+    StatusOr<ColumnPtr> evaluate_checked(ExprContext*, Chunk*) override { return Status::NotSupported("not used"); }
+
+private:
+    const bool* _fail;
+};
+
+} // namespace
+
+// The rewrite of `f(col) = c` prepares copies of f(col). A failure there must come back as an error, and destroying the
+// half-prepared copy must not touch the function context of the original predicate.
+TEST(ColumnExprPredicateTest, zone_map_rewrite_prepare_failure) {
+    RuntimeState state;
+    ObjectPool pool;
+    bool fail = false;
+
+    TFunction func;
+    func.__set_fid(60010); // like, which has a close function
+    func.__set_binary_type(TFunctionBinaryType::BUILTIN);
+    TExprNode call_node;
+    call_node.__set_node_type(TExprNodeType::FUNCTION_CALL);
+    call_node.__set_num_children(2);
+    call_node.__set_type(TYPE_BOOLEAN_DESC.to_thrift());
+    call_node.__set_fn(func);
+    Expr* call = pool.add(new VectorizedFunctionCallExpr(call_node));
+    call->add_child(pool.add(new PrepareFailExpr(TYPE_VARCHAR_DESC, &fail)));
+    call->add_child(pool.add(new ColumnRef(TYPE_VARCHAR_DESC, 1)));
+    call->set_monotonic(true);
+
+    Expr* constant = pool.add(new ColumnRef(TYPE_BOOLEAN_DESC, 2));
+    constant->set_monotonic(true);
+
+    TExprNode eq_node;
+    eq_node.__set_node_type(TExprNodeType::BINARY_PRED);
+    eq_node.__set_num_children(2);
+    eq_node.__set_type(TYPE_BOOLEAN_DESC.to_thrift());
+    eq_node.__set_child_type(TPrimitiveType::BOOLEAN);
+    eq_node.__set_opcode(TExprOpcode::EQ);
+    Expr* eq = pool.add(VectorizedBinaryPredicateFactory::from_thrift(eq_node));
+    eq->add_child(call);
+    eq->add_child(constant);
+
+    ExprContext ctx(eq);
+    ASSERT_OK(ctx.prepare(&state));
+    ASSERT_OK(ctx.open(&state));
+    ASSIGN_OR_ABORT(auto* raw_pred, ColumnExprPredicate::make_column_expr_predicate(get_type_info(TYPE_VARCHAR), 0,
+                                                                                    &state, &ctx, nullptr));
+    std::unique_ptr<ColumnExprPredicate> pred(raw_pred);
+    ASSERT_TRUE(pred->has_zone_map_rewrite());
+
+    std::vector<const ColumnExprPredicate*> output;
+    ASSERT_OK(pred->try_to_rewrite_for_zone_map_filter(&pool, &output));
+    ASSERT_EQ(2, output.size());
+
+    output.clear();
+    fail = true;
+    Status st = pred->try_to_rewrite_for_zone_map_filter(&pool, &output);
+    ASSERT_TRUE(st.is_internal_error()) << st;
+    ASSERT_TRUE(output.empty());
+}
 
 TEST(GeoStorageFieldTest, rejects_comparison_predicates_and_zone_maps) {
     const TypeDescriptor inputs[] = {
