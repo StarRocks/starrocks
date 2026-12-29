@@ -15,7 +15,7 @@
 import logging
 import re
 from textwrap import dedent
-from typing import Any, Callable, Dict, Final, List, Optional, Tuple, Type, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Final, List, Optional, Tuple, Type, Union
 
 from alembic.ddl.base import alter_table, format_column_name, format_server_default, format_table_name
 from alembic.ddl.mysql import (
@@ -47,6 +47,7 @@ from sqlalchemy.dialects.mysql.base import (
 from sqlalchemy.dialects.mysql.pymysql import MySQLDialect_pymysql
 import sqlalchemy.dialects.mysql.types as mysql_types
 from sqlalchemy.engine import reflection
+from sqlalchemy.engine.interfaces import ExecutionContext
 #from sqlalchemy.engine.interfaces import ReflectedTableComment
 from sqlalchemy.engine.row import Row
 from sqlalchemy.sql import bindparam, operators, sqltypes
@@ -131,6 +132,10 @@ from .sql.ddl import (
     DropMaterializedView,
     DropView,
 )
+
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine.interfaces import DBAPICursor
 
 
 # Register the compiler methods
@@ -408,14 +413,29 @@ class StarRocksSQLCompiler(MySQLCompiler):
             return "TRUNCATE TABLE " + table
         return result
 
+    _rows_paged_by_dialect: bool = False
+    """Whether an executemany of this INSERT is one the driver would send a row at a time; see :meth:`visit_insert`."""
+
     def visit_insert(self, insert_stmt: Insert, **kw: Any) -> str:
+        """Render an INSERT, and note whether the dialect sends the rows of an executemany of it.
+
+        The driver sends such an INSERT once per row when its VALUES row holds more than bare placeholders, as
+        the bind expression of a JSON, ARRAY, MAP or STRUCT column does; :meth:`StarRocksDialect.do_executemany`
+        then sends the rows itself.
+        """
+        toplevel = not self.stack
+        text = self._render_overwrite_and_label(insert_stmt, super().visit_insert(insert_stmt, **kw))
+        if toplevel and self.for_executemany:
+            self._rows_paged_by_dialect = self.dialect._driver_sends_row_by_row(text)
+        return text
+
+    def _render_overwrite_and_label(self, insert_stmt: Insert, text: str) -> str:
         """Render ``INSERT OVERWRITE`` and ``WITH LABEL`` when the ``starrocks_overwrite`` and ``starrocks_label`` options ask.
 
         StarRocks takes the label straight after the table, ``INSERT INTO t WITH LABEL l (a, b) VALUES ...``, and
         replaces ``INTO`` with ``OVERWRITE``. The base compiler renders the whole statement, so the head is rewritten
         around the table name it just emitted.
         """
-        text: str = super().visit_insert(insert_stmt, **kw)
         overwrite = bool(insert_stmt.dialect_options[self.dialect.name]["overwrite"])
         label = insert_stmt.dialect_options[self.dialect.name]["label"]
         if not overwrite and label is None:
@@ -2689,6 +2709,226 @@ class StarRocksDialect(MySQLDialect_pymysql):
         """
         mv_info = self._setup_mv_parser(connection, view_name, schema=schema, **kwargs)
         return mv_info.table_options
+
+    def do_executemany(
+        self,
+        cursor: "DBAPICursor",
+        statement: str,
+        parameters: Any,
+        context: Optional[ExecutionContext] = None,
+    ) -> None:
+        """Execute a statement for many parameter sets.
+
+        The driver folds the parameter sets of an INSERT into multi-row INSERTs only when its VALUES row is bare
+        placeholders, and otherwise sends one INSERT per row. Each is a load transaction and a tablet version of its
+        own in StarRocks: a few hundred rows take a minute, a failure leaves the rows before it stored, and past
+        about a thousand rows StarRocks refuses the next with "too many versions". The VALUES row of a JSON, ARRAY,
+        MAP or STRUCT column holds its bind expression, so the dialect sends those rows itself, as the driver
+        would bare placeholders; see :meth:`_values_pages`. Rows of bare placeholders go to the driver as before,
+        unless there are more than one INSERT takes, which the driver would send in one statement all the same.
+        ``INSERT OVERWRITE`` and ``INSERT ... WITH LABEL`` are sent the same way, whatever their VALUES row holds,
+        and only in one statement; see :meth:`_refuse_rows_apart`.
+        """
+        keeps_rows_together = self._keeps_rows_together(statement, context)
+        pages = None
+        if (
+            keeps_rows_together
+            or self._pages_rows_of(context)
+            or self._driver_passes_the_row_limit(statement, parameters)
+        ):
+            pages = self._values_pages(cursor, statement, parameters)
+        if keeps_rows_together:
+            self._refuse_rows_apart(pages)
+        if pages is None:
+            super().do_executemany(cursor, statement, parameters, context)
+        else:
+            self._execute_pages(cursor, pages)
+
+    @staticmethod
+    def _pages_rows_of(context: Optional[ExecutionContext]) -> bool:
+        """Whether the INSERT being run is one whose rows the dialect sends; the compiler decided, once per statement."""
+        return context is not None and context.isinsert and getattr(context.compiled, "_rows_paged_by_dialect", False)
+
+    _VALUES_ROWS_PER_STATEMENT: Final[int] = 10000
+    """The most rows StarRocks takes in one INSERT ... VALUES: its ``expr_children_limit``, 10,000 by default."""
+
+    @classmethod
+    def _driver_passes_the_row_limit(cls, statement: str, parameters: Any) -> bool:
+        """Whether the driver would put more rows in one INSERT than StarRocks takes.
+
+        The driver folds rows of bare placeholders into statements of up to ``max_stmt_length`` bytes, whatever
+        their number, and StarRocks refuses an INSERT of more than 10,000 rows. Only such an executemany of more
+        rows than that is looked at, so a smaller one goes to the driver untouched.
+        """
+        if len(parameters) <= cls._VALUES_ROWS_PER_STATEMENT:
+            return False
+        split = cls._split_off_values_row(statement)
+        return split is not None and bool(cls._BARE_PLACEHOLDER_ROW.fullmatch(split[1]))
+
+    _DRIVER_MAX_STMT_LENGTH: Final[int] = 1024000
+    """The longest statement, in bytes, PyMySQL and asyncmy build from an executemany, when a cursor has no limit."""
+
+    _BARE_PLACEHOLDER_ROW: Final[re.Pattern[str]] = re.compile(
+        r"\(\s*(?:%s|%\([^()%]*\)s)(?:\s*,\s*(?:%s|%\([^()%]*\)s))*\s*\)"
+    )
+
+    @classmethod
+    def _driver_sends_row_by_row(cls, statement: str) -> bool:
+        """Whether the driver would send an executemany of this INSERT once per row.
+
+        The driver folds the rows into one statement only when the one VALUES row is bare placeholders. No row of
+        a multi-row INSERT can read the rows before it, since StarRocks takes no subquery in VALUES.
+        """
+        split = cls._split_off_values_row(statement)
+        return split is not None and not cls._BARE_PLACEHOLDER_ROW.fullmatch(split[1])
+
+    _DML_KEYWORDS: Final[frozenset[str]] = frozenset({"INSERT", "UPDATE", "DELETE"})
+    _LEADING_COMMENTS: Final[re.Pattern[str]] = re.compile(r"(?:\s+|/\*.*?\*/|(?:--|#)[^\n]*(?:\n|$))*", re.DOTALL)
+    _STATEMENT_TOKEN: Final[re.Pattern[str]] = re.compile(
+        r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`(?:[^`]|``)*`|/\*.*?\*/|(?:--|#)[^\n]*|\w+|[()]|[^\w\s()]",
+        re.DOTALL,
+    )
+
+    @classmethod
+    def _split_off_values_row(cls, statement: str) -> Optional[Tuple[str, str]]:
+        """Split an INSERT into the text up to its one VALUES row, and the row with its parentheses.
+
+        Return None unless the statement ends with exactly one parenthesised row after a VALUES keyword outside
+        parentheses, with nothing after it but whitespace and a semicolon.
+        """
+        depth = 0
+        after_values = False
+        row_start: Optional[int] = None
+        for token in cls._STATEMENT_TOKEN.finditer(statement):
+            text = token.group(0)
+            if text.startswith(("/*", "--", "#")):
+                continue
+            if row_start is None and depth == 0 and after_values and text == "(":
+                row_start = token.start()
+            depth += (text == "(") - (text == ")")
+            if row_start is not None and depth == 0:
+                rest = statement[token.end():]
+                return (statement[:row_start], statement[row_start:token.end()]) if not rest.strip("; \t\r\n") else None
+            after_values = depth == 0 and text.upper() == "VALUES"
+        return None
+
+    def _driver_cursor(self, cursor: "DBAPICursor") -> Any:
+        """Return the driver's own cursor behind ``cursor``, which is that cursor for PyMySQL."""
+        return cursor
+
+    def _execute_pages(self, cursor: "DBAPICursor", pages: List[str]) -> None:
+        """Run each multi-row INSERT of an executemany, and count the rows of all of them as its rowcount."""
+        stored = 0
+        for page in pages:
+            cursor.execute(page)
+            stored += cursor.rowcount
+        self._driver_cursor(cursor).rowcount = stored
+
+    def _values_pages(self, cursor: "DBAPICursor", statement: str, parameters: Any) -> Optional[List[str]]:
+        """Render the rows of an executemany of ``statement`` into the multi-row INSERTs that carry them.
+
+        Each row is rendered by the driver's own escaping, ``cursor.mogrify``, and a page holds as many rows as
+        StarRocks takes in one INSERT and the driver puts in one statement, ``max_stmt_length`` bytes. A page is
+        one load transaction: it is stored whole or not at all. Return None, for the driver to run the
+        executemany as before, when ``statement`` has no one VALUES row to repeat, its text before the row holds
+        a placeholder, or the driver's cursor can't render a row.
+        """
+        split = self._split_off_values_row(statement)
+        driver_cursor = self._driver_cursor(cursor)
+        render_row = getattr(driver_cursor, "mogrify", None)
+        if split is None or render_row is None:
+            return None
+        head, row = split
+        try:
+            head = head % ()
+        except (TypeError, ValueError, KeyError):
+            return None
+        max_length = getattr(driver_cursor, "max_stmt_length", self._DRIVER_MAX_STMT_LENGTH)
+        pages: List[str] = []
+        page: List[str] = []
+        page_length = 0
+        for parameter_set in parameters:
+            values = render_row(row, parameter_set)
+            length = self._utf8_length(values)
+            if page and (len(page) == self._VALUES_ROWS_PER_STATEMENT or page_length + 1 + length > max_length):
+                pages.append(head + ",".join(page))
+                page = []
+            page_length = (page_length + 1 if page else self._utf8_length(head)) + length
+            page.append(values)
+        if page:
+            pages.append(head + ",".join(page))
+        return pages
+
+    @staticmethod
+    def _utf8_length(text: str) -> int:
+        """Return the bytes ``text`` takes in UTF-8, the encoding of every StarRocks connection; ASCII is quick."""
+        return len(text) if text.isascii() else len(text.encode("utf-8", "surrogateescape"))
+
+    _GAP: Final[str] = r"(?:\s|/\*.*?\*/|(?:--|#)[^\n]*(?:\n|$))"
+    _IDENTIFIER: Final[str] = r"(`(?:[^`]|``)+`|\w+)"
+    _QUALIFIED_NAME: Final[str] = (
+        rf"{_IDENTIFIER}(?:{_GAP}*\.{_GAP}*{_IDENTIFIER})?(?:{_GAP}*\.{_GAP}*{_IDENTIFIER})?"
+    )
+    _INSERT_KEEPING_ROWS_TOGETHER: Final[re.Pattern[str]] = re.compile(
+        rf"INSERT\b{_GAP}*(?:OVERWRITE\b|INTO\b{_GAP}*{_QUALIFIED_NAME}{_GAP}*"
+        rf"(?:(?:TEMPORARY{_GAP}+)?PARTITION{_GAP}*\([^)]*\){_GAP}*)?WITH{_GAP}+LABEL\b)",
+        re.IGNORECASE | re.DOTALL,
+    )
+
+    def _keeps_rows_together(self, statement: str, context: Optional[ExecutionContext]) -> bool:
+        """Whether an executemany of ``statement`` is an ``INSERT OVERWRITE`` or ``INSERT ... WITH LABEL``.
+
+        An ``insert()`` says so in its dialect options, and text in its INSERT keywords.
+        """
+        if context is not None and context.isinsert:
+            options = context.compiled.statement.dialect_options[self.name]
+            return bool(options["overwrite"]) or options["label"] is not None
+        keyword = self._statement_keyword_token(statement)
+        return keyword is not None and bool(self._INSERT_KEEPING_ROWS_TOGETHER.match(statement, keyword.start()))
+
+    @classmethod
+    def _statement_keyword_token(cls, statement: str) -> Optional[re.Match[str]]:
+        """Return the token of the statement's first keyword, past leading comments.
+
+        For ``WITH``, it is the keyword of the statement the common table expressions belong to: the first
+        SELECT, INSERT, UPDATE or DELETE outside parentheses.
+        """
+        tokens = cls._STATEMENT_TOKEN.finditer(statement, cls._LEADING_COMMENTS.match(statement).end())
+        first = next(tokens, None)
+        if first is None or first.group(0).upper() != "WITH":
+            return first
+        depth = 0
+        for token in tokens:
+            text = token.group(0)
+            if text == "(":
+                depth += 1
+            elif text == ")":
+                depth -= 1
+            elif depth == 0 and text.upper() in cls._DML_KEYWORDS | {"SELECT"}:
+                return token
+        return first
+
+    def _refuse_rows_apart(self, pages: Optional[List[str]]) -> None:
+        """Refuse an ``INSERT OVERWRITE`` or ``INSERT ... WITH LABEL`` whose rows can't all go in one statement.
+
+        Each further overwrite would replace the rows the statement before it wrote, and each further statement
+        would reuse a label whose load has already committed.
+        """
+        needs_one = (
+            "INSERT OVERWRITE and INSERT ... WITH LABEL (starrocks_overwrite and starrocks_label) need all the rows "
+            "in one statement"
+        )
+        if pages is None:
+            raise exc.InvalidRequestError(
+                f"{needs_one}, but the driver would send this executemany once per row: it needs one VALUES row of "
+                "values to repeat, and no placeholder before it; pass the rows to insert().values([...]) instead"
+            )
+        if len(pages) > 1:
+            raise exc.InvalidRequestError(
+                f"{needs_one}, but these rows need {len(pages)}: one INSERT takes at most "
+                f"{self._VALUES_ROWS_PER_STATEMENT:,} rows, and the driver's max_stmt_length bytes; send fewer rows "
+                "at a time"
+            )
 
 
 # --- Alembic alter column compilers for StarRocks ---

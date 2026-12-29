@@ -100,6 +100,10 @@ class StarRocksDialect_asyncmy(StarRocksDialect):
     def do_terminate(self, dbapi_connection: DBAPIConnection) -> None:
         dbapi_connection.terminate()
 
+    def _driver_cursor(self, cursor: DBAPICursor) -> Any:
+        """Return asyncmy's own cursor, which SQLAlchemy's async cursor adapter holds."""
+        return getattr(cursor, "_cursor", cursor)
+
     def create_connect_args(self, url: URL) -> ConnectArgsType:  # type: ignore[override]  # noqa: E501
         return super().create_connect_args(
             url, _translate_args=dict(username="user", database="db")

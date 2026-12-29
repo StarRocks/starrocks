@@ -75,6 +75,11 @@ STATISTIC_AUTO_COLLECT_PROPERTY_MISSING = testing.skip_if(
     "enable_statistic_auto_collect is a table property from StarRocks 4.0.17 and 4.1.7",
 )
 FLAT_JSON_PROPERTIES_NEED_4_0 = testing.skip_if("starrocks<4.0", "flat_json.* are table properties from StarRocks 4.0")
+FLAT_JSON_NULL_AMONG_OBJECTS_READS_AS_EMPTY = testing.fails_if(
+    "starrocks>=4.0",
+    "Flat JSON, on by default from StarRocks 4.0, reads a JSON null stored with JSON objects back as {}: "
+    "StarRocks issue 81490",
+)
 DECIMAL256_NEEDS_4_0 = testing.skip_if("starrocks<4.0", "DECIMAL precision above 38 needs StarRocks 4.0")
 STRUCT_FIELD_NAMES_UNQUOTED = testing.skip_if(
     "starrocks<4.1.1",
