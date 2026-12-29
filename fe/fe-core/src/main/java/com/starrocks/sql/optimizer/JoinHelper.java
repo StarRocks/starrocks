@@ -140,7 +140,7 @@ public class JoinHelper {
     }
 
     public boolean onlyShuffle() {
-        return type.isRightJoin() || type.isFullOuterJoin() || HintNode.HINT_JOIN_SHUFFLE.equals(hint) ||
+        return type.isRightJoin() || type.isFullOuterJoin() || HintNode.isShuffleJoinHint(hint) ||
                 HintNode.HINT_JOIN_BUCKET.equals(hint) || HintNode.HINT_JOIN_SKEW.equals(hint);
     }
 

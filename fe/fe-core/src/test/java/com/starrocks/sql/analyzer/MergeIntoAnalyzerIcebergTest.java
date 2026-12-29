@@ -590,7 +590,8 @@ public class MergeIntoAnalyzerIcebergTest {
 
         JoinRelation joinRelation = analyzeAndGetSyntheticJoin(sql);
 
-        assertEquals(HintNode.HINT_JOIN_SHUFFLE, joinRelation.getJoinHint(),
+        // The commutative shuffle hint pins the shuffle but lets the optimizer pick the build side.
+        assertEquals(HintNode.HINT_JOIN_SHUFFLE_COMMUTATIVE, joinRelation.getJoinHint(),
                 "Unpartitioned Iceberg MERGE must not broadcast the target side");
     }
 
@@ -606,7 +607,7 @@ public class MergeIntoAnalyzerIcebergTest {
         // The duplicate-match check sits above this join and is correct only when the target
         // side is never broadcast/replicated. That holds for partitioned targets too, so the
         // shuffle hint is pinned unconditionally (not only for the unpartitioned case).
-        assertEquals(HintNode.HINT_JOIN_SHUFFLE, joinRelation.getJoinHint(),
+        assertEquals(HintNode.HINT_JOIN_SHUFFLE_COMMUTATIVE, joinRelation.getJoinHint(),
                 "Partitioned Iceberg MERGE must also keep the target side shuffle-distributed");
     }
 

@@ -1678,10 +1678,10 @@ public class QueryAnalyzer {
                         || join.getJoinOp() == JoinOperator.RIGHT_ANTI_JOIN) {
                     throw new SemanticException(join.getJoinOp().toString() + " does not support BROADCAST.");
                 }
-            } else if (HintNode.HINT_JOIN_SHUFFLE.equals(join.getJoinHint())) {
+            } else if (HintNode.isShuffleJoinHint(join.getJoinHint())) {
                 if (join.getJoinOp() == JoinOperator.CROSS_JOIN ||
                         (join.getJoinOp() == JoinOperator.INNER_JOIN && join.getOnPredicate() == null)) {
-                    throw new SemanticException("CROSS JOIN does not support SHUFFLE.");
+                    throw new SemanticException("CROSS JOIN does not support " + join.getJoinHint() + ".");
                 }
             } else if (HintNode.HINT_JOIN_BUCKET.equals(join.getJoinHint()) ||
                     HintNode.HINT_JOIN_COLOCATE.equals(join.getJoinHint())) {
