@@ -1661,6 +1661,85 @@ public class InsertPlanTest extends PlanTestBase {
                 "Unpartitioned hive should not produce HASH_PARTITIONED, got:\n" + actualRes);
     }
 
+    @Test
+    public void testInsertHiveAdaptiveHashSkewRebalanceToggleAndReusedAggGuard() throws Exception {
+        Column c1 = new Column("c1", IntegerType.INT);
+        Column c2 = new Column("c2", IntegerType.INT);
+        boolean prevSkew = connectContext.getSessionVariable().isEnableConnectorSinkSkewRebalance();
+        try {
+            // 1) Default false -> keeps HASH_PARTITIONED.
+            connectContext.getSessionVariable().setEnableConnectorSinkSkewRebalance(false);
+            String disabledPlan = getHiveInsertExecPlanWithGlobalShuffle(
+                    "hive_skew_disabled_cat", "hive_skew_tbl",
+                    Lists.newArrayList(c1, c2), Lists.newArrayList("c2"),
+                    "select v1, v2 from t0", ConnectorSinkShuffleMode.FORCE);
+            Assertions.assertTrue(disabledPlan.contains("HASH_PARTITIONED:"), disabledPlan);
+            Assertions.assertFalse(disabledPlan.contains("ADAPTIVE_HASH_PARTITIONED:"), disabledPlan);
+
+            // 2) Enabled on dedicated sink shuffle -> rewrites to ADAPTIVE_HASH_PARTITIONED.
+            connectContext.getSessionVariable().setEnableConnectorSinkSkewRebalance(true);
+            String enabledPlan = getHiveInsertExecPlanWithGlobalShuffle(
+                    "hive_skew_enabled_cat", "hive_skew_tbl",
+                    Lists.newArrayList(c1, c2), Lists.newArrayList("c2"),
+                    "select v1, v2 from t0", ConnectorSinkShuffleMode.FORCE);
+            Assertions.assertTrue(enabledPlan.contains("ADAPTIVE_HASH_PARTITIONED:"), enabledPlan);
+            Assertions.assertFalse(enabledPlan.contains("HASH_PARTITIONED: 6:"), enabledPlan);
+
+            // 3) Reused Exchange feeding an upstream 2-phase GROUP BY on the partition column in the sink fragment
+            //    MUST NOT be rewritten to ADAPTIVE_HASH_PARTITIONED.
+            boolean prevRunningUt = FeConstants.runningUnitTest;
+            FeConstants.runningUnitTest = true;
+            try {
+                String aggReusedPlan = getHiveInsertExecPlanWithGlobalShuffle(
+                        "hive_skew_agg_cat", "hive_skew_tbl",
+                        Lists.newArrayList(c1, c2), Lists.newArrayList("c2"),
+                        "select cast(count(t1d) as int), t1c from test_all_type group by t1c",
+                        ConnectorSinkShuffleMode.FORCE);
+                Assertions.assertTrue(aggReusedPlan.contains("AGGREGATE (merge finalize)"),
+                        "Expected 2-phase aggregation reusing sink exchange, got:\n" + aggReusedPlan);
+                Assertions.assertTrue(aggReusedPlan.contains("HASH_PARTITIONED:"),
+                        "Expected HASH_PARTITIONED for agg-reused exchange, got:\n" + aggReusedPlan);
+                Assertions.assertFalse(aggReusedPlan.contains("ADAPTIVE_HASH_PARTITIONED:"),
+                        "Exchange reused by AggregationNode must stay HASH_PARTITIONED, got:\n" + aggReusedPlan);
+            } finally {
+                FeConstants.runningUnitTest = prevRunningUt;
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableConnectorSinkSkewRebalance(prevSkew);
+        }
+    }
+
+    @Test
+    public void testInsertIcebergAdaptiveHashSkewRebalanceIdentityAndTransform() throws Exception {
+        boolean prevSkew = connectContext.getSessionVariable().isEnableConnectorSinkSkewRebalance();
+        try {
+            connectContext.getSessionVariable().setEnableConnectorSinkSkewRebalance(true);
+
+            // 1) Identity partition -> ADAPTIVE_HASH_PARTITIONED on partition column.
+            Schema idSchema = new Schema(
+                    Types.NestedField.required(1, "k1", Types.IntegerType.get()),
+                    Types.NestedField.required(2, "k2", Types.IntegerType.get()));
+            PartitionSpec idSpec = PartitionSpec.builderFor(idSchema).identity("k1").build();
+            Column k1 = new Column("k1", IntegerType.INT);
+            Column k2 = new Column("k2", IntegerType.INT);
+            String identityPlan = getIcebergInsertExecPlanWithGlobalShuffle(
+                    "iceberg_skew_id_cat", "iceberg_skew_id_tbl", 12345611, idSchema, idSpec,
+                    Lists.newArrayList(k1, k2), Lists.newArrayList(k1), Arrays.asList(0),
+                    "select v1, v2 from t0");
+            Assertions.assertTrue(identityPlan.contains("ADAPTIVE_HASH_PARTITIONED:"), identityPlan);
+
+            // 2) Bucket transform partition (with ProjectNode wrapping ExchangeNode) -> ADAPTIVE_HASH_PARTITIONED.
+            PartitionSpec bucketSpec = PartitionSpec.builderFor(idSchema).bucket("k1", 10).build();
+            String transformPlan = getIcebergInsertExecPlanWithGlobalShuffle(
+                    "iceberg_skew_bucket_cat", "iceberg_skew_bucket_tbl", 12345612, idSchema, bucketSpec,
+                    Lists.newArrayList(k1, k2), Lists.newArrayList(k1), Arrays.asList(0),
+                    "select v1, v2 from t0");
+            Assertions.assertTrue(transformPlan.contains("ADAPTIVE_HASH_PARTITIONED:"), transformPlan);
+        } finally {
+            connectContext.getSessionVariable().setEnableConnectorSinkSkewRebalance(prevSkew);
+        }
+    }
+
     private String getHiveInsertExecPlanWithGlobalShuffle(String catalogName, String tableName,
                                                           List<Column> fullSchema,
                                                           List<String> partitionColumnNames,

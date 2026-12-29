@@ -725,6 +725,20 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: true
 * **Introduced in**: v2.5
 
+### enable_connector_sink_skew_rebalance
+
+* **Description**: Whether to enable adaptive skewed-partition rebalancing (`ADAPTIVE_HASH_PARTITIONED`) on dedicated global hash exchanges feeding partitioned Hive or Iceberg table sinks. When enabled, small partitions stay consolidated on a single backend while hot partitions dynamically spread across additional backends. Exchanges reused by upstream stateful operators (such as aggregation or window functions) remain `HASH_PARTITIONED`.
+* **Default**: false
+* **Data type**: Boolean
+* **Introduced in**: -
+
+### enable_connector_sink_skew_rebalance_backpressure
+
+* **Description**: Whether to gate adaptive skewed-partition rebalancing on per-destination `SinkBuffer` congestion and trigger early rebalance checks under sustained congestion (`connector_sink_skew_rebalance_backpressure_ms`). When disabled, rebalancing falls back to purely byte-driven triggering (`connector_sink_skew_rebalance_min_data_processed`). Takes effect only when `enable_connector_sink_skew_rebalance` is enabled.
+* **Default**: true
+* **Data type**: Boolean
+* **Introduced in**: -
+
 ### enable_cost_based_multi_stage_agg
 
 * **Description**: Controls whether the new planner uses cost-based decisions to generate and compare multi-stage aggregation plans for queries with DISTINCT aggregates. When enabled, the optimizer may produce alternative 3-stage and 4-stage aggregation candidates and rely on cost estimates to pick the better plan. It also enables post-processing in `PruneAggregateNodeRule` to merge or prune split aggregate nodes when beneficial (that is, reducing unnecessary serialization or deserialization). Note that the effective check in code is gated by `new_planner_agg_stage` — the helper `isEnableCostBasedMultiStageAgg()` returns true only when `new_planner_agg_stage` is set to `AUTO` and this parameter is set to `true`; if `new_planner_agg_stage` is non-`AUTO`, this parameter will not enable cost-based multi-stage behavior. Disabling this flag forces the planner to prefer the simpler 3-stage transformation for distinct aggregations and skips cost-driven candidate generation and certain aggregate-node merges.

@@ -122,6 +122,15 @@ public:
 
     void update_memory_limit(size_t mem_limit);
 
+    // Returns how long (in nanoseconds) the given destination's send queue has been continuously congested
+    // (queued requests waiting behind saturated in-flight RPCs), or 0 if not currently congested.
+    int64_t dest_queue_congested_duration_ns(int64_t dest_instance_id_lo, int64_t now_ns) const;
+    int64_t dest_queue_congested_duration_ns(int64_t dest_instance_id_lo) const;
+
+    // Returns true if any destination's send queue has been continuously congested for at least `threshold_ns`.
+    bool has_congested_dest_queue(int64_t threshold_ns, int64_t now_ns) const;
+    bool has_congested_dest_queue(int64_t threshold_ns) const;
+
     std::string to_string() const;
 
 private:
@@ -209,6 +218,9 @@ private:
 
         std::atomic_size_t num_finished_rpcs;
         std::atomic_size_t num_in_flight_rpcs;
+        // Monotonic timestamp (ns) when `buffer` first became non-empty under backpressure
+        // (`num_finished_rpcs > 0` and queued requests remain after attempting dispatch); 0 when drained.
+        std::atomic<int64_t> congested_since_ns{0};
         TimeTrace network_time;
 
         Mutex mutex;
