@@ -21,16 +21,16 @@ This function works according to the following rules:
 ## Syntax
 
 ```Plain
-BIGINT window_funnel(BIGINT window, DATE|DATETIME time, INT mode, array[cond1, cond2, ..., condN])
+BIGINT window_funnel(BIGINT window, DATE|DATETIME|INT|BIGINT time, INT mode, array[cond1, cond2, ..., condN])
 ```
 
 ## Parameters
 
-- `window`: The length of the sliding window. The supported data type is BIGINT. The unit depends on the `time` parameter. If the data type of `time` is DATE, the unit is days. If the data type of `time` is DATETIME, the unit is seconds.
+- `window`: The length of the sliding window. The supported data type is BIGINT. The unit depends on the `time` parameter. If the data type of `time` is DATE, the unit is days. If the data type of `time` is DATETIME, the unit is seconds. If the data type of `time` is INT or BIGINT, the unit is the same as the values in `time`.
 
-- `time`: The column containing timestamps. DATE and DATETIME types are supported.
+- `time`: The column containing timestamps. DATE, DATETIME, INT, and BIGINT types are supported.
 
-- `mode`: The mode in which the event chain is filtered. The supported data type is INT. Value range: 0, 1, 2.
+- `mode`: The mode in which the event chain is filtered. The supported data type is INT. Value range: 0 to 7. `1`, `2`, and `4` are bit flags that can be added together to combine modes. For example, `3` combines `DEDUPLICATION` and `FIXED`, and `5` combines `DEDUPLICATION` and `INCREASE`.
   - `0` is the default value, which indicates common funnel calculation.
   - `1` indicates the `DEDUPLICATION` mode, that is, the filtered event chain cannot have repeated events. Suppose the `array` parameter is `[event_type = 'A', event_type = 'B', event_type = 'C', event_type = 'D']` and the original event chain is "A-B-C-B-D". Event B is repeated and the filtered event chain is "A-B-C".
   - `2` indicates the `FIXED` mode, that is, the filtered event chain cannot have events that disrupt the specified sequence. Suppose the previous `array` parameter is used and the original event chain is "A-B-D-C". Event D interrupts the sequence and the filtered event chain is "A-B".

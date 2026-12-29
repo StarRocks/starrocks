@@ -82,6 +82,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 public class CompactionSchedulerTest {
     // Config.enable_metric_calculator is JVM-global; MetricRepo.init() schedules a fixed-rate timer
@@ -1533,6 +1534,116 @@ public class CompactionSchedulerTest {
 
         Assertions.assertEquals(3L, (long) MetricRepo.GAUGE_LAKE_COMPACTION_RUNNING.getValueLeader());
         Assertions.assertEquals(6L, (long) MetricRepo.GAUGE_LAKE_COMPACTION_RUNNING_TASKS.getValueLeader());
+    }
+
+    /** A job that keeps running until {@code finished[0]} is set, and then is committed and visible. */
+    private static CompactionJob newRunningJob(long txnId, boolean[] finished) {
+        PhysicalPartition partition = new PhysicalPartition(3, 3, new MaterializedIndex());
+        return new CompactionJob(new Database(), new LakeTable(), partition, txnId, false,
+                WarehouseManager.DEFAULT_RESOURCE, "wh", null) {
+            @Override
+            public CompactionTask.TaskResult getResult() {
+                return CompactionTask.TaskResult.NOT_FINISHED;
+            }
+
+            @Override
+            public boolean transactionHasCommitted() {
+                return finished[0];
+            }
+
+            @Override
+            public boolean waitTransactionVisible(long timeout, TimeUnit unit) {
+                return finished[0];
+            }
+        };
+    }
+
+    private static void mockLeaderWithWarehouse() {
+        MockedWarehouseManager mockedWarehouseManager = new MockedWarehouseManager();
+        mockedWarehouseManager.initDefaultWarehouse();
+        mockedWarehouseManager.setComputeNodesAssignedToTablet(
+                Sets.newHashSet(new ComputeNode(10001L, "192.168.0.2", 9050)));
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return mockedWarehouseManager;
+            }
+            @Mock
+            public boolean isLeader() {
+                return true;
+            }
+            @Mock
+            public boolean isReady() {
+                return true;
+            }
+        };
+    }
+
+    /** A request made while another compaction of the partition runs is served once, after that compaction finishes. */
+    @Test
+    public void testRequestDuringRunningCompactionIsServedAfterIt() {
+        mockLeaderWithWarehouse();
+        PartitionIdentifier partition = new PartitionIdentifier(1, 2, 3);
+        for (PartitionStatistics.CompactionPriority request : List.of(
+                PartitionStatistics.CompactionPriority.UNSHARE, PartitionStatistics.CompactionPriority.MANUAL_COMPACT)) {
+            CompactionMgr compactionManager = new CompactionMgr();
+            compactionManager.handleLoadingFinished(partition, 1, System.currentTimeMillis(), new Quantiles(0, 0, 0));
+            List<PartitionStatistics.CompactionPriority> started = new ArrayList<>();
+            CompactionScheduler scheduler = new CompactionScheduler(compactionManager, null, globalTransactionMgr,
+                    globalStateMgr, "") {
+                @Override
+                protected CompactionJob startCompaction(PartitionStatisticsSnapshot snapshot, CompactionWarehouseInfo info) {
+                    started.add(snapshot.getPriority());
+                    return newRunningJob(104, new boolean[] {false});
+                }
+            };
+            boolean[] ordinaryFinished = {false};
+            CompactionJob ordinaryJob = newRunningJob(103, ordinaryFinished);
+            scheduler.getRunningCompactions().put(partition, ordinaryJob);
+
+            if (request == PartitionStatistics.CompactionPriority.UNSHARE) {
+                compactionManager.triggerUnshareCompaction(partition);
+            } else {
+                compactionManager.triggerManualCompaction(partition);
+            }
+            scheduler.runOneCycle();
+            Assertions.assertSame(ordinaryJob, scheduler.getRunningCompactions().get(partition));
+            Assertions.assertEquals(request, compactionManager.getStatistics(partition).getPriority());
+
+            ordinaryFinished[0] = true;
+            scheduler.runOneCycle();
+            compactionManager.enableCompactionAfter(partition, 0);
+            scheduler.runOneCycle();
+            Assertions.assertEquals(List.of(request), started);
+            Assertions.assertNotSame(ordinaryJob, scheduler.getRunningCompactions().get(partition));
+
+            // The job took the request, so nothing is left to start when the job is gone.
+            Assertions.assertEquals(PartitionStatistics.CompactionPriority.DEFAULT,
+                    compactionManager.getStatistics(partition).getPriority());
+        }
+    }
+
+    /** A job only takes the request that it serves, not another one made while it started. */
+    @Test
+    public void testRequestDuringStartOfCompactionIsKept() {
+        mockLeaderWithWarehouse();
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1, 2, 3);
+        compactionManager.handleLoadingFinished(partition, 1, System.currentTimeMillis(), new Quantiles(100, 100, 100));
+        compactionManager.triggerManualCompaction(partition);
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, null, globalTransactionMgr,
+                globalStateMgr, "") {
+            @Override
+            protected CompactionJob startCompaction(PartitionStatisticsSnapshot snapshot, CompactionWarehouseInfo info) {
+                compactionManager.triggerUnshareCompaction(partition);
+                return newRunningJob(105, new boolean[] {false});
+            }
+        };
+
+        scheduler.runOneCycle();
+        Assertions.assertTrue(scheduler.getRunningCompactions().containsKey(partition));
+        Assertions.assertEquals(PartitionStatistics.CompactionPriority.UNSHARE,
+                compactionManager.getStatistics(partition).getPriority());
     }
 
     @Test

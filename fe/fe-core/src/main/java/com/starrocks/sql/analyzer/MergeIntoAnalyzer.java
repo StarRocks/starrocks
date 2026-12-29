@@ -268,7 +268,9 @@ public class MergeIntoAnalyzer {
         // duplicate-match check is a local check above this join, which is correct only
         // when the TARGET side is never broadcast/replicated (each target row owned by
         // exactly one instance). The planner re-validates the physical join shape.
-        joinRelation.setJoinHint(HintNode.HINT_JOIN_SHUFFLE);
+        // Only the distribution is pinned, not the build side: the optimizer may swap the
+        // join to target RIGHT JOIN source, so a small source can be the build side.
+        joinRelation.setJoinHint(HintNode.HINT_JOIN_SHUFFLE_COMMUTATIVE);
 
         // Create SELECT ... FROM (join)
         SelectRelation selectRelation = new SelectRelation(

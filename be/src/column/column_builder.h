@@ -34,6 +34,7 @@ public:
 
     ColumnBuilder(int32_t chunk_size) {
         static_assert(!lt_is_decimal<Type>, "Not support Decimal32/64/128 types");
+        static_assert(!lt_is_geo<Type>, "GEO columns need a descriptor: use ColumnBuilder(chunk_size, descriptor)");
         _has_null = false;
         _column = RunTimeColumnType<Type>::create();
         _null_column = NullColumn::create();
@@ -41,6 +42,7 @@ public:
     }
 
     ColumnBuilder(int32_t chunk_size, int precision, int scale) {
+        static_assert(!lt_is_geo<Type>, "GEO columns need a descriptor: use ColumnBuilder(chunk_size, descriptor)");
         _has_null = false;
         _column = RunTimeColumnType<Type>::create();
         _null_column = NullColumn::create();
@@ -53,6 +55,16 @@ public:
             raw_column->set_precision(precision);
             raw_column->set_scale(scale);
         }
+    }
+
+    // A GeoColumn carries the column's GEO type (logical type, edges, CRS, SRID), which a default-constructed
+    // one lacks, so GEO builders take it explicitly. Values are appended as WKB slices.
+    ColumnBuilder(int32_t chunk_size, GeoColumnDescriptor descriptor) {
+        static_assert(lt_is_geo<Type>, "Only GEO columns take a GeoColumnDescriptor");
+        _has_null = false;
+        _column = DataColumn::create(std::move(descriptor));
+        _null_column = NullColumn::create();
+        reserve(chunk_size);
     }
 
     ColumnBuilder(DataColumnMutablePtr&& column, NullColumnMutablePtr&& null_column, bool has_null)

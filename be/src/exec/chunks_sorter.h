@@ -132,16 +132,17 @@ struct SortRuntimeFilterBuilder {
     template <LogicalType ltype>
     RuntimeFilter* operator()(ObjectPool* pool, const ColumnPtr& column, int rid, bool asc, bool null_first,
                               bool is_close_interval) {
+        constexpr auto comparison_mode = MinMaxRuntimeFilter<ltype>::ComparisonMode::SORTER;
         bool need_null = false;
         if (null_first) {
             need_null = true;
             if (column->is_null(rid)) {
                 if (is_close_interval) {
                     // Null first and all values is null, only need to read null value later.
-                    return MinMaxRuntimeFilter<ltype>::create_with_only_null_range(pool);
+                    return MinMaxRuntimeFilter<ltype>::create_with_only_null_range(pool, comparison_mode);
                 } else {
                     // Null first and all values is null, no need to read any value.
-                    return MinMaxRuntimeFilter<ltype>::create_with_empty_range_without_null(pool);
+                    return MinMaxRuntimeFilter<ltype>::create_with_empty_range_without_null(pool, comparison_mode);
                 }
             }
         } else {
@@ -151,7 +152,7 @@ struct SortRuntimeFilterBuilder {
                     return nullptr;
                 } else {
                     // Null last and all values is null, need to read all values without null.
-                    return MinMaxRuntimeFilter<ltype>::create_with_full_range_without_null(pool);
+                    return MinMaxRuntimeFilter<ltype>::create_with_full_range_without_null(pool, comparison_mode);
                 }
             }
         }
@@ -161,10 +162,10 @@ struct SortRuntimeFilterBuilder {
         auto data = GetContainer<ltype>::get_data(runtime_data_column)[rid];
         if (asc) {
             return MinMaxRuntimeFilter<ltype>::template create_with_range<false>(pool, data, is_close_interval,
-                                                                                 need_null);
+                                                                                 need_null, comparison_mode);
         } else {
             return MinMaxRuntimeFilter<ltype>::template create_with_range<true>(pool, data, is_close_interval,
-                                                                                need_null);
+                                                                                need_null, comparison_mode);
         }
     }
 };
