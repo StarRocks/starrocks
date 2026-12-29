@@ -279,12 +279,20 @@ under the License.
                 <version>2.4</version>
             </dependency>
 
+            <!-- https://mvnrepository.com/artifact/org.apache.commons/commons-configuration2 -->
+            <!-- 2.15.1 fixes CVE-2026-45205 (uncontrolled recursion parsing cyclic YAML) -->
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-configuration2</artifactId>
+                <version>2.15.1</version>
+            </dependency>
+
             <!-- https://mvnrepository.com/artifact/org.apache.commons/commons-lang3 -->
-            <!-- 3.18.0 fixes CVE-2025-48924 (ClassUtils.getClass StackOverflow) -->
+            <!-- 3.18.0+ fixes CVE-2025-48924; 3.20.0 matches commons-configuration2 2.15.1 -->
             <dependency>
                 <groupId>org.apache.commons</groupId>
                 <artifactId>commons-lang3</artifactId>
-                <version>3.18.0</version>
+                <version>3.20.0</version>
             </dependency>
 
             <!-- https://mvnrepository.com/artifact/org.apache.commons/commons-pool2 -->
@@ -292,6 +300,14 @@ under the License.
                 <groupId>org.apache.commons</groupId>
                 <artifactId>commons-pool2</artifactId>
                 <version>2.3</version>
+            </dependency>
+
+            <!-- https://mvnrepository.com/artifact/org.apache.commons/commons-text -->
+            <!-- commons-configuration2 2.15.1 requires commons-text >= 1.12.0 for StringLookup.apply -->
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-text</artifactId>
+                <version>1.15.0</version>
             </dependency>
 
             <!-- https://mvnrepository.com/artifact/org.apache.kudu/kudu-client -->
@@ -491,16 +507,6 @@ under the License.
                 </exclusions>
             </dependency>
 
-            <!--Only used to compile protobuf-->
-            <!--jar-with-dependencies contains CVE problems, so set scope with provided to download it.-->
-            <dependency>
-                <groupId>com.starrocks</groupId>
-                <artifactId>jprotobuf-starrocks</artifactId>
-                <version>${jprotobuf-starrocks.version}</version>
-                <classifier>jar-with-dependencies</classifier>
-                <scope>provided</scope>
-            </dependency>
-
             <!-- https://mvnrepository.com/artifact/com.baidu/jprotobuf-rpc-common -->
             <dependency>
                 <groupId>com.baidu</groupId>
@@ -533,7 +539,7 @@ under the License.
             <dependency>
                 <groupId>commons-io</groupId>
                 <artifactId>commons-io</artifactId>
-                <version>2.16.1</version>
+                <version>2.22.0</version>
             </dependency>
 
             <!-- https://mvnrepository.com/artifact/com.starrocks/jprotobuf-rpc-core -->
@@ -1916,6 +1922,12 @@ under the License.
                                         <exclude>com.squareup.okio:okio-jvm:[,3.4.0)</exclude>
                                         <!-- commons-lang3 below 3.18.0 is affected by CVE-2025-48924 -->
                                         <exclude>org.apache.commons:commons-lang3:[,3.18.0)</exclude>
+                                        <!-- commons-configuration2 below 2.15.0 is affected by CVE-2026-45205 -->
+                                        <exclude>org.apache.commons:commons-configuration2:[,2.15.0)</exclude>
+                                        <!-- commons-configuration2 2.15.1 requires commons-text >= 1.12.0 for StringLookup.apply -->
+                                        <exclude>org.apache.commons:commons-text:[,1.12.0)</exclude>
+                                        <!-- commons-configuration2 2.15.1 requires modern commons-io -->
+                                        <exclude>commons-io:commons-io:[,2.18.0)</exclude>
                                         <!-- zstd-jni below 1.6.0-1 is affected by CVE-2026-124851 -->
                                         <exclude>com.github.luben:zstd-jni:[,1.6.0-1)</exclude>
                                         <!-- JSP engine, unused by FE; 9.0.93 carries CVE-2025-55754/CVE-2025-52434 -->

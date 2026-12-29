@@ -46,7 +46,7 @@
         <io.netty.version>4.1.137.Final</io.netty.version>
         <protobuf-java.version>3.25.5</protobuf-java.version>
         <nimbusds.version>9.37.2</nimbusds.version>
-        <commons-io.version>2.14.0</commons-io.version>
+        <commons-io.version>2.22.0</commons-io.version>
         <gcs.connector.version>3.0.13</gcs.connector.version>
         <slf4j.version>1.7.36</slf4j.version>
         <arrow.version>18.0.0</arrow.version>
@@ -583,12 +583,25 @@
                 <artifactId>jackson-core</artifactId>
                 <version>${jackson.version}</version>
             </dependency>
-            <!-- 3.18.0 fixes CVE-2025-48924; udf-extensions bundles this into its
-                 jar-with-dependencies shipped under be/lib/jni-packages -->
+            <!-- 2.15.1 fixes CVE-2026-45205 (uncontrolled recursion parsing cyclic YAML) -->
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-configuration2</artifactId>
+                <version>2.15.1</version>
+            </dependency>
+            <!-- 3.18.0+ fixes CVE-2025-48924; 3.20.0 matches commons-configuration2 2.15.1;
+                 udf-extensions bundles this into its jar-with-dependencies shipped under
+                 be/lib/jni-packages -->
             <dependency>
                 <groupId>org.apache.commons</groupId>
                 <artifactId>commons-lang3</artifactId>
-                <version>3.18.0</version>
+                <version>3.20.0</version>
+            </dependency>
+            <!-- commons-configuration2 2.15.1 requires commons-text >= 1.12.0 for StringLookup.apply -->
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-text</artifactId>
+                <version>1.15.0</version>
             </dependency>
             <!-- hadoop-yarn-common drags in 2.12.7 copies of these; keep them
                  aligned with the managed jackson version -->
@@ -837,6 +850,12 @@
                                         <exclude>com.fasterxml.jackson.jaxrs:*:[,2.15.0)</exclude>
                                         <!-- commons-lang3 below 3.18.0 is affected by CVE-2025-48924 -->
                                         <exclude>org.apache.commons:commons-lang3:[,3.18.0)</exclude>
+                                        <!-- commons-configuration2 below 2.15.0 is affected by CVE-2026-45205 -->
+                                        <exclude>org.apache.commons:commons-configuration2:[,2.15.0)</exclude>
+                                        <!-- commons-configuration2 2.15.1 requires commons-text >= 1.12.0 for StringLookup.apply -->
+                                        <exclude>org.apache.commons:commons-text:[,1.12.0)</exclude>
+                                        <!-- commons-configuration2 2.15.1 requires modern commons-io -->
+                                        <exclude>commons-io:commons-io:[,2.18.0)</exclude>
                                         <!-- zstd-jni below 1.6.0-1 is affected by CVE-2026-124851 -->
                                         <exclude>com.github.luben:zstd-jni:[,1.6.0-1)</exclude>
                                         <!-- ships jquery 1.4.2 (CVE-2011-4969 etc.); only avro-mapred's

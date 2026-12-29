@@ -297,12 +297,6 @@ under the License.
             <artifactId>velocity-engine-core</artifactId>
         </dependency>
 
-        <dependency>
-            <groupId>com.starrocks</groupId>
-            <artifactId>jprotobuf-starrocks</artifactId>
-            <classifier>jar-with-dependencies</classifier>
-        </dependency>
-
         <!-- https://mvnrepository.com/artifact/com.baidu/jprotobuf-precompile-plugin -->
         <dependency>
             <groupId>com.baidu</groupId>
@@ -1300,6 +1294,24 @@ under the License.
             <plugin>
                 <artifactId>maven-antrun-plugin</artifactId>
                 <version>1.8</version>
+                <dependencies>
+                    <!-- Only used as a CLI tool to generate Java sources from .proto files.
+                         Declared as a plugin dependency (matching Gradle's protoGenClasspath)
+                         so Maven downloads it without placing its unshaded bundled classes
+                         (e.g. commons-io 2.7) onto fe-core's compile/test classpath. -->
+                    <dependency>
+                        <groupId>com.starrocks</groupId>
+                        <artifactId>jprotobuf-starrocks</artifactId>
+                        <version>${jprotobuf-starrocks.version}</version>
+                        <classifier>jar-with-dependencies</classifier>
+                        <exclusions>
+                            <exclusion>
+                                <groupId>*</groupId>
+                                <artifactId>*</artifactId>
+                            </exclusion>
+                        </exclusions>
+                    </dependency>
+                </dependencies>
                 <executions>
                     <execution>
                         <id>generate-sources</id>
