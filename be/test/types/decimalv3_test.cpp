@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <iostream>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -182,6 +183,29 @@ TEST_F(TestDecimalV3, testFloatDecimal128Cast) {
     };
     test_float_decimal_cast<float, int128_t>(cases);
     test_float_decimal_cast<double, int128_t>(cases);
+}
+
+template <typename F, typename D>
+void test_non_finite_float_decimal_cast() {
+    for (int scale : {0, 2, 9}) {
+        for (F value : {std::numeric_limits<F>::quiet_NaN(), -std::numeric_limits<F>::quiet_NaN(),
+                        std::numeric_limits<F>::infinity(), -std::numeric_limits<F>::infinity()}) {
+            D dec_value;
+            bool overflow = DecimalV3Cast::from_float<F, D>(value, get_scale_factor<D>(scale), &dec_value);
+            EXPECT_TRUE(overflow) << "value=" << value << ", scale=" << scale << ", sizeof(D)=" << sizeof(D);
+        }
+    }
+}
+
+TEST_F(TestDecimalV3, testNonFiniteFloatDecimalCast) {
+    test_non_finite_float_decimal_cast<float, int32_t>();
+    test_non_finite_float_decimal_cast<double, int32_t>();
+    test_non_finite_float_decimal_cast<float, int64_t>();
+    test_non_finite_float_decimal_cast<double, int64_t>();
+    test_non_finite_float_decimal_cast<float, int128_t>();
+    test_non_finite_float_decimal_cast<double, int128_t>();
+    test_non_finite_float_decimal_cast<float, int256_t>();
+    test_non_finite_float_decimal_cast<double, int256_t>();
 }
 
 using IntegerDecimalCastCases = std::vector<std::tuple<int64_t, int, int, bool, int64_t>>;
