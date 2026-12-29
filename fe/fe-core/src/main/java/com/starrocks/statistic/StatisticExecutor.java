@@ -964,7 +964,9 @@ public class StatisticExecutor {
                     return;
                 }
 
-                commitExternalColumnStatsMeta(db, table, statsJob.getCatalogName(), jobColumns,
+                // All of the job's columns, not jobColumns: this replaces the table's recorded column list, and after a
+                // sample batch jobColumns is only the direct-value ones.
+                commitExternalColumnStatsMeta(db, table, statsJob.getCatalogName(), statsJob.getColumnNames(),
                         columnsToCommit, commitAnalyzeType, updateTimeOf(statsJob, analyzeStatus),
                         statsJob.getProperties(), sampledPartitions, fullCoveragePartitions, allPartitionSize,
                         collectedPartitionsByColumn, requestedPartitionCountByColumn, partialFullCommit,
