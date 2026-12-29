@@ -61,6 +61,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -77,6 +78,52 @@ public class VariableMgrTest {
     @AfterEach
     public void tearDown() {
         UtFrameUtils.tearDownForPersisTest();
+    }
+
+    @Test
+    public void testThriftPlanProtocolSettings() throws Exception {
+        String name = SessionVariable.THRIFT_PLAN_PROTOCOL;
+        for (SetType scope : List.of(SetType.SESSION, SetType.GLOBAL)) {
+            VariableMgr variableMgr = new VariableMgr();
+            SessionVariable session = variableMgr.newSessionVariable();
+            for (String value : List.of("compact", "json", "binary", "JSON", "Compact", "BINARY")) {
+                String expected = value.toLowerCase();
+                SystemVariable variable = new SystemVariable(scope, name, new StringLiteral(value));
+                SetStmtAnalyzer.analyze(new SetStmt(List.of(variable)), null);
+                variableMgr.setSystemVariable(session, variable, false);
+                Assertions.assertEquals(expected, session.getThriftPlanProtocol());
+                Assertions.assertEquals(scope == SetType.GLOBAL ? expected : "binary",
+                        variableMgr.newSessionVariable().getThriftPlanProtocol());
+                Assertions.assertTrue(variableMgr.dump(SetType.SESSION, session, null).stream()
+                        .anyMatch(row -> row.get(0).equals(name) && row.get(1).equals(expected)));
+            }
+
+            // SET_VAR hints and properties do not go through SetStmtAnalyzer
+            variableMgr.applySessionVariable(Map.of(name, "JSON"), session);
+            Assertions.assertEquals("json", session.getThriftPlanProtocol());
+            for (String value : List.of("simple_json", "SIMPLE_JSON", "unknown", "")) {
+                SystemVariable variable = new SystemVariable(scope, name, new StringLiteral(value));
+                assertThrows(SemanticException.class,
+                        () -> SetStmtAnalyzer.analyze(new SetStmt(List.of(variable)), null));
+                assertThrows(DdlException.class,
+                        () -> variableMgr.applySessionVariable(Map.of(name, value), session));
+                Assertions.assertEquals("json", session.getThriftPlanProtocol());
+            }
+        }
+    }
+
+    @Test
+    public void testReplayThriftPlanProtocol() throws Exception {
+        VariableMgr mgr = new VariableMgr();
+        GlobalVarPersistInfo info = new GlobalVarPersistInfo();
+        info.setPersistJsonString("{\"thrift_plan_protocol\":\"JSON\"}");
+        mgr.replayGlobalVariableV2(info);
+        Assertions.assertEquals("json", mgr.newSessionVariable().getThriftPlanProtocol());
+
+        info.setPersistJsonString("{\"thrift_plan_protocol\":\"simple_json\",\"query_timeout\":100}");
+        mgr.replayGlobalVariableV2(info);
+        Assertions.assertEquals("json", mgr.newSessionVariable().getThriftPlanProtocol());
+        Assertions.assertEquals(100, mgr.newSessionVariable().getQueryTimeoutS());
     }
 
     @Test
