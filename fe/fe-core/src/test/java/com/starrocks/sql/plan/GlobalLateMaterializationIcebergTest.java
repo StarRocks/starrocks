@@ -16,11 +16,8 @@ package com.starrocks.sql.plan;
 
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.FeConstants;
-<<<<<<< HEAD
-import com.starrocks.connector.iceberg.MockIcebergMetadata;
-=======
 import com.starrocks.connector.iceberg.IcebergDeleteSchema;
->>>>>>> 767724eb1ec... [BugFix][RB-2513] Fix late materialization on Iceberg v3 tables with equality deletes (#75302)
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -32,14 +29,10 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-<<<<<<< HEAD
-public class GlobalLateMaterializationIcebergTest extends PlanTestBase {
-=======
 import java.util.List;
 import java.util.Set;
 
-public class GlobalLateMaterializationIcebergTest extends ConnectorPlanTestBase {
->>>>>>> 767724eb1ec... [BugFix][RB-2513] Fix late materialization on Iceberg v3 tables with equality deletes (#75302)
+public class GlobalLateMaterializationIcebergTest extends PlanTestBase {
 
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -492,16 +485,16 @@ public class GlobalLateMaterializationIcebergTest extends ConnectorPlanTestBase 
                   16:FETCH
                   |  lookup node: 15
                   |  table: t0_with_delete_file
-                  |    <slot 9> => data
-                  |    <slot 10> => date
+                  |    <slot 7> => data
+                  |    <slot 8> => date
                   |  limit: 10\
                 """);
         assertContains(plan, """
                   12:Project
-                  |  <slot 8> : 8: id
-                  |  <slot 33> : 31: _row_source_id
-                  |  <slot 34> : 32: _scan_range_id
-                  |  <slot 35> : 30: _row_id
+                  |  <slot 6> : 6: id
+                  |  <slot 27> : 25: _row_source_id
+                  |  <slot 28> : 26: _scan_range_id
+                  |  <slot 29> : 24: _row_id
                   | \s
                   11:HASH JOIN
                   |  join op: LEFT ANTI JOIN (BROADCAST)\
@@ -510,8 +503,8 @@ public class GlobalLateMaterializationIcebergTest extends ConnectorPlanTestBase 
                   5:FETCH
                   |  lookup node: 04
                   |  table: t0
-                  |    <slot 19> => data
-                  |    <slot 20> => date
+                  |    <slot 15> => data
+                  |    <slot 16> => date
                   |  limit: 10\
                 """);
     }
