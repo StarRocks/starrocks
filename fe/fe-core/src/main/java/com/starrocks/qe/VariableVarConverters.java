@@ -39,6 +39,11 @@ public class VariableVarConverters {
         CONVERTERS.put(SessionVariable.PARTIAL_UPDATE_MODE, partialUpdateModeConverter);
         CONVERTERS.put(SessionVariable.INSERT_MAX_FILTER_RATIO, new InsertMaxFilterRatioConverter());
         CONVERTERS.put(SessionVariable.CUSTOM_SESSION_NAME, new CustomSessionNameConverter());
+<<<<<<< HEAD
+=======
+        CONVERTERS.put(SessionVariable.PAIMON_READER_MODE, new PaimonReaderModeConverter());
+        CONVERTERS.put(SessionVariable.THRIFT_PLAN_PROTOCOL, new ThriftPlanProtocolConverter());
+>>>>>>> 74b2ffc ([BugFix] Fix random NPE in RBO table prune and validate thrift_plan_protocol (#88757))
     }
 
     public static String convert(String varName, String value) throws DdlException {
@@ -70,6 +75,34 @@ public class VariableVarConverters {
         }
     }
 
+<<<<<<< HEAD
+=======
+    public static class PaimonReaderModeConverter implements VariableVarConverterI {
+        @Override
+        public String convert(String value) throws DdlException {
+            String mode = value.toUpperCase(Locale.ROOT);
+            try {
+                return SessionVariable.PaimonReaderMode.valueOf(mode).name();
+            } catch (IllegalArgumentException e) {
+                throw new DdlException("paimon_reader_mode only supports AUTO, JNI, or NATIVE");
+            }
+        }
+    }
+
+    // Check and normalize var `thrift_plan_protocol`. BE matches the lower-case name exactly and parses any other
+    // name as binary, so the stored name must be one that BE recognizes.
+    public static class ThriftPlanProtocolConverter implements VariableVarConverterI {
+        @Override
+        public String convert(String value) throws DdlException {
+            String protocol = value.toLowerCase(Locale.ROOT);
+            if (protocol.equals("binary") || protocol.equals("compact") || protocol.equals("json")) {
+                return protocol;
+            }
+            throw new DdlException("thrift_plan_protocol only supports binary, compact, or json");
+        }
+    }
+
+>>>>>>> 74b2ffc ([BugFix] Fix random NPE in RBO table prune and validate thrift_plan_protocol (#88757))
     // Check var `insert_max_filter_ratio`
     public static class InsertMaxFilterRatioConverter implements VariableVarConverterI {
         @Override
