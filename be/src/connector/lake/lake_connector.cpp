@@ -17,13 +17,11 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
-#include <future>
 #include <set>
 #include <vector>
 
 #include "base/string/string_parser.hpp"
 #include "base/testutil/sync_point.h"
-#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "column/column_access_path.h"
@@ -60,6 +58,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
 #include "storage/flat_json_metrics.h"
+#include "storage/lake/parallel_task_runner.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/table_schema_service.h"
 #include "storage/lake/tablet.h"
@@ -2431,40 +2430,20 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
     }
 
     // One task per tablet: on a cold node each read is a remote GET (or, for bundled metadata, a read and parse of
-    // the partition's bundle file, which concurrent reads of one partition share). The pool threads do not see this
-    // thread's scoped context, so each task carries the query's remote read context and memory tracker.
-    const RemoteReadContext remote_read =
-            ScopedRemoteReadContext::or_current(query_remote_read_context(_runtime_state));
+    // the partition's bundle file, which concurrent reads of one partition share). ParallelTaskRunner carries this
+    // thread's trace and remote read context, the query's here, into the tasks; they also charge their memory to
+    // this thread's tracker.
+    ScopedRemoteReadContext remote_read_scope(query_remote_read_context(_runtime_state));
     MemTracker* mem_tracker = CurrentThread::mem_tracker();
-    std::vector<std::future<Status>> futures;
-    futures.reserve(scan_ranges.size());
-    // The tasks refer to |read_one| and |remote_read|: none may outlive this call.
-    DeferOp wait_futures([&futures]() {
-        for (auto& future : futures) {
-            if (future.valid()) {
-                future.wait();
-            }
-        }
-    });
+    auto token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
+    lake::ParallelTaskRunner runner(token.get());
     for (size_t i = 0; i < scan_ranges.size(); ++i) {
-        auto packaged = std::make_shared<std::packaged_task<Status()>>([&read_one, &remote_read, mem_tracker, i]() {
+        runner.run([&read_one, mem_tracker, i]() {
             SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
-            ScopedRemoteReadContext remote_read_scope(remote_read);
             return read_one(i);
         });
-        futures.emplace_back(packaged->get_future());
-        if (!pool->submit_func([packaged]() { (*packaged)(); }).ok()) {
-            (*packaged)();
-        }
     }
-    Status first_error;
-    for (auto& future : futures) {
-        auto st = future.get();
-        if (first_error.ok() && !st.ok()) {
-            first_error = std::move(st);
-        }
-    }
-    return first_error;
+    return runner.join();
 }
 
 StatusOr<int64_t> LakeDataSourceProvider::_compute_splitted_scan_rows() const {
