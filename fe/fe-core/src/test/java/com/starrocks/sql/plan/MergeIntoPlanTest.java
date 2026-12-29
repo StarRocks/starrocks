@@ -93,7 +93,14 @@ public class MergeIntoPlanTest extends PlanTestBase {
                 com.starrocks.sql.parser.SqlParser.parse(sql, connectContext.getSessionVariable().getSqlMode())
                         .get(0);
         connectContext.getDumpInfo().setOriginStmt(sql);
-        return StatementPlanner.plan(statementBase, connectContext);
+        // MERGE planning replaces the session variable with a clone that turns connector sink spill on;
+        // StmtExecutor puts the original back after the statement, so do the same here.
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        try {
+            return StatementPlanner.plan(statementBase, connectContext);
+        } finally {
+            connectContext.setSessionVariable(sessionVariable);
+        }
     }
 
     private static String getMergeExecPlanString(String sql) throws Exception {
