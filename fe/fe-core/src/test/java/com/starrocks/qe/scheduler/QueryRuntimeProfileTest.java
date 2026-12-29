@@ -32,6 +32,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
+import java.util.Set;
 
 public class QueryRuntimeProfileTest {
 
@@ -202,6 +203,33 @@ public class QueryRuntimeProfileTest {
         Assertions.assertEquals(350, queryProfile.getCounter("QuerySpillBytes").getValue());
         Assertions.assertEquals(3000, queryProfile.getCounter("QueryPeakMemoryUsagePerNode").getValue());
         Assertions.assertEquals(3500, queryProfile.getCounter("QuerySumMemoryUsage").getValue());
+    }
+
+    @Test
+    public void testRunningProfileKeepsReportsOfFinishedInstances() {
+        QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        profile.initFragmentProfiles(1);
+        RuntimeProfile finished = withQueryCounters(buildInstanceProfile("inst-1", "10.0.0.1:9060"), 30, 300, 3000);
+        finished.addCounter("QueryExecutionWallTime", TUnit.TIME_NS, null).setValue(70);
+        RuntimeProfile running = withQueryCounters(buildInstanceProfile("inst-2", "10.0.0.2:9060"), 5, 50, 500);
+        profile.getFragmentProfiles().get(0).addChild(finished);
+        profile.getFragmentProfiles().get(0).addChild(running);
+
+        // Built while the query runs. Afterwards only the instance that is still running reports again.
+        profile.buildQueryProfile(true);
+        withQueryCounters(running, 10, 100, 1000);
+
+        RuntimeProfile queryProfile = profile.buildQueryProfile(true);
+        Assertions.assertEquals(40, queryProfile.getCounter("QueryCumulativeCpuTime").getValue());
+        Assertions.assertEquals(400, queryProfile.getCounter("QuerySpillBytes").getValue());
+        Assertions.assertEquals(3000,
+                queryProfile.getCounter("QueryPeakMemoryUsagePerNode").getValue());
+        Assertions.assertEquals(4000, queryProfile.getCounter("QuerySumMemoryUsage").getValue());
+        Assertions.assertEquals(70, queryProfile.getCounter("QueryExecutionWallTime").getValue());
+
+        // The fragment does not repeat them, nor their min and max.
+        Assertions.assertEquals(Set.of("BackendNum", "InstanceNum", "TotalTime"),
+                queryProfile.getChildList().get(0).first.getCounterMap().keySet());
     }
 
     @Test
