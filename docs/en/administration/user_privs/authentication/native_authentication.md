@@ -20,6 +20,93 @@ Users with the system-defined role `user_admin` can create users, alter users, a
 
 After a StarRocks cluster is created, the system automatically generates a `root` user with root privileges. Because the `root` user and role have all privileges of the system, we recommend that you create new users and roles for subsequent operations to prevent any risky operations. Keep the password of the `root` user properly.
 
+<<<<<<< StarRocks
+=======
+:::
+
+
+:::product oss enterprise anywhere
+
+## Set the initial password of root
+
+By default, the `root` user of a new cluster has no password. To have the FE set one before it accepts connections, set `initial_root_password_mode` in **fe/conf/fe.conf** on all FE nodes before you start the cluster. The FE sets the password only while `root` uses native authentication and has no password. It never replaces an existing password.
+
+### Generate a random password
+
+1. Add the following configuration item to **fe/conf/fe.conf** on all FE nodes, and start the FEs:
+
+   ```Properties
+   initial_root_password_mode = generate
+   ```
+
+2. Read the password on the leader FE. `<meta_dir>` is the metadata directory of the FE. If the leader has changed since the first startup, search **fe.log** for `generated the initial password of root` to find the FE that has the file.
+
+   ```Bash
+   cat <meta_dir>/initial_root_password
+   ```
+
+3. Connect to StarRocks as `root` with this password, and [change it](#reset-password-for-a-user). You can then delete the file.
+
+### Provide the hash of a password
+
+With this method, the cluster never receives the password in plaintext.
+
+1. Choose a password and calculate its hash on a trusted machine. Enter the password when the command waits for input:
+
+   ```Bash
+   IFS= read -rs PASSWORD
+   echo "*$(printf '%s' "$PASSWORD" | openssl dgst -sha1 -binary | openssl dgst -sha1 | awk '{print $NF}')"
+   ```
+
+   The hash is an asterisk (`*`) followed by 40 hexadecimal digits. The `password()` function returns the same hash in uppercase.
+
+2. Save the hash to a file that the FE can read on all FE nodes, add the following configuration items to **fe/conf/fe.conf**, and start the FEs:
+
+   ```Properties
+   initial_root_password_mode = hash
+   initial_root_password_hash_file = <path_of_the_hash_file>
+   ```
+
+   If the FE cannot read a valid hash, it writes the reason to **fe.log** and exits.
+
+3. Connect to StarRocks as `root` with the password you chose. You can then delete the hash file.
+
+:::
+
+:::product oss
+
+### Set the initial password on Kubernetes
+
+FE, BE, and CN pods log in as `root` to join the cluster, so they need the password in the environment variable `MYSQL_PWD`. Use the `hash` mode, because the password that the `generate` mode creates is not known before the pods start.
+
+1. Create a Secret for the password and a Secret for its hash:
+
+   ```Bash
+   kubectl create secret generic starrocks-root-pass --from-literal=password='<password>'
+   kubectl create secret generic starrocks-root-hash --from-literal=hash='<hash>'
+   ```
+
+2. Add the following settings to the values file of the `kube-starrocks` Helm chart. Keep the other items that `starrocksFESpec.config` already has. `initPassword` passes the password to the pods.
+
+   ```YAML
+   starrocks:
+     initPassword:
+       enabled: true
+       passwordSecret: starrocks-root-pass
+     starrocksFESpec:
+       config: |
+         initial_root_password_mode = hash
+         initial_root_password_hash_file = /etc/starrocks-root-hash/hash
+       secrets:
+         - name: starrocks-root-hash
+           mountPath: /etc/starrocks-root-hash
+   ```
+
+3. Deploy the cluster with this values file. See [Deploy StarRocks with Helm](../../../deployment/helm.md).
+
+:::
+
+>>>>>>> celerdata-enterprise
 ## Create user
 
 You can create a user by specifying the user identity, the authentication method, and optionally the default role. To enable the native authentication for the user, you need to explicitly specify the password in plaintext or ciphertext.

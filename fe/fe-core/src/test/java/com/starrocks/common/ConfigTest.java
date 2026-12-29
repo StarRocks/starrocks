@@ -770,4 +770,124 @@ public class ConfigTest {
             Files.deleteIfExists(confFile);
         }
     }
+<<<<<<< HEAD
+=======
+
+    @Test
+    public void testInitialRootPasswordConfig(@TempDir Path tempDir) throws Exception {
+        String originalMode = Config.initial_root_password_mode;
+        String originalHash = Config.initial_root_password_hash;
+        Path confFile = tempDir.resolve("fe.conf");
+        try {
+            Files.writeString(confFile, "initial_root_password_mode = random\n");
+            InvalidConfException e = Assertions.assertThrows(InvalidConfException.class,
+                    () -> new Config().init(confFile.toString()));
+            Assertions.assertTrue(e.getMessage().contains("must be one of empty, generate, or hash"), e.getMessage());
+
+            String hash = "*6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9";
+            Files.writeString(confFile, "initial_root_password_mode = hash\ninitial_root_password_hash = " + hash + "\n");
+            new Config().init(confFile.toString());
+            Assertions.assertEquals("hash", Config.initial_root_password_mode);
+            Assertions.assertEquals(hash, Config.initial_root_password_hash);
+            List<List<String>> shown =
+                    Config.getConfigInfo(PatternMatcher.createMysqlPattern("initial_root_password_hash", false));
+            Assertions.assertEquals(1, shown.size());
+            Assertions.assertEquals(CredentialMask.LONG, shown.get(0).get(2));
+        } finally {
+            Config.initial_root_password_mode = originalMode;
+            Config.initial_root_password_hash = originalHash;
+        }
+    }
+
+    @Test
+    public void testRegisterConfigHolder() throws Exception {
+        Path conf = Files.createTempFile("fe", ".conf");
+        try {
+            Files.writeString(conf, "ext_holder_old_name = 9\next_holder_immutable = from_conf\n");
+            config.init(conf.toString());
+
+            ConfigBase.registerConfigHolder(ExtensionConfigForTest.class);
+            // fe.conf values apply at registration, aliases included.
+            Assertions.assertEquals(9, ExtensionConfigForTest.ext_holder_value);
+            Assertions.assertEquals("from_conf", ExtensionConfigForTest.ext_holder_immutable);
+            List<List<String>> shown = Config.getConfigInfo(PatternMatcher.createMysqlPattern("ext_holder%", false));
+            Assertions.assertEquals(3, shown.size());
+
+            // A sensitive config of the holder is masked by name and alias, like a core one.
+            Assertions.assertEquals(CredentialMask.LONG, ConfigBase.maskIfSensitive("ext_holder_secret", "FakeSecret"));
+            Assertions.assertEquals(CredentialMask.LONG,
+                    ConfigBase.maskIfSensitive("ext_holder_old_secret", "FakeSecret"));
+            Assertions.assertEquals("9", ConfigBase.maskIfSensitive("ext_holder_value", "9"));
+
+            Config.setMutableConfig("ext_holder_value", "11", false, "");
+            Assertions.assertEquals(11, ExtensionConfigForTest.ext_holder_value);
+            Assertions.assertThrows(InvalidConfException.class,
+                    () -> Config.setMutableConfig("ext_holder_immutable", "x", false, ""));
+
+            // Registering again is a no-op: every GlobalStateMgr loads the extensions.
+            ConfigBase.registerConfigHolder(ExtensionConfigForTest.class);
+            Assertions.assertEquals(11, ExtensionConfigForTest.ext_holder_value);
+            Assertions.assertEquals(3, Config.getConfigInfo(
+                    PatternMatcher.createMysqlPattern("ext_holder%", false)).size());
+
+            // An extension can neither shadow nor redefine a core config.
+            Assertions.assertThrows(InvalidConfException.class,
+                    () -> ConfigBase.registerConfigHolder(CollidingConfigForTest.class));
+            Assertions.assertEquals(7, CollidingConfigForTest.tablet_sched_slot_num_per_path);
+        } finally {
+            Files.deleteIfExists(conf);
+        }
+    }
+
+    @Test
+    public void testRegisterConfigHolderWithEmptyValues(@TempDir Path tempDir) throws Exception {
+        Path conf = tempDir.resolve("fe.conf");
+        try {
+            Files.writeString(conf, "ext_empty_value =\next_empty_old_name = ignored\next_empty_old_alias =\n"
+                    + "ext_empty_legacy_value =\next_empty_legacy_alias = from_alias\n");
+            config.init(conf.toString());
+
+            ConfigBase.registerConfigHolder(EmptyConfigForTest.class);
+            // An explicit empty value wins over an alias, and an empty alias is loaded too.
+            Assertions.assertEquals("", EmptyConfigForTest.ext_empty_value);
+            Assertions.assertEquals("", EmptyConfigForTest.ext_empty_alias_value);
+            // Configs without acceptEmpty keep the existing alias fallback behavior.
+            Assertions.assertEquals("from_alias", EmptyConfigForTest.ext_empty_legacy_value);
+        } finally {
+            EmptyConfigForTest.ext_empty_value = "default";
+            EmptyConfigForTest.ext_empty_alias_value = "default";
+            EmptyConfigForTest.ext_empty_legacy_value = "default";
+        }
+    }
+
+    @Test
+    public void testRegisterConfigHolderWithValidators() throws Exception {
+        // A validator must name a config of its holder.
+        Assertions.assertThrows(InvalidConfException.class, () -> ConfigBase.registerConfigHolder(
+                UnvalidatedConfigForTest.class, Map.of("no_such_config", NON_NEGATIVE)));
+
+        Path conf = Files.createTempFile("fe", ".conf");
+        try {
+            Files.writeString(conf, "ext_rejected_value = -1\next_validated_value = 3\n");
+            config.init(conf.toString());
+
+            // A value from fe.conf goes through the validator when the holder registers.
+            Assertions.assertThrows(InvalidConfException.class, () -> ConfigBase.registerConfigHolder(
+                    RejectedConfigForTest.class, Map.of("ext_rejected_value", NON_NEGATIVE)));
+            Assertions.assertEquals(1, RejectedConfigForTest.ext_rejected_value);
+
+            ConfigBase.registerConfigHolder(ValidatedConfigForTest.class, Map.of("ext_validated_value", NON_NEGATIVE));
+            Assertions.assertEquals(3, ValidatedConfigForTest.ext_validated_value);
+
+            // So does ADMIN SET FRONTEND CONFIG, and a refused value leaves the config unchanged.
+            Config.setMutableConfig("ext_validated_value", "5", false, "");
+            Assertions.assertEquals(5, ValidatedConfigForTest.ext_validated_value);
+            Assertions.assertThrows(InvalidConfException.class,
+                    () -> Config.setMutableConfig("ext_validated_value", "-2", false, ""));
+            Assertions.assertEquals(5, ValidatedConfigForTest.ext_validated_value);
+        } finally {
+            Files.deleteIfExists(conf);
+        }
+    }
+>>>>>>> b8dd5ec0a5a... [Enhancement][RB-2944] Initialize the root password in FE at startup (#74869)
 }
