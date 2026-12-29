@@ -55,7 +55,8 @@ ARCHIVE_EXCLUDES = {
     "GCS_CONNECTOR",
     "JDK",
     "JINDOSDK",
-    # Prebuilt binary payload; excluded from the source-based Nix build.
+    # Prebuilt binary payloads; excluded from the source-based Nix build.
+    "LANCE",
     "PAIMON_CPP",
     "PPROF",
     "STARCACHE",
@@ -72,6 +73,7 @@ PACKAGE_EXCLUDES = {
     "gcs_connector",
     "google_cloud_cpp",
     "jdk",
+    "lance",
     "nlohmann_json",
     "paimon_cpp",
     "pprof",

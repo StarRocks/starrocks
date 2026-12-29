@@ -2049,10 +2049,6 @@ build_benchgen() {
 
 # Downloaded and built independently, like tenann. No Rust toolchain is needed here.
 build_lance() {
-    if [[ "${LANCE_SUPPORTED:-0}" != "1" ]]; then
-        echo "Prebuilt Lance requires Linux with glibc >= 2.17; build its standalone repository for other platforms."
-        return 1
-    fi
     check_if_source_exist "${LANCE_SOURCE}"
     echo "${LANCE_SHA256}  ${TP_SOURCE_DIR}/${LANCE_NAME}" | sha256sum --check --status
     rm -rf "${TP_INSTALL_DIR}/lance"
@@ -2078,10 +2074,6 @@ build_wasmtime() {
 # Prebuilt Apache Paimon C++ SDK (built and tested in StarRocks/starrocks-thirdparties).
 # Rocky9 packages (glibc >= 2.34) include Lumina; CentOS7 packages (glibc 2.17..2.33) omit it.
 build_paimon_cpp() {
-    if [[ "${PAIMON_CPP_SUPPORTED:-0}" != "1" ]]; then
-        echo "Prebuilt paimon-cpp requires Linux (x86_64/aarch64) with glibc >= 2.17; build paimon-cpp from source for other platforms."
-        return 1
-    fi
     check_if_source_exist "${PAIMON_CPP_SOURCE}"
     echo "${PAIMON_CPP_SHA256}  ${TP_SOURCE_DIR}/${PAIMON_CPP_NAME}" | sha256sum --check --status
     rm -rf "${TP_INSTALL_DIR}/paimon-cpp"

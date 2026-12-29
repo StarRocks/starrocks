@@ -85,15 +85,9 @@ if [ -f /etc/lsb-release ]; then
     fi
 fi
 
-# On Linux hosts with glibc < 2.34 (e.g., CentOS 7), override prebuilt packages
-# whose rocky9 builds require glibc >= 2.34 with their CentOS 7 builds.
-if [[ "$(uname -s)" == "Linux" ]]; then
-    tp_host_glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
-    if [[ "${tp_host_glibc_version}" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]]; then
-        if (( BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 17 && BASH_REMATCH[2] < 34 )) && \
-                [[ -f "${TP_DIR}/vars-centos7-${MACHINE_TYPE}.sh" ]]; then
-            . "${TP_DIR}/vars-centos7-${MACHINE_TYPE}.sh"
-        fi
+if [ -f /etc/os-release ]; then
+    if [[ "$(. /etc/os-release && echo "${ID}:${VERSION_ID}")" == "centos:7" && -f ${TP_DIR}/vars-centos7-${MACHINE_TYPE}.sh ]]; then
+        . ${TP_DIR}/vars-centos7-${MACHINE_TYPE}.sh
     fi
 fi
 
@@ -581,29 +575,7 @@ TP_ARCHIVES="CLUCENE LIBEVENT OPENSSL THRIFT PROTOBUF GFLAGS GLOG GTEST RAPIDJSO
             JEMALLOC CCTZ FMT RYU BREAK_PAD HADOOPSRC JDK RAGEL HYPERSCAN MARIADB JINDOSDK AWS_SDK_CPP VPACK OPENTELEMETRY \
             BENCHMARK FAST_FLOAT STARCACHE STREAMVBYTE JANSSON AVRO SERDES GCS_CONNECTOR LZO2 DATASKETCHES \
             FIU LIBDEFLATE LLVM ABSL CARES GRPC SIMDUTF TENANN POCO ICU XSIMD LIBXML2 AZURE LIBDIVIDE PPROF FLAMEGRAPH XXHASH \
-            BLAKE3 BENCHGEN LIBNL KAFEL NSJAIL PROMETHEUS_CPP CRC32C NLOHMANN_JSON GOOGLE_CLOUD_CPP"
-
-# Prebuilt Paimon C++ packages use rocky9 (with Lumina) on glibc >= 2.34 and centos7 (without Lumina) on glibc 2.17..2.33.
-PAIMON_CPP_SUPPORTED=0
-if [[ "$(uname -s)" == "Linux" && -n "${PAIMON_CPP_NAME:-}" ]]; then
-    paimon_cpp_glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
-    if [[ "${paimon_cpp_glibc_version}" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] && \
-            (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 17) )); then
-        PAIMON_CPP_SUPPORTED=1
-        TP_ARCHIVES="${TP_ARCHIVES} PAIMON_CPP"
-    fi
-fi
-
-# Prebuilt Lance packages use rocky9 (glibc 2.34 floor) on glibc >= 2.34 and centos7 (glibc 2.17 floor) on glibc 2.17..2.33.
-LANCE_SUPPORTED=0
-if [[ "$(uname -s)" == "Linux" ]]; then
-    lance_glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
-    if [[ "${lance_glibc_version}" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] && \
-            (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 17) )); then
-        LANCE_SUPPORTED=1
-        TP_ARCHIVES="${TP_ARCHIVES} LANCE"
-    fi
-fi
+            BLAKE3 BENCHGEN PAIMON_CPP LANCE LIBNL KAFEL NSJAIL PROMETHEUS_CPP CRC32C NLOHMANN_JSON GOOGLE_CLOUD_CPP"
 
 # The official wasmtime C API packages (x86_64 and aarch64) need only the CentOS7 glibc floor:
 # the symbols newer than glibc 2.17 that they use (statx, getrandom) are weak, with fallbacks.
