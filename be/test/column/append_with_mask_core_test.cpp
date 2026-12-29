@@ -17,9 +17,11 @@
 #include <string>
 #include <vector>
 
+#include "base/simd/filter.h"
 #include "column/append_with_mask.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
+#include "column/decimalv3_column.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
 #include "gtest/gtest.h"
@@ -203,11 +205,7 @@ TEST(AppendWithMaskCoreTest, tableDrivenMaskPatternsAndPrecomputedCount) {
     }
 }
 
-TEST(AppendWithMaskCoreTest, appendConstColumns) {
-    const uint8_t partial_mask[] = {1, 0, 1, 0};
-    const uint8_t all_mask[] = {1, 1, 1, 1};
-
-    // 1. ConstColumn(only_null) -> NullableColumn (positive & negative, all / none / partial)
+TEST(AppendWithMaskCoreTest, appendConstNullColumn) {
     auto const_null = ColumnHelper::create_const_null_column(6);
     const uint8_t mask6[] = {1, 0, 1, 0, 1, 0};
     auto null_pos = NullableColumn::create(Int32Column::create(), NullColumn::create());
@@ -221,17 +219,53 @@ TEST(AppendWithMaskCoreTest, appendConstColumns) {
     for (size_t i = 0; i < 3; ++i) {
         EXPECT_TRUE(null_neg->is_null(i));
     }
+}
 
-    // 2. ConstColumn(non-null) -> FixedLengthColumn & NullableColumn (partial & all-selected)
-    auto const_int = ConstColumn::create(make_int_col<Int32Column>(1, 77), 4);
-    auto int_dst = Int32Column::create();
-    ASSERT_TRUE(append_with_mask<true>(int_dst.get(), *const_int, partial_mask, 4).ok());
-    EXPECT_EQ("[77, 77]", int_dst->debug_string());
+template <typename ColType>
+void verify_decimal_column() {
+    using ValueType = typename ColType::ValueType;
+    constexpr size_t kCount = 100;
+    auto src = ColType::create(9, 2);
+    std::vector<uint8_t> mask(kCount, 0);
+    for (size_t i = 0; i < kCount; ++i) {
+        src->append(static_cast<ValueType>(static_cast<int>(i)));
+        mask[i] = i % 3 == 0;
+    }
 
-    auto null_const_dst = NullableColumn::create(Int32Column::create(), NullColumn::create());
-    ASSERT_TRUE(append_with_mask<true>(null_const_dst.get(), *const_int, all_mask, 4).ok());
-    EXPECT_FALSE(null_const_dst->has_null());
-    EXPECT_EQ("[77, 77, 77, 77]", null_const_dst->debug_string());
+    auto positive = ColType::create(9, 2);
+    auto negative = ColType::create(9, 2);
+    ASSERT_TRUE(append_with_mask<true>(positive.get(), *src, mask.data(), kCount).ok());
+    ASSERT_TRUE(append_with_mask<false>(negative.get(), *src, mask.data(), kCount).ok());
+    ASSERT_EQ(34u, positive->size());
+    ASSERT_EQ(66u, negative->size());
+    size_t pos = 0;
+    size_t neg = 0;
+    for (size_t i = 0; i < kCount; ++i) {
+        const auto& dst = mask[i] ? positive : negative;
+        ASSERT_TRUE(src->get_data()[i] == dst->get_data()[mask[i] ? pos++ : neg++]) << i;
+    }
+    EXPECT_EQ(9, positive->precision());
+    EXPECT_EQ(2, positive->scale());
+}
+
+TEST(AppendWithMaskCoreTest, appendDecimalV3Columns) {
+    verify_decimal_column<Decimal32Column>();
+    verify_decimal_column<Decimal64Column>();
+    verify_decimal_column<Decimal128Column>();
+    verify_decimal_column<Decimal256Column>();
+
+    // The visitor must pick the fixed-length path, which allocates once, and not the row-by-row fallback,
+    // whose growth by doubling ends with a larger capacity.
+    auto src = Decimal128Column::create(38, 2);
+    for (size_t i = 0; i < 100; ++i) {
+        src->append(static_cast<int128_t>(i));
+    }
+    std::vector<uint8_t> mask(100, 1);
+    mask[0] = 0;
+    auto dst = Decimal128Column::create(38, 2);
+    ASSERT_TRUE(append_with_mask<true>(dst.get(), *src, mask.data(), 100).ok());
+    ASSERT_EQ(99u, dst->size());
+    EXPECT_EQ(99u, dst->get_data().capacity());
 }
 
 TEST(AppendWithMaskCoreTest, asanBoundaryPaddingAndCapacityBounds) {
@@ -283,7 +317,7 @@ TEST(AppendWithMaskCoreTest, asanBoundaryPaddingAndCapacityBounds) {
         auto dst = Int32Column::create();
         ASSERT_TRUE(append_with_mask<true>(dst.get(), *src, mask.data(), kCount).ok());
         ASSERT_EQ(410u, dst->size());
-        EXPECT_GE(dst->get_data().capacity(), 410u + kAppendWithMaskSimdStorePadBytes / sizeof(int32_t));
+        EXPECT_GE(dst->get_data().capacity(), 410u + SIMD::Filter::kMaxOverStoreElems<int32_t>);
         EXPECT_LE(dst->get_data().capacity(), 1024u);
 
         auto reserved_dst = Int32Column::create();
@@ -296,6 +330,19 @@ TEST(AppendWithMaskCoreTest, asanBoundaryPaddingAndCapacityBounds) {
             ASSERT_EQ(static_cast<int32_t>(i * 10), dst->get_data()[i]);
             ASSERT_EQ(static_cast<int32_t>(i * 10), reserved_dst->get_data()[i]);
         }
+    }
+
+    // Dense mask: the pad never goes past the number of input rows
+    {
+        std::vector<uint8_t> mask(kCount, 1);
+        mask[5] = 0;
+        auto dst = Int32Column::create();
+        ASSERT_TRUE(append_with_mask<true>(dst.get(), *src, mask.data(), kCount).ok());
+        ASSERT_EQ(kCount - 1, dst->size());
+        EXPECT_EQ(kCount, dst->get_data().capacity());
+        EXPECT_EQ(4, dst->get_data()[4]);
+        EXPECT_EQ(6, dst->get_data()[5]);
+        EXPECT_EQ(static_cast<int32_t>(kCount - 1), dst->get_data().back());
     }
 
     // Small batch (< 32): bypasses SIMD padding

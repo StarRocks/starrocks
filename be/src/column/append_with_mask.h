@@ -22,10 +22,6 @@
 
 namespace starrocks {
 
-// Maximum vector store width (in bytes) issued by SIMD compaction kernels
-// (64-byte AVX-512 vpcompress or 32-byte AVX2 vpermd + vmovdqu).
-inline constexpr size_t kAppendWithMaskSimdStorePadBytes = 64;
-
 template <bool PositiveSelect = true>
 Status append_with_mask(Column* dst, const Column& src, const uint8_t* mask, size_t count,
                         std::optional<size_t> precomputed_selected = std::nullopt);
@@ -50,7 +46,7 @@ public:
     }
 
     template <typename T>
-    Status do_visit(FixedLengthColumnBase<T>* column) {
+    Status do_visit(DecimalV3Column<T>* column) {
         return append_fixed_length(column);
     }
 

@@ -29,6 +29,7 @@ namespace SIMD {
 // is selected (`mask[i] != 0` when PositiveSelect is true, `mask[i] == 0` otherwise).
 // Uses SIMD bitmask extraction + CTZ iteration so sparse masks skip unselected runs in
 // O(count / vector_width + selected) without over-writing past `dst + selected`.
+// Unlike SIMD::Filter::filter_range, `dst` and `src` must not alias.
 template <bool PositiveSelect = true, typename T>
 inline size_t sparse_filter(T* __restrict dst, const T* __restrict src, const uint8_t* __restrict mask, size_t count) {
     if (mask == nullptr || count == 0) {
