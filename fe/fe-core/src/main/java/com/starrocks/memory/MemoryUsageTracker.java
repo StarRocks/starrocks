@@ -55,6 +55,7 @@ public class MemoryUsageTracker extends FrontendDaemon {
     }
 
     private static volatile List<ObjectCount> objectCounts = List.of();
+    private static volatile List<ObjectCount> connectorObjectCounts = List.of();
 
     private static final long COLLECT_INTERVAL_MS = 10_000;
 
@@ -123,14 +124,21 @@ public class MemoryUsageTracker extends FrontendDaemon {
 
     // Periodic call - only collects counts, no estimateSize()
     public static void trackMemory() {
-        List<ObjectCount> counts = new ArrayList<>();
-        trackCount(REFERENCE, counts);
+        List<ObjectCount> internalCounts = new ArrayList<>();
+        trackCount(REFERENCE, internalCounts);
+        List<ObjectCount> latestConnectorCounts = connectorObjectCounts;
         try {
+            List<ObjectCount> connectorCounts = new ArrayList<>();
             trackCount(ImmutableMap.of(CONNECTOR_MODULE,
-                    GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers()), counts);
+                    GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers()), connectorCounts);
+            latestConnectorCounts = List.copyOf(connectorCounts);
+            connectorObjectCounts = latestConnectorCounts;
         } finally {
-            // Keep internal counts fresh even if connector discovery or sampling fails.
-            objectCounts = List.copyOf(counts);
+            // Keep internal counts fresh and retain the last connector snapshot if connector sampling fails.
+            List<ObjectCount> merged = new ArrayList<>(internalCounts.size() + latestConnectorCounts.size());
+            merged.addAll(internalCounts);
+            merged.addAll(latestConnectorCounts);
+            objectCounts = List.copyOf(merged);
         }
 
         LOG.info("jvm: {}", getJVMMemory());

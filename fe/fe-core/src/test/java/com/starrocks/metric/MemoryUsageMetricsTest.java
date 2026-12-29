@@ -27,6 +27,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -124,30 +125,80 @@ class MemoryUsageMetricsTest {
     @ValueSource(booleans = {true, false})
     void testInternalCountsRefreshOnConnectorFailure(boolean failDiscovery) {
         var manager = GlobalStateMgr.getCurrentState().getConnectorMgr();
-        CatalogConnector connector = mock(CatalogConnector.class);
+        AtomicLong healthyAFiles = new AtomicLong(11L);
+        AtomicLong healthyBFiles = new AtomicLong(21L);
+        CatalogConnector healthyA = mock(CatalogConnector.class);
+        CatalogConnector healthyB = mock(CatalogConnector.class);
+        when(healthyA.supportMemoryTrack()).thenReturn(true);
+        when(healthyA.normalConnectorClassName()).thenReturn("TestConnector");
+        when(healthyA.estimateCount()).thenAnswer(invocation -> Map.of("Files", healthyAFiles.get()));
+        when(healthyB.supportMemoryTrack()).thenReturn(true);
+        when(healthyB.normalConnectorClassName()).thenReturn("TestConnector");
+        when(healthyB.estimateCount()).thenAnswer(invocation -> Map.of("Files", healthyBFiles.get()));
+
+        CatalogConnector broken = mock(CatalogConnector.class);
         StarRocksConnectorException failure = new StarRocksConnectorException("test failure");
         if (failDiscovery) {
-            when(connector.supportMemoryTrack()).thenThrow(failure);
+            when(broken.supportMemoryTrack()).thenThrow(failure);
         } else {
-            when(connector.supportMemoryTrack()).thenReturn(true);
-            when(connector.normalConnectorClassName()).thenReturn("TestConnector");
-            when(connector.estimateCount()).thenThrow(failure);
+            when(broken.supportMemoryTrack()).thenReturn(true);
+            when(broken.normalConnectorClassName()).thenReturn("TestConnector");
+            when(broken.estimateCount()).thenThrow(failure);
         }
         MemoryTrackable internal = mock(MemoryTrackable.class);
-        when(internal.estimateCount()).thenReturn(Map.of("Jobs", 1L)).thenReturn(Map.of("Jobs", 2L));
-        manager.addConnector("metrics_test", connector);
+        when(internal.estimateCount())
+                .thenReturn(Map.of("Jobs", 0L))
+                .thenReturn(Map.of("Jobs", 1L))
+                .thenReturn(Map.of("Jobs", 2L))
+                .thenReturn(Map.of("Jobs", 3L));
+
+        var initialA = new MemoryUsageTracker.ObjectCount("Connector", "TestConnector.healthy_a", "Files", 11L);
+        var initialB = new MemoryUsageTracker.ObjectCount("Connector", "TestConnector.healthy_b", "Files", 21L);
+        var updatedA = new MemoryUsageTracker.ObjectCount("Connector", "TestConnector.healthy_a", "Files", 12L);
+        var updatedB = new MemoryUsageTracker.ObjectCount("Connector", "TestConnector.healthy_b", "Files", 22L);
+        manager.addConnector("healthy_a", healthyA);
+        manager.addConnector("healthy_b", healthyB);
         var previous = MemoryUsageTracker.REFERENCE.put("Internal", Map.of("Tracker", internal));
         try {
+            MemoryUsageTracker.trackMemory();
+            var initialCounts = MemoryUsageTracker.getObjectCounts();
+            assertTrue(initialCounts.contains(new MemoryUsageTracker.ObjectCount("Internal", "Tracker", "Jobs", 0L)));
+            assertTrue(initialCounts.contains(initialA));
+            assertTrue(initialCounts.contains(initialB));
+
+            healthyAFiles.set(12L);
+            healthyBFiles.set(22L);
+            manager.addConnector("metrics_test", broken);
             for (long jobs : List.of(1L, 2L)) {
                 assertSame(failure, assertThrows(StarRocksConnectorException.class, MemoryUsageTracker::trackMemory));
-                assertTrue(MemoryUsageTracker.getObjectCounts().contains(
-                        new MemoryUsageTracker.ObjectCount("Internal", "Tracker", "Jobs", jobs)));
+                var counts = MemoryUsageTracker.getObjectCounts();
+                assertTrue(counts.contains(new MemoryUsageTracker.ObjectCount("Internal", "Tracker", "Jobs", jobs)));
+                assertTrue(counts.contains(initialA));
+                assertTrue(counts.contains(initialB));
+                assertFalse(counts.contains(updatedA));
+                assertFalse(counts.contains(updatedB));
             }
-            verify(internal, times(2)).estimateCount();
-            verify(internal, never()).estimateSize();
-            verify(connector, never()).estimateSize();
-        } finally {
+
             manager.removeConnector("metrics_test");
+            MemoryUsageTracker.trackMemory();
+            var recoveredCounts = MemoryUsageTracker.getObjectCounts();
+            assertTrue(recoveredCounts.contains(new MemoryUsageTracker.ObjectCount("Internal", "Tracker", "Jobs", 3L)));
+            assertTrue(recoveredCounts.contains(updatedA));
+            assertTrue(recoveredCounts.contains(updatedB));
+            assertFalse(recoveredCounts.contains(initialA));
+            assertFalse(recoveredCounts.contains(initialB));
+
+            verify(internal, times(4)).estimateCount();
+            verify(internal, never()).estimateSize();
+            verify(broken, never()).estimateSize();
+            verify(healthyA, never()).estimateSize();
+            verify(healthyB, never()).estimateSize();
+        } finally {
+            for (String catalog : List.of("metrics_test", "healthy_a", "healthy_b")) {
+                if (manager.connectorExists(catalog)) {
+                    manager.removeConnector(catalog);
+                }
+            }
             MemoryUsageTracker.REFERENCE.compute("Internal", (key, value) -> previous);
             MemoryUsageTracker.trackMemory();
         }
