@@ -14,14 +14,11 @@
 
 #pragma once
 
-<<<<<<< HEAD
-=======
 #include <cstddef>
 #include <functional>
 #include <memory>
 #include <vector>
 
->>>>>>> 8339b1168c9... [Enhancement][RB-2624] Warm the pages of a cold lake lookup before reading its segments (#73638)
 #include "base/phmap/phmap.h"
 #include "column/column.h"
 #include "column/sorting/sort_permute.h"

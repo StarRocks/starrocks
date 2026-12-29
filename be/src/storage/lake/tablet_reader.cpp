@@ -63,11 +63,8 @@
 #include "storage/query/split_morsel_queue.h"
 #include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/column_reader.h"
-<<<<<<< HEAD
-=======
 #include "storage/rowset/encoding_info.h"
 #include "storage/rowset/inverted_index_evaluator.h"
->>>>>>> 8339b1168c9... [Enhancement][RB-2624] Warm the pages of a cold lake lookup before reading its segments (#73638)
 #include "storage/rowset/read_ahead_budget.h"
 #include "storage/rowset/rowid_range_option.h"
 #include "storage/rowset/rowset_options.h"
