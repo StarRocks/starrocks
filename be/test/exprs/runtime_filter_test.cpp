@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "column/column_helper.h"
+#include "column/decimalv3_column.h"
 #include "exprs/runtime_filter_bank.h"
 #include "simd/simd.h"
 #include "testutil/column_test_helper.h"
@@ -1502,6 +1503,45 @@ TEST_F(RuntimeMembershipFilterTest, TestEvaluateBitsetFilter) {
         // Only min-max filter effective.
         _check_equal(ctx.selection, {0, 0, 1, 0, 1, 0, 0, 1, 1});
     }
+}
+
+template <LogicalType type>
+void expect_full_range_is_not_empty() {
+    ObjectPool pool;
+    EXPECT_FALSE(MinMaxRuntimeFilter<type>::create_with_full_range_without_null(&pool)->is_empty_range()) << type;
+    EXPECT_FALSE(MinMaxRuntimeFilter<type>::create_full_range_with_null(&pool)->is_empty_range()) << type;
+}
+
+TEST(MinMaxRuntimeFilterTest, FullRangeIsNotEmpty) {
+    expect_full_range_is_not_empty<TYPE_BIGINT>();
+    expect_full_range_is_not_empty<TYPE_DOUBLE>();
+    expect_full_range_is_not_empty<TYPE_VARCHAR>();
+    expect_full_range_is_not_empty<TYPE_DATE>();
+    expect_full_range_is_not_empty<TYPE_DATETIME>();
+    expect_full_range_is_not_empty<TYPE_DECIMALV2>();
+    expect_full_range_is_not_empty<TYPE_DECIMAL128>();
+    expect_full_range_is_not_empty<TYPE_DECIMAL256>();
+}
+
+// A TopN bounds one side of a full range by its worst kept row, the other side must stay open.
+TEST(MinMaxRuntimeFilterTest, OneSidedRangeOnDecimal256) {
+    auto column = Decimal256Column::create(50, 0);
+    for (int value : {-5, 9, 11}) {
+        column->append(int256_t(value));
+    }
+    ObjectPool pool;
+    RuntimeFilter::RunningContext ctx;
+    ctx.use_merged_selection = false;
+
+    // ORDER BY k ASC keeps k <= 10
+    MinMaxRuntimeFilter<TYPE_DECIMAL256>::create_with_range<false>(&pool, int256_t(10), true)
+            ->evaluate(column.get(), &ctx);
+    EXPECT_EQ((Filter{1, 1, 0}), ctx.selection);
+
+    // ORDER BY k DESC keeps k >= 10
+    MinMaxRuntimeFilter<TYPE_DECIMAL256>::create_with_range<true>(&pool, int256_t(10), true)
+            ->evaluate(column.get(), &ctx);
+    EXPECT_EQ((Filter{0, 0, 1}), ctx.selection);
 }
 
 INSTANTIATE_TEST_SUITE_P(RuntimeFilterTest, RuntimeFilterTestFixture, ::testing::Values(RF_VERSION_V2, RF_VERSION_V3));

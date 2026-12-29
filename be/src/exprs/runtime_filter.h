@@ -1123,20 +1123,12 @@ private:
         } else if constexpr (IsDecimal<CppType>) {
             _max = DecimalV2Value::get_max_decimal();
             _min = DecimalV2Value::get_min_decimal();
-<<<<<<< HEAD:be/src/exprs/runtime_filter.h
         } else if constexpr (Type != TYPE_JSON) {
             // for json vaue, cpp type is JsonValue*
             // but min/max value type is JsonValue
             // and JsonValue needs special serialization handling.
-            _max = RunTimeTypeLimits<Type>::min_value();
-            _min = RunTimeTypeLimits<Type>::max_value();
-=======
-        } else if constexpr (!lt_is_semi_structured<Type>) {
-            // For JSON/VARIANT the cpp type is a pointer (JsonValue* / VariantRowValue*) while
-            // RunTimeTypeLimits exposes the value type, so min/max cannot be stored here.
             _max = RunTimeTypeLimits<Type>::max_value();
             _min = RunTimeTypeLimits<Type>::min_value();
->>>>>>> 6c04f20 ([BugFix] Start a DECIMAL256 TopN runtime filter from the full range (#88475)):be/src/runtime/runtime_filter.h
         }
     }
 
