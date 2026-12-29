@@ -135,6 +135,18 @@ public:
         return NullableColumn::create(_release<DataColumn>(_column), _release<NullColumn>(_null_column));
     }
 
+    // Same result as build(is_const), without its copy; see release_nullable_column() for what is handed over. The
+    // builder must not be used afterwards.
+    MutableColumnPtr release(bool is_const) && {
+        if (is_const) {
+            const size_t size = _column->size();
+            if (_has_null) return ColumnHelper::create_const_null_column(size);
+            return ConstColumn::create(_release<DataColumn>(_column), size);
+        }
+        if (_has_null) return std::move(*this).release_nullable_column();
+        return _release<DataColumn>(_column);
+    }
+
     void reserve(size_t size) {
         _column->reserve(size);
         _null_column->reserve(size);
