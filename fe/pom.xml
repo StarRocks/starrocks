@@ -61,13 +61,8 @@ under the License.
         <sonar.organization>starrocks</sonar.organization>
         <sonar.host.url>https://sonarcloud.io</sonar.host.url>
         <odps.version>0.48.7-public</odps.version>
-<<<<<<< HEAD
-        <kudu.version>1.17.1</kudu.version>
-        <hikaricp.version>3.4.5</hikaricp.version>
-=======
         <kudu.version>1.18.3</kudu.version>
-        <hikaricp.version>7.0.2</hikaricp.version>
->>>>>>> 4566715 ([BugFix][CVE] Bump Kudu client to 1.18.3 for CVE-2026-75595 and CVE-2024-7254 (#88601))
+        <hikaricp.version>3.4.5</hikaricp.version>
         <kafka-clients.version>3.9.1</kafka-clients.version>
         <arrow.version>18.0.0</arrow.version>
         <grpc.version>1.76.0</grpc.version>
