@@ -76,33 +76,27 @@ public class SkewJoinColumnEqualityTest extends PlanTestBase {
 
     @ParameterizedTest
     @ValueSource(strings = {
-            // a lambda argument in another equality is not a join-scope column
+            // an equality on another column
+            "select t0.v1 from t0 join [skew|t0.v1(1, 2)] t1 on t0.v2 = t1.v5",
+            // the hinted column is not the join key
+            "select t0.v1 from t0 left join [skew|t0.v2(1, 2)] t1 on t0.v1 = t1.v4",
+            // a non-equi ON
+            "select t0.v1 from t0 join [skew|t0.v1(1, 2)] t1 on t0.v1 < t1.v4",
+            // the column is wrapped in a function
+            "select t0.v2 from t0 join [skew|t0.v1(1, 2)] t1 on abs(t0.v1) = abs(t1.v4)",
+            // lambda arguments
             "select t0.v2 from t0 join [skew|t0.v1(1, 2)] t1 " +
                     "on array_sum(array_map(x -> x + t0.v2, [1])) = t1.v5 and t0.v1 = t1.v4",
-            // a side reading only the skew column besides lambda arguments
             "select t0.v2 from t0 join [skew|t0.v1(1, 2)] t1 " +
                     "on array_sum(array_map(x -> x + t0.v1, [1])) = t1.v4",
-    })
-    public void testLambdaArgumentsInSkewJoinV2(String sql) throws Exception {
-        connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV2(true);
-        try {
-            assertContains(getFragmentPlan(sql), "OUTPUT EXPRS");
-        } finally {
-            connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV2(false);
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {
-            // only a lambda argument and another column: not an expression of the skew column
             "select t0.v2 from t0 join [skew|t0.v1(1, 2)] t1 " +
                     "on array_sum(array_map(x -> x + t0.v2, [1])) = t1.v5",
     })
-    public void testLambdaWithoutSkewColumnIsRejectedInSkewJoinV2(String sql) {
+    public void testSkewJoinV2IsNotChecked(String sql) throws Exception {
+        // the broadcast-based skew join plans a plain shuffle join when the hint cannot be used
         connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV2(true);
         try {
-            Throwable exception = assertThrows(StarRocksPlannerException.class, () -> getFragmentPlan(sql));
-            assertThat(exception.getMessage(), containsString("must be one side of an equality in the ON clause"));
+            assertContains(getFragmentPlan(sql), "OUTPUT EXPRS");
         } finally {
             connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV2(false);
         }
