@@ -2904,6 +2904,7 @@ public class PlanFragmentBuilder {
                 TupleDescriptor outputTupleDesc,
                 ExecPlan context) {
             ArrayList<Expr> groupingExpressions = Lists.newArrayList();
+            Map<ColumnRefOperator, Expr> groupingOutputs = Maps.newHashMap();
             // EXCHANGE_BYTES/_SPEED aggregate the total bytes/ratio on a node, without grouping, remove group-by here.
             // the group-by expressions just denote the hash distribution of an exchange operator.
             boolean forExchangePerf = aggregations.values().stream().anyMatch(aggFunc ->
@@ -2922,6 +2923,7 @@ public class PlanFragmentBuilder {
                     slotDesc.setType(groupingExpr.getType());
                     slotDesc.setIsNullable(groupingExpr.isNullable());
                     slotDesc.setIsMaterialized(true);
+                    groupingOutputs.put(grouping, new SlotRef(grouping.toString(), slotDesc));
                 }
             }
 
@@ -2968,6 +2970,11 @@ public class PlanFragmentBuilder {
 
                 partitionExpressions.add(new SlotRef(slotDesc));
             }
+
+            // The operators above must read the grouping keys from the slots of the output tuple: an outer join only
+            // marks the slots of its children's output tuples as nullable. Do it last: the aggregate functions read
+            // the input tuple, and a partition column that is also a grouping key gets a slot outside the tuple.
+            context.getColRefToExpr().putAll(groupingOutputs);
 
             outputTupleDesc.computeMemLayout();
 

@@ -1,0 +1,9 @@
+-- name: test_outer_join_grouping_key_nullable
+create table l (k int not null) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+create table r (k int not null, v int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+insert into l values (1), (2);
+insert into r values (1, 1), (1, 2), (3, 3);
+select l.k, l.k - b.k, b.k + 1, b.c from l left join (select k, count(*) c from r group by k) b on l.k = b.k order by 1;
+select l.k - b.k, b.k + 1 from l full join (select k, count(*) c from r group by k) b on l.k = b.k order by 1, 2;
+select l.k - b.k, b.k + 1 from (select k, count(*) c from r group by k) b right join l on l.k = b.k order by 1, 2;
+select l.k - b.k from l left join (select distinct k from r) b on l.k = b.k order by 1;
