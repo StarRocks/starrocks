@@ -853,6 +853,8 @@
                                         <exclude>org.eclipse.jetty:jetty-client</exclude>
                                         <exclude>org.eclipse.jetty:jetty-security</exclude>
                                         <exclude>org.eclipse.jetty:jetty-http</exclude>
+                                        <!-- kudu-client below 1.18.3 embeds Netty 4.1.110.Final (CVE-2026-75595) and protobuf 3.21.12 (CVE-2024-7254) -->
+                                        <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
