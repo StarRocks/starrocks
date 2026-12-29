@@ -20,7 +20,20 @@
 #include "column/column_helper.h"
 #include "common/object_pool.h"
 #include "common/status.h"
+<<<<<<< HEAD
 #include "connector/connector.h"
+=======
+#include "common/util/thrift_util.h"
+#include "compute_env/global_dict/fragment_dict_state.h"
+#include "compute_env/result/buffer_control_block.h"
+#include "connector_primitive/connector.h"
+#include "data_sink/result/customized_result_writer.h"
+#include "data_sink/result/http_result_writer.h"
+#include "data_sink/result/statistic_result_writer.h"
+#include "data_sink/result/variable_result_writer.h"
+#include "exec/exec_env.h"
+#include "exec/exec_factory.h"
+>>>>>>> 8071ecf ([BugFix] Support HTTP and internal result sinks in the short-circuit read (#88534))
 #include "exec/scan_node.h"
 #include "exec/short_circuit_hybrid.h"
 #include "runtime/exec_env.h"
@@ -109,6 +122,103 @@ private:
     std::vector<ExprContext*> _output_expr_ctxs;
 };
 
+// Converts the rows with the same writer the pipeline engine uses for the sink type, but keeps them in memory for
+// the short-circuit response instead of sending them through the result buffer.
+class ResultWriterMemorySink final : public DataSink {
+public:
+    ResultWriterMemorySink(const std::vector<TExpr>& t_exprs, const TResultSink& t_sink,
+                           std::vector<std::unique_ptr<TFetchDataResult>>& results)
+            : _t_exprs(t_exprs), _t_sink(t_sink), _results(results) {}
+
+    static bool is_supported(TResultSinkType::type type) {
+        switch (type) {
+        case TResultSinkType::HTTP_PROTOCAL:
+        case TResultSinkType::STATISTIC:
+        case TResultSinkType::VARIABLE:
+        case TResultSinkType::CUSTOMIZED:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    Status prepare(RuntimeState* state) override {
+        RETURN_IF_ERROR(DataSink::prepare(state));
+        RETURN_IF_ERROR(ExprFactory::create_expr_trees(state->obj_pool(), _t_exprs, &_output_expr_ctxs, state));
+        RETURN_IF_ERROR(ExprExecutor::prepare(_output_expr_ctxs, state));
+
+        _profile = state->obj_pool()->add(new RuntimeProfile("ResultMemorySink"));
+        _profile->add_info_string("SinkType", to_string(_t_sink.type));
+        // The writers require a buffer, but process_chunk() never puts anything in it.
+        _unused_buffer = std::make_unique<BufferControlBlock>(state->fragment_instance_id(), 1);
+        return _create_writer(state);
+    }
+
+    Status open(RuntimeState* state) override {
+        RETURN_IF_ERROR(_writer->open(state));
+        return ExprExecutor::open(_output_expr_ctxs, state);
+    }
+
+    Status send_chunk(RuntimeState* state, Chunk* chunk) override {
+        if (chunk->num_rows() == 0) {
+            return Status::OK();
+        }
+        ASSIGN_OR_RETURN(auto batches, _writer->process_chunk(chunk));
+        if (batches.empty()) {
+            return Status::OK();
+        }
+        // The response carries a single batch, so merge the batches a writer may have split the chunk into.
+        auto& rows = batches[0]->result_batch.rows;
+        for (size_t i = 1; i < batches.size(); ++i) {
+            auto& other = batches[i]->result_batch.rows;
+            rows.insert(rows.end(), std::make_move_iterator(other.begin()), std::make_move_iterator(other.end()));
+        }
+        _results.emplace_back(std::move(batches[0]));
+        return Status::OK();
+    }
+
+    Status close(RuntimeState* state, const Status& exec_status) override {
+        if (_closed) {
+            return Status::OK();
+        }
+        ExprExecutor::close(_output_expr_ctxs, state);
+        return DataSink::close(state, exec_status);
+    }
+
+    RuntimeProfile* profile() override { return _profile; }
+
+private:
+    Status _create_writer(RuntimeState* state) {
+        auto* buffer = _unused_buffer.get();
+        switch (_t_sink.type) {
+        case TResultSinkType::HTTP_PROTOCAL:
+            _writer = std::make_unique<HttpResultWriter>(buffer, _output_expr_ctxs, _profile, _t_sink.format);
+            break;
+        case TResultSinkType::STATISTIC:
+            _writer = std::make_unique<StatisticResultWriter>(buffer, _output_expr_ctxs, _profile);
+            break;
+        case TResultSinkType::VARIABLE:
+            _writer = std::make_unique<VariableResultWriter>(buffer, _output_expr_ctxs, _profile);
+            break;
+        case TResultSinkType::CUSTOMIZED:
+            _writer = std::make_unique<CustomizedResultWriter>(buffer, _output_expr_ctxs, _profile);
+            break;
+        default:
+            return Status::NotSupported(
+                    strings::Substitute("Short circuit not support result sink: $0", to_string(_t_sink.type)));
+        }
+        return _writer->init(state);
+    }
+
+    const std::vector<TExpr>& _t_exprs;
+    const TResultSink& _t_sink;
+    std::vector<std::unique_ptr<TFetchDataResult>>& _results;
+    std::vector<ExprContext*> _output_expr_ctxs;
+    RuntimeProfile* _profile = nullptr;
+    std::unique_ptr<BufferControlBlock> _unused_buffer;
+    std::unique_ptr<ResultWriter> _writer;
+};
+
 ShortCircuitExecutor::~ShortCircuitExecutor() {
     close();
 }
@@ -161,10 +271,15 @@ Status ShortCircuitExecutor::prepare(TExecShortCircuitParams& common_request) {
                                              *desc_tbl, scan_range, &_source));
 
     // build sink
-    if (_common_request->__isset.data_sink &&
-        !(_common_request->data_sink.type == TDataSinkType::RESULT_SINK &&
-          _common_request->data_sink.result_sink.type == TResultSinkType::type::MYSQL_PROTOCAL)) {
-        // sink is not mysql result sink
+    const bool is_result_sink =
+            _common_request->__isset.data_sink && _common_request->data_sink.type == TDataSinkType::RESULT_SINK;
+    if (is_result_sink && ResultWriterMemorySink::is_supported(_common_request->data_sink.result_sink.type)) {
+        _sink = std::make_unique<ResultWriterMemorySink>(output_exprs, _common_request->data_sink.result_sink,
+                                                         _results);
+    } else if (_common_request->__isset.data_sink &&
+               !(is_result_sink &&
+                 _common_request->data_sink.result_sink.type == TResultSinkType::type::MYSQL_PROTOCAL)) {
+        // the rows do not go back in the response
         TPlanFragmentExecParams t_params;
         RETURN_IF_ERROR(DataSink::create_data_sink(runtime_state(), _common_request->data_sink, output_exprs, t_params,
                                                    0, _source->row_desc(), &_sink));

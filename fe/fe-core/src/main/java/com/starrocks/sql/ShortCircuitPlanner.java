@@ -34,6 +34,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.thrift.TResultSinkType;
 
 import java.util.List;
 import java.util.Map;
@@ -43,10 +44,22 @@ public class ShortCircuitPlanner {
 
     public static final long MAX_RETURN_ROWS = 2048;
 
-    public static boolean checkSupportShortCircuitRead(OptExpression root, ConnectContext connectContext) {
+    public static boolean checkSupportShortCircuitRead(OptExpression root, ConnectContext connectContext,
+                                                       TResultSinkType resultSinkType) {
         if (!connectContext.getSessionVariable().isEnableShortCircuit()) {
             return false;
         }
+<<<<<<< HEAD
+=======
+        // The short-circuit RPC returns the rows to FE in its own response. That does not fit an Arrow Flight client,
+        // which pulls them from the root fragment instance on BE, or OUTFILE, which reports BE-side statistics.
+        if (resultSinkType == TResultSinkType.ARROW_FLIGHT_PROTOCAL || resultSinkType == TResultSinkType.FILE) {
+            return false;
+        }
+        if (containsAIFunction(root)) {
+            return false;
+        }
+>>>>>>> 8071ecf ([BugFix] Support HTTP and internal result sinks in the short-circuit read (#88534))
         return root.getOp().accept(new LogicalPlanChecker(), root, null);
     }
     protected static boolean isRedundant(Map<ColumnRefOperator, ScalarOperator> projections) {

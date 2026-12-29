@@ -25,8 +25,12 @@ import com.starrocks.qe.scheduler.NonRecoverableException;
 import com.starrocks.qe.scheduler.dag.ExecutionFragment;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.sql.StatementPlanner;
+import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TInternalScanRange;
 import com.starrocks.thrift.TNetworkAddress;
+import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.thrift.TScanRange;
 import com.starrocks.thrift.TScanRangeLocation;
 import com.starrocks.thrift.TScanRangeLocations;
@@ -186,6 +190,67 @@ public class ShortCircuitTest extends PlanTestBase {
         }
     }
 
+<<<<<<< HEAD
+=======
+    @Test
+    public void testShortCircuitKeepsVarcharKeysThatDifferAfterNul() throws Exception {
+        // 'a', 'a\0' and 'a\0b' are three distinct VARCHAR keys. StringLiteral.compareLiteral compares
+        // VARCHAR byte for byte, NUL included, so the dedup keeps all of them; merging them would drop
+        // a key tuple and silently lose a row.
+        starRocksAssert.withTable("CREATE TABLE `tprimary_vc` (\n" +
+                "  `pk1` varchar(20) NOT NULL COMMENT \"\",\n" +
+                "  `v1` int NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "PRIMARY KEY(`pk1`)\n" +
+                "DISTRIBUTED BY HASH(`pk1`) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        boolean oldShortCircuit = connectContext.getSessionVariable().isEnableShortCircuit();
+        boolean oldUnitTest = FeConstants.runningUnitTest;
+        connectContext.getSessionVariable().setEnableShortCircuit(true);
+        FeConstants.runningUnitTest = true;
+        try {
+            assertKeyTupleCount("select * from tprimary_vc where pk1 in ('a', 'a\\0b')", 2);
+            assertKeyTupleCount("select * from tprimary_vc where pk1 in ('a', 'a\\0')", 2);
+            assertKeyTupleCount("select * from tprimary_vc where pk1 in ('a\\0b', 'a\\0c')", 2);
+            // the same value written twice is still one key
+            assertKeyTupleCount("select * from tprimary_vc where pk1 in ('a\\0b', 'a\\0b')", 1);
+        } finally {
+            connectContext.getSessionVariable().setEnableShortCircuit(oldShortCircuit);
+            FeConstants.runningUnitTest = oldUnitTest;
+            starRocksAssert.dropTable("tprimary_vc");
+        }
+    }
+
+    @Test
+    public void testShortCircuitByResultSink() throws Exception {
+        boolean oldShortCircuit = connectContext.getSessionVariable().isEnableShortCircuit();
+        boolean oldUseDBLock = connectContext.getSessionVariable().isCboUseDBLock();
+        connectContext.getSessionVariable().setEnableShortCircuit(true);
+        try {
+            // the two values take the two planning paths: under the lock, and off a snapshot with retry
+            for (boolean useDBLock : new boolean[] {true, false}) {
+                connectContext.getSessionVariable().setCboUseDBLock(useDBLock);
+                Assertions.assertTrue(isShortCircuit(TResultSinkType.MYSQL_PROTOCAL));
+                Assertions.assertTrue(isShortCircuit(TResultSinkType.HTTP_PROTOCAL));
+                Assertions.assertTrue(isShortCircuit(TResultSinkType.STATISTIC));
+                Assertions.assertTrue(isShortCircuit(TResultSinkType.VARIABLE));
+                Assertions.assertTrue(isShortCircuit(TResultSinkType.CUSTOMIZED));
+                Assertions.assertFalse(isShortCircuit(TResultSinkType.ARROW_FLIGHT_PROTOCAL));
+                Assertions.assertFalse(isShortCircuit(TResultSinkType.FILE));
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableShortCircuit(oldShortCircuit);
+            connectContext.getSessionVariable().setCboUseDBLock(oldUseDBLock);
+        }
+    }
+
+    private static boolean isShortCircuit(TResultSinkType sinkType) {
+        StatementBase stmt = SqlParser.parseOneWithStarRocksDialect("select * from tprimary1 where pk1 in (20, 30)",
+                connectContext.getSessionVariable());
+        return StatementPlanner.plan(stmt, connectContext, sinkType).isShortCircuit();
+    }
+
+>>>>>>> 8071ecf ([BugFix] Support HTTP and internal result sinks in the short-circuit read (#88534))
     private void assertKeyTupleCount(String sql, int expected) throws Exception {
         ExecPlan plan = getExecPlan(sql);
         OlapScanNode scan = (OlapScanNode) plan.getScanNodes().stream()
