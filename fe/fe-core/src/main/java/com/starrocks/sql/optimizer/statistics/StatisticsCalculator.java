@@ -411,7 +411,11 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                 paths.putIfAbsent(subfield, path);
             }
         }
+<<<<<<< HEAD
         // ask the connector only about a scan that filters on a path: most scans do not
+=======
+        // the connector is asked only when the predicate has a path to estimate
+>>>>>>> 02f22cc13f3... [BugFix][RB-3279] Fix planning failure of a filtered Iceberg metadata table in unified catalog (#75767)
         if (paths.isEmpty() || !analyzedStatisticsDescribeScan(scan, table)) {
             return new SubfieldPredicate(predicate, statistics, List.of());
         }
