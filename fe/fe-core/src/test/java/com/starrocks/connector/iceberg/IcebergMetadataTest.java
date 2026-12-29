@@ -174,6 +174,14 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+<<<<<<< HEAD
+=======
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+>>>>>>> 8396940 ([BugFix] Fix empty Iceberg metadata tables when main has no snapshot (#88676))
 
 import static com.starrocks.catalog.Table.TableType.ICEBERG;
 import static com.starrocks.catalog.Type.DATE;
@@ -2550,6 +2558,145 @@ public class IcebergMetadataTest extends TableTestBase {
     }
 
     @Test
+<<<<<<< HEAD
+=======
+    public void testGetMetaSpecForAllSnapshotsTables(@Mocked LocalMetastore localMetastore,
+                                                     @Mocked TemporaryTableMgr temporaryTableMgr) {
+        mockedNativeTableA.newAppend().appendFile(FILE_A).commit();
+        mockedNativeTableA.newRowDelta().addDeletes(FILE_A_DELETES).commit();
+        // rewrites the data manifest, so the first one is reachable only from the older snapshots
+        mockedNativeTableA.newDelete().deleteFile(FILE_A).commit();
+
+        new MockUp<IcebergHiveCatalog>() {
+            @Mock
+            org.apache.iceberg.Table getTable(ConnectContext context, String dbName, String tableName)
+                    throws StarRocksConnectorException {
+                return mockedNativeTableA;
+            }
+
+            @Mock
+            Database getDB(ConnectContext context, String dbName) {
+                return new Database(0, dbName);
+            }
+        };
+
+        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
+        CachingIcebergCatalog cachingIcebergCatalog = new CachingIcebergCatalog(
+                CATALOG_NAME, icebergHiveCatalog, DEFAULT_CATALOG_PROPERTIES, Executors.newSingleThreadExecutor());
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, cachingIcebergCatalog,
+                Executors.newSingleThreadExecutor(), new IcebergCatalogProperties(DEFAULT_CONFIG));
+        MetadataMgr metadataMgr = new MetadataMgr(localMetastore, temporaryTableMgr, null, null);
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Optional<ConnectorMetadata> getOptionalMetadata(String catalogName) {
+                return Optional.of(metadata);
+            }
+        };
+
+        Set<String> allManifests = new HashSet<>();
+        Set<String> liveDataManifests = new HashSet<>();
+        Set<String> liveDeleteManifests = new HashSet<>();
+        for (Snapshot snapshot : mockedNativeTableA.snapshots()) {
+            for (ManifestFile manifest : snapshot.allManifests(mockedNativeTableA.io())) {
+                allManifests.add(manifest.path());
+                if (manifest.hasAddedFiles() || manifest.hasExistingFiles()) {
+                    (manifest.content() == ManifestContent.DATA ? liveDataManifests : liveDeleteManifests)
+                            .add(manifest.path());
+                }
+            }
+        }
+        Set<String> currentManifests = mockedNativeTableA.currentSnapshot().allManifests(mockedNativeTableA.io())
+                .stream().map(ManifestFile::path).collect(Collectors.toSet());
+        Assertions.assertTrue(allManifests.size() > currentManifests.size());
+
+        Function<MetadataTableType, Set<String>> splitPaths = type -> {
+            IcebergMetaSpec spec = metadataMgr.getSerializedMetaSpec("catalog", "db", "tg", -1, null, type).cast();
+            List<String> paths = spec.getSplits().stream().map(RemoteMetaSplit::path).collect(Collectors.toList());
+            Set<String> distinct = new HashSet<>(paths);
+            Assertions.assertEquals(distinct.size(), paths.size(), "a manifest is scanned once");
+            return distinct;
+        };
+        // $entries keeps the rewritten data manifest that holds only the DELETED entry of FILE_A
+        Assertions.assertEquals(currentManifests, splitPaths.apply(MetadataTableType.ENTRIES));
+        Assertions.assertTrue(splitPaths.apply(MetadataTableType.FILES).size() < currentManifests.size());
+        Assertions.assertEquals(liveDataManifests, splitPaths.apply(MetadataTableType.ALL_DATA_FILES));
+        Assertions.assertEquals(liveDeleteManifests, splitPaths.apply(MetadataTableType.ALL_DELETE_FILES));
+        Assertions.assertEquals(allManifests, splitPaths.apply(MetadataTableType.ALL_ENTRIES));
+        // the scanner reads the manifest lists itself
+        Assertions.assertEquals(Set.of(IcebergMetaSplit.PLACEHOLDER_FILE_PATH),
+                splitPaths.apply(MetadataTableType.ALL_MANIFESTS));
+    }
+
+    @Test
+    public void testGetMetaSpecWithoutMainSnapshot(@Mocked LocalMetastore localMetastore,
+                                                   @Mocked TemporaryTableMgr temporaryTableMgr) {
+        // only a branch is written, so main has no snapshot
+        org.apache.iceberg.Table branchOnly = create(SCHEMA_A, SPEC_A, "branch_only", 2);
+        branchOnly.newAppend().appendFile(FILE_A).toBranch("b1").commit();
+        Assertions.assertNull(branchOnly.currentSnapshot());
+        org.apache.iceberg.Table neverWritten = create(SCHEMA_A, SPEC_A, "never_written", 2);
+
+        new MockUp<IcebergHiveCatalog>() {
+            @Mock
+            org.apache.iceberg.Table getTable(ConnectContext context, String dbName, String tableName)
+                    throws StarRocksConnectorException {
+                return tableName.equals("branch_only") ? branchOnly : neverWritten;
+            }
+
+            @Mock
+            Database getDB(ConnectContext context, String dbName) {
+                return new Database(0, dbName);
+            }
+        };
+        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
+        CachingIcebergCatalog cachingIcebergCatalog = new CachingIcebergCatalog(
+                CATALOG_NAME, icebergHiveCatalog, DEFAULT_CATALOG_PROPERTIES, Executors.newSingleThreadExecutor());
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, cachingIcebergCatalog,
+                Executors.newSingleThreadExecutor(), new IcebergCatalogProperties(DEFAULT_CONFIG));
+        MetadataMgr metadataMgr = new MetadataMgr(localMetastore, temporaryTableMgr, null, null);
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Optional<ConnectorMetadata> getOptionalMetadata(String catalogName) {
+                return Optional.of(metadata);
+            }
+        };
+
+        BiFunction<String, MetadataTableType, IcebergMetaSpec> metaSpec = (tableName, type) ->
+                metadataMgr.getSerializedMetaSpec("catalog", "db", tableName, -1, null, type).cast();
+        for (String tableName : List.of("branch_only", "never_written")) {
+            // read from the table metadata, not from the current snapshot
+            for (MetadataTableType type : List.of(MetadataTableType.PROPERTIES, MetadataTableType.METADATA_LOG_ENTRIES,
+                    MetadataTableType.REFS, MetadataTableType.SNAPSHOTS, MetadataTableType.ALL_MANIFESTS)) {
+                IcebergMetaSpec spec = metaSpec.apply(tableName, type);
+                Assertions.assertNotSame(IcebergMetaSpec.EMPTY, spec, tableName + " " + type);
+                Assertions.assertEquals(List.of(IcebergMetaSplit.PLACEHOLDER_FILE_PATH),
+                        spec.getSplits().stream().map(RemoteMetaSplit::path).collect(Collectors.toList()));
+            }
+            for (MetadataTableType type : List.of(MetadataTableType.FILES, MetadataTableType.PARTITIONS,
+                    MetadataTableType.ENTRIES, MetadataTableType.MANIFESTS, MetadataTableType.HISTORY)) {
+                Assertions.assertSame(IcebergMetaSpec.EMPTY, metaSpec.apply(tableName, type), tableName + " " + type);
+            }
+        }
+        for (MetadataTableType type : List.of(MetadataTableType.ALL_DATA_FILES, MetadataTableType.ALL_ENTRIES)) {
+            Assertions.assertEquals(1, metaSpec.apply("branch_only", type).getSplits().size());
+            Assertions.assertEquals(0, metaSpec.apply("never_written", type).getSplits().size());
+        }
+    }
+
+    @Test
+    public void testMetadataTablePartitionFieldsSkipUnsupportedTypes() {
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "t", Types.TimeType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("t").identity("id").build();
+        org.apache.iceberg.Table table = create(schema, spec, "time_part", 2);
+        // a TIME partition value cannot reach BE, so the partition struct of the metadata tables leaves it out
+        Assertions.assertEquals(List.of("id"), IcebergPartitionUtils.getAllPartitionFields(table).stream()
+                .map(PartitionField::name).collect(Collectors.toList()));
+    }
+
+    @Test
+>>>>>>> 8396940 ([BugFix] Fix empty Iceberg metadata tables when main has no snapshot (#88676))
     public void testIcebergMetadataTableQueryMetric(@Mocked LocalMetastore localMetastore,
                                                     @Mocked TemporaryTableMgr temporaryTableMgr) {
         mockedNativeTableG.newAppend().appendFile(FILE_B_5).commit();
