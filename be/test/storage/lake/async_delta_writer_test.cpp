@@ -1322,8 +1322,7 @@ TEST_F(LakeAsyncDeltaWriterTest, test_cancel) {
     delta_writer->close();
 }
 
-// Test that cancel() causes subsequent finish() to fail with cancelled status.
-TEST_F(LakeAsyncDeltaWriterTest, test_finish_after_cancel) {
+TEST_F(LakeAsyncDeltaWriterTest, test_finish_prefers_cancel_reason_to_flush_error) {
     static const int kChunkSize = 128;
     auto chunk0 = generate_data(kChunkSize);
     auto indexes = std::vector<uint32_t>(kChunkSize);
@@ -1333,6 +1332,8 @@ TEST_F(LakeAsyncDeltaWriterTest, test_finish_after_cancel) {
 
     auto txn_id = next_id();
     auto tablet_id = _tablet_metadata->id();
+    CountDownLatch flush_latch(1);
+    CountDownLatch finish_latch(1);
     ASSIGN_OR_ABORT(auto delta_writer, AsyncDeltaWriterBuilder()
                                                .set_tablet_manager(_tablet_mgr.get())
                                                .set_tablet_id(tablet_id)
@@ -1343,22 +1344,25 @@ TEST_F(LakeAsyncDeltaWriterTest, test_finish_after_cancel) {
                                                .build());
     ASSERT_OK(delta_writer->open());
 
-    CountDownLatch write_latch(1);
-    delta_writer->write(&chunk0, indexes.data(), indexes.size(), [&](const Status& st) {
-        ASSERT_OK(st);
-        write_latch.count_down();
+    delta_writer->write(&chunk0, indexes.data(), indexes.size(), [](const Status& st) { EXPECT_OK(st); });
+    delta_writer->flush([&](const Status& st) {
+        EXPECT_OK(st);
+        flush_latch.count_down();
     });
-    write_latch.wait();
+    ASSERT_TRUE(flush_latch.wait_for(std::chrono::seconds(10)));
+    ASSERT_TRUE(delta_writer->delta_writer()->has_submitted_spill_flush());
+    auto flush_token = delta_writer->delta_writer()->get_flush_token();
+    ASSERT_OK(flush_token->wait());
+    flush_token->set_status(Status::IOError("local flush failure"));
 
     delta_writer->cancel(Status::Cancelled("txn aborted before finish"));
 
-    CountDownLatch finish_latch(1);
     delta_writer->finish([&](StatusOr<TxnLogPtr> res) {
-        ASSERT_TRUE(res.status().is_cancelled()) << res.status();
-        ASSERT_TRUE(res.status().message().find("txn aborted before finish") != std::string::npos);
+        EXPECT_TRUE(res.status().is_cancelled()) << res.status();
+        EXPECT_EQ("txn aborted before finish", res.status().message());
         finish_latch.count_down();
     });
-    finish_latch.wait();
+    ASSERT_TRUE(finish_latch.wait_for(std::chrono::seconds(10)));
 
     delta_writer->close();
 }

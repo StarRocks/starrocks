@@ -225,8 +225,10 @@ Status SpillPartitionChunkWriter::finish() {
     if (_load_chunk_spiller->empty()) {
         VLOG(2) << "flush to remote directly when finish, query_id: " << print_id(_state->query_id())
                 << ", writer_id: " << print_id(_writer_id);
-        RETURN_IF_ERROR(_flush_to_file());
-        return commit_file();
+        // Close the stream even after a flush error, and let the sink finish its other writers.
+        _handle_err(_flush_to_file());
+        _handle_err(commit_file());
+        return Status::OK();
     }
 
     auto cb = [this](const Status& st) {

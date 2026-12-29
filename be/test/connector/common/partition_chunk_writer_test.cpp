@@ -388,6 +388,15 @@ TEST_F(PartitionChunkWriterTest, spill_partition_chunk_writer) {
 }
 
 TEST_F(PartitionChunkWriterTest, spill_partition_chunk_writer_reports_spill_error) {
+    class CloseFailingWriter final : public MockWriter {
+    public:
+        FileCommitResult close() override {
+            auto result = MockWriter::close();
+            result.io_status = Status::IOError("injected writer close error");
+            return result;
+        }
+    };
+
     TEST_ENABLE_ERROR_POINT("PosixFileSystem::pre_allocate", Status::IOError("injected local spill write error"));
     SyncPoint::GetInstance()->EnableProcessing();
     DeferOp disable_error_point([] {
@@ -406,7 +415,7 @@ TEST_F(PartitionChunkWriterTest, spill_partition_chunk_writer_reports_spill_erro
     EXPECT_CALL(*mock_writer_factory, create(_)).WillOnce([](const std::string&) {
         return WriterAndStream{
                 .stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr),
-                .writer = std::make_unique<MockWriter>(),
+                .writer = std::make_unique<CloseFailingWriter>(),
         };
     });
     auto sort_ordering = std::make_shared<SortOrdering>();
@@ -423,7 +432,7 @@ TEST_F(PartitionChunkWriterTest, spill_partition_chunk_writer_reports_spill_erro
     SpillPartitionChunkWriter writer("c1", {}, ctx);
     writer.set_io_poller(&poller);
     writer.set_commit_callback([](const CommitResult&) {});
-    writer.set_error_handler([&](const Status& s) { status = s; });
+    writer.set_error_handler([&](const Status& s) { status.update(s); });
     ASSERT_OK(writer.init());
 
     ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 1);
@@ -436,6 +445,8 @@ TEST_F(PartitionChunkWriterTest, spill_partition_chunk_writer_reports_spill_erro
     EXPECT_EQ(0, writer_helper->written_rows());
     ASSERT_OK(writer.finish());
     EXPECT_TRUE(writer.is_finished());
+    EXPECT_EQ(nullptr, writer.out_stream());
+    EXPECT_EQ("injected local spill write error", status.message());
     EXPECT_EQ(0, writer_helper->result_rows());
 }
 

@@ -291,9 +291,10 @@ inline int AsyncDeltaWriterImpl::execute(void* meta, bthread::TaskIterator<Async
             auto finish_task = std::static_pointer_cast<FinishTask>(task_ptr);
             const bool spill_flush_submitted = delta_writer->has_submitted_spill_flush();
             if (st.ok() && spill_flush_submitted) {
-                // A failed flush may have produced no spill blocks. Report its error before trying the merge queue.
-                if (auto flush_token = delta_writer->get_flush_token(); flush_token != nullptr) {
-                    st.update(flush_token->status());
+                // Preserve finish's cancellation precedence before checking for a recorded flush error.
+                st = delta_writer->cancel_status();
+                if (auto flush_token = delta_writer->get_flush_token(); st.ok() && flush_token != nullptr) {
+                    st = flush_token->status();
                 }
                 LOG_IF(ERROR, !st.ok()) << "Fail to finish write. tablet_id: " << delta_writer->tablet_id()
                                         << " txn_id: " << delta_writer->txn_id() << ": " << st;
