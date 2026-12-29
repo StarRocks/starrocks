@@ -1363,7 +1363,7 @@ under the License.
             <dependency>
                 <groupId>org.mariadb.jdbc</groupId>
                 <artifactId>mariadb-java-client</artifactId>
-                <version>3.3.2</version>
+                <version>3.3.7</version>
             </dependency>
 
             <!-- https://mvnrepository.com/artifact/org.postgresql/postgresql -->
@@ -1954,6 +1954,8 @@ under the License.
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
                                         <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
                                         <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
+                                        <!-- mariadb-java-client below 3.3.7 is affected by CVE-2026-55856/55857/55858/61700 and CVE-2026-119210/76/79/80/81 -->
+                                        <exclude>org.mariadb.jdbc:mariadb-java-client:[,3.3.7)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
