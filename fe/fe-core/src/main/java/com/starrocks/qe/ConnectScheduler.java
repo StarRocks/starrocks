@@ -353,6 +353,17 @@ public class ConnectScheduler {
         return sessionIds;
     }
 
+    // Whether the session has a connection on this frontend, that is, whether listAllSessionsId lists it. Without
+    // connStatsLock: a session that connected before the call is found, and one that disconnected before it is not.
+    public boolean hasSession(UUID sessionId) {
+        for (ConnectContext ctx : connectionMap.values()) {
+            if (sessionId.equals(ctx.getSessionId())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public int getTotalConnCount() {
         return connectionMap.size();
     }
