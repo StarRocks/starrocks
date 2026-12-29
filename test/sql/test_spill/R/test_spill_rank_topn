@@ -1,0 +1,57 @@
+-- name: test_spill_rank_topn
+CREATE TABLE t (id BIGINT, k INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t SELECT generate_series, generate_series % 5 FROM TABLE(generate_series(1, 20000));
+-- result:
+-- !result
+set enable_spill = false;
+-- result:
+-- !result
+SELECT rk, count(*) FROM (SELECT id, k, rank() OVER (ORDER BY k) rk FROM t) x WHERE rk <= 10 GROUP BY rk ORDER BY rk;
+-- result:
+1	4000
+-- !result
+SELECT rk, count(*) FROM (SELECT id, k, rank() OVER (ORDER BY k) rk FROM t) x WHERE rk <= 4001 GROUP BY rk ORDER BY rk;
+-- result:
+1	4000
+4001	4000
+-- !result
+set enable_spill = true;
+-- result:
+-- !result
+set spill_mode = "auto";
+-- result:
+-- !result
+SELECT rk, count(*) FROM (SELECT id, k, rank() OVER (ORDER BY k) rk FROM t) x WHERE rk <= 10 GROUP BY rk ORDER BY rk;
+-- result:
+1	4000
+-- !result
+SELECT rk, count(*) FROM (SELECT id, k, rank() OVER (ORDER BY k) rk FROM t) x WHERE rk <= 4001 GROUP BY rk ORDER BY rk;
+-- result:
+1	4000
+4001	4000
+-- !result
+SELECT rk, count(*) FROM (SELECT id, k, dense_rank() OVER (ORDER BY k) rk FROM t) x WHERE rk <= 2 GROUP BY rk ORDER BY rk;
+-- result:
+1	4000
+2	4000
+-- !result
+SELECT count(*) FROM (SELECT id, k, row_number() OVER (ORDER BY k) rk FROM t) x WHERE rk <= 10;
+-- result:
+10
+-- !result
+set pipeline_dop = 1;
+-- result:
+-- !result
+SELECT rk, count(*) FROM (SELECT id, k, rank() OVER (ORDER BY k) rk FROM t) x WHERE rk <= 10 GROUP BY rk ORDER BY rk;
+-- result:
+1	4000
+-- !result
+set spill_mode = "force";
+-- result:
+-- !result
+SELECT rk, count(*) FROM (SELECT id, k, rank() OVER (ORDER BY k) rk FROM t) x WHERE rk <= 10 GROUP BY rk ORDER BY rk;
+-- result:
+1	4000
+-- !result
