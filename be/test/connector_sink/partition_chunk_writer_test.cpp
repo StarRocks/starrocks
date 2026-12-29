@@ -14,12 +14,16 @@
 
 #include "connector/partition_chunk_writer.h"
 
+#include <fmt/format.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest-param-test.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <future>
 
+<<<<<<< HEAD:be/test/connector_sink/partition_chunk_writer_test.cpp
 #include "column/array_column.h"
 #include "column/map_column.h"
 #include "column/struct_column.h"
@@ -27,6 +31,24 @@
 #include "connector/iceberg_chunk_sink.h"
 #include "connector/sink_memory_manager.h"
 #include "exec/pipeline/fragment_context.h"
+=======
+#include "base/concurrency/await.h"
+#include "base/testutil/assert.h"
+#include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
+#include "column/array_column.h"
+#include "column/chunk_factory.h"
+#include "column/column_helper.h"
+#include "column/map_column.h"
+#include "column/struct_column.h"
+#include "common/config_exec_fwd.h"
+#include "common/config_ingest_fwd.h"
+#include "common/system/cpu_info.h"
+#include "compute_env/load_spill/load_spill_block_merge_executor.h"
+#include "compute_env/spill/dir_manager.h"
+#include "connector/common/connector_sink_executor.h"
+#include "formats/column_evaluator.h"
+>>>>>>> c6d0601 ([BugFix] Keep the slot ids when a connector sink splits a sorted chunk (#88677)):be/test/connector/common/partition_chunk_writer_test.cpp
 #include "formats/file_writer.h"
 #include "formats/parquet/parquet_test_util/util.h"
 #include "formats/utils.h"
@@ -56,6 +78,7 @@ protected:
 
     // Defined below, once the mock writer/helper types it needs are declared
     void test_sorted_spill_with_null(bool is_asc, bool is_null_first, const std::vector<std::string>& expected);
+    void test_sorted_chunk_written_directly(const std::vector<SlotId>& input_slots, int failing_spill_write = 0);
 
     ObjectPool _pool;
     std::shared_ptr<pipeline::FragmentContext> _fragment_context;
@@ -1367,5 +1390,222 @@ TEST_F(PartitionChunkWriterTest, sorted_spill_asc_null_first) {
     test_sorted_spill_with_null(true, true, {"NULL", "NULL", "NULL", "aaa1", "aaa2", "aaa3", "ccc1", "ccc2", "ccc3"});
 }
 
+<<<<<<< HEAD:be/test/connector_sink/partition_chunk_writer_test.cpp
+=======
+// Reads the columns to write by slot id, as the Parquet writer does.
+class SlotReadingWriter : public MockWriter {
+public:
+    SlotReadingWriter(std::vector<SlotId> slots, std::vector<std::string>* rows)
+            : _slots(std::move(slots)), _rows(rows) {}
+
+    Status write(Chunk* chunk) override {
+        for (SlotId slot : _slots) {
+            if (!chunk->is_slot_exist(slot)) {
+                return Status::InternalError(fmt::format("slot_id {} not found (known slots: {}, num_columns: {})",
+                                                         slot, chunk->get_slot_id_to_index_map().size(),
+                                                         chunk->num_columns()));
+            }
+        }
+        for (size_t i = 0; i < chunk->num_rows(); ++i) {
+            std::string row;
+            for (SlotId slot : _slots) {
+                row += chunk->get_column_by_slot_id(slot)->get(i).get_slice().to_string() + ";";
+            }
+            _rows->push_back(std::move(row));
+        }
+        return Status::OK();
+    }
+
+private:
+    std::vector<SlotId> _slots;
+    std::vector<std::string>* _rows;
+};
+
+// A sorted chunk is written to the file directly when the buffered chunks reach the file size, or when its spill fails:
+// the spill writes one row at a time, and fails from the write |failing_spill_write| (from 1) on.
+// Writes c1 (slot 1) and c2 (slot 2, or slot 1 again without a slot 2) of an input chunk with the given slots.
+void PartitionChunkWriterTest::test_sorted_chunk_written_directly(const std::vector<SlotId>& input_slots,
+                                                                  int failing_spill_write) {
+    std::string fs_base_path = "base_path";
+    std::filesystem::create_directories(fs_base_path + "/c1");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+    // Split the 3 rows into 2 chunks.
+    DeferOp restore_config(
+            [chunk_size = config::vector_chunk_size, spill_bytes = config::load_spill_max_chunk_bytes]() {
+                config::vector_chunk_size = chunk_size;
+                config::load_spill_max_chunk_bytes = spill_bytes;
+            });
+    config::vector_chunk_size = 2;
+    config::load_spill_max_chunk_bytes = 1;
+
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_VARCHAR_DESC}, {"c2", TYPE_VARCHAR_DESC}, {""}};
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+    const bool has_slot2 = std::find(input_slots.begin(), input_slots.end(), 2) != input_slots.end();
+    const std::vector<SlotId> written_slots = {1, has_slot2 ? 2 : 1};
+    auto evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>();
+    for (SlotId slot : written_slots) {
+        evaluators->push_back(std::make_unique<ColumnSlotIdEvaluator>(slot, TYPE_VARCHAR_DESC));
+    }
+
+    WriterHelper::instance()->reset();
+    std::vector<std::string> rows;
+    auto mock_writer_factory = std::make_shared<MockFileWriterFactory>();
+    EXPECT_CALL(*mock_writer_factory, create(_)).WillRepeatedly([&](const std::string&) {
+        WriterAndStream ws;
+        ws.writer = std::make_unique<SlotReadingWriter>(written_slots, &rows);
+        ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+        return ws;
+    });
+    auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+    auto sort_ordering = std::make_shared<SortOrdering>();
+    sort_ordering->sort_key_idxes = {0};
+    sort_ordering->sort_descs.descs.emplace_back(true, true);
+    const int64_t max_file_size = failing_spill_write > 0 ? 1073741824 : 1;
+    SpillPartitionChunkWriterFactory factory(std::make_shared<SpillPartitionChunkWriterContext>(
+            SpillPartitionChunkWriterContext{{mock_writer_factory, location_provider, max_file_size, false},
+                                             nullptr,
+                                             _runtime_state.get(),
+                                             _spill_executor.get(),
+                                             tuple_desc,
+                                             evaluators,
+                                             sort_ordering}));
+    ASSERT_OK(factory.init());
+    auto writer = factory.create("c1", std::vector<int8_t>());
+    Status status;
+    auto poller = MockPoller();
+    writer->set_io_poller(&poller);
+    writer->set_commit_callback([](const CommitResult&) {});
+    writer->set_error_handler([&status](const Status& s) { status = s; });
+    ASSERT_OK(writer->init());
+
+    auto chunk = std::make_shared<Chunk>();
+    for (SlotId slot : input_slots) {
+        auto column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
+        for (const char* key : {"c", "a", "b"}) {
+            column->append_datum(Slice(key + std::to_string(slot)));
+        }
+        chunk->append_column(std::move(column), slot);
+    }
+
+    std::atomic<int> spill_writes = 0;
+    if (failing_spill_write > 0) {
+        SyncPoint::GetInstance()->EnableProcessing();
+        // A full local disk, and then the remote block that replaces the local one fails too.
+        SyncPoint::GetInstance()->SetCallBack("PosixFileSystem::appendv", [&](void* arg) {
+            if (++spill_writes >= failing_spill_write) {
+                *static_cast<Status*>(arg) = Status::CapacityLimitExceed("injected appendv error");
+            }
+        });
+    }
+    DeferOp disable_error([&]() {
+        if (failing_spill_write > 0) {
+            SyncPoint::GetInstance()->ClearCallBack("PosixFileSystem::appendv");
+            SyncPoint::GetInstance()->DisableProcessing();
+        }
+    });
+    ASSERT_OK(writer->write(chunk));
+    ASSERT_OK(writer->flush());
+    ASSERT_OK(writer->wait_flush());
+    ASSERT_OK(writer->finish());
+    Awaitility().timeout(3 * 1000 * 1000).interval(1000).until([&]() { return writer->is_finished(); });
+    ASSERT_OK(status);
+    ASSERT_EQ(failing_spill_write > 0 ? failing_spill_write + 1 : 0, spill_writes);
+    const std::vector<std::string> expected = has_slot2 ? std::vector<std::string>{"a1;a2;", "b1;b2;", "c1;c2;"}
+                                                        : std::vector<std::string>{"a1;a1;", "b1;b1;", "c1;c1;"};
+    EXPECT_EQ(expected, rows);
+}
+
+// A row delta sink's input also has _file, _pos and op_code, which are not written.
+TEST_F(PartitionChunkWriterTest, sorted_direct_write_more_slots_than_columns) {
+    test_sorted_chunk_written_directly({10, 11, 1, 2, 12});
+}
+
+TEST_F(PartitionChunkWriterTest, sorted_direct_write_more_slots_than_columns_after_spill_error) {
+    test_sorted_chunk_written_directly({10, 11, 1, 2, 12}, 1);
+}
+
+// The row that was spilled before the error must not be merged into the file again.
+TEST_F(PartitionChunkWriterTest, sorted_direct_write_after_partial_spill) {
+    test_sorted_chunk_written_directly({10, 11, 1, 2, 12}, 2);
+}
+
+// Two table columns can be fed by one input column.
+TEST_F(PartitionChunkWriterTest, sorted_direct_write_fewer_slots_than_columns) {
+    test_sorted_chunk_written_directly({1});
+}
+
+TEST_F(PartitionChunkWriterTest, sorted_direct_write_same_slots_as_columns) {
+    test_sorted_chunk_written_directly({1, 2});
+}
+
+// VARIANT has no storage type: a sorted write fails at partition writer init and an unsorted one never spills,
+// instead of crashing.
+TEST_F(PartitionChunkWriterTest, variant_column_is_not_sorted_or_spilled) {
+    std::string fs_base_path = "base_path";
+    std::filesystem::create_directories(fs_base_path + "/c1");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+    auto writer_helper = WriterHelper::instance();
+    auto make_factory = [&](TupleDescriptor* tuple_desc, std::shared_ptr<SortOrdering> sort_ordering) {
+        auto mock_writer_factory = std::make_shared<MockFileWriterFactory>();
+        EXPECT_CALL(*mock_writer_factory, create(_)).WillRepeatedly([](const std::string&) {
+            WriterAndStream ws;
+            ws.writer = std::make_unique<MockWriter>();
+            ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+            return ws;
+        });
+        auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+        return std::make_shared<SpillPartitionChunkWriterFactory>(std::make_shared<SpillPartitionChunkWriterContext>(
+                SpillPartitionChunkWriterContext{{mock_writer_factory, location_provider, 1073741824, false},
+                                                 nullptr,
+                                                 _runtime_state.get(),
+                                                 _spill_executor.get(),
+                                                 tuple_desc,
+                                                 nullptr,
+                                                 std::move(sort_ordering)}));
+    };
+    auto sort_by_c1 = std::make_shared<SortOrdering>();
+    sort_by_c1->sort_key_idxes = {0};
+    sort_by_c1->sort_descs.descs.emplace_back(true, false);
+
+    // c2 is ARRAY<VARIANT>: a nested VARIANT is found too.
+    parquet::Utils::SlotDesc c2{"c2", TypeDescriptor::from_logical_type(LogicalType::TYPE_ARRAY)};
+    c2.type.children.push_back(TypeDescriptor(TYPE_VARIANT));
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, c2, {""}};
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+    // Sorted: the sink inits fine, so a statement that writes no rows succeeds; a partition's writer fails at init.
+    {
+        auto factory = make_factory(tuple_desc, sort_by_c1);
+        ASSERT_OK(factory->init());
+        Status st = factory->create("c1", std::vector<int8_t>())->init();
+        ASSERT_TRUE(st.is_not_supported()) << st;
+        EXPECT_NE(std::string::npos, st.message().find("c2"));
+    }
+    // Unsorted: every flush commits the file instead of switching to spilling.
+    {
+        writer_helper->reset();
+        Status status;
+        auto poller = MockPoller();
+        auto factory = make_factory(tuple_desc, nullptr);
+        ASSERT_OK(factory->init());
+        auto writer = factory->create("c1", std::vector<int8_t>());
+        writer->set_io_poller(&poller);
+        writer->set_commit_callback([](const CommitResult&) {});
+        writer->set_error_handler([&status](const Status& s) { status = s; });
+        ASSERT_OK(writer->init());
+        for (int32_t i = 0; i < 3; ++i) {
+            ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 1);
+            chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(i));
+            chunk->get_column_raw_ptr_by_index(1)->append_nulls(1);
+            ASSERT_OK(writer->write(chunk));
+            ASSERT_OK(writer->flush());
+        }
+        ASSERT_OK(writer->finish());
+        ASSERT_OK(status);
+        EXPECT_EQ(3, writer_helper->result_rows());
+        EXPECT_EQ(writer_helper->result_chunks().size(), 3);
+    }
+}
+
+>>>>>>> c6d0601 ([BugFix] Keep the slot ids when a connector sink splits a sorted chunk (#88677)):be/test/connector/common/partition_chunk_writer_test.cpp
 } // namespace
 } // namespace starrocks::connector

@@ -139,11 +139,24 @@ StatusOr<size_t> LoadChunkSpiller::spill(const Chunk& chunk, int64_t slot_idx) {
     auto block_group = _block_manager->block_container()->create_block_group(slot_idx);
     auto output = std::make_shared<LoadSpillOutputDataStream>(_block_manager, block_group);
     // 2. spill
-    RETURN_IF_ERROR(_do_spill(chunk, output));
+    Status st = _do_spill(chunk, output);
     // 3. flush
+<<<<<<< HEAD:be/src/storage/load_chunk_spiller.cpp
     RETURN_IF_ERROR(output->flush());
     if (_pipeline_merge_context) {
         _pipeline_merge_context->mark_slot_ready(slot_idx);
+=======
+    if (st.ok()) {
+        st = output->flush();
+    }
+    if (!st.ok()) {
+        // A connector sink then writes the whole chunk to the data file, so the blocks spilled so far must not be merged.
+        _block_manager->block_container()->remove_block_group(block_group);
+        return st;
+    }
+    if (_slot_tracker) {
+        _slot_tracker->mark_slot_ready(slot_idx);
+>>>>>>> c6d0601 ([BugFix] Keep the slot ids when a connector sink splits a sorted chunk (#88677)):be/src/compute_env/load_spill/load_chunk_spiller.cpp
     }
     return output->append_bytes();
 }

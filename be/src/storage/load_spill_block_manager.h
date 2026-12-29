@@ -68,6 +68,8 @@ class LoadSpillBlockContainer {
 public:
     void append_block(spill::BlockGroup* block_group, const spill::BlockPtr& block);
     spill::BlockGroup* create_block_group(int64_t slot_idx);
+    // Drop a group and its blocks, so that no merge reads them.
+    void remove_block_group(const spill::BlockGroup* block_group);
     bool empty();
     // No thread safe, UT only
     spill::BlockPtr get_block(size_t gid, size_t bid);
