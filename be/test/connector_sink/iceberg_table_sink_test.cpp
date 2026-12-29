@@ -31,6 +31,8 @@
 #include "exec/data_sinks/iceberg_table_sink_pipeline_builder.h"
 #include "exec/exec_env.h"
 #include "exec/pipeline/empty_set_operator.h"
+#include "exec/pipeline/exchange/local_exchange.h"
+#include "exec/pipeline/exchange/local_exchange_source_operator.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/pipeline_builder.h"
 #include "exec/pipeline/sink/connector_sink_operator.h"
@@ -161,6 +163,74 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline) {
     EXPECT_EQ(sink_ctx->column_encoding.at("c1"), "DELTA_BINARY_PACKED");
     EXPECT_EQ(sink_ctx->sort_ordering->sort_key_idxes.size(), 1);
     EXPECT_EQ(sink_ctx->sort_ordering->sort_descs.descs.size(), 1);
+}
+
+// INSERT into an unpartitioned table: with equal upstream and sink DOPs the sink reads through a round-robin local
+// exchange, so rows skewed across the upstream drivers still reach every writer. With different DOPs it keeps the
+// writer-scaling exchange, and with DOP 1 there is no exchange.
+TEST_F(IcebergTableSinkTest, unpartitioned_insert_local_exchange_by_dop) {
+    TDescriptorTableBuilder table_desc_builder;
+    TSlotDescriptorBuilder slot_desc_builder;
+    auto slot1 = slot_desc_builder.type(LogicalType::TYPE_INT).column_name("c1").column_pos(0).nullable(true).build();
+    TTupleDescriptorBuilder tuple_desc_builder;
+    tuple_desc_builder.add_slot(slot1);
+    tuple_desc_builder.build(&table_desc_builder);
+    DescriptorTbl* tbl = nullptr;
+    EXPECT_OK(DescriptorTbl::create(_runtime_state, &_pool, table_desc_builder.desc_tbl(), &tbl,
+                                    config::vector_chunk_size));
+    _runtime_state->set_desc_tbl(tbl);
+    _runtime_state->_query_options.__set_enable_connector_sink_writer_scaling(true);
+
+    TIcebergTable t_iceberg_table;
+    TColumn t_column;
+    t_column.__set_column_name("c1");
+    t_iceberg_table.__set_columns({t_column});
+    TTableDescriptor tdesc;
+    tdesc.__set_icebergTable(t_iceberg_table);
+    IcebergTableDescriptor* ice_table_desc = _pool.add(new IcebergTableDescriptor(tdesc, &_pool));
+    ASSERT_TRUE(ice_table_desc->is_unpartitioned_table());
+    tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
+    tbl->_tbl_desc_map[0] = ice_table_desc;
+
+    TDataSink data_sink;
+    data_sink.__set_type(TDataSinkType::ICEBERG_TABLE_SINK);
+    data_sink.iceberg_table_sink = TIcebergTableSink();
+    std::vector<starrocks::TExpr> exprs = {};
+    IcebergTableSink sink(&_pool, exprs);
+
+    struct Case {
+        size_t source_dop;
+        size_t sink_dop;
+        bool skewed_source;
+        std::string exchanger; // empty: no local exchange
+    };
+    for (const auto& c : std::vector<Case>{{1, 1, false, ""},
+                                           {4, 4, false, "Passthrough"},
+                                           {4, 8, false, "ConnectorSinkPassthrough"},
+                                           {4, 4, true, "ConnectorSinkPassthrough"}}) {
+        auto context =
+                std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), c.source_dop, c.sink_dop);
+        auto source = std::make_shared<pipeline::EmptySetOperatorFactory>(1, 1);
+        source->set_degree_of_parallelism(c.source_dop);
+        source->set_skewed(c.skewed_source);
+        pipeline::OpFactories prev_operators{source};
+
+        EXPECT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
+
+        auto* sink_pipeline = const_cast<pipeline::Pipeline*>(context->last_pipeline());
+        ASSERT_NE(dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(sink_pipeline->sink_operator_factory()),
+                  nullptr);
+        auto* exchange_source =
+                dynamic_cast<pipeline::LocalExchangeSourceOperatorFactory*>(sink_pipeline->source_operator_factory());
+        std::string exchanger = exchange_source == nullptr ? "" : exchange_source->exchanger()->name();
+        EXPECT_EQ(c.exchanger, exchanger)
+                << "source_dop=" << c.source_dop << " sink_dop=" << c.sink_dop << " skewed=" << c.skewed_source;
+        if (c.exchanger == "Passthrough") {
+            ASSERT_NE(exchange_source, nullptr);
+            EXPECT_NE(dynamic_cast<pipeline::PassthroughExchanger*>(exchange_source->exchanger()), nullptr);
+        }
+        EXPECT_EQ(c.sink_dop, sink_pipeline->source_operator_factory()->degree_of_parallelism());
+    }
 }
 
 // Test case for verifying the path construction logic in IcebergTableSink
@@ -383,7 +453,8 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_delete_sink) {
     tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
     tbl->_tbl_desc_map[0] = ice_table_desc;
 
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
+    // Equal DOPs: unlike INSERT, a delete sink gets no local exchange.
+    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 4, 4);
 
     TDataSink data_sink;
     data_sink.__set_type(TDataSinkType::ICEBERG_DELETE_SINK); // Set to delete sink type
@@ -399,9 +470,12 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_delete_sink) {
     exprs.push_back(expr1);
     exprs.push_back(expr2);
     IcebergTableSink sink(&_pool, exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(1, 1)};
+    auto source = std::make_shared<pipeline::EmptySetOperatorFactory>(1, 1);
+    source->set_degree_of_parallelism(4);
+    pipeline::OpFactories prev_operators{source};
 
     EXPECT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
+    EXPECT_EQ(context->last_pipeline()->source_operator_factory(), source.get());
 }
 
 // Test that row lineage columns are appended to column_names and parquet_field_ids
@@ -1156,7 +1230,8 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
     tbl->_tbl_desc_map[0] = ice_table_desc;
 
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
+    // Equal DOPs: unlike INSERT, a row-delta sink gets no local exchange.
+    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 4, 4);
 
     TDataSink data_sink;
     data_sink.__set_type(TDataSinkType::ICEBERG_ROW_DELTA_SINK);
@@ -1175,7 +1250,9 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
                                 make_slot_ref_expr(2, TYPE_INT_DESC),
                                 make_slot_ref_expr(input_op_code_slot_id, TYPE_TINYINT_DESC)};
 
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(11, 11)};
+    auto source = std::make_shared<pipeline::EmptySetOperatorFactory>(11, 11);
+    source->set_degree_of_parallelism(4);
+    pipeline::OpFactories prev_operators{source};
     auto invalid_exprs = exprs;
     invalid_exprs.back() = make_slot_ref_expr(input_op_code_slot_id);
     IcebergTableSink invalid_sink(&_pool, invalid_exprs);
@@ -1189,6 +1266,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     EXPECT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
 
     pipeline::Pipeline* pl = const_cast<pipeline::Pipeline*>(context->last_pipeline());
+    EXPECT_EQ(pl->source_operator_factory(), source.get());
     pipeline::OperatorFactory* op_factory = pl->sink_operator_factory();
     auto connector_sink_factory = dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(op_factory);
     ASSERT_NE(connector_sink_factory, nullptr);
@@ -1458,7 +1536,8 @@ TEST_F(IcebergTableSinkTest, static_partition_sink_uses_partition_exprs) {
     tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
     tbl->_tbl_desc_map[0] = ice_table_desc;
 
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
+    // Equal DOPs: a static-partition INSERT spreads its rows like an unpartitioned one.
+    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 4, 4);
 
     TDataSink data_sink;
     data_sink.__set_type(TDataSinkType::ICEBERG_TABLE_SINK);
@@ -1471,11 +1550,16 @@ TEST_F(IcebergTableSinkTest, static_partition_sink_uses_partition_exprs) {
 
     std::vector<TExpr> output_exprs = {make_slot_ref_expr(0, TypeDescriptor::from_logical_type(TYPE_DATETIME))};
     IcebergTableSink sink(&_pool, output_exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(15, 15)};
+    auto source = std::make_shared<pipeline::EmptySetOperatorFactory>(15, 15);
+    source->set_degree_of_parallelism(4);
+    pipeline::OpFactories prev_operators{source};
 
     ASSERT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
 
     pipeline::Pipeline* pl = const_cast<pipeline::Pipeline*>(context->last_pipeline());
+    auto* exchange_source = dynamic_cast<pipeline::LocalExchangeSourceOperatorFactory*>(pl->source_operator_factory());
+    ASSERT_NE(exchange_source, nullptr);
+    EXPECT_NE(dynamic_cast<pipeline::PassthroughExchanger*>(exchange_source->exchanger()), nullptr);
     auto* connector_sink_factory = dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(pl->sink_operator_factory());
     auto* sink_ctx = get_iceberg_chunk_sink_context(connector_sink_factory);
     ASSERT_NE(sink_ctx, nullptr);
