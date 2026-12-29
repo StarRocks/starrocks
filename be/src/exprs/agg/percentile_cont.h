@@ -520,7 +520,8 @@ class PercentileContAggregateFunction final : public PercentileContDiscAggregate
 
         ResultColumnType* column = down_cast<ResultColumnType*>(to);
 
-        if (rate == 0) {
+        // A single row only fills junior_elm.
+        if (rowsNum == 1 || rate == 0) {
             column->append(junior_elm);
             return;
         } else if (rate == 1) {
