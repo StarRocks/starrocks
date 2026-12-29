@@ -27,6 +27,7 @@ import com.starrocks.common.util.PrintableMap;
 import com.starrocks.common.util.SqlCredentialRedactor;
 import com.starrocks.common.util.SqlUtils;
 import com.starrocks.mysql.privilege.AuthPlugin;
+import com.starrocks.sql.ast.AdminSetReplicaStatusStmt;
 import com.starrocks.sql.ast.AlterStorageVolumeStmt;
 import com.starrocks.sql.ast.AlterUserStmt;
 import com.starrocks.sql.ast.AstVisitorExtendInterface;
@@ -369,6 +370,26 @@ public class AST2StringVisitor implements AstVisitorExtendInterface<String, Void
             return "REFRESH CONNECTIONS FORCE";
         }
         return "REFRESH CONNECTIONS";
+    }
+
+    @Override
+    public String visitAdminSetReplicaStatusStatement(AdminSetReplicaStatusStmt stmt, Void context) {
+        if (options.isEnableDigest()) {
+            return stmt.isBatch()
+                    ? "ADMIN SET REPLICA STATUS FOR REPLICAS ((?, ?), ...) TO " + stmt.getStatus()
+                    : "ADMIN SET REPLICA STATUS PROPERTIES (...)";
+        }
+        if (stmt.isBatch()) {
+            String targets = stmt.getReplicaTargets().stream()
+                    .map(target -> "(" + target.tabletId() + ", " + target.backendId() + ")")
+                    .collect(Collectors.joining(", "));
+            return "ADMIN SET REPLICA STATUS FOR REPLICAS (" + targets + ") TO " + stmt.getStatus();
+        }
+        String properties = stmt.getProperties().getPropertySet().stream()
+                .map(property -> "'" + SqlUtils.escapeSqlString(property.getKey()) + "' = '"
+                        + SqlUtils.escapeSqlString(property.getValue()) + "'")
+                .collect(Collectors.joining(", "));
+        return "ADMIN SET REPLICA STATUS PROPERTIES (" + properties + ")";
     }
 
     @Override

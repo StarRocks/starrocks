@@ -17,6 +17,7 @@ package com.starrocks.sql.analyzer;
 import com.starrocks.sql.ast.AdminSetReplicaStatusStmt;
 import com.starrocks.sql.ast.AdminSetReplicaStatusStmt.ReplicaTarget;
 import com.starrocks.sql.ast.ReplicaStatus;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -96,4 +97,32 @@ public class AdminSetTest {
         analyzeFail(prefix + "(" + pairs + ", (" + (limit + 1) + ", 1)) TO OK", "At most " + limit);
     }
 
+    @Test
+    public void testAdminSetReplicaStatusFormatRoundTrip() {
+        String fallback = "SELECT 1; SELECT 2";
+        for (String sql : List.of(
+                "admin set replica status properties ('TABLET_ID'='10', 'backend_id'='20', 'status'='oK')",
+                "admin set replica status for replicas ((10, 20), (30, 40)) to bAd")) {
+            AdminSetReplicaStatusStmt parsed = (AdminSetReplicaStatusStmt) SqlParser.parse(sql, 0).get(0);
+            AdminSetReplicaStatusStmt expected = (AdminSetReplicaStatusStmt) analyzeSuccess(sql);
+            String desensitized = AstToSQLBuilder.toDesensitizedSQL(parsed);
+            Assertions.assertEquals(expected.isBatch()
+                            ? "ADMIN SET REPLICA STATUS FOR REPLICAS ((?, ?), ...) TO BAD"
+                            : "ADMIN SET REPLICA STATUS PROPERTIES (...)",
+                    desensitized);
+            String formattedSql = AstToSQLBuilder.toSQLOrDefault(parsed, fallback);
+            Assertions.assertNotEquals(fallback, formattedSql);
+            for (String formatted : List.of(formattedSql, AstToStringBuilder.toString(parsed))) {
+                AdminSetReplicaStatusStmt reparsed = (AdminSetReplicaStatusStmt) analyzeSuccess(formatted);
+                Assertions.assertEquals(expected.isBatch(), reparsed.isBatch());
+                Assertions.assertEquals(expected.getStatus(), reparsed.getStatus());
+                if (expected.isBatch()) {
+                    Assertions.assertEquals(expected.getReplicaTargets(), reparsed.getReplicaTargets());
+                } else {
+                    Assertions.assertEquals(expected.getTabletId(), reparsed.getTabletId());
+                    Assertions.assertEquals(expected.getBackendId(), reparsed.getBackendId());
+                }
+            }
+        }
+    }
 }
