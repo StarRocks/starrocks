@@ -558,41 +558,6 @@ StatusOr<TxnLogPtr> convert_txn_log(const TxnLogPtr& txn_log, const TabletMetada
     return new_txn_log;
 }
 
-<<<<<<< HEAD
-=======
-void set_capture_status_for_cross_publish(TabletMetadataPB* metadata, int64_t base_version,
-                                          const PublishTabletInfo& publish_tablet_info) {
-    if (publish_tablet_info.get_publish_tablet_type() != PublishTabletInfo::SPLITTING_TABLET) {
-        return;
-    }
-    RETURN_IF_CDC_DISABLED(*metadata);
-    // This publish already gave a reason, such as primary key recover.
-    if (metadata->cdc_metadata().has_capture_status()) {
-        return;
-    }
-    const auto tablet_schema = TabletSchema::create(metadata->schema());
-    if (!tablet_schema->has_separate_primary_sort_key()) {
-        return;
-    }
-    for (const auto& rowset : metadata->rowsets()) {
-        if (rowset.version() <= base_version) {
-            continue;
-        }
-        for (const auto& segment : rowset.segment_metas()) {
-            // A load that only deletes writes a segment without rows.
-            const bool is_empty = segment.has_num_rows() && segment.num_rows() == 0;
-            if (segment.shared() && !is_empty) {
-                set_capture_status_if_cdc_enabled(
-                        metadata, Status::NotSupported("Change data capture does not support a load written before a "
-                                                       "tablet split and published after it when the sort key differs "
-                                                       "from the primary key"));
-                return;
-            }
-        }
-    }
-}
-
->>>>>>> f70fce0d48f... [Enhancement][RB-3008] Skip building the tablet schema for UNSHARE without DCG or IDG (#75722)
 DEFINE_FAIL_POINT(tablet_reshard_between_metadata_writes);
 Status publish_resharding_tablet(TabletManager* tablet_manager, const ReshardingTabletInfoPB& resharding_tablet,
                                  int64_t base_version, int64_t new_version, const TxnInfoPB& txn_info,
