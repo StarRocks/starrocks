@@ -2632,6 +2632,37 @@ TEST_F(LakeTabletManagerTest, put_bundle_preserves_legacy_segment_filenames) {
     EXPECT_EQ("real_seg.dat", got->rowsets(0).segment_metas(0).filename());
 }
 
+// Rolling upgrade: the BE that computes a tablet's metadata and the BE that saves it can run different
+// versions. The first rowset comes from a pre-feature BE that published a row-mode partial update loaded by a
+// newer BE: it replaced the partial segment in the legacy arrays only. The second one comes from a newer BE
+// that sent segment_metas without the legacy arrays.
+TEST_F(LakeTabletManagerTest, segment_replaced_by_pre_feature_be_survives_save_and_load) {
+    auto tablet_id = next_id();
+    std::map<int64_t, TabletMetadataPB> metadatas;
+    auto& metadata = metadatas[tablet_id];
+    metadata.set_id(tablet_id);
+    metadata.set_version(2);
+    metadata.mutable_schema()->set_id(next_id());
+    metadata.mutable_schema()->set_keys_type(PRIMARY_KEYS);
+    auto* replaced = metadata.add_rowsets();
+    replaced->add_segment_metas()->set_filename("partial.dat");
+    replaced->add_deprecated_segments("full.dat");
+    metadata.add_rowsets()->add_segment_metas()->set_filename("seg.dat");
+
+    // A pre-feature BE saves version 3 as it received it, a newer BE saves version 2.
+    auto metadata_v3 = metadata;
+    metadata_v3.set_version(3);
+    ASSERT_OK(ProtobufFile(_tablet_manager->tablet_metadata_location(tablet_id, 3)).save(metadata_v3));
+    ASSERT_OK(_tablet_manager->put_bundle_tablet_metadata(metadatas));
+
+    for (int64_t version : {2, 3}) {
+        ASSIGN_OR_ABORT(auto got, _tablet_manager->get_tablet_metadata(tablet_id, version));
+        ASSERT_EQ(2, got->rowsets_size());
+        EXPECT_EQ("full.dat", got->rowsets(0).segment_metas(0).filename()) << "version " << version;
+        EXPECT_EQ("seg.dat", got->rowsets(1).segment_metas(0).filename()) << "version " << version;
+    }
+}
+
 // Layer C (after_load extend) on the aggregate receive path: a sparse legacy rowset
 // (segment_metas_size() < deprecated_segments_size()) must keep ALL segment names. Without the
 // after_load in put_bundle_tablet_metadata, the no-extend before_save would truncate the tail.
