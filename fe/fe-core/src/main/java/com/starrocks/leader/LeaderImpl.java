@@ -493,7 +493,7 @@ public class LeaderImpl {
             GlobalStateMgr.getCurrentState().getReplicationMgr().finishReplicateSnapshotTask(
                     (ReplicateSnapshotTask) task, request);
         } finally {
-            AgentTaskQueue.removeTask(task.getBackendId(), task.getTaskType(), task.getSignature());
+            AgentTaskQueue.removeTaskIfSame(task);
         }
     }
 
