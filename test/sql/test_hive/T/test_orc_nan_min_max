@@ -31,7 +31,7 @@ SET topn_push_down_agg_mode = 1;
 -- Hive metastores may classify nontransactional tables as external.
 SET enable_write_hive_external_table = true;
 CREATE TABLE t_topn_nan(id INT, x DOUBLE, y FLOAT)
-PROPERTIES("file_format" = "orc", "location" = "oss://${oss_bucket}/orc_nan_db_${uuid0}/topn_nan");
+PROPERTIES("file_format" = "orc", "location" = "${storage_root}/orc_nan_db_${uuid0}/topn_nan");
 INSERT INTO t_topn_nan
 SELECT seq,
        IF(seq IN (4097, 4225, 4353), n.x, CAST(IF(seq = 4096, -10, 20) AS DOUBLE)),

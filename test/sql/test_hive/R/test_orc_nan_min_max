@@ -103,7 +103,7 @@ SET enable_write_hive_external_table = true;
 -- result:
 -- !result
 CREATE TABLE t_topn_nan(id INT, x DOUBLE, y FLOAT)
-PROPERTIES("file_format" = "orc", "location" = "oss://${oss_bucket}/orc_nan_db_${uuid0}/topn_nan");
+PROPERTIES("file_format" = "orc", "location" = "${storage_root}/orc_nan_db_${uuid0}/topn_nan");
 -- result:
 -- !result
 INSERT INTO t_topn_nan
