@@ -40,14 +40,10 @@ import com.starrocks.connector.hive.HiveMetadata;
 import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.connector.iceberg.IcebergManifestConjuncts;
 import com.starrocks.connector.informationschema.InformationSchemaMetadata;
-<<<<<<< HEAD
 import com.starrocks.connector.metadata.MetadataTable;
-import com.starrocks.connector.metadata.MetadataTableType;
-=======
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.metadata.TableMetaMetadata;
 import com.starrocks.connector.metadata.iceberg.IcebergFilesTable;
->>>>>>> 02f22cc13f3... [BugFix][RB-3279] Fix planning failure of a filtered Iceberg metadata table in unified catalog (#75767)
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.unified.UnifiedMetadata;
