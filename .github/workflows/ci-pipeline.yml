@@ -220,6 +220,7 @@ jobs:
               - 'bin/common.sh'
               - 'build-support/build_helpers.sh'
               - 'build-support/gen_build_version.py'
+              - 'build-support/run_dw_lanes.py'
               - 'conf/be_test.conf'
               - 'conf/core-site.xml'
               - 'conf/type_checker_config.xml'
@@ -738,6 +739,7 @@ jobs:
               - 'run-java-exts-ut.sh'
               # Run by run-fe-ut.sh and by the fe-core build.
               - 'env.sh'
+              - 'build-support/fe_ut_case_timing.py'
               - 'build-support/gen_build_version.py'
             java:
               - 'fe/**/*.java'
