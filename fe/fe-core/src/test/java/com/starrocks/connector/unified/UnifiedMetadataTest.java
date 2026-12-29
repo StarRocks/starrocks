@@ -223,7 +223,9 @@ public class UnifiedMetadataTest {
                 minTimes = 0;
             }};
         CatalogConnectorMetadata catalog = unifiedCatalog();
-        assertInstanceOf(IcebergSnapshotsTable.class, catalog.getTable(connectContext, "db", "orders$snapshots"));
+        Table snapshots = catalog.getTable(connectContext, "db", "orders$snapshots");
+        assertInstanceOf(IcebergSnapshotsTable.class, snapshots);
+        assertFalse(catalog.analyzedStatisticsDescribe(snapshots, TvrTableSnapshot.empty()));
         assertFalse(catalog.tableExists(connectContext, "db", "orders$snapshots"));
     }
 
