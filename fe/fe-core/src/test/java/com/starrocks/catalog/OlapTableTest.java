@@ -84,6 +84,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -481,6 +482,31 @@ public class OlapTableTest {
         physical.updateVisibleVersion(copiedAt + 2);
         Assertions.assertEquals(copiedAt + 2, copy.getVisibleVersionForQuery(physical));
         Assertions.assertFalse(copy.planningCopyOlderThan(null).test(Long.MAX_VALUE));
+    }
+
+    @Test
+    public void testPartitionLayoutVersionMovesWithEachChange() {
+        Database db = UnitTestUtil.createDb(1, 2, 3, 4, 5, 6, 7, KeysType.AGG_KEYS);
+        OlapTable table = (OlapTable) db.getTable(UnitTestUtil.TABLE_NAME);
+        long partitionId = table.getPartitions().iterator().next().getId();
+        PhysicalPartition physical = new PhysicalPartition(10, partitionId, new MaterializedIndex(11));
+        Partition temporary = new Partition(20, 21, "tp", new MaterializedIndex(22), new RandomDistributionInfo(1));
+        Map<String, Runnable> changes = new LinkedHashMap<>();
+        changes.put("addPhysicalPartition", () -> table.addPhysicalPartition(physical));
+        changes.put("removePhysicalPartition", () -> table.removePhysicalPartition(physical));
+        changes.put("addTempPartition", () -> table.addTempPartition(temporary));
+        changes.put("dropTempPartition", () -> table.dropTempPartition("tp", false));
+        changes.put("addTempPartition again", () -> table.addTempPartition(temporary));
+        changes.put("dropAllTempPartitions", table::dropAllTempPartitions);
+        changes.put("setName", () -> table.setName("renamed"));
+
+        changes.forEach((name, change) -> {
+            OlapTable copy = new OlapTable();
+            table.copyOnlyForQuery(copy);
+            Assertions.assertEquals(table.getPartitionLayoutVersion(), copy.getPartitionLayoutVersion(), name);
+            change.run();
+            Assertions.assertNotEquals(table.getPartitionLayoutVersion(), copy.getPartitionLayoutVersion(), name);
+        });
     }
 
     @Test

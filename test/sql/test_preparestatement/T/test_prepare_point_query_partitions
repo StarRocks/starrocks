@@ -1,0 +1,65 @@
+-- name: test_prepare_point_query_partitions
+create database db_${uuid0};
+use db_${uuid0};
+create table daily (d date not null, id int not null, v varchar(20)) duplicate key(d, id)
+partition by date_trunc("day", d) distributed by hash(id) buckets 2 properties("replication_num" = "1");
+insert into daily values ("2026-01-01", 1, "first");
+
+function: execute_with_prepared_connection("use db_${uuid0}")
+function: execute_prepared_sql("select v from daily where d = ? and id = ?", ["2026-01-01", "1"])
+
+insert into daily values ("2026-01-02", 1, "second");
+function: execute_prepared_sql_again(["2026-01-02", "1"])
+
+truncate table daily partition(p20260101);
+insert into daily values ("2026-01-01", 1, "third");
+function: execute_prepared_sql_again(["2026-01-01", "1"])
+truncate table daily;
+insert into daily values ("2026-01-01", 1, "fourth");
+function: execute_prepared_sql_again(["2026-01-01", "1"])
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_prepare_point_query_rollup
+create database db_${uuid0};
+use db_${uuid0};
+create table wide (k int not null, a varchar(20), b varchar(200)) duplicate key(k)
+distributed by hash(k) buckets 1 rollup (small (k, a)) properties("replication_num" = "1");
+insert into wide values (1, "a", "b"), (2, "c", "d");
+create materialized view wide_mv distributed by hash(k) buckets 1 refresh manual
+properties("replication_num" = "1") as select k, b from wide;
+[UC]refresh materialized view wide_mv with sync mode;
+function: assert_explain_contains("select a from wide where k = 1", "rollup: small")
+function: assert_explain_contains("select b from wide where k = 1", "TABLE: wide_mv")
+
+function: execute_with_prepared_connection("use db_${uuid0}")
+function: execute_prepared_sql("select a from wide where k = ?", ["1"])
+function: execute_prepared_sql_again(["2"])
+function: execute_prepared_sql("select b from wide where k = ?", ["1"])
+function: execute_prepared_sql_again(["2"])
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_prepare_point_query_observer @multi_fe
+create database db_${uuid0};
+use db_${uuid0};
+create table daily (d date not null, id int not null, v varchar(20), w varchar(20)) duplicate key(d, id)
+partition by date_trunc("day", d) distributed by hash(id) buckets 2 properties("replication_num" = "1");
+insert into daily values ("2026-01-01", 1, "first", "-");
+observer: sync;
+function: connect_prepared_to_observer()
+function: execute_with_prepared_connection("use db_${uuid0}")
+function: execute_prepared_sql("select v from daily where d = ? and id = ?", ["2026-01-01", "1"])
+
+insert overwrite daily values ("2026-01-01", 1, "second", "third");
+observer: sync;
+function: execute_prepared_sql_again(["2026-01-01", "1"])
+alter table daily rename column v to x;
+alter table daily rename column w to v;
+observer: sync;
+function: execute_prepared_sql_again(["2026-01-01", "1"])
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP

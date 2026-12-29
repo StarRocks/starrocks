@@ -14,25 +14,43 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.ColumnId;
+import com.starrocks.catalog.Database;
 import com.starrocks.catalog.LocalTablet;
+import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.context.ai.AIProviderType;
+import com.starrocks.persist.ColumnRenameInfo;
+import com.starrocks.persist.ReplacePartitionOperationLog;
+import com.starrocks.persist.TableInfo;
 import com.starrocks.planner.OlapScanNode;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.PrepareStmtContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.AIProviderMgr;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
+import com.starrocks.server.MetadataMgr;
+import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.OptimisticVersion;
 import com.starrocks.sql.PrepareStmtPlanner;
+import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.ast.AddPartitionClause;
+import com.starrocks.sql.ast.AlterClause;
+import com.starrocks.sql.ast.AlterTableStmt;
+import com.starrocks.sql.ast.DropPartitionClause;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.PrepareStmt;
+import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
@@ -59,6 +77,9 @@ import com.starrocks.type.IntegerType;
 import com.starrocks.type.Type;
 import com.starrocks.utframe.AIProviderTestUtil;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -70,6 +91,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
@@ -80,6 +103,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 public class PrepareStmtPlannerTest extends PlanTestBase {
     private static final AtomicInteger NEXT_STMT_ID = new AtomicInteger();
@@ -355,9 +380,11 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
     }
 
     private static void publish(PhysicalPartition partition, long version) {
-        for (Tablet tablet : partition.getQueryableBaseIndex().getTablets()) {
-            for (Replica replica : ((LocalTablet) tablet).getImmutableReplicas()) {
-                replica.updateVersion(version);
+        for (MaterializedIndex index : partition.getLatestMaterializedIndices(MaterializedIndex.IndexExtState.VISIBLE)) {
+            for (Tablet tablet : index.getTablets()) {
+                for (Replica replica : ((LocalTablet) tablet).getImmutableReplicas()) {
+                    replica.updateVersion(version);
+                }
             }
         }
         partition.setDataVersion(version);
@@ -852,6 +879,240 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
                         second.getExplainString(TExplainLevel.NORMAL)));
     }
 
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("tableChanges")
+    public void testCachedPointQueryFollowsTheTable(String name, String layout, List<String> setUp, String select,
+                                                    TableChange change) throws Exception {
+        starRocksAssert.withTable("CREATE TABLE `pq_change` (\n" +
+                "  `k1` int NOT NULL,\n" +
+                "  `k2` int NOT NULL,\n" +
+                "  `v` string NOT NULL,\n" +
+                "  `w` string NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k1`, `k2`)\n" +
+                layout + "\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        try {
+            for (String sql : setUp) {
+                starRocksAssert.alterTable(sql);
+            }
+            publishAllPartitions("pq_change");
+            LocalMetastore metastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+            String query = select + " where k1 = ? and k2 = ?";
+            PreparedQuery cached = prepare(query);
+            execute(cached, List.of(intLit(5), intLit(1)));
+            Assertions.assertTrue(cached.context().isCached());
+
+            new MockUp<StatementPlanner>() {
+                @Mock
+                public ExecPlan plan(Invocation invocation, StatementBase stmt, ConnectContext session) throws Exception {
+                    ExecPlan plan = invocation.proceed();
+                    if (invocation.getInvocationIndex() == 0) {
+                        change.apply(metastore, metastore.getDb("test"), getOlapTable("pq_change"));
+                    }
+                    return plan;
+                }
+            };
+            PreparedQuery justPlanned = prepare(query);
+            execute(justPlanned, List.of(intLit(5), intLit(1)));
+            Assertions.assertTrue(justPlanned.context().isCached());
+            publishAllPartitions("pq_change");
+
+            Set<Long> live = getOlapTable("pq_change").getAllPhysicalPartitions().stream()
+                    .flatMap(p -> p.getLatestMaterializedIndices(MaterializedIndex.IndexExtState.VISIBLE).stream())
+                    .flatMap(index -> index.getTablets().stream()).map(Tablet::getId).collect(Collectors.toSet());
+            for (PreparedQuery prepared : List.of(cached, justPlanned)) {
+                List<Long> found = new ArrayList<>();
+                for (long k1 : new long[] {5, 15, 25}) {
+                    ExecPlan actual = execute(prepared, List.of(intLit(k1), intLit(1)));
+                    ExecPlan expected = execute(prepare(query), List.of(intLit(k1), intLit(1)));
+                    Assertions.assertTrue(tablets(actual).containsAll(tablets(expected)),
+                            "k1 = " + k1 + " reads " + tablets(actual) + " and not " + tablets(expected));
+                    Assertions.assertTrue(live.containsAll(tablets(actual)),
+                            "k1 = " + k1 + " reads " + tablets(actual) + ", the table has " + live);
+                    if (!tablets(expected).isEmpty()) {
+                        Assertions.assertEquals(columns(expected), columns(actual));
+                        found.add(k1);
+                    }
+                }
+                Assertions.assertFalse(found.isEmpty());
+
+                ExecPlan cachedAgain = execute(prepared, List.of(intLit(found.get(0)), intLit(1)));
+                ExecPlan hit = execute(prepared, List.of(intLit(found.get(0)), intLit(2)));
+                Assertions.assertSame(cachedAgain.getPhysicalPlan(), hit.getPhysicalPlan(), "the cache is not used any more");
+            }
+        } finally {
+            starRocksAssert.dropTable("pq_change");
+        }
+    }
+
+    private static Stream<Arguments> tableChanges() {
+        String ranges = "PARTITION BY RANGE(`k1`) (\n" +
+                "  PARTITION p1 VALUES [(\"1\"), (\"10\")),\n" +
+                "  PARTITION p2 VALUES [(\"10\"), (\"20\"))\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(`k2`) BUCKETS 3";
+        String temporary = "alter table pq_change add temporary partition tp1 values [(\"1\"), (\"10\"))";
+        String select = "select v from pq_change";
+        return Stream.of(
+                change("TRUNCATE TABLE", ranges, List.of(), select,
+                        (metastore, db, table) -> starRocksAssert.ddl("truncate table pq_change")),
+                change("a new table takes the name", ranges, List.of(), select,
+                        (metastore, db, table) -> {
+                            starRocksAssert.ddl("create table pq_new like pq_change");
+                            starRocksAssert.ddl("alter table pq_change swap with pq_new");
+                            starRocksAssert.ddl("drop table pq_new force");
+                        }),
+                change("TRUNCATE of one partition", ranges, List.of(), select,
+                        (metastore, db, table) ->
+                                starRocksAssert.ddl("truncate table pq_change partition(p1)")),
+                change("a load creates a partition", ranges, List.of(), select,
+                        (metastore, db, table) -> alterWithoutSchemaUpdateTime(metastore, db, table,
+                                "alter table pq_change add partition p3 values [(\"20\"), (\"30\"))")),
+                change("a background job drops a partition", ranges, List.of(), select,
+                        (metastore, db, table) -> alterWithoutSchemaUpdateTime(metastore, db, table,
+                                "alter table pq_change drop partition p1 force")),
+                change("replay of REPLACE PARTITION", ranges, List.of(temporary), select,
+                        (metastore, db, table) -> metastore.replayReplaceTempPartition(
+                                new ReplacePartitionOperationLog(db.getId(), table.getId(), List.of("p1"), List.of("tp1"),
+                                        true, false, false))),
+                change("replay of RENAME PARTITION", ranges, List.of(), select + " partition(p1)",
+                        (metastore, db, table) -> {
+                            metastore.replayRenamePartition(
+                                    TableInfo.createForPartitionRename(db.getId(), table.getId(),
+                                            table.getPartition("p1").getId(), "p3"));
+                            metastore.replayRenamePartition(
+                                    TableInfo.createForPartitionRename(db.getId(), table.getId(),
+                                            table.getPartition("p2").getId(), "p1"));
+                        }),
+                change("replay of RENAME COLUMN", ranges, List.of(), select,
+                        (metastore, db, table) -> {
+                            metastore.replayRenameColumn(new ColumnRenameInfo(db.getId(), table.getId(), "v", "x"));
+                            metastore.replayRenameColumn(new ColumnRenameInfo(db.getId(), table.getId(), "w", "v"));
+                        }),
+                change("a temporary partition is dropped and added again", ranges, List.of(temporary),
+                        select + " temporary partition(tp1)",
+                        (metastore, db, table) -> {
+                            alterWithoutSchemaUpdateTime(metastore, db, table,
+                                    "alter table pq_change drop temporary partition tp1");
+                            alterWithoutSchemaUpdateTime(metastore, db, table, temporary);
+                        }),
+                change("a load adds a physical partition", "DISTRIBUTED BY RANDOM BUCKETS 2", List.of(), select,
+                        (metastore, db, table) -> metastore.addSubPartitions(db, table,
+                                table.getPartitions().iterator().next(), 1, WarehouseManager.DEFAULT_RESOURCE)));
+    }
+
+    private static Arguments change(String name, String layout, List<String> setUp, String select, TableChange change) {
+        return Arguments.of(name, layout, setUp, select, change);
+    }
+
+    private static void alterWithoutSchemaUpdateTime(LocalMetastore metastore, Database db, OlapTable table, String sql)
+            throws Exception {
+        AlterTableStmt stmt = (AlterTableStmt) UtFrameUtils.parseStmtWithNewParser(sql, connectContext);
+        AlterClause clause = stmt.getAlterClauseList().get(0);
+        if (clause instanceof DropPartitionClause) {
+            metastore.dropPartition(db, table, (DropPartitionClause) clause);
+        } else {
+            metastore.addPartitions(connectContext, db, table.getName(), (AddPartitionClause) clause);
+        }
+    }
+
+    @Test
+    public void testHitWhileTheTableIsSwapped() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE `pq_swapped` (`k` int NOT NULL, `v` string NOT NULL) DUPLICATE KEY(`k`)\n" +
+                "DISTRIBUTED BY HASH(`k`) BUCKETS 3 PROPERTIES (\"replication_num\" = \"1\");");
+        PreparedQuery prepared = prepare("select v from pq_swapped where k = ?");
+        execute(prepared, intLit(5));
+        Assertions.assertTrue(prepared.context().isCached());
+
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Table getTable(Invocation invocation, ConnectContext context, String catalog, String db, String table) {
+                boolean unlockedCheckOfTheHit = invocation.getInvocationIndex() == 0;
+                return unlockedCheckOfTheHit ? null : invocation.proceed();
+            }
+        };
+        Assertions.assertEquals(Map.of("k", "6"), scanBindings(execute(prepared, intLit(6))));
+
+        starRocksAssert.dropTable("pq_swapped");
+        Assertions.assertThrows(SemanticException.class, () -> execute(prepared, intLit(7)));
+    }
+
+    @Test
+    public void testHitReadsNoPartitionNamesOfTheLiveTable() throws Exception {
+        PreparedQuery prepared = prepare("select v from pq_part partition(p1) where k1 = ? and k2 = ?");
+        execute(prepared, List.of(intLit(5), intLit(1)));
+        Assertions.assertTrue(prepared.context().isCached());
+
+        OlapTable live = getOlapTable("pq_part");
+        new MockUp<OlapTable>() {
+            @Mock
+            public Partition getPartition(Invocation invocation, String partitionName, boolean isTempPartition) {
+                Assertions.assertNotSame(live, invocation.getInvokedInstance(), "a hit has no lock");
+                return invocation.proceed();
+            }
+        };
+        Assertions.assertEquals(Map.of("k1", "6", "k2", "1"),
+                scanBindings(execute(prepared, List.of(intLit(6), intLit(1)))));
+    }
+
+    @Test
+    public void testSchemaChangeInTheInstantThePlanningStarts() throws Exception {
+        PreparedQuery prepared = prepare("select v from pq_part where k1 = ? and k2 = ?");
+        List<Expr> params = List.of(intLit(5), intLit(1));
+        ExecPlan plan = execute(prepared, params);
+        OlapTable snapshot = (OlapTable) ((PhysicalOlapScanOperator) plan.getPhysicalPlan().getOp()).getTable();
+        QueryStatement query = (QueryStatement) prepared.statement().assignValues(params);
+        long schemaChange = getOlapTable("pq_part").lastSchemaUpdateTime.get();
+
+        prepared.context().cachePlan(plan, snapshot, schemaChange);
+        Assertions.assertTrue(prepared.context().needReAnalyze(query, connectContext));
+        prepared.context().cachePlan(plan, snapshot, schemaChange + 1);
+        Assertions.assertFalse(prepared.context().needReAnalyze(query, connectContext));
+    }
+
+    private void publishAllPartitions(String table) {
+        for (PhysicalPartition partition : getOlapTable(table).getAllPhysicalPartitions()) {
+            publish(partition, partition.getVisibleVersion() + 1);
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = {
+            "select a from pq_rollup where k = ?",
+            "select a from small [_SYNC_MV_] where k = ?",
+            "select b from pq_rollup tablet(%d) where k = ?",
+            "select b from pq_rollup where k = ? into outfile \"file:///tmp/pq_\" format as csv"})
+    public void testPlanThatAHitCannotCompleteIsNotCached(String template) throws Exception {
+        starRocksAssert.withTable("CREATE TABLE `pq_rollup` (\n" +
+                "  `k` int NOT NULL,\n" +
+                "  `a` varchar(20) NULL,\n" +
+                "  `b` varchar(200) NULL,\n" +
+                "  `c` varchar(200) NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k`)\n" +
+                "DISTRIBUTED BY HASH(`k`) BUCKETS 3\n" +
+                "ROLLUP (`small` (`k`, `a`) DUPLICATE KEY (`k`))\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        try {
+            publishAllPartitions("pq_rollup");
+            String query = String.format(template, getOlapTable("pq_rollup").getPartitions().iterator().next()
+                    .getDefaultPhysicalPartition().getQueryableBaseIndex().getTablets().get(0).getId());
+            PreparedQuery prepared = prepare(query);
+            for (long k = 1; k <= 6; k++) {
+                Assertions.assertEquals(tablets(execute(prepare(query), intLit(k))), tablets(execute(prepared, intLit(k))),
+                        "k = " + k);
+            }
+            Assertions.assertFalse(prepared.context().isCached());
+
+            PreparedQuery readsTheTable = prepare("select b from pq_rollup where k = ?");
+            execute(readsTheTable, intLit(1));
+            Assertions.assertTrue(readsTheTable.context().isCached());
+        } finally {
+            starRocksAssert.dropTable("pq_rollup");
+        }
+    }
+
     @Test
     public void testFloatingPointParameterFallsBackToFullPlanning() throws Exception {
         PreparedQuery prepared = prepare("select v from pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
@@ -963,6 +1224,17 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
             }
         }
         return null;
+    }
+
+    private static Set<Long> tablets(ExecPlan plan) {
+        PhysicalOlapScanOperator scan =
+                findPhysicalOperatorOrNull(plan.getPhysicalPlan(), PhysicalOlapScanOperator.class);
+        return scan == null ? Set.of() : Set.copyOf(scan.getSelectedTabletId());
+    }
+
+    private static Set<ColumnId> columns(ExecPlan plan) {
+        return findPhysicalOperator(plan.getPhysicalPlan(), PhysicalOlapScanOperator.class).getColRefToColumnMetaMap()
+                .values().stream().map(Column::getColumnId).collect(Collectors.toSet());
     }
 
     // wherever the optimizer left the limit (merged into the scan or standalone), DEFAULT_LIMIT if none carries one
@@ -1083,6 +1355,10 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
         public void append(LogEvent event) {
             messages.add(event.getMessage().getFormattedMessage());
         }
+    }
+
+    private interface TableChange {
+        void apply(LocalMetastore metastore, Database db, OlapTable table) throws Exception;
     }
 
     private record PreparedQuery(String name, PrepareStmt statement, PrepareStmtContext context) {

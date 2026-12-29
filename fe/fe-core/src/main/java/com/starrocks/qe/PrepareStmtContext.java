@@ -16,6 +16,7 @@ package com.starrocks.qe;
 
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.sql.analyzer.QueryAnalyzer;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
@@ -27,8 +28,9 @@ public class PrepareStmtContext {
     private final ConnectContext connectContext;
     private ExecPlan execPlan;
     private boolean isCached = false;
-    private long lastSchemaUpdateTime = -1;
+    private long planStartTime = -1;
     private long tableId = -1;
+    private long partitionLayoutVersion = -1;
 
     public PrepareStmtContext(PrepareStmt stmt, ConnectContext connectContext, ExecPlan execPlan) {
         this.stmt = stmt;
@@ -56,52 +58,38 @@ public class PrepareStmtContext {
         return isCached;
     }
 
-    public void updateLastSchemaUpdateTime(QueryStatement stmt, ConnectContext session) {
-        OlapTable table = resolveOlapTable(stmt, session);
-        this.lastSchemaUpdateTime = table.lastSchemaUpdateTime.get();
-        this.tableId = table.getId();
-    }
-
-    // true when the plan scans the live table itself rather than a private copy of it -- planning with the meta
-    // lock held for the whole phase (cbo_use_lock_db, or a copy-unsafe table) does -- such a plan must not be cached,
-    // since a hit prunes partitions and tablets on the table the plan scans without any lock, which on the live one
-    // races a concurrent INSERT OVERWRITE or partition change
-    public boolean isPlannedOnLiveTable(QueryStatement stmt, ConnectContext session, OlapTable plannedTable) {
-        return plannedTable == resolveOlapTable(stmt, session);
-    }
-
-    private static OlapTable resolveOlapTable(QueryStatement stmt, ConnectContext session) {
-        SelectRelation selectRelation = (SelectRelation) (stmt.getQueryRelation());
-        TableRelation tableRelation = (TableRelation) selectRelation.getRelation();
-        QueryAnalyzer queryAnalyzer = new QueryAnalyzer(session);
-        return (OlapTable) queryAnalyzer.resolveTable(tableRelation);
-    }
-
-    public void cachePlan(ExecPlan execPlan) {
+    public void cachePlan(ExecPlan execPlan, OlapTable planningSnapshot, long planStartTime) {
         this.execPlan = execPlan;
+        this.planStartTime = planStartTime;
+        this.tableId = planningSnapshot.getId();
+        this.partitionLayoutVersion = planningSnapshot.getPartitionLayoutVersion();
         this.isCached = true;
     }
 
     public boolean needReAnalyze(QueryStatement stmt, ConnectContext session) {
+        OlapTable table = tryResolveTableWithoutLock(stmt, session);
+        return table == null
+                || table.getId() != this.tableId
+                || table.lastSchemaUpdateTime.get() >= this.planStartTime
+                || table.getPartitionLayoutVersion() != this.partitionLayoutVersion;
+    }
+
+    private static OlapTable tryResolveTableWithoutLock(QueryStatement stmt, ConnectContext session) {
         SelectRelation selectRelation = (SelectRelation) (stmt.getQueryRelation());
         TableRelation tableRelation = (TableRelation) selectRelation.getRelation();
-        QueryAnalyzer queryAnalyzer = new QueryAnalyzer(session);
-        OlapTable table = (OlapTable) queryAnalyzer.resolveTable(tableRelation);
-        long lastSchemaUpdateTime = table.lastSchemaUpdateTime.get();
-        long tableId = table.getId();
-        if (lastSchemaUpdateTime > this.lastSchemaUpdateTime) {
-            return true;
+        try {
+            TableRelation tableWithoutPartitionNames = new TableRelation(tableRelation.getName());
+            return (OlapTable) new QueryAnalyzer(session).resolveTable(tableWithoutPartitionNames);
+        } catch (SemanticException e) {
+            return null;
         }
-        if (tableId != this.tableId) {
-            return true;
-        }
-        return false;
     }
 
     public void reset() {
         this.isCached = false;
-        this.lastSchemaUpdateTime = -1;
+        this.planStartTime = -1;
         this.tableId = -1;
+        this.partitionLayoutVersion = -1;
         this.execPlan = null;
     }
 }
