@@ -1944,6 +1944,8 @@ under the License.
                                         <exclude>org.eclipse.jetty:jetty-http:*:jar:runtime</exclude>
                                         <!-- kudu-client below 1.18.3 embeds Netty 4.1.110.Final (CVE-2026-75595) and protobuf 3.21.12 (CVE-2024-7254) -->
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
+                                        <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
+                                        <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
