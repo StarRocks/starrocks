@@ -20,26 +20,15 @@
 #include "column/column_helper.h"
 #include "common/object_pool.h"
 #include "common/status.h"
-<<<<<<< HEAD
 #include "connector/connector.h"
-=======
-#include "common/util/thrift_util.h"
-#include "compute_env/global_dict/fragment_dict_state.h"
-#include "compute_env/result/buffer_control_block.h"
-#include "connector_primitive/connector.h"
-#include "data_sink/result/customized_result_writer.h"
-#include "data_sink/result/http_result_writer.h"
-#include "data_sink/result/statistic_result_writer.h"
-#include "data_sink/result/variable_result_writer.h"
-#include "exec/exec_env.h"
-#include "exec/exec_factory.h"
->>>>>>> 8071ecf ([BugFix] Support HTTP and internal result sinks in the short-circuit read (#88534))
 #include "exec/scan_node.h"
 #include "exec/short_circuit_hybrid.h"
+#include "runtime/buffer_control_block.h"
+#include "runtime/customized_result_writer.h"
 #include "runtime/exec_env.h"
-#include "runtime/memory_scratch_sink.h"
-#include "runtime/result_buffer_mgr.h"
-#include "runtime/result_sink.h"
+#include "runtime/http_result_writer.h"
+#include "runtime/statistic_result_writer.h"
+#include "runtime/variable_result_writer.h"
 #include "service/brpc.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet_manager.h"
@@ -144,8 +133,8 @@ public:
 
     Status prepare(RuntimeState* state) override {
         RETURN_IF_ERROR(DataSink::prepare(state));
-        RETURN_IF_ERROR(ExprFactory::create_expr_trees(state->obj_pool(), _t_exprs, &_output_expr_ctxs, state));
-        RETURN_IF_ERROR(ExprExecutor::prepare(_output_expr_ctxs, state));
+        RETURN_IF_ERROR(Expr::create_expr_trees(state->obj_pool(), _t_exprs, &_output_expr_ctxs, state));
+        RETURN_IF_ERROR(Expr::prepare(_output_expr_ctxs, state));
 
         _profile = state->obj_pool()->add(new RuntimeProfile("ResultMemorySink"));
         _profile->add_info_string("SinkType", to_string(_t_sink.type));
@@ -156,7 +145,7 @@ public:
 
     Status open(RuntimeState* state) override {
         RETURN_IF_ERROR(_writer->open(state));
-        return ExprExecutor::open(_output_expr_ctxs, state);
+        return Expr::open(_output_expr_ctxs, state);
     }
 
     Status send_chunk(RuntimeState* state, Chunk* chunk) override {
@@ -177,12 +166,12 @@ public:
         return Status::OK();
     }
 
-    Status close(RuntimeState* state, const Status& exec_status) override {
+    Status close(RuntimeState* state, Status exec_status) override {
         if (_closed) {
             return Status::OK();
         }
-        ExprExecutor::close(_output_expr_ctxs, state);
-        return DataSink::close(state, exec_status);
+        Expr::close(_output_expr_ctxs, state);
+        return DataSink::close(state, std::move(exec_status));
     }
 
     RuntimeProfile* profile() override { return _profile; }

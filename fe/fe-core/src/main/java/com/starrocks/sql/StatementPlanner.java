@@ -646,12 +646,7 @@ public class StatementPlanner {
             logicalPlan = new RelationTransformer(transformerContext).transformWithSelectLimit(query);
         }
 
-<<<<<<< HEAD
-        boolean isShortCircuit = ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session);
-=======
-        boolean isShortCircuit = !session.getSessionVariable().isGroupedRangeScan()
-                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session, resultSinkType);
->>>>>>> 8071ecf ([BugFix] Support HTTP and internal result sinks in the short-circuit read (#88534))
+        boolean isShortCircuit = ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session, resultSinkType);
         OptExpression optimizedPlan;
         try (Timer ignored = Tracers.watchScope("Optimizer")) {
             // 2. Optimize logical plan and build physical plan
@@ -740,12 +735,7 @@ public class StatementPlanner {
                 }
 
                 boolean isShortCircuit =
-<<<<<<< HEAD
-                        ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session);
-=======
-                        !session.getSessionVariable().isGroupedRangeScan()
-                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session, resultSinkType);
->>>>>>> 8071ecf ([BugFix] Support HTTP and internal result sinks in the short-circuit read (#88534))
+                        ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session, resultSinkType);
                 OptExpression optimizedPlan;
                 try (Timer ignored = Tracers.watchScope("Optimizer")) {
                     OptimizerContext optimizerContext = OptimizerFactory.initContext(session, columnRefFactory);
