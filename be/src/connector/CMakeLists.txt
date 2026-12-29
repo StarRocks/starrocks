@@ -17,6 +17,7 @@ set(LIBRARY_OUTPUT_PATH "${BUILD_DIR}/src/connector")
 ADD_BE_LIB(ConnectorCommon
         common/connector_sink_commit.cpp
         common/connector_sink_executor.cpp
+        common/decimal_range_checker.cpp
         common/hive_partition_utils.cpp
         common/partition_chunk_writer.cpp
         common/partition_chunk_writer_memory_manager.cpp

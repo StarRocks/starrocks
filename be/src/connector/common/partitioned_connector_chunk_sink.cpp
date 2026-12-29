@@ -42,6 +42,9 @@ Status PartitionedConnectorChunkSink::init(formats::AsyncFlushStreamPoller* poll
     auto op_mem_mgr = std::make_unique<PartitionChunkWriterMemoryManager>();
     init_profile();
     RETURN_IF_ERROR(ColumnEvaluator::init(_partition_column_evaluators));
+    for (auto& checker : _decimal_range_checkers) {
+        RETURN_IF_ERROR(checker.init());
+    }
     RETURN_IF_ERROR(_partition_chunk_writer_factory->init());
     RETURN_IF_ERROR(op_mem_mgr->init(&_writers, _io_poller));
     _partition_writer_mem_mgr = op_mem_mgr.get();
@@ -108,7 +111,15 @@ Status PartitionedConnectorChunkSink::write_partition_chunk(const std::string& p
     return Status::OK();
 }
 
+Status PartitionedConnectorChunkSink::check_decimal_ranges(const ChunkPtr& chunk) const {
+    for (const auto& checker : _decimal_range_checkers) {
+        RETURN_IF_ERROR(checker.check(chunk.get()));
+    }
+    return Status::OK();
+}
+
 Status PartitionedConnectorChunkSink::add(const ChunkPtr& chunk) {
+    RETURN_IF_ERROR(check_decimal_ranges(chunk));
     std::string partition = DEFAULT_PARTITION;
     bool partitioned = !_partition_column_names.empty();
     if (partitioned) {

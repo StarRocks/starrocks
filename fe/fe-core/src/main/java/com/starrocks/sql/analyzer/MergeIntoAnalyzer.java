@@ -49,7 +49,7 @@ import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.IsNullPredicate;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
-import com.starrocks.sql.common.TypeManager;
+import com.starrocks.sql.common.WriteAssignment;
 import com.starrocks.type.IntegerType;
 
 import java.util.ArrayList;
@@ -294,10 +294,10 @@ public class MergeIntoAnalyzer {
         List<Expr> outputExprs = queryStatement.getQueryRelation().getOutputExpression();
         int dataColumnStart = 2;
         List<Expr> castOutputExprs = Lists.newArrayList(outputExprs);
+        WriteAssignment assignment = WriteAssignment.to(icebergTable);
         for (int i = 0; i < dataColumns.size(); i++) {
             int outputIdx = dataColumnStart + i;
-            castOutputExprs.set(outputIdx,
-                    TypeManager.addCastExpr(outputExprs.get(outputIdx), dataColumns.get(i).getType()));
+            castOutputExprs.set(outputIdx, assignment.cast(outputExprs.get(outputIdx), dataColumns.get(i).getType()));
         }
         ((SelectRelation) queryStatement.getQueryRelation()).setOutputExpr(castOutputExprs);
 
@@ -430,7 +430,7 @@ public class MergeIntoAnalyzer {
                 }
             }
             if (lastMatch != null) {
-                return lastMatch;
+                return WriteAssignment.to(icebergTable).castBeforeCase(lastMatch, col.getType());
             }
             // Column not in SET list — keep original value from target
             return new SlotRef(targetSlotTableName, col.getName());
@@ -490,14 +490,20 @@ public class MergeIntoAnalyzer {
      */
     private static Expr getNotMatchedColumnValue(MergeWhenNotMatchedInsertClause insertClause,
                                                  Column col, MergeIntoStmt stmt,
+<<<<<<< HEAD
                                                  IcebergTable icebergTable) {
+=======
+                                                 IcebergTable icebergTable, ConnectContext session) {
+        WriteAssignment assignment = WriteAssignment.to(icebergTable);
+>>>>>>> 0ded5e65ae3... [BugFix][RB-3273] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#75799)
         if (insertClause.isStar()) {
             // INSERT * resolves source columns by NAME match against the target
             // column name (not by position). The source must expose a column whose
             // name matches each non-hidden target column; otherwise QueryAnalyzer
             // raises a resolution error on the rewritten SELECT list.
             String sourceQualifier = getInsertStarSourceQualifier(stmt);
-            return new SlotRef(new TableName(null, null, sourceQualifier), col.getName());
+            return assignment.castBeforeCase(
+                    new SlotRef(new TableName(null, null, sourceQualifier), col.getName()), col.getType());
         }
 
         List<String> targetColNames = insertClause.getTargetColumnNames();
@@ -506,7 +512,7 @@ public class MergeIntoAnalyzer {
             // Named column list: INSERT (col1, col2) VALUES (v1, v2)
             for (int i = 0; i < targetColNames.size(); i++) {
                 if (targetColNames.get(i).equalsIgnoreCase(col.getName())) {
-                    return values.get(i);
+                    return assignment.castBeforeCase(values.get(i), col.getType());
                 }
             }
         } else if (targetColNames == null && values != null) {
@@ -514,7 +520,7 @@ public class MergeIntoAnalyzer {
             // Map by target schema order
             int colIdx = getColumnIndex(col, icebergTable);
             if (colIdx >= 0 && colIdx < values.size()) {
-                return values.get(colIdx);
+                return assignment.castBeforeCase(values.get(colIdx), col.getType());
             }
         }
         // Column not mentioned in INSERT list — use NULL

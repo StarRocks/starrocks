@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.Set;
 
+import static com.starrocks.catalog.TableWriteTrait.CHECKED_ASSIGNMENT;
 import static com.starrocks.catalog.TableWriteTrait.CONNECTOR_SINK_OVERWRITE;
 import static com.starrocks.catalog.TableWriteTrait.DATA_FILE_SINK;
 import static com.starrocks.catalog.TableWriteTrait.EXTERNAL_WRITE_TARGET;
@@ -83,14 +84,14 @@ public class TableWriteTraitsTest {
     public void testIcebergTable() {
         assertTraits(IcebergTable.class, DATA_FILE_SINK, PIPELINE_SINK, TABLE_SINK_FRAGMENT,
                 HIVE_STYLE_STATIC_PARTITION, EXTERNAL_WRITE_TARGET, CONNECTOR_SINK_OVERWRITE,
-                INTERNAL_CATALOG_UNSUPPORTED, NO_LOAD_TRANSACTION);
+                INTERNAL_CATALOG_UNSUPPORTED, NO_LOAD_TRANSACTION, CHECKED_ASSIGNMENT);
     }
 
     @Test
     public void testHiveTable() {
         assertTraits(HiveTable.class, DATA_FILE_SINK, PIPELINE_SINK, TABLE_SINK_FRAGMENT,
                 HIVE_STYLE_STATIC_PARTITION, EXTERNAL_WRITE_TARGET, CONNECTOR_SINK_OVERWRITE,
-                INTERNAL_CATALOG_UNSUPPORTED, NO_LOAD_TRANSACTION);
+                INTERNAL_CATALOG_UNSUPPORTED, NO_LOAD_TRANSACTION, CHECKED_ASSIGNMENT);
     }
 
     @Test

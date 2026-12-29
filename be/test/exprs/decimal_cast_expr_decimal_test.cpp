@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include "column/array_column.h"
+#include "column/column_viewer.h"
 #include "common/object_pool.h"
 #include "exprs/decimal_cast_expr_test_helper.h"
 #include "types/logical_type.h"
@@ -5511,6 +5512,72 @@ PARALLEL_TEST(VectorizedDecimalCastExprDecimalTest, testImplicitCastFromDecimal3
         ColumnPtr explicit_column = cast<TYPE_DECIMAL32>(from_column, from_type, to_type, true);
         ASSERT_TRUE(explicit_column->is_nullable() && explicit_column->is_null(0));
     }
+}
+
+template <LogicalType FromType, LogicalType ToType>
+static void test_cast_keeps_overflow(TypeDescriptor const& from_type, TypeDescriptor const& to_type,
+                                     std::vector<Datum> const& values, std::vector<std::string> const& expected) {
+    MutableColumnPtr column = ColumnHelper::create_column(from_type, true);
+    for (const auto& value : values) {
+        column->append_datum(value);
+    }
+    ColumnPtr from_column = std::move(column);
+    ColumnPtr result = cast<FromType>(from_column, from_type, to_type, false, true);
+    ColumnPtr null_result = cast<FromType>(from_column, from_type, to_type);
+    ColumnViewer<ToType> viewer(result);
+    ASSERT_EQ(values.size(), result->size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        const std::string actual = viewer.is_null(i) ? "NULL"
+                                                     : DecimalV3Cast::to_string<RunTimeCppType<ToType>>(
+                                                               viewer.value(i), to_type.precision, to_type.scale);
+        EXPECT_EQ(expected[i], actual) << "row " << i;
+        // Without the option an overflow is NULL, and the other values are the same
+        if (actual == "10000000.00" || actual == "-10000000.00") {
+            EXPECT_TRUE(null_result->is_null(i)) << "row " << i;
+        } else {
+            EXPECT_EQ(null_result->debug_item(i), result->debug_item(i)) << "row " << i;
+        }
+    }
+}
+
+// A value past the range of DECIMAL32 becomes 10^9 with its sign, past any precision that DECIMAL32 has
+PARALLEL_TEST(VectorizedDecimalCastExprDecimalTest, testCastKeepsOverflow) {
+    const TypeDescriptor to_type = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 7, 2);
+    test_cast_keeps_overflow<TYPE_BIGINT, TYPE_DECIMAL32>(
+            TYPE_BIGINT_DESC, to_type,
+            {Datum(int64_t(12)), Datum(int64_t(123456)), Datum(int64_t(45447405)), Datum(int64_t(-45447405)), Datum()},
+            {"12.00", "123456.00", "10000000.00", "-10000000.00", "NULL"});
+    test_cast_keeps_overflow<TYPE_DECIMAL128, TYPE_DECIMAL32>(
+            TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 38, 2), to_type,
+            {Datum(int128_t(4544740568)), Datum(int128_t(-4544740568)), Datum(int128_t(12345678)), Datum()},
+            {"10000000.00", "-10000000.00", "123456.78", "NULL"});
+    test_cast_keeps_overflow<TYPE_DOUBLE, TYPE_DECIMAL32>(
+            TYPE_DOUBLE_DESC, to_type,
+            {Datum(1e30), Datum(-1e30), Datum(std::numeric_limits<double>::infinity()),
+             Datum(std::numeric_limits<double>::quiet_NaN()), Datum(1.5), Datum()},
+            {"10000000.00", "-10000000.00", "10000000.00", "NULL", "1.50", "NULL"});
+    // Only numbers overflow
+    const std::string past_double = std::string(200, '9') + "e120";
+    const std::vector<std::string> strings = {
+            "45447405.68", " -45447405.68", "1e30", "-1e30", "1e400", past_double, "-" + past_double, "123456.78",
+            "45447405x",   "abc",           "",     "0e30",  "inf",   "0e8",       "0e400",           "-0e400"};
+    std::vector<Datum> values;
+    for (const auto& string : strings) {
+        values.emplace_back(Slice(string));
+    }
+    test_cast_keeps_overflow<TYPE_VARCHAR, TYPE_DECIMAL32>(
+            TYPE_VARCHAR_DESC, to_type, values,
+            {"10000000.00", "-10000000.00", "10000000.00", "-10000000.00", "10000000.00", "10000000.00", "-10000000.00",
+             "123456.78", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL"});
+}
+
+PARALLEL_TEST(VectorizedDecimalCastExprDecimalTest, testCastOfConstantKeepsOverflow) {
+    const TypeDescriptor to_type = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 7, 2);
+    ColumnPtr result = cast<TYPE_BIGINT>(ColumnHelper::create_const_column<TYPE_BIGINT>(45447405, 3), TYPE_BIGINT_DESC,
+                                         to_type, false, true);
+    ASSERT_TRUE(result->is_constant());
+    ASSERT_EQ(3, result->size());
+    ASSERT_EQ(1000000000, ColumnHelper::get_const_value<TYPE_DECIMAL32>(result));
 }
 
 // The elements of an ARRAY are checked against the precision when the cast of the ARRAY is explicit

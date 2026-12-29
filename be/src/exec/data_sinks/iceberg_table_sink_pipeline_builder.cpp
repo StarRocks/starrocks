@@ -428,6 +428,7 @@ Status IcebergTableSinkPipelineBuilder::create_data_sink_context(
     }
     RETURN_IF_ERROR(apply_iceberg_encryption_signal(t_iceberg_sink, data_sink_ctx.get()));
     data_sink_ctx->column_evaluators = ColumnExprEvaluator::from_exprs(_sink.get_output_expr(), runtime_state);
+    data_sink_ctx->decimal_column_types = t_iceberg_sink.decimal_column_types;
 
     size_t num_evaluators = data_sink_ctx->column_evaluators.size();
     TupleDescriptor* tuple_desc = runtime_state->desc_tbl().get_tuple_descriptor(t_iceberg_sink.tuple_id);
@@ -711,6 +712,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     std::vector<TExpr> data_output_exprs(output_exprs.begin() + data_column_start,
                                          output_exprs.begin() + data_column_end);
     data_sink_ctx->column_evaluators = ColumnExprEvaluator::from_exprs(data_output_exprs, runtime_state);
+    data_sink_ctx->decimal_column_types = t_iceberg_sink.decimal_column_types;
 
     size_t num_data_evaluators = data_sink_ctx->column_evaluators.size();
 

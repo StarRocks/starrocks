@@ -28,6 +28,7 @@ import com.starrocks.thrift.TDataSinkType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TIcebergTableSink;
 import com.starrocks.thrift.TParquetEncryptionInfo;
+import com.starrocks.thrift.TTypeDesc;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 
@@ -65,6 +66,7 @@ public class IcebergTableSink extends DataSink {
     private final String tableIdentifier;
     private final CloudConfiguration cloudConfiguration;
     private String targetBranch;
+    private Map<String, TTypeDesc> decimalColumnTypes;
 
     // FE->BE encryption signal, or null when the table is not encrypted. Algorithm and key length
     // only -- BE generates the per-file DEK and returns it at commit. See initEncryption().
@@ -103,6 +105,7 @@ public class IcebergTableSink extends DataSink {
         this.parquetRowGroupSizeBytes =
                 IcebergUtil.getPositiveIntProperty(nativeTable.properties(), PARQUET_ROW_GROUP_SIZE_BYTES);
         this.targetBranch = targetBranch;
+        this.decimalColumnTypes = getDecimalColumnTypes(icebergTable);
 
         String catalogName = icebergTable.getCatalogName();
         this.cloudConfiguration = IcebergUtil.getVendedCloudConfiguration(catalogName, icebergTable);
@@ -115,6 +118,10 @@ public class IcebergTableSink extends DataSink {
         // Shared with IcebergDeleteSink and IcebergRowDeltaSink so the three write paths cannot drift.
         // Also runs the unsupported-catalog gate, failing the statement at planning.
         this.encryptionInfo = IcebergEncryption.writeSignalOrNull(nativeTable, tableIdentifier);
+    }
+
+    public void skipValueCheck() {
+        decimalColumnTypes = Map.of();
     }
 
     public String getTargetBranch() {
@@ -178,6 +185,10 @@ public class IcebergTableSink extends DataSink {
         TCloudConfiguration tCloudConfiguration = new TCloudConfiguration();
         cloudConfiguration.toThrift(tCloudConfiguration);
         tIcebergTableSink.setCloud_configuration(tCloudConfiguration);
+
+        if (!decimalColumnTypes.isEmpty()) {
+            tIcebergTableSink.setDecimal_column_types(decimalColumnTypes);
+        }
 
         if (encryptionInfo != null) {
             tIcebergTableSink.setParquet_encryption_info(encryptionInfo);

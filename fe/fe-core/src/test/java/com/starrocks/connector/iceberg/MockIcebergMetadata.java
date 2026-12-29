@@ -45,10 +45,17 @@ import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
+<<<<<<< HEAD
 import com.starrocks.type.MapType;
 import com.starrocks.type.StringType;
 import com.starrocks.type.StructField;
 import com.starrocks.type.StructType;
+=======
+import com.starrocks.type.PrimitiveType;
+import com.starrocks.type.StringType;
+import com.starrocks.type.Type;
+import com.starrocks.type.TypeFactory;
+>>>>>>> 0ded5e65ae3... [BugFix][RB-3273] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#75799)
 import com.starrocks.type.VarcharType;
 import com.starrocks.type.VariantType;
 import org.apache.commons.collections4.map.CaseInsensitiveMap;
@@ -75,6 +82,7 @@ import java.util.stream.Collectors;
 
 import static com.starrocks.catalog.Table.TableType.ICEBERG;
 import static com.starrocks.connector.iceberg.MIcebergTableMeta.MOCKED_ICEBERG_TABLES;
+import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
 
 public class MockIcebergMetadata implements ConnectorMetadata {
@@ -92,7 +100,11 @@ public class MockIcebergMetadata implements ConnectorMetadata {
     // extended column's flat identity cannot round trip.
     public static final String MOCKED_UNPARTITIONED_VARIANT_DOTTED_TABLE_NAME = "variant_dotted_t0";
     public static final String MOCKED_UNPARTITIONED_TABLE_NUMERIC = "t_numeric";
+<<<<<<< HEAD
     public static final String MOCKED_UNPARTITIONED_COMPLEX_TABLE_NAME = "t_complex";
+=======
+    public static final String MOCKED_UNPARTITIONED_DECIMAL_TABLE_NAME = "t_decimal";
+>>>>>>> 0ded5e65ae3... [BugFix][RB-3273] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#75799)
     public static final String MOCKED_UNKNOWN_TYPE_TABLE_NAME = "t_unknown_types";
     public static final String MOCKED_PARTITIONED_TABLE_NAME1 = "t1";
     public static final String MOCKED_PARTITIONED_V2_TABLE_NAME = "t1_v2";
@@ -224,6 +236,7 @@ public class MockIcebergMetadata implements ConnectorMetadata {
                         required(7, "c1", Types.IntegerType.get()),
                         required(8, "c2", Types.IntegerType.get())),
                 3);
+<<<<<<< HEAD
         registerUnpartitionedTable(icebergTableInfoMap, MOCKED_UNPARTITIONED_COMPLEX_TABLE_NAME,
                 ImmutableList.of(new Column("k", IntegerType.INT, true),
                         new Column("name", StringType.STRING, true),
@@ -249,6 +262,17 @@ public class MockIcebergMetadata implements ConnectorMetadata {
                                 Types.ListType.ofRequired(16, Types.IntegerType.get())))),
                         required(17, "v", Types.LongType.get())),
                 3);
+=======
+        Type decimal72 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 7, 2);
+        registerUnpartitionedTable(icebergTableInfoMap, MOCKED_UNPARTITIONED_DECIMAL_TABLE_NAME,
+                ImmutableList.of(new Column("id", IntegerType.INT, true),
+                        new Column("d", decimal72, true),
+                        new Column("a", new ArrayType(decimal72), true)),
+                new Schema(optional(1, "id", Types.IntegerType.get()),
+                        optional(2, "d", Types.DecimalType.of(7, 2)),
+                        optional(3, "a", Types.ListType.ofOptional(4, Types.DecimalType.of(7, 2)))),
+                2);
+>>>>>>> 0ded5e65ae3... [BugFix][RB-3273] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#75799)
     }
 
     private static void registerUnpartitionedTable(Map<String, IcebergTableInfo> icebergTableInfoMap,

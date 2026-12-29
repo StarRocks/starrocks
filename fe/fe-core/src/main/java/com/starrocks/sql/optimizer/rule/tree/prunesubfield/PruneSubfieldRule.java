@@ -229,7 +229,7 @@ public class PruneSubfieldRule extends TransformationRule {
                     Function func = SUPPORT_CAST_TYPE.get(cast.getType().getPrimitiveType());
                     // Keep an assignment cast implicit: only an explicit cast checks the precision of a DECIMAL
                     return new CastOperator(cast.getType(), new CallOperator(func.functionName(), func.getReturnType(),
-                            childCall.getChildren(), func), cast.isImplicit());
+                            childCall.getChildren(), func), cast.isImplicit(), cast.keepsDecimalOverflow());
                 }
             }
             return cast;
