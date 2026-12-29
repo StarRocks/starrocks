@@ -64,6 +64,7 @@
 #include "data_workflows/load/tablet_writer/load_channel_mgr.h"
 #include "exec/exec_env.h"
 #include "fs/remote_read_context.h"
+#include "runtime/global_thread_pools.h"
 #include "runtime/memory/jemalloc_conf_updater.h"
 #include "runtime/runtime_env.h"
 #include "service/core_dump_resource_releaser.h"
@@ -402,10 +403,10 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
         Status st1 = ExecEnv::GetInstance()
                              ->agent_server()
                              ->get_thread_pool(TTaskType::PUBLISH_VERSION)
-                             ->update_max_threads(std::max(MIN_TRANSACTION_PUBLISH_WORKER_COUNT,
-                                                           config::transaction_publish_version_worker_count));
+                             ->update_max_threads(
+                                     publish_version_max_threads(config::transaction_publish_version_worker_count));
         Status st2 = runtime_env_ptr->put_aggregate_metadata_thread_pool()->update_max_threads(
-                std::max(MIN_TRANSACTION_PUBLISH_WORKER_COUNT, config::transaction_publish_version_worker_count));
+                put_aggregate_metadata_max_threads(config::transaction_publish_version_worker_count));
         if (!st1.ok() || !st2.ok()) {
             return Status::InvalidArgument("Failed to update transaction_publish_version_worker_count.");
         }
