@@ -26,10 +26,13 @@
 #include "column/fixed_length_column.h"
 #include "column/schema.h"
 #include "column/vectorized_fwd.h"
+#include "common/config.h"
 #include "exec/spill/spiller.h"
 #include "fs/fs.h"
 #include "storage/load_spill_block_manager.h"
 #include "testutil/assert.h"
+#include "testutil/sync_point.h"
+#include "util/defer_op.h"
 #include "util/runtime_profile.h"
 #include "util/uid_util.h"
 
@@ -69,6 +72,40 @@ protected:
     constexpr static const char* const kTestDir = "./load_chunk_spiller_test";
     std::shared_ptr<Schema> _schema;
 };
+
+// The caller of a failed spill still has the whole chunk, so no part of it may be left to merge.
+TEST_F(LoadChunkSpillerTest, test_failed_spill_leaves_no_block) {
+    auto block_manager = std::make_unique<LoadSpillBlockManager>(TUniqueId(), TUniqueId(), kTestDir, nullptr);
+    ASSERT_OK(block_manager->init());
+    RuntimeProfile profile("test");
+    LoadChunkSpiller spiller(block_manager.get(), &profile);
+    ASSERT_OK(spiller.spill(*gen_data(100, 0)).status());
+    auto* container = block_manager->block_container();
+    ASSERT_EQ(1, container->block_groups().size());
+    const auto kept_block = container->get_block(0, 0);
+
+    // Spill one row at a time. The local disk is full from the second row on, and the remote block fails too.
+    DeferOp restore_config([old = config::load_spill_max_chunk_bytes]() { config::load_spill_max_chunk_bytes = old; });
+    config::load_spill_max_chunk_bytes = 1;
+    int writes = 0;
+    SyncPoint::GetInstance()->EnableProcessing();
+    SyncPoint::GetInstance()->SetCallBack("PosixFileSystem::appendv", [&](void* arg) {
+        if (++writes >= 2) {
+            *static_cast<Status*>(arg) = Status::CapacityLimitExceed("injected appendv error");
+        }
+    });
+    DeferOp disable_error([]() {
+        SyncPoint::GetInstance()->ClearCallBack("PosixFileSystem::appendv");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    auto st = spiller.spill(*gen_data(3, 100)).status();
+    ASSERT_TRUE(st.is_capacity_limit_exceeded()) << st;
+    ASSERT_EQ(3, writes);
+
+    ASSERT_EQ(1, container->block_groups().size());
+    ASSERT_EQ(1, container->block_groups()[0].blocks().size());
+    EXPECT_EQ(kept_block, container->get_block(0, 0));
+}
 
 // Regression test for the LoadChunkSpiller::_prepare() initialization race.
 //
