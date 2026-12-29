@@ -39,6 +39,7 @@
 #include "storage/lake/rowset.h"
 #include "storage/lake/table_schema_service.h"
 #include "storage/lake/tablet.h"
+#include "storage/lake/tablet_reader.h"
 #include "storage/lake/versioned_tablet.h"
 #include "storage/metadata_util.h"
 #include "storage/rowset/rowid_range_option.h"
@@ -184,6 +185,10 @@ public:
     Status init_read_columns(const std::vector<SlotDescriptor*>& slots) override;
 
     StatusOr<ChunkIteratorPtr> get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range) override;
+
+    bool should_open_row_locators_in_parallel() const override {
+        return lake::should_open_segments_in_parallel(ReaderType::READER_QUERY);
+    }
 
 private:
     lake::VersionedTablet _tablet;

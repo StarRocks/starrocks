@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -30,12 +31,17 @@
 #include "common/config_storage_fwd.h"
 #include "common/object_pool.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
+#include "compute_env/query/query_runtime_state.h"
 #include "connector/lake/lake_global_late_materialization_context.h"
 #include "exec/pipeline/lookup/tablet_adaptor.h"
+#include "exec/pipeline/lookup_request.h"
 #include "exec/pipeline/scan/glm_manager.h"
 #include "fs/fs_util.h"
+#include "fs/remote_read_context.h"
 #include "gtest/gtest.h"
+#include "runtime/current_thread.h"
 #include "runtime/descriptor_helper.h"
+#include "runtime/mem_tracker.h"
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/lake/filenames.h"
@@ -209,6 +215,31 @@ TEST(LookUpTabletAdaptorFactoryTest, CreateByType) {
     auto lake_adaptor = create_look_up_tablet_adaptor(RowPositionDescriptor::Type::LAKE_SCAN);
     ASSERT_TRUE(lake_adaptor.ok());
     ASSERT_NE(nullptr, lake_adaptor.value().get());
+}
+
+// Only a shared-data lookup opens its row locators in parallel, and only as a query scan opens its segments: under
+// lake_scan_parallel_segment_open while the remote I/O scheduler is on.
+TEST(LookUpTabletAdaptorFactoryTest, OpenRowLocatorsInParallel) {
+    const bool saved_scheduler_enabled = g_remote_io_scheduler_enabled.load();
+    const bool saved_parallel_segment_open = config::lake_scan_parallel_segment_open;
+    DeferOp restore([&]() {
+        g_remote_io_scheduler_enabled.store(saved_scheduler_enabled);
+        config::lake_scan_parallel_segment_open = saved_parallel_segment_open;
+    });
+    ASSIGN_OR_ABORT(auto olap_adaptor, create_look_up_tablet_adaptor(RowPositionDescriptor::Type::OLAP_SCAN));
+    ASSIGN_OR_ABORT(auto lake_adaptor, create_look_up_tablet_adaptor(RowPositionDescriptor::Type::LAKE_SCAN));
+
+    g_remote_io_scheduler_enabled.store(true);
+    config::lake_scan_parallel_segment_open = true;
+    EXPECT_FALSE(olap_adaptor->should_open_row_locators_in_parallel());
+    EXPECT_TRUE(lake_adaptor->should_open_row_locators_in_parallel());
+
+    config::lake_scan_parallel_segment_open = false;
+    EXPECT_FALSE(lake_adaptor->should_open_row_locators_in_parallel());
+
+    config::lake_scan_parallel_segment_open = true;
+    g_remote_io_scheduler_enabled.store(false);
+    EXPECT_FALSE(lake_adaptor->should_open_row_locators_in_parallel());
 }
 
 TEST(LookUpTabletAdaptorFactoryTest, UnsupportedType) {
@@ -573,6 +604,166 @@ TEST_F(LakeScanTabletAdaptorCacheTest, QueryLevelPageCacheOffWins) {
     ASSERT_TRUE(observed.seen);
     EXPECT_FALSE(observed.use_page_cache);
     EXPECT_TRUE(observed.lake_io_opts.fill_data_cache);
+}
+
+// The cache fixture writes segment IDs 0, 2 and 4, each containing one row.
+class LakeLookUpMultiSegmentTest : public LakeScanTabletAdaptorCacheTest {
+public:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(LakeScanTabletAdaptorCacheTest::SetUp());
+        TQueryOptions query_options;
+        _state = std::make_unique<RuntimeState>(TUniqueId(), query_options, TQueryGlobals(), nullptr);
+        _state->set_fragment_dict_state(&_dict_state);
+        _query_runtime_state.set_global_late_materialization_ctx_mgr(&_glm_ctx_mgr);
+        _state->set_query_ctx(nullptr, &_query_runtime_state, &_pool);
+
+        TLakeScanNode scan_node;
+        _glm_ctx.set_scan_node(scan_node);
+        ASSIGN_OR_ABORT(auto versioned_tablet, _tablet_mgr->get_tablet(_tablet_id, kVersion));
+        std::vector<BaseRowsetSharedPtr> rowsets;
+        for (auto& rs : versioned_tablet.get_rowsets()) {
+            rowsets.emplace_back(rs);
+        }
+        ASSERT_EQ(1, static_cast<int>(rowsets.size()));
+        _glm_ctx.capture_rowsets(static_cast<int32_t>(_tablet_id), kVersion, rowsets,
+                                 {.use_page_cache = false,
+                                  .fill_data_cache = false,
+                                  .fill_metadata_cache = false,
+                                  .skip_disk_cache = true});
+        _glm_ctx_mgr.get_or_create_ctx(kScanId, [this]() { return &_glm_ctx; });
+
+        _slots = create_slots(_state.get(), &_pool, {"c1"});
+        ASSERT_EQ(1, static_cast<int>(_slots.size()));
+
+        g_remote_io_scheduler_enabled.store(true);
+        config::lake_scan_parallel_segment_open = true;
+    }
+
+    void TearDown() override {
+        g_remote_io_scheduler_enabled.store(_saved_scheduler_enabled);
+        config::lake_scan_parallel_segment_open = _saved_parallel_segment_open;
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+        LakeScanTabletAdaptorCacheTest::TearDown();
+    }
+
+protected:
+    StatusOr<ChunkPtr> lookup(const std::vector<uint32_t>& segment_ids) {
+        pipeline::NativeLookUpTask::RowLocators locators;
+        for (auto id : segment_ids) {
+            SparseRange<rowid_t> rows;
+            rows.add(Range<rowid_t>(0, 1));
+            locators.emplace_back(_tablet_id, kRowsetId + id, std::move(rows));
+        }
+        auto ctx = std::make_shared<pipeline::LookUpTaskContext>();
+        ctx->scan_id = kScanId;
+        ASSIGN_OR_RETURN(auto adaptor, create_look_up_tablet_adaptor(RowPositionDescriptor::Type::LAKE_SCAN));
+        pipeline::NativeLookUpTask task(ctx, std::move(adaptor), RowPositionDescriptor::Type::LAKE_SCAN);
+        auto request = std::make_shared<Chunk>();
+        request->append_column(Int32Column::create(segment_ids.size(), 0), 0);
+        return task._late_materialize_by_row_locators(_state.get(), _slots, locators, request);
+    }
+
+    std::vector<int32_t> read_c1(const ChunkPtr& chunk) {
+        std::vector<int32_t> values;
+        auto column = chunk->get_column_by_slot_id(_slots[0]->id());
+        for (size_t i = 0; i < column->size(); i++) {
+            values.push_back(column->get(i).get_int32());
+        }
+        return values;
+    }
+
+    constexpr static int64_t kScanId = 1;
+    ObjectPool _pool;
+    FragmentDictState _dict_state;
+    pipeline::QueryRuntimeState _query_runtime_state;
+    GlobalLateMaterilizationContextMgr _glm_ctx_mgr;
+    LakeScanLazyMaterializationContext _glm_ctx;
+    std::unique_ptr<RuntimeState> _state;
+    std::vector<SlotDescriptor*> _slots;
+    const bool _saved_scheduler_enabled = g_remote_io_scheduler_enabled.load();
+    const bool _saved_parallel_segment_open = config::lake_scan_parallel_segment_open;
+};
+
+TEST_F(LakeLookUpMultiSegmentTest, ReadsLocatorsInParallelInLocatorOrder) {
+    const auto caller = std::this_thread::get_id();
+    MemTracker tracker(-1, "lookup_test");
+    SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(&tracker);
+    const auto& query_id = _state->query_id();
+    const auto flow_id = RemoteReadContext::flow_id_of(query_id.hi, query_id.lo);
+    std::atomic<int> worker_opens{0};
+    std::atomic<int> worker_read_aheads{0};
+    SyncPoint::GetInstance()->EnableProcessing();
+    SyncPoint::GetInstance()->SetCallBack("Rowset::read::seg_options", [&](void*) {
+        if (std::this_thread::get_id() != caller) {
+            ++worker_opens;
+        }
+    });
+    SyncPoint::GetInstance()->SetCallBack("SegmentIterator::start_read_ahead::initialized", [&](void*) {
+        if (std::this_thread::get_id() != caller) {
+            const auto remote = ScopedRemoteReadContext::or_current({});
+            EXPECT_EQ(&tracker, CurrentThread::mem_tracker());
+            EXPECT_EQ(RemoteReadContext::Workload::QUERY, remote.workload);
+            EXPECT_EQ(flow_id, remote.flow_id);
+            ++worker_read_aheads;
+        }
+    });
+
+    ASSIGN_OR_ABORT(auto result, lookup({4, 0, 2}));
+    EXPECT_EQ((std::vector<int32_t>{30, 10, 20}), read_c1(result));
+    EXPECT_EQ(3, worker_opens.load());
+    EXPECT_EQ(3, worker_read_aheads.load());
+}
+
+TEST_F(LakeLookUpMultiSegmentTest, ParallelReadReturnsTheLocatorError) {
+    auto result = lookup({0, 100, 4});
+    ASSERT_FALSE(result.ok());
+    EXPECT_TRUE(result.status().is_internal_error()) << result.status();
+    EXPECT_NE(std::string::npos, result.status().message().find("not found lake rssid")) << result.status();
+}
+
+TEST_F(LakeLookUpMultiSegmentTest, SingleLocatorSkipsPoolAndRejectedSubmissionsRunInline) {
+    int submits = 0;
+    SyncPoint::GetInstance()->EnableProcessing();
+    SyncPoint::GetInstance()->SetCallBack("TabletReader::open_segments_in_parallel::submit", [&](void* arg) {
+        ++submits;
+        *static_cast<Status*>(arg) = Status::ServiceUnavailable("injected submit refusal");
+    });
+
+    ASSIGN_OR_ABORT(auto single, lookup({2}));
+    EXPECT_EQ((std::vector<int32_t>{20}), read_c1(single));
+    EXPECT_EQ(0, submits);
+
+    ASSIGN_OR_ABORT(auto multiple, lookup({2, 0}));
+    EXPECT_EQ((std::vector<int32_t>{20, 10}), read_c1(multiple));
+    EXPECT_EQ(2, submits);
+}
+
+TEST_F(LakeLookUpMultiSegmentTest, CancelledLookupStopsSubmittingLocators) {
+    int submits = 0;
+    SyncPoint::GetInstance()->EnableProcessing();
+    SyncPoint::GetInstance()->SetCallBack("TabletReader::open_segments_in_parallel::submit", [&](void*) {
+        ++submits;
+        _state->set_is_cancelled(true);
+    });
+    auto result = lookup({4, 0, 2});
+    EXPECT_TRUE(result.status().is_cancelled()) << result.status();
+    EXPECT_EQ(1, submits);
+}
+
+TEST_F(LakeLookUpMultiSegmentTest, ReadsLocatorsSeriallyWithoutParallelSegmentOpen) {
+    config::lake_scan_parallel_segment_open = false;
+    const auto caller = std::this_thread::get_id();
+    std::atomic<int> caller_opens{0};
+    SyncPoint::GetInstance()->EnableProcessing();
+    SyncPoint::GetInstance()->SetCallBack("Rowset::read::seg_options", [&](void*) {
+        if (std::this_thread::get_id() == caller) {
+            ++caller_opens;
+        }
+    });
+    ASSIGN_OR_ABORT(auto result, lookup({4, 0}));
+    EXPECT_EQ((std::vector<int32_t>{30, 10}), read_c1(result));
+    EXPECT_EQ(2, caller_opens.load());
 }
 
 } // namespace starrocks
