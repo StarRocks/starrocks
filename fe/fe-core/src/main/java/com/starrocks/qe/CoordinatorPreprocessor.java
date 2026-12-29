@@ -135,7 +135,9 @@ public class CoordinatorPreprocessor {
 
     public static TQueryGlobals genQueryGlobals(Instant startTime, String timezone) {
         TQueryGlobals queryGlobals = new TQueryGlobals();
-        String nowString = DATE_FORMAT.format(startTime.atZone(ZoneId.of(timezone)));
+        // SET time_zone accepts aliases such as "CST", which ZoneId cannot resolve without the alias map.
+        ZoneId zoneId = ZoneId.of(timezone, TimeUtils.TIME_ZONE_ALIAS_MAP);
+        String nowString = DATE_FORMAT.format(startTime.atZone(zoneId));
         queryGlobals.setNow_string(nowString);
         queryGlobals.setTimestamp_ms(startTime.toEpochMilli());
         queryGlobals.setTimestamp_us(startTime.getEpochSecond() * 1000000 + startTime.getNano() / 1000);
