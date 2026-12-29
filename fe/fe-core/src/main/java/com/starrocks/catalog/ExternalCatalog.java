@@ -23,17 +23,27 @@ public class ExternalCatalog extends Catalog {
         super(id, name, config, comment);
     }
 
-    // old database uuid format: external_catalog_name.db_name
-    // new database uuid format: db_name
-    public static String getDbNameFromUUID(String uuid, String catalogName) {
-        // To be in compatible with code before external table privilege is supported
+    /**
+     * Returns the database name in the UUID stored by a privilege, which has two formats:
+     * <pre>
+     *   old: external_catalog_name.db_name
+     *   new: db_name
+     * </pre>
+     * Only for UUIDs that may have either format. See {@link Catalog#getCompatibleDbUUID}.
+     */
+    public static String getCompatibleDbName(String uuid, String catalogName) {
         return Catalog.getCompatibleDbUUID(uuid, catalogName);
     }
 
-    // old table uuid format: external_catalog_name.db_name.table_name.creation_time
-    // new table uuid format: table_name
-    public static String getTableNameFromUUID(String uuid, String catalogName, String dbName) {
-        // To be in compatible with code before external table privilege is supported
+    /**
+     * Returns the table name in the UUID stored by a privilege, which has two formats:
+     * <pre>
+     *   old: external_catalog_name.db_name.table_name.creation_time
+     *   new: table_name
+     * </pre>
+     * Only for UUIDs that may have either format. See {@link Catalog#getCompatibleTableUUID}.
+     */
+    public static String getCompatibleTableName(String uuid, String catalogName, String dbName) {
         return Catalog.getCompatibleTableUUID(uuid, catalogName, dbName);
     }
 }

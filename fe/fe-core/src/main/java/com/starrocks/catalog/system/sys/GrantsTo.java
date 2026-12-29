@@ -210,7 +210,7 @@ public class GrantsTo {
                                 database = GlobalStateMgr.getCurrentState().getLocalMetastore()
                                         .getDb(Long.parseLong(dbPEntryObject.getUUID()));
                             } else {
-                                String dbName = ExternalCatalog.getDbNameFromUUID(dbPEntryObject.getUUID(), catalogName);
+                                String dbName = ExternalCatalog.getCompatibleDbName(dbPEntryObject.getUUID(), catalogName);
                                 database = metadataMgr.getDb(context, catalogName, dbName);
                             }
                             if (database == null) {
@@ -259,7 +259,7 @@ public class GrantsTo {
                                 database = GlobalStateMgr.getCurrentState().getLocalMetastore()
                                         .getDb(Long.parseLong(tablePEntryObject.getDatabaseUUID()));
                             } else {
-                                String dbName = ExternalCatalog.getDbNameFromUUID(
+                                String dbName = ExternalCatalog.getCompatibleDbName(
                                         tablePEntryObject.getDatabaseUUID(), catalogName);
                                 database = metadataMgr.getDb(context, catalogName, dbName);
                             }
@@ -284,7 +284,7 @@ public class GrantsTo {
                                     }
                                     objects.add(Lists.newArrayList(catalogName, dbName, table.getName()));
                                 } else {
-                                    String tableName = ExternalCatalog.getTableNameFromUUID(
+                                    String tableName = ExternalCatalog.getCompatibleTableName(
                                             tablePEntryObject.getTableUUID(), catalogName, dbName);
                                     objects.add(Lists.newArrayList(catalogName, dbName, tableName));
                                 }
