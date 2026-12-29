@@ -1,0 +1,54 @@
+-- name: test_refresh_external_table_unavailable_observer @multi_fe @sequential
+function: create_catalog("writer_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
+-- result:
+None
+-- !result
+function: create_catalog("reader_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true", "iceberg_table_cache_refresh_interval_sec": "0"})
+-- result:
+None
+-- !result
+create database writer_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+create table writer_${uuid0}.db_${uuid0}.t (k int);
+-- result:
+-- !result
+insert into writer_${uuid0}.db_${uuid0}.t values (1);
+-- result:
+-- !result
+observer: sync;
+-- result:
+-- !result
+[UC]function: original_refresh=execute_sql("ADMIN SHOW FRONTEND CONFIG LIKE 'enable_background_refresh_connector_metadata'", True, lib=self.observer_lib)["result"][0][2]
+admin set frontend config ('enable_background_refresh_connector_metadata' = 'false');
+-- result:
+-- !result
+observer: select count(*) from reader_${uuid0}.db_${uuid0}.t;
+-- result:
+1
+-- !result
+insert into writer_${uuid0}.db_${uuid0}.t values (2);
+-- result:
+-- !result
+observer: select count(*) from reader_${uuid0}.db_${uuid0}.t;
+-- result:
+1
+-- !result
+alter system add observer "192.0.2.123:9010";
+-- result:
+-- !result
+refresh external table reader_${uuid0}.db_${uuid0}.t;
+-- result:
+-- !result
+observer: select count(*) from reader_${uuid0}.db_${uuid0}.t;
+-- result:
+2
+-- !result
+CLEANUP {
+admin set frontend config ('enable_background_refresh_connector_metadata' = '${original_refresh}');
+alter system drop observer "192.0.2.123:9010";
+drop table if exists writer_${uuid0}.db_${uuid0}.t force;
+drop database if exists writer_${uuid0}.db_${uuid0};
+drop catalog if exists reader_${uuid0};
+drop catalog if exists writer_${uuid0};
+} END CLEANUP
