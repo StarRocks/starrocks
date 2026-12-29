@@ -128,6 +128,30 @@ public class ShortCircuitTest extends PlanTestBase {
     }
 
     @Test
+    public void testShortCircuitDoesNotPushDownHeavyExprs() throws Exception {
+        // The point lookup only fetches table columns, so an expression hoisted into the scan node is evaluated by
+        // nobody and the project above fails on its missing slot.
+        // regexp_extract is used twice, so it becomes a common sub expression, which is hoisted as well
+        String sql = "select regexp_replace(v3, 'a', 'b'), concat(regexp_extract(v3, '(a)', 1), 'x'), " +
+                "concat(regexp_extract(v3, '(a)', 1), 'y') from tprimary1 where pk1 = 20";
+        boolean oldShortCircuit = connectContext.getSessionVariable().isEnableShortCircuit();
+        boolean oldUnitTest = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = true;
+        try {
+            for (boolean shortCircuit : new boolean[] {true, false}) {
+                connectContext.getSessionVariable().setEnableShortCircuit(shortCircuit);
+                ExecPlan plan = getExecPlan(sql);
+                Assertions.assertEquals(shortCircuit, plan.isShortCircuit());
+                OlapScanNode scan = (OlapScanNode) plan.getScanNodes().get(0);
+                Assertions.assertEquals(shortCircuit, scan.getHeavyExprs().isEmpty());
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableShortCircuit(oldShortCircuit);
+            FeConstants.runningUnitTest = oldUnitTest;
+        }
+    }
+
+    @Test
     public void testShortCircuitDeduplicatesRepeatedInLiterals() throws Exception {
         // An IN list is set membership, so a value repeated in it must still select the row once.
         // Each literal becomes a key tuple for the point lookup, and the lookup returns a row per
