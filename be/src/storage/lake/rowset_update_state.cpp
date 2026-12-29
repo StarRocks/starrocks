@@ -472,6 +472,9 @@ Status RowsetUpdateState::_prepare_auto_increment_partial_update_states(uint32_t
         * 2. If it is the streamload combine with the delete and partial update ops and manipulate on a row which has existed
         *    in the previous version, all the partial update ops after delete ops maybe lost for this row if they contained in
         *    different segment file.
+        *
+        * Writers now give every row an id, so a 0 here comes only from a transaction log written by a node without that
+        * change. Keep this branch while such nodes can still be in a cluster.
         */
     _auto_increment_delete_pks[segment_id].reset();
     _auto_increment_delete_pks[segment_id] = _upserts[segment_id]->standalone_pk_column()->clone_empty();
