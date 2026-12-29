@@ -55,7 +55,7 @@ public class JoinCommutativityWithoutInnerRule extends TransformationRule {
 
     @Override
     public boolean check(final OptExpression input, OptimizerContext context) {
-        return ((LogicalJoinOperator) input.getOp()).getJoinHint().isEmpty();
+        return JoinCommutativityRule.isCommutableByHint(((LogicalJoinOperator) input.getOp()).getJoinHint());
     }
 
     @Override
