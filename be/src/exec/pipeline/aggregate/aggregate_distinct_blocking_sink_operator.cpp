@@ -25,6 +25,20 @@ Status AggregateDistinctBlockingSinkOperator::prepare(RuntimeState* state) {
     return Status::OK();
 }
 
+<<<<<<< HEAD
+=======
+bool AggregateDistinctBlockingSinkOperator::_shared_limit_reached() const {
+    return _aggregator->limit() != -1 && !_aggregator->is_pre_cache() &&
+           _aggregator->params()->enable_pipeline_share_limit &&
+           _shared_limit_countdown.load(std::memory_order_relaxed) <= 0;
+}
+
+bool AggregateDistinctBlockingSinkOperator::_spilled() const {
+    const auto& spiller = _aggregator->spiller();
+    return spiller != nullptr && spiller->spilled();
+}
+
+>>>>>>> 3b90423 ([BugFix] Keep every key of a tablet in the query cache for DISTINCT with LIMIT (#88460))
 Status AggregateDistinctBlockingSinkOperator::prepare_local_state(RuntimeState* state) {
     RETURN_IF_ERROR(Operator::prepare_local_state(state));
     RETURN_IF_ERROR(_aggregator->prepare(state, _unique_metrics.get()));
@@ -73,6 +87,24 @@ StatusOr<ChunkPtr> AggregateDistinctBlockingSinkOperator::pull_chunk(RuntimeStat
 
 Status AggregateDistinctBlockingSinkOperator::push_chunk(RuntimeState* state, const ChunkPtr& chunk) {
     DCHECK_LE(chunk->num_rows(), state->chunk_size());
+<<<<<<< HEAD
+=======
+    // Without aggregate functions a key is final once it is in the hash set, so when the set (or, with a shared
+    // limit, all drivers together) holds as many keys as the LIMIT needs, no later input can change the result.
+    // A HAVING predicate (the aggregator's conjuncts) is only evaluated when the result is read, so the keys
+    // collected first may all be filtered out there: stopping after LIMIT keys is only right without one,
+    // as AggregateBlockingSinkOperator already checks
+    //
+    // Nor may a pre-cache aggregator stop at the LIMIT. The query cache gives every tablet a lane with an aggregator
+    // of its own, while the shared countdown belongs to the factory: the first lanes would use it up, and the keys
+    // missing from the other tablets would be populated into the cache as if those tablets did not have them.
+    const bool limit_with_no_agg =
+            _aggregator->limit() != -1 && _aggregator->conjunct_ctxs().empty() && !_aggregator->is_pre_cache();
+    auto reached_limit = [&]() {
+        return limit_with_no_agg &&
+               (_aggregator->hash_set_variant().size() >= _aggregator->limit() || _shared_limit_reached());
+    };
+>>>>>>> 3b90423 ([BugFix] Keep every key of a tablet in the query cache for DISTINCT with LIMIT (#88460))
     {
         SCOPED_TIMER(_aggregator->agg_compute_timer());
         // A HAVING predicate (the aggregator's conjuncts) is only evaluated when the result is read, so the keys
