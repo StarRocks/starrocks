@@ -187,6 +187,7 @@ import com.starrocks.persist.metablock.SRMetaBlockWriter;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.ShowResultSet;
+import com.starrocks.qe.scheduler.DefaultWorkerProvider;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.ExecuteOption;
 import com.starrocks.scheduler.Task;
@@ -6129,12 +6130,15 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             tablet.getQueryableReplicas(queryable, null, partition.getVisibleVersion(), -1, schemaHash);
             for (Replica replica : queryable) {
                 Backend backend = clusterInfo.getBackend(replica.getBackendId());
-                if (backend != null && backend.isAlive() && !targetBackends.contains(backend.getId())) {
+                // Protect the leader's default scan scheduling, regardless of the caller's skip_black_list setting.
+                if (backend != null && !targetBackends.contains(backend.getId())
+                        && DefaultWorkerProvider.isWorkerAvailable(backend)) {
                     return;
                 }
             }
             throw new SemanticException("Marking the requested replicas BAD would leave tablet %d without a queryable "
-                    + "replica on a live backend. No targets were processed", tabletId);
+                    + "replica on an available backend (alive and not blocklisted on the leader). No targets were processed",
+                    tabletId);
         }
     }
 

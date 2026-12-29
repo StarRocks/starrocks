@@ -78,6 +78,7 @@ import com.starrocks.persist.SetReplicaStatusOperationLog;
 import com.starrocks.persist.TableInfo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DDLStmtExecutor;
+import com.starrocks.qe.SimpleScheduler;
 import com.starrocks.sql.analyzer.AdminStmtAnalyzer;
 import com.starrocks.sql.analyzer.AlterDatabaseAnalyzer;
 import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
@@ -2212,6 +2213,59 @@ public class LocalMetastoreSimpleOpsEditLogTest {
         Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(1, 0),
                 metastore.setReplicaStatusBatch(batchReplicaStatus(ReplicaStatus.BAD, firstTarget)));
         Assertions.assertTrue(replacement.isBad());
+    }
+
+    @Test
+    public void testBatchReplicaStatusRequiresAnUnblockedSurvivor() {
+        GlobalStateMgr stateMgr = GlobalStateMgr.getCurrentState();
+        LocalMetastore metastore = stateMgr.getLocalMetastore();
+        LocalTablet tablet = addReplicaStatusTestTablet(metastore);
+        Replica first = tablet.getReplicaByBackendId(BACKEND_ID);
+        Replica second = addReplicaStatusTestReplica(tablet, 1);
+        Replica survivor = addReplicaStatusTestReplica(tablet, 2);
+        ReplicaTarget firstTarget = new ReplicaTarget(TABLET_ID, first.getBackendId());
+        ReplicaTarget secondTarget = new ReplicaTarget(TABLET_ID, second.getBackendId());
+        var bad = batchReplicaStatus(ReplicaStatus.BAD, firstTarget, secondTarget);
+        var ok = batchReplicaStatus(ReplicaStatus.OK, firstTarget, secondTarget);
+        var blacklist = SimpleScheduler.getHostBlacklist();
+        EditLog originalEditLog = stateMgr.getEditLog();
+        EditLog editLog = spy(originalEditLog);
+        stateMgr.setEditLog(editLog);
+        blacklist.addByManual(survivor.getBackendId());
+        try {
+            Backend blockedBackend = stateMgr.getNodeMgr().getClusterInfo().getBackend(survivor.getBackendId());
+            Assertions.assertTrue(blockedBackend.isAlive());
+            SemanticException failure = Assertions.assertThrows(SemanticException.class,
+                    () -> metastore.setReplicaStatusBatch(bad));
+            Assertions.assertTrue(failure.getMessage().contains("not blocklisted on the leader"));
+            Assertions.assertFalse(first.isBad());
+            Assertions.assertFalse(second.isBad());
+            Assertions.assertFalse(survivor.isBad());
+            verify(editLog, times(0)).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+
+            Replica extra = addReplicaStatusTestReplica(tablet, 3);
+            try {
+                Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(2, 0),
+                        metastore.setReplicaStatusBatch(bad));
+                blacklist.addByManual(extra.getBackendId());
+                // OK is allowed even with no schedulable untargeted copy.
+                Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(2, 0),
+                        metastore.setReplicaStatusBatch(ok));
+                blacklist.remove(survivor.getBackendId());
+                Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(2, 0),
+                        metastore.setReplicaStatusBatch(bad));
+                Assertions.assertTrue(first.isBad());
+                Assertions.assertTrue(second.isBad());
+                Assertions.assertFalse(survivor.isBad());
+                Assertions.assertFalse(extra.isBad());
+                verify(editLog, times(6)).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+            } finally {
+                blacklist.remove(extra.getBackendId());
+            }
+        } finally {
+            blacklist.remove(survivor.getBackendId());
+            stateMgr.setEditLog(originalEditLog);
+        }
     }
 
     @Test
