@@ -21,12 +21,8 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Table;
 import com.starrocks.common.CloseableLock;
-<<<<<<< HEAD
-=======
-import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.service.ExecuteEnv;
->>>>>>> 40fafde ([BugFix] Remove a session's temporary-table entry on followers once its tables are dropped (#88749))
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
