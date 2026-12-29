@@ -38,6 +38,7 @@ import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.scheduler.TaskRun;
 import com.starrocks.scheduler.TaskRunBuilder;
 import com.starrocks.scheduler.TaskRunContext;
+import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.ast.DmlStmt;
 import com.starrocks.sql.ast.StatementBase;
@@ -45,6 +46,7 @@ import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TDescriptorTable;
 import com.starrocks.thrift.TMasterOpRequest;
+import com.starrocks.thrift.TMasterOpResult;
 import com.starrocks.thrift.TResultBatch;
 import com.starrocks.thrift.TUserIdentity;
 import com.starrocks.utframe.StarRocksAssert;
@@ -65,6 +67,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class QueryDetailTest {
     @Test
@@ -419,6 +422,78 @@ public class QueryDetailTest {
         cteExecutor.finalizeRecursiveCTE();
         Assertions.assertEquals(List.of(internal, internal), sources);
         Assertions.assertEquals(external, connectContext.getQuerySource());
+        starRocksAssert.dropDatabase(dbName);
+    }
+
+    // The INSERTs of a recursive CTE run in the session of the query, and the query then reads the temporary tables that they
+    // fill. The audit log and the query metrics still have to see the query of the client, also when it fails.
+    @Test
+    public void testAuditOfRecursiveCTE() throws Exception {
+        String dbName = "test_recursive_cte_audit_db";
+        starRocksAssert.withDatabase(dbName).useDatabase(dbName)
+                .withTable("CREATE TABLE t (v INT) PROPERTIES('replication_num'='1')");
+        List<Boolean> isQuery = new ArrayList<>();
+        AtomicBoolean failInsert = new AtomicBoolean();
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public void handleDMLStmt(ExecPlan execPlan, DmlStmt stmt) {
+                isQuery.add(ConnectContext.get().getState().isQuery());
+                if (failInsert.get()) {
+                    throw new IllegalStateException("no INSERT");
+                }
+            }
+        };
+        new MockUp<DefaultCoordinator.Factory>() {
+            @Mock
+            public DefaultCoordinator createQueryScheduler(ConnectContext context, List<PlanFragment> fragments,
+                                                           List<ScanNode> scanNodes, TDescriptorTable descTable,
+                                                           ExecPlan execPlan) {
+                if (context == connectContext) {
+                    isQuery.add(context.getState().isQuery());
+                }
+                throw new IllegalStateException("no BE");
+            }
+        };
+
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        new StmtExecutor(connectContext, SqlParser.parse("SET enable_recursive_cte = true, enable_sql_digest = true",
+                sessionVariable).get(0)).execute();
+        // The hint is no longer in effect when the statement is audited.
+        String sql = "WITH RECURSIVE c AS (SELECT v FROM %s UNION ALL SELECT v + 1 FROM c WHERE v < 3) " +
+                "SELECT /*+ SET_VAR(enable_sql_digest = false) */ * FROM c";
+        StatementBase analyzed = SqlParser.parse(String.format(sql, "t"), sessionVariable).get(0);
+        Analyzer.analyze(analyzed, connectContext);
+        String digest = ConnectProcessor.computeStatementDigest(analyzed);
+        for (boolean fail : List.of(false, true)) {
+            // Like for any other query, the digest does not depend on whether the database is written.
+            String stmt = String.format(sql, fail ? dbName + ".t" : "t");
+            isQuery.clear();
+            failInsert.set(fail);
+            connectContext.setThreadLocalInfo();
+            connectContext.setQueryId(UUIDUtil.genUUID());
+            connectContext.getState().reset();
+            // The leader runs a forwarded statement like this, and sends the digest back.
+            ConnectProcessor processor = new ConnectProcessor(connectContext);
+            TMasterOpResult result = new TMasterOpResult();
+            processor.executor = processor.doProxyExecute(result, new TMasterOpRequest(),
+                    SqlParser.parse(stmt, sessionVariable).get(0), null);
+            String error = connectContext.getState().getErrorMessage();
+            Assertions.assertTrue(error.contains(fail ? "no INSERT" : "no BE"), error);
+            // The INSERTs, and the query itself unless an INSERT failed.
+            Assertions.assertEquals(fail ? List.of(false) : List.of(false, false, true), isQuery);
+            Assertions.assertEquals(digest, result.getSql_digest());
+
+            // A task is audited by a processor that did not run it.
+            ConnectProcessor taskProcessor = new ConnectProcessor(connectContext);
+            taskProcessor.setScanStatsExecutor(processor.executor);
+            for (ConnectProcessor auditor : List.of(processor, taskProcessor)) {
+                connectContext.getAuditEventBuilder().reset();
+                auditor.auditAfterExec(stmt, processor.executor.getParsedStmt(), null);
+                AuditEvent event = connectContext.getAuditEventBuilder().build();
+                Assertions.assertTrue(event.isQuery);
+                Assertions.assertEquals(digest, event.digest);
+            }
+        }
         starRocksAssert.dropDatabase(dbName);
     }
 

@@ -373,11 +373,12 @@ public class ConnectProcessor {
             ctx.getAuditEventBuilder().setIsQuery(false);
         }
 
+        StmtExecutor auditedExecutor = scanStatsExecutor != null ? scanStatsExecutor : executor;
         // Build Digest and queryFeMemory for SELECT/INSERT/UPDATE/DELETE
         if (ctx.getState().isQuery() || parsedStmt instanceof DmlStmt) {
             String digest = digestFromLeader;
             if (digest == null && (Config.enable_sql_digest || ctx.getSessionVariable().isEnableSQLDigest())) {
-                digest = computeStatementDigest(parsedStmt);
+                digest = computeStatementDigest(auditedExecutor, parsedStmt);
             }
             if (digest != null) {
                 ctx.getAuditEventBuilder().setDigest(digest);
@@ -390,8 +391,8 @@ public class ConnectProcessor {
         ctx.getAuditEventBuilder().setFeIp(FrontendOptions.getLocalHostAddress());
         List<String> queriedRelations = queriedRelationsForAudit(executor, parsedStmt);
         ctx.getAuditEventBuilder().setQueriedRelations(queriedRelations);
-        ctx.getAuditEventBuilder().setScanStats(scanStatsForAudit(scanStatsExecutor != null ? scanStatsExecutor : executor,
-                parsedStmt, statistics, queriedRelations));
+        ctx.getAuditEventBuilder().setScanStats(
+                scanStatsForAudit(auditedExecutor, parsedStmt, statistics, queriedRelations));
 
         ctx.getAuditEventBuilder().setStmt(formatStmt(origStmt, parsedStmt));
 
@@ -439,6 +440,11 @@ public class ConnectProcessor {
             // can take in the next line, and the redactor skips comments.
             return LogUtil.removeLineSeparator(SqlCredentialRedactor.redact(origStmt));
         }
+    }
+
+    private static String computeStatementDigest(StmtExecutor executor, StatementBase parsedStmt) {
+        String digest = executor == null ? null : executor.getDigestBeforeSplit();
+        return digest != null ? digest : computeStatementDigest(parsedStmt);
     }
 
     public static String computeStatementDigest(StatementBase queryStmt) {
@@ -536,7 +542,7 @@ public class ConnectProcessor {
     }
 
     /**
-     * The executor whose ScanStats an audit reports, for a caller that audits a statement without being the
+     * The executor whose ScanStats and digest an audit reports, for a caller that audits a statement without being the
      * processor that ran it (task runs).
      */
     public void setScanStatsExecutor(StmtExecutor scanStatsExecutor) {
@@ -1589,7 +1595,7 @@ public class ConnectProcessor {
             StatementBase parsedStmt = executor.getParsedStmt();
             if ((Config.enable_sql_digest || ctx.getSessionVariable().isEnableSQLDigest()) &&
                     (ctx.getState().isQuery() || parsedStmt instanceof DmlStmt)) {
-                String digest = computeStatementDigest(parsedStmt);
+                String digest = computeStatementDigest(executor, parsedStmt);
                 if (!digest.isEmpty()) {
                     result.setSql_digest(digest);
                 }

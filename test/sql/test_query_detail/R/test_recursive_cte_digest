@@ -1,0 +1,62 @@
+-- name: test_recursive_cte_digest @multi_fe @sequential
+admin set frontend config ("enable_collect_query_detail_info" = "true");
+-- result:
+-- !result
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (v int) distributed by hash(v) buckets 1 properties("replication_num" = "1");
+-- result:
+-- !result
+create table s (v bigint) distributed by hash(v) buckets 1 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t values (1), (2);
+-- result:
+-- !result
+set enable_recursive_cte = true;
+-- result:
+-- !result
+set enable_sql_digest = true;
+-- result:
+-- !result
+with recursive c as (select v from t union all select v + 1 from c where v < 3) select count(*) n_${uuid0} from c;
+-- result:
+5
+-- !result
+with recursive c as (select v from db_${uuid0}.t union all select v + 1 from c where v < 3) select count(*) n_${uuid0} from c;
+-- result:
+5
+-- !result
+observer: sync;
+-- result:
+-- !result
+observer: set enable_recursive_cte = true;
+-- result:
+-- !result
+observer: set enable_sql_digest = true;
+-- result:
+-- !result
+observer: insert into db_${uuid0}.s with recursive c as (select v from db_${uuid0}.t union all select v + 1 from c where v < 3) select count(*) n_${uuid0} from c;
+-- result:
+-- !result
+observer: insert into db_${uuid0}.s with recursive c as (select v from db_${uuid0}.t union all select v + 1 from c where v < 3) select count(*) n_${uuid0} from c;
+-- result:
+-- !result
+shell: ${mysql_cmd} -Ne "show frontends" | awk '{print $3":"$5}' | while read h; do curl -s -u 'root:' "http://$h/api/query_detail?event_time=0"; echo; done | python3 -c "import json, sys; d = [x for l in sys.stdin if l.strip() for x in json.loads(l) if 'n_${uuid0} from c' in (x.get('sql') or '')]; g = {k: {x['queryId']: x.get('digest') for x in sorted(d, key=lambda x: x.get('digest') or '') if x['sql'].startswith(k)} for k in ('with recursive', 'insert into')}; print([(k, len(v), len([x for x in v.values() if x]), len(set(v.values()))) for k, v in g.items()])"
+-- result:
+0
+[('with recursive', 2, 2, 1), ('insert into', 2, 2, 1)]
+-- !result
+select * from s;
+-- result:
+5
+5
+-- !result
+CLEANUP {
+    admin set frontend config ("enable_collect_query_detail_info" = "false");
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
