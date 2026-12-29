@@ -24,7 +24,11 @@ import com.sleepycat.je.OperationStatus;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.FunctionName;
+import com.starrocks.catalog.HashDistributionInfo;
+import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.SqlFunction;
+import com.starrocks.catalog.Table;
 import com.starrocks.catalog.View;
 import com.starrocks.common.Config;
 import com.starrocks.common.io.Text;
@@ -38,8 +42,12 @@ import com.starrocks.persist.CreateTableInfo;
 import com.starrocks.persist.EditLog;
 import com.starrocks.persist.OperationType;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.sql.ast.KeysType;
+import com.starrocks.thrift.TStorageType;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
+import com.starrocks.type.GeoTypeDescriptor.EdgeAlgorithm;
+import com.starrocks.type.GeoTypeDescriptor.LogicalType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -51,12 +59,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -64,11 +74,13 @@ import java.util.Map;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -90,6 +102,7 @@ class GeoMetadataReplayTest {
     private String previousPluginDir;
     private boolean previousIgnore;
     private boolean previousRecovery;
+    private boolean previousAsyncReload;
     private String previousSkipIds;
     private GlobalStateMgr state;
     private MockedStatic<GlobalStateMgr> globalState;
@@ -100,18 +113,20 @@ class GeoMetadataReplayTest {
         previousPluginDir = Config.plugin_dir;
         previousIgnore = Config.metadata_journal_ignore_replay_failure;
         previousRecovery = Config.metadata_enable_recovery_mode;
+        previousAsyncReload = Config.enable_mv_post_image_reload_cache;
         previousSkipIds = Config.metadata_journal_skip_bad_journal_ids;
         Config.meta_dir = directory.resolve("meta").toString();
         Config.plugin_dir = directory.resolve("plugins").toString();
         Config.metadata_enable_recovery_mode = false;
+        Config.enable_mv_post_image_reload_cache = false;
         Config.metadata_journal_skip_bad_journal_ids = "";
         state = new GlobalStateMgr(new NodeMgr());
         state.setFrontendNodeType(FrontendNodeType.FOLLOWER);
         state.setEditLog(new EditLog(null));
         state.setReplayedJournalIdForTest(BAD_JOURNAL_ID - 1);
         globalState = mockStatic(GlobalStateMgr.class);
-        globalState.when(GlobalStateMgr::getCurrentState).thenReturn(state);
-        globalState.when(GlobalStateMgr::getServingState).thenReturn(state);
+        globalState.when(GlobalStateMgr::getCurrentState).thenAnswer(invocation -> state);
+        globalState.when(GlobalStateMgr::getServingState).thenAnswer(invocation -> state);
     }
 
     @AfterEach
@@ -121,6 +136,7 @@ class GeoMetadataReplayTest {
         Config.plugin_dir = previousPluginDir;
         Config.metadata_journal_ignore_replay_failure = previousIgnore;
         Config.metadata_enable_recovery_mode = previousRecovery;
+        Config.enable_mv_post_image_reload_cache = previousAsyncReload;
         Config.metadata_journal_skip_bad_journal_ids = previousSkipIds;
     }
 
@@ -153,6 +169,124 @@ class GeoMetadataReplayTest {
         checkReplay(PrimitiveType.GEOGRAPHY, OperationType.OP_CREATE_TABLE_V2, true);
     }
 
+    @ParameterizedTest
+    @EnumSource(value = PrimitiveType.class, names = {"GEOGRAPHY", "GEOMETRY"})
+    void testSemanticFallbackAndCheckpointRecovery(PrimitiveType fallbackKind) throws Exception {
+        Config.metadata_journal_ignore_replay_failure = false;
+        Database db = new Database(10001, "geo_replay");
+        state.getLocalMetastore().unprotectCreateDb(db);
+        View retained = new View(10002, "retained", List.of(new Column("n", IntegerType.INT, false)));
+        retained.setInlineViewDefWithSqlMode("SELECT 7 AS n", 0);
+        db.registerTableUnlocked(retained);
+
+        boolean geography = fallbackKind == PrimitiveType.GEOGRAPHY;
+        GeoType type = geography ? GeoType.createGeographyType("OGC:CRS84") : GeoType.createGeometryType("EPSG:3857");
+        View recovered = new View(10003, "recovered_geo", List.of(new Column("g", type, true)));
+        String constructor = geography ? "ST_GeogFromText('POINT (1 2)')"
+                : "ST_GeomFromText('POINT (1 2)', 'EPSG:3857')";
+        recovered.setInlineViewDefWithSqlMode("SELECT " + constructor + " AS g", 0);
+        JsonObject payload = GsonUtils.GSON.toJsonTree(
+                new CreateTableInfo(db.getFullName(), recovered, null)).getAsJsonObject();
+        JsonObject storedType = payload.getAsJsonObject("t").getAsJsonArray("fullSchema").get(0)
+                .getAsJsonObject().getAsJsonObject("type");
+        // Synthetic journal entry. Keep the GeoType label so deserialization takes the semantic recovery path.
+        assertEquals("GeoType", storedType.get("clazz").getAsString());
+        if (geography) {
+            storedType.remove("geo");
+        } else {
+            storedType.getAsJsonObject("geo").addProperty("srid", 4326);
+        }
+
+        Column id = new Column("id", IntegerType.INT, false);
+        id.setIsKey(true);
+        List<Column> schema = List.of(id, new Column("geog", GeoType.createGeographyType("OGC:CRS84"), true),
+                new Column("epsg", GeoType.createGeometryType("EPSG:3857"), true),
+                new Column("padded_epsg", GeoType.createGeometryType("EPSG:03857"), true),
+                new Column("custom_crs", GeoType.createGeometryType("LOCAL:CITY"), true));
+        for (int i = 0; i < schema.size(); i++) {
+            schema.get(i).setUniqueId(i);
+        }
+        OlapTable following = new OlapTable(10004, "following_geo", schema, KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo(1, List.of(id)));
+        following.setBaseIndexMetaId(10005);
+        following.setIndexMeta(10005, following.getName(), schema, 0, 0, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS);
+        JsonObject nextPayload = GsonUtils.GSON.toJsonTree(
+                new CreateTableInfo(db.getFullName(), following, null)).getAsJsonObject();
+        Map<Long, byte[]> records = Map.of(BAD_JOURNAL_ID, record(OperationType.OP_CREATE_TABLE_V2, payload),
+                NEXT_JOURNAL_ID, record(OperationType.OP_CREATE_TABLE_V2, nextPayload));
+
+        List<Long> reads = new ArrayList<>();
+        BDBJournalCursor cursor = journalCursor(records, reads);
+        try {
+            assertTrue(state.replayJournalInner(cursor, false));
+            assertEquals(List.of(BAD_JOURNAL_ID, NEXT_JOURNAL_ID), reads);
+            verify(cursor, times(0)).skipNext();
+            assertRecoveredCatalog(fallbackKind, recovered.getInlineViewDef());
+        } finally {
+            cursor.close();
+        }
+
+        for (Path imageDir : List.of(directory.resolve("first"), directory.resolve("second"))) {
+            Files.createDirectories(imageDir.resolve("v2"));
+            globalState.when(GlobalStateMgr::getImageDirPath).thenReturn(imageDir.toString());
+            state.saveImage();
+            state = new GlobalStateMgr(new NodeMgr());
+            state.loadImage();
+            assertEquals(NEXT_JOURNAL_ID, state.getImageJournalId());
+            assertRecoveredCatalog(fallbackKind, recovered.getInlineViewDef());
+        }
+    }
+
+    private void assertRecoveredCatalog(PrimitiveType fallbackKind, String recoveredSql) {
+        assertEquals(NEXT_JOURNAL_ID, state.getReplayedJournalId());
+        Database db = state.getLocalMetastore().getDb("geo_replay");
+        assertNotNull(db);
+        assertEquals(10001, db.getId());
+        assertEquals(List.of("following_geo", "recovered_geo", "retained"),
+                db.getTables().stream().map(Table::getName).sorted().toList());
+
+        View retained = assertInstanceOf(View.class, db.getTable("retained"));
+        assertEquals(10002, retained.getId());
+        assertEquals("SELECT 7 AS n", retained.getInlineViewDef());
+        assertEquals(IntegerType.INT, retained.getColumn("n").getType());
+
+        View recovered = assertInstanceOf(View.class, db.getTable("recovered_geo"));
+        assertEquals(10003, recovered.getId());
+        assertEquals(recoveredSql, recovered.getInlineViewDef());
+        Column column = recovered.getColumn("g");
+        assertTrue(column.isAllowNull());
+        assertSame(ScalarType.class, column.getType().getClass());
+        ScalarType scalar = (ScalarType) column.getType();
+        assertEquals(fallbackKind, scalar.getPrimitiveType());
+        assertNull(scalar.getGeoDescriptor());
+
+        OlapTable following = assertInstanceOf(OlapTable.class, db.getTable("following_geo"));
+        assertEquals(10004, following.getId());
+        assertEquals(10005, following.getBaseIndexMetaId());
+        assertEquals(List.of("id", "geog", "epsg", "padded_epsg", "custom_crs"),
+                following.getBaseSchema().stream().map(Column::getName).toList());
+        Column id = following.getColumn("id");
+        assertEquals(0, id.getUniqueId());
+        assertFalse(id.isAllowNull());
+        assertEquals(IntegerType.INT, id.getType());
+        assertGeoColumn(following.getColumn("geog"), 1, PrimitiveType.GEOGRAPHY,
+                new GeoTypeDescriptor(LogicalType.GEOGRAPHY, EdgeAlgorithm.SPHERICAL, "OGC:CRS84", 4326));
+        assertGeoColumn(following.getColumn("epsg"), 2, PrimitiveType.GEOMETRY,
+                new GeoTypeDescriptor(LogicalType.GEOMETRY, EdgeAlgorithm.PLANAR, "EPSG:3857", 3857));
+        assertGeoColumn(following.getColumn("padded_epsg"), 3, PrimitiveType.GEOMETRY,
+                new GeoTypeDescriptor(LogicalType.GEOMETRY, EdgeAlgorithm.PLANAR, "EPSG:03857", 3857));
+        assertGeoColumn(following.getColumn("custom_crs"), 4, PrimitiveType.GEOMETRY,
+                new GeoTypeDescriptor(LogicalType.GEOMETRY, EdgeAlgorithm.PLANAR, "LOCAL:CITY", null));
+    }
+
+    private static void assertGeoColumn(Column column, int uniqueId, PrimitiveType kind, GeoTypeDescriptor descriptor) {
+        GeoType type = assertInstanceOf(GeoType.class, column.getType());
+        assertEquals(kind, type.getPrimitiveType());
+        assertEquals(descriptor, type.getGeoDescriptor());
+        assertEquals(uniqueId, column.getUniqueId());
+        assertTrue(column.isAllowNull());
+    }
+
     private void checkReplay(PrimitiveType kind, short op, boolean skipped) throws Exception {
         GeoTypeDescriptor descriptor = kind == PrimitiveType.GEOMETRY ? GeoTypeDescriptor.geometry("EPSG:3857")
                 : new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOGRAPHY,
@@ -183,20 +317,7 @@ class GeoMetadataReplayTest {
                 record(OperationType.OP_CREATE_TABLE_V2,
                         GsonUtils.GSON.toJsonTree(new CreateTableInfo(db.getFullName(), nextView, null)).getAsJsonObject()));
         List<Long> reads = new ArrayList<>();
-        CloseSafeDatabase journalDb = mock(CloseSafeDatabase.class);
-        when(journalDb.get(isNull(), any(DatabaseEntry.class), any(DatabaseEntry.class), eq(LockMode.READ_COMMITTED)))
-                .thenAnswer(invocation -> {
-                    DatabaseEntry key = invocation.getArgument(1);
-                    long id = TupleBinding.getPrimitiveBinding(Long.class).entryToObject(key);
-                    reads.add(id);
-                    DatabaseEntry data = invocation.getArgument(2);
-                    data.setData(records.get(id));
-                    return OperationStatus.SUCCESS;
-                });
-        BDBEnvironment environment = mock(BDBEnvironment.class);
-        when(environment.getDatabaseNamesWithPrefix("")).thenReturn(List.of(BAD_JOURNAL_ID));
-        when(environment.openDatabase(Long.toString(BAD_JOURNAL_ID))).thenReturn(journalDb);
-        BDBJournalCursor cursor = spy(BDBJournalCursor.getJournalCursor(environment, BAD_JOURNAL_ID, NEXT_JOURNAL_ID));
+        BDBJournalCursor cursor = journalCursor(records, reads);
         try {
             if (skipped) {
                 state.replayJournalInner(cursor, false);
@@ -221,6 +342,23 @@ class GeoMetadataReplayTest {
         } finally {
             cursor.close();
         }
+    }
+
+    private static BDBJournalCursor journalCursor(Map<Long, byte[]> records, List<Long> reads) throws Exception {
+        CloseSafeDatabase journalDb = mock(CloseSafeDatabase.class);
+        when(journalDb.get(isNull(), any(DatabaseEntry.class), any(DatabaseEntry.class), eq(LockMode.READ_COMMITTED)))
+                .thenAnswer(invocation -> {
+                    DatabaseEntry key = invocation.getArgument(1);
+                    long id = TupleBinding.getPrimitiveBinding(Long.class).entryToObject(key);
+                    reads.add(id);
+                    DatabaseEntry data = invocation.getArgument(2);
+                    data.setData(records.get(id));
+                    return OperationStatus.SUCCESS;
+                });
+        BDBEnvironment environment = mock(BDBEnvironment.class);
+        when(environment.getDatabaseNamesWithPrefix("")).thenReturn(List.of(BAD_JOURNAL_ID));
+        when(environment.openDatabase(Long.toString(BAD_JOURNAL_ID))).thenReturn(journalDb);
+        return spy(BDBJournalCursor.getJournalCursor(environment, BAD_JOURNAL_ID, NEXT_JOURNAL_ID));
     }
 
     private JsonObject corruptRecord(short op, Database db, View view, SqlFunction function, ScalarType type) {
