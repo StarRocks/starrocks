@@ -154,7 +154,11 @@ public:
     }
     void set_num_short_key_columns(uint16_t num_short_key_columns) { _num_short_key_columns = num_short_key_columns; }
 
+    // Whether the sort key is not the key columns in order. Also true for a duplicate key table with its own ORDER BY.
     bool has_separate_sort_key() const;
+    // Whether this is a primary key table whose sort key is not the primary key. The range of such a tablet is on the
+    // primary key while its segments are in sort key order; for every other table the range is on the sort key.
+    bool has_separate_primary_sort_key() const { return keys_type() == PRIMARY_KEYS && has_separate_sort_key(); }
 
     std::string debug_string() const;
 

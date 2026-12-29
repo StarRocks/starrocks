@@ -287,7 +287,7 @@ StatusOr<std::vector<RowsetPtr>> UnshareCompactionPolicy::pick_rowsets() {
 StatusOr<bool> UnshareCompactionPolicy::has_work(const TabletMetadataPB& metadata) {
     const auto schema = TabletSchema::create(metadata.schema());
     const bool primary_key = schema->keys_type() == PRIMARY_KEYS;
-    const bool separate_sort_key = primary_key && schema->has_separate_sort_key();
+    const bool separate_sort_key = schema->has_separate_primary_sort_key();
     if (std::any_of(metadata.rowsets().begin(), metadata.rowsets().end(), [&](const RowsetMetadataPB& rowset) {
             return unshare_picks(metadata, rowset, separate_sort_key);
         })) {
