@@ -49,6 +49,7 @@ import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.StmtExecutor;
 import com.starrocks.qe.scheduler.QueryRuntimeProfile;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.Task;
@@ -94,7 +95,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 public class OptimizeJobV2Test extends DDLTestBase {
@@ -1176,19 +1181,29 @@ public class OptimizeJobV2Test extends DDLTestBase {
         TaskManager manager = GlobalStateMgr.getCurrentState().getTaskManager();
         TaskRunScheduler scheduler = manager.getTaskRunScheduler();
         ConnectContext previous = ConnectContext.get();
-        // Keep dispatch out while we advance just one of the two submitted runs.
-        Assertions.assertTrue(manager.getTaskRunManager().tryTaskRunLock());
+        int oldConcurrency = Config.task_runs_concurrency;
+        Config.task_runs_concurrency = 0;
         try {
-            runToRunning(job);
-            OptimizeTask first = job.getOptimizeTasks().get(0);
-            TaskRunStatus queued = scheduler.getRunnableTaskRun(first.getId()).getStatus();
-            scheduler.removePendingTask(first);
-            // Publish is stopped in this suite. Bound the visibility wait if a regression lets the INSERT commit.
-            TaskRun running = TaskRunBuilder.newBuilder(first)
-                    .properties(Map.of(SessionVariable.INSERT_TIMEOUT, "5")).build();
-            running.initStatus(queued.getQueryId(), queued.getCreateTime()).setState(Constants.TaskRunState.RUNNING);
-            scheduler.addRunningTaskRun(running);
-            TaskRun pending = scheduler.getRunnableTaskRun(job.getOptimizeTasks().get(1).getId());
+            // Keep dispatch out while we advance just one of the two submitted runs, then release
+            // taskRunLock so async cancellation archival can acquire it during executeTaskRun().
+            TaskRun running;
+            TaskRun pending;
+            OptimizeTask first;
+            Assertions.assertTrue(manager.getTaskRunManager().tryTaskRunLock());
+            try {
+                runToRunning(job);
+                first = job.getOptimizeTasks().get(0);
+                TaskRunStatus queued = scheduler.getRunnableTaskRun(first.getId()).getStatus();
+                scheduler.removePendingTask(first);
+                // Publish is stopped in this suite. Bound the visibility wait if a regression lets the INSERT commit.
+                running = TaskRunBuilder.newBuilder(first)
+                        .properties(Map.of(SessionVariable.INSERT_TIMEOUT, "5")).build();
+                running.initStatus(queued.getQueryId(), queued.getCreateTime()).setState(Constants.TaskRunState.RUNNING);
+                scheduler.addRunningTaskRun(running);
+                pending = scheduler.getRunnableTaskRun(job.getOptimizeTasks().get(1).getId());
+            } finally {
+                manager.getTaskRunManager().taskRunUnlock();
+            }
 
             // Plan the real rewrite and open its transaction. Cancel at dispatch or after the
             // coordinator has reported success, before the INSERT commits.
@@ -1250,7 +1265,92 @@ public class OptimizeJobV2Test extends DDLTestBase {
             }
         } finally {
             ConnectContext.set(previous);
-            manager.getTaskRunManager().taskRunUnlock();
+            Config.task_runs_concurrency = oldConcurrency;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSlowRewriteDeploymentDoesNotBlockSiblingAlterJob(boolean manualCancel) throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_slow_deploy_" + manualCancel);
+        OptimizeJobV2 job = submitOptimize(table);
+        TaskManager manager = GlobalStateMgr.getCurrentState().getTaskManager();
+        TaskRunScheduler scheduler = manager.getTaskRunScheduler();
+        SchemaChangeHandler handler = GlobalStateMgr.getCurrentState().getSchemaChangeHandler();
+        int oldConcurrency = Config.task_runs_concurrency;
+        Config.task_runs_concurrency = 0;
+        CountDownLatch notifying = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        try {
+            TaskRun running;
+            Assertions.assertTrue(manager.getTaskRunManager().tryTaskRunLock());
+            try {
+                runToRunning(job);
+                OptimizeTask first = job.getOptimizeTasks().get(0);
+                TaskRunStatus queued = scheduler.getRunnableTaskRun(first.getId()).getStatus();
+                scheduler.removePendingTask(first);
+                running = TaskRunBuilder.newBuilder(first).build();
+                running.initStatus(queued.getQueryId(), queued.getCreateTime()).setState(Constants.TaskRunState.RUNNING);
+                ConnectContext ctx = Mockito.mock(ConnectContext.class);
+                StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+                Mockito.when(ctx.getExecutor()).thenReturn(executor);
+                Mockito.doAnswer(invocation -> {
+                    notifying.countDown();
+                    Assertions.assertTrue(resume.await(10, TimeUnit.SECONDS));
+                    return null;
+                }).when(ctx).kill(Mockito.eq(false), Mockito.anyString());
+                Deencapsulation.setField(running, "runCtx", ctx);
+                scheduler.addRunningTaskRun(running);
+            } finally {
+                manager.getTaskRunManager().taskRunUnlock();
+            }
+
+            AtomicBoolean siblingAdvanced = new AtomicBoolean(false);
+            AlterJobV2 sibling = Mockito.mock(AlterJobV2.class);
+            sibling.jobState = JobState.PENDING;
+            Mockito.doAnswer(invocation -> {
+                siblingAdvanced.set(true);
+                return null;
+            }).when(sibling).run();
+
+            CompletableFuture<Boolean> manualFuture = null;
+            if (manualCancel) {
+                manualFuture = CompletableFuture.supplyAsync(() -> job.cancel("user cancelled"));
+                Assertions.assertTrue(notifying.await(5, TimeUnit.SECONDS));
+                // Manual cancellation must release the job monitor while waiting on coordinator notification.
+                handler.runAlterJobV2(List.of(job, sibling));
+            } else {
+                job.createTimeMs = System.currentTimeMillis() - job.getTimeoutMs() - 1;
+                // Timeout cancellation must not block the serial ALTER scheduler on a slow deploy RPC.
+                handler.runAlterJobV2(List.of(job, sibling));
+                Assertions.assertTrue(notifying.await(5, TimeUnit.SECONDS));
+            }
+
+            Assertions.assertTrue(siblingAdvanced.get());
+            Assertions.assertEquals(JobState.RUNNING, job.getJobState());
+            Mockito.verify(running.getRunCtx().getExecutor()).markCancelled();
+
+            resume.countDown();
+            if (manualCancel) {
+                Assertions.assertTrue(manualFuture.get(5, TimeUnit.SECONDS));
+            } else {
+                long deadline = System.currentTimeMillis() + 5000L;
+                while (job.getJobState() != JobState.CANCELLED && System.currentTimeMillis() < deadline) {
+                    handler.runAlterJobV2(List.of(job));
+                    if (job.getJobState() != JobState.CANCELLED) {
+                        Thread.sleep(20);
+                    }
+                }
+            }
+            Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
+            Assertions.assertTrue(table.getTempPartitions().isEmpty());
+            TaskRunStatus archived = manager.getTaskRunHistory().getTask(running.getStatus().getQueryId());
+            Assertions.assertNotNull(archived);
+            Assertions.assertEquals(Constants.TaskRunState.FAILED, archived.getState());
+            Assertions.assertTrue(archived.getErrorMessage().contains(String.valueOf(job.getJobId())));
+        } finally {
+            resume.countDown();
+            Config.task_runs_concurrency = oldConcurrency;
         }
     }
 
