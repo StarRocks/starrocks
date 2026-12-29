@@ -288,6 +288,25 @@ public class Database extends MetaObject implements Writable {
         } finally {
             locker.unLockDatabase(id, LockType.WRITE);
         }
+
+        // A temporary table can never be recovered, so every drop of one deletes it, forced or not, as dropTable
+        // does for a force drop, and LocalMetastore#replayDropTable deletes it the same way. A cloud-native table
+        // then sits in the recycle bin as unrecoverable on every frontend until the leader's recycle bin erases it;
+        // that erase, journaled, is what takes it out of the other recycle bins and its tablets out of every
+        // TabletInvertedIndex.
+        try {
+            table.delete(getId(), false);
+        } catch (Exception e) {
+            // The drop is journaled and done, so the caller must still take the table out of its session: otherwise
+            // this frontend, once a follower, fails to replay the session's next temporary table of the same name.
+            // The delete fails so when this frontend stops being the leader while it runs, as the journal then
+            // refuses the record the delete writes for an auto-increment column. Delete the table as a replayed drop
+            // does, which writes nothing to the journal: this frontend then holds it in its recycle bin like every
+            // other one, and lets it go with the erase that the next leader journals.
+            LOG.warn("Failed to delete dropped temporary table '{}' of database '{}', deleting it as a replayed "
+                    + "drop does. tableId: {}", tableName, fullQualifiedName, tableId, e);
+            table.delete(getId(), true);
+        }
     }
 
     /**
