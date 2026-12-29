@@ -1179,6 +1179,14 @@ TEST_F(LakeCompactionPolicyTest, test_unshare_rejects_unsupported_metadata) {
             }
         }
     }
+
+    // Empty DCG and IDG metadata does not count.
+    auto empty = generate_simple_tablet_metadata(PRIMARY_KEYS);
+    empty->mutable_range();
+    empty->mutable_schema()->add_sort_key_idxes(1);
+    empty->mutable_dcg_meta();
+    empty->mutable_idg_meta();
+    EXPECT_OK(CompactionPolicy::create(_tablet_mgr.get(), empty, false, true).status());
 }
 
 // The guard that keeps everyday compaction off a split's inherited files. Without it an ordinary
