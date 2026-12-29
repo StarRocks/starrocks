@@ -222,7 +222,7 @@ public final class SqlToScalarOperatorTranslator {
     }
 
     public static ScalarOperator translate(Expr expression) {
-        IgnoreSlotVisitor visitor = new IgnoreSlotVisitor();
+        IgnoreSlotVisitor visitor = new IgnoreSlotVisitor(expression);
         return visitor.visit(expression, new Context());
     }
 
@@ -326,6 +326,21 @@ public final class SqlToScalarOperatorTranslator {
             this.subqueryPlaceholders = subqueryPlaceholders;
         }
 
+<<<<<<< HEAD
+=======
+        protected abstract ColumnRefFactory getColumnRefFactory();
+
+        protected boolean isInLambdaScope() {
+            return expressionMapping.getScope().isLambdaScope();
+        }
+
+        protected abstract TranslationPolicy getTranslationPolicy();
+
+        protected LogicalPlan getLogicalPlan(QueryRelation relation, ExpressionMapping outerMapping) {
+            throw unsupportedException("Subquery planning requires a transformer context");
+        }
+
+>>>>>>> d5eaaf93b5d... [BugFix][RB-2724] Fold expressions whose lambda body reads an analyzed slot (#75720)
         @Override
         public ScalarOperator visit(ParseNode node, Context context) {
             Expr expr = (Expr) node;
@@ -1074,15 +1089,36 @@ public final class SqlToScalarOperatorTranslator {
         }
     }
 
+<<<<<<< HEAD
     static class IgnoreSlotVisitor extends Visitor {
         public IgnoreSlotVisitor() {
             super(new ExpressionMapping(new Scope(RelationId.anonymous(), new RelationFields())),
                     new ColumnRefFactory(), Collections.emptyList(),
                     null, null, null, null);
+=======
+    static class IgnoreSlotVisitor extends ScalarVisitor {
+        public IgnoreSlotVisitor(Expr expression) {
+            super(new ExpressionMapping(new Scope(RelationId.anonymous(), new RelationFields())),
+                    new ColumnRefFactory(), Collections.emptyList(), TranslationPolicy.DEFAULT);
+            // The analyzed slots keep their ids, so the column refs this translation creates, e.g. for lambda
+            // arguments, must not take one of them: the BE evaluates a lambda in a chunk that holds both its
+            // arguments and the slots its body reads.
+            List<SlotRef> slots = Lists.newArrayList();
+            expression.collect(SlotRef.class, slots);
+            for (SlotRef slot : slots) {
+                if (slot.getDesc() != null) {
+                    getColumnRefFactory().reserveIdsUpTo(slot.getSlotId().asInt());
+                }
+            }
+>>>>>>> d5eaaf93b5d... [BugFix][RB-2724] Fold expressions whose lambda body reads an analyzed slot (#75720)
         }
 
         @Override
         public ScalarOperator visitSlot(SlotRef node, Context context) {
+            if (!node.isAnalyzed() && isInLambdaScope()) {
+                // a lambda argument read in its body
+                return super.visitSlot(node, context);
+            }
             if (!node.isAnalyzed()) {
                 // IgnoreSlotVisitor is for compatibility with some old Analyze logic that has not been migrated.
                 // So if you need to visit SlotRef here, it must be the case where the old version of analyzed is true
