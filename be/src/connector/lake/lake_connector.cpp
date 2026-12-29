@@ -2429,21 +2429,38 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
         return Status::OK();
     }
 
-    // One task per tablet: on a cold node each read is a remote GET (or, for bundled metadata, a read and parse of
-    // the partition's bundle file, which concurrent reads of one partition share). ParallelTaskRunner carries this
-    // thread's trace and remote read context, the query's here, into the tasks; they also charge their memory to
-    // this thread's tracker.
+    // One task per tablet: on a cold node each read is a remote GET. ParallelTaskRunner carries this thread's trace and
+    // remote read context, the query's here, into the tasks; they also charge their memory to this thread's tracker.
+    //
+    // A bundled partition keeps the metadata of all its tablets in one file. The first read of the partition probes
+    // for a per-tablet file, finds none, reads the bundle and remembers that the partition is bundled; later reads go
+    // to the bundle directly, and concurrent reads of it share one IO. Read the first tablet of every partition before
+    // the others, so that the others do not each send that probe to the object store. A range without a partition id
+    // counts as a partition of its own.
+    std::vector<size_t> first_of_partition;
+    std::vector<size_t> others;
+    std::set<std::pair<bool, int64_t>> seen_partitions;
+    for (size_t i = 0; i < scan_ranges.size(); ++i) {
+        const auto& range = scan_ranges[i].scan_range.internal_scan_range;
+        auto key = range.__isset.partition_id ? std::make_pair(true, range.partition_id)
+                                              : std::make_pair(false, range.tablet_id);
+        (seen_partitions.insert(key).second ? first_of_partition : others).push_back(i);
+    }
     ScopedRemoteReadContext remote_read_scope(query_remote_read_context(_runtime_state));
     MemTracker* mem_tracker = CurrentThread::mem_tracker();
     auto token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
-    lake::ParallelTaskRunner runner(token.get());
-    for (size_t i = 0; i < scan_ranges.size(); ++i) {
-        runner.run([&read_one, mem_tracker, i]() {
-            SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
-            return read_one(i);
-        });
-    }
-    return runner.join();
+    auto read_in_parallel = [&](const std::vector<size_t>& indexes) -> Status {
+        lake::ParallelTaskRunner runner(token.get());
+        for (size_t i : indexes) {
+            runner.run([&read_one, mem_tracker, i]() {
+                SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+                return read_one(i);
+            });
+        }
+        return runner.join();
+    };
+    RETURN_IF_ERROR(read_in_parallel(first_of_partition));
+    return read_in_parallel(others);
 }
 
 StatusOr<int64_t> LakeDataSourceProvider::_compute_splitted_scan_rows() const {

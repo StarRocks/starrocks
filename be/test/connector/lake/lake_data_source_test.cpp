@@ -923,6 +923,18 @@ TEST_F(LakeDataSourceTest, get_tablet_num_rows_serial_and_parallel) {
         EXPECT_EQ(expected, rows) << "threshold=" << threshold;
     }
 
+    // With partition ids, the first tablet of each partition is read before the others; the counts do not change.
+    auto with_partitions = scan_ranges;
+    for (size_t i = 0; i < with_partitions.size(); ++i) {
+        with_partitions[i].scan_range.internal_scan_range.__set_partition_id(static_cast<int64_t>(i % 3));
+    }
+    for (int32_t threshold : {0, 1}) {
+        config::lake_tablet_num_rows_parallel_load_threshold = threshold;
+        std::vector<int64_t> rows;
+        ASSERT_OK(provider._get_tablet_num_rows(with_partitions, &rows));
+        EXPECT_EQ(expected, rows) << "threshold=" << threshold;
+    }
+
     // A version that does not exist: the parallel read reports it as LakeMetaVersionNotFound, as the serial one does.
     auto missing = scan_ranges;
     missing[5].scan_range.internal_scan_range.__set_version(std::to_string(metas[5]->version() + 100));
