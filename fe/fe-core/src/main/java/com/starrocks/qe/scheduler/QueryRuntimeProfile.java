@@ -450,18 +450,10 @@ public class QueryRuntimeProfile {
 
                 // Get query level peak memory usage, cpu cost, wall time
                 String beAddress = instanceProfile.getInfoString("Address");
-<<<<<<< HEAD
-                Counter toBeRemove = instanceProfile.getCounter("QueryCumulativeCpuTime");
-                if (toBeRemove != null) {
-                    cpuTimeEachBE.merge(beAddress, toBeRemove.getValue(), Long::max);
-                }
-                instanceProfile.removeCounter("QueryCumulativeCpuTime");
-=======
-                Counter reported = instanceProfile.getCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME);
+                Counter reported = instanceProfile.getCounter("QueryCumulativeCpuTime");
                 if (reported != null) {
                     cpuTimeEachBE.merge(beAddress, reported.getValue(), Long::max);
                 }
->>>>>>> d8b0db8 ([BugFix] Fix the query profile losing the peak memory and CPU time of a BE that finishes early (#88422))
 
                 reported = instanceProfile.getCounter("QueryPeakMemoryUsage");
                 if (reported != null) {
@@ -469,29 +461,15 @@ public class QueryRuntimeProfile {
                     peakMemoryEachBE.merge(beAddress, reported.getValue(), Long::max);
                 }
 
-<<<<<<< HEAD
-                toBeRemove = instanceProfile.getCounter("QueryExecutionWallTime");
-                if (toBeRemove != null) {
-                    maxQueryExecutionWallTime = Math.max(maxQueryExecutionWallTime, toBeRemove.getValue());
-                }
-                instanceProfile.removeCounter("QueryExecutionWallTime");
-
-                toBeRemove = instanceProfile.getCounter("QuerySpillBytes");
-                if (toBeRemove != null) {
-                    spillBytesEachBE.merge(beAddress, toBeRemove.getValue(), Long::max);
-                }
-                instanceProfile.removeCounter("QuerySpillBytes");
-=======
-                reported = instanceProfile.getCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME);
+                reported = instanceProfile.getCounter("QueryExecutionWallTime");
                 if (reported != null) {
                     maxQueryExecutionWallTime = Math.max(maxQueryExecutionWallTime, reported.getValue());
                 }
 
-                reported = instanceProfile.getCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES);
+                reported = instanceProfile.getCounter("QuerySpillBytes");
                 if (reported != null) {
                     spillBytesEachBE.merge(beAddress, reported.getValue(), Long::max);
                 }
->>>>>>> d8b0db8 ([BugFix] Fix the query profile losing the peak memory and CPU time of a BE that finishes early (#88422))
             }
             newFragmentProfile.addInfoString("BackendAddresses", String.join(",", backendAddresses));
             newFragmentProfile.addInfoString("InstanceIds", String.join(",", instanceIds));
@@ -510,10 +488,10 @@ public class QueryRuntimeProfile {
             Preconditions.checkState(mergedInstanceProfile != null);
             // These belong to the query, not to the fragment. Remove them from the merged copy only: an instance profile is
             // the last report of that instance, and it is merged again for the next running profile and the final one.
-            mergedInstanceProfile.removeCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME);
+            mergedInstanceProfile.removeCounter("QueryCumulativeCpuTime");
             mergedInstanceProfile.removeCounter("QueryPeakMemoryUsage");
-            mergedInstanceProfile.removeCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME);
-            mergedInstanceProfile.removeCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES);
+            mergedInstanceProfile.removeCounter("QueryExecutionWallTime");
+            mergedInstanceProfile.removeCounter("QuerySpillBytes");
 
             newFragmentProfile.copyAllInfoStringsFrom(mergedInstanceProfile, null);
             newFragmentProfile.copyAllCountersFrom(mergedInstanceProfile);
