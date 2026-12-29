@@ -234,9 +234,9 @@ TEST_F(PersistentIndexSstableTest, test_index_block_restart_interval_config) {
         CHECK_OK(sst->init(std::move(rf), sstable_pb, cache.get()));
         return sst->index_block_memory_usage();
     };
-    // Off by default: every index key is stored whole, as before.
-    EXPECT_FALSE(config::enable_pk_index_sstable_index_block_prefix_compression);
-    EXPECT_EQ(1, PersistentIndexSstable::index_block_restart_interval());
+    // On by default: a full index key every 16 entries.
+    EXPECT_TRUE(config::enable_pk_index_sstable_index_block_prefix_compression);
+    EXPECT_EQ(16, PersistentIndexSstable::index_block_restart_interval());
     EXPECT_LT(index_block_bytes(true, false) * 5, index_block_bytes(false, false) * 4);
     EXPECT_LT(index_block_bytes(true, true) * 5, index_block_bytes(false, true) * 4);
 }
