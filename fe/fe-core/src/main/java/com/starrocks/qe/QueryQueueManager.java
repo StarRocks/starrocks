@@ -56,6 +56,11 @@ public class QueryQueueManager {
     }
 
     public void maybeWait(ConnectContext context, DefaultCoordinator coord) throws StarRocksException, InterruptedException {
+        maybeWait(context, coord, -1L);
+    }
+
+    public void maybeWait(ConnectContext context, DefaultCoordinator coord, long maxPendingTimeoutMs)
+            throws StarRocksException, InterruptedException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("Maybe wait for query queue, queryId: {}", UUIDUtil.fromTUniqueid(coord.getQueryId()).toString());
         }
@@ -70,8 +75,11 @@ public class QueryQueueManager {
         long startMs = System.currentTimeMillis();
         boolean isPending = false;
         try {
-            LogicalSlot slotRequirement = createSlot(context, coord);
+            LogicalSlot slotRequirement = createSlot(context, coord, maxPendingTimeoutMs);
             coord.setSlot(slotRequirement);
+            if (coord.isSlotReleased()) {
+                throw new StarRocksException("Cancelled");
+            }
 
             // register listeners
             if (jobSpec.isQueryType())  {
@@ -82,6 +90,10 @@ public class QueryQueueManager {
             // through requireSlot->PipelineDriverAllocator.
             if (slotProvider instanceof LocalSlotProvider) {
                 slotProvider.requireSlot(slotRequirement);
+                if (coord.isSlotReleased()) {
+                    slotProvider.releaseSlot(slotRequirement);
+                    throw new StarRocksException("Cancelled");
+                }
                 return;
             }
 
@@ -97,22 +109,38 @@ public class QueryQueueManager {
             final BaseSlotManager slotManager = GlobalStateMgr.getCurrentState().getSlotManager();
             // first update pending time in context to avoid query timeout when the query in the query queue
             int queryQueuePendingTimeout = slotManager.getQueryQueuePendingTimeoutSecond(warehouseId);
-            context.setPendingTimeSecond(queryQueuePendingTimeout);
+            boolean cappedByRequest = maxPendingTimeoutMs > 0
+                    && maxPendingTimeoutMs < queryQueuePendingTimeout * 1000L;
+            int effectivePendingTimeout = cappedByRequest
+                    ? (int) ((maxPendingTimeoutMs + 999L) / 1000L)
+                    : queryQueuePendingTimeout;
+            context.setPendingTimeSecond(effectivePendingTimeout);
 
             while (allocatedSlot == null) {
                 // Check timeout.
                 if (slotRequirement.isPendingTimeout()) {
                     MetricRepo.COUNTER_QUERY_QUEUE_TIMEOUT.increase(1L);
                     slotProvider.cancelSlotRequirement(slotRequirement);
-                    String timeoutVar =
-                            String.format("the session variable [%s]", GlobalVariable.QUERY_QUEUE_PENDING_TIMEOUT_SECOND);
-                    String errMsg = String.format(PENDING_TIMEOUT_ERROR_MSG_FORMAT,
-                            queryQueuePendingTimeout, timeoutVar);
+                    String errMsg;
+                    if (cappedByRequest) {
+                        errMsg = String.format(
+                                "Failed to allocate resource to query: pending timeout [%ds] (capped by request timeout)",
+                                effectivePendingTimeout);
+                    } else {
+                        String timeoutVar = String.format(
+                                "the session variable [%s]", GlobalVariable.QUERY_QUEUE_PENDING_TIMEOUT_SECOND);
+                        errMsg = String.format(PENDING_TIMEOUT_ERROR_MSG_FORMAT, effectivePendingTimeout, timeoutVar);
+                    }
                     ResourceGroupMetricMgr.increaseTimeoutQueuedQuery(context, 1L);
                     throw new StarRocksException(errMsg);
                 }
 
                 Future<LogicalSlot> slotFuture = slotProvider.requireSlot(slotRequirement);
+                if (coord.isSlotReleased()) {
+                    slotProvider.cancelSlotRequirement(slotRequirement);
+                    slotProvider.releaseSlot(slotRequirement);
+                    throw new StarRocksException("Cancelled");
+                }
                 // A cancelled rewrite may have missed cancelSlotRequirement before registration.
                 // Release either the pending request or a slot granted concurrently, also on retry.
                 checkRewriteCancellation(context, coord);
@@ -208,7 +236,8 @@ public class QueryQueueManager {
         }
     }
 
-    private LogicalSlot createSlot(ConnectContext context, DefaultCoordinator coord) throws StarRocksException {
+    private LogicalSlot createSlot(ConnectContext context, DefaultCoordinator coord, long maxPendingTimeoutMs)
+            throws StarRocksException {
         Pair<String, Integer> selfIpAndPort = GlobalStateMgr.getCurrentState().getNodeMgr().getSelfIpAndRpcPort();
         Frontend frontend = GlobalStateMgr.getCurrentState().getNodeMgr().getFeByHost(selfIpAndPort.first);
         if (frontend == null) {
@@ -224,6 +253,9 @@ public class QueryQueueManager {
         int queryQueuePendingTimeoutSecond =
                 slotManager.getQueryQueuePendingTimeoutSecond(context.getCurrentWarehouseId());
         long expiredPendingTimeMs = nowMs + queryQueuePendingTimeoutSecond * 1000L;
+        if (maxPendingTimeoutMs > 0) {
+            expiredPendingTimeMs = Math.min(expiredPendingTimeMs, System.currentTimeMillis() + maxPendingTimeoutMs);
+        }
         long expiredAllocatedTimeMs = expiredPendingTimeMs + queryTimeoutSecond * 1000L;
 
         int numFragments = coord.getFragments().size();

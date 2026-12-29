@@ -170,6 +170,7 @@ import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.GlobalVariable;
 import com.starrocks.qe.ProxyContextManager;
 import com.starrocks.qe.QeProcessorImpl;
+import com.starrocks.qe.QueryQueueManager;
 import com.starrocks.qe.QueryStatisticsInfo;
 import com.starrocks.qe.ScanCredentialsRefresher;
 import com.starrocks.qe.scheduler.Coordinator;
@@ -1908,6 +1909,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         // Make timeout less than thrift_rpc_timeout_ms.
         // Otherwise, it will result in error like "call frontend service failed"
         timeoutMs = timeoutMs * 3 / 4;
+        long deadlineMs = System.currentTimeMillis() + timeoutMs;
 
         StreamLoadInfo streamLoadInfo = StreamLoadInfo.fromTStreamLoadPutRequest(request, db);
         PlannerMetaLocker locker = Load.lockTablesToPlan(db, (OlapTable) table, streamLoadInfo.getColumnExprDescs(),
@@ -1916,8 +1918,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             throw new LockTimeoutException(
                     "get database read lock timeout, database=" + dbName + ", timeout=" + timeoutMs + "ms");
         }
+        TExecPlanFragmentParams plan;
+        DefaultCoordinator pipelineCoord = null;
+        StreamLoadTask pipelineTask = null;
+        TUniqueId pipelineLoadId = null;
         try {
-            TExecPlanFragmentParams plan;
             Coordinator coord;
             StreamLoadTask streamLoadTask;
             // Only take the pipeline path when the requesting BE id is known, so the scan can be
@@ -1938,6 +1943,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 // The LoadPlanner/JobSpec path derives query_globals.time_zone from the context
                 // session variable, not from streamLoadInfo; set it so the load honors its timezone.
                 context.getSessionVariable().setTimeZone(streamLoadInfo.getTimezone());
+                context.getSessionVariable().setQueryTimeoutS(streamLoadInfo.getTimeout());
                 // Run the classic synchronous stream load on the pipeline engine. Reuse LoadPlanner
                 // (the pipeline-correct planner used by the transaction stream load) so the FILE_STREAM
                 // scan range is assigned as a pipeline morsel, then materialize a single BE-local
@@ -1980,6 +1986,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     ((OlapTable) table).updateLastCollectProfileTime();
                 }
                 coord = streamLoadCoord;
+                pipelineCoord = streamLoadCoord;
+                pipelineTask = streamLoadTask;
+                pipelineLoadId = streamLoadInfo.getId();
             } else {
                 // Legacy path: plan first so a column-map / analysis error surfaces before the task
                 // lookup (relied on by FrontendServiceImplTest.testStreamLoadPutColumnMapException).
@@ -1992,13 +2001,24 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     throw new StarRocksException("can not find stream load task by txnId " + request.getTxnId());
                 }
             }
-            streamLoadTask.setTUniqueId(request.getLoadId());
-            streamLoadTask.setCoordinator(coord);
-            streamLoadTask.markLoadingStarted();
-            try {
-                QeProcessorImpl.INSTANCE.registerQuery(streamLoadInfo.getId(), coord);
-            } catch (AlreadyExistsException e) {
-                LOG.info("receive duplicate stream load put request: {}", request.getLoadId());
+            if (pipelineCoord != null) {
+                try {
+                    QeProcessorImpl.INSTANCE.registerQuery(streamLoadInfo.getId(), coord);
+                } catch (AlreadyExistsException e) {
+                    throw new StarRocksException("duplicate stream load put request: "
+                            + DebugUtil.printId(request.getLoadId()), e);
+                }
+                streamLoadTask.setTUniqueId(request.getLoadId());
+                streamLoadTask.setCoordinator(coord);
+            } else {
+                streamLoadTask.setTUniqueId(request.getLoadId());
+                streamLoadTask.setCoordinator(coord);
+                streamLoadTask.markLoadingStarted();
+                try {
+                    QeProcessorImpl.INSTANCE.registerQuery(streamLoadInfo.getId(), coord);
+                } catch (AlreadyExistsException e) {
+                    LOG.info("receive duplicate stream load put request: {}", request.getLoadId());
+                }
             }
 
             plan.query_options.setLoad_job_type(TLoadJobType.STREAM_LOAD);
@@ -2007,16 +2027,43 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
                             .getTransactionState(db.getId(), request.getTxnId());
             if (txnState == null) {
+                if (pipelineLoadId != null) {
+                    QeProcessorImpl.INSTANCE.unregisterQuery(pipelineLoadId);
+                }
                 throw new StarRocksException("txn does not exist: " + request.getTxnId());
             }
             plan.setImport_label(txnState.getLabel());
             plan.setDb_name(dbName);
             plan.setLoad_job_id(request.getTxnId());
-
-            return plan;
         } finally {
             locker.unlock();
         }
+
+        if (pipelineCoord != null) {
+            boolean admitted = false;
+            try {
+                if (pipelineTask.isFinalStateLocked()) {
+                    throw new StarRocksException("stream load task has already finished: "
+                            + DebugUtil.printId(pipelineLoadId));
+                }
+                long remainingTimeoutMs = Math.max(1L, deadlineMs - System.currentTimeMillis());
+                QueryQueueManager.getInstance().maybeWait(context, pipelineCoord, remainingTimeoutMs);
+                if (pipelineTask.isFinalStateLocked()) {
+                    throw new StarRocksException("stream load task was cancelled while waiting in query queue: "
+                            + DebugUtil.printId(pipelineLoadId));
+                }
+                pipelineTask.markLoadingStarted();
+                admitted = true;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new StarRocksException("interrupted while waiting for query queue: " + e.getMessage(), e);
+            } finally {
+                if (!admitted) {
+                    QeProcessorImpl.INSTANCE.unregisterQuery(pipelineLoadId);
+                }
+            }
+        }
+        return plan;
     }
 
     @Override
