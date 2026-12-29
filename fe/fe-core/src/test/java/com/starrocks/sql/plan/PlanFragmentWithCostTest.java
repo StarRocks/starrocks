@@ -794,6 +794,27 @@ public class PlanFragmentWithCostTest extends PlanWithCostTestBase {
     }
 
     @Test
+    public void testShuffleCommutativeJoinHintOnlyPinsDistribution() throws Exception {
+        GlobalStateMgr globalStateMgr = connectContext.getGlobalStateMgr();
+        OlapTable t0 = (OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t0");
+        setTableStatistics(t0, 10000000L);
+        OlapTable t1 = (OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t1");
+        setTableStatistics(t1, 1000000000L);
+
+        // [shuffle] pins the join order too: the much larger t1 stays on the build side.
+        String plan = getFragmentPlan("select * from t0 left join [shuffle] t1 on t0.v2 = t1.v5");
+        assertContains(plan, "join op: LEFT OUTER JOIN (PARTITIONED)");
+        // [shuffle_commutative] pins only the shuffle: the join is swapped so the smaller t0 builds.
+        plan = getFragmentPlan("select * from t0 left join [shuffle_commutative] t1 on t0.v2 = t1.v5");
+        assertContains(plan, "join op: RIGHT OUTER JOIN (PARTITIONED)");
+        assertNotContains(plan, "BROADCAST");
+        // An inner join keeps the shuffle too, although broadcasting the smaller t0 would be allowed.
+        plan = getFragmentPlan("select * from t0 join [shuffle_commutative] t1 on t0.v2 = t1.v5");
+        assertContains(plan, "join op: INNER JOIN (PARTITIONED)");
+        assertNotContains(plan, "BROADCAST");
+    }
+
+    @Test
     public void testPushMultiColumnRuntimeFiltersCrossDataExchangeOnMultiJoins() throws Exception {
         GlobalStateMgr globalStateMgr = connectContext.getGlobalStateMgr();
         connectContext.getSessionVariable().setEnableMultiColumnsOnGlobbalRuntimeFilter(true);
