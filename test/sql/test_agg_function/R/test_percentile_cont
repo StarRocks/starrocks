@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 -- name: test_percentile_cont
 CREATE TABLE `test_pc` (
   `date` date NULL COMMENT "",
@@ -149,7 +148,7 @@ select percentile_cont(1, cast(1.5 as double));
 -- result:
 [REGEX].*Percentile rate must be between 0 and 1.*
 -- !result
-=======
+
 -- name: test_percentile_cont_merged_states
 CREATE TABLE t_${uuid0} (k INT NOT NULL, g INT NOT NULL, d DOUBLE, dt DATE, ts DATETIME)
 DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
@@ -212,4 +211,3 @@ SELECT g, percentile_cont(d, 1), percentile_cont(dt, 1), percentile_cont(ts, 1) 
 CLEANUP {
 DROP TABLE IF EXISTS t_${uuid0} FORCE;
 } END CLEANUP
->>>>>>> b01eb2c ([BugFix] Fix percentile_cont(x, 1) returning 0 for a group with a single row (#88530))
