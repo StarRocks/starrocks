@@ -16,7 +16,6 @@ package com.starrocks.load.routineload;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.Lists;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PhysicalPartition;
@@ -29,8 +28,6 @@ import com.starrocks.common.StarRocksException;
 import com.starrocks.common.Status;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.KafkaUtil;
-import com.starrocks.common.util.concurrent.lock.LockType;
-import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.lake.CommitRateLimiter;
 import com.starrocks.lake.compaction.CompactionMgr;
 import com.starrocks.lake.compaction.PartitionIdentifier;
@@ -48,6 +45,7 @@ import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.LoadPlanner;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.task.LoadEtlTask;
 import com.starrocks.thrift.TKafkaRLTaskProgress;
@@ -295,8 +293,8 @@ class CoordinatedRoundExecutor {
             info.setComputeResource(task.getComputeResource());
             ConnectContext context = createConnectContext(info);
 
-            Locker locker = new Locker();
-            locker.lockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ);
+            PlannerMetaLocker locker =
+                    Load.lockTablesToPlan(db, table, info.getColumnExprDescs(), info.getWhereExpr(), -1);
             try (var scope = context.bindScope()) {
                 // Under the ingestion slowdown the rounds are as short as their commits need and follow one another
                 // at once; otherwise a caught-up job consumes about as long as a window's data takes.
@@ -330,7 +328,7 @@ class CoordinatedRoundExecutor {
                 planner.plan();
                 coordinator = job.getCoordinatorFactory().createStreamLoadScheduler(planner);
             } finally {
-                locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ);
+                locker.unlock();
             }
             coordinator.setLoadJobType(TLoadJobType.ROUTINE_LOAD);
             if (coordinator instanceof DefaultCoordinator) {

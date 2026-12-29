@@ -9,6 +9,10 @@ products: [oss, enterprise, cloud, anywhere]
 Lists the registered AI providers, one row per provider. The `api_key` column is always masked.
 Results can be filtered by name pattern or by provider type.
 
+## Privileges
+
+Only AI providers on which the current user holds any privilege (`USAGE`, `ALTER`, or `DROP`) are returned.
+
 ## Syntax
 
 ```SQL

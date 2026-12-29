@@ -36,6 +36,7 @@
 #include "exec/pipeline/query_context.h"
 #include "exprs/expr_executor.h"
 #include "exprs/expr_factory.h"
+#include "io/seekable_input_stream.h"
 #include "runtime/chunk_accumulator.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
@@ -533,6 +534,7 @@ StatusOr<ChunkPtr> IcebergV3LookUpTask::_get_data_from_storage(
         auto data_source = std::make_shared<connector::HiveDataSource>(provider.get(), scan_range);
         data_source->set_runtime_profile(_ctx->profile);
         data_source->set_predicates(conjunct_ctxs);
+        data_source->set_lookup_row_id_ranges(row_id_range.get());
 
         RETURN_IF_ERROR(data_source->open(state));
         do {
@@ -845,6 +847,7 @@ StatusOr<SmallPermutation> NativeLookUpTask::_sort_columns(RuntimeState* state, 
 auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, const std::vector<SlotDescriptor*>& slots,
                                                          const RowLocators& row_locators, const ChunkPtr& chunk)
         -> StatusOr<ChunkPtr> {
+    SCOPED_TIMER(_ctx->parent->_get_data_from_storage_timer);
     ChunkAccumulator accumulator(chunk->num_rows());
 
     // acquire global late materialization context
@@ -856,6 +859,19 @@ auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, co
     }
 
     ObjectPool obj_pool;
+
+    // Start the cache fills of every segment's pages before reading any of them; keep them until the reads are done.
+    std::vector<std::shared_ptr<io::CacheWarmHandle>> warm_handles;
+    if (_tablet_adaptor->warms_index_pages()) {
+        auto init_adaptor = [&](int64_t tablet_id) -> Status {
+            RETURN_IF_ERROR(_tablet_adaptor->capture(glm_ctx));
+            RETURN_IF_ERROR(_tablet_adaptor->init(tablet_id));
+            RETURN_IF_ERROR(_tablet_adaptor->init_schema(state));
+            RETURN_IF_ERROR(_tablet_adaptor->init_access_path(state, &obj_pool));
+            return _tablet_adaptor->init_read_columns(slots);
+        };
+        RETURN_IF_ERROR(_warm_row_locators(_tablet_adaptor.get(), row_locators, init_adaptor, &warm_handles));
+    }
 
     for (const auto& row_locator : row_locators) {
         auto [tablet_id, rssid, row_id_ranges] = row_locator;
@@ -900,6 +916,48 @@ auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, co
     }
 
     return accumulated;
+}
+
+Status NativeLookUpTask::_warm_row_locators(LookUpTabletAdaptor* adaptor, const RowLocators& row_locators,
+                                            const std::function<Status(int64_t)>& init_adaptor,
+                                            std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles) {
+    // The locators are sorted by tablet: prepare the adaptor once per tablet, not once per segment.
+    int64_t prepared_tablet = -1;
+    auto prepare = [&](int64_t tablet_id) -> Status {
+        if (tablet_id != prepared_tablet) {
+            RETURN_IF_ERROR(init_adaptor(tablet_id));
+            prepared_tablet = tablet_id;
+        }
+        return Status::OK();
+    };
+    // The index pages of every segment first: each segment's reader would otherwise load the index pages of its
+    // columns one after another, one segment after another.
+    for (const auto& [tablet_id, rssid, row_id_ranges] : row_locators) {
+        RETURN_IF_ERROR(prepare(tablet_id));
+        adaptor->warm(rssid, handles);
+    }
+    // Then the pages that hold the rows, of every segment at once. The index pages are often cached already (the scan
+    // that produced the row ids read the same segments) while the looked-up columns are not. When the first segment's
+    // pages are all cached already, the lookup is taken as hot and the other segments are not warmed: asking for the
+    // cached pages of many segments and columns costs more than it saves.
+    bool first = true;
+    for (const auto& [tablet_id, rssid, row_id_ranges] : row_locators) {
+        RETURN_IF_ERROR(prepare(tablet_id));
+        const size_t begin = handles->size();
+        adaptor->warm_rows(rssid, row_id_ranges, handles);
+        if (!first) {
+            continue;
+        }
+        first = false;
+        size_t submitted = 0;
+        for (size_t i = begin; i < handles->size(); ++i) {
+            submitted += (*handles)[i]->submitted_blocks();
+        }
+        if (submitted == 0) {
+            break;
+        }
+    }
+    return Status::OK();
 }
 
 } // namespace starrocks::pipeline

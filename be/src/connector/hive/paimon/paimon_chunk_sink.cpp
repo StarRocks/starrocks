@@ -243,8 +243,43 @@ paimon::RecordBatch::RowKind to_native_row_kind(TPaimonDmlType::type dml_type) {
         return paimon::RecordBatch::RowKind::INSERT;
     case TPaimonDmlType::DELETE:
         return paimon::RecordBatch::RowKind::DELETE;
+    case TPaimonDmlType::UPDATE:
+        return paimon::RecordBatch::RowKind::UPDATE_AFTER;
     }
     return paimon::RecordBatch::RowKind::INSERT;
+}
+
+std::string_view dml_type_name(TPaimonDmlType::type dml_type) {
+    switch (dml_type) {
+    case TPaimonDmlType::INSERT:
+        return "INSERT";
+    case TPaimonDmlType::DELETE:
+        return "DELETE";
+    case TPaimonDmlType::UPDATE:
+        return "UPDATE";
+    }
+    return "INSERT";
+}
+
+std::string trim_ascii(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+        text.remove_suffix(1);
+    }
+    return std::string(text);
+}
+
+bool is_option_enabled(const std::map<std::string, std::string>& options, const std::string& key) {
+    auto it = options.find(key);
+    if (it == options.end()) {
+        return false;
+    }
+    std::string normalized = trim_ascii(it->second);
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return normalized == "true";
 }
 
 struct ValidatedContract {
@@ -254,8 +289,8 @@ struct ValidatedContract {
 
 StatusOr<ValidatedContract> validate_contract(const TPaimonTableSink& sink) {
     if (!sink.__isset.writer_protocol_version ||
-        (sink.writer_protocol_version != 1 && sink.writer_protocol_version != 2)) {
-        return Status::NotSupported("Paimon writer protocol must be 1 or 2; upgrade FE and BE together");
+        (sink.writer_protocol_version != 1 && sink.writer_protocol_version != 2 && sink.writer_protocol_version != 3)) {
+        return Status::NotSupported("Paimon writer protocol must be 1, 2, or 3; upgrade FE and BE together");
     }
     if (!sink.__isset.location || sink.location.empty() || !sink.__isset.table_identity ||
         sink.table_identity.empty() || !sink.__isset.schema_id || sink.schema_id < 0 || !sink.__isset.schema_json ||
@@ -270,21 +305,25 @@ StatusOr<ValidatedContract> validate_contract(const TPaimonTableSink& sink) {
     }
     ASSIGN_OR_RETURN(auto write_mode, resolve_overwrite_mode(sink));
     ASSIGN_OR_RETURN(auto dml_type, resolve_dml_type(sink));
-    if (sink.writer_protocol_version == 1 && dml_type != TPaimonDmlType::INSERT) {
+    if (dml_type == TPaimonDmlType::DELETE && sink.writer_protocol_version < 2) {
         return Status::NotSupported("Paimon DELETE requires writer protocol >= 2; upgrade FE and BE together");
+    }
+    if (dml_type == TPaimonDmlType::UPDATE && sink.writer_protocol_version < 3) {
+        return Status::NotSupported("Paimon UPDATE requires writer protocol >= 3; upgrade FE and BE together");
     }
     if (sink.writer_protocol_version >= 2 && !sink.__isset.dml_type) {
         return Status::InvalidArgument("Paimon writer protocol >= 2 requires explicit dml_type");
     }
     if (dml_type != TPaimonDmlType::INSERT) {
+        const auto op = dml_type_name(dml_type);
         if (sink.primary_key_columns.empty()) {
-            return Status::NotSupported("Paimon DELETE requires a primary-key table");
+            return Status::NotSupported(fmt::format("Paimon {} requires a primary-key table", op));
         }
         if (write_mode != TPaimonOverwriteMode::APPEND) {
-            return Status::InvalidArgument("Paimon DELETE requires APPEND write mode");
+            return Status::InvalidArgument(fmt::format("Paimon {} requires APPEND write mode", op));
         }
         if (sink.__isset.static_partition && !sink.static_partition.empty()) {
-            return Status::InvalidArgument("Paimon DELETE does not support static partition target");
+            return Status::InvalidArgument(fmt::format("Paimon {} does not support static partition target", op));
         }
     }
     if (sink.bucket_count == 0 || sink.bucket_count < -1 ||
@@ -416,14 +455,18 @@ StatusOr<CheckedSchema> check_current_schema(const TPaimonTableSink& sink,
         }
     }
     if (sink.__isset.dml_type && sink.dml_type == TPaimonDmlType::DELETE) {
-        auto ignore_delete = native_options.find("ignore-delete");
-        if (ignore_delete != native_options.end()) {
-            std::string normalized = ignore_delete->second;
-            std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (normalized == "true") {
-                return Status::NotSupported("Paimon DELETE is not supported when table option 'ignore-delete' is true");
-            }
+        if (is_option_enabled(native_options, "ignore-delete")) {
+            return Status::NotSupported("Paimon DELETE is not supported when table option 'ignore-delete' is true");
+        }
+    }
+    if (sink.__isset.dml_type && sink.dml_type == TPaimonDmlType::UPDATE) {
+        if (is_option_enabled(native_options, "deletion-vectors.enabled")) {
+            return Status::NotSupported(
+                    "Paimon UPDATE is not supported when table option 'deletion-vectors.enabled' is true");
+        }
+        auto rowkind_field = native_options.find("rowkind.field");
+        if (rowkind_field != native_options.end() && !trim_ascii(rowkind_field->second).empty()) {
+            return Status::NotSupported("Paimon UPDATE is not supported when table option 'rowkind.field' is set");
         }
     }
     // GetJsonSchema() reserializes Arrow types and loses native string/binary lengths.
@@ -467,8 +510,8 @@ StatusOr<CheckedSchema> check_current_schema(const TPaimonTableSink& sink,
     return CheckedSchema{std::move(native), std::move(expected)};
 }
 
-Status validate_row_level_delete_key_field(std::string_view role, std::string_view col_name,
-                                           const std::shared_ptr<arrow::Field>& field) {
+Status validate_lossless_roundtrip_field(std::string_view operation, std::string_view role, std::string_view col_name,
+                                         const std::shared_ptr<arrow::Field>& field) {
     if (field == nullptr || field->type() == nullptr) {
         return Status::InvalidArgument(fmt::format("Missing Paimon {} field '{}'", role, col_name));
     }
@@ -476,24 +519,25 @@ Status validate_row_level_delete_key_field(std::string_view role, std::string_vi
     if (type.id() == arrow::Type::TIMESTAMP) {
         const auto& ts = static_cast<const arrow::TimestampType&>(type);
         if (!ts.timezone().empty()) {
-            return Status::NotSupported(fmt::format(
-                    "Paimon row-level DELETE does not support {} column '{}' of type TIMESTAMP_LTZ", role, col_name));
+            return Status::NotSupported(
+                    fmt::format("Paimon row-level {} does not support {} column '{}' of type TIMESTAMP_LTZ", operation,
+                                role, col_name));
         }
         if (ts.unit() == arrow::TimeUnit::NANO) {
             return Status::NotSupported(
-                    fmt::format("Paimon row-level DELETE does not support {} column '{}' with nanosecond precision",
-                                role, col_name));
+                    fmt::format("Paimon row-level {} does not support {} column '{}' with nanosecond precision",
+                                operation, role, col_name));
         }
     } else if (type.id() == arrow::Type::LIST) {
         const auto& list = static_cast<const arrow::ListType&>(type);
-        return validate_row_level_delete_key_field(role, col_name, list.value_field());
+        return validate_lossless_roundtrip_field(operation, role, col_name, list.value_field());
     } else if (type.id() == arrow::Type::MAP) {
         const auto& map = static_cast<const arrow::MapType&>(type);
-        RETURN_IF_ERROR(validate_row_level_delete_key_field(role, col_name, map.key_field()));
-        return validate_row_level_delete_key_field(role, col_name, map.item_field());
+        RETURN_IF_ERROR(validate_lossless_roundtrip_field(operation, role, col_name, map.key_field()));
+        return validate_lossless_roundtrip_field(operation, role, col_name, map.item_field());
     } else if (type.id() == arrow::Type::STRUCT) {
         for (const auto& child : type.fields()) {
-            RETURN_IF_ERROR(validate_row_level_delete_key_field(role, col_name, child));
+            RETURN_IF_ERROR(validate_lossless_roundtrip_field(operation, role, col_name, child));
         }
     }
     return Status::OK();
@@ -535,7 +579,8 @@ StatusOr<FrozenSchema> load_frozen_schema(const TPaimonTableSink& sink, const st
     }
     if (sink.__isset.dml_type && sink.dml_type == TPaimonDmlType::DELETE) {
         for (const auto& pk : sink.primary_key_columns) {
-            RETURN_IF_ERROR(validate_row_level_delete_key_field("primary key", pk, result_schema->GetFieldByName(pk)));
+            RETURN_IF_ERROR(
+                    validate_lossless_roundtrip_field("DELETE", "primary key", pk, result_schema->GetFieldByName(pk)));
         }
         const auto& native_options = checked.native->Options();
         auto seq_it = native_options.find("sequence.field");
@@ -545,17 +590,16 @@ StatusOr<FrozenSchema> load_frozen_schema(const TPaimonTableSink& sink, const st
                 const auto comma = remaining.find(',');
                 auto token = comma == std::string_view::npos ? remaining : remaining.substr(0, comma);
                 remaining = comma == std::string_view::npos ? std::string_view{} : remaining.substr(comma + 1);
-                while (!token.empty() && std::isspace(static_cast<unsigned char>(token.front()))) {
-                    token.remove_prefix(1);
-                }
-                while (!token.empty() && std::isspace(static_cast<unsigned char>(token.back()))) {
-                    token.remove_suffix(1);
-                }
-                if (!token.empty()) {
-                    RETURN_IF_ERROR(validate_row_level_delete_key_field(
-                            "sequence.field", token, result_schema->GetFieldByName(std::string(token))));
+                std::string trimmed = trim_ascii(token);
+                if (!trimmed.empty()) {
+                    RETURN_IF_ERROR(validate_lossless_roundtrip_field("DELETE", "sequence.field", trimmed,
+                                                                      result_schema->GetFieldByName(trimmed)));
                 }
             }
+        }
+    } else if (sink.__isset.dml_type && sink.dml_type == TPaimonDmlType::UPDATE) {
+        for (const auto& field : result_schema->fields()) {
+            RETURN_IF_ERROR(validate_lossless_roundtrip_field("UPDATE", "table", field->name(), field));
         }
     }
     return FrozenSchema{std::move(checked.native), std::move(result_schema)};

@@ -110,8 +110,9 @@ public class GlobalDictMetaService {
                     return;
                 }
                 boolean isEnable = Boolean.parseBoolean(enableParam.trim());
+                // setHasForbiddenGlobalDict takes whether to forbid the dict, the opposite of enable.
                 GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .setHasForbiddenGlobalDict(dbName, tableName, isEnable);
+                        .setHasForbiddenGlobalDict(dbName, tableName, !isEnable);
                 response.appendContent(new RestBaseResult("apply success").toJson());
             } else {
                 response.appendContent(new RestBaseResult("HTTP method is not allowed.").toJson());

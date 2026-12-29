@@ -309,11 +309,15 @@ public class StatisticsEstimateUtils {
 
             double constantValue = StatisticUtils.convertStatisticsToDouble(
                     constantOperator.getType(), constantOperator.toString()).orElse(NEGATIVE_INFINITY);
+            // col = constant leaves one distinct value; a histogram then holds that value only, as for a single
+            // equality
             ColumnStatistic updatedColumnStats = ColumnStatistic.buildFrom(originalColumnStats)
-                    .setDistinctValuesCount(originalColumnStats.getDistinctValuesCount())
+                    .setDistinctValuesCount(1)
                     .setNullsFraction(0.0)
                     .setMinValue(constantValue)
                     .setMaxValue(isInfinite(constantValue) ? POSITIVE_INFINITY : constantValue)
+                    .setHistogram(originalColumnStats.getHistogram() == null || constantOperator.isNull() ? null :
+                            BinaryPredicateStatisticCalculator.singleValueHistogram(constantOperator, filteredRowCount))
                     .build();
 
             filteredStatsBuilder.addColumnStatistic(columnRef, updatedColumnStats);

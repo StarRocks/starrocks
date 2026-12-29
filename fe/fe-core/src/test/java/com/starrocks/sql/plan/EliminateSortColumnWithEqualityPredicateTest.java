@@ -123,4 +123,41 @@ public class EliminateSortColumnWithEqualityPredicateTest extends PlanTestBase {
                 "     offset: 10\n" +
                 "     limit: 30");
     }
+
+    // Every row ties on the pinned column, so rank() and dense_rank() are 1 for all of them and none may be cut off.
+    @Test
+    public void testKeepRankingTopNWithAllSortColumnsPinned() throws Exception {
+        String plan = getFragmentPlan("select * from (select v1, v2, rank() over (order by v2) rk " +
+                "from t0 where v2 = 111) t where rk <= 3");
+        assertContains(plan, "  1:TOP-N\n" +
+                "  |  type: RANK\n" +
+                "  |  order by: <slot 2> 2: v2 ASC");
+
+        plan = getFragmentPlan("select * from (select v1, v2, dense_rank() over (order by v2) rk " +
+                "from t0 where v2 = 111) t where rk <= 3");
+        assertNotContains(plan, "limit: 3");
+
+        // row_number() keeps exactly three rows, whichever they are
+        plan = getFragmentPlan("select * from (select v1, v2, row_number() over (order by v2) rn " +
+                "from t0 where v2 = 111) t where rn <= 3");
+        assertContains(plan, "limit: 3");
+    }
+
+    // The projection above the sort reads what the projection of the scan computes. Merged into one projection, it has
+    // to read the columns of the scan.
+    @Test
+    public void testMergedProjectionReadsScanColumns() throws Exception {
+        starRocksAssert.withTable("create table t_pinned_sort (a int, b int, s struct<f string>) duplicate key(a) " +
+                "distributed by hash(b) buckets 3 properties('replication_num' = '1')");
+        try {
+            String plan = getFragmentPlan("select upper(x) from (select s.f x, a from t_pinned_sort where a = 1 " +
+                    "order by a limit 3) t");
+            assertContains(plan, "  |  <slot 5> : upper(6: expr)\n" +
+                    "  |  common expressions:\n" +
+                    "  |  <slot 6> : 3: s.f[false]");
+            assertContains(plan, "limit: 3");
+        } finally {
+            starRocksAssert.dropTable("t_pinned_sort");
+        }
+    }
 }

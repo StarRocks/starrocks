@@ -117,8 +117,13 @@ struct DecimalBinaryFunction {
         return false;
     }
 
+    // Not inlined: an instance holds the row loop, and it needs an inline budget of its own to keep the per-row
+    // operation (such as multi3 of a DECIMAL128 multiply) inlined. Inlined into a large caller such as
+    // VectorizedArithmeticExpr::evaluate_checked, GCC leaves a call per row instead. Out of line, it costs a call
+    // per chunk.
     template <bool lhs_is_const, bool rhs_is_const, LogicalType LhsType, LogicalType RhsType, LogicalType ResultType>
-    static inline ColumnPtr evaluate(const ColumnPtr& lhs, const ColumnPtr& rhs, const uint8_t* input_nulls = nullptr) {
+    __attribute__((noinline)) static ColumnPtr evaluate(const ColumnPtr& lhs, const ColumnPtr& rhs,
+                                                        const uint8_t* input_nulls = nullptr) {
         using ResultCppType = RunTimeCppType<ResultType>;
         using ResultColumnType = RunTimeColumnType<ResultType>;
 

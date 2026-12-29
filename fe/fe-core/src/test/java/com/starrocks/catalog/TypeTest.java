@@ -75,7 +75,9 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 
 public class TypeTest {
     @Test
@@ -509,6 +511,22 @@ public class TypeTest {
         Assertions.assertFalse(ArrayType.ARRAY_INT.supportZoneMap());
         Assertions.assertFalse(MapType.MAP_VARCHAR_VARCHAR.supportZoneMap());
         Assertions.assertFalse(new StructType(Lists.newArrayList(IntegerType.INT)).supportZoneMap());
+    }
+
+    @Test
+    public void testSupportBloomFilter() {
+        // Walk every primitive type, so that a new type is expected to be unsupported until it is listed here.
+        Set<PrimitiveType> supported = EnumSet.of(PrimitiveType.SMALLINT, PrimitiveType.INT, PrimitiveType.BIGINT,
+                PrimitiveType.LARGEINT, PrimitiveType.DECIMALV2, PrimitiveType.DATE, PrimitiveType.DATETIME,
+                PrimitiveType.CHAR, PrimitiveType.VARCHAR);
+        for (PrimitiveType primitiveType : PrimitiveType.values()) {
+            Assertions.assertEquals(supported.contains(primitiveType),
+                    new ScalarType(primitiveType).supportBloomFilter(), primitiveType.toString());
+        }
+
+        Assertions.assertFalse(ArrayType.ARRAY_INT.supportBloomFilter());
+        Assertions.assertFalse(MapType.MAP_VARCHAR_VARCHAR.supportBloomFilter());
+        Assertions.assertFalse(new StructType(Lists.newArrayList(IntegerType.INT)).supportBloomFilter());
     }
 
     @Test

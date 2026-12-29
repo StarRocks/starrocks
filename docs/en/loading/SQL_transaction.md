@@ -158,5 +158,5 @@ A transaction is associated with a single session. Multiple sessions cannot shar
 - Currently, INSERT OVERWRITE is not supported.
 - Nesting transactions are not allowed. You cannot specify BEGIN WORK within a BEGIN-COMMIT/ROLLBACK pair.
 - If the session where an on-going transaction belongs is terminated or closed, the transaction is automatically rolled back.
-- StarRock only supports limited READ COMMITTED for Transaction Isolation Level as described above.
+- StarRocks only supports limited READ COMMITTED for Transaction Isolation Level as described above.
 - Write conflict checks are not supported. When two transactions write to the same table simultaneously, both transactions can be committed successfully. The visibility (order) of the data changes depends on the execution order of the COMMIT WORK statements.

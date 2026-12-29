@@ -28,6 +28,9 @@ public class RuntimeFilterPushDownContext {
     // each breaker's child recursion (balanced with try/finally), mirroring the exchange-node counter.
     private int nonAggPipelineBreakerDepth = 0;
 
+    // Number of joins between the runtime-filter builder and the visited node that hold the node on their build side.
+    private int joinBuildSideDepth = 0;
+
     RuntimeFilterPushDownContext(
             RuntimeFilterDescription description,
             DescriptorTable descTbl,
@@ -58,6 +61,18 @@ public class RuntimeFilterPushDownContext {
 
     public void exitNonAggPipelineBreaker() {
         this.nonAggPipelineBreakerDepth--;
+    }
+
+    public void enterJoinBuildSide() {
+        this.joinBuildSideDepth++;
+    }
+
+    public void exitJoinBuildSide() {
+        this.joinBuildSideDepth--;
+    }
+
+    public boolean inJoinBuildSide() {
+        return this.joinBuildSideDepth > 0;
     }
 
     // True when the current path from the RF builder has crossed at least one non-aggregation

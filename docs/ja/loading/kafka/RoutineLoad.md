@@ -293,6 +293,29 @@ FROM KAFKA
     >
     > JSON オブジェクトのキーの名前と数が StarRocks テーブルのフィールドと完全に一致する場合、`COLUMNS` パラメータを指定する必要はありません。
 
+### CSV と JSON からネイティブ GEO 値をロードする
+
+ネイティブ GEO は試験的な機能です。隔離されたテストクラスターで、各 FE を起動する前に `fe.conf` に `enable_experimental_geo_table=true` を設定します。内部 `DUPLICATE KEY` テーブルの NULL 許容の値列を使用します。
+
+CSV トピックに `1|POINT (3 4)|0101000000000000000000f03f0000000000000040` を、JSON トピックに `{"id":2,"geo":{"wkt":"POINT EMPTY","wkb":"AQEAAAAAAAAAAADwPwAAAAAAAABA"}}` を送信します。`broker:9092` を Kafka ブローカーのアドレスに置き換えます。
+
+```sql
+CREATE TABLE geo_events (id INT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('EPSG:4326') NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num"="1");
+
+CREATE ROUTINE LOAD geo_csv ON geo_events COLUMNS TERMINATED BY "|",
+COLUMNS (id, wkt, wkb_hex, g=ST_GeogFromText(wkt), p=ST_GeomFromWKB(HEX_DECODE_BINARY(wkb_hex),'EPSG:4326'))
+PROPERTIES ("format"="csv")
+FROM KAFKA ("kafka_broker_list"="broker:9092", "kafka_topic"="geo_csv", "property.kafka_default_offsets"="OFFSET_BEGINNING");
+
+CREATE ROUTINE LOAD geo_json ON geo_events
+COLUMNS (id, wkt, wkb_base64, g=ST_GeogFromWKB(BASE64_DECODE_BINARY(wkb_base64)), p=ST_GeomFromText(wkt,'EPSG:4326'))
+PROPERTIES ("format"="json", "jsonpaths"='["$.id","$.geo.wkt","$.geo.wkb"]')
+FROM KAFKA ("kafka_broker_list"="broker:9092", "kafka_topic"="geo_json", "property.kafka_default_offsets"="OFFSET_BEGINNING");
+```
+
+`GEOGRAPHY` は `OGC:CRS84` を使用し、座標順序は経度、緯度です。`GEOMETRY` の CRS は明示的に指定します。対応する数値 SRID がある場合は CRS から導出されます。このマッピングでは CSV の `\N`、JSON の `null`、JSON の欠落フィールドが SQL `NULL` になります。`POINT EMPTY` と対応する WKB は空のジオメトリ値として保持されます。
+
 ### Avro 形式のデータをロードする
 
 v3.0.1 以降、StarRocks は Routine Load を使用して Avro データのロードをサポートしています。
@@ -396,7 +419,7 @@ FROM KAFKA
 
 | Avro    | StarRocks |
 | ------- | --------- |
-| nul     | NULL      |
+| null    | NULL      |
 | boolean | BOOLEAN   |
 | int     | INT       |
 | long    | BIGINT    |

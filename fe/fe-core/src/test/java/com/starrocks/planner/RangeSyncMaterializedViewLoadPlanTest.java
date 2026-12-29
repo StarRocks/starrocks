@@ -15,6 +15,7 @@
 package com.starrocks.planner;
 
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
+import com.google.gson.JsonObject;
 import com.starrocks.alter.AlterJobV2;
 import com.starrocks.alter.LakeRangeRollupJob;
 import com.starrocks.alter.MaterializedViewHandler;
@@ -430,9 +431,8 @@ public class RangeSyncMaterializedViewLoadPlanTest {
         long mvId = table.getIndexMetaIdByName("mv_" + name);
         MaterializedIndexMeta restored = GsonUtils.GSON.fromJson(
                 GsonUtils.GSON.toJson(table.getIndexMetaByMetaId(mvId)), MaterializedIndexMeta.class);
-        table.analyzeRollupIndexMeta(restored);
         table.getIndexMetaIdToMeta().put(mvId, restored);
-        table.rebuildFullSchema();
+        table.resolveSyncMvDefinition(mvId);
         return table;
     }
 
@@ -478,6 +478,32 @@ public class RangeSyncMaterializedViewLoadPlanTest {
             assertStructPredicate(schema, mvId);
             assertEquals(originalPredicate, ExprToSql.toSql(table.getIndexMetaByMetaId(mvId).getWhereClause()));
         }
+    }
+
+    @Test
+    public void testStructWhereRewrittenWithoutRecord() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE struct_where_legacy (id INT,v BIGINT,s STRUCT<a INT,b STRUCT<c INT>>) "
+                + "DUPLICATE KEY(id) ORDER BY(id) PROPERTIES('replication_num'='1')");
+        OlapTable table = (OlapTable) db.getTable("struct_where_legacy");
+        installVisibleMv(table, (CreateSyncMVStmt) UtFrameUtils.parseStmtWithNewParser(
+                "CREATE MATERIALIZED VIEW mv_struct_where_legacy AS SELECT id,v FROM struct_where_legacy "
+                        + "WHERE s.a > 0 AND s.b.c > 1", context));
+        long mvId = table.getIndexMetaIdByName("mv_struct_where_legacy");
+        // An image that stores neither the definition record nor an older generated definition: the view is derived
+        // from its statement alone.
+        JsonObject json = GsonUtils.GSON.toJsonTree(table.getIndexMetaByMetaId(mvId)).getAsJsonObject();
+        json.remove("syncMvRecord");
+        json.remove("syncMvDefinition");
+        table.getIndexMetaIdToMeta().put(mvId, GsonUtils.GSON.fromJson(json, MaterializedIndexMeta.class));
+        MaterializedIndexMeta resolved = table.resolveSyncMvDefinition(mvId);
+        assertNull(resolved.getSyncMvRecord());
+        assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, resolved.getSyncMvStatus().state());
+
+        InsertStmt insert = (InsertStmt) com.starrocks.sql.parser.SqlParser.parseOneWithStarRocksDialect(
+                "INSERT INTO struct_where_legacy SELECT id,v,s FROM struct_where_legacy", context.getSessionVariable());
+        insert.setLabel("struct_where_legacy");
+        ExecPlan plan = StatementPlanner.plan(insert, context);
+        assertStructPredicate(plan.getFragments().get(0).getSink().toThrift().getOlap_table_sink().getSchema(), mvId);
     }
 
     @Test

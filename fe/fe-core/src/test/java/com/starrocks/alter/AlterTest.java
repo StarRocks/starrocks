@@ -55,6 +55,7 @@ import com.starrocks.catalog.constraint.ForeignKeyConstraint;
 import com.starrocks.catalog.constraint.GlobalConstraintManager;
 import com.starrocks.catalog.constraint.TableWithFKConstraint;
 import com.starrocks.catalog.constraint.UniqueConstraint;
+import com.starrocks.clone.DynamicPartitionScheduler;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -119,6 +120,8 @@ import com.starrocks.warehouse.Warehouse;
 import mockit.Mock;
 import mockit.MockUp;
 import org.apache.commons.collections4.CollectionUtils;
+import org.awaitility.Awaitility;
+import org.awaitility.core.ConditionFactory;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -132,6 +135,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -622,6 +626,19 @@ public class AlterTest {
         Assertions.assertTrue(tbl.getTableProperty().getDynamicPartitionProperty().isEnabled());
         Assertions.assertEquals(4, tbl.getIndexMetaIdToSchema().size());
 
+        DynamicPartitionScheduler scheduler = GlobalStateMgr.getCurrentState().getDynamicPartitionScheduler();
+        long dbId = db.getId();
+        long tableId = tbl.getId();
+        String tableIds = "dbId=" + dbId + ", tableId=" + tableId;
+        ConditionFactory schedulerWait = Awaitility.await()
+                .pollInSameThread()
+                .dontCatchUncaughtExceptions()
+                .pollInterval(50, TimeUnit.MILLISECONDS)
+                .pollDelay(0, TimeUnit.MILLISECONDS)
+                .atMost(10, TimeUnit.SECONDS);
+        schedulerWait.alias("dynamic partition registration for " + tableIds)
+                .until(() -> scheduler.isInScheduler(dbId, tableId));
+
         // add partition when dynamic partition is enable
         stmt = "alter table test.tbl1 add partition p3 values less than('2020-04-01') " +
                     "distributed by hash(k2) buckets 4 PROPERTIES ('replication_num' = '1')";
@@ -683,7 +700,9 @@ public class AlterTest {
                     Short.valueOf(tbl2.getPartitionInfo().getReplicationNum(partition.getId())));
         Assertions.assertEquals(Short.valueOf("1"), tbl2.getDefaultReplicationNum());
 
-        Thread.sleep(5000); // sleep to wait dynamic partition scheduler run
+        schedulerWait.alias("dynamic partition removal for " + tableIds)
+                .until(() -> !scheduler.isInScheduler(dbId, tableId));
+
         // add partition without set replication num
         stmt = "alter table test.tbl1 add partition p4 values less than('2020-04-10')";
         alterTableWithNewParser(stmt, true);

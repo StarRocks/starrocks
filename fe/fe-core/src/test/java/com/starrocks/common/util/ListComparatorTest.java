@@ -39,6 +39,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
@@ -192,6 +193,20 @@ public class ListComparatorTest {
         Collections.sort(listCollection, comparator);
 
         Assertions.assertEquals(list3, listCollection.get(0));
+    }
+
+    @Test
+    public void testNullSortsFirstAscendingAndLastDescending() {
+        List<Comparable> nullRow = Arrays.asList(1L, null);
+        List<Comparable> aRow = Arrays.asList(2L, "a");
+        List<Comparable> bRow = Arrays.asList(3L, "b");
+
+        listCollection.addAll(List.of(bRow, nullRow, aRow));
+        listCollection.sort(new ListComparator<>(new OrderByPair(1, false)));
+        Assertions.assertEquals(List.of(nullRow, aRow, bRow), listCollection);
+
+        listCollection.sort(new ListComparator<>(new OrderByPair(1, true)));
+        Assertions.assertEquals(List.of(bRow, aRow, nullRow), listCollection);
     }
 
 }

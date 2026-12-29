@@ -101,7 +101,7 @@ public class PartitionUtils {
 
     /**
      * The given partitions that have a transaction committed but not published yet, all looked up in one pass
-     * over the transactions of the table, since callers check every temp partition of a job under the table lock.
+     * over the transactions of the table, since callers check many partitions at once under the table lock.
      * <p>
      * Used to gate the rewritten temp partitions before they take over: swapping one in while its own rewrite
      * is not published yet would briefly expose a partition without the rewritten rows. Unlike a source

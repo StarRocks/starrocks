@@ -220,11 +220,23 @@ std::pair<const uint8_t*, int64_t> UnpackValues(const uint8_t* __restrict__ in, 
     const uint8_t* in_pos = in;
     OutType* out_pos = out;
 
-    // First unpack as many full batches as possible.
-    for (int64_t i = 0; i < batches_to_read; ++i) {
-        in_pos = Unpack32Values<OutType, BIT_WIDTH>(in_pos, in_bytes, out_pos);
-        out_pos += BATCH_SIZE;
-        in_bytes -= (BATCH_SIZE * BIT_WIDTH) / CHAR_BIT;
+    // First unpack as many full batches as possible. On Arm, unless each value is a whole or half word of OutType, GCC's
+    // vector form of this loop stores the values one lane at a time, slower than the scalar loop.
+    if constexpr (BIT_WIDTH == 8 * sizeof(OutType) || BIT_WIDTH == 4 * sizeof(OutType)) {
+        for (int64_t i = 0; i < batches_to_read; ++i) {
+            in_pos = Unpack32Values<OutType, BIT_WIDTH>(in_pos, in_bytes, out_pos);
+            out_pos += BATCH_SIZE;
+            in_bytes -= (BATCH_SIZE * BIT_WIDTH) / CHAR_BIT;
+        }
+    } else {
+#if defined(__aarch64__)
+#pragma GCC novector
+#endif
+        for (int64_t i = 0; i < batches_to_read; ++i) {
+            in_pos = Unpack32Values<OutType, BIT_WIDTH>(in_pos, in_bytes, out_pos);
+            out_pos += BATCH_SIZE;
+            in_bytes -= (BATCH_SIZE * BIT_WIDTH) / CHAR_BIT;
+        }
     }
 
     // Then unpack the final partial batch.

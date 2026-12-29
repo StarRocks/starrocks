@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.optimizer.operator.physical;
 
+import com.starrocks.connector.paimon.PaimonVectorSearchQuery;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
@@ -22,12 +23,16 @@ import com.starrocks.sql.optimizer.operator.OperatorVisitor;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.logical.LogicalPaimonScanOperator;
 
+import java.util.Objects;
+
 public class PhysicalPaimonScanOperator extends PhysicalScanOperator {
     private ScanOperatorPredicates predicates;
+    private final PaimonVectorSearchQuery vectorSearchQuery;
 
     public PhysicalPaimonScanOperator(LogicalPaimonScanOperator scan) {
         super(OperatorType.PHYSICAL_PAIMON_SCAN, scan);
         this.predicates = scan.getScanOperatorPredicates();
+        this.vectorSearchQuery = scan.getVectorSearchQuery();
     }
 
     @Override
@@ -48,6 +53,21 @@ public class PhysicalPaimonScanOperator extends PhysicalScanOperator {
     @Override
     public <R, C> R accept(OptExpressionVisitor<R, C> visitor, OptExpression optExpression, C context) {
         return visitor.visitPhysicalPaimonScan(optExpression, context);
+    }
+
+    public PaimonVectorSearchQuery getVectorSearchQuery() {
+        return vectorSearchQuery;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        return super.equals(other)
+                && Objects.equals(vectorSearchQuery, ((PhysicalPaimonScanOperator) other).vectorSearchQuery);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(super.hashCode(), vectorSearchQuery);
     }
 
     @Override

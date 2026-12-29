@@ -336,8 +336,9 @@ static StatusOr<TabletMetadataPtr> lookup_published_new_version(TabletManager* t
         tablet_mgr->metacache()->erase(MetacacheKey::tablet_metadata(new_metadata_path));
         return nullptr;
     }
-    if (auto cached_new_metadata =
-                tablet_mgr->metacache()->lookup_tablet_metadata(MetacacheKey::tablet_metadata(new_metadata_path));
+    // Not counted in the cache hit and miss metrics: a first attempt always misses here, whatever the cache capacity.
+    if (auto cached_new_metadata = tablet_mgr->metacache()->lookup_tablet_metadata(
+                MetacacheKey::tablet_metadata(new_metadata_path), /*count_stats=*/false);
         cached_new_metadata != nullptr) {
         // The retries may be caused by some tablets failing to publish in a partition
         // set the following log as debug log to prevent excessive logging

@@ -1,0 +1,50 @@
+-- name: test_iceberg_nested_partition
+function: create_catalog("ice_nested_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_nested_partition/${uuid0}/warehouse"})
+-- result:
+None
+-- !result
+shell: python3 sql/test_iceberg/data/nested_partition/stage_fixture.py ${storage_cli} "${storage_root}/test_iceberg_nested_partition/${uuid0}"
+-- result:
+0
+
+-- !result
+CALL ice_nested_${uuid0}.system.register_table("nested_db", "nested_part", "${storage_root}/test_iceberg_nested_partition/${uuid0}/bootstrap/nested_part.metadata.json");
+-- result:
+-- !result
+ALTER TABLE ice_nested_${uuid0}.nested_db.nested_part EXECUTE add_files(location="${storage_root}/test_iceberg_nested_partition/${uuid0}/data", file_format="parquet");
+-- result:
+-- !result
+SELECT COUNT(*) FROM ice_nested_${uuid0}.nested_db.nested_part;
+-- result:
+3
+-- !result
+select id, s.a, s.b from ice_nested_${uuid0}.nested_db.nested_part order by id, s.b;
+-- result:
+1	7	one
+1	7	two
+2	9	three
+-- !result
+select id, s.b from ice_nested_${uuid0}.nested_db.nested_part where s.a = 7 order by s.b;
+-- result:
+1	one
+1	two
+-- !result
+function: assert_explain_verbose_contains("select id, s.b from ice_nested_${uuid0}.nested_db.nested_part where id = 2", "partitions=1/2")
+-- result:
+None
+-- !result
+select id, s.b from ice_nested_${uuid0}.nested_db.nested_part where id = 2;
+-- result:
+2	three
+-- !result
+function: assert_query_error_contains("INSERT INTO ice_nested_${uuid0}.nested_db.nested_part SELECT id, s FROM ice_nested_${uuid0}.nested_db.nested_part", "Unsupported partition field on a nested column")
+-- result:
+None
+-- !result
+CLEANUP {
+    DROP TABLE IF EXISTS ice_nested_${uuid0}.nested_db.nested_part FORCE;
+    DROP DATABASE IF EXISTS ice_nested_${uuid0}.nested_db FORCE;
+    SET CATALOG default_catalog;
+    DROP CATALOG IF EXISTS ice_nested_${uuid0};
+    shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_nested_partition/${uuid0}/ > /dev/null
+} END CLEANUP

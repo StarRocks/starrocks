@@ -60,13 +60,18 @@ StatusOr<pipeline::OpFactories> DistinctBlockingNode::_decompose_to_pipeline(pip
             ::starrocks::pipeline::builder::should_interpolate_cache_operator(context, id(), ops_with_sink[0]);
     auto* upstream_source_op = context->source_operator(ops_with_sink);
     auto operators_generator = [
-        this, &should_cache, &upstream_source_op, context, &spill_channel_factory
+        this, &should_cache, &upstream_source_op, context, &spill_channel_factory,
+        per_bucket_optimize
     ]<typename SinkFactoryT = SinkFactory, typename SourceFactoryT = SourceFactory>(bool post_cache) {
         auto aggregator_factory = std::make_shared<AggFactory>(_tnode);
         AggrMode aggr_mode = should_cache ? (post_cache ? AM_BLOCKING_POST_CACHE : AM_BLOCKING_PRE_CACHE) : AM_DEFAULT;
         aggregator_factory->set_aggr_mode(aggr_mode);
         auto sink_operator = std::make_shared<SinkFactoryT>(context->next_operator_id(), id(), aggregator_factory,
                                                             spill_channel_factory);
+        if constexpr (std::is_same_v<SinkFactoryT, AggregateDistinctBlockingSinkOperatorFactory>) {
+            // The query cache and per-bucket processing both rely on the result being produced after the input.
+            sink_operator->set_may_output_new_keys(!should_cache && !per_bucket_optimize);
+        }
         auto source_operator = std::make_shared<SourceFactoryT>(context->next_operator_id(), id(), aggregator_factory);
         context->inherit_upstream_source_properties(source_operator.get(), upstream_source_op);
         return std::tuple<OpFactoryPtr, SourceOperatorFactoryPtr>{sink_operator, source_operator};

@@ -1,12 +1,6 @@
 -- name: test_mv_rewrite_with_multi_stages
 
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 set new_planner_optimize_timeout=10000;
 set enable_materialized_view_multi_stages_rewrite=true;
@@ -14,7 +8,7 @@ set enable_materialized_view_rewrite=true;
 -- create hive table
 set catalog mv_hive_${uuid0};
 
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 use mv_hive_db_${uuid0};
 
 CREATE TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 (
@@ -104,9 +98,13 @@ SELECT t1.num as t1_num, t1.dt as t1_dt, t2.num as t2_num, t2.dt as t2_dt FROM m
 SELECT t1.num as t1_num, t1.dt as t1_dt, t2.num as t2_num, t2.dt as t2_dt FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 as t1 left join mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 as t2 on t1.num=t2.num left join  mv_hive_${uuid0}.mv_hive_db_${uuid0}.t3 as t3 on t1.num=t3.num and t1.dt = '2020-06-24' left join  mv_hive_${uuid0}.mv_hive_db_${uuid0}.t4 as t4 on t1.num=t4.num where t4.dt = '2020-06-24' order by 1, 2, 3, 4;
 SELECT t1.num as t1_num, t1.dt as t1_dt, t2.num as t2_num, t2.dt as t2_dt FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 as t1 left join mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 as t2 on t1.num=t2.num left join  mv_hive_${uuid0}.mv_hive_db_${uuid0}.t3 as t3 on t1.num=t3.num and t1.dt = '2020-06-24' left join  mv_hive_${uuid0}.mv_hive_db_${uuid0}.t4 as t4 on t1.num=t4.num where t1.dt = '2020-06-24' order by 1, 2, 3, 4;
 
-DROP MATERIALIZED VIEW test_mv1;
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t3 force;
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t4 force;
-drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t3 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t4 force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
+} END CLEANUP

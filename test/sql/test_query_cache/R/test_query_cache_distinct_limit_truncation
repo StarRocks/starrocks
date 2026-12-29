@@ -1,0 +1,45 @@
+-- name: test_query_cache_distinct_limit_truncation
+CREATE TABLE t1 (
+  dt date NOT NULL,
+  c1 int NOT NULL
+) ENGINE=OLAP
+DUPLICATE KEY(dt, c1)
+PARTITION BY RANGE(dt) (START ("2022-01-01") END ("2022-01-17") EVERY (INTERVAL 1 day))
+DISTRIBUTED BY HASH(c1) BUCKETS 4
+PROPERTIES("replication_num" = "1", "colocate_with" = "cg1_${uuid0}");
+-- result:
+-- !result
+INSERT INTO t1
+SELECT date_add('2022-01-01', interval d day), k
+FROM TABLE(generate_series(0, 15)) days(d), TABLE(generate_series(1, 2000)) ks(k);
+-- result:
+-- !result
+set pipeline_dop = 1;
+-- result:
+-- !result
+set query_cache_hot_partition_num = 100;
+-- result:
+-- !result
+set enable_query_cache = true;
+-- result:
+-- !result
+select count(*) from (select distinct c1 from t1 where dt >= '2022-01-01' limit 1500) x;
+-- result:
+1500
+-- !result
+select count(*) from (select distinct c1 from t1 where dt >= '2022-01-01' limit 1500) x;
+-- result:
+1500
+-- !result
+select count(*) from (select distinct c1 from t1 where dt = '2022-01-01' limit 1500) x;
+-- result:
+1500
+-- !result
+select count(*) from (select distinct c1 from t1 where dt = '2022-01-08' limit 1500) x;
+-- result:
+1500
+-- !result
+select count(*) from (select distinct c1 from t1 where dt = '2022-01-16' limit 1500) x;
+-- result:
+1500
+-- !result

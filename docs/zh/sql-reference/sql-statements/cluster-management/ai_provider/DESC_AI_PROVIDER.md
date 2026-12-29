@@ -10,6 +10,10 @@ products: [oss, enterprise, cloud, anywhere]
 
 `DESCRIBE` 可作为 `DESC` 的同义词。
 
+## 权限
+
+需要目标 `AI PROVIDER`（或 `ALL AI PROVIDERS`）上的任意权限（`USAGE`、`ALTER` 或 `DROP`）。
+
 ## 语法
 
 ```SQL

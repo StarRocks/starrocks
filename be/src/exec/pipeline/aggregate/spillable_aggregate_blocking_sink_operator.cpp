@@ -109,6 +109,12 @@ void SpillableAggregateBlockingSinkOperator::close(RuntimeState* state) {
 
 Status SpillableAggregateBlockingSinkOperator::prepare(RuntimeState* state) {
     RETURN_IF_ERROR(AggregateBlockingSinkOperator::prepare(state));
+    // Shared by all drivers of this aggregation, so it must not be written in prepare_local_state.
+    _aggregator->params()->enable_pipeline_share_limit = false;
+    return Status::OK();
+}
+
+Status SpillableAggregateBlockingSinkOperator::prepare_local_state(RuntimeState* state) {
     RETURN_IF_ERROR(AggregateBlockingSinkOperator::prepare_local_state(state));
 
     DCHECK(!_aggregator->is_none_group_by_exprs());
@@ -121,7 +127,6 @@ Status SpillableAggregateBlockingSinkOperator::prepare(RuntimeState* state) {
     _peak_revocable_mem_bytes = ADD_PEAK_COUNTER(_unique_metrics, "PeakRevocableMemoryBytes", TUnit::BYTES);
     _hash_table_spill_times = ADD_COUNTER(_unique_metrics.get(), "HashTableSpillTimes", TUnit::UNIT);
     _agg_group_by_with_limit = false;
-    _aggregator->params()->enable_pipeline_share_limit = false;
 
     return Status::OK();
 }

@@ -22,7 +22,7 @@ permissions:
 jobs:
   rerun:
     if: github.event.workflow_run.conclusion == 'success'
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK_CHECK || '["self-hosted","quick"]') }}
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}

@@ -18,6 +18,7 @@
 #include "column/struct_column.h"
 #include "exprs/cast_expr.h"
 #include "exprs/expr_context.h"
+#include "exprs/function_helper.h"
 
 namespace starrocks {
 
@@ -77,13 +78,25 @@ StatusOr<ColumnPtr> CastStructExpr::evaluate_checked(ExprContext* context, Chunk
     }
     // NOTE: const(nullable) case is handled by last if case
     const auto* struct_column = down_cast<const StructColumn*>(ColumnHelper::get_data_column(orig_column.get()));
+    // The fields of a NULL struct hold whatever was there: with ERROR_IF_OVERFLOW, a field cast sees them as NULL,
+    // so it doesn't raise an error for a value that is not part of the result. Other modes don't raise one, and
+    // skip the copy.
+    NullColumnPtr parent_nulls;
+    if (context != nullptr && context->error_if_overflow() && !orig_column->is_constant() && orig_column->has_null()) {
+        parent_nulls = down_cast<const NullableColumn*>(orig_column.get())->null_column();
+    }
     MutableColumns casted_fields;
     for (int i = 0; i < _field_casts.size(); ++i) {
         // Use source_field_indices to get the correct source field when field order differs
         int source_idx = (!_source_field_indices.empty()) ? _source_field_indices[i] : i;
         if (_field_casts[i] != nullptr) {
+            ColumnPtr field_input = struct_column->fields()[source_idx];
+            if (parent_nulls != nullptr) {
+                field_input = FunctionHelper::merge_column_and_null_column(
+                        std::move(field_input), NullColumn::static_pointer_cast(parent_nulls->clone()));
+            }
             Chunk field_chunk;
-            field_chunk.append_column(struct_column->fields()[source_idx], 0);
+            field_chunk.append_column(std::move(field_input), 0);
             ASSIGN_OR_RETURN(auto casted_field, _field_casts[i]->evaluate_checked(context, &field_chunk));
             casted_field = NullableColumn::wrap_if_necessary(std::move(casted_field));
             casted_fields.emplace_back(std::move(*casted_field).mutate());

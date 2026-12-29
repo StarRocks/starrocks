@@ -274,7 +274,7 @@ public class MaterializedViewRule extends Rule {
     private Map<Long, List<Column>> selectValidMVs(LogicalOlapScanOperator scanOperator, int relationId) {
         OlapTable table = (OlapTable) scanOperator.getTable();
 
-        List<MaterializedIndexMeta> candidateIndexIdToMeta = table.getVisibleIndexMetas();
+        List<MaterializedIndexMeta> candidateIndexIdToMeta = usableIndexMetas(table);
         // column name -> column id
         Map<String, Integer> queryScanNodeColumnNameToIds = queryRelIdToColumnNameIds.get(relationId);
 
@@ -349,7 +349,7 @@ public class MaterializedViewRule extends Rule {
              * So, we need to compensate those kinds of index in following step.
              *
              */
-            compensateCandidateIndex(candidateIndexIdToMeta, table.getVisibleIndexMetas(),
+            compensateCandidateIndex(candidateIndexIdToMeta, usableIndexMetas(table),
                     table);
 
             iterator = candidateIndexIdToMeta.iterator();
@@ -786,6 +786,13 @@ public class MaterializedViewRule extends Rule {
             return false;
         }
         return true;
+    }
+
+    // A synchronous materialized view whose definition is not NORMAL answers no query.
+    private static List<MaterializedIndexMeta> usableIndexMetas(OlapTable table) {
+        List<MaterializedIndexMeta> metas = table.getVisibleIndexMetas();
+        metas.removeIf(meta -> !meta.isSyncMvUsable());
+        return metas;
     }
 
     private void compensateCandidateIndex(List<MaterializedIndexMeta> candidateIndexIdToMetas,

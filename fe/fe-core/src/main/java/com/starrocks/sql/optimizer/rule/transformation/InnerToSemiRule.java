@@ -15,10 +15,12 @@
 package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.Lists;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.optimizer.ExpressionContext;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
@@ -40,6 +42,13 @@ public class InnerToSemiRule extends TransformationRule {
     public InnerToSemiRule(boolean canCommuteInnerJoin) {
         super(RuleType.TF_INNER_TO_SEMI, Pattern.create(OperatorType.LOGICAL_AGGR, OperatorType.PATTERN_MULTIJOIN));
         this.canCommuteInnerJoin = canCommuteInnerJoin;
+    }
+
+    // Same condition under which the memo optimization registers the join commutativity rules.
+    public static boolean canCommuteInnerJoin(OptExpression tree, OptimizerContext context) {
+        SessionVariable sessionVariable = context.getSessionVariable();
+        return !sessionVariable.isDisableJoinReorder() &&
+                Utils.countJoinNodeSize(tree, JoinOperator.innerCrossJoinSet()) < sessionVariable.getCboMaxReorderNode();
     }
 
     @Override
@@ -95,7 +104,7 @@ public class InnerToSemiRule extends TransformationRule {
                         // if child's output doesn't intersect with parent
                         // which means this child is only used to filter the other child
                         if (!joinOpOutputCols.isIntersect(child.getOutputColumns())) {
-                            if (shouldKeepInnerJoin(opt, children.get(1 - i), child, i == 0, context)) {
+                            if (shouldKeepInnerJoin(opt, children.get(1 - i), child, i == 0 || canCommuteInnerJoin, context)) {
                                 break;
                             }
                             if (i == 0) {
@@ -133,9 +142,9 @@ public class InnerToSemiRule extends TransformationRule {
     // - the output side can be the broadcast (right) child: either it already is, or the join can be commuted;
     // - the inner join does not multiply the filtering side: with few distinct join keys its output can be far
     //   larger than both inputs, while the semi join outputs at most the output side's rows.
-    private boolean shouldKeepInnerJoin(OptExpression join, OptExpression outputSide, OptExpression filterSide,
-                                        boolean outputSideIsRight, OptimizerContext context) {
-        if (!outputSideIsRight && !canCommuteInnerJoin) {
+    public static boolean shouldKeepInnerJoin(OptExpression join, OptExpression outputSide, OptExpression filterSide,
+                                              boolean outputSideCanBeRight, OptimizerContext context) {
+        if (!outputSideCanBeRight) {
             return false;
         }
         long broadcastRowLimit = context.getSessionVariable().getBroadcastRowCountLimit();

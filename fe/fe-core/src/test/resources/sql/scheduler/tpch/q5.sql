@@ -251,7 +251,7 @@ PLAN FRAGMENT 2
   |  
   24:Project
   |  <slot 43> : 43: n_name
-  |  <slot 49> : 23: L_EXTENDEDPRICE * 1.0 - 24: L_DISCOUNT
+  |  <slot 49> : 23: L_EXTENDEDPRICE * (1.0 - 24: L_DISCOUNT)
   |  
   23:HASH JOIN
   |  join op: INNER JOIN (BUCKET_SHUFFLE)

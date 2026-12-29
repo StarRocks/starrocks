@@ -159,6 +159,11 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     }
 
     @Override
+    public Optional<List<String>> listPartitionNamesByFilter(String databaseName, String tableName, String filter) {
+        return normal.listPartitionNamesByFilter(databaseName, tableName, filter);
+    }
+
+    @Override
     public Table getTable(ConnectContext context, String dbName, String tblName) {
         return metadataOfTable(dbName, tblName).getTable(context, dbName, tblName);
     }
@@ -279,6 +284,21 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     }
 
     @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        return normal.metadataCount(request);
+    }
+
+    @Override
+    public long fileStatisticsBudgetMs(Table table) {
+        return normal.fileStatisticsBudgetMs(table);
+    }
+
+    @Override
+    public boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+        return normal.analyzedStatisticsDescribe(table, version);
+    }
+
+    @Override
     public Map<String, Pair<Double, Double>> getPartitionSourceColumnRanges(Table table, TvrVersionRange version) {
         return normal.getPartitionSourceColumnRanges(table, version);
     }
@@ -317,6 +337,16 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     @Override
     public void invalidateCachedTable(String dbName, String tableName) {
         normal.invalidateCachedTable(dbName, tableName);
+    }
+
+    @Override
+    public boolean supportsRefreshTableByName() {
+        return normal.supportsRefreshTableByName();
+    }
+
+    @Override
+    public boolean refreshTableByName(String dbName, String tableName) {
+        return normal.refreshTableByName(dbName, tableName);
     }
 
     @Override
@@ -376,6 +406,17 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     @Override
     public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos) {
         normal.abortSink(dbName, table, commitInfos);
+    }
+
+    @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos, Object extra,
+                          ConnectContext context) {
+        normal.abortSink(dbName, table, commitInfos, extra, context);
+    }
+
+    @Override
+    public void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        normal.abortSink(table, dbName, tableName, commitInfos);
     }
 
     @Override

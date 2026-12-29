@@ -1,0 +1,28 @@
+-- name: test_native_geo_ctas
+CREATE DATABASE native_geo_ctas_${uuid0};
+USE native_geo_ctas_${uuid0};
+CREATE TABLE src (id INT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('EPSG:03857') NULL, w VARCHAR(32), b VARBINARY)
+    DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+INSERT INTO src VALUES
+    (1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (3 4)','EPSG:03857'),
+        'POINT (5 6)', X'00000000013FF00000000000004000000000000000'),
+    (2, ST_GeogFromText('POINT EMPTY'), NULL, NULL, NULL);
+
+CREATE TABLE copied (id, location, shape) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+    PROPERTIES ('replication_num'='1') AS SELECT id, g AS place, p FROM src;
+CREATE TABLE constructed PROPERTIES ('replication_num'='1') AS
+    SELECT id, ST_GeogFromText(w) AS location, ST_GeomFromWKB(b,'LOCAL:CITY') AS shape FROM src WHERE id=1;
+CREATE TABLE empty_copy PROPERTIES ('replication_num'='1') AS SELECT id,g,p FROM src WHERE id<0;
+INSERT INTO copied SELECT 3, CAST(NULL AS GEOGRAPHY), CAST(NULL AS GEOMETRY('EPSG:03857'));
+
+[ORDER]SELECT id, ST_AsText(location), HEX(ST_AsBinary(shape)), ST_SRID(shape) FROM copied ORDER BY id;
+SELECT id, HEX(ST_AsBinary(location)), ST_AsText(shape) FROM constructed;
+[ORDER]SELECT table_name, column_name, column_type, is_nullable FROM information_schema.columns
+    WHERE table_schema=DATABASE() AND table_name IN ('copied','constructed') ORDER BY table_name,ordinal_position;
+SELECT COUNT(*) FROM empty_copy;
+function: assert_query_error_contains("CREATE TABLE no_nested AS SELECT id,[g] AS places FROM src", "Unsupported data type: array<GEOGRAPHY>")
+function: assert_query_error_contains("CREATE TABLE no_prefix AS SELECT g,id FROM src", "Data type of first column cannot be GEOGRAPHY")
+
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.native_geo_ctas_${uuid0} FORCE;
+} END CLEANUP

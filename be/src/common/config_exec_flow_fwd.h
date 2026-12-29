@@ -34,6 +34,10 @@ CONF_mBool(enable_rpc_compress_overflow_skip, "true");
 // (Advanced) Maximum size of per-query receive-side buffer.
 CONF_mInt32(exchg_node_buffer_size_bytes, "10485760");
 
+// Exchanges whose rows a LIMIT above them can use at once (ExchangeNode::exchanges_feeding_limit) hand received
+// chunks to the consumer without batching. Read when a fragment is prepared; false restores batching for new queries.
+CONF_mBool(enable_exchange_eager_delivery_under_limit, "true");
+
 CONF_mInt32(profile_report_interval, "30");
 
 // The interval for performing stack trace to control the frequency.
@@ -193,6 +197,10 @@ CONF_mBool(local_exchange_buffer_mem_limit_by_consumer_dop, "true");
 
 // only used for test. default: 128M
 CONF_mInt64(streaming_agg_limited_memory_size, "134217728");
+
+// Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted, instead of
+// outputting the whole hash set after all input arrived. Only without LIMIT, HAVING, spill and query cache.
+CONF_mBool(enable_distinct_agg_output_new_keys, "true");
 
 // mem limit for partition hash join probe side buffer
 CONF_mInt64(partition_hash_join_probe_limit_size, "134217728");

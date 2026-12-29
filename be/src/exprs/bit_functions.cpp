@@ -50,6 +50,19 @@ DEFINE_UNARY_FN_WITH_IMPL(bitNotImpl, v) {
     return ~v;
 }
 
+// Counts the bits set in the two's complement representation of the argument, so a
+// negative value also counts its sign bits: bit_count(-1) == 8 * sizeof(argument).
+DEFINE_UNARY_FN_WITH_IMPL(bitCountImpl, v) {
+    if constexpr (std::is_same_v<Type, __int128_t>) {
+        auto bits = static_cast<uint128_t>(v);
+        return static_cast<ResultType>(__builtin_popcountll(static_cast<uint64_t>(bits)) +
+                                       __builtin_popcountll(static_cast<uint64_t>(bits >> 64)));
+    } else {
+        return static_cast<ResultType>(
+                __builtin_popcountll(static_cast<uint64_t>(static_cast<std::make_unsigned_t<Type>>(v))));
+    }
+}
+
 template <LogicalType Type>
 StatusOr<ColumnPtr> BitFunctions::bitAnd(FunctionContext* context, const Columns& columns) {
     auto& l = VECTORIZED_FN_ARGS(0);
@@ -95,6 +108,12 @@ template <LogicalType Type>
 StatusOr<ColumnPtr> BitFunctions::bitNot(FunctionContext* context, const Columns& columns) {
     auto& v = VECTORIZED_FN_ARGS(0);
     return VectorizedStrictUnaryFunction<bitNotImpl>::evaluate<Type>(v);
+}
+
+template <LogicalType Type>
+StatusOr<ColumnPtr> BitFunctions::bitCount(FunctionContext* context, const Columns& columns) {
+    auto& v = VECTORIZED_FN_ARGS(0);
+    return VectorizedStrictUnaryFunction<bitCountImpl>::evaluate<Type, TYPE_INT>(v);
 }
 
 } // namespace starrocks

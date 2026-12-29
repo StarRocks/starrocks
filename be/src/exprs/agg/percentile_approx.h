@@ -49,6 +49,9 @@ public:
             targetQuantiles; // Stores target quantile(s), single value for scalar mode, multiple for array mode
 };
 
+template <>
+inline constexpr bool IsVariadicBatchUpdateState<PercentileApproxState> = true;
+
 class PercentileApproxAggregateFunctionBase
         : public AggregateFunctionBatchHelper<PercentileApproxState, PercentileApproxAggregateFunctionBase> {
 protected:
@@ -87,6 +90,13 @@ protected:
         int64_t prev_memory = data(state).percentile->mem_usage();
         data(state).percentile->merge(&src_percentile);
         ctx->add_mem_usage(data(state).percentile->mem_usage() - prev_memory);
+    }
+
+    void add_values(FunctionContext* ctx, AggDataPtr __restrict state, const double* values, size_t count) const {
+        auto& percentile = *data(state).percentile;
+        int64_t prev_memory = percentile.mem_usage();
+        percentile.add_batch(values, count);
+        ctx->add_mem_usage(percentile.mem_usage() - prev_memory);
     }
 
 public:
@@ -139,25 +149,33 @@ public:
     }
 
     void update(FunctionContext* ctx, const Column** columns, AggDataPtr state, size_t row_num) const override {
-        // Lazy initialization of compression factor on first update
-        if (UNLIKELY(!data(state).compression_initialized)) {
-            double compression = get_compression_factor(ctx);
-            data(state).reinit_with_compression(compression);
-        }
+        init_state(ctx, columns, state);
+        add_values(ctx, state, input_values(columns) + row_num, 1);
+    }
 
-        // argument 0
-        const auto* data_column = down_cast<const DoubleColumn*>(columns[0]);
-        // argument 1
-        DCHECK(columns[1]->is_constant());
-        DCHECK(!columns[1]->is_null(0));
-        // first update
-        if (UNLIKELY(data(state).targetQuantiles.empty())) {
-            data(state).targetQuantiles.push_back(columns[1]->get(0).get_double());
+    void update_batch_single_state(FunctionContext* ctx, size_t chunk_size, const Column** columns,
+                                   AggDataPtr __restrict state) const override {
+        if (chunk_size == 0) {
+            return;
         }
-        double column_value = data_column->immutable_data()[row_num];
-        int64_t prev_memory = data(state).percentile->mem_usage();
-        data(state).percentile->add(implicit_cast<float>(column_value));
-        ctx->add_mem_usage(data(state).percentile->mem_usage() - prev_memory);
+        init_state(ctx, columns, state);
+        add_values(ctx, state, input_values(columns), chunk_size);
+    }
+
+    void update_batch(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
+                      AggDataPtr* states) const override {
+        const double* values = input_values(columns);
+        size_t begin = 0;
+        while (begin < chunk_size) {
+            size_t end = begin + 1;
+            while (end < chunk_size && states[end] == states[begin]) {
+                ++end;
+            }
+            AggDataPtr state = states[begin] + state_offset;
+            init_state(ctx, columns, state);
+            add_values(ctx, state, values + begin, end - begin);
+            begin = end;
+        }
     }
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
@@ -191,6 +209,22 @@ public:
         }
     }
     std::string get_name() const override { return "percentile_approx"; }
+
+protected:
+    static const double* input_values(const Column** columns) {
+        return down_cast<const DoubleColumn*>(columns[0])->immutable_data().data();
+    }
+
+    virtual void init_state(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state) const {
+        if (UNLIKELY(!data(state).compression_initialized)) {
+            data(state).reinit_with_compression(get_compression_factor(ctx));
+        }
+        DCHECK(columns[1]->is_constant());
+        DCHECK(!columns[1]->is_null(0));
+        if (UNLIKELY(data(state).targetQuantiles.empty())) {
+            data(state).targetQuantiles.push_back(columns[1]->get(0).get_double());
+        }
+    }
 };
 
 // PercentileApproxWeightedAggregateFunction: percentile_approx_weighted(expr, weight, DOUBLE p[, DOUBLE compression])
@@ -308,11 +342,10 @@ public:
 // PercentileApproxArrayAggregateFunction: percentile_approx(expr, ARRAY<DOUBLE> p[, DOUBLE compression])
 // Returns ARRAY<DOUBLE>, using new serialization format
 class PercentileApproxArrayAggregateFunction final : public PercentileApproxAggregateFunction {
-public:
-    void update(FunctionContext* ctx, const Column** columns, AggDataPtr state, size_t row_num) const override {
+protected:
+    void init_state(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state) const override {
         // argument 1: array column wrapped in ConstColumn, no need to check is_null
         DCHECK(columns[1]->is_constant());
-        // Lazy initialization of compression factor on first update
         if (UNLIKELY(!data(state).compression_initialized)) {
             double compression = get_compression_factor(ctx);
             data(state).reinit_with_compression(compression);
@@ -328,16 +361,9 @@ public:
             auto sub = elements_data.subspan(start, end - start);
             data(state).targetQuantiles.assign(sub.begin(), sub.end());
         }
-
-        // argument 0
-        const auto* data_column = down_cast<const DoubleColumn*>(columns[0]);
-
-        double column_value = data_column->immutable_data()[row_num];
-        int64_t prev_memory = data(state).percentile->mem_usage();
-        data(state).percentile->add(implicit_cast<float>(column_value));
-        ctx->add_mem_usage(data(state).percentile->mem_usage() - prev_memory);
     }
 
+public:
     // Override merge method, deserialize using new format: [count(4 bytes), q1...qn(8*n bytes), TDigest_data]
     void merge(FunctionContext* ctx, const Column* column, AggDataPtr __restrict state, size_t row_num) const override {
         const auto* binary_column = down_cast<const BinaryColumn*>(column);

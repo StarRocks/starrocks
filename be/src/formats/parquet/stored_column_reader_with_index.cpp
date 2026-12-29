@@ -42,7 +42,14 @@ Status StoredColumnReaderWithIndex::read_range(const Range<uint64_t>& range, con
     // deal with dict page
     // reader move stream cursor, move reader row cursor, load specific_page
     if (_has_dict_page && !_dict_page_loaded) {
-        RETURN_IF_ERROR(_inner_reader->load_dictionary_page());
+        const auto& locations = _offset_index_ctx->offset_index.page_locations;
+        const bool starts_in_first_page =
+                _page_num == 1 || range.begin() < locations[1].first_row_index + _offset_index_ctx->rg_first_row;
+        if (starts_in_first_page) {
+            RETURN_IF_ERROR(_inner_reader->load_dictionary_page());
+        } else {
+            RETURN_IF_ERROR(_inner_reader->defer_dictionary_page());
+        }
         _dict_page_loaded = true;
     }
 

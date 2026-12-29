@@ -45,6 +45,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
+import com.starrocks.common.LoadException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.DebugUtil;
@@ -52,6 +53,7 @@ import com.starrocks.load.Load;
 import com.starrocks.load.streamload.StreamLoadInfo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.service.FrontendOptions;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.optimizer.statistics.ColumnDict;
@@ -133,6 +135,12 @@ public class StreamLoadPlanner {
     }
 
     public TExecPlanFragmentParams plan(TUniqueId loadId) throws StarRocksException {
+        try {
+            destTable.checkSyncMvsWritable();
+        } catch (SemanticException e) {
+            // A checked exception, so that routine load pauses the job with this message.
+            throw new LoadException(e.getDetailMsg());
+        }
         try (final var scope = connectContext.bindScope()) {
             return do_plan(loadId);
         }
@@ -164,8 +172,11 @@ public class StreamLoadPlanner {
         // Flexible partial update: planned as asked or the load fails, never silently planned as a plain partial
         // update. StreamLoadScanNode reads the same StreamLoadInfo flag.
         boolean flexible = Load.resolveFlexiblePartialUpdate(destTable, streamLoadInfo.isFlexiblePartialUpdate(),
-                streamLoadInfo.getMergeConditionStr(), streamLoadInfo.getColumnExprDescs());
-        if (streamLoadInfo.isPartialUpdate()) {
+                streamLoadInfo.getMergeConditionStr(), streamLoadInfo.getColumnExprDescs(),
+                streamLoadInfo.getWhereExpr());
+        if (flexible) {
+            destColumns = Load.getFlexiblePartialUpdateColumns(destTable, streamLoadInfo.getColumnExprDescs());
+        } else if (streamLoadInfo.isPartialUpdate()) {
             destColumns = Load.getPartialUpateColumns(destTable, streamLoadInfo.getColumnExprDescs(),
                     missAutoIncrementColumn);
         } else {

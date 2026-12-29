@@ -11,6 +11,10 @@ products: [oss, enterprise, cloud, anywhere]
 
 `DESCRIBE` は `DESC` の同義語として使用できます。
 
+## 権限
+
+対象の `AI PROVIDER`（または `ALL AI PROVIDERS`）に対するいずれかの権限（`USAGE`、`ALTER`、または `DROP`）が必要です。
+
 ## 構文
 
 ```SQL

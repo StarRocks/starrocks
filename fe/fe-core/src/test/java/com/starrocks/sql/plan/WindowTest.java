@@ -2266,4 +2266,36 @@ public class WindowTest extends PlanTestBase {
                 "  |  order by: 1: v1 ASC\n" +
                 "  |  window: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
     }
+
+    @Test
+    public void testArrayAggDistinctWindowMarksNonRewrittenTypesDistinct() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_aad (k INT, g INT, dt DATE, ts DATETIME, j JSON, a ARRAY<INT>, " +
+                "v BIGINT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES (\"replication_num\" = \"1\")");
+        try {
+            // array_agg_distinct only covers boolean, numeric, string and date arguments. Other types keep the
+            // generic array_agg window function, which removes duplicates only when the function is marked distinct.
+            for (String col : List.of("cast(ts as time)", "j", "a")) {
+                String plan =
+                        getThriftPlan("select k, array_agg(distinct " + col + ") over (partition by g) from t_aad");
+                assertNotContains(plan, "array_agg_distinct");
+                assertContains(plan, "function_name:array_agg)");
+                assertContains(plan, "is_distinct:true");
+            }
+            String plan = getThriftPlan("select k, array_agg(distinct j) over (partition by g order by k) from t_aad");
+            assertContains(plan, "is_distinct:true");
+            // numeric and date arguments are rewritten to array_agg_distinct
+            for (String col : List.of("v", "dt", "ts")) {
+                plan = getThriftPlan("select k, array_agg(distinct " + col + ") over (partition by g) from t_aad");
+                assertContains(plan, "array_agg_distinct");
+                plan = getThriftPlan(
+                        "select k, array_agg(distinct " + col + ") over (partition by g order by k) from t_aad");
+                assertContains(plan, "array_agg_distinct");
+            }
+            // without DISTINCT nothing is marked
+            plan = getThriftPlan("select k, array_agg(dt) over (partition by g) from t_aad");
+            assertNotContains(plan, "is_distinct:true");
+        } finally {
+            starRocksAssert.dropTable("t_aad");
+        }
+    }
 }

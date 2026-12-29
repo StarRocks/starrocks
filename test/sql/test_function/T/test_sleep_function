@@ -1,0 +1,15 @@
+-- name: test_sleep_function
+-- enable_sleep_function=false makes sleep() return at once (query_timeout makes a real sleep fail the case), and an
+-- uncorrelated (SELECT sleep(n)) is evaluated once instead of being inlined into the per-row scan predicate.
+CREATE TABLE t_sleep (k INT, v INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3
+  PROPERTIES ("replication_num" = "1");
+INSERT INTO t_sleep SELECT generate_series, generate_series FROM TABLE(generate_series(1, 1000));
+SET query_timeout = 20;
+SET enable_sleep_function = false;
+SELECT sleep(60);
+SELECT count(*) FROM t_sleep WHERE k = -1 OR sleep(60) IS NOT NULL;
+SELECT count(*), count(sleep(v)) FROM t_sleep;
+SET enable_sleep_function = true;
+SELECT sleep(1);
+SELECT count(*) FROM t_sleep WHERE k = -1 OR (SELECT sleep(1)) IS NOT NULL;
+SELECT count(*) FROM t_sleep WHERE sleep(NULL) IS NULL;

@@ -87,8 +87,11 @@ private:
     // Indexes of the stripes skip_deleted_stripes dropped.
     std::unordered_set<uint64_t> _deleted_stripes;
     std::unique_ptr<ORCHdfsFileStream> _input_stream;
-    // Current Iceberg name of each top-level ORC column, set when the file carries Iceberg field ids.
+    // Current Iceberg name of each top-level ORC column, set when the file carries Iceberg field ids, or when it has
+    // none and stores a renamed column under an older name from the table's name mapping.
     std::vector<std::string> _iceberg_column_names;
+    // Whether _iceberg_column_names come from field ids; then struct subfields are also matched by id.
+    bool _iceberg_column_names_by_id = false;
     // Iceberg `_pos` slot (the row's position in the data file), filled by the scanner; null when not read.
     const SlotDescriptor* _row_position_slot = nullptr;
 };

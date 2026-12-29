@@ -31,6 +31,7 @@
 #include "runtime/mem_tracker.h"
 #include "storage/chunk_helper.h"
 #include "storage/compaction.h"
+#include "storage/compaction_test_guard.h"
 #include "storage/cumulative_compaction.h"
 #include "storage/default_compaction_policy.h"
 #include "storage/index/index_descriptor.h"
@@ -46,6 +47,11 @@
 namespace starrocks {
 
 class BaseCompactionTest : public testing::Test {
+    CompactionTestGuard<config::max_compaction_concurrency, config::enable_event_based_compaction_framework,
+                        config::storage_root_path, config::vertical_compaction_max_columns_per_group,
+                        config::min_cumulative_compaction_num_singleton_deltas>
+            _config_guard;
+
 public:
     ~BaseCompactionTest() override {
         if (_engine) {
@@ -266,7 +272,6 @@ public:
         Compaction::init(config::max_compaction_concurrency);
         config::enable_event_based_compaction_framework = false;
 
-        _default_storage_root_path = config::storage_root_path;
         config::storage_root_path = std::filesystem::current_path().string() + "/data_test_base_compaction";
         fs::remove_all(config::storage_root_path);
         ASSERT_TRUE(fs::create_directories(config::storage_root_path).ok());
@@ -294,7 +299,6 @@ public:
         if (fs::path_exist(config::storage_root_path)) {
             ASSERT_TRUE(fs::remove_all(config::storage_root_path).ok());
         }
-        config::storage_root_path = _default_storage_root_path;
     }
 
 protected:
@@ -305,7 +309,6 @@ protected:
     std::unique_ptr<MemTracker> _compaction_mem_tracker;
     std::unique_ptr<MemPool> _mem_pool;
     std::unique_ptr<MemTracker> _metadata_mem_tracker;
-    std::string _default_storage_root_path;
 };
 
 TEST_F(BaseCompactionTest, test_init_succeeded) {

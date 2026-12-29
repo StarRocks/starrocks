@@ -18,6 +18,7 @@
 #include <unordered_map>
 
 #include "common/config_exec_fwd.h"
+#include "connector/iceberg/iceberg_chunk_sink.h"
 #include "connector/iceberg/iceberg_connector.h"
 #include "connector/iceberg/iceberg_row_delta_sink.h"
 #include "connector/iceberg/iceberg_utils.h"
@@ -64,6 +65,57 @@ void set_parquet_data_file_compression_level(const TIcebergTableSink& sink,
 void set_parquet_data_page_version(const TIcebergTableSink& sink, std::map<std::string, std::string>* options) {
     if (sink.__isset.parquet_data_page_version) {
         (*options)[formats::ParquetWriterOptions::DATA_PAGE_VERSION] = sink.parquet_data_page_version;
+    }
+}
+
+void set_parquet_page_row_limit(const TIcebergTableSink& sink, std::map<std::string, std::string>* options) {
+    if (sink.__isset.parquet_page_row_limit) {
+        (*options)[formats::ParquetWriterOptions::PAGE_ROW_LIMIT] = std::to_string(sink.parquet_page_row_limit);
+    }
+}
+
+std::string parquet_codec_name(TCompressionType::type codec) {
+    switch (codec) {
+    case TCompressionType::SNAPPY:
+        return "snappy";
+    case TCompressionType::GZIP:
+        return "gzip";
+    case TCompressionType::BROTLI:
+        return "brotli";
+    case TCompressionType::ZSTD:
+        return "zstd";
+    case TCompressionType::LZ4:
+        return "lz4";
+    case TCompressionType::NO_COMPRESSION:
+        return "uncompressed";
+    case TCompressionType::ZLIB:
+        return "zlib";
+    default:
+        return std::to_string(static_cast<int>(codec));
+    }
+}
+
+void set_parquet_column_compression(const TIcebergTableSink& sink, std::map<std::string, std::string>* options) {
+    if (sink.__isset.parquet_column_compression_codec) {
+        for (const auto& [column, codec] : sink.parquet_column_compression_codec) {
+            (*options)[formats::ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX + column] =
+                    parquet_codec_name(codec);
+        }
+    }
+    if (sink.__isset.parquet_column_compression_level) {
+        for (const auto& [column, level] : sink.parquet_column_compression_level) {
+            (*options)[formats::ParquetWriterOptions::COLUMN_COMPRESSION_LEVEL_PREFIX + column] = std::to_string(level);
+        }
+    }
+}
+
+void set_parquet_column_encodings(const TIcebergTableSink& sink, connector::IcebergChunkSinkContext* ctx) {
+    if (sink.__isset.parquet_column_dict_encoding_enabled) {
+        ctx->column_dictionary_enabled.insert(sink.parquet_column_dict_encoding_enabled.begin(),
+                                              sink.parquet_column_dict_encoding_enabled.end());
+    }
+    if (sink.__isset.parquet_column_encoding) {
+        ctx->column_encoding.insert(sink.parquet_column_encoding.begin(), sink.parquet_column_encoding.end());
     }
 }
 
@@ -368,6 +420,9 @@ Status IcebergTableSinkPipelineBuilder::create_data_sink_context(
     set_parquet_data_file_size_options(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_file_compression_level(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_page_version(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_page_row_limit(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_column_compression(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_column_encodings(t_iceberg_sink, data_sink_ctx.get());
     if (t_iceberg_sink.__isset.target_max_file_size) {
         data_sink_ctx->max_file_size = t_iceberg_sink.target_max_file_size;
     }
@@ -544,10 +599,9 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
                 fmt::format("Invalid Iceberg row delta write_mode: {}", static_cast<int>(write_mode)));
     }
     const bool has_routing_column = write_mode == TIcebergWriteMode::ROW_DELTA_MIXED;
-    const int32_t op_code_index = has_routing_column ? static_cast<int32_t>(total_slots) - 1 : -1;
+
     const int32_t data_column_end =
             has_routing_column ? static_cast<int32_t>(total_slots) - 1 : static_cast<int32_t>(total_slots);
-
     if (data_column_end <= data_column_start) {
         return Status::InternalError(
                 fmt::format("Iceberg row delta layout has no data columns: total_slots={}, data_column_start={}, "
@@ -555,11 +609,30 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
                             total_slots, data_column_start, static_cast<int>(write_mode)));
     }
 
+    // The planner appends op_code to both the sink tuple and the output expressions.
+    // The expression's slot ID identifies the column in the input chunk, even
+    // when its physical position changes or the sink tuple uses different IDs.
+    int32_t op_code_slot_id = -1;
     if (has_routing_column) {
-        if (slots[op_code_index]->type().type != TYPE_TINYINT) {
-            return Status::InternalError(fmt::format("Iceberg row delta op column must be TINYINT, actual={}",
-                                                     type_to_string(slots[op_code_index]->type().type)));
+        const auto& op_code_expr = output_exprs.back();
+        if (op_code_expr.nodes.empty() || op_code_expr.nodes.front().node_type != TExprNodeType::SLOT_REF) {
+            return Status::InternalError("Iceberg row delta op column expression is not a SLOT_REF");
         }
+        if (!op_code_expr.nodes.front().__isset.slot_ref) {
+            return Status::InternalError("Iceberg row delta op column expression slot_ref is not set");
+        }
+        const auto* op_code_slot = slots.back();
+        if (op_code_slot->type().type != TYPE_TINYINT) {
+            return Status::InternalError(fmt::format("Iceberg row delta op column must be TINYINT, actual={}",
+                                                     type_to_string(op_code_slot->type().type)));
+        }
+        const auto& op_code_type = op_code_expr.nodes.front().type.types;
+        if (op_code_type.size() != 1 || op_code_type.front().type != TTypeNodeType::SCALAR ||
+            !op_code_type.front().__isset.scalar_type ||
+            op_code_type.front().scalar_type.type != TPrimitiveType::TINYINT) {
+            return Status::InternalError("Iceberg row delta op column expression must be TINYINT");
+        }
+        op_code_slot_id = op_code_expr.nodes.front().slot_ref.slot_id;
     }
 
     // --- Create delete sub-context ---
@@ -600,10 +673,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     // and update_partition_expr_slot_refs_by_map() uses it to bind partition exprs.
     // Since we pass the full original chunk to sub-sinks (not sub-chunks),
     // all slot_ids are available at runtime.
-    for (int32_t i = 0; i < static_cast<int32_t>(total_slots); ++i) {
-        if (i == op_code_index) {
-            continue;
-        }
+    for (int32_t i = 0; i < data_column_end; ++i) {
         const auto* slot = slots[i];
         const auto& expr = output_exprs[i];
         for (const auto& node : expr.nodes) {
@@ -629,6 +699,9 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     set_parquet_data_file_size_options(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_file_compression_level(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_page_version(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_page_row_limit(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_column_compression(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_column_encodings(t_iceberg_sink, data_sink_ctx.get());
     if (t_iceberg_sink.__isset.target_max_file_size) {
         data_sink_ctx->max_file_size = t_iceberg_sink.target_max_file_size;
     }
@@ -731,7 +804,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     auto row_delta_ctx = std::make_shared<connector::IcebergRowDeltaSinkContext>();
     row_delta_ctx->delete_sink_ctx = delete_sink_ctx;
     row_delta_ctx->data_sink_ctx = data_sink_ctx;
-    row_delta_ctx->op_code_index = op_code_index;
+    row_delta_ctx->op_code_slot_id = op_code_slot_id;
 
     connector::IcebergConnector iceberg_connector;
     ASSIGN_OR_RETURN(auto provider, iceberg_connector.create_sink_provider(

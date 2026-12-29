@@ -160,6 +160,24 @@ public class PolymorphicFunctionAnalyzer {
         }
     }
 
+    // map_from_entries(array<struct<k, v>>) -> map<k, v>. A NULL or an empty array, whose item type is NULL, gives
+    // map<NULL, NULL>.
+    private static class MapFromEntriesDeduce implements java.util.function.Function<Type[], Type> {
+        @Override
+        public Type apply(Type[] types) {
+            Type itemType = types[0] instanceof ArrayType ? ((ArrayType) types[0]).getItemType() : types[0];
+            if (itemType.isNull()) {
+                return new MapType(itemType, itemType);
+            }
+            if (!(itemType instanceof StructType) || ((StructType) itemType).getFields().size() != 2) {
+                throw new SemanticException("The argument must be an array of structs with two fields, " +
+                        "the key and the value, but it is " + types[0] + ".");
+            }
+            List<StructField> fields = ((StructType) itemType).getFields();
+            return new MapType(fields.get(0).getType(), fields.get(1).getType());
+        }
+    }
+
     // map_apply/array_map(lambda of function, map/array) -> return type of lambda
     private static class LambdaDeduce implements java.util.function.Function<Type[], Type> {
         @Override
@@ -275,6 +293,7 @@ public class PolymorphicFunctionAnalyzer {
             .put(FunctionSet.MAP_VALUES, new MapValuesDeduce())
             .put(FunctionSet.MAP_ENTRIES, new MapEntriesDeduce())
             .put(FunctionSet.MAP_FROM_ARRAYS, new MapFromArraysDeduce())
+            .put(FunctionSet.MAP_FROM_ENTRIES, new MapFromEntriesDeduce())
             .put(FunctionSet.ROW, new RowDeduce())
             .put(FunctionSet.MAP_APPLY, new LambdaDeduce())
             .put(FunctionSet.ARRAY_MAP, new LambdaDeduce())

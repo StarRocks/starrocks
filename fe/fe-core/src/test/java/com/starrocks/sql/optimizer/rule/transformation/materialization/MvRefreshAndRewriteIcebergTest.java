@@ -15,20 +15,32 @@
 package com.starrocks.sql.optimizer.rule.transformation.materialization;
 
 import com.starrocks.catalog.BaseTableInfo;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvPlanContext;
 import com.starrocks.catalog.Partition;
+import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
+import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
+import com.starrocks.connector.iceberg.MockIcebergTable;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.MaterializedViewAnalyzer;
 import com.starrocks.sql.ast.CreateMaterializedViewStatement;
 import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.sql.plan.PlanTestBase;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.PrimitiveType;
+import com.starrocks.type.Type;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.MethodOrderer.MethodName;
@@ -36,7 +48,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 @TestMethodOrder(MethodName.class)
@@ -86,6 +100,125 @@ public class MvRefreshAndRewriteIcebergTest extends MVTestBase {
         }
 
         starRocksAssert.dropMaterializedView(mvName);
+    }
+
+    @Test
+    public void testMvNotUsedAfterBaseColumnTypePromoted() throws Exception {
+        String mvName = "mv_promoted_column";
+        starRocksAssert.withMaterializedView("create materialized view " + mvName + " " +
+                    "distributed by hash(id) " +
+                    "REFRESH DEFERRED MANUAL " +
+                    "PROPERTIES ('replication_num' = '1') " +
+                    "as select id, c1, c2 from iceberg0.unpartitioned_db.t_numeric;");
+        try {
+            starRocksAssert.getCtx().executeSql("refresh materialized view " + mvName + " with sync mode");
+            String query = "select sum(c1) from iceberg0.unpartitioned_db.t_numeric";
+            PlanTestBase.assertContains(getFragmentPlan(query), mvName);
+            promoteColumnAndAssertMvUnused(mvName, query);
+        } finally {
+            starRocksAssert.dropMaterializedView(mvName);
+        }
+    }
+
+    @Test
+    public void testTextMatchNotUsedAfterDecimalPrecisionWidened() throws Exception {
+        Map<String, Type> types = new HashMap<>();
+        types.put("c1", TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL64, 10, 2));
+        types.put("c2", TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL128, 25, 24));
+        mockColumnTypes(types);
+        // c1 outputs the widened column; same_value only an expression over it, whose comparison type the widening
+        // changes from DECIMAL(32, 24) to DOUBLE while the output stays BOOLEAN.
+        String columnQuery = "select id, c1 from iceberg0.unpartitioned_db.t_numeric";
+        String exprQuery = "select id, c1 = c2 as same_value from iceberg0.unpartitioned_db.t_numeric";
+        boolean textMatch = connectContext.getSessionVariable().isEnableMaterializedViewTextMatchRewrite();
+        connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(true);
+        try {
+            starRocksAssert.withMaterializedView("create materialized view mv_decimal_column " +
+                    "distributed by hash(id) REFRESH DEFERRED MANUAL PROPERTIES ('replication_num' = '1') as " +
+                    columnQuery);
+            starRocksAssert.withMaterializedView("create materialized view mv_decimal_expr " +
+                    "distributed by hash(id) REFRESH DEFERRED MANUAL PROPERTIES ('replication_num' = '1') as " +
+                    exprQuery);
+            starRocksAssert.getCtx().executeSql("refresh materialized view mv_decimal_column with sync mode");
+            starRocksAssert.getCtx().executeSql("refresh materialized view mv_decimal_expr with sync mode");
+            PlanTestBase.assertContains(getFragmentPlan(columnQuery), "mv_decimal_column");
+            PlanTestBase.assertContains(getFragmentPlan(exprQuery), "mv_decimal_expr");
+
+            types.put("c1", TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL64, 18, 2));
+            // the cached mv plans still scan c1 as DECIMAL(10, 2)
+            PlanTestBase.assertNotContains(getFragmentPlan(columnQuery), "mv_decimal_column");
+            PlanTestBase.assertNotContains(getFragmentPlan(exprQuery), "mv_decimal_expr");
+            // a rebuilt plan outputs c1 as DECIMAL(18, 2), the mv still stores DECIMAL(10, 2)
+            CachingMvPlanContextBuilder.getInstance().evictMaterializedViewCache(getMv("mv_decimal_column"));
+            PlanTestBase.assertNotContains(getFragmentPlan(columnQuery), "mv_decimal_column");
+        } finally {
+            connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(textMatch);
+            starRocksAssert.dropMaterializedView("mv_decimal_column");
+            starRocksAssert.dropMaterializedView("mv_decimal_expr");
+        }
+    }
+
+    // The reason reaches the query's trace even when the mv is prepared on another thread.
+    private void assertSchemaDriftReason(String query, String mvName, String reason) throws Exception {
+        String traceLogMode = connectContext.getSessionVariable().getTraceLogMode();
+        try {
+            connectContext.getSessionVariable().setTraceLogMode("command");
+            Tracers.register(connectContext);
+            Tracers.init(connectContext, "LOGS", "MV");
+            Tracers.enableTraceMode(Tracers.Mode.REASON);
+            // Plan directly so the fragment-plan tracing helper does not reset REASON mode.
+            String plan = UtFrameUtils.getPlanAndFragment(connectContext, query).first;
+            Assertions.assertFalse(plan.contains(mvName), "mv " + mvName + " is used");
+            String reasons = Tracers.printReasons();
+            Assertions.assertTrue(reasons.contains(reason), reasons);
+        } finally {
+            Tracers.close();
+            connectContext.getSessionVariable().setTraceLogMode(traceLogMode);
+        }
+    }
+
+    // Serves t_numeric with the column types in `types`, read on every lookup so a test can change them later.
+    private static void mockColumnTypes(Map<String, Type> types) {
+        new MockUp<MockIcebergMetadata>() {
+            @Mock
+            public Table getTable(Invocation inv, ConnectContext context, String dbName, String tblName) {
+                Table table = inv.proceed();
+                if (!(table instanceof MockIcebergTable) || !tblName.equalsIgnoreCase("t_numeric")) {
+                    return table;
+                }
+                MockIcebergTable t = (MockIcebergTable) table;
+                List<Column> schema = t.getBaseSchema().stream()
+                        .map(c -> types.containsKey(c.getName()) ? new Column(c.getName(), types.get(c.getName()), true) : c)
+                        .collect(Collectors.toList());
+                MockIcebergTable changed = new MockIcebergTable(t.getId(), t.getName(), t.getCatalogName(),
+                        t.getResourceName(), t.getCatalogDBName(), t.getCatalogTableName(), schema, t.getNativeTable(),
+                        t.getIcebergProperties(), t.getComment());
+                changed.getRelatedMaterializedViews().addAll(t.getRelatedMaterializedViews());
+                return changed;
+            }
+        };
+    }
+
+    private void promoteColumnAndAssertMvUnused(String mvName, String query) throws Exception {
+        // Promote c1 INT -> BIGINT, an Iceberg schema change that leaves the snapshot, so the mv's freshness, unchanged.
+        mockColumnTypes(Map.of("c1", IntegerType.BIGINT));
+        // the mv plan cached before the promote still scans c1 as INT
+        assertSchemaDriftReason(query, mvName, "but the mv plan was built with INT");
+        // a text match maps the query's BIGINT output straight onto the mv's INT column
+        boolean textMatch = connectContext.getSessionVariable().isEnableMaterializedViewTextMatchRewrite();
+        connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(true);
+        try {
+            PlanTestBase.assertNotContains(
+                    getFragmentPlan("select id, c1, c2 from iceberg0.unpartitioned_db.t_numeric"), mvName);
+        } finally {
+            connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(textMatch);
+        }
+        // a plan rebuilt after the promote outputs c1 as BIGINT, the mv still stores INT
+        CachingMvPlanContextBuilder.getInstance().evictMaterializedViewCache(getMv(mvName));
+        assertSchemaDriftReason(query, mvName, "is INT in the mv but BIGINT in its plan");
+        // an untouched column is not served by the mv either: the mv no longer matches its definition
+        PlanTestBase.assertNotContains(getFragmentPlan("select sum(c2) from iceberg0.unpartitioned_db.t_numeric"),
+                mvName);
     }
 
     @Test

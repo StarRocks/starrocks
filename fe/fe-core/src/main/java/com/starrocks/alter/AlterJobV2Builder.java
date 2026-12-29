@@ -18,6 +18,7 @@ package com.starrocks.alter;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Index;
+import com.starrocks.catalog.SyncMvDefinitionRecord;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.KeysType;
@@ -66,6 +67,7 @@ public abstract class AlterJobV2Builder {
     short rollupShortKeyColumnCount;
     protected OriginStatement origStmt;
     protected String viewDefineSql;
+    protected SyncMvDefinitionRecord syncMvRecord;
     protected boolean isColocateMVIndex;
 
 
@@ -119,6 +121,11 @@ public abstract class AlterJobV2Builder {
 
     public AlterJobV2Builder withViewDefineSql(String viewDefineSql) {
         this.viewDefineSql = viewDefineSql;
+        return this;
+    }
+
+    public AlterJobV2Builder withSyncMvRecord(SyncMvDefinitionRecord syncMvRecord) {
+        this.syncMvRecord = syncMvRecord;
         return this;
     }
 

@@ -15,9 +15,9 @@ products: [oss, enterprise, cloud, anywhere]
 | MATERIALIZED_VIEW_ID                 | 物化视图 ID。                                    |
 | TABLE_SCHEMA                         | 物化视图所在的数据库名称。                       |
 | TABLE_NAME                           | 物化视图名称。                                   |
-| REFRESH_TYPE                         | 物化视图（刷新）类型，有效值：`SYNC`（同步物化视图）和 `ASYNC`（异步物化视图，无论以何种方式触发刷新）。当此值为 `SYNC` 时，以下生效状态和刷新相关的字段为空。异步物化视图的刷新方式请参见 `REFRESH_TRIGGER` 和 `REFRESH_POLICY`。 |
-| IS_ACTIVE                            | 是否生效，失效的物化视图不会被刷新和查询改写。   |
-| INACTIVE_REASON                      | 失效的原因。                                     |
+| REFRESH_TYPE                         | 物化视图（刷新）类型，有效值：`SYNC`（同步物化视图）和 `ASYNC`（异步物化视图，无论以何种方式触发刷新）。当此值为 `SYNC` 时，以下刷新相关的字段为空。异步物化视图的刷新方式请参见 `REFRESH_TRIGGER` 和 `REFRESH_POLICY`。 |
+| IS_ACTIVE                            | 是否生效，失效的物化视图不会被刷新和查询改写。同步物化视图的定义已变化，或按基表当前的表结构无法解析时即失效，详见 [CREATE MATERIALIZED VIEW](../sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md#schema-changes-and-availability)。 |
+| INACTIVE_REASON                      | 失效的原因。同步物化视图的取值示例：`the type of column mv_x changed from INT to BIGINT; rebuild the materialized view`。 |
 | PARTITION_TYPE                       | 物化视图分区类型。                               |
 | TASK_ID                              | 物化视图刷新任务的 ID。                          |
 | TASK_NAME                            | 物化视图刷新任务的名称。                         |

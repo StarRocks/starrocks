@@ -121,12 +121,31 @@ public:
 
     // Add a hash value to this HLL value
     // NOTE: input must be a hash_value
-    void update(uint64_t hash_value);
+    // Inline: aggregates call it for every row, and once the registers are in use it only updates one of them.
+    void update(uint64_t hash_value) {
+        if (LIKELY(_type == HLL_DATA_SPARSE || _type == HLL_DATA_FULL)) {
+            _update_registers(hash_value);
+        } else {
+            _update_hash_set(hash_value);
+        }
+    }
 
     void merge(const HyperLogLog& other);
 
     // Return max size of serialized binary
-    size_t max_serialized_size() const;
+    // Inline: it is mem_usage(), which aggregates read around each update.
+    size_t max_serialized_size() const {
+        switch (_type) {
+        case HLL_DATA_EMPTY:
+        default:
+            return 1;
+        case HLL_DATA_EXPLICIT:
+            return 2 + _hash_set.size() * 8;
+        case HLL_DATA_SPARSE:
+        case HLL_DATA_FULL:
+            return 1 + HLL_REGISTERS_COUNT;
+        }
+    }
 
     // Input slice should has enough capacity for serialize, which
     // can be get through max_serialized_size(). If insufficient buffer
@@ -181,6 +200,9 @@ private:
     void _free_registers();
 
     void _convert_explicit_to_register();
+
+    // update() of an empty or explicit HLL value, which may convert it to registers.
+    void _update_hash_set(uint64_t hash_value);
 
     // update one hash value into this registers
     void _update_registers(uint64_t hash_value) {

@@ -129,7 +129,12 @@ private:
     void _add_chunk(Chunk* chunk, const MonotonicStopWatch* watch, const PTabletWriterAddChunkRequest& request,
                     PTabletWriterAddBatchResult* response);
     Status _build_chunk_meta(const ChunkPB& pb_chunk);
-    Status _deserialize_chunk(const ChunkPB& pchunk, Chunk& chunk, faststring* uncompressed_buffer);
+    // Deserializes the chunk of `request`: with the meta of the channel's first chunk, or for a chunk that holds
+    // only some of the load's columns (PTabletWriterAddChunkRequest.flexible_column_subset) with its own.
+    Status _deserialize_request_chunk(const PTabletWriterAddChunkRequest& request, Chunk& chunk,
+                                      faststring* uncompressed_buffer);
+    Status _deserialize_chunk(const serde::ProtobufChunkMeta& meta, const ChunkPB& pchunk, Chunk& chunk,
+                              faststring* uncompressed_buffer);
     bool _should_enable_profile();
     std::vector<std::shared_ptr<TabletsChannel>> _get_all_channels();
     Status _update_and_serialize_profile(std::string* serialized_profile, bool print_profile);
@@ -147,6 +152,10 @@ private:
     std::atomic<bool> _has_chunk_meta;
     mutable bthread::Mutex _chunk_meta_lock;
     serde::ProtobufChunkMeta _chunk_meta;
+    // The type of every slot of _record_desc, for the chunks that hold only some of them. Built under
+    // _chunk_meta_lock by the first such chunk.
+    std::atomic<bool> _has_slot_types{false};
+    std::unordered_map<SlotId, TypeDescriptor> _slot_types;
     std::shared_ptr<OlapTableSchemaParam> _schema;
     std::unique_ptr<RecordDescriptor> _record_desc;
 

@@ -78,7 +78,7 @@ SELECT select_expr[, select_expr ...]
   > - 同期マテリアライズドビューはJOINやGROUP BYのHAVING句などの句をサポートしていません。
   > - v3.1以降、各同期マテリアライズドビューはベーステーブルの各列に対して複数の集計関数をサポートできます。例: `select b, sum(a), min(a) from table group by b`のようなクエリステートメント。
   > - v3.1以降、同期マテリアライズドビューはSELECTおよび集計関数の複雑な式をサポートします。例: `select b, sum(a + 1) as sum_a1, min(cast (a as bigint)) as min_a from table group by b`や`select abs(b) as col1, a + 1 as col2, cast(a as bigint) as col3 from table`のようなクエリステートメント。同期マテリアライズドビューで使用される複雑な式には次の制限があります:
-  >   - 各複雑な式にはエイリアスが必要で、ベーステーブルのすべての同期マテリアライズドビュー間で異なる複雑な式には異なるエイリアスを割り当てる必要があります。例: `select b, sum(a + 1) as sum_a from table group by b`と`select b, sum(a) as sum_a from table group by b`のようなクエリステートメントは、同じベーステーブルに対して同期マテリアライズドビューを作成するために使用できません。複雑な式に異なるエイリアスを設定できます。
+  >   - 各複雑な式にはエイリアスが必要で、ベーステーブルのすべての同期マテリアライズドビュー間で異なる複雑な式には異なるエイリアスを割り当てる必要があります。例: `select b, sum(a + 1) as sum_a from table group by b`と`select b, sum(a) as sum_a from table group by b`のようなクエリステートメントは、同じベーステーブルに対して同期マテリアライズドビューを作成するために使用できません。複雑な式に異なるエイリアスを設定できます。`st.a` のような STRUCT のフィールドも複雑な式として扱われます。
   >   - 複雑な式で作成された同期マテリアライズドビューによってクエリが書き換えられているかどうかを確認するには、`EXPLAIN <sql_statement>`を実行します。詳細については、[クエリ分析](../../../best_practices/query_tuning/query_planning.md)を参照してください。
   > - 同期マテリアライズドビューでは、コンテナにネストされた値も含め、式の中で `GEOGRAPHY` および `GEOMETRY` の値を使用できます。同期マテリアライズドビューの各出力列には、`GEOGRAPHY` と `GEOMETRY` のどちらでもなく、いずれも含まない型を使用する必要があります。たとえば、`length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))` を使用できます。
 
@@ -99,6 +99,21 @@ SELECT select_expr[, select_expr ...]
   - このパラメータが指定されていない場合、システムは次のルールに従ってORDER BY列を自動的に補完します:
     - マテリアライズドビューがAGGREGATEタイプの場合、すべてのGROUP BY列が自動的にソートキーとして使用されます。
     - マテリアライズドビューがAGGREGATEタイプでない場合、StarRocksはプレフィックス列に基づいてソートキーを自動的に選択します。
+
+### 定義の解析ルール
+
+StarRocks は、CREATE MATERIALIZED VIEW を実行するセッションの設定にかかわらず、次の設定で同期マテリアライズドビューのクエリステートメントを解析します。FE の再起動後やバックアップからの復元後など、定義を再度解析するときも同じ設定を使うため、定義の意味は変わりません。
+
+- セッション変数は、現在のカタログと `sql_mode` を除いてすべてデフォルト値になります。CREATE MATERIALIZED VIEW の実行時に有効な `sql_mode` はマテリアライズドビューとともに記録され、以後も常にその値が使われます。
+- ベーステーブルのデータベースが現在のデータベースになります。そのため、データベースを指定しない関数名（UDF など）は、そのデータベースで解決されます。
+- データベース名で修飾された列は、FROM 句に指定されたデータベースに対して解決されます。FROM 句にデータベースがない場合は、ベーステーブルのデータベースの現在の名前に対して解決されます。列をデータベース名で修飾する場合は、FROM 句にもデータベースを指定してください。指定しない場合、データベース名を変更するとマテリアライズドビューは使用できなくなります。
+
+クエリステートメントでは、次のものを使用できません。
+
+- サブクエリ。
+- ユーザー変数（`@var`）とシステム変数（`@@var`）。
+- FE のメタデータを読み取る関数（`inspect_table_partition_info` など）と署名付き URL 関数（`get_presigned_url` など）。
+- 自動生成される列名がベーステーブルの列名と同じになる式。たとえば、ベーステーブルに `mv_sum_v` という列がある場合、`SUM(v)` は使用できません。
 
 ### 共有データのレンジ分散テーブルでの作成
 
@@ -185,6 +200,36 @@ SELECT
 FROM t1
 GROUP BY dt;
 ```
+
+### スキーマ変更と可用性 \{#schema-changes-and-availability}
+
+同期マテリアライズドビューが存在する間、ベーステーブルに対する次のスキーマ変更は拒否され、エラーメッセージで先にマテリアライズドビューを削除するよう求められます。
+
+- 式で計算されるマテリアライズドビューの列（以下、式の列）の型が変わる変更。たとえば、式が参照するベーステーブル列の型の変更。
+- マテリアライズドビューの式または WHERE 句が参照するベーステーブル列が変わる変更。たとえば、列の追加やリネームによって、定義内の列名が別の列を指すようになる場合。
+- 定義を解析できなくなる変更。たとえば、定義が参照する列の削除。
+- 式の列と同じ名前のベーステーブル列の追加。
+- マテリアライズドビューが使用する列のリネーム。
+- マテリアライズドビューが解決不能な間、または定義が変更されている間（後述）のすべてのスキーマ変更。
+
+StarRocks は、FE の再起動後などに、ベーステーブルの現在のスキーマに基づいて各同期マテリアライズドビューの定義を再度解析します。定義を解析できない場合、または解析結果がマテリアライズドビューと一致しなくなった場合、そのマテリアライズドビューは非アクティブになります。[SHOW MATERIALIZED VIEWS](SHOW_MATERIALIZED_VIEW.md) と [`information_schema.materialized_views`](../../information_schema/materialized_views.md) では `is_active` が `false` になり、`inactive_reason` に原因が表示されます。非アクティブな同期マテリアライズドビューはクエリの書き換えに使用されず、`[_SYNC_MV_]` で直接クエリすると次のエラーになります。
+
+```Plain
+Synchronous materialized view <mv_name> is not available; see SHOW MATERIALIZED VIEWS
+```
+
+同期マテリアライズドビューは、次のいずれかの場合に非アクティブになります。
+
+- 定義の変更：定義は解析できるものの、式の列の型が作成時と異なる場合、ベーステーブルに式の列と同じ名前の列がある場合、または以前のバージョンで作成されたマテリアライズドビューで、クエリ書き換え用に保存された定義テキストがビューと一致しなくなった場合です。ベーステーブルへのロードでは、引き続きマテリアライズドビューにも書き込まれますが、マテリアライズドビューを削除して作成し直すまで、ベーステーブルに対するスキーマ変更は拒否されます。
+- 解決不能：ベーステーブルの現在のスキーマでは定義を解析できなくなった場合です。たとえば、定義が呼び出す関数が削除された場合です。マテリアライズドビューを削除するまで、ベーステーブルへのロードは次のエラーで失敗します。DROP MATERIALIZED VIEW は引き続き実行できます。
+
+```Plain
+Cannot load into table <table_name>: synchronous materialized view <mv_name> is unresolvable: <reason>. Drop the materialized view to resume loading.
+```
+
+FE メトリクス [`mv_sync_inactive_count`](../../../administration/management/monitoring/metrics-materialized_view.md#mv_sync_inactive_count) は、非アクティブな同期マテリアライズドビューの数を上記のケースごとに報告します。ラベル `state` の値は `definition_changed` または `unresolvable` です。
+
+これらのルールは、CREATE MATERIALIZED VIEW で作成したマテリアライズドビューに適用されます。CREATE TABLE の ROLLUP 句または `ALTER TABLE ... ADD ROLLUP` で作成した Rollup には影響しません。
 
 ## 非同期マテリアライズドビュー
 

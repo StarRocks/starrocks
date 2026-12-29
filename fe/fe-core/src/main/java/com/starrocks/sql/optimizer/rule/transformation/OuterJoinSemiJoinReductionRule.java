@@ -177,19 +177,6 @@ public class OuterJoinSemiJoinReductionRule extends TransformationRule {
             }
         }
 
-        private static boolean hasNonDeterministicExpr(Operator op) {
-            List<ScalarOperator> exprs = Lists.newArrayList();
-            if (op.getPredicate() != null) {
-                exprs.add(op.getPredicate());
-            }
-            if (op instanceof LogicalJoinOperator && ((LogicalJoinOperator) op).getOnPredicate() != null) {
-                exprs.add(((LogicalJoinOperator) op).getOnPredicate());
-            } else if (op instanceof LogicalProjectOperator) {
-                exprs.addAll(((LogicalProjectOperator) op).getColumnRefMap().values());
-            }
-            return exprs.stream().anyMatch(Utils::hasNonDeterministicFunc);
-        }
-
         OptExpression rightChild(int joinIndex) {
             return nodes.get(joinIndex).inputAt(1);
         }
@@ -334,11 +321,6 @@ public class OuterJoinSemiJoinReductionRule extends TransformationRule {
                 result.putIfAbsent(key, right);
             }
             return result;
-        }
-
-        // String keys may be dictionary encoded on the aggregation side but not on the key-set side.
-        private static boolean isSupportedKeyType(Type type) {
-            return type.isNumericType() || type.isDecimalOfAnyVersion() || type.isDateType() || type.isBoolean();
         }
     }
 
@@ -522,10 +504,10 @@ public class OuterJoinSemiJoinReductionRule extends TransformationRule {
      * {@code (X LEFT JOIN B) JOIN R  =>  (X JOIN R) LEFT JOIN B}, and the semi join goes right above X JOIN R. The
      * store side is then filtered before the anti join and its shuffles instead of after them.
      */
-    private static OptExpression pushDownSemiJoin(OptExpression node, Function<OptExpression, OptExpression> semiJoin,
-                                                  ColumnRefSet keys, ColumnRefFactory factory) {
+    static OptExpression pushDownSemiJoin(OptExpression node, Function<OptExpression, OptExpression> semiJoin,
+                                           ColumnRefSet keys, ColumnRefFactory factory) {
         Operator op = node.getOp();
-        if (op.getProjection() != null || op.hasLimit() || Spine.hasNonDeterministicExpr(op)) {
+        if (op.getProjection() != null || op.hasLimit() || hasNonDeterministicExpr(op)) {
             return semiJoin.apply(node);
         }
         if (op instanceof LogicalProjectOperator) {
@@ -581,7 +563,7 @@ public class OuterJoinSemiJoinReductionRule extends TransformationRule {
         Operator outerOp = outerJoin.getOp();
         if (!(outerOp instanceof LogicalJoinOperator)
                 || ((LogicalJoinOperator) outerOp).getJoinType() != JoinOperator.LEFT_OUTER_JOIN
-                || outerOp.getProjection() != null || outerOp.hasLimit() || Spine.hasNonDeterministicExpr(outerOp)) {
+                || outerOp.getProjection() != null || outerOp.hasLimit() || hasNonDeterministicExpr(outerOp)) {
             return null;
         }
         OptExpression preserved = outerJoin.inputAt(0);
@@ -605,7 +587,7 @@ public class OuterJoinSemiJoinReductionRule extends TransformationRule {
         return OptExpression.create(outerOp, newInner, outerJoin.inputAt(1));
     }
 
-    private static boolean passesThrough(LogicalProjectOperator project, ColumnRefSet keys) {
+    static boolean passesThrough(LogicalProjectOperator project, ColumnRefSet keys) {
         for (int id : keys.getColumnIds()) {
             ScalarOperator mapped = project.getColumnRefMap().entrySet().stream()
                     .filter(e -> e.getKey().getId() == id).map(Map.Entry::getValue).findFirst().orElse(null);
@@ -620,8 +602,26 @@ public class OuterJoinSemiJoinReductionRule extends TransformationRule {
         return project.getColumnRefMap().entrySet().stream().allMatch(e -> e.getKey().equals(e.getValue()));
     }
 
+    static boolean hasNonDeterministicExpr(Operator op) {
+        List<ScalarOperator> exprs = Lists.newArrayList();
+        if (op.getPredicate() != null) {
+            exprs.add(op.getPredicate());
+        }
+        if (op instanceof LogicalJoinOperator && ((LogicalJoinOperator) op).getOnPredicate() != null) {
+            exprs.add(((LogicalJoinOperator) op).getOnPredicate());
+        } else if (op instanceof LogicalProjectOperator) {
+            exprs.addAll(((LogicalProjectOperator) op).getColumnRefMap().values());
+        }
+        return exprs.stream().anyMatch(Utils::hasNonDeterministicFunc);
+    }
+
+    // String keys may be dictionary encoded on the aggregation side but not on the key-set side.
+    static boolean isSupportedKeyType(Type type) {
+        return type.isNumericType() || type.isDecimalOfAnyVersion() || type.isDateType() || type.isBoolean();
+    }
+
     // OptExpressionDuplicator returns null for an operator it does not support, at any depth
-    private static boolean isFullyDuplicated(OptExpression expression) {
+    static boolean isFullyDuplicated(OptExpression expression) {
         if (expression == null) {
             return false;
         }

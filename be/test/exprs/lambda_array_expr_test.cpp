@@ -834,4 +834,229 @@ TEST_F(VectorizedLambdaFunctionExprTest, array_map_keeps_outer_expr_in_lambda_in
     }
 }
 
+// Regression test for the destruction-order use-after-free in ArrayMapExpr::close.
+//
+// LambdaFunction::extract_outer_common_exprs replaces lambda-independent subtrees (here length(z)) with
+// ColumnRefs created at prepare time. They used to be added to RuntimeState::obj_pool() AFTER the
+// ExprContext (created at plan-init time), and ObjectPool::clear() destroys in reverse order, so they were
+// freed before the ExprContext. An ExprContext that nobody closed explicitly (e.g. the common-expr contexts
+// of SelectOperatorFactory) then closed itself in ~ExprContext through freed children.
+// Before the fix this test is a heap-use-after-free under ASAN; after the fix it is clean.
+TEST_F(VectorizedLambdaFunctionExprTest, unclosed_ctx_destroyed_with_runtime_state_pool) {
+    auto state = std::make_unique<RuntimeState>();
+    ObjectPool* state_pool = state->obj_pool();
+
+    TypeDescriptor type_arr_int = array_type(TYPE_INT);
+
+    auto make_slot_ref = [](SlotId id, TPrimitiveType::type t) {
+        TExprNode n;
+        n.node_type = TExprNodeType::SLOT_REF;
+        n.type = gen_type_desc(t);
+        n.num_children = 0;
+        n.__isset.slot_ref = true;
+        n.slot_ref.slot_id = id;
+        n.slot_ref.tuple_id = 0;
+        n.__set_is_nullable(true);
+        return n;
+    };
+
+    // Build the tree exactly like Expr::create_tree_from_thrift: nodes first, ExprContext last, all in the
+    // RuntimeState pool.
+    auto array_col = ColumnHelper::create_column(type_arr_int, false);
+    array_col->append_datum(DatumArray{Datum((int32_t)1), Datum((int32_t)2)});
+    auto* input = new_fake_const_expr(std::move(array_col), type_arr_int); // lives in the fixture pool
+
+    auto* col_x = state_pool->add(new ColumnRef(make_slot_ref(100000, TPrimitiveType::INT)));
+    auto* col_x_arg = state_pool->add(new ColumnRef(make_slot_ref(100000, TPrimitiveType::INT)));
+    auto* col_z = state_pool->add(new ColumnRef(make_slot_ref(2, TPrimitiveType::VARCHAR)));
+
+    TExprNode length_node;
+    length_node.node_type = TExprNodeType::FUNCTION_CALL;
+    length_node.type = gen_type_desc(TPrimitiveType::INT);
+    length_node.num_children = 1;
+    length_node.__isset.fn = true;
+    length_node.fn.name.function_name = "length";
+    length_node.fn.fid = 30120;
+    length_node.fn.__isset.fid = true;
+    length_node.fn.binary_type = TFunctionBinaryType::BUILTIN;
+    auto* length_expr = state_pool->add(new VectorizedFunctionCallExpr(length_node)); // independent of x
+    length_expr->add_child(col_z);
+
+    TExprNode add_node;
+    add_node.opcode = TExprOpcode::ADD;
+    add_node.child_type = TPrimitiveType::INT;
+    add_node.node_type = TExprNodeType::BINARY_PRED;
+    add_node.num_children = 2;
+    add_node.__isset.opcode = true;
+    add_node.__isset.child_type = true;
+    add_node.type = gen_type_desc(TPrimitiveType::INT);
+    auto* add_expr = state_pool->add(VectorizedArithmeticExprFactory::from_thrift(add_node));
+    add_expr->add_child(col_x);
+    add_expr->add_child(length_expr); // gets replaced by a prepare-time ColumnRef
+
+    TExprNode tlambda;
+    tlambda.opcode = TExprOpcode::ADD;
+    tlambda.child_type = TPrimitiveType::INT;
+    tlambda.node_type = TExprNodeType::LAMBDA_FUNCTION_EXPR;
+    tlambda.num_children = 2; // lambda body + 1 argument
+    tlambda.__isset.opcode = true;
+    tlambda.__isset.child_type = true;
+    tlambda.type = gen_type_desc(TPrimitiveType::INT);
+    auto* lambda = state_pool->add(new LambdaFunction(tlambda));
+    lambda->add_child(add_expr);
+    lambda->add_child(col_x_arg);
+
+    auto* array_map = state_pool->add(new ArrayMapExpr(type_arr_int));
+    array_map->clear_children();
+    array_map->add_child(lambda);
+    array_map->add_child(input);
+
+    ExprContext* ctx = state_pool->add(new ExprContext(array_map)); // last, as in create_tree_from_thrift
+
+    ASSERT_OK(ctx->prepare(state.get()));
+    ASSERT_OK(ctx->open(state.get()));
+    // The extraction really happened: length(z) was replaced in the lambda body.
+    ASSERT_NE(length_expr, add_expr->get_child(1));
+
+    // Deliberately DO NOT close ctx. Destroying the RuntimeState clears its pool in reverse order and
+    // runs ~ExprContext -> close() -> Expr::close over the (possibly dangling) children.
+    state.reset();
+}
+
+// A constant array and a nullable array as the arguments of one lambda, in both orders.
+TEST_F(VectorizedLambdaFunctionExprTest, array_map_const_and_nullable_arguments) {
+    auto slot = [&](SlotId id) {
+        TExprNode node;
+        node.node_type = TExprNodeType::SLOT_REF;
+        node.type = gen_type_desc(TPrimitiveType::INT);
+        node.num_children = 0;
+        node.__isset.slot_ref = true;
+        node.slot_ref.slot_id = id;
+        node.slot_ref.tuple_id = 0;
+        node.__set_is_nullable(true);
+        return _objpool.add(new ColumnRef(node));
+    };
+    // (x, y) -> body, where body is x + y, or a literal when `independent`
+    auto make_lambda = [&](bool independent) {
+        TExprNode node;
+        node.opcode = TExprOpcode::ADD;
+        node.child_type = TPrimitiveType::INT;
+        node.node_type = TExprNodeType::LAMBDA_FUNCTION_EXPR;
+        node.num_children = 3;
+        node.__isset.opcode = true;
+        node.__isset.child_type = true;
+        node.type = gen_type_desc(TPrimitiveType::INT);
+        auto* lambda = _objpool.add(new LambdaFunction(node));
+        if (independent) {
+            lambda->add_child(_objpool.add(new VectorizedLiteral(create_int_literal_node(7))));
+        } else {
+            TExprNode add_node = create_expr_node();
+            add_node.type = gen_type_desc(TPrimitiveType::INT);
+            auto* add = _objpool.add(VectorizedArithmeticExprFactory::from_thrift(add_node));
+            add->add_child(slot(100000));
+            add->add_child(slot(100001));
+            lambda->add_child(add);
+        }
+        lambda->add_child(slot(100000));
+        lambda->add_child(slot(100001));
+        return lambda;
+    };
+
+    // Every other row is null, starting with the first or the second one.
+    auto make_nullable = [&](int first_null) {
+        auto nullable = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
+        for (int32_t row = 0; row < 4; row++) {
+            if (row % 2 == first_null) {
+                nullable->append_datum(Datum{});
+            } else {
+                nullable->append_datum(DatumArray{Datum(row), Datum(row + 1)});
+            }
+        }
+        return new_fake_const_expr(std::move(nullable), TYPE_ARRAY_INT_DESC);
+    };
+    FakeConstExpr* nullable_exprs[] = {make_nullable(0), make_nullable(1)};
+    const std::string expected[2][2] = {{"[NULL, [11,22], NULL, [13,24]]", "[NULL, [7,7], NULL, [7,7]]"},
+                                        {"[[10,21], NULL, [12,23], NULL]", "[[7,7], NULL, [7,7], NULL]"}};
+    auto data = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, false);
+    data->append_datum(DatumArray{Datum((int32_t)10), Datum((int32_t)20)});
+    auto* const_expr = new_fake_const_expr(ConstColumn::create(std::move(data), 4), TYPE_ARRAY_INT_DESC);
+
+    auto chunk = std::make_shared<Chunk>();
+    std::vector<int> values = {1, 1, 1, 1};
+    chunk->append_column(build_int_column(values), 1);
+    for (int i = 0; i < 8; i++) {
+        const int first_null = i & 1;
+        const bool const_first = i & 2;
+        const bool independent = i & 4;
+        auto* nullable_expr = nullable_exprs[first_null];
+        ArrayMapExpr array_map_expr(TYPE_ARRAY_INT_DESC);
+        array_map_expr.clear_children();
+        array_map_expr.add_child(make_lambda(independent));
+        array_map_expr.add_child(const_first ? const_expr : nullable_expr);
+        array_map_expr.add_child(const_first ? nullable_expr : const_expr);
+        ExprContext context(&array_map_expr);
+        std::vector<ExprContext*> contexts = {&context};
+        ASSERT_OK(ExprExecutor::prepare(contexts, &_runtime_state));
+        ASSERT_OK(ExprExecutor::open(contexts, &_runtime_state));
+        ASSIGN_OR_ABORT(auto result, array_map_expr.evaluate_checked(&context, chunk.get()));
+        result->check_or_die();
+        EXPECT_EQ(expected[first_null][independent], result->debug_string()) << "const_first=" << const_first;
+        ExprExecutor::close(contexts, &_runtime_state);
+    }
+}
+
+// One argument is null in a row where the other one has a value. The value belongs to the input chunk, and other
+// expressions read it.
+TEST_F(VectorizedLambdaFunctionExprTest, array_map_does_not_change_its_arguments) {
+    auto slot = [&](SlotId id) {
+        TExprNode node;
+        node.node_type = TExprNodeType::SLOT_REF;
+        node.type = gen_type_desc(TPrimitiveType::INT);
+        node.num_children = 0;
+        node.__isset.slot_ref = true;
+        node.slot_ref.slot_id = id;
+        node.slot_ref.tuple_id = 0;
+        node.__set_is_nullable(true);
+        return _objpool.add(new ColumnRef(node));
+    };
+    TExprNode node;
+    node.opcode = TExprOpcode::ADD;
+    node.child_type = TPrimitiveType::INT;
+    node.node_type = TExprNodeType::LAMBDA_FUNCTION_EXPR;
+    node.num_children = 3;
+    node.__isset.opcode = true;
+    node.__isset.child_type = true;
+    node.type = gen_type_desc(TPrimitiveType::INT);
+    auto* lambda = _objpool.add(new LambdaFunction(node));
+    lambda->add_child(slot(100000));
+    lambda->add_child(slot(100000));
+    lambda->add_child(slot(100001));
+
+    auto left = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
+    left->append_datum(DatumArray{Datum((int32_t)1), Datum((int32_t)2)});
+    left->append_datum(DatumArray{Datum((int32_t)3)});
+    auto right = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
+    right->append_datum(Datum{});
+    right->append_datum(DatumArray{Datum((int32_t)4)});
+    auto* left_expr = new_fake_const_expr(std::move(left), TYPE_ARRAY_INT_DESC);
+    auto* right_expr = new_fake_const_expr(std::move(right), TYPE_ARRAY_INT_DESC);
+
+    ArrayMapExpr array_map_expr(TYPE_ARRAY_INT_DESC);
+    array_map_expr.clear_children();
+    array_map_expr.add_child(lambda);
+    array_map_expr.add_child(left_expr);
+    array_map_expr.add_child(right_expr);
+    ExprContext context(&array_map_expr);
+    std::vector<ExprContext*> contexts = {&context};
+    ASSERT_OK(ExprExecutor::prepare(contexts, &_runtime_state));
+    ASSERT_OK(ExprExecutor::open(contexts, &_runtime_state));
+    auto chunk = std::make_shared<Chunk>();
+    std::vector<int> values = {1, 1};
+    chunk->append_column(build_int_column(values), 1);
+    ASSIGN_OR_ABORT(auto result, array_map_expr.evaluate_checked(&context, chunk.get()));
+    EXPECT_EQ("[NULL, [3]]", result->debug_string());
+    EXPECT_EQ("[[1,2], [3]]", left_expr->_column->debug_string());
+    ExprExecutor::close(contexts, &_runtime_state);
+}
+
 } // namespace starrocks

@@ -34,10 +34,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.io.File;
-import java.io.IOException;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -53,9 +50,6 @@ public class ExternalStatsDroppedPartitionCleanupTest extends PlanTestNoneDBBase
     private static final String DB = "partitioned_db";
     private static final String TABLE = "t1";
 
-    @TempDir
-    public static File temp;
-
     private static Database hiveDb;
     private static Table hiveTable;
 
@@ -70,7 +64,7 @@ public class ExternalStatsDroppedPartitionCleanupTest extends PlanTestNoneDBBase
     @BeforeAll
     public static void beforeClass() throws Exception {
         PlanTestNoneDBBase.beforeClass();
-        ConnectorPlanTestBase.mockAllCatalogs(connectContext, newFolder(temp, "junit").toURI().toString());
+        ConnectorPlanTestBase.mockCatalog(connectContext, CATALOG);
         hiveDb = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, CATALOG, DB);
         hiveTable = connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, CATALOG, DB, TABLE);
     }
@@ -90,15 +84,6 @@ public class ExternalStatsDroppedPartitionCleanupTest extends PlanTestNoneDBBase
         analyzeMgr.getExternalBasicStatsMetaMap().clear();
         analyzeMgr.getAnalyzeStatusMap().remove(RUNNING_ANALYZE_ID);
         analyzeMgr.resetExternalDroppedPartitionCleanupRound();
-    }
-
-    private static File newFolder(File root, String... subDirs) throws IOException {
-        String subFolder = String.join("/", subDirs);
-        File result = new File(root, subFolder);
-        if (!result.mkdirs()) {
-            throw new IOException("Couldn't create folders " + root);
-        }
-        return result;
     }
 
     private static List<String> columns() {
@@ -181,6 +166,26 @@ public class ExternalStatsDroppedPartitionCleanupTest extends PlanTestNoneDBBase
         newJob(Lists.newArrayList("par_col=0", "par_col=__HIVE_DEFAULT_PARTITION__"))
                 .cleanupDroppedPartitionStats(connectContext, 1L);
         Assertions.assertEquals(Lists.newArrayList("par_col=7"), stats.deleted());
+    }
+
+    @Test
+    public void testLiveLongPartitionMatchesItsHashedStoredName() {
+        // A partition name too long for the statistics key is stored hashed.
+        String longName = "par_col=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
+        FakeStatsTable stats = new FakeStatsTable(
+                Lists.newArrayList(StatisticUtils.toStoredPartitionName(longName), "par_col=7"), true);
+        newJob(Lists.newArrayList("par_col=0", longName)).cleanupDroppedPartitionStats(connectContext, 1L);
+        Assertions.assertEquals(Lists.newArrayList("par_col=7"), stats.deleted());
+    }
+
+    // Rows written before the hashing under a long name are no live partition's: they go with the dropped ones.
+    @Test
+    public void testUnhashedRowsOfLongPartitionAreDropped() {
+        String longName = "par_col=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
+        FakeStatsTable stats = new FakeStatsTable(Lists.newArrayList(longName,
+                StatisticUtils.toStoredPartitionName(longName)), true);
+        newJob(Lists.newArrayList("par_col=0", longName)).cleanupDroppedPartitionStats(connectContext, 1L);
+        Assertions.assertEquals(Lists.newArrayList(longName), stats.deleted());
     }
 
     @Test

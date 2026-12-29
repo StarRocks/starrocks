@@ -30,6 +30,10 @@
 
 namespace starrocks {
 
+int32_t put_aggregate_metadata_max_threads(int32_t worker_count) {
+    return std::max(1, worker_count > 0 ? worker_count : CpuInfo::num_cores());
+}
+
 GlobalThreadPools::GlobalThreadPools() = default;
 
 GlobalThreadPools::~GlobalThreadPools() = default;
@@ -177,13 +181,10 @@ Status GlobalThreadPools::init_lake_thread_pools(MetricRegistry* metrics) {
     }
 
 #if defined(USE_STAROS) && !defined(BE_TEST) && !defined(BUILD_FORMAT_LIB)
-    int32_t max_thread_count = config::transaction_publish_version_worker_count;
-    if (max_thread_count <= 0) {
-        max_thread_count = CpuInfo::num_cores();
-    }
     RETURN_IF_ERROR(ThreadPoolBuilder("put_agg_meta")
                             .set_min_threads(1)
-                            .set_max_threads(std::max(1, max_thread_count))
+                            .set_max_threads(put_aggregate_metadata_max_threads(
+                                    config::transaction_publish_version_worker_count))
                             .set_max_queue_size(std::numeric_limits<int>::max())
                             .build(&_put_aggregate_metadata_thread_pool));
     REGISTER_THREAD_POOL_RUNTIME_METRICS(metrics, put_aggregate_metadata, _put_aggregate_metadata_thread_pool.get());
@@ -192,7 +193,7 @@ Status GlobalThreadPools::init_lake_thread_pools(MetricRegistry* metrics) {
     REGISTER_THREAD_POOL_RUNTIME_METRICS(metrics, cloud_native_pk_index_execution,
                                          _pk_index_execution_thread_pool.get());
 
-    max_thread_count = config::pk_index_memtable_flush_threadpool_max_threads;
+    int32_t max_thread_count = config::pk_index_memtable_flush_threadpool_max_threads;
     if (max_thread_count <= 0) {
         max_thread_count = CpuInfo::num_cores() / 2;
     }

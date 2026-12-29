@@ -86,6 +86,8 @@ target_link_libraries(ConnectorHive PUBLIC
         StarRocksGen
 )
 
+target_compile_definitions(ConnectorHive PUBLIC WITH_CONNECTOR_KUDU=$<BOOL:${WITH_CONNECTOR_KUDU}>)
+
 target_link_libraries(ConnectorHive PRIVATE Formats)
 
 # Keep native Paimon UT objects under src/: CI removes the test build directory
@@ -171,6 +173,31 @@ target_link_libraries(ConnectorIceberg PUBLIC
 )
 
 target_link_libraries(ConnectorIceberg PRIVATE
+        Expr
+        Runtime
+        FileSystem
+        ColumnSortCore
+        ColumnCore
+        Base
+        Gutil
+)
+
+ADD_BE_LIB(ConnectorDeltaLake
+        delta_lake/delta_lake_chunk_sink.cpp
+)
+
+target_link_libraries(ConnectorDeltaLake PUBLIC
+        ConnectorCommon
+        ConnectorPrimitive
+        FormatCore
+        FormatParquet
+        ChunkCore
+        Types
+        Common
+        StarRocksGen
+)
+
+target_link_libraries(ConnectorDeltaLake PRIVATE
         Expr
         Runtime
         FileSystem
@@ -382,4 +409,28 @@ if (WITH_CONNECTOR_JDBC)
             FileSystem
             libxml2
     )
+endif()
+
+if (WITH_CONNECTOR_LANCE)
+    add_subdirectory(lance)
+    ADD_BE_LIB(ConnectorLance
+            lance/lance_connector.cpp
+            lance/lance_native_reader.cpp
+    )
+
+    target_link_libraries(ConnectorLance PUBLIC
+            FormatCore
+            ConnectorPrimitive
+            Expr
+            Runtime
+            ChunkCore
+            ColumnCore
+            Types
+            Common
+            Base
+            Gutil
+            StarRocksGen
+    )
+    target_link_libraries(ConnectorLance PUBLIC lance_rust)
+    target_link_libraries(ConnectorLance PRIVATE arrow)
 endif()

@@ -37,6 +37,7 @@
 #include "storage/compaction.h"
 #include "storage/compaction_context.h"
 #include "storage/compaction_manager.h"
+#include "storage/compaction_test_guard.h"
 #include "storage/compaction_utils.h"
 #include "storage/cumulative_compaction.h"
 #include "storage/rowset/rowset_factory.h"
@@ -49,6 +50,15 @@
 namespace starrocks {
 
 class SizeTieredCompactionPolicyTest : public testing::Test {
+    CompactionTestGuard<config::enable_size_tiered_compaction_strategy,
+                        config::min_cumulative_compaction_num_singleton_deltas, config::size_tiered_level_multiple,
+                        config::tablet_max_versions, config::max_cumulative_compaction_num_singleton_deltas,
+                        config::max_compaction_concurrency, config::min_base_compaction_num_singleton_deltas,
+                        config::base_compaction_interval_seconds_since_last_operation,
+                        config::size_tiered_min_level_size, config::enable_binary_plain_delta_offset,
+                        config::storage_root_path, config::max_segment_file_size>
+            _config_guard;
+
 public:
     ~SizeTieredCompactionPolicyTest() override {
         if (_engine) {
@@ -374,18 +384,6 @@ public:
     }
 
     void SetUp() override {
-        // The test binary shares one process and gtest runs all value-parameterized suites after the
-        // TEST_F ones, so anything left here reaches them. A leaked size_tiered_min_level_size=10240
-        // in particular changes how PrimaryCompactionPolicy groups rowsets into levels.
-        _saved_tablet_max_versions = config::tablet_max_versions;
-        _saved_min_cumulative_deltas = config::min_cumulative_compaction_num_singleton_deltas;
-        _saved_max_cumulative_deltas = config::max_cumulative_compaction_num_singleton_deltas;
-        _saved_max_compaction_concurrency = config::max_compaction_concurrency;
-        _saved_min_base_deltas = config::min_base_compaction_num_singleton_deltas;
-        _saved_base_compaction_interval = config::base_compaction_interval_seconds_since_last_operation;
-        _saved_size_tiered_min_level_size = config::size_tiered_min_level_size;
-        _saved_binary_plain_delta_offset = config::enable_binary_plain_delta_offset;
-
         config::tablet_max_versions = 1000;
         config::min_cumulative_compaction_num_singleton_deltas = 2;
         config::max_cumulative_compaction_num_singleton_deltas = 5;
@@ -401,7 +399,6 @@ public:
         config::enable_binary_plain_delta_offset = false;
         Compaction::init(config::max_compaction_concurrency);
 
-        _default_storage_root_path = config::storage_root_path;
         config::storage_root_path = std::filesystem::current_path().string() + "/size_tiered_compaction_policy_test";
         fs::remove_all(config::storage_root_path);
         ASSERT_TRUE(fs::create_directories(config::storage_root_path).ok());
@@ -435,36 +432,15 @@ public:
         if (fs::path_exist(config::storage_root_path)) {
             ASSERT_TRUE(fs::remove_all(config::storage_root_path).ok());
         }
-        config::storage_root_path = _default_storage_root_path;
-
-        config::tablet_max_versions = _saved_tablet_max_versions;
-        config::min_cumulative_compaction_num_singleton_deltas = _saved_min_cumulative_deltas;
-        config::max_cumulative_compaction_num_singleton_deltas = _saved_max_cumulative_deltas;
-        config::max_compaction_concurrency = _saved_max_compaction_concurrency;
-        config::min_base_compaction_num_singleton_deltas = _saved_min_base_deltas;
-        config::base_compaction_interval_seconds_since_last_operation = _saved_base_compaction_interval;
-        config::size_tiered_min_level_size = _saved_size_tiered_min_level_size;
-        config::enable_binary_plain_delta_offset = _saved_binary_plain_delta_offset;
     }
 
 protected:
-    // Captured in SetUp, put back in TearDown.
-    int16_t _saved_tablet_max_versions = 0;
-    int64_t _saved_min_cumulative_deltas = 0;
-    int64_t _saved_max_cumulative_deltas = 0;
-    int32_t _saved_max_compaction_concurrency = 0;
-    int64_t _saved_min_base_deltas = 0;
-    int64_t _saved_base_compaction_interval = 0;
-    int64_t _saved_size_tiered_min_level_size = 0;
-    bool _saved_binary_plain_delta_offset = false;
-
     StorageEngine* _engine = nullptr;
     std::shared_ptr<TabletSchema> _tablet_schema;
     std::string _schema_hash_path;
     std::unique_ptr<MemTracker> _metadata_mem_tracker;
     std::unique_ptr<MemTracker> _compaction_mem_tracker;
     std::unique_ptr<MemPool> _mem_pool;
-    std::string _default_storage_root_path;
 
     int64_t _rowset_id;
     int64_t _version;
@@ -1584,7 +1560,6 @@ TEST_F(SizeTieredCompactionPolicyTest, test_large_dup_base_rowset) {
     ASSERT_EQ(4, tablet->version_count());
 
     config::max_segment_file_size = 10240;
-    DeferOp defer([&]() { config::max_segment_file_size = 1073741824; });
 
     {
         auto res = compact(tablet);
@@ -1607,6 +1582,7 @@ TEST_F(SizeTieredCompactionPolicyTest, test_large_dup_base_rowset) {
         ASSERT_EQ(2, tablet->version_count());
     }
 
+    // Raise the limit for the successful compaction below. The fixture restores the entry value.
     config::max_segment_file_size = 1073741824;
 
     {
@@ -1637,7 +1613,6 @@ TEST_F(SizeTieredCompactionPolicyTest, test_large_dup_base_rowset_force_compact)
     ASSERT_EQ(4, tablet->version_count());
 
     config::max_segment_file_size = 10240;
-    DeferOp defer([&]() { config::max_segment_file_size = 1073741824; });
 
     {
         auto res = compact(tablet);

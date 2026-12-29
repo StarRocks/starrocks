@@ -40,6 +40,7 @@ import com.starrocks.common.lock.LockTestUtils;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.concurrent.lock.LockHoldDepth;
 import com.starrocks.lake.LakeTable;
+import com.starrocks.lake.LakeTableHelper;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.StarOSAgent;
 import com.starrocks.lake.Utils;
@@ -72,6 +73,7 @@ import com.starrocks.transaction.DatabaseTransactionMgr;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.LakeTableTxnStateListener;
 import com.starrocks.transaction.TabletCommitInfo;
+import com.starrocks.transaction.TransactionIdGenerator;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TransactionStatus;
 import com.starrocks.type.IntegerType;
@@ -98,6 +100,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -2160,6 +2164,117 @@ public class MergeTabletJobTest {
             tabletReshardJobMgr.getTabletReshardJobs().remove(origin.getJobId());
             origin.unregisterReshardingTablets();
         }
+    }
+
+    /**
+     * The merge writes a delete vector file named by its transaction id before the metadata that references it, so
+     * until the job finishes, on this leader or on one that replayed it, vacuum must not get a watermark above that id.
+     */
+    @Test
+    public void testVacuumWatermarkCoversUnfinishedMerge() throws Exception {
+        TabletReshardJobMgr tabletReshardJobMgr = holdReshardDaemon();
+        MergeTabletJob mergeJob = createMergeTabletReshardJob();
+        mergeJob.init();
+        tabletReshardJobMgr.getTabletReshardJobs().put(mergeJob.getJobId(), mergeJob);
+        try {
+            // The job has no transaction id yet.
+            Assertions.assertEquals(databaseWatermark(), vacuumWatermark());
+
+            mergeJob.run();
+            Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, mergeJob.getJobState());
+            long transactionId = mergeJob.getTransactionId();
+            Assertions.assertTrue(databaseWatermark() > transactionId);
+            Assertions.assertEquals(transactionId, vacuumWatermark());
+
+            MergeTabletJob replayedJob = mergeJobCopy(mergeJob);
+            tabletReshardJobMgr.getTabletReshardJobs().remove(mergeJob.getJobId());
+            tabletReshardJobMgr.replayUpdateTabletReshardJob(replayedJob);
+            Assertions.assertEquals(transactionId, vacuumWatermark());
+
+            // The replayed job has no publish in flight, so it publishes again before it can finish.
+            replayedJob.run();
+            Assertions.assertEquals(transactionId, vacuumWatermark());
+            replayedJob.run();
+            Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, replayedJob.getJobState());
+            Assertions.assertEquals(databaseWatermark(), vacuumWatermark());
+        } finally {
+            tabletReshardJobMgr.getTabletReshardJobs().remove(mergeJob.getJobId());
+        }
+    }
+
+    /**
+     * A vacuum that computes its watermark right after the merge job drew its transaction id must not miss the id,
+     * because the vacuum may still be running when the merge writes its files.
+     */
+    @Test
+    public void testVacuumWatermarkComputedWhileMergeDrawsTransactionId() throws Exception {
+        TabletReshardJobMgr tabletReshardJobMgr = holdReshardDaemon();
+        MergeTabletJob mergeJob = createMergeTabletReshardJob();
+        mergeJob.init();
+        tabletReshardJobMgr.getTabletReshardJobs().put(mergeJob.getJobId(), mergeJob);
+
+        GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        TransactionIdGenerator originalGenerator = globalTransactionMgr.getTransactionIDGenerator();
+        Thread jobThread = Thread.currentThread();
+        AtomicReference<CompletableFuture<Long>> watermark = new AtomicReference<>();
+        // Not synchronized, so between the draw and the return it holds only the locks its caller holds.
+        TransactionIdGenerator generator = new TransactionIdGenerator() {
+            @Override
+            public long getNextTransactionId() {
+                long transactionId = super.getNextTransactionId();
+                if (Thread.currentThread() == jobThread && watermark.get() == null) {
+                    CompletableFuture<Long> future = new CompletableFuture<>();
+                    watermark.set(future);
+                    new Thread(() -> {
+                        try {
+                            future.complete(vacuumWatermark());
+                        } catch (Throwable t) {
+                            future.completeExceptionally(t);
+                        }
+                    }).start();
+                    try {
+                        future.get(1, TimeUnit.SECONDS);
+                    } catch (TimeoutException e) {
+                        // The reader waits until the job has recorded the id.
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+                return transactionId;
+            }
+        };
+        generator.initTransactionId(originalGenerator.peekNextTransactionId() + 10_000);
+        Deencapsulation.setField(globalTransactionMgr, "idGenerator", generator);
+        try {
+            mergeJob.run();
+            Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, mergeJob.getJobState());
+            Assertions.assertEquals(mergeJob.getTransactionId(), watermark.get().get(30, TimeUnit.SECONDS));
+
+            mergeJob.run();
+            Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, mergeJob.getJobState());
+        } finally {
+            tabletReshardJobMgr.getTabletReshardJobs().remove(mergeJob.getJobId());
+            originalGenerator.initTransactionId(generator.peekNextTransactionId() + 10_000);
+            Deencapsulation.setField(globalTransactionMgr, "idGenerator", originalGenerator);
+        }
+    }
+
+    // Keeps the reshard daemon from running jobs, so that a job in the manager moves only when the test runs it.
+    private static TabletReshardJobMgr holdReshardDaemon() {
+        new MockUp<TabletReshardJobMgr>() {
+            @Mock
+            protected void runAfterLeaseValid() {
+            }
+        };
+        return GlobalStateMgr.getCurrentState().getTabletReshardJobMgr();
+    }
+
+    private static long databaseWatermark() {
+        return GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getMinActiveTxnIdOfDatabase(db.getId());
+    }
+
+    private static long vacuumWatermark() {
+        return LakeTableHelper.computeMinActiveTxnId(db.getId(), table.getId());
     }
 
     private static MergeTabletJob mergeJobCopy(MergeTabletJob job) {

@@ -50,6 +50,7 @@
 #include "column/schema.h"
 #include "common/config_ingest_fwd.h"
 #include "common/config_rowset_fwd.h"
+#include "fs/fs_factory.h"
 #include "gen_cpp/Types_types.h"
 #include "storage/chunk_helper.h"
 #include "storage/lake/delta_writer.h"
@@ -297,8 +298,11 @@ protected:
 
     // Builds the chunk of one batch: every row carries every value column (a placeholder where it declares
     // nothing), its set-id interned into |dict| (the json scanner's job), and its op. A NOT NULL column comes
-    // without its null flags, as the sink hands it over (OlapTableSink::_validate_data).
-    Chunk build_chunk(const std::vector<Row>& rows, ColumnSetDict* dict, bool upper_case_names) {
+    // without its null flags, as the sink hands it over (OlapTableSink::_validate_data). With
+    // |declared_columns_only| the chunk holds only the value columns that some of its rows declare, as the sink
+    // sends it (PTabletWriterAddChunkRequest.flexible_column_subset).
+    Chunk build_chunk(const std::vector<Row>& rows, ColumnSetDict* dict, bool upper_case_names,
+                      bool declared_columns_only = false) {
         auto c0 = Int32Column::create();
         std::array<MutableColumnPtr, kNumValueColumns> values;
         for (auto& v : values) {
@@ -335,7 +339,22 @@ protected:
         }
         columns.emplace_back(std::move(cset));
         columns.emplace_back(std::move(op));
-        return Chunk(std::move(columns), _slot_cid_map);
+        if (!declared_columns_only) {
+            return Chunk(std::move(columns), _slot_cid_map);
+        }
+        // Slot i is column i of the full chunk.
+        Columns declared;
+        Chunk::SlotHashMap slot_map;
+        for (int i = 0; i < static_cast<int>(columns.size()); ++i) {
+            const bool value_column = i >= 1 && i <= kNumValueColumns;
+            if (value_column &&
+                std::none_of(rows.begin(), rows.end(), [&](const Row& row) { return declares(row, i - 1); })) {
+                continue;
+            }
+            slot_map.emplace(i, declared.size());
+            declared.emplace_back(std::move(columns[i]));
+        }
+        return Chunk(std::move(declared), slot_map);
     }
 
     struct LoadOptions {
@@ -346,6 +365,10 @@ protected:
         std::string merge_condition;
         // Flush after every batch, so that every batch becomes its own segment.
         bool flush_each_batch = true;
+        // When set, receives the number of table columns that each segment of the load holds.
+        std::vector<int>* segment_columns = nullptr;
+        // Each batch's chunk holds only the value columns that some of its rows declare.
+        bool declared_columns_only = false;
     };
 
     // Writes |batches| as ONE flexible load, by default flushing after each batch so that every batch
@@ -378,7 +401,8 @@ protected:
         DeferOp close([&]() { delta_writer->close(); });
         RETURN_IF_ERROR(delta_writer->open());
         for (const auto& rows : batches) {
-            auto chunk = build_chunk(rows, dict != nullptr ? dict.get() : &unregistered, options.upper_case_names);
+            auto chunk = build_chunk(rows, dict != nullptr ? dict.get() : &unregistered, options.upper_case_names,
+                                     options.declared_columns_only);
             std::vector<uint32_t> indexes(rows.size());
             for (size_t i = 0; i < rows.size(); ++i) indexes[i] = static_cast<uint32_t>(i);
             RETURN_IF_ERROR(delta_writer->write(chunk, indexes.data(), indexes.size()));
@@ -386,7 +410,16 @@ protected:
                 RETURN_IF_ERROR(delta_writer->flush());
             }
         }
-        RETURN_IF_ERROR(delta_writer->finish_with_txnlog().status());
+        ASSIGN_OR_RETURN(auto txn_log, delta_writer->finish_with_txnlog());
+        if (options.segment_columns != nullptr) {
+            ASSIGN_OR_RETURN(auto fs, FileSystemFactory::CreateSharedFromString(kTestDirectory));
+            const auto& rowset = txn_log->op_write().rowset();
+            for (int i = 0; i < rowset.segment_metas_size(); ++i) {
+                auto path = _tablet_mgr->segment_location(_tablet_metadata->id(), rowset.segment_metas(i).filename());
+                ASSIGN_OR_RETURN(auto segment, Segment::open(fs, FileInfo{path}, i, _tablet_schema));
+                options.segment_columns->push_back(static_cast<int>(segment->num_columns()));
+            }
+        }
         RETURN_IF_ERROR(publish_single_version(_tablet_metadata->id(), *version + 1, txn_id).status());
         ++(*version);
         return Status::OK();
@@ -492,6 +525,80 @@ TEST_F(LakeFlexiblePartialUpdateTest, row_mode_applies_each_row_to_its_own_colum
     apply_to_model(rows, &model);
     expect_table_eq(model, read_table(version));
     EXPECT_EQ(0, count_cols_files(version));
+}
+
+// The sink sends of each chunk only the value columns that some of its rows declare
+// (PTabletWriterAddChunkRequest.flexible_column_subset). Batches that each lack some of the columns that the rows
+// of the batches before them declare give the same table as chunks with every column: in one memtable, where a
+// batch takes a placeholder in the columns it lacks, and in one segment per batch.
+TEST_F(LakeFlexiblePartialUpdateTest, chunks_hold_only_the_declared_columns) {
+    int64_t version = 1;
+    Table model;
+    write_base(kBaseRows, &version, &model);
+    for (const bool flush_each_batch : {false, true}) {
+        SCOPED_TRACE(fmt::format("flush_each_batch={}", flush_each_batch));
+        // The last batch declares only c1, after batches that declare c2 and c3.
+        const auto batches = repeated_rows_by_occurrence();
+        LoadOptions options;
+        options.flush_each_batch = flush_each_batch;
+        options.declared_columns_only = true;
+        ASSERT_OK(flexible_load(batches, PartialUpdateMode::ROW_MODE, &version, options));
+        for (const auto& rows : batches) {
+            apply_to_model(rows, &model);
+        }
+        expect_table_eq(model, read_table(version));
+
+        // A batch that declares only c3, then one that declares only c1: the memtable widens with c1 while the
+        // second chunk lacks c3.
+        const std::vector<std::vector<Row>> disjoint = {
+                {{5, {"c3"}, {0, 0, 5003}}, {6, {"c3"}, {0, 0, 6003}}, {2000, {"c3"}, {0, 0, 2003}}},
+                {{5, {"c1"}, {5101, 0, 0}}, {7, {"c1"}, {7101, 0, 0}}, {2001, {"c1"}, {2101, 0, 0}}},
+        };
+        ASSERT_OK(flexible_load(disjoint, PartialUpdateMode::ROW_MODE, &version, options));
+        for (const auto& rows : disjoint) {
+            apply_to_model(rows, &model);
+        }
+        expect_table_eq(model, read_table(version));
+    }
+}
+
+// A chunk always holds the key columns, "__cset__" and "__op". One without its key column fails the write
+// before the memtable takes any of its rows.
+TEST_F(LakeFlexiblePartialUpdateTest, chunk_without_its_key_column_fails) {
+    int64_t version = 1;
+    Table model;
+    write_base(kBaseRows, &version, &model);
+
+    auto txn_id = next_id();
+    auto dict = FlexiblePartialUpdateRegistry::instance()->retain(txn_id);
+    DeferOp release([&]() { FlexiblePartialUpdateRegistry::instance()->release(txn_id); });
+    ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                               .set_tablet_manager(_tablet_mgr.get())
+                                               .set_tablet_id(_tablet_metadata->id())
+                                               .set_txn_id(txn_id)
+                                               .set_partition_id(_partition_id)
+                                               .set_mem_tracker(_mem_tracker.get())
+                                               .set_schema_id(_tablet_schema->id())
+                                               .set_slot_descriptors(&_slot_pointers)
+                                               .set_flexible_partial_update(true)
+                                               .set_partial_update_mode(PartialUpdateMode::ROW_MODE)
+                                               .build());
+    DeferOp close([&]() { delta_writer->close(); });
+    ASSERT_OK(delta_writer->open());
+
+    auto full = build_chunk({{5, {"c1"}, {5001, 0, 0}}}, dict.get(), false);
+    // Slot 0, c0, left out.
+    Columns columns;
+    Chunk::SlotHashMap slot_map;
+    for (const SlotId slot_id : {1, 4, 5}) {
+        slot_map.emplace(slot_id, columns.size());
+        columns.emplace_back(full.get_column_by_slot_id(slot_id));
+    }
+    Chunk chunk(std::move(columns), slot_map);
+    const uint32_t index = 0;
+    auto st = delta_writer->write(chunk, &index, 1);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(std::string::npos, st.message().find("lacks column 'c0'")) << st;
 }
 
 // Parameterized by the apply mode. Row mode is the only one supported today; the column-mode apply joins the
@@ -724,6 +831,52 @@ TEST_F(LakeFlexiblePartialUpdateNotNullTest, omitted_columns_keep_their_values) 
     ASSERT_OK(flexible_load({repeated}, PartialUpdateMode::ROW_MODE, &version));
     apply_to_model(repeated, &model);
     expect_table_eq(model, read_table(version));
+}
+
+// A segment holds the key, "__cset__" and only the value columns that rows written to the writer declare, and the
+// publish reads from it only the columns its rows declare. No row here declares c1, which is NOT NULL without a
+// default, so no segment has it.
+// A NOT NULL column that a chunk lacks takes the type's zero value as its placeholder, which no row reads.
+TEST_F(LakeFlexiblePartialUpdateNotNullTest, chunks_hold_only_the_declared_columns) {
+    int64_t version = 1;
+    Table model;
+    write_base(kBaseRows, &version, &model);
+
+    const auto batches = repeated_rows_by_occurrence();
+    LoadOptions options;
+    options.flush_each_batch = false;
+    options.declared_columns_only = true;
+    ASSERT_OK(flexible_load(batches, PartialUpdateMode::ROW_MODE, &version, options));
+    for (const auto& rows : batches) {
+        apply_to_model(rows, &model);
+    }
+    expect_table_eq(model, read_table(version));
+}
+
+TEST_F(LakeFlexiblePartialUpdateNotNullTest, segments_hold_only_the_declared_columns) {
+    int64_t version = 1;
+    Table model;
+    write_base(kBaseRows, &version, &model);
+
+    const std::vector<std::vector<Row>> batches = {
+            {{5, {"c2"}, {0, 502, 0}}, {6, {"c2"}, {0, 602, 0}}, {1000, {"c2"}, {0, 1000002, 0}}},
+            {{7, {"c3"}, {0, 0, 703}}, {5, {"c2", "c3"}, {0, 512, 513}}, {1001, {}, {0, 0, 0}}},
+    };
+    for (bool flush_each_batch : {true, false}) {
+        SCOPED_TRACE(flush_each_batch ? "a memtable per batch" : "one memtable");
+        std::vector<int> segment_columns;
+        LoadOptions options;
+        options.flush_each_batch = flush_each_batch;
+        options.segment_columns = &segment_columns;
+        ASSERT_OK(flexible_load(batches, PartialUpdateMode::ROW_MODE, &version, options));
+        // A memtable per batch: c0 and c2, then c0, c2 and c3, as the second memtable starts from the columns
+        // declared before it and widens. One memtable widens with rows in it, which take a placeholder in c3.
+        EXPECT_EQ(flush_each_batch ? std::vector<int>({2, 3}) : std::vector<int>({3}), segment_columns);
+        for (const auto& rows : batches) {
+            apply_to_model(rows, &model);
+        }
+        expect_table_eq(model, read_table(version));
+    }
 }
 
 // Table: c0 INT key; c1, c2, c3 as above; ORDER BY (c3, c0), recorded by unique id. The base rows are in sort

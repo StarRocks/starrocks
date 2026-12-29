@@ -97,7 +97,7 @@ Status LambdaFunction::extract_outer_common_exprs(RuntimeState* state, ExprConte
                 DCHECK_NE(new_slot_id, slot_id) << "slot_id " << new_slot_id << " already exists in expr_ctx";
             });
 #endif
-            ColumnRef* column_ref = state->obj_pool()->add(new ColumnRef(child->type(), slot_id));
+            ColumnRef* column_ref = ctx->column_ref_pool->add(new ColumnRef(child->type(), slot_id));
             VLOG(2) << "add new common expr, slot_id: " << slot_id << ", new expr: " << column_ref->debug_string()
                     << ", old expr: " << child->debug_string();
             expr->_children[i] = column_ref;
@@ -109,6 +109,7 @@ Status LambdaFunction::extract_outer_common_exprs(RuntimeState* state, ExprConte
 }
 
 Status LambdaFunction::extract_outer_common_exprs(RuntimeState* state, ExprContext* expr_ctx, ExtractContext* ctx) {
+    DCHECK(ctx->column_ref_pool != nullptr);
     RETURN_IF_ERROR(extract_outer_common_exprs(state, expr_ctx, this, ctx));
     return Status::OK();
 }

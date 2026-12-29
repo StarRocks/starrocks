@@ -1333,10 +1333,16 @@ public class LoadPlannerTest {
         };
     }
 
-    // A JSON partial update stream load of (pk, v1), flexible or not, planned the way StreamLoadTask and the pipeline
-    // stream load (Config.enable_pipeline_stream_load, FrontendServiceImpl) plan it: by LoadPlanner, from the
-    // load's StreamLoadInfo.
+    // A JSON partial update stream load, planned the way StreamLoadTask and the pipeline stream load
+    // (Config.enable_pipeline_stream_load, FrontendServiceImpl) plan it: by LoadPlanner, from the load's
+    // StreamLoadInfo. A plain one names (pk, v1); a flexible one has no columns header.
     private LoadPlanner newJsonPartialUpdateStreamLoadPlanner(Database db, OlapTable table, boolean flexible)
+            throws StarRocksException {
+        return newJsonPartialUpdateStreamLoadPlanner(db, table, flexible, flexible ? null : "pk,v1", null);
+    }
+
+    private LoadPlanner newJsonPartialUpdateStreamLoadPlanner(Database db, OlapTable table, boolean flexible,
+                                                              String columns, String where)
             throws StarRocksException {
         TStreamLoadPutRequest request = new TStreamLoadPutRequest();
         request.setTxnId(txnId);
@@ -1348,7 +1354,12 @@ public class LoadPlannerTest {
         if (flexible) {
             request.setFlexible_partial_update(true);
         }
-        request.setColumns("pk,v1");
+        if (columns != null) {
+            request.setColumns(columns);
+        }
+        if (where != null) {
+            request.setWhere(where);
+        }
         StreamLoadInfo streamLoadInfo = StreamLoadInfo.fromTStreamLoadPutRequest(request, db);
         Assertions.assertEquals(flexible, streamLoadInfo.isFlexiblePartialUpdate());
         LoadPlanner planner = new LoadPlanner(jobId, loadId, txnId, db.getId(), "db0", table,
@@ -1366,8 +1377,9 @@ public class LoadPlannerTest {
         return tuples.get(0).getSlots();
     }
 
-    // A flexible partial update stream load planned by LoadPlanner: the hidden per-row column-set slot sits right
-    // before "__op", which stays the last slot, and the sink is told that the load is a flexible one.
+    // A flexible partial update stream load planned by LoadPlanner: without a columns header it plans every column
+    // of the table, the hidden per-row column-set slot sits right before "__op", which stays the last slot, and the
+    // sink is told that the load is a flexible one.
     @Test
     public void testFlexiblePartialUpdateStreamLoadPlan(@Injectable Database db, @Injectable OlapTable table,
                                                         @Mocked StreamLoadScanNode scanNode) throws Exception {
@@ -1379,18 +1391,19 @@ public class LoadPlannerTest {
             LoadPlanner planner = newJsonPartialUpdateStreamLoadPlanner(db, table, true);
             planner.plan();
 
-            // pk and v1 (v2 is not loaded), then the column-set id, then "__op".
+            // Every column of the table, then the column-set id, then "__op".
             List<SlotDescriptor> slots = destTupleSlots(planner);
-            Assertions.assertEquals(4, slots.size());
+            Assertions.assertEquals(5, slots.size());
             Assertions.assertEquals("pk", slots.get(0).getColumn().getName());
             Assertions.assertEquals("v1", slots.get(1).getColumn().getName());
-            SlotDescriptor csetSlot = slots.get(2);
+            Assertions.assertEquals("v2", slots.get(2).getColumn().getName());
+            SlotDescriptor csetSlot = slots.get(3);
             Assertions.assertEquals(Load.LOAD_CSET_COLUMN, csetSlot.getColumn().getName());
             Assertions.assertEquals(IntegerType.SMALLINT, csetSlot.getColumn().getType());
             Assertions.assertTrue(csetSlot.getType().isSmallint());
             Assertions.assertTrue(csetSlot.isMaterialized());
             Assertions.assertFalse(csetSlot.getIsNullable());
-            SlotDescriptor opSlot = slots.get(3);
+            SlotDescriptor opSlot = slots.get(4);
             Assertions.assertEquals(Load.LOAD_OP_COLUMN, opSlot.getColumn().getName());
             Assertions.assertTrue(opSlot.getType().isTinyint());
             Assertions.assertTrue(opSlot.isMaterialized());
@@ -1450,6 +1463,37 @@ public class LoadPlannerTest {
                 {
                     sink.setFlexiblePartialUpdate(anyBoolean);
                     times = 0;
+                }
+            };
+        } finally {
+            Config.enable_flexible_partial_update = saved;
+        }
+    }
+
+    // A flexible stream load on this planner takes a columns header and still plans every column of the table: the
+    // header does not limit the columns a row updates. A where filter is refused.
+    @Test
+    public void testFlexibleStreamLoadPlanTakesColumnsRejectsWhere(@Injectable Database db, @Injectable OlapTable table,
+                                                                  @Mocked StreamLoadScanNode scanNode) throws Exception {
+        mockStreamLoadPrimaryKeyTable(table, true);
+        mockStreamLoadScanNode(scanNode);
+        boolean saved = Config.enable_flexible_partial_update;
+        Config.enable_flexible_partial_update = true;
+        try {
+            LoadPlanner withColumns = newJsonPartialUpdateStreamLoadPlanner(db, table, true, "pk,v1", null);
+            withColumns.plan();
+            List<SlotDescriptor> slots = destTupleSlots(withColumns);
+            Assertions.assertEquals(5, slots.size());
+            Assertions.assertEquals("v2", slots.get(2).getColumn().getName());
+            Assertions.assertEquals(Load.LOAD_CSET_COLUMN, slots.get(3).getColumn().getName());
+
+            LoadPlanner withWhere = newJsonPartialUpdateStreamLoadPlanner(db, table, true, null, "v1 > 1");
+            DdlException e = Assertions.assertThrows(DdlException.class, withWhere::plan);
+            Assertions.assertTrue(e.getMessage().contains("where parameter"), e.getMessage());
+            new Verifications() {
+                {
+                    sink.setFlexiblePartialUpdate(true);
+                    times = 1;
                 }
             };
         } finally {

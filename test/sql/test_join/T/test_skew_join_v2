@@ -307,27 +307,27 @@ select count(1) from skew_t1 as t1 join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c
 select count(1) from t2 join [skew|t1.c_bigint(1,2,99999)] skew_t1 as t1 on t1.c_bigint=t2.c_int;
 select count(1) from skew_t1 as t1 join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_bigint=t2.c_bigint;
 select count(1) from t2 join [skew|t1.c_bigint(1,2,99999)] skew_t1 as t1 on t1.c_bigint=t2.c_bigint;
-select count(1) from skew_t1 as t1 join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_smallint=t2.c_smallint;
-select count(1) from skew_t1 as t1 join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_int=t2.c_int;
-select count(1) from skew_t1 as t1 join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_float=t2.c_float;
-select count(1) from skew_t1 as t1 join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_double=t2.c_double;
-select count(1) from skew_t1 as t1 join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_decimal=t2.c_decimal;
-select count(1) from skew_t1 as t1 join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_date=t2.c_date;
-select count(1) from skew_t1 as t1 join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_datetime=t2.c_datetime;
-select count(1) from skew_t1 as t1 join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_string=t2.c_string;
+select count(1) from skew_t1 as t1 join [skew|t1.c_smallint(0,1,2)] t2 on t1.c_smallint=t2.c_smallint;
+select count(1) from skew_t1 as t1 join [skew|t1.c_int(0,1,2)] t2 on t1.c_int=t2.c_int;
+select count(1) from skew_t1 as t1 join [skew|t1.c_float(0,1,2)] t2 on t1.c_float=t2.c_float;
+select count(1) from skew_t1 as t1 join [skew|t1.c_double(0,1,2)] t2 on t1.c_double=t2.c_double;
+select count(1) from skew_t1 as t1 join [skew|t1.c_decimal(0,1,2)] t2 on t1.c_decimal=t2.c_decimal;
+select count(1) from skew_t1 as t1 join [skew|t1.c_date("2000-01-01","2000-01-02")] t2 on t1.c_date=t2.c_date;
+select count(1) from skew_t1 as t1 join [skew|t1.c_datetime("2000-01-01 00:00:00","2000-01-02")] t2 on t1.c_datetime=t2.c_datetime;
+select count(1) from skew_t1 as t1 join [skew|t1.c_string("0","1","2")] t2 on t1.c_string=t2.c_string;
 
 select count(1) from skew_t1 as t1 left join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_bigint=t2.c_int;
 select count(1) from t2 left join [skew|t1.c_bigint(1,2,99999)] skew_t1 as t1 on t1.c_bigint=t2.c_int;
 select count(1) from skew_t1 as t1 left join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_bigint=t2.c_bigint;
 select count(1) from t2 left join [skew|t1.c_bigint(1,2,99999)] skew_t1 as t1 on t1.c_bigint=t2.c_bigint;
-select count(1) from skew_t1 as t1 left join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_smallint=t2.c_smallint;
-select count(1) from skew_t1 as t1 left join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_int=t2.c_int;
-select count(1) from skew_t1 as t1 left join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_float=t2.c_float;
-select count(1) from skew_t1 as t1 left join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_double=t2.c_double;
-select count(1) from skew_t1 as t1 left join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_decimal=t2.c_decimal;
-select count(1) from skew_t1 as t1 left join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_date=t2.c_date;
-select count(1) from skew_t1 as t1 left join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_datetime=t2.c_datetime;
-select count(1) from skew_t1 as t1 left join [skew|t1.c_bigint(1,2,99999)] t2 on t1.c_string=t2.c_string;
+select count(1) from skew_t1 as t1 left join [skew|t1.c_smallint(0,1,2)] t2 on t1.c_smallint=t2.c_smallint;
+select count(1) from skew_t1 as t1 left join [skew|t1.c_int(0,1,2)] t2 on t1.c_int=t2.c_int;
+select count(1) from skew_t1 as t1 left join [skew|t1.c_float(0,1,2)] t2 on t1.c_float=t2.c_float;
+select count(1) from skew_t1 as t1 left join [skew|t1.c_double(0,1,2)] t2 on t1.c_double=t2.c_double;
+select count(1) from skew_t1 as t1 left join [skew|t1.c_decimal(0,1,2)] t2 on t1.c_decimal=t2.c_decimal;
+select count(1) from skew_t1 as t1 left join [skew|t1.c_date("2000-01-01","2000-01-02")] t2 on t1.c_date=t2.c_date;
+select count(1) from skew_t1 as t1 left join [skew|t1.c_datetime("2000-01-01 00:00:00","2000-01-02")] t2 on t1.c_datetime=t2.c_datetime;
+select count(1) from skew_t1 as t1 left join [skew|t1.c_string("0","1","2")] t2 on t1.c_string=t2.c_string;
 
 -- ----------------------------------------------------------------
 -- MCV-based auto detection for skew join v2

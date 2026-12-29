@@ -31,9 +31,11 @@ import com.starrocks.sql.ast.expression.MaxLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.type.DateType;
 import com.starrocks.type.FloatType;
+import com.starrocks.type.HLLType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
+import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -351,6 +353,71 @@ public class LiteralExprCompareTest {
         Assertions.assertEquals(-1, shanghai.compareLiteral(beijing));
         Assertions.assertEquals(1, beijing.compareLiteral(shanghai));
         Assertions.assertEquals(0, shanghai.compareLiteral(new StringLiteral("上海")));
+    }
+
+    @Test
+    public void stringLiteralForColumnTypeTest() {
+        // A CHAR column keeps its type, so the literal compares with CHAR semantics.
+        StringLiteral forChar = StringLiteral.forColumnType("a\0b", TypeFactory.createCharType(5));
+        Assertions.assertEquals(TypeFactory.createCharType(5), forChar.getType());
+        Assertions.assertEquals("a\0b", forChar.getValue());
+        Assertions.assertEquals(0, forChar.compareLiteral(new StringLiteral("a")));
+
+        // Any other column gives a VARCHAR literal.
+        Assertions.assertTrue(StringLiteral.forColumnType("a", TypeFactory.createVarcharType(5)).getType().isVarchar());
+        Assertions.assertTrue(StringLiteral.forColumnType("a", HLLType.HLL).getType().isVarchar());
+        Assertions.assertTrue(StringLiteral.forColumnType("2024-01-01", DateType.DATE).getType().isVarchar());
+        Assertions.assertTrue(StringLiteral.forColumnType("a", null).getType().isVarchar());
+        Assertions.assertEquals(-1, StringLiteral.forColumnType("a", TypeFactory.createVarcharType(5))
+                .compareLiteral(new StringLiteral("a\0b")));
+    }
+
+    @Test
+    public void nulStringTest() throws AnalysisException {
+        // A NUL is an ordinary byte in a VARCHAR, as in BE's memcmp: a value that goes on with a NUL is a different,
+        // larger value. These used to compare equal.
+        LiteralExpr a = new StringLiteral("a");
+        LiteralExpr aNul = new StringLiteral("a\0");
+        LiteralExpr aNulB = new StringLiteral("a\0b");
+        LiteralExpr aNulC = new StringLiteral("a\0c");
+        LiteralExpr aNulNulX = new StringLiteral("a\0\0x");
+
+        Assertions.assertEquals(-1, a.compareLiteral(aNul));
+        Assertions.assertEquals(1, aNul.compareLiteral(a));
+        Assertions.assertEquals(-1, a.compareLiteral(aNulB));
+        Assertions.assertEquals(1, aNulB.compareLiteral(a));
+        Assertions.assertEquals(-1, aNulB.compareLiteral(aNulC));
+        Assertions.assertEquals(-1, aNul.compareLiteral(aNulNulX));
+        Assertions.assertEquals(-1, aNul.compareLiteral(aNulB));
+        Assertions.assertEquals(0, aNulB.compareLiteral(new StringLiteral("a\0b")));
+        Assertions.assertNotEquals(a, aNul);
+        Assertions.assertNotEquals(a, aNulB);
+        Assertions.assertEquals(-1, a.compareLiteral(
+                LiteralExprFactory.create("a\0b", TypeFactory.createVarcharType(5))));
+
+        // A CHAR value keeps the NUL rule: BE cuts it at the first NUL, so it equals its prefix when it goes on with
+        // a NUL. It is enough that one side is CHAR.
+        LiteralExpr charA = LiteralExprFactory.create("a", TypeFactory.createCharType(5));
+        LiteralExpr charANulB = LiteralExprFactory.create("a\0b", TypeFactory.createCharType(5));
+        Assertions.assertTrue(charANulB.getType().isChar());
+        Assertions.assertEquals("a\0b", charANulB.getStringValue());
+        Assertions.assertEquals(0, charA.compareLiteral(charANulB));
+        Assertions.assertEquals(0, charANulB.compareLiteral(charA));
+        Assertions.assertEquals(0, charANulB.compareLiteral(a));
+        Assertions.assertEquals(0, a.compareLiteral(charANulB));
+        Assertions.assertEquals(0, aNul.compareLiteral(charA));
+        Assertions.assertEquals(charA, charANulB);
+        // Only a NUL right after the prefix counts.
+        Assertions.assertEquals(-1, charA.compareLiteral(new StringLiteral("ab")));
+        Assertions.assertEquals(-1, charANulB.compareLiteral(aNulC));
+
+        // A CHAR and a VARCHAR literal of the same text are equal and hash alike.
+        LiteralExpr charB = LiteralExprFactory.create("b", TypeFactory.createCharType(5));
+        LiteralExpr b = new StringLiteral("b");
+        Assertions.assertEquals(b, charB);
+        Assertions.assertEquals(b.hashCode(), charB.hashCode());
+        Assertions.assertEquals(b.hashCode(),
+                LiteralExprFactory.create("b", TypeFactory.createCharType(10)).hashCode());
     }
 
 }

@@ -293,6 +293,29 @@ After submitting the load job, you can execute the [SHOW ROUTINE LOAD](../../sql
     >
     > You do not need to specify the `COLUMNS` parameter if the names and number of the keys in the JSON object completely match those of fields in the StarRocks table.
 
+### Load native GEO values from CSV and JSON
+
+On an isolated test cluster, set `enable_experimental_geo_table=true` in `fe.conf` before starting each FE. Native GEO is experimental. Use nullable value columns in an internal `DUPLICATE KEY` table.
+
+Publish `1|POINT (3 4)|0101000000000000000000f03f0000000000000040` to the CSV topic and `{"id":2,"geo":{"wkt":"POINT EMPTY","wkb":"AQEAAAAAAAAAAADwPwAAAAAAAABA"}}` to the JSON topic. Replace `broker:9092` with your Kafka broker address.
+
+```sql
+CREATE TABLE geo_events (id INT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('EPSG:4326') NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num"="1");
+
+CREATE ROUTINE LOAD geo_csv ON geo_events COLUMNS TERMINATED BY "|",
+COLUMNS (id, wkt, wkb_hex, g=ST_GeogFromText(wkt), p=ST_GeomFromWKB(HEX_DECODE_BINARY(wkb_hex),'EPSG:4326'))
+PROPERTIES ("format"="csv")
+FROM KAFKA ("kafka_broker_list"="broker:9092", "kafka_topic"="geo_csv", "property.kafka_default_offsets"="OFFSET_BEGINNING");
+
+CREATE ROUTINE LOAD geo_json ON geo_events
+COLUMNS (id, wkt, wkb_base64, g=ST_GeogFromWKB(BASE64_DECODE_BINARY(wkb_base64)), p=ST_GeomFromText(wkt,'EPSG:4326'))
+PROPERTIES ("format"="json", "jsonpaths"='["$.id","$.geo.wkt","$.geo.wkb"]')
+FROM KAFKA ("kafka_broker_list"="broker:9092", "kafka_topic"="geo_json", "property.kafka_default_offsets"="OFFSET_BEGINNING");
+```
+
+`GEOGRAPHY` uses `OGC:CRS84` and longitude/latitude order. Supply an explicit CRS for `GEOMETRY`. Its numeric SRID is derived from that CRS when available. CSV `\N`, JSON `null`, and missing JSON fields yield SQL `NULL` in these mappings. `POINT EMPTY` and its WKB equivalent remain geometry values.
+
 ### Load Avro-format data
 
 Since v3.0.1, StarRocks supports loading Avro data by using Routine Load.
@@ -396,7 +419,7 @@ The data type mapping between the Avro data fields you want to load and the Star
 
 | Avro    | StarRocks |
 | ------- | --------- |
-| nul     | NULL      |
+| null    | NULL      |
 | boolean | BOOLEAN   |
 | int     | INT       |
 | long    | BIGINT    |

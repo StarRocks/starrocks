@@ -138,10 +138,10 @@ public class DeltaLakeFileStats {
         if (schema == null) {
             return builder.build();
         }
-        StructField field = schema.get(colName);
-        if (field == null) {
+        if (schema.indexOf(colName) < 0) {
             return builder.build();
         }
+        StructField field = schema.get(colName);
         if (nonPartitionPrimitiveColumns.contains(colName) ||
                 (partitionPrimitiveColumns != null && partitionPrimitiveColumns.contains(colName))) {
             fillMinMaxValue(builder, colName, field.getDataType());

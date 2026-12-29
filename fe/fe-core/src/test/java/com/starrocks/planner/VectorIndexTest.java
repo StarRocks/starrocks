@@ -1145,6 +1145,18 @@ public class VectorIndexTest extends PlanTestBase {
             connectContext.getSessionVariable().setPartialUpdateMode("auto");
             plan = planDml("update test_pk_vector set c2 = 'b'");
             assertEquals(TPartialUpdateMode.COLUMN_UPDATE_MODE, sinkOf(plan).getPartialUpdateMode());
+            // An auto-mode UPDATE with a WHERE clause is a row mode partial update, whose publish writes a key that
+            // no longer exists as a new row with defaults in the columns it fills. Without a valid default for the
+            // vector column, the statement writes that column too, with the value it read.
+            plan = planDml("update test_pk_vector set c2 = 'b' where c0 = 1");
+            assertEquals(TPartialUpdateMode.ROW_MODE, sinkOf(plan).getPartialUpdateMode());
+            assertEquals(List.of("c0", "c1", "c2"), sinkColumnsOf(plan));
+            plan = planDml("update test_pk_vector set c1 = [1, 2, 3, 4, 5] where c0 = 1");
+            assertEquals(TPartialUpdateMode.ROW_MODE, sinkOf(plan).getPartialUpdateMode());
+            assertEquals(List.of("c0", "c1"), sinkColumnsOf(plan));
+            plan = planDml("update test_pk_vector_default set c2 = 'b' where c0 = 1");
+            assertEquals(TPartialUpdateMode.ROW_MODE, sinkOf(plan).getPartialUpdateMode());
+            assertEquals(List.of("c0", "c2"), sinkColumnsOf(plan));
         } finally {
             connectContext.getSessionVariable().setPartialUpdateMode(originalMode);
         }
@@ -1221,6 +1233,12 @@ public class VectorIndexTest extends PlanTestBase {
 
     private static OlapTableSink sinkOf(ExecPlan plan) {
         return (OlapTableSink) plan.getFragments().get(0).getSink();
+    }
+
+    private static List<String> sinkColumnsOf(ExecPlan plan) {
+        return sinkOf(plan).getTupleDescriptor().getSlots().stream()
+                .map(slot -> slot.getColumn().getName())
+                .collect(Collectors.toList());
     }
 
     private static long beginTransaction(Database db, OlapTable table, TransactionState.LoadJobSourceType sourceType)

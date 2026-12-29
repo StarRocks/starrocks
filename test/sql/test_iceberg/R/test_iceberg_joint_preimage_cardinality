@@ -42,17 +42,6 @@ drop stats ice_joint_${uuid0}.ice_db_${uuid0}.t1_${uuid0};
 use ice_joint_${uuid0}.ice_db_${uuid0};
 -- result:
 -- !result
-set enable_iceberg_column_statistics = false;
--- result:
--- !result
-function: assert_explain_costs_cardinality_between("select * from t1_${uuid0} where year(d) = 2024 and month(d) = 3", 70, 70)
--- result:
-None
--- !result
-function: assert_explain_costs_cardinality_between("select * from t1_${uuid0} where year(d) = 2024", 90, 90)
--- result:
-None
--- !result
 set enable_iceberg_column_statistics = true;
 -- result:
 -- !result

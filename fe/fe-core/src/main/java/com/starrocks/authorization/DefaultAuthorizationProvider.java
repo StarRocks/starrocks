@@ -64,6 +64,7 @@ public class DefaultAuthorizationProvider implements AuthorizationProvider {
                 PrivilegeType.CREATE_RESOURCE_GROUP,
                 PrivilegeType.CREATE_GLOBAL_FUNCTION,
                 PrivilegeType.CREATE_STORAGE_VOLUME,
+                PrivilegeType.CREATE_AI_PROVIDER,
                 PrivilegeType.CREATE_WAREHOUSE,
                 PrivilegeType.SECURITY));
 
@@ -122,7 +123,10 @@ public class DefaultAuthorizationProvider implements AuthorizationProvider {
                 PrivilegeType.DROP));
 
         typeToActionList.put(ObjectType.AI_FUNCTION, Lists.newArrayList(PrivilegeType.USAGE));
-        typeToActionList.put(ObjectType.AI_PROVIDER, Lists.newArrayList(PrivilegeType.USAGE));
+        typeToActionList.put(ObjectType.AI_PROVIDER, Lists.newArrayList(
+                PrivilegeType.USAGE,
+                PrivilegeType.ALTER,
+                PrivilegeType.DROP));
     }
 
     public static final String UNEXPECTED_TYPE = "unexpected type ";

@@ -27,7 +27,7 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.ResourceGroupClassifier;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
-import com.starrocks.catalog.system.SystemTable;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DuplicatedRequestException;
@@ -362,7 +362,7 @@ public class StatementPlanner {
                     if (Config.enable_experimental_external_table_preparse
                             && locker != null && (!locker.isEmpty() || locker.mayReachExternalTablePolicy())) {
                         new QueryAnalyzer(session).analyzeExternalTablesOnly(statement);
-                    } else if (statement instanceof DeleteStmt) {
+                    } else if (statement instanceof UpdateStmt || statement instanceof DeleteStmt) {
                         new QueryAnalyzer(session).preResolvePaimonWriteTarget(statement);
                     }
                 }
@@ -691,7 +691,7 @@ public class StatementPlanner {
         }
 
         boolean isShortCircuit = !session.getSessionVariable().isGroupedRangeScan()
-                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session);
+                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session, resultSinkType);
         OptExpression optimizedPlan;
         try (Timer ignored = Tracers.watchScope("Optimizer")) {
             // 2. Optimize logical plan and build physical plan
@@ -782,7 +782,7 @@ public class StatementPlanner {
 
                 boolean isShortCircuit =
                         !session.getSessionVariable().isGroupedRangeScan()
-                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session);
+                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session, resultSinkType);
                 OptExpression optimizedPlan;
                 try (Timer ignored = Tracers.watchScope("Optimizer")) {
                     OptimizerContext optimizerContext = OptimizerFactory.initContext(session, columnRefFactory);
@@ -1065,8 +1065,7 @@ public class StatementPlanner {
                     tbl.getSourceTableHost(),
                     tbl.getSourceTablePort(),
                     authenticateParams);
-        } else if (targetTable instanceof SystemTable || targetTable.isIcebergTable() || targetTable.isHiveTable()
-                || targetTable.isPaimonTable() || targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable()) {
+        } else if (targetTable.getWriteTraits().contains(TableWriteTrait.NO_LOAD_TRANSACTION)) {
             // These targets do not use StarRocks local transactions; their analyzers validate write support.
         } else {
             long dbId = db.getId();

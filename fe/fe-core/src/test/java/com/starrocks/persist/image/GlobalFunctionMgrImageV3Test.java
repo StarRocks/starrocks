@@ -81,7 +81,9 @@ public class GlobalFunctionMgrImageV3Test {
         SqlFunction sql = new SqlFunction(name("sql_fn"), new Type[] {IntegerType.INT}, IntegerType.BIGINT,
                 new String[] {"x"}, "x + 1");
         sql.setFunctionId(-14);
-        return List.of(scalar("scalar", IntegerType.INT, -11), aggregate, table, sql);
+        ScalarFunction strict = scalar("strict_scalar", IntegerType.INT, -15);
+        strict.setStrict(true);
+        return List.of(scalar("scalar", IntegerType.INT, -11), aggregate, table, sql, strict);
     }
 
     private GlobalFunctionMgr v2(GlobalFunctionMgr source) throws Exception {
@@ -122,6 +124,7 @@ public class GlobalFunctionMgrImageV3Test {
                 assertEquals(original.getClass(), function.getClass());
                 assertEquals(original.getFunctionId(), function.getFunctionId());
                 assertEquals(original.getReturnType(), function.getReturnType());
+                assertEquals(original.isStrict(), function.isStrict());
                 assertTrue(function.getFunctionName().isGlobalFunction());
             }
         }

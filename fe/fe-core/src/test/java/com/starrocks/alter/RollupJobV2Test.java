@@ -42,6 +42,7 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.GlobalStateMgrTestUtil;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.MaterializedIndex;
+import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.OlapTable.OlapTableState;
 import com.starrocks.catalog.Partition;
@@ -53,22 +54,31 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.ThreadUtil;
 import com.starrocks.persist.CreateTableInfo;
 import com.starrocks.persist.OperationType;
+import com.starrocks.persist.OriginStatementInfo;
+import com.starrocks.persist.RecoverInfo;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
 import com.starrocks.sql.analyzer.DDLTestBase;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AddRollupClause;
 import com.starrocks.sql.ast.AlterClause;
 import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.sql.ast.CreateSyncMVStmt;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
+import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.sql.optimizer.function.MetaFunctions;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.task.AgentTask;
 import com.starrocks.task.AgentTaskQueue;
+import com.starrocks.task.AlterReplicaTask;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Invocation;
@@ -90,6 +100,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -98,6 +110,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -496,6 +509,215 @@ public class RollupJobV2Test extends DDLTestBase {
                         + ", at exposure=" + invalidationAtExposure + ")");
     }
 
+    @Test
+    public void testWaitingTxnFromImageKeepsWhere() throws Exception {
+        OlapTable table = createTable("t_waiting_where");
+        RollupJobV2 job = createSyncMv(table, "mv_waiting_where",
+                "SELECT k1, v1 + 1 AS x FROM t_waiting_where WHERE v2 > 0");
+        job.runPendingJob();
+        assertEquals(AlterJobV2.JobState.WAITING_TXN, job.getJobState());
+        String image = GsonUtils.GSON.toJson(job.copyForPersist());
+        OlapTable reloaded = reloadTable(table);
+
+        for (int i = 0; i < 2; i++) {
+            RollupJobV2 resumed = (RollupJobV2) GsonUtils.GSON.fromJson(image, AlterJobV2.class);
+            resumed.runWaitingTxnJob();
+            assertEquals(AlterJobV2.JobState.RUNNING, resumed.getJobState());
+            AlterReplicaTask.RollupJobV2Params params = rollupParams(resumed);
+            assertNotNull(params.getWhereExpr());
+            assertNotNull(params.getDefineExprs().get("mv_x"));
+        }
+        // Each job analyzes copies: the registered definition stays unbound to any job's slots.
+        MaterializedIndexMeta registered = reloaded.getIndexMetaByMetaId(reloaded.getIndexMetaIdByName("mv_waiting_where"));
+        assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, registered.getSyncMvStatus().state());
+        List<SlotRef> slots = new ArrayList<>();
+        registered.getSchema().stream().filter(column -> column.getDefineExpr() != null)
+                .forEach(column -> column.getDefineExpr().collect(SlotRef.class, slots));
+        registered.getWhereClause().collect(SlotRef.class, slots);
+        assertEquals(2, slots.size());
+        assertTrue(slots.stream().allMatch(slot -> slot.getDesc() == null), slots.toString());
+    }
+
+    @Test
+    public void testWaitingTxnFromImageUnresolvableCancels() throws Exception {
+        OlapTable table = createTable("t_waiting_unresolvable");
+        RollupJobV2 job = createSyncMv(table, "mv_waiting_unresolvable",
+                "SELECT k1, v1 + 1 AS x FROM t_waiting_unresolvable WHERE v2 > 0");
+        job.runPendingJob();
+        MaterializedIndexMeta meta = table.getIndexMetaByMetaId(table.getIndexMetaIdByName("mv_waiting_unresolvable"));
+        meta.setSyncMvRecord(null);
+        meta.setViewDefineSql(null);
+        meta.setDefineStmt(new OriginStatementInfo("CREATE MATERIALIZED VIEW mv_waiting_unresolvable AS "
+                + "SELECT k1, missing + 1 AS x FROM t_waiting_unresolvable WHERE v2 > 0", 0));
+        String image = GsonUtils.GSON.toJson(job.copyForPersist());
+        OlapTable reloaded = reloadTable(table);
+        assertEquals(MaterializedIndexMeta.SyncMvState.UNRESOLVABLE, reloaded.getIndexMetaByMetaId(
+                reloaded.getIndexMetaIdByName("mv_waiting_unresolvable")).getSyncMvStatus().state());
+
+        RollupJobV2 resumed = (RollupJobV2) GsonUtils.GSON.fromJson(image, AlterJobV2.class);
+        AlterCancelException failure = assertThrows(AlterCancelException.class, resumed::runWaitingTxnJob);
+        assertTrue(failure.getMessage().contains("mv_waiting_unresolvable"), failure.getMessage());
+        assertEquals(0, resumed.rollupBatchTask.getTaskNum());
+        assertEquals(AlterJobV2.JobState.WAITING_TXN, resumed.getJobState());
+    }
+
+    @Test
+    public void testPendingFromImageRegistersResolvedMeta() throws Exception {
+        OlapTable table = createTable("t_pending_image");
+        RollupJobV2 job = createSyncMv(table, "mv_pending_image",
+                "SELECT k1, v1 + 1 AS x FROM t_pending_image WHERE v2 > 0");
+        assertEquals(AlterJobV2.JobState.PENDING, job.getJobState());
+        String image = GsonUtils.GSON.toJson(job.copyForPersist());
+        OlapTable reloaded = reloadTable(table);
+
+        RollupJobV2 resumed = (RollupJobV2) GsonUtils.GSON.fromJson(image, AlterJobV2.class);
+        resumed.runPendingJob();
+
+        assertEquals(AlterJobV2.JobState.WAITING_TXN, resumed.getJobState());
+        MaterializedIndexMeta registered = reloaded.getIndexMetaByMetaId(reloaded.getIndexMetaIdByName("mv_pending_image"));
+        assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, registered.getSyncMvStatus().state());
+        assertNotNull(registered.getWhereClause());
+        assertTrue(registered.getSchema().stream().anyMatch(column -> column.getDefineExpr() != null));
+    }
+
+    @Test
+    public void testStructBackfill() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_struct_backfill (k1 INT, st STRUCT<a INT, b INT>, v1 INT) "
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        OlapTable table = (OlapTable) starRocksAssert.getTable(GlobalStateMgrTestUtil.testDb1, "t_struct_backfill");
+        RollupJobV2 job = createSyncMv(table, "mv_struct_backfill",
+                "SELECT k1, st.a + 1 AS x FROM t_struct_backfill WHERE st.a > 0");
+        job.runPendingJob();
+        job.runWaitingTxnJob();
+        AlterReplicaTask.RollupJobV2Params params = rollupParams(job);
+        assertEquals(List.of("st"), slotColumnNames(params.getDefineExprs().get("mv_x")));
+        assertEquals(List.of("st"), slotColumnNames(params.getWhereExpr()));
+
+        starRocksAssert.withTable("CREATE TABLE t_dotted_backfill (k1 INT, `st.a` INT, v1 INT) "
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        OlapTable dotted = (OlapTable) starRocksAssert.getTable(GlobalStateMgrTestUtil.testDb1, "t_dotted_backfill");
+        RollupJobV2 dottedJob = createSyncMv(dotted, "mv_dotted_backfill",
+                "SELECT k1, `st.a` + 1 AS x FROM t_dotted_backfill WHERE `st.a` > 0");
+        dottedJob.runPendingJob();
+        dottedJob.runWaitingTxnJob();
+        AlterReplicaTask.RollupJobV2Params dottedParams = rollupParams(dottedJob);
+        assertEquals(List.of("st.a"), slotColumnNames(dottedParams.getDefineExprs().get("mv_x")));
+        assertEquals(List.of("st.a"), slotColumnNames(dottedParams.getWhereExpr()));
+    }
+
+    @Test
+    public void testBackfillIgnoresSessionVariables() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_backfill_session (k1 INT, d DECIMAL(18,4)) DUPLICATE KEY(k1) "
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        OlapTable table = (OlapTable) starRocksAssert.getTable(GlobalStateMgrTestUtil.testDb1, "t_backfill_session");
+        RollupJobV2 job = createSyncMv(table, "mv_backfill_session",
+                "SELECT k1, d * d * d * d AS x FROM t_backfill_session WHERE d * d * d * d > 1");
+        job.runPendingJob();
+        SessionVariable variables = ctx.getSessionVariable();
+        boolean decimalOverflowToDouble = variables.isDecimalOverflowToDouble();
+        try (var guard = ctx.bindScope()) {
+            variables.setDecimalOverflowToDouble(true);
+            job.runWaitingTxnJob();
+        } finally {
+            variables.setDecimalOverflowToDouble(decimalOverflowToDouble);
+        }
+        AlterReplicaTask.RollupJobV2Params params = rollupParams(job);
+        Expr x = params.getDefineExprs().get("mv_x");
+        assertFalse(containsDouble(x), ExprToSql.toSql(x));
+        assertFalse(containsDouble(params.getWhereExpr()), ExprToSql.toSql(params.getWhereExpr()));
+    }
+
+    @Test
+    public void testBackfillResolvesFunctionsInMvDatabase() throws Exception {
+        boolean udfEnabled = Config.enable_udf;
+        Config.enable_udf = true;
+        try {
+            starRocksAssert.ddl("CREATE FUNCTION f_backfill_db(x INT) RETURNS x + 1");
+            OlapTable table = createTable("t_backfill_db");
+            RollupJobV2 job = createSyncMv(table, "mv_backfill_db",
+                    "SELECT k1, f_backfill_db(v1) AS fv FROM t_backfill_db");
+            job.runPendingJob();
+            // The alter daemon has no current database.
+            try (var guard = ConnectContext.buildInner().bindScope()) {
+                job.runWaitingTxnJob();
+            }
+            assertEquals(AlterJobV2.JobState.RUNNING, job.getJobState());
+            assertNotNull(rollupParams(job).getDefineExprs().get("mv_fv"));
+        } finally {
+            Config.enable_udf = udfEnabled;
+        }
+    }
+
+    @Test
+    public void testReplacedUdfBodyCheckedUnderRoot() throws Exception {
+        boolean udfEnabled = Config.enable_udf;
+        Config.enable_udf = true;
+        AtomicInteger metaFunctionCalls = new AtomicInteger();
+        new MockUp<MetaFunctions>() {
+            @Mock
+            public ConstantOperator inspectTablePartitionInfo(Invocation invocation, ConstantOperator input) {
+                metaFunctionCalls.incrementAndGet();
+                return invocation.proceed(input);
+            }
+        };
+        try {
+            starRocksAssert.ddl("CREATE FUNCTION f_replaced(x INT) RETURNS x + 1");
+            OlapTable table = createTable("t_replaced_udf");
+            RollupJobV2 job = createSyncMv(table, "mv_replaced_udf",
+                    "SELECT k1, f_replaced(v1) AS fv FROM t_replaced_udf");
+            job.runPendingJob();
+            long metaId = table.getIndexMetaIdByName("mv_replaced_udf");
+            MaterializedIndexMeta registered = table.getIndexMetaByMetaId(metaId);
+            assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, registered.getSyncMvStatus().state());
+
+            starRocksAssert.ddl("CREATE OR REPLACE FUNCTION f_replaced(x INT) RETURNS "
+                    + "x + length(inspect_table_partition_info('" + GlobalStateMgrTestUtil.testDb1 + ".t_replaced_udf'))");
+            assertEquals(MaterializedIndexMeta.SyncMvState.UNRESOLVABLE,
+                    table.resolveSyncMvDefinition(metaId).getSyncMvStatus().state());
+            // The backfill analyzes as ROOT: the replaced body is rejected before anything is folded.
+            assertThrows(SemanticException.class, () -> RollupJobV2.analyzeRegisteredRollupIndex(table, registered,
+                    GlobalStateMgrTestUtil.testDb1));
+            assertEquals(0, metaFunctionCalls.get());
+        } finally {
+            Config.enable_udf = udfEnabled;
+        }
+    }
+
+    private static boolean containsDouble(Expr expr) {
+        return expr.getType().isDouble() || expr.getChildren().stream().anyMatch(RollupJobV2Test::containsDouble);
+    }
+
+    private static RollupJobV2 createSyncMv(OlapTable table, String mvName, String query) throws Exception {
+        CreateSyncMVStmt stmt = (CreateSyncMVStmt) UtFrameUtils.parseStmtWithNewParser(
+                "CREATE MATERIALIZED VIEW " + mvName + " AS " + query, starRocksAssert.getCtx());
+        MaterializedViewHandler handler = new MaterializedViewHandler();
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDb1);
+        handler.processCreateMaterializedView(stmt, db, table);
+        return (RollupJobV2) handler.getAlterJobsV2().values().iterator().next();
+    }
+
+    // The table as an image holds it, registered in place of the original and reloaded.
+    private static OlapTable reloadTable(OlapTable table) {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDb1);
+        OlapTable reloaded = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+        db.dropTable(table.getId());
+        assertTrue(db.registerTableUnlocked(reloaded));
+        reloaded.onReload();
+        return reloaded;
+    }
+
+    private static AlterReplicaTask.RollupJobV2Params rollupParams(RollupJobV2 job) {
+        List<AgentTask> tasks = job.rollupBatchTask.getAllTasks();
+        assertFalse(tasks.isEmpty());
+        return Deencapsulation.getField(tasks.get(0), "rollupJobV2Params");
+    }
+
+    private static List<String> slotColumnNames(Expr expr) {
+        List<SlotRef> slots = new ArrayList<>();
+        expr.collect(SlotRef.class, slots);
+        return slots.stream().map(SlotRef::getColumnName).distinct().collect(Collectors.toList());
+    }
+
     @ParameterizedTest
     @CsvSource(value = {
             "add; id, id + 1 v;",
@@ -547,10 +769,13 @@ public class RollupJobV2Test extends DDLTestBase {
             }
             GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(job), AlterJobV2.class);
             assertSyncMvInsertPlans(ctx, tableName);
-            table.getIndexMetaIdToMeta().values().forEach(table::analyzeRollupIndexMeta);
+            table.resolveSyncMvDefinitions();
             assertSyncMvInsertPlans(ctx, tableName);
             if (name.equals("predicate")) {
-                assertSame(predicate, table.getIndexMetaByMetaId(table.getIndexMetaIdByName("mv_" + name)).getWhereClause());
+                Expr analyzed = table.getIndexMetaByMetaId(table.getIndexMetaIdByName("mv_" + name)).getWhereClause();
+                // Resolution derives the predicate again from the statement under the sql_mode CREATE recorded.
+                assertTrue(ExprToSql.toSql(analyzed).contains("concat("), ExprToSql.toSql(analyzed));
+                assertEquals(predicateSql, ExprToSql.toSql(analyzed));
                 assertTrue(UtFrameUtils.getPlanThriftString(ctx, "SELECT 'a'||'x'='ax'").contains("TBoolLiteral(value:true)"));
                 assertTrue(UtFrameUtils.getPlanThriftString(ctx, "SELECT 'b'||'x'='ax'").contains("TBoolLiteral(value:false)"));
                 assertTrue(UtFrameUtils.getFragmentPlan(ctx, query).contains("rollup: mv_predicate"));
@@ -566,7 +791,8 @@ public class RollupJobV2Test extends DDLTestBase {
                 GlobalStateMgr.getCurrentState().getEditLog().logRestoreJob(restoreJob, wal -> { });
                 restoreEntry = (RestoreJob) UtFrameUtils.PseudoJournalReplayer
                         .replayNextJournal(OperationType.OP_RESTORE_JOB_V2);
-                assertNotNull(syncMvExpression(Deencapsulation.<List<OlapTable>>getField(restoreEntry, "restoredTbls").get(0)));
+                // Read from the journal, the definition is resolved only once the table is registered again.
+                assertNotResolved(Deencapsulation.<List<OlapTable>>getField(restoreEntry, "restoredTbls").get(0));
             }
             CatalogRecycleBin recoveredBin = null;
             if (name.startsWith("recover")) {
@@ -582,7 +808,7 @@ public class RollupJobV2Test extends DDLTestBase {
                 SRMetaBlockReader reader = new SRMetaBlockReaderV2(image.getJsonReader());
                 recoveredBin.load(reader);
                 reader.close();
-                assertNotNull(syncMvExpression((OlapTable) recoveredBin.getTable(db.getId(), table.getId())));
+                assertNotResolved((OlapTable) recoveredBin.getTable(db.getId(), table.getId()));
             }
             leader.replayCreateDb(new Database(leader.getDb(dbName).getId(), dbName));
             MaterializedViewHandler followerHandler = new MaterializedViewHandler();
@@ -594,11 +820,18 @@ public class RollupJobV2Test extends DDLTestBase {
                         restoreEntry.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
                         if (name.equals("restore_live")) {
                             Deencapsulation.invoke(restoreEntry, "addRestorePartitionsAndTables", db);
+                            Deencapsulation.invoke(restoreEntry, "resolveRestoredSyncMvDefinitions", db);
                         } else {
                             restoreEntry.replayRun();
                         }
                     } else if (name.startsWith("recover_db")) {
-                        leader.replayCreateDb(recoveredBin.replayRecoverDatabase(db.getId()));
+                        CatalogRecycleBin leaderBin = Deencapsulation.getField(leader, "recycleBin");
+                        Deencapsulation.setField(leader, "recycleBin", recoveredBin);
+                        try {
+                            leader.replayRecoverDatabase(new RecoverInfo(db.getId(), -1, -1));
+                        } finally {
+                            Deencapsulation.setField(leader, "recycleBin", leaderBin);
+                        }
                     } else if (name.endsWith("live")) {
                         recoveredBin.recoverTable(db, tableName);
                     } else {
@@ -634,6 +867,11 @@ public class RollupJobV2Test extends DDLTestBase {
         } finally {
             ctx.getSessionVariable().setSqlMode(sqlMode);
         }
+    }
+
+    private static void assertNotResolved(OlapTable table) {
+        assertTrue(table.getIndexMetaIdToMeta().values().stream().allMatch(meta -> meta.getSyncMvStatus() == null
+                && meta.getSchema().stream().allMatch(column -> column.getDefineExpr() == null)));
     }
 
     private static Expr syncMvExpression(OlapTable table) {

@@ -14,6 +14,7 @@
 
 package com.starrocks.catalog;
 
+import com.google.common.primitives.Bytes;
 import com.google.gson.JsonDeserializationContext;
 import com.google.gson.JsonDeserializer;
 import com.google.gson.JsonElement;
@@ -38,6 +39,8 @@ import java.util.Base64;
  */
 @JsonAdapter(StringVariant.GsonAdapter.class)
 public class StringVariant extends Variant {
+
+    private static final byte[] REPLACEMENT_CHARACTER = {(byte) 0xEF, (byte) 0xBF, (byte) 0xBD};
 
     private final byte[] bytes;
 
@@ -85,6 +88,12 @@ public class StringVariant extends Variant {
     @Override
     public long getLongValue() {
         return IntVariant.parseLong(getStringValue());
+    }
+
+    // Whether the value holds U+FFFD (EF BF BD). Releases that read tablet range bounds as UTF-8 text wrote it in place
+    // of bytes that were not valid UTF-8.
+    public boolean containsReplacementCharacter() {
+        return Bytes.indexOf(bytes, REPLACEMENT_CHARACTER) >= 0;
     }
 
     @Override

@@ -33,7 +33,7 @@ namespace starrocks {
  */
 template <LogicalType LT, bool IsOutputHLL, typename T = RunTimeCppType<LT>>
 class HllNdvAggregateFunction final
-        : public AggregateFunctionBatchHelper<HyperLogLog, HllNdvAggregateFunction<LT, IsOutputHLL, T>> {
+        : public UnaryAggregateFunctionBatchHelper<LT, HyperLogLog, HllNdvAggregateFunction<LT, IsOutputHLL, T>> {
 public:
     // ndv/approx_count_distinct (cardinality output) return 0, never NULL, even over a nullable input or an
     // empty window frame. The IsOutputHLL variant (hll_raw) is NOT in alwaysReturnNonNullableFunctions, so
@@ -53,9 +53,7 @@ public:
         ctx->add_mem_usage(this->data(state).mem_usage() - prev_memory);
     }
 
-    void update(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
-                size_t row_num) const override {
-        const auto v = GetContainer<LT>::get_data(columns[0], row_num);
+    void update_value(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state, const auto& v) const {
         uint64_t value = HashUtil::murmur_hash64A<T>(v, HashUtil::MURMUR_SEED);
 
         if (value != 0) {

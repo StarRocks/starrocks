@@ -23,6 +23,7 @@ using ::testing::Return;
 using ::testing::AtLeast;
 using ::testing::DoAll;
 using ::testing::SetArgPointee;
+using ::testing::InSequence;
 using ::testing::Invoke;
 
 namespace starrocks {
@@ -97,6 +98,41 @@ TEST_F(MultiOlapTableSinkTest, EverySinkUpdatesImmutablePartitionsInline) {
     EXPECT_TRUE(multi_sink->get_olap_table_sink(0)->_update_immutable_partitions_inline);
     EXPECT_TRUE(multi_sink->get_olap_table_sink(1)->_update_immutable_partitions_inline);
     EXPECT_TRUE(multi_sink->get_olap_table_sink(2)->_update_immutable_partitions_inline);
+}
+
+// The sinks after the first send the rows of the first sink, which validates them once.
+TEST_F(MultiOlapTableSinkTest, LaterSinksTakeTheRowsOfTheFirst) {
+    addMockSinks(3);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_CALL(*(static_cast<MockOlapTableSink*>(multi_sink->get_olap_table_sink(i).get())), prepare(_))
+                .WillOnce(Return(Status::OK()));
+    }
+
+    ASSERT_TRUE(multi_sink->prepare(&state).ok());
+    const OlapTableSink* first = multi_sink->get_olap_table_sink(0).get();
+    EXPECT_EQ(nullptr, multi_sink->get_olap_table_sink(0)->_first_sink);
+    EXPECT_EQ(first, multi_sink->get_olap_table_sink(1)->_first_sink);
+    EXPECT_EQ(first, multi_sink->get_olap_table_sink(2)->_first_sink);
+    EXPECT_TRUE(multi_sink->get_olap_table_sink(0)->_keeps_routed_char_columns);
+    EXPECT_FALSE(multi_sink->get_olap_table_sink(1)->_keeps_routed_char_columns);
+    EXPECT_FALSE(multi_sink->get_olap_table_sink(2)->_keeps_routed_char_columns);
+}
+
+// A later sink reads what the first sink did with the chunk, so it sees a chunk only once the first sink took it: an
+// EAgain from the first sink returns before the later sinks, and the resend reaches them once.
+TEST_F(MultiOlapTableSinkTest, LaterSinksSeeAChunkOnlyAfterTheFirstTookIt) {
+    addMockSinks(2);
+    auto* first = static_cast<MockOlapTableSink*>(multi_sink->get_olap_table_sink(0).get());
+    auto* second = static_cast<MockOlapTableSink*>(multi_sink->get_olap_table_sink(1).get());
+    Chunk chunk;
+    {
+        InSequence order;
+        EXPECT_CALL(*first, send_chunk_nonblocking(_, &chunk)).WillOnce(Return(Status::EAgain("")));
+        EXPECT_CALL(*first, send_chunk_nonblocking(_, &chunk)).WillOnce(Return(Status::OK()));
+        EXPECT_CALL(*second, send_chunk_nonblocking(_, &chunk)).WillOnce(Return(Status::OK()));
+    }
+    EXPECT_TRUE(multi_sink->send_chunk_nonblocking(&state, &chunk).is_eagain());
+    EXPECT_TRUE(multi_sink->send_chunk_nonblocking(&state, &chunk).ok());
 }
 
 TEST_F(MultiOlapTableSinkTest, OpenSuccess) {

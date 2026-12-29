@@ -35,7 +35,7 @@ tasks.jar {
     }
 }
 
-tasks.register<Copy>("copyDependencies") {
+tasks.register<Sync>("copyDependencies") {
     from(configurations.runtimeClasspath)
     into("${layout.buildDirectory.get()}/lib")
 }

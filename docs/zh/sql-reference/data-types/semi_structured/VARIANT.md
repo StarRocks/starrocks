@@ -169,6 +169,23 @@ $.users[0].name        -- Nested array access
 $.config["key"]        -- Map-style access
 ```
 
+## 分片 VARIANT
+
+自 v4.2 起，StarRocks 支持从 Parquet 格式的 Iceberg 表中读取分片（Shredded）VARIANT 列。在分片列中，值的部分字段以独立的强类型 Parquet 列（`typed_value`）存储，与二进制 `value` 列并存。更多信息，请参见 [Parquet Variant Shredding 规范](https://github.com/apache/parquet-format/blob/master/VariantShredding.md)。
+
+- **子列裁剪**：当查询仅通过使用常量路径的 VARIANT 函数（例如 `get_variant_int(v, '$.a.b')`）读取 VARIANT 列时，StarRocks 仅读取存储这些路径的 Parquet 列。该功能由会话变量 `cbo_prune_subfield` 控制（默认值：`true`）。
+- **谓词下推**：当会话变量 [`cbo_variant_path_rewrite`](../../System_variable.md#cbo_variant_path_rewrite) 设置为 `true`（默认值：`false`）时，优化器会将使用常量路径（仅由对象字段名组成）的类型化取值函数（`get_variant_bool`、`get_variant_int`、`get_variant_double`、`get_variant_string`、`get_variant_date`、`get_variant_datetime` 和 `get_variant_time`）改写为对子列的直接读取。这些子列上的谓词可以利用分片 Parquet 列的统计信息跳过 Row Group 和 Page。
+
+示例：
+
+```SQL
+SET cbo_variant_path_rewrite = true;
+
+SELECT id
+FROM iceberg_catalog.db.table_with_variants
+WHERE get_variant_int(variant_col, '$.user.age') >= 18;
+```
+
 ## 数据类型转换
 
 从具有 variant 编码的 Parquet 文件读取数据时，支持以下类型转换：
@@ -188,9 +205,10 @@ $.config["key"]        -- Map-style access
 
 ## 限制与注意事项
 
-- VARIANT 支持从 Parquet 格式的 Iceberg 表中读取具有 variant 编码的数据，以及使用 StarRocks 文件写入器写入 Parquet 文件（非分片 variant 编码）。
+- VARIANT 支持从 Parquet 格式的 Iceberg 表中读取具有 variant 编码的数据，以及使用 StarRocks 文件写入器写入 Parquet 文件。
 - VARIANT 也支持从 Paimon 表中读取数据（Paimon 要求 variant 列必须以 Parquet 格式存储），但仅支持由 Native Reader 读取的 split（Append-Only 表以及 Primary Key 表中已完成 Compaction 的数据）。从尚未 Compaction 的 Primary Key 数据中读取 VARIANT 需要使用 JNI Reader，目前尚不支持，此类查询会在 Plan 阶段报错并被拒绝执行。
 - VARIANT 值的大小限制为 16 MB。
-- 目前读写均仅支持非分片 variant 值。
+- StarRocks 支持读取分片和非分片的 VARIANT 值，但写入时始终使用非分片格式（仅包含 `metadata` 和 `value` 字段）。
+- 不支持读取 `typed_value` 为无符号整数类型，或为既非 DECIMAL 也非 UUID 的 FIXED_LEN_BYTE_ARRAY 类型的分片字段，读取时会报错。
 - VARIANT 可通过从 JSON 值或支持的 SQL 类型（包括 ARRAY、MAP 和 STRUCT）进行类型转换来创建。
 - 嵌套结构的最大深度取决于底层 Parquet 文件结构。

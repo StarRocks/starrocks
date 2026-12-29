@@ -120,7 +120,7 @@ public class IcebergPartitionValuesSpecTest {
     @Test
     public void testOldFileDecodesWithItsOwnSpec() {
         Map<String, String> values =
-                IcebergMetadata.icebergPartitionValues(oldFileTask(), table(SPEC_1, SCHEMA), false);
+                IcebergMetadata.icebergPartitionValues(oldFileTask(), table(SPEC_1, SCHEMA));
 
         Assertions.assertEquals(D2_VALUE, values.get("d2"),
                 "d2 must decode to its own value; reading d1's value here is what prunes the file away");
@@ -135,11 +135,38 @@ public class IcebergPartitionValuesSpecTest {
     @Test
     public void testDroppedSourceColumnEmitsNoNullKey() {
         Map<String, String> values = IcebergMetadata.icebergPartitionValues(
-                oldFileTask(), table(SPEC_1_AFTER_COLUMN_DROP, SCHEMA_WITHOUT_D1), false);
+                oldFileTask(), table(SPEC_1_AFTER_COLUMN_DROP, SCHEMA_WITHOUT_D1));
 
         Assertions.assertFalse(values.containsKey(null),
                 "a null key NPEs in partitionMayMatch when it lower-cases every key");
         Assertions.assertEquals(D2_VALUE, values.get("d2"),
                 "the surviving partition column must still decode to its own value");
+    }
+
+    /**
+     * Residual pruning on a table whose spec evolved through a transform. A file written under
+     * [truncate(d1, 4), identity(d2)] is decoded with that spec: d2 keeps its value, and d1, which is not an
+     * identity field there, is left out so pruning keeps the file rather than comparing a truncated value.
+     */
+    @Test
+    public void testTransformEvolvedTableKeepsIdentityValues() {
+        PartitionSpec truncatedSpec =
+                PartitionSpec.builderFor(SCHEMA).withSpecId(0).truncate("d1", 4).identity("d2").build();
+        PartitionSpec currentSpec =
+                PartitionSpec.builderFor(SCHEMA).withSpecId(1).identity("d1").identity("d2").build();
+        PartitionData partition = new PartitionData(truncatedSpec.partitionType());
+        partition.set(0, "2026");
+        partition.set(1, D2_VALUE);
+        DataFile dataFile = Mockito.mock(DataFile.class);
+        Mockito.when(dataFile.partition()).thenReturn(partition);
+        FileScanTask task = Mockito.mock(FileScanTask.class);
+        Mockito.when(task.spec()).thenReturn(truncatedSpec);
+        Mockito.when(task.file()).thenReturn(dataFile);
+
+        Map<String, String> values = IcebergMetadata.icebergPartitionValues(task, table(currentSpec, SCHEMA));
+
+        Assertions.assertEquals(D2_VALUE, values.get("d2"));
+        Assertions.assertFalse(values.containsKey("d1"),
+                "a truncated value must not be bound to d1, or the residual would compare it as the full value");
     }
 }

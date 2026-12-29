@@ -1,0 +1,27 @@
+-- name: test_agg_signatures_without_be_impl
+CREATE TABLE t_agg_sig (k INT, v BIGINT, s VARCHAR(20), c CHAR(5), d DECIMAL(10, 2))
+DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+INSERT INTO t_agg_sig VALUES (1, 10, "a", "a", 1.5), (2, 20, "b", "b", 2.5), (3, 30, "c", "c", 3.5);
+SELECT percentile_disc_lc(s, 0.5) FROM t_agg_sig;
+SELECT percentile_disc_lc(c, 0.5) FROM t_agg_sig;
+SELECT k, fused_multi_distinct_count(v) FROM t_agg_sig GROUP BY k;
+SELECT fused_multi_distinct_count_sum_avg(v) FROM t_agg_sig;
+SELECT percentile_disc_lc(v, 0.5), percentile_disc_lc(d, 0.5), percentile_disc(s, 0.5), percentile_disc(d, 0.5) FROM t_agg_sig;
+SELECT k, count(DISTINCT v) OVER (ORDER BY k), sum(DISTINCT v) OVER (ORDER BY k), avg(DISTINCT v) OVER (ORDER BY k) FROM t_agg_sig ORDER BY k;
+
+-- name: test_percentile_disc_decimal256
+CREATE TABLE t_pd256 (k INT, g INT, d DECIMAL(50, 2), d76 DECIMAL(76, 0))
+DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 4
+PROPERTIES("replication_num" = "1");
+INSERT INTO t_pd256 VALUES
+    (1, 1, -123456789012345678901234567890123456789012345.67, -9999999999999999999999999999999999999999999999999999999999999999999999999999),
+    (2, 1, 1.50, 1),
+    (3, 1, 2.50, 2),
+    (4, 2, 123456789012345678901234567890123456789012345.67, 9999999999999999999999999999999999999999999999999999999999999999999999999999),
+    (5, 2, 2.50, 3),
+    (6, 2, NULL, NULL);
+SELECT percentile_disc(d, 0), percentile_disc(d, 0.5), percentile_disc(d, 1), percentile_disc_lc(d, 0.5), percentile_disc(d76, 0.5), percentile_disc_lc(d76, 1) FROM t_pd256;
+SELECT /*+ SET_VAR(new_planner_agg_stage=2) */ g, percentile_disc(d, 0.5), percentile_disc_lc(d, 0.5), percentile_disc(d76, 0) FROM t_pd256 GROUP BY g ORDER BY g;
+SELECT /*+ SET_VAR(new_planner_agg_stage=2) */ percentile_disc(d, 0.5), percentile_disc_lc(d76, 0.5) FROM t_pd256;
+SELECT percentile_disc(d, 0.5), percentile_disc_lc(d76, 0.5) FROM t_pd256 WHERE k > 100;

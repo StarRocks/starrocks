@@ -114,6 +114,13 @@ public class CompactionMgr implements MemoryTrackable {
         return compactionScheduler != null && compactionScheduler.getRunningCompactions().containsKey(partition);
     }
 
+    /** The transaction id of the compaction running on the partition, or null when there is none. */
+    @Nullable
+    public Long getRunningCompactionTxnId(PartitionIdentifier partition) {
+        CompactionJob job = compactionScheduler == null ? null : compactionScheduler.getRunningCompactions().get(partition);
+        return job == null ? null : job.getTxnId();
+    }
+
     // Total running tablet-level compaction tasks across all running jobs (one task == one tablet
     // still being compacted), the same unit bounded by Config.lake_compaction_max_tasks. This is
     // finer-grained than getRunningCompactionCount(), which counts jobs (one per partition).
@@ -232,13 +239,16 @@ public class CompactionMgr implements MemoryTrackable {
     }
 
     /**
-     * Drop a partition's compaction priority back to DEFAULT. Needed when a priority-carrying request is
-     * abandoned before it starts: the scheduler's own reset only covers partitions that reached
-     * runningCompactions, and ScoreSelector admits a non-DEFAULT priority regardless of its score.
+     * Drop a partition's compaction priority back to DEFAULT once the request that set it is over: a compaction
+     * started for it, or it was abandoned before that. ScoreSelector admits a non-DEFAULT priority regardless of
+     * its score, so one left behind would start another compaction. A different priority belongs to a request made
+     * since then and is kept.
      */
-    void resetPriority(PartitionIdentifier partition) {
+    void resetPriority(PartitionIdentifier partition, PartitionStatistics.CompactionPriority priority) {
         partitionStatisticsHashMap.computeIfPresent(partition, (k, v) -> {
-            v.resetPriority();
+            if (v.getPriority() == priority) {
+                v.resetPriority();
+            }
             return v;
         });
     }

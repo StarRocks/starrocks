@@ -870,6 +870,51 @@ This topic introduces the following types of FE configurations:
 - Description: Maximum size in bytes of the request header block the Arrow Flight SQL server accepts, counting all headers of one gRPC request together. The first request of an Arrow Flight SQL session carries the client's credential in a header, and a JWT that lists the user's groups grows with them: 200 group IDs, the most Microsoft Entra ID puts into a token, come to about 10 KB. The gRPC default of 8 KB would refuse such a request before authentication starts, so the default matches `http_max_header_size`. Raise it when clients send larger tokens. Changes require FE restart.
 - Introduced in: v4.2
 
+### `arrow_flight_ssl_enable`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: No
+- Description: Whether the Arrow Flight SQL server of the FE serves TLS (`grpc+tls://`). The FE also uses TLS when it forwards Arrow Flight SQL requests to other FEs. Requires `arrow_flight_ssl_cert_file` and `arrow_flight_ssl_key_file`: the FE does not start if they are missing or unreadable, if the key doesn't belong to the certificate, or if the certificate has expired or is not valid yet. The connection to the Arrow Flight server of a BE is not covered and stays plaintext. All FEs of a cluster must use the same setting. Changes require FE restart.
+- Introduced in: -
+
+### `arrow_flight_ssl_cert_file`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: PEM file with the certificate (chain) of the Arrow Flight SQL server. Other FEs, and clients when they fetch query results, connect to the FE by the host it advertises (usually its IP address), so the certificate has to be valid for it. Changes require FE restart.
+- Introduced in: -
+
+### `arrow_flight_ssl_key_file`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: PEM file with the private key of `arrow_flight_ssl_cert_file`, unencrypted, in PKCS#8 (`-----BEGIN PRIVATE KEY-----`) or PKCS#1 (`-----BEGIN RSA PRIVATE KEY-----`) format. Changes require FE restart.
+- Introduced in: -
+
+### `arrow_flight_ssl_ca_cert_file`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: PEM file with the CA certificates to trust. An FE uses them to verify the FEs it connects to, and the server uses them to verify client certificates when `arrow_flight_ssl_require_client_auth` is `true`. If empty, the default trust store of the JVM is used to verify other FEs. The FE does not start if the file holds no PEM certificate. Changes require FE restart.
+- Introduced in: -
+
+### `arrow_flight_ssl_require_client_auth`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: No
+- Description: Whether to require clients to present a certificate signed by one of the CAs in `arrow_flight_ssl_ca_cert_file` (mutual TLS). FEs present `arrow_flight_ssl_cert_file` as their own client certificate when they connect to other FEs, so it has to be valid for client authentication too. Changes require FE restart.
+- Introduced in: -
+
 ### `brpc_idle_wait_max_time`
 
 - Default: 10000
@@ -1048,6 +1093,39 @@ This topic introduces the following types of FE configurations:
 - Is mutable: Yes
 - Description: Whether a security-integration user may present a JWT as the password of a MySQL login (the `mysql_clear_password` plugin). When set to `true` and such a password has the shape of a JWT, StarRocks first offers it as a token to the JWT and OAuth 2.0 security integrations on `authentication_chain`, and only if none accepts it tries it as a password against the LDAP security integrations. This lets a MySQL client without the `authentication_openid_connect_client` plugin log in through a JWT security integration that shares `authentication_chain` with an LDAP one. When set to `false`, such a password goes straight to the LDAP security integrations. This item applies to the MySQL protocol only: HTTP and Arrow Flight carry a token as `Bearer`, and their `Basic` passwords are never read as tokens. A password that merely looks like a token costs one refused token verification before the password path; the login is counted in the authentication metrics by its final outcome only.
 - Introduced in: v4.2.1
+
+:::product oss enterprise anywhere
+### `initial_root_password_mode`
+
+- Default: empty
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: How the FE sets the password of the `root` user while `root` uses native authentication and has no password. The leader FE applies it before it accepts connections, and never replaces an existing password. Set the same value on all FEs. For the procedure, see [Set the initial password of root](../../user_privs/authentication/native_authentication.md#set-the-initial-password-of-root). Valid values:
+  - `empty`: The FE sets no password.
+  - `generate`: The FE generates a random password and writes it to the file `initial_root_password` in `meta_dir`.
+  - `hash`: The FE uses the password hash specified by `initial_root_password_hash_file` or `initial_root_password_hash`.
+- Introduced in: -
+
+### `initial_root_password_hash_file`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: The path of the file that holds the hash of the initial `root` password, in the format returned by the `password()` function. It takes effect only when `initial_root_password_mode` is `hash`. Set either this item or `initial_root_password_hash`, not both.
+- Introduced in: -
+
+### `initial_root_password_hash`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: The hash of the initial `root` password, in the format returned by the `password()` function. It takes effect only when `initial_root_password_mode` is `hash`. Set either this item or `initial_root_password_hash_file`, not both. `ADMIN SHOW FRONTEND CONFIG` masks the value.
+- Introduced in: -
+
+:::
 
 ### `http_web_page_display_hardware`
 
@@ -1322,6 +1400,18 @@ This topic introduces the following types of FE configurations:
 - Description: Comma separated list, with regex support to whitelist ssl cipher suites by IANA names. If both whitelist and blacklist are set, blacklist takes precedence.
 - Introduced in: v4.0
 
+:::product oss enterprise anywhere
+### `ssl_named_groups`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: Comma-separated list of the key exchange groups that the FE accepts on MySQL protocol connections and HTTPS connections, for example `secp384r1,secp521r1`. An empty value keeps the default groups. The list can contain the groups that the JVM of the FE enables, except the finite field (ffdhe) groups, and once the list is set, the FE refuses DHE key exchange. The FE does not start if the list contains any other group, or if the server certificate has an EC key on a curve that the list does not include. For details, see [Harden TLS on FE Nodes](../../user_privs/tls_hardening.md).
+- Introduced in: -
+
+:::
+
 ### `task_runs_concurrency`
 
 - Default: 4
@@ -1588,6 +1678,15 @@ This topic introduces the following types of FE configurations:
 - Is mutable: Yes
 - Description: The timeout duration to obtain the global lock.
 - Introduced in: -
+
+### `checkpoint_busy_wait_timeout_seconds`
+
+- Default: 3600
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: The maximum time that a checkpoint waits for an FE that is running the other kind of checkpoint. An FE has two kinds of checkpoints: one for the FE metadata (GlobalStateMgr) and one for StarMgr. Each checkpoint loads a full copy of the metadata into memory, so an FE does not run both kinds at the same time. If every FE that could run a checkpoint is running the other kind, the checkpoint waits, and the leader FE starts no new checkpoint of the other kind until an FE has taken the waiting one. After this period, the leader FE no longer keeps the two kinds apart, and an FE can run both at the same time. A value of `0` or less disables this behavior. Regardless of this item, a checkpoint stops waiting when the metadata log entries not yet included in an image have doubled since it started waiting, and have reached either twice `edit_log_roll_num` in number or twice `edit_log_roll_bytes` in size (if `edit_log_roll_bytes` is greater than 0).
+- Introduced in: v26.4
 
 ### `checkpoint_only_on_leader`
 

@@ -112,4 +112,19 @@ public class SimpleSelectorTest {
         statistics.setPriority(PartitionStatistics.CompactionPriority.MANUAL_COMPACT);
         Assertions.assertEquals(1, selector.select(List.of(statistics), new HashSet<>()).size());
     }
+
+    @Test
+    public void testUnshareRequestIgnoresVersionCount() {
+        PartitionStatistics statistics = new PartitionStatistics(new PartitionIdentifier(1, 2, 3));
+        PartitionVersion compactedVersion = new PartitionVersion(10, System.currentTimeMillis());
+        statistics.setCompactionVersion(compactedVersion);
+        statistics.setCurrentVersion(compactedVersion);
+        statistics.setCompactionScore(new Quantiles(1.0, 1.0, 1.0));
+
+        Assertions.assertTrue(selector.select(List.of(statistics), new HashSet<>()).isEmpty());
+        statistics.setPriority(PartitionStatistics.CompactionPriority.UNSHARE);
+        Assertions.assertEquals(1, selector.select(List.of(statistics), new HashSet<>()).size());
+        statistics.setNextCompactionTime(System.currentTimeMillis() + 60 * 1000);
+        Assertions.assertTrue(selector.select(List.of(statistics), new HashSet<>()).isEmpty());
+    }
 }

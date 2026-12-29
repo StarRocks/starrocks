@@ -22,6 +22,7 @@
 #include "exec/exec_env.h"
 #include "storage/lake/sort_key_bounds_test_util.h"
 #include "storage/lake/tablet_reshard_test_base.h"
+#include "storage/lake/vacuum_test_util.h"
 
 namespace starrocks {
 
@@ -7705,6 +7706,16 @@ TEST_F(LakeTabletMergerTest, test_merge_failpoint_after_write_delvec) {
     LakeIOOptions options;
     ASSERT_OK(get_del_vec(_tablet_manager.get(), *retry_metadata, source_a_rssid, false, options, &loaded));
     EXPECT_EQ(expected_merged_delvec.save(), loaded.save());
+
+    // Both attempts must pass the age check so the failed attempt can be reclaimed.
+    for (const auto& name : failed_files) {
+        ASSERT_NO_FATAL_FAILURE(
+                lake::set_vacuum_test_file_mtime(_tablet_manager->delvec_location(target_tablet, name)));
+    }
+    for (const auto& name : retry_files) {
+        ASSERT_NO_FATAL_FAILURE(
+                lake::set_vacuum_test_file_mtime(_tablet_manager->delvec_location(target_tablet, name)));
+    }
 
     VacuumFullRequest request;
     request.set_partition_id(1);

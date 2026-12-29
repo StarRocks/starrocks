@@ -1,0 +1,131 @@
+-- name: test_distinct_lowering_edge_cases
+set enable_constant_execute_in_fe = false;
+
+set new_planner_agg_stage = 0;
+select array_agg(distinct case when x > 0 then 'a' else 'a' end order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x);
+-- result:
+["a"]
+-- !result
+select array_agg(distinct case when x > 0 then 7 else 7 end order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x);
+-- result:
+[7]
+-- !result
+select array_agg(distinct case when x > 0 then 7 else 7 end order by case when x > 0 then 1 else 1 end, case when x > 0 then 2 else 2 end desc) from (values (1), (2)) t(x);
+-- result:
+[7]
+-- !result
+select array_agg(distinct case when x > 0 then cast(NULL as int) else cast(NULL as int) end order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x);
+-- result:
+[null]
+-- !result
+
+set new_planner_agg_stage = 2;
+select array_agg(distinct case when x > 0 then 'a' else 'a' end order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x);
+-- result:
+["a"]
+-- !result
+select array_agg(distinct case when x > 0 then 7 else 7 end order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x);
+-- result:
+[7]
+-- !result
+select array_agg(distinct case when x > 0 then 7 else 7 end order by case when x > 0 then 1 else 1 end, case when x > 0 then 2 else 2 end desc) from (values (1), (2)) t(x);
+-- result:
+[7]
+-- !result
+select array_agg(distinct case when x > 0 then cast(NULL as int) else cast(NULL as int) end order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x);
+-- result:
+[null]
+-- !result
+
+set new_planner_agg_stage = 3;
+select array_agg(distinct case when x > 0 then 'a' else 'a' end order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x);
+-- result:
+["a"]
+-- !result
+select array_agg(distinct case when x > 0 then 7 else 7 end order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x);
+-- result:
+[7]
+-- !result
+select array_agg(distinct case when x > 0 then 7 else 7 end order by case when x > 0 then 1 else 1 end, case when x > 0 then 2 else 2 end desc) from (values (1), (2)) t(x);
+-- result:
+[7]
+-- !result
+select array_agg(distinct case when x > 0 then cast(NULL as int) else cast(NULL as int) end order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x);
+-- result:
+[null]
+-- !result
+
+set new_planner_agg_stage = 4;
+select array_agg(distinct case when x > 0 then 'a' else 'a' end order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x);
+-- result:
+["a"]
+-- !result
+select array_agg(distinct case when x > 0 then 7 else 7 end order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x);
+-- result:
+[7]
+-- !result
+select array_agg(distinct case when x > 0 then 7 else 7 end order by case when x > 0 then 1 else 1 end, case when x > 0 then 2 else 2 end desc) from (values (1), (2)) t(x);
+-- result:
+[7]
+-- !result
+select array_agg(distinct case when x > 0 then cast(NULL as int) else cast(NULL as int) end order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x);
+-- result:
+[null]
+-- !result
+
+set new_planner_agg_stage = 0;
+select array_length(array_distinct(array_agg(curtime()))) from (values (1), (2)) t(x);
+-- result:
+1
+-- !result
+select array_length(array_distinct(array_agg(timediff('2026-01-02', '2026-01-01')))) from (values (1), (2)) t(x);
+-- result:
+1
+-- !result
+
+set new_planner_agg_stage = 1;
+select array_agg(distinct cast(x as varchar(12))) from (values (1), (1)) t(x);
+-- result:
+["1"]
+-- !result
+select array_length(array_distinct(array_agg(curtime()))) from (values (1), (2)) t(x);
+-- result:
+1
+-- !result
+select array_length(array_distinct(array_agg(timediff('2026-01-02', '2026-01-01')))) from (values (1), (2)) t(x);
+-- result:
+1
+-- !result
+
+set new_planner_agg_stage = 2;
+select array_length(array_distinct(array_agg(curtime()))) from (values (1), (2)) t(x);
+-- result:
+1
+-- !result
+select array_length(array_distinct(array_agg(timediff('2026-01-02', '2026-01-01')))) from (values (1), (2)) t(x);
+-- result:
+1
+-- !result
+
+set new_planner_agg_stage = 3;
+select array_length(array_distinct(array_agg(curtime()))) from (values (1), (2)) t(x);
+-- result:
+1
+-- !result
+select array_length(array_distinct(array_agg(timediff('2026-01-02', '2026-01-01')))) from (values (1), (2)) t(x);
+-- result:
+1
+-- !result
+
+set new_planner_agg_stage = 4;
+select array_length(array_distinct(array_agg(curtime()))) from (values (1), (2)) t(x);
+-- result:
+1
+-- !result
+select array_length(array_distinct(array_agg(timediff('2026-01-02', '2026-01-01')))) from (values (1), (2)) t(x);
+-- result:
+1
+-- !result
+
+set new_planner_agg_stage = 0;
+set enable_constant_execute_in_fe = true;

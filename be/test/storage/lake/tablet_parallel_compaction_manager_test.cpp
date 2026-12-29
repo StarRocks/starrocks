@@ -611,6 +611,22 @@ TEST_F(TabletParallelCompactionManagerTest, test_create_unshare_groups_degenerat
             << "a single part covers everything";
 }
 
+// A delete predicate among the inputs keeps the UNSHARE in one task: a subtask without the predicate's rowset could read
+// with a schema that lacks a column the predicate names.
+TEST_F(TabletParallelCompactionManagerTest, test_create_unshare_groups_with_a_delete_predicate) {
+    auto metadata = generate_simple_tablet_metadata(DUP_KEYS);
+    metadata->set_id(90105);
+    metadata->set_version(2);
+    auto rowsets = make_shared_rowsets(_tablet_mgr.get(), metadata, 4, 2, 100);
+    EXPECT_FALSE(_manager->_create_unshare_subtask_groups(metadata->id(), rowsets, 3, 200).empty());
+
+    auto* predicate = metadata->add_rowsets();
+    predicate->set_id(4);
+    predicate->mutable_delete_predicate()->set_version(1);
+    rowsets.push_back(std::make_shared<Rowset>(_tablet_mgr.get(), metadata, 4, 0));
+    EXPECT_TRUE(_manager->_create_unshare_subtask_groups(metadata->id(), rowsets, 3, 200).empty());
+}
+
 // More rowsets than parts: each group takes whole rowsets and never splits one, so every group is
 // NORMAL and the cover is still exact.
 TEST_F(TabletParallelCompactionManagerTest, test_create_unshare_groups_pack_whole_rowsets) {

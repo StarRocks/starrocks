@@ -492,6 +492,14 @@ products: [oss, enterprise, cloud, anywhere]
   - 该值不包含 Java 堆以外的内存，例如 direct buffer 和 Metaspace。
   - FE 启动后老年代还没有被回收过时，该值为 `0`；JVM 不提供计算所需的数据时，该值为 `-1`。
 
+## `historical_object_num`
+
+- 单位：个
+- 类型：Gauge
+- 标签：
+  - `module`（`txn`）
+- 描述：FE 在内存中保留的历史对象数量。`module="txn"` 表示已结束（`VISIBLE` 或 `ABORTED`）的事务数量。已结束的事务会按保留策略留存，直到定期清理把它删掉：超过 `label_keep_max_second`，或所在数据库的事务数超过 `label_keep_max_num`。因此健康的 FE 上该值不为 0。该值一轮接一轮持续增长，表明清理跟不上或已经停止。
+
 ## `hive_write_bytes`
 
 - 单位: 字节

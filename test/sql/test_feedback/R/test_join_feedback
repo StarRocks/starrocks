@@ -17,19 +17,16 @@ PROPERTIES (
 );
 -- result:
 -- !result
-insert into c1_skew select generate_series, 'a', generate_series, generate_series from TABLE(generate_series(1, 10000));
--- result:
--- !result
-insert into c1_skew select generate_series, 'b', generate_series, generate_series from TABLE(generate_series(10001, 20000));
--- result:
--- !result
-insert into c1_skew select generate_series, 'c', generate_series, generate_series from TABLE(generate_series(20001, 30000));
--- result:
--- !result
-insert into c1_skew select generate_series, 'd', generate_series, generate_series from TABLE(generate_series(30001, 40000));
--- result:
--- !result
-insert into c1_skew select generate_series, 'e', generate_series, generate_series from TABLE(generate_series(40001, 50000));
+insert into c1_skew
+select generate_series, 'a', generate_series, generate_series from TABLE(generate_series(1, 10000))
+union all
+select generate_series, 'b', generate_series, generate_series from TABLE(generate_series(10001, 20000))
+union all
+select generate_series, 'c', generate_series, generate_series from TABLE(generate_series(20001, 30000))
+union all
+select generate_series, 'd', generate_series, generate_series from TABLE(generate_series(30001, 40000))
+union all
+select generate_series, 'e', generate_series, generate_series from TABLE(generate_series(40001, 50000));
 -- result:
 -- !result
 insert into c1_skew values(50001, 'f', 50001, 50001);
@@ -89,19 +86,16 @@ PROPERTIES (
 );
 -- result:
 -- !result
-insert into skew_table select generate_series, 'a', generate_series, generate_series from TABLE(generate_series(1, 10000));
--- result:
--- !result
-insert into skew_table select generate_series, 'b', generate_series, generate_series from TABLE(generate_series(10001, 20000));
--- result:
--- !result
-insert into skew_table select generate_series, 'c', generate_series, generate_series from TABLE(generate_series(20001, 30000));
--- result:
--- !result
-insert into skew_table select generate_series, 'd', generate_series, generate_series from TABLE(generate_series(30001, 40000));
--- result:
--- !result
-insert into skew_table select generate_series, 'e', generate_series, generate_series from TABLE(generate_series(40001, 50000));
+insert into skew_table
+select generate_series, 'a', generate_series, generate_series from TABLE(generate_series(1, 10000))
+union all
+select generate_series, 'b', generate_series, generate_series from TABLE(generate_series(10001, 20000))
+union all
+select generate_series, 'c', generate_series, generate_series from TABLE(generate_series(20001, 30000))
+union all
+select generate_series, 'd', generate_series, generate_series from TABLE(generate_series(30001, 40000))
+union all
+select generate_series, 'e', generate_series, generate_series from TABLE(generate_series(40001, 50000));
 -- result:
 -- !result
 insert into skew_table select generate_series, 'f', generate_series, 10000000 from TABLE(generate_series(40001, 5100000));

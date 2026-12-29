@@ -432,6 +432,14 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 描述：内存块分配/缓存指标。
 
+## `cleanup_failed_total`
+
+- 单位：计数
+- 类型：Counter
+- 标签：
+  - `module`（`txn`、`load`）
+- 描述：定期清理历史对象时发生的失败次数。`module="txn"` 时，每个未能清理的已结束事务计 1 次，每个清理被中断的数据库计 1 次。`module="load"` 时，每个未能移除的已结束导入作业（Broker Load、Spark Load 或 INSERT）计 1 次。每个 FE 只统计自身的失败。该值增长表明清理过程出现错误，可在 FE 日志中查看原因。
+
 ## `clone_mem_bytes`
 
 - 单位：字节

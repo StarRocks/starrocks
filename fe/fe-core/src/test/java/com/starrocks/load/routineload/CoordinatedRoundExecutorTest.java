@@ -52,7 +52,6 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.LoadPlanner;
 import com.starrocks.sql.ast.CreateRoutineLoadStmt;
-import com.starrocks.system.BackendHbResponse;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.task.LoadEtlTask;
 import com.starrocks.thrift.TKafkaRLTaskProgress;
@@ -128,8 +127,8 @@ public class CoordinatedRoundExecutorTest {
     private Coordinator coordinator;
     private RoutineLoadMgr routineLoadMgr;
     private int savedMaxConcurrentNum;
-    // what the heartbeats of the pseudo backends report about Kafka scan ranges, see setUp
-    private volatile boolean heartbeatsReportKafkaScanRanges = true;
+    // whether the nodes report Kafka scan range support, see setUp
+    private volatile boolean nodesReportKafkaScanRanges = true;
     // whether the scheduler's pool runs nothing, as after a demotion
     private volatile boolean schedulerStopped;
     // the tasks that the scheduler's pool, which the test runs in the caller, is running
@@ -157,16 +156,15 @@ public class CoordinatedRoundExecutorTest {
         connectContext.setThreadLocalInfo();
         schedulerStopped = false;
         savedMaxConcurrentNum = Config.max_routine_load_task_concurrent_num;
-        for (ComputeNode node : GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackends()) {
-            node.setKafkaScanRangeSupported(true);
-        }
-        // The pseudo backends report no Kafka scan range support in their heartbeats, so a heartbeat during a test would
-        // turn the support set above off again.
-        heartbeatsReportKafkaScanRanges = true;
-        new MockUp<BackendHbResponse>() {
+        // canRunCoordinated() reads ComputeNode.isKafkaScanRangeSupported(), a volatile flag the async pseudo-backend
+        // heartbeats overwrite with what they report (false). Setting the flag here is racy: a heartbeat landing between
+        // the set and the test's read flips it back, so the coordinated gate reads false intermittently. Mock the getter
+        // instead, as the "unsupported" tests do, so the gate is deterministic regardless of heartbeat timing.
+        nodesReportKafkaScanRanges = true;
+        new MockUp<ComputeNode>() {
             @Mock
             public boolean isKafkaScanRangeSupported() {
-                return heartbeatsReportKafkaScanRanges;
+                return nodesReportKafkaScanRanges;
             }
         };
         routineLoadMgr = new RoutineLoadMgr();
@@ -722,13 +720,8 @@ public class CoordinatedRoundExecutorTest {
     @Test
     public void testARoundRunsClassicWhenANodeCannotConsumeKafkaScanRanges() throws Exception {
         KafkaTaskInfo task = createRunningJob("job_capability", "");
-        // nodes that do not report the support, which no heartbeat changes during the test
-        new MockUp<ComputeNode>() {
-            @Mock
-            public boolean isKafkaScanRangeSupported() {
-                return false;
-            }
-        };
+        // nodes that do not report the support
+        nodesReportKafkaScanRanges = false;
         Assertions.assertFalse(new CoordinatedRoundExecutor(task, routineLoadMgr).canRunCoordinated());
     }
 
@@ -894,29 +887,33 @@ public class CoordinatedRoundExecutorTest {
     @Test
     public void testTheCommitDoesNotWaitForTheSource() throws Exception {
         KafkaTaskInfo task = createRunningJob("job_ask_while_committing", "");
+        // The publisher may advance the transaction to VISIBLE between two polls. Both states prove commit.
+        Set<TransactionStatus> committed = Set.of(TransactionStatus.COMMITTED, TransactionStatus.VISIBLE);
         List<TransactionStatus> statusWhenAnswered = new CopyOnWriteArrayList<>();
         new MockUp<KafkaUtil>() {
             @Mock
             public Map<Integer, Long> getLatestOffsets(String brokerList, String topic,
                                                        ImmutableMap<String, String> properties,
                                                        List<Integer> partitions, ComputeResource computeResource) {
-                long deadline = System.currentTimeMillis() + 10000;
+                long start = System.nanoTime();
+                TransactionStatus status = txnState(task).getTransactionStatus();
                 try {
-                    while (txnState(task).getTransactionStatus() != TransactionStatus.COMMITTED
-                            && System.currentTimeMillis() < deadline) {
+                    while (!committed.contains(status) && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10)) {
                         Thread.sleep(10);
+                        status = txnState(task).getTransactionStatus();
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
-                statusWhenAnswered.add(txnState(task).getTransactionStatus());
+                statusWhenAnswered.add(status);
                 return new HashMap<>(Map.of(0, 10L, 1, 10L, 2, 0L));
             }
         };
         report(new HashMap<>(Map.of(0, 9L, 1, 9L)), 0, 0, false);
         runRound(task);
 
-        Assertions.assertEquals(List.of(TransactionStatus.COMMITTED), statusWhenAnswered);
+        Assertions.assertEquals(1, statusWhenAnswered.size());
+        Assertions.assertTrue(committed.contains(statusWhenAnswered.get(0)), statusWhenAnswered::toString);
         Assertions.assertEquals(Boolean.TRUE, task.getCaughtUpAfterRound());
     }
 
@@ -1533,19 +1530,10 @@ public class CoordinatedRoundExecutorTest {
                 task.getJob().getPauseReason());
     }
 
-    // No node consumes Kafka scan ranges any more, so the rounds run in the classic way. The heartbeats say so too, and
-    // the nodes answer so whatever they hold: a heartbeat that read the support before it stopped could still set it.
+    // No node consumes Kafka scan ranges any more, so the rounds run in the classic way. The getter is mocked in setUp,
+    // so flipping the flag is enough and no heartbeat can undo it.
     private void stopKafkaScanRangeSupport() {
-        heartbeatsReportKafkaScanRanges = false;
-        for (ComputeNode node : GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackends()) {
-            node.setKafkaScanRangeSupported(false);
-        }
-        new MockUp<ComputeNode>() {
-            @Mock
-            public boolean isKafkaScanRangeSupported() {
-                return false;
-            }
-        };
+        nodesReportKafkaScanRanges = false;
     }
 
     // counts the classic tasks that the scheduler sends to a BE

@@ -18,12 +18,14 @@
 #include <gtest/gtest.h>
 
 #include <future>
+#include <map>
 #include <optional>
 #include <thread>
 
 #include "base/testutil/assert.h"
 #include "column/column_viewer.h"
 #include "common/config_exec_fwd.h"
+#include "connector/iceberg/iceberg_chunk_sink.h"
 #include "connector/iceberg/iceberg_row_delta_sink.h"
 #include "connector_primitive/sink_memory_manager.h"
 #include "exec/data_sinks/iceberg_table_sink_pipeline_builder.h"
@@ -115,6 +117,17 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline) {
     iceberg_table_sink.__set_parquet_row_group_size_bytes(1048576);
     iceberg_table_sink.__set_parquet_compression_level(9);
     iceberg_table_sink.__set_parquet_data_page_version("v2");
+    iceberg_table_sink.__set_parquet_page_row_limit(1000);
+    iceberg_table_sink.__set_parquet_column_compression_codec({{"c1", TCompressionType::SNAPPY},
+                                                               {"c2", TCompressionType::ZSTD},
+                                                               {"c3", TCompressionType::GZIP},
+                                                               {"c4", TCompressionType::NO_COMPRESSION},
+                                                               {"c5", TCompressionType::BROTLI},
+                                                               {"c6", TCompressionType::LZ4},
+                                                               {"c7", TCompressionType::ZLIB}});
+    iceberg_table_sink.__set_parquet_column_compression_level({{"c1", 1}});
+    iceberg_table_sink.__set_parquet_column_dict_encoding_enabled({{"c1", false}});
+    iceberg_table_sink.__set_parquet_column_encoding({{"c1", "DELTA_BINARY_PACKED"}});
     data_sink.iceberg_table_sink = iceberg_table_sink;
 
     std::vector<starrocks::TExpr> exprs = {};
@@ -133,6 +146,19 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline) {
     EXPECT_EQ(sink_ctx->options.at("write.parquet.row-group-size-bytes"), "1048576");
     EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-level"), "9");
     EXPECT_EQ(sink_ctx->options.at("write.parquet.page-version"), "v2");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.page-row-limit"), "1000");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c1"), "snappy");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c2"), "zstd");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c3"), "gzip");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c4"), "uncompressed");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c5"), "brotli");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c6"), "lz4");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-codec.column.c7"), "zlib");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-level.column.c1"), "1");
+    ASSERT_EQ(sink_ctx->column_dictionary_enabled.size(), 1);
+    EXPECT_FALSE(sink_ctx->column_dictionary_enabled.at("c1"));
+    ASSERT_EQ(sink_ctx->column_encoding.size(), 1);
+    EXPECT_EQ(sink_ctx->column_encoding.at("c1"), "DELTA_BINARY_PACKED");
     EXPECT_EQ(sink_ctx->sort_ordering->sort_key_idxes.size(), 1);
     EXPECT_EQ(sink_ctx->sort_ordering->sort_descs.descs.size(), 1);
 }
@@ -845,6 +871,17 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update) {
     iceberg_table_sink.__set_parquet_row_group_size_bytes(1048576);
     iceberg_table_sink.__set_parquet_compression_level(9);
     iceberg_table_sink.__set_parquet_data_page_version("v2");
+    iceberg_table_sink.__set_parquet_page_row_limit(1000);
+    iceberg_table_sink.__set_parquet_column_compression_codec({{"c1", TCompressionType::SNAPPY},
+                                                               {"c2", TCompressionType::ZSTD},
+                                                               {"c3", TCompressionType::GZIP},
+                                                               {"c4", TCompressionType::NO_COMPRESSION},
+                                                               {"c5", TCompressionType::BROTLI},
+                                                               {"c6", TCompressionType::LZ4},
+                                                               {"c7", TCompressionType::ZLIB}});
+    iceberg_table_sink.__set_parquet_column_compression_level({{"c1", 1}});
+    iceberg_table_sink.__set_parquet_column_dict_encoding_enabled({{"c1", false}});
+    iceberg_table_sink.__set_parquet_column_encoding({{"c1", "DELTA_BINARY_PACKED"}});
     data_sink.__set_iceberg_table_sink(iceberg_table_sink);
 
     std::vector<TExpr> exprs = {make_slot_ref_expr(0), make_slot_ref_expr(1), make_slot_ref_expr(2)};
@@ -863,7 +900,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update) {
     ASSERT_NE(row_delta_provider, nullptr);
     auto* row_delta_ctx = row_delta_provider->_ctx.get();
     ASSERT_NE(row_delta_ctx, nullptr);
-    EXPECT_EQ(row_delta_ctx->op_code_index, -1);
+    EXPECT_EQ(row_delta_ctx->op_code_slot_id, -1);
 
     EXPECT_EQ(row_delta_ctx->delete_sink_ctx->output_exprs.size(), 3);
     EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.size(), 3);
@@ -878,6 +915,19 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update) {
     EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.row-group-size-bytes"), "1048576");
     EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-level"), "9");
     EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.page-version"), "v2");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.page-row-limit"), "1000");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c1"), "snappy");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c2"), "zstd");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c3"), "gzip");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c4"), "uncompressed");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c5"), "brotli");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c6"), "lz4");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-codec.column.c7"), "zlib");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-level.column.c1"), "1");
+    ASSERT_EQ(row_delta_ctx->data_sink_ctx->column_dictionary_enabled.size(), 1);
+    EXPECT_FALSE(row_delta_ctx->data_sink_ctx->column_dictionary_enabled.at("c1"));
+    ASSERT_EQ(row_delta_ctx->data_sink_ctx->column_encoding.size(), 1);
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->column_encoding.at("c1"), "DELTA_BINARY_PACKED");
 }
 
 // UpdatePlanner derives row-delta data slot nullability from the feeding output expression,
@@ -1054,7 +1104,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update_complex_type
 //   - the row-delta dispatch branch in decompose_to_pipeline
 //   - IcebergConnector::create_sink_provider()
 //   - the bulk of create_row_delta_sink_context() (delete sub-context, data
-//     sub-context, override_tuple_desc, op_code_index, and the unpartitioned
+//     sub-context, override_tuple_desc, op_code_slot_id, and the unpartitioned
 //     branch)
 //   - IcebergRowDeltaSinkProvider::create_sink() success path, which in
 //     turn drives IcebergDeleteSinkProvider and IcebergChunkSinkProvider
@@ -1119,11 +1169,22 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     iceberg_table_sink.__set_target_max_file_size(128LL * 1024 * 1024);
     data_sink.__set_iceberg_table_sink(iceberg_table_sink);
 
+    // The FE can assign an input slot ID distinct from the sink tuple's slot ID.
+    constexpr int32_t input_op_code_slot_id = 19;
     std::vector<TExpr> exprs = {make_slot_ref_expr(0, TYPE_VARCHAR_DESC), make_slot_ref_expr(1, TYPE_BIGINT_DESC),
-                                make_slot_ref_expr(2, TYPE_INT_DESC), make_slot_ref_expr(3, TYPE_TINYINT_DESC)};
+                                make_slot_ref_expr(2, TYPE_INT_DESC),
+                                make_slot_ref_expr(input_op_code_slot_id, TYPE_TINYINT_DESC)};
+
+    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(11, 11)};
+    auto invalid_exprs = exprs;
+    invalid_exprs.back() = make_slot_ref_expr(input_op_code_slot_id);
+    IcebergTableSink invalid_sink(&_pool, invalid_exprs);
+    const auto status =
+            decompose_iceberg_table_sink_to_pipeline(invalid_sink, prev_operators, data_sink, context.get());
+    ASSERT_FALSE(status.ok());
+    EXPECT_THAT(std::string(status.message()), testing::HasSubstr("row delta op column expression must be TINYINT"));
 
     IcebergTableSink sink(&_pool, exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(11, 11)};
 
     EXPECT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
 
@@ -1138,7 +1199,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     ASSERT_NE(row_delta_ctx, nullptr);
     ASSERT_NE(row_delta_ctx->delete_sink_ctx, nullptr);
     ASSERT_NE(row_delta_ctx->data_sink_ctx, nullptr);
-    EXPECT_EQ(row_delta_ctx->op_code_index, 3);
+    EXPECT_EQ(row_delta_ctx->op_code_slot_id, input_op_code_slot_id);
 
     // delete sub-context: tagged "delete", carries the full output_exprs (one
     // per slot) so IcebergDeleteSinkProvider's strict 1:1 DCHECK holds, and
@@ -1151,6 +1212,8 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.size(), 3);
     EXPECT_TRUE(row_delta_ctx->delete_sink_ctx->column_slot_map.count("_file") == 1);
     EXPECT_TRUE(row_delta_ctx->delete_sink_ctx->column_slot_map.count("_pos") == 1);
+    EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.count("c1"), 1);
+    EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.count("op_code"), 0);
 
     // data sub-context: tagged "data", path resolves to data_location when set,
     // and override_tuple_desc has only data columns (op_code excluded).

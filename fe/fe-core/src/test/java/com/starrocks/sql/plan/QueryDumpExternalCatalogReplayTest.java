@@ -18,6 +18,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.starrocks.common.Pair;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.sql.optimizer.dump.DumpInfo;
+import com.starrocks.sql.optimizer.dump.ExternalScanStatsRecord;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import org.junit.jupiter.api.Assertions;
@@ -180,7 +182,7 @@ public class QueryDumpExternalCatalogReplayTest extends ReplayFromDumpTestBase {
         // captured dt statistic (NDV 3, range [20240101, 20240103]) is narrowed by the dt >= 20240102 predicate,
         // and k keeps its real captured statistic, not the [-inf,inf]/UNKNOWN the dump fed before the row count
         // + stats were captured.
-        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 3.0]"),
+        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 1.5]"),
                 "expected the captured dt statistic on the scan, plan:\n" + plan);
         Assertions.assertTrue(plan.contains("k-->[1.0, 3.0, 0.0, 4.0, 3.0]"),
                 "expected the captured k statistic on the scan, plan:\n" + plan);
@@ -219,7 +221,7 @@ public class QueryDumpExternalCatalogReplayTest extends ReplayFromDumpTestBase {
         // 3 of 5 partitions survive dt >= 20240102: (20240102,bj),(20240102,sh),(20240103,bj).
         Assertions.assertTrue(plan.contains("partitions=3/5"),
                 "expected multi-column partition pruning 3/5, plan:\n" + plan);
-        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 3.0]"),
+        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 1.5]"),
                 "expected the captured dt statistic on the scan, plan:\n" + plan);
         // The dt selectivity on the captured total (see the single-column test).
         Assertions.assertTrue(plan.contains("cardinality=500"),
@@ -305,7 +307,7 @@ public class QueryDumpExternalCatalogReplayTest extends ReplayFromDumpTestBase {
         Assertions.assertTrue(plan.contains("HdfsScanNode"), "expected a hive scan, plan:\n" + plan);
         Assertions.assertTrue(plan.contains("partitions=2/3"),
                 "expected hive partition pruning 2/3, plan:\n" + plan);
-        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 3.0]"),
+        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 1.5]"),
                 "expected the captured dt statistic (selectivized to the pruned range), plan:\n" + plan);
         Assertions.assertTrue(plan.contains("k-->[1.0, 3.0, 0.0, 4.0, 3.0]"),
                 "expected the captured k statistic on the scan, plan:\n" + plan);
@@ -332,7 +334,7 @@ public class QueryDumpExternalCatalogReplayTest extends ReplayFromDumpTestBase {
         // 3 of 5 (dt, city) partitions survive dt >= 20240102.
         Assertions.assertTrue(plan.contains("partitions=3/5"),
                 "expected multi-column hive partition pruning 3/5, plan:\n" + plan);
-        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 3.0]"),
+        Assertions.assertTrue(plan.contains("dt-->[2.0240102E7, 2.0240103E7, 0.0, 4.0, 1.5]"),
                 "expected the captured dt statistic, plan:\n" + plan);
         Assertions.assertTrue(plan.contains("city-->[-Infinity, Infinity, 0.0, 2.0, 2.0]"),
                 "expected the captured string city statistic (NDV 2), plan:\n" + plan);
@@ -359,7 +361,7 @@ public class QueryDumpExternalCatalogReplayTest extends ReplayFromDumpTestBase {
         String plan = replayPair.second;
         // The captured column statistic must reach the planner UNCLAMPED: the iceberg scan shows the real
         // NDV (~3.8M) and a cardinality driven by the captured row count (~6E8), not the fallback default.
-        Assertions.assertTrue(plan.contains("lo_orderkey-->[1000.0, 5.99999776E8, 0.0, 4.0, 3869052.0]"),
+        Assertions.assertTrue(plan.contains("lo_orderkey-->[1000.0, 5.99999776E8, 0.0, 4.0, 3869045.790168839]"),
                 "expected the captured lo_orderkey statistic on the iceberg scan, plan:\n" + plan);
         Assertions.assertTrue(plan.contains("cardinality=600036939"),
                 "expected the iceberg scan cardinality from the captured row count, plan:\n" + plan);
@@ -405,5 +407,51 @@ public class QueryDumpExternalCatalogReplayTest extends ReplayFromDumpTestBase {
         QueryDumpInfo replayed = getDumpInfoFromJson(json);
         Assertions.assertEquals(dumpInfo.getExternalColumnRowCountMap(), replayed.getExternalColumnRowCountMap());
         Assertions.assertEquals(dumpInfo.getExternalTableFormatVersionMap(), replayed.getExternalTableFormatVersionMap());
+    }
+
+    // A dump records what the statistics sources answered for each scan (external_scan_statistics), and a replay
+    // plans the scan from those answers: here the replay itself is dumped to obtain the record of its scan, the
+    // record is turned into a partition count that applies the whole predicate, and the scan of the replay of that
+    // dump takes the count's rows, unreduced by the predicate it applied.
+    @Test
+    public void testReplayScanStatisticsFromDump() throws Exception {
+        String dumpString = getDumpInfoFromFile("query_dump/iceberg_catalog_partition");
+        DumpInfo previous = connectContext.getDumpInfo();
+        QueryDumpInfo capture = new QueryDumpInfo(connectContext);
+        connectContext.setDumpInfo(capture);
+        try {
+            getCostPlanFragment(dumpString);
+        } finally {
+            connectContext.setDumpInfo(previous);
+        }
+        Map<String, List<ExternalScanStatsRecord>> records = capture.getExternalScanStatisticsMap();
+        Assertions.assertEquals(1, records.size(), "one recorded table: " + records.keySet());
+        List<ExternalScanStatsRecord> scans = records.values().iterator().next();
+        Assertions.assertEquals(1, scans.size());
+        ExternalScanStatsRecord scan = scans.get(0);
+        Assertions.assertTrue(scan.predicate.contains("lo_orderdate"), scan.predicate);
+        // the replay's own connector answered the table metadata; no metadata count without a connector count
+        Assertions.assertNotNull(scan.connectorMetadata);
+        Assertions.assertNull(scan.metadataCount);
+
+        ExternalScanStatsRecord.StatisticsDump count = new ExternalScanStatsRecord.StatisticsDump();
+        count.rowCount = "4242.0";
+        count.granularity = "PARTITION";
+        count.statsSource = "TABLE_METADATA";
+        count.applied = List.of(scan.predicate);
+        // a connector count leaves the column statistics unknown, as the table metadata answered them here
+        count.columns = scan.connectorMetadata.columns;
+        scan.metadataCount = count;
+        JsonObject dump = JsonParser.parseString(dumpString).getAsJsonObject();
+        JsonObject section = new JsonObject();
+        records.forEach((table, list) -> section.add(table, GsonUtils.GSON.toJsonTree(list)));
+        dump.add("external_scan_statistics", section);
+
+        String plan = getCostPlanFragment(dump.toString()).second;
+        Assertions.assertTrue(plan.contains("partitions=579/2406"), plan);
+        Assertions.assertTrue(plan.contains("cardinality=4242"),
+                "expected the scan planned from the recorded metadata count, plan:\n" + plan);
+        // a later replay of a dump without the section is not served the previous dump's answers
+        Assertions.assertFalse(replay("query_dump/iceberg_catalog_partition").contains("cardinality=4242"));
     }
 }

@@ -39,7 +39,7 @@ public class LightWeightDeltaLakeTable extends DeltaLakeTable {
 
     public LightWeightDeltaLakeTable(DeltaLakeTable table) {
         super(table.getId(), table.getCatalogName(), table.getCatalogDBName(), table.getCatalogTableName(),
-                table.getBaseSchema(), table.getPartitionColumnNames(), null, null, table.getMetastoreTable());
+                table.getFullSchema(), table.getPartitionColumnNames(), null, null, table.getMetastoreTable());
         this.tableIdentifier = table.getTableIdentifier();
     }
 

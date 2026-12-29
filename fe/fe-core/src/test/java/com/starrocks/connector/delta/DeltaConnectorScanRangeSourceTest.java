@@ -19,10 +19,16 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.RemoteFileInfoDefaultSource;
+import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.metastore.MetastoreTable;
 import com.starrocks.planner.PartitionIdGenerator;
+import com.starrocks.planner.SlotDescriptor;
+import com.starrocks.planner.SlotId;
+import com.starrocks.planner.TupleDescriptor;
+import com.starrocks.planner.TupleId;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.thrift.TScanRangeLocations;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StringType;
 import io.delta.kernel.internal.actions.Format;
@@ -61,6 +67,11 @@ public class DeltaConnectorScanRangeSourceTest {
     }
 
     private DeltaConnectorScanRangeSource newScanRangeSource(@Mocked Metadata metadata, @Mocked Format format) {
+        return newScanRangeSource(metadata, format, RemoteFileInfoDefaultSource.EMPTY, null);
+    }
+
+    private DeltaConnectorScanRangeSource newScanRangeSource(@Mocked Metadata metadata, @Mocked Format format,
+                                                             RemoteFileInfoSource source, TupleDescriptor desc) {
         new Expectations() {
             {
                 metadata.getFormat();
@@ -78,7 +89,7 @@ public class DeltaConnectorScanRangeSourceTest {
                 return metadata;
             }
         };
-        return new DeltaConnectorScanRangeSource(table, RemoteFileInfoDefaultSource.EMPTY, PartitionIdGenerator.of());
+        return new DeltaConnectorScanRangeSource(table, source, PartitionIdGenerator.of(), desc);
     }
 
     private FileScanTask newFileScanTask(String path, String partitionValue) {
@@ -118,6 +129,26 @@ public class DeltaConnectorScanRangeSourceTest {
         scanRangeSource.addPartition(newFileScanTask("/path/to/f1.parquet", "2020-01-01"));
         scanRangeSource.addPartition(newFileScanTask("/path/to/f2.parquet", "2020-01-02"));
         Assertions.assertEquals(2, scanRangeSource.selectedPartitionCount());
+    }
+
+    @Test
+    public void testHiddenFilePathSlotIsFilledAsExtendedColumn(@Mocked Metadata metadata, @Mocked Format format) {
+        Column fileColumn = new Column(DeltaLakeTable.FILE_PATH, StringType.STRING, true);
+        fileColumn.setIsHidden(true);
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+        SlotDescriptor slot = new SlotDescriptor(new SlotId(11), desc);
+        slot.setColumn(fileColumn);
+        desc.addSlot(slot);
+        String path = "file:///tmp/delta/t1/date=2020-01-01/f1.parquet";
+        DeltaConnectorScanRangeSource scanRangeSource = newScanRangeSource(metadata, format,
+                new RemoteFileInfoDefaultSource(List.of(new DeltaRemoteFileInfo(
+                        newFileScanTask(path, "2020-01-01")))), desc);
+
+        Assertions.assertEquals(List.of(11), scanRangeSource.getExtendedColumnSlotIds());
+        List<TScanRangeLocations> ranges = scanRangeSource.getOutputs(10);
+        Assertions.assertEquals(1, ranges.size());
+        Assertions.assertEquals(path, ranges.get(0).getScan_range().getHdfs_scan_range().getExtended_columns().get(11)
+                .getNodes().get(0).getString_literal().getValue());
     }
 
     @Test

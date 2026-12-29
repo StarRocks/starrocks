@@ -274,9 +274,10 @@ class SavedSqlGeoValidatorTest {
             QueryStatement query = (QueryStatement) analyze(savedSql);
             assertGeometryDescriptor(query.getQueryRelation().getOutputExpression().get(1));
 
-            table.analyzeRollupIndexMeta(restored);
-            Column column = restored.getSchema().stream().filter(c -> c.getName().equals("mv_n"))
-                    .findFirst().orElseThrow();
+            OlapTable reloaded = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+            reloaded.resolveSyncMvDefinitions();
+            Column column = reloaded.getIndexMetaByMetaId(index.getIndexMetaId()).getSchema().stream()
+                    .filter(c -> c.getName().equals("mv_n")).findFirst().orElseThrow();
             assertGeometryDescriptor(column.getDefineExpr());
         } finally {
             sql.dropMaterializedView(mvName);

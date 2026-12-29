@@ -71,7 +71,8 @@ public class CommitRateLimiter {
         return (long) (writeDuration * (compactionScore - slowdownThreshold) * slowdownRatio);
     }
 
-    private static double slowdownThreshold() {
+    // The compaction score above which commits are delayed while the ingestion slowdown is on.
+    public static double slowdownThreshold() {
         return Math.max(Config.lake_ingest_slowdown_threshold, Config.lake_compaction_score_selector_min_score);
     }
 

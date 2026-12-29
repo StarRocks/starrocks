@@ -42,12 +42,8 @@
 
 namespace starrocks {
 
-class TimezoneHsScan;
-
 class TimezoneUtils {
 public:
-    static bool find_cctz_time_zone(const TimezoneHsScan& timezone_hsscan, std::string_view timezone,
-                                    cctz::time_zone& ctz);
     static void init_time_zones();
     static bool find_cctz_time_zone(std::string_view timezone, cctz::time_zone& ctz);
     static bool timezone_offsets(std::string_view src, std::string_view dst, int64_t* offset);

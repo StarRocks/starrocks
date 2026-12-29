@@ -19,7 +19,9 @@ import com.starrocks.qe.SetExecutor;
 import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.ast.SetStmt;
 import com.starrocks.sql.ast.ShowLoadWarningsStmt;
+import com.starrocks.sql.ast.ShowProfilelistStmt;
 import com.starrocks.sql.ast.ShowRoutineLoadStmt;
+import com.starrocks.sql.ast.ShowRunningQueriesStmt;
 import com.starrocks.sql.ast.ShowStmt;
 import com.starrocks.sql.ast.ShowStreamLoadStmt;
 import com.starrocks.sql.ast.expression.LimitElement;
@@ -80,6 +82,35 @@ public class ShowLimitUserVariableTest extends PlanTestBase {
         ShowLoadWarningsStmt warnings = (ShowLoadWarningsStmt) UtFrameUtils.parseStmtWithNewParser(
                 "show load warnings from test where label = 'abc' limit @show_limit", connectContext);
         Assertions.assertEquals(2, warnings.getLimitNum());
+    }
+
+    // SHOW PROFILELIST / SHOW RUNNING QUERIES apply the limit themselves through getLimit(); they used to read it
+    // while parsing, before a user variable there had a value
+    @Test
+    public void testSelfLimitShowLimitUserVariable() throws Exception {
+        set("set @show_limit = 2");
+        ShowProfilelistStmt profilelist = (ShowProfilelistStmt) UtFrameUtils.parseStmtWithNewParser(
+                "show profilelist limit @show_limit", connectContext);
+        Assertions.assertEquals(2, profilelist.getLimit());
+        ShowRunningQueriesStmt runningQueries = (ShowRunningQueriesStmt) UtFrameUtils.parseStmtWithNewParser(
+                "show running queries limit @show_limit", connectContext);
+        Assertions.assertEquals(2, runningQueries.getLimit());
+
+        profilelist = (ShowProfilelistStmt) UtFrameUtils.parseStmtWithNewParser("show profilelist limit 3",
+                connectContext);
+        Assertions.assertEquals(3, profilelist.getLimit());
+        runningQueries = (ShowRunningQueriesStmt) UtFrameUtils.parseStmtWithNewParser("show running queries",
+                connectContext);
+        Assertions.assertEquals(-1, runningQueries.getLimit());
+
+        set("set @show_limit_str = 'a'");
+        AnalysisException e = Assertions.assertThrows(AnalysisException.class,
+                () -> UtFrameUtils.parseStmtWithNewParser("show profilelist limit @show_limit_str", connectContext));
+        assertContains(e.getMessage(), "LIMIT clause");
+        e = Assertions.assertThrows(AnalysisException.class,
+                () -> UtFrameUtils.parseStmtWithNewParser("show running queries limit @show_limit_str",
+                        connectContext));
+        assertContains(e.getMessage(), "LIMIT clause");
     }
 
     // The parsed LIMIT is not replaced by the analyzed value: analyzing the same statement again reads the

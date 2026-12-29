@@ -811,7 +811,7 @@ public class ClusterSnapshotTest {
 
         CheckpointWorker worker = GlobalStateMgr.getCurrentState().getCheckpointWorker();
         Deencapsulation.setField(worker, "servingGlobalState", GlobalStateMgr.getCurrentState());
-        worker.setNextCheckpoint(GlobalStateMgr.getCurrentState().getEpoch(), 0L, true);
+        worker.setNextCheckpoint(GlobalStateMgr.getCurrentState().getEpoch(), 0L, true, false);
 
         {
             new MockUp<ClusterSnapshotJob>() {
@@ -830,8 +830,8 @@ public class ClusterSnapshotTest {
 
             new MockUp<CheckpointWorker>() {
                 @Mock
-                public void setNextCheckpoint(long epoch, long journalId,
-                        boolean needClusterSnapshotInfo) throws CheckpointException {
+                public void setNextCheckpoint(long epoch, long journalId, boolean needClusterSnapshotInfo,
+                        boolean ignoreNodeBusy) throws CheckpointException {
                     Deencapsulation.setField(feController, "workerNodeName", "workerNodeName");
                     feController.finishCheckpoint(-1L, "workerNodeName", new ClusterSnapshotInfo(new HashMap<>()));
                 }

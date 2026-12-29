@@ -25,9 +25,12 @@ import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class LeaderTaskExecutorTest {
     private static final Logger LOG = LoggerFactory.getLogger(LeaderTaskExecutorTest.class);
@@ -50,28 +53,39 @@ public class LeaderTaskExecutorTest {
     }
 
     @Test
-    public void testSubmit() {
-        // submit task
-        LeaderTask task1 = new TestLeaderTask(1L);
-        Assertions.assertTrue(executor.submit(task1));
-        Assertions.assertEquals(1, executor.getTaskNum());
-        // submit same running task error
-        Assertions.assertFalse(executor.submit(task1));
-        Assertions.assertEquals(1, executor.getTaskNum());
-
-        // submit another task
-        LeaderTask task2 = new TestLeaderTask(2L);
-        Assertions.assertTrue(executor.submit(task2));
-        Assertions.assertEquals(2, executor.getTaskNum());
-
-        // wait for tasks run to end
+    public void testSubmit() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        SubmissionTask task1 = new SubmissionTask(1L, release);
+        SubmissionTask task2 = new SubmissionTask(2L, release);
         try {
-            // checker thread interval is 1s
-            // sleep 3s
-            Thread.sleep(SLEEP_MS * 300);
-            Assertions.assertEquals(0, executor.getTaskNum());
-        } catch (InterruptedException e) {
-            LOG.error("error", e);
+            try {
+                Assertions.assertTrue(executor.submit(task1));
+                Assertions.assertTrue(task1.started.await(5, TimeUnit.SECONDS), "First task did not start");
+                Assertions.assertEquals(1, executor.getTaskNum());
+                Assertions.assertFalse(executor.submit(task1));
+                Assertions.assertEquals(1, executor.getTaskNum());
+
+                // The first task holds the only worker, so the second must be queued, not running.
+                Assertions.assertTrue(executor.submit(task2));
+                Assertions.assertEquals(2, executor.getTaskNum());
+                Assertions.assertFalse(task1.completed.isDone());
+                Assertions.assertEquals(1, executor.executor.getQueue().size());
+                Assertions.assertEquals(0, task2.runs.get());
+            } finally {
+                release.countDown();
+            }
+
+            task1.completed.get(5, TimeUnit.SECONDS);
+            task2.completed.get(5, TimeUnit.SECONDS);
+            // Only the periodic TaskChecker should remove the completed futures before close().
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .untilAsserted(() -> Assertions.assertEquals(0, executor.getTaskNum()));
+            Assertions.assertEquals(1, task1.runs.get());
+            Assertions.assertEquals(1, task2.runs.get());
+        } finally {
+            executor.close(5000L);
+            Assertions.assertTrue(executor.isTerminated(), "Worker and checker pools must both terminate");
+            executor = null;
         }
     }
 
@@ -168,6 +182,33 @@ public class LeaderTaskExecutorTest {
 
         Assertions.assertTrue(interrupted.get(), "shutdownNow must interrupt the in-flight task");
         Assertions.assertTrue(target.executor.isTerminated());
+    }
+
+    private static class SubmissionTask extends LeaderTask {
+        private final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch release;
+        private final AtomicInteger runs = new AtomicInteger();
+        private final CompletableFuture<Void> completed = new CompletableFuture<>();
+
+        SubmissionTask(long signature, CountDownLatch release) {
+            this.signature = signature;
+            this.release = release;
+        }
+
+        @Override
+        protected void exec() {
+            try {
+                runs.incrementAndGet();
+                started.countDown();
+                LOG.info("run exec. signature: {}", signature);
+                Assertions.assertTrue(release.await(5, TimeUnit.SECONDS), "Timed out waiting to release task " + signature);
+                completed.complete(null);
+            } catch (Throwable t) {
+                // PriorityLeaderTask.run logs exceptions instead of propagating them to the test.
+                completed.completeExceptionally(t);
+                LOG.error("error", t);
+            }
+        }
     }
 
     private class TestLeaderTask extends LeaderTask {

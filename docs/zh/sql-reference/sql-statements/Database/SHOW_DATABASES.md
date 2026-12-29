@@ -10,6 +10,10 @@ products: [oss, enterprise, cloud, anywhere]
 
 查看当前 StarRocks 集群或外部数据源中的数据库。
 
+> **注意**
+>
+> 自 v4.2 起，对 External Catalog 执行 SHOW DATABASES 时，需要拥有该 Catalog 的任意权限（如 USAGE），权限要求与 [SET CATALOG](../Catalog/SET_CATALOG.md) 相同。如果仅拥有该 Catalog 下数据库或表的权限，执行时会因没有该 Catalog 的访问权限而报 Access denied 错误。
+
 ## 语法
 
 ```SQL

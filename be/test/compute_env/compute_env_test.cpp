@@ -29,11 +29,17 @@
 #include "common/config_llm_fwd.h"
 #include "compute_env/ai/ai_executor.h"
 #include "compute_env/arrow_io_thread_pool.h"
+#include "compute_env/data_stream/data_stream_mgr.h"
+#include "compute_env/data_stream/data_stream_recvr.h"
 #include "compute_env/load_path/base_load_path_mgr.h"
 #include "compute_env/pipeline/driver_limiter.h"
+#include "compute_env/workgroup/work_group.h"
+#include "compute_env/workgroup/work_group_manager.h"
 #include "exec_primitive/pipeline/primitives/driver_executor.h"
 #include "exec_primitive/pipeline/primitives/driver_queue.h"
+#include "runtime/descriptors.h"
 #include "runtime/runtime_env.h"
+#include "runtime/runtime_state.h"
 
 namespace starrocks {
 
@@ -336,6 +342,41 @@ TEST(ComputeEnvTest, StopsBeforeDestroyingOwnedAIExecutor) {
 
     env.destroy();
     EXPECT_EQ(nullptr, env.ai_executor());
+}
+
+// A fragment that failed during shutdown may leave its receiver registered in the DataStreamMgr. The receiver keeps the
+// query's MemTracker, whose parent is the MemTracker of the workgroup, so it has to be released before the workgroup:
+// it was released after, which is a heap-use-after-free in ~MemTracker under ASAN.
+TEST(ComputeEnvTest, DestroysLeakedReceiverBeforeItsWorkgroup) {
+    init_compute_env_test_context();
+    ComputeEnv env;
+    ASSERT_OK(env.init(make_compute_env_options()));
+
+    TUniqueId query_id;
+    query_id.hi = 1;
+    query_id.lo = 2;
+    TUniqueId instance_id;
+    instance_id.hi = 1;
+    instance_id.lo = 3;
+    std::weak_ptr<DataStreamRecvr> leaked_recvr;
+    {
+        auto workgroup = env.workgroup_manager()->get_default_workgroup();
+        ASSERT_NE(nullptr, workgroup);
+        auto query_mem_tracker =
+                std::make_shared<MemTracker>(MemTrackerType::QUERY, -1, "leaked_query", workgroup->mem_tracker());
+        RuntimeState runtime_state(query_id, instance_id, TQueryOptions(), TQueryGlobals(), nullptr);
+        runtime_state.init_mem_trackers(query_mem_tracker);
+        env.stream_mgr()->prepare_pass_through_chunk_buffer(query_id, nullptr);
+        leaked_recvr = env.stream_mgr()->create_recvr(
+                &runtime_state, RecordDescriptor(), instance_id, /*dest_node_id*/ 1, /*num_senders*/ 1,
+                /*buffer_size*/ 1024, /*is_merging*/ false, std::make_shared<QueryStatisticsRecvr>(),
+                /*is_pipeline*/ true, /*degree_of_parallelism*/ 1, /*keep_order*/ false);
+    }
+    ASSERT_FALSE(leaked_recvr.expired());
+
+    env.stop();
+    env.destroy();
+    EXPECT_TRUE(leaked_recvr.expired());
 }
 
 } // namespace starrocks

@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <boost/asio/spawn.hpp>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -390,8 +391,16 @@ TEST_F(ThreadPoolTest, TestIncMinThreadPool) {
     latch.count_down();
     _pool->wait();
     ASSERT_EQ(0, _pool->_active_threads);
-    //To wait for the thread to exit
-    sleep(3);
+    // Allow one idle interval, then stop waiting once no running or starting workers remain.
+    // On timeout the original assertion still checks the pool, even if this thread was descheduled.
+    const auto idle = std::chrono::steady_clock::now() + std::chrono::milliseconds(kThreadIdleTimeoutMs);
+    Awaitility().timeout(3 * 1000 * 1000).until([&] {
+        if (std::chrono::steady_clock::now() < idle) {
+            return false;
+        }
+        std::unique_lock lock(_pool->_lock, std::try_to_lock);
+        return lock.owns_lock() && _pool->_num_threads == 0 && _pool->_num_threads_pending_start == 0;
+    });
     ASSERT_EQ(0, _pool->num_threads());
 
     // inc min threads to 2
@@ -411,7 +420,7 @@ TEST_F(ThreadPoolTest, TestIncMinThreadPool) {
     latch2.count_down();
     _pool->wait();
     ASSERT_EQ(0, _pool->_active_threads);
-    //To wait for the thread to exit
+    // Keep the full observation window: the count could pass through two on its way to zero.
     sleep(3);
     ASSERT_EQ(2, _pool->num_threads());
 }

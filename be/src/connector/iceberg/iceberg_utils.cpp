@@ -127,4 +127,39 @@ std::vector<formats::FileColumnId> IcebergUtils::generate_parquet_field_ids(
     return file_column_ids;
 }
 
+TIcebergColumnStats IcebergUtils::column_stats(const formats::FileStatistics& file_statistics) {
+    TIcebergColumnStats stats;
+    if (!file_statistics.column_statistics_by_id.has_value()) {
+        return stats;
+    }
+    std::map<int32_t, int64_t> column_sizes;
+    std::map<int32_t, int64_t> value_counts;
+    std::map<int32_t, int64_t> null_value_counts;
+    std::map<int32_t, std::string> lower_bounds;
+    std::map<int32_t, std::string> upper_bounds;
+    for (const auto& [field_id, column_stat] : file_statistics.column_statistics_by_id.value()) {
+        column_sizes[field_id] = column_stat.column_size;
+        if (column_stat.value_count.has_value()) {
+            value_counts[field_id] = column_stat.value_count.value();
+        }
+        if (column_stat.null_count.has_value()) {
+            null_value_counts[field_id] = column_stat.null_count.value();
+        }
+        if (column_stat.min_value.has_value() && column_stat.max_value.has_value()) {
+            lower_bounds[field_id] = column_stat.min_value.value();
+            upper_bounds[field_id] = column_stat.max_value.value();
+        }
+    }
+    stats.__set_column_sizes(std::move(column_sizes));
+    stats.__set_value_counts(std::move(value_counts));
+    if (!null_value_counts.empty()) {
+        stats.__set_null_value_counts(std::move(null_value_counts));
+    }
+    if (!lower_bounds.empty()) {
+        stats.__set_lower_bounds(std::move(lower_bounds));
+        stats.__set_upper_bounds(std::move(upper_bounds));
+    }
+    return stats;
+}
+
 } // namespace starrocks::connector

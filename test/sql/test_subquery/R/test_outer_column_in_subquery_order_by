@@ -1,0 +1,43 @@
+-- name: test_outer_column_in_subquery_order_by
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t_outer (k int, v int) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+create table t_inner (k int, v int) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_outer values (1, 10), (2, 20), (3, 30);
+-- result:
+-- !result
+insert into t_inner values (1, 100), (2, 200), (4, 400);
+-- result:
+-- !result
+select * from t_outer where k in (select k from t_inner order by t_outer.v limit 10);
+-- result:
+E: (1064, 'Only support use correlated columns in the where clause of subqueries')
+-- !result
+select * from t_outer where exists (select k from t_inner order by t_outer.v limit 10);
+-- result:
+E: (1064, 'Only support use correlated columns in the where clause of subqueries')
+-- !result
+select (select v from t_inner order by t_outer.v + k limit 1) from t_outer;
+-- result:
+E: (1064, 'Only support use correlated columns in the where clause of subqueries')
+-- !result
+select * from t_outer where k in (select k from t_inner order by v desc limit 1) order by k;
+-- result:
+-- !result
+select k, (select v from t_inner order by v limit 1) from t_outer order by k;
+-- result:
+1	100
+2	100
+3	100
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result

@@ -19,7 +19,9 @@
 
 namespace starrocks {
 
-static inline SparseRange<> roaring2range(const Roaring& roaring) {
+// The set rows of |roaring| as ascending, non-adjacent ranges, decoded one row at a time through CRoaring's public
+// iterator. Uses the public API only; roaring2range falls back to it when config::enable_roaring_container_walk is off.
+static inline SparseRange<> roaring2range_general(const Roaring& roaring) {
     SparseRange<> range;
     BitmapRangeIterator iter(roaring);
     uint32_t from;
@@ -30,7 +32,8 @@ static inline SparseRange<> roaring2range(const Roaring& roaring) {
     return range;
 }
 
-static inline SparseRange<> roaring2range(const Roaring& roaring, uint32_t start, uint32_t size) {
+// The ranges holding the first |size| set rows at or after |start|, decoded one row at a time.
+static inline SparseRange<> roaring2range_general(const Roaring& roaring, uint32_t start, uint32_t size) {
     SparseRange<> range;
     BitmapRangeIterator iter(roaring, start);
     uint32_t from;
@@ -41,6 +44,16 @@ static inline SparseRange<> roaring2range(const Roaring& roaring, uint32_t start
     }
     return range;
 }
+
+// The same ranges as roaring2range_general. With config::enable_roaring_container_walk (the default) it reads the
+// containers directly -- a run is copied, an array is grouped into consecutive values, a bitset is scanned a 64-bit
+// word at a time -- so the cost follows the number of containers and ranges, not the number of set rows. That walk
+// depends on CRoaring's internal container layout (the fields are listed in roaring2range.cpp); with the config off
+// it calls roaring2range_general instead.
+SparseRange<> roaring2range(const Roaring& roaring);
+
+// The ranges holding the first |size| set rows at or after |start|; see above for the two paths.
+SparseRange<> roaring2range(const Roaring& roaring, uint32_t start, uint32_t size);
 
 static inline Roaring range2roaring(const SparseRange<>& range) {
     Roaring roaring;

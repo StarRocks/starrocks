@@ -46,7 +46,7 @@ OutPut Exchange Id: 13
 |  14 <-> [14: O_ORDERDATE, DATE, false]
 |  17 <-> [17: O_SHIPPRIORITY, INT, false]
 |  20 <-> [20: L_ORDERKEY, INT, false]
-|  37 <-> [25: L_EXTENDEDPRICE, DOUBLE, false] * 1.0 - [26: L_DISCOUNT, DOUBLE, false]
+|  37 <-> [25: L_EXTENDEDPRICE, DOUBLE, false] * (1.0 - [26: L_DISCOUNT, DOUBLE, false])
 |  cardinality: 47464506
 |  column statistics:
 |  * O_ORDERDATE-->[6.941952E8, 7.948512E8, 0.0, 4.0, 2406.0] MCV: [[1995-01-13:70200][1993-03-19:69500][1994-09-12:69400][1992-10-24:69200][1993-01-22:69000]] ESTIMATE
@@ -173,5 +173,5 @@ actualRows=0, avgRowSize=18.0
 cardinality: 3018900
 column statistics:
 * C_CUSTKEY-->[1.0, 1.5E7, 0.0, 8.0, 3018900.0] ESTIMATE
-* C_MKTSEGMENT-->[-Infinity, Infinity, 0.0, 10.0, 5.0] MCV: [[HOUSEHOLD:3018900]] ESTIMATE
+* C_MKTSEGMENT-->[-Infinity, Infinity, 0.0, 10.0, 1.0] MCV: [[HOUSEHOLD:3018900]] ESTIMATE
 [end]

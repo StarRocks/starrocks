@@ -20,6 +20,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.load.loadv2.LoadJob;
+import com.starrocks.planner.RuntimeFilterDescription;
 import com.starrocks.planner.TableFunctionTableSink;
 import com.starrocks.proto.PCancelPlanFragmentRequest;
 import com.starrocks.proto.PCancelPlanFragmentResult;
@@ -27,6 +28,7 @@ import com.starrocks.proto.PExecPlanFragmentResult;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.SimpleScheduler;
+import com.starrocks.qe.scheduler.dag.ExecutionFragment;
 import com.starrocks.qe.scheduler.dag.FragmentInstanceExecState;
 import com.starrocks.rpc.ConfigurableSerDesFactory;
 import com.starrocks.rpc.PExecPlanFragmentRequest;
@@ -72,6 +74,29 @@ import java.util.stream.Collectors;
 import static com.starrocks.utframe.MockedBackend.MockPBackendService;
 
 public class JoinTest extends SchedulerTestBase {
+
+    @Test
+    public void testLayoutOfEachRuntimeFilterOfShuffleJoin() throws Exception {
+        String sql = "select count(*) from lineitem t1 join [shuffle] lineitem t2 " +
+                "on t1.L_PARTKEY = t2.L_PARTKEY and t1.L_SUPPKEY = t2.L_SUPPKEY";
+        SessionVariable sv = connectContext.getSessionVariable();
+        long prevProbeMinSize = sv.getGlobalRuntimeFilterProbeMinSize();
+        sv.setGlobalRuntimeFilterProbeMinSize(0);
+        try {
+            DefaultCoordinator scheduler = startScheduling(sql);
+            List<ExecutionFragment> builders = scheduler.getExecutionDAG().getFragmentsInPreorder().stream()
+                    .filter(f -> f.getPlanFragment().getBuildRuntimeFilters().size() > 1)
+                    .collect(Collectors.toList());
+            Assertions.assertEquals(1, builders.size());
+            ExecutionFragment builder = builders.get(0);
+            Assertions.assertTrue(builder.getInstances().size() > 1);
+            for (RuntimeFilterDescription rf : builder.getPlanFragment().getBuildRuntimeFilters().values()) {
+                Assertions.assertEquals(builder.getInstances().size(), rf.toThrift().getLayout().getNum_instances());
+            }
+        } finally {
+            sv.setGlobalRuntimeFilterProbeMinSize(prevProbeMinSize);
+        }
+    }
 
     @Disabled
     @Test

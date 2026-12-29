@@ -82,6 +82,11 @@ public class HyperStatisticsCollectJob extends StatisticsCollectJob {
     }
 
     @Override
+    List<Long> getCollectedPartitionIds() {
+        return isMultiColumnStatsJob() ? null : partitionIdList;
+    }
+
+    @Override
     public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
         if (table.isTemporaryTable()) {
             context.setSessionId(((OlapTable) table).getSessionId());
@@ -136,6 +141,7 @@ public class HyperStatisticsCollectJob extends StatisticsCollectJob {
                 LOG.warn(message, queryJob.getLastFailure());
                 throw new RuntimeException(message, queryJob.getLastFailure());
             }
+            checkPartitionsRemain();
 
             try {
                 flushInsertStatisticsData(context, analyzeStatus);
@@ -156,6 +162,14 @@ public class HyperStatisticsCollectJob extends StatisticsCollectJob {
             }
             analyzeStatus.setProgress((i + 1) * 100L / queryJobs.size());
             GlobalStateMgr.getCurrentState().getAnalyzeMgr().addAnalyzeStatus(analyzeStatus);
+        }
+    }
+
+    private void checkPartitionsRemain() {
+        if (!isMultiColumnStatsJob() && !partitionIdList.isEmpty()
+                && HyperQueryJob.areAllPartitionsGone(db, table, partitionIdList)) {
+            throw new RuntimeException(
+                    "the table or its partitions were replaced or dropped before the collection finished");
         }
     }
 

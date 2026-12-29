@@ -41,11 +41,6 @@ Status invalid_wkb(const std::string& message) {
     return Status::InvalidArgument("Invalid WKB: " + message);
 }
 
-bool valid_type(uint32_t type) {
-    return type >= static_cast<uint32_t>(WkbGeometryType::POINT) &&
-           type <= static_cast<uint32_t>(WkbGeometryType::GEOMETRYCOLLECTION);
-}
-
 class WktParser {
 public:
     explicit WktParser(std::string_view input) : _input(input) {}
@@ -443,7 +438,7 @@ private:
 
         uint32_t raw_type = 0;
         RETURN_IF_ERROR(read_uint32(little_endian, &raw_type));
-        if (!valid_type(raw_type)) {
+        if (!is_wkb_geometry_type(raw_type)) {
             return invalid_wkb("unsupported geometry type or dimensional/SRID flags");
         }
         output->type = static_cast<WkbGeometryType>(raw_type);

@@ -75,6 +75,8 @@ message FunctionCorePB {
   CloudConfigurationPB cloud_configuration = 13;
   optional string input_type = 14;
   StringMapPB cloud_configuration_properties = 15;
+  // CREATE FUNCTION ... PROPERTIES ("strict" = "true").
+  optional bool strict = 16;
 }
 
 message FunctionNamePB {

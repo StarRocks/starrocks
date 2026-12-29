@@ -113,7 +113,11 @@ private:
 };
 
 class LakePersistentIndexTest : public TestBase {
+    const decltype(config::l0_max_mem_usage) _entry_l0_max_mem_usage = config::l0_max_mem_usage;
+
 public:
+    ~LakePersistentIndexTest() override { config::l0_max_mem_usage = _entry_l0_max_mem_usage; }
+
     LakePersistentIndexTest() : TestBase(kTestDirectory) {
         _tablet_metadata = std::make_shared<TabletMetadata>();
         _tablet_metadata->set_id(next_id());

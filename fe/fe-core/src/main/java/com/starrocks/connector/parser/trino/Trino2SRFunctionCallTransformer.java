@@ -257,6 +257,10 @@ public class Trino2SRFunctionCallTransformer {
         // from_iso8601_timestamp -> timestamp
         registerFunctionTransformer("from_iso8601_timestamp", 1, "timestamp",
                 List.of(Expr.class));
+
+        // from_iso8601_date -> to_date
+        registerFunctionTransformer("from_iso8601_date", 1, "to_date",
+                List.of(Expr.class));
     }
 
     private static void registerStringFunctionTransformer() {

@@ -27,6 +27,7 @@
 #include "exprs/binary_function.h"
 #include "exprs/decimal_binary_function.h"
 #include "exprs/decimal_cast_expr.h"
+#include "exprs/int_div_by_const.h"
 #include "exprs/overflow.h"
 #include "exprs/unary_function.h"
 #include "gutil/casts.h"
@@ -339,6 +340,9 @@ private:
                 return VectorizedDiv::template evaluate<LType>(l, r);
             }
         } else {
+            if (auto quotient = int_div_mod_by_const<LType, false>(l, r); quotient != nullptr) {
+                return quotient;
+            }
             using RightZeroCheck = ArithmeticRightZeroCheck<LType>;
             using ArithmeticDiv = ArithmeticBinaryOperator<DivOp, LType>;
             using VectorizedDiv = VectorizedUnstrictBinaryFunction<RightZeroCheck, ArithmeticDiv>;
@@ -372,6 +376,9 @@ public:
                 return VectorizedDiv::template evaluate<Type>(l, r);
             }
         } else {
+            if (auto remainder = int_div_mod_by_const<Type, true>(l, r); remainder != nullptr) {
+                return remainder;
+            }
             using RightZeroCheck = ArithmeticRightZeroCheck<Type>;
             using ArithmeticMod = ArithmeticBinaryOperator<ModOp, Type>;
             using VectorizedMod = VectorizedUnstrictBinaryFunction<RightZeroCheck, ArithmeticMod>;

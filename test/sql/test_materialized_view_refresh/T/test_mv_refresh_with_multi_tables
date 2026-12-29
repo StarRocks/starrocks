@@ -63,15 +63,9 @@ SELECT * FROM test_mv1 ORDER BY dt1 LIMIT 5;
 DROP database db_${uuid0};
 
 -- name: test_range_mv_with_multi_tables3
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 set catalog mv_hive_${uuid0};
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 use mv_hive_db_${uuid0};
 CREATE TABLE partition_table (
   int1 int,
@@ -127,7 +121,10 @@ function: wait_async_materialized_view_finish("db_${uuid0}", "test_mv1")
 SELECT COUNT(1) FROM test_mv1;
 SELECT * FROM test_mv1 ORDER BY dt1 LIMIT 5;
 
-DROP database db_${uuid0};
-DROP table mv_hive_${uuid0}.mv_hive_db_${uuid0}.partition_table force;
-DROP database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
-DROP CATALOG mv_hive_${uuid0};
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.partition_table force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
+} END CLEANUP

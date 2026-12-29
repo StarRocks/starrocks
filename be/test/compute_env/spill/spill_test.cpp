@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <future>
 #include <iterator>
@@ -24,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/coding.h"
 #include "base/hash/hash_util.hpp"
 #include "base/testutil/assert.h"
 #include "base/uid_util.h"
@@ -36,8 +39,11 @@
 #include "column/column_visitor_adapter.h"
 #include "column/const_column.h"
 #include "column/container_resource.h"
+#include "column/json_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
+#include "column/object_column.h"
+#include "column/serde/column_array_serde.h"
 #include "column/sorting/sorting.h"
 #include "column/struct_column.h"
 #include "column/vectorized_fwd.h"
@@ -619,10 +625,12 @@ TEST_F(SpillTest, order_by_process) {
 
     // create spiller
     SpilledOptions spill_options(&ctx->sort_exprs, &ctx->sort_descs);
-    // 4 buffer chunk
     spill_options.mem_table_pool_size = 2;
-    // file size: 1M
-    spill_options.spill_mem_table_bytes_size = 1 * 1024 * 1024;
+    const char* stress = std::getenv("STARROCKS_ORDERED_SPILL_STRESS");
+    const bool full = stress != nullptr && std::strcmp(stress, "1") == 0;
+    // Each chunk has 4096 INT/SMALLINT rows (24 KiB). At 128 KiB, 192 chunks produce at least
+    // 32 runs before compaction, enough to cross the 16-group threshold repeatedly.
+    spill_options.spill_mem_table_bytes_size = full ? 1024 * 1024 : 128 * 1024;
     // spill format type
     spill_options.spill_type = spill::SpillFormaterType::SPILL_BY_COLUMN;
     // enable compaction for spill
@@ -639,7 +647,7 @@ TEST_F(SpillTest, order_by_process) {
         SpillerCaller<spill::RawSpillerWriter*, spill::SpillerReader*> caller(spiller.get());
         ASSERT_OK(spiller->prepare(&dummy_rt_st));
 
-        size_t test_loop = 1024;
+        const size_t test_loop = full ? 1024 : 192;
         std::vector<ChunkPtr> holder;
         size_t contain_rows = 0;
         {
@@ -1521,6 +1529,162 @@ TEST_F(SpillTest, aligned_buffer) {
     ASSERT_TRUE(is_aligned(buffer.data(), 4096));
 }
 
+// Regression test: ColumnarSerde::deserialize must reject an attachment smaller than
+// columns.size() * sizeof(uint32_t) instead of advancing read_cursor past end and
+// triggering signed-to-unsigned wraparound OOB reads in check_remaining_size().
+TEST_F(SpillTest, columnar_serde_rejects_truncated_attachment) {
+    constexpr size_t kNumCols = 8;
+    spill::SpilledOptions opts;
+    opts.mem_table_pool_size = 1;
+    opts.spill_type = spill::SpillFormaterType::SPILL_BY_COLUMN;
+    opts.block_manager = dummy_block_mgr.get();
+
+    auto schema_chunk = std::make_shared<Chunk>();
+    for (size_t i = 0; i < kNumCols; ++i) {
+        schema_chunk->append_column(Int32Column::create(), static_cast<SlotId>(i));
+    }
+
+    auto spiller = spill::make_spilled_factory()->create(opts);
+    spiller->set_metrics(metrics);
+    ASSERT_OK(spiller->prepare(&dummy_rt_st));
+    spiller->_chunk_builder.chunk_schema()->set_schema(schema_chunk);
+    ASSERT_OK(spiller->serde()->prepare());
+
+    // Craft a block whose header claims magic=0xface and attachment_size=20 (< 8 * 4 = 32).
+    // 20 bytes exceeds std::string SSO so the payload is heap-allocated and ASAN catches OOB reads.
+    constexpr size_t kTruncatedAttachmentSize = 20;
+    std::string raw(12 + kTruncatedAttachmentSize, '\0');
+    encode_fixed32_le(reinterpret_cast<uint8_t*>(raw.data()), 0xface);
+    encode_fixed64_le(reinterpret_cast<uint8_t*>(raw.data() + 4), kTruncatedAttachmentSize);
+
+    spill::AcquireBlockOptions block_opts;
+    block_opts.query_id = dummy_rt_st.query_id();
+    block_opts.fragment_instance_id = dummy_rt_st.fragment_instance_id();
+    block_opts.plan_node_id = 1;
+    block_opts.name = "serde_bounds";
+    block_opts.block_size = raw.size();
+    ASSIGN_OR_ABORT(auto block, dummy_block_mgr->acquire_block(block_opts));
+    ASSERT_OK(block->append({Slice(raw)}));
+    ASSERT_OK(block->flush());
+    ASSERT_OK(dummy_block_mgr->release_block(block));
+
+    spill::BlockReaderOptions reader_opts;
+    reader_opts.read_io_timer = metrics.local_read_io_timer;
+    reader_opts.read_io_count = metrics.local_read_io_count;
+    reader_opts.read_io_bytes = metrics.local_restore_bytes;
+    auto reader = block->get_reader(reader_opts);
+    spill::SerdeContext serde_ctx;
+    auto res = spiller->serde()->deserialize(serde_ctx, reader.get());
+    ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+}
+
+// Regression test: check_remaining_size must handle current > end, and ObjectColumnSerde /
+// JsonColumnSerde must validate both object counts and per-object serialized_size before reading.
+TEST_F(SpillTest, column_array_serde_rejects_truncated_object_and_json) {
+    // 1. current > end must fail cleanly without unsigned wraparound.
+    {
+        uint8_t buf[8] = {};
+        auto col = Int32Column::create();
+        auto res = serde::ColumnArraySerde::deserialize(buf + 8, buf, col.get());
+        ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+    }
+
+    // 2. ObjectColumnSerde (BitmapColumn): huge num_objects and truncated serialized_size.
+    {
+        uint8_t huge_cnt[4];
+        encode_fixed32_le(huge_cnt, 1000000);
+        auto col = BitmapColumn::create();
+        auto res = serde::ColumnArraySerde::deserialize(huge_cnt, huge_cnt + sizeof(huge_cnt), col.get());
+        ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+
+        uint8_t trunc_payload[16] = {};
+        encode_fixed32_le(trunc_payload, 1);
+        encode_fixed64_le(trunc_payload + 4, 1024);
+        res = serde::ColumnArraySerde::deserialize(trunc_payload, trunc_payload + sizeof(trunc_payload), col.get());
+        ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+    }
+
+    // 3. JsonColumnSerde: huge num_objects and truncated serialized_size.
+    {
+        uint8_t huge_cnt[8];
+        encode_fixed32_le(huge_cnt, 1);
+        encode_fixed32_le(huge_cnt + 4, 1000000);
+        auto col = JsonColumn::create();
+        auto res = serde::ColumnArraySerde::deserialize(huge_cnt, huge_cnt + sizeof(huge_cnt), col.get());
+        ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+
+        uint8_t trunc_payload[20] = {};
+        encode_fixed32_le(trunc_payload, 1);
+        encode_fixed32_le(trunc_payload + 4, 1);
+        encode_fixed64_le(trunc_payload + 8, 1024);
+        res = serde::ColumnArraySerde::deserialize(trunc_payload, trunc_payload + sizeof(trunc_payload), col.get());
+        ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+    }
+}
+
+namespace {
+class SinkOnlyOutputStream final : public spill::SpillOutputDataStream {
+public:
+    Status append(RuntimeState* state, const std::vector<Slice>& data, size_t total_write_size,
+                  size_t write_num_rows) override {
+        return Status::OK();
+    }
+    Status flush() override { return Status::OK(); }
+    bool is_remote() const override { return false; }
+};
+} // namespace
+
+// Regression test: concurrent ColumnarSerde::serialize() calls across threads with adaptive
+// encode_level=7 must take a locked encode_levels snapshot for both sizing and serialization.
+TEST_F(SpillTest, columnar_serde_concurrent_serialize_is_race_free) {
+    constexpr size_t kNumCols = 4;
+    spill::SpilledOptions opts;
+    opts.mem_table_pool_size = 1;
+    opts.encode_level = 7;
+    opts.spill_type = spill::SpillFormaterType::SPILL_BY_COLUMN;
+    opts.block_manager = dummy_block_mgr.get();
+
+    auto chunk = std::make_shared<Chunk>();
+    for (size_t c = 0; c < kNumCols; ++c) {
+        auto col = Int32Column::create();
+        for (int32_t r = 0; r < 256; ++r) {
+            col->append(static_cast<int32_t>((r * 2654435761u) ^ (c * 97u)));
+        }
+        chunk->append_column(std::move(col), static_cast<SlotId>(c));
+    }
+
+    auto spiller = spill::make_spilled_factory()->create(opts);
+    spiller->set_metrics(metrics);
+    ASSERT_OK(spiller->prepare(&dummy_rt_st));
+    spiller->_chunk_builder.chunk_schema()->set_schema(chunk);
+    ASSERT_OK(spiller->serde()->prepare());
+
+    constexpr int kThreads = 4;
+    constexpr int kIters = 128;
+    std::vector<std::thread> threads;
+    std::vector<Status> results(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            spill::SerdeContext ctx;
+            auto output = std::make_shared<SinkOnlyOutputStream>();
+            for (int i = 0; i < kIters; ++i) {
+                auto st = spiller->serde()->serialize(&dummy_rt_st, ctx, chunk, output, false);
+                if (!st.ok()) {
+                    results[t] = st;
+                    return;
+                }
+            }
+            results[t] = Status::OK();
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    for (int t = 0; t < kThreads; ++t) {
+        ASSERT_OK(results[t]);
+    }
+}
+
 // Rejects exactly the O_DIRECT opens and forwards everything else, so the container's
 // direct-IO-unsupported fallback can be driven on any platform. tmpfs used to serve this purpose
 // (it had no direct_IO), but modern kernels accept O_DIRECT on it, so the refusal has to be
@@ -1802,6 +1966,116 @@ TEST_F(SpillTest, buffered_input_stream_serves_prefetch_request_that_lost_the_ra
     ASSERT_OK(stream->get_next(yield_ctx, ctx).status());
     ASSERT_FALSE(stream->is_ready());
     ASSERT_FALSE(stream->eof());
+}
+
+namespace {
+class ScriptedSpillInputStream final : public spill::SpillInputStream {
+public:
+    ScriptedSpillInputStream(std::vector<ChunkPtr> chunks, Status terminal_status)
+            : _chunks(std::move(chunks)), _terminal_status(std::move(terminal_status)) {}
+
+    StatusOr<ChunkUniquePtr> get_next(workgroup::YieldContext& yield_ctx, spill::SerdeContext& ctx) override {
+        if (_idx < _chunks.size()) {
+            return _chunks[_idx++]->clone_unique();
+        }
+        return _terminal_status;
+    }
+
+    bool is_ready() override { return true; }
+    void close() override {}
+
+private:
+    std::vector<ChunkPtr> _chunks;
+    size_t _idx = 0;
+    Status _terminal_status;
+};
+
+ChunkPtr make_sorted_int_chunk(const std::vector<int32_t>& vals) {
+    auto chunk = std::make_shared<Chunk>();
+    auto col = Int32Column::create();
+    for (int32_t v : vals) {
+        col->append(v);
+    }
+    chunk->append_column(std::move(col), 0);
+    return chunk;
+}
+} // namespace
+
+// Regression test: OrderedInputStream::get_next() must propagate non-EOF errors from
+// child streams instead of swallowing them and returning a clean EndOfFile (silent truncation).
+TEST_F(SpillTest, ordered_input_stream_propagates_child_error) {
+    ObjectPool pool;
+    TExprBuilder order_by_builder;
+    order_by_builder << TYPE_INT;
+    auto order_bys = order_by_builder.get_res();
+
+    SortExecExprs sort_exprs;
+    ASSERT_OK(sort_exprs.init(order_bys, nullptr, &pool, &dummy_rt_st));
+    ASSERT_OK(sort_exprs.prepare(&dummy_rt_st));
+    ASSERT_OK(sort_exprs.open(&dummy_rt_st));
+    DeferOp close_exprs([&]() { sort_exprs.close(&dummy_rt_st); });
+
+    SortDescs descs = SortDescs::asc_null_first(1);
+    workgroup::YieldContext yield_ctx;
+    spill::SerdeContext serde_ctx;
+
+    // 1. Child stream fails with IOError after yielding one chunk: must surface IOError, never EOF.
+    {
+        auto failing_stream = std::make_shared<ScriptedSpillInputStream>(
+                std::vector<ChunkPtr>{make_sorted_int_chunk({1, 3, 5})}, Status::IOError("simulated spill read error"));
+        auto ok_stream = std::make_shared<ScriptedSpillInputStream>(
+                std::vector<ChunkPtr>{make_sorted_int_chunk({2, 4}), make_sorted_int_chunk({6, 8})},
+                Status::EndOfFile("eof"));
+        std::vector<spill::InputStreamPtr> inputs = {failing_stream, ok_stream};
+
+        ASSIGN_OR_ABORT(auto ordered, spill::detail::make_ordered_input_stream(std::move(inputs), &dummy_rt_st, nullptr,
+                                                                               &sort_exprs, &descs, nullptr));
+        Status final_st;
+        for (int i = 0; i < 16; ++i) {
+            ASSERT_TRUE(ordered->is_ready());
+            auto res = ordered->get_next(yield_ctx, serde_ctx);
+            if (!res.ok()) {
+                final_st = res.status();
+                break;
+            }
+        }
+        ASSERT_TRUE(final_st.is_io_error()) << final_st;
+        EXPECT_NE(final_st.message().find("simulated spill read error"), std::string::npos);
+
+        // Subsequent calls must stay ready and continue reporting the error rather than EOF.
+        ASSERT_TRUE(ordered->is_ready());
+        auto repeat = ordered->get_next(yield_ctx, serde_ctx);
+        ASSERT_TRUE(repeat.status().is_io_error()) << repeat.status();
+    }
+
+    // 2. Normal path: all child streams reach EOF cleanly and output is fully merged in order.
+    {
+        auto s0 = std::make_shared<ScriptedSpillInputStream>(std::vector<ChunkPtr>{make_sorted_int_chunk({1, 3, 5})},
+                                                             Status::EndOfFile("eof"));
+        auto s1 = std::make_shared<ScriptedSpillInputStream>(
+                std::vector<ChunkPtr>{make_sorted_int_chunk({2, 4}), make_sorted_int_chunk({6, 8})},
+                Status::EndOfFile("eof"));
+        std::vector<spill::InputStreamPtr> inputs = {s0, s1};
+
+        ASSIGN_OR_ABORT(auto ordered, spill::detail::make_ordered_input_stream(std::move(inputs), &dummy_rt_st, nullptr,
+                                                                               &sort_exprs, &descs, nullptr));
+        std::vector<int32_t> merged;
+        Status final_st;
+        while (true) {
+            ASSERT_TRUE(ordered->is_ready());
+            auto res = ordered->get_next(yield_ctx, serde_ctx);
+            if (!res.ok()) {
+                final_st = res.status();
+                break;
+            }
+            auto* col = down_cast<const Int32Column*>(res.value()->columns()[0].get());
+            for (size_t i = 0; i < col->size(); ++i) {
+                merged.push_back(col->get_data()[i]);
+            }
+        }
+        ASSERT_TRUE(final_st.is_end_of_file()) << final_st;
+        EXPECT_EQ((std::vector<int32_t>{1, 2, 3, 4, 5, 6, 8}), merged);
+    }
 }
 
 /*

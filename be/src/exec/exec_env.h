@@ -38,7 +38,6 @@
 #include <memory>
 
 #include "common/status.h"
-#include "common/thread/threadpool.h"
 #include "compute_env/query_cache/cache_manager_fwd.h"
 #include "compute_env/workgroup/work_group_fwd.h"
 #include "exec_primitive/pipeline/pipeline_fwd.h"

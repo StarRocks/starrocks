@@ -24,6 +24,7 @@ import com.starrocks.connector.ColumnTypeConverter;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.RemoteFileInputFormat;
 import com.starrocks.sql.common.ErrorType;
+import com.starrocks.type.StringType;
 import com.starrocks.type.Type;
 import com.starrocks.type.UnknownType;
 import io.delta.kernel.data.ArrayValue;
@@ -81,9 +82,23 @@ public class DeltaUtils {
             Column column = buildColumnWithColumnMapping(field, type, columnMappingMode);
             fullSchema.add(column);
         }
+        addMetaColumns(fullSchema);
 
         return new DeltaLakeTable(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalog, dbName, tblName, fullSchema,
                 loadPartitionColumnNames(snapshotImpl), snapshotImpl, deltaLakeEngine, snapshot.getMetastoreTable());
+    }
+
+    // Hidden meta column carrying the scanned file's path (like Iceberg's _file), so a statistics query can
+    // group rows by file. Skipped when the table already has a column of that name.
+    private static void addMetaColumns(List<Column> fullSchema) {
+        boolean exists = fullSchema.stream()
+                .anyMatch(column -> column.getName().equalsIgnoreCase(DeltaLakeTable.FILE_PATH));
+        if (exists) {
+            return;
+        }
+        Column filePath = new Column(DeltaLakeTable.FILE_PATH, StringType.STRING, true);
+        filePath.setIsHidden(true);
+        fullSchema.add(filePath);
     }
 
     public static List<String> loadPartitionColumnNames(SnapshotImpl snapshot) {

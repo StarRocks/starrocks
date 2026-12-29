@@ -27,7 +27,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 ```SQL
 REVOKE
-    { CREATE RESOURCE GROUP | CREATE RESOURCE | CREATE EXTERNAL CATALOG | REPOSITORY | BLACKLIST | FILE | OPERATE | CREATE STORAGE VOLUME } 
+    { CREATE RESOURCE GROUP | CREATE RESOURCE | CREATE EXTERNAL CATALOG | REPOSITORY | BLACKLIST | FILE | OPERATE | CREATE STORAGE VOLUME | CREATE AI PROVIDER } 
     ON SYSTEM
     FROM { ROLE | USER} {<role_name>|<user_identity>}
 ```
@@ -35,10 +35,13 @@ REVOKE
 #### AI 函数与 Provider
 
 ```sql
-REVOKE USAGE ON ALL AI FUNCTIONS FROM {ROLE <role_name> | USER <user_identity>};
-REVOKE USAGE ON AI FUNCTION <function_name> FROM {ROLE <role_name> | USER <user_identity>};
-REVOKE USAGE ON AI PROVIDER <provider_name> FROM {ROLE <role_name> | USER <user_identity>};
-REVOKE USAGE ON ALL AI PROVIDERS FROM {ROLE <role_name> | USER <user_identity>};
+REVOKE USAGE
+    ON { AI FUNCTION <function_name> [, <function_name>, ...] | ALL AI FUNCTIONS }
+    FROM { ROLE <role_name> | USER <user_identity> };
+
+REVOKE { USAGE | ALTER | DROP | ALL [PRIVILEGES] }
+    ON { AI PROVIDER <provider_name> [, <provider_name>, ...] | ALL AI PROVIDERS }
+    FROM { ROLE <role_name> | USER <user_identity> };
 ```
 
 撤权影响后续执行和重新规划，包括预处理语句 EXECUTE，不会取消已经运行的查询。本功能接入原生授权；未实现 AI 检查的外部访问控制器将拒绝这些操作。

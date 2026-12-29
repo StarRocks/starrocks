@@ -1,0 +1,20 @@
+-- name: test_large_in_predicate_position
+-- With a large IN list (large_in_predicate_threshold lowered to 2) nested in another expression, or with a constant
+-- on its left side, the large IN rewrite overflowed the stack or failed in the cost model; the statement must take the
+-- large IN retry and return the same rows as with the default threshold.
+CREATE DATABASE test_large_in_predicate_position_${uuid0};
+USE test_large_in_predicate_position_${uuid0};
+CREATE TABLE t1 (k INT, v VARCHAR(16)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t1 VALUES (1, 'a'), (2, 'b'), (3, 'c');
+SET large_in_predicate_threshold = 2;
+SELECT count(*) FROM t1 WHERE (v IN ('a','b')) IS NULL;
+SELECT count(*) FROM t1 WHERE coalesce(v IN ('a','b'), FALSE);
+SELECT count(*) FROM t1 WHERE CAST(v IN ('a','b') AS INT) = 1;
+SELECT k FROM t1 WHERE CASE WHEN k > 0 THEN v IN ('a','b') ELSE false END ORDER BY k;
+SELECT k FROM t1 WHERE IF(k > 0, v IN ('a','b'), false) ORDER BY k;
+SELECT count(*) FROM t1 WHERE 'z' IN ('a','b');
+SELECT count(*) FROM t1 WHERE 'z' NOT IN ('a','b');
+SELECT count(*) FROM t1 HAVING 'n2' IN ('n2','n3');
+SELECT k FROM t1 WHERE v IN ('a','b') ORDER BY k;
+SET large_in_predicate_threshold = 100000;
+DROP DATABASE test_large_in_predicate_position_${uuid0} FORCE;

@@ -97,7 +97,7 @@ struct ColumnPtrBuilder {
 
 MutableColumnPtr column_from_pool(const Field& field) {
     const auto type = field.type()->type();
-    if (type == TYPE_GEOGRAPHY || type == TYPE_GEOMETRY) {
+    if (is_geo_type(type)) {
         return ChunkFactory::column_from_field(field);
     }
     auto precision = field.type()->precision();

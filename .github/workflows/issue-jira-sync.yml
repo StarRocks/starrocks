@@ -17,7 +17,7 @@ permissions: {}
 
 jobs:
   sync:
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     if: github.repository == 'StarRocks/starrocks'
     env:
       ISSUE_JIRA_SYNC_ENABLED: ${{ vars.ISSUE_JIRA_SYNC_ENABLED }}

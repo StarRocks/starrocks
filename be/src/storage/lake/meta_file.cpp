@@ -30,6 +30,7 @@
 #include "base/utility/defer_op.h"
 #include "common/config_lake_fwd.h"
 #include "common/config_primary_key_fwd.h"
+#include "fs/fs_factory.h"
 #include "fs/fs_util.h"
 #include "gutil/strings/substitute.h"
 #include "storage/del_vector.h"
@@ -1451,6 +1452,15 @@ void MetaFileBuilder::finalize_sstable_meta(const PersistentIndexSstableMetaPB& 
     _tablet_meta->mutable_sstable_meta()->CopyFrom(sstable_meta);
 }
 
+// Whether |file| records a size that holds |page|. Metadata written before the size was recorded has none.
+static bool recorded_size_holds_page(const FileMetaPB& file, const DelvecPagePB& page) {
+    if (file.size() <= 0) {
+        return false;
+    }
+    const auto size = static_cast<uint64_t>(file.size());
+    return page.offset() <= size && page.size() <= size - page.offset();
+}
+
 // get delvec by DelvecPagePB
 Status get_del_vec(TabletManager* tablet_mgr, const TabletMetadata& metadata, const DelvecPagePB& delvec_page,
                    bool fill_cache, const LakeIOOptions& lake_io_opts, DelVector* delvec) {
@@ -1481,12 +1491,17 @@ Status get_del_vec(TabletManager* tablet_mgr, const TabletMetadata& metadata, co
                     : tablet_mgr->delvec_location(metadata.id(), delvec_name);
     auto read_page = [&]() -> Status {
         TRACE_COUNTER_SCOPE_LATENCY_US("delvec_file_read_latency_us");
-        std::unique_ptr<RandomAccessFile> rf;
-        if (lake_io_opts.fs && lake_io_opts.location_provider) {
-            ASSIGN_OR_RETURN(rf, lake_io_opts.fs->new_random_access_file(opts, delvec_path));
-        } else {
-            ASSIGN_OR_RETURN(rf, fs::new_random_access_file(opts, delvec_path));
+        std::shared_ptr<FileSystem> file_system = lake_io_opts.fs;
+        if (!(lake_io_opts.fs && lake_io_opts.location_provider)) {
+            ASSIGN_OR_RETURN(file_system, FileSystemFactory::CreateSharedFromString(delvec_path));
         }
+        // With the size the tablet metadata records, the file system need not look it up, which costs a request to
+        // the object store whenever no local cache holds the file.
+        FileInfo delvec_file{.path = delvec_path};
+        if (recorded_size_holds_page(iter->second, delvec_page)) {
+            delvec_file.size = iter->second.size();
+        }
+        ASSIGN_OR_RETURN(auto rf, file_system->new_random_access_file(opts, delvec_file));
         return rf->read_at_fully(delvec_page.offset(), buf.data(), delvec_page.size());
     };
     // Returns Corruption only when strict checking is on; a mismatch is otherwise

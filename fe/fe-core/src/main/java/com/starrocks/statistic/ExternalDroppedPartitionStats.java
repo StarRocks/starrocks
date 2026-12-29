@@ -18,10 +18,8 @@ import com.google.common.collect.Lists;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.connector.ConnectorPartitionTraits;
-import com.starrocks.connector.PartitionUtil;
 import com.starrocks.qe.ConnectContext;
 
-import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -89,15 +87,12 @@ final class ExternalDroppedPartitionStats {
     // Partition names as the collection stores them (see ExternalFullStatisticsCollectJob#buildColumnSelectFromCTE):
     // Iceberg names as listed, other connectors normalized so their NULL placeholders (e.g.
     // __HIVE_DEFAULT_PARTITION__) read as NULL. Comparing the raw listed names against the stored ones would take a
-    // live NULL partition for a dropped one.
+    // live NULL partition for a dropped one. A long name is hashed (ExternalFullStatisticsCollectJob#partitionNameKey).
     static Set<String> toStoredPartitionNames(Table table, List<String> partitionNames) {
-        if (table.isIcebergTable()) {
-            return new HashSet<>(partitionNames);
+        Set<String> result = new HashSet<>();
+        for (String partitionName : partitionNames) {
+            result.add(ExternalFullStatisticsCollectJob.partitionNameKey(table, partitionName));
         }
-        Collection<String> nullValues = ExternalFullStatisticsCollectJob.resolveNullValues(table);
-        List<String> partitionColumnNames = table.getPartitionColumnNames();
-        return partitionNames.stream()
-                .map(p -> PartitionUtil.normalizePartitionName(p, partitionColumnNames, nullValues))
-                .collect(Collectors.toSet());
+        return result;
     }
 }

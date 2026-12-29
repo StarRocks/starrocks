@@ -31,7 +31,6 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.load.Load;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.server.CatalogMgr;
 import com.starrocks.sql.ast.DeleteStmt;
 import com.starrocks.sql.ast.JoinRelation;
 import com.starrocks.sql.ast.KeysType;
@@ -270,8 +269,10 @@ public class DeleteAnalyzer {
         AnalyzerUtils.setIcebergWriteBranch(tableRelation, table, deleteStatement.getTargetBranch());
         Relation relation = tableRelation;
         if (deleteStatement.getUsingRelations() != null) {
-            for (Relation r : deleteStatement.getUsingRelations()) {
-                relation = new JoinRelation(null, relation, r, null, false);
+            List<Relation> usingRelations = deleteStatement.getUsingRelations();
+            for (int i = 0; i < usingRelations.size(); i++) {
+                relation = new JoinRelation(null, relation, usingRelations.get(i), null,
+                        deleteStatement.isLateralUsingRelation(i));
             }
             // a row joined to several USING rows must be deleted once, or the delete file counts it twice
             selectList.setIsDistinct(true);
@@ -298,20 +299,12 @@ public class DeleteAnalyzer {
 
     private static void analyzePaimonTable(DeleteStmt deleteStatement, PaimonTable paimonTable,
                                            ConnectContext session) {
-        if (CatalogMgr.isInternalCatalog(paimonTable.getCatalogName())) {
-            throw new SemanticException("Paimon writes require an external Paimon catalog");
-        }
-        if (session.getTxnId() != 0) {
-            throw new SemanticException("Paimon writes are not supported in an explicit transaction");
-        }
-        if (deleteStatement.getTargetBranch() != null) {
-            throw new SemanticException("Only an Iceberg table can be written on a branch");
-        }
-        PaimonUtils.validateWriteTarget(paimonTable);
-        if (paimonTable.getPrimaryKeyColumnNames().isEmpty()) {
+        PaimonTable writeTarget = PaimonUtils.prepareDmlWriteTarget(
+                paimonTable, session, deleteStatement.getTargetBranch(), "DELETE");
+        if (writeTarget.getPrimaryKeyColumnNames().isEmpty()) {
             throw new SemanticException("Paimon DELETE is only supported for primary-key tables");
         }
-        if (new CoreOptions(paimonTable.getNativeTable().options()).ignoreDelete()) {
+        if (new CoreOptions(writeTarget.getNativeTable().options()).ignoreDelete()) {
             throw new SemanticException("Paimon DELETE is not supported when table option 'ignore-delete' is true");
         }
         if (deleteStatement.getPartitionNames() != null) {
@@ -325,7 +318,6 @@ public class DeleteAnalyzer {
             throw new SemanticException("Delete for Paimon table does not support `with` clause");
         }
 
-        PaimonTable writeTarget = paimonTable.hasNativeWriteIdentity() ? paimonTable : paimonTable.copyForWrite();
         TableName tableName = TableName.fromTableRef(deleteStatement.getTableRef());
         List<Column> targetColumns = writeTarget.getFullSchema();
         SelectList selectList = new SelectList();
@@ -431,8 +423,10 @@ public class DeleteAnalyzer {
 
         Relation relation = new TableRelation(tableName);
         if (deleteStatement.getUsingRelations() != null) {
-            for (Relation r : deleteStatement.getUsingRelations()) {
-                relation = new JoinRelation(null, relation, r, null, false);
+            List<Relation> usingRelations = deleteStatement.getUsingRelations();
+            for (int i = 0; i < usingRelations.size(); i++) {
+                relation = new JoinRelation(null, relation, usingRelations.get(i), null,
+                        deleteStatement.isLateralUsingRelation(i));
             }
         }
         SelectRelation selectRelation =

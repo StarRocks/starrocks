@@ -1923,56 +1923,81 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
 
     // ---------------------------------------- AI Provider Statement ---------------------------------------
 
-    private void requireSystemOperate(ConnectContext context, String action) {
+    @Override
+    public Void visitCreateAIProviderStatement(
+            com.starrocks.sql.ast.aiprovider.CreateAIProviderStmt statement, ConnectContext context) {
         try {
-            Authorizer.checkSystemAction(context, PrivilegeType.OPERATE);
+            Authorizer.checkSystemAction(context, PrivilegeType.CREATE_AI_PROVIDER);
         } catch (AccessDeniedException e) {
             AccessDeniedException.reportAccessDenied(
                     InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
                     context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
-                    action, ObjectType.SYSTEM.name(), null);
+                    PrivilegeType.CREATE_AI_PROVIDER.name(), ObjectType.SYSTEM.name(), null);
         }
-    }
-
-    @Override
-    public Void visitCreateAIProviderStatement(
-            com.starrocks.sql.ast.aiprovider.CreateAIProviderStmt statement, ConnectContext context) {
-        requireSystemOperate(context, "CREATE AI PROVIDER");
         return null;
     }
 
     @Override
     public Void visitAlterAIProviderStatement(
             com.starrocks.sql.ast.aiprovider.AlterAIProviderStmt statement, ConnectContext context) {
-        requireSystemOperate(context, "ALTER AI PROVIDER");
+        try {
+            Authorizer.checkAIProviderAction(context, statement.getName(), PrivilegeType.ALTER);
+        } catch (AccessDeniedException e) {
+            AccessDeniedException.reportAccessDenied(
+                    InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
+                    context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
+                    PrivilegeType.ALTER.name(), ObjectType.AI_PROVIDER.name(), statement.getName());
+        }
         return null;
     }
 
     @Override
     public Void visitDropAIProviderStatement(
             com.starrocks.sql.ast.aiprovider.DropAIProviderStmt statement, ConnectContext context) {
-        requireSystemOperate(context, "DROP AI PROVIDER");
+        try {
+            Authorizer.checkAIProviderAction(context, statement.getName(), PrivilegeType.DROP);
+        } catch (AccessDeniedException e) {
+            AccessDeniedException.reportAccessDenied(
+                    InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
+                    context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
+                    PrivilegeType.DROP.name(), ObjectType.AI_PROVIDER.name(), statement.getName());
+        }
         return null;
     }
 
     @Override
     public Void visitSetDefaultAIProviderStatement(
             com.starrocks.sql.ast.aiprovider.SetDefaultAIProviderStmt statement, ConnectContext context) {
-        requireSystemOperate(context, "SET DEFAULT AI PROVIDER");
+        try {
+            Authorizer.checkSystemAction(context, PrivilegeType.OPERATE);
+        } catch (AccessDeniedException e) {
+            AccessDeniedException.reportAccessDenied(
+                    InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
+                    context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
+                    PrivilegeType.OPERATE.name(), ObjectType.SYSTEM.name(), null);
+        }
         return null;
     }
 
     @Override
     public Void visitShowAIProvidersStatement(
             com.starrocks.sql.ast.aiprovider.ShowAIProvidersStmt statement, ConnectContext context) {
-        requireSystemOperate(context, "SHOW AI PROVIDERS");
+        // `SHOW AI PROVIDERS` only returns providers on which the user has any privilege,
+        // filtered during execution in `ShowExecutor#visitShowAIProvidersStatement`.
         return null;
     }
 
     @Override
     public Void visitDescAIProviderStatement(
             com.starrocks.sql.ast.aiprovider.DescAIProviderStmt statement, ConnectContext context) {
-        requireSystemOperate(context, "DESC AI PROVIDER");
+        try {
+            Authorizer.checkAnyActionOnAIProvider(context, statement.getName());
+        } catch (AccessDeniedException e) {
+            AccessDeniedException.reportAccessDenied(
+                    InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
+                    context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
+                    PrivilegeType.ANY.name(), ObjectType.AI_PROVIDER.name(), statement.getName());
+        }
         return null;
     }
 
@@ -2698,6 +2723,14 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
                 }
             } else if (setVar instanceof SystemVariable) {
                 SetType type = ((SystemVariable) setVar).getType();
+                if (type != SetType.GLOBAL
+                        && SessionVariable.WAREHOUSE_NAME.equalsIgnoreCase(((SystemVariable) setVar).getVariable())) {
+                    // switching back to the default warehouse needs no privilege, as for SET WAREHOUSE
+                    String warehouseName = ((SystemVariable) setVar).getResolvedExpression().getStringValue();
+                    if (!warehouseName.equalsIgnoreCase(WarehouseManager.DEFAULT_WAREHOUSE_NAME)) {
+                        checkWarehouseUsagePrivilege(warehouseName, context);
+                    }
+                }
                 if (type != null && type.equals(SetType.GLOBAL)) {
                     try {
                         Authorizer.checkSystemAction(context,
@@ -3501,6 +3534,10 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
     }
 
     public Void visitSetWarehouseStatement(SetWarehouseStmt statement, ConnectContext context) {
+        // switching back to the default warehouse needs no privilege, as for the SET_VAR hint
+        if (statement.getWarehouseName().equalsIgnoreCase(WarehouseManager.DEFAULT_WAREHOUSE_NAME)) {
+            return null;
+        }
         try {
             Authorizer.checkWarehouseAction(context, statement.getWarehouseName(), PrivilegeType.USAGE);
         } catch (AccessDeniedException e) {

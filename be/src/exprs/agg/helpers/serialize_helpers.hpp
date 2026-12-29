@@ -17,12 +17,15 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
 #include <boost/type_index.hpp>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,28 +33,43 @@
 
 namespace starrocks {
 
+namespace serialize_helpers {
+
+// A value that is copied byte for byte. A pointer is not one: `serialize(&value, buffer)` must copy `value`,
+// not its address.
+template <typename T>
+concept RawValue = std::is_trivially_copyable_v<T> && !std::is_pointer_v<T>;
+
+template <typename T>
+concept MapType = std::same_as<T, std::map<typename T::key_type, typename T::mapped_type>> ||
+                  std::same_as<T, std::unordered_map<typename T::key_type, typename T::mapped_type>>;
+
+template <typename T>
+concept SetType =
+        std::same_as<T, std::set<typename T::key_type>> || std::same_as<T, std::unordered_set<typename T::key_type>>;
+
+} // namespace serialize_helpers
+
 class SerializeHelpers {
 public:
-    template <typename T>
+    template <serialize_helpers::RawValue T>
     static void serialize(const T* data, uint8_t*& buffer, size_t num_elems = 1) {
-        using T_ = std::remove_cv_t<std::remove_reference_t<T>>;
         std::copy_n(reinterpret_cast<const uint8_t*>(data), num_elems * sizeof(T), buffer);
         buffer += num_elems * sizeof(T);
     }
 
-    template <typename T>
+    template <serialize_helpers::RawValue T>
     static void deserialize(const uint8_t*& buffer, T* data, size_t num_elems = 1) {
-        using T_ = std::remove_cv_t<std::remove_reference_t<T>>;
         std::copy_n(buffer, num_elems * sizeof(T), reinterpret_cast<uint8_t*>(data));
         buffer += num_elems * sizeof(T);
     }
 
-    template <typename T>
+    template <serialize_helpers::RawValue T>
     static void serialize(const T& data, uint8_t*& buffer) {
         serialize(&data, buffer, 1);
     }
 
-    template <typename T>
+    template <serialize_helpers::RawValue T>
     static void deserialize(const uint8_t*& buffer, T& data) {
         deserialize(buffer, &data, 1);
     }
@@ -88,13 +106,8 @@ public:
         }
     }
 
-    template <typename MapType>
-    static typename std::enable_if_t<
-            std::is_same_v<MapType, std::map<typename MapType::key_type, typename MapType::mapped_type>> ||
-                    std::is_same_v<MapType,
-                                   std::unordered_map<typename MapType::key_type, typename MapType::mapped_type>>,
-            void>
-    serialize(MapType const& data, uint8_t*& buffer) {
+    template <serialize_helpers::MapType Map>
+    static void serialize(Map const& data, uint8_t*& buffer) {
         size_t size = data.size();
         serialize(size, buffer);
         for (auto const& [key, value] : data) {
@@ -103,29 +116,21 @@ public:
         }
     }
 
-    template <typename MapType>
-    static typename std::enable_if_t<
-            std::is_same_v<MapType, std::map<typename MapType::key_type, typename MapType::mapped_type>> ||
-                    std::is_same_v<MapType,
-                                   std::unordered_map<typename MapType::key_type, typename MapType::mapped_type>>,
-            void>
-    deserialize(const uint8_t*& buffer, MapType& data) {
+    template <serialize_helpers::MapType Map>
+    static void deserialize(const uint8_t*& buffer, Map& data) {
         size_t size = 0;
         deserialize(buffer, size);
         for (size_t i = 0; i < size; ++i) {
-            typename MapType::key_type key;
-            typename MapType::mapped_type value;
+            typename Map::key_type key;
+            typename Map::mapped_type value;
             deserialize(buffer, key);
             deserialize(buffer, value);
             data[std::move(key)] = std::move(value);
         }
     }
 
-    template <typename SetType>
-    static typename std::enable_if_t<std::is_same_v<SetType, std::set<typename SetType::key_type>> ||
-                                             std::is_same_v<SetType, std::unordered_set<typename SetType::key_type>>,
-                                     void>
-    serialize(SetType const& data, uint8_t*& buffer) {
+    template <serialize_helpers::SetType Set>
+    static void serialize(Set const& data, uint8_t*& buffer) {
         size_t size = data.size();
         serialize(size, buffer);
         for (auto const& key : data) {
@@ -133,15 +138,12 @@ public:
         }
     }
 
-    template <typename SetType>
-    static typename std::enable_if_t<std::is_same_v<SetType, std::set<typename SetType::key_type>> ||
-                                             std::is_same_v<SetType, std::unordered_set<typename SetType::key_type>>,
-                                     void>
-    deserialize(const uint8_t*& buffer, SetType& data) {
+    template <serialize_helpers::SetType Set>
+    static void deserialize(const uint8_t*& buffer, Set& data) {
         size_t size = 0;
         deserialize(buffer, size);
         for (size_t i = 0; i < size; ++i) {
-            typename SetType::key_type key;
+            typename Set::key_type key;
             deserialize(buffer, key);
             data.emplace(std::move(key));
         }
@@ -161,7 +163,7 @@ public:
         }
     }
 
-    template <typename T>
+    template <serialize_helpers::RawValue T>
     static size_t serialized_size(T const&) {
         return sizeof(T);
     }
@@ -186,13 +188,8 @@ public:
         return size;
     }
 
-    template <typename MapType>
-    static typename std::enable_if_t<
-            std::is_same_v<MapType, std::map<typename MapType::key_type, typename MapType::mapped_type>> ||
-                    std::is_same_v<MapType,
-                                   std::unordered_map<typename MapType::key_type, typename MapType::mapped_type>>,
-            size_t>
-    serialized_size(MapType const& data) {
+    template <serialize_helpers::MapType Map>
+    static size_t serialized_size(Map const& data) {
         size_t size = sizeof(size_t);
         for (auto const& [key, value] : data) {
             size += serialized_size(key) + serialized_size(value);
@@ -200,11 +197,8 @@ public:
         return size;
     }
 
-    template <typename SetType>
-    static typename std::enable_if_t<std::is_same_v<SetType, std::set<typename SetType::key_type>> ||
-                                             std::is_same_v<SetType, std::unordered_set<typename SetType::key_type>>,
-                                     size_t>
-    serialized_size(SetType const& data) {
+    template <serialize_helpers::SetType Set>
+    static size_t serialized_size(Set const& data) {
         size_t size = sizeof(size_t);
         for (auto const& elem : data) {
             size += serialized_size(elem);

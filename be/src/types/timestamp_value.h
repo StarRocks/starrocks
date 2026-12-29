@@ -194,6 +194,17 @@ inline TimestampValue::operator DateValue() const {
     return DateValue{timestamp::to_julian(_timestamp)};
 }
 
+inline void TimestampValue::from_unix_second(int64_t second, int64_t microsecond) {
+    second += timestamp::UNIX_EPOCH_SECONDS;
+    JulianDate day = second / SECS_PER_DAY;
+    Timestamp s = second % SECS_PER_DAY;
+    _timestamp = timestamp::from_julian_and_time(day, s * USECS_PER_SEC + microsecond);
+}
+
+inline bool TimestampValue::is_valid() const {
+    return (_timestamp >= timestamp::MIN_TIMESTAMP) & (_timestamp <= timestamp::MAX_TIMESTAMP);
+}
+
 template <bool end>
 void TimestampValue::floor_to_microsecond_period(long period) {
     int64_t microseconds = ((timestamp::to_julian(_timestamp) - date::AD_EPOCH_JULIAN) * SECS_PER_DAY * USECS_PER_SEC) +

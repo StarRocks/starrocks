@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Locale;
 
 public class ExpressionPrinterTest {
     private static final ColumnRefOperator X = new ColumnRefOperator(1, IntegerType.BIGINT, "x", true);
@@ -107,5 +108,21 @@ public class ExpressionPrinterTest {
         Assertions.assertEquals("1:x > 2024-01-01 00:00:00.000001", print(BinaryPredicateOperator.gt(X, micro)));
         // Plan SQL quotes the same text, and it is parsed again.
         Assertions.assertEquals("'2024-01-01 00:00:00.000001'", new Expr2SQLPrinter<Void>().print(micro));
+    }
+
+    @Test
+    public void testDateIsLocaleIndependent() {
+        ConstantOperator date = ConstantOperator.createDate(LocalDateTime.of(2024, 1, 5, 0, 0, 0));
+        ConstantOperator whole = ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 5, 3, 4, 5));
+        ConstantOperator micro = ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 5, 3, 4, 5, 1_000));
+        Locale previous = Locale.getDefault();
+        try {
+            Locale.setDefault(Locale.forLanguageTag("ar-SA-u-nu-arab"));
+            Assertions.assertEquals("2024-01-05", print(date));
+            Assertions.assertEquals("2024-01-05 03:04:05", print(whole));
+            Assertions.assertEquals("2024-01-05 03:04:05.000001", print(micro));
+        } finally {
+            Locale.setDefault(previous);
+        }
     }
 }

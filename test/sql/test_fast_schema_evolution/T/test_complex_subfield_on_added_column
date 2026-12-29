@@ -1,0 +1,25 @@
+-- name: test_complex_subfield_on_added_column @cloud
+-- Columns added by fast schema evolution are missing from the older segments. A query that reads only
+-- the offsets of an ARRAY or MAP, or the keys of a MAP, must get the same column shape from those
+-- segments as from the segments that store the column, so that chunks from both can be merged.
+create database test_complex_subfield_added_column_${uuid0};
+use test_complex_subfield_added_column_${uuid0};
+create table t (c varchar(32) not null, id int not null, v varchar(32))
+primary key(c, id)
+distributed by hash(c) buckets 1
+properties("replication_num" = "1", "cloud_native_fast_schema_evolution_v2" = "true");
+insert into t select 'c1', generate_series, 'a' from table(generate_series(1, 5000));
+insert into t select 'c1', generate_series, 'b' from table(generate_series(5001, 50000));
+insert into t select 'c1', generate_series, 'c' from table(generate_series(50001, 53000));
+insert into t select 'c1', generate_series, 'd' from table(generate_series(53001, 53500));
+alter table t add column tags array<varchar(64)>, add column attrs map<varchar(32), int>;
+function: wait_table_schema_change_finish("test_complex_subfield_added_column_${uuid0}", "t")
+set partial_update_mode = 'column';
+update t set tags = [], attrs = map{} where id between 5001 and 5100;
+update t set tags = ['q'], attrs = map{'k': 1} where id between 49990 and 50000;
+select count(*), count(tags), count(attrs) from t;
+select sum(array_length(tags)), sum(map_size(attrs)), sum(array_length(map_keys(attrs))), count(array_length(tags)) from t;
+select ifnull(max(array_length(tags)), 0) <= 1 from t sample('seed' = '1', 'percent' = '20');
+select ifnull(max(map_size(attrs)), 0) <= 1 from t sample('seed' = '1', 'percent' = '20');
+select ifnull(max(array_length(map_keys(attrs))), 0) <= 1 from t sample('seed' = '1', 'percent' = '20');
+drop database test_complex_subfield_added_column_${uuid0} force;

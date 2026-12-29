@@ -92,6 +92,8 @@ public class QueryDumpInfo implements DumpInfo {
     // partition pruning (partitions=X/Y). Only emitted by newer dumps for partitioned iceberg tables.
     private final Map<String, List<String>> externalTablePartitionNameMap = new LinkedHashMap<>();
     // tableName->createTableStmt
+    // db.table -> what the statistics sources answered for each scan of it (see ExternalScanStatsRecord)
+    private final Map<String, List<ExternalScanStatsRecord>> externalScanStatisticsMap = new LinkedHashMap<>();
     private final Map<String, String> createTableStmtMap = new LinkedHashMap<>();
     // viewName->createViewStmt
     private final Map<String, String> createViewStmtMap = new LinkedHashMap<>();
@@ -252,6 +254,7 @@ public class QueryDumpInfo implements DumpInfo {
         this.resourceSet.clear();
         this.hmsTableMap.clear();
         this.exceptionList.clear();
+        this.externalScanStatisticsMap.clear();
     }
 
     public void addPartitionRowCount(String tableName, String partition, long rowCount) {
@@ -422,6 +425,23 @@ public class QueryDumpInfo implements DumpInfo {
 
     public Map<String, List<String>> getExternalTablePartitionNameMap() {
         return externalTablePartitionNameMap;
+    }
+
+    @Override
+    public void addExternalScanStatistics(Table table, ExternalScanStatsRecord record) {
+        addExternalScanStatistics(getTableName(table.getId()), record);
+    }
+
+    // A scan estimated again (the same scan derived more than once) keeps the latest answers.
+    public void addExternalScanStatistics(String dbAndTable, ExternalScanStatsRecord record) {
+        List<ExternalScanStatsRecord> records =
+                externalScanStatisticsMap.computeIfAbsent(dbAndTable, k -> new ArrayList<>());
+        records.removeIf(existing -> existing.scanKey().equals(record.scanKey()));
+        records.add(record);
+    }
+
+    public Map<String, List<ExternalScanStatsRecord>> getExternalScanStatisticsMap() {
+        return externalScanStatisticsMap;
     }
 
     public Map<String, String> getCreateTableStmtMap() {

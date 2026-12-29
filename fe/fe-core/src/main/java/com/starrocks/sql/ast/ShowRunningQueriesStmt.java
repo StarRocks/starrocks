@@ -80,7 +80,9 @@ public class ShowRunningQueriesStmt extends ShowStmt {
         return ((AstVisitorExtendInterface<R, C>) visitor).visitShowRunningQueriesStatement(this, context);
     }
 
+    // The parsed LIMIT is kept in limitElement, which the analyzer resolves when it is a user variable;
+    // the int limit is only for a statement built without one. OFFSET is not supported.
     public int getLimit() {
-        return limit;
+        return limitElement != null ? (int) limitElement.getLimit() : limit;
     }
 }

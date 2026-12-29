@@ -85,7 +85,7 @@ static Status type_desc_to_pb(const std::vector<TTypeNode>& types, int* index, C
         auto& scalar = curr_type_node.scalar_type;
 
         LogicalType field_type = thrift_to_type(scalar.type);
-        if (field_type == TYPE_GEOGRAPHY || field_type == TYPE_GEOMETRY) {
+        if (is_geo_type(field_type)) {
             if (is_nested) {
                 return Status::NotSupported("Nested native geo columns are not supported");
             }

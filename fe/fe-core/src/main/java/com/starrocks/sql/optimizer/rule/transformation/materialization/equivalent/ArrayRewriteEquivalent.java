@@ -24,6 +24,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorUtil;
@@ -152,18 +153,34 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
                 new ArrayType(newInputArgType),
                 Lists.newArrayList(replace),
                 rollup);
-        return new CallOperator(mapped, call.getType(), Lists.newArrayList(res), replaced);
+        // the caller casts it back to the type of `call` once the aggregate inside is split out
+        return new CallOperator(mapped, getMappedType(call, replaced), Lists.newArrayList(res), replaced);
     }
 
-    CallOperator makeNoRollupAggFunc(ScalarOperator replace, CallOperator call,
-                                   Function.CompareMode compareMode, String mapped) {
+    /**
+     * array_length returns INT while count returns BIGINT: type the mapped call as what it really returns, or
+     * BE reads its INT result as a BIGINT. array_sum's integer and floating results already match sum's, and
+     * its decimal result takes the precision of the query's sum.
+     */
+    private static Type getMappedType(CallOperator call, Function mapped) {
+        Type returnType = mapped.getReturnType();
+        return returnType.isDecimalV3() ? call.getType() : returnType;
+    }
+
+    ScalarOperator makeNoRollupAggFunc(ScalarOperator replace, CallOperator call,
+                                       Function.CompareMode compareMode, String mapped) {
         Type newInputArgType = call.getChild(0).getType();
         Type[] argTypes = new Type[] {new ArrayType(newInputArgType)};
         Function replaced = ExprUtils.getBuiltinFunction(mapped, argTypes, compareMode);
         if (replaced == null) {
             return null;
         }
-        return new CallOperator(mapped, call.getType(), Lists.newArrayList(replace), replaced);
+        CallOperator mappedCall = new CallOperator(mapped, getMappedType(call, replaced),
+                Lists.newArrayList(replace), replaced);
+        if (mappedCall.getType().equals(call.getType())) {
+            return mappedCall;
+        }
+        return new CastOperator(call.getType(), mappedCall, true);
     }
 
     @Override

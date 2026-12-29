@@ -195,10 +195,10 @@ static inline uint64_t LE_LOAD64(const uint8_t* p) {
     *l = table3_[c & 0xff] ^ table2_[(c >> 8) & 0xff] ^ table1_[(c >> 16) & 0xff] ^ table0_[c >> 24];
 }
 
+#if !defined(__aarch64__)
+// aarch64 dispatches through Fast_CRC32_Arm / Slow_CRC32 in ExtendFallback(), so this is x86-only.
 static inline void Fast_CRC32(uint64_t* l, uint8_t const** p) {
-#if defined(__aarch64__)
-    Slow_CRC32(l, p); // Only used if called statically without dispatch
-#elif !defined(__SSE4_2__)
+#if !defined(__SSE4_2__)
     Slow_CRC32(l, p);
 #elif defined(__LP64__) || defined(_WIN64)
     *l = _mm_crc32_u64(*l, LE_LOAD64(*p));
@@ -210,6 +210,7 @@ static inline void Fast_CRC32(uint64_t* l, uint8_t const** p) {
     *p += 4;
 #endif
 }
+#endif // !defined(__aarch64__)
 
 template <void (*CRC32)(uint64_t*, uint8_t const**)>
 __attribute__((always_inline)) inline uint32_t ExtendImpl(uint32_t crc, const char* buf, size_t size) {
@@ -347,7 +348,8 @@ __attribute__((noinline)) static bool init_arm_pmull() {
 }
 #endif // USE_ARM_PMULL
 
-inline bool has_arm_pmull() {
+// Only called under USE_ARM_PMULL or BE_TEST, so it is unused in a build without either.
+[[maybe_unused]] inline bool has_arm_pmull() {
 #if defined(USE_ARM_PMULL)
     int8_t val = s_has_pmull.load(std::memory_order_relaxed);
     if (__builtin_expect(val != -1, 1)) {

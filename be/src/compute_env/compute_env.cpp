@@ -345,6 +345,11 @@ void ComputeEnv::destroy() {
     _spill_dir_mgr.reset();
     if (_workgroup_manager != nullptr) {
         _workgroup_manager->close();
+    }
+    // A receiver that a failed fragment left behind keeps the MemTracker of its query, whose parent is the MemTracker of
+    // the workgroup: release the receivers while the workgroups are still there.
+    _stream_mgr.reset();
+    if (_workgroup_manager != nullptr) {
         _workgroup_manager->destroy();
     }
     _workgroup_manager.reset();
@@ -354,7 +359,6 @@ void ComputeEnv::destroy() {
     _destroy_stream_context_mgr();
     _stop_stream_load_pipes();
     _load_stream_mgr.reset();
-    _stream_mgr.reset();
     _cache_mgr.reset();
     _driver_limiter.reset();
     _pipeline_timer.reset();

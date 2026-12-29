@@ -100,6 +100,13 @@ public class RangeSyncMaterializedViewColumnRenameTest {
     }
 
     private static OlapTable installMv(String name, String mvName, String select, String predicate) throws Exception {
+        OlapTable table = buildMv(name, mvName, select, predicate);
+        assertDoesNotThrow(state::postLoadImageWithRecoveryPolicy);
+        return table;
+    }
+
+    // Runs the steps of the job that builds the view, on the leader, without loading an image afterwards.
+    private static OlapTable buildMv(String name, String mvName, String select, String predicate) throws Exception {
         OlapTable table = (OlapTable) db.getTable(name);
         assertTrue(table.isRangeDistribution());
         CreateSyncMVStmt create = (CreateSyncMVStmt) UtFrameUtils.parseStmtWithNewParser(
@@ -121,7 +128,6 @@ public class RangeSyncMaterializedViewColumnRenameTest {
         }
         table.rebuildFullSchema();
         table.setState(OlapTable.OlapTableState.NORMAL);
-        assertDoesNotThrow(state::postLoadImageWithRecoveryPolicy);
         return table;
     }
 
@@ -146,7 +152,7 @@ public class RangeSyncMaterializedViewColumnRenameTest {
         assertFalse(mv.getSchema().stream().anyMatch(Column::isAggregated));
         Column sourceColumn = table.getBaseColumn(column);
         assertNotNull(sourceColumn);
-        String definition = GsonUtils.GSON.toJson(mv.getSyncMvDefinition());
+        String record = GsonUtils.GSON.toJson(mv.getSyncMvRecord());
         Exception failure = assertThrows(Exception.class,
                 () -> sr.alterTable("ALTER TABLE " + name + " RENAME COLUMN " + column + " TO renamed_column"));
         assertTrue(failure.getMessage().contains("rename"), failure.getMessage());
@@ -155,8 +161,18 @@ public class RangeSyncMaterializedViewColumnRenameTest {
         assertNull(table.getBaseColumn("renamed_column"));
         OlapTable recovered = roundTrip(table);
         assertDoesNotThrow(state::postLoadImageWithRecoveryPolicy);
-        assertEquals(definition, GsonUtils.GSON.toJson(
-                recovered.getIndexMetaByMetaId(recovered.getIndexMetaIdByName("mv_" + name)).getSyncMvDefinition()));
+        assertEquals(record, GsonUtils.GSON.toJson(
+                recovered.getIndexMetaByMetaId(recovered.getIndexMetaIdByName("mv_" + name)).getSyncMvRecord()));
+    }
+
+    @Test
+    public void testBuiltMvUsableWithoutImageLoad() throws Exception {
+        sr.withTable("CREATE TABLE live_source (id INT, g INT, v BIGINT, filter_col INT, unused INT) "
+                + "DUPLICATE KEY(id) ORDER BY(id) PROPERTIES('replication_num'='1')");
+        OlapTable table = buildMv("live_source", "mv_live_source", "g, v", " WHERE filter_col > 0");
+        MaterializedIndexMeta mv = table.getIndexMetaByMetaId(table.getIndexMetaIdByName("mv_live_source"));
+        assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, mv.getSyncMvStatus().state());
+        assertDoesNotThrow(() -> sr.alterTable("ALTER TABLE live_source ADD COLUMN extra INT"));
     }
 
     @Test
@@ -184,7 +200,7 @@ public class RangeSyncMaterializedViewColumnRenameTest {
         OlapTable table = fixture("aggregate_source", "g, SUM(v)");
         Exception failure = assertThrows(Exception.class,
                 () -> sr.alterTable("ALTER TABLE aggregate_source RENAME COLUMN g TO g2"));
-        assertTrue(failure.getMessage().contains("rollup"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("please drop the materialized view first"), failure.getMessage());
         assertNotNull(table.getBaseColumn("g"));
         roundTrip(table);
         assertDoesNotThrow(state::postLoadImageWithRecoveryPolicy);
@@ -203,11 +219,14 @@ public class RangeSyncMaterializedViewColumnRenameTest {
     }
 
     @Test
-    public void testLegacyProjectionRenameKeepsExistingBehavior() throws Exception {
+    public void testLegacyProjectionRenameRejected() throws Exception {
         OlapTable table = fixture("legacy_source", "g, v");
-        table.getIndexMetaByMetaId(table.getIndexMetaIdByName("mv_legacy_source")).setSyncMvDefinition(null);
-        sr.alterTable("ALTER TABLE legacy_source RENAME COLUMN g TO g2");
-        assertNotNull(table.getBaseColumn("g2"));
+        table.getIndexMetaByMetaId(table.getIndexMetaIdByName("mv_legacy_source")).setSyncMvRecord(null);
+        Exception failure = assertThrows(Exception.class,
+                () -> sr.alterTable("ALTER TABLE legacy_source RENAME COLUMN g TO g2"));
+        assertTrue(failure.getMessage().contains("mv_legacy_source"), failure.getMessage());
+        assertNotNull(table.getBaseColumn("g"));
+        assertNull(table.getBaseColumn("g2"));
         roundTrip(table);
         assertDoesNotThrow(state::postLoadImageWithRecoveryPolicy);
     }
@@ -229,14 +248,14 @@ public class RangeSyncMaterializedViewColumnRenameTest {
     })
     public void testReferencedExpressionDropRejectedBeforeImage(String name, String select, String column) throws Exception {
         OlapTable table = fixture(name, select);
-        assertRejectedDropPreservesImage(table, "ALTER TABLE " + name + " DROP COLUMN " + column, column);
+        assertRejectedDropPreservesImage(table, "ALTER TABLE " + name + " DROP COLUMN " + column, column, "mv_" + name);
     }
 
-    private static void assertRejectedDropPreservesImage(OlapTable table, String sql, String column) {
+    private static void assertRejectedDropPreservesImage(OlapTable table, String sql, String column, String mvName) {
         Column before = table.getBaseColumn(column);
         String metadata = GsonUtils.GSON.toJson(table.getIndexMetaIdToMeta());
         Exception failure = assertThrows(Exception.class, () -> sr.alterTable(sql));
-        assertTrue(failure.getMessage().contains("rollup"), failure.getMessage());
+        assertTrue(failure.getMessage().contains(mvName), failure.getMessage());
         assertSame(before, table.getBaseColumn(column));
         assertEquals(metadata, GsonUtils.GSON.toJson(table.getIndexMetaIdToMeta()));
         assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
@@ -249,7 +268,7 @@ public class RangeSyncMaterializedViewColumnRenameTest {
         sr.withTable("CREATE TABLE aggregate_drop (g BIGINT, v BIGINT SUM, unused BIGINT SUM) "
                 + "AGGREGATE KEY(g) ORDER BY(g) PROPERTIES('replication_num'='1')");
         OlapTable table = installMv("aggregate_drop", "mv_aggregate_drop", "g, SUM(v)", "");
-        assertRejectedDropPreservesImage(table, "ALTER TABLE aggregate_drop DROP COLUMN v", "v");
+        assertRejectedDropPreservesImage(table, "ALTER TABLE aggregate_drop DROP COLUMN v", "v", "mv_aggregate_drop");
     }
 
     @Test
@@ -283,7 +302,7 @@ public class RangeSyncMaterializedViewColumnRenameTest {
         assertNotNull(table.getIndexMetaByMetaId(table.getIndexMetaIdByName("mv_targeted_expr"))
                 .getSchema().stream().filter(column -> column.getName().equals("mv_shifted"))
                 .findFirst().orElseThrow().getDefineExpr());
-        assertRejectedDropPreservesImage(table, "ALTER TABLE targeted_drop DROP COLUMN v", "v");
+        assertRejectedDropPreservesImage(table, "ALTER TABLE targeted_drop DROP COLUMN v", "v", "mv_targeted_expr");
     }
 
     @Test
@@ -320,7 +339,8 @@ public class RangeSyncMaterializedViewColumnRenameTest {
         OlapTable table = structFixture(name, generated, where);
         String metadata = GsonUtils.GSON.toJson(table.getIndexMetaIdToMeta());
         Exception error = assertThrows(Exception.class, () -> sr.alterTable("ALTER TABLE " + name + " " + clause));
-        assertTrue(error.getMessage().contains("rollup"), error.getMessage());
+        assertTrue(error.getMessage().contains("synchronous materialized view mv_" + name + " on table " + name
+                + " would no longer analyze"), error.getMessage());
         assertEquals(metadata, GsonUtils.GSON.toJson(table.getIndexMetaIdToMeta()));
         assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
         assertTrue(state.getSchemaChangeHandler().getAlterJobsV2().isEmpty());

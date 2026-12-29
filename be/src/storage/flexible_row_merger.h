@@ -59,8 +59,16 @@ public:
     FlexibleRowMerger(int64_t txn_id, const Schema& schema, int cset_column, int op_column);
 
     // Replaces `*chunk`, whose rows are sorted by primary key with the rows of a key in load order, by one
-    // row per key.
-    Status merge(ChunkPtr* chunk);
+    // row per key. `fields` is the field of the memtable schema that each column of `*chunk` holds, ascending,
+    // when the chunk holds only some of them (the key columns, "__cset__", "__op" and the value columns its rows
+    // declare), or nullptr when it holds them all.
+    Status merge(ChunkPtr* chunk, const std::vector<uint32_t>* fields = nullptr);
+
+    // Sets in `declared`, one entry per field of the memtable schema, the fields that the rows `indexes[0, size)`
+    // of a load chunk declare, `cset` being the chunk's "__cset__" column. Returns whether it set one that was
+    // not set yet.
+    StatusOr<bool> mark_declared(const Column& cset, const uint32_t* indexes, uint32_t size,
+                                 std::vector<uint8_t>* declared);
 
     // This writer's dictionary, index == set id: for every set, the memtable columns it declares.
     std::vector<std::vector<uint32_t>> column_sets() const;

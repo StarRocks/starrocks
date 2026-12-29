@@ -56,6 +56,25 @@ def _check_root(root):
             "metacharacters (%r): %r" % ("".join(bad), root))
 
 
+def with_default_warehouse(catalog_name, properties, root):
+    """Return a copy of ``properties`` with the test warehouse filled in.
+
+    Only an Iceberg catalog of type ``hive`` that uses the test backend's
+    credentials gets one. The key is the bare ``warehouse``: FE passes catalog
+    properties to Iceberg's HiveCatalog as they are and does not strip the
+    ``iceberg.catalog.`` prefix for this catalog type.
+    """
+    merged = dict(properties)
+    keys = {key.lower() for key in merged}
+    if str(merged.get("type", "")).lower() != "iceberg" \
+            or str(merged.get("iceberg.catalog.type", "")).lower() != "hive" \
+            or keys & {"warehouse", "iceberg.catalog.warehouse"} \
+            or any(key.startswith(("aws.", "fs.oss.")) for key in keys):
+        return merged
+    merged["warehouse"] = "%s/sqltest_warehouse/%s" % (root, catalog_name.strip("`"))
+    return merged
+
+
 def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="", region="",
             path_style="", root_override=""):
     """Return the StorageConfig for one backend.

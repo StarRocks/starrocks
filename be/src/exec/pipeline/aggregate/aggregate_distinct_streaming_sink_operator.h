@@ -58,6 +58,14 @@ private:
     // Invoked by push_chunk  if current mode is TStreamingPreaggregationMode::FORCE_PREAGGREGATION
     Status _push_chunk_by_force_preaggregation(const size_t chunk_size);
 
+    // Invoked by push_chunk instead if the FE allows bounding FORCE_PREAGGREGATION: build the hash set, then hand it
+    // to the source once AUTO would stop growing it.
+    Status _push_chunk_by_bounded_preaggregation(const size_t chunk_size);
+    bool _should_hand_off_hash_table() const;
+    void _hand_off_hash_table_if_needed();
+    // Decides once, in prepare_local_state, whether FORCE_PREAGGREGATION is bounded.
+    void _init_bound_force_preaggregation();
+
     // Invoked by push_chunk  if current mode is TStreamingPreaggregationMode::AUTO
     Status _push_chunk_by_auto(const ChunkPtr& chunk, const size_t chunk_size);
 
@@ -77,6 +85,10 @@ private:
     LimitedMemAggState _limited_mem_state;
     // Hash table memory usage measured right before the table was last handed to the source.
     int64_t _handed_off_hash_table_memory_usage = 0;
+    // Whether FORCE_PREAGGREGATION hands an over-budget hash set to the source: allowed by the FE and not limit-forced.
+    bool _bound_force_preaggregation = false;
+    // How many times FORCE_PREAGGREGATION handed an over-budget hash set to the source.
+    RuntimeProfile::Counter* _hash_table_hand_off_counter = nullptr;
     DECLARE_ONCE_DETECTOR(_set_finishing_once);
 };
 

@@ -14,25 +14,23 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.common.FeConstants;
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-
-import java.io.File;
 
 /**
  * Spark and Trino resolve relation aliases case-insensitively, so a view they define can refer to one
  * alias as both "t" and "T". Expanding such an Iceberg view must resolve the alias case-insensitively,
  * the same as a Hive view.
  */
-public class IcebergViewCaseInsensitiveAliasTest extends ConnectorPlanTestBase {
-    @TempDir
-    public static File temp;
-
+public class IcebergViewCaseInsensitiveAliasTest extends PlanTestBase {
     @BeforeAll
     public static void beforeClass() throws Exception {
-        ConnectorPlanTestBase.doInit(newFolder(temp, "junit").toURI().toString());
+        PlanTestBase.beforeClass();
+        FeConstants.runningUnitTest = true;
+        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
         // A native view whose aliases differ only by case; valid only with case-sensitive aliases.
         starRocksAssert.withView("create view test.case_sensitive_alias_view as "
                 + "select a.v1 from test.t0 a cross join test.t0 A");

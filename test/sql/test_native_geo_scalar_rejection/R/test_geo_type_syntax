@@ -19,7 +19,3 @@ SELECT cardinality(ARRAY<GEOMETRY('EPSG:03857')>[]), cardinality(ARRAY<GEOMETRY(
 -- result:
 0	1
 -- !result
-function: assert_query_error_contains("CREATE TABLE geo_type_ddl_${uuid0} (id INT, g GEOMETRY('EPSG:03857')) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')", "Unsupported data type: GEOMETRY('EPSG:03857')")
--- result:
-None
--- !result

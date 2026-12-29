@@ -306,3 +306,30 @@ WITH RECURSIVE q AS (
     SELECT employee_id, name, manager_id FROM employees WHERE employee_id IN (SELECT employee_id FROM q)
 )
 SELECT employee_id FROM q;
+
+-- name: test_recursive_cte_duplicate_key_ctas
+CREATE DATABASE recursive_ctas_dup_${uuid0};
+USE recursive_ctas_dup_${uuid0};
+SET enable_recursive_cte = true;
+
+CREATE TABLE recursive_ctas
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES('replication_num'='1')
+AS WITH RECURSIVE r(n) AS (
+    SELECT CAST(1 AS INT)
+    UNION ALL
+    SELECT n + 1 FROM r WHERE n < 3
+)
+SELECT n AS id, CAST(42 AS INT) AS tag FROM r;
+
+[ORDER]SELECT column_name, data_type, column_key, is_nullable
+FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'recursive_ctas'
+ORDER BY ordinal_position;
+[ORDER]SELECT id, tag FROM recursive_ctas ORDER BY id;
+
+CLEANUP {
+DROP TABLE IF EXISTS default_catalog.recursive_ctas_dup_${uuid0}.recursive_ctas FORCE;
+DROP DATABASE IF EXISTS default_catalog.recursive_ctas_dup_${uuid0} FORCE;
+} END CLEANUP

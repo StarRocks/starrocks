@@ -26,6 +26,7 @@ import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
+import io.delta.kernel.types.VoidType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -62,6 +63,12 @@ public class DeltaLakeApiConverterTest {
 
         Type srType = fromDeltaLakeType(deltaType, NONE.value);
         Assertions.assertTrue(srType.isUnknown());
+    }
+
+    @Test
+    public void testVoid() {
+        // Kernel 4.5 loads VOID columns as VoidType instead of failing; StarRocks shows them as an unknown type.
+        Assertions.assertTrue(fromDeltaLakeType(VoidType.VOID, NONE.value).isUnknown());
     }
 
     @Test

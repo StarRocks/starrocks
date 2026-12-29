@@ -134,6 +134,7 @@ import com.starrocks.lake.compaction.CompactionMgr;
 import com.starrocks.leader.CheckpointController;
 import com.starrocks.leader.LeaderImpl;
 import com.starrocks.load.EtlJobType;
+import com.starrocks.load.Load;
 import com.starrocks.load.LoadJobRedaction;
 import com.starrocks.load.LoadJobVisibility;
 import com.starrocks.load.LoadJobVisibility.VisibleTask;
@@ -190,6 +191,7 @@ import com.starrocks.sql.LoadPlanner;
 import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.Authorizer;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.CancelAlterTableStmt;
@@ -364,7 +366,6 @@ import com.starrocks.thrift.TObjectDependencyRes;
 import com.starrocks.thrift.TOlapTableIndexTablets;
 import com.starrocks.thrift.TOlapTablePartition;
 import com.starrocks.thrift.TOlapTablePartitionParam;
-import com.starrocks.thrift.TOlapTableTablet;
 import com.starrocks.thrift.TPartitionAccessTimeTableRef;
 import com.starrocks.thrift.TPartitionMeta;
 import com.starrocks.thrift.TPartitionMetaRequest;
@@ -1908,15 +1909,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         // Otherwise, it will result in error like "call frontend service failed"
         timeoutMs = timeoutMs * 3 / 4;
 
-        Locker locker = new Locker();
-        if (!locker.tryLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ,
-                timeoutMs, TimeUnit.MILLISECONDS)) {
+        StreamLoadInfo streamLoadInfo = StreamLoadInfo.fromTStreamLoadPutRequest(request, db);
+        PlannerMetaLocker locker = Load.lockTablesToPlan(db, (OlapTable) table, streamLoadInfo.getColumnExprDescs(),
+                streamLoadInfo.getWhereExpr(), timeoutMs);
+        if (locker == null) {
             throw new LockTimeoutException(
                     "get database read lock timeout, database=" + dbName + ", timeout=" + timeoutMs + "ms");
         }
         try {
-            StreamLoadInfo streamLoadInfo = StreamLoadInfo.fromTStreamLoadPutRequest(request, db);
-
             TExecPlanFragmentParams plan;
             Coordinator coord;
             StreamLoadTask streamLoadTask;
@@ -2015,7 +2015,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
             return plan;
         } finally {
-            locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ);
+            locker.unlock();
         }
     }
 
@@ -2121,6 +2121,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             ConnectorTableTriggerAnalyzeMgr mgr = GlobalStateMgr.getCurrentState().getConnectorTableTriggerAnalyzeMgr();
             for (TTriggerExternalAnalyzeTable table : request.getTables()) {
                 mgr.addTriggeredColumns(table.getTable_uuid(), table.getColumns());
+                mgr.addTriggeredHistogramColumns(table.getTable_uuid(), table.getHistogram_columns());
             }
         }
         response.setStatus(new TStatus(OK));
@@ -2542,18 +2543,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         List<Long> indexIds = Lists.newArrayList();
         for (MaterializedIndex index : physicalPartition.getLatestMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
-            // Because multiple versions of a materialized index cannot be loaded simultaneously,
-            // the `TOlapTableIndexTablets.index_id` is set to the `index meta id`.
-            TOlapTableIndexTablets tIndex = new TOlapTableIndexTablets(index.getMetaId(), index.getTabletIdsInOrder());
-            tIndex.setTablets(index.getTablets().stream().map(tablet -> {
-                TOlapTableTablet tTablet = new TOlapTableTablet();
-                tTablet.setId(tablet.getId());
-                if (tablet.getRange() != null) {
-                    tTablet.setRange(tablet.getRange().toThrift());
-                }
-                return tTablet;
-            }).collect(Collectors.toList()));
-            tPartition.addToIndexes(tIndex);
+            tPartition.addToIndexes(OlapTableSink.createIndexTablets(index, olapTable.isRangeDistribution()));
             indexIds.add(index.getId());
         }
         partitions.add(tPartition);
@@ -3408,18 +3398,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<Long> indexIds = Lists.newArrayList();
         PhysicalPartition physicalPartition = partition.getDefaultPhysicalPartition();
         for (MaterializedIndex index : physicalPartition.getLatestMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
-            // Because multiple versions of a materialized index cannot be loaded simultaneously,
-            // the `TOlapTableIndexTablets.index_id` is set to the `index meta id`.
-            TOlapTableIndexTablets tIndex = new TOlapTableIndexTablets(index.getMetaId(), index.getTabletIdsInOrder());
-            tIndex.setTablets(index.getTablets().stream().map(tablet -> {
-                TOlapTableTablet tTablet = new TOlapTableTablet();
-                tTablet.setId(tablet.getId());
-                if (tablet.getRange() != null) {
-                    tTablet.setRange(tablet.getRange().toThrift());
-                }
-                return tTablet;
-            }).collect(Collectors.toList()));
-            tPartition.addToIndexes(tIndex);
+            tPartition.addToIndexes(OlapTableSink.createIndexTablets(index, olapTable.isRangeDistribution()));
             indexIds.add(index.getId());
         }
         partitions.add(tPartition);
@@ -3889,12 +3868,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         TStartCheckpointResponse response = new TStartCheckpointResponse();
         try {
-            worker.setNextCheckpoint(request.getEpoch(), request.getJournal_id(), false);
+            worker.setNextCheckpoint(request.getEpoch(), request.getJournal_id(), false,
+                    request.isIgnore_node_busy());
             response.setStatus(new TStatus(OK));
             return response;
         } catch (CheckpointException e) {
             LOG.warn("set next checkpoint failed", e);
-            TStatus status = new TStatus(TStatusCode.CANCELLED);
+            // RESOURCE_BUSY tells the leader that this node is doing the other kind of checkpoint.
+            TStatus status = new TStatus(e.isNodeBusy() ? TStatusCode.RESOURCE_BUSY : TStatusCode.CANCELLED);
             status.addToError_msgs(e.getMessage());
             response.setStatus(status);
             return response;

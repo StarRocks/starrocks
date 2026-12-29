@@ -8,38 +8,38 @@ use db_${uuid0};
 create table t_txn(k int) primary key(k);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: set enable_sql_transaction = true;
+observer: set enable_sql_transaction = true;
 -- result:
 -- !result
-other_fe: begin;
+observer: begin;
 -- result:
 -- !result
-other_fe: insert into t_txn values (1);
+observer: insert into t_txn values (1);
 -- result:
 -- !result
-other_fe: set enable_sql_transaction = false;
+observer: set enable_sql_transaction = false;
 -- result:
 -- !result
-other_fe: commit;
+observer: commit;
 -- result:
 -- !result
 select * from t_txn order by k;
 -- result:
 1
 -- !result
-other_fe: truncate table t_txn;
+observer: truncate table t_txn;
 -- result:
 -- !result
-other_fe: insert overwrite t_txn values (2);
+observer: insert overwrite t_txn values (2);
 -- result:
 -- !result
-other_fe: create table t_txn_like like t_txn;
+observer: create table t_txn_like like t_txn;
 -- result:
 -- !result
-other_fe: drop table t_txn_like;
+observer: drop table t_txn_like;
 -- result:
 -- !result
 select * from t_txn order by k;
@@ -62,29 +62,29 @@ create table t_txn(k int) primary key(k);
 insert into t_txn values (1);
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: set enable_sql_transaction = true;
+observer: set enable_sql_transaction = true;
 -- result:
 -- !result
-other_fe: begin;
+observer: begin;
 -- result:
 -- !result
-other_fe: insert into t_txn values (2);
+observer: insert into t_txn values (2);
 -- result:
 -- !result
-other_fe: set enable_sql_transaction = false;
+observer: set enable_sql_transaction = false;
 -- result:
 -- !result
-other_fe: rollback;
+observer: rollback;
 -- result:
 -- !result
 select * from t_txn order by k;
 -- result:
 1
 -- !result
-other_fe: truncate table t_txn;
+observer: truncate table t_txn;
 -- result:
 -- !result
 select count(*) from t_txn;

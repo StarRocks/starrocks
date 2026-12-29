@@ -430,6 +430,8 @@ public class Pipe implements GsonPostProcessable {
         this.fileRunner = type == Type.FILE ? new FilePipeRunner(this) : null;
         this.lock = new ReentrantReadWriteLock();
         this.lastErrorInfo = new ErrorInfo();
+        // Not persisted, and Gson skips its initializer; a stored poll_interval overrides it below.
+        this.pollIntervalSecond = Config.pipe_default_poll_interval_s;
         pipeSource.initPipeId(id);
         replayProperties(this.properties);
     }

@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "base/types/numeric_types.h"
 #include "column/column_builder.h"
 #include "column/column_helper.h"
 #include "column/variant_column.h"
@@ -140,25 +141,51 @@ static StatusOr<MutableColumnPtr> cast_column_to_variant(const Column& src_col, 
     return builder.build_nullable_column();
 }
 
-static StatusOr<long double> datum_to_long_double(const Datum& datum, LogicalType src_type) {
-    switch (src_type) {
+// Converts each value with the range check of an ordinary numeric CAST (check_signed_number_overflow): a value
+// the destination cannot hold, or a NaN/infinity converted to an integer, becomes NULL instead of a wrapped or
+// undefined result. This keeps a shredded path consistent with the same value read from the variant binary through
+// VariantRowConverter. Merging only widens integers (choose_common_logical_type), so it never hits the check.
+template <LogicalType SrcType, LogicalType DstType>
+static MutableColumnPtr cast_numeric_column_typed(const Column& src_col) {
+    using FromType = RunTimeCppType<SrcType>;
+    using ToType = RunTimeCppType<DstType>;
+    ColumnBuilder<DstType> builder(src_col.size());
+    for (size_t i = 0; i < src_col.size(); ++i) {
+        Datum datum = src_col.get(i);
+        if (datum.is_null()) {
+            builder.append_null();
+            continue;
+        }
+        const auto value = datum.get<FromType>();
+        if (check_signed_number_overflow<FromType, ToType>(value)) {
+            builder.append_null();
+        } else {
+            builder.append(static_cast<ToType>(value));
+        }
+    }
+    return builder.build_nullable_column();
+}
+
+template <LogicalType SrcType>
+static StatusOr<MutableColumnPtr> cast_numeric_column_from(const Column& src_col, LogicalType dst_type) {
+    switch (dst_type) {
     case TYPE_TINYINT:
-        return static_cast<long double>(datum.get_int8());
+        return cast_numeric_column_typed<SrcType, TYPE_TINYINT>(src_col);
     case TYPE_SMALLINT:
-        return static_cast<long double>(datum.get_int16());
+        return cast_numeric_column_typed<SrcType, TYPE_SMALLINT>(src_col);
     case TYPE_INT:
-        return static_cast<long double>(datum.get_int32());
+        return cast_numeric_column_typed<SrcType, TYPE_INT>(src_col);
     case TYPE_BIGINT:
-        return static_cast<long double>(datum.get_int64());
+        return cast_numeric_column_typed<SrcType, TYPE_BIGINT>(src_col);
     case TYPE_LARGEINT:
-        return static_cast<long double>(datum.get_int128());
+        return cast_numeric_column_typed<SrcType, TYPE_LARGEINT>(src_col);
     case TYPE_FLOAT:
-        return static_cast<long double>(datum.get_float());
+        return cast_numeric_column_typed<SrcType, TYPE_FLOAT>(src_col);
     case TYPE_DOUBLE:
-        return static_cast<long double>(datum.get_double());
+        return cast_numeric_column_typed<SrcType, TYPE_DOUBLE>(src_col);
     default:
         return Status::NotSupported(
-                strings::Substitute("unsupported source type for cast: $0", logical_type_to_string(src_type)));
+                strings::Substitute("unsupported target type for cast: $0", logical_type_to_string(dst_type)));
     }
 }
 
@@ -167,45 +194,25 @@ static StatusOr<MutableColumnPtr> cast_numeric_column(const Column& src_col, Log
     if (src_type == dst_type) {
         return src_col.clone();
     }
-    auto dst_col = ColumnHelper::create_column(TypeDescriptor(dst_type), true);
-    for (size_t i = 0; i < src_col.size(); ++i) {
-        Datum datum = src_col.get(i);
-        if (datum.is_null()) {
-            dst_col->append_nulls(1);
-            continue;
-        }
-
-        ASSIGN_OR_RETURN(long double value, datum_to_long_double(datum, src_type));
-        Datum out;
-        switch (dst_type) {
-        case TYPE_TINYINT:
-            out.set_int8(static_cast<int8_t>(value));
-            break;
-        case TYPE_SMALLINT:
-            out.set_int16(static_cast<int16_t>(value));
-            break;
-        case TYPE_INT:
-            out.set_int32(static_cast<int32_t>(value));
-            break;
-        case TYPE_BIGINT:
-            out.set_int64(static_cast<int64_t>(value));
-            break;
-        case TYPE_LARGEINT:
-            out.set_int128(static_cast<int128_t>(value));
-            break;
-        case TYPE_FLOAT:
-            out.set_float(static_cast<float>(value));
-            break;
-        case TYPE_DOUBLE:
-            out.set_double(static_cast<double>(value));
-            break;
-        default:
-            return Status::NotSupported(
-                    strings::Substitute("unsupported target type for cast: $0", logical_type_to_string(dst_type)));
-        }
-        dst_col->append_datum(out);
+    switch (src_type) {
+    case TYPE_TINYINT:
+        return cast_numeric_column_from<TYPE_TINYINT>(src_col, dst_type);
+    case TYPE_SMALLINT:
+        return cast_numeric_column_from<TYPE_SMALLINT>(src_col, dst_type);
+    case TYPE_INT:
+        return cast_numeric_column_from<TYPE_INT>(src_col, dst_type);
+    case TYPE_BIGINT:
+        return cast_numeric_column_from<TYPE_BIGINT>(src_col, dst_type);
+    case TYPE_LARGEINT:
+        return cast_numeric_column_from<TYPE_LARGEINT>(src_col, dst_type);
+    case TYPE_FLOAT:
+        return cast_numeric_column_from<TYPE_FLOAT>(src_col, dst_type);
+    case TYPE_DOUBLE:
+        return cast_numeric_column_from<TYPE_DOUBLE>(src_col, dst_type);
+    default:
+        return Status::NotSupported(
+                strings::Substitute("unsupported source type for cast: $0", logical_type_to_string(src_type)));
     }
-    return dst_col;
 }
 
 template <LogicalType ResultType>

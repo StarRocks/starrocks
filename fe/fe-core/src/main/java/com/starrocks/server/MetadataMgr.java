@@ -15,6 +15,7 @@
 package com.starrocks.server;
 
 import com.google.api.client.util.Lists;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.cache.CacheBuilder;
@@ -68,7 +69,6 @@ import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
-import com.starrocks.sql.analyzer.FeNameFormat;
 import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.sql.ast.AlterViewStmt;
 import com.starrocks.sql.ast.CallProcedureStatement;
@@ -82,8 +82,11 @@ import com.starrocks.sql.ast.DropTemporaryTableStmt;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.dump.RecordingScanStatsSources;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rule.tree.VariantPathRewriteRule;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.Statistics;
@@ -91,8 +94,10 @@ import com.starrocks.sql.optimizer.statistics.scan.HybridScanStatsPolicy;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPolicy;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsResult;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.TSinkCommitInfo;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.logging.log4j.LogManager;
@@ -144,6 +149,7 @@ public class MetadataMgr {
     private final ExternalScanStatsDump scanStatsDump = new ExternalScanStatsDump(this);
     // the most estimates one statement's profile keeps in detail (see estimateId)
     private static final long MAX_ESTIMATE_TRACE_ENTRIES = 100;
+    private static final int MAX_TRACED_CONJUNCTS_LENGTH = 1000;
     private final ConnectorMgr connectorMgr;
     private final ConnectorTblMetaInfoMgr connectorTblMetaInfoMgr;
 
@@ -222,6 +228,9 @@ public class MetadataMgr {
     }
 
     public void removeQueryMetadata() {
+        if (ConnectContext.get() != null) {
+            ConnectContext.get().clearLanceQueryMetadata();
+        }
         Optional<String> queryId = getOptionalQueryID();
         if (queryId.isPresent()) {
             QueryMetadatas queryMetadatas = metadataCacheByQueryId.getIfPresent(queryId.get());
@@ -717,13 +726,34 @@ public class MetadataMgr {
         return ImmutableList.copyOf(partitionNames.build());
     }
 
+    public Optional<List<String>> listPartitionNamesByFilter(String catalogName, String dbName, String tableName,
+                                                             String filter) {
+        Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
+        if (connectorMetadata.isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            return connectorMetadata.get().listPartitionNamesByFilter(dbName, tableName, filter);
+        } catch (Exception e) {
+            LOG.warn("Failed to listPartitionNamesByFilter on [{}.{}.{}] with filter [{}], " +
+                    "falling back to listPartitionNames", catalogName, dbName, tableName, filter, e);
+            return Optional.empty();
+        }
+    }
+
     public Statistics getTableStatisticsFromInternalStatistics(Table table, Map<ColumnRefOperator, Column> columns,
                                                                boolean queryTriggerAnalyzeEnabled) {
         Statistics.Builder statistics = Statistics.builder();
 
         List<ColumnRefOperator> requiredColumnRefs = new ArrayList<>();
+        List<ColumnRefOperator> variantPathRefs = new ArrayList<>();
         for (ColumnRefOperator colRef : columns.keySet()) {
-            if (FeNameFormat.FORBIDDEN_COLUMN_NAMES.contains(colRef.getName())) {
+            if (colRef.getHints().contains(VariantPathRewriteRule.COLUMN_REF_HINT)
+                    && StatisticUtils.variantPathBase(table, columns.get(colRef).getName()) != null) {
+                variantPathRefs.add(colRef);
+                continue;
+            }
+            if (!MetadataScanStatsSources.canHaveAnalyzedStatistics(colRef)) {
                 statistics.addColumnStatistic(colRef, ColumnStatistic.unknown());
                 continue;
             }
@@ -760,7 +790,47 @@ public class MetadataMgr {
                 }
             }
         }
+        addVariantPathStatistics(table, columns, variantPathRefs, queryTriggerAnalyzeEnabled, statistics);
+        // Histograms keep the counts of the rows the collection read: the scan statistics policy scales them once, to
+        // the row count it chooses for the scan.
         return statistics.setStatsSource(Statistics.StatsSource.ANALYZE).build();
+    }
+
+    // The columns the VARIANT path rewrite makes for paths (data.id) read the statistics ANALYZE collected for the
+    // path, when enable_external_variant_path_statistics is on. They are loaded on their own: a path is collected by
+    // the query trigger only with the automatic collection of subfield statistics. A path is collected as a string
+    // (get_variant_string), so a column that reads it as another type keeps only its NDV and nulls.
+    private static void addVariantPathStatistics(Table table, Map<ColumnRefOperator, Column> columns,
+                                                 List<ColumnRefOperator> refs, boolean queryTriggerAnalyzeEnabled,
+                                                 Statistics.Builder statistics) {
+        if (refs.isEmpty()) {
+            return;
+        }
+        if (!Config.enable_external_variant_path_statistics) {
+            refs.forEach(ref -> statistics.addColumnStatistic(ref, ColumnStatistic.unknown()));
+            return;
+        }
+        List<String> names = refs.stream().map(ref -> columns.get(ref).getName()).collect(Collectors.toList());
+        List<ConnectorTableColumnStats> pathStatistics = GlobalStateMgr.getCurrentState().getStatisticStorage()
+                .getConnectorTableStatistics(table, names,
+                        queryTriggerAnalyzeEnabled && Config.enable_external_subfield_statistics_auto_collection);
+        for (int i = 0; i < refs.size(); i++) {
+            ConnectorTableColumnStats path = i < pathStatistics.size() ? pathStatistics.get(i) : null;
+            if (path == null || path.isUnknown()) {
+                statistics.addColumnStatistic(refs.get(i), ColumnStatistic.unknown());
+                continue;
+            }
+            ColumnStatistic statistic = path.getColumnStatistic();
+            if (!refs.get(i).getType().isStringType()) {
+                statistic = ColumnStatistic.buildFrom(statistic).setMinValue(Double.NEGATIVE_INFINITY)
+                        .setMaxValue(Double.POSITIVE_INFINITY).setMinString(null).setMaxString(null)
+                        .setHistogram(null).build();
+            }
+            statistics.addColumnStatistic(refs.get(i), statistic);
+            double rowCount = Double.isNaN(statistics.getOutputRowCount()) ? path.getRowCount()
+                    : Math.max(statistics.getOutputRowCount(), path.getRowCount());
+            statistics.setOutputRowCount(rowCount);
+        }
     }
 
     public Statistics getTableStatistics(OptimizerContext session,
@@ -774,10 +844,17 @@ public class MetadataMgr {
         long estimateId = estimateId();
         ScanStatsRequest request = new ScanStatsRequest(session, catalogName, table, columns, partitionKeys,
                 predicate, limit, versionRange).withEstimateId(estimateId);
-        ScanStatsResult result = scanStatsPolicy.estimate(request, new MetadataScanStatsSources(this),
+        ScanStatsSources sources = scanStatsSources();
+        // A query dump records what each source answered for this scan, so a replay plans it from the same answers.
+        RecordingScanStatsSources recording = session != null && session.getDumpInfo() != null
+                && !CatalogMgr.isInternalCatalog(catalogName) ? new RecordingScanStatsSources(sources, request) : null;
+        ScanStatsResult result = scanStatsPolicy.estimate(request, recording != null ? recording : sources,
                 StatisticUtils.statisticTableBlackListCheck(table.getId()));
+        if (recording != null) {
+            session.getDumpInfo().addExternalScanStatistics(table, recording.record());
+        }
         if (!result.decisions().isEmpty()) {
-            recordDecisions(estimateId, catalogName, table, result.decisions());
+            recordDecisions(estimateId, catalogName, table, result, predicate);
         }
         if (LOG.isDebugEnabled()) {
             LOG.debug("statistics of {}.{}: {}", catalogName, table.getName(), result.decisions());
@@ -789,6 +866,12 @@ public class MetadataMgr {
         // partition conjuncts would have them applied again by a replay (that plans with the table's row count).
         scanStatsDump.captureTableStatistics(session, catalogName, table, result.tableStatistics());
         return result.scanStatistics();
+    }
+
+    // The statistics sources of external table scans: the statistics storage and the catalogs' connectors. A query
+    // dump replay answers them from the dump instead.
+    protected ScanStatsSources scanStatsSources() {
+        return new MetadataScanStatsSources(this);
     }
 
     // A statement-wide number for one estimate, shared by its decisions and its file-source trace. The retries of a
@@ -810,14 +893,33 @@ public class MetadataMgr {
     // The same reasons as the debug log, on the query trace. A query can estimate several scans (a join of two
     // external tables, the same table twice): each decision set goes under its own key, with its table, so one does
     // not overwrite another.
-    private static void recordDecisions(long estimateId, String catalogName, Table table, List<String> decisions) {
+    private static void recordDecisions(long estimateId, String catalogName, Table table, ScanStatsResult result,
+                                        ScalarOperator predicate) {
         if (!Tracers.isSetTraceModule(Tracers.Module.EXTERNAL) || !Tracers.isSetTraceMode(Tracers.Mode.VARS)) {
             return;
         }
         String key = estimateId > 0 ? "ScanStats.estimates." + estimateId + ".decisions"
                 : "ScanStats.decisions";
         Tracers.record(Tracers.Module.EXTERNAL, key,
-                catalogName + "." + table.getName() + ": " + String.join(" | ", decisions));
+                catalogName + "." + table.getName() + ": " + String.join(" | ", result.decisions())
+                        + describeAppliedConjuncts(predicate, result.scanStatistics()));
+    }
+
+    // Which conjuncts of the scan predicate the chosen row count already includes, and which the optimizer still has
+    // to estimate: a wrong estimate comes from one of the two. Each list is cut, as an IN list can hold any number of
+    // values.
+    @VisibleForTesting
+    static String describeAppliedConjuncts(ScalarOperator predicate, Statistics statistics) {
+        if (predicate == null || statistics == null) {
+            return "";
+        }
+        List<ScalarOperator> reported =
+                statistics.hasReportedAppliedConjuncts() ? statistics.getAppliedConjuncts() : List.of();
+        Map<Boolean, List<ScalarOperator>> conjuncts = Utils.extractConjuncts(predicate).stream()
+                .collect(Collectors.partitioningBy(reported::contains));
+        return " | applied: " + StringUtils.abbreviate(conjuncts.get(true).toString(), MAX_TRACED_CONJUNCTS_LENGTH)
+                + " | not applied: "
+                + StringUtils.abbreviate(conjuncts.get(false).toString(), MAX_TRACED_CONJUNCTS_LENGTH);
     }
 
     public Statistics getTableStatistics(OptimizerContext session,
@@ -936,6 +1038,21 @@ public class MetadataMgr {
         connectorMetadata.ifPresent(metadata -> metadata.invalidateCachedTable(dbName, tableName));
     }
 
+    /**
+     * See {@link ConnectorMetadata#supportsRefreshTableByName}.
+     */
+    public boolean supportsRefreshTableByName(String catalogName) {
+        return getOptionalMetadata(catalogName).map(ConnectorMetadata::supportsRefreshTableByName).orElse(false);
+    }
+
+    /**
+     * See {@link ConnectorMetadata#refreshTableByName}.
+     */
+    public boolean refreshTableByName(String catalogName, String dbName, String tableName) {
+        return getOptionalMetadata(catalogName)
+                .map(metadata -> metadata.refreshTableByName(dbName, tableName)).orElse(false);
+    }
+
     public void finishSink(String catalogName, String dbName, String tableName,
                            List<TSinkCommitInfo> sinkCommitInfos, String branch) {
         Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
@@ -978,6 +1095,12 @@ public class MetadataMgr {
                 throw new StarRocksConnectorException(e.getMessage());
             }
         });
+    }
+
+    public void abortSink(String catalogName, Table table, String dbName, String tableName,
+                          List<TSinkCommitInfo> sinkCommitInfos) {
+        getOptionalMetadata(catalogName).ifPresent(metadata -> metadata.abortSink(table, dbName, tableName,
+                sinkCommitInfos));
     }
 
     public void abortSink(String catalogName, String dbName, String tableName, List<TSinkCommitInfo> sinkCommitInfos,

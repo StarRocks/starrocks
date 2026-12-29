@@ -287,6 +287,12 @@ public class Tracers {
         tracers.tracer(module, Mode.REASON).reason(reason, args);
     }
 
+    public static void reasoning(Tracers tracers, Module module, String reason, Object... args) {
+        synchronized (tracers) {
+            tracers.tracer(module, Mode.REASON).reason(reason, args);
+        }
+    }
+
     public static void record(String name, String value) {
         record(Module.BASE, name, value);
     }

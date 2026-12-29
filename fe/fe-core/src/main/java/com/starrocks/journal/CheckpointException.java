@@ -15,7 +15,20 @@
 package com.starrocks.journal;
 
 public class CheckpointException extends Exception {
+    // True if the node refused the checkpoint only because it is doing the other kind of checkpoint. The same
+    // request can be accepted once that checkpoint ends.
+    private final boolean nodeBusy;
+
     public CheckpointException(String msg) {
+        this(msg, false);
+    }
+
+    public CheckpointException(String msg, boolean nodeBusy) {
         super(msg);
+        this.nodeBusy = nodeBusy;
+    }
+
+    public boolean isNodeBusy() {
+        return nodeBusy;
     }
 }

@@ -131,6 +131,16 @@ public:
     DEFINE_VECTORIZED_FN(left);
 
     /**
+     * Internal: group_concat's result over a single row, given max_len and the row's output expressions.
+     * Concatenates the strings and stops at max_len bytes without cutting a UTF-8 character, as group_concat
+     * does; NULL if any string is NULL.
+     * @param: [max_len, string_value, ...]
+     * @paramType: [Int64Column, BinaryColumn, ...]
+     * @return: BinaryColumn
+     */
+    DEFINE_VECTORIZED_FN(group_concat_truncate);
+
+    /**
      * @param: [string_value, length]
      * @paramType: [BinaryColumn, IntColumn]
      * @return: BinaryColumn

@@ -174,7 +174,8 @@ OperatorPtr SpillableAggregateDistinctBlockingSinkOperatorFactory::create(int32_
     auto aggregator = _aggregator_factory->get_or_create(driver_sequence);
 
     auto op = std::make_shared<SpillableAggregateDistinctBlockingSinkOperator>(
-            aggregator, this, _id, _plan_node_id, driver_sequence, _aggregator_factory->get_shared_limit_countdown());
+            aggregator, this, _id, _plan_node_id, driver_sequence, _aggregator_factory->get_shared_limit_countdown(),
+            _aggregator_factory->shared_limit_observable());
     // create spiller
     auto spiller = _spill_factory->create(*_spill_options);
     // create spill process channel

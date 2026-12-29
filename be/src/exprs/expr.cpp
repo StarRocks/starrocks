@@ -279,6 +279,18 @@ bool Expr::is_constant() const {
     return true;
 }
 
+bool Expr::contains_random_value() const {
+    if (returns_random_value()) {
+        return true;
+    }
+    for (auto* child : _children) {
+        if (child->contains_random_value()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 TExprNodeType::type Expr::type_without_cast(const Expr* expr) {
     if (expr->_opcode == TExprOpcode::CAST) {
         return type_without_cast(expr->_children[0]);

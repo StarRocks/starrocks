@@ -21,6 +21,7 @@
 #include "common/status.h"
 #include "common/statusor.h"
 #include "fmt/core.h"
+#include "gen_cpp/Types_types.h"
 #include "jni.h"
 #include "platform/user_function_cache.h"
 #include "runtime/java/java_runtime.h"
@@ -129,9 +130,13 @@ static StatusOr<std::shared_ptr<JavaUDAFSharedContext>> build_udaf_shared_contex
 }
 
 // Build a per-aggregator JavaUDAFUniqueContext on top of a (possibly cached) JavaUDAFSharedContext.
-static Status build_udaf_unique_context(std::shared_ptr<JavaUDAFSharedContext> udaf_ctx, FunctionContext* context) {
+static Status build_udaf_unique_context(std::shared_ptr<JavaUDAFSharedContext> udaf_ctx, const TFunction& fn,
+                                        FunctionContext* context) {
     auto agg_ctx = std::make_unique<JavaUDAFUniqueContext>();
     agg_ctx->ctx = std::move(udaf_ctx);
+    // update(State, arg0, arg1, ...)
+    agg_ctx->null_policy = UdfNullPolicy(fn.__isset.strict && fn.strict, "Java UDAF " + fn.name.function_name, "update",
+                                         agg_ctx->ctx->update->primitive_arguments(2));
 
     // Create a per-aggregator UDAF object instance
     ASSIGN_OR_RETURN(agg_ctx->handle, agg_ctx->ctx->udaf_class.newInstance());
@@ -161,10 +166,13 @@ static Status build_udaf_unique_context(std::shared_ptr<JavaUDAFSharedContext> u
     return Status::OK();
 }
 
-Status init_udaf_context(int64_t id, const std::string& url, const std::string& checksum, const std::string& symbol,
-                         FunctionContext* context, const TCloudConfiguration& cloud_configuration, bool use_cache,
-                         bool* cache_hit_out) {
+Status init_udaf_context(const TFunction& fn, FunctionContext* context, bool use_cache, bool* cache_hit_out) {
     RETURN_IF_ERROR(detect_java_runtime());
+    const int64_t id = fn.fid;
+    const std::string& url = fn.hdfs_location;
+    const std::string& checksum = fn.checksum;
+    const std::string& symbol = fn.aggregate_fn.symbol;
+    const TCloudConfiguration& cloud_configuration = fn.cloud_configuration;
 
     int num_args = context->get_num_args();
     auto func_cache = UserFunctionCache::instance();
@@ -200,7 +208,7 @@ Status init_udaf_context(int64_t id, const std::string& url, const std::string& 
             *cache_hit_out = result.first;
         }
         auto shared_ctx = std::any_cast<std::shared_ptr<JavaUDAFSharedContext>>(result.second);
-        return build_udaf_unique_context(std::move(shared_ctx), context);
+        return build_udaf_unique_context(std::move(shared_ctx), fn, context);
     }
 
     // Cache disabled: build without caching (download JAR via get_libpath first)
@@ -209,7 +217,7 @@ Status init_udaf_context(int64_t id, const std::string& url, const std::string& 
             func_cache->get_libpath(id, url, checksum, TFunctionBinaryType::SRJAR, &libpath, cloud_configuration));
     ASSIGN_OR_RETURN(auto shared_ctx,
                      build_udaf_shared_context(libpath, symbol, num_args, sql_arg_types, sql_return_type));
-    return build_udaf_unique_context(std::move(shared_ctx), context);
+    return build_udaf_unique_context(std::move(shared_ctx), fn, context);
 }
 
 } // namespace starrocks

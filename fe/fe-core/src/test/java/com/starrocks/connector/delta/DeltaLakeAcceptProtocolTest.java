@@ -322,6 +322,10 @@ public class DeltaLakeAcceptProtocolTest {
         // no bounds: no fraction
         Assertions.assertTrue(Double.isNaN(DeltaLakeRangeFraction.of(List.of(xGt), schema)
                 .of(fileStats(10, "x", null, null, 2))));
+        // bounds but no null count: the share of rows the comparison keeps is unknown, so no fraction
+        DeltaLakeAddFileStatsSerDe noNullCount = fileStats(10, "x", 0.0, 10.0, 0);
+        noNullCount.nullCount.remove("x");
+        Assertions.assertTrue(Double.isNaN(DeltaLakeRangeFraction.of(List.of(xGt), schema).of(noNullCount)));
 
         // not interpolated: a point of a continuous column, a TIMESTAMP with a zone, a string, a partition column
         Assertions.assertNull(DeltaLakeRangeFraction.interpolableColumn(

@@ -233,6 +233,18 @@ Status DataStreamRecvr::get_next_for_pipeline(ChunkPtr* chunk, std::atomic<bool>
     return Status::OK();
 }
 
+#ifdef BE_TEST
+size_t DataStreamRecvr::num_buffered_bytes_for_test() const {
+    return _num_buffered_bytes.load();
+}
+
+RuntimeProfile::HighWaterMarkCounter* DataStreamRecvr::peak_buffer_mem_counter_for_test(int32_t driver_sequence) {
+    DCHECK_GE(driver_sequence, 0);
+    DCHECK_LT(driver_sequence, _metrics.size());
+    return _metrics[driver_sequence].peak_buffer_mem_bytes;
+}
+#endif
+
 bool DataStreamRecvr::is_data_ready() {
     if (_chunks_merger) {
         return _chunks_merger->is_data_ready();
@@ -330,6 +342,13 @@ void DataStreamRecvr::short_circuit_for_pipeline(const int32_t driver_sequence) 
     DCHECK(_is_pipeline);
     auto* sender_queue = static_cast<PipelineSenderQueue*>(_sender_queues[0]);
     return sender_queue->short_circuit(driver_sequence);
+}
+
+void DataStreamRecvr::set_deliver_eagerly(bool deliver_eagerly) {
+    if (!_is_pipeline || _is_merging) {
+        return;
+    }
+    static_cast<PipelineSenderQueue*>(_sender_queues[0])->set_deliver_eagerly(deliver_eagerly);
 }
 
 bool DataStreamRecvr::has_output_for_pipeline(const int32_t driver_sequence) const {

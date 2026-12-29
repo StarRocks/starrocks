@@ -1,0 +1,18 @@
+-- name: test_http_short_circuit @native
+use ${db[0]};
+CREATE TABLE sc_http (
+k1 int not null,
+v1 varchar(20),
+v2 datetime,
+v3 array<int>
+) ENGINE=OLAP
+PRIMARY KEY(`k1`)
+DISTRIBUTED BY HASH(`k1`) BUCKETS 3
+PROPERTIES (
+"replication_num" = "1"
+);
+insert into sc_http values (1, 'a"b', '2024-01-02 03:04:05', [1, 2]), (2, null, null, null), (3, 'c', '2024-01-02 03:04:06', []);
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/${db[0]}/sql' -u 'root:' -d '{"query": "explain select * from sc_http where k1 = 1;", "sessionVariables": {"enable_short_circuit": "true"}}' --header "Content-Type: application/json" | grep -c "Short Circuit Scan: true"
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/${db[0]}/sql' -u 'root:' -d '{"query": "select * from sc_http where k1 = 1;", "onlyOutputResultRaw":true, "sessionVariables": {"enable_short_circuit": "true"}}' --header "Content-Type: application/json"
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/${db[0]}/sql' -u 'root:' -d '{"query": "select k1 + 1, v1 from sc_http where k1 = 2;", "onlyOutputResultRaw":true, "sessionVariables": {"enable_short_circuit": "true"}}' --header "Content-Type: application/json"
+shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/${db[0]}/sql' -u 'root:' -d '{"query": "select * from sc_http where k1 = 9;", "onlyOutputResultRaw":true, "sessionVariables": {"enable_short_circuit": "true"}}' --header "Content-Type: application/json"

@@ -294,7 +294,7 @@ PLAN FRAGMENT 2
   24:Project
   |  <slot 49> : 49: n_name
   |  <slot 52> : year(40: o_orderdate)
-  |  <slot 53> : 22: L_EXTENDEDPRICE * 1.0 - 23: L_DISCOUNT - CAST(37: ps_supplycost AS DOUBLE) * 21: L_QUANTITY
+  |  <slot 53> : (22: L_EXTENDEDPRICE * (1.0 - 23: L_DISCOUNT)) - (CAST(37: ps_supplycost AS DOUBLE) * 21: L_QUANTITY)
   |  
   23:HASH JOIN
   |  join op: INNER JOIN (PARTITIONED)

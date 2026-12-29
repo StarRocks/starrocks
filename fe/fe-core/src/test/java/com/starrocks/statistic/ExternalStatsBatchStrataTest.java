@@ -26,11 +26,18 @@ import com.starrocks.connector.ConnectorPartitionTraits;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.iceberg.Partition;
 import com.starrocks.connector.partitiontraits.IcebergPartitionTraits;
+import com.starrocks.planner.ExchangeNode;
+import com.starrocks.planner.PlanFragment;
+import com.starrocks.planner.PlanNode;
+import com.starrocks.planner.TableFunctionNode;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
+import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanTestNoneDBBase;
+import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TStatisticData;
 import com.starrocks.type.Type;
+import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
@@ -142,6 +149,35 @@ public class ExternalStatsBatchStrataTest extends PlanTestNoneDBBase {
         Assertions.assertEquals("'a''b'", ExternalFullStatisticsCollectJob.partitionNameLiteral(t1, "a'b", Set.of()));
     }
 
+    // The name a query returns is the key its rows are stored under: it must parse back to the partition's name.
+    @Test
+    public void testPartitionNameWithBackslashAndApostrophe() {
+        Table t1 = table("partitioned_db", "t1");
+        List<String> names = List.of("date=C:\\tmp\\O'Brien", "date=x");
+        String literal = "'date=C:\\\\tmp\\\\O''Brien'";
+        String saved = Config.connector_table_analyze_collect_sql_shape;
+        try {
+            mockSizes(100, 100);
+            for (String shape : List.of("agg", "cte")) {
+                Config.connector_table_analyze_collect_sql_shape = shape;
+                // One partition per query, then both in one.
+                for (List<String> partitions : List.of(names.subList(0, 1), names)) {
+                    ExternalFullStatisticsCollectJob job =
+                            (ExternalFullStatisticsCollectJob) StatisticsCollectJobFactory
+                                    .buildExternalStatisticsCollectJob(CATALOG, db("partitioned_db"), t1, partitions,
+                                            columnsOf(t1), StatsConstants.AnalyzeType.FULL,
+                                            StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+                    job.prepareScanBudget(0, 0, 1_000_000, 1);
+                    List<ExternalFullStatisticsCollectJob.CollectTask> tasks = job.buildCollectSQLList(1);
+                    Assertions.assertEquals(partitions, tasks.get(0).getPartitionNames());
+                    assertContains(tasks.get(0).getSql(), literal, "`date` = 'C:\\\\tmp\\\\O''Brien'");
+                }
+            }
+        } finally {
+            Config.connector_table_analyze_collect_sql_shape = saved;
+        }
+    }
+
     @Test
     public void testBatchedIdentityPartitions() {
         for (String shape : List.of("agg", "cte")) {
@@ -167,15 +203,67 @@ public class ExternalStatsBatchStrataTest extends PlanTestNoneDBBase {
         }
     }
 
+    private static void collectUnnests(PlanNode node, List<TableFunctionNode> result) {
+        if (node instanceof TableFunctionNode) {
+            result.add((TableFunctionNode) node);
+        }
+        // Other fragments are walked from their own roots.
+        if (!(node instanceof ExchangeNode)) {
+            node.getChildren().forEach(child -> collectUnnests(child, result));
+        }
+    }
+
+    // One scan per branch however many columns it has, and the per-column arrays end at the unnest: carried
+    // along, every output row would copy the sketches of all the columns.
+    @Test
+    public void testAggregateShapePlan() throws Exception {
+        String saved = Config.connector_table_analyze_collect_sql_shape;
+        Config.connector_table_analyze_collect_sql_shape = "agg";
+        ConnectContext statsContext = StatisticUtils.buildConnectContext();
+        try {
+            List<ExternalFullStatisticsCollectJob.CollectTask> tasks = new ArrayList<>();
+            tasks.addAll(batchedTasks("partitioned_db", "t1", "agg"));
+            tasks.addAll(batchedTasks("partitioned_transforms_db", "t0_month", "agg"));
+            Assertions.assertTrue(tasks.stream().anyMatch(t -> t.getPartitionNames().size() > 1));
+            int single = tasks.size();
+            // P=2: two column branches of one partition.
+            tasks.addAll(fullJob("partitioned_transforms_db", "t0_year").buildCollectSQLList(2));
+            for (int i = 0; i < tasks.size(); i++) {
+                ExternalFullStatisticsCollectJob.CollectTask task = tasks.get(i);
+                int branches = i < single ? 1 : 2;
+                ExecPlan plan = UtFrameUtils.getPlanAndFragment(statsContext, task.getSql()).second;
+                String explain = plan.getExplainString(TExplainLevel.VERBOSE);
+                Assertions.assertEquals(branches, countOf(explain, "IcebergScanNode"), explain);
+                List<TableFunctionNode> unnests = new ArrayList<>();
+                for (PlanFragment fragment : plan.getFragments()) {
+                    collectUnnests(fragment.getPlanRoot(), unnests);
+                }
+                Assertions.assertEquals(branches, unnests.size(), explain);
+                // At most the partition name.
+                unnests.forEach(n -> Assertions.assertTrue(n.getOuterSlots().size() <= 1, explain));
+                List<Type> outputs = plan.getOutputExprs().stream().map(e -> e.getType()).collect(Collectors.toList());
+                // The types StatisticResultWriter reads for STATISTIC_EXTERNAL_VERSION.
+                Assertions.assertEquals(9, outputs.size());
+                for (int k = 0; k < outputs.size(); k++) {
+                    boolean isString = k == 1 || k == 2 || k == 5 || k == 7 || k == 8;
+                    Assertions.assertEquals(isString, outputs.get(k).isStringType(), k + " " + outputs);
+                    Assertions.assertEquals(k == 3 || k == 4 || k == 6, outputs.get(k).isBigint(), k + " " + outputs);
+                }
+            }
+        } finally {
+            Config.connector_table_analyze_collect_sql_shape = saved;
+        }
+    }
+
     @Test
     public void testNoBatchingAcrossPartitionSpecs() {
         // After partition evolution an older spec's partitions overlap the newer ones', which a CASE over their
         // predicates cannot split row by row: every partition keeps its own query.
-        Assertions.assertFalse(ExternalFullStatisticsCollectJob.partitionsSafeToBatch(
+        Assertions.assertFalse(IcebergStatsCollectTraits.partitionsSafeToBatch(
                 (IcebergTable) table("partitioned_transforms_db", "t0_date_month_identity_evolution")));
-        Assertions.assertTrue(ExternalFullStatisticsCollectJob.partitionsSafeToBatch(
+        Assertions.assertTrue(IcebergStatsCollectTraits.partitionsSafeToBatch(
                 (IcebergTable) table("partitioned_transforms_db", "t0_month")));
-        Assertions.assertTrue(ExternalFullStatisticsCollectJob.partitionsSafeToBatch(
+        Assertions.assertTrue(IcebergStatsCollectTraits.partitionsSafeToBatch(
                 (IcebergTable) table("partitioned_db", "t1")));
     }
 
@@ -297,6 +385,31 @@ public class ExternalStatsBatchStrataTest extends PlanTestNoneDBBase {
         return new ExternalSampleStatisticsCollectJob(CATALOG, db("partitioned_db"), table, sampled,
                 columnsOf(table), typesOf(table), StatsConstants.AnalyzeType.SAMPLE,
                 StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), all);
+    }
+
+    // The strata read the rows under the names they were written under: a long name hashed, a NULL value spelled out.
+    @Test
+    public void testStrataSqlUsesStoredPartitionNames() {
+        String longName = "p=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
+        ExternalSampleStatisticsCollectJob job = sampleJob(List.of("r0", longName), List.of("r0", longName));
+        job.setStrata(List.of(longName), new ExternalSampleStatisticsCollectJob.PartitionSizes(
+                Map.of("r0", 100L, longName, 500L), true));
+        String sql = job.buildStrataSQL(List.of(job.columnNames.get(0)));
+        String hashed = StatisticUtils.toStoredPartitionName(longName);
+        assertContains(sql, "partition_name IN ('" + hashed + "')");
+        assertContains(sql, "partition_name IN ('r0', '" + hashed + "')");
+        Assertions.assertFalse(sql.contains(longName), sql);
+
+        Table hiveTable = connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, "hive0",
+                "partitioned_db", "t1");
+        Database hiveDb = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, "hive0",
+                "partitioned_db");
+        List<String> partitions = List.of("par_col=0", "par_col=__HIVE_DEFAULT_PARTITION__");
+        ExternalSampleStatisticsCollectJob hiveJob = new ExternalSampleStatisticsCollectJob("hive0", hiveDb,
+                hiveTable, partitions, columnsOf(hiveTable), typesOf(hiveTable), StatsConstants.AnalyzeType.SAMPLE,
+                StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), partitions);
+        assertContains(hiveJob.buildStrataSQL(List.of(hiveJob.columnNames.get(0))),
+                "partition_name IN ('par_col=0', 'par_col=NULL')");
     }
 
     @Test

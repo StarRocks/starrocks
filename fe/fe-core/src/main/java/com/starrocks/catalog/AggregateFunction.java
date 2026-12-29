@@ -123,6 +123,10 @@ public class AggregateFunction extends Function {
 
     private boolean isDistinct = false;
 
+    public boolean isDistinct() {
+        return isDistinct;
+    }
+
     public void setIsDistinct(boolean isDistinct) {
         this.isDistinct = isDistinct;
     }
@@ -453,6 +457,7 @@ public class AggregateFunction extends Function {
         if (!Strings.isEmpty(getInputType())) {
             props.put(CreateFunctionStmt.INPUT_TYPE, getInputType());
         }
+        addStrictProperty(props);
         return props;
     }
 
@@ -510,6 +515,7 @@ public class AggregateFunction extends Function {
         // function was created with isolation = "shared".
         properties.put(CreateFunctionStmt.ISOLATION_KEY,
                 isolationType ? CreateFunctionStmt.ISOLATION_ISOLATED : CreateFunctionStmt.ISOLATION_SHARED);
+        addStrictProperty(properties);
         return new Gson().toJson(properties);
     }
 

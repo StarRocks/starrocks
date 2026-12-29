@@ -42,6 +42,7 @@ import com.starrocks.lake.Utils;
 import com.starrocks.lake.compaction.CompactionMgr;
 import com.starrocks.lake.compaction.PartitionIdentifier;
 import com.starrocks.lake.compaction.PartitionStatistics;
+import com.starrocks.lake.compaction.Quantiles;
 import com.starrocks.load.InsertOverwriteJob;
 import com.starrocks.persist.EditLog;
 import com.starrocks.persist.WALApplier;
@@ -1448,8 +1449,10 @@ public class SplitTabletJobTest {
      * the same range as the old tablet.
      */
     private TabletRangePB createTabletRangePBFromOldTablet(long oldTabletId) {
-        // Find the tablet with the given ID from the table
-        for (PhysicalPartition partition : table.getAllPhysicalPartitions()) {
+        // Find the tablet with the given ID from the tables of the database
+        List<PhysicalPartition> partitions = db.getTables().stream().filter(OlapTable.class::isInstance)
+                .flatMap(t -> ((OlapTable) t).getAllPhysicalPartitions().stream()).collect(Collectors.toList());
+        for (PhysicalPartition partition : partitions) {
             for (MaterializedIndex index : partition
                     .getLatestMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
                 for (Tablet tablet : index.getTablets()) {
@@ -1615,6 +1618,200 @@ public class SplitTabletJobTest {
         Assertions.assertEquals(Set.of(fallbackPartitionId, splitPartitionId), includePartitionIdsArg.get());
         Assertions.assertEquals(Set.of(splitPartitionId), abortPartitionIdsArg.get());
         Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, splitJob.getJobState());
+    }
+
+    // A split of one tablet of two leaves the other one in place, so the compaction running on the partition is still
+    // worth something there. It is kept only above the ingestion slowdown threshold; below it the split goes first.
+    @Test
+    public void testRunCleaningKeepsCompactionOfBackloggedPartitionWithAnUnsplitTablet() throws Exception {
+        // Created before the mocks below, which would keep their first split from finishing.
+        for (OlapTable target : List.of(createTwoTabletTable("split_keep_compaction", false),
+                createTwoTabletTable("split_keep_compaction_pk_sort", true))) {
+            PhysicalPartition partition = target.getAllPhysicalPartitions().iterator().next();
+            SplitTabletJob splitJob = (SplitTabletJob) createTabletReshardJob(target, partition);
+            splitJob.setJobState(TabletReshardJob.JobState.CLEANING);
+            splitJob.endTransactionId = 5000L;
+
+            AtomicReference<Set<Long>> abortPartitionIdsArg = new AtomicReference<>();
+            captureCompactionCancellation(new AtomicReference<>(), abortPartitionIdsArg);
+
+            splitJob.runCleaningJob();
+            Assertions.assertEquals(Set.of(partition.getId()), abortPartitionIdsArg.get(), "no score yet");
+
+            setMaxCompactionScore(target, partition, Config.lake_ingest_slowdown_threshold);
+            splitJob.runCleaningJob();
+            Assertions.assertEquals(Set.of(partition.getId()), abortPartitionIdsArg.get(), "at the threshold");
+
+            setMaxCompactionScore(target, partition, Config.lake_ingest_slowdown_threshold + 1);
+            splitJob.runCleaningJob();
+            Assertions.assertEquals(Set.of(), abortPartitionIdsArg.get(), "above the threshold");
+        }
+    }
+
+    // When every tablet is split, every part of the compaction is dropped by the cross-publish, so there is nothing to
+    // keep however high the score is.
+    @Test
+    public void testRunCleaningAbortsCompactionWhenEveryTabletIsSplit() throws Exception {
+        starRocksAssert.withTable("create table split_every_tablet (k int, v int) order by(k) "
+                + "properties('replication_num' = '1')");
+        OlapTable target = (OlapTable) db.getTable("split_every_tablet");
+        PhysicalPartition partition = target.getAllPhysicalPartitions().iterator().next();
+        SplitTabletJob splitJob = (SplitTabletJob) createTabletReshardJob(target, partition);
+        splitJob.setJobState(TabletReshardJob.JobState.CLEANING);
+        splitJob.endTransactionId = 5000L;
+        setMaxCompactionScore(target, partition, 1000);
+
+        AtomicReference<Set<Long>> abortPartitionIdsArg = new AtomicReference<>();
+        captureCompactionCancellation(new AtomicReference<>(), abortPartitionIdsArg);
+
+        splitJob.runCleaningJob();
+        Assertions.assertEquals(Set.of(partition.getId()), abortPartitionIdsArg.get());
+    }
+
+    // The time a kept compaction may hold the split is counted from when nothing else does, and once it is used up the
+    // compaction is aborted.
+    @Test
+    public void testRunCleaningAbortsKeptCompactionAfterTheWait() throws Exception {
+        OlapTable target = createTwoTabletTable("split_keep_compaction_wait", false);
+        PhysicalPartition partition = target.getAllPhysicalPartitions().iterator().next();
+        SplitTabletJob splitJob = (SplitTabletJob) createTabletReshardJob(target, partition);
+        splitJob.setJobState(TabletReshardJob.JobState.CLEANING);
+        splitJob.endTransactionId = 5000L;
+        setMaxCompactionScore(target, partition, 1000);
+
+        long compactionTxnId = 4000L;
+        AtomicReference<Set<Long>> abortPartitionIdsArg = new AtomicReference<>();
+        AtomicBoolean loadRunning = new AtomicBoolean(true);
+        new MockUp<CompactionMgr>() {
+            @Mock
+            public Set<Long> cancelPreviousCompactions(long endTransactionId, long dbId, long tableId,
+                    Set<Long> includePartitionIds, Set<Long> abortPartitionIds) {
+                abortPartitionIdsArg.set(Set.copyOf(abortPartitionIds));
+                return Set.of();
+            }
+
+            @Mock
+            public Long getRunningCompactionTxnId(PartitionIdentifier identifier) {
+                return identifier.getPartitionId() == partition.getId() ? compactionTxnId : null;
+            }
+        };
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public boolean isPreviousTransactionsFinishedForReshard(long endTransactionId, long dbId,
+                    List<Long> tableIds, Set<Long> excludeTransactionIds) {
+                return !loadRunning.get() && excludeTransactionIds.contains(compactionTxnId);
+            }
+        };
+
+        // An earlier load is still running, so the compaction is not what holds the split.
+        splitJob.runCleaningJob();
+        Assertions.assertEquals(0, splitJob.keptCompactionWaitStartMs);
+
+        loadRunning.set(false);
+        splitJob.runCleaningJob();
+        Assertions.assertTrue(splitJob.keptCompactionWaitStartMs > 0);
+        Assertions.assertEquals(Set.of(), abortPartitionIdsArg.get());
+
+        splitJob.keptCompactionWaitStartMs -= SplitTabletJob.MAX_KEPT_COMPACTION_WAIT_MS;
+        splitJob.runCleaningJob();
+        Assertions.assertEquals(Set.of(partition.getId()), abortPartitionIdsArg.get());
+        Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, splitJob.getJobState());
+    }
+
+    // A compaction that began on the layout before the split can still commit on it after the split has installed the
+    // new one. It takes the next version, for which both old tablets are registered to be cross-published, and cleaning
+    // goes on only once it is visible.
+    @Test
+    public void testCompactionCommitsAcrossSplitOfAnotherTablet() throws Exception {
+        ConcurrentLoad.holdPublishDaemon();
+        Map<Long, Integer> unshareTriggers = countUnshareTriggers();
+        for (boolean separateSortKey : List.of(false, true)) {
+            OlapTable target = createTwoTabletTable("split_across_compaction_" + separateSortKey, separateSortKey);
+            PhysicalPartition partition = target.getAllPhysicalPartitions().iterator().next();
+            MaterializedIndex oldIndex = partition.getLatestBaseIndex();
+            unshareTriggers.clear();
+            setMaxCompactionScore(target, partition, 1000);
+
+            GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+            long compactionTxnId = txnMgr.beginTransaction(db.getId(), List.of(target.getId()),
+                    "COMPACTION_across_split_" + separateSortKey,
+                    new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "localfe"),
+                    TransactionState.LoadJobSourceType.LAKE_COMPACTION, Config.lake_compaction_default_timeout_second);
+            txnMgr.getTransactionState(db.getId(), compactionTxnId)
+                    .addPartitionLoadedIndexes(target.getId(), partition.getId(), List.of(oldIndex.getId()));
+
+            TabletReshardJob job = createTabletReshardJob(target, partition);
+            job.init();
+            job.run();
+            job.run();
+            Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, job.getJobState());
+            Assertions.assertEquals(3, partition.getLatestBaseIndex().getTablets().size());
+            Assertions.assertTrue(unshareTriggers.isEmpty());
+
+            job.run();
+            Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, job.getJobState());
+            Assertions.assertTrue(unshareTriggers.isEmpty(), "waits for the running compaction");
+
+            long backendId = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackendIds().get(0);
+            List<TabletCommitInfo> oldTablets = oldIndex.getTablets().stream()
+                    .map(tablet -> new TabletCommitInfo(tablet.getId(), backendId)).collect(Collectors.toList());
+            try (AutoCloseableLock ignored = new AutoCloseableLock(db.getId(), target.getId(), LockType.WRITE)) {
+                txnMgr.commitTransaction(db.getId(), compactionTxnId, oldTablets, new ArrayList<>(), null);
+            }
+            TransactionState compaction = txnMgr.getTransactionState(db.getId(), compactionTxnId);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, compaction.getTransactionStatus());
+            long version = ConcurrentLoad.versionIn(compaction, target, partition.getId());
+            Assertions.assertEquals(partition.getVisibleVersion() + 1, version);
+            TabletReshardJobMgr jobMgr = GlobalStateMgr.getCurrentState().getTabletReshardJobMgr();
+            Assertions.assertNotNull(jobMgr.getReshardingTablet(oldIndex.getTablets().get(0).getId(), version)
+                    .getSplittingTablet());
+            Assertions.assertNotNull(jobMgr.getReshardingTablet(oldIndex.getTablets().get(1).getId(), version)
+                    .getIdenticalTablet());
+
+            job.run();
+            Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, job.getJobState());
+            Assertions.assertTrue(unshareTriggers.isEmpty(), "waits for the committed compaction");
+
+            ConcurrentLoad.makeVisible(db, compaction);
+            Assertions.assertEquals(version, partition.getVisibleVersion());
+            job.run();
+            if (separateSortKey) {
+                Assertions.assertTrue(unshareTriggers.getOrDefault(partition.getId(), 0) >= 1);
+                Assertions.assertTrue(partition.finishUnshare());
+                job.run();
+            }
+            Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, job.getJobState());
+        }
+    }
+
+    // A table with one partition of two tablets, made by a first split, so that createTabletReshardJob() splits one of
+    // them and leaves the other in place.
+    private OlapTable createTwoTabletTable(String tableName, boolean separateSortKey) throws Exception {
+        starRocksAssert.withTable(separateSortKey
+                ? "create table " + tableName + " (pk1 int not null, sort_col int not null, v int) primary key(pk1) "
+                        + "order by(sort_col) properties('replication_num' = '1', 'file_bundling' = 'true')"
+                : "create table " + tableName + " (k int, v int) order by(k) properties('replication_num' = '1')");
+        OlapTable target = (OlapTable) db.getTable(tableName);
+        Assertions.assertEquals(separateSortKey, TabletReshardUtils.splitRewritesEveryShard(target));
+        PhysicalPartition partition = target.getAllPhysicalPartitions().iterator().next();
+        installLakeServiceMock(this::addDataDrivenRanges);
+        TabletReshardJob firstSplit = createTabletReshardJob(target, partition);
+        firstSplit.init();
+        firstSplit.run();
+        firstSplit.run();
+        if (separateSortKey) {
+            Assertions.assertTrue(partition.finishUnshare());
+            firstSplit.run();
+        }
+        Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, firstSplit.getJobState());
+        Assertions.assertEquals(2, partition.getLatestBaseIndex().getTablets().size());
+        return target;
+    }
+
+    private static void setMaxCompactionScore(OlapTable target, PhysicalPartition partition, double maxScore) {
+        GlobalStateMgr.getCurrentState().getCompactionMgr().handleLoadingFinished(
+                new PartitionIdentifier(db.getId(), target.getId(), partition.getId()), partition.getVisibleVersion(),
+                System.currentTimeMillis(), new Quantiles(maxScore, maxScore, maxScore));
     }
 
     // Falls the split of |oldTabletId| back to an identical tablet the way runRunningJob does when the compute node

@@ -487,12 +487,12 @@ TypeDescriptor TypeDescriptor::promote_decimal_type(int precision, int scale) {
 }
 
 bool TypeDescriptor::is_geo_type() const {
-    return type == TYPE_GEOGRAPHY || type == TYPE_GEOMETRY;
+    return starrocks::is_geo_type(type);
 }
 
 TypeDescriptor TypeDescriptor::create_geo_type(LogicalType type, GeoTypeDescriptor descriptor) {
     // Callers guarantee a concrete kind that matches the primitive; a geo type without one has no meaning.
-    DCHECK(type == TYPE_GEOGRAPHY || type == TYPE_GEOMETRY);
+    DCHECK(starrocks::is_geo_type(type));
     DCHECK_EQ(type == TYPE_GEOGRAPHY ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY, descriptor.logical_type);
     TypeDescriptor result;
     result.type = type;

@@ -56,6 +56,7 @@ Properties include:
 | symbol        | Yes          | The name of the class for the Python project to which the UDF belongs. The value of this parameter is in the `<package_name>.<class_name>` format. |
 | input         | No           | Type of input. Valid values: `scalar` (Default) and `arrow` (vectorized input).     |
 | file          | No           | The HTTP URL from which you can download the Python package file that contains the code for the UDF. The value of this parameter is in the `http://<http_server_ip>:<http_server_port>/<python_package_name>` format. Note the package name must have the suffix `.py.zip`. Default value: `inline`, which indicates to create an inline UDF. |
+| strict        | No           | Set to `true` to return NULL for a row with any NULL argument without calling the function, so the function never receives NULL (`RETURNS NULL ON NULL INPUT` in the SQL standard). Default: `false`, which calls the function for every row and passes NULL arguments to it. Only scalar UDFs support `true`. |
 | service_url   | No           | The URL of an external Arrow Flight worker service to run the UDF on, for example, `grpc+tcp://<host>:<port>`. When set, the BE connects to this worker service instead of spawning a local Python worker, and you are responsible for running and isolating that worker service yourself. Leave it unset (default) to use the built-in local worker. See [Use an external worker service](#use-an-external-worker-service). |
 
 ### Create an inline scalar input UDF using Python

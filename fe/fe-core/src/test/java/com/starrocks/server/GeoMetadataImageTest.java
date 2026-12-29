@@ -14,6 +14,7 @@
 
 package com.starrocks.server;
 
+import com.google.gson.JsonObject;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.HashDistributionInfo;
@@ -47,6 +48,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.MockedStatic;
 
@@ -250,6 +252,32 @@ class GeoMetadataImageTest {
         loadIntoFreshState();
         assertEquals(kind, loadedType().getPrimitiveType());
         assertNull(loadedType().getGeoDescriptor());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"GEOGRAPHY, false", "GEOMETRY, false", "GEOGRAPHY, true", "GEOMETRY, true"})
+    void testImageWithInvalidDescriptorStillLoads(PrimitiveType kind, boolean conflictingSrid) throws Exception {
+        ScalarType original = writeImage(kind);
+        JsonObject invalid = GsonUtils.GSON.toJsonTree(original, Type.class).getAsJsonObject();
+        if (conflictingSrid) {
+            invalid.getAsJsonObject("geo").addProperty("srid", -1);
+        } else {
+            invalid.remove("geo");
+        }
+        replaceType(original, invalid.toString());
+        assertChecksumMatches();
+
+        // Only the invalid column loses its descriptor; loadedType() checks the rest of the view.
+        loadIntoFreshState();
+        assertEquals(IMAGE_ID, state.getImageJournalId());
+        assertSame(ScalarType.class, loadedType().getClass());
+        assertEquals(kind, loadedType().getPrimitiveType());
+
+        state.saveImage(new ImageWriter(imageDirectory.toString(), IMAGE_ID), imageFile.toFile());
+        assertChecksumMatches();
+        loadIntoFreshState();
+        assertSame(ScalarType.class, loadedType().getClass());
+        assertEquals(kind, loadedType().getPrimitiveType());
     }
 
     @Test

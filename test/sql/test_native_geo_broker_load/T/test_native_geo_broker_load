@@ -1,0 +1,35 @@
+-- name: test_native_geo_broker_load
+CREATE DATABASE native_geo_broker_${uuid0};
+USE native_geo_broker_${uuid0};
+CREATE TABLE places_${uuid0} (
+    id INT NOT NULL, geog GEOGRAPHY NULL, geom GEOMETRY('EPSG:3857') NULL,
+    omitted GEOGRAPHY NULL DEFAULT NULL, tag VARCHAR(12) NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+shell: ${storage_cli} cp --force "./sql/test_native_geo_broker_load/data/a.csv" "${storage_root}/test_native_geo_broker_load/${uuid0}/a.csv" > /dev/null
+shell: ${storage_cli} cp --force "./sql/test_native_geo_broker_load/data/b.csv" "${storage_root}/test_native_geo_broker_load/${uuid0}/b.csv" > /dev/null
+LOAD LABEL native_geo_broker_${uuid0}.good_${uuid0} (
+    DATA INFILE("${storage_root}/test_native_geo_broker_load/${uuid0}/*.csv")
+    INTO TABLE places_${uuid0} COLUMNS TERMINATED BY "|" FORMAT AS "csv" (wkt,id,wkb,tag)
+    SET (geog=ST_GeogFromText(wkt), geom=ST_GeomFromWKB(hex_decode_binary(wkb),'EPSG:3857'))
+) WITH BROKER (${storage_props}) PROPERTIES ("strict_mode"="true", "max_filter_ratio"="0");
+function: wait_load_finish("good_${uuid0}", 120)
+SELECT state, scan_rows, filtered_rows, sink_rows FROM information_schema.loads
+WHERE db_name='native_geo_broker_${uuid0}' AND label='good_${uuid0}';
+[ORDER]SELECT id, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(geom)), ST_SRID(geom), omitted IS NULL, tag
+FROM places_${uuid0} ORDER BY id;
+-- These CRS identifiers have the same derived SRID.
+LOAD LABEL native_geo_broker_${uuid0}.bad_${uuid0} (
+    DATA INFILE("${storage_root}/test_native_geo_broker_load/${uuid0}/a.csv")
+    INTO TABLE places_${uuid0} COLUMNS TERMINATED BY "|" FORMAT AS "csv" (wkt,id,wkb,tag)
+    SET (geom=ST_GeomFromText(wkt,'EPSG:03857'))
+) WITH BROKER (${storage_props}) PROPERTIES ("max_filter_ratio"="0");
+function: wait_load_finish("bad_${uuid0}", 120)
+SELECT state, error_msg LIKE "%Cannot cast%from GEOMETRY('EPSG:03857') to GEOMETRY('EPSG:3857')%" AS crs_mismatch
+FROM information_schema.loads
+WHERE db_name='native_geo_broker_${uuid0}' AND label='bad_${uuid0}';
+[ORDER]SELECT id, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(geom)), ST_SRID(geom), omitted IS NULL, tag
+FROM places_${uuid0} ORDER BY id;
+CLEANUP {
+DROP DATABASE IF EXISTS default_catalog.native_geo_broker_${uuid0} FORCE;
+shell: ${storage_cli} rm -rf "${storage_root}/test_native_geo_broker_load/${uuid0}/"
+} END CLEANUP

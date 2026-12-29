@@ -1,0 +1,79 @@
+-- name: test_group_by_all_window_and_star
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t1 (k INT, g INT, v INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 VALUES (1,1,10),(2,1,10),(3,2,30),(4,2,40);
+-- result:
+-- !result
+SELECT row_number() OVER (ORDER BY g) AS rn FROM t1 GROUP BY ALL ORDER BY rn;
+-- result:
+1
+2
+-- !result
+SELECT g, sum(v) OVER (PARTITION BY g) AS s FROM t1 GROUP BY ALL ORDER BY g, s;
+-- result:
+1	10
+2	70
+2	70
+-- !result
+SELECT g, count(*) AS c, rank() OVER (ORDER BY g DESC) AS r FROM t1 GROUP BY ALL ORDER BY g;
+-- result:
+1	2	2
+2	2	1
+-- !result
+CREATE TABLE t2 (k INT, v VARCHAR(20), w INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t2 VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30), (3, 'a', 30);
+-- result:
+-- !result
+SELECT * FROM t2 GROUP BY ALL HAVING v = 'a' ORDER BY k;
+-- result:
+1	a	10
+3	a	30
+-- !result
+SELECT t2.* FROM t2 GROUP BY ALL HAVING t2.v = 'a' ORDER BY k;
+-- result:
+1	a	10
+3	a	30
+-- !result
+SELECT * EXCLUDE (w) FROM t2 GROUP BY ALL HAVING v = 'a' ORDER BY k;
+-- result:
+1	a
+3	a
+-- !result
+SELECT * FROM t2 GROUP BY ALL ORDER BY v, k;
+-- result:
+1	a	10
+3	a	30
+2	b	20
+-- !result
+SELECT *, count(*) AS c FROM t2 GROUP BY ALL HAVING v = 'a' AND count(*) > 1;
+-- result:
+3	a	30	2
+-- !result
+SELECT * FROM t2 GROUP BY ALL ORDER BY upper(v) DESC, k;
+-- result:
+2	b	20
+1	a	10
+3	a	30
+-- !result
+SELECT * FROM t2 JOIN t1 ON t2.k = t1.k GROUP BY ALL HAVING t2.v = 'a' ORDER BY t1.g, t2.k;
+-- result:
+1	a	10	1	1	10
+3	a	30	3	2	30
+-- !result
+SELECT * FROM t2 a JOIN t2 b ON a.k = b.k GROUP BY ALL HAVING a.v = 'a' ORDER BY b.w, a.k;
+-- result:
+1	a	10	1	a	10
+3	a	30	3	a	30
+-- !result
+drop database db_${uuid0};
+-- result:
+-- !result

@@ -120,6 +120,11 @@ scrape_configs:
 - Type: Gauge
 - Description: クラスター内の非同期マテリアライズドビューの現在の数。ラベル `refresh_mode`（マテリアライズドビューのリフレッシュモード）と `status`（`ACTIVE` または `INACTIVE`）を持ちます。このメトリクスは、マテリアライズドビューごとのメトリクス権限に関係なく常に出力されます。
 
+### mv_sync_inactive_count
+
+- Type: Gauge
+- Description: クラスター内の非アクティブな同期マテリアライズドビュー（SHOW MATERIALIZED VIEWS で `is_active` が `false` になるもの）の現在の数。ラベル `state`：`definition_changed`（マテリアライズドビューを削除して作成し直す必要がある）、`unresolvable`（マテリアライズドビューを削除するまでベーステーブルへのロードが失敗する）。両方の値が、マテリアライズドビューごとのメトリクス権限に関係なく常に出力されます。その状態のマテリアライズドビューがない場合の値は `0` です。詳細は [CREATE MATERIALIZED VIEW](../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md) を参照してください。
+
 ### mv_global_query_rewrite_queries_total
 
 - Type: Counter

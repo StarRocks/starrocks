@@ -27,7 +27,7 @@ jobs:
   release-freeze:
     name: release-freeze
     if: github.repository == 'StarRocks/starrocks'
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     env:
       # Reads the PR and its label events; no PR code is checked out.
       GH_TOKEN: ${{ github.token }}

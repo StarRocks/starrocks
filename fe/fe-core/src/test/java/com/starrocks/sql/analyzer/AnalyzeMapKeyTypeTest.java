@@ -46,6 +46,7 @@ public class AnalyzeMapKeyTypeTest {
         analyzeFail("select map{" + metric + ": v2} from t0", scalarError);
         analyzeFail("select map_from_arrays([" + metric + "], [v2]) from t0", scalarError);
         analyzeFail("select cardinality(map_from_arrays([" + metric + "], [v2])) from t0", scalarError);
+        analyzeFail("select cardinality(map_from_entries([row(" + metric + ", v2)])) from t0", scalarError);
         analyzeFail("select map_from_arrays([" + metric + "], [v2])[" + metric + "] from t0", scalarError);
         analyzeFail("select cardinality(transform_keys((k, v) -> " + metric.replace("v1", "k")
                 + ", map{v1: v2})) from t0", scalarError);
