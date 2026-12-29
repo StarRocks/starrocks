@@ -19,7 +19,11 @@
 #include <mutex>
 #include <vector>
 
+<<<<<<< HEAD
 #include "agent/master_info.h"
+=======
+#include "base/utility/defer_op.h"
+>>>>>>> 46b4899 ([BugFix] Complete the fetch sink when its last fetch fails to start (#88472))
 #include "column/chunk.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
@@ -119,6 +123,8 @@ void FetchProcessor::set_source_finishing() {
 
 Status FetchProcessor::set_sink_finishing(RuntimeState* state) {
     std::unique_lock l(_queue_mu);
+    // The driver calls this once and then waits for the sink to complete, so complete it on failure too.
+    DeferOp complete_sink([this]() { _is_sink_complete = true; });
     VLOG_ROW << "[GLM] FetchProcessor::set_sink_finishing, " << (void*)this << ", queue size: " << _queue.size()
              << ", current unit: " << _current_unit->debug_string();
     if (!_current_unit->input_chunks.empty()) {
@@ -127,7 +133,6 @@ Status FetchProcessor::set_sink_finishing(RuntimeState* state) {
         _queue.push(_current_unit);
         _current_unit = std::make_shared<BatchUnit>();
     }
-    _is_sink_complete = true;
     // for sink side, we don't need to wait for all data to be consumed
 
     return Status::OK();
