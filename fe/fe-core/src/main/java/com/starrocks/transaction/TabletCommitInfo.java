@@ -96,6 +96,13 @@ public class TabletCommitInfo implements Writable {
         return validDictCollectedVersions;
     }
 
+    // Withdraws the report that the load was checked against these columns' dicts. Invalid reports are kept.
+    public void clearValidDictCacheColumns() {
+        validDictCacheColumns = Lists.newArrayList();
+        validDictCollectedVersions = Lists.newArrayList();
+        dictContentIdentities = Collections.emptyList();
+    }
+
     public void mergeDictContentIdentities(Map<ColumnId, Long> identities, Set<ColumnId> invalidColumns) {
         if (dictContentIdentities.size() != validDictCacheColumns.size()) {
             return;
