@@ -339,6 +339,10 @@ Status SpillPartitionChunkWriter::_flush_chunk(Chunk* chunk, bool split) {
     size_t chunk_size = config::vector_chunk_size;
     for (size_t offset = 0; offset < chunk->num_rows(); offset += chunk_size) {
         auto sub_chunk = chunk->clone_empty(chunk_size);
+        // clone_empty() drops the slots unless there are as many as columns. The input of a MERGE has more.
+        for (const auto& [slot_id, index] : chunk->get_slot_id_to_index_map()) {
+            sub_chunk->set_slot_id_to_index(slot_id, index);
+        }
         size_t num_rows = std::min(chunk_size, chunk->num_rows() - offset);
         sub_chunk->append(*chunk, offset, num_rows);
         RETURN_IF_ERROR(_write_chunk(sub_chunk.get()));
