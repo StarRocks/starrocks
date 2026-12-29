@@ -59,7 +59,7 @@ public class PlanAdvisorExecutor {
         @Override
         public ShowResultSet visitAddPlanAdvisorStatement(AddPlanAdvisorStmt stmt, ConnectContext context) {
             boolean enablePlanAnalyzer = context.getSessionVariable().isEnablePlanAnalyzer();
-            try {
+            try (var ignored = context.keepQuerySource()) {
                 if (!enablePlanAnalyzer) {
                     context.getSessionVariable().setEnablePlanAnalyzer(true);
                 }

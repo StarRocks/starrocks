@@ -1477,9 +1477,11 @@ public class ConnectProcessor {
 
                 StatementBase statement = SqlParser.parseSingleStatement(request.modified_variables_sql,
                         ctx.getSessionVariable().getSqlMode());
-                executor = StmtExecutor.newInternalExecutor(ctx, statement);
-                executor.setProxy();
-                executor.execute();
+                try (var ignored = ctx.keepQuerySource()) {
+                    executor = StmtExecutor.newInternalExecutor(ctx, statement);
+                    executor.setProxy();
+                    executor.execute();
+                }
             }
             // 0 for compatibility.
             int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;

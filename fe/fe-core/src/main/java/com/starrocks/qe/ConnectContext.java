@@ -1543,6 +1543,20 @@ public class ConnectContext {
         this.querySource = querySource;
     }
 
+    /**
+     * Restores the current query source on close. Use it in try-with-resources around
+     * {@link StmtExecutor#newInternalExecutor} when this context is the session of a client.
+     */
+    public QuerySourceScope keepQuerySource() {
+        QuerySource origin = querySource;
+        return () -> querySource = origin;
+    }
+
+    public interface QuerySourceScope extends AutoCloseable {
+        @Override
+        void close();
+    }
+
     public boolean isOnlyReadIcebergCache() {
         return onlyReadIcebergCache;
     }
