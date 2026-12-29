@@ -35,6 +35,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class DistinctAggregationOverWindowTest extends PlanTestBase {
 
@@ -726,5 +728,26 @@ public class DistinctAggregationOverWindowTest extends PlanTestBase {
                 "  |  partition by: 1: v1\n" +
                 "  |  order by: 2: v2 ASC\n" +
                 "  |  window: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
+    }
+
+    @Test
+    public void testDistinctExpressionIsDeduplicatedByItsValue() throws Exception {
+        // the input must be deduplicated by v2 % 2, not by v2
+        String plan = getFragmentPlan("select v1, count(distinct v2 % 2) over (partition by v1) from t0");
+        assertContains(plan, "% 2");
+        Matcher column = Pattern.compile("<slot (\\d+)> : \\d+: v2 % 2").matcher(plan);
+        Assertions.assertTrue(column.find(), plan);
+        String expr = column.group(1) + ": mod";
+        assertContains(plan, "output: count(" + expr + ")");
+        assertContains(plan, ": v1, " + expr);
+
+        // several aggregations, one of them reading the bare column
+        plan = getFragmentPlan("select v1, count(distinct v2 % 2) over (partition by v1), "
+                + "count(distinct v2) over (partition by v1), sum(v2) over (partition by v1) from t0");
+        Assertions.assertTrue(Pattern.compile("output: count\\(\\d+: mod\\)").matcher(plan).find(), plan);
+        Assertions.assertTrue(Pattern.compile("output: count\\(\\d+: v2\\)").matcher(plan).find(), plan);
+
+        plan = getFragmentPlan("select count(distinct v2 % 2) over () from t0");
+        Assertions.assertTrue(Pattern.compile("output: count\\(\\d+: mod\\)").matcher(plan).find(), plan);
     }
 }
