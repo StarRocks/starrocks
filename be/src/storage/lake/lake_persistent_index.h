@@ -139,6 +139,9 @@ public:
     static Status parallel_major_compact(LakePersistentIndexParallelCompactMgr* compact_mgr, TabletManager* tablet_mgr,
                                          const TabletMetadataPtr& metadata, TxnLogPB* txn_log);
 
+    // Whether the index holds a fileset of the input sstables of |op_compaction|.
+    bool has_compaction_inputs(const TxnLogPB_OpCompaction& op_compaction) const;
+
     // Replaces the input sstable filesets of |op_compaction| with its output sstables. If none of the input filesets
     // is in the index (a full replication or an index rebuild replaced them), leaves the index unchanged: sets
     // |*applied| to false and returns OK when |applied| is given, else returns InternalError. Otherwise |*applied|
