@@ -37,16 +37,12 @@
 #include <algorithm>
 #include <filesystem>
 
-<<<<<<< HEAD
-=======
-#include "base/testutil/assert.h"
-#include "base/testutil/sync_point.h"
->>>>>>> 6a792b6 ([BugFix] Keep reporting a failed fdatasync on a local file (#88744))
 #include "common/logging.h"
 #include "fs/encrypt_file.h"
 #include "fs/fs.h"
 #include "fs/fs_util.h"
 #include "testutil/assert.h"
+#include "testutil/sync_point.h"
 
 namespace starrocks {
 
