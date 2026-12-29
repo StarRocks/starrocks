@@ -227,7 +227,14 @@ public class OlapTableTxnLogApplier implements TransactionLogApplier {
             IDictManager.getInstance().removeGlobalDictForJson(tableId, column.getColumnId());
         }
 
-        if (!GlobalStateMgr.isCheckpointThread() && dictCollectedVersions.size() == validDictCacheColumns.size()) {
+        boolean dictVersionsReported = dictCollectedVersions.size() == validDictCacheColumns.size();
+        if (maxPartitionVersionTime != -1) {
+            // Keep only the dicts the load was checked against, which updateGlobalDict gives its version below. A
+            // partition's version time here is the commit time, so loads can become visible out of commit order.
+            IDictManager.getInstance().removeGlobalDictsNotValidatedBy(table,
+                    dictVersionsReported ? validDictCacheColumns : List.of());
+        }
+        if (!GlobalStateMgr.isCheckpointThread() && dictVersionsReported) {
             boolean hasContentIdentities = !dictContentIdentities.isEmpty();
             for (int i = 0; i < validDictCacheColumns.size(); i++) {
                 ColumnId columnName = validDictCacheColumns.get(i);

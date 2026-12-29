@@ -1,0 +1,44 @@
+-- name: test_partial_update_drops_dict
+create database db_dict_partial_update_${uuid0};
+-- result:
+-- !result
+use db_dict_partial_update_${uuid0};
+-- result:
+-- !result
+create table t_${uuid0} (k int not null, v int, c varchar(20) default 'zzz') primary key(k)
+distributed by hash(k) buckets 1 properties('replication_num'='1');
+-- result:
+-- !result
+insert into t_${uuid0} select generate_series, 1, if(generate_series % 2 = 0, 'a', 'b') from table(generate_series(1, 5000));
+-- result:
+-- !result
+set always_collect_low_card_dict = true;
+-- result:
+-- !result
+[UC]analyze full table t_${uuid0};
+-- result:
+-- !result
+function: wait_global_dict_ready('c', 't_${uuid0}')
+-- result:
+
+-- !result
+insert into t_${uuid0}(k, v) select generate_series, 2 from table(generate_series(5001, 6000));
+-- result:
+-- !result
+insert into t_${uuid0} select generate_series, 3, 'a' from table(generate_series(6001, 7000));
+-- result:
+-- !result
+select max(c), count(distinct c) from t_${uuid0};
+-- result:
+zzz	3
+-- !result
+select c, count(*) from t_${uuid0} group by c order by c;
+-- result:
+a	3500
+b	2500
+zzz	1000
+-- !result
+
+CLEANUP {
+drop database if exists default_catalog.db_dict_partial_update_${uuid0} force;
+} END CLEANUP
