@@ -190,6 +190,12 @@ Status LakePrimaryIndex::_do_lake_load(TabletManager* tablet_mgr, const TabletMe
     return Status::OK();
 }
 
+bool LakePrimaryIndex::has_compaction_inputs(const TxnLogPB_OpCompaction& op_compaction) const {
+    auto* lake_persistent_index = dynamic_cast<LakePersistentIndex*>(_persistent_index.get());
+    return !_enable_persistent_index || lake_persistent_index == nullptr ||
+           lake_persistent_index->has_compaction_inputs(op_compaction);
+}
+
 Status LakePrimaryIndex::apply_opcompaction(const TabletMetadataPtr& metadata,
                                             const TxnLogPB_OpCompaction& op_compaction, bool* applied) {
     if (!_enable_persistent_index) {
