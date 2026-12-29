@@ -810,7 +810,8 @@ public class PlanFragmentBuilder {
             Preconditions.checkState(!node.getColumnRefMap().isEmpty());
 
             // TODO(by satanson): At present we only support OlapTable
-            if (context.getConnectContext().getSessionVariable().isPushDownHeavyExprs() &&
+            // Short circuit reads the table columns only, it never evaluates the heavy exprs of the scan node.
+            if (context.getConnectContext().getSessionVariable().isPushDownHeavyExprs() && !context.isShortCircuit() &&
                     (inputFragment.getPlanRoot() instanceof OlapScanNode)) {
                 Map<ColumnRefOperator, ScalarOperator> heavyExprs = extractHeavyExprs(node);
                 Map<SlotId, Expr> heavyExprMap = Maps.newHashMap();
