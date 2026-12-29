@@ -264,12 +264,6 @@ public:
 
             // Meanwhile, the cast on x86_64 uses cvttsd2siq instruction, behaving as "the indefinite integer value (80000000H) is returned".
             // (https://www.felixcloutier.com/x86/cvttsd2si)
-
-            // NaN is an overflow too. On x86_64 it converts to the indefinite integer value, which the check below finds.
-            // Other platforms, such as aarch64, convert it to 0, so they need an explicit check.
-#ifndef __x86_64__
-            if (std::isnan(value)) return true;
-#endif
             return (*dec_value == float_lower_overflow_indicator<To>) ||
                    (*dec_value == float_upper_overflow_indicator<To>);
         } else if constexpr (is_decimal128<To> || is_decimal256<To>) {

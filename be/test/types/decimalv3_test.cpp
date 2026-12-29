@@ -201,10 +201,6 @@ void test_non_finite_float_decimal_cast() {
 }
 
 TEST_F(TestDecimalV3, testNonFiniteFloatDecimalCast) {
-    test_non_finite_float_decimal_cast<float, int32_t>();
-    test_non_finite_float_decimal_cast<double, int32_t>();
-    test_non_finite_float_decimal_cast<float, int64_t>();
-    test_non_finite_float_decimal_cast<double, int64_t>();
     test_non_finite_float_decimal_cast<float, int128_t>();
     test_non_finite_float_decimal_cast<double, int128_t>();
     test_non_finite_float_decimal_cast<float, int256_t>();

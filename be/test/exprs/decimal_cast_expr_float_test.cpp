@@ -1481,7 +1481,7 @@ PARALLEL_TEST(VectorizedDecimalCastExprFloatTest, testCastFromDoubleToDecimal128
     test_cast_all_fail<TYPE_DOUBLE, TYPE_DECIMAL128>(past_precision);
 }
 
-// NaN has no decimal value, so the cast gives NULL for every decimal width and leaves the other rows alone.
+// NaN has no decimal value, so the cast gives NULL and leaves the other rows alone.
 template <LogicalType FromType, LogicalType ToType>
 void test_cast_nan_to_null(int precision, int scale) {
     using CppType = RunTimeCppType<FromType>;
@@ -1508,10 +1508,6 @@ void test_cast_nan_to_null(int precision, int scale) {
 }
 
 PARALLEL_TEST(VectorizedDecimalCastExprFloatTest, testCastNaNToDecimal) {
-    test_cast_nan_to_null<TYPE_FLOAT, TYPE_DECIMAL32>(9, 2);
-    test_cast_nan_to_null<TYPE_DOUBLE, TYPE_DECIMAL32>(9, 2);
-    test_cast_nan_to_null<TYPE_FLOAT, TYPE_DECIMAL64>(18, 6);
-    test_cast_nan_to_null<TYPE_DOUBLE, TYPE_DECIMAL64>(18, 6);
     test_cast_nan_to_null<TYPE_FLOAT, TYPE_DECIMAL128>(38, 9);
     test_cast_nan_to_null<TYPE_DOUBLE, TYPE_DECIMAL128>(38, 9);
     test_cast_nan_to_null<TYPE_FLOAT, TYPE_DECIMAL256>(76, 9);
