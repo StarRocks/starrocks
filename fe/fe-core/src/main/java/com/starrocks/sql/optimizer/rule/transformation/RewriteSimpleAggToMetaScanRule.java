@@ -147,9 +147,7 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
             Type columnType = aggCall.getType();
 
             ColumnRefOperator metaColumn;
-            if (aggCall.getFnName().equals(FunctionSet.COUNT)
-                    || aggCall.getFnName().equals(FunctionSet.COLUMN_SIZE)
-                    || aggCall.getFnName().equals(FunctionSet.COLUMN_COMPRESSED_SIZE)) {
+            if (aggCall.getFnName().equals(FunctionSet.COUNT)) {
                 if (countPlaceHolderColumn != null) {
                     metaColumn = countPlaceHolderColumn;
                 } else {
@@ -173,9 +171,7 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
             Function aggFunction = aggCall.getFunction();
             String newAggFnName = aggCall.getFnName();
             Type newAggReturnType = aggCall.getType();
-            if (aggCall.getFnName().equals(FunctionSet.COUNT)
-                    || aggCall.getFnName().equals(FunctionSet.COLUMN_SIZE)
-                    || aggCall.getFnName().equals(FunctionSet.COLUMN_COMPRESSED_SIZE)) {
+            if (aggCall.getFnName().equals(FunctionSet.COUNT)) {
                 aggFunction = ExprUtils.getBuiltinFunction(FunctionSet.SUM,
                         new Type[] {IntegerType.BIGINT}, Function.CompareMode.IS_IDENTICAL);
                 newAggFnName = FunctionSet.SUM;
@@ -293,9 +289,7 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
                         // min/max column should have zonemap index
                         Type type = aggregator.getType();
                         return !(type.isStringType() || type.isComplexType());
-                    } else if ((functionName.equals(FunctionSet.COUNT) ||
-                            functionName.equals(FunctionSet.COLUMN_SIZE) ||
-                            functionName.equals(FunctionSet.COLUMN_COMPRESSED_SIZE)) && !aggregator.isDistinct()) {
+                    } else if (functionName.equals(FunctionSet.COUNT) && !aggregator.isDistinct()) {
                         if (usedColumns.size() == 1) {
                             ColumnRefOperator usedColumn =
                                     context.getColumnRefFactory().getColumnRef(usedColumns.getFirstId());
