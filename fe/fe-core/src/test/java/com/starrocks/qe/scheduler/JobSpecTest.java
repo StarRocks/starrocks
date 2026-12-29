@@ -43,11 +43,7 @@ import com.starrocks.thrift.TExecPlanFragmentParams;
 import com.starrocks.thrift.TLoadJobType;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TPlanFragmentExecParams;
-<<<<<<< HEAD
-=======
 import com.starrocks.thrift.TQueryGlobals;
-import com.starrocks.thrift.TQueryOptions;
->>>>>>> 75c5827 ([BugFix] Resolve time zone aliases when generating query globals (#88755))
 import com.starrocks.thrift.TQueryType;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.thrift.TWorkGroup;
