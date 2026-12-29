@@ -1247,7 +1247,21 @@ TEST_F(PaimonGlobalIndexScannerTest, FilteredDiskAnnExcludesNearestVectors) {
     // Loading the plugin registers its factory for the lifetime of the test process.
     if (dlopen("libpaimon_lumina_index.so", RTLD_NOW | RTLD_LOCAL) == nullptr) {
         const std::string error = dlerror();
-        if (error.starts_with("libpaimon_lumina_index.so:") && error.find("No such file") != std::string::npos) {
+        bool plugin_exists_on_ld_path = false;
+        if (const char* ld_path = std::getenv("LD_LIBRARY_PATH"); ld_path != nullptr) {
+            std::string_view remaining(ld_path);
+            while (!remaining.empty()) {
+                const size_t sep = remaining.find(':');
+                const std::string_view dir = remaining.substr(0, sep);
+                if (!dir.empty() && std::filesystem::exists(std::filesystem::path(dir) / "libpaimon_lumina_index.so")) {
+                    plugin_exists_on_ld_path = true;
+                    break;
+                }
+                if (sep == std::string_view::npos) break;
+                remaining.remove_prefix(sep + 1);
+            }
+        }
+        if (!plugin_exists_on_ld_path && error.starts_with("libpaimon_lumina_index.so:")) {
             GTEST_SKIP() << error;
         }
         FAIL() << error;

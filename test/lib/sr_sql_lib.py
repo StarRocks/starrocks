@@ -1112,6 +1112,8 @@ class StarrocksSQLApiLib(object):
         if not result["status"]:
             raise AssertionError("Paimon Global Index trace failed: %s" % result.get("msg"))
         trace = "\n".join(str(value) for row in result["result"] for value in row)
+        if "Paimon Lumina indexer is unavailable" in trace:
+            return
         if "PLAN NOT AVAILABLE" in trace:
             raise AssertionError("Paimon Global Index planning failed:\n" + trace)
         normalized = re.sub(r"\s*:\s*", ":", trace)
@@ -1137,6 +1139,8 @@ class StarrocksSQLApiLib(object):
         if not result["status"]:
             raise AssertionError("Paimon reader trace failed: %s" % result.get("msg"))
         trace = "\n".join(str(value) for row in result["result"] for value in row)
+        if "Paimon Lumina indexer is unavailable" in trace:
+            return
         prefix = "Paimon.metadata.reader.%s." % table
         for reader, counter in counters.items():
             values = re.findall(re.escape(prefix + counter) + r"\s*:\s*(\d+)", trace)

@@ -85,6 +85,18 @@ if [ -f /etc/lsb-release ]; then
     fi
 fi
 
+# On Linux hosts with glibc < 2.34 (e.g., CentOS 7), override prebuilt packages
+# whose rocky9 builds require glibc >= 2.34 with their CentOS 7 builds.
+if [[ "$(uname -s)" == "Linux" ]]; then
+    tp_host_glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+    if [[ "${tp_host_glibc_version}" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]]; then
+        if (( BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 17 && BASH_REMATCH[2] < 34 )) && \
+                [[ -f "${TP_DIR}/vars-centos7-${MACHINE_TYPE}.sh" ]]; then
+            . "${TP_DIR}/vars-centos7-${MACHINE_TYPE}.sh"
+        fi
+    fi
+fi
+
 # libevent
 # the last release version of libevent is 2.1.8, which was released on 26 Jan 2017, that is too old.
 # so we use the master version of libevent, which is downloaded on 22 Jun 2018, with commit 24236aed01798303745470e6c498bf606e88724a
@@ -514,23 +526,6 @@ BENCHGEN_NAME=benchgen-26.03.11.tar.gz
 BENCHGEN_SOURCE=benchgen-26.03.11
 BENCHGEN_MD5SUM="fd97eb82eb4c629d7916b6d012c7e81d"
 
-# paimon-cpp
-# NOTE: its other third-party deps are BUNDLED and downloaded by its own cmake
-# at build time (network required when building this package); Lumina is fetched
-# here so download-thirdparty.sh handles mirror/retries before the build starts.
-PAIMON_CPP_DOWNLOAD="https://archive.apache.org/dist/paimon/paimon-cpp-0.4.0/apache-paimon-cpp-0.4.0-src.tgz"
-PAIMON_CPP_NAME="apache-paimon-cpp-0.4.0-src.tgz"
-PAIMON_CPP_SOURCE="paimon-cpp-0.4.0"
-PAIMON_CPP_MD5SUM="f62b384ccb9ad325acf5f248c2fe7877"
-
-# Prebuilt Lumina package for paimon-cpp (PAIMON_ENABLE_LUMINA=ON). Keep in sync
-# with paimon-cpp's third_party/versions.txt; passed to paimon-cpp via
-# PAIMON_LUMINA_URL without unpacking here.
-PAIMON_LUMINA_DOWNLOAD="https://paimon-cpp.oss-cn-beijing.aliyuncs.com/thirdparty/lumina/lumina_release-0.4.0.tar.gz"
-PAIMON_LUMINA_NAME="lumina_release-0.4.0.tar.gz"
-PAIMON_LUMINA_SOURCE=""
-PAIMON_LUMINA_MD5SUM="7a4800db31f6e58eb6f0f36bc404a187"
-
 # nsjail, the sandbox a deployment can launch Python UDF workers under (see the
 # PyWorkerManager launch hook in be/src/exprs/udf/python/env.h)
 NSJAIL_DOWNLOAD="https://github.com/google/nsjail/archive/refs/tags/3.6.tar.gz"
@@ -586,9 +581,20 @@ TP_ARCHIVES="CLUCENE LIBEVENT OPENSSL THRIFT PROTOBUF GFLAGS GLOG GTEST RAPIDJSO
             JEMALLOC CCTZ FMT RYU BREAK_PAD HADOOPSRC JDK RAGEL HYPERSCAN MARIADB JINDOSDK AWS_SDK_CPP VPACK OPENTELEMETRY \
             BENCHMARK FAST_FLOAT STARCACHE STREAMVBYTE JANSSON AVRO SERDES GCS_CONNECTOR LZO2 DATASKETCHES \
             FIU LIBDEFLATE LLVM ABSL CARES GRPC SIMDUTF TENANN POCO ICU XSIMD LIBXML2 AZURE LIBDIVIDE PPROF FLAMEGRAPH XXHASH \
-            BLAKE3 BENCHGEN PAIMON_CPP PAIMON_LUMINA LIBNL KAFEL NSJAIL PROMETHEUS_CPP CRC32C NLOHMANN_JSON GOOGLE_CLOUD_CPP"
+            BLAKE3 BENCHGEN LIBNL KAFEL NSJAIL PROMETHEUS_CPP CRC32C NLOHMANN_JSON GOOGLE_CLOUD_CPP"
 
-# Prebuilt Lance packages use the CentOS7 glibc floor for newer Linux distributions too.
+# Prebuilt Paimon C++ packages use rocky9 (with Lumina) on glibc >= 2.34 and centos7 (without Lumina) on glibc 2.17..2.33.
+PAIMON_CPP_SUPPORTED=0
+if [[ "$(uname -s)" == "Linux" && -n "${PAIMON_CPP_NAME:-}" ]]; then
+    paimon_cpp_glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+    if [[ "${paimon_cpp_glibc_version}" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] && \
+            (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 17) )); then
+        PAIMON_CPP_SUPPORTED=1
+        TP_ARCHIVES="${TP_ARCHIVES} PAIMON_CPP"
+    fi
+fi
+
+# Prebuilt Lance packages use rocky9 (glibc 2.34 floor) on glibc >= 2.34 and centos7 (glibc 2.17 floor) on glibc 2.17..2.33.
 LANCE_SUPPORTED=0
 if [[ "$(uname -s)" == "Linux" ]]; then
     lance_glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"

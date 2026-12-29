@@ -120,7 +120,6 @@ starrocks_set_default_packages() {
         blake3
         pprof
         benchgen
-        paimon_cpp
         libdeflate
         libnl
         nsjail
@@ -128,6 +127,10 @@ starrocks_set_default_packages() {
 
     if [[ "${machine_type}" != "aarch64" ]]; then
         STARROCKS_THIRDPARTY_ALL_PACKAGES+=(breakpad)
+    fi
+
+    if [[ "${PAIMON_CPP_SUPPORTED:-0}" == "1" ]]; then
+        STARROCKS_THIRDPARTY_ALL_PACKAGES+=(paimon_cpp)
     fi
 
     # Installing a verified binary does not enable the optional BE connector.

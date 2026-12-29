@@ -70,10 +70,4 @@ java -cp "$FIXTURE_CLASSES:fe/fe-server/target/lib/*" GenerateStructParentNullFi
 
 To reproduce the fixtures locally, set `PAIMON_ANN_CLASSPATH` to include `paimon-bundle` and `paimon-lumina` 2.0.0, `lumina-jni` 0.4.0, and their runtime dependencies (including Hadoop for Parquet writes), then run `run_global_index_fixture.py` as shown above. The runner verifies rows and index coverage in both the generated and relocated warehouses and records file paths, sizes, and SHA-256 hashes in `fixture-manifest.json`.
 
-Run the case from `test/` against the configured fixtures. Each participating BE/CN must load the Paimon C++ 0.4.0 plugin `libpaimon_lumina_index.so` and its runtime `liblumina.so` (included by default in Linux x86-64 and ARM64 builds with Paimon C++ enabled). The case checks ordered results, requires `PaimonGlobalIndex.ANN: applied` on indexed queries, and checks native `INDEXED_SPLIT` readback:
-
-```bash
-python3 run.py -v -d sql/test_paimon_catalog -a lumina -c 1 --skip_reruns
-```
-
-Jobs built with Lumina disabled can exclude this case with `-a '!lumina'` or append `,!lumina` to their existing attribute filter.
+Run the case from `test/` against the configured fixtures. Each participating BE/CN must load the Paimon C++ plugin `libpaimon_lumina_index.so` and its runtime `liblumina.so` (included in Rocky 9 / Ubuntu `glibc >= 2.34` prebuilt packages; omitted in CentOS 7 packages). The case runs in `off` and `auto` modes: on Lumina-enabled builds it checks ordered results, requires `PaimonGlobalIndex.ANN: applied` on indexed queries, and checks native `INDEXED_SPLIT` readback; on builds without Lumina (such as CentOS 7), `auto` mode falls back to ordinary scans for all ordered queries and the trace/reader assertions ignore `Paimon Lumina indexer is unavailable` fallbacks.
