@@ -14,14 +14,32 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.FeConstants;
+<<<<<<< HEAD
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
+=======
+import com.starrocks.connector.iceberg.IcebergDeleteSchema;
+>>>>>>> 767724eb1ec... [BugFix][RB-2513] Fix late materialization on Iceberg v3 tables with equality deletes (#75302)
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.sql.optimizer.OptExpression;
+import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
+import com.starrocks.sql.optimizer.rule.transformation.IcebergEqualityDeleteRewriteRule;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+<<<<<<< HEAD
 public class GlobalLateMaterializationIcebergTest extends PlanTestBase {
+=======
+import java.util.List;
+import java.util.Set;
+
+public class GlobalLateMaterializationIcebergTest extends ConnectorPlanTestBase {
+>>>>>>> 767724eb1ec... [BugFix][RB-2513] Fix late materialization on Iceberg v3 tables with equality deletes (#75302)
 
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -452,4 +470,49 @@ public class GlobalLateMaterializationIcebergTest extends PlanTestBase {
                 """);
     }
 
+    // The equality-delete rewrite reads the table as a UNION of two scans, one of them below an anti join and a
+    // project built on an immutable map. The row locators must get through that project to reach the FETCH.
+    @Test
+    public void testEqualityDeleteTable() throws Exception {
+        new MockUp<IcebergEqualityDeleteRewriteRule>() {
+            @Mock
+            public boolean check(OptExpression input, OptimizerContext context) {
+                LogicalIcebergScanOperator scan = input.getOp().cast();
+                if (scan.isFromEqDeleteRewriteRule()) {
+                    return false;
+                }
+                int idField = ((IcebergTable) scan.getTable()).getNativeTable().schema().findField("id").fieldId();
+                scan.setDeleteSchemas(Set.of(IcebergDeleteSchema.of(List.of(idField), 0)));
+                return true;
+            }
+        };
+
+        String plan = getFragmentPlan("select * from iceberg0.unpartitioned_db.t0 order by id limit 10");
+        assertContains(plan, """
+                  16:FETCH
+                  |  lookup node: 15
+                  |  table: t0_with_delete_file
+                  |    <slot 9> => data
+                  |    <slot 10> => date
+                  |  limit: 10\
+                """);
+        assertContains(plan, """
+                  12:Project
+                  |  <slot 8> : 8: id
+                  |  <slot 33> : 31: _row_source_id
+                  |  <slot 34> : 32: _scan_range_id
+                  |  <slot 35> : 30: _row_id
+                  | \s
+                  11:HASH JOIN
+                  |  join op: LEFT ANTI JOIN (BROADCAST)\
+                """);
+        assertContains(plan, """
+                  5:FETCH
+                  |  lookup node: 04
+                  |  table: t0
+                  |    <slot 19> => data
+                  |    <slot 20> => date
+                  |  limit: 10\
+                """);
+    }
 }
