@@ -795,4 +795,5 @@ public class ConfigTest {
             Config.initial_root_password_mode = originalMode;
             Config.initial_root_password_hash = originalHash;
         }
-    }}
+    }
+}
