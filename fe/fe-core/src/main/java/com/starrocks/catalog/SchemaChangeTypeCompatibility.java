@@ -35,6 +35,7 @@
 package com.starrocks.catalog;
 
 import com.starrocks.mysql.MysqlCodec;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
@@ -156,6 +157,9 @@ public class SchemaChangeTypeCompatibility {
     }
 
     public static boolean isSchemaChangeAllowed(Type lhs, Type rhs) {
+        if (lhs.isGeoType() || rhs.isGeoType()) {
+            return lhs instanceof GeoType && rhs instanceof GeoType && lhs.equals(rhs);
+        }
         if (lhs.isDecimalV3() || rhs.isDecimalV3()) {
             return isSchemaChangeAllowedInvolvingDecimalV3(lhs, rhs);
         }

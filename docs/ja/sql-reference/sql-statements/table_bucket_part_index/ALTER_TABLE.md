@@ -518,6 +518,21 @@ v4.2.1 以降、共有データクラスターのレンジ分散テーブルで�
 
 ### 列の変更（列の追加/削除、列順の変更、列コメントの変更）
 
+#### ネイティブ GEO 列（実験的）
+
+FE で [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table)
+を有効にすると、内部の永続 OLAP `DUPLICATE KEY` テーブルに、`NULL` を許容する
+`GEOGRAPHY` または `GEOMETRY('CRS')` の値列のみを `ADD COLUMN` または `ADD COLUMN (...)` で追加できます。
+`AFTER` を使用でき、デフォルト値は省略するか `DEFAULT NULL` を指定します。
+既存の行で追加した列を読み取ると、SQL の `NULL` が返されます。
+一時テーブルでは `ALTER TABLE` はサポートされません。
+
+`DROP COLUMN`、`RENAME COLUMN`、列の並べ替えには、`DUPLICATE KEY` テーブルの通常の規則が適用されます。
+`MODIFY COLUMN` で GEO 列の位置やコメントを変更する場合、NULL 許容性と、型および CRS を含む GEO 記述子全体を維持してください。
+既存の `NOT NULL` 列では `NOT NULL` を明示し、デフォルト値を省略してください。`DEFAULT NULL` は NULL 許容列でのみ指定できます。
+型変換や、記述子または NULL 許容性の変更はサポートされません。CRS 識別子の大文字と小文字は区別されませんが、
+`EPSG:3857` と `EPSG:03857` は異なる CRS です。
+
 #### 指定されたインデックスの指定された位置に列を追加する
 
 構文:
