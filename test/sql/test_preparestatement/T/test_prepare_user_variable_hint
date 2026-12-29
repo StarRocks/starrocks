@@ -1,0 +1,18 @@
+-- name: test_prepare_user_variable_hint
+-- Each EXECUTE computes the user variables of the hint again: the prepared statement keeps the subqueries, not their values.
+create database db_${uuid0};
+use db_${uuid0};
+create table t0 (v1 int) distributed by hash(v1) buckets 1 properties("replication_num" = "1");
+insert into t0 values (1);
+prepare p_variable from 'select /*+ SET_USER_VARIABLE(@m = (select max(v1) from t0), @n = (select max(v1) + @m from t0)) */ @m, @n';
+execute p_variable;
+insert into t0 values (9);
+execute p_variable;
+insert into t0 values (20);
+execute p_variable;
+-- the variables end with the EXECUTE they belong to
+select @m, @n;
+CLEANUP {
+    deallocate prepare p_variable;
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
