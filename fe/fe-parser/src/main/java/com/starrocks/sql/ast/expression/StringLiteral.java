@@ -14,8 +14,10 @@
 
 package com.starrocks.sql.ast.expression;
 
+import com.google.common.base.Preconditions;
 import com.starrocks.sql.ast.AstVisitor;
 import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
 
 import java.nio.charset.StandardCharsets;
@@ -40,6 +42,16 @@ public class StringLiteral extends LiteralExpr {
         this.value = value;
         type = VarcharType.VARCHAR;
         analysisDone();
+    }
+
+    /**
+     * A literal of the given string type, such as CHAR(n) or VARCHAR(n). The other constructors type it VARCHAR.
+     */
+    public StringLiteral(String value, Type type) {
+        this(value, NodePosition.ZERO);
+        Preconditions.checkArgument(type != null && (type.isChar() || type.isVarchar()),
+                "not a CHAR or VARCHAR type: %s", type);
+        this.type = type;
     }
 
     protected StringLiteral(StringLiteral other) {
