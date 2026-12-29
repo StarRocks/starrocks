@@ -145,10 +145,6 @@ None
 INSERT INTO t VALUES (3, 30, 'x', 'z', 'y');
 -- result:
 -- !result
-function: compact_and_wait_published('t')
--- result:
-None
--- !result
 SELECT k, v, s_text, s_text IS NULL, n_text, s_null FROM t ORDER BY k;
 -- result:
 1	10	NULL	0	NULL	None

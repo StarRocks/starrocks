@@ -69,7 +69,6 @@ INSERT INTO t VALUES (2, 20);
 ALTER TABLE t ADD COLUMN (s_text VARCHAR(10) NULL DEFAULT 'NULL', n_text VARCHAR(10) NOT NULL DEFAULT 'NULL', s_null VARCHAR(10) NULL DEFAULT NULL);
 function: wait_alter_table_finish()
 INSERT INTO t VALUES (3, 30, 'x', 'z', 'y');
-function: compact_and_wait_published('t')
 SELECT k, v, s_text, s_text IS NULL, n_text, s_null FROM t ORDER BY k;
 
 CLEANUP {

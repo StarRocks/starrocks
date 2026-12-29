@@ -14,15 +14,11 @@
 
 #include "storage/extends_column_utils.h"
 
-<<<<<<< HEAD
-=======
 #include <limits>
 
 #include "column/column_builder.h"
 #include "column/datum_convert.h"
 #include "column/json_converter.h"
-#include "column/schema.h"
->>>>>>> 31f89b5c769... [BugFix][RB-2779] Keep a string default of 'NULL' a string when BE fills defaults (#74268)
 #include "exprs/jsonpath.h"
 #include "storage/types.h"
 #include "types/date_value.h"
