@@ -50,6 +50,7 @@ import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.FeConstants;
+import com.starrocks.common.Pair;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.util.UUIDUtil;
@@ -71,6 +72,7 @@ import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.service.ExecuteEnv;
 import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlConnectProcessor;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.Authorizer;
@@ -108,6 +110,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -117,9 +120,11 @@ import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
@@ -601,13 +606,208 @@ public class ConnectProcessorTest extends DDLTestBase {
 
     @Test
     public void testChangeUser() throws IOException {
-        ConnectContext ctx = initMockContext(mockChannel(changeUserPacket), GlobalStateMgr.getCurrentState());
+        new MockUp<MysqlProto>() {
+            @Mock
+            public boolean changeUser(ConnectContext context, ByteBuffer buffer) {
+                return true;
+            }
+        };
+
+        MysqlChannel channel = mockChannel(changeUserPacket);
+        ConnectContext ctx = initMockContext(channel, GlobalStateMgr.getCurrentState());
 
         ConnectProcessor processor = new ConnectProcessor(ctx);
         processor.processOnce();
         Assertions.assertEquals(MysqlCommand.COM_CHANGE_USER, myContext.getCommand());
         Assertions.assertTrue(myContext.getState().toResponsePacket() instanceof MysqlOkPacket);
         Assertions.assertFalse(myContext.isKilled());
+        Mockito.verify(channel, Mockito.times(1)).sendAndFlush(Mockito.any(ByteBuffer.class));
+    }
+
+    private static ByteBuffer buildChangeUserPayload(String user, String password, String db) {
+        MysqlSerializer serializer = MysqlSerializer.newInstance();
+        serializer.writeInt1(MysqlCommand.COM_CHANGE_USER.getCommandCode());
+        serializer.writeNulTerminateString(user);
+        byte[] authBytes = password.isEmpty() ? MysqlPassword.EMPTY_PASSWORD : password.getBytes(StandardCharsets.UTF_8);
+        serializer.writeInt1(authBytes.length);
+        serializer.writeBytes(authBytes);
+        if (db != null) {
+            serializer.writeNulTerminateString(db);
+        } else {
+            serializer.writeInt1(0);
+        }
+        serializer.writeInt2(33);
+        serializer.writeNulTerminateString("");
+        return serializer.toByteBuffer();
+    }
+
+    private static void assertMysqlErrPacket(ByteBuffer packet, int expectedCode, String expectedSqlState,
+                                             String expectedMessagePart) {
+        ByteBuffer view = packet.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+        Assertions.assertEquals((byte) 0xFF, view.get(), "Expected ERR packet header 0xFF");
+        Assertions.assertEquals(expectedCode, Short.toUnsignedInt(view.getShort()));
+        Assertions.assertEquals((byte) '#', view.get());
+        byte[] sqlStateBytes = new byte[5];
+        view.get(sqlStateBytes);
+        Assertions.assertEquals(expectedSqlState, new String(sqlStateBytes, StandardCharsets.UTF_8));
+        byte[] msgBytes = new byte[view.remaining()];
+        view.get(msgBytes);
+        String msg = new String(msgBytes, StandardCharsets.UTF_8);
+        Assertions.assertTrue(msg.contains(expectedMessagePart), msg);
+    }
+
+    private static ConnectContext createRealChangeUserContext(MysqlChannel channel, UserIdentity userIdentity) {
+        ConnectContext ctx = new ConnectContext(connection);
+        Deencapsulation.setField(ctx, "mysqlChannel", channel);
+        ctx.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
+        ctx.setQualifiedUser(userIdentity.getUser());
+        ctx.setCurrentUserIdentity(userIdentity);
+        ctx.setCurrentRoleIds(Set.of(PrivilegeBuiltinConstants.ROOT_ROLE_ID));
+        ctx.setDatabase("testDb1");
+        ctx.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
+        ctx.getSerializer().setCapability(MysqlCapability.DEFAULT_CAPABILITY);
+        ctx.getAccessControlContext().setAuthenticationProvider(
+                new PlainPasswordAuthenticationProvider(MysqlPassword.EMPTY_PASSWORD));
+        return ctx;
+    }
+
+    @Test
+    public void testChangeUserAuthFailureSendsSingleErrPacket() throws Exception {
+        UserIdentity originalUser = UserIdentity.createAnalyzedUserIdentWithIp("u1", "%");
+        for (boolean viaRequestPackage : new boolean[] {false, true}) {
+            String targetUser = viaRequestPackage ? AuthenticationMgr.ROOT_USER : "u2";
+            ByteBuffer payload = buildChangeUserPayload(targetUser, "wrong_password", "");
+            MysqlChannel channel = mockChannel(payload);
+            Mockito.when(channel.getRemoteIp()).thenReturn("127.0.0.1");
+            ConnectContext ctx = createRealChangeUserContext(channel, originalUser);
+            ctx.addWarning(new QueryWarning("Warning", "1265", "previous session warning"));
+            ctx.setThreadLocalInfo();
+            try {
+                ConnectProcessor processor = new ConnectProcessor(ctx);
+                if (viaRequestPackage) {
+                    processor.processOnce(new RequestPackage(0, payload));
+                } else {
+                    processor.processOnce();
+                }
+
+                ArgumentCaptor<ByteBuffer> sent = ArgumentCaptor.forClass(ByteBuffer.class);
+                Mockito.verify(channel, Mockito.times(1)).sendAndFlush(sent.capture());
+                assertMysqlErrPacket(sent.getValue(), ErrorCode.ERR_AUTHENTICATION_FAIL.getCode(), "28000",
+                        "Access denied for user '" + targetUser + "'");
+
+                Assertions.assertTrue(ctx.getState().isError());
+                Assertions.assertEquals(ErrorCode.ERR_AUTHENTICATION_FAIL, ctx.getState().getErrorCode());
+                Assertions.assertEquals("u1", ctx.getQualifiedUser());
+                Assertions.assertEquals(originalUser, ctx.getCurrentUserIdentity());
+                Assertions.assertEquals("testDb1", ctx.getDatabase());
+                Assertions.assertFalse(ctx.isKilled());
+                Assertions.assertEquals(1, ctx.getWarnings().size());
+                Assertions.assertEquals("Error", ctx.getWarnings().get(0).getLevel());
+                Assertions.assertEquals(String.valueOf(ErrorCode.ERR_AUTHENTICATION_FAIL.getCode()),
+                        ctx.getWarnings().get(0).getCode());
+                Assertions.assertEquals(ctx.getState().getErrorMessage(), ctx.getWarnings().get(0).getMessage());
+
+                // Follow-up command on the same connection stays in sync and sends one OK packet.
+                Mockito.clearInvocations(channel);
+                pingPacket.clear();
+                Mockito.when(channel.fetchOnePacket()).thenReturn(pingPacket);
+                if (viaRequestPackage) {
+                    processor.processOnce(new RequestPackage(0, pingPacket));
+                } else {
+                    processor.processOnce();
+                }
+                ArgumentCaptor<ByteBuffer> followUp = ArgumentCaptor.forClass(ByteBuffer.class);
+                Mockito.verify(channel, Mockito.times(1)).sendAndFlush(followUp.capture());
+                Assertions.assertEquals((byte) 0x00, followUp.getValue().duplicate().get());
+            } finally {
+                ConnectContext.remove();
+            }
+        }
+    }
+
+    @Test
+    public void testChangeUserOtherFailureBranchesSendSingleErrPacket() throws Exception {
+        UserIdentity originalUser = UserIdentity.createAnalyzedUserIdentWithIp("u1", "%");
+
+        // 1. Malformed COM_CHANGE_USER packet -> single ERR 1251 packet
+        {
+            MysqlSerializer malformed = MysqlSerializer.newInstance();
+            malformed.writeInt1(MysqlCommand.COM_CHANGE_USER.getCommandCode());
+            MysqlChannel channel = mockChannel(malformed.toByteBuffer());
+            Mockito.when(channel.getRemoteIp()).thenReturn("127.0.0.1");
+            ConnectContext ctx = createRealChangeUserContext(channel, originalUser);
+            ctx.setThreadLocalInfo();
+            try {
+                new ConnectProcessor(ctx).processOnce(new RequestPackage(0, malformed.toByteBuffer()));
+                ArgumentCaptor<ByteBuffer> sent = ArgumentCaptor.forClass(ByteBuffer.class);
+                Mockito.verify(channel, Mockito.times(1)).sendAndFlush(sent.capture());
+                assertMysqlErrPacket(sent.getValue(), ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE.getCode(), "08004",
+                        "Client does not support authentication protocol");
+                Assertions.assertTrue(ctx.getState().isError());
+                Assertions.assertEquals("u1", ctx.getQualifiedUser());
+            } finally {
+                ConnectContext.remove();
+            }
+        }
+
+        // 2. Database switch failure -> single ERR packet and rollback
+        {
+            ByteBuffer payload = buildChangeUserPayload(AuthenticationMgr.ROOT_USER, "", "no_such_db");
+            MysqlChannel channel = mockChannel(payload);
+            Mockito.when(channel.getRemoteIp()).thenReturn("127.0.0.1");
+            ConnectContext ctx = createRealChangeUserContext(channel, originalUser);
+            ctx.setThreadLocalInfo();
+            try {
+                new ConnectProcessor(ctx).processOnce(new RequestPackage(0, payload));
+                ArgumentCaptor<ByteBuffer> sent = ArgumentCaptor.forClass(ByteBuffer.class);
+                Mockito.verify(channel, Mockito.times(1)).sendAndFlush(sent.capture());
+                assertMysqlErrPacket(sent.getValue(), ErrorCode.ERR_BAD_DB_ERROR.getCode(), "3F000",
+                        "no_such_db");
+                Assertions.assertTrue(ctx.getState().isError());
+                Assertions.assertEquals("u1", ctx.getQualifiedUser());
+                Assertions.assertEquals(originalUser, ctx.getCurrentUserIdentity());
+                Assertions.assertEquals("testDb1", ctx.getDatabase());
+            } finally {
+                ConnectContext.remove();
+            }
+        }
+
+        // 3. max_user_connections failure -> single ERR 1203 packet and rollback
+        {
+            new MockUp<ConnectScheduler>() {
+                @Mock
+                public Pair<Boolean, String> onUserChanged(ConnectContext context, String previousUser, String newUser) {
+                    return Pair.create(false,
+                            "User root already has more than 'max_user_connections' active connections");
+                }
+            };
+            new MockUp<ExecuteEnv>() {
+                @Mock
+                public ConnectScheduler getScheduler() {
+                    return new ConnectScheduler(1000);
+                }
+            };
+
+            ByteBuffer payload = buildChangeUserPayload(AuthenticationMgr.ROOT_USER, "", "");
+            MysqlChannel channel = mockChannel(payload);
+            Mockito.when(channel.getRemoteIp()).thenReturn("127.0.0.1");
+            ConnectContext ctx = createRealChangeUserContext(channel, originalUser);
+            ctx.setThreadLocalInfo();
+            try {
+                new ConnectProcessor(ctx).processOnce(new RequestPackage(0, payload));
+                ArgumentCaptor<ByteBuffer> sent = ArgumentCaptor.forClass(ByteBuffer.class);
+                Mockito.verify(channel, Mockito.times(1)).sendAndFlush(sent.capture());
+                assertMysqlErrPacket(sent.getValue(), ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS.getCode(), "42000",
+                        "max_user_connections");
+                Assertions.assertTrue(ctx.getState().isError());
+                Assertions.assertEquals(ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS, ctx.getState().getErrorCode());
+                Assertions.assertEquals("u1", ctx.getQualifiedUser());
+                Assertions.assertEquals(originalUser, ctx.getCurrentUserIdentity());
+                Assertions.assertEquals("testDb1", ctx.getDatabase());
+            } finally {
+                ConnectContext.remove();
+            }
+        }
     }
 
     @Test
@@ -663,22 +863,22 @@ public class ConnectProcessorTest extends DDLTestBase {
         Assertions.assertTrue(ctx.getWarnings().isEmpty());
     }
 
-    // A rejected COM_CHANGE_USER is answered by MysqlProto.changeUser itself and returns before
-    // resetConnectionSession() runs, so the error the client just received has to be recorded on
-    // the way out of handleChangeUser.
+    // A rejected COM_CHANGE_USER leaves the error on ctx.getState() for finalizeCommand() to send
+    // and returns before resetConnectionSession() runs, so the error the client receives has to be
+    // recorded on the way out of handleChangeUser.
     @Test
     public void testChangeUserFailureReplacesSessionWarnings() throws IOException {
         new MockUp<MysqlProto>() {
             @Mock
             public boolean changeUser(ConnectContext context, ByteBuffer buffer) {
-                // Mirrors the real rejection paths: MysqlProto leaves the error on the state and
-                // answers the client itself.
+                // Mirrors the real rejection paths: MysqlProto leaves the error on the state.
                 context.getState().setError("Unknown database(no_such_db)");
                 return false;
             }
         };
 
-        ConnectContext ctx = initMockContext(mockChannel(changeUserPacket), GlobalStateMgr.getCurrentState());
+        MysqlChannel channel = mockChannel(changeUserPacket);
+        ConnectContext ctx = initMockContext(channel, GlobalStateMgr.getCurrentState());
         ctx.addWarning(new QueryWarning("Warning", "1265", "left over from the previous statement"));
 
         ConnectProcessor processor = new ConnectProcessor(ctx);
@@ -689,6 +889,7 @@ public class ConnectProcessorTest extends DDLTestBase {
         QueryWarning diagnostic = ctx.getWarnings().get(0);
         Assertions.assertEquals("Error", diagnostic.getLevel());
         Assertions.assertEquals(ctx.getState().getErrorMessage(), diagnostic.getMessage());
+        Mockito.verify(channel, Mockito.times(1)).sendAndFlush(Mockito.any(ByteBuffer.class));
     }
 
     @Test

@@ -192,9 +192,8 @@ public class ConnectProcessor {
     private void handleChangeUser() throws IOException {
         if (!MysqlProto.changeUser(ctx, packetBuf)) {
             LOG.warn("Failed to execute command `Change user`.");
-            // MysqlProto.changeUser answers a rejected COM_CHANGE_USER itself, leaving the error
-            // on the state (an unsupported authentication mode, or a database that cannot be
-            // opened for the new user), and returns before resetConnectionSession() drops the
+            // MysqlProto.changeUser leaves the rejection error on ctx.getState() for
+            // finalizeCommand() to send, and returns before resetConnectionSession() drops the
             // buffer. Replace the diagnostics area here so SHOW ERRORS reports that rejection, and
             // so the previous user's diagnostics do not survive an attempt to hand this connection
             // to somebody else.
