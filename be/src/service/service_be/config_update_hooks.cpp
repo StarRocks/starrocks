@@ -524,14 +524,18 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
     registry->register_callback("pk_index_memtable_flush_threadpool_max_threads", [=]() -> Status {
         auto thread_pool = runtime_env_ptr->pk_index_memtable_flush_thread_pool();
         if (thread_pool != nullptr) {
-            return thread_pool->update_max_threads(config::pk_index_memtable_flush_threadpool_max_threads);
+            int max_thread_count = config::pk_index_memtable_flush_threadpool_max_threads;
+            if (max_thread_count <= 0) {
+                max_thread_count = CpuInfo::num_cores() / 2;
+            }
+            return thread_pool->update_max_threads(std::max(1, max_thread_count));
         }
         return Status::OK();
     });
     registry->register_callback("pk_index_parallel_compaction_threadpool_max_threads", [=]() -> Status {
         auto mgr = StorageEnv::GetInstance()->parallel_compact_mgr();
         if (mgr != nullptr) {
-            return mgr->update_max_threads(config::pk_index_parallel_compaction_threadpool_max_threads);
+            return mgr->update_max_threads(mgr->calc_max_threads());
         }
         return Status::OK();
     });
