@@ -1,0 +1,23 @@
+-- name: test_temporary_table_session_on_other_fe @multi_fe
+-- A session on a frontend other than the leader drops its only temporary table, creates another one, and still finds
+-- it after a run of the leader's TemporaryTableCleaner. That frontend reports the session alive to the cleaner only
+-- while it keeps an entry for the session, and it keeps that entry for a connected session that has no temporary
+-- table left. The cleanup drops t2 through that session before it drops the database: the frontends would keep the
+-- entry of a temporary table in a dropped database.
+create database db_${uuid0};
+use db_${uuid0};
+observer: sync;
+
+observer: create temporary table `t1` (`k` int) engine=OLAP duplicate key(`k`) distributed by hash(`k`) buckets 1 properties("replication_num" = "1");
+observer: drop temporary table `t1`;
+observer: create temporary table `t2` (`k` int) engine=OLAP duplicate key(`k`) distributed by hash(`k`) buckets 1 properties("replication_num" = "1");
+observer: insert into `t2` values (1);
+-- longer than the 30 s between two runs of the cleaner
+shell: sleep 35
+observer: show temporary tables;
+observer: select * from `t2`;
+
+CLEANUP {
+observer: drop temporary table if exists db_${uuid0}.t2;
+drop database if exists db_${uuid0} force;
+} END CLEANUP
