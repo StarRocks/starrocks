@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.alter.AlterJobException;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
@@ -23,6 +24,7 @@ import com.starrocks.common.DdlException;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowExecutor;
 import com.starrocks.server.RunMode;
+import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.CreateTemporaryTableAsSelectStmt;
@@ -33,6 +35,7 @@ import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeDeserializer;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -314,15 +317,121 @@ class CreateTableGeoColumnTest {
     }
 
     @Test
-    void otherDdlCannotUseTheCreateTableGate() throws Exception {
+    void createTableLikeStillRejectsNativeGeo() throws Exception {
         sql.withTable(CREATE.formatted("geo_source"));
         rejectAnalysis("CREATE TABLE rejected LIKE geo_source", "CREATE TABLE LIKE does not support native GEO columns");
         rejectAnalysis("CREATE TEMPORARY TABLE rejected LIKE geo_source",
                 "CREATE TABLE LIKE does not support native GEO columns");
-        rejectAnalysis("ALTER TABLE geo_source ADD COLUMN g GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
-        rejectAnalysis("ALTER TABLE geo_source MODIFY COLUMN location GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
         assertNull(table("rejected"));
-        assertNull(table("geo_source").getColumn("g"));
+    }
+
+    @Test
+    void addsNativeGeoValueColumnsAndPreservesTheirDescriptors() throws Exception {
+        sql.withTable("CREATE TABLE geo_alter (id BIGINT NOT NULL, v INT)" + DUPLICATE + REPLICATION);
+        alter("ALTER TABLE geo_alter ADD COLUMN g GEOGRAPHY NULL AFTER id");
+        alter("ALTER TABLE geo_alter ADD COLUMN (shape GEOMETRY('epsg:3857') DEFAULT NULL,"
+                + " local_shape GEOMETRY('Local:City'))");
+
+        OlapTable altered = (OlapTable) table("geo_alter");
+        assertEquals(List.of("id", "g", "v", "shape", "local_shape"),
+                altered.getBaseSchema().stream().map(Column::getName).toList());
+        checkColumn(altered.getBaseColumn("g"), new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326), true);
+        checkColumn(altered.getBaseColumn("shape"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:3857", 3857), true);
+        checkColumn(altered.getBaseColumn("local_shape"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:CITY", null), true);
+
+        Column shape = altered.getBaseColumn("shape");
+        int uid = shape.getUniqueId();
+        var columnId = shape.getColumnId();
+        alter("ALTER TABLE geo_alter MODIFY COLUMN shape GEOMETRY('ePsG:3857') COMMENT 'same type'");
+        shape = altered.getBaseColumn("shape");
+        assertEquals("same type", shape.getComment());
+        assertEquals(uid, shape.getUniqueId());
+        assertEquals(columnId, shape.getColumnId());
+        UtFrameUtils.parseStmtWithNewParser(
+                "ALTER TABLE geo_alter MODIFY COLUMN local_shape GEOMETRY('LOCAL:CITY') AFTER g", context);
+
+        alter("ALTER TABLE geo_alter DROP COLUMN shape");
+        alter("ALTER TABLE geo_alter ADD COLUMN shape GEOMETRY('EPSG:03857')");
+        assertTrue(altered.getBaseColumn("shape").getUniqueId() > uid);
+        checkColumn(altered.getBaseColumn("shape"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857), true);
+    }
+
+    @Test
+    void rejectsNativeGeoAlterOutsideItsScope() throws Exception {
+        sql.withTable(CREATE.formatted("geo_reject"));
+        sql.withTable("CREATE TABLE pk_alter (id BIGINT NOT NULL, v INT) PRIMARY KEY(id)"
+                + " DISTRIBUTED BY HASH(id) BUCKETS 1" + REPLICATION);
+        rejectAnalysis("ALTER TABLE pk_alter ADD COLUMN g GEOGRAPHY", "require a DUPLICATE KEY table");
+        rejectAnalysis("ALTER TABLE geo_reject ADD COLUMN g GEOGRAPHY NULL TO missing_rollup",
+                "not supported in rollups");
+        rejectAnalysis("ALTER TABLE geo_reject ADD COLUMN g GEOGRAPHY NOT NULL", "must be nullable");
+        rejectAnalysis("ALTER TABLE geo_reject ADD COLUMN g GEOGRAPHY DEFAULT 'x'", "only support DEFAULT NULL");
+        rejectAnalysis("ALTER TABLE geo_reject ADD COLUMN g ARRAY<GEOGRAPHY>", "Unsupported data type");
+        rejectAnalysis("ALTER TABLE geo_reject ADD COLUMN g GEOGRAPHY AS ST_GeogFromText('POINT (1 2)')",
+                "Generated columns cannot");
+        rejectAnalysis("ALTER TABLE geo_reject ADD COLUMN g GEOGRAPHY KEY", "Invalid data type of key column");
+
+        String modify = "ALTER TABLE geo_reject MODIFY COLUMN ";
+        rejectAlter(modify + "id GEOGRAPHY NULL", "No key column left. index[geo_reject]");
+        rejectAlter(modify + "location GEOMETRY('OGC:CRS84')",
+                "Can not change GEOGRAPHY to GEOMETRY('OGC:CRS84')");
+        rejectAlter(modify + "shape GEOGRAPHY", "Can not change GEOMETRY('EPSG:03857') to GEOGRAPHY");
+        rejectAlter(modify + "shape GEOMETRY('EPSG:3857')",
+                "Can not change GEOMETRY('EPSG:03857') to GEOMETRY('EPSG:3857')");
+        rejectAlter(modify + "shape GEOMETRY('EPSG:4326')",
+                "Can not change GEOMETRY('EPSG:03857') to GEOMETRY('EPSG:4326')");
+        rejectAlter(modify + "shape VARBINARY",
+                "Can not change GEOMETRY('EPSG:03857') to VARBINARY(" + TypeFactory.getOlapMaxVarcharLength() + ")");
+        rejectAlter(modify + "shape VARCHAR(100)", "Can not change GEOMETRY('EPSG:03857') to VARCHAR(100)");
+        rejectAnalysis(modify + "shape INT AS (id + 1)",
+                "Illegal expression type for Generated Column Column Type: INT, Expression Type: BIGINT");
+        rejectAlter(modify + "shape BIGINT AS (id + 1)", "Can not modify a non-generated column to a generated column");
+        rejectAnalysis("ALTER TABLE geo_reject MODIFY COLUMN shape GEOMETRY('EPSG:03857') DEFAULT 'x'",
+                "only support DEFAULT NULL");
+        assertTrue(show("SHOW ALTER TABLE COLUMN WHERE TableName = 'geo_reject'").isEmpty());
+
+        Config.enable_experimental_geo_table = false;
+        rejectAnalysis("ALTER TABLE geo_reject ADD COLUMN g GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
+        rejectAnalysis("ALTER TABLE geo_reject MODIFY COLUMN location GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
+        alter("ALTER TABLE geo_reject ADD COLUMN ordinary INT");
+        assertNull(table("geo_reject").getColumn("g"));
+        checkColumn(table("geo_reject").getColumn("shape"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857), false);
+    }
+
+    @Test
+    void alterKeepsNativeGeoNullability() throws Exception {
+        sql.withTable("CREATE TABLE geo_nullability (id BIGINT NOT NULL, g GEOGRAPHY NOT NULL, p GEOGRAPHY)"
+                + DUPLICATE + REPLICATION);
+        OlapTable table = (OlapTable) table("geo_nullability");
+        int uid = table.getBaseColumn("g").getUniqueId();
+        rejectAnalysis("ALTER TABLE geo_nullability ADD COLUMN (v INT, n GEOGRAPHY NOT NULL)", "must be nullable");
+        rejectAlter("ALTER TABLE geo_nullability MODIFY COLUMN p GEOGRAPHY NOT NULL",
+                "Can not change from nullable to non-nullable");
+        assertTrue(show("SHOW ALTER TABLE COLUMN WHERE TableName = 'geo_nullability'").isEmpty());
+        assertTrue(table.getBaseColumn("p").isAllowNull());
+        rejectAnalysis("ALTER TABLE geo_nullability MODIFY COLUMN g GEOGRAPHY NOT NULL DEFAULT NULL",
+                "Invalid default value for 'g'");
+
+        alter("ALTER TABLE geo_nullability MODIFY COLUMN g GEOGRAPHY NOT NULL COMMENT 'required'");
+        alter("ALTER TABLE geo_nullability MODIFY COLUMN p GEOGRAPHY COMMENT 'optional'");
+        alter("ALTER TABLE geo_nullability ADD COLUMN v INT");
+        alter("ALTER TABLE geo_nullability DROP COLUMN v");
+        Column required = table.getBaseColumn("g");
+        assertFalse(required.isAllowNull());
+        assertEquals(uid, required.getUniqueId());
+        assertEquals("required", required.getComment());
+        assertTrue(table.getBaseColumn("p").isAllowNull());
+        assertEquals("optional", table.getBaseColumn("p").getComment());
+    }
+
+    private static void alter(String ddl) throws Exception {
+        AlterTableStmt statement = (AlterTableStmt) UtFrameUtils.parseStmtWithNewParser(ddl, context);
+        context.getGlobalStateMgr().getLocalMetastore().alterTable(context, statement);
+    }
+
+    private static void rejectAlter(String ddl, String message) {
+        AlterJobException exception = assertThrows(AlterJobException.class, () -> alter(ddl));
+        assertEquals(message, exception.getMessage());
     }
 
     private static void rejectCreate(Class<? extends Exception> error, String ddl, String message) {

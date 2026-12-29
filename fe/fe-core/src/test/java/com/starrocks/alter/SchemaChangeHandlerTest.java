@@ -55,9 +55,11 @@ import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.sql.ast.IndexDef;
 import com.starrocks.thrift.TTabletMetaType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
+import com.starrocks.type.Type;
 import com.starrocks.utframe.TestWithFeService;
 import com.starrocks.utframe.UtFrameUtils;
 import org.apache.logging.log4j.LogManager;
@@ -66,6 +68,11 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.MethodOrderer.MethodName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -74,6 +81,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.stream.Stream;
 
 @TestMethodOrder(MethodName.class)
 public class SchemaChangeHandlerTest extends TestWithFeService {
@@ -1249,6 +1257,221 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         Assertions.assertTrue(exception.getMessage()
                         .contains("MODIFY COLUMN COMMENT can not be combined with other alter operations"),
                 exception.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "ADD COLUMN x GEOGRAPHY NULL, MODIFY COLUMN x GEOGRAPHY NOT NULL",
+            "ADD COLUMN x GEOMETRY('EPSG:3857') NULL, MODIFY COLUMN x GEOMETRY('EPSG:3857') NOT NULL",
+            "ADD COLUMN IF NOT EXISTS x INT, MODIFY COLUMN X GEOGRAPHY NOT NULL",
+            "ADD COLUMN (x GEOGRAPHY, y INT), MODIFY COLUMN x GEOGRAPHY NOT NULL"
+    })
+    public void testRejectNonNullableGeoAddedByCompoundAlter(String clauses) throws Exception {
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        Database db = state.getLocalMetastore().getDb("test");
+        OlapTable table = createCompoundGeoAlterTable(db);
+        List<Column> originalSchema = List.copyOf(table.getBaseSchema());
+        AlterTableStmt stmt = analyzeCompoundGeoAlter(clauses);
+        SchemaChangeHandler handler = state.getSchemaChangeHandler();
+
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> handler.analyzeAndCreateJob(stmt.getAlterClauseList(), db, table));
+        Assertions.assertEquals("Added native GEO value columns must be nullable", error.getMessage());
+        Assertions.assertEquals(originalSchema, table.getBaseSchema());
+        Assertions.assertEquals(OlapTableState.NORMAL, table.getState());
+        Assertions.assertFalse(hasAlterJobOf(handler, table));
+    }
+
+    private static Stream<Arguments> compoundAlterWithNullableNewColumn() {
+        return Stream.of(
+                Arguments.of("ADD COLUMN x GEOGRAPHY NULL, MODIFY COLUMN x GEOGRAPHY NULL COMMENT 'added'",
+                        GeoType.createGeographyType("OGC:CRS84"), "added", List.of("id", "v", "x")),
+                Arguments.of("ADD COLUMN IF NOT EXISTS v INT, ADD COLUMN x GEOMETRY('EPSG:3857') NULL, "
+                                + "MODIFY COLUMN x GEOMETRY('epsg:3857') NULL AFTER id",
+                        GeoType.createGeometryType("EPSG:3857"), "", List.of("id", "x", "v")),
+                Arguments.of("ADD COLUMN x INT NULL, MODIFY COLUMN x BIGINT NULL",
+                        IntegerType.BIGINT, "", List.of("id", "v", "x")),
+                Arguments.of("ADD COLUMN x INT NULL, MODIFY COLUMN x GEOGRAPHY NULL",
+                        GeoType.createGeographyType("OGC:CRS84"), "", List.of("id", "v", "x")),
+                Arguments.of("ADD COLUMN x GEOGRAPHY NULL, MODIFY COLUMN x GEOMETRY('OGC:CRS84') NULL",
+                        GeoType.createGeometryType("OGC:CRS84"), "", List.of("id", "v", "x")),
+                Arguments.of("ADD COLUMN x GEOMETRY('EPSG:3857') NULL, "
+                                + "MODIFY COLUMN x GEOMETRY('EPSG:03857') NULL",
+                        GeoType.createGeometryType("EPSG:03857"), "", List.of("id", "v", "x")),
+                Arguments.of("ADD COLUMN x GEOMETRY('EPSG:3857') NULL, "
+                                + "MODIFY COLUMN x GEOMETRY('EPSG:4326') NULL",
+                        GeoType.createGeometryType("EPSG:4326"), "", List.of("id", "v", "x")));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "geog | GEOGRAPHY | true", "geom | GEOMETRY('EPSG:3857') | true",
+            "geog | GEOGRAPHY | false", "geom | GEOMETRY('EPSG:3857') | false"
+    })
+    public void testRejectNonNullableGeoReplacement(String suffix, String type, boolean rename) throws Exception {
+        String tableName = "geo_replacement_" + suffix + "_" + rename;
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        Database db = state.getLocalMetastore().getDb("test");
+        OlapTable table = createGeoIdentityTable(db, tableName, type, rename);
+        Column original = table.getBaseColumn("x");
+        ColumnId columnId = ColumnId.create(rename ? "g" : "x");
+        Assertions.assertEquals(columnId, original.getColumnId());
+        int uid = original.getUniqueId();
+        int maxUid = table.getMaxColUniqueId();
+        List<Column> originalSchema = table.getBaseSchema().stream().map(Column::new).toList();
+        AlterTableStmt stmt = analyzeGeoAlter("ALTER TABLE test." + tableName
+                + " DROP COLUMN x, ADD COLUMN x " + type + " NULL, MODIFY COLUMN x " + type + " NOT NULL");
+        SchemaChangeHandler handler = state.getSchemaChangeHandler();
+
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> handler.analyzeAndCreateJob(stmt.getAlterClauseList(), db, table));
+        String expected = rename ? "Added native GEO value columns must be nullable"
+                : "Can not add column which already exists in column id: x, you can remove " + original + " and try again.";
+        Assertions.assertEquals(expected, error.getMessage());
+        Assertions.assertEquals(originalSchema, table.getBaseSchema());
+        Assertions.assertEquals(columnId, table.getBaseColumn("x").getColumnId());
+        Assertions.assertEquals(uid, table.getBaseColumn("x").getUniqueId());
+        Assertions.assertEquals(maxUid, table.getMaxColUniqueId());
+        Assertions.assertEquals(OlapTableState.NORMAL, table.getState());
+        Assertions.assertFalse(hasAlterJobOf(handler, table));
+    }
+
+    @Test
+    public void testModifyRenamedNonNullableGeoColumn() throws Exception {
+        String tableName = "geo_renamed_modify";
+        String alter = "ALTER TABLE test." + tableName + " ";
+        String type = "GEOMETRY('EPSG:3857')";
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        Database db = state.getLocalMetastore().getDb("test");
+        OlapTable table = createGeoIdentityTable(db, tableName, type, true);
+        Column original = table.getBaseColumn("x");
+        int uid = original.getUniqueId();
+        Type geoType = GeoType.createGeometryType("EPSG:3857");
+
+        AlterJobException error = Assertions.assertThrows(AlterJobException.class,
+                () -> DDLStmtExecutor.execute(
+                        analyzeGeoAlter(alter + "MODIFY COLUMN x GEOMETRY('EPSG:03857') NOT NULL"), connectContext));
+        Assertions.assertEquals("Can not change GEOMETRY('EPSG:3857') to GEOMETRY('EPSG:03857')", error.getMessage());
+        Assertions.assertEquals(original, table.getBaseColumn("x"));
+        Assertions.assertFalse(hasAlterJobOf(state.getSchemaChangeHandler(), table));
+        DDLStmtExecutor.execute(analyzeGeoAlter(alter + "MODIFY COLUMN x " + type + " NOT NULL COMMENT 'renamed'"),
+                connectContext);
+        Column published = table.getBaseColumn("x");
+        Assertions.assertEquals(ColumnId.create("g"), published.getColumnId());
+        Assertions.assertEquals(uid, published.getUniqueId());
+        Assertions.assertEquals(geoType, published.getType());
+        Assertions.assertFalse(published.isAllowNull());
+        Assertions.assertEquals("renamed", published.getComment());
+
+        AlterTableStmt stmt = analyzeGeoAlter(alter + "MODIFY COLUMN X " + type + " NOT NULL COMMENT 'renamed' AFTER id");
+        SchemaChangeHandler handler = state.getSchemaChangeHandler();
+        SchemaChangeJobV2 job = Assertions.assertInstanceOf(SchemaChangeJobV2.class,
+                handler.analyzeAndCreateJob(stmt.getAlterClauseList(), db, table));
+        List<Column> schema = job.indexMetaIdToSchema.values().iterator().next();
+        Assertions.assertEquals(List.of("id", "x", "v"),
+                schema.stream().map(c -> Column.removeNamePrefix(c.getName())).toList());
+        Column moved = schema.get(1);
+        Assertions.assertEquals(ColumnId.create("g"), moved.getColumnId());
+        Assertions.assertEquals(uid, moved.getUniqueId());
+        Assertions.assertEquals(geoType, moved.getType());
+        Assertions.assertFalse(moved.isAllowNull());
+        Assertions.assertEquals("renamed", moved.getComment());
+        Assertions.assertFalse(hasAlterJobOf(handler, table));
+    }
+
+    private OlapTable createGeoIdentityTable(Database db, String tableName, String type, boolean rename)
+            throws Exception {
+        String initialName = rename ? "g" : "x";
+        boolean originalGate = Config.enable_experimental_geo_table;
+        Config.enable_experimental_geo_table = true;
+        try {
+            createTable("CREATE TABLE test." + tableName + " (id INT NOT NULL, v INT NULL, "
+                    + initialName + " " + type + " NOT NULL) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                    + "PROPERTIES ('replication_num' = '1', 'fast_schema_evolution' = 'false')");
+            OlapTable table = (OlapTable) db.getTable(tableName);
+            if (rename) {
+                int uid = table.getBaseColumn("g").getUniqueId();
+                DDLStmtExecutor.execute(parseAndAnalyzeStmt("ALTER TABLE test." + tableName + " RENAME COLUMN g TO x"),
+                        connectContext);
+                Assertions.assertNull(table.getBaseColumn("g"));
+                Assertions.assertEquals(uid, table.getBaseColumn("x").getUniqueId());
+            }
+            return table;
+        } finally {
+            Config.enable_experimental_geo_table = originalGate;
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "geog_explicit | GEOGRAPHY | true | false",
+            "geom_explicit | GEOMETRY('EPSG:3857') | true | true",
+            "geog_implicit | GEOGRAPHY | false | true",
+            "geom_implicit | GEOMETRY('EPSG:3857') | false | false"
+    })
+    public void testRelaxNativeGeoNullability(String suffix, String type, boolean explicitNull, boolean rename)
+            throws Exception {
+        String tableName = "geo_nullability_" + suffix;
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        Database db = state.getLocalMetastore().getDb("test");
+        OlapTable table = createGeoIdentityTable(db, tableName, type, rename);
+        Column original = table.getBaseColumn("x");
+        Assertions.assertFalse(original.isAllowNull());
+
+        AlterTableStmt stmt = analyzeGeoAlter("ALTER TABLE test." + tableName + " MODIFY COLUMN x " + type
+                + (explicitNull ? " NULL" : "") + " COMMENT 'optional' AFTER id");
+        SchemaChangeHandler handler = state.getSchemaChangeHandler();
+        SchemaChangeJobV2 job = Assertions.assertInstanceOf(SchemaChangeJobV2.class,
+                handler.analyzeAndCreateJob(stmt.getAlterClauseList(), db, table));
+        List<Column> schema = job.indexMetaIdToSchema.values().iterator().next();
+        Assertions.assertEquals(List.of("id", "x", "v"),
+                schema.stream().map(c -> Column.removeNamePrefix(c.getName())).toList());
+        Column updated = schema.get(1);
+        Assertions.assertTrue(updated.isAllowNull());
+        Assertions.assertEquals("optional", updated.getComment());
+        Assertions.assertEquals(original.getColumnId(), updated.getColumnId());
+        Assertions.assertEquals(original.getUniqueId(), updated.getUniqueId());
+        Assertions.assertEquals(original.getType(), updated.getType());
+        Assertions.assertFalse(table.getBaseColumn("x").isAllowNull());
+    }
+
+    @ParameterizedTest
+    @MethodSource("compoundAlterWithNullableNewColumn")
+    public void testAllowNullableColumnAddedByCompoundAlter(String clauses, Type type, String comment,
+                                                          List<String> columnNames) throws Exception {
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        Database db = state.getLocalMetastore().getDb("test");
+        OlapTable table = createCompoundGeoAlterTable(db);
+        AlterTableStmt stmt = analyzeCompoundGeoAlter(clauses);
+        SchemaChangeJobV2 job = Assertions.assertInstanceOf(SchemaChangeJobV2.class,
+                state.getSchemaChangeHandler().analyzeAndCreateJob(stmt.getAlterClauseList(), db, table));
+        List<Column> schema = job.indexMetaIdToSchema.values().iterator().next();
+        Assertions.assertEquals(columnNames, schema.stream().map(c -> Column.removeNamePrefix(c.getName())).toList());
+        Column added = schema.get(columnNames.indexOf("x"));
+        Assertions.assertEquals(type, added.getType());
+        Assertions.assertTrue(added.isAllowNull());
+        Assertions.assertEquals(comment, added.getComment());
+    }
+
+    private OlapTable createCompoundGeoAlterTable(Database db) throws Exception {
+        createTable("CREATE TABLE IF NOT EXISTS test.geo_compound_alter (id INT NOT NULL, v INT NULL) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES ('replication_num' = '1', 'fast_schema_evolution' = 'false')");
+        return (OlapTable) db.getTable("geo_compound_alter");
+    }
+
+    private AlterTableStmt analyzeCompoundGeoAlter(String clauses) throws Exception {
+        return analyzeGeoAlter("ALTER TABLE test.geo_compound_alter " + clauses);
+    }
+
+    private AlterTableStmt analyzeGeoAlter(String ddl) throws Exception {
+        boolean originalGate = Config.enable_experimental_geo_table;
+        Config.enable_experimental_geo_table = true;
+        try {
+            return (AlterTableStmt) parseAndAnalyzeStmt(ddl);
+        } finally {
+            Config.enable_experimental_geo_table = originalGate;
+        }
     }
 
     @Test
