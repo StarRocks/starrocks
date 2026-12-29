@@ -20,7 +20,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <ctime>
+#include <filesystem>
 #include <optional>
 #include <set>
 #include <vector>
@@ -42,11 +44,7 @@
 #include "storage/lake/tablet_metadata.h"
 #include "storage/lake/txn_log.h"
 #include "storage/lake/vacuum_full.h"
-<<<<<<< HEAD
-=======
-#include "storage/lake/vacuum_test_util.h"
 #include "storage/protobuf_file.h"
->>>>>>> e8a878e ([BugFix] Fix wrong values of partial updates while the CNs are upgraded one by one (#88636))
 #include "test_util.h"
 
 #if defined(ADDRESS_SANITIZER)
@@ -4206,7 +4204,13 @@ TEST_P(LakeVacuumTest, test_vacuum_segments_changed_by_pre_feature_be) {
     const std::string full = "0000000000000001_22220000-0000-0000-0000-000000000002.dat";
     const std::string compacted = "0000000000000001_33330000-0000-0000-0000-000000000003.dat";
     const std::string carried = "0000000000000001_44440000-0000-0000-0000-000000000004.dat";
-    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({partial, full, compacted, carried}));
+    const auto data_dir = join_path(kTestDir, kSegmentDirectoryName);
+    for (const auto& name : {partial, full, compacted, carried}) {
+        create_data_file(name);
+        // The orphan scan of vacuum_full() compares the mtime with the current time.
+        const auto file = join_path(data_dir, name);
+        std::filesystem::last_write_time(file, std::filesystem::last_write_time(file) - std::chrono::seconds(60));
+    }
 
     TabletMetadataPB metadata;
     metadata.set_id(960);
