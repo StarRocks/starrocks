@@ -28,11 +28,8 @@
 #include "gen_cpp/PlanNodes_types.h"
 #include "gen_cpp/Types_types.h"
 #include "runtime/descriptors.h"
-<<<<<<< HEAD
-#include "runtime/types.h"
-=======
 #include "runtime/runtime_state.h"
->>>>>>> 0889a33 ([BugFix] Avoid idle pulls in the nested-loop join probe (#87239))
+#include "runtime/types.h"
 #include "types/logical_type.h"
 
 // The test object library is compiled with -fno-access-control, so the test can reach the
@@ -72,13 +69,8 @@ protected:
 
     ChunkPtr make_one_int_column_chunk(SlotId slot_id, bool nullable, size_t rows = 1) {
         auto chunk = std::make_shared<Chunk>();
-<<<<<<< HEAD
         auto col = ColumnHelper::create_column(TypeDescriptor(TYPE_INT), nullable);
-        col->append_default();
-=======
-        auto col = ColumnHelper::create_column(TYPE_INT_DESC, nullable);
         col->append_default(rows);
->>>>>>> 0889a33 ([BugFix] Avoid idle pulls in the nested-loop join probe (#87239))
         chunk->append_column(std::move(col), slot_id);
         return chunk;
     }
@@ -114,12 +106,8 @@ protected:
 
     RuntimeState _state;
     ObjectPool _pool;
-<<<<<<< HEAD
     RowDescriptor _empty_row_desc;
-=======
-    RecordDescriptor _empty_record_desc;
     std::unique_ptr<NLJoinProbeOperatorFactory> _factory;
->>>>>>> 0889a33 ([BugFix] Avoid idle pulls in the nested-loop join probe (#87239))
     std::vector<ExprContext*> _no_exprs;
     std::map<SlotId, ExprContext*> _no_common_exprs;
     std::string _no_sql;
