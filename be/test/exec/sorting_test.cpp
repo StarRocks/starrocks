@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <random>
 #include <utility>
@@ -45,6 +47,64 @@
 #include "types/type_descriptor.h"
 
 namespace starrocks {
+
+template <typename T>
+class FloatingPointSorterComparatorTest : public testing::Test {};
+
+using FloatingPointSorterTypes = testing::Types<float, double>;
+TYPED_TEST_SUITE(FloatingPointSorterComparatorTest, FloatingPointSorterTypes);
+
+TYPED_TEST(FloatingPointSorterComparatorTest, CompareNaN) {
+    using T = TypeParam;
+    const T inf = std::numeric_limits<T>::infinity();
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    const std::vector<T> nans = {nan, -nan, static_cast<T>(std::nan("1"))};
+    const std::vector<T> numbers = {-inf, T{-2}, -T{0}, T{0}, T{2}, inf};
+
+    for (T lhs : nans) {
+        for (T rhs : nans) {
+            EXPECT_EQ(0, SorterComparator<T>::compare(lhs, rhs));
+        }
+        for (T rhs : numbers) {
+            EXPECT_EQ(1, SorterComparator<T>::compare(lhs, rhs));
+            EXPECT_EQ(-1, SorterComparator<T>::compare(rhs, lhs));
+        }
+    }
+
+    for (size_t i = 0; i < numbers.size(); ++i) {
+        for (size_t j = 0; j < numbers.size(); ++j) {
+            const int expected = (i == j || (i >= 2 && i <= 3 && j >= 2 && j <= 3)) ? 0 : (i < j ? -1 : 1);
+            EXPECT_EQ(expected, SorterComparator<T>::compare(numbers[i], numbers[j]));
+        }
+    }
+}
+
+TYPED_TEST(FloatingPointSorterComparatorTest, SortNaN) {
+    using T = TypeParam;
+    const T inf = std::numeric_limits<T>::infinity();
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    const std::vector<T> input = {nan, T{0}, inf, -nan, T{-2}, -inf, T{2}, -T{0}, static_cast<T>(std::nan("1"))};
+    const std::vector<T> ascending = {-inf, T{-2}, -T{0}, T{0}, T{2}, inf, nan, nan, nan};
+
+    for (bool is_asc : {true, false}) {
+        SCOPED_TRACE(is_asc ? "ascending" : "descending");
+        auto values = input;
+        ::pdqsort(values.begin(), values.end(), [is_asc](T lhs, T rhs) {
+            const int cmp = SorterComparator<T>::compare(lhs, rhs);
+            return is_asc ? cmp < 0 : cmp > 0;
+        });
+
+        for (size_t i = 0; i < values.size(); ++i) {
+            SCOPED_TRACE(i);
+            const T expected = ascending[is_asc ? i : ascending.size() - i - 1];
+            if (std::isnan(expected)) {
+                EXPECT_TRUE(std::isnan(values[i]));
+            } else {
+                EXPECT_EQ(expected, values[i]);
+            }
+        }
+    }
+}
 
 static MutableColumnPtr build_sorted_column(const TypeDescriptor& type_desc, int32_t start, int32_t count,
                                             int32_t step) {
