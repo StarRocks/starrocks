@@ -77,7 +77,7 @@ private:
     const Column& _src;
     const uint8_t* _mask;
     size_t _count;
-    mutable std::optional<size_t> _selected_count;
+    size_t _selected;
 };
 
 } // namespace starrocks

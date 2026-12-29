@@ -40,29 +40,30 @@ namespace starrocks {
 template <bool PositiveSelect>
 AppendWithMaskVisitor<PositiveSelect>::AppendWithMaskVisitor(const Column& src, const uint8_t* mask, size_t count,
                                                              std::optional<size_t> precomputed_selected)
-        : Base(this), _src(src), _mask(mask), _count(count), _selected_count(precomputed_selected) {}
+        : Base(this),
+          _src(src),
+          _mask(mask),
+          _count(count),
+          _selected(precomputed_selected.has_value() ? *precomputed_selected : count_selected()) {
+    DCHECK_EQ(_selected, count_selected());
+}
 
 template <bool PositiveSelect>
 Status AppendWithMaskVisitor<PositiveSelect>::do_visit(NullableColumn* column) {
-    if (_mask == nullptr || _count == 0) {
-        return Status::OK();
-    }
-
-    size_t selected = count_selected();
-    if (selected == 0) {
+    if (_selected == 0) {
         return Status::OK();
     }
 
     auto* nullable_column = column;
 
     if (_src.only_null()) {
-        nullable_column->append_nulls(selected);
+        nullable_column->append_nulls(_selected);
         return Status::OK();
     }
 
     const auto* src_column = _src.is_nullable() ? down_cast<const NullableColumn*>(&_src) : nullptr;
 
-    if (selected == _count) {
+    if (_selected == _count) {
         nullable_column->append(_src, 0, _count);
         return Status::OK();
     }
@@ -71,11 +72,11 @@ Status AppendWithMaskVisitor<PositiveSelect>::do_visit(NullableColumn* column) {
 
     if (src_column != nullptr) {
         if (!src_column->has_null()) {
-            nullable_column->null_column_raw_ptr()->resize(orig_size + selected);
-            RETURN_IF_ERROR(apply(nullable_column->data_column_raw_ptr(), src_column->data_column().get(), selected));
+            nullable_column->null_column_raw_ptr()->resize(orig_size + _selected);
+            RETURN_IF_ERROR(apply(nullable_column->data_column_raw_ptr(), src_column->data_column().get(), _selected));
         } else {
-            RETURN_IF_ERROR(apply(nullable_column->data_column_raw_ptr(), src_column->data_column().get(), selected));
-            RETURN_IF_ERROR(apply(nullable_column->null_column_raw_ptr(), src_column->null_column().get(), selected));
+            RETURN_IF_ERROR(apply(nullable_column->data_column_raw_ptr(), src_column->data_column().get(), _selected));
+            RETURN_IF_ERROR(apply(nullable_column->null_column_raw_ptr(), src_column->null_column().get(), _selected));
             size_t appended = nullable_column->null_column()->size() - orig_size;
             if (appended != 0) {
                 const auto null_data = nullable_column->null_column()->immutable_data();
@@ -85,8 +86,8 @@ Status AppendWithMaskVisitor<PositiveSelect>::do_visit(NullableColumn* column) {
             }
         }
     } else {
-        nullable_column->null_column_raw_ptr()->resize(orig_size + selected);
-        RETURN_IF_ERROR(apply(nullable_column->data_column_raw_ptr(), &_src, selected));
+        nullable_column->null_column_raw_ptr()->resize(orig_size + _selected);
+        RETURN_IF_ERROR(apply(nullable_column->data_column_raw_ptr(), &_src, _selected));
     }
 
     DCHECK_EQ(nullable_column->null_column()->size(), nullable_column->data_column()->size());
@@ -109,17 +110,8 @@ bool AppendWithMaskVisitor<PositiveSelect>::is_selected(uint8_t value) const {
 
 template <bool PositiveSelect>
 size_t AppendWithMaskVisitor<PositiveSelect>::count_selected() const {
-    if (_mask == nullptr || _count == 0) {
-        return 0;
-    }
-    if (_selected_count.has_value()) {
-        DCHECK_EQ(*_selected_count,
-                  PositiveSelect ? SIMD::count_nonzero(_mask, _count) : (_count - SIMD::count_nonzero(_mask, _count)));
-        return *_selected_count;
-    }
-    size_t selected = SIMD::count_nonzero(_mask, _count);
-    _selected_count = PositiveSelect ? selected : (_count - selected);
-    return *_selected_count;
+    const size_t nonzero = SIMD::count_nonzero(_mask, _count);
+    return PositiveSelect ? nonzero : _count - nonzero;
 }
 
 template <bool PositiveSelect>
@@ -157,18 +149,13 @@ void AppendWithMaskVisitor<PositiveSelect>::for_each_selected_range(F&& f) const
 template <bool PositiveSelect>
 template <typename T>
 Status AppendWithMaskVisitor<PositiveSelect>::append_fixed_length(FixedLengthColumnBase<T>* column) {
-    if (_mask == nullptr || _count == 0) {
-        return Status::OK();
-    }
-
     auto* src_column = dynamic_cast<const FixedLengthColumnBase<T>*>(&_src);
     if (src_column == nullptr) {
         append_fallback(column);
         return Status::OK();
     }
 
-    size_t selected = count_selected();
-    if (selected == 0) {
+    if (_selected == 0) {
         return Status::OK();
     }
 
@@ -176,23 +163,23 @@ Status AppendWithMaskVisitor<PositiveSelect>::append_fixed_length(FixedLengthCol
     size_t orig_size = data.size();
     const T* __restrict src_data = reinterpret_cast<const T*>(src_column->raw_data());
 
-    if (selected == _count) {
+    if (_selected == _count) {
         raw::stl_vector_resize_uninitialized(&data, orig_size + _count);
         auto* __restrict dest = data.data() + orig_size;
         std::memcpy(dest, src_data, _count * sizeof(T));
         return Status::OK();
     }
 
-    const size_t new_size = orig_size + selected;
+    const size_t new_size = orig_size + _selected;
 
     if constexpr (PositiveSelect && sizeof(T) <= 32) {
         constexpr size_t kMinSimdBatchSize = 32;
         // Room for everything filter_range may write, which is never past the first _count elements.
-        const size_t padded_size = orig_size + std::min(_count, selected + SIMD::Filter::kMaxOverStoreElems<T>);
+        const size_t padded_size = orig_size + std::min(_count, _selected + SIMD::Filter::kMaxOverStoreElems<T>);
         // When only the pad does not fit, use sparse_filter, which never over-stores, instead of
         // reallocating the whole column.
         const bool realloc_only_for_pad = data.capacity() >= new_size && data.capacity() < padded_size;
-        if (_count >= kMinSimdBatchSize && selected * 20 >= _count && !realloc_only_for_pad) {
+        if (_count >= kMinSimdBatchSize && _selected * 20 >= _count && !realloc_only_for_pad) {
             // Make room for the pad with resize() rather than reserve(): reserve() allocates exactly what is
             // asked for, so repeated small appends would reallocate and copy the column every time.
             raw::stl_vector_resize_uninitialized(&data, padded_size);
@@ -210,22 +197,17 @@ Status AppendWithMaskVisitor<PositiveSelect>::append_fixed_length(FixedLengthCol
 
 template <bool PositiveSelect>
 Status AppendWithMaskVisitor<PositiveSelect>::append_binary(BinaryColumn* column) {
-    if (_mask == nullptr || _count == 0) {
-        return Status::OK();
-    }
-
     auto* src_column = dynamic_cast<const BinaryColumn*>(&_src);
     if (src_column == nullptr) {
         append_fallback(column);
         return Status::OK();
     }
 
-    size_t selected = count_selected();
-    if (selected == 0) {
+    if (_selected == 0) {
         return Status::OK();
     }
 
-    if (selected == _count) {
+    if (_selected == _count) {
         column->append(*src_column, 0, _count);
         return Status::OK();
     }
@@ -245,7 +227,7 @@ Status AppendWithMaskVisitor<PositiveSelect>::append_binary(BinaryColumn* column
     auto& bytes = column->get_bytes();
     size_t old_rows = offsets.size() - 1;
     size_t old_bytes = bytes.size();
-    offsets.resize_uninitialized(old_rows + selected + 1, old_bytes + total_bytes);
+    offsets.resize_uninitialized(old_rows + _selected + 1, old_bytes + total_bytes);
     bytes.resize(old_bytes + total_bytes);
 
     auto* dest_bytes = bytes.data() + old_bytes;
@@ -282,9 +264,6 @@ Status AppendWithMaskVisitor<PositiveSelect>::apply(Column* dst, const Column* s
 template <bool PositiveSelect>
 template <typename ColumnType>
 void AppendWithMaskVisitor<PositiveSelect>::append_fallback(ColumnType* column) {
-    if (_mask == nullptr || _count == 0) {
-        return;
-    }
     for (size_t i = 0; i < _count; ++i) {
         if (is_selected(_mask[i])) {
             column->append(_src, i, 1);
@@ -295,7 +274,7 @@ void AppendWithMaskVisitor<PositiveSelect>::append_fallback(ColumnType* column) 
 template <bool PositiveSelect>
 Status append_with_mask(Column* dst, const Column& src, const uint8_t* mask, size_t count,
                         std::optional<size_t> precomputed_selected) {
-    if (dst == nullptr || count == 0) {
+    if (dst == nullptr || mask == nullptr || count == 0) {
         return Status::OK();
     }
     AppendWithMaskVisitor<PositiveSelect> visitor(src, mask, count, precomputed_selected);
