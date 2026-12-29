@@ -156,6 +156,23 @@ TEST(AppendWithMaskCoreTest, appendBinaryColumnWithMask) {
     EXPECT_EQ("['beta', 'gamma']", dst->debug_string());
 }
 
+// Any non-zero mask byte means selected, at every position of an 8-row block and in the tail.
+TEST(AppendWithMaskCoreTest, appendBinaryColumnMaskByteValues) {
+    constexpr size_t kCount = 29;
+    for (uint8_t value : {uint8_t(1), uint8_t(0x7f), uint8_t(0x80), uint8_t(0xff)}) {
+        for (size_t pos = 0; pos < kCount; ++pos) {
+            std::vector<uint8_t> single(kCount, 0);
+            single[pos] = value;
+            std::vector<uint8_t> all_but_one(kCount, value);
+            all_but_one[pos] = 0;
+            for (const auto& mask : {single, all_but_one}) {
+                verify_core_columns<true>(mask, false, true);
+                verify_core_columns<false>(mask, false, true);
+            }
+        }
+    }
+}
+
 TEST(AppendWithMaskCoreTest, appendNullableColumnWithMask) {
     auto src = NullableColumn::create(Int32Column::create(), NullColumn::create());
     src->append_datum(Datum(static_cast<int32_t>(10)));

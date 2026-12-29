@@ -60,6 +60,10 @@ private:
     bool is_selected(uint8_t value) const;
     size_t count_selected() const;
 
+    // Calls `f(begin, end)` for consecutive ranges that cover exactly the selected rows, in order.
+    template <typename F>
+    void for_each_selected_range(F&& f) const;
+
     template <typename T>
     Status append_fixed_length(FixedLengthColumnBase<T>* column);
 

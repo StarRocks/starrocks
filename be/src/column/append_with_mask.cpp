@@ -123,6 +123,38 @@ size_t AppendWithMaskVisitor<PositiveSelect>::count_selected() const {
 }
 
 template <bool PositiveSelect>
+template <typename F>
+void AppendWithMaskVisitor<PositiveSelect>::for_each_selected_range(F&& f) const {
+    // Look at 8 mask bytes at a time: a fully selected block is one range, and the rows of a mixed block are
+    // visited one by one without a branch per row. Searching for longer runs is slower on random masks.
+    constexpr uint64_t kLow7Bits = 0x7f7f7f7f7f7f7f7fULL;
+    constexpr uint64_t kHighBit = 0x8080808080808080ULL;
+    size_t i = 0;
+    for (; i + 8 <= _count; i += 8) {
+        uint64_t word;
+        std::memcpy(&word, _mask + i, sizeof(word));
+        // The high bit of each byte tells whether that row is selected.
+        uint64_t selected = (((word & kLow7Bits) + kLow7Bits) | word) & kHighBit;
+        if constexpr (!PositiveSelect) {
+            selected ^= kHighBit;
+        }
+        if (selected == kHighBit) {
+            f(i, i + 8);
+            continue;
+        }
+        for (; selected != 0; selected &= selected - 1) {
+            const size_t row = i + (__builtin_ctzll(selected) >> 3);
+            f(row, row + 1);
+        }
+    }
+    for (; i < _count; ++i) {
+        if (is_selected(_mask[i])) {
+            f(i, i + 1);
+        }
+    }
+}
+
+template <bool PositiveSelect>
 template <typename T>
 Status AppendWithMaskVisitor<PositiveSelect>::append_fixed_length(FixedLengthColumnBase<T>* column) {
     if (_mask == nullptr || _count == 0) {
@@ -204,20 +236,8 @@ Status AppendWithMaskVisitor<PositiveSelect>::append_binary(BinaryColumn* column
     size_t total_bytes = 0;
     src_offsets.visit_storage([&](const auto& src_offsets_buf) {
         const auto* __restrict src_offsets_data = src_offsets_buf.data();
-        size_t i = 0;
-        while (i < _count) {
-            while (i < _count && !is_selected(_mask[i])) {
-                ++i;
-            }
-            if (i >= _count) {
-                break;
-            }
-            size_t run_start = i;
-            while (i < _count && is_selected(_mask[i])) {
-                ++i;
-            }
-            size_t run_end = i;
-            total_bytes += src_offsets_data[run_end] - src_offsets_data[run_start];
+        for (size_t i = 0; i < _count; ++i) {
+            total_bytes += is_selected(_mask[i]) ? src_offsets_data[i + 1] - src_offsets_data[i] : 0;
         }
     });
 
@@ -238,35 +258,15 @@ Status AppendWithMaskVisitor<PositiveSelect>::append_binary(BinaryColumn* column
 
         uint64_t current_offset = old_bytes;
         dst_offsets_buf[old_rows] = static_cast<DstValue>(current_offset);
-        size_t copied = 0;
-
-        size_t i = 0;
-        while (i < _count) {
-            while (i < _count && !is_selected(_mask[i])) {
-                ++i;
+        for_each_selected_range([&](size_t begin, size_t end) {
+            const uint64_t start = src_offsets_data[begin];
+            const uint64_t len = src_offsets_data[end] - start;
+            strings::memcpy_inlined(dest_bytes + (current_offset - old_bytes), src_bytes + start, len);
+            for (size_t i = begin; i < end; ++i) {
+                *dest_offsets++ = static_cast<DstValue>(current_offset + (src_offsets_data[i + 1] - start));
             }
-            if (i >= _count) {
-                break;
-            }
-            size_t run_start = i;
-            while (i < _count && is_selected(_mask[i])) {
-                ++i;
-            }
-            size_t run_end = i;
-            size_t run_len = run_end - run_start;
-            size_t run_bytes = src_offsets_data[run_end] - src_offsets_data[run_start];
-
-            strings::memcpy_inlined(dest_bytes + copied, src_bytes + src_offsets_data[run_start], run_bytes);
-            copied += run_bytes;
-
-            const uint64_t run_start_offset = src_offsets_data[run_start];
-            for (size_t j = 0; j < run_len; ++j) {
-                dest_offsets[j] = static_cast<DstValue>(current_offset +
-                                                        (src_offsets_data[run_start + 1 + j] - run_start_offset));
-            }
-            dest_offsets += run_len;
-            current_offset += run_bytes;
-        }
+            current_offset += len;
+        });
     });
 
     column->invalidate_slice_cache();
