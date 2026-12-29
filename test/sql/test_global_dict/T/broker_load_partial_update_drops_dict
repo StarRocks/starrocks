@@ -1,0 +1,29 @@
+-- name: test_broker_load_partial_update_drops_dict
+create database db_dict_broker_partial_${uuid0};
+use db_dict_broker_partial_${uuid0};
+create table t_${uuid0} (k int not null, v int, c varchar(20) default 'zzz') primary key(k)
+partition by range(k) (partition p1 values less than ("10000"), partition p2 values less than ("20000"))
+distributed by hash(k) buckets 1 properties('replication_num'='1');
+insert into t_${uuid0} select generate_series, 1, if(generate_series % 2 = 0, 'a', 'b') from table(generate_series(1, 5000));
+[UC]analyze full table t_${uuid0};
+function: wait_global_dict_ready('c', 't_${uuid0}')
+-- Group 1 leaves c out: its new keys in p1 take c's default. Group 2 writes c into p2, checked against the dict.
+insert into files ("path" = "${storage_root}/test_global_dict/broker_partial/${uuid0}/g1/", "format" = "parquet", ${storage_props}) select generate_series as k, 2 as v from table(generate_series(5001, 6000));
+insert into files ("path" = "${storage_root}/test_global_dict/broker_partial/${uuid0}/g2/", "format" = "parquet", ${storage_props}) select generate_series as k, 3 as v, 'a' as c from table(generate_series(10001, 11000));
+-- The two groups load different partitions, so they run as two loading tasks of one job.
+LOAD LABEL label_${uuid0} (
+    DATA INFILE("${storage_root}/test_global_dict/broker_partial/${uuid0}/g1/*") INTO TABLE t_${uuid0} PARTITION (p1) FORMAT AS "parquet" (k, v),
+    DATA INFILE("${storage_root}/test_global_dict/broker_partial/${uuid0}/g2/*") INTO TABLE t_${uuid0} PARTITION (p2) FORMAT AS "parquet" (k, v, c)
+) WITH BROKER (
+    ${storage_props}
+) PROPERTIES ("partial_update" = "true");
+function: wait_load_finish("label_${uuid0}")
+select state from information_schema.loads where label = "label_${uuid0}";
+-- Group 2's valid report must not vouch for group 1.
+select max(c), count(distinct c) from t_${uuid0};
+select c, count(*) from t_${uuid0} group by c order by c;
+shell: ${storage_cli} rm -rf ${storage_root}/test_global_dict/broker_partial/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+
+CLEANUP {
+drop database if exists default_catalog.db_dict_broker_partial_${uuid0} force;
+} END CLEANUP
