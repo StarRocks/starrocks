@@ -41,7 +41,7 @@ FOR REPLICAS ((tablet_id, backend_id), ...)
 TO { BAD | OK }
 ```
 
-- Specify 1 to 1000 distinct pairs. Both IDs must be positive 64-bit integers. The `BackendId = -1` shown for a `MISSING` replica is a placeholder.
+- Specify 1 to 100 distinct pairs. Both IDs must be positive 64-bit integers. The `BackendId = -1` shown for a `MISSING` replica is a placeholder.
 - Before any status update, the FE validates all targets and rechecks their identities under table write locks. For a batch that marks replicas `BAD`, each tablet being changed must retain a queryable replica on a live backend after excluding all targets for that tablet.
 - The batch applies changes in input order and records each change separately. The changes are non-atomic. If execution fails after preflight, earlier changes remain in effect. The error reports how far execution got and how many targets were unattempted. Verify the failed target before retrying.
 - A successful batch returns one row with `Updated` and `Unchanged` counts. A replica already in the requested state is counted as unchanged. `OK` clears the bad flag. Data and version recovery depend on replica repair.

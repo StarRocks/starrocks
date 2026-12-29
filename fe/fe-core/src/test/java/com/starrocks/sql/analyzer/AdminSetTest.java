@@ -93,12 +93,15 @@ public class AdminSetTest {
         analyzeFail(prefix + "((2, -1)) TO OK", "IDs must be positive");
         analyzeFail(prefix + "((2, 9223372036854775808)) TO OK", "must fit in a signed 64-bit integer");
 
-        int limit = AdminSetReplicaStatusStmt.MAX_BATCH_SIZE;
+        int limit = 100;
         String pairs = IntStream.rangeClosed(1, limit).mapToObj(i -> "(" + i + ", 1)")
                 .collect(Collectors.joining(", "));
         stmt = (AdminSetReplicaStatusStmt) analyzeSuccess(prefix + "(" + pairs + ") TO OK");
         Assertions.assertEquals(limit, stmt.getReplicaTargets().size());
         analyzeFail(prefix + "(" + pairs + ", (" + (limit + 1) + ", 1)) TO OK", "At most " + limit);
+        String thousandPairs = IntStream.rangeClosed(1, 1000).mapToObj(i -> "(" + i + ", 1)")
+                .collect(Collectors.joining(", "));
+        analyzeFail(prefix + "(" + thousandPairs + ") TO OK", "At most " + limit);
     }
 
     @Test

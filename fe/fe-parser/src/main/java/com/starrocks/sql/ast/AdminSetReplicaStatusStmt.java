@@ -28,7 +28,7 @@ public class AdminSetReplicaStatusStmt extends DdlStmt {
     public static final String BACKEND_ID = "backend_id";
     public static final String STATUS = "status";
 
-    public static final int MAX_BATCH_SIZE = 1000;
+    public static final int MAX_BATCH_SIZE = 100;
 
     public record ReplicaTarget(long tabletId, long backendId) {
         @Override
