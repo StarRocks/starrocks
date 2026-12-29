@@ -1,0 +1,14 @@
+-- name: test_constant_distinct_with_column_distinct
+create table t (k int, v int) duplicate key(k) distributed by hash(k) buckets 3 properties("replication_num" = "1");
+create table t_empty (k int, v int) duplicate key(k) distributed by hash(k) buckets 3 properties("replication_num" = "1");
+insert into t select x % 2, x from table(generate_series(1, 20)) g(x);
+set new_planner_agg_stage = 3;
+select count(distinct 0), count(distinct v) from t;
+select k, count(distinct 0), count(distinct null), avg(distinct 1), count(distinct v) from t group by k order by 1;
+select count(distinct 0), count(distinct v) from t_empty;
+set new_planner_agg_stage = 4;
+select count(distinct 0), count(distinct v) from t;
+select k, count(distinct 0), count(distinct null), avg(distinct 1), count(distinct v) from t group by k order by 1;
+set new_planner_agg_stage = 0;
+select count(distinct 0), count(distinct v) from t;
+select k, count(distinct 'c'), count(distinct v) from t group by cube(k) order by 1;

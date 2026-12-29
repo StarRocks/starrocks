@@ -710,4 +710,25 @@ public class DistinctAggTest extends PlanTestBase {
         String plan = getFragmentPlan(sql);
         assertContains(plan, "order by: <slot 5> 5: expr ASC");
     }
+
+    @Test
+    public void testConstantDistinctWithColumnDistinct() throws Exception {
+        // count(distinct 0) has no distinct column, so it can't share the deduplication of count(distinct v1)
+        int stage = connectContext.getSessionVariable().getNewPlannerAggStage();
+        try {
+            for (int i = 0; i <= 4; i++) {
+                connectContext.getSessionVariable().setNewPlanerAggStage(i);
+                for (String groupBy : new String[] {"", " group by v3"}) {
+                    for (String aggs : new String[] {"count(distinct 0), count(distinct v1)",
+                            "count(distinct v1), count(distinct 0)"}) {
+                        String plan = getFragmentPlan("select " + aggs + " from t0" + groupBy);
+                        assertNotContains(plan, " count(0)");
+                        assertContains(plan, "multi_distinct_count(0)");
+                    }
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+        }
+    }
 }

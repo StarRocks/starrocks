@@ -907,20 +907,20 @@ public class Utils {
     // 3. If has some distinct function and distinct columns are exactly same or only one distinct function, return Optional.of(distinctCols)
     public static Optional<List<ColumnRefOperator>> extractCommonDistinctCols(
             Collection<CallOperator> aggCallOperators) {
-        Set<ColumnRefOperator> distinctChildren = Sets.newHashSet();
+        // null until the first distinct function: a distinct function over constants has an empty column set, which
+        // differs from the column set of count(distinct v)
+        Set<ColumnRefOperator> distinctChildren = null;
         for (CallOperator callOperator : aggCallOperators) {
             if (callOperator.isDistinct()) {
-                if (distinctChildren.isEmpty()) {
-                    distinctChildren = Sets.newHashSet(callOperator.getColumnRefs());
-                } else {
-                    Set<ColumnRefOperator> nextDistinctChildren = Sets.newHashSet(callOperator.getColumnRefs());
-                    if (!SetUtils.isEqualSet(distinctChildren, nextDistinctChildren)) {
-                        return Optional.empty();
-                    }
+                Set<ColumnRefOperator> nextDistinctChildren = Sets.newHashSet(callOperator.getColumnRefs());
+                if (distinctChildren == null) {
+                    distinctChildren = nextDistinctChildren;
+                } else if (!SetUtils.isEqualSet(distinctChildren, nextDistinctChildren)) {
+                    return Optional.empty();
                 }
             }
         }
-        return Optional.of(Lists.newArrayList(distinctChildren));
+        return Optional.of(distinctChildren == null ? Lists.newArrayList() : Lists.newArrayList(distinctChildren));
     }
 
     // like select array_agg(distinct LO_REVENUE), count(distinct LO_REVENUE) will return true
@@ -937,19 +937,9 @@ public class Utils {
             return false;
         }
 
-        Set<ColumnRefOperator> distinctChildren = Sets.newHashSet();
-        for (CallOperator callOperator : distinctFuncs) {
-            if (distinctChildren.isEmpty()) {
-                distinctChildren = Sets.newHashSet(callOperator.getColumnRefs());
-            } else {
-                Set<ColumnRefOperator> nextDistinctChildren = Sets.newHashSet(callOperator.getColumnRefs());
-                if (!SetUtils.isEqualSet(distinctChildren, nextDistinctChildren)) {
-                    return false;
-                }
-            }
-        }
-
-        return true;
+        Set<ColumnRefOperator> distinctChildren = Sets.newHashSet(distinctFuncs.get(0).getColumnRefs());
+        return distinctFuncs.stream()
+                .allMatch(call -> SetUtils.isEqualSet(distinctChildren, Sets.newHashSet(call.getColumnRefs())));
     }
 
     public static boolean hasNonDeterministicFunc(ScalarOperator operator) {

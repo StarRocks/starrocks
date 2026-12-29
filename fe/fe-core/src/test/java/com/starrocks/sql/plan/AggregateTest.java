@@ -1556,15 +1556,10 @@ public class AggregateTest extends PlanTestBase {
         sql = "select avg(distinct 1), count(distinct null), count(distinct 1), " +
                 "count(distinct (t1a + t1c)), sum(t1c) from test_all_type";
         plan = getFragmentPlan(sql);
-        assertContains(plan, "7:AGGREGATE (merge finalize)\n" +
-                "  |  output: avg(12: avg), count(13: count), count(14: count), count(15: count), sum(16: sum)");
-        assertContains(plan, "5:AGGREGATE (update serialize)\n" +
-                "  |  output: avg(1), count(NULL), count(1), count(11: expr), sum(16: sum)\n" +
-                "  |  group by: \n" +
-                "  |  \n" +
-                "  4:AGGREGATE (merge serialize)\n" +
-                "  |  output: sum(16: sum)\n" +
-                "  |  group by: 11: expr");
+        // the constants can't be aggregated over the rows deduplicated by t1a + t1c
+        assertNotContains(plan, " count(1)");
+        assertNotContains(plan, "count(NULL), count(1)");
+        assertContains(plan, "multi_distinct_sum(1)");
     }
 
     @Test
