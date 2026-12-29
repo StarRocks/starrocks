@@ -936,7 +936,7 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 
 ### lake_tablet_internal_parallel_skew_split_ratio
 
-* **Description**: The skew threshold that lets a single oversized lake tablet be split under the Prepared Physical Split scan even when the scan-range count already reaches the pipeline DOP. A tablet is treated as a skewed straggler and split when its row count exceeds this ratio times the per-driver ideal share (total rows divided by the effective DOP). A larger value requires more extreme skew before splitting; a smaller value splits more eagerly. Must be a positive, finite number. Only affects scans with `enable_lake_prepared_physical_split_scan` enabled, and takes effect only in a shared-data cluster.
+* **Description**: The skew threshold that lets a single oversized lake tablet be split under the Prepared Physical Split scan even when every scan driver already gets four or more scan ranges. With fewer scan ranges per driver, a tablet large enough to split may be split without meeting this skew condition. A tablet is treated as a skewed straggler and split when its row count exceeds this ratio times the per-driver ideal share (total rows divided by the effective DOP). A larger value requires more extreme skew before splitting; a smaller value splits more eagerly. Must be a positive, finite number. Only affects scans with `enable_lake_prepared_physical_split_scan` enabled, and takes effect only in a shared-data cluster.
 * **Default**: 1.5
 * **Data type**: Double
 * **Introduced in**: v4.2

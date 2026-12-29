@@ -851,7 +851,7 @@ FROM test;
 
 ### lake_tablet_internal_parallel_skew_split_ratio
 
-* 描述：数据倾斜阈值。在 Prepared Physical Split Scan 下，即使 Scan Range 数量已达到 Pipeline DOP，仍可据此将单个超大 Lake Tablet 拆分。当某个 Tablet 的行数超过本比值乘以每 Driver 的理想份额（总行数除以有效 DOP）时，该 Tablet 被视为倾斜的长尾 Tablet 并被拆分。值越大，越需要更极端的倾斜才会拆分；值越小，越倾向于拆分。必须为正且有限的数值。仅对开启 `enable_lake_prepared_physical_split_scan` 的扫描生效，且仅在存算分离集群中生效。
+* 描述：数据倾斜阈值。在 Prepared Physical Split Scan 下，即使每个 Scan Driver 已分到 4 个及以上 Scan Range，仍可据此将单个超大 Lake Tablet 拆分。每个 Driver 分到的 Scan Range 不足 4 个时，足够大的 Tablet 无需满足该倾斜条件也可能被拆分。当某个 Tablet 的行数超过本比值乘以每 Driver 的理想份额（总行数除以有效 DOP）时，该 Tablet 被视为倾斜的长尾 Tablet 并被拆分。值越大，越需要更极端的倾斜才会拆分；值越小，越倾向于拆分。必须为正且有限的数值。仅对开启 `enable_lake_prepared_physical_split_scan` 的扫描生效，且仅在存算分离集群中生效。
 * 默认值：1.5
 * 类型：Double
 * 引入版本：v4.2

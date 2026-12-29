@@ -1492,8 +1492,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     private boolean enableLakeTabletInternalParallel = true;
 
     // A lake tablet whose row count exceeds this ratio times the per-driver ideal share is treated as a
-    // skewed straggler and split under the prepared-physical-split scan even when the scan-range count
-    // already reaches pipeline_dop. Only affects enable_lake_prepared_physical_split_scan.
+    // skewed straggler and split under the prepared-physical-split scan even when every scan driver already
+    // gets four or more scan ranges. Only affects enable_lake_prepared_physical_split_scan.
     @VariableMgr.VarAttr(name = LAKE_TABLET_INTERNAL_PARALLEL_SKEW_SPLIT_RATIO)
     private double lakeTabletInternalParallelSkewSplitRatio = 1.5;
 
