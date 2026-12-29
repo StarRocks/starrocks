@@ -382,7 +382,7 @@ public abstract class Type implements Cloneable {
     }
 
     public boolean supportBloomFilter() {
-        return isScalarType() && BLOOM_FILTER_TYPES.contains(getPrimitiveType());
+        return BLOOM_FILTER_TYPES.contains(getPrimitiveType());
     }
 
     public boolean supportZoneMap() {
