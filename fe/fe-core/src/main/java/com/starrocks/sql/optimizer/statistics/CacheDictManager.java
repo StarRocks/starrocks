@@ -33,6 +33,8 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.Status;
 import com.starrocks.common.ThreadPoolManager;
+import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
+import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
 import com.starrocks.qe.ConnectContext;
@@ -218,7 +220,11 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
         if (!(table instanceof OlapTable olapTable)) {
             return false;
         }
-        long tabletNum = ColumnMinMaxMgr.countMetaScanTablets(olapTable);
+        long tabletNum;
+        // A schema change removes the base index before it promotes the new one, so do not count in between.
+        try (AutoCloseableLock ignore = new AutoCloseableLock(columnIdentifier.getDbId(), table.getId(), LockType.READ)) {
+            tabletNum = ColumnMinMaxMgr.countMetaScanTablets(olapTable);
+        }
         if (tabletNum <= tabletLimit) {
             return false;
         }
