@@ -69,7 +69,9 @@ public class LoadsHistorySyncer extends FrontendDaemon {
             "DISTRIBUTED BY HASH(label) BUCKETS 3 " +
             "PROPERTIES( " +
             "'replication_num' = '1', " +
-            "'partition_live_number' = '" + Config.loads_history_retained_days + "'" +
+            "'partition_live_number' = '" + Config.loads_history_retained_days + "', " +
+            // runtime_details keys its backends maps by load id, see TableKeeper#disableFlatJson
+            TableKeeper.FLAT_JSON_DISABLED_PROPERTY +
             ")",
             LOADS_HISTORY_TABLE_NAME);
 
@@ -86,7 +88,7 @@ public class LoadsHistorySyncer extends FrontendDaemon {
 
     private static final TableKeeper KEEPER =
             new TableKeeper(LOADS_HISTORY_DB_NAME, LOADS_HISTORY_TABLE_NAME, LOADS_HISTORY_TABLE_CREATE,
-                    () -> Math.max(1, Config.loads_history_retained_days));
+                    () -> Math.max(1, Config.loads_history_retained_days), true /* flatJsonOff */);
 
     private long syncedLoadFinishTime = -1L;
 
