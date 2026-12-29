@@ -389,7 +389,8 @@ public:
         } else {
             rhs = data_col1->get_data()[row_num];
         }
-        OP()(this->data(state), (Column*)columns[0], row_num, rhs);
+        // A constant value column holds a single row.
+        OP()(this->data(state), (Column*)columns[0], columns[0]->is_constant() ? 0 : row_num, rhs);
     }
 
     void update_batch_single_state_with_frame(FunctionContext* ctx, AggDataPtr __restrict state, const Column** columns,
@@ -658,7 +659,8 @@ public:
         } else {
             rhs = binary_column->get_slice(row_num);
         }
-        OP()(this->data(state), (Column*)columns[0], row_num, rhs);
+        // A constant value column holds a single row.
+        OP()(this->data(state), (Column*)columns[0], columns[0]->is_constant() ? 0 : row_num, rhs);
     }
 
     void update_batch_single_state_with_frame(FunctionContext* ctx, AggDataPtr __restrict state, const Column** columns,
