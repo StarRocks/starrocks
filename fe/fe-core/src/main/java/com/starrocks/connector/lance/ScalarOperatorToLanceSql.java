@@ -14,6 +14,7 @@
 
 package com.starrocks.connector.lance;
 
+import com.starrocks.catalog.Column;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
@@ -22,14 +23,17 @@ import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.LargeInPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
 
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Translates a StarRocks {@link ScalarOperator} predicate tree into a Lance filter string in
@@ -41,37 +45,63 @@ import java.util.Optional;
  * re-checks the full predicate, a filter that prunes too little is harmless while one that prunes
  * too much is impossible by construction.
  *
- * <p>Modeled on {@link com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr} (visitor
- * structure, {@code insideNot} invariant) and {@code com.starrocks.sql.ExpressionPrinter}
- * (SQL emission). v1 supports top-level columns and the scalar type gate only; nested fields,
- * LIKE, REGEXP, {@code <=>}, DECIMAL/TIME/LARGEINT fall through to the residual.
+ * <p>Only top-level columns are considered. Use the scan's source column mapping, never a
+ * projected alias or the SQL spelling of a case-insensitive column reference.
  */
 public class ScalarOperatorToLanceSql {
+    // Bound the extra Thrift payload and the work done by the native SQL parser.
+    private static final int MAX_FILTER_LENGTH = 16 * 1024;
+    private static final int MAX_IN_VALUES = 256;
 
-    private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
-    private static final DateTimeFormatter DATETIME_FORMAT =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-    private static final DateTimeFormatter DATETIME_MICROS_FORMAT =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS");
+    public record Translation(String filter, Map<String, Set<String>> indexCandidates) {
+    }
 
     /**
      * Translates a conjunction of predicates into a Lance SQL filter string. Each conjunct is
      * converted independently; successfully converted conjuncts are AND-joined. Returns empty if
      * nothing is pushable (the caller then pushes no filter and relies on post-decode evaluation).
      */
-    public Optional<String> translate(List<ScalarOperator> conjuncts) {
-        LanceSqlVisitor visitor = new LanceSqlVisitor();
+    public Optional<String> translate(List<ScalarOperator> conjuncts, Map<ColumnRefOperator, Column> columns) {
+        return translateForScan(conjuncts, columns).map(Translation::filter);
+    }
+
+    public Optional<Translation> translateForScan(List<ScalarOperator> conjuncts, Map<ColumnRefOperator, Column> columns) {
+        LanceSqlVisitor visitor = new LanceSqlVisitor(columns);
+        Map<String, Set<String>> candidates = new HashMap<>();
         List<String> pushed = new ArrayList<>();
+        int length = 0;
         for (ScalarOperator conjunct : conjuncts) {
             String sql = conjunct.accept(visitor, new Context(false));
-            if (sql != null) {
+            if (sql != null && sql.length() + length <= MAX_FILTER_LENGTH) {
                 pushed.add(sql);
+                collectCandidate(conjunct, columns, candidates);
+                length += sql.length() + " AND ".length();
             }
         }
         if (pushed.isEmpty()) {
             return Optional.empty();
         }
-        return Optional.of(String.join(" AND ", pushed));
+        return Optional.of(new Translation(String.join(" AND ", pushed), candidates));
+    }
+
+    // Only positive, successfully translated top-level conjuncts can direct scalar grouping.
+    private static void collectCandidate(ScalarOperator predicate, Map<ColumnRefOperator, Column> columns,
+                                         Map<String, Set<String>> candidates) {
+        Set<String> types;
+        if (predicate instanceof BinaryPredicateOperator binary) {
+            types = switch (binary.getBinaryType()) {
+                case EQ -> Set.of("SCALAR", "BTREE", "BITMAP", "ZONEMAP");
+                case LT, LE, GT, GE -> Set.of("SCALAR", "BTREE", "ZONEMAP");
+                default -> Set.of();
+            };
+        } else if (predicate instanceof InPredicateOperator in && !in.isNotIn()) {
+            types = Set.of("SCALAR", "BTREE", "BITMAP");
+        } else {
+            return;
+        }
+        if (!types.isEmpty() && predicate.getChild(0) instanceof ColumnRefOperator ref) {
+            candidates.computeIfAbsent(columns.get(ref).getName(), ignored -> new HashSet<>()).addAll(types);
+        }
     }
 
     /** Visitor context; {@code insideNot} tracks whether we are under a logical NOT. */
@@ -83,6 +113,34 @@ public class ScalarOperatorToLanceSql {
 
     private static class LanceSqlVisitor extends ScalarOperatorVisitor<String, Context> {
 
+        private final Map<ColumnRefOperator, Column> columns;
+
+        private LanceSqlVisitor(Map<ColumnRefOperator, Column> columns) {
+            this.columns = columns;
+        }
+
+        private String columnName(ScalarOperator operator) {
+            // Only an identity cast can be stripped without changing the comparison.
+            while (operator instanceof CastOperator && operator.getType().equals(operator.getChild(0).getType())) {
+                operator = operator.getChild(0);
+            }
+            if (!(operator instanceof ColumnRefOperator ref)) {
+                return null;
+            }
+            Column column = columns.get(ref);
+            if (column == null || !column.getType().equals(ref.getType()) || !ref.getType().isScalarType()) {
+                return null;
+            }
+            String name = column.getName();
+            // Lance parses double quotes as string literals. Avoid nested paths, system columns
+            // and names that could terminate a backtick-quoted identifier.
+            if (name.isEmpty() || name.startsWith("_") || name.contains(".") || name.contains("`")
+                    || name.chars().anyMatch(Character::isISOControl)) {
+                return null;
+            }
+            return "`" + name + "`";
+        }
+
         @Override
         public String visit(ScalarOperator scalarOperator, Context context) {
             // Default: not pushable, leave as residual.
@@ -91,6 +149,10 @@ public class ScalarOperatorToLanceSql {
 
         @Override
         public String visitCompoundPredicate(CompoundPredicateOperator operator, Context context) {
+            int expected = operator.getCompoundType() == CompoundPredicateOperator.CompoundType.NOT ? 1 : 2;
+            if (operator.getChildren().size() != expected) {
+                return null;
+            }
             switch (operator.getCompoundType()) {
                 case NOT:
                     return visitNot(operator, context);
@@ -145,7 +207,7 @@ public class ScalarOperatorToLanceSql {
                 return null;
             }
             String column = columnName(operator.getChild(0));
-            String literal = formatLiteral(operator.getChild(1));
+            String literal = formatLiteral(operator.getChild(0), operator.getChild(1));
             if (column == null || literal == null) {
                 return null;
             }
@@ -167,9 +229,14 @@ public class ScalarOperatorToLanceSql {
             if (column == null) {
                 return null;
             }
+            // LargeInPredicateOperator keeps only the first value among its children.
+            if (operator.isSubquery() || operator instanceof LargeInPredicateOperator
+                    || operator.getListChildren().size() > MAX_IN_VALUES) {
+                return null;
+            }
             List<String> values = new ArrayList<>();
             for (ScalarOperator child : operator.getListChildren()) {
-                String literal = formatLiteral(child);
+                String literal = formatLiteral(operator.getChild(0), child);
                 if (literal == null) {
                     return null;
                 }
@@ -204,72 +271,25 @@ public class ScalarOperatorToLanceSql {
         }
     }
 
-    /** Resolves a top-level column name, stripping only identity casts; null otherwise. */
-    private static String columnName(ScalarOperator operator) {
-        if (operator instanceof ColumnRefOperator) {
-            return quoteIdentifier(((ColumnRefOperator) operator).getName());
-        }
-        if (operator instanceof CastOperator) {
-            // A non-identity cast changes semantics and must stay in the residual predicate.
-            ScalarOperator child = operator.getChild(0);
-            if (operator.getType().equals(child.getType())) {
-                return columnName(child);
-            }
-        }
-        return null;
-    }
-
-    /** Formats a constant operand as a DataFusion SQL literal, or null if unsupported. */
-    private static String formatLiteral(ScalarOperator operator) {
-        if (!(operator instanceof ConstantOperator)) {
+    private static String formatLiteral(ScalarOperator column, ScalarOperator value) {
+        if (!(value instanceof ConstantOperator constant) || constant.isNull()
+                || !column.getType().equals(constant.getType())) {
             return null;
         }
-        ConstantOperator constant = (ConstantOperator) operator;
-        if (constant.isNull()) {
-            return null;
-        }
-        switch (constant.getType().getPrimitiveType()) {
-            case BOOLEAN:
-                return constant.getBoolean() ? "TRUE" : "FALSE";
-            case TINYINT:
-                return Byte.toString(constant.getTinyInt());
-            case SMALLINT:
-                return Short.toString(constant.getSmallint());
-            case INT:
-                return Integer.toString(constant.getInt());
-            case BIGINT:
-                return Long.toString(constant.getBigint());
-            case FLOAT:
-                return Double.toString(constant.getFloat());
-            case DOUBLE:
-                return Double.toString(constant.getDouble());
-            case CHAR:
-            case VARCHAR:
-                return quoteString(constant.getVarchar());
-            case DATE:
-                return "DATE '" + constant.getDate().format(DATE_FORMAT) + "'";
-            case DATETIME:
-                return "TIMESTAMP '" + formatDatetime(constant.getDatetime()) + "'";
-            default:
-                // DECIMAL / TIME / LARGEINT / BINARY etc. are not pushed in v1.
-                return null;
-        }
+        // SMALLINT, INT and BIGINT also represent widened UInt8, UInt16 and UInt32 fields.
+        // Without the Arrow type, only push literals in the intersection of the two domains.
+        // Leave strings, floating point and timestamps to StarRocks (collation, NaN, precision).
+        return switch (constant.getType().getPrimitiveType()) {
+            case BOOLEAN -> constant.getBoolean() ? "TRUE" : "FALSE";
+            case TINYINT -> Byte.toString(constant.getTinyInt());
+            case SMALLINT -> unsignedLiteral(constant.getSmallint(), 0xffL);
+            case INT -> unsignedLiteral(constant.getInt(), 0xffffL);
+            case BIGINT -> unsignedLiteral(constant.getBigint(), 0xffffffffL);
+            default -> null;
+        };
     }
 
-    private static String formatDatetime(LocalDateTime value) {
-        return value.getNano() == 0 ? value.format(DATETIME_FORMAT) : value.format(DATETIME_MICROS_FORMAT);
-    }
-
-    /** Single-quotes a string literal, escaping embedded single quotes by doubling. */
-    private static String quoteString(String value) {
-        return "'" + value.replace("'", "''") + "'";
-    }
-
-    /** Emits a bare identifier when safe, otherwise a double-quoted (and escaped) identifier. */
-    private static String quoteIdentifier(String name) {
-        if (name.matches("[A-Za-z_][A-Za-z0-9_]*")) {
-            return name;
-        }
-        return "\"" + name.replace("\"", "\"\"") + "\"";
+    private static String unsignedLiteral(long value, long max) {
+        return value >= 0 && value <= max ? Long.toString(value) : null;
     }
 }

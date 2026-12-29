@@ -359,11 +359,11 @@ public class HDFSBackendSelector implements BackendSelector {
         }
 
         if (scanNode instanceof LanceScanNode) {
-            // Whole-dataset Lance scans have no replica locality or native file-cache affinity.
-            // Rotate across the provider's connector workers, including its compute-node preference.
-            for (TScanRangeLocations scanRangeLocations : locations) {
-                ComputeNode worker = LanceWorkerSelector.selectWorker(workerProvider);
-                recordScanRangeAssignment(worker, null, List.of(worker), scanRangeLocations);
+            // Resolve eligible workers once, after admission. Lance fragments have no replica locality.
+            List<ComputeNode> workers = LanceWorkerSelector.workersForScan(workerProvider);
+            for (int i = 0; i < locations.size(); i++) {
+                ComputeNode worker = workers.get(i % workers.size());
+                recordScanRangeAssignment(worker, null, List.of(worker), locations.get(i));
             }
             recordScanRangeStatistic();
             return;

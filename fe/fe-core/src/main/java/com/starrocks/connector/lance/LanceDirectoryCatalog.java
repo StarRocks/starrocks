@@ -14,6 +14,8 @@
 
 package com.starrocks.connector.lance;
 
+import com.google.gson.Gson;
+import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 
 import java.io.IOException;
@@ -23,6 +25,7 @@ import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.List;
 
 /** Loads Lance's native runtime with its own Arrow dependencies, exchanging only JSON and strings. */
 class LanceDirectoryCatalog {
@@ -73,6 +76,13 @@ class LanceDirectoryCatalog {
 
     String describeTable(String warehouse, String options, String table) {
         return invoke("describeTable", warehouse, options, table);
+    }
+
+    List<LanceIndex> listIndexes(String uri, String options, long version) {
+        try (var ignored = Tracers.watchScope(Tracers.Module.EXTERNAL, "Lance.listIndexes")) {
+            String result = invoke("listIndexes", uri, options, Long.toString(version));
+            return List.of(new Gson().fromJson(result, LanceIndex[].class));
+        }
     }
 
     private String invoke(String method, String... args) {
