@@ -832,6 +832,39 @@ Status LakePersistentIndex::parallel_major_compact(lake::LakePersistentIndexPara
     return Status::OK();
 }
 
+namespace {
+
+// Matches the filesets that hold the input sstables of |op_compaction|.
+auto compaction_input_matcher(const TxnLogPB_OpCompaction& op_compaction) {
+    // Collect all input sstable filenames unconditionally, so that standalone filesets
+    // (which match by filename) can always be found — even when the input sstable has a
+    // fileset_id. This handles the case where an sstable was written with fileset_id but
+    // the in-memory fileset is classified as standalone (no range field), which would
+    // previously cause "no matching sstable fileset found" errors.
+    std::unordered_set<std::string> filenames;
+    std::unordered_set<UniqueId> fileset_ids;
+    for (const auto& input_sstable : op_compaction.input_sstables()) {
+        filenames.insert(input_sstable.filename());
+        if (input_sstable.has_fileset_id()) {
+            fileset_ids.insert(input_sstable.fileset_id());
+        }
+    }
+    // Standalone filesets (no range) are matched by filename; non-standalone by fileset_id.
+    return [filenames = std::move(filenames),
+            fileset_ids = std::move(fileset_ids)](const std::unique_ptr<PersistentIndexSstableFileset>& fileset) {
+        if (fileset->is_standalone_sstable()) {
+            return filenames.contains(fileset->standalone_sstable_filename());
+        }
+        return fileset_ids.contains(fileset->fileset_id());
+    };
+}
+
+} // namespace
+
+bool LakePersistentIndex::has_compaction_inputs(const TxnLogPB_OpCompaction& op_compaction) const {
+    return std::any_of(_sstable_filesets.begin(), _sstable_filesets.end(), compaction_input_matcher(op_compaction));
+}
+
 Status LakePersistentIndex::apply_opcompaction(const TabletMetadataPtr& metadata,
                                                const TxnLogPB_OpCompaction& op_compaction, bool* applied) {
     if (applied != nullptr) {
@@ -850,27 +883,7 @@ Status LakePersistentIndex::apply_opcompaction(const TabletMetadataPtr& metadata
 
     // The input filesets are looked up before the outputs are opened: a moved output keeps its input's delete
     // vector, which cannot be loaded once a full replication replaced the delete vector files.
-    // Collect all input sstable filenames unconditionally, so that standalone filesets
-    // (which match by filename) can always be found — even when the input sstable has a
-    // fileset_id. This handles the case where an sstable was written with fileset_id but
-    // the in-memory fileset is classified as standalone (no range field), which would
-    // previously cause "no matching sstable fileset found" errors.
-    std::unordered_set<std::string> input_sstable_filenames;
-    std::unordered_set<UniqueId> fileset_ids;
-    for (const auto& input_sstable : op_compaction.input_sstables()) {
-        input_sstable_filenames.insert(input_sstable.filename());
-        if (input_sstable.has_fileset_id()) {
-            fileset_ids.insert(input_sstable.fileset_id());
-        }
-    }
-    // Whether contains this fileset.
-    // Standalone filesets (no range) are matched by filename; non-standalone by fileset_id.
-    auto fileset_contains_func = [&](const std::unique_ptr<PersistentIndexSstableFileset>& fileset) {
-        if (fileset->is_standalone_sstable()) {
-            return input_sstable_filenames.contains(fileset->standalone_sstable_filename());
-        }
-        return fileset_ids.contains(fileset->fileset_id());
-    };
+    const auto fileset_contains_func = compaction_input_matcher(op_compaction);
     // 1. Find the starting position of the contiguous sstable fileset to be removed.
     auto start_it = std::find_if(_sstable_filesets.begin(), _sstable_filesets.end(),
                                  [&](const std::unique_ptr<PersistentIndexSstableFileset>& fileset) {
