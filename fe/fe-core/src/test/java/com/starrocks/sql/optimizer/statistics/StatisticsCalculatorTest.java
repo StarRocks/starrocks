@@ -42,6 +42,8 @@ import com.starrocks.connector.iceberg.IcebergManifestConjuncts;
 import com.starrocks.connector.informationschema.InformationSchemaMetadata;
 import com.starrocks.connector.metadata.MetadataTable;
 import com.starrocks.connector.metadata.MetadataTableType;
+import com.starrocks.connector.metadata.TableMetaMetadata;
+import com.starrocks.connector.metadata.iceberg.IcebergFilesTable;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.unified.UnifiedMetadata;
@@ -139,6 +141,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -779,6 +782,50 @@ public class StatisticsCalculatorTest {
             return expressionContext.getStatistics();
         } finally {
             connectContext.getGlobalStateMgr().setStatisticStorage(originalStorage);
+        }
+    }
+
+    @Test
+    public void testPredicateOnMetadataTableOfUnifiedCatalog() {
+        StructType partitionType = new StructType(Lists.newArrayList(new StructField("dt", IntegerType.INT)));
+        Column content = new Column("content", IntegerType.INT);
+        Column partition = new Column("partition", partitionType);
+        Table table = new IcebergFilesTable("unified", 1, "t$files", Table.TableType.METADATA,
+                List.of(content, partition), "db", "t", MetadataTableType.FILES);
+        ColumnRefOperator contentRef = new ColumnRefOperator(1, IntegerType.INT, "content", true);
+        ColumnRefOperator partitionRef = new ColumnRefOperator(2, partitionType, "partition", true);
+
+        AtomicInteger asked = new AtomicInteger();
+        ConnectorMetadata unified = new CatalogConnectorMetadata(
+                new UnifiedMetadata(Map.of(Table.TableType.HIVE, Mockito.mock(HiveMetadata.class))) {
+                    @Override
+                    public boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+                        asked.incrementAndGet();
+                        return super.analyzedStatisticsDescribe(table, version);
+                    }
+                }, new InformationSchemaMetadata("unified"), new TableMetaMetadata("unified", "unified"));
+        new MockUp<MockedMetadataMgr>() {
+            @Mock
+            public Optional<ConnectorMetadata> getOptionalMetadata(String catalogName) {
+                return Optional.of(unified);
+            }
+        };
+
+        // a metadata table has no ANALYZE statistics, so the connector is not asked about either predicate
+        ScalarOperator onColumn = new BinaryPredicateOperator(BinaryType.EQ, contentRef, ConstantOperator.createInt(0));
+        // partition.dt = 1 is estimated without ANALYZE statistics
+        ScalarOperator onSubfield = new BinaryPredicateOperator(BinaryType.EQ,
+                new SubfieldOperator(partitionRef, IntegerType.INT, List.of("dt")), ConstantOperator.createInt(1));
+        for (ScalarOperator predicate : List.of(onColumn, onSubfield)) {
+            LogicalMetadataScanOperator scan = new LogicalMetadataScanOperator(table,
+                    Map.of(contentRef, content, partitionRef, partition),
+                    Map.of(content, contentRef, partition, partitionRef), -1, predicate);
+            GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+            groupExpression.setGroup(new Group(0));
+            ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+            new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+            Assertions.assertEquals(1, expressionContext.getStatistics().getOutputRowCount(), 0.001);
+            Assertions.assertEquals(0, asked.get());
         }
     }
 

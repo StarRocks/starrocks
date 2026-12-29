@@ -335,6 +335,10 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
 
     @Override
     public boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+        // A metadata table (t$files) belongs to no connector of metadataMap and has no ANALYZE statistics.
+        if (table.isMetadataTable()) {
+            return false;
+        }
         return metadataOfTable(table).analyzedStatisticsDescribe(table, version);
     }
 
