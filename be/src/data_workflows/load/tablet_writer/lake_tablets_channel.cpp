@@ -1119,11 +1119,7 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
                                               .set_flat_json_config(flat_json_config)
                                               .set_enable_tablet_write_log(enable_tablet_write_log)
                                               .set_adaptive_load_spill_merge(adaptive_load_spill_merge)
-<<<<<<< HEAD
-=======
                                               .set_allow_separate_sort_key_spill(all_nodes_run_this_version)
-                                              .set_position_delete(writer_position_delete)
->>>>>>> b32e34db1c7... [BugFix][RB-3174] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#75494)
                                               .build());
         mutable_delta_writers()->emplace(tablet.tablet_id(), std::move(writer));
         tablet_ids.emplace_back(tablet.tablet_id());

@@ -354,8 +354,6 @@ public:
         return *this;
     }
 
-<<<<<<< HEAD
-=======
     // Whether the writer of a primary key table with a separate sort key may spill. The spill merges the rows by the
     // sort key, which leaves the outdated rows of a key in the segment, and TxnLogPB.OpWrite.seg_delvecs tells the
     // publish to delete them. A CN that predates the field publishes such a load wrong: it loses the key, keeps an
@@ -367,14 +365,6 @@ public:
         return *this;
     }
 
-    // See PositionDeleteParams. The slots must then hold one slot per primary key column, named as the column, and
-    // the `_rss_id_` and `_row_id_` slots.
-    DeltaWriterBuilder& set_position_delete(std::optional<PositionDeleteParams> position_delete) {
-        _position_delete = position_delete;
-        return *this;
-    }
-
->>>>>>> b32e34db1c7... [BugFix][RB-3174] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#75494)
     StatusOr<DeltaWriterPtr> build();
 
 private:
@@ -405,11 +395,7 @@ private:
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
     bool _enable_tablet_write_log = false;
     std::optional<AdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
-<<<<<<< HEAD
-=======
     bool _allow_separate_sort_key_spill = false;
-    std::optional<PositionDeleteParams> _position_delete;
->>>>>>> b32e34db1c7... [BugFix][RB-3174] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#75494)
 };
 
 } // namespace starrocks::lake

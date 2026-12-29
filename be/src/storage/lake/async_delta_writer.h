@@ -269,21 +269,12 @@ public:
         return *this;
     }
 
-<<<<<<< HEAD
-=======
     // See DeltaWriterBuilder::set_allow_separate_sort_key_spill.
     AsyncDeltaWriterBuilder& set_allow_separate_sort_key_spill(bool allow_separate_sort_key_spill) {
         _allow_separate_sort_key_spill = allow_separate_sort_key_spill;
         return *this;
     }
 
-    // See PositionDeleteParams.
-    AsyncDeltaWriterBuilder& set_position_delete(std::optional<PositionDeleteParams> position_delete) {
-        _position_delete = position_delete;
-        return *this;
-    }
-
->>>>>>> b32e34db1c7... [BugFix][RB-3174] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#75494)
     StatusOr<AsyncDeltaWriterPtr> build();
 
 private:
@@ -311,11 +302,7 @@ private:
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
     bool _enable_tablet_write_log = false;
     std::optional<AdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
-<<<<<<< HEAD
-=======
     bool _allow_separate_sort_key_spill = false;
-    std::optional<PositionDeleteParams> _position_delete;
->>>>>>> b32e34db1c7... [BugFix][RB-3174] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#75494)
 };
 
 } // namespace starrocks::lake

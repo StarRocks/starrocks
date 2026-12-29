@@ -888,39 +888,6 @@ public class SystemInfoServiceTest {
     }
 
     @Test
-<<<<<<< HEAD
-=======
-    public void testGetTotalCpuCoresMixedNodes() {
-        Backend be = new Backend(20001, "be-host", 9050);
-        be.setCpuCores(8);
-        service.addBackend(be);
-
-        ComputeNode cn = new ComputeNode(20002, "cn-host", 9051);
-        cn.setCpuCores(16);
-        service.addComputeNode(cn);
-
-        Map<String, Long> total = service.getTotalCpuCores();
-        Assertions.assertEquals(2, total.size());
-        Assertions.assertEquals(8L, total.get("be-host"));
-        Assertions.assertEquals(16L, total.get("cn-host"));
-    }
-
-    @Test
-    public void testGetTotalCpuCoresPreferComputeNodeOnSameHost() {
-        Backend be = new Backend(30001, "same-host", 9060);
-        be.setCpuCores(4);
-        service.addBackend(be);
-
-        ComputeNode cn = new ComputeNode(30002, "same-host", 9061);
-        cn.setCpuCores(6);
-        service.addComputeNode(cn);
-
-        Map<String, Long> total = service.getTotalCpuCores();
-        Assertions.assertEquals(1, total.size());
-        Assertions.assertEquals(6L, total.get("same-host"));
-    }
-
-    @Test
     public void testGetCommonVersionOfAliveNodes() {
         Assertions.assertNull(service.getCommonVersionOfAliveNodes());
 
@@ -949,7 +916,6 @@ public class SystemInfoServiceTest {
     }
 
     @Test
->>>>>>> b32e34db1c7... [BugFix][RB-3174] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#75494)
     public void testLocationMatchedBackendIds() {
         Backend be1 = new Backend(100, "originalHost", 1000);
         be1.setLocation(Map.of("rack", "data_1"));
