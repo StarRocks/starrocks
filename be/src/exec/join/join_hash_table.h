@@ -58,7 +58,7 @@ public:
     void merge_ht(const JoinHashTable& ht);
 
     // Allocates the build columns for the rows of `chunks` on top of the current ones, so that appending those rows does
-    // not reallocate them. Every chunk must have all build columns.
+    // not reallocate them. Columns that contain an ARRAY are left to grow. Every chunk must have all build columns.
     void reserve_build_rows(const std::vector<ChunkPtr>& chunks);
 
     // convert input column to spill schema order

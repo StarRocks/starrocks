@@ -14,6 +14,7 @@
 
 #include "exec/join/join_hash_table.h"
 
+#include <algorithm>
 #include <memory>
 
 #include "base/failpoint/fail_point.h"
@@ -721,6 +722,10 @@ void JoinHashTable::merge_ht(const JoinHashTable& ht) {
     defer.cancel();
 }
 
+static bool contains_array(const TypeDescriptor& type) {
+    return type.is_array_type() || std::any_of(type.children.begin(), type.children.end(), contains_array);
+}
+
 void JoinHashTable::reserve_build_rows(const std::vector<ChunkPtr>& chunks) {
     size_t num_rows = _table_items->row_count + 1; // with the dummy row
     for (const auto& chunk : chunks) {
@@ -729,7 +734,8 @@ void JoinHashTable::reserve_build_rows(const std::vector<ChunkPtr>& chunks) {
 
     auto& columns = _table_items->build_chunk->columns();
     for (size_t i = 0; i < _table_items->build_column_count; i++) {
-        if (columns[i]->is_view()) {
+        // ArrayColumn::reserve() also allocates one element per row, which is too much if most arrays are empty.
+        if (columns[i]->is_view() || contains_array(_table_items->build_slots[i].slot->type())) {
             continue;
         }
         auto* column = columns[i]->as_mutable_raw_ptr();
@@ -753,7 +759,8 @@ void JoinHashTable::reserve_build_rows(const std::vector<ChunkPtr>& chunks) {
 
     // Reserve rows for expression keys as well.
     for (size_t i = 0; i < _table_items->key_columns.size(); i++) {
-        if (_table_items->join_keys[i].col_ref == nullptr) {
+        const auto& join_key = _table_items->join_keys[i];
+        if (join_key.col_ref == nullptr && !contains_array(*join_key.type)) {
             _table_items->key_columns[i]->as_mutable_raw_ptr()->reserve(num_rows);
         }
     }
