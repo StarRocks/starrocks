@@ -9,8 +9,6 @@ scan:
     # SHOULD ONLY skip jar in bundle format that can't be excluded via maven dependency management
     # hdfs required
     - "**/hadoop-client-runtime-3.4.3.jar"
-    # kudu required
-    - "**/kudu-client-1.17.1.jar"
     # paimon required
     - "**/paimon-bundle-2.0.0.jar"
     - "**/paimon-bundle-1.3.1.jar"
@@ -32,4 +30,5 @@ scan:
     - "**/hadoop-shaded-guava-1.5.0.jar"
     - "**/hbase-shaded-miscellaneous-4.1.10.jar"
     - "**/iceberg-bundled-guava-1.12.0.jar"
+    - "**/kudu-client-1.18.3.jar"
     - "**/spark-network-common_2.12-3.5.7.jar"

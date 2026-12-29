@@ -69,7 +69,7 @@ under the License.
         <sonar.organization>starrocks</sonar.organization>
         <sonar.host.url>https://sonarcloud.io</sonar.host.url>
         <odps.version>0.48.7-public</odps.version>
-        <kudu.version>1.17.1</kudu.version>
+        <kudu.version>1.18.3</kudu.version>
         <hikaricp.version>7.0.2</hikaricp.version>
         <kafka-clients.version>3.9.1</kafka-clients.version>
         <arrow.version>18.0.0</arrow.version>
@@ -1942,6 +1942,8 @@ under the License.
                                         <exclude>org.eclipse.jetty:jetty-security:*:jar:runtime</exclude>
                                         <exclude>org.eclipse.jetty:jetty-http:*:jar:compile</exclude>
                                         <exclude>org.eclipse.jetty:jetty-http:*:jar:runtime</exclude>
+                                        <!-- kudu-client below 1.18.3 embeds Netty 4.1.110.Final (CVE-2026-75595) and protobuf 3.21.12 (CVE-2024-7254) -->
+                                        <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
