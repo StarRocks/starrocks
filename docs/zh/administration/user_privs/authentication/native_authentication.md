@@ -20,8 +20,6 @@ StarRocks 本地身份验证是一种基于密码的身份验证方法。此外�
 
 StarRocks 集群最初创建时，系统会自动生成 `root` 用户，该用户拥有 root 权限。由于 `root` 用户、角色的权限范围过大，建议您在后续使用和维护集群时创建新的用户和角色，避免直接使用此用户和角色。`root` 用户的密码请您妥善保管。
 
-:::product oss enterprise anywhere
-
 ## 设置 root 用户的初始密码
 
 默认情况下，新集群的 `root` 用户没有密码。如需让 FE 在接受连接之前为其设置密码，请在启动集群之前，在所有 FE 节点的 **fe/conf/fe.conf** 中设置 `initial_root_password_mode`。仅当 `root` 使用本地身份验证且没有密码时，FE 才会设置密码，不会替换已有的密码。
@@ -66,10 +64,6 @@ StarRocks 集群最初创建时，系统会自动生成 `root` 用户，该用�
 
 3. 使用选定的密码以 `root` 用户连接 StarRocks。之后可以删除哈希值文件。
 
-:::
-
-:::product oss
-
 ### 在 Kubernetes 上设置初始密码
 
 FE、BE 和 CN Pod 以 `root` 用户登录来加入集群，因此需要通过环境变量 `MYSQL_PWD` 获取密码。请使用 `hash` 模式，因为在 Pod 启动之前无法得知 `generate` 模式生成的密码。
@@ -98,8 +92,6 @@ FE、BE 和 CN Pod 以 `root` 用户登录来加入集群，因此需要通过�
    ```
 
 3. 使用该 values 文件部署集群。参见[使用 Helm 部署 StarRocks 集群](../../../deployment/helm.md)。
-
-:::
 
 ## 创建用户
 

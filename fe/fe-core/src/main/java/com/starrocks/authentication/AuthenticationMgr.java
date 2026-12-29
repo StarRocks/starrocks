@@ -25,11 +25,7 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.PrintableMap;
-<<<<<<< HEAD
-=======
-import com.starrocks.epack.authorization.PasswordPolicy;
 import com.starrocks.mysql.privilege.AuthPlugin;
->>>>>>> b8dd5ec0a5a... [Enhancement][RB-2944] Initialize the root password in FE at startup (#74869)
 import com.starrocks.persist.AlterUserInfo;
 import com.starrocks.persist.CreateUserInfo;
 import com.starrocks.persist.EditLog;
@@ -47,12 +43,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.CreateUserStmt;
 import com.starrocks.sql.ast.DropUserStmt;
-<<<<<<< HEAD
-=======
 import com.starrocks.sql.ast.UserAuthOption;
-import com.starrocks.sql.ast.UserLockOption;
-import com.starrocks.sql.ast.UserPasswordOption;
->>>>>>> b8dd5ec0a5a... [Enhancement][RB-2944] Initialize the root password in FE at startup (#74869)
 import com.starrocks.sql.ast.UserRef;
 import com.starrocks.sql.ast.group.CreateGroupProviderStmt;
 import com.starrocks.sql.ast.group.DropGroupProviderStmt;

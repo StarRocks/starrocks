@@ -20,13 +20,6 @@ Users with the system-defined role `user_admin` can create users, alter users, a
 
 After a StarRocks cluster is created, the system automatically generates a `root` user with root privileges. Because the `root` user and role have all privileges of the system, we recommend that you create new users and roles for subsequent operations to prevent any risky operations. Keep the password of the `root` user properly.
 
-<<<<<<< StarRocks
-=======
-:::
-
-
-:::product oss enterprise anywhere
-
 ## Set the initial password of root
 
 By default, the `root` user of a new cluster has no password. To have the FE set one before it accepts connections, set `initial_root_password_mode` in **fe/conf/fe.conf** on all FE nodes before you start the cluster. The FE sets the password only while `root` uses native authentication and has no password. It never replaces an existing password.
@@ -71,10 +64,6 @@ With this method, the cluster never receives the password in plaintext.
 
 3. Connect to StarRocks as `root` with the password you chose. You can then delete the hash file.
 
-:::
-
-:::product oss
-
 ### Set the initial password on Kubernetes
 
 FE, BE, and CN pods log in as `root` to join the cluster, so they need the password in the environment variable `MYSQL_PWD`. Use the `hash` mode, because the password that the `generate` mode creates is not known before the pods start.
@@ -104,9 +93,6 @@ FE, BE, and CN pods log in as `root` to join the cluster, so they need the passw
 
 3. Deploy the cluster with this values file. See [Deploy StarRocks with Helm](../../../deployment/helm.md).
 
-:::
-
->>>>>>> celerdata-enterprise
 ## Create user
 
 You can create a user by specifying the user identity, the authentication method, and optionally the default role. To enable the native authentication for the user, you need to explicitly specify the password in plaintext or ciphertext.
