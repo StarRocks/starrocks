@@ -333,6 +333,24 @@ Status PipelineDriver::prepare(RuntimeState* runtime_state) {
     return Status::OK();
 }
 
+void PipelineDriver::attach_async_preconditions() {
+    if (_async_preconditions != nullptr) {
+        return;
+    }
+    // Operators add AsyncPreconditions as they open expressions, in prepare() or later in
+    // prepare_local_state() (aggregate functions' arguments, for example), and an operator shared by
+    // drivers of two pipelines (a blocking aggregation's) opens them in whichever driver comes first.
+    // All of them are prepared before any is submitted, so the set is complete by now.
+    _async_preconditions = &_runtime_state->async_preconditions();
+    _has_async_preconditions = !_async_preconditions->empty();
+    _all_async_preconditions_ready = !_has_async_preconditions;
+    if (_has_async_preconditions && _runtime_state->enable_event_scheduler()) {
+        // Woken through a fragment its query still holds (see FragmentExecutor), so the observer is alive.
+        auto* observer = this->observer();
+        _async_preconditions->add_waiter([observer]() { observer->source_trigger(); });
+    }
+}
+
 Status PipelineDriver::prepare_local_state(RuntimeState* runtime_state) {
     prepare_profile();
     for (auto& op : _operators) {
