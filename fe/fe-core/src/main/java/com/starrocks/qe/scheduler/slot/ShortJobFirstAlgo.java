@@ -21,6 +21,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.Comparator;
 import java.util.PriorityQueue;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -75,6 +76,38 @@ class ShortJobFirstAlgo implements SlotScheduleAlgorithm {
     public SlotSelectionStrategyV2.SlotContext peak() {
         updateAgingIfNeeded();
         return q.peek();
+    }
+
+    @Override
+    public void consume(SlotSelectionStrategyV2.SlotContext slotContext) {
+        if (slotContext == null) {
+            return;
+        }
+        if (slotContext == q.peek()) {
+            q.poll();
+        } else {
+            q.remove(slotContext);
+        }
+    }
+
+    @Override
+    public SlotSelectionStrategyV2.SlotContext peak(Predicate<SlotSelectionStrategyV2.SlotContext> predicate) {
+        updateAgingIfNeeded();
+        SlotSelectionStrategyV2.SlotContext head = q.peek();
+        if (head == null || predicate.test(head)) {
+            return head;
+        }
+        Comparator<? super SlotSelectionStrategyV2.SlotContext> comparator = q.comparator();
+        SlotSelectionStrategyV2.SlotContext best = null;
+        for (SlotSelectionStrategyV2.SlotContext candidate : q) {
+            if (!predicate.test(candidate)) {
+                continue;
+            }
+            if (best == null || comparator.compare(candidate, best) < 0) {
+                best = candidate;
+            }
+        }
+        return best;
     }
 
     private static long roundToGranularity(long timeMs) {

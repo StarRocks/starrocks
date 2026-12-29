@@ -19,8 +19,12 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
+import com.starrocks.catalog.ResourceGroup;
 import com.starrocks.metric.LongCounterMetric;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.qe.GlobalVariable;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.thrift.TUniqueId;
 import org.apache.commons.compress.utils.Lists;
@@ -31,6 +35,8 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * The slot resource is divided into small extra slots and normal slots.
@@ -56,6 +62,7 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
     private SlotScheduleAlgorithm requiringQueue = null;
 
     private final Map<TUniqueId, SlotContext> slotContexts = Maps.newHashMap();
+    private final Map<Long, Integer> allocatedGroupIdToQueryCount = Maps.newHashMap();
 
     private final LinkedHashMap<TUniqueId, SlotContext> requiringSmallSlots = new LinkedHashMap<>();
     private int numAllocatedSmallSlots = 0;
@@ -100,6 +107,9 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
             }
         }
         requiringQueue.remove(slotContext);
+        if (slot.getGroupId() != LogicalSlot.ABSENT_GROUP_ID) {
+            allocatedGroupIdToQueryCount.merge(slot.getGroupId(), 1, Integer::sum);
+        }
 
         String category = String.valueOf(slotContext.getSubQueueIndex());
         MetricRepo.COUNTER_QUERY_QUEUE_CATEGORY_SLOT_PENDING.getMetric(category).increase((long) -slot.getNumPhysicalSlots());
@@ -124,6 +134,9 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
             MetricRepo.COUNTER_QUERY_QUEUE_CATEGORY_SLOT_PENDING.getMetric(String.valueOf(slotContext.getSubQueueIndex()))
                     .increase((long) -slot.getNumPhysicalSlots());
         } else {
+            if (slot.getGroupId() != LogicalSlot.ABSENT_GROUP_ID) {
+                allocatedGroupIdToQueryCount.computeIfPresent(slot.getGroupId(), (k, v) -> v <= 1 ? null : v - 1);
+            }
             MetricRepo.COUNTER_QUERY_QUEUE_CATEGORY_SLOT_RUNNING.getMetric(String.valueOf(slotContext.getSubQueueIndex()))
                     .increase((long) -slot.getNumPhysicalSlots());
         }
@@ -151,13 +164,19 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
         // this a warehouse over its limit could stop admitting forever.
         final boolean idle = slotTracker.getCurrentCurrency() == 0;
 
+        final boolean checkGroupLimit = GlobalVariable.isEnableGroupLevelQueryQueue();
         List<LogicalSlot> slotsToAllocate = Lists.newArrayList();
+        Map<Long, Integer> selectedInBatchByGroup = checkGroupLimit ? Maps.newHashMap() : null;
+        Set<Long> saturatedGroupIds = checkGroupLimit ? Sets.newHashSet() : null;
         // allocate small slots
         int curNumAllocatedSmallSlots = numAllocatedSmallSlots;
         for (SlotContext slotContext : requiringSmallSlots.values()) {
             LogicalSlot slot = slotContext.getSlot();
             if (!isSmallSlotAvailable(slotTracker, slot, curNumAllocatedSmallSlots, slotsToAllocate.size())) {
                 break;
+            }
+            if (checkGroupLimit && !isGroupConcurrencyLimitAvailable(slot, selectedInBatchByGroup, saturatedGroupIds)) {
+                continue;
             }
             if (!isMemoryAvailable(memoryGate, idle, slotsToAllocate.size())) {
                 // No slot release may follow to wake admission up once usage drops, so the next report has to.
@@ -168,14 +187,24 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
             requiringQueue.remove(slotContext);
 
             slotsToAllocate.add(slot);
+            if (checkGroupLimit && slot.getGroupId() != LogicalSlot.ABSENT_GROUP_ID) {
+                selectedInBatchByGroup.merge(slot.getGroupId(), 1, Integer::sum);
+            }
             slotContext.setAllocateAsSmallSlot();
             curNumAllocatedSmallSlots += slot.getNumPhysicalSlots();
         }
 
         // allocate normal slots
         int numAllocatedSlots = slotTracker.getNumAllocatedSlots() - numAllocatedSmallSlots;
+        Predicate<SlotContext> groupAvailable = checkGroupLimit
+                ? slotContext -> isGroupConcurrencyLimitAvailable(
+                        slotContext.getSlot(), selectedInBatchByGroup, saturatedGroupIds)
+                : null;
         while (!requiringQueue.isEmpty()) {
-            SlotContext slotContext = requiringQueue.peak();
+            SlotContext slotContext = checkGroupLimit ? requiringQueue.peak(groupAvailable) : requiringQueue.peak();
+            if (slotContext == null) {
+                break;
+            }
             if (!isGlobalSlotAvailable(slotTracker, numAllocatedSlots, slotContext.getSlot(),
                     slotsToAllocate.size())) {
                 break;
@@ -186,10 +215,18 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
                 break;
             }
 
-            requiringQueue.poll();
+            if (checkGroupLimit) {
+                requiringQueue.consume(slotContext);
+            } else {
+                requiringQueue.poll();
+            }
 
-            slotsToAllocate.add(slotContext.getSlot());
-            numAllocatedSlots += slotContext.getSlot().getNumPhysicalSlots();
+            LogicalSlot slot = slotContext.getSlot();
+            slotsToAllocate.add(slot);
+            if (checkGroupLimit && slot.getGroupId() != LogicalSlot.ABSENT_GROUP_ID) {
+                selectedInBatchByGroup.merge(slot.getGroupId(), 1, Integer::sum);
+            }
+            numAllocatedSlots += slot.getNumPhysicalSlots();
         }
 
         return slotsToAllocate;
@@ -275,6 +312,29 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
         // batch, the check compares against a value that stays constant for the whole loop, so the limit
         // stops being an upper bound. DefaultSlotSelectionStrategy already accounts for the batch this way.
         return slotTracker.getCurrentCurrency() + numSelectedQueriesInBatch < queryQueueConcurrencyLimit;
+    }
+
+    private boolean isGroupConcurrencyLimitAvailable(LogicalSlot slot,
+                                                     Map<Long, Integer> selectedInBatchByGroup,
+                                                     Set<Long> saturatedGroupIds) {
+        long groupId = slot.getGroupId();
+        if (groupId == LogicalSlot.ABSENT_GROUP_ID) {
+            return true;
+        }
+        if (saturatedGroupIds.contains(groupId)) {
+            return false;
+        }
+        ResourceGroup group = GlobalStateMgr.getCurrentState().getResourceGroupMgr().getResourceGroup(groupId);
+        if (group == null || !group.isConcurrencyLimitEffective()) {
+            return true;
+        }
+        int allocated = allocatedGroupIdToQueryCount.getOrDefault(groupId, 0);
+        int selectedInBatch = selectedInBatchByGroup.getOrDefault(groupId, 0);
+        if (allocated + selectedInBatch >= group.getConcurrencyLimit()) {
+            saturatedGroupIds.add(groupId);
+            return false;
+        }
+        return true;
     }
 
     private static boolean isMemoryAvailable(Supplier<MemoryAdmissionGate.Status> memoryGate, boolean idle,
@@ -420,9 +480,108 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
             return slotContext;
         }
 
+        private int lastEligibleSubQueueMask = 0;
+
+        @Override
+        public SlotContext peak(Predicate<SlotContext> predicate) {
+            if (size == 0) {
+                return null;
+            }
+            if (nextSlotToPeak != null && predicate.test(nextSlotToPeak)) {
+                return nextSlotToPeak;
+            }
+
+            SlotContext[] eligibleHeads = new SlotContext[subQueues.length];
+            int eligibleMask = 0;
+            boolean allNonEmptyHeadsEligible = true;
+            for (int i = 0; i < subQueues.length; i++) {
+                if (subQueues[i].isEmpty()) {
+                    continue;
+                }
+                SlotContext head = subQueues[i].peak();
+                if (predicate.test(head)) {
+                    eligibleHeads[i] = head;
+                    eligibleMask |= (1 << i);
+                } else {
+                    allNonEmptyHeadsEligible = false;
+                    SlotContext eligible = subQueues[i].peak(predicate);
+                    if (eligible != null) {
+                        eligibleHeads[i] = eligible;
+                        eligibleMask |= (1 << i);
+                    }
+                }
+            }
+            if (eligibleMask == 0) {
+                return null;
+            }
+
+            // Common case (no saturated group blocking any sub-queue head): delegate to standard SWRR
+            // peak() to preserve exact empty-queue skip and comeback accounting.
+            if (nextSlotToPeak == null && allNonEmptyHeadsEligible) {
+                return peak();
+            }
+
+            lastEligibleSubQueueMask = eligibleMask;
+            if (nextSlotToPeak != null && eligibleHeads[nextSlotToPeak.getSubQueueIndex()] != null) {
+                return eligibleHeads[nextSlotToPeak.getSubQueueIndex()];
+            }
+            return eligibleHeads[selectBestEligibleSubQueue(eligibleHeads)];
+        }
+
+        @Override
+        public void consume(SlotContext slotContext) {
+            if (slotContext == null) {
+                return;
+            }
+            boolean wasNextSlotToPeak = slotContext == nextSlotToPeak;
+            remove(slotContext);
+            if (!wasNextSlotToPeak) {
+                advanceStateForEligibleSubQueues(slotContext.getSubQueueIndex(), lastEligibleSubQueueMask);
+            }
+        }
+
         @VisibleForTesting
         SlotSubQueue[] getSubQueues() {
             return subQueues;
+        }
+
+        private int selectBestEligibleSubQueue(SlotContext[] eligibleHeads) {
+            int bestIndex = -1;
+            int bestScore = Integer.MIN_VALUE;
+            for (int i = 0; i < subQueues.length; i++) {
+                if (eligibleHeads[i] == null) {
+                    continue;
+                }
+                int score = subQueues[i].state + subQueues[i].weight;
+                if (bestIndex == -1 || score > bestScore) {
+                    bestIndex = i;
+                    bestScore = score;
+                }
+            }
+            return bestIndex;
+        }
+
+        private void advanceStateForEligibleSubQueues(int queueIndex, int eligibleMask) {
+            int eligibleTotalWeight = 0;
+            for (int i = 0; i < subQueues.length; i++) {
+                if ((eligibleMask & (1 << i)) != 0) {
+                    subQueues[i].incrState(subQueues[i].weight);
+                    eligibleTotalWeight += subQueues[i].weight;
+                }
+            }
+            if (eligibleTotalWeight > 0) {
+                subQueues[queueIndex].incrState(-eligibleTotalWeight);
+                normalizeStates();
+            }
+        }
+
+        private void normalizeStates() {
+            final int minState = Arrays.stream(subQueues).mapToInt(queue -> queue.state).min().getAsInt();
+            if (minState > 1000) {
+                for (SlotSubQueue queue : subQueues) {
+                    queue.incrState(-minState);
+                }
+            }
         }
 
         private int nextSubQueueIndex() {
@@ -465,12 +624,7 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
                 }
             }
 
-            final int minState = Arrays.stream(subQueues).mapToInt(queue -> queue.state).min().getAsInt();
-            if (minState > 1000) {
-                for (SlotSubQueue queue : subQueues) {
-                    queue.incrState(-minState);
-                }
-            }
+            normalizeStates();
 
             return maxQueueIndex;
         }
@@ -570,6 +724,20 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
 
             public SlotContext peak() {
                 return slots.values().iterator().next();
+            }
+
+            public SlotContext peak(Predicate<SlotContext> predicate) {
+                for (SlotContext context : slots.values()) {
+                    if (predicate.test(context)) {
+                        return context;
+                    }
+                }
+                return null;
+            }
+
+            @VisibleForTesting
+            public int getState() {
+                return state;
             }
 
             public long getSkipTimes() {
