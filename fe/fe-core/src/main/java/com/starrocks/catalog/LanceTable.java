@@ -14,6 +14,7 @@
 
 package com.starrocks.catalog;
 
+import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
 import com.starrocks.thrift.TCloudConfiguration;
@@ -21,13 +22,18 @@ import com.starrocks.thrift.TLanceTable;
 import com.starrocks.thrift.TTableDescriptor;
 import com.starrocks.thrift.TTableType;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public class LanceTable extends Table {
 
     private final String uri;
 
     private final long datasetVersion;
+
+    // A missing list denotes a legacy metadata reader. An empty list denotes a known empty manifest.
+    private final List<Long> fragmentIds;
 
     private final String catalogName;
 
@@ -54,7 +60,24 @@ public class LanceTable extends Table {
 
     public LanceTable(long id, String catalogName, String dbName, String name, List<Column> schema, String uri,
                       long datasetVersion, CloudConfiguration cloudConfiguration) {
+        this(id, catalogName, dbName, name, schema, uri, datasetVersion, cloudConfiguration, null);
+    }
+
+    public LanceTable(long id, String catalogName, String dbName, String name, List<Column> schema, String uri,
+                      long datasetVersion, CloudConfiguration cloudConfiguration, List<Long> fragmentIds) {
         super(id, name, TableType.LANCE, schema);
+        if (fragmentIds != null) {
+            if (datasetVersion <= 0) {
+                throw new StarRocksConnectorException("Lance fragments require a pinned dataset version");
+            }
+            Set<Long> seen = new HashSet<>();
+            for (Long fragmentId : fragmentIds) {
+                if (fragmentId == null || fragmentId < 0 || !seen.add(fragmentId)) {
+                    throw new StarRocksConnectorException("Invalid or duplicate Lance fragment ID");
+                }
+            }
+        }
+        this.fragmentIds = fragmentIds == null ? null : List.copyOf(fragmentIds);
         this.cloudConfiguration = new TCloudConfiguration();
         cloudConfiguration.toThrift(this.cloudConfiguration);
         this.datasetVersion = datasetVersion;
@@ -88,6 +111,14 @@ public class LanceTable extends Table {
 
     public long getDatasetVersion() {
         return datasetVersion;
+    }
+
+    public boolean hasFragmentMetadata() {
+        return fragmentIds != null;
+    }
+
+    public List<Long> getFragmentIds() {
+        return fragmentIds == null ? List.of() : fragmentIds;
     }
 
     @Override

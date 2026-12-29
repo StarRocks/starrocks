@@ -18,10 +18,13 @@ import com.google.common.collect.ImmutableList;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.common.DdlException;
 import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.lance.LanceApiConverter;
 import com.starrocks.connector.lance.LanceMetadata;
 import com.starrocks.planner.LanceScanNode;
+import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.VariableVarConverters;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.TCloudType;
 import com.starrocks.thrift.TPlanNode;
@@ -29,6 +32,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -72,7 +76,7 @@ public class LancePlanTest extends PlanTestBase {
                 new Column("embedding", LanceApiConverter.parseType("fixed_size_list<float32, 128>"))
         );
         LanceTable table = new LanceTable(20001, catalogName, "db1", "vectors_table",
-                columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration());
+                columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration(), List.of(0L, 2L, 9L));
         metadata.addTable("db1", table);
         metadata.addTable("db1", new LanceTable(20002, catalogName, "db1", "events",
                 columns, "s3://bucket/events", 0, metadata.getCloudConfiguration()));
@@ -114,15 +118,31 @@ public class LancePlanTest extends PlanTestBase {
         assertContains(plan, "LanceScanNode");
         assertContains(plan, "TABLE: vectors_table");
 
-        // A single whole-dataset range reads every fragment; the dataset URI is in the table descriptor.
-        com.starrocks.common.Pair<String, com.starrocks.qe.DefaultCoordinator> pair =
-                com.starrocks.utframe.UtFrameUtils.getPlanAndStartScheduling(connectContext, sql);
-        java.util.List<com.starrocks.thrift.TScanRangeParams> tScanRangeLocationsList =
-                collectAllScanRangeParams(pair.second);
-        org.junit.jupiter.api.Assertions.assertFalse(tScanRangeLocationsList.isEmpty());
-        com.starrocks.thrift.THdfsScanRange hdfsScanRange = tScanRangeLocationsList.get(0).scan_range.hdfs_scan_range;
-        org.junit.jupiter.api.Assertions.assertFalse(hdfsScanRange.isSetDeprecated_use_lance_jni_reader());
-        org.junit.jupiter.api.Assertions.assertFalse(hdfsScanRange.isSetLance_split_info());
+        assertContains(plan, "Lance fragments: 3");
+        var pair = com.starrocks.utframe.UtFrameUtils.getPlanAndStartScheduling(connectContext, sql);
+        List<Long> ids = collectAllScanRangeParams(pair.second).stream()
+                .map(params -> params.scan_range.hdfs_scan_range)
+                .map(range -> ByteBuffer.wrap(range.getLance_split_info()).getLong())
+                .sorted().toList();
+        Assertions.assertEquals(List.of(0L, 2L, 9L), ids);
+    }
+
+    @Test
+    public void testGroupedFragmentScanRanges() throws Exception {
+        String sql = "SELECT /*+ SET_VAR(lance_scan_range_max_fragments=2) */ id FROM lance_catalog.db1.vectors_table";
+        assertContains(getFragmentPlan(sql), "Lance fragments: 3", "Lance scan ranges: 2");
+        var scan = getExecPlan(sql).getScanNodes().get(0);
+        var ranges = scan.getScanRangeLocations(0);
+        Assertions.assertEquals(2, ranges.size());
+        Assertions.assertArrayEquals(ByteBuffer.allocate(16).putLong(0).putLong(2).array(),
+                ranges.get(0).scan_range.hdfs_scan_range.getLance_split_info());
+        Assertions.assertArrayEquals(ByteBuffer.allocate(8).putLong(9).array(),
+                ranges.get(1).scan_range.hdfs_scan_range.getLance_split_info());
+        Assertions.assertEquals(1, connectContext.getSessionVariable().getLanceScanRangeMaxFragments());
+        for (String value : List.of("0", "-1", "2147483648", "bad")) {
+            Assertions.assertThrows(DdlException.class, () ->
+                    VariableVarConverters.convert(SessionVariable.LANCE_SCAN_RANGE_MAX_FRAGMENTS, value));
+        }
     }
 
     @Test
@@ -160,6 +180,7 @@ public class LancePlanTest extends PlanTestBase {
         for (com.starrocks.planner.ScanNode scan : plan.getScanNodes()) {
             LanceTable table = (LanceTable) scan.getDesc().getTable();
             Assertions.assertEquals(7, table.getDatasetVersion());
+            Assertions.assertEquals(3, scan.getScanRangeLocations(0).size());
         }
         List<com.starrocks.thrift.TTableDescriptor> tables = plan.getDescTbl().toThrift().getTableDescriptors();
         Assertions.assertEquals(1, tables.size());

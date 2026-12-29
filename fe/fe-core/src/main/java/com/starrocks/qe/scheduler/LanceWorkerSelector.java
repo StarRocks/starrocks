@@ -22,6 +22,7 @@ import com.starrocks.system.ComputeNode;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -40,7 +41,9 @@ public final class LanceWorkerSelector {
     private LanceWorkerSelector() {
     }
 
-    public static ComputeNode selectWorker(WorkerProvider provider) throws StarRocksException {
+    // Rotate the starting worker across scans. Each scan then assigns its own ranges in order,
+    // so concurrent queries cannot take every other worker from the same round-robin sequence.
+    public static List<ComputeNode> workersForScan(WorkerProvider provider) throws StarRocksException {
         List<ComputeNode> workers = new ArrayList<>(provider.getAllWorkers());
         if (workers.isEmpty()) {
             throw new StarRocksException("Failed to find backend to execute");
@@ -50,6 +53,7 @@ public final class LanceWorkerSelector {
         WorkerPool pool = new WorkerPool(resource.getWarehouseId(), resource.getWorkerGroupId(),
                 workers.stream().map(ComputeNode::getId).toList());
         int index = Math.floorMod(NEXT_WORKER_INDEX.getUnchecked(pool).getAndIncrement(), workers.size());
-        return workers.get(index);
+        Collections.rotate(workers, -index);
+        return workers;
     }
 }
