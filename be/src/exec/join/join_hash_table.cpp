@@ -295,9 +295,9 @@ std::pair<bool, JoinHashMapMethodUnaryType> JoinHashMapSelector::_try_use_range_
 
     if ((table_items->join_type == TJoinOp::LEFT_ANTI_JOIN || table_items->join_type == TJoinOp::LEFT_SEMI_JOIN) &&
         !table_items->with_other_conjunct) {
-        const uint64_t memory_usage = (value_interval + 7) / 8;
+        const uint64_t bitset_bytes = (value_interval + 7) / 8;
         // one bit vs. 8 bytes(`first` and `next`)
-        if (memory_usage <= bucket_size * 64 || memory_usage <= HALF_L3_CACHE_SIZE) {
+        if (bitset_bytes <= bucket_size * 8 || bitset_bytes <= HALF_L3_CACHE_SIZE) {
             return {true, JoinHashMapMethodTypeTraits<JoinHashMapMethodType::RANGE_DIRECT_MAPPING_SET, LT>::unary_type};
         }
     } else {
