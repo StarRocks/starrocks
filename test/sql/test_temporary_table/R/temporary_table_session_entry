@@ -5,19 +5,19 @@ create database db_${uuid0};
 use db_${uuid0};
 -- result:
 -- !result
-other_fe: sync;
+observer: sync;
 -- result:
 -- !result
-other_fe: create temporary table `t1` (`k` int) engine=OLAP duplicate key(`k`) distributed by hash(`k`) buckets 1 properties("replication_num" = "1");
+observer: create temporary table `t1` (`k` int) engine=OLAP duplicate key(`k`) distributed by hash(`k`) buckets 1 properties("replication_num" = "1");
 -- result:
 -- !result
-other_fe: drop temporary table `t1`;
+observer: drop temporary table `t1`;
 -- result:
 -- !result
-other_fe: create temporary table `t2` (`k` int) engine=OLAP duplicate key(`k`) distributed by hash(`k`) buckets 1 properties("replication_num" = "1");
+observer: create temporary table `t2` (`k` int) engine=OLAP duplicate key(`k`) distributed by hash(`k`) buckets 1 properties("replication_num" = "1");
 -- result:
 -- !result
-other_fe: insert into `t2` values (1);
+observer: insert into `t2` values (1);
 -- result:
 -- !result
 shell: sleep 35
@@ -25,15 +25,15 @@ shell: sleep 35
 0
 
 -- !result
-other_fe: show temporary tables;
+observer: show temporary tables;
 -- result:
 t2
 -- !result
-other_fe: select * from `t2`;
+observer: select * from `t2`;
 -- result:
 1
 -- !result
 CLEANUP {
-other_fe: drop temporary table if exists db_${uuid0}.t2;
+observer: drop temporary table if exists db_${uuid0}.t2;
 drop database if exists db_${uuid0} force;
 } END CLEANUP

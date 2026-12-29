@@ -6,18 +6,18 @@
 -- entry of a temporary table in a dropped database.
 create database db_${uuid0};
 use db_${uuid0};
-other_fe: sync;
+observer: sync;
 
-other_fe: create temporary table `t1` (`k` int) engine=OLAP duplicate key(`k`) distributed by hash(`k`) buckets 1 properties("replication_num" = "1");
-other_fe: drop temporary table `t1`;
-other_fe: create temporary table `t2` (`k` int) engine=OLAP duplicate key(`k`) distributed by hash(`k`) buckets 1 properties("replication_num" = "1");
-other_fe: insert into `t2` values (1);
+observer: create temporary table `t1` (`k` int) engine=OLAP duplicate key(`k`) distributed by hash(`k`) buckets 1 properties("replication_num" = "1");
+observer: drop temporary table `t1`;
+observer: create temporary table `t2` (`k` int) engine=OLAP duplicate key(`k`) distributed by hash(`k`) buckets 1 properties("replication_num" = "1");
+observer: insert into `t2` values (1);
 -- longer than the 30 s between two runs of the cleaner
 shell: sleep 35
-other_fe: show temporary tables;
-other_fe: select * from `t2`;
+observer: show temporary tables;
+observer: select * from `t2`;
 
 CLEANUP {
-other_fe: drop temporary table if exists db_${uuid0}.t2;
+observer: drop temporary table if exists db_${uuid0}.t2;
 drop database if exists db_${uuid0} force;
 } END CLEANUP
